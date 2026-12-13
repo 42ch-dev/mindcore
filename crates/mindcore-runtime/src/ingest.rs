@@ -137,6 +137,11 @@ pub struct SourceDocumentBytes {
     pub entry_id: String,
     pub version: u64,
     pub bytes: String,
+    /// The first admitted relative path this document declared, when the new contract carried one.
+    /// Omitted from the encoding when absent, so a pathless read answers the same bytes as before
+    /// this field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
 }
 
 /// One role's immutable binding: the implementation the run names, under its binding id.
@@ -358,8 +363,18 @@ impl Mind {
         batch_id: &str,
         documents: &[SourceDocumentInput],
     ) -> SpokeResult<DocumentImportResult> {
-        let sources: Vec<DeclaredSource<'_>> =
-            documents.iter().map(DeclaredSource::of_input).collect();
+        // Equal bytes declared twice are one document, not a batch that refuses its own duplicate
+        // item id: the first declared source is admitted, and the later copies are aliases of it,
+        // so the first declared path is the one the document keeps. Sources compare on their full
+        // digest, the identity the store and the replay rule both use.
+        let mut seen = BTreeSet::new();
+        let mut sources = Vec::with_capacity(documents.len());
+        for document in documents {
+            let source = DeclaredSource::of_input(document);
+            if seen.insert(source.digest.clone()) {
+                sources.push(source);
+            }
+        }
         self.import_declared(batch_id, 0, &sources).await
     }
 
@@ -462,7 +477,9 @@ impl Mind {
     ///
     /// The read re-admits the caller through the existing scoped history face and restores the
     /// exact original bytes from the canonical source envelope. It accepts no collection, owner or
-    /// raw store handle.
+    /// raw store handle. The display path the document declared is answered from the document's own
+    /// metadata row, so it survives reopening before any run, and only when the pinned bytes are the
+    /// content the entry id derives from.
     pub async fn read_document(
         &self,
         entry_id: &str,
@@ -499,11 +516,34 @@ impl Mind {
             SpokeResult::Ok(bytes) => bytes,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
+        let path = self.declared_source_path(entry_id, &bytes).await;
         SpokeResult::Ok(SourceDocumentBytes {
             entry_id: entry_id.to_owned(),
             version: revision.version.version,
             bytes,
+            path,
         })
+    }
+
+    /// The display path this Mind recorded for one pinned version, or `None` for a pathless or
+    /// legacy document.
+    ///
+    /// The row is the document's own metadata record, written by the publish that admitted it and
+    /// create-only afterwards, so a replay, an alias or a later version cannot rewrite the first
+    /// admitted path. A pinned version answers the path only when its bytes are the content the
+    /// entry id derives from: a version whose bytes moved under a legacy id would otherwise borrow
+    /// the path of the document that id once named. The caller has already been admitted to the
+    /// document by the history read, and a row the read cannot reach answers no path rather than
+    /// failing the bytes it was admitted to.
+    async fn declared_source_path(&self, entry_id: &str, bytes: &str) -> Option<String> {
+        if source_identity(bytes).entry_id != entry_id {
+            return None;
+        }
+        let entry = match self.knowledge_get(entry_id, None).await {
+            SpokeResult::Ok(entry) => entry,
+            SpokeResult::Reject(_) => return None,
+        };
+        declared_path(&entry)
     }
 
     /// Start one production run over documents an import already committed.
@@ -3586,6 +3626,17 @@ fn source_entry(entry_id: &str, path: Option<&str>) -> SpokeResult<KnowledgeEntr
             None,
         ),
     }
+}
+
+/// The display path a document's declared source anchor carries, when it carries one.
+fn declared_path(entry: &KnowledgeEntry) -> Option<String> {
+    let anchor = serde_json::to_value(entry.source_anchor.as_ref()?).ok()?;
+    anchor
+        .get("extensions")?
+        .get("mindcore")?
+        .get("path")?
+        .as_str()
+        .map(str::to_owned)
 }
 
 /// The committed documents in declared order, projected from the gate's own outcomes.

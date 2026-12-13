@@ -281,6 +281,7 @@ impl Fixture {
                     entry_id: entry_id.to_owned(),
                     base,
                     bytes,
+                    source_anchor: None,
                 })
                 .collect(),
             dependencies: None,

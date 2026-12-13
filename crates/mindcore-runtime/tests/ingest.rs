@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use mindcore_base::boundary::CallerId;
+use mindcore_base::ids::MindId;
 use mindcore_runtime::ingest::methodology::Methodology;
 use mindcore_runtime::ingest::{
     methodology, source_identity, DocumentImport, DocumentImportResult, IngestManifest,
@@ -400,10 +401,20 @@ async fn a_path_rides_in_the_anchor_and_a_pathless_import_keeps_the_existing_ide
         Some("notes/plain.md"),
         "the admitted document carries the path it declared"
     );
+    let pinned = ok(fixture.handle.read_document(&carried.entry_id, 1).await);
     assert_eq!(
-        ok(fixture.handle.read_document(&carried.entry_id, 1).await).bytes,
-        MARKDOWN,
+        pinned.bytes, MARKDOWN,
         "the path never enters the pinned bytes"
+    );
+    assert_eq!(
+        pinned.path.as_deref(),
+        Some("notes/plain.md"),
+        "the admitted path is readable back, not only echoed in the response"
+    );
+    assert_eq!(
+        ok(fixture.handle.read_document(&identity.entry_id, 1).await).path,
+        None,
+        "a document imported without a path answers none"
     );
 
     // The path is part of the declared request: another path under the same key conflicts.
@@ -422,6 +433,172 @@ async fn a_path_rides_in_the_anchor_and_a_pathless_import_keeps_the_existing_ide
         )
         .code,
         SpokeRejectCode::IdempotencyConflict
+    );
+}
+
+#[tokio::test]
+async fn a_declared_path_survives_reopen_before_any_run_and_aliases_keep_the_first() {
+    let fixture = fixture().await;
+    let identity = source_identity(PLAIN);
+    let aliases = [
+        SourceDocumentInput {
+            bytes: PLAIN.to_owned(),
+            path: Some("notes/first.md".to_owned()),
+        },
+        SourceDocumentInput {
+            bytes: PLAIN.to_owned(),
+            path: Some("notes/copy.md".to_owned()),
+        },
+    ];
+
+    // Equal bytes declared twice in one batch are one document; the first path is the admitted one.
+    let imported = ok(fixture
+        .handle
+        .import_source_documents("source-alias", &aliases)
+        .await);
+    assert_eq!(imported.receipt.state, BatchState::Committed);
+    assert_eq!(imported.documents.len(), 1, "same content is one document");
+    assert_eq!(imported.documents[0].entry_id, identity.entry_id);
+    assert_eq!(
+        imported.documents[0].path.as_deref(),
+        Some("notes/first.md"),
+        "the first declared path is the admitted one"
+    );
+
+    // The read answers the path from the Mind's own record, with the same exact bytes.
+    let read = ok(fixture.handle.read_document(&identity.entry_id, 1).await);
+    assert_eq!(read.version, 1);
+    assert_eq!(read.bytes, PLAIN);
+    assert_eq!(read.path.as_deref(), Some("notes/first.md"));
+
+    // The same identity and bytes replay the retained receipt and rewrite nothing.
+    let replay = ok(fixture
+        .handle
+        .import_source_documents("source-alias", &aliases)
+        .await);
+    assert_eq!(replay.receipt, imported.receipt);
+    assert_eq!(replay.documents, imported.documents);
+
+    // Closed and reopened before any run: the same path and bytes come back.
+    drop(fixture.handle);
+    let reopened = ok(Mind::open_authenticated(
+        &fixture.store,
+        fixture.principal.clone(),
+        &fixture.mind,
+        &fixture.repos,
+    )
+    .await)
+    .with_journal_publisher(journal_dir(fixture.journal.clone()))
+    .with_ingest_providers(default_providers());
+    let after = ok(reopened.read_document(&identity.entry_id, 1).await);
+    assert_eq!(after.version, 1);
+    assert_eq!(after.bytes, PLAIN);
+    assert_eq!(after.path.as_deref(), Some("notes/first.md"));
+
+    // Another batch cannot replace the document, so it cannot replace its path either.
+    assert_eq!(
+        rejected(
+            reopened
+                .import_source_documents(
+                    "source-alias-late",
+                    &[SourceDocumentInput {
+                        bytes: PLAIN.to_owned(),
+                        path: Some("notes/late.md".to_owned()),
+                    }],
+                )
+                .await,
+        )
+        .code,
+        SpokeRejectCode::KnowledgeEntryAlreadyExists
+    );
+    assert_eq!(
+        ok(reopened.read_document(&identity.entry_id, 1).await)
+            .path
+            .as_deref(),
+        Some("notes/first.md"),
+        "a refused alias leaves the first path in place"
+    );
+}
+
+#[tokio::test]
+async fn a_path_stays_hidden_for_another_mind_an_absent_version_or_moved_bytes() {
+    let fixture = fixture().await;
+    let identity = source_identity(PLAIN);
+    ok(fixture
+        .handle
+        .import_source_documents(
+            "source-hidden",
+            &[SourceDocumentInput {
+                bytes: PLAIN.to_owned(),
+                path: Some("notes/plain.md".to_owned()),
+            }],
+        )
+        .await);
+
+    // The matching version answers its path.
+    assert_eq!(
+        ok(fixture.handle.read_document(&identity.entry_id, 1).await)
+            .path
+            .as_deref(),
+        Some("notes/plain.md")
+    );
+
+    // A version the document does not have reveals nothing.
+    assert!(matches!(
+        fixture.handle.read_document(&identity.entry_id, 2).await,
+        SpokeResult::Reject(_)
+    ));
+
+    // Bytes moved under the same id are no longer the document the path was admitted for.
+    let drifted_bytes = format!("{PLAIN}drift\n");
+    ok(fixture
+        .handle
+        .write_document(
+            &SourceDocument {
+                entry_id: identity.entry_id.clone(),
+                bytes: drifted_bytes.clone(),
+            },
+            Some(1),
+            "req-drift",
+        )
+        .await);
+    let drifted = ok(fixture.handle.read_document(&identity.entry_id, 2).await);
+    assert_eq!(drifted.bytes, drifted_bytes);
+    assert_eq!(
+        drifted.path, None,
+        "a version whose bytes moved answers no path"
+    );
+    assert_eq!(
+        ok(fixture.handle.read_document(&identity.entry_id, 1).await)
+            .path
+            .as_deref(),
+        Some("notes/plain.md"),
+        "the version the path was admitted for keeps it"
+    );
+
+    // Another Mind holds no record of the document, so the path cannot be reached there.
+    let other = ok(minds::create(
+        &fixture.store,
+        &CreateMind {
+            mind_id: Some(MindId::new("mind-other")),
+            display_name: Some("Other".to_owned()),
+            owner: CallerId::new(OWNER),
+        },
+    )
+    .await);
+    let other_handle = ok(Mind::open_authenticated(
+        &fixture.store,
+        fixture.principal.clone(),
+        other.id.as_str(),
+        &fixture.repos,
+    )
+    .await);
+    assert!(
+        matches!(
+            other_handle.read_document(&identity.entry_id, 1).await,
+            SpokeResult::Reject(_)
+        ),
+        "another Mind cannot read the document or its path"
     );
 }
 
@@ -557,6 +734,23 @@ async fn a_revoked_caller_gets_the_same_fixed_refusal_for_valid_and_malformed_in
     let fixture = fixture().await;
     let import = two_documents();
     ok(fixture.handle.import_documents(&import).await);
+    let hidden = source_identity(MARKDOWN);
+    ok(fixture
+        .handle
+        .import_source_documents(
+            "source-revoked-path",
+            &[SourceDocumentInput {
+                bytes: MARKDOWN.to_owned(),
+                path: Some("notes/revoked.md".to_owned()),
+            }],
+        )
+        .await);
+    assert_eq!(
+        ok(fixture.handle.read_document(&hidden.entry_id, 1).await)
+            .path
+            .as_deref(),
+        Some("notes/revoked.md")
+    );
 
     // The Mind's owner grant is the only live grant; revoking it is the host's revocation.
     let revoked = sqlx::query(
@@ -598,6 +792,11 @@ async fn a_revoked_caller_gets_the_same_fixed_refusal_for_valid_and_malformed_in
     assert_eq!(
         rejected(fixture.handle.read_document("doc.alpha", 1).await),
         expected
+    );
+    assert_eq!(
+        rejected(fixture.handle.read_document(&hidden.entry_id, 1).await),
+        expected,
+        "a denied read reveals no path"
     );
 }
 

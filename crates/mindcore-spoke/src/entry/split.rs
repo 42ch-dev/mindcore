@@ -209,6 +209,7 @@ impl SplitKnowledgePort {
                 entry_id: addressed.entry_id,
                 base: target.expected_base,
                 bytes,
+                source_anchor: target.entry.source_anchor.clone(),
             });
         }
         let store = match repos.for_tenant(&admitted.tenant).await {
@@ -573,6 +574,7 @@ impl SplitKnowledgePort {
                 entry_id: target.entry_id,
                 base: expected_base,
                 bytes,
+                source_anchor: entry.source_anchor.clone(),
             }],
             dependencies,
             lease_expires_at: &lease,

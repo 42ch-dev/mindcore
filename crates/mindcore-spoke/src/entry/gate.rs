@@ -43,7 +43,9 @@
 use std::num::NonZeroU64;
 
 use serde_json::{Map, Value};
-use spoke_schemas::knowledge_entry::{KnowledgeEntryBody, KnowledgeEntryCanonicalName};
+use spoke_schemas::knowledge_entry::{
+    KnowledgeEntryBody, KnowledgeEntryCanonicalName, SourceAnchor,
+};
 use spoke_schemas::KnowledgeEntry;
 
 use mindcore_knowledge::compiler;
@@ -167,6 +169,10 @@ pub struct Target {
     pub base: Option<u64>,
     /// The submitted bytes. Empty is a tombstone, which is a delete.
     pub bytes: Vec<u8>,
+    /// The document's declared source anchor, when the write declared one. The published document's
+    /// own metadata row keeps it, so metadata the declaration carried — the display path of the new
+    /// source contract — survives reopening instead of living only in the response.
+    pub source_anchor: Option<SourceAnchor>,
 }
 
 /// One write, as the gate admits it.
@@ -736,7 +742,7 @@ async fn steps(
                 // process — or whose metadata row write failed — answers the same receipt and
                 // re-runs step 8 here. The flag is `decide`'s: only a terminal receipt that stood
                 // on arrival is a replay.
-                ensure_metadata_for(connection, store, request.request_id, &answer).await;
+                ensure_metadata_for(connection, store, request, &answer).await;
                 return SpokeResult::Ok((answer, replayed));
             }
         }
@@ -1270,7 +1276,7 @@ async fn steps(
     // ensures one. It runs after I2 — the claim is `published` only then — and outside the
     // publication fence: the row write takes the tenant's write lock, which the fence held for the
     // Git move.
-    ensure_metadata_rows(connection, store, &outcomes, request.request_id).await;
+    ensure_metadata_rows(connection, store, &outcomes, request).await;
     SpokeResult::Ok((outcome_receipt(state, outcomes), false))
 }
 
@@ -1279,12 +1285,12 @@ async fn steps(
 async fn ensure_metadata_for(
     connection: &mindcore_sqlite::ConnectionHandle,
     store: &GitDocumentStore,
-    request_id: &str,
+    request: &GateRequest<'_>,
     receipt: &Receipt,
 ) {
     match receipt {
         Receipt::Committed(outcomes) | Receipt::Incomplete(outcomes) => {
-            ensure_metadata_rows(connection, store, outcomes, request_id).await;
+            ensure_metadata_rows(connection, store, outcomes, request).await;
         }
         Receipt::InFlight | Receipt::Unknown => {}
     }
@@ -1318,6 +1324,21 @@ pub(crate) async fn reconcile_document_metadata(
     wait: super::sweep::FenceWait,
     key: &str,
 ) -> Reconciled {
+    reconcile_document_metadata_with(connection, store, collection, entry_id, None, wait, key).await
+}
+
+/// [`reconcile_document_metadata`] for a call that still holds the declaration: the anchor the
+/// write declared is written onto the row this call creates. The row is create-only, so the first
+/// admitted declaration is the one it keeps.
+pub(crate) async fn reconcile_document_metadata_with(
+    connection: &mindcore_sqlite::ConnectionHandle,
+    store: &GitDocumentStore,
+    collection: &str,
+    entry_id: &str,
+    source_anchor: Option<SourceAnchor>,
+    wait: super::sweep::FenceWait,
+    key: &str,
+) -> Reconciled {
     // A caller that owes an answer waits; the background pass waits the same patience its
     // settlement does and leaves this document to the next pass, so a held fence never stalls the
     // pass or the daemon's shutdown. The patience is the acquisition deadline: the whole head read
@@ -1326,7 +1347,8 @@ pub(crate) async fn reconcile_document_metadata(
         collection: collection.to_string(),
         entry_id: entry_id.to_string(),
     };
-    let metadata_entry = document_metadata_entry(entry_id);
+    let mut metadata_entry = document_metadata_entry(entry_id);
+    metadata_entry.source_anchor = source_anchor;
     let collection = collection.to_string();
     let entry_id = entry_id.to_string();
     let key = key.to_owned();
@@ -1442,16 +1464,26 @@ async fn ensure_metadata_rows(
     connection: &mindcore_sqlite::ConnectionHandle,
     store: &GitDocumentStore,
     outcomes: &[Outcome],
-    request_id: &str,
+    request: &GateRequest<'_>,
 ) {
-    for outcome in outcomes.iter().filter(|outcome| outcome.published) {
-        let _ = reconcile_document_metadata(
+    // The outcomes are the request's targets in declared order, so the anchor each published
+    // document declared travels from the request to the row this call creates.
+    for (position, outcome) in outcomes.iter().enumerate() {
+        if !outcome.published {
+            continue;
+        }
+        let source_anchor = request
+            .targets
+            .get(position)
+            .and_then(|target| target.source_anchor.clone());
+        let _ = reconcile_document_metadata_with(
             connection,
             store,
             &outcome.collection,
             &outcome.entry_id,
+            source_anchor,
             super::sweep::FenceWait::Wait,
-            request_id,
+            request.request_id,
         )
         .await;
     }
@@ -1919,7 +1951,7 @@ async fn settle_receipt(
     .await;
     // The receipt a decided batch answers owes the same rows a fresh publish does.
     if let SpokeResult::Ok(receipt) = &answer {
-        ensure_metadata_for(connection, store, request.request_id, receipt).await;
+        ensure_metadata_for(connection, store, request, receipt).await;
     }
     answer
 }
@@ -4342,6 +4374,7 @@ mod tests {
             entry_id: entry_id.to_string(),
             base,
             bytes: bytes.to_vec(),
+            source_anchor: None,
         }
     }
 

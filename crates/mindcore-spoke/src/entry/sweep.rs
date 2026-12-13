@@ -3257,6 +3257,7 @@ mod tests {
                         entry_id: "spec.beta".to_string(),
                         base: None,
                         bytes: bytes.to_vec(),
+                        source_anchor: None,
                     }],
                     dependencies: None,
                     lease_expires_at: EXPIRED,
