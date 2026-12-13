@@ -1024,6 +1024,21 @@ async fn an_overlapping_selection_analyzes_only_its_unread_source() {
     }
 }
 
+#[tokio::test]
+#[should_panic(expected = "judgment cy-c2 supersedes cy-c1, which has no current id")]
+async fn a_scripted_revision_requires_its_current_predecessor() {
+    let corpus = corpus::load();
+    let harness = Harness::open(&corpus).await;
+    let (a, _) = harness.mind("A").await;
+    let handle = harness.reopen(&a).await;
+    let evidence = ["D8", "D10"];
+    let import = harness
+        .import(&handle, "batch.revision", &corpus, &evidence)
+        .await;
+    let mut case = Case::new(&corpus, "A", &import, &evidence).with_judgments(&["cy-c2"]);
+    case.run(&harness, &a, "run.revision", &import).await;
+}
+
 /// B9 and §5.5: a failed answer leaves the document uncertain, the same call is asked again, no
 /// item from it exists, and once it settles the run ends with no duplicate.
 #[tokio::test]
@@ -1032,6 +1047,16 @@ async fn an_uncertain_document_settles_once_on_retry() {
     let harness = Harness::open(&corpus).await;
     let (a, a_subject) = harness.mind("A").await;
     let handle = harness.reopen(&a).await;
+    // The November revision needs cy-c1 and its two October sources.
+    let october = ["D1", "D3"];
+    let seed = harness
+        .import(&handle, "batch.b9.october", &corpus, &october)
+        .await;
+    Case::new(&corpus, "A", &seed, &october)
+        .with_judgments(&["cy-c1"])
+        .run(&harness, &a, "run.b9.october", &seed)
+        .await;
+
     let november = corpus.document_ids("november");
     let import = harness
         .import(&handle, "batch.b9", &corpus, &november)
@@ -1066,30 +1091,31 @@ async fn an_uncertain_document_settles_once_on_retry() {
         IngestStep::Finished(_) => panic!("a failed answer is not terminal"),
     };
     assert_eq!(asked_again.call_id, first.call_id);
+    assert_eq!(asked_again.role, IngestRole::Access);
+    assert_eq!(asked_again.document_id, first.document_id);
     let status = ok(handle.ingest_status_view("run.b9").await);
+    assert_eq!(status.settled_documents, 0);
     assert_eq!(
         progress(&status, &corpus, "D8"),
         DocumentProgressState::Uncertain
     );
-    assert!(
-        !case
-            .calls(IngestRole::Extractor)
-            .any(|call| call.document.as_deref() == Some(corpus.entry("D8").as_str())),
-        "an uncertain document's claims never run"
-    );
+    let cy_k3 = corpus.item("cy-k3");
+    assert!(ok(handle.knowledge_list().await)
+        .iter()
+        .all(|entry| entry.body.summary.as_deref() != Some(cy_k3.text.as_str())));
     // Continue: the same call is answered correctly and the document settles once.
     let status = case.run(&harness, &a, "run.b9", &import).await;
     assert_eq!(status.state, STATE_COMPLETED);
     assert_eq!(progress(&status, &corpus, "D8"), SETTLED);
-    assert_annotated_item(&corpus, &handle, &a_subject, corpus.item("cy-k3"), &case).await;
+    assert_annotated_item(&corpus, &handle, &a_subject, cy_k3, &case).await;
     let contributions = ok(handle.run_contributions("run.b9").await);
+    assert_eq!(contributions.revised_cognition_append_seqs.len(), 1);
     assert_eq!(
         contributions.knowledge_entry_ids.len(),
         2,
         "cy-k3 and cy-k4, once each"
     );
     let entries = ok(handle.knowledge_list().await);
-    let cy_k3 = corpus.item("cy-k3");
     assert_eq!(
         entries
             .iter()
