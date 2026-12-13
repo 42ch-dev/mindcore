@@ -12,6 +12,8 @@
 import { Picker } from "nsh";
 import { inflateRawSync } from "zlib";
 
+import { comparePaths } from "./normalize";
+
 /** The module's own ceilings: a caller's bound may only be lower. */
 export const ZIP_LIMITS = {
   /** The largest archive read, in bytes. */
@@ -42,6 +44,11 @@ export interface ZipIntakeOptions {
   maxMemberBytes?: number;
   /** The most bytes admitted across members, up to 256 MiB; absent: 64 MiB. */
   maxTotalBytes?: number;
+  /**
+   * The caller's own path policy: a member it answers `false` for is listed as
+   * kept out and never inflated, so a body the preview would refuse is never read.
+   */
+  select?: (path: string) => boolean;
 }
 
 /** Whether a listing entry is a member within every bound or one kept out. */
@@ -80,7 +87,9 @@ export type ZipExclusionReason =
   /** The same path an earlier member already answered. */
   | "duplicate"
   /** The same path as an earlier member once case and composition are folded. */
-  | "ambiguous";
+  | "ambiguous"
+  /** The caller's own `select` kept it out; its body was never inflated. */
+  | "not_selected";
 
 /** One member as the preview reads it. */
 export interface ZipEntry {
@@ -246,6 +255,7 @@ const CRC_TABLE = (() => {
 /** Reads one archive's central directory and answers its bounded listing. */
 export function readZip(bytes: Uint8Array, options?: ZipIntakeOptions): ZipListing {
   const limits = limitsOf(options);
+  const select = options?.select ?? null;
   if (bytes.length > limits.maxArchiveBytes) {
     throw new ZipError(
       "archive_too_large",
@@ -282,7 +292,6 @@ export function readZip(bytes: Uint8Array, options?: ZipIntakeOptions): ZipListi
     const extraLength = view.getUint16(at + 30, true);
     const commentLength = view.getUint16(at + 32, true);
     const madeBy = view.getUint16(at + 4, true);
-    const diskStart = view.getUint16(at + 34, true);
     const external = view.getUint32(at + 38, true);
     const declaredOffset = view.getUint32(at + 42, true);
     const next = at + 46 + nameLength + extraLength + commentLength;
@@ -350,6 +359,12 @@ export function readZip(bytes: Uint8Array, options?: ZipIntakeOptions): ZipListi
       continue;
     }
     const clean = path.replace(/\/$/, "");
+    // The caller's policy runs before anything is claimed or inflated, so a
+    // body it refuses is listed and never read.
+    if (select !== null && !select(clean)) {
+      answered.push({ kind: "excluded", path: clean, size, bytes: null, reason: "not_selected" });
+      continue;
+    }
     const foldedPath = clean.normalize("NFC").toLowerCase();
     if (seen.has(clean)) {
       answered.push({ kind: "excluded", path: clean, size, bytes: null, reason: "duplicate" });
@@ -392,7 +407,7 @@ export function readZip(bytes: Uint8Array, options?: ZipIntakeOptions): ZipListi
 
   // The order is fixed before the byte budget is applied, exactly as the
   // folder source does, so the same archive always admits the same members.
-  members.sort((left, right) => (left.path === right.path ? 0 : left.path < right.path ? -1 : 1));
+  members.sort((left, right) => comparePaths(left.path, right.path));
   let total = 0;
   for (const member of members) {
     if (total + member.size > limits.maxTotalBytes) {
@@ -407,7 +422,7 @@ export function readZip(bytes: Uint8Array, options?: ZipIntakeOptions): ZipListi
     total += member.size;
     answered.push({ kind: "file", path: member.path, size: member.size, bytes: memberBytes, reason: null });
   }
-  answered.sort((left, right) => (left.path === right.path ? 0 : left.path < right.path ? -1 : 1));
+  answered.sort((left, right) => comparePaths(left.path, right.path));
   return { entries: answered, truncated };
 }
 
