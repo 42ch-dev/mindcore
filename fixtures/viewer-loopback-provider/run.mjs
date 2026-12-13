@@ -442,16 +442,16 @@ try {
     fs.mkdirSync(path.join(dir, "home"));
     fs.mkdirSync(path.join(dataDir, "run"), { recursive: true });
     fs.cpSync(path.join(here, "agent-dir"), agent, { recursive: true });
-    // NSH does not forward NULL_PROMPT. Set it on the child side of the
-    // boundary for the inherited-false case, without any production grant.
+    // Verify NSH filtered the parent's value before sanitizing the wrapper
+    // environment. Injecting it after this boundary would override the app's .env.
     fs.writeFileSync(wrapper, [
       "#!/bin/sh",
       "set -eu",
       `test "$PI_CODING_AGENT_DIR" = ${shellQuote(agent)}`,
+      'test -z "${NULL_PROMPT+x}"',
       `printf '%s\\n' "$$" >> ${shellQuote(marker)}`,
       `exec /usr/bin/env -i PATH=/usr/bin:/bin HOME=${shellQuote(path.join(dir, "home"))} ` +
         `TMPDIR=${shellQuote(baseEnv.TMPDIR)} LANG=en_US.UTF-8 PI_CODING_AGENT_DIR=${shellQuote(agent)} ` +
-        (label === "false" ? "NULL_PROMPT=false " : "") +
         `/usr/bin/sandbox-exec -f ${shellQuote(profile)} ${shellQuote(ompPath)} "$@"`,
       "",
     ].join("\n"), { mode: 0o700 });
