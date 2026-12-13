@@ -86,10 +86,16 @@ impl<'a> Session<'a> {
     /// The judgment half of the run: one bounded synthesis batch at a time, then the finished
     /// status once every batch settled.
     pub(super) async fn judgment_step(&mut self) -> Result<IngestStep, SpokeReject> {
-        let count = self.batch_count().await?;
+        // One authorized snapshot for this step: every batch slices it, so an item is resolved
+        // once per invocation instead of once per batch, with the same order and batch digests.
+        let run_items = self.run_items().await?;
+        let count = u32::try_from(run_items.len().div_ceil(MAX_BATCH_ITEMS).max(1))
+            .map_err(|_| internal_reject("the run carries too many items"))?;
         for ordinal in 0..count {
-            let items = self.batch_items(ordinal).await?;
-            let inputs = self.batch_inputs(ordinal, &items).await?;
+            let start = (ordinal as usize).saturating_mul(MAX_BATCH_ITEMS);
+            let items =
+                &run_items[start..run_items.len().min(start.saturating_add(MAX_BATCH_ITEMS))];
+            let inputs = self.batch_inputs(ordinal, items).await?;
             let synthesis = self.batches.get(&synthesis_row(ordinal)).cloned();
             let review = self.batches.get(&review_row(ordinal)).cloned();
             let Some(synthesis) = synthesis else {
@@ -547,7 +553,13 @@ impl<'a> Session<'a> {
                     ItemFamily::Memory => memory.push(item.item_id().to_owned()),
                     ItemFamily::Knowledge => knowledge.push(item.item_id().to_owned()),
                 },
-                SpokeResult::Ok(None) => {}
+                // A committed origin that no longer reads back would silently shorten the
+                // contribution list, so the run refuses instead of reporting less than it wrote.
+                SpokeResult::Ok(None) => {
+                    return Err(internal_reject(format!(
+                        "the journal committed {item_id}, which this Mind cannot read back"
+                    )))
+                }
                 SpokeResult::Reject(reject) => return Err(reject),
             }
         }
