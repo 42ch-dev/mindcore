@@ -421,14 +421,15 @@ impl Corpus {
     }
 }
 
-/// The judgment target one view keeps across its revisions. The corpus lists judgments, not
-/// targets: a target is the synthesis's own stable handle on the view's judgment.
-pub fn target(view: &str) -> &'static str {
-    match view {
-        "A" => "north_slope_planting",
-        "B" => "winter_supply_window",
-        _ => "station_decisions",
+/// The judgment target one judgment keeps across its revisions: the earliest judgment of the chain
+/// it supersedes. The corpus lists judgments, not targets; a target is the synthesis's own stable
+/// handle, so two judgments of one view with different subjects keep different targets.
+pub fn target_of(corpus: &Corpus, id: &str) -> String {
+    let mut current = corpus.judgment(id);
+    while let Some(previous) = &current.supersedes {
+        current = corpus.judgment(previous);
     }
+    current.id.clone()
 }
 
 /// One real tenant authority, store and journal root, with the owner's handles over them.
@@ -879,7 +880,7 @@ impl<'a> Case<'a> {
                         .map(str::to_owned)
                 });
                 json!({
-                    "target": target(&judgment.view),
+                    "target": target_of(self.corpus, id),
                     "statement": judgment.text,
                     "as_of": judgment.date,
                     "supersedes": supersedes,
