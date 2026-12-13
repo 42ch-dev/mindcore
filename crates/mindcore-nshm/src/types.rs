@@ -19,6 +19,10 @@ use crate::error::{
     MindcoreRefusal, RefusalProbe, SpokeRejectCode, disposed, handle_closed, invalid_input,
     reject_to_js_error, resolve, store_refusal,
 };
+use crate::production::{
+    DocumentImportRequest, DocumentImportResult, PassageRequest, PassageView, ProfileInput,
+    ProfileView, SourceDocumentView, SourceIdentity, SourceIdentityQuery,
+};
 use crate::reads::{
     CognitionView, ContextPackView, KnowledgeEntryPageView, KnowledgeEntryView,
     KnowledgeListPageOptions, MemoryRecallPageView, MemoryRecordsPageView, RecallContextInput,
@@ -143,7 +147,7 @@ impl MindInfo {
 /// `close` awaits both connections' workers before it drops this value, so the file claim is
 /// released and the SQLite workers are gone by the time the caches drop.
 struct ClientState {
-    store: MindStore,
+    store: Arc<MindStore>,
     /// The tenant's own connection: `close` stops its worker beside the store's.
     tenant: Arc<TenantDb>,
     repos: Arc<TenantRepos>,
@@ -288,7 +292,7 @@ impl MindcoreClient {
             tenant,
             closed: Arc::new(AtomicBool::new(false)),
             state: Some(Arc::new(ClientState {
-                store,
+                store: Arc::new(store),
                 tenant: tenant_db,
                 repos,
                 principal,
@@ -403,8 +407,23 @@ impl MindcoreClient {
             record,
             mind,
             state.caller.as_str().to_owned(),
+            Arc::clone(&state.store),
             closed,
         ))
+    }
+
+    /// Saves one Mind's definition once, under this client's principal and its live `admin`.
+    ///
+    /// The module enforces the definition's own bounds before any byte is stored. The same
+    /// content replays the stored definition and its original `savedAt`; other content refuses
+    /// `IDEMPOTENCY_CONFLICT` and rewrites nothing.
+    pub async fn save_profile(
+        this: Instance<Self>,
+        mind_id: String,
+        input: ProfileInput,
+    ) -> Result<ProfileView, JsError> {
+        let (state, _) = Self::live(&this)?;
+        crate::production::save_profile(&state.store, &state.caller, mind_id, input).await
     }
 
     /// Opens an independent handle on `mind_id` for another principal, over this client's own
@@ -447,7 +466,13 @@ impl MindcoreClient {
         if let Some(route) = &state.adoption {
             mind = mind.with_adoption_route(route.clone());
         }
-        Ok(MindHandle::of(record, mind, principal_id, closed))
+        Ok(MindHandle::of(
+            record,
+            mind,
+            principal_id,
+            Arc::clone(&state.store),
+            closed,
+        ))
     }
 
     /// Closes this client and the handles it opened.
@@ -510,6 +535,8 @@ pub struct MindHandle {
     principal_id: String,
     /// The live handle every read runs on; `close` drops it while sibling handles keep theirs.
     mind: Option<Arc<Mind>>,
+    /// The client's authority, so a profile read re-admits this handle's own principal.
+    store: Arc<MindStore>,
     /// The owning client's flag: closing the client closes every handle it opened.
     client_closed: Arc<AtomicBool>,
     closed: bool,
@@ -558,6 +585,72 @@ impl MindHandle {
     pub fn info(&self) -> Result<MindInfo, JsError> {
         self.check()?;
         Ok(self.info.clone())
+    }
+
+    /// This Mind's saved definition, or `null` while its setup is unfinished.
+    ///
+    /// The read re-admits this handle's own principal through the registry's live-grant
+    /// visibility rule; no definition is answered without it.
+    pub async fn profile(this: Instance<Self>) -> Result<Option<ProfileView>, JsError> {
+        let (_, principal_id, mind_id) = Self::writer(&this)?;
+        let store = this.with(|handle| Arc::clone(&handle.store));
+        crate::production::profile(&store, &principal_id, &mind_id).await
+    }
+
+    /// The content identity and the two dispositions of one source batch, in declared order.
+    ///
+    /// `present` is true only while this Mind holds a live document for the content, and
+    /// `analyzed` only when a finished perspective run settled every chunk of that pinned
+    /// document; neither is inferred from the other. A batch over 2,000 documents, or one whose
+    /// path carries a control character, a `..` segment, an absolute root or more than 1,024
+    /// bytes, is refused `INVALID_INPUT` before any byte is read.
+    pub async fn source_identities(
+        this: Instance<Self>,
+        input: SourceIdentityQuery,
+    ) -> Result<Vec<SourceIdentity>, JsError> {
+        let mind = Self::live(&this)?;
+        crate::production::source_identities(&mind, input).await
+    }
+
+    /// Imports one path-carrying source batch through the document gate under `batchId`.
+    ///
+    /// The library derives each document's id and digest from its exact bytes, so equal bytes are
+    /// one document. `receipt.replayed` is the gate's own verdict: true exactly when a retained
+    /// receipt already stood for this key and was answered instead of published. Each committed
+    /// document's `path` is read back from its durable metadata, never echoed from the request; a
+    /// changed path or bytes under the same `batchId` refuses `IDEMPOTENCY_CONFLICT`.
+    pub async fn import_documents(
+        this: Instance<Self>,
+        input: DocumentImportRequest,
+    ) -> Result<DocumentImportResult, JsError> {
+        let (mind, principal_id, mind_id) = Self::writer(&this)?;
+        crate::production::import_documents(&mind, &principal_id, &mind_id, input).await
+    }
+
+    /// Reads one pinned source version, or the current authorized head when `version` is null.
+    ///
+    /// The head is resolved under the same admission and disclosure a named version takes, never
+    /// remembered or guessed; a missing or tombstoned document answers `NOT_FOUND` without
+    /// disclosing a version, path or byte.
+    pub async fn read_source(
+        this: Instance<Self>,
+        entry_id: String,
+        version: Option<u64>,
+    ) -> Result<SourceDocumentView, JsError> {
+        let mind = Self::live(&this)?;
+        crate::production::read_source(&mind, entry_id, version).await
+    }
+
+    /// Cuts one passage from the exact bytes of the pinned version `input.version`.
+    ///
+    /// The span is UTF-8 byte offsets into those bytes; an end past them, an empty or inverted
+    /// span, or an offset inside a character is refused `INVALID_INPUT`.
+    pub async fn source_passage(
+        this: Instance<Self>,
+        input: PassageRequest,
+    ) -> Result<PassageView, JsError> {
+        let mind = Self::live(&this)?;
+        crate::production::source_passage(&mind, input).await
     }
 
     /// Reads one entry of this Mind's Knowledge collection.
@@ -834,12 +927,14 @@ impl MindHandle {
         record: MindRecord,
         mind: Mind,
         principal_id: String,
+        store: Arc<MindStore>,
         client_closed: Arc<AtomicBool>,
     ) -> Self {
         Self {
             info: MindInfo::of(record),
             principal_id,
             mind: Some(Arc::new(mind)),
+            store,
             client_closed,
             closed: false,
         }

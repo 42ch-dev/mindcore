@@ -8,12 +8,18 @@
 use nsh_core::element::{Registry, native_module};
 
 mod error;
+mod production;
 mod reads;
 mod services;
 mod types;
 mod write;
 
 pub use error::{MindcoreRefusal, RefusalProbe, SpokeRejectCode};
+pub use production::{
+    AdmittedDocument, DocumentImportRequest, DocumentImportResult, PassageRequest, PassageView,
+    ProfileInput, ProfileView, SourceDocumentInput, SourceDocumentView, SourceIdentity,
+    SourceIdentityQuery,
+};
 pub use reads::{
     CognitionView, ContextPackView, KnowledgeEntryPageView, KnowledgeEntryView,
     KnowledgeListPageOptions, KnowledgeReadPlan, MemoryRecallPageView, MemoryRecordView,
