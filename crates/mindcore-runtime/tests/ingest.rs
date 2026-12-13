@@ -637,6 +637,131 @@ async fn a_batch_of_distinct_documents_keeps_every_path_without_step_eight_or_re
     assert_eq!(two.path.as_deref(), Some("notes/second.md"));
 }
 
+// The public display path is relative and bounded: a value the contract cannot promise is refused
+// before any byte is stored, and the pathless form stays byte-identical.
+#[tokio::test]
+async fn a_source_display_path_must_be_relative_and_bounded() {
+    let fixture = fixture().await;
+    let invalid = [
+        "",
+        "/notes/plain.md",
+        "C:/notes/plain.md",
+        "C:\\notes\\plain.md",
+        "\\\\server\\share\\plain.md",
+        "../plain.md",
+        "notes/../plain.md",
+        "./plain.md",
+        "notes/./plain.md",
+        "notes//plain.md",
+        "notes/",
+        "notes\\plain.md",
+        "notes/plain\0.md",
+        "notes/plain\t.md",
+    ];
+    for (index, path) in invalid.iter().enumerate() {
+        let bytes = format!("Display path case {index}\n");
+        let identity = source_identity(&bytes);
+        let refused = rejected(
+            fixture
+                .handle
+                .import_source_documents(
+                    &format!("source-bad-path-{index}"),
+                    &[SourceDocumentInput {
+                        bytes,
+                        path: Some((*path).to_owned()),
+                    }],
+                )
+                .await,
+        );
+        assert_eq!(
+            refused.code,
+            SpokeRejectCode::InvalidInput,
+            "case {index} {path:?}: {refused:?}"
+        );
+        assert!(
+            refused
+                .message
+                .contains("the source display path is invalid"),
+            "case {index} {path:?} is refused by the import guard: {}",
+            refused.message
+        );
+        assert!(
+            matches!(
+                fixture.handle.read_source(&identity.entry_id, 1).await,
+                SpokeResult::Reject(_)
+            ),
+            "case {index} stored no document"
+        );
+    }
+
+    // One byte over the 1,024-byte bound.
+    let long = format!("{}/plain.md", "a".repeat(1_020));
+    let bytes = "Display path over the bound\n";
+    let identity = source_identity(bytes);
+    let refused = rejected(
+        fixture
+            .handle
+            .import_source_documents(
+                "source-long-path",
+                &[SourceDocumentInput {
+                    bytes: bytes.to_owned(),
+                    path: Some(long),
+                }],
+            )
+            .await,
+    );
+    assert_eq!(refused.code, SpokeRejectCode::InvalidInput, "{refused:?}");
+    assert!(
+        refused
+            .message
+            .contains("the source display path is invalid"),
+        "{}",
+        refused.message
+    );
+    assert!(matches!(
+        fixture.handle.read_source(&identity.entry_id, 1).await,
+        SpokeResult::Reject(_)
+    ));
+
+    // A relative multibyte nested path is a display path, and absence stays pathless.
+    let nested = "资料/2024 年/会议纪要.md";
+    let bytes = "Nested display path\n";
+    let identity = source_identity(bytes);
+    let imported = ok(fixture
+        .handle
+        .import_source_documents(
+            "source-nested-path",
+            &[SourceDocumentInput {
+                bytes: bytes.to_owned(),
+                path: Some(nested.to_owned()),
+            }],
+        )
+        .await);
+    assert_eq!(imported.receipt.state, BatchState::Committed);
+    assert_eq!(
+        ok(fixture.handle.read_source(&identity.entry_id, 1).await)
+            .path
+            .as_deref(),
+        Some(nested)
+    );
+    let pathless = "Pathless display\n";
+    let identity = source_identity(pathless);
+    ok(fixture
+        .handle
+        .import_source_documents(
+            "source-pathless-form",
+            &[SourceDocumentInput {
+                bytes: pathless.to_owned(),
+                path: None,
+            }],
+        )
+        .await);
+    assert_eq!(
+        ok(fixture.handle.read_source(&identity.entry_id, 1).await).path,
+        None
+    );
+}
+
 // A released claim is the crash-after-publish state a lease expiry leaves: the decision and heads
 // are durable in Git, the receipt is unwritten, the intent is released, and the claim and metadata
 // rows are gone. The same import, resent, settles from that proof, restores the claim, and answers
@@ -974,6 +1099,13 @@ async fn source_identities_report_presence_and_only_finished_settled_analysis() 
     let plain = source_identity(PLAIN);
     let markdown = source_identity(MARKDOWN);
     let sources = [pathless(PLAIN), pathless(MARKDOWN)];
+
+    // An authorized empty batch is a read like any other: it answers empty, with no presence or
+    // journal work to do.
+    assert!(
+        ok(fixture.handle.source_identities(&[]).await).is_empty(),
+        "an authorized empty batch answers an empty list"
+    );
 
     // Unseen: neither content is in this Mind, and neither has been analyzed.
     let unseen = ok(fixture.handle.source_identities(&sources).await);
@@ -1349,6 +1481,41 @@ async fn source_identities_never_expose_analysis_of_a_document_the_caller_cannot
     );
 }
 
+// An authorized empty batch answers empty without touching the ingest journal, while a nonempty
+// batch that has a present document does need it. Renaming the journal table proves the difference:
+// the empty answer survives, the analyzed lookup does not.
+#[tokio::test]
+async fn an_authorized_empty_identity_batch_runs_no_journal_query() {
+    let fixture = fixture().await;
+    ok(fixture
+        .handle
+        .import_source_documents("source-empty-batch", &[pathless(PLAIN)])
+        .await);
+
+    sqlx::query("ALTER TABLE ingest_runs RENAME TO ingest_runs_offline")
+        .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
+        .await
+        .expect("the journal table is unavailable");
+
+    assert!(
+        ok(fixture.handle.source_identities(&[]).await).is_empty(),
+        "the empty batch answers without the journal"
+    );
+    assert_eq!(
+        rejected(fixture.handle.source_identities(&[pathless(PLAIN)]).await).code,
+        SpokeRejectCode::InternalError,
+        "a present document's analysis lookup does need the journal"
+    );
+
+    sqlx::query("ALTER TABLE ingest_runs_offline RENAME TO ingest_runs")
+        .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
+        .await
+        .expect("the journal table is restored");
+    let restored = ok(fixture.handle.source_identities(&[pathless(PLAIN)]).await);
+    assert!(restored[0].present);
+    assert!(!restored[0].analyzed);
+}
+
 // A frozen Mind keeps its read semantics: the identity projection and the current read still
 // answer, because freezing gates mutations rather than the reads that describe them.
 #[tokio::test]
@@ -1696,6 +1863,11 @@ async fn a_revoked_caller_gets_the_same_fixed_refusal_for_valid_and_malformed_in
         expected,
         "a denied identity batch reveals no presence or analysis"
     );
+    assert_eq!(
+        rejected(fixture.handle.source_identities(&[]).await),
+        expected,
+        "an empty batch is authorized before it answers empty"
+    );
 }
 
 #[tokio::test]
@@ -1765,6 +1937,16 @@ async fn a_handle_opened_without_the_authenticated_composition_cannot_import() {
     let handle = ok(Mind::open(&store, &CallerId::new(OWNER), &created.id).await);
     let refusal = rejected(handle.import_documents(&two_documents()).await);
     assert_eq!(refusal.code, SpokeRejectCode::NotAuthorized);
+    assert_eq!(
+        rejected(handle.source_identities(&[]).await).code,
+        SpokeRejectCode::NotAuthorized,
+        "an empty identity batch without the authenticated composition is refused"
+    );
+    assert_eq!(
+        rejected(handle.source_identities(&[pathless(PLAIN)]).await).code,
+        SpokeRejectCode::NotAuthorized,
+        "a nonempty identity batch without the authenticated composition is refused too"
+    );
 }
 
 #[tokio::test]

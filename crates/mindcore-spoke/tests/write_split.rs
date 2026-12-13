@@ -1307,3 +1307,68 @@ async fn every_put_is_gate_legacy_or_refused() {
     assert_eq!(fixture.rows("spec.blocked").await, 0);
     assert!(fixture.head("spec.blocked").await.is_none());
 }
+
+// ── the source display path: typed and inside the public bound ─────────────
+
+/// The anchor's `path` member is display metadata: a non-string member or a value outside the
+/// public relative-path bound is refused before the gate, and a valid relative path is declared.
+#[tokio::test]
+async fn a_source_anchor_path_must_be_a_typed_display_path() {
+    let fixture = Fixture::open(true).await;
+    let document = |request_id: &str, path: Value| {
+        let value = json!({
+            "schema_version": 1,
+            "entry_id": "spec.policy",
+            "entry_type": DOCUMENT_TYPE,
+            "canonical_name": "spec.policy name",
+            "status": "confirmed",
+            "body": {},
+            "extensions": { "mindcore": intent_bag(request_id, Some(BYTES)) },
+            "source_anchor": {
+                "schema_version": 1,
+                "source_id": "docs/spec.policy",
+                "extensions": { "mindcore": { "path": path } },
+            },
+        });
+        serde_json::from_value(value).expect("entry JSON matches the schema")
+    };
+
+    for (index, path) in [json!(7), json!("/etc/passwd"), json!("../../x.md")]
+        .into_iter()
+        .enumerate()
+    {
+        let request_id = format!("req-path-{index}");
+        let refused = expect_refused(
+            fixture.put(WRITER, document(&request_id, path), None).await,
+            "an invalid source anchor path",
+        );
+        assert_eq!(refused.code, SpokeRejectCode::InvalidInput, "{refused:?}");
+        assert!(fixture.head("spec.policy").await.is_none(), "no head");
+        assert_eq!(fixture.rows("spec.policy").await, 0, "no row");
+    }
+
+    let nested = "资料/会议纪要.md";
+    let created = expect_ok(
+        fixture
+            .put(WRITER, document("req-path-ok", json!(nested)), None)
+            .await,
+        "a relative display path",
+    );
+    assert_eq!(created.revision, Some(1));
+    let stored: Option<String> = sqlx::query_scalar(
+        "SELECT json_extract(payload, '$.source_anchor.extensions.mindcore.path') \
+         FROM knowledge_entries WHERE collection = ? AND entry_id = ?",
+    )
+    .bind(fixture.collection())
+    .bind("spec.policy")
+    .fetch_one(
+        &mut *fixture
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection"),
+    )
+    .await
+    .expect("the declared path");
+    assert_eq!(stored.as_deref(), Some(nested));
+}

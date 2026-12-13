@@ -434,14 +434,14 @@ impl Mind {
     /// caller may see, `analyzed` is document-level — a finished perspective run whose manifest
     /// pinned exactly these bytes and whose every chunk settled — and never names a run or another
     /// requester. A merely present, partly settled or differently pinned source answers `false`.
-    /// Each half of the batch is one bounded query, never one per source.
+    /// Each half of the batch is one bounded query, never one per source. The caller's live
+    /// `knowledge_read` grant is read before the batch shape decides anything, so an empty batch
+    /// answers an authorized caller with an empty list and a revoked caller with the one fixed
+    /// refusal, exactly like every other read of this handle.
     pub async fn source_identities(
         &self,
         documents: &[SourceDocumentInput],
     ) -> SpokeResult<Vec<SourceIdentityView>> {
-        if documents.is_empty() {
-            return SpokeResult::Ok(Vec::new());
-        }
         let Some(port) = self.knowledge_port() else {
             return refuse();
         };
@@ -453,6 +453,11 @@ impl Mind {
             SpokeResult::Ok(context) => context,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
+        // An empty batch is still a read: the grant above is the authority, and the empty answer
+        // runs no presence or journal query.
+        if documents.is_empty() {
+            return SpokeResult::Ok(Vec::new());
+        }
         let identities: Vec<SourceIdentity> = documents
             .iter()
             .map(|document| source_identity(&document.bytes))
@@ -3859,6 +3864,15 @@ fn validate_source_id(entry_id: &str, suffix: &str) -> SpokeResult<()> {
 /// when the new contract carried one, rides in `source_anchor.extensions.mindcore.path`; without
 /// it the anchor is exactly the one an existing import declared.
 fn source_entry(entry_id: &str, path: Option<&str>) -> SpokeResult<KnowledgeEntry> {
+    if let Some(path) = path {
+        if let Err(reason) = mindcore_base::knowledge::validate_display_path(path) {
+            return spoke_reject(
+                SpokeRejectCode::InvalidInput,
+                format!("the source display path is invalid: {reason}"),
+                None,
+            );
+        }
+    }
     let mut namespace = Map::new();
     if let Some(path) = path {
         namespace.insert(PATH_MEMBER.to_owned(), Value::String(path.to_owned()));
@@ -3903,7 +3917,11 @@ fn declared_path(entry: &KnowledgeEntry) -> Option<String> {
         .extensions
         .0
         .get(&path_anchor_key())?;
-    namespace.get(PATH_MEMBER)?.as_str().map(str::to_owned)
+    let path = namespace.get(PATH_MEMBER)?.as_str()?;
+    // A row written before the bound existed is not a display path the contract can answer.
+    mindcore_base::knowledge::validate_display_path(path)
+        .is_ok()
+        .then(|| path.to_owned())
 }
 
 fn path_anchor_key() -> spoke_schemas::knowledge_entry::ExtensionKey {
