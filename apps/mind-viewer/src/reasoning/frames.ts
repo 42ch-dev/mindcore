@@ -1,0 +1,106 @@
+// Incoming RPC frames: one JSON object per line, with protocol v2
+// `rpc_chunk` reassembly bounded by the protocol's reassembled-frame limit.
+export type JsonFrame = Record<string, unknown>;
+
+export const MAX_REASSEMBLED_BYTES = 64 * 1024 * 1024;
+
+export class FrameOverflowError extends Error {}
+
+interface PendingChunk {
+  count: number;
+  byteLength: number;
+  nextIndex: number;
+  chunks: Buffer[];
+  total: number;
+}
+
+function object(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function positive(value: unknown, name: string): number {
+  if (typeof value !== "number" || !Number.isInteger(value) || value <= 0) {
+    throw new Error(`rpc_chunk ${name} is not a positive integer`);
+  }
+  return value;
+}
+
+function nonNegative(value: unknown, name: string): number {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
+    throw new Error(`rpc_chunk ${name} is not a non-negative integer`);
+  }
+  return value;
+}
+
+export class FrameAssembler {
+  private readonly maxReassembledBytes: number;
+  private readonly pending = new Map<string, PendingChunk>();
+
+  constructor(options?: { maxReassembledBytes?: number }) {
+    this.maxReassembledBytes = options?.maxReassembledBytes ?? MAX_REASSEMBLED_BYTES;
+  }
+
+  /** Accepts one complete stdout line and returns every frame it completes. */
+  pushLine(line: string): JsonFrame[] {
+    const parsed = object(JSON.parse(line));
+    if (parsed === null) {
+      throw new Error("an RPC line is not a JSON object");
+    }
+    if (parsed.type !== "rpc_chunk") {
+      return [parsed];
+    }
+    const chunkId = parsed.chunkId;
+    if (typeof chunkId !== "string" || chunkId.length === 0) {
+      throw new Error("rpc_chunk has no chunkId");
+    }
+    const index = nonNegative(parsed.index, "index");
+    const count = positive(parsed.count, "count");
+    const byteLength = positive(parsed.byteLength, "byteLength");
+    if (byteLength > this.maxReassembledBytes) {
+      throw new FrameOverflowError("the reassembled frame exceeds the byte limit");
+    }
+    if (typeof parsed.data !== "string") {
+      throw new Error("rpc_chunk has no data");
+    }
+    let chunk: PendingChunk;
+    const existing = this.pending.get(chunkId);
+    if (existing) {
+      if (existing.count !== count || existing.byteLength !== byteLength) {
+        throw new Error("rpc_chunk metadata changed inside one frame");
+      }
+      if (index !== existing.nextIndex) {
+        throw new Error("rpc_chunk indices are missing or out of order");
+      }
+      chunk = existing;
+    } else {
+      if (index !== 0) {
+        throw new Error("rpc_chunk does not start at index 0");
+      }
+      chunk = { count, byteLength, nextIndex: 0, chunks: [], total: 0 };
+      this.pending.set(chunkId, chunk);
+    }
+    const bytes = Buffer.from(parsed.data, "base64");
+    chunk.total += bytes.length;
+    if (chunk.total > this.maxReassembledBytes || chunk.total > byteLength) {
+      this.pending.delete(chunkId);
+      throw new FrameOverflowError("the reassembled frame exceeds the byte limit");
+    }
+    chunk.chunks.push(bytes);
+    chunk.nextIndex += 1;
+    if (chunk.nextIndex !== count) {
+      return [];
+    }
+    this.pending.delete(chunkId);
+    if (chunk.total !== byteLength) {
+      throw new Error("the reassembled frame has the wrong byte length");
+    }
+    const text = Buffer.concat(chunk.chunks).toString("utf8");
+    const frame = object(JSON.parse(text));
+    if (frame === null) {
+      throw new Error("the reassembled frame is not a JSON object");
+    }
+    return [frame];
+  }
+}

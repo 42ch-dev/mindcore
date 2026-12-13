@@ -9,3 +9,6 @@ providers:
       - id: synthetic-model
         contextWindow: 8192
         maxTokens: 1024
+      - id: other-model
+        contextWindow: 8192
+        maxTokens: 1024

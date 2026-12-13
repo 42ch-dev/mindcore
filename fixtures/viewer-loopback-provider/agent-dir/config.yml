@@ -1,0 +1,8 @@
+# A synthetic user settings file that allows fallback and a second model.
+# The app-owned overlay must override both for the probe.
+enabledModels:
+  - loopback/synthetic-model
+  - loopback/other-model
+retry:
+  modelFallback: true
+  fallbackOn: any
