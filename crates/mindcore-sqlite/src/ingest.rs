@@ -588,6 +588,13 @@ pub struct SourcePin<'a> {
 /// that pinned other bytes, holds no chunk for the source, is still unfinished, or belongs to
 /// another methodology leaves the source out, so a merely present or matched-but-unsettled source
 /// is never reported analyzed. One statement answers the whole batch.
+///
+/// **No disclosure filter.** This is an internal journal read: it sees every requester's terminal
+/// run in the space and returns only document ids, never a run id, a requester or a chunk. A caller
+/// must pass only document ids the calling principal may currently see (the runtime projection
+/// consults the document disclosure record first), so a hidden candidate never reaches this read.
+/// For such a visible document the answer is deliberately document-level: another requester's
+/// finished run does satisfy the settled bit, and this function never exposes who ran it.
 pub async fn analyzed_sources(
     connection: &ConnectionHandle,
     space_id: &str,
