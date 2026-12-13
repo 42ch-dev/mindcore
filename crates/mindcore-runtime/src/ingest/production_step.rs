@@ -60,6 +60,31 @@ pub struct ProductionPinsStart {
     pub source_note: Option<String>,
 }
 
+/// What one start over a generated import's public identity asks for: a caller-chosen run id, the
+/// document gate identity its import result answered, the ordered committed documents and the
+/// batch's optional descriptive note. The identity is resolved through the real receipt; no
+/// receipt travels here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProductionImportStart {
+    pub run_id: String,
+    pub request_id: String,
+    pub request_digest: String,
+    pub sources: Vec<SourcePin>,
+    pub source_note: Option<String>,
+}
+
+/// The internal pins one public ordered selection resolves to.
+fn ordered_pins(sources: &[SourcePin]) -> Vec<ProductionPin<'_>> {
+    sources
+        .iter()
+        .map(|source| ProductionPin {
+            document_id: source.entry_id.as_str(),
+            version: source.version,
+            digest: source.digest.as_str(),
+        })
+        .collect()
+}
+
 /// One role the host answers for a production run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -240,19 +265,38 @@ impl Mind {
         &self,
         request: &ProductionPinsStart,
     ) -> SpokeResult<IngestStatusView> {
-        let pins: Vec<ProductionPin<'_>> = request
-            .sources
-            .iter()
-            .map(|source| ProductionPin {
-                document_id: source.entry_id.as_str(),
-                version: source.version,
-                digest: source.digest.as_str(),
-            })
-            .collect();
+        let pins = ordered_pins(&request.sources);
         let started = self
             .start_production_run(&StartProduction {
                 run_id: &request.run_id,
                 sources: ProductionSources::Pins(&pins),
+                source_note: request.source_note.as_deref(),
+                settlement_policy: None,
+            })
+            .await;
+        self.started_status(started).await
+    }
+
+    /// Start one production run from the public identity a generated import answered.
+    ///
+    /// The request names the gate identity and the ordered documents its result committed; the
+    /// real receipt is resolved through this caller's own admission and must name exactly those
+    /// documents, in that order, at those versions. A changed digest, another caller's or Mind's
+    /// request id, or a reordered, substituted or missing document refuses before the journal, and
+    /// the same ordered input journals the same canonical manifest as the full result start.
+    pub async fn start_production_import(
+        &self,
+        request: &ProductionImportStart,
+    ) -> SpokeResult<IngestStatusView> {
+        let pins = ordered_pins(&request.sources);
+        let started = self
+            .start_production_run(&StartProduction {
+                run_id: &request.run_id,
+                sources: ProductionSources::ImportIdentity {
+                    request_id: &request.request_id,
+                    request_digest: &request.request_digest,
+                    pins: &pins,
+                },
                 source_note: request.source_note.as_deref(),
                 settlement_policy: None,
             })
