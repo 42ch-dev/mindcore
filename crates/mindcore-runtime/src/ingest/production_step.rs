@@ -22,11 +22,11 @@ use mindcore_sqlite::TenantDb;
 use spoke_operations::{jcs_sha256_hex, SpokeReject, SpokeRejectCode, SpokeResult};
 
 use crate::ingest::perspective::{
-    access_payload, access_schema, access_window, claim_review_schema, claim_schema,
-    documents_payload, documents_review_payload, record_access, settle_claims,
-    validate_access_output, validate_claim_output, validate_claim_review, AccessDecision,
-    AccessQuote, AccessRecord, AdmittedItem, DocumentLeg, Perspective, PinnedDocument,
-    ReviewedFactClaim, ValidatedFactClaim, ACCESS_PROMPT, CLAIM_REVIEW_PROMPT, DOCUMENTS_PROMPT,
+    access_payload, access_schema, access_window, checkpoint_validated_access, claim_review_schema,
+    claim_schema, documents_payload, documents_review_payload, settle_claims, validate_access_output,
+    validate_claim_output, validate_claim_review, AccessDecision, AccessQuote, AccessRecord,
+    AdmittedItem, DocumentLeg, Perspective, PinnedDocument, ReviewedFactClaim, ValidatedFactClaim,
+    ACCESS_PROMPT, CLAIM_REVIEW_PROMPT, DOCUMENTS_PROMPT,
 };
 use crate::ingest::production::{ProductionPin, ProductionRun, ProductionSources, StartProduction};
 use crate::ingest::{internal, invalid, validate_run_id, DocumentImportResult};
@@ -1120,25 +1120,21 @@ impl<'a> Session<'a> {
         match request.role {
             IngestRole::Access => {
                 let document = self.document_of(request)?;
-                let (document_id, digest, bytes) = {
-                    let plan = &self.documents[document];
-                    (
-                        plan.document_id.clone(),
-                        plan.digest.clone(),
-                        Arc::clone(&plan.bytes),
-                    )
+                let plan = &self.documents[document];
+                let record = match validate_access_output(value, &plan.bytes) {
+                    SpokeResult::Ok(record) => record,
+                    SpokeResult::Reject(reject) => {
+                        self.failed(request, "invalid access reply").await?;
+                        return Err(reject);
+                    }
                 };
-                lift(
-                    record_access(
-                        &self.authority.connection,
-                        key,
-                        &document_id,
-                        &digest,
-                        bytes.as_str(),
-                        value,
-                    )
-                    .await,
-                )?;
+                checkpoint_validated_access(
+                    &self.authority.connection,
+                    key,
+                    &plan.document_id,
+                    &record,
+                )
+                .await?;
                 self.reload_access().await?;
                 let chunks = self.documents[document].chunks.clone();
                 for chunk in chunks {

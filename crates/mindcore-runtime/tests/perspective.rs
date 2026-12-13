@@ -2271,6 +2271,115 @@ async fn the_public_production_session_drives_a_run_from_outside_the_crate() {
     assert_eq!(view.state, "completed");
 }
 
+#[tokio::test]
+async fn invalid_access_without_a_quote_is_uncertain_on_reopen() {
+    retry_invalid_access(json!([]), "at least one receipt quote").await;
+}
+
+#[tokio::test]
+async fn invalid_access_with_an_absent_quote_is_uncertain_on_reopen() {
+    retry_invalid_access(json!(["北坡结实一般。"]), "does not occur").await;
+}
+
+#[tokio::test]
+async fn invalid_access_with_a_repeated_quote_is_uncertain_on_reopen() {
+    retry_invalid_access(json!(["观测"]), "occurs more than once").await;
+}
+
+async fn retry_invalid_access(anchors: Value, reason: &str) {
+    use mindcore_runtime::ingest::{
+        DocumentProgressState::{Pending, Settled, Uncertain},
+        IngestRole, IngestStep, ProductionStart, RoleReply, SourceDocumentInput,
+    };
+
+    let fixture = DriverFixture::open().await;
+    let handle = fixture.handle().await;
+    let sources = [PUBLIC_DOC, MEMO_DOC].map(|bytes| SourceDocumentInput {
+        bytes: bytes.to_owned(),
+        path: None,
+    });
+    let import = ok(handle.import_source_documents("batch.n4", &sources).await).result;
+    ok(handle
+        .start_production(&ProductionStart {
+            run_id: RUN.to_owned(),
+            import,
+            source_note: None,
+        })
+        .await);
+    let first = ok(handle.ingest_step(RUN).await);
+    let IngestStep::Needs(access) = &first else {
+        panic!("expected an access request");
+    };
+    assert_eq!(access.role, IngestRole::Access);
+    let invalid = RoleReply::Output(json!({
+        "access": "learned", "anchors": anchors, "date_quote": null,
+    }));
+    assert_eq!(
+        refused(handle.ingest_answer(RUN, "wrong_call", &invalid).await).code,
+        SpokeRejectCode::InvalidInput
+    );
+    let before = ok(handle.ingest_status_view(RUN).await);
+    assert!(before.documents.iter().all(|doc| doc.state == Pending));
+    assert_invalid(
+        handle.ingest_answer(RUN, &access.call_id, &invalid).await,
+        reason,
+    );
+    drop(handle);
+
+    let handle = fixture.handle().await;
+    let status = ok(handle.ingest_status_view(RUN).await);
+    assert_eq!(status.settled_documents, 0);
+    assert_eq!(status.documents[0].state, Uncertain);
+    assert_eq!(status.documents[1].state, Pending);
+    assert_eq!(ok(handle.ingest_step(RUN).await), first);
+    let contributions = ok(handle.run_contributions(RUN).await);
+    assert!(contributions.memory_record_ids.is_empty());
+    assert!(contributions.knowledge_entry_ids.is_empty());
+
+    let first_id = &access.call_id;
+    let mut step = ok(handle
+        .ingest_answer(RUN, first_id, &public_reply(access))
+        .await);
+    assert_eq!(
+        refused(handle.ingest_answer(RUN, first_id, &invalid).await).code,
+        SpokeRejectCode::IdempotencyConflict
+    );
+    let pending = ok(handle.ingest_status_view(RUN).await);
+    assert_eq!(pending.documents[0].state, Pending);
+    for role in [IngestRole::Extractor, IngestRole::Reviewer] {
+        let IngestStep::Needs(request) = step else {
+            panic!("expected {role:?}");
+        };
+        assert_eq!(request.role, role);
+        step = ok(handle
+            .ingest_answer(RUN, &request.call_id, &public_reply(&request))
+            .await);
+    }
+    let IngestStep::Needs(second) = &step else {
+        panic!("the second document is still pending");
+    };
+    assert_eq!(second.role, IngestRole::Access);
+    let settled = ok(handle.run_contributions(RUN).await);
+    assert_eq!(settled.memory_record_ids.len(), 1);
+    let missing = RoleReply::Output(json!({
+        "access": "learned", "anchors": [], "date_quote": null,
+    }));
+    assert_invalid(
+        handle.ingest_answer(RUN, &second.call_id, &missing).await,
+        "at least one receipt quote",
+    );
+    let status = ok(handle.ingest_status_view(RUN).await);
+    assert_eq!(status.settled_documents, 1);
+    assert_eq!(status.documents[0].state, Settled);
+    assert_eq!(status.documents[1].state, Uncertain);
+    assert_eq!(ok(handle.ingest_step(RUN).await), step);
+    let finished = drive_public(&handle, RUN, memo_reply).await.expect("retry");
+    assert_eq!(finished.settled_documents, 2);
+    let final_ids = ok(handle.run_contributions(RUN).await);
+    assert_eq!(final_ids.memory_record_ids, settled.memory_record_ids);
+    assert_eq!(final_ids.knowledge_entry_ids.len(), 1);
+}
+
 /// The memo document: one knowledge claim whose date is written in its receipt quote.
 const MEMO_DOC: &str = "# 备忘 · 11 月 28 日\n补给船 11 月 28 日到站。\n";
 
