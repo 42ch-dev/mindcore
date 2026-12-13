@@ -1,7 +1,12 @@
 #!/usr/bin/env bun
-// Stages an ephemeral copy of the shipping app outside this checkout, runs
-// the process-boundary test under `nsh test`, and removes the copy. The
-// shipping manifest is asserted before its single ${dataDir} write root is
+// Usage: MIND_VIEWER_OMP=/absolute/path/to/omp bun fixtures/viewer-loopback-provider/run.mjs
+// Requires macOS /usr/bin/sandbox-exec. Missing confinement is a failure,
+// not a skip. Omit MIND_VIEWER_OMP to check the plain and staged SKIP paths.
+// This headless probe runs the test by path, not the manifest entry.
+//
+// Stages an ephemeral copy outside this checkout, runs the process-boundary
+// test under `nsh test`, and removes the copy. The shipping manifest is
+// asserted before its single ${dataDir} write root is
 // substituted with the staging data directory and one test-only environment
 // read name is added; nothing else in the manifest changes. The real omp
 // child is confined to the loopback provider and a synthetic home/agent
@@ -269,9 +274,12 @@ try {
   const version = run(nsh, ["--version"], { env: baseEnv, timeout: 30_000 });
   console.log(`nsh: ${(version.stdout || version.stderr).trim()}`);
 
-  // The entry sits below the app directory, so nsh keeps the generated
-  // declarations next to it; both places are cleaned when not there before.
-  const generated = [path.join(appDir, ".nsh"), path.join(appDir, "src", "reasoning", ".nsh")];
+  // The app, intake entry and explicit test can each have their own declarations.
+  const generated = [
+    path.join(appDir, ".nsh"),
+    path.join(appDir, "src", "intake", ".nsh"),
+    path.join(appDir, path.dirname(testFile), ".nsh"),
+  ];
   const hadGenerated = generated.map((dir) => [dir, fs.existsSync(dir)]);
   try {
     const plain = run(nsh, ["test", testFile], { cwd: appDir, env: baseEnv, timeout: 1800_000 });
