@@ -21,7 +21,7 @@ use serde_json::{json, Map, Value};
 use mindcore_base::boundary::CallerId;
 use mindcore_base::ids::SpaceId;
 use mindcore_base::ir::{MemoryRepository, ReceiptKey, ReceiptRead, ReceiptState};
-use mindcore_spi::knowledge::DocumentRef;
+use mindcore_spi::knowledge::{DocumentRef, DocumentVersion};
 use mindcore_spi::{HostServices, PolicyDecision, PolicyHook, Reasoner, SettlementDraft, SpiError};
 use mindcore_spoke::entry::batch::{
     self, BatchIdentity, BatchReceipt, BatchState, CommittedIdentity, CommittedItem, DocumentItem,
@@ -430,6 +430,54 @@ impl Mind {
         }
     }
 
+    /// Import through the document gate and return the retained display paths in committed order.
+    ///
+    /// The gate binds the exact source bytes to each commit. A one-version history log checks
+    /// disclosure and the commit without loading its blob, even when the head has since moved.
+    /// `OUTCOME_UNCERTAIN` with reason `IMPORT_COMMITTED_PATHS_UNAVAILABLE` means the gate
+    /// committed but the paths could not be verified. Replay the same batch under the same key
+    /// once read access is available; no document or path is disclosed by that refusal.
+    pub async fn import_source_documents_with_paths(
+        &self,
+        batch_id: &str,
+        documents: &[SourceDocumentInput],
+    ) -> SpokeResult<(SourceImportResult, Vec<Option<String>>)> {
+        let (reads, scope) = match self.source_history() {
+            SpokeResult::Ok(context) => context,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let Some(principal) = self.authenticated_principal() else {
+            return refuse();
+        };
+        // Batch admission checks both read and write grants before publication.
+        let imported = match self.import_source_documents(batch_id, documents).await {
+            SpokeResult::Ok(imported) => imported,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let mut paths = Vec::with_capacity(imported.result.documents.len());
+        for document in &imported.result.documents {
+            let pin = DocumentVersion {
+                document: DocumentRef {
+                    collection: self.row().knowledge.collection.clone(),
+                    entry_id: document.entry_id.clone(),
+                },
+                version: document.version,
+            };
+            let SpokeResult::Ok(log) = reads.log(principal, &scope, &pin, &pin).await else {
+                return import_paths_unavailable();
+            };
+            if !matches!(log.as_slice(), [change] if !change.deleted && change.commit.0 == document.commit)
+            {
+                return import_paths_unavailable();
+            }
+            let SpokeResult::Ok(entry) = self.knowledge_get(&document.entry_id, None).await else {
+                return import_paths_unavailable();
+            };
+            paths.push(declared_path(&entry));
+        }
+        SpokeResult::Ok((imported, paths))
+    }
+
     /// One source's content identity and the two dispositions a caller decides on, in declared
     /// order: whether this Mind already holds a live document for the content, and whether a
     /// finished perspective run settled it in full.
@@ -800,9 +848,7 @@ impl Mind {
         })
     }
 
-    /// The document's current authorized head version, resolved through the same history
-    /// admission and disclosure a pinned read uses.
-    async fn current_source_version(&self, entry_id: &str) -> SpokeResult<u64> {
+    fn source_history(&self) -> SpokeResult<(MindHistoryReads, Scope)> {
         let Some(port) = self.knowledge_port() else {
             return refuse();
         };
@@ -818,6 +864,16 @@ impl Mind {
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
         let reads = MindHistoryReads::new(Arc::clone(port.authorities()), Arc::clone(repos));
+        SpokeResult::Ok((reads, scope))
+    }
+
+    /// The document's current authorized head version, resolved through the same history
+    /// admission and disclosure a pinned read uses.
+    async fn current_source_version(&self, entry_id: &str) -> SpokeResult<u64> {
+        let (reads, scope) = match self.source_history() {
+            SpokeResult::Ok(context) => context,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
         let document = DocumentRef {
             collection: self.row().knowledge.collection.clone(),
             entry_id: entry_id.to_owned(),
@@ -828,21 +884,10 @@ impl Mind {
     /// The admitted pinned read both source surfaces share: the caller's admission, the disclosed
     /// history revision and the exact original bytes.
     async fn pinned_source(&self, entry_id: &str, version: u64) -> SpokeResult<(u64, String)> {
-        let Some(port) = self.knowledge_port() else {
-            return refuse();
-        };
-        let Some(repos) = port.repos() else {
-            return spoke_reject(
-                SpokeRejectCode::InternalError,
-                "the knowledge port was built over a document store of another authority root",
-                None,
-            );
-        };
-        let scope = match self.authenticated_scope() {
-            SpokeResult::Ok(scope) => scope,
+        let (reads, scope) = match self.source_history() {
+            SpokeResult::Ok(context) => context,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let reads = MindHistoryReads::new(Arc::clone(port.authorities()), Arc::clone(repos));
         let document = DocumentRef {
             collection: self.row().knowledge.collection.clone(),
             entry_id: entry_id.to_owned(),
@@ -4240,6 +4285,21 @@ fn chunk_identity(
         SpokeResult::Ok(digest) => SpokeResult::Ok(format!("chunk_{digest}")),
         SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
     }
+}
+
+/// The gate already committed. Never forward a later read's pre-commit retry advice or targets.
+fn import_paths_unavailable<T>() -> SpokeResult<T> {
+    let mut details = Map::new();
+    details.insert("retry_class".to_owned(), json!("uncertain"));
+    details.insert(
+        "reason".to_owned(),
+        json!("IMPORT_COMMITTED_PATHS_UNAVAILABLE"),
+    );
+    spoke_reject(
+        SpokeRejectCode::OutcomeUncertain,
+        "the import committed but its paths are unavailable; replay the same batch with the same key once readable",
+        Some(details),
+    )
 }
 
 /// The fixed refusal of a receipt that does not prove these documents are committed.

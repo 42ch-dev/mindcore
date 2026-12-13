@@ -2,6 +2,33 @@
 // generates: no internal crate, no hand-written `.d.ts`, no window, no network, no provider.
 import { expect, test } from "nsh/test";
 import { MindcoreClient } from "mindcore";
+import type { IngestStep, MemoryRecordView, MindHandle, RoleRequest } from "mindcore";
+import {
+  BASELINE,
+  Script,
+  assertJudgment,
+  assertJudgmentFacts,
+  assertKnowledgeItem,
+  assertMemoryItem,
+  assertPassage,
+  assertPinnedSource,
+  batchDocuments,
+  caseOf,
+  claimsFor,
+  decisionValue,
+  documentOf,
+  itemOf,
+  judgmentOf,
+  memberText,
+  objectOf,
+  profileInput,
+  refused,
+  refusalOf,
+  refusalReason,
+  spanOf,
+  targetOf,
+  viewOf,
+} from "./baseline";
 
 const TENANT = "tenant_one";
 /** The seeded ordinary rows, past the 512-row list bound on their own. */
@@ -26,15 +53,6 @@ function ownerOptions() {
     // The host's one shared adoption source: `adopt` is usable exactly when the client carries it.
     adoptionRoute: { scopeId: "spc_shared", sourceCollection: "shared_source" },
   };
-}
-
-/** The structured refusal a call threw, or a failure naming what it threw instead. */
-function refusalOf(error: unknown) {
-  const refusal = MindcoreClient.parseRefusal(error);
-  if (!refusal) {
-    throw new Error(`not a Mindcore refusal: ${String(error)}`);
-  }
-  return refusal;
 }
 
 /** One ordinary Knowledge entry with the source anchor a public put carries. */
@@ -465,3 +483,1549 @@ test("two Minds live independently and the client reopens after close", async ()
   ]);
   await reopened.close();
 });
+
+// ---------------------------------------------------------------------------------------------
+// The accepted viewer baseline through the generated declarations: P1–P5, N1–N8, B1–B9 and the
+// consumer column of integration contract §8. Every answer is scripted from the annotation; no
+// model, process, provider or second expectation set takes part.
+// ---------------------------------------------------------------------------------------------
+
+/** One view's Mind: its annotated definition saved under the owner's live admin. */
+async function annotatedMind(client: MindcoreClient, view: string, mindId: string): Promise<string> {
+  await client.createMind({ mindId, displayName: viewOf(view).name });
+  await client.saveProfile(mindId, profileInput(view));
+  return mindId;
+}
+
+/** The pinned sources of the named documents, in declared order. */
+function pinnedSources(documents: string[]) {
+  return documents.map((id) => ({ bytes: documentOf(id).text, path: documentOf(id).path }));
+}
+
+async function importPinned(handle: MindHandle, batchId: string, documents: string[]) {
+  return handle.importDocuments({ batchId, documents: pinnedSources(documents) });
+}
+
+/** Every Memory record the Mind's saved definition bound, page by page. */
+async function recalledMemory(handle: MindHandle): Promise<MemoryRecordView[]> {
+  const records: MemoryRecordView[] = [];
+  let cursor: string | null | undefined = null;
+  do {
+    const page = await handle.recordsList({ profileSubject: true, limit: 100, cursor });
+    records.push(...page.records);
+    cursor = page.nextCursor;
+  } while (cursor);
+  return records;
+}
+
+function requestOf(step: IngestStep, role: RoleRequest["role"]) {
+  if (step.kind !== "needs" || !step.request || step.request.role !== role) {
+    throw new Error(`expected ${role}, got ${step.request?.role ?? step.kind}`);
+  }
+  return step.request;
+}
+
+async function expectEmptyRun(handle: MindHandle, runId: string) {
+  expect(await handle.runContributions(runId)).toEqual({
+    runId,
+    memoryRecordIds: [],
+    knowledgeEntryIds: [],
+    cognitionAppendSeqs: [],
+    revisedCognitionAppendSeqs: [],
+  });
+}
+
+function batchIdOf(payload: Record<string, unknown>, text: string): string {
+  const rows = payload.batch_items;
+  if (!Array.isArray(rows)) throw new Error("missing synthesis batch");
+  const id = memberText(rows.find((row) => memberText(row, "text") === text), "id");
+  if (!id) throw new Error(`the synthesis batch has no item for ${text}`);
+  return id;
+}
+
+/** One committed cognition record by id. */
+function recordById(cognition: { records: unknown[] }, recordId: string) {
+  const record = objectOf(
+    cognition.records.find((candidate) => memberText(candidate, "record_id") === recordId),
+  );
+  if (!record) {
+    throw new Error(`record ${recordId} is not in the cognition read`);
+  }
+  return record;
+}
+
+/** One current-view belief record, shaped as the cognitive carrier keeps it. */
+function beliefRecord(carrierEntryId: string, mindId: string, recordId: string) {
+  return {
+    kind: "belief",
+    order: 1,
+    record_id: recordId,
+    holder: { kind: "knowledge_entry", namespace: "mindcore", id: carrierEntryId },
+    target: {
+      carrier: { kind: "knowledge_entry", namespace: "mindcore", id: carrierEntryId },
+      target_id: `prop_${recordId}`,
+      kind: "proposition",
+    },
+    assessor: { kind: "principal", namespace: "mindcore", id: "caller_one" },
+    assessor_role: "holder_self_report",
+    basis: {
+      kind: "evidence",
+      evidence: [{ kind: "knowledge_entry", namespace: "mindcore", id: carrierEntryId }],
+    },
+    assessment_context: { context_id: mindId },
+    assessed_at: "2026-11-20T09:00:00Z",
+    effective_at: "2026-11-20T09:00:00Z",
+    view: "current",
+    q: {
+      value: 0.8,
+      assertion: "belief_attribution",
+      method: "read_bound",
+      calibration: "uncalibrated",
+    },
+    extensions: { mindcore: { run_id: "run.seeded", batch: 0 } },
+  };
+}
+
+test(
+  "the annotated views settle their items and judgments through the generated driver",
+  async () => {
+    const client = await MindcoreClient.open(ownerOptions());
+    try {
+      const october = batchDocuments("october");
+      const november = batchDocuments("november");
+
+      // A · 程野, October: D1, D3 and D4 settle; D2 and the library list are nothing to infer.
+      const mindA = await annotatedMind(client, "A", "mind_a");
+      const a = await client.openMind(mindA);
+      const aOctoberImport = await importPinned(a, "batch.a.october", october);
+      const aOctober = Script.over("A", aOctoberImport, october)
+        .withJudgments(["cy-c1"])
+        .reopeningEachAnswer();
+      const aOctoberStatus = await aOctober.run(client, mindA, "run.a.october", aOctoberImport);
+      expect(aOctoberStatus.state).toBe("completed");
+      expect(aOctoberStatus.totalDocuments).toBe(7);
+      expect(aOctoberStatus.settledDocuments).toBe(3);
+      for (const id of ["D1", "D3", "D4"]) {
+        expect(aOctober.state(aOctoberStatus, id)).toBe("settled");
+      }
+      for (const id of ["D2", "D5", "D6", "D7"]) {
+        expect(aOctober.state(aOctoberStatus, id)).toBe("nothing_to_infer");
+        expect(
+          aOctober.calls("extractor").some((call) => call.document === aOctober.entryOf(id)),
+        ).toBe(false);
+      }
+      // Reopening the handle after every answer asks no call twice.
+      expect(new Set(aOctober.observed.map((call) => call.callId)).size).toBe(
+        aOctober.observed.length,
+      );
+      const aOctoberContributions = await a.runContributions("run.a.october");
+      expect(aOctoberContributions.memoryRecordIds.length).toBe(4);
+      expect(aOctoberContributions.knowledgeEntryIds.length).toBe(2);
+      expect(aOctoberContributions.cognitionAppendSeqs.length).toBe(1);
+      expect(aOctoberContributions.revisedCognitionAppendSeqs.length).toBe(0);
+      for (const id of ["cy-k1", "cy-k2"]) {
+        await assertKnowledgeItem(a, itemOf(id), aOctober);
+      }
+      const aOctoberMemory = await recalledMemory(a);
+      expect(aOctoberMemory.length).toBe(4);
+      for (const id of ["cy-m1", "cy-m2", "cy-m3", "cy-m4"]) {
+        await assertMemoryItem(a, aOctoberMemory, itemOf(id), aOctober);
+      }
+      await assertPinnedSource(a, "D1", aOctober.entryOf("D1"), 1);
+      let cognition = await a.cognitionRead();
+      if (!cognition) {
+        throw new Error("A settled no cognition in October");
+      }
+      expect(cognition.records.length).toBe(1);
+      const cyC1 = assertJudgment(cognition, judgmentOf("cy-c1"), aOctober, null);
+      await assertJudgmentFacts(a, judgmentOf("cy-c1"), aOctober, cyC1);
+
+      // A · November: D8, D9 and D10 settle, D11 has nothing to infer, and cy-c2 revises cy-c1.
+      const aNovemberImport = await importPinned(a, "batch.a.november", november);
+      const aNovember = Script.over("A", aNovemberImport, november).withJudgments(["cy-c2"]);
+      const aNovemberStatus = await aNovember.run(client, mindA, "run.a.november", aNovemberImport);
+      expect(aNovemberStatus.state).toBe("completed");
+      expect(aNovemberStatus.totalDocuments).toBe(4);
+      expect(aNovemberStatus.settledDocuments).toBe(3);
+      for (const id of ["D8", "D9", "D10"]) {
+        expect(aNovember.state(aNovemberStatus, id)).toBe("settled");
+      }
+      expect(aNovember.state(aNovemberStatus, "D11")).toBe("nothing_to_infer");
+      for (const id of ["cy-k3", "cy-k4"]) {
+        await assertKnowledgeItem(a, itemOf(id), aNovember);
+      }
+      const aNovemberMemory = await recalledMemory(a);
+      expect(aNovemberMemory.length).toBe(7);
+      for (const id of ["cy-m5", "cy-m6", "cy-m7"]) {
+        await assertMemoryItem(a, aNovemberMemory, itemOf(id), aNovember);
+      }
+      const aNovemberContributions = await a.runContributions("run.a.november");
+      expect(aNovemberContributions.memoryRecordIds.length).toBe(3);
+      expect(aNovemberContributions.knowledgeEntryIds.length).toBe(2);
+      expect(aNovemberContributions.cognitionAppendSeqs.length).toBe(1);
+      expect(aNovemberContributions.revisedCognitionAppendSeqs.length).toBe(1);
+      cognition = await a.cognitionRead();
+      if (!cognition) {
+        throw new Error("A holds no cognition after November");
+      }
+      expect(cognition.records.length).toBe(2);
+      const cyC2 = assertJudgment(cognition, judgmentOf("cy-c2"), aNovember, String(cyC1.record_id));
+      await assertJudgmentFacts(a, judgmentOf("cy-c2"), aNovember, cyC2);
+      expect(recordById(cognition, String(cyC1.record_id))).toEqual(cyC1);
+      await assertPinnedSource(a, "D10", aNovember.entryOf("D10"), 1);
+
+      // The listing answers one methodology, one profile digest and each run's own identity.
+      const aRuns = await a.listIngestRuns();
+      expect(aRuns.map((run) => run.runId).sort()).toEqual(["run.a.november", "run.a.october"]);
+      for (const run of aRuns) {
+        expect(run.methodology).toBe("mindcore-perspective-v2");
+        expect(run.profileDigest).toBeTruthy();
+      }
+      expect((await a.profile())?.name).toBe(viewOf("A").name);
+
+      // B · 许棠, October: D1 is a mention in text, so it never reaches the extractor.
+      const mindB = await annotatedMind(client, "B", "mind_b");
+      const b = await client.openMind(mindB);
+      const bOctoberImport = await importPinned(b, "batch.b.october", october);
+      const bOctober = Script.over("B", bOctoberImport, october)
+        .withJudgments(["xt-c1"])
+        .reopeningEachAnswer();
+      const bOctoberStatus = await bOctober.run(client, mindB, "run.b.october", bOctoberImport);
+      expect(bOctoberStatus.state).toBe("completed");
+      expect(bOctoberStatus.totalDocuments).toBe(7);
+      expect(bOctoberStatus.settledDocuments).toBe(3);
+      expect(bOctober.state(bOctoberStatus, "D1")).toBe("nothing_to_infer");
+      expect(
+        bOctober.calls("extractor").some((call) => call.document === bOctober.entryOf("D1")),
+      ).toBe(false);
+      for (const id of ["D2", "D3", "D4"]) {
+        expect(bOctober.state(bOctoberStatus, id)).toBe("settled");
+      }
+      for (const id of ["D5", "D6", "D7"]) {
+        expect(bOctober.state(bOctoberStatus, id)).toBe("nothing_to_infer");
+      }
+      expect(new Set(bOctober.observed.map((call) => call.callId)).size).toBe(
+        bOctober.observed.length,
+      );
+      const bOctoberContributions = await b.runContributions("run.b.october");
+      expect(bOctoberContributions.memoryRecordIds.length).toBe(5);
+      expect(bOctoberContributions.knowledgeEntryIds.length).toBe(3);
+      expect(bOctoberContributions.cognitionAppendSeqs.length).toBe(1);
+      expect(bOctoberContributions.revisedCognitionAppendSeqs.length).toBe(0);
+      for (const id of ["xt-k1", "xt-k2", "xt-k3"]) {
+        await assertKnowledgeItem(b, itemOf(id), bOctober);
+      }
+      const bOctoberMemory = await recalledMemory(b);
+      expect(bOctoberMemory.length).toBe(5);
+      for (const id of ["xt-m1", "xt-m2", "xt-m3", "xt-m4", "xt-m8"]) {
+        await assertMemoryItem(b, bOctoberMemory, itemOf(id), bOctober);
+      }
+      let bCognition = await b.cognitionRead();
+      if (!bCognition) {
+        throw new Error("B settled no cognition in October");
+      }
+      const xtC1 = assertJudgment(bCognition, judgmentOf("xt-c1"), bOctober, null);
+      await assertJudgmentFacts(b, judgmentOf("xt-c1"), bOctober, xtC1);
+
+      // B · November: xt-c2 revises xt-c1 and leaves the October record byte for byte.
+      const bNovemberImport = await importPinned(b, "batch.b.november", november);
+      const bNovember = Script.over("B", bNovemberImport, november).withJudgments(["xt-c2"]);
+      const bNovemberStatus = await bNovember.run(client, mindB, "run.b.november", bNovemberImport);
+      expect(bNovemberStatus.state).toBe("completed");
+      expect(bNovemberStatus.totalDocuments).toBe(4);
+      expect(bNovemberStatus.settledDocuments).toBe(3);
+      expect(bNovember.state(bNovemberStatus, "D11")).toBe("nothing_to_infer");
+      for (const id of ["xt-k4", "xt-k5"]) {
+        await assertKnowledgeItem(b, itemOf(id), bNovember);
+      }
+      const bNovemberMemory = await recalledMemory(b);
+      expect(bNovemberMemory.length).toBe(8);
+      for (const id of ["xt-m5", "xt-m6", "xt-m7"]) {
+        await assertMemoryItem(b, bNovemberMemory, itemOf(id), bNovember);
+      }
+      const bNovemberContributions = await b.runContributions("run.b.november");
+      expect(bNovemberContributions.memoryRecordIds.length).toBe(3);
+      expect(bNovemberContributions.knowledgeEntryIds.length).toBe(2);
+      expect(bNovemberContributions.cognitionAppendSeqs.length).toBe(1);
+      expect(bNovemberContributions.revisedCognitionAppendSeqs.length).toBe(1);
+      bCognition = await b.cognitionRead();
+      if (!bCognition) {
+        throw new Error("B holds no cognition after November");
+      }
+      const xtC2 = assertJudgment(bCognition, judgmentOf("xt-c2"), bNovember, String(xtC1.record_id));
+      await assertJudgmentFacts(b, judgmentOf("xt-c2"), bNovember, xtC2);
+      expect(recordById(bCognition, String(xtC1.record_id))).toEqual(xtC1);
+
+      // C · 白湖科考站, October: D1 and D2 are not the station's and no extractor call follows.
+      const mindC = await annotatedMind(client, "C", "mind_c");
+      const c = await client.openMind(mindC);
+      const cOctoberImport = await importPinned(c, "batch.c.october", october);
+      const cOctober = Script.over("C", cOctoberImport, october).withJudgments(["st-c1"]);
+      const cOctoberStatus = await cOctober.run(client, mindC, "run.c.october", cOctoberImport);
+      expect(cOctoberStatus.state).toBe("completed");
+      expect(cOctoberStatus.settledDocuments).toBe(2);
+      expect(cOctober.state(cOctoberStatus, "D1")).toBe("nothing_to_infer");
+      expect(cOctober.state(cOctoberStatus, "D2")).toBe("nothing_to_infer");
+      expect(cOctober.state(cOctoberStatus, "D3")).toBe("settled");
+      expect(cOctober.state(cOctoberStatus, "D4")).toBe("settled");
+      for (const id of ["D1", "D2"]) {
+        expect(
+          cOctober.calls("extractor").some((call) => call.document === cOctober.entryOf(id)),
+        ).toBe(false);
+      }
+      const cOctoberContributions = await c.runContributions("run.c.october");
+      const cOctoberMemory = await recalledMemory(c);
+      expect(cOctoberMemory.length).toBe(2);
+      for (const id of ["st-m1", "st-m2"]) {
+        await assertMemoryItem(c, cOctoberMemory, itemOf(id), cOctober);
+      }
+      expect(cOctoberContributions.memoryRecordIds.length).toBe(2);
+      expect(cOctoberContributions.knowledgeEntryIds.length).toBe(0);
+      expect(cOctoberContributions.cognitionAppendSeqs.length).toBe(1);
+      let cCognition = await c.cognitionRead();
+      if (!cCognition) {
+        throw new Error("C settled no cognition in October");
+      }
+      const stC1 = assertJudgment(cCognition, judgmentOf("st-c1"), cOctober, null);
+      await assertJudgmentFacts(c, judgmentOf("st-c1"), cOctober, stC1);
+
+      // C · November: every document settles and the station's two judgments commit.
+      const cNovemberImport = await importPinned(c, "batch.c.november", november);
+      const cNovember = Script.over("C", cNovemberImport, november).withJudgments([
+        "st-c2",
+        "st-c3",
+      ]);
+      const cNovemberStatus = await cNovember.run(client, mindC, "run.c.november", cNovemberImport);
+      expect(cNovemberStatus.state).toBe("completed");
+      expect(cNovemberStatus.totalDocuments).toBe(4);
+      expect(cNovemberStatus.settledDocuments).toBe(4);
+      await assertKnowledgeItem(c, itemOf("st-k1"), cNovember);
+      const cNovemberMemory = await recalledMemory(c);
+      expect(cNovemberMemory.length).toBe(5);
+      for (const id of ["st-m3", "st-m4", "st-m5"]) {
+        await assertMemoryItem(c, cNovemberMemory, itemOf(id), cNovember);
+      }
+      const cNovemberContributions = await c.runContributions("run.c.november");
+      expect(cNovemberContributions.memoryRecordIds.length).toBe(3);
+      expect(cNovemberContributions.knowledgeEntryIds.length).toBe(1);
+      expect(cNovemberContributions.cognitionAppendSeqs.length).toBe(2);
+      expect(cNovemberContributions.revisedCognitionAppendSeqs.length).toBe(1);
+      cCognition = await c.cognitionRead();
+      if (!cCognition) {
+        throw new Error("C holds no cognition after November");
+      }
+      const stC2 = assertJudgment(cCognition, judgmentOf("st-c2"), cNovember, String(stC1.record_id));
+      await assertJudgmentFacts(c, judgmentOf("st-c2"), cNovember, stC2);
+      const stC3 = assertJudgment(cCognition, judgmentOf("st-c3"), cNovember, null);
+      await assertJudgmentFacts(c, judgmentOf("st-c3"), cNovember, stC3);
+      expect(recordById(cCognition, String(stC1.record_id))).toEqual(stC1);
+
+      a.close();
+      b.close();
+      c.close();
+    } finally {
+      await client.close();
+    }
+  },
+  300_000,
+);
+
+test(
+  "a document without a receipt never reaches the extractor",
+  async () => {
+    const client = await MindcoreClient.open(ownerOptions());
+    try {
+      // N1: B's view of D1, which only names 许师傅 in 程野's private note.
+      const mindB = await annotatedMind(client, "B", "mind_n1");
+      const b = await client.openMind(mindB);
+      const n1Import = await importPinned(b, "batch.n1", ["D1"]);
+      const n1 = Script.over("B", n1Import, ["D1"]);
+      const n1Status = await n1.run(client, mindB, "run.n1", n1Import);
+      expect(n1.state(n1Status, "D1")).toBe("nothing_to_infer");
+      expect(n1.calls("access").length).toBe(1);
+      expect(n1.calls("extractor").length).toBe(0);
+      expect(n1.calls("synthesis").length).toBe(1);
+      await expectEmptyRun(b, n1Status.runId);
+
+      // N2: A's view of D4 once the signed receipt line is gone.
+      const mindA = await annotatedMind(client, "A", "mind_n2");
+      const a = await client.openMind(mindA);
+      const d4 = documentOf("D4");
+      const receipt = spanOf("D4.4").span;
+      const stripped =
+        new TextDecoder()
+          .decode(new TextEncoder().encode(d4.text).slice(0, receipt.start))
+          .trimEnd() + "\n";
+      const n2Import = await a.importDocuments({
+        batchId: "batch.n2",
+        documents: [{ bytes: stripped, path: d4.path }],
+      });
+      const n2 = Script.variant("A", n2Import, "D4", {
+        access: caseOf("N2").decision ?? "none",
+        anchors: [],
+        date_quote: null,
+      });
+      const n2Status = await n2.run(client, mindA, "run.n2", n2Import);
+      expect(n2.state(n2Status, "D4")).toBe("nothing_to_infer");
+      expect(n2.calls("extractor").length).toBe(0);
+      await expectEmptyRun(a, n2Status.runId);
+
+      // N3: A's view of D2, 许棠's private duty log.
+      const n3Import = await importPinned(a, "batch.n3", ["D2"]);
+      const n3 = Script.over("A", n3Import, ["D2"]);
+      const n3Status = await n3.run(client, mindA, "run.n3", n3Import);
+      expect(n3.state(n3Status, "D2")).toBe("nothing_to_infer");
+      expect(n3.calls("extractor").length).toBe(0);
+      await expectEmptyRun(a, n3Status.runId);
+      b.close();
+      a.close();
+    } finally {
+      await client.close();
+    }
+  },
+  180_000,
+);
+
+test(
+  "a malformed access decision is refused and asked again",
+  async () => {
+    const client = await MindcoreClient.open(ownerOptions());
+    try {
+      const mindB = await annotatedMind(client, "B", "mind_n4");
+      const b = await client.openMind(mindB);
+      const imported = await importPinned(b, "batch.n4", ["D3"]);
+      const script = Script.over("B", imported, ["D3"]);
+      const dateQuote = spanOf("D3.t").span.text;
+      const causes: Record<string, string> = {
+        quote_missing: "needs at least one receipt quote",
+        quote_absent: "receipt quote does not occur",
+        quote_twice: "receipt quote occurs more than once",
+      };
+      for (const variant of caseOf("N4").variants ?? []) {
+        script.fault("access", "D3", causes[variant.why], {
+          kind: "output",
+          value: {
+            access: caseOf("N4").decision,
+            anchors: variant.raw_anchor
+              ? [variant.raw_anchor]
+              : (variant.anchors ?? []).map((id) => spanOf(id).span.text),
+            date_quote: dateQuote,
+          },
+        });
+      }
+      const status = await script.run(client, mindB, "run.n4", imported);
+      expect(status.state).toBe("completed");
+      expect(script.refusals.length).toBe(3);
+      for (const refusal of script.refusals) {
+        expect(refusal.code).toBe("INVALID_INPUT");
+      }
+      const accesses = script.observed
+        .map((call, index) => ({ call, index }))
+        .filter((row) => row.call.role === "access");
+      const accepted = accesses[accesses.length - 1].index;
+      expect(script.observed.slice(0, accepted).some((call) => call.role === "extractor")).toBe(
+        false,
+      );
+      expect(script.state(status, "D3")).toBe("settled");
+      await assertKnowledgeItem(b, itemOf("xt-k3"), script);
+      expect(script.refusedAccessStates).toEqual(["uncertain", "uncertain", "uncertain"]);
+      b.close();
+    } finally {
+      await client.close();
+    }
+  },
+  180_000,
+);
+
+test(
+  "a claim outside its window is refused",
+  async () => {
+    const client = await MindcoreClient.open(ownerOptions());
+    try {
+      const mindB = await annotatedMind(client, "B", "mind_n5");
+      const b = await client.openMind(mindB);
+      const imported = await importPinned(b, "batch.n5", ["D3"]);
+      const script = Script.over("B", imported, ["D3"]);
+      for (const variant of caseOf("N5").variants ?? []) {
+        const cause = variant.why === "fact_absent"
+          ? "fact does not occur in the chunk" : "fact occurs more than once in the chunk";
+        script.fault("extractor", "D3", cause, {
+          kind: "output",
+          value: {
+            claims: [
+              {
+                family: "memory",
+                kind: "observation",
+                text: "一条引用了不可定位原句的声称。",
+                as_of: "10 月 22 日",
+                facts: [variant.raw_fact ?? ""],
+                prior: [],
+              },
+            ],
+          },
+        });
+      }
+      const status = await script.run(client, mindB, "run.n5", imported);
+      expect(status.state).toBe("completed");
+      expect(script.refusals.length).toBe(2);
+      for (const refusal of script.refusals) {
+        expect(refusal.code).toBe("INVALID_INPUT");
+      }
+      await assertKnowledgeItem(b, itemOf("xt-k3"), script);
+      b.close();
+    } finally {
+      await client.close();
+    }
+  },
+  180_000,
+);
+
+test(
+  "a judgment date must be written in its evidence",
+  async () => {
+    const client = await MindcoreClient.open(ownerOptions());
+    try {
+      const mindB = await annotatedMind(client, "B", "mind_n6");
+      const b = await client.openMind(mindB);
+      const october = batchDocuments("october");
+      const imported = await importPinned(b, "batch.n6", october);
+      const script = Script.over("B", imported, october).withJudgments(["xt-c1"]);
+      const statement = judgmentOf("xt-c1").text;
+      const cited = ["xt-k3", "xt-m4"].map((id) => itemOf(id).text);
+      const target = targetOf("xt-c1");
+      const misplaced = caseOf("N6").as_of;
+      script.fault("synthesis", null, "as_of date does not occur in the cited evidence", (payload) => {
+        const evidence = cited.map((text) => batchIdOf(payload, text));
+        return {
+          kind: "output",
+          value: {
+            judgments: [{ target, statement, as_of: misplaced, supersedes: null, evidence }],
+          },
+        };
+      });
+      const status = await script.run(client, mindB, "run.n6", imported);
+      expect(status.state).toBe("completed");
+      expect(script.refusals.length).toBe(1);
+      expect(script.refusals[0].code).toBe("INVALID_INPUT");
+      const cognition = await b.cognitionRead();
+      if (!cognition) {
+        throw new Error("B settled no cognition");
+      }
+      // The committed judgment keeps the date its evidence states, not the refused one.
+      const xtC1 = assertJudgment(cognition, judgmentOf("xt-c1"), script, null);
+      expect((await b.runContributions(status.runId)).cognitionAppendSeqs).toEqual([0]);
+      await assertJudgmentFacts(b, judgmentOf("xt-c1"), script, xtC1);
+      b.close();
+    } finally {
+      await client.close();
+    }
+  },
+  180_000,
+);
+
+test(
+  "a judgment cannot cite another view's or an unsettled item",
+  async () => {
+    const client = await MindcoreClient.open(ownerOptions());
+    try {
+      const october = batchDocuments("october");
+      const november = batchDocuments("november");
+
+      // A settles cy-m1, which B's Mind must never accept as its own evidence.
+      const mindA = await annotatedMind(client, "A", "mind_n7a");
+      const a = await client.openMind(mindA);
+      const aImport = await importPinned(a, "batch.n7.a", october);
+      const aScript = Script.over("A", aImport, october).withJudgments(["cy-c1"]);
+      await aScript.run(client, mindA, "run.n7.a", aImport);
+      const foreign = aScript.items.get("cy-m1");
+      if (!foreign) {
+        throw new Error("A settled cy-m1");
+      }
+
+      const mindB = await annotatedMind(client, "B", "mind_n7b");
+      const b = await client.openMind(mindB);
+      const bOctoberImport = await importPinned(b, "batch.n7.b.october", october);
+      const bOctober = Script.over("B", bOctoberImport, october).withJudgments(["xt-c1"]);
+      await bOctober.run(client, mindB, "run.n7.b.october", bOctoberImport);
+      let bCognition = await b.cognitionRead();
+      if (!bCognition) {
+        throw new Error("B settled no cognition in October");
+      }
+      const xtC1Id = String(assertJudgment(bCognition, judgmentOf("xt-c1"), bOctober, null).record_id);
+
+      const bNovemberImport = await importPinned(b, "batch.n7.b.november", november);
+      const script = Script.over("B", bNovemberImport, november).withJudgments(["xt-c2"]);
+      const target = targetOf("xt-c2");
+      const runId = "run.n7.b.november";
+      const first = await b.startIngest({ runId, import: bNovemberImport });
+      const access = requestOf(first, "access");
+      expect(access.documentId).toBe(script.entryOf("D8"));
+      const extraction = await b.ingestAnswer({
+        runId, callId: access.callId, reply: script.reply(access),
+      });
+      const extractor = requestOf(extraction, "extractor");
+      const review = await b.ingestAnswer({
+        runId, callId: extractor.callId, reply: script.reply(extractor),
+      });
+      const reviewer = requestOf(review, "reviewer");
+      expect(reviewer.documentId).toBe(script.entryOf("D8"));
+      const candidate = caseOf("N7").variants?.find((row) => row.seed === "document_uncertain");
+      const pending = candidate?.cites?.[0];
+      if (!pending) throw new Error("N7 needs an uncertain candidate");
+      expect(candidate?.document).toBe("D8");
+      const claims = objectOf(JSON.parse(reviewer.payload))?.claims;
+      if (!Array.isArray(claims)) throw new Error("no D8 claims to review");
+      expect(claims.map((row: unknown) => memberText(row, "text"))).toEqual([itemOf(pending).text]);
+      const again = await b.ingestAnswer({
+        runId, callId: reviewer.callId, reply: { kind: "failed", detail: "review interrupted" },
+      });
+      expect(again).toEqual(review);
+      expect(await b.ingestStep(runId)).toEqual(review);
+      expect(script.state(await b.ingestStatus(runId), "D8")).toBe("uncertain");
+      await expectEmptyRun(b, runId);
+      expect(await b.cognitionRead()).toEqual(bCognition);
+      const continued = await b.ingestAnswer({
+        runId, callId: reviewer.callId, reply: {
+          kind: "output",
+          value: { decisions: [{ index: 0, action: "reject", reason: "unconfirmed" }] },
+        },
+      });
+      expect(requestOf(continued, "access").documentId).toBe(script.entryOf("D9"));
+      await expectEmptyRun(b, runId);
+
+      // A rejected candidate has no runtime identifier. Its label is not an admitted reference.
+      for (const id of [foreign, pending]) {
+        script.fault("synthesis", null, `cites ${id}, which is not a settled item of this Mind`, (payload) => {
+          expect(JSON.stringify(payload)).not.toContain(itemOf(pending).text);
+          return {
+            kind: "output",
+            value: { judgments: [{
+              target, statement: judgmentOf("xt-c2").text, as_of: judgmentOf("xt-c2").date,
+              supersedes: xtC1Id, evidence: [id],
+            }] },
+          };
+        });
+      }
+      // Two entries that are each a valid revision on their own, differing only in a statement,
+      // both naming one target: the second must meet the duplicate-target guard.
+      const firstTexts = judgmentOf("xt-c2").evidence.map((id) => itemOf(id).text);
+      const secondText = itemOf("xt-k5").text;
+      const firstStatement = judgmentOf("xt-c2").text;
+      const firstAsOf = judgmentOf("xt-c2").date;
+      script.fault("synthesis", null, "repeats target", (payload) => {
+        return {
+          kind: "output",
+          value: {
+            judgments: [
+              {
+                target,
+                statement: firstStatement,
+                as_of: firstAsOf,
+                supersedes: xtC1Id,
+                evidence: firstTexts.map((text) => batchIdOf(payload, text)),
+              },
+              {
+                target,
+                statement: "同批内重复目标的第二条。",
+                as_of: "11 月 21 日",
+                supersedes: xtC1Id,
+                evidence: [batchIdOf(payload, secondText)],
+              },
+            ],
+          },
+        };
+      });
+      const status = await script.run(client, mindB, runId, bNovemberImport);
+      expect(script.state(status, "D8")).toBe("nothing_to_infer");
+      expect(script.items.has(pending)).toBe(false);
+      expect(status.state).toBe("completed");
+      expect(script.refusals.length).toBe(3);
+      for (const refusal of script.refusals) {
+        expect(refusal.code).toBe("INVALID_INPUT");
+      }
+      expect(script.refusals[0].message).toContain("not a settled item of this Mind");
+      expect(script.refusals[1].message).toContain("not a settled item of this Mind");
+      expect(script.refusals[2].message).toContain("repeats target");
+      bCognition = await b.cognitionRead();
+      if (!bCognition) {
+        throw new Error("B holds no cognition after November");
+      }
+      const xtC2 = assertJudgment(bCognition, judgmentOf("xt-c2"), script, xtC1Id);
+      await assertJudgmentFacts(b, judgmentOf("xt-c2"), script, xtC2);
+      expect((await b.runContributions("run.n7.b.november")).cognitionAppendSeqs.length).toBe(1);
+      expect(bCognition.records.length).toBe(2);
+      a.close();
+      b.close();
+    } finally {
+      await client.close();
+    }
+  },
+  300_000,
+);
+
+test(
+  "a repeated current judgment appends nothing",
+  async () => {
+    const client = await MindcoreClient.open(ownerOptions());
+    try {
+      const mindA = await annotatedMind(client, "A", "mind_n8");
+      const a = await client.openMind(mindA);
+      const october = batchDocuments("october");
+      const november = batchDocuments("november");
+      const aOctoberImport = await importPinned(a, "batch.n8.october", october);
+      const aOctober = Script.over("A", aOctoberImport, october)
+        .withJudgments(["cy-c1"])
+        .reopeningEachAnswer();
+      await aOctober.run(client, mindA, "run.n8.october", aOctoberImport);
+      const aNovemberImport = await importPinned(a, "batch.n8.november", november);
+      const aNovember = Script.over("A", aNovemberImport, november).withJudgments(["cy-c2"]);
+      await aNovember.run(client, mindA, "run.n8.november", aNovemberImport);
+      const scenario = caseOf("N8");
+      if (!scenario.repeats || !scenario.evidence) throw new Error("missing N8 evidence");
+      const prior = scenario.evidence.map((id) => {
+        const runtime = aOctober.items.get(id);
+        if (!runtime) throw new Error(`${id} was not settled in October`);
+        return runtime;
+      });
+      const evidence = judgmentOf(scenario.repeats).evidence.map((id) => {
+        const runtime = aNovember.items.get(id);
+        if (!runtime) {
+          throw new Error(`${id} settled in the November run`);
+        }
+        return runtime;
+      });
+      const before = await a.cognitionRead();
+      if (!before) {
+        throw new Error("A holds no cognition before the repeat");
+      }
+
+      // A document with nothing to infer still closes the run's judgment leg: the repeat is judged
+      // against the current judgment and writes nothing.
+      const quietImport = await a.importDocuments({
+        batchId: "batch.n8.quiet",
+        documents: [{ bytes: "设备清单\n\n梯子两把。\n", path: "备注/设备清单.md" }],
+      });
+      const repeat = {
+        target: targetOf("cy-c2"),
+        statement: judgmentOf("cy-c2").text,
+        as_of: judgmentOf("cy-c2").date,
+        supersedes: null,
+        evidence,
+      };
+      const quiet = Script.variant("A", quietImport, "D5", {
+        access: "none",
+        anchors: [],
+        date_quote: null,
+      }).withExplicitJudgments([repeat]);
+      // Superseded citations are absent from the batch's admitted items.
+      const cause = `cites ${prior[0]}, which is not a settled item of this Mind`;
+      quiet.fault("synthesis", null, cause, (payload) => {
+        const currents = payload.current_judgments;
+        if (!Array.isArray(currents)) throw new Error("missing current judgments");
+        expect(currents.length).toBe(1);
+        expect(objectOf(currents[0])?.evidence).toEqual(evidence);
+        for (const id of prior) expect(JSON.stringify(payload)).not.toContain(id);
+        return { kind: "output", value: { judgments: [{ ...repeat, evidence: prior }] } };
+      });
+      const status = await quiet.run(client, mindA, "run.n8.quiet", quietImport);
+      expect(status.state).toBe("completed");
+      expect(quiet.refusals.length).toBe(1);
+      const after = await a.cognitionRead();
+      if (!after) {
+        throw new Error("A holds no cognition after the repeat");
+      }
+      expect(after).toEqual(before);
+      const contributions = await a.runContributions("run.n8.quiet");
+      expect(contributions.cognitionAppendSeqs.length).toBe(0);
+      expect(contributions.revisedCognitionAppendSeqs.length).toBe(0);
+      expect(quiet.calls("synthesis").length).toBe(2);
+      expect(quiet.calls("reviewer").length).toBe(1);
+      a.close();
+    } finally {
+      await client.close();
+    }
+  },
+  300_000,
+);
+
+test(
+  "the same bytes under another path are one analyzed document",
+  async () => {
+    const client = await MindcoreClient.open(ownerOptions());
+    try {
+      const mindA = await annotatedMind(client, "A", "mind_b7");
+      const a = await client.openMind(mindA);
+      const bytes = documentOf("D1").text;
+      const aliases = [
+        { bytes, path: documentOf("D1").path },
+        { bytes, path: "副本/观测日志-10月20日.md" },
+      ];
+      const before = await a.sourceIdentities({ documents: aliases });
+      expect(before.length).toBe(2);
+      const identity = before[0].entryId;
+      for (const row of before) {
+        expect(row.entryId).toBe(identity);
+        expect(row.present).toBe(false);
+        expect(row.analyzed).toBe(false);
+      }
+      const imported = await a.importDocuments({ batchId: "batch.b7", documents: aliases });
+      expect(imported.documents.length).toBe(1);
+      expect(imported.documents[0].entryId).toBe(identity);
+      const script = Script.over("A", imported, ["D1"]);
+      const status = await script.run(client, mindA, "run.b7", imported);
+      expect(script.state(status, "D1")).toBe("settled");
+      const after = await a.sourceIdentities({ documents: aliases });
+      expect(after.length).toBe(2);
+      for (const row of after) {
+        expect(row.entryId).toBe(identity);
+        expect(row.present).toBe(true);
+        expect(row.analyzed).toBe(true);
+      }
+      const view = await a.readSource(identity, null);
+      expect(view.path).toBe(documentOf("D1").path);
+      expect(view.bytes).toBe(bytes);
+      const changed = [{ path: view.path, bytes: documentOf("D8").text }];
+      const [fresh] = await a.sourceIdentities({ documents: changed });
+      expect(fresh.entryId).not.toBe(identity);
+      expect(fresh.present).toBe(false);
+      expect(fresh.analyzed).toBe(false);
+      const replacement = await a.importDocuments({ batchId: "batch.b7.changed", documents: changed });
+      const changedScript = Script.variant("A", replacement, "D8", decisionValue("D8", "A"));
+      const changedStatus = await changedScript.run(client, mindA, "run.b7.changed", replacement);
+      expect(changedScript.state(changedStatus, "D8")).toBe("settled");
+      expect((await a.sourceIdentities({ documents: changed }))[0].analyzed).toBe(true);
+      expect(await a.readSource(identity, 1)).toEqual(view);
+      a.close();
+    } finally {
+      await client.close();
+    }
+  },
+  180_000,
+);
+
+test(
+  "reselecting October and then D1-D8 analyzes only D8 for each perspective",
+  async () => {
+    const client = await MindcoreClient.open(ownerOptions());
+    try {
+      const october = batchDocuments("october");
+      const november = batchDocuments("november");
+      for (const [view, initial, memory] of [
+        ["A", "cy-c1", "cy-m5"], ["B", "xt-c1", "xt-m5"], ["C", "st-c1", "st-m3"],
+      ]) {
+        const mind = await annotatedMind(client, view, `mind_overlap_${view.toLowerCase()}`);
+        const handle = await client.openMind(mind);
+        const imported = await importPinned(handle, "batch.october", october);
+        const first = Script.over(view, imported, october).withJudgments([initial]);
+        await first.run(client, mind, "run.october", imported);
+        const prior = await handle.cognitionRead();
+        const priorRows = await recalledMemory(handle);
+        const priorKnowledge = await handle.knowledgeListPage({ limit: 512 });
+        const previous = await handle.runContributions("run.october");
+        const select = async (ids: string[]) => {
+          const states = await handle.sourceIdentities({ documents: pinnedSources(ids) });
+          expect(states.length).toBe(ids.length);
+          return ids.filter((_, index) => !states[index].analyzed);
+        };
+        expect(await select(october)).toEqual([]);
+        expect(await handle.listIngestRuns()).toHaveLength(1);
+        expect(await recalledMemory(handle)).toEqual(priorRows);
+        expect(await handle.knowledgeListPage({ limit: 512 })).toEqual(priorKnowledge);
+        const overlap = await select([...october, "D8"]);
+        expect(overlap).toEqual(["D8"]);
+        const fresh = await importPinned(handle, "batch.overlap", overlap);
+        const added = Script.over(view, fresh, overlap);
+        const status = await added.run(client, mind, "run.overlap", fresh);
+        expect(status.totalDocuments).toBe(1);
+        expect(added.state(status, "D8")).toBe("settled");
+        const delta = await handle.runContributions(status.runId);
+        expect(delta.memoryRecordIds).toEqual([added.items.get(memory)]);
+        expect(delta.knowledgeEntryIds).toEqual(view === "A" ? [added.items.get("cy-k3")] : []);
+        expect(delta.cognitionAppendSeqs).toEqual([]);
+        const remaining = await select(november);
+        expect(remaining).toEqual(["D9", "D10", "D11"]);
+        const rest = await importPinned(handle, "batch.rest", remaining);
+        const last = Script.over(view, rest, remaining);
+        await last.run(client, mind, "run.rest", rest);
+        expect(await select([...october, ...november])).toEqual([]);
+        expect(await handle.runContributions("run.october")).toEqual(previous);
+        expect(await handle.cognitionRead()).toEqual(prior);
+        const rows = await recalledMemory(handle);
+        for (const row of priorRows) expect(rows).toContainEqual(row);
+        expect(rows.filter((row) => memberText(row.content, "text") === itemOf(memory).text).length).toBe(1);
+        await assertMemoryItem(handle, rows, itemOf(memory), added);
+        if (view === "A") {
+          await assertKnowledgeItem(handle, itemOf("cy-k3"), added);
+          const page = await handle.knowledgeListPage({ limit: 512 });
+          expect(page.entries.filter((row) => memberText(row.body, "summary") === itemOf("cy-k3").text).length).toBe(1);
+        }
+        handle.close();
+      }
+    } finally {
+      await client.close();
+    }
+  },
+  300_000,
+);
+
+test(
+  "D5-D7 alone produce no items or judgments in any perspective",
+  async () => {
+    const client = await MindcoreClient.open(ownerOptions());
+    try {
+      for (const { id } of BASELINE.views) {
+        const mind = await annotatedMind(client, id, `mind_empty_${id.toLowerCase()}`);
+        const handle = await client.openMind(mind);
+        const ids = ["D5", "D6", "D7"];
+        const imported = await importPinned(handle, "batch.empty", ids);
+        const script = Script.over(id, imported, ids);
+        const status = await script.run(client, mind, "run.empty", imported);
+        expect(status.documents.map((row) => row.state)).toEqual(ids.map(() => "nothing_to_infer"));
+        expect(script.calls("extractor")).toEqual([]);
+        await expectEmptyRun(handle, status.runId);
+        expect(await handle.cognitionRead()).toBeNull();
+        expect(await recalledMemory(handle)).toEqual([]);
+        handle.close();
+      }
+    } finally {
+      await client.close();
+    }
+  },
+  180_000,
+);
+
+test(
+  "an uncertain document settles once on retry",
+  async () => {
+    const client = await MindcoreClient.open(ownerOptions());
+    try {
+      const mindA = await annotatedMind(client, "A", "mind_b9");
+      const a = await client.openMind(mindA);
+      const november = batchDocuments("november");
+      const imported = await importPinned(a, "batch.b9", november);
+      const script = Script.over("A", imported, november).withJudgments(["cy-c2"]);
+
+      const first = await a.startIngest({ runId: "run.b9", import: imported, sourceNote: null });
+      expect(await a.ingestStep("run.b9")).toEqual(first);
+      expect(first.kind).toBe("needs");
+      expect(first.request?.role).toBe("access");
+      expect(first.request?.documentId).toBe(script.entryOf("D8"));
+      const callId = first.request?.callId;
+      if (!callId) {
+        throw new Error("the first step names no call");
+      }
+      const askedAgain = await a.ingestAnswer({
+        runId: "run.b9",
+        callId,
+        reply: { kind: "failed", detail: "no confirmed answer" },
+      });
+      expect(askedAgain.kind).toBe("needs");
+      expect(askedAgain.request?.callId).toBe(callId);
+      const uncertain = await a.ingestStatus("run.b9");
+      expect(script.state(uncertain, "D8")).toBe("uncertain");
+      await expectEmptyRun(a, "run.b9");
+      expect(await recalledMemory(a)).toEqual([]);
+      expect(await a.cognitionRead()).toBeNull();
+
+      // Continue: the same call is answered from the annotation and the document settles once.
+      const status = await script.run(client, mindA, "run.b9", imported);
+      expect(status.state).toBe("completed");
+      expect(script.state(status, "D8")).toBe("settled");
+      expect(
+        script.calls("extractor").some((call) => call.document === script.entryOf("D8")),
+      ).toBe(true);
+      const contributions = await a.runContributions("run.b9");
+      expect(contributions.knowledgeEntryIds.length).toBe(2);
+      expect(contributions.memoryRecordIds.length).toBe(3);
+      const rows = await recalledMemory(a);
+      expect(rows.length).toBe(3);
+      await assertMemoryItem(a, rows, itemOf("cy-m5"), script);
+      await assertKnowledgeItem(a, itemOf("cy-k3"), script);
+      expect((await a.sourceIdentities({ documents: pinnedSources(["D8"]) }))[0].analyzed).toBe(true);
+      const current = await a.cognitionRead();
+      if (!current) throw new Error("the recovered run has no judgment");
+      expect(current.records.length).toBe(1);
+      const judgment = assertJudgment(current, judgmentOf("cy-c2"), script, null);
+      await assertJudgmentFacts(a, judgmentOf("cy-c2"), script, judgment);
+      const page = await a.knowledgeListPage({ limit: 512 });
+      const summaries = page.entries.map((entry) => memberText(entry.body, "summary"));
+      expect(summaries.filter((summary) => summary === itemOf("cy-k3").text).length).toBe(1);
+      a.close();
+    } finally {
+      await client.close();
+    }
+  },
+  300_000,
+);
+
+test(
+  "a Mind without a profile imports and keeps its persistence-only writes",
+  async () => {
+    const client = await MindcoreClient.open(ownerOptions());
+    try {
+      const created = await client.createMind({ mindId: "mind_legacy", displayName: "Legacy" });
+      expect(created.production.kind).toBe("unfinished_setup");
+      const handle = await client.openMind("mind_legacy");
+      expect(await handle.profile()).toBeNull();
+      let absentSubject: unknown;
+      try {
+        await handle.recordsList({ profileSubject: true, limit: 10 });
+      } catch (error) {
+        absentSubject = error;
+      }
+      expect(refusalReason(refusalOf(absentSubject))).toBe("PROFILE_ABSENT");
+
+      const imported = await importPinned(handle, "batch.legacy", ["D1"]);
+      expect(imported.documents.length).toBe(1);
+      const identities = await handle.sourceIdentities({ documents: pinnedSources(["D1"]) });
+      expect(identities[0].present).toBe(true);
+      expect(identities[0].analyzed).toBe(false);
+      await assertPinnedSource(handle, "D1", imported.documents[0].entryId, 1);
+      expect((await client.getMind("mind_legacy")).production.kind).toBe("unfinished_setup");
+
+      // The persistence-only writes keep their behavior on a Mind without a profile.
+      const subject = await handle.ensureSubject({ subjectId: "subject_one" });
+      expect(subject.created).toBe(true);
+      const captured = await handle.capture(captureBody("legacy-cap", "silver birch bark"));
+      expect(captured.receipt.state).toBe("committed");
+      const reviewed = await handle.review({
+        idempotencyKey: "legacy-rev",
+        candidateId: captured.candidateIds[0],
+        decision: { action: "promote" },
+      });
+      expect(reviewed.recordIds.length).toBe(1);
+      await handle.ensureSubject({ subjectId: "subject_two" });
+      const second = await handle.capture({
+        ...captureBody("legacy-second", "alpine fir"), subject: "subject_two",
+      });
+      const promoted = await handle.review({
+        idempotencyKey: "legacy-rev-two", candidateId: second.candidateIds[0],
+        decision: { action: "promote" },
+      });
+      expect(promoted.recordIds.length).toBe(1);
+      for (const [subject, ids] of [
+        ["subject_one", reviewed.recordIds],
+        ["subject_two", promoted.recordIds],
+      ] as const) {
+        const recalled = await handle.recall({
+          subject, selection: { mode: "subject_all" }, maxItems: 10,
+        });
+        expect(recalled.records.map((row) => row.recordId)).toEqual(ids);
+      }
+      const put = await handle.knowledgePut({
+        idempotencyKey: "legacy-kp",
+        entry: knowledgeEntry("ke_legacy", "a legacy note"),
+      });
+      expect(put.entry.entryId).toBe("ke_legacy");
+
+      // The new contract's only profile gate.
+      let absent: unknown;
+      try {
+        await handle.startIngest({ runId: "run.legacy", import: imported, sourceNote: null });
+      } catch (error) {
+        absent = error;
+      }
+      const gate = refusalOf(absent);
+      expect(gate.code).toBe("INVALID_INPUT");
+      expect(refusalReason(gate)).toBe("PROFILE_ABSENT");
+
+      // One definition: its save, its replay and the conflict another definition meets.
+      const saved = await client.saveProfile("mind_legacy", profileInput("A"));
+      const replay = await client.saveProfile("mind_legacy", profileInput("A"));
+      expect(replay.savedAt).toBe(saved.savedAt);
+      expect(replay.profileDigest).toBe(saved.profileDigest);
+      expect((await handle.profile())?.name).toBe(viewOf("A").name);
+      let exclusive: unknown;
+      try {
+        await handle.recordsList({ profileSubject: true, subjectId: "subject_one", limit: 10 });
+      } catch (error) {
+        exclusive = error;
+      }
+      expect(refusalReason(refusalOf(exclusive))).toBe("SUBJECT_SELECTION_INVALID");
+      let conflict: unknown;
+      try {
+        await client.saveProfile("mind_legacy", profileInput("B"));
+      } catch (error) {
+        conflict = error;
+      }
+      const conflictRefusal = refusalOf(conflict);
+      expect(conflictRefusal.code).toBe("IDEMPOTENCY_CONFLICT");
+      expect(refusalReason(conflictRefusal)).toBe("PROFILE_ALREADY_SAVED");
+      const readable = await client.getMind("mind_legacy");
+      expect(readable.production.kind).toBe("readable");
+      expect(readable.production.documentCount).toBe(1);
+
+      // The same import identity now starts its run, and its first call names the document.
+      const first = await handle.startIngest({
+        runId: "run.legacy",
+        import: imported,
+        sourceNote: null,
+      });
+      expect(first.kind).toBe("needs");
+      expect(first.request?.role).toBe("access");
+      expect(first.request?.documentId).toBe(imported.documents[0].entryId);
+      handle.close();
+    } finally {
+      await client.close();
+    }
+  },
+  180_000,
+);
+
+test(
+  "profile saves require a live admin and revocation interrupts an admitted pending run",
+  async () => {
+    const options = ownerOptions();
+    const mind = "mind_live";
+    const principalId = "cell_writer";
+    let client = await MindcoreClient.open(options);
+    try {
+      await client.createMind({ mindId: mind, displayName: viewOf("B").name });
+      const owner = await client.openMind(mind);
+      const grant = await owner.issueGrant({
+        principalId, capabilities: ["knowledge_read", "knowledge_write"],
+        idempotencyKey: "grant-writer",
+      });
+      owner.close();
+      await client.close();
+      client = await MindcoreClient.open({ ...options, principalId });
+      expect((await refused(client.saveProfile(mind, profileInput("A")))).code).toBe("NOT_AUTHORIZED");
+      await client.close();
+
+      client = await MindcoreClient.open(options);
+      const handle = await client.openMind(mind);
+      expect(await handle.profile()).toBeNull();
+      const saved = await client.saveProfile(mind, profileInput("B"));
+      const writer = await client.openMindAs(mind, principalId);
+      const imported = await importPinned(writer, "batch.pending", ["D3"]);
+      const runId = "run.pending";
+      const step = await writer.startIngest({ runId, import: imported });
+      const access = requestOf(step, "access");
+      const answer = {
+        runId, callId: access.callId, reply: { kind: "output", value: decisionValue("D3", "B") },
+      } as const;
+      expect(await writer.ingestStep(runId)).toEqual(step);
+      expect(await handle.listIngestRuns()).toEqual([]);
+      expect((await refused(handle.ingestStep(runId))).code).toBe("NOT_FOUND");
+      expect((await refused(handle.ingestAnswer(answer))).code).toBe("NOT_FOUND");
+      expect(await writer.ingestStep(runId)).toEqual(step);
+      await handle.revokeGrant({
+        grantId: grant.grantId, expectedRevision: grant.revision, idempotencyKey: "revoke-writer",
+      });
+      expect((await refused(writer.ingestStep(runId))).code).toBe("NOT_AUTHORIZED");
+      expect((await refused(writer.ingestAnswer(answer))).code).toBe("NOT_AUTHORIZED");
+      writer.close();
+      handle.close();
+      await client.close();
+
+      client = await MindcoreClient.open({ ...options, principalId });
+      expect((await refused(client.saveProfile(mind, profileInput("A")))).code).toBe("NOT_FOUND");
+      await client.close();
+      client = await MindcoreClient.open(options);
+      const reopened = await client.openMind(mind);
+      expect(await reopened.profile()).toEqual(saved);
+      reopened.close();
+    } finally {
+      if (!client.isClosed) await client.close();
+    }
+  },
+  180_000,
+);
+
+test(
+  "authority, ownership and replay refuse before any role work",
+  async () => {
+    const options = ownerOptions();
+    let client = await MindcoreClient.open(options);
+    try {
+      const mindB = await annotatedMind(client, "B", "mind_authority");
+      const october = ["D3", "D4", "D1"];
+      const initial = await client.openMind(mindB);
+      const batchId = "batch.authority";
+      const imported = await importPinned(initial, batchId, october);
+      const collection = initial.info().knowledgeCollection;
+      initial.close();
+      await client.close();
+
+      client = await MindcoreClient.open(options);
+      const handle = await client.openMind(mindB);
+      const replay = await importPinned(handle, batchId, october);
+      expect(imported.receipt.replayed).toBe(false);
+      expect(replay.receipt.replayed).toBe(true);
+      expect(replay.receipt.receiptId).toBe(imported.receipt.receiptId);
+      expect(imported.documents).toHaveLength(october.length);
+      expect(imported.receipt.outcomes).toHaveLength(imported.documents.length);
+      expect(replay.receipt.outcomes).toHaveLength(imported.documents.length);
+      for (const document of imported.documents) {
+        const target = imported.receipt.outcomes.find((row) => row.entryId === document.entryId);
+        if (!target) throw new Error(`no publication for ${document.entryId}`);
+        expect(target.published).toBe(true);
+        expect(target.collection).toBe(collection);
+        expect(target.version).toBe(document.version);
+        expect(target.commit?.trim().length).toBeGreaterThan(0);
+        const retained = replay.receipt.outcomes.find((row) => row.entryId === document.entryId);
+        expect(retained).toEqual(target);
+      }
+
+      // One client owns one physical authority database per process.
+      let second: unknown;
+      try {
+        await MindcoreClient.open(options);
+      } catch (error) {
+        second = error;
+      }
+      const storeRefusal = refusalOf(second);
+      expect(storeRefusal.code).toBe("INTERNAL_ERROR");
+      expect(refusalReason(storeRefusal)).toBe("STORE_ALREADY_OPEN");
+
+      // A live capture grant is not a supplemental production read grant.
+      await handle.issueGrant({
+        principalId: "cell_one",
+        capabilities: ["capture"],
+        idempotencyKey: "grant-cell",
+      });
+      const cell = await client.openMindAs(mindB, "cell_one");
+      // A capture-only cell keeps its open and reads its own summary, never the owner's.
+      const cellInfo = cell.info();
+      expect(cellInfo.production.kind).toBe("unavailable");
+      expect(cellInfo.production.documentCount ?? null).toBeNull();
+      expect(cellInfo.production.run ?? null).toBeNull();
+      expect(cell.isClosed).toBe(false);
+      expect(cell.info().id).toBe(mindB);
+      expect((await refused(cell.listIngestRuns())).code).toBe("NOT_AUTHORIZED");
+
+      // A closed handle refuses its step.
+      const closed = await client.openMind(mindB);
+      closed.close();
+      let closedStep: unknown;
+      try {
+        await closed.ingestStep("run.authority");
+      } catch (error) {
+        closedStep = error;
+      }
+      expect(refusalReason(refusalOf(closedStep))).toBe("HANDLE_CLOSED");
+
+      // The same call id and reply replays; another reply is a conflict.
+      const script = Script.over("B", imported, october).withJudgments(["xt-c1"]);
+      const first = await handle.startIngest({
+        runId: "run.authority",
+        import: imported,
+        sourceNote: null,
+      });
+      const request = first.request;
+      if (!request) {
+        throw new Error("the run starts with a call");
+      }
+      expect(request.documentId).toBe(script.entryOf("D3"));
+      const reply = script.reply(request);
+      expect(reply.value).toEqual(decisionValue("D3", "B"));
+      expect(memberText(reply.value, "access")).toBe("experienced");
+      const next = await handle.ingestAnswer({ runId: "run.authority", callId: request.callId, reply });
+      expect(requestOf(next, "extractor").documentId).toBe(request.documentId);
+      const replayed = await handle.ingestAnswer({
+        runId: "run.authority",
+        callId: request.callId,
+        reply,
+      });
+      expect(replayed).toEqual(next);
+      let conflict: unknown;
+      try {
+        await handle.ingestAnswer({
+          runId: "run.authority",
+          callId: request.callId,
+          reply: { kind: "output", value: { access: "none", anchors: [], date_quote: null } },
+        });
+      } catch (error) {
+        conflict = error;
+      }
+      expect(refusalOf(conflict).code).toBe("IDEMPOTENCY_CONFLICT");
+      expect(await handle.ingestStep("run.authority")).toEqual(next);
+
+      // The same run id and manifest answer the journal, not a second run.
+      const restarted = await handle.startIngest({
+        runId: "run.authority",
+        import: imported,
+        sourceNote: null,
+      });
+      expect(restarted).toEqual(next);
+      let running: unknown;
+      try {
+        await handle.startIngest({
+          runId: "run.authority.second",
+          import: imported,
+          sourceNote: null,
+        });
+      } catch (error) {
+        running = error;
+      }
+      expect(refusalReason(refusalOf(running))).toBe("RUN_IN_PROGRESS");
+
+      // The scripted continuation never asks the answered document for its access decision again.
+      const status = await script.run(client, mindB, "run.authority", imported);
+      expect(status.state).toBe("completed");
+      expect(
+        script.calls("access").filter((call) => call.document === request.documentId).length,
+      ).toBe(1);
+
+      // Two Minds never share a run listing or an entry.
+      const mindC = await annotatedMind(client, "C", "mind_isolated");
+      const other = await client.openMind(mindC);
+      expect(await other.listIngestRuns()).toEqual([]);
+      const settled = script.items.get("xt-k3");
+      if (!settled) throw new Error("xt-k3 did not settle");
+      await assertKnowledgeItem(handle, itemOf("xt-k3"), script);
+      let foreignRead: unknown;
+      try {
+        await other.knowledgeGet(settled);
+      } catch (error) {
+        foreignRead = error;
+      }
+      expect(refusalOf(foreignRead).code).toBe("KNOWLEDGE_ENTRY_NOT_FOUND");
+
+      cell.close();
+      other.close();
+      handle.close();
+    } finally {
+      if (!client.isClosed) await client.close();
+    }
+  },
+  300_000,
+);
+
+test(
+  "a knowledge cursor follows its Mind, its caller and its snapshot",
+  async () => {
+    const client = await MindcoreClient.open(ownerOptions());
+    try {
+      const mindA = await annotatedMind(client, "A", "mind_cursor");
+      const a = await client.openMind(mindA);
+      const october = batchDocuments("october");
+      const imported = await importPinned(a, "batch.cursor", october);
+      await a.knowledgePut({
+        idempotencyKey: "cursor-seed", entry: knowledgeEntry("ke_cursor", "cursor seed"),
+      });
+      const beforeRun = (await a.knowledgeListPage({ limit: 1 })).nextCursor;
+      if (!beforeRun) throw new Error("missing knowledge cursor before ingestion");
+      const script = Script.over("A", imported, october).withJudgments(["cy-c1"]);
+      await script.run(client, mindA, "run.cursor", imported);
+
+      // A cursor minted before an ingest write is refused, never restarted.
+      let moved: unknown;
+      try {
+        await a.knowledgeListPage({ limit: 1, cursor: beforeRun });
+      } catch (error) {
+        moved = error;
+      }
+      expect(refusalOf(moved).code).toBe("CURSOR_INVALID");
+
+      const snapshot = (await a.knowledgeListPage({ limit: 1 })).nextCursor;
+      if (!snapshot) throw new Error("missing knowledge cursor after ingestion");
+
+      // A cursor minted for the profile subject is refused for the caller-default subject.
+      const profileCursor = (await a.recordsList({ profileSubject: true, limit: 1 })).nextCursor;
+      if (!profileCursor) throw new Error("missing profile cursor");
+      let wrongSubject: unknown;
+      try {
+        await a.recordsList({ limit: 1, cursor: profileCursor });
+      } catch (error) {
+        wrongSubject = error;
+      }
+      expect(refusalOf(wrongSubject).code).toBe("CURSOR_INVALID");
+
+      // Another Mind cannot continue this page.
+      const mindC = await annotatedMind(client, "C", "mind_cursor_other");
+      const other = await client.openMind(mindC);
+      let wrongMind: unknown;
+      try {
+        await other.knowledgeListPage({ limit: 1, cursor: snapshot });
+      } catch (error) {
+        wrongMind = error;
+      }
+      expect(refusalOf(wrongMind).code).toBe("CURSOR_INVALID");
+
+      // Another caller on the same Mind cannot continue it either.
+      await a.issueGrant({
+        principalId: "cell_pages",
+        capabilities: ["knowledge_read"],
+        idempotencyKey: "grant-pages",
+      });
+      const cell = await client.openMindAs(mindA, "cell_pages");
+      let wrongCaller: unknown;
+      try {
+        await cell.knowledgeListPage({ limit: 1, cursor: snapshot });
+      } catch (error) {
+        wrongCaller = error;
+      }
+      expect(refusalOf(wrongCaller).code).toBe("CURSOR_INVALID");
+
+      // More than 512 cognition records read back whole from one carrier snapshot.
+      const carrier = await a.knowledgeGet(a.carrierEntryId);
+      const modules = objectOf(carrier.modules) ?? {};
+      const cognitionModule = objectOf(modules.cognition) ?? {};
+      const existing = Array.isArray(cognitionModule.records) ? cognitionModule.records : [];
+      const seeded = Array.from({ length: 520 }, (_, index) =>
+        beliefRecord(
+          carrier.entryId,
+          mindA,
+          `cog_seed_${String(index).padStart(3, "0")}`,
+        ),
+      );
+      await a.knowledgePutCarrier({
+        idempotencyKey: "kp-carrier-bound",
+        expectedBaseRevision: carrier.revision ?? null,
+        entry: {
+          schema_version: 1,
+          entry_id: carrier.entryId,
+          entry_type: carrier.entryType,
+          canonical_name: carrier.canonicalName,
+          status: carrier.status,
+          body: carrier.body ?? {},
+          modules: {
+            ...modules,
+            cognition: {
+              ...cognitionModule,
+              records: [...existing, ...seeded],
+              world_facts: Array.isArray(cognitionModule.world_facts)
+                ? cognitionModule.world_facts
+                : [],
+              extensions: objectOf(cognitionModule.extensions) ?? {},
+            },
+          },
+          extensions: carrier.extensions ?? {},
+        },
+      });
+      const cognition = await a.cognitionRead();
+      if (!cognition) {
+        throw new Error("the seeded carrier answers no cognition");
+      }
+      const recordIds = cognition.records.map((record) => memberText(record, "record_id"));
+      expect(recordIds.length).toBe(existing.length + 520);
+      expect(new Set(recordIds).size).toBe(recordIds.length);
+      expect(recordIds).toContain("cog_seed_000");
+      expect(recordIds).toContain("cog_seed_519");
+      expect(cognition.carrierRevision).toBeGreaterThan(carrier.revision ?? 0);
+      const again = await a.cognitionRead();
+      expect(again?.carrierRevision).toBe(cognition.carrierRevision);
+      expect(again?.records.length).toBe(recordIds.length);
+
+      cell.close();
+      other.close();
+      a.close();
+    } finally {
+      await client.close();
+    }
+  },
+  300_000,
+);
+
+test(
+  "each pulled payload names one document and the cited items only",
+  async () => {
+    const client = await MindcoreClient.open(ownerOptions());
+    try {
+      const mindB = await annotatedMind(client, "B", "mind_payload");
+      const b = await client.openMind(mindB);
+      const historyImport = await importPinned(b, "batch.payload.history", ["D2"]);
+      const history = Script.over("B", historyImport, ["D2"]);
+      await history.run(client, mindB, "run.payload.history", historyImport);
+      const ids = ["D1", "D3", "D4"];
+      const imported = await importPinned(b, "batch.payload", ids);
+      const script = Script.over("B", imported, ids).withJudgments(["xt-c1"]);
+      await script.run(client, mindB, "run.payload", imported);
+      const memory = await recalledMemory(b);
+      const knowledge = (await b.knowledgeListPage({ limit: 512 })).entries;
+      const admitted = BASELINE.items.filter((item) => item.view === "B" &&
+        ["D2", ...ids].includes(spanOf(item.facts[0]).document.id));
+      const items = admitted.map((item) => {
+        const id = item.family === "memory"
+          ? memory.find((row) => memberText(row.content, "text") === item.text)?.recordId
+          : knowledge.find((row) => memberText(row.body, "summary") === item.text)?.entryId;
+        if (!id) throw new Error(`no public read for ${item.id}`);
+        const source = spanOf(item.facts[0]).document;
+        const origin = source.id === "D2" ? history : script;
+        expect(origin.items.get(item.id)).toBe(id);
+        return {
+          source: source.id,
+          value: {
+            id, family: item.family, text: item.text, as_of: item.date,
+            facts: item.facts.map((fact) => spanOf(fact).span.text),
+          },
+        };
+      });
+      const batch = items.filter(({ source }) => source !== "D2").map(({ value, source }) => ({
+        ...value,
+        facts: value.facts.map((text) => ({
+          text, document_id: script.entryOf(source), version: 1,
+          document_date: decisionValue(source, "B").date_quote,
+        })),
+      }));
+      const judgment = judgmentOf("xt-c1");
+      const prompts = new Map<string, string>();
+      const common = {
+        methodology: "mindcore-perspective-v2", perspective: profileInput("B"), source_note: null,
+      };
+      for (const { request, payload } of script.callsWithPayload) {
+        const documentId = script.documentOfEntry(request.documentId ?? null);
+        const leg = request.role === "access" ? "access" : documentId ? "documents" : "judgments";
+        const key = `${leg}:${request.role}`;
+        const previous = prompts.get(key);
+        if (previous) expect(request.systemPrompt).toBe(previous);
+        prompts.set(key, request.systemPrompt);
+        for (const source of BASELINE.documents) expect(request.systemPrompt).not.toContain(source.text);
+        expect(request.systemPrompt).not.toContain(viewOf("B").name);
+
+        if (documentId !== null) {
+          const document = documentOf(documentId);
+          if (request.role === "access") {
+            expect(request.systemPrompt).toContain("Never infer access from a name");
+            expect(request.systemPrompt).toContain("document_head");
+            expect(payload).toEqual({ ...common, leg, document_head: document.text, document_tail: "" });
+            continue;
+          }
+          const cited = items.filter(({ source }) =>
+            source === "D2" || ids.indexOf(source) < ids.indexOf(documentId),
+          ).map(({ value }) => value);
+          expect(payload.cited_items).toHaveLength(cited.length);
+          for (const item of cited) expect(payload.cited_items).toContainEqual(item);
+          expect(request.systemPrompt).toContain("cited_items");
+          expect(request.systemPrompt).toContain("chunk_text");
+          expect(payload).toEqual({
+            ...common, leg,
+            document: {
+              path: document.path, id: request.documentId, version: 1,
+              ...decisionValue(documentId, "B"),
+            },
+            chunk_text: document.text, cited_items: payload.cited_items,
+            ...(request.role === "reviewer" ? {
+              claims: claimsFor("B", documentId, document.text).map((claim, index) => ({ index, ...claim })),
+            } : {}),
+          });
+        } else {
+          expect(request.documentId ?? null).toBeNull();
+          expect(request.systemPrompt).toContain("batch_items");
+          expect(request.systemPrompt).toContain("current_judgments");
+          expect(payload.batch_items).toHaveLength(batch.length);
+          for (const item of batch) expect(payload.batch_items).toContainEqual(item);
+          expect(payload).toEqual({
+            ...common, leg, batch_items: payload.batch_items, current_judgments: [],
+            ...(request.role === "reviewer" ? {
+              judgments: [{
+                index: 0, target: targetOf(judgment.id), statement: judgment.text, as_of: judgment.date,
+                supersedes: null, evidence: judgment.evidence.map((id) => script.items.get(id)),
+              }],
+            } : {}),
+          });
+        }
+        if (request.role === "reviewer") expect(request.systemPrompt).toContain("decisions");
+      }
+      expect([...prompts.keys()].sort()).toEqual([
+        "access:access", "documents:extractor", "documents:reviewer", "judgments:reviewer", "judgments:synthesis",
+      ]);
+      expect(new Set(prompts.values()).size).toBe(prompts.size);
+      b.close();
+    } finally {
+      await client.close();
+    }
+  },
+  180_000,
+);
