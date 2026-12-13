@@ -28,7 +28,7 @@ use crate::ingest::perspective::{
     AccessQuote, AccessRecord, AdmittedItem, DocumentLeg, Perspective, PinnedDocument,
     ReviewedFactClaim, ValidatedFactClaim, ACCESS_PROMPT, CLAIM_REVIEW_PROMPT, DOCUMENTS_PROMPT,
 };
-use crate::ingest::production::{ProductionRun, ProductionSources, StartProduction};
+use crate::ingest::production::{ProductionPin, ProductionRun, ProductionSources, StartProduction};
 use crate::ingest::{internal, invalid, validate_run_id, DocumentImportResult};
 use crate::mind::Mind;
 
@@ -38,6 +38,25 @@ use crate::mind::Mind;
 pub struct ProductionStart {
     pub run_id: String,
     pub import: DocumentImportResult,
+    pub source_note: Option<String>,
+}
+
+/// One source an ordered pins start names: an already admitted document of this Mind, the version
+/// the run reads and the full BLAKE3 digest of that version's bytes. A pin conveys no authority;
+/// the start resolves it through the caller's own admission.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourcePin {
+    pub entry_id: String,
+    pub version: u64,
+    pub digest: String,
+}
+
+/// What one ordered pins start asks for: a caller-chosen run id, the ordered already-admitted
+/// sources and the batch's optional descriptive note.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProductionPinsStart {
+    pub run_id: String,
+    pub sources: Vec<SourcePin>,
     pub source_note: Option<String>,
 }
 
@@ -200,15 +219,53 @@ impl Mind {
         &self,
         request: &ProductionStart,
     ) -> SpokeResult<IngestStatusView> {
-        let started = match self
+        let started = self
             .start_production_run(&StartProduction {
                 run_id: &request.run_id,
                 sources: ProductionSources::Import(&request.import),
                 source_note: request.source_note.as_deref(),
                 settlement_policy: None,
             })
-            .await
-        {
+            .await;
+        self.started_status(started).await
+    }
+
+    /// Start one production run over the caller's ordered, already-admitted sources.
+    ///
+    /// This is the companion start for a selection this Mind already holds, wholly or in part: each
+    /// pin must resolve through the caller's own admission to the version and full digest it names,
+    /// so a present document is never imported again. Both starts journal the same canonical
+    /// manifest for the same ordered input, so a replay of either answers the journaled run.
+    pub async fn start_production_pins(
+        &self,
+        request: &ProductionPinsStart,
+    ) -> SpokeResult<IngestStatusView> {
+        let pins: Vec<ProductionPin<'_>> = request
+            .sources
+            .iter()
+            .map(|source| ProductionPin {
+                document_id: source.entry_id.as_str(),
+                version: source.version,
+                digest: source.digest.as_str(),
+            })
+            .collect();
+        let started = self
+            .start_production_run(&StartProduction {
+                run_id: &request.run_id,
+                sources: ProductionSources::Pins(&pins),
+                source_note: request.source_note.as_deref(),
+                settlement_policy: None,
+            })
+            .await;
+        self.started_status(started).await
+    }
+
+    /// The status both public starts answer for one just-started or replayed run.
+    async fn started_status(
+        &self,
+        started: SpokeResult<ProductionRun>,
+    ) -> SpokeResult<IngestStatusView> {
+        let started = match started {
             SpokeResult::Ok(run) => run,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
