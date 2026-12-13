@@ -916,6 +916,75 @@ async fn a_failed_i2_metadata_write_is_not_acknowledged_and_the_replay_keeps_the
 }
 
 #[tokio::test]
+async fn an_import_losing_read_access_at_commit_replays_the_same_receipt() {
+    let fixture = fixture().await;
+    let batch = "source-read-loss";
+    let documents = [
+        SourceDocumentInput {
+            bytes: PLAIN.to_owned(),
+            path: Some("private/first.md".to_owned()),
+        },
+        pathless(MARKDOWN),
+    ];
+    let connection = fixture.store.connection();
+    // Revoke in the receipt transaction so the very first path read sees the loss of access.
+    sqlx::query(
+        "CREATE TRIGGER revoke_on_commit AFTER UPDATE OF receipt ON write_intents \
+         WHEN NEW.receipt = 'committed' BEGIN \
+         UPDATE memory_grants SET revoked_at = NEW.updated_at WHERE principal_id = NEW.principal_id; \
+         END",
+    )
+    .execute(&mut *connection.acquire().await.expect("conn"))
+    .await
+    .expect("arm revocation at settlement");
+
+    let import = || {
+        fixture
+            .handle
+            .import_source_documents_with_paths(batch, &documents)
+    };
+    let lost = rejected(import().await);
+    assert_eq!(lost.code, SpokeRejectCode::OutcomeUncertain);
+    assert_eq!(reason(&lost), Some("IMPORT_COMMITTED_PATHS_UNAVAILABLE"));
+    assert_eq!(
+        lost.details.as_ref().expect("retry advice")["retry_class"],
+        "uncertain"
+    );
+    assert!(!format!("{lost:?}").contains("private/first.md"));
+
+    // A new call while revoked must not reveal even a retained receipt.
+    let denied = rejected(import().await);
+    assert_eq!(denied.code, SpokeRejectCode::NotAuthorized);
+    assert_eq!(denied.details, None);
+    sqlx::query("UPDATE memory_grants SET revoked_at = NULL WHERE principal_id = ?")
+        .bind(OWNER)
+        .execute(&mut *connection.acquire().await.expect("conn"))
+        .await
+        .expect("restore the grant");
+
+    let request_id = ok(BatchIdentity {
+        batch_id: batch.to_owned(),
+        family: Family::Documents,
+        correction_round: 0,
+    }
+    .request_id(&fixture.mind, ""));
+    let held = ok(fixture
+        .handle
+        .document_write_receipt(&request_id, None)
+        .await);
+    assert!(matches!(held.receipt, Receipt::Committed(_)));
+    let (replay, paths) = ok(import().await);
+    assert!(replay.replayed);
+    assert_eq!(replay.result.request_id, request_id);
+    assert_eq!(Some(replay.result.request_digest), held.request_digest);
+    assert_eq!(paths, [Some("private/first.md".to_owned()), None]);
+    for (published, source) in replay.result.documents.iter().zip(&documents) {
+        assert_eq!(published.entry_id, source_identity(&source.bytes).entry_id);
+        assert_eq!(published.version, 1);
+    }
+}
+
+#[tokio::test]
 async fn a_path_stays_hidden_for_another_mind_an_absent_version_or_moved_bytes() {
     let fixture = fixture().await;
     let identity = source_identity(PLAIN);
@@ -1452,17 +1521,15 @@ async fn source_identities_never_expose_analysis_of_a_document_the_caller_cannot
             "a retired disclosure record reveals no analysis"
         );
     }
-    // Even the original writer cannot use a retained receipt to bypass retired disclosure.
-    assert_eq!(
-        rejected(
-            fixture
-                .handle
-                .import_source_documents_with_paths("source-hidden-analysis", &[pathless(PLAIN)])
-                .await
-        )
-        .code,
-        SpokeRejectCode::NotFound
+    // A retired document is not a readable pathless document, even for the original writer.
+    let hidden = rejected(
+        fixture
+            .handle
+            .import_source_documents_with_paths("source-hidden-analysis", &[pathless(PLAIN)])
+            .await,
     );
+    assert_eq!(hidden.code, SpokeRejectCode::OutcomeUncertain);
+    assert_eq!(reason(&hidden), Some("IMPORT_COMMITTED_PATHS_UNAVAILABLE"));
     sqlx::query(
         "UPDATE knowledge_entries SET revoked_at = NULL WHERE collection = ? AND entry_id = ?",
     )
