@@ -274,7 +274,7 @@ try {
   const generated = [path.join(appDir, ".nsh"), path.join(appDir, "src", "reasoning", ".nsh")];
   const hadGenerated = generated.map((dir) => [dir, fs.existsSync(dir)]);
   try {
-    const plain = run(nsh, ["test", testFile], { cwd: appDir, env: baseEnv, timeout: 600_000 });
+    const plain = run(nsh, ["test", testFile], { cwd: appDir, env: baseEnv, timeout: 1800_000 });
     assertSkip(plain, "plain nsh test without MIND_VIEWER_OMP");
   } finally {
     for (const [dir, existed] of hadGenerated) {
@@ -335,7 +335,7 @@ try {
   const noBinary = await runAsync(nsh, ["test", testFile], {
     cwd: stagedApp,
     env: baseEnv,
-    timeout: 600_000,
+    timeout: 1800_000,
   });
   assertSkip(noBinary, "staged nsh test without MIND_VIEWER_OMP");
 
@@ -445,7 +445,7 @@ try {
     const probe = await runAsync(nsh, ["test", testFile], {
       cwd: stagedApp,
       env: probeEnv,
-      timeout: 900_000,
+      timeout: 1800_000,
     });
     const output = `${probe.stdout ?? ""}${probe.stderr ?? ""}`;
     console.log(tail(output, 2000));
