@@ -138,7 +138,6 @@ pub struct AdmittedItem {
     fact_texts: Vec<String>,
 }
 
-#[allow(dead_code)]
 impl AdmittedItem {
     /// Build the admitted input for one settled item.
     ///
@@ -501,7 +500,6 @@ pub fn validate_claim_review(
 /// each record carries names the pinned document and version, every fact's byte span and digest,
 /// the date the claim settled under and the items it cited. Only the authorized driver, in this
 /// crate, can turn a validated claim into these writes; no host-facing entry point is exported.
-#[allow(dead_code)]
 pub(crate) async fn settle_claims(
     mind: &Mind,
     key: RunKey<'_>,
@@ -567,7 +565,6 @@ struct ClaimOutput {
 }
 
 /// The stable identity one claim settles under, derived from the run, the chunk and its index.
-#[allow(dead_code)]
 struct ClaimIdentity {
     item: String,
     capture: String,
@@ -837,7 +834,19 @@ pub(super) fn clip(text: &str, limit: usize) -> &str {
     &text[..end]
 }
 
-#[allow(dead_code)]
+/// The stable settlement identity of one reviewed claim of a chunk.
+///
+/// It is the identity [`settle_claims`] derives for a knowledge entry and for the proposal row; a
+/// memory claim's committed record id is issued by the capture and review boundary and is not this
+/// value. A proposal row still names exactly the claim a replay re-derives.
+pub(crate) fn claim_proposal_id(
+    key: RunKey<'_>,
+    chunk: &IngestChunk,
+    index: u32,
+) -> Result<String, SpokeReject> {
+    claim_identity(key, chunk, index).map(|identity| identity.item)
+}
+
 fn claim_identity(
     key: RunKey<'_>,
     chunk: &IngestChunk,
@@ -864,7 +873,6 @@ fn claim_identity(
 
 /// The provenance one settled claim writes: the first fact names the record's one anchor and the
 /// whole reference set rides beside it, so a later run resolves every fact and every citation.
-#[allow(dead_code)]
 fn claim_provenance(claim: &ReviewedFactClaim) -> Result<Value, SpokeReject> {
     let Some(first) = claim.claim.facts.first() else {
         return Err(internal_reject("a settled claim carries no fact"));
@@ -881,7 +889,6 @@ fn claim_provenance(claim: &ReviewedFactClaim) -> Result<Value, SpokeReject> {
     }))
 }
 
-#[allow(dead_code)]
 async fn settle_memory(
     mind: &Mind,
     subject: &str,
@@ -928,7 +935,6 @@ async fn settle_memory(
         .unwrap_or_default())
 }
 
-#[allow(dead_code)]
 async fn settle_knowledge(
     mind: &Mind,
     identity: &ClaimIdentity,

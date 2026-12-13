@@ -15,6 +15,7 @@ use serde_json::{json, Value};
 use mindcore_base::cognition::{append_cognition_record, carrier_records};
 use mindcore_sqlite::ingest::RunKey;
 use spoke_operations::{jcs_sha256_hex, SpokeReject, SpokeRejectCode, SpokeResult};
+#[cfg(test)]
 use spoke_schemas::KnowledgeEntry;
 
 use crate::ingest::methodology::{match_reviewer, reviewer_schema_for, ReviewAction};
@@ -88,18 +89,6 @@ impl JudgmentDate {
             date,
         }
     }
-
-    pub fn document_id(&self) -> &str {
-        &self.document_id
-    }
-
-    pub fn version(&self) -> u64 {
-        self.version
-    }
-
-    pub fn date(&self) -> &AccessQuote {
-        &self.date
-    }
 }
 
 /// One admitted item a judgment may cite, with the validated receipt dates of the documents its
@@ -164,6 +153,7 @@ impl JudgmentItem {
         SpokeResult::Ok(Self { item, dates })
     }
 
+    #[cfg(test)]
     pub fn item(&self) -> &AdmittedItem {
         &self.item
     }
@@ -185,6 +175,7 @@ pub(crate) struct CurrentJudgment {
 }
 
 impl CurrentJudgment {
+    #[cfg(test)]
     pub(crate) fn new(
         id: &str,
         target: &str,
@@ -203,24 +194,19 @@ impl CurrentJudgment {
         }
     }
 
+    #[cfg(test)]
     pub fn id(&self) -> &str {
         &self.id
     }
 
+    #[cfg(test)]
     pub fn target(&self) -> &str {
         &self.target
     }
 
+    #[cfg(test)]
     pub fn statement(&self) -> &str {
         &self.statement
-    }
-
-    pub fn as_of(&self) -> &str {
-        &self.as_of
-    }
-
-    pub fn fact_texts(&self) -> &[String] {
-        &self.fact_texts
     }
 }
 
@@ -269,37 +255,25 @@ struct DatePointer {
 }
 
 impl ValidatedJudgment {
-    pub(crate) fn index(&self) -> u32 {
-        self.index
-    }
-
-    pub(crate) fn target(&self) -> &str {
-        &self.target
-    }
-
-    pub(crate) fn statement(&self) -> &str {
-        &self.statement
-    }
-
+    #[cfg(test)]
     pub(crate) fn as_of(&self) -> &str {
         &self.as_of
     }
 
-    /// Where the runtime located the date; `None` when a repeat's date did not resolve and no
-    /// record has been written for it yet.
-    pub(crate) fn as_of_span(&self) -> Option<&AccessQuote> {
-        self.as_of_pointer.as_ref().map(|pointer| &pointer.span)
-    }
-
-    pub(crate) fn supersedes(&self) -> Option<&str> {
-        self.supersedes.as_deref()
-    }
-
+    #[cfg(test)]
     pub(crate) fn evidence(&self) -> &[String] {
         &self.evidence
     }
 
+    /// Where the runtime located the date; `None` when a repeat's date did not resolve and no
+    /// record has been written for it yet.
+    #[cfg(test)]
+    pub(crate) fn as_of_span(&self) -> Option<&AccessQuote> {
+        self.as_of_pointer.as_ref().map(|pointer| &pointer.span)
+    }
+
     /// Whether the synthesis repeated its target's current statement.
+    #[cfg(test)]
     pub(crate) fn repeats_current(&self) -> bool {
         self.repeats_current
     }
@@ -314,37 +288,37 @@ pub(crate) struct ReviewedJudgment {
     statement: String,
     supersedes: Option<String>,
     unchanged: bool,
-    reason: String,
 }
 
 impl ReviewedJudgment {
+    #[cfg(test)]
     pub(crate) fn judgment(&self) -> &ValidatedJudgment {
         &self.judgment
     }
 
+    #[cfg(test)]
     pub(crate) fn action(&self) -> ReviewAction {
         self.action
     }
 
     /// The replacement statement for a revise; the synthesis statement otherwise.
+    #[cfg(test)]
     pub(crate) fn statement(&self) -> &str {
         &self.statement
     }
 
     /// The record this changed judgment settles over: the synthesis's supersede when it named one,
     /// otherwise the target's current record a revise turned into a change.
+    #[cfg(test)]
     pub(crate) fn supersedes(&self) -> Option<&str> {
         self.supersedes.as_deref()
     }
 
     /// Whether the final reviewed statement repeats the target's current statement, so settlement
     /// appends nothing.
+    #[cfg(test)]
     pub(crate) fn unchanged(&self) -> bool {
         self.unchanged
-    }
-
-    pub(crate) fn reason(&self) -> &str {
-        &self.reason
     }
 }
 
@@ -562,10 +536,11 @@ pub(crate) async fn settle_judgments(
                 settled.push(stored);
                 break;
             }
-            let mut record = match judgment_record(mind, key, &record_id, judgment, admitted) {
-                Ok(record) => record,
-                Err(reject) => return SpokeResult::Reject(reject),
-            };
+            let mut record =
+                match judgment_record(mind, key, batch_ordinal, &record_id, judgment, admitted) {
+                    Ok(record) => record,
+                    Err(reject) => return SpokeResult::Reject(reject),
+                };
             record["extensions"]["mindcore"]["carrier_revision"] = json!(revision + 1);
             let next = match append_cognition_record(&carrier, record) {
                 Ok(next) => next,
@@ -674,11 +649,20 @@ fn matches_review(stored: &SettledJudgment, judgment: &ReviewedJudgment) -> bool
 /// The Mind's current judgments, projected in carrier order with the last record of each target
 /// winning. A current judgment whose evidence is not admitted fails closed: the reviewer must never
 /// judge support against a quietly missing fact.
+#[cfg(test)]
 pub(crate) fn current_judgments(
     carrier: &KnowledgeEntry,
     admitted: &[JudgmentItem],
 ) -> SpokeResult<Vec<CurrentJudgment>> {
-    let records = carrier_records(carrier);
+    current_judgments_of(&carrier_records(carrier), admitted)
+}
+
+/// The same projection over an explicit record list: the driver rebuilds the carrier as it stood
+/// before a batch, so a settled batch revalidates against the inputs it actually read.
+pub(crate) fn current_judgments_of(
+    records: &[Value],
+    admitted: &[JudgmentItem],
+) -> SpokeResult<Vec<CurrentJudgment>> {
     // The current judgment of a target is the record no later record supersedes.
     let superseded: BTreeSet<&str> = records
         .iter()
@@ -691,7 +675,7 @@ pub(crate) fn current_judgments(
         })
         .collect();
     let mut current: Vec<CurrentJudgment> = Vec::new();
-    for record in &records {
+    for record in records {
         if record.get("kind").and_then(Value::as_str) != Some("belief") {
             continue;
         }
@@ -1005,7 +989,6 @@ fn reviewed_judgments(
             statement,
             supersedes,
             unchanged,
-            reason: outcome.reason,
         });
     }
     Ok(reviewed)
@@ -1118,6 +1101,7 @@ fn judgment_identity(
 fn judgment_record(
     mind: &Mind,
     key: RunKey<'_>,
+    batch_ordinal: u32,
     record_id: &str,
     judgment: &ReviewedJudgment,
     admitted: &[JudgmentItem],
@@ -1143,6 +1127,8 @@ fn judgment_record(
         ));
     };
     let mut metadata = json!({
+        "run_id": key.run_id,
+        "batch": batch_ordinal,
         "as_of": &judgment.judgment.as_of,
         "statement": judgment.statement,
         "as_of_span": {

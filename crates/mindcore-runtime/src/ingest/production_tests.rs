@@ -326,7 +326,7 @@ async fn a_real_import_starts_replays_and_survives_a_reopen() {
         .await;
     let started = ok(fixture
         .handle
-        .start_production(&start(
+        .start_production_run(&start(
             "run.one",
             ProductionSources::Import(&imported),
             Some("October batch"),
@@ -367,7 +367,7 @@ async fn a_real_import_starts_replays_and_survives_a_reopen() {
 
     let replayed = ok(fixture
         .handle
-        .start_production(&start(
+        .start_production_run(&start(
             "run.one",
             ProductionSources::Import(&imported),
             Some("October batch"),
@@ -380,7 +380,7 @@ async fn a_real_import_starts_replays_and_survives_a_reopen() {
     let conflict = refused(
         fixture
             .handle
-            .start_production(&start(
+            .start_production_run(&start(
                 "run.one",
                 ProductionSources::Import(&imported),
                 Some("November batch"),
@@ -396,7 +396,7 @@ async fn a_real_import_starts_replays_and_survives_a_reopen() {
     assert_eq!(recovered.chunks, started.chunks);
     assert_eq!(recovered.profile, *fixture.saved());
     let again = ok(reopened
-        .start_production(&start(
+        .start_production_run(&start(
             "run.one",
             ProductionSources::Import(&imported),
             Some("October batch"),
@@ -421,7 +421,7 @@ async fn import_and_ordered_pins_build_one_canonical_manifest() {
         .await;
     let by_import = ok(fixture
         .handle
-        .start_production(&start(
+        .start_production_run(&start(
             "run.import",
             ProductionSources::Import(&imported),
             None,
@@ -444,7 +444,7 @@ async fn import_and_ordered_pins_build_one_canonical_manifest() {
 
     let reopened = fixture.reopen().await;
     let by_pins = ok(reopened
-        .start_production(&start("run.pins", ProductionSources::Pins(&selected), None))
+        .start_production_run(&start("run.pins", ProductionSources::Pins(&selected), None))
         .await);
     assert_eq!(by_pins.manifest, by_import.manifest);
     assert_eq!(
@@ -453,7 +453,7 @@ async fn import_and_ordered_pins_build_one_canonical_manifest() {
     );
     assert_eq!(
         ok(reopened
-            .start_production(&start("run.pins", ProductionSources::Pins(&selected), None))
+            .start_production_run(&start("run.pins", ProductionSources::Pins(&selected), None))
             .await)
         .chunks,
         by_pins.chunks,
@@ -462,7 +462,7 @@ async fn import_and_ordered_pins_build_one_canonical_manifest() {
     let reversed = [selected[1], selected[0]];
     let conflict = refused(
         reopened
-            .start_production(&start("run.pins", ProductionSources::Pins(&reversed), None))
+            .start_production_run(&start("run.pins", ProductionSources::Pins(&reversed), None))
             .await,
     );
     assert_eq!(conflict.code, SpokeRejectCode::IdempotencyConflict);
@@ -494,7 +494,7 @@ async fn import_and_ordered_pins_build_one_canonical_manifest() {
         },
     ];
     let started = ok(reopened
-        .start_production(&start("run.mixed", ProductionSources::Pins(&mixed), None))
+        .start_production_run(&start("run.mixed", ProductionSources::Pins(&mixed), None))
         .await);
     assert_eq!(
         ids(&started.manifest)
@@ -509,7 +509,7 @@ async fn import_and_ordered_pins_build_one_canonical_manifest() {
     let recovered = ok(reopened.recover_production("run.mixed").await);
     assert_eq!(recovered.manifest, started.manifest);
     let replayed = ok(reopened
-        .start_production(&start("run.mixed", ProductionSources::Pins(&mixed), None))
+        .start_production_run(&start("run.mixed", ProductionSources::Pins(&mixed), None))
         .await);
     assert_eq!(replayed.chunks, started.chunks);
     assert_eq!(fixture.count("ingest_runs").await, 3);
@@ -533,7 +533,7 @@ async fn missing_setup_and_a_frozen_space_refuse_before_any_source_read() {
     let missing = refused(
         fixture
             .handle
-            .start_production(&start("run.setup", ProductionSources::Pins(&forged), None))
+            .start_production_run(&start("run.setup", ProductionSources::Pins(&forged), None))
             .await,
     );
     assert_eq!(missing.code, SpokeRejectCode::InvalidInput);
@@ -563,7 +563,7 @@ async fn missing_setup_and_a_frozen_space_refuse_before_any_source_read() {
     let frozen = refused(
         fixture
             .handle
-            .start_production(&start("run.frozen", ProductionSources::Pins(&forged), None))
+            .start_production_run(&start("run.frozen", ProductionSources::Pins(&forged), None))
             .await,
     );
     assert_eq!(frozen.code, SpokeRejectCode::SpaceFrozen);
@@ -585,7 +585,7 @@ async fn missing_setup_and_a_frozen_space_refuse_before_any_source_read() {
     let pin_refused = refused(
         fixture
             .handle
-            .start_production(&start("run.open", ProductionSources::Pins(&forged), None))
+            .start_production_run(&start("run.open", ProductionSources::Pins(&forged), None))
             .await,
     );
     assert_eq!(pin_refused.code, SpokeRejectCode::InvalidInput);
@@ -602,7 +602,7 @@ async fn missing_setup_and_a_frozen_space_refuse_before_any_source_read() {
     }];
     let started = ok(fixture
         .handle
-        .start_production(&start("run.open", ProductionSources::Pins(&honest), None))
+        .start_production_run(&start("run.open", ProductionSources::Pins(&honest), None))
         .await);
     assert_eq!(started.run_id, "run.open");
     assert_eq!(fixture.count("ingest_runs").await, 1);
@@ -628,7 +628,7 @@ async fn a_bound_settlement_policy_is_never_silently_overridden() {
     let handle = fixture.reopen_with(providers(bound.clone())).await;
     let contradicted = refused(
         handle
-            .start_production(&StartProduction {
+            .start_production_run(&StartProduction {
                 run_id: "run.policy",
                 sources: ProductionSources::Import(&imported),
                 source_note: None,
@@ -645,7 +645,7 @@ async fn a_bound_settlement_policy_is_never_silently_overridden() {
     assert_eq!(fixture.count("ingest_runs").await, 0);
 
     let started = ok(handle
-        .start_production(&StartProduction {
+        .start_production_run(&StartProduction {
             run_id: "run.policy",
             sources: ProductionSources::Import(&imported),
             source_note: None,
@@ -658,7 +658,7 @@ async fn a_bound_settlement_policy_is_never_silently_overridden() {
         "the supplied binding policy is recorded"
     );
     let defaulted = ok(handle
-        .start_production(&start(
+        .start_production_run(&start(
             "run.policy",
             ProductionSources::Import(&imported),
             None,
@@ -741,7 +741,7 @@ async fn an_explicit_policy_without_a_bound_handle_is_refused_before_the_journal
     let rejected = refused(
         fixture
             .handle
-            .start_production(&StartProduction {
+            .start_production_run(&StartProduction {
                 run_id: "run.unbound",
                 sources: ProductionSources::Import(&imported),
                 source_note: None,
@@ -759,7 +759,7 @@ async fn an_explicit_policy_without_a_bound_handle_is_refused_before_the_journal
 
     let started = ok(fixture
         .handle
-        .start_production(&start(
+        .start_production_run(&start(
             "run.unbound",
             ProductionSources::Import(&imported),
             None,
@@ -797,7 +797,7 @@ async fn an_explicit_matching_policy_starts_and_reopens_under_a_fresh_bound_hand
     };
     let start_handle = fixture.reopen_with(providers(bound.clone())).await;
     let started = ok(start_handle
-        .start_production(&StartProduction {
+        .start_production_run(&StartProduction {
             run_id: "run.compatible",
             sources: ProductionSources::Import(&imported),
             source_note: None,
@@ -879,7 +879,7 @@ async fn forged_and_foreign_pins_are_refused_and_write_nothing() {
     let digest_refusal = refused(
         fixture
             .handle
-            .start_production(&start(
+            .start_production_run(&start(
                 "run.foreign",
                 ProductionSources::Pins(&forged),
                 None,
@@ -901,7 +901,7 @@ async fn forged_and_foreign_pins_are_refused_and_write_nothing() {
         refused(
             fixture
                 .handle
-                .start_production(&start("run.foreign", ProductionSources::Pins(&moved), None))
+                .start_production_run(&start("run.foreign", ProductionSources::Pins(&moved), None))
                 .await
         )
         .code,
@@ -941,7 +941,7 @@ async fn forged_and_foreign_pins_are_refused_and_write_nothing() {
         refused(
             fixture
                 .handle
-                .start_production(&start(
+                .start_production_run(&start(
                     "run.foreign",
                     ProductionSources::Pins(&foreign),
                     None
@@ -960,7 +960,7 @@ async fn forged_and_foreign_pins_are_refused_and_write_nothing() {
     }];
     ok(fixture
         .handle
-        .start_production(&start(
+        .start_production_run(&start(
             "run.foreign",
             ProductionSources::Pins(&honest),
             None,
@@ -979,12 +979,12 @@ async fn discovery_is_caller_scoped_bounded_and_keeps_the_unfinished_run_first()
     let selected = pins(&imported);
     let started = ok(fixture
         .handle
-        .start_production(&start("run.v2", ProductionSources::Pins(&selected), None))
+        .start_production_run(&start("run.v2", ProductionSources::Pins(&selected), None))
         .await);
     let second = refused(
         fixture
             .handle
-            .start_production(&start(
+            .start_production_run(&start(
                 "run.second",
                 ProductionSources::Pins(&selected),
                 None,
@@ -1073,7 +1073,7 @@ async fn discovery_is_caller_scoped_bounded_and_keeps_the_unfinished_run_first()
     )
     .await);
     let after = ok(reopened
-        .start_production(&start(
+        .start_production_run(&start(
             "run.after",
             ProductionSources::Pins(&selected),
             None,
@@ -1096,7 +1096,7 @@ async fn the_source_note_stops_at_its_character_bound() {
     let at_bound = "字".repeat(MAX_SOURCE_NOTE_CHARS);
     let started = ok(fixture
         .handle
-        .start_production(&start(
+        .start_production_run(&start(
             "run.note",
             ProductionSources::Import(&imported),
             Some(&at_bound),
@@ -1110,7 +1110,7 @@ async fn the_source_note_stops_at_its_character_bound() {
     let refused_note = refused(
         fixture
             .handle
-            .start_production(&start(
+            .start_production_run(&start(
                 "run.note.long",
                 ProductionSources::Import(&imported),
                 Some(&beyond),
@@ -1131,7 +1131,7 @@ async fn recovery_answers_only_this_callers_production_runs() {
         .await;
     ok(fixture
         .handle
-        .start_production(&start(
+        .start_production_run(&start(
             "run.owned",
             ProductionSources::Import(&imported),
             None,
