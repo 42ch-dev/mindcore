@@ -65,7 +65,7 @@ interface ArchiveMember {
   mode?: number;
 }
 
-/** A stored-only archive: enough for every preview case, and a few hundred bytes. */
+/** A stored-only archive for preview tests. */
 function buildZip(members: readonly ArchiveMember[]): Uint8Array {
   const local: number[] = [];
   const central: number[] = [];
@@ -372,11 +372,13 @@ test("each container's own bounds keep their own reasons", async () => {
     maxMemberBytes: 2,
   });
   expect(byMember.excluded.map((item) => [item.path, item.reason])).toEqual([["c.md", "size"]]);
+  expect(byMember.truncated).toBe(false);
   const byTotal = await previewZip({ name: "x.zip", bytes: archive }, contentIdentity, {
     maxTotalBytes: 4,
   });
   expect(byTotal.documents.map((document) => document.path)).toEqual(["a.md", "b.md"]);
   expect(byTotal.excluded.map((item) => [item.path, item.reason])).toEqual([["c.md", "total"]]);
+  expect(byTotal.truncated).toBe(false);
   const byEntries = await previewZip({ name: "x.zip", bytes: archive }, contentIdentity, {
     maxEntries: 1,
   });
@@ -399,20 +401,30 @@ test("each container's own bounds keep their own reasons", async () => {
 });
 
 test("the document bound is the identity query's own, not the picker's", async () => {
-  const listed = Array.from({ length: MAX_DOCUMENTS + 1 }, (_, index) => ({
+  const listed = Array.from({ length: MAX_DOCUMENTS }, (_, index) => ({
     path: `d${String(index).padStart(4, "0")}.md`,
     data: bytes(`# ${index}\n`),
   }));
-  let asked = -1;
-  const preview = await previewFolder(folderOf(listed).intake, async ({ documents }) => {
-    asked = documents.length;
-    return documents.map((document) => ({
-      digest: document.bytes,
-      present: false,
-      analyzed: false,
-    }));
-  });
-  expect(asked).toBe(MAX_DOCUMENTS);
+  const requests: number[] = [];
+  const identify: Identify = (batch) => {
+    requests.push(batch.documents.length);
+    return contentIdentity(batch);
+  };
+  const exact = await previewFolder(
+    folderOf([...listed, listed[0], { path: "photo.jpg" }]).intake,
+    identify,
+  );
+  expect(exact.truncated).toBe(false);
+  expect(exact.documents.length).toBe(MAX_DOCUMENTS);
+  expect(exact.excluded.map(({ path, reason }) => [path, reason])).toEqual([
+    ["d0000.md", "duplicate"],
+    ["photo.jpg", "not_text"],
+  ]);
+
+  // The overflow path comes first in the listing but last in display order.
+  listed.unshift({ path: `d${MAX_DOCUMENTS}.md`, data: bytes(`# ${MAX_DOCUMENTS}\n`) });
+  const preview = await previewFolder(folderOf(listed).intake, identify);
+  expect(preview.truncated).toBe(true);
   expect(preview.documents.length).toBe(MAX_DOCUMENTS);
   expect(preview.excluded).toEqual([
     {
@@ -422,6 +434,17 @@ test("the document bound is the identity query's own, not the picker's", async (
       sentence: REASONS.entries,
     },
   ]);
+
+  const members = listed.map(({ path, data }) => ({ name: path, data }));
+  const options = { maxEntries: MAX_DOCUMENTS + 2 };
+  const overflow = await previewZip({ name: "over.zip", bytes: buildZip(members) }, identify, options);
+  expect(overflow.truncated).toBe(true);
+  expect(overflow.excluded).toEqual(preview.excluded);
+  members.shift();
+  const full = await previewZip({ name: "full.zip", bytes: buildZip(members) }, identify, options);
+  expect(full.truncated).toBe(false);
+  expect(full.excluded).toEqual([]);
+  expect(requests).toEqual([MAX_DOCUMENTS, MAX_DOCUMENTS, MAX_DOCUMENTS, MAX_DOCUMENTS]);
 });
 
 test("equal content is one document at its first path, and the rest are aliases", async () => {
