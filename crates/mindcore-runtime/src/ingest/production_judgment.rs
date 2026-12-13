@@ -13,12 +13,12 @@ use serde_json::Value;
 use spoke_operations::{jcs_sha256_hex, SpokeReject, SpokeResult};
 
 use crate::ingest::perspective::{
-    current_judgments_of, judgment_review_schema, judgment_schema, settle_judgments,
-    synthesis_payload, synthesis_review_payload, validate_access_output, validate_judgment_output,
-    validate_judgment_review, AccessQuote, AdmittedItem, CurrentJudgment, ItemFamily,
-    JudgmentBatch, JudgmentDate, JudgmentItem, PinnedDocument, ReviewedJudgment, ValidatedJudgment,
-    JUDGMENT_REVIEW_PROMPT, MAX_BATCH_ITEMS, MAX_CURRENT_JUDGMENTS, METHODOLOGY_VERSION,
-    SYNTHESIS_PROMPT,
+    current_judgments_of, is_perspective_judgment, judgment_review_schema, judgment_schema,
+    settle_judgments, synthesis_payload, synthesis_review_payload, validate_access_output,
+    validate_judgment_output, validate_judgment_review, AccessQuote, AdmittedItem, CurrentJudgment,
+    ItemFamily, JudgmentBatch, JudgmentDate, JudgmentItem, PinnedDocument, ReviewedJudgment,
+    ValidatedJudgment, JUDGMENT_REVIEW_PROMPT, MAX_BATCH_ITEMS, MAX_CURRENT_JUDGMENTS,
+    METHODOLOGY_VERSION, SYNTHESIS_PROMPT,
 };
 use crate::ingest::production_step::{
     internal_reject, lift, IngestRole, IngestStep, RoleRequest, RunContributions, Session,
@@ -210,6 +210,9 @@ impl<'a> Session<'a> {
         // later ordinal are not part of the inputs the synthesis read.
         let records: Vec<Value> = mindcore_base::cognition::carrier_records(&carrier)
             .into_iter()
+            // Only a perspective judgment owns the evidence and supersede semantics; an older or
+            // unrelated belief with foreign metadata must not have its references resolved.
+            .filter(is_perspective_judgment)
             .filter(|record| {
                 let metadata = record
                     .get("extensions")

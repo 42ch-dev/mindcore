@@ -36,8 +36,8 @@ pub use documents::{
 
 mod judgments;
 pub(crate) use judgments::{
-    current_judgments_of, judgment_review_schema, judgment_schema, settle_judgments,
-    synthesis_payload, synthesis_review_payload, validate_judgment_output,
+    current_judgments_of, is_perspective_judgment, judgment_review_schema, judgment_schema,
+    settle_judgments, synthesis_payload, synthesis_review_payload, validate_judgment_output,
     validate_judgment_review, CurrentJudgment, JudgmentBatch, JudgmentDate, JudgmentItem,
     ReviewedJudgment, ValidatedJudgment, JUDGMENT_REVIEW_PROMPT, MAX_BATCH_ITEMS,
     MAX_CURRENT_JUDGMENTS, SYNTHESIS_PROMPT,
