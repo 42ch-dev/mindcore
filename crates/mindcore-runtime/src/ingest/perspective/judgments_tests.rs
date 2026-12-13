@@ -2104,3 +2104,161 @@ fn mixed_document_facts_carry_their_own_dates() {
     assert_eq!(facts[1]["document_date"], json!(d4_date.text));
     assert_eq!(facts[1]["text"], json!(d4_text));
 }
+
+/// One carrier whose cognition records are exactly `records`, keeping the real entry fields.
+fn carrier_with_records(mind: &Mind, records: Vec<Value>) -> KnowledgeEntry {
+    let mut value = serde_json::to_value(carrier(mind)).expect("the carrier prints");
+    value["modules"]["cognition"]["records"] = json!(records);
+    serde_json::from_value(value).expect("the carrier parses")
+}
+
+/// A marked perspective judgment with missing projection data refuses, writes nothing and
+/// leaves the history intact.
+fn assert_malformed_projection(carrier: &KnowledgeEntry, admitted: &[JudgmentItem], what: &str) {
+    let records = carrier_records(carrier);
+    let reject = match current_judgments(carrier, admitted) {
+        SpokeResult::Reject(reject) => reject,
+        SpokeResult::Ok(_) => panic!("a marked judgment with {what} fails closed"),
+    };
+    assert_eq!(
+        reject.code,
+        SpokeRejectCode::InternalError,
+        "{what}: {}",
+        reject.message
+    );
+    assert!(
+        reject.message.contains("perspective judgment"),
+        "{what}: {}",
+        reject.message
+    );
+    assert_eq!(
+        carrier_records(carrier),
+        records,
+        "{what}: the projection writes nothing and keeps the history"
+    );
+}
+
+#[tokio::test]
+async fn a_marked_judgment_without_mindcore_metadata_fails_closed() {
+    let (_dir, _store, mind, _annotation, _root, xt_k3, xt_m4, _owned, _current_id) =
+        b_view_current("run_anchor_metadata").await;
+    let items = [xt_k3, xt_m4];
+    let valid = carrier_records(&carrier(&mind))
+        .into_iter()
+        .next()
+        .expect("one settled record");
+    let mut malformed = valid;
+    malformed["extensions"] = json!({});
+    let carrier = carrier_with_records(&mind, vec![malformed]);
+    assert_malformed_projection(&carrier, &items, "no mindcore metadata");
+}
+
+#[tokio::test]
+async fn a_marked_judgment_without_statement_or_as_of_fails_closed() {
+    let (_dir, _store, mind, _annotation, _root, xt_k3, xt_m4, _owned, _current_id) =
+        b_view_current("run_anchor_statement").await;
+    let items = [xt_k3, xt_m4];
+    let valid = carrier_records(&carrier(&mind))
+        .into_iter()
+        .next()
+        .expect("one settled record");
+    for field in ["statement", "as_of"] {
+        let mut malformed = valid.clone();
+        malformed["extensions"]["mindcore"]
+            .as_object_mut()
+            .expect("mindcore metadata")
+            .remove(field);
+        let carrier = carrier_with_records(&mind, vec![malformed]);
+        assert_malformed_projection(&carrier, &items, field);
+    }
+}
+
+#[tokio::test]
+async fn a_marked_judgment_without_a_target_fails_closed() {
+    let (_dir, _store, mind, _annotation, _root, xt_k3, xt_m4, _owned, _current_id) =
+        b_view_current("run_anchor_target").await;
+    let items = [xt_k3, xt_m4];
+    let valid = carrier_records(&carrier(&mind))
+        .into_iter()
+        .next()
+        .expect("one settled record");
+    let mut malformed = valid;
+    malformed["target"]
+        .as_object_mut()
+        .expect("a target")
+        .remove("target_id");
+    let carrier = carrier_with_records(&mind, vec![malformed]);
+    assert_malformed_projection(&carrier, &items, "no target");
+}
+
+#[tokio::test]
+async fn a_marked_judgment_without_a_record_id_fails_closed() {
+    let (_dir, _store, mind, _annotation, _root, xt_k3, xt_m4, _owned, _current_id) =
+        b_view_current("run_anchor_id").await;
+    let items = [xt_k3, xt_m4];
+    let valid = carrier_records(&carrier(&mind))
+        .into_iter()
+        .next()
+        .expect("one settled record");
+    let mut malformed = valid;
+    malformed
+        .as_object_mut()
+        .expect("a record")
+        .remove("record_id");
+    let carrier = carrier_with_records(&mind, vec![malformed]);
+    assert_malformed_projection(&carrier, &items, "no record id");
+}
+
+#[tokio::test]
+async fn an_unmarked_belief_with_partial_mindcore_metadata_is_skipped() {
+    let (_dir, _store, mind, _annotation, _root, xt_k3, xt_m4, _owned, _current_id) =
+        b_view_current("run_anchor_historical").await;
+    let items = [xt_k3, xt_m4];
+    let valid = carrier_records(&carrier(&mind))
+        .into_iter()
+        .next()
+        .expect("one settled record");
+    let mut historical = valid.clone();
+    historical["record_id"] = json!("hist_1");
+    historical["q"]["method"] = json!("belief_attribution");
+    historical["extensions"] = json!({ "mindcore": { "note": "older provenance" } });
+    let carrier = carrier_with_records(&mind, vec![valid.clone(), historical]);
+    let current = match current_judgments(&carrier, &items) {
+        SpokeResult::Ok(current) => current,
+        SpokeResult::Reject(reject) => {
+            panic!("an unmarked belief is skipped, not refused: {reject:?}")
+        }
+    };
+    assert_eq!(current.len(), 1);
+    assert_eq!(
+        current[0].id(),
+        valid["record_id"].as_str().expect("a record id")
+    );
+    assert_eq!(carrier_records(&carrier).len(), 2, "history is preserved");
+}
+
+#[tokio::test]
+async fn an_unmarked_belief_without_extensions_is_skipped() {
+    let (_dir, _store, mind, _annotation, _root, xt_k3, xt_m4, _owned, _current_id) =
+        b_view_current("run_anchor_plain").await;
+    let items = [xt_k3, xt_m4];
+    let valid = carrier_records(&carrier(&mind))
+        .into_iter()
+        .next()
+        .expect("one settled record");
+    let mut historical = valid.clone();
+    historical["record_id"] = json!("hist_2");
+    historical["q"]["method"] = json!("belief_attribution");
+    historical["extensions"] = json!({});
+    let carrier = carrier_with_records(&mind, vec![valid.clone(), historical]);
+    let current = match current_judgments(&carrier, &items) {
+        SpokeResult::Ok(current) => current,
+        SpokeResult::Reject(reject) => panic!("an unmarked belief is skipped: {reject:?}"),
+    };
+    assert_eq!(current.len(), 1);
+    assert_eq!(
+        current[0].id(),
+        valid["record_id"].as_str().expect("a record id")
+    );
+    assert_eq!(carrier_records(&carrier).len(), 2, "history is preserved");
+}

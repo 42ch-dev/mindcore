@@ -41,6 +41,10 @@ pub(crate) const MAX_JUDGMENT_EVIDENCE: usize = 8;
 /// The placeholder kind a judgment has: a revise may replace only the statement, never this.
 const JUDGMENT_KIND: &str = "judgment";
 
+/// The `q.method` this leg stamps on every cognition record it writes. It is the marker that tells
+/// a perspective judgment from an older or unrelated belief that also carries `extensions.mindcore`.
+const JUDGMENT_METHOD: &str = "ingest_judgment";
+
 /// The fixed skeleton of the judgments leg's synthesis call; the run's bound host receives it
 /// verbatim. The library locates every judgment's date itself, so the reply never names an offset.
 pub(crate) const SYNTHESIS_PROMPT: &str =
@@ -671,9 +675,22 @@ fn matches_review(stored: &SettledJudgment, judgment: &ReviewedJudgment) -> bool
             == judgment.judgment.evidence.iter().collect::<BTreeSet<_>>()
 }
 
+/// Whether one carrier record was written by this perspective's judgments leg.
+///
+/// The method marker is the only reliable provenance: an older or unrelated belief may also carry
+/// an `extensions.mindcore` object, so the extension alone never marks a judgment.
+fn is_perspective_judgment(record: &Value) -> bool {
+    record
+        .get("q")
+        .and_then(|q| q.get("method"))
+        .and_then(Value::as_str)
+        == Some(JUDGMENT_METHOD)
+}
+
 /// The Mind's current judgments, projected in carrier order with the last record of each target
-/// winning. A current judgment whose evidence is not admitted fails closed: the reviewer must never
-/// judge support against a quietly missing fact.
+/// winning. A marked perspective judgment whose projection data is missing fails closed, and so
+/// does one whose evidence is not admitted: a malformed record must never vanish and let its
+/// target be appended again without a revision link. An older or unrelated belief is skipped.
 pub(crate) fn current_judgments(
     carrier: &KnowledgeEntry,
     admitted: &[JudgmentItem],
@@ -682,6 +699,7 @@ pub(crate) fn current_judgments(
     // The current judgment of a target is the record no later record supersedes.
     let superseded: BTreeSet<&str> = records
         .iter()
+        .filter(|record| is_perspective_judgment(record))
         .filter_map(|record| {
             record
                 .get("extensions")
@@ -692,38 +710,47 @@ pub(crate) fn current_judgments(
         .collect();
     let mut current: Vec<CurrentJudgment> = Vec::new();
     for record in &records {
-        if record.get("kind").and_then(Value::as_str) != Some("belief") {
+        if !is_perspective_judgment(record) {
             continue;
         }
-        if record
-            .get("record_id")
-            .and_then(Value::as_str)
-            .is_some_and(|id| superseded.contains(id))
-        {
-            continue;
+        if record.get("kind").and_then(Value::as_str) != Some("belief") {
+            return SpokeResult::Reject(internal_reject(
+                "a perspective judgment record is not a belief",
+            ));
         }
         let Some(metadata) = record
             .get("extensions")
             .and_then(|extensions| extensions.get("mindcore"))
         else {
-            continue;
+            return SpokeResult::Reject(internal_reject(
+                "a perspective judgment carries no mindcore metadata",
+            ));
         };
         let (Some(statement), Some(as_of)) = (
             metadata.get("statement").and_then(Value::as_str),
             metadata.get("as_of").and_then(Value::as_str),
         ) else {
-            continue;
+            return SpokeResult::Reject(internal_reject(
+                "a perspective judgment carries no statement or as_of",
+            ));
         };
         let Some(target) = record
             .get("target")
             .and_then(|target| target.get("target_id"))
             .and_then(Value::as_str)
         else {
-            continue;
+            return SpokeResult::Reject(internal_reject(
+                "a perspective judgment carries no target",
+            ));
         };
         let Some(id) = record.get("record_id").and_then(Value::as_str) else {
-            continue;
+            return SpokeResult::Reject(internal_reject(
+                "a perspective judgment carries no record id",
+            ));
         };
+        if superseded.contains(id) {
+            continue;
+        }
         let mut fact_texts = Vec::new();
         let mut evidence = Vec::new();
         for reference in record
@@ -1176,7 +1203,7 @@ fn judgment_record(
         "q": {
             "value": 1.0,
             "assertion": "belief_attribution",
-            "method": "ingest_judgment",
+            "method": JUDGMENT_METHOD,
             "calibration": "uncalibrated",
         },
         "extensions": { "mindcore": metadata },
