@@ -1087,12 +1087,42 @@ async fn discovery_is_caller_scoped_bounded_and_keeps_the_unfinished_run_first()
     );
 }
 
-/// The note bound is one exact boundary: the five-hundredth character is accepted, the five
-/// hundred and first is refused before the journal.
+/// The note bound is one exact boundary: the five-hundredth multibyte character is accepted and
+/// recorded verbatim, and the five hundred and first is refused before the journal. The
+/// over-bound attempt is the first start on this Mind, so its refusal cannot be the exclusive-run
+/// guard's; a later competing start under the open run shows that distinct refusal.
 #[tokio::test]
 async fn the_source_note_stops_at_its_character_bound() {
     let fixture = Fixture::open().await;
     let imported = fixture.import("batch.note", &[source(DOC_A, "a.md")]).await;
+
+    // No run is open yet: the only refusal this start can meet is the note bound.
+    let beyond = "字".repeat(MAX_SOURCE_NOTE_CHARS + 1);
+    let refused_note = refused(
+        fixture
+            .handle
+            .start_production_run(&start(
+                "run.note.long",
+                ProductionSources::Import(&imported),
+                Some(&beyond),
+            ))
+            .await,
+    );
+    assert_eq!(refused_note.code, SpokeRejectCode::InvalidInput);
+    assert!(
+        refused_note.message.contains("source note"),
+        "{} does not name the note bound",
+        refused_note.message
+    );
+    assert_eq!(
+        reason(&refused_note),
+        None,
+        "the note refusal is not the exclusive-run refusal"
+    );
+    assert_eq!(fixture.count("ingest_runs").await, 0);
+    assert_eq!(fixture.count("ingest_chunks").await, 0);
+
+    // The exact bound, in multibyte characters, is accepted and journaled as written.
     let at_bound = "字".repeat(MAX_SOURCE_NOTE_CHARS);
     let started = ok(fixture
         .handle
@@ -1106,18 +1136,29 @@ async fn the_source_note_stops_at_its_character_bound() {
         started.manifest.source_note.as_deref(),
         Some(at_bound.as_str())
     );
-    let beyond = "字".repeat(MAX_SOURCE_NOTE_CHARS + 1);
-    let refused_note = refused(
+    assert_eq!(fixture.count("ingest_runs").await, 1);
+
+    // A competing start under the now-open run answers the exclusive refusal instead: same code,
+    // a different message and reason, and no second row.
+    let competing = refused(
         fixture
             .handle
             .start_production_run(&start(
-                "run.note.long",
+                "run.note.second",
                 ProductionSources::Import(&imported),
-                Some(&beyond),
+                None,
             ))
             .await,
     );
-    assert_eq!(refused_note.code, SpokeRejectCode::InvalidInput);
+    assert_eq!(competing.code, SpokeRejectCode::InvalidInput);
+    assert_eq!(reason(&competing), Some(journal::RUN_IN_PROGRESS));
+    assert!(
+        competing
+            .message
+            .contains("another run of this methodology is unfinished"),
+        "{} does not name the exclusive refusal",
+        competing.message
+    );
     assert_eq!(fixture.count("ingest_runs").await, 1);
 }
 
