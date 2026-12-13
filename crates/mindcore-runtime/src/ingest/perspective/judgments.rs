@@ -667,6 +667,7 @@ fn is_perspective_judgment(record: &Value) -> bool {
 /// winning. A marked perspective judgment whose projection data is missing fails closed, and so
 /// does one whose evidence is not admitted: a malformed record must never vanish and let its
 /// target be appended again without a revision link. An older or unrelated belief is skipped.
+#[cfg(test)]
 pub(crate) fn current_judgments(
     carrier: &KnowledgeEntry,
     admitted: &[JudgmentItem],
@@ -693,7 +694,7 @@ pub(crate) fn current_judgments_of(
         })
         .collect();
     let mut current: Vec<CurrentJudgment> = Vec::new();
-    for record in &records {
+    for record in records {
         if !is_perspective_judgment(record) {
             continue;
         }
