@@ -1101,7 +1101,7 @@ async fn the_source_note_stops_at_its_character_bound() {
     let refused_note = refused(
         fixture
             .handle
-            .start_production(&start(
+            .start_production_run(&start(
                 "run.note.long",
                 ProductionSources::Import(&imported),
                 Some(&beyond),
@@ -1143,7 +1143,7 @@ async fn the_source_note_stops_at_its_character_bound() {
     let competing = refused(
         fixture
             .handle
-            .start_production(&start(
+            .start_production_run(&start(
                 "run.note.second",
                 ProductionSources::Import(&imported),
                 None,
