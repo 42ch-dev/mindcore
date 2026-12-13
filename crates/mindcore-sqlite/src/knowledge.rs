@@ -3011,7 +3011,7 @@ pub async fn write_entry(
     entry: KnowledgeEntry,
     expected_base_revision: Option<u64>,
 ) -> SpokeResult<KnowledgeEntry> {
-    write_entry_in(&mut **tx, collection, entry, expected_base_revision).await
+    write_entry_in(tx, collection, entry, expected_base_revision).await
 }
 
 /// [`write_entry`] on a connection already inside its transaction.
