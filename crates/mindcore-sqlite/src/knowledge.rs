@@ -4167,6 +4167,41 @@ async fn disclosed_head_on(
     SpokeResult::Ok(Some(version.max(0) as u64))
 }
 
+/// One collection's live document count as `principal` currently sees it.
+///
+/// The disclosure rule is the served list's, in the one form a count can take without fetching a
+/// payload: a document is a live row of the reserved [`DOCUMENT_ENTRY_TYPE`], an absent
+/// `disclosure` is shared within the collection, `owner-private` is admitted only by the row's own
+/// `owner`, and any other value hides the row — the rule
+/// `spoke_operations::knowledge_entry_visible_to_viewpoint` applies to a decoded entry, answered
+/// here as one aggregate that returns no payload. One row is one committed document: a version, a
+/// replay or a path alias is the same row and counts once, and an ordinary knowledge entry is not
+/// a document. A payload the aggregate cannot read is a storage refusal, never a smaller count.
+pub async fn document_count_in(
+    transaction: &mut Transaction<'_, Sqlite>,
+    collection: &str,
+    principal: &str,
+) -> SpokeResult<u64> {
+    let count: Result<i64, sqlx::Error> = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM knowledge_entries \
+         WHERE collection = ? \
+           AND superseded_by IS NULL AND revoked_at IS NULL \
+           AND json_extract(payload, '$.entry_type') = ? \
+           AND (json_extract(payload, '$.disclosure') IS NULL \
+                OR (json_extract(payload, '$.disclosure') = 'owner-private' \
+                    AND json_extract(payload, '$.owner') = ?))",
+    )
+    .bind(collection)
+    .bind(DOCUMENT_ENTRY_TYPE)
+    .bind(principal)
+    .fetch_one(&mut **transaction)
+    .await;
+    match count {
+        Ok(count) => SpokeResult::Ok(count.max(0) as u64),
+        Err(error) => internal(format!("the document count could not be read: {error}")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     /// Holds the store's one connection for the fixture statements that run on it.
