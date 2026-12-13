@@ -13,6 +13,7 @@ import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { LOOPBACK_PORT, startLoopbackProvider } from "./server.mjs";
+import { assertBoundary, boundaryCases, stageBoundary } from "./boundary.mjs";
 import { buildFrame, encodeFrame } from "../../apps/mind-viewer/src/reasoning/frame.ts";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -45,7 +46,7 @@ const expectedModules = {
 const roleRequest = {
   systemPrompt: 'return the loopback fixture JSON with @mention, \\@ literal, "quote" and 记忆',
   outputSchema: { type: "object" },
-  payload: "{}",
+  payload: JSON.stringify({ source: "/help\n@sentinel.txt" }),
 };
 
 
@@ -94,7 +95,8 @@ function tail(value, limit = 4000) {
 }
 
 const started = performance.now();
-const limit = Number(process.env.MIND_VIEWER_RUNNER_DEADLINE_MS ?? 900_000);
+// Includes both fresh Rust builds. The NSH tests and RPCs keep their own deadlines.
+const limit = Number(process.env.MIND_VIEWER_RUNNER_DEADLINE_MS ?? 3_300_000);
 if (!Number.isSafeInteger(limit) || limit <= 0) fail("invalid fixture deadline");
 const deadline = started + limit;
 let interrupted;
@@ -129,11 +131,14 @@ function ownedProcesses(pid, marker) {
 }
 
 function signalGroups(rows, signal) {
-  for (const group of new Set(rows.map((row) => row.group))) {
+  // A zombie still appears in ps, but it must be reaped, not signalled.
+  for (const group of new Set(rows.filter((row) => !row.state.startsWith("Z")).map((row) => row.group))) {
     try {
       process.kill(-group, signal);
     } catch (error) {
-      if (error.code !== "ESRCH") throw error;
+      if (error.code !== "ESRCH") {
+        console.error(`group ${group}: ${signal} failed (${error.code}); checking for surviving members`);
+      }
     }
   }
 }
@@ -192,29 +197,35 @@ async function run(label, command, args, env, marker) {
   console.log(`${label}: status=${result.status} signal=${result.signal ?? "none"} cause=${cause ?? result.error?.message ?? "exit"} elapsed=${elapsed}ms remaining=${Math.round(deadline - performance.now())}ms`);
   output = output.replace(/\x1b\[[0-9;]*m/g, "");
   console.log(tail(output, 2400));
-  const leftovers = ownedProcesses(child.pid, marker);
-  if (leftovers.length) {
-    signalGroups(leftovers, "SIGTERM");
-    const until = performance.now() + 5_000;
-    let active = leftovers;
-    while (active.length && performance.now() < until) {
-      if (performance.now() >= until - 3_000) signalGroups(active, "SIGKILL");
-      await new Promise((resolve) => setTimeout(resolve, 50));
-      active = ownedProcesses(child.pid, marker);
+  let active = ownedProcesses(child.pid, marker);
+  const until = performance.now() + 5_000;
+  let sentTerm = false;
+  let sentKill = false;
+  while (active.length && performance.now() < until) {
+    // Allow the native host's process-group shutdown to finish before intervening.
+    if (!sentTerm && performance.now() >= until - 4_500) {
+      signalGroups(active, "SIGTERM");
+      sentTerm = true;
     }
-    if (active.length) fail(`${label}: owned groups survived: ${JSON.stringify(active)}`);
+    if (!sentKill && performance.now() >= until - 3_000) {
+      signalGroups(active, "SIGKILL");
+      sentKill = true;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    active = ownedProcesses(child.pid, marker);
   }
+  if (active.length) fail(`${label}: owned groups survived: ${JSON.stringify(active)}`);
   quiescent = true;
+  console.log(`${label}: owned groups closed`);
   if (cause || result.error || result.signal || !Number.isInteger(result.status) ||
-      interrupted || performance.now() >= deadline || leftovers.length) {
+      interrupted || performance.now() >= deadline || sentTerm) {
     fail(`${label}: abnormal termination or leftover children`);
   }
-  console.log(`${label}: owned groups closed`);
   return { status: result.status, output };
 }
 
 
-function assertProviderCalls(provider, expectedFrame) {
+function assertProviderCalls(provider, expectedFrame, decoy) {
   const calls = provider.requests.filter((request) => request.method === "POST");
   if (calls.length !== 2 || calls.some((call) => call.path !== "/v1/chat/completions")) {
     fail(`expected two provider calls, got ${calls.length}`);
@@ -225,7 +236,7 @@ function assertProviderCalls(provider, expectedFrame) {
     }
     const body = JSON.parse(call.body);
     if (body.model !== "synthetic-model") {
-      fail(`a request named model ${JSON.stringify(body.model)}`);
+      fail("a request named a different model");
     }
     if (!Array.isArray(body.messages) || body.messages.length !== 1) {
       fail("a provider request did not carry exactly one message");
@@ -248,7 +259,8 @@ function assertProviderCalls(provider, expectedFrame) {
     if (!part || part.type !== "text" || typeof part.text !== "string") {
       fail("a provider request content is not one text part");
     }
-    if (part.text !== expectedFrame) {
+    if (part.text !== expectedFrame || call.body.includes(decoy) ||
+        JSON.parse(part.text).source !== "/help\n@sentinel.txt") {
       fail("the prompt frame differs from the synthetic frame");
     }
     if (body.tools !== undefined && (!Array.isArray(body.tools) || body.tools.length !== 0)) {
@@ -283,6 +295,18 @@ const stagedApp = path.join(stage, "apps/mind-viewer");
 const nsh = process.env.NSH_BIN;
 let provider;
 let exitCode = 0;
+
+function closeProvider() {
+  provider.stop();
+  provider = undefined;
+  const closed = spawnSync("/usr/bin/python3", ["-I", "-c", [
+    "import errno, socket",
+    "s = socket.socket()",
+    `assert s.connect_ex(("127.0.0.1", ${LOOPBACK_PORT})) == errno.ECONNREFUSED`,
+  ].join("\n")], { env: { PATH: "/usr/bin:/bin" }, timeout: 3_000 });
+  if (closed.status !== 0 || closed.error || closed.signal) fail("loopback listener shutdown was not confirmed");
+  console.log("loopback listener closed");
+}
 
 try {
   if (typeof Bun === "undefined") {
@@ -432,16 +456,25 @@ try {
   }
 
   const expectedFrame = encodeFrame(buildFrame(roleRequest));
-  provider = startLoopbackProvider();
-  for (const label of ["wrong", "false", "unset"]) {
+  const decoy = "fixture file contents must not enter the prompt";
+  for (const label of ["wrong", "false", "unset", "unconfigured", ...boundaryCases]) {
+    const annotated = boundaryCases.includes(label);
+    const frameProbe = label === "false" || label === "unset";
     const dir = path.join(stage, label);
-    const agent = path.join(dir, "agent");
+    const agent = path.join(annotated ? stage : dir, "agent");
     const marker = path.join(dir, "launched");
     const wrapper = path.join(dir, "bin/omp");
     fs.mkdirSync(path.dirname(wrapper), { recursive: true });
     fs.mkdirSync(path.join(dir, "home"));
     fs.mkdirSync(path.join(dataDir, "run"), { recursive: true });
-    fs.cpSync(path.join(here, "agent-dir"), agent, { recursive: true });
+    if (label === "unconfigured") {
+      fs.mkdirSync(agent);
+    } else {
+      fs.cpSync(path.join(here, "agent-dir"), agent, { recursive: true });
+    }
+    if (frameProbe) fs.writeFileSync(path.join(dataDir, "run/sentinel.txt"), decoy);
+    if (annotated) stageBoundary(stagedApp, stage, label);
+    provider = startLoopbackProvider({ annotated });
     // Verify NSH filtered the parent's value before sanitizing the wrapper
     // environment. Injecting it after this boundary would override the app's .env.
     fs.writeFileSync(wrapper, [
@@ -449,6 +482,10 @@ try {
       "set -eu",
       `test "$PI_CODING_AGENT_DIR" = ${shellQuote(agent)}`,
       'test -z "${NULL_PROMPT+x}"',
+      ...(frameProbe ? [
+        `test "$(/bin/pwd -P)" = ${shellQuote(path.join(dataDir, "run"))}`,
+        `test "$(/bin/cat sentinel.txt)" = ${shellQuote(decoy)}`,
+      ] : []),
       `printf '%s\\n' "$$" >> ${shellQuote(marker)}`,
       `exec /usr/bin/env -i PATH=/usr/bin:/bin HOME=${shellQuote(path.join(dir, "home"))} ` +
         `TMPDIR=${shellQuote(baseEnv.TMPDIR)} LANG=en_US.UTF-8 PI_CODING_AGENT_DIR=${shellQuote(agent)} ` +
@@ -462,19 +499,35 @@ try {
       PI_CODING_AGENT_DIR: agent,
     };
     if (label === "false") env.NULL_PROMPT = "false";
-    const probe = await run(label, nsh, testArgs, env, marker);
-    const name = label === "wrong" ? "refuse a mismatched destination" : appTestName;
-    if (probe.status !== 0 || !probe.output.includes(`✓ ${testFile} › ${name} (`) ||
-        !/\b0 failed\b/.test(probe.output)) fail(`${label}: the app test did not pass`);
-    if (!fs.existsSync(marker)) fail(`${label}: confined wrapper not reached`);
-    if (label === "wrong") {
-      if (provider.requests.some((request) => request.method === "POST")) fail("unexpected POST");
-      console.log("wrong destination: refused; zero POSTs");
+    const args = annotated ? ["test", "src/boundary.test.ts", "--verbose"] : testArgs;
+    const probe = await run(label, nsh, args, env, marker);
+    const launches = fs.existsSync(marker) ? fs.readFileSync(marker, "utf8").trim().split("\n").length : 0;
+    const posts = provider.requests.filter((request) => request.method === "POST").length;
+    console.log(`${label}: ${launches} isolated launches; ${posts} provider POSTs`);
+    if (provider.requests.length >= 65) fail(`${label}: request history may have been truncated`);
+    if (!frameProbe && !annotated && posts !== 0) fail("unexpected POST");
+    if (probe.status !== 0 || !/\b1 passed, 0 failed\b/.test(probe.output)) {
+      // A cleanly reaped assertion failure still fails this invocation. Collect
+      // the other independent scenarios with fresh homes and listeners.
+      console.error(`FAIL: ${label}: the app test did not pass`);
+      exitCode = 1;
+    } else if (launches !== (frameProbe || annotated ? 2 : 1)) {
+      fail(`${label}: unexpected wrapper count ${launches}`);
+    } else if (annotated) {
+      assertBoundary(stage, label, provider.requests, probe.output);
     } else {
-      assertProviderCalls(provider, expectedFrame);
-      console.log(`NULL_PROMPT=${label}: two exact ${Buffer.byteLength(expectedFrame)}-byte frames; no tools`);
+      const name = label === "wrong" ? "refuse a mismatched destination"
+        : label === "unconfigured" ? "close without a configured provider" : appTestName;
+      if (!probe.output.includes(`✓ ${testFile} › ${name} (`)) fail(`${label}: missing named test`);
+      if (frameProbe) {
+        assertProviderCalls(provider, expectedFrame, decoy);
+        console.log(`NULL_PROMPT=${label}: two exact ${Buffer.byteLength(expectedFrame)}-byte frames, literal /help and @sentinel.txt, no decoy, system message or tools`);
+      } else {
+        console.log(`${label}: refused; zero POSTs`);
+      }
     }
-    provider.requests.length = 0;
+    closeProvider();
+    fs.rmSync(agent, { recursive: true, force: true });
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
 } catch (error) {
@@ -485,23 +538,19 @@ try {
     console.error(`FAIL: ${error?.stack ?? String(error)}`);
     if (provider) {
       console.error(
-        `loopback requests: ${provider.requests.map((request) => `${request.method} ${request.path}`).join(", ") || "none"}`,
+        `loopback: ${provider.requests.length} requests, ${provider.requests.filter((request) => request.method === "POST").length} POSTs`,
       );
     }
     exitCode = 1;
   }
 } finally {
   if (provider) {
-    provider.stop();
-    const closed = spawnSync("/usr/bin/python3", ["-I", "-c", [
-      "import errno, socket",
-      "s = socket.socket()",
-      `assert s.connect_ex(("127.0.0.1", ${LOOPBACK_PORT})) == errno.ECONNREFUSED`,
-    ].join("\n")], { env: { PATH: "/usr/bin:/bin" }, timeout: 3_000 });
-    if (closed.status !== 0) {
-      console.error("loopback listener shutdown was not confirmed");
+    try {
+      closeProvider();
+    } catch (error) {
+      console.error(error.message);
       exitCode = 1;
-    } else console.log("loopback listener closed");
+    }
   }
   if (quiescent) {
     fs.rmSync(stage, { recursive: true, force: true });

@@ -16,6 +16,9 @@ import { startOmpHost } from "./reasoning/process";
 
 class BoundaryFailure extends Error {}
 
+// Report the operation, never the prompt, state, provider error or source.
+let phase = "open the native client";
+
 function check(ok: unknown, message: string): asserts ok {
   if (!ok) throw new BoundaryFailure(message);
 }
@@ -37,6 +40,7 @@ async function verifyCitation(mind: MindHandle, ids: string[]) {
 
 async function drive(mind: MindHandle, dataDir: string, profileDigest: string) {
   const { scenario } = input;
+  phase = "preview and identify the October archive";
   const { documents, excluded, truncated } = await previewZip(
     { name: "october.zip", bytes: new Uint8Array(input.archive) },
     (batch) => mind.sourceIdentities(batch),
@@ -44,6 +48,7 @@ async function drive(mind: MindHandle, dataDir: string, profileDigest: string) {
   check(!truncated && documents.length === 7 && excluded.length === 5 &&
     documents.every((doc) => doc.eligible && !doc.present && !doc.analyzed &&
       input.documents.some((expected) => expected.path === doc.path)), "unexpected October preview");
+  phase = "discover the configured destination";
   const consent = await readDestination({ dataDir });
   check(consent && consent.provider === "loopback" && consent.modelId === "synthetic-model" &&
     consent.api === "openai-completions" && consent.baseUrl === "http://127.0.0.1:43117/v1",
@@ -67,10 +72,15 @@ async function drive(mind: MindHandle, dataDir: string, profileDigest: string) {
     importDocuments: (batch) => {
       check(approved && !imported, "import before approval or repeated import");
       imported = true;
+      phase = "import the approved documents";
       return mind.importDocuments(batch);
     },
-    startIngest: async (request) => observe(await mind.startIngest(request)),
+    startIngest: async (request) => {
+      phase = "start the approved run";
+      return observe(await mind.startIngest(request));
+    },
     ingestAnswer: async (answer) => {
+      phase = `answer request ${hashes.length} (${answer.reply.kind})`;
       const next = await mind.ingestAnswer(answer);
       return answer.reply.kind === "failed" ? next : observe(next);
     },
@@ -80,6 +90,7 @@ async function drive(mind: MindHandle, dataDir: string, profileDigest: string) {
     readSource: (id, version) => mind.readSource(id, version),
     profile: () => mind.profile(),
   };
+  phase = "start the pinned process";
   const host = await startOmpHost({ dataDir, consent, thinking: "off" });
   let closedDuringTurn = false;
   if (scenario === "interrupt") {
@@ -92,6 +103,7 @@ async function drive(mind: MindHandle, dataDir: string, profileDigest: string) {
     });
   }
   const runId = `october_${scenario}`;
+  phase = "prepare consent";
   const result = await driveRun({
     mind: observed, host, runId, plan: { kind: "fresh", documents, sourceNote: null },
     approve({ binding, sentence, documents: count }) {
@@ -106,7 +118,8 @@ async function drive(mind: MindHandle, dataDir: string, profileDigest: string) {
       return approved;
     },
   });
-  check(asked, "the driver did not ask for consent");
+  check(asked, `the driver did not ask for consent (${result.kind})`);
+  phase = `check ${result.kind} after ${hashes.length} role requests`;
   const runs = await mind.listIngestRuns();
   if (scenario === "decline") {
     const identities = await mind.sourceIdentities({
@@ -128,12 +141,15 @@ async function drive(mind: MindHandle, dataDir: string, profileDigest: string) {
       check(result.kind === "finished" && status.state === "completed" && status.settledDocuments === 3 &&
         status.documents.length === documents.length && input.documents.every((doc) =>
           status.documents.some((row) => row.path === doc.path &&
-            row.state === (doc.none ? "nothing_to_infer" : "settled"))), "unexpected October settlement");
+            row.state === (doc.none ? "nothing_to_infer" : "settled"))),
+        `unexpected October settlement (${result.kind}, ${status.state}, ${status.settledDocuments} settled, ${hashes.length} requests)`);
       check(items.memoryRecordIds.length === 4 && items.knowledgeEntryIds.length === 2 &&
         items.cognitionAppendSeqs.length === 1, "unexpected October contributions");
+      phase = "read the settled evidence";
       await verifyCitation(mind, items.knowledgeEntryIds);
     }
   }
+  phase = "record frame digests";
   await fs.writeFile(join(dataDir, `boundary-${scenario}.json`), JSON.stringify(hashes));
 }
 
@@ -147,8 +163,11 @@ async function run() {
     authorityRoot, tenant, principalId: "caller_viewer", journalDir: join(authorityRoot, "tenants", tenant),
   });
   try {
+    phase = "create the Mind";
     const { id } = await client.createMind({ displayName: input.profile.name });
+    phase = "save the October profile";
     const profile = await client.saveProfile(id, input.profile);
+    phase = "open the October Mind";
     const mind = await client.openMind(id);
     try {
       await drive(mind, dataDir, profile.profileDigest);
@@ -163,6 +182,6 @@ async function run() {
 run().then(
   () => Storage.setItem("batch", "verified"),
   (error) => Storage.setItem("batch", `October ${input.scenario}: ${
-    error instanceof BoundaryFailure ? error.message : "native operation failed"
+    error instanceof BoundaryFailure ? error.message : `native operation failed: ${phase}`
   }`),
 );

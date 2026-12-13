@@ -39,6 +39,7 @@ interface PromptWire {
 interface BoundaryWire {
   error?: string;
   refusal?: string;
+  closed?: boolean;
   frame?: string;
   control?: string[];
   prompts?: PromptWire[];
@@ -90,6 +91,10 @@ async function boundaryCase() {
   if (typeof boundary.error === "string" && boundary.error.length > 0) {
     throw new Error(boundary.error);
   }
+  if (omp.endsWith("/unconfigured/bin/omp")) {
+    expect(boundary.closed).toBe(true);
+    return;
+  }
   if (omp.endsWith("/wrong/bin/omp")) {
     expect(boundary.refusal).toBe("the session destination differs from the consent");
     return;
@@ -102,6 +107,7 @@ async function boundaryCase() {
   expect(frame.includes("@")).toBe(false);
   const parsedFrame = JSON.parse(frame);
   expect(parsedFrame.output_schema).toEqual({ type: "object" });
+  expect(parsedFrame.source).toBe("/help\n@sentinel.txt");
   const instructions = parsedFrame.instructions;
   if (typeof instructions !== "string") {
     throw new Error("the frame instructions are not a string");
@@ -149,7 +155,9 @@ async function boundaryCase() {
 }
 
 if (omp) {
-  test(omp.endsWith("/wrong/bin/omp") ? "refuse a mismatched destination" : name, boundaryCase, 450_000);
+  const title = omp.endsWith("/wrong/bin/omp") ? "refuse a mismatched destination"
+    : omp.endsWith("/unconfigured/bin/omp") ? "close without a configured provider" : name;
+  test(title, boundaryCase, 450_000);
 } else {
   test.skip(skipName, boundaryCase, 450_000);
 }
