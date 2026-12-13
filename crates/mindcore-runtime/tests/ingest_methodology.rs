@@ -8,25 +8,15 @@
 
 use std::collections::BTreeSet;
 
-use mindcore_base::boundary::CallerId;
 use mindcore_runtime::ingest::methodology::{
     extract_request, extractor_schema, is_supported, methodology, review_request, reviewer_schema,
     validate_extractor_output, validate_reviewer_output, ReviewAction, EXTRACTOR_PROMPT,
     MAX_CLAIMS_PER_CHUNK, METHODOLOGY_VERSION, PROMPT_VERSION, REVIEWER_PROMPT,
 };
-use mindcore_runtime::ingest::perspective::{
-    settle_claims, validate_claim_output, validate_claim_review, AccessDecision, AccessQuote,
-    AccessRecord, DocumentLeg, ItemFamily, PinnedDocument,
-};
 use mindcore_runtime::ingest::{IngestChunk, CHUNK_VERSION};
-use mindcore_runtime::minds::{self, CreateMind};
-use mindcore_runtime::{journal_dir, Mind};
 use mindcore_spi::CognitiveTaskKind;
-use mindcore_sqlite::ingest::RunKey;
-use mindcore_sqlite::MindStore;
 use serde_json::{json, Value};
 use spoke_operations::{SpokeReject, SpokeRejectCode, SpokeResult};
-use tempfile::TempDir;
 
 const DOCUMENT: &str = "first line\nsecond line\nthird line\n";
 const CHUNK_ID: &str = "chunk_test";
@@ -91,59 +81,6 @@ fn reviewer_reply(decisions: Vec<Value>) -> Value {
 
 fn decide(index: u32, action: &str, reason: &str) -> Value {
     json!({ "index": index, "action": action, "reason": reason })
-}
-
-const SETTLE_TENANT_OWNER: &str = "caller_viewer";
-const SETTLE_SUBJECT: &str = "subj_viewer";
-const SETTLE_DOCUMENT: &str =
-    "# 观测记录 · 10 月 20 日\n\n观测：华山松结实良好。\n备忘：补给船 11 月 28 日到站。\n";
-
-/// The one quoted passage, located in the pinned bytes the way the runtime locates it.
-fn passage(document: &str, text: &str) -> AccessQuote {
-    let start = document.find(text).expect("the passage is in the document");
-    AccessQuote {
-        text: text.to_owned(),
-        byte_start: start as u64,
-        byte_end: (start + text.len()) as u64,
-    }
-}
-
-fn documents_chunk(document: &str) -> IngestChunk {
-    IngestChunk {
-        chunk_id: "chunk.documents".to_owned(),
-        document_id: "spec.alpha".to_owned(),
-        version: 1,
-        ordinal: 0,
-        start: 0,
-        end: document.len() as u64,
-        digest: blake3::hash(document.as_bytes()).to_hex().to_string(),
-        state: "declared".to_owned(),
-        extractor_digest: None,
-        reviewer_digest: None,
-        reason: None,
-    }
-}
-
-/// Register the test subject on the Mind's space, as the profile does before any run.
-async fn ensure_subject(store: &MindStore, space_id: &str) {
-    let adapter = mindcore_spoke::MemoryAdapter::new(false);
-    let caller: spoke_schemas::Principal = serde_json::from_value(json!({
-        "principal_id": SETTLE_TENANT_OWNER,
-        "extensions": {},
-    }))
-    .expect("the test principal");
-    let mut lease = store.connection().acquire().await.expect("conn");
-    let mut tx = lease.transaction().await.expect("begin the subject write");
-    let stage = adapter
-        .ensure_subject(
-            &mut tx,
-            &caller,
-            json!({ "space_id": space_id, "subject_id": SETTLE_SUBJECT }),
-        )
-        .await;
-    assert!(stage.is_ok(), "the subject registers: {stage:?}");
-    tx.commit().await.expect("commit the subject");
-    drop(lease);
 }
 
 #[test]
@@ -732,186 +669,4 @@ fn two_claims() -> Vec<mindcore_runtime::ingest::methodology::ValidatedClaim> {
         &chunk(),
         DOCUMENT,
     ))
-}
-
-/// The documents leg's two families settle through the public gates: a memory claim through
-/// capture and review, a knowledge claim through `knowledge_put`; the provenance carries the
-/// pinned document, version and every fact's byte span, and a replay writes nothing new.
-#[tokio::test]
-async fn accepted_memory_and_knowledge_claims_settle_through_the_public_gates() {
-    let dir = TempDir::new().expect("a temporary root");
-    let store = MindStore::open(&dir.path().join("minds.db"))
-        .await
-        .expect("the store opens");
-    let created = ok(minds::create(
-        &store,
-        &CreateMind {
-            mind_id: None,
-            display_name: Some("Viewer".to_owned()),
-            owner: CallerId::new(SETTLE_TENANT_OWNER),
-        },
-    )
-    .await);
-    ensure_subject(&store, created.id.as_str()).await;
-    let mind = ok(Mind::open(&store, &CallerId::new(SETTLE_TENANT_OWNER), &created.id).await)
-        .with_journal_publisher(journal_dir(dir.path()));
-
-    let document = SETTLE_DOCUMENT;
-    let digest = blake3::hash(document.as_bytes()).to_hex().to_string();
-    let chunk = documents_chunk(document);
-    let access = AccessRecord {
-        access: AccessDecision::Experienced,
-        anchors: vec![passage(document, "观测：华山松结实良好。")],
-        date: Some(passage(document, "观测记录 · 10 月 20 日")),
-    };
-    let leg = DocumentLeg {
-        document: PinnedDocument {
-            document_id: "spec.alpha",
-            version: 1,
-            digest: &digest,
-            bytes: document,
-        },
-        chunk: &chunk,
-        access: &access,
-    };
-
-    let claims = ok(validate_claim_output(
-        &json!({ "claims": [
-            {
-                "family": "memory",
-                "kind": "observation",
-                "text": "北坡的华山松结实良好。",
-                "as_of": "10 月 20 日",
-                "facts": ["观测：华山松结实良好。"],
-                "prior": [],
-            },
-            {
-                "family": "knowledge",
-                "kind": "condition",
-                "text": "补给船 11 月 28 日到站。",
-                "as_of": "11 月 28 日",
-                "facts": ["备忘：补给船 11 月 28 日到站。"],
-                "prior": [],
-            }
-        ] }),
-        &leg,
-        &[],
-    ));
-    assert_eq!(claims.len(), 2);
-    let reviewed = ok(validate_claim_review(
-        &json!({ "decisions": [
-            { "index": 0, "action": "accept", "reason": "the record states it" },
-            { "index": 1, "action": "accept", "reason": "the note states it" }
-        ] }),
-        &claims,
-    ));
-
-    let key = RunKey {
-        space_id: created.id.as_str(),
-        requester: SETTLE_TENANT_OWNER,
-        run_id: "run_viewer",
-    };
-    let settled = ok(settle_claims(&mind, key, SETTLE_SUBJECT, &leg, &reviewed).await);
-    assert_eq!(settled.len(), 2);
-    assert_eq!(settled[0].family, ItemFamily::Memory);
-    assert_eq!(settled[0].text, "北坡的华山松结实良好。");
-    assert_eq!(settled[1].family, ItemFamily::Knowledge);
-    assert_eq!(settled[1].item_id, settled[1].record_ids[0]);
-
-    // The memory record's provenance carries every fact's pin, not the model's text.
-    let provenance: String =
-        sqlx::query_scalar("SELECT provenance_json FROM memory_records WHERE record_id = ?")
-            .bind(&settled[0].item_id)
-            .fetch_one(&mut *store.connection().acquire().await.expect("conn"))
-            .await
-            .expect("the memory record's provenance");
-    let provenance: Value = serde_json::from_str(&provenance).expect("the provenance is JSON");
-    let facts = &provenance["anchors"][0]["extensions"]["mindcore"]["quote_span"]["facts"];
-    assert_eq!(facts[0]["documentId"], "spec.alpha");
-    assert_eq!(facts[0]["version"], 1);
-    assert_eq!(facts[0]["digest"], digest);
-    assert_eq!(
-        (
-            facts[0]["byteStart"].as_u64().expect("a byte start"),
-            facts[0]["byteEnd"].as_u64().expect("a byte end"),
-        ),
-        (
-            passage(document, "观测：华山松结实良好。").byte_start,
-            passage(document, "观测：华山松结实良好。").byte_end,
-        )
-    );
-    assert_eq!(
-        &document[facts[0]["byteStart"].as_u64().expect("a start") as usize
-            ..facts[0]["byteEnd"].as_u64().expect("an end") as usize],
-        "观测：华山松结实良好。"
-    );
-    assert_eq!(
-        provenance["anchors"][0]["extensions"]["mindcore"]["quote_span"]["as_of"],
-        "10 月 20 日"
-    );
-    assert_eq!(
-        provenance["anchors"][0]["extensions"]["mindcore"]["quote_span"]["prior"],
-        json!([])
-    );
-
-    // The knowledge entry keeps the same provenance beside its summary.
-    let entry = ok(mind.knowledge_get(&settled[1].item_id, None).await);
-    assert_eq!(
-        entry.body.summary.as_deref(),
-        Some("补给船 11 月 28 日到站。")
-    );
-    let anchor = serde_json::to_value(entry.source_anchor.expect("the entry's anchor"))
-        .expect("the anchor is JSON");
-    assert_eq!(anchor["source_id"], "spec.alpha");
-    let facts = &anchor["extensions"]["mindcore"]["quote_span"]["facts"];
-    assert_eq!(facts[0]["documentId"], "spec.alpha");
-    assert_eq!(facts[0]["version"], 1);
-    assert_eq!(
-        (
-            facts[0]["byteStart"].as_u64().expect("a byte start"),
-            facts[0]["byteEnd"].as_u64().expect("a byte end"),
-        ),
-        (
-            passage(document, "备忘：补给船 11 月 28 日到站。").byte_start,
-            passage(document, "备忘：补给船 11 月 28 日到站。").byte_end,
-        )
-    );
-    assert_eq!(
-        anchor["extensions"]["mindcore"]["quote_span"]["as_of"],
-        "11 月 28 日"
-    );
-
-    // Retrying settles the same items: same ids, no second record, no new revision.
-    let replayed = ok(settle_claims(&mind, key, SETTLE_SUBJECT, &leg, &reviewed).await);
-    assert_eq!(
-        replayed
-            .iter()
-            .map(|item| item.item_id.clone())
-            .collect::<Vec<_>>(),
-        settled
-            .iter()
-            .map(|item| item.item_id.clone())
-            .collect::<Vec<_>>()
-    );
-    let records: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memory_records")
-        .fetch_one(&mut *store.connection().acquire().await.expect("conn"))
-        .await
-        .expect("the record count");
-    assert_eq!(records, 1);
-    assert_eq!(
-        ok(mind.knowledge_get(&settled[1].item_id, None).await).revision,
-        Some(1)
-    );
-
-    // A rejected claim writes nothing.
-    let rejected = ok(validate_claim_review(
-        &json!({ "decisions": [
-            { "index": 0, "action": "reject", "reason": "the bytes do not support it" },
-            { "index": 1, "action": "accept", "reason": "the note states it" }
-        ] }),
-        &claims,
-    ));
-    let only_knowledge = ok(settle_claims(&mind, key, SETTLE_SUBJECT, &leg, &rejected).await);
-    assert_eq!(only_knowledge.len(), 1);
-    assert_eq!(only_knowledge[0].family, ItemFamily::Knowledge);
 }

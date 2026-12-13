@@ -30,7 +30,7 @@ use spoke_schemas::data::knowledge_entry::{KnowledgeEntryBody, KnowledgeEntryCan
 use spoke_schemas::memory_candidates_review_request::Decision;
 use spoke_schemas::KnowledgeEntry;
 
-use super::methodology::{omitted_not_null, reviewer_schema, ReviewAction};
+use super::methodology::{match_reviewer, reviewer_schema, ReviewAction};
 use super::IngestChunk;
 use crate::mind::{Capture, Mind};
 
@@ -261,8 +261,8 @@ pub const DOCUMENTS_PROMPT: &str = "Extract the durable facts one source chunk s
      to read. Return one claims array. family is memory when the perspective learned, observed or \
      received the claim, and knowledge when it is a fact the perspective holds; kind names the \
      claim's sort in two or three words; text restates the claim in one self-contained sentence; \
-     as_of is the date the perspective learned or made it, copied byte for byte from chunk_text or \
-     from the receipt the document names. facts holds at least one quotation, copied byte for byte \
+     as_of is the date the perspective learned or made it, copied byte for byte from document.date_quote \
+     or from chunk_text. facts holds at least one quotation, copied byte for byte \
      from chunk_text and occurring exactly once there, and only what the claim states. prior lists \
      the ids of the cited_items the claim rests on, and no other id; it is an empty array when the \
      claim cites none. Never invent an id, a date or a quotation, and never return a member beyond \
@@ -271,13 +271,14 @@ pub const DOCUMENTS_PROMPT: &str = "Extract the durable facts one source chunk s
 /// The fixed skeleton of the documents leg's reviewer call. The reviewer decides the extractor's
 /// claims and never supplies a fact, a date or a citation of its own.
 pub const CLAIM_REVIEW_PROMPT: &str = "Review the claims one extracted source chunk yielded for \
-     this perspective. Read document, chunk_text and claims. Return exactly one decision for every \
-     claim index, zero through the last index, each index once. accept keeps the claim as \
-     extracted. reject refuses it: reason says why the chunk's bytes do not support it. revise \
-     replaces the claim's kind, its text, or both when the chunk supports a truer statement: text \
-     is the replacement and must be non-empty. accept and reject carry no replacement. Every \
-     decision carries a reason. The facts, the date and the prior citations belong to the \
-     extractor: never supply, widen, move or replace one.";
+     this perspective. Read document, chunk_text and claims. document.date_quote is the receipt's \
+     proven date quotation, or null when the receipt carries none. Return exactly one decision for \
+     every claim index, zero through the last index, each index once. accept keeps the claim as \
+     extracted. reject refuses it: reason says why the chunk's bytes or the receipt's date do not \
+     support it. revise replaces the claim's kind, its text, or both when the chunk supports a \
+     truer statement: text is the replacement and must be non-empty. accept and reject carry no \
+     replacement. Every decision carries a reason. The facts, the date and the prior citations \
+     belong to the extractor: never supply, widen, move or replace one.";
 
 /// What family a settled claim belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -320,46 +321,204 @@ pub struct DocumentLeg<'a> {
     pub access: &'a AccessRecord,
 }
 
-/// One item this Mind already settled, as the documents leg may cite it and render it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// One item this Mind already settled, as the documents leg may cite it.
+///
+/// Built only by [`AdmittedItem::admit`] from a settled item and the pinned documents that resolve
+/// its facts: the library cuts the passages from those bytes, so a host can never supply a passage
+/// or an offset. Which items are settled is the authorized driver's question; a validator over an
+/// in-memory slice is not an authority boundary.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AdmittedItem {
-    pub item_id: String,
-    pub family: ItemFamily,
-    pub text: String,
-    pub as_of: String,
-    /// The evidence the item settled under: each fact resolves to its pinned document version.
-    pub facts: Vec<EvidenceRef>,
-    /// The resolved passages of `facts`, in the same order, for the payload only.
-    #[serde(default)]
-    pub fact_texts: Vec<String>,
+    item_id: String,
+    family: ItemFamily,
+    text: String,
+    as_of: String,
+    facts: Vec<EvidenceRef>,
+    fact_texts: Vec<String>,
+}
+
+#[allow(dead_code)]
+impl AdmittedItem {
+    /// Build the admitted input for one settled item.
+    ///
+    /// Every fact must resolve inside a pin of the same document id and version whose digest still
+    /// matches, on a character boundary; its passage is cut from those bytes. An empty id, an
+    /// empty fact set, or a fact that does not resolve refuses before any payload is rendered.
+    pub(crate) fn admit(
+        item_id: &str,
+        family: ItemFamily,
+        text: &str,
+        as_of: &str,
+        facts: &[EvidenceRef],
+        pins: &[PinnedDocument<'_>],
+    ) -> SpokeResult<Self> {
+        if item_id.trim().is_empty() {
+            return SpokeResult::Reject(refused("an admitted item carries no id"));
+        }
+        if facts.is_empty() || facts.len() > MAX_FACTS_PER_CLAIM {
+            return SpokeResult::Reject(refused(format!(
+                "an admitted item carries {} facts, one to {MAX_FACTS_PER_CLAIM} is the bound",
+                facts.len()
+            )));
+        }
+        let mut fact_texts = Vec::with_capacity(facts.len());
+        for fact in facts {
+            let Some(pin) = pins
+                .iter()
+                .find(|pin| pin.document_id == fact.document_id && pin.version == fact.version)
+            else {
+                return SpokeResult::Reject(refused(
+                    "an admitted fact does not resolve to a pinned document version",
+                ));
+            };
+            if let SpokeResult::Reject(reject) = finish(pinned(pin.bytes, pin.digest)) {
+                return SpokeResult::Reject(reject);
+            }
+            if pin.digest != fact.digest {
+                return SpokeResult::Reject(refused(
+                    "an admitted fact does not name its pinned document digest",
+                ));
+            }
+            let (Ok(start), Ok(end)) = (
+                usize::try_from(fact.byte_start),
+                usize::try_from(fact.byte_end),
+            ) else {
+                return SpokeResult::Reject(refused(
+                    "an admitted fact span does not fit this machine",
+                ));
+            };
+            let Some(body) = pin.bytes.get(start..end) else {
+                return SpokeResult::Reject(refused(
+                    "an admitted fact span does not fall on the document's UTF-8 boundaries",
+                ));
+            };
+            if body.is_empty() {
+                return SpokeResult::Reject(refused("an admitted fact span is empty"));
+            }
+            fact_texts.push(body.to_owned());
+        }
+        SpokeResult::Ok(Self {
+            item_id: item_id.to_owned(),
+            family,
+            text: text.to_owned(),
+            as_of: as_of.to_owned(),
+            facts: facts.to_vec(),
+            fact_texts,
+        })
+    }
+
+    pub fn item_id(&self) -> &str {
+        &self.item_id
+    }
+
+    pub fn family(&self) -> ItemFamily {
+        self.family
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub fn as_of(&self) -> &str {
+        &self.as_of
+    }
+
+    pub fn facts(&self) -> &[EvidenceRef] {
+        &self.facts
+    }
+
+    pub fn fact_texts(&self) -> &[String] {
+        &self.fact_texts
+    }
 }
 
 /// One extractor claim whose facts, date and citations resolved against the pinned bytes.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Built only by [`validate_claim_output`]: its fields are private so no caller can fabricate a
+/// claim that skipped the receipt, fact or date checks and hand it to the reviewer or settlement.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ValidatedFactClaim {
+    index: u32,
+    family: ItemFamily,
+    kind: String,
+    text: String,
+    as_of: String,
+    as_of_span: AccessQuote,
+    facts: Vec<EvidenceRef>,
+    prior: Vec<String>,
+}
+
+impl ValidatedFactClaim {
     /// The claim's position in the reply: the index a reviewer decision names.
-    pub index: u32,
-    pub family: ItemFamily,
-    pub kind: String,
-    pub text: String,
+    pub fn index(&self) -> u32 {
+        self.index
+    }
+
+    pub fn family(&self) -> ItemFamily {
+        self.family
+    }
+
+    pub fn kind(&self) -> &str {
+        &self.kind
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
     /// The date quotation the extractor copied, byte for byte.
-    pub as_of: String,
+    pub fn as_of(&self) -> &str {
+        &self.as_of
+    }
+
     /// Where the runtime located that date: inside a fact span or the document's date span.
-    pub as_of_span: AccessQuote,
-    pub facts: Vec<EvidenceRef>,
-    pub prior: Vec<String>,
+    pub fn as_of_span(&self) -> &AccessQuote {
+        &self.as_of_span
+    }
+
+    pub fn facts(&self) -> &[EvidenceRef] {
+        &self.facts
+    }
+
+    pub fn prior(&self) -> &[String] {
+        &self.prior
+    }
 }
 
 /// One reviewed claim: the extractor's claim, unchanged, plus the decision's outcome.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Built only by [`validate_claim_review`], so every settled claim passed the same reviewer rules.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReviewedFactClaim {
-    pub claim: ValidatedFactClaim,
-    pub action: ReviewAction,
+    claim: ValidatedFactClaim,
+    action: ReviewAction,
+    kind: String,
+    text: String,
+    reason: String,
+}
+
+impl ReviewedFactClaim {
+    pub fn claim(&self) -> &ValidatedFactClaim {
+        &self.claim
+    }
+
+    pub fn action(&self) -> ReviewAction {
+        self.action
+    }
+
     /// The replacement kind for a revise; the extractor's kind otherwise.
-    pub kind: String,
+    pub fn kind(&self) -> &str {
+        &self.kind
+    }
+
     /// The replacement text for a revise; the extractor's text otherwise.
-    pub text: String,
-    pub reason: String,
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub fn reason(&self) -> &str {
+        &self.reason
+    }
 }
 
 /// One claim settlement committed: the record it wrote, and the evidence it carries.
@@ -445,12 +604,12 @@ pub fn documents_payload(
             .take(MAX_CITED_ITEMS)
             .map(|item| {
                 json!({
-                    "id": &item.item_id,
-                    "family": item.family,
-                    "text": &item.text,
-                    "as_of": &item.as_of,
+                    "id": item.item_id(),
+                    "family": item.family(),
+                    "text": item.text(),
+                    "as_of": item.as_of(),
                     "facts": item
-                        .fact_texts
+                        .fact_texts()
                         .iter()
                         .map(|text| clip(text, MAX_FACT_TEXT_BYTES))
                         .collect::<Vec<_>>(),
@@ -481,17 +640,17 @@ pub fn documents_review_payload(
             .iter()
             .map(|claim| {
                 json!({
-                    "index": claim.index,
-                    "family": claim.family,
-                    "kind": &claim.kind,
-                    "text": &claim.text,
-                    "as_of": &claim.as_of,
+                    "index": claim.index(),
+                    "family": claim.family(),
+                    "kind": claim.kind(),
+                    "text": claim.text(),
+                    "as_of": claim.as_of(),
                     "facts": claim
-                        .facts
+                        .facts()
                         .iter()
                         .map(|fact| fact_text(leg, fact))
                         .collect::<Vec<_>>(),
-                    "prior": &claim.prior,
+                    "prior": claim.prior(),
                 })
             })
             .collect::<Vec<_>>(),
@@ -532,8 +691,10 @@ pub fn validate_claim_review(
 /// The identity of a claim is derived from the run, the chunk and the claim's index, so a retried
 /// step replays the same capture, review and entry instead of writing a second copy. The provenance
 /// each record carries names the pinned document and version, every fact's byte span and digest,
-/// the date the claim settled under and the items it cited.
-pub async fn settle_claims(
+/// the date the claim settled under and the items it cited. Only the authorized driver, in this
+/// crate, can turn a validated claim into these writes; no host-facing entry point is exported.
+#[allow(dead_code)]
+pub(crate) async fn settle_claims(
     mind: &Mind,
     key: RunKey<'_>,
     subject: &str,
@@ -597,32 +758,8 @@ struct ClaimOutput {
     prior: Vec<String>,
 }
 
-/// The reply the documents leg's reviewer answers.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ClaimReviewOutput {
-    decisions: Vec<ClaimReviewDecision>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ClaimReviewDecision {
-    index: u32,
-    action: ReviewAction,
-    #[serde(default, deserialize_with = "omitted_not_null")]
-    kind: Option<String>,
-    #[serde(default, deserialize_with = "omitted_not_null")]
-    content: Option<ClaimText>,
-    reason: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ClaimText {
-    text: String,
-}
-
 /// The stable identity one claim settles under, derived from the run, the chunk and its index.
+#[allow(dead_code)]
 struct ClaimIdentity {
     item: String,
     capture: String,
@@ -682,7 +819,7 @@ fn validated_claims(
         )
         .map_err(|reject| refused(format!("claim {index}: {}", reject.message)))?;
         for id in &claim.prior {
-            if !admitted.iter().any(|item| &item.item_id == id) {
+            if !admitted.iter().any(|item| item.item_id() == id) {
                 return Err(refused(format!(
                     "claim {index} cites {id}, which this Mind has not settled"
                 )));
@@ -706,86 +843,24 @@ fn reviewed_claims(
     value: &Value,
     claims: &[ValidatedFactClaim],
 ) -> Result<Vec<ReviewedFactClaim>, SpokeReject> {
-    let ClaimReviewOutput { decisions } = decode_role(value, "reviewer")?;
-    if decisions.len() != claims.len() {
-        return Err(refused(format!(
-            "the reviewer returned {} decisions for {} claims",
-            decisions.len(),
-            claims.len()
-        )));
-    }
-    let mut decided: Vec<Option<ReviewedFactClaim>> = vec![None; claims.len()];
-    for decision in decisions {
-        let Some(slot) = decided.get_mut(decision.index as usize) else {
-            return Err(refused(format!(
-                "the reviewer decided claim {} which this chunk did not yield",
-                decision.index
-            )));
-        };
-        if slot.is_some() {
-            return Err(refused(format!(
-                "the reviewer decided claim {} more than once",
-                decision.index
-            )));
-        }
-        if decision.reason.trim().is_empty() {
-            return Err(refused(format!(
-                "decision {} carries no reason",
-                decision.index
-            )));
-        }
-        let claim = &claims[decision.index as usize];
-        let (kind, text) = match decision.action {
-            ReviewAction::Accept | ReviewAction::Reject => {
-                if decision.kind.is_some() || decision.content.is_some() {
-                    return Err(refused(format!(
-                        "decision {} replaces a claim it does not revise",
-                        decision.index
-                    )));
-                }
-                (claim.kind.clone(), claim.text.clone())
-            }
-            ReviewAction::Revise => {
-                let Some(content) = decision.content else {
-                    return Err(refused(format!(
-                        "the revise of claim {} carries no replacement text",
-                        decision.index
-                    )));
-                };
-                if content.text.trim().is_empty() {
-                    return Err(refused(format!(
-                        "the revise of claim {} carries empty replacement text",
-                        decision.index
-                    )));
-                }
-                let kind = decision.kind.unwrap_or_else(|| claim.kind.clone());
-                if kind.trim().is_empty() {
-                    return Err(refused(format!(
-                        "the revise of claim {} carries no kind",
-                        decision.index
-                    )));
-                }
-                (kind, content.text)
-            }
-        };
-        *slot = Some(ReviewedFactClaim {
-            claim: claim.clone(),
-            action: decision.action,
-            kind,
-            text,
-            reason: decision.reason,
-        });
-    }
-    let mut reviewed = Vec::with_capacity(claims.len());
-    for (position, slot) in decided.into_iter().enumerate() {
-        let Some(claim) = slot else {
-            return Err(refused(format!(
-                "the reviewer decided no claim at index {position}"
-            )));
-        };
-        reviewed.push(claim);
-    }
-    Ok(reviewed)
+    let outcomes = match_reviewer(
+        value,
+        claims.len(),
+        |index| claims[index].kind(),
+        |index| claims[index].text(),
+    )?;
+    Ok(claims
+        .iter()
+        .cloned()
+        .zip(outcomes)
+        .map(|(claim, outcome)| ReviewedFactClaim {
+            claim,
+            action: outcome.action,
+            kind: outcome.kind,
+            text: outcome.text,
+            reason: outcome.reason,
+        })
+        .collect())
 }
 
 /// Prove the pinned bytes, the document identity and the chunk digest all name one another.
@@ -832,13 +907,13 @@ fn fact_ref(
     if quote.is_empty() {
         return Err(refused(format!("claim {index} carries an empty fact")));
     }
-    let mut occurrences = chunk_text.match_indices(quote);
-    let Some((relative, _)) = occurrences.next() else {
+    let found = occurrences(chunk_text, quote);
+    let Some(&relative) = found.first() else {
         return Err(refused(format!(
             "claim {index}'s fact does not occur in the chunk"
         )));
     };
-    if occurrences.next().is_some() {
+    if found.len() > 1 {
         return Err(refused(format!(
             "claim {index}'s fact occurs more than once in the chunk"
         )));
@@ -855,8 +930,8 @@ fn fact_ref(
 
 /// Locate `as_of` inside one of the claim's fact spans or the document's date span.
 ///
-/// An occurrence that is only the tail of a longer number never counts, so `1 月` cannot settle a
-/// date the document wrote as `11 月`.
+/// An occurrence that is only part of a longer number never counts, at either edge: `1 月` cannot
+/// settle a date the document wrote as `11 月`, and `10 月 2` cannot settle `10 月 22 日`.
 fn date_span(
     facts: &[EvidenceRef],
     document_date: Option<&AccessQuote>,
@@ -866,22 +941,14 @@ fn date_span(
     if as_of.trim().is_empty() {
         return Err(refused("the claim carries no as_of date"));
     }
-    let starts_with_digit = as_of
-        .as_bytes()
-        .first()
-        .is_some_and(|byte| byte.is_ascii_digit());
     let mut seen = false;
-    let mut non_tail_seen = false;
-    for (start, _) in document.match_indices(as_of) {
+    let mut non_edge_seen = false;
+    for start in occurrences(document, as_of) {
         seen = true;
-        let preceded_by_digit = document[..start]
-            .chars()
-            .next_back()
-            .is_some_and(|previous| previous.is_ascii_digit());
-        if starts_with_digit && preceded_by_digit {
+        if numeric_edge(document, start, as_of) {
             continue;
         }
-        non_tail_seen = true;
+        non_edge_seen = true;
         let end = start + as_of.len();
         let inside_fact = facts
             .iter()
@@ -899,8 +966,8 @@ fn date_span(
     if !seen {
         return Err(refused("the as_of date does not occur in the document"));
     }
-    if !non_tail_seen {
-        return Err(refused("the as_of date begins inside a longer number"));
+    if !non_edge_seen {
+        return Err(refused("the as_of date is part of a longer number"));
     }
     Err(refused(
         "the as_of date is not written inside a fact span or the document's date span",
@@ -920,6 +987,7 @@ fn document_value(path: Option<&str>, leg: &DocumentLeg<'_>) -> Value {
             .iter()
             .map(|anchor| anchor.text.as_str())
             .collect::<Vec<_>>(),
+        "date_quote": leg.access.date.as_ref().map(|date| date.text.as_str()),
     })
 }
 
@@ -960,6 +1028,7 @@ fn clip(text: &str, limit: usize) -> &str {
     &text[..end]
 }
 
+#[allow(dead_code)]
 fn claim_identity(
     key: RunKey<'_>,
     chunk: &IngestChunk,
@@ -986,9 +1055,12 @@ fn claim_identity(
 
 /// The provenance one settled claim writes: the first fact names the record's one anchor and the
 /// whole reference set rides beside it, so a later run resolves every fact and every citation.
-fn claim_provenance(claim: &ReviewedFactClaim) -> Value {
-    let first = &claim.claim.facts[0];
-    json!({
+#[allow(dead_code)]
+fn claim_provenance(claim: &ReviewedFactClaim) -> Result<Value, SpokeReject> {
+    let Some(first) = claim.claim.facts.first() else {
+        return Err(internal_reject("a settled claim carries no fact"));
+    };
+    Ok(json!({
         "source_id": &first.document_id,
         "quote_span": {
             "byte_start": first.byte_start,
@@ -997,16 +1069,17 @@ fn claim_provenance(claim: &ReviewedFactClaim) -> Value {
             "facts": &claim.claim.facts,
             "prior": &claim.claim.prior,
         },
-    })
+    }))
 }
 
+#[allow(dead_code)]
 async fn settle_memory(
     mind: &Mind,
     subject: &str,
     identity: &ClaimIdentity,
     claim: &ReviewedFactClaim,
 ) -> Result<Vec<String>, SpokeReject> {
-    let provenance = claim_provenance(claim);
+    let provenance = claim_provenance(claim)?;
     let extensions = json!({ "mindcore": provenance });
     let content = json!({ "text": &claim.text });
     let capture = Capture {
@@ -1046,6 +1119,7 @@ async fn settle_memory(
         .unwrap_or_default())
 }
 
+#[allow(dead_code)]
 async fn settle_knowledge(
     mind: &Mind,
     identity: &ClaimIdentity,
@@ -1056,7 +1130,7 @@ async fn settle_knowledge(
         .facts
         .first()
         .ok_or_else(|| internal_reject("a validated claim carries no fact"))?;
-    let provenance = claim_provenance(claim);
+    let provenance = claim_provenance(claim)?;
     let canonical = KnowledgeEntryCanonicalName::try_from(claim.kind.clone())
         .map_err(|_| refused("the knowledge kind is not a canonical name"))?;
     let entry = KnowledgeEntry {
@@ -1274,18 +1348,56 @@ fn pinned(document: &str, digest: &str) -> Result<(), SpokeReject> {
     Ok(())
 }
 
-/// Resolve one exact quotation to its only occurrence in the document.
+/// Every byte offset `needle` occurs at, including overlapping occurrences.
+///
+/// `str::match_indices` yields disjoint matches only, so `白白` inside `白白白` would look like one
+/// occurrence. The byte windows count it twice; a valid UTF-8 needle can only match on a
+/// character boundary because its first byte is never a continuation byte.
+fn occurrences(haystack: &str, needle: &str) -> Vec<usize> {
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .enumerate()
+        .filter_map(|(offset, window)| (window == needle.as_bytes()).then_some(offset))
+        .collect()
+}
+
+/// Whether an occurrence at `start` is only part of a longer number, at either edge.
+fn numeric_edge(document: &str, start: usize, quote: &str) -> bool {
+    let end = start + quote.len();
+    let starts_with_digit = quote
+        .as_bytes()
+        .first()
+        .is_some_and(|byte| byte.is_ascii_digit());
+    let ends_with_digit = quote
+        .as_bytes()
+        .last()
+        .is_some_and(|byte| byte.is_ascii_digit());
+    let preceded_by_digit = document[..start]
+        .chars()
+        .next_back()
+        .is_some_and(|previous| previous.is_ascii_digit());
+    let followed_by_digit = document[end..]
+        .chars()
+        .next()
+        .is_some_and(|next| next.is_ascii_digit());
+    (starts_with_digit && preceded_by_digit) || (ends_with_digit && followed_by_digit)
+}
+
 fn locate(document: &str, quote: &str, what: &str) -> Result<AccessQuote, SpokeReject> {
     if quote.is_empty() {
         return Err(refused(format!("the access {what} is empty")));
     }
-    let mut occurrences = document.match_indices(quote);
-    let Some((start, _)) = occurrences.next() else {
+    let found = occurrences(document, quote);
+    let Some(&start) = found.first() else {
         return Err(refused(format!(
             "the access {what} does not occur in the document"
         )));
     };
-    if occurrences.next().is_some() {
+    if found.len() > 1 {
         return Err(refused(format!(
             "the access {what} occurs more than once in the document"
         )));
@@ -1297,21 +1409,11 @@ fn locate(document: &str, quote: &str, what: &str) -> Result<AccessQuote, SpokeR
     })
 }
 
-/// Resolve the date quotation, refusing one that is only the tail of a longer number.
+/// Resolve the date quotation, refusing one that is only part of a longer number.
 fn locate_date(document: &str, quote: &str) -> Result<AccessQuote, SpokeReject> {
     let found = locate(document, quote, "date quote")?;
-    let starts_with_digit = quote
-        .as_bytes()
-        .first()
-        .is_some_and(|byte| byte.is_ascii_digit());
-    let preceded_by_digit = document[..found.byte_start as usize]
-        .chars()
-        .next_back()
-        .is_some_and(|previous| previous.is_ascii_digit());
-    if starts_with_digit && preceded_by_digit {
-        return Err(refused(
-            "the access date quote begins inside a longer number",
-        ));
+    if numeric_edge(document, found.byte_start as usize, quote) {
+        return Err(refused("the access date quote is part of a longer number"));
     }
     Ok(found)
 }
@@ -1391,5 +1493,445 @@ fn finish<T>(outcome: Result<T, SpokeReject>) -> SpokeResult<T> {
     match outcome {
         Ok(value) => SpokeResult::Ok(value),
         Err(reject) => SpokeResult::Reject(reject),
+    }
+}
+
+/// Documents-leg tests that need the internal admitted-evidence and settlement seams: a validator
+/// over an in-memory slice is not an authority boundary, so those entry points stay crate-private
+/// and their tests live here rather than in the public integration suite.
+#[cfg(test)]
+mod documents_tests {
+    use super::*;
+    use crate::minds::{self, CreateMind};
+    use mindcore_base::boundary::CallerId;
+    use mindcore_sqlite::MindStore;
+    use tempfile::TempDir;
+
+    const DOCUMENT: &str =
+        "# 观测记录 · 10 月 20 日\n\n观测：华山松结实良好。\n备忘：补给船 11 月 28 日到站。\n";
+    const OWNER: &str = "caller_documents";
+    const SUBJECT: &str = "subj_documents";
+
+    fn passage(document: &str, text: &str) -> AccessQuote {
+        let start = document.find(text).expect("the passage is in the document");
+        AccessQuote {
+            text: text.to_owned(),
+            byte_start: start as u64,
+            byte_end: (start + text.len()) as u64,
+        }
+    }
+
+    fn whole_chunk(document: &str) -> IngestChunk {
+        IngestChunk {
+            chunk_id: "chunk.documents".to_owned(),
+            document_id: "spec.alpha".to_owned(),
+            version: 1,
+            ordinal: 0,
+            start: 0,
+            end: document.len() as u64,
+            digest: blake3::hash(document.as_bytes()).to_hex().to_string(),
+            state: "declared".to_owned(),
+            extractor_digest: None,
+            reviewer_digest: None,
+            reason: None,
+        }
+    }
+
+    fn access(document: &str) -> AccessRecord {
+        AccessRecord {
+            access: AccessDecision::Experienced,
+            anchors: vec![passage(document, "观测：华山松结实良好。")],
+            date: Some(passage(document, "观测记录 · 10 月 20 日")),
+        }
+    }
+
+    fn fact(document: &str, text: &str) -> EvidenceRef {
+        let quote = passage(document, text);
+        EvidenceRef {
+            document_id: "spec.alpha".to_owned(),
+            version: 1,
+            byte_start: quote.byte_start,
+            byte_end: quote.byte_end,
+            digest: blake3::hash(document.as_bytes()).to_hex().to_string(),
+        }
+    }
+
+    fn document_leg<'a>(
+        document: &'a str,
+        digest: &'a str,
+        chunk: &'a IngestChunk,
+        access: &'a AccessRecord,
+    ) -> DocumentLeg<'a> {
+        DocumentLeg {
+            document: pin(document, digest),
+            chunk,
+            access,
+        }
+    }
+
+    fn pin<'a>(document: &'a str, digest: &'a str) -> PinnedDocument<'a> {
+        PinnedDocument {
+            document_id: "spec.alpha",
+            version: 1,
+            digest,
+            bytes: document,
+        }
+    }
+
+    async fn mind() -> (TempDir, MindStore, Mind) {
+        let dir = TempDir::new().expect("a temporary root");
+        let store = MindStore::open(&dir.path().join("minds.db"))
+            .await
+            .expect("the store opens");
+        let created = match minds::create(
+            &store,
+            &CreateMind {
+                mind_id: None,
+                display_name: Some("Documents".to_owned()),
+                owner: CallerId::new(OWNER),
+            },
+        )
+        .await
+        {
+            SpokeResult::Ok(created) => created,
+            SpokeResult::Reject(reject) => panic!("the Mind is created: {reject:?}"),
+        };
+        let adapter = mindcore_spoke::MemoryAdapter::new(false);
+        let caller: spoke_schemas::Principal = serde_json::from_value(json!({
+            "principal_id": OWNER,
+            "extensions": {},
+        }))
+        .expect("the test principal");
+        let mut lease = store.connection().acquire().await.expect("conn");
+        let mut tx = lease.transaction().await.expect("begin the subject write");
+        let staged = adapter
+            .ensure_subject(
+                &mut tx,
+                &caller,
+                json!({ "space_id": created.id.as_str(), "subject_id": SUBJECT }),
+            )
+            .await;
+        assert!(staged.is_ok(), "the subject registers: {staged:?}");
+        tx.commit().await.expect("commit the subject");
+        drop(lease);
+        let mind = match Mind::open(&store, &CallerId::new(OWNER), &created.id).await {
+            SpokeResult::Ok(mind) => mind,
+            SpokeResult::Reject(reject) => panic!("the Mind opens: {reject:?}"),
+        }
+        .with_journal_publisher(crate::journal_dir(dir.path()));
+        (dir, store, mind)
+    }
+
+    fn accepted(claims: &[ValidatedFactClaim]) -> Vec<ReviewedFactClaim> {
+        let decisions: Vec<Value> = (0..claims.len())
+            .map(|index| json!({ "index": index, "action": "accept", "reason": "the bytes support it" }))
+            .collect();
+        match validate_claim_review(&json!({ "decisions": decisions }), claims) {
+            SpokeResult::Ok(reviewed) => reviewed,
+            SpokeResult::Reject(reject) => panic!("the review validates: {reject:?}"),
+        }
+    }
+
+    #[test]
+    fn admitted_evidence_is_cut_from_the_pins_and_an_unsettled_prior_is_refused() {
+        let document = DOCUMENT;
+        let digest = blake3::hash(document.as_bytes()).to_hex().to_string();
+        let chunk = whole_chunk(document);
+        let access = access(document);
+        let leg = document_leg(document, &digest, &chunk, &access);
+        let pins = [pin(document, &digest)];
+        let facts = [fact(document, "备忘：补给船 11 月 28 日到站。")];
+
+        let admitted = match AdmittedItem::admit(
+            "ke_cited",
+            ItemFamily::Knowledge,
+            "补给船 11 月 28 日到站。",
+            "11 月 28 日",
+            &facts,
+            &pins,
+        ) {
+            SpokeResult::Ok(admitted) => admitted,
+            SpokeResult::Reject(reject) => panic!("the admitted item builds: {reject:?}"),
+        };
+        assert_eq!(
+            admitted.fact_texts(),
+            ["备忘：补给船 11 月 28 日到站。".to_owned()]
+        );
+        assert_eq!(admitted.facts()[0].document_id, "spec.alpha");
+        assert_eq!(admitted.facts()[0].version, 1);
+
+        // A claim citing the admitted item keeps its references untouched.
+        let reply = json!({ "claims": [{
+            "family": "memory",
+            "kind": "observation",
+            "text": "补给船在封冻前到站。",
+            "as_of": "10 月 20 日",
+            "facts": ["观测：华山松结实良好。"],
+            "prior": ["ke_cited"],
+        }] });
+        let claims = match validate_claim_output(&reply, &leg, std::slice::from_ref(&admitted)) {
+            SpokeResult::Ok(claims) => claims,
+            SpokeResult::Reject(reject) => panic!("the claim validates: {reject:?}"),
+        };
+        assert_eq!(claims[0].prior(), ["ke_cited"]);
+
+        // An id this Mind has not settled (pending and foreign alike) is refused.
+        let unsettled = json!({ "claims": [{
+            "family": "memory",
+            "kind": "observation",
+            "text": "一条声称",
+            "as_of": "10 月 20 日",
+            "facts": ["观测：华山松结实良好。"],
+            "prior": ["ke_pending"],
+        }] });
+        let reject = match validate_claim_output(&unsettled, &leg, &[]) {
+            SpokeResult::Reject(reject) => reject,
+            SpokeResult::Ok(_) => panic!("an unsettled prior is refused"),
+        };
+        assert!(
+            reject.message.contains("has not settled"),
+            "{}",
+            reject.message
+        );
+
+        // A fact that does not resolve in the pin refuses before any passage is rendered.
+        let mut wrong = facts[0].clone();
+        wrong.digest = "0".repeat(64);
+        assert!(matches!(
+            AdmittedItem::admit(
+                "ke_bad",
+                ItemFamily::Knowledge,
+                "x",
+                "11 月 28 日",
+                &[wrong],
+                &pins,
+            ),
+            SpokeResult::Reject(_)
+        ));
+        let mut outside = facts[0].clone();
+        outside.byte_end = document.len() as u64 + 1;
+        assert!(matches!(
+            AdmittedItem::admit(
+                "ke_outside",
+                ItemFamily::Knowledge,
+                "x",
+                "11 月 28 日",
+                &[outside],
+                &pins,
+            ),
+            SpokeResult::Reject(_)
+        ));
+    }
+
+    #[test]
+    fn the_payload_renders_the_date_quote_and_bounds_the_cited_items() {
+        let document = DOCUMENT;
+        let digest = blake3::hash(document.as_bytes()).to_hex().to_string();
+        let chunk = whole_chunk(document);
+        let access = access(document);
+        let leg = document_leg(document, &digest, &chunk, &access);
+        let pins = [pin(document, &digest)];
+        let facts = [fact(document, "备忘：补给船 11 月 28 日到站。")];
+        let cited: Vec<AdmittedItem> = (0..MAX_CITED_ITEMS + 1)
+            .map(|index| {
+                match AdmittedItem::admit(
+                    &format!("ke_{index}"),
+                    ItemFamily::Memory,
+                    "补给船 11 月 28 日到站。",
+                    "11 月 28 日",
+                    &facts,
+                    &pins,
+                ) {
+                    SpokeResult::Ok(admitted) => admitted,
+                    SpokeResult::Reject(reject) => panic!("the admitted item builds: {reject:?}"),
+                }
+            })
+            .collect();
+        let perspective = Perspective {
+            name: "白湖科考站".to_owned(),
+            tags: Vec::new(),
+            description: None,
+            aliases: Vec::new(),
+        };
+        let payload: Value =
+            serde_json::from_str(&documents_payload(&perspective, None, None, &leg, &cited))
+                .expect("the payload is JSON");
+        assert_eq!(payload["document"]["date_quote"], "观测记录 · 10 月 20 日");
+        assert_eq!(
+            payload["cited_items"]
+                .as_array()
+                .expect("cited items")
+                .len(),
+            MAX_CITED_ITEMS
+        );
+        assert_eq!(
+            payload["cited_items"][0]["facts"],
+            json!(["备忘：补给船 11 月 28 日到站。"])
+        );
+
+        // A receipt without a date renders null, and a fact passage over 240 bytes clips on a
+        // character boundary.
+        let without_date = AccessRecord {
+            access: AccessDecision::Experienced,
+            anchors: access.anchors.clone(),
+            date: None,
+        };
+        let leg = document_leg(document, &digest, &chunk, &without_date);
+        let payload: Value =
+            serde_json::from_str(&documents_payload(&perspective, None, None, &leg, &[]))
+                .expect("the payload is JSON");
+        assert!(payload["document"]["date_quote"].is_null());
+
+        let long = format!("# 记录 · 10 月 20 日\n\n{}", "长".repeat(100));
+        let long_digest = blake3::hash(long.as_bytes()).to_hex().to_string();
+        let long_chunk = whole_chunk(&long);
+        let long_access = AccessRecord {
+            access: AccessDecision::Experienced,
+            anchors: vec![passage(&long, "长")],
+            date: Some(passage(&long, "记录 · 10 月 20 日")),
+        };
+        let long_pins = [pin(&long, &long_digest)];
+        let long_facts = [fact(&long, &"长".repeat(100))];
+        let admitted = match AdmittedItem::admit(
+            "ke_long",
+            ItemFamily::Memory,
+            "一条长记录",
+            "10 月 20 日",
+            &long_facts,
+            &long_pins,
+        ) {
+            SpokeResult::Ok(admitted) => admitted,
+            SpokeResult::Reject(reject) => panic!("the admitted item builds: {reject:?}"),
+        };
+        let leg = document_leg(&long, &long_digest, &long_chunk, &long_access);
+        let payload: Value = serde_json::from_str(&documents_payload(
+            &perspective,
+            None,
+            None,
+            &leg,
+            std::slice::from_ref(&admitted),
+        ))
+        .expect("the payload is JSON");
+        let text = payload["cited_items"][0]["facts"][0]
+            .as_str()
+            .expect("a fact text");
+        assert!(text.len() <= MAX_FACT_TEXT_BYTES, "{}", text.len());
+        assert!(text.is_char_boundary(text.len()));
+        assert!("长".repeat(100).starts_with(text));
+    }
+
+    #[tokio::test]
+    async fn settlement_writes_both_families_and_replays() {
+        let (_dir, store, mind) = mind().await;
+        let document = DOCUMENT;
+        let digest = blake3::hash(document.as_bytes()).to_hex().to_string();
+        let chunk = whole_chunk(document);
+        let access = access(document);
+        let leg = document_leg(document, &digest, &chunk, &access);
+        let claims = match validate_claim_output(
+            &json!({ "claims": [
+                {
+                    "family": "memory",
+                    "kind": "observation",
+                    "text": "北坡的华山松结实良好。",
+                    "as_of": "10 月 20 日",
+                    "facts": ["观测：华山松结实良好。"],
+                    "prior": [],
+                },
+                {
+                    "family": "knowledge",
+                    "kind": "condition",
+                    "text": "补给船 11 月 28 日到站。",
+                    "as_of": "11 月 28 日",
+                    "facts": ["备忘：补给船 11 月 28 日到站。"],
+                    "prior": [],
+                }
+            ] }),
+            &leg,
+            &[],
+        ) {
+            SpokeResult::Ok(claims) => claims,
+            SpokeResult::Reject(reject) => panic!("the claims validate: {reject:?}"),
+        };
+        let reviewed = accepted(&claims);
+        let key = RunKey {
+            space_id: mind.row().id.as_str(),
+            requester: OWNER,
+            run_id: "run_documents",
+        };
+        let settled = match settle_claims(&mind, key, SUBJECT, &leg, &reviewed).await {
+            SpokeResult::Ok(settled) => settled,
+            SpokeResult::Reject(reject) => panic!("the claims settle: {reject:?}"),
+        };
+        assert_eq!(settled.len(), 2);
+        assert_eq!(settled[0].family, ItemFamily::Memory);
+        assert_eq!(settled[1].family, ItemFamily::Knowledge);
+
+        let provenance: String =
+            sqlx::query_scalar("SELECT provenance_json FROM memory_records WHERE record_id = ?")
+                .bind(&settled[0].item_id)
+                .fetch_one(&mut *store.connection().acquire().await.expect("conn"))
+                .await
+                .expect("the memory record's provenance");
+        let provenance: Value = serde_json::from_str(&provenance).expect("the provenance is JSON");
+        let span = &provenance["anchors"][0]["extensions"]["mindcore"]["quote_span"];
+        assert_eq!(span["facts"][0]["documentId"], "spec.alpha");
+        assert_eq!(span["facts"][0]["version"], 1);
+        assert_eq!(span["as_of"], "10 月 20 日");
+        let (start, end) = (
+            span["facts"][0]["byteStart"].as_u64().expect("a start"),
+            span["facts"][0]["byteEnd"].as_u64().expect("an end"),
+        );
+        assert_eq!(
+            (start as usize, end as usize),
+            (
+                passage(document, "观测：华山松结实良好。").byte_start as usize,
+                passage(document, "观测：华山松结实良好。").byte_end as usize,
+            )
+        );
+
+        let entry = match mind.knowledge_get(&settled[1].item_id, None).await {
+            SpokeResult::Ok(entry) => entry,
+            SpokeResult::Reject(reject) => panic!("the entry reads: {reject:?}"),
+        };
+        assert_eq!(
+            entry.body.summary.as_deref(),
+            Some("补给船 11 月 28 日到站。")
+        );
+        let anchor = serde_json::to_value(entry.source_anchor.expect("the entry's anchor"))
+            .expect("the anchor is JSON");
+        assert_eq!(anchor["source_id"], "spec.alpha");
+        assert_eq!(
+            anchor["extensions"]["mindcore"]["quote_span"]["as_of"],
+            "11 月 28 日"
+        );
+
+        // A replay writes nothing new.
+        let replayed = match settle_claims(&mind, key, SUBJECT, &leg, &reviewed).await {
+            SpokeResult::Ok(replayed) => replayed,
+            SpokeResult::Reject(reject) => panic!("the replay settles: {reject:?}"),
+        };
+        assert_eq!(
+            replayed
+                .iter()
+                .map(|item| item.item_id.clone())
+                .collect::<Vec<_>>(),
+            settled
+                .iter()
+                .map(|item| item.item_id.clone())
+                .collect::<Vec<_>>()
+        );
+        let records: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memory_records")
+            .fetch_one(&mut *store.connection().acquire().await.expect("conn"))
+            .await
+            .expect("the record count");
+        assert_eq!(records, 1);
+        assert_eq!(
+            match mind.knowledge_get(&settled[1].item_id, None).await {
+                SpokeResult::Ok(entry) => entry.revision,
+                SpokeResult::Reject(reject) => panic!("the entry reads: {reject:?}"),
+            },
+            Some(1)
+        );
     }
 }
