@@ -8,7 +8,10 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use mindcore_sqlite::ingest::{self, AccessCheckpoint, IngestChunk, RunKey, StartOutcome};
+use mindcore_sqlite::ingest::{
+    self, AccessCheckpoint, IngestChunk, RunKey, SourcePin, StartOutcome,
+    PERSPECTIVE_METHODOLOGY_VERSION, STATE_COMMITTED, STATE_COMPLETED, STATE_FAILED, STATE_PARTIAL,
+};
 use mindcore_sqlite::MindStore;
 use serde_json::json;
 use spoke_operations::{SpokeReject, SpokeRejectCode, SpokeResult};
@@ -19,6 +22,16 @@ const REQUESTER: &str = "p_journal";
 const STATE_DECLARED: &str = "declared";
 
 static STATEMENTS: AtomicUsize = AtomicUsize::new(0);
+
+/// Installs the process-wide counter once, whichever statement-counting test runs first. A failed
+/// install is not swallowed as evidence: every assertion over the counter also requires a nonzero
+/// delta, so a counter that observed nothing fails the check it is meant to guard.
+fn install_counter() {
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        let _ = tracing::subscriber::set_global_default(StatementCounter);
+    });
+}
 
 /// The statement counter is process-wide, so the tests in this binary take turns: one test's writes
 /// must never land in another test's window.
@@ -386,7 +399,7 @@ async fn judgment_batches_are_ordered_pinned_and_refuse_a_second_answer() {
 #[tokio::test]
 async fn a_many_chunk_run_writes_in_bounded_statements_and_replays_read_only() {
     let _serial = serial().await;
-    tracing::subscriber::set_global_default(StatementCounter).expect("install statement counter");
+    install_counter();
     let dir = TempDir::new().expect("temporary directory");
     let path = dir.path().join("authority.sqlite3");
     let store = MindStore::open(&path).await.expect("open store");
@@ -1218,5 +1231,346 @@ async fn the_store_owner_settles_an_abandoned_perspective_run_offline() {
         .expect("the abandoned run stays listed");
     assert_eq!(old.state, "failed");
     assert_eq!(old.total_documents, 2);
+    store.close().await;
+}
+
+/// One chunk of one pinned document in the journal's declared state.
+fn chunk_of(document_id: &str, version: u64, ordinal: u32) -> IngestChunk {
+    let start = u64::from(ordinal) * 10;
+    IngestChunk {
+        chunk_id: format!("{document_id}.{version}.{ordinal}"),
+        document_id: document_id.to_owned(),
+        version,
+        ordinal,
+        start,
+        end: start + 10,
+        digest: "a".repeat(64),
+        state: STATE_DECLARED.to_owned(),
+        extractor_digest: None,
+        reviewer_digest: None,
+        reason: None,
+    }
+}
+
+/// One perspective manifest that pins the named source versions.
+fn perspective_manifest(sources: &[(&str, u64, &str)]) -> serde_json::Value {
+    json!({
+        "methodology_version": PERSPECTIVE_METHODOLOGY_VERSION,
+        "sources": sources
+            .iter()
+            .map(|(document_id, version, digest)| json!({
+                "document_id": document_id,
+                "version": version,
+                "digest": digest,
+            }))
+            .collect::<Vec<_>>(),
+    })
+}
+
+async fn start_perspective(
+    connection: &mindcore_sqlite::ConnectionHandle,
+    run_id: &str,
+    sources: &[(&str, u64, &str)],
+    chunks: Vec<IngestChunk>,
+) -> Vec<IngestChunk> {
+    match ok(ingest::start_exclusive(
+        connection,
+        SPACE,
+        REQUESTER,
+        run_id,
+        &perspective_manifest(sources),
+        &"b".repeat(64),
+        chunks,
+    )
+    .await)
+    {
+        StartOutcome::Created(run) => run.chunks,
+        other => panic!("the run did not start: {other:?}"),
+    }
+}
+
+async fn settle(
+    connection: &mindcore_sqlite::ConnectionHandle,
+    run_id: &str,
+    chunks: &[IngestChunk],
+    state: &str,
+) {
+    let key = RunKey {
+        space_id: SPACE,
+        requester: REQUESTER,
+        run_id,
+    };
+    for chunk in chunks {
+        ok(ingest::set_chunk_state(connection, key, &chunk.chunk_id, state, None).await);
+    }
+}
+
+async fn finish_run(connection: &mindcore_sqlite::ConnectionHandle, run_id: &str, state: &str) {
+    let key = RunKey {
+        space_id: SPACE,
+        requester: REQUESTER,
+        run_id,
+    };
+    ok(ingest::finish(connection, key, state, &json!({"settled": state})).await);
+}
+
+fn pins<'a>(pairs: &'a [(&'a str, &'a str)]) -> Vec<SourcePin<'a>> {
+    pairs
+        .iter()
+        .map(|(document_id, digest)| SourcePin {
+            document_id,
+            digest,
+        })
+        .collect()
+}
+
+async fn analyzed(
+    connection: &mindcore_sqlite::ConnectionHandle,
+    pairs: &[(&str, &str)],
+) -> std::collections::BTreeSet<String> {
+    ok(ingest::analyzed_sources(
+        connection,
+        SPACE,
+        PERSPECTIVE_METHODOLOGY_VERSION,
+        &pins(pairs),
+    )
+    .await)
+}
+
+/// The finished-and-settled projection: a source counts only when one terminal perspective run
+/// pinned exactly the requested document version and full digest, and every chunk of that pin
+/// settled with no retryable proposal left. One statement answers the whole batch.
+#[tokio::test]
+async fn analyzed_sources_requires_a_finished_same_pin_run_with_every_chunk_settled() {
+    let _serial = serial().await;
+    let dir = TempDir::new().expect("temporary directory");
+    let path = dir.path().join("authority.sqlite3");
+    let store = MindStore::open(&path).await.expect("open store");
+    let connection = store.connection();
+    let a = "1".repeat(64);
+    let b = "2".repeat(64);
+    let c = "3".repeat(64);
+    let d = "4".repeat(64);
+    let e = "5".repeat(64);
+    let f = "6".repeat(64);
+    let g = "7".repeat(64);
+    // Nothing journaled: nothing analyzed.
+    assert!(
+        analyzed(&connection, &[("spec.a", &a)]).await.is_empty(),
+        "a Mind with no run analyzed nothing"
+    );
+
+    // A terminal run whose every chunk of the pinned document settled: analyzed.
+    let settled = start_perspective(
+        &connection,
+        "run-settled",
+        &[("spec.a", 1, &a)],
+        vec![chunk_of("spec.a", 1, 0)],
+    )
+    .await;
+    settle(&connection, "run-settled", &settled, STATE_COMMITTED).await;
+    finish_run(&connection, "run-settled", STATE_COMPLETED).await;
+    assert_eq!(
+        analyzed(&connection, &[("spec.a", &a), ("spec.b", &b)]).await,
+        std::collections::BTreeSet::from(["spec.a".to_owned()]),
+        "only the settled document is analyzed"
+    );
+
+    // A committed chunk with a retryable proposal still holds the document open.
+    let retry = start_perspective(
+        &connection,
+        "run-retry",
+        &[("spec.b", 1, &b)],
+        vec![chunk_of("spec.b", 1, 0), chunk_of("spec.b", 1, 1)],
+    )
+    .await;
+    settle(&connection, "run-retry", &retry, STATE_COMMITTED).await;
+    sqlx::query(
+        "INSERT INTO ingest_proposals \
+         (space_id, requester, run_id, proposal_id, chunk_id, claim_index, kind, text, \
+          anchor_json, extractor_digest, reviewer_digest, action, reviewer_reason, outcome, \
+          retryable, record_ids_json, created_at, updated_at) \
+         VALUES (?, ?, ?, ?, ?, 0, 'note', 'a claim', '{}', ?, ?, 'accept', 'ok', \
+                 'committed', 1, '[]', '2026-12-13T00:00:00Z', '2026-12-13T00:00:00Z')",
+    )
+    .bind(SPACE)
+    .bind(REQUESTER)
+    .bind("run-retry")
+    .bind("proposal-b")
+    .bind(&retry[0].chunk_id)
+    .bind("d".repeat(64))
+    .bind("d".repeat(64))
+    .execute(&mut *connection.acquire().await.expect("the store's connection"))
+    .await
+    .expect("a retryable proposal");
+    finish_run(&connection, "run-retry", STATE_COMPLETED).await;
+    assert!(
+        !analyzed(&connection, &[("spec.b", &b)])
+            .await
+            .contains("spec.b"),
+        "a retryable proposal means the document did not settle"
+    );
+
+    // A terminal run with a chunk that failed did not settle that document.
+    let failed = start_perspective(
+        &connection,
+        "run-failed",
+        &[("spec.c", 1, &c)],
+        vec![chunk_of("spec.c", 1, 0)],
+    )
+    .await;
+    settle(&connection, "run-failed", &failed, STATE_FAILED).await;
+    finish_run(&connection, "run-failed", STATE_PARTIAL).await;
+    assert!(
+        !analyzed(&connection, &[("spec.c", &c)])
+            .await
+            .contains("spec.c"),
+        "an unsettled chunk is not analysis"
+    );
+
+    // A terminal run that pinned other bytes under the same document id is not this content.
+    let wrong = "9".repeat(64);
+    let wrong_pin = start_perspective(
+        &connection,
+        "run-wrong",
+        &[("spec.d", 1, &wrong)],
+        vec![chunk_of("spec.d", 1, 0)],
+    )
+    .await;
+    settle(&connection, "run-wrong", &wrong_pin, STATE_COMMITTED).await;
+    finish_run(&connection, "run-wrong", STATE_COMPLETED).await;
+    assert!(
+        !analyzed(&connection, &[("spec.d", &d)])
+            .await
+            .contains("spec.d"),
+        "a different pinned digest is another document's analysis"
+    );
+
+    // A terminal run whose manifest names no source for the chunk is a missing pin.
+    let missing = start_perspective(
+        &connection,
+        "run-missing",
+        &[],
+        vec![chunk_of("spec.e", 1, 0)],
+    )
+    .await;
+    settle(&connection, "run-missing", &missing, STATE_COMMITTED).await;
+    finish_run(&connection, "run-missing", STATE_COMPLETED).await;
+    assert!(
+        !analyzed(&connection, &[("spec.e", &e)])
+            .await
+            .contains("spec.e"),
+        "a run that pinned no source analyzed nothing"
+    );
+
+    // An arbitrary v1 run is not the perspective analysis.
+    ok(ingest::start(
+        &connection,
+        SPACE,
+        REQUESTER,
+        "run-v1",
+        &json!({
+            "methodology_version": "mindcore-source-memory-v1",
+            "sources": [{"document_id": "spec.f", "version": 1, "digest": f}],
+        }),
+        &"e".repeat(64),
+        vec![chunk_of("spec.f", 1, 0)],
+    )
+    .await);
+    settle(
+        &connection,
+        "run-v1",
+        &[chunk_of("spec.f", 1, 0)],
+        STATE_COMMITTED,
+    )
+    .await;
+    finish_run(&connection, "run-v1", STATE_COMPLETED).await;
+    assert!(
+        !analyzed(&connection, &[("spec.f", &f)])
+            .await
+            .contains("spec.f"),
+        "another methodology's settled run is not this analysis"
+    );
+
+    // Another Mind's run is not this Mind's analysis.
+    ok(ingest::start_exclusive(
+        &connection,
+        "spc_analyzed_other",
+        REQUESTER,
+        "run-other-space",
+        &perspective_manifest(&[("spec.h", 1, &"8".repeat(64))]),
+        &"f".repeat(64),
+        vec![chunk_of("spec.h", 1, 0)],
+    )
+    .await);
+    let other_key = RunKey {
+        space_id: "spc_analyzed_other",
+        requester: REQUESTER,
+        run_id: "run-other-space",
+    };
+    ok(ingest::set_chunk_state(
+        &connection,
+        other_key,
+        &chunk_of("spec.h", 1, 0).chunk_id,
+        STATE_COMMITTED,
+        None,
+    )
+    .await);
+    ok(ingest::finish(&connection, other_key, STATE_COMPLETED, &json!({})).await);
+    let other_digest = "8".repeat(64);
+    assert!(
+        !analyzed(&connection, &[("spec.h", other_digest.as_str())])
+            .await
+            .contains("spec.h"),
+        "another Mind's analysis does not cross"
+    );
+
+    // The batch projection is bounded: one statement answers fifty requested sources.
+    let batch_ids: Vec<String> = (0..50).map(|index| format!("spec.batch-{index}")).collect();
+    let many: Vec<(&str, &str)> = batch_ids
+        .iter()
+        .map(|document_id| (document_id.as_str(), a.as_str()))
+        .collect();
+    install_counter();
+    let before = STATEMENTS.load(Ordering::SeqCst);
+    let _ = ok(ingest::analyzed_sources(
+        &connection,
+        SPACE,
+        PERSPECTIVE_METHODOLOGY_VERSION,
+        &pins(&many),
+    )
+    .await);
+    let after = STATEMENTS.load(Ordering::SeqCst);
+    assert_eq!(
+        after - before,
+        1,
+        "one statement answers the whole source batch"
+    );
+
+    // A committed chunk in an unfinished run is not analysis, and the run stays listed unfinished.
+    let waiting = start_perspective(
+        &connection,
+        "run-waiting",
+        &[("spec.g", 1, &g)],
+        vec![chunk_of("spec.g", 1, 0)],
+    )
+    .await;
+    settle(&connection, "run-waiting", &waiting, STATE_COMMITTED).await;
+    assert!(
+        !analyzed(&connection, &[("spec.g", &g)])
+            .await
+            .contains("spec.g"),
+        "an unfinished run analyzed nothing yet"
+    );
+
+    // Reopening answers the same projection.
+    store.close().await;
+    let store = MindStore::open(&path).await.expect("reopen the store");
+    let connection = store.connection();
+    assert_eq!(
+        analyzed(&connection, &[("spec.a", &a), ("spec.b", &b)]).await,
+        std::collections::BTreeSet::from(["spec.a".to_owned()]),
+        "the projection is durable across a reopen"
+    );
     store.close().await;
 }

@@ -331,6 +331,19 @@ impl MindKnowledgePort {
         }
     }
 
+    /// The authenticated read context: this port's own selected tenant authority and the admitted
+    /// caller after the caller's live `knowledge_read` grant check.
+    ///
+    /// A read projection takes this instead of [`Self::batch_context`], so a caller who may read
+    /// the Mind is not required to hold its write capability, and a revoked caller refuses before
+    /// any row is read.
+    pub async fn read_context(&self, scope: &Scope) -> SpokeResult<(Arc<TenantDb>, String)> {
+        match self.authorize(scope, &[KNOWLEDGE_READ]).await {
+            SpokeResult::Ok(admitted) => SpokeResult::Ok((admitted.authority, admitted.principal)),
+            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        }
+    }
+
     /// Withdraw one live Fact in the admitted scope, authorized on `knowledge_write` and answered
     /// with its new revision.
     ///

@@ -149,6 +149,9 @@ impl SplitKnowledgePort {
     /// declaration lookup key. This call takes the operation digest, so the gate's own
     /// `REQUEST_DIGEST_MISMATCH` refusal is the batch identity conflict. The gate takes the
     /// decision point once for the whole list: a refusal on any target publishes nothing.
+    ///
+    /// The flag is the gate's own: `true` exactly when a terminal receipt already stood for this
+    /// request when the call arrived, never inferred from the declaration or from a row count.
     pub(crate) async fn publish_documents(
         &self,
         scope: &Scope,
@@ -156,7 +159,7 @@ impl SplitKnowledgePort {
         request_digest: &str,
         targets: &[DocumentTarget<'_>],
         dependencies: Option<&Value>,
-    ) -> SpokeResult<Receipt> {
+    ) -> SpokeResult<(Receipt, bool)> {
         let Some(repos) = self.repos.as_ref() else {
             return unpaired();
         };
@@ -238,7 +241,7 @@ impl SplitKnowledgePort {
             dependencies,
             lease_expires_at: &lease,
         };
-        gate::write_declared(
+        gate::write_declared_with_replay(
             &admitted.authority.connection,
             &store,
             &request,

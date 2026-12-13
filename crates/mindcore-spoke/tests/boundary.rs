@@ -1166,6 +1166,9 @@ fn four_write_boundaries_are_present() {
                 "candidate_versions_in",
                 "candidate_versions_in_container",
                 "disclosed_head_in",
+                // The batched form of the same disclosed read: one statement over the requested
+                // ids, writing nothing and revealing only the ids the caller's disclosure admits.
+                "disclosed_entries_in",
                 // M23 wp1 cold-path admission helper.
                 "history_document_admitted_in",
                 // The page continues the admitted-set read: it decodes the same live/non-`spec`
