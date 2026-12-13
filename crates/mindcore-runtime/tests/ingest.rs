@@ -637,6 +637,131 @@ async fn a_batch_of_distinct_documents_keeps_every_path_without_step_eight_or_re
     assert_eq!(two.path.as_deref(), Some("notes/second.md"));
 }
 
+// The public display path is relative and bounded: a value the contract cannot promise is refused
+// before any byte is stored, and the pathless form stays byte-identical.
+#[tokio::test]
+async fn a_source_display_path_must_be_relative_and_bounded() {
+    let fixture = fixture().await;
+    let invalid = [
+        "",
+        "/notes/plain.md",
+        "C:/notes/plain.md",
+        "C:\\notes\\plain.md",
+        "\\\\server\\share\\plain.md",
+        "../plain.md",
+        "notes/../plain.md",
+        "./plain.md",
+        "notes/./plain.md",
+        "notes//plain.md",
+        "notes/",
+        "notes\\plain.md",
+        "notes/plain\0.md",
+        "notes/plain\t.md",
+    ];
+    for (index, path) in invalid.iter().enumerate() {
+        let bytes = format!("Display path case {index}\n");
+        let identity = source_identity(&bytes);
+        let refused = rejected(
+            fixture
+                .handle
+                .import_source_documents(
+                    &format!("source-bad-path-{index}"),
+                    &[SourceDocumentInput {
+                        bytes,
+                        path: Some((*path).to_owned()),
+                    }],
+                )
+                .await,
+        );
+        assert_eq!(
+            refused.code,
+            SpokeRejectCode::InvalidInput,
+            "case {index} {path:?}: {refused:?}"
+        );
+        assert!(
+            refused
+                .message
+                .contains("the source display path is invalid"),
+            "case {index} {path:?} is refused by the import guard: {}",
+            refused.message
+        );
+        assert!(
+            matches!(
+                fixture.handle.read_source(&identity.entry_id, 1).await,
+                SpokeResult::Reject(_)
+            ),
+            "case {index} stored no document"
+        );
+    }
+
+    // One byte over the 1,024-byte bound.
+    let long = format!("{}/plain.md", "a".repeat(1_020));
+    let bytes = "Display path over the bound\n";
+    let identity = source_identity(bytes);
+    let refused = rejected(
+        fixture
+            .handle
+            .import_source_documents(
+                "source-long-path",
+                &[SourceDocumentInput {
+                    bytes: bytes.to_owned(),
+                    path: Some(long),
+                }],
+            )
+            .await,
+    );
+    assert_eq!(refused.code, SpokeRejectCode::InvalidInput, "{refused:?}");
+    assert!(
+        refused
+            .message
+            .contains("the source display path is invalid"),
+        "{}",
+        refused.message
+    );
+    assert!(matches!(
+        fixture.handle.read_source(&identity.entry_id, 1).await,
+        SpokeResult::Reject(_)
+    ));
+
+    // A relative multibyte nested path is a display path, and absence stays pathless.
+    let nested = "资料/2024 年/会议纪要.md";
+    let bytes = "Nested display path\n";
+    let identity = source_identity(bytes);
+    let imported = ok(fixture
+        .handle
+        .import_source_documents(
+            "source-nested-path",
+            &[SourceDocumentInput {
+                bytes: bytes.to_owned(),
+                path: Some(nested.to_owned()),
+            }],
+        )
+        .await);
+    assert_eq!(imported.result.receipt.state, BatchState::Committed);
+    assert_eq!(
+        ok(fixture.handle.read_source(&identity.entry_id, 1).await)
+            .path
+            .as_deref(),
+        Some(nested)
+    );
+    let pathless = "Pathless display\n";
+    let identity = source_identity(pathless);
+    ok(fixture
+        .handle
+        .import_source_documents(
+            "source-pathless-form",
+            &[SourceDocumentInput {
+                bytes: pathless.to_owned(),
+                path: None,
+            }],
+        )
+        .await);
+    assert_eq!(
+        ok(fixture.handle.read_source(&identity.entry_id, 1).await).path,
+        None
+    );
+}
+
 // A released claim is the crash-after-publish state a lease expiry leaves: the decision and heads
 // are durable in Git, the receipt is unwritten, the intent is released, and the claim and metadata
 // rows are gone. The same import, resent, settles from that proof, restores the claim, and answers
@@ -975,6 +1100,13 @@ async fn source_identities_report_presence_and_only_finished_settled_analysis() 
     let markdown = source_identity(MARKDOWN);
     let sources = [pathless(PLAIN), pathless(MARKDOWN)];
 
+    // An authorized empty batch is a read like any other: it answers empty, with no presence or
+    // journal work to do.
+    assert!(
+        ok(fixture.handle.source_identities(&[]).await).is_empty(),
+        "an authorized empty batch answers an empty list"
+    );
+
     // Unseen: neither content is in this Mind, and neither has been analyzed.
     let unseen = ok(fixture.handle.source_identities(&sources).await);
     assert_eq!(unseen.len(), 2);
@@ -1134,6 +1266,254 @@ async fn source_identities_report_presence_and_only_finished_settled_analysis() 
     .await);
     let stable = ok(reopened.source_identities(&sources).await);
     assert_eq!(stable, analyzed);
+}
+
+const VISITOR: &str = "caller_visitor";
+
+/// Rewrites the document metadata row's disclosure so a test can model a per-entry hidden
+/// document: an `owner-private` row is visible only to its named owner.
+async fn set_metadata_disclosure(
+    connection: &ConnectionHandle,
+    collection: &str,
+    entry_id: &str,
+    disclosure: Option<&str>,
+    owner: Option<&str>,
+) {
+    let payload: String = sqlx::query_scalar(
+        "SELECT payload FROM knowledge_entries WHERE collection = ? AND entry_id = ?",
+    )
+    .bind(collection)
+    .bind(entry_id)
+    .fetch_one(&mut *connection.acquire().await.expect("conn"))
+    .await
+    .expect("the metadata payload");
+    let mut entry: Value = serde_json::from_str(&payload).expect("the metadata entry");
+    entry["disclosure"] = disclosure.map(|value| json!(value)).unwrap_or(Value::Null);
+    entry["owner"] = owner.map(|value| json!(value)).unwrap_or(Value::Null);
+    sqlx::query(
+        "UPDATE knowledge_entries SET payload = ?, updated_at = ? \
+         WHERE collection = ? AND entry_id = ?",
+    )
+    .bind(entry.to_string())
+    .bind("2026-12-14T00:00:00Z")
+    .bind(collection)
+    .bind(entry_id)
+    .execute(&mut *connection.acquire().await.expect("conn"))
+    .await
+    .expect("the rewritten metadata row");
+}
+
+// The analysis bit is answered only for content the caller may currently see: a document hidden
+// from a principal holding the Mind's `knowledge_read` answers exactly like content that does not
+// exist, and a hidden candidate never reaches the journal read. A visible document answers the
+// document-level bit even to a non-requester, and the answer names no run or requester.
+#[tokio::test]
+async fn source_identities_never_expose_analysis_of_a_document_the_caller_cannot_see() {
+    let fixture = fixture().await;
+    let identity = source_identity(PLAIN);
+    let collection = fixture.handle.row().knowledge.collection.clone();
+    ok(fixture
+        .handle
+        .import_source_documents("source-hidden-analysis", &[pathless(PLAIN)])
+        .await);
+    let settled = start_perspective_run(
+        &fixture,
+        "run-hidden-analysis",
+        &[(identity.entry_id.as_str(), 1, identity.digest.as_str())],
+        vec![journal_chunk(&identity.entry_id, 1, 0)],
+    )
+    .await;
+    settle_chunks(&fixture, "run-hidden-analysis", &settled, STATE_COMMITTED).await;
+    finish_run(&fixture, "run-hidden-analysis", STATE_COMPLETED).await;
+
+    // The owner sees the exact-content document and its settled analysis.
+    let owner_view = ok(fixture.handle.source_identities(&[pathless(PLAIN)]).await);
+    assert!(owner_view[0].present);
+    assert!(owner_view[0].analyzed);
+
+    // A second real principal holds only `knowledge_read` on the same Mind.
+    sqlx::query(
+        "INSERT INTO memory_grants \
+         (grant_id, space_id, subject_id, principal_id, capabilities_json, context_ids_json, \
+          shared_access, expires_at, revoked_at, revision, created_at) \
+         VALUES (?, ?, NULL, ?, '[\"knowledge_read\"]', '[]', 0, NULL, NULL, 1, ?)",
+    )
+    .bind("grt_hidden_analysis_visitor")
+    .bind(&fixture.mind)
+    .bind(VISITOR)
+    .bind("2026-12-14T00:00:00Z")
+    .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
+    .await
+    .expect("the visitor's read grant");
+    let visitor_principal: Principal = serde_json::from_value(json!({
+        "principal_id": VISITOR,
+        "extensions": {"mindcore": {"tenant": TENANT}},
+    }))
+    .expect("the visitor principal");
+    let visitor = ok(Mind::open_authenticated(
+        &fixture.store,
+        visitor_principal,
+        &fixture.mind,
+        &fixture.repos,
+    )
+    .await);
+
+    // Hidden from the visitor: false/false, identical to content this Mind never stored.
+    set_metadata_disclosure(
+        &fixture.store.connection(),
+        &collection,
+        &identity.entry_id,
+        Some("owner-private"),
+        Some(OWNER),
+    )
+    .await;
+    let hidden = ok(visitor
+        .source_identities(&[pathless(PLAIN), pathless("never imported content\n")])
+        .await);
+    assert_eq!(hidden.len(), 2);
+    assert!(
+        !hidden[0].present && !hidden[0].analyzed,
+        "a hidden document answers present=false and analyzed=false"
+    );
+    assert_eq!(
+        (hidden[0].present, hidden[0].analyzed),
+        (hidden[1].present, hidden[1].analyzed),
+        "a hidden document is indistinguishable from an unseen one"
+    );
+    assert!(
+        matches!(
+            visitor.read_source_at(&identity.entry_id, None).await,
+            SpokeResult::Reject(_)
+        ),
+        "the hidden document's bytes are not readable either"
+    );
+    // The owner still sees the same document and its analysis.
+    let owner_again = ok(fixture.handle.source_identities(&[pathless(PLAIN)]).await);
+    assert!(owner_again[0].present && owner_again[0].analyzed);
+
+    // Visible to the visitor (a non-requester): the settled bit is document-level, and the answer
+    // carries no run id, requester or chunk identity.
+    set_metadata_disclosure(
+        &fixture.store.connection(),
+        &collection,
+        &identity.entry_id,
+        None,
+        None,
+    )
+    .await;
+    let visible = ok(visitor.source_identities(&[pathless(PLAIN)]).await);
+    assert!(visible[0].present);
+    assert!(
+        visible[0].analyzed,
+        "a visible shared document keeps the requester-independent settled bit"
+    );
+    let encoded = serde_json::to_value(&visible[0]).expect("the view encodes");
+    let mut keys: Vec<&str> = encoded
+        .as_object()
+        .expect("a view object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        ["analyzed", "digest", "entry_id", "present"],
+        "the projection never names a run or another requester"
+    );
+
+    // A retired disclosure record hides the document again, for the owner as well.
+    sqlx::query(
+        "UPDATE knowledge_entries SET revoked_at = ? WHERE collection = ? AND entry_id = ?",
+    )
+    .bind("2026-12-14T00:00:00Z")
+    .bind(&collection)
+    .bind(&identity.entry_id)
+    .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
+    .await
+    .expect("the retired metadata row");
+    for handle in [&fixture.handle, &visitor] {
+        let retired = ok(handle.source_identities(&[pathless(PLAIN)]).await);
+        assert!(
+            !retired[0].present && !retired[0].analyzed,
+            "a retired disclosure record reveals no analysis"
+        );
+    }
+    sqlx::query(
+        "UPDATE knowledge_entries SET revoked_at = NULL WHERE collection = ? AND entry_id = ?",
+    )
+    .bind(&collection)
+    .bind(&identity.entry_id)
+    .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
+    .await
+    .expect("the restored metadata row");
+
+    // The tombstone state the gate reconciles to: a deleted head carries no metadata row (the
+    // reconcile removes it), so neither caller learns its analysis even though the journal still
+    // holds the settled run. The public delete needs the scoped serving composition, which this
+    // fixture does not build; the observable post-reconcile state is the row's removal.
+    sqlx::query("DELETE FROM knowledge_entries WHERE collection = ? AND entry_id = ?")
+        .bind(&collection)
+        .bind(&identity.entry_id)
+        .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
+        .await
+        .expect("the tombstone's removed metadata row");
+    for handle in [&fixture.handle, &visitor] {
+        let deleted = ok(handle.source_identities(&[pathless(PLAIN)]).await);
+        assert!(
+            !deleted[0].present && !deleted[0].analyzed,
+            "a tombstoned document reveals no analysis"
+        );
+    }
+    let pins = [journal::SourcePin {
+        document_id: identity.entry_id.as_str(),
+        digest: identity.digest.as_str(),
+    }];
+    let still_settled = ok(journal::analyzed_sources(
+        &fixture.store.connection(),
+        &fixture.mind,
+        PERSPECTIVE_METHODOLOGY_VERSION,
+        &pins,
+    )
+    .await);
+    assert!(
+        still_settled.contains(&identity.entry_id),
+        "the journal still holds the settled run; only the disclosure boundary hides it"
+    );
+}
+
+// An authorized empty batch answers empty without touching the ingest journal, while a nonempty
+// batch that has a present document does need it. Renaming the journal table proves the difference:
+// the empty answer survives, the analyzed lookup does not.
+#[tokio::test]
+async fn an_authorized_empty_identity_batch_runs_no_journal_query() {
+    let fixture = fixture().await;
+    ok(fixture
+        .handle
+        .import_source_documents("source-empty-batch", &[pathless(PLAIN)])
+        .await);
+
+    sqlx::query("ALTER TABLE ingest_runs RENAME TO ingest_runs_offline")
+        .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
+        .await
+        .expect("the journal table is unavailable");
+
+    assert!(
+        ok(fixture.handle.source_identities(&[]).await).is_empty(),
+        "the empty batch answers without the journal"
+    );
+    assert_eq!(
+        rejected(fixture.handle.source_identities(&[pathless(PLAIN)]).await).code,
+        SpokeRejectCode::InternalError,
+        "a present document's analysis lookup does need the journal"
+    );
+
+    sqlx::query("ALTER TABLE ingest_runs_offline RENAME TO ingest_runs")
+        .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
+        .await
+        .expect("the journal table is restored");
+    let restored = ok(fixture.handle.source_identities(&[pathless(PLAIN)]).await);
+    assert!(restored[0].present);
+    assert!(!restored[0].analyzed);
 }
 
 // A frozen Mind keeps its read semantics: the identity projection and the current read still
@@ -1483,6 +1863,11 @@ async fn a_revoked_caller_gets_the_same_fixed_refusal_for_valid_and_malformed_in
         expected,
         "a denied identity batch reveals no presence or analysis"
     );
+    assert_eq!(
+        rejected(fixture.handle.source_identities(&[]).await),
+        expected,
+        "an empty batch is authorized before it answers empty"
+    );
 }
 
 #[tokio::test]
@@ -1552,6 +1937,16 @@ async fn a_handle_opened_without_the_authenticated_composition_cannot_import() {
     let handle = ok(Mind::open(&store, &CallerId::new(OWNER), &created.id).await);
     let refusal = rejected(handle.import_documents(&two_documents()).await);
     assert_eq!(refusal.code, SpokeRejectCode::NotAuthorized);
+    assert_eq!(
+        rejected(handle.source_identities(&[]).await).code,
+        SpokeRejectCode::NotAuthorized,
+        "an empty identity batch without the authenticated composition is refused"
+    );
+    assert_eq!(
+        rejected(handle.source_identities(&[pathless(PLAIN)]).await).code,
+        SpokeRejectCode::NotAuthorized,
+        "a nonempty identity batch without the authenticated composition is refused too"
+    );
 }
 
 #[tokio::test]

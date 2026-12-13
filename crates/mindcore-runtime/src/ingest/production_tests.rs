@@ -22,8 +22,8 @@ use crate::ingest::production::{
     PROFILE_ABSENT,
 };
 use crate::ingest::{
-    IngestProviders, PolicyBinding, PolicyDescriptor, ProviderBinding, RoleBindingDescriptor,
-    SourceDocumentInput, CHUNK_VERSION,
+    IngestProviders, IngestSource, PolicyBinding, PolicyDescriptor, ProviderBinding,
+    RoleBindingDescriptor, SourceDocumentInput, CHUNK_VERSION,
 };
 use crate::minds::{self, CreateMind, ProfileInput};
 use crate::{Mind, TenantAuthorities, TenantRepos};
@@ -677,6 +677,190 @@ async fn a_bound_settlement_policy_is_never_silently_overridden() {
     );
     let recovered = ok(handle.recover_production("run.policy").await);
     assert_eq!(recovered.manifest.settlement_policy, Some(bound));
+}
+
+/// The canonical manifest this layer would journal for one import, so a test can seed a row that
+/// did not come through the start.
+fn manifest_over(
+    fixture: &Fixture,
+    imported: &crate::ingest::DocumentImportResult,
+) -> ProductionManifest {
+    ProductionManifest {
+        methodology_version: PERSPECTIVE_METHODOLOGY_VERSION.to_owned(),
+        profile_digest: fixture.saved().digest.clone(),
+        subject_id: fixture.saved().subject_id.clone(),
+        source_note: None,
+        settlement_policy: None,
+        chunk_version: CHUNK_VERSION.to_owned(),
+        sources: imported
+            .documents
+            .iter()
+            .map(|document| IngestSource {
+                document_id: document.entry_id.clone(),
+                version: document.version,
+                digest: document.digest.clone(),
+            })
+            .collect(),
+    }
+}
+
+/// Journal one perspective row exactly as the storage boundary would, bypassing this layer's
+/// start so an incomplete row can be recovered.
+async fn seed(
+    fixture: &Fixture,
+    run_id: &str,
+    manifest: &ProductionManifest,
+) -> journal::StartOutcome {
+    let value = serde_json::to_value(manifest).expect("a representable manifest");
+    let digest = ok(jcs_sha256_hex(&value));
+    ok(journal::start_exclusive(
+        &fixture.authority.connection,
+        &fixture.mind,
+        OWNER,
+        run_id,
+        &value,
+        &digest,
+        Vec::new(),
+    )
+    .await)
+}
+
+/// An explicit policy needs a handle that binds one: on an unbound handle the start is refused
+/// before the journal instead of journaling a policy recovery could never match, and the same
+/// selection without a policy journals no policy and reopens unchanged.
+#[tokio::test]
+async fn an_explicit_policy_without_a_bound_handle_is_refused_before_the_journal() {
+    let fixture = Fixture::open().await;
+    let imported = fixture
+        .import("batch.unbound", &[source(DOC_A, "a.md")])
+        .await;
+    let auto = PolicyDescriptor {
+        policy_id: "policy.default".to_owned(),
+        mode: "auto_settle".to_owned(),
+    };
+    let rejected = refused(
+        fixture
+            .handle
+            .start_production(&StartProduction {
+                run_id: "run.unbound",
+                sources: ProductionSources::Import(&imported),
+                source_note: None,
+                settlement_policy: Some(&auto),
+            })
+            .await,
+    );
+    assert_eq!(rejected.code, SpokeRejectCode::InvalidInput);
+    assert!(
+        rejected.message.contains("binds no settlement policy"),
+        "{} does not name the unbound handle",
+        rejected.message
+    );
+    assert_eq!(fixture.count("ingest_runs").await, 0);
+
+    let started = ok(fixture
+        .handle
+        .start_production(&start(
+            "run.unbound",
+            ProductionSources::Import(&imported),
+            None,
+        ))
+        .await);
+    assert_eq!(started.manifest.settlement_policy, None);
+    let reopened = fixture.reopen().await;
+    let recovered = ok(reopened.recover_production("run.unbound").await);
+    assert_eq!(recovered.manifest, started.manifest);
+    assert_eq!(fixture.count("ingest_runs").await, 1);
+
+    // The mirror direction: a restart on a handle rebound with a policy must not adopt one the
+    // run never bound, so recovery refuses instead of changing the run's effective policy.
+    let rebound = fixture.reopen_with(providers(auto)).await;
+    let rebound_refusal = refused(rebound.recover_production("run.unbound").await);
+    assert_eq!(rebound_refusal.code, SpokeRejectCode::InvalidInput);
+    assert!(
+        rebound_refusal.message.contains("settlement policy"),
+        "{} does not name the policy drift",
+        rebound_refusal.message
+    );
+}
+
+/// An explicit policy that matches the handle's binding starts, and an independently opened
+/// handle binding the same policy reopens the same run.
+#[tokio::test]
+async fn an_explicit_matching_policy_starts_and_reopens_under_a_fresh_bound_handle() {
+    let fixture = Fixture::open().await;
+    let imported = fixture
+        .import("batch.compatible", &[source(DOC_A, "a.md")])
+        .await;
+    let bound = PolicyDescriptor {
+        policy_id: "policy.host".to_owned(),
+        mode: "require_review".to_owned(),
+    };
+    let start_handle = fixture.reopen_with(providers(bound.clone())).await;
+    let started = ok(start_handle
+        .start_production(&StartProduction {
+            run_id: "run.compatible",
+            sources: ProductionSources::Import(&imported),
+            source_note: None,
+            settlement_policy: Some(&bound),
+        })
+        .await);
+    assert_eq!(started.manifest.settlement_policy, Some(bound.clone()));
+    let reopen_handle = fixture.reopen_with(providers(bound)).await;
+    let recovered = ok(reopen_handle.recover_production("run.compatible").await);
+    assert_eq!(recovered.manifest, started.manifest);
+    assert_eq!(recovered.chunks, started.chunks);
+}
+
+/// A journaled perspective row that does not carry the chunks its manifest pins, and one that
+/// pins no sources at all, fail closed instead of loading as a run with less work.
+#[tokio::test]
+async fn an_incomplete_perspective_row_fails_closed() {
+    let fixture = Fixture::open().await;
+    let imported = fixture
+        .import("batch.incomplete", &[source(DOC_A, "a.md")])
+        .await;
+    let complete = manifest_over(&fixture, &imported);
+    assert!(matches!(
+        seed(&fixture, "run.incomplete.chunks", &complete).await,
+        journal::StartOutcome::Created(_)
+    ));
+    let incomplete = refused(
+        fixture
+            .handle
+            .recover_production("run.incomplete.chunks")
+            .await,
+    );
+    assert_eq!(incomplete.code, SpokeRejectCode::InternalError);
+    assert!(
+        incomplete.message.contains("chunks"),
+        "{} does not name the missing chunks",
+        incomplete.message
+    );
+
+    ok(journal::finish(
+        &fixture.authority.connection,
+        journal::RunKey {
+            space_id: &fixture.mind,
+            requester: OWNER,
+            run_id: "run.incomplete.chunks",
+        },
+        journal::STATE_FAILED,
+        &json!({}),
+    )
+    .await);
+    let mut sourceless = complete.clone();
+    sourceless.sources.clear();
+    assert!(matches!(
+        seed(&fixture, "run.sourceless", &sourceless).await,
+        journal::StartOutcome::Created(_)
+    ));
+    let rejection = refused(fixture.handle.recover_production("run.sourceless").await);
+    assert_eq!(rejection.code, SpokeRejectCode::InternalError);
+    assert!(
+        rejection.message.contains("pins no source"),
+        "{} does not name the missing sources",
+        rejection.message
+    );
 }
 
 /// A forged digest, a version the document does not carry and another Mind's document are all
