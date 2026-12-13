@@ -225,6 +225,29 @@ fn the_principal_and_grant_surface_is_declared() {
 }
 
 #[test]
+fn the_profile_surface_is_declared() {
+    let set = declarations();
+    let dts = &set.declarations;
+    assert_eq!(set.undocumented, Vec::<String>::new());
+    for expected in [
+        "export interface ProfileInput",
+        "export interface ProfileView",
+        // The definition is written once by the client and read back by the handle.
+        "saveProfile(mindId: string, input: ProfileInput): Promise<ProfileView>;",
+        "profile(): Promise<ProfileView | null>;",
+        // The four fields and the two values the authority assigns.
+        "name: string;",
+        "tags: (string)[];",
+        "description?: string | null;",
+        "aliases: (string)[];",
+        "profileDigest: string;",
+        "savedAt: string;",
+    ] {
+        assert!(dts.contains(expected), "missing `{expected}` in:\n{dts}");
+    }
+}
+
+#[test]
 fn every_rejection_code_is_a_wire_string() {
     let dts = declarations().declarations;
     assert!(

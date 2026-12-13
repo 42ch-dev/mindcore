@@ -7,8 +7,8 @@
 use std::path::Path;
 
 use mindcore_nshm::{
-    CreateMindOptions, MindStatusKind, MindcoreClient, OpenClientOptions, RefusalProbe,
-    SpokeRejectCode,
+    CreateMindOptions, MindHandle, MindStatusKind, MindcoreClient, OpenClientOptions, ProfileInput,
+    RefusalProbe, SpokeRejectCode,
 };
 use nsh_core::JsonValue;
 use nsh_core::element::{Instance, JsError};
@@ -134,6 +134,197 @@ async fn host_inputs_are_refused_before_the_filesystem_is_touched() {
         !root.exists(),
         "a refused input must not create the authority root"
     );
+}
+
+/// One definition the tests save: the four fields the product asks a user for.
+fn definition(
+    name: &str,
+    tags: &[&str],
+    description: Option<&str>,
+    aliases: &[&str],
+) -> ProfileInput {
+    ProfileInput {
+        name: name.to_owned(),
+        tags: tags.iter().map(|tag| (*tag).to_owned()).collect(),
+        description: description.map(str::to_owned),
+        aliases: aliases.iter().map(|alias| (*alias).to_owned()).collect(),
+    }
+}
+
+#[tokio::test]
+async fn a_profile_is_saved_once_read_by_its_owner_and_refused_elsewhere() {
+    let dir = TempDir::new().expect("a temporary root");
+    let root = dir.path().join("authority");
+    let client = open(&root).await;
+    create(&client, "mind_defined").await;
+    let handle = Instance::new(
+        MindcoreClient::open_mind(client.clone(), "mind_defined".to_owned())
+            .await
+            .expect("the handle opens"),
+    );
+    assert!(
+        MindHandle::profile(handle.clone())
+            .await
+            .expect("a blank Mind answers")
+            .is_none(),
+        "an unfinished setup reads no definition"
+    );
+
+    // The module's own bounds refuse before the authority stores anything.
+    let over = [
+        ProfileInput {
+            tags: (0..17).map(|index| format!("tag{index}")).collect(),
+            ..definition("白湖科考站", &[], None, &[])
+        },
+        ProfileInput {
+            aliases: (0..33).map(|index| format!("alias{index}")).collect(),
+            ..definition("白湖科考站", &[], None, &[])
+        },
+        ProfileInput {
+            tags: vec!["长".repeat(201)],
+            ..definition("白湖科考站", &[], None, &[])
+        },
+        ProfileInput {
+            description: Some("长".repeat(2_001)),
+            ..definition("白湖科考站", &[], None, &[])
+        },
+    ];
+    for input in over {
+        let (code, _, details) = refusal(
+            MindcoreClient::save_profile(client.clone(), "mind_defined".to_owned(), input)
+                .await
+                .expect_err("a definition past its bound is refused"),
+        );
+        assert_eq!(code, "INVALID_INPUT");
+        assert_eq!(details["reason"], "PROFILE_INPUT_INVALID");
+    }
+    assert!(
+        MindHandle::profile(handle.clone())
+            .await
+            .expect("the refused saves left the setup unfinished")
+            .is_none()
+    );
+
+    // The saved definition reads back through the handle exactly as the authority stored it.
+    let saved = MindcoreClient::save_profile(
+        client.clone(),
+        "mind_defined".to_owned(),
+        definition(
+            "  白湖科考站  ",
+            &["科考"],
+            Some("一处冬季观测站"),
+            &["白湖"],
+        ),
+    )
+    .await
+    .expect("the definition saves");
+    assert_eq!(saved.name, "白湖科考站", "the authority trims the name");
+    assert_eq!(saved.tags, ["科考"]);
+    assert_eq!(saved.description.as_deref(), Some("一处冬季观测站"));
+    assert_eq!(saved.aliases, ["白湖"]);
+    assert_eq!(saved.profile_digest.len(), 64);
+    assert!(
+        saved
+            .profile_digest
+            .chars()
+            .all(|character| character.is_ascii_digit() || ('a'..='f').contains(&character)),
+        "the digest is lowercase hex: {}",
+        saved.profile_digest
+    );
+    assert!(!saved.saved_at.is_empty());
+    let read = MindHandle::profile(handle.clone())
+        .await
+        .expect("the handle reads the definition")
+        .expect("the definition is there");
+    assert_eq!(read.name, saved.name);
+    assert_eq!(read.profile_digest, saved.profile_digest);
+    assert_eq!(read.saved_at, saved.saved_at);
+
+    // The same content replays the stored definition, its timestamp included.
+    let replay = MindcoreClient::save_profile(
+        client.clone(),
+        "mind_defined".to_owned(),
+        definition("白湖科考站", &["科考"], Some("一处冬季观测站"), &["白湖"]),
+    )
+    .await
+    .expect("the same content replays");
+    assert_eq!(replay.saved_at, saved.saved_at);
+
+    // Other content is the authority's conflict, and the stored definition does not move.
+    let (code, _, details) = refusal(
+        MindcoreClient::save_profile(
+            client.clone(),
+            "mind_defined".to_owned(),
+            definition("白湖科考站", &["别的"], None, &[]),
+        )
+        .await
+        .expect_err("another definition is refused"),
+    );
+    assert_eq!(code, "IDEMPOTENCY_CONFLICT");
+    assert_eq!(details["reason"], "PROFILE_ALREADY_SAVED");
+    let unchanged = MindHandle::profile(handle.clone())
+        .await
+        .expect("the refused save left the definition readable")
+        .expect("the definition is still there");
+    assert_eq!(unchanged.profile_digest, saved.profile_digest);
+
+    // The client's close reaches every handle it opened, and a disposed handle refuses first.
+    MindcoreClient::close(client.clone())
+        .await
+        .expect("the client closes");
+    let (code, _, details) = refusal(
+        MindHandle::profile(handle.clone())
+            .await
+            .expect_err("a closed handle refuses its definition"),
+    );
+    assert_eq!(code, "INVALID_INPUT");
+    assert_eq!(details["reason"], "HANDLE_CLOSED");
+    handle.dispose();
+    let error = MindHandle::profile(handle.clone())
+        .await
+        .expect_err("a disposed handle refuses its definition");
+    assert!(
+        matches!(&error, JsError::Type(message) if message.contains("disposed")),
+        "expected a disposal TypeError, got {error:?}"
+    );
+
+    // The definition outlives the close, and a caller without a live grant never writes it.
+    let reopened = open(&root).await;
+    let handle = Instance::new(
+        MindcoreClient::open_mind(reopened.clone(), "mind_defined".to_owned())
+            .await
+            .expect("the handle reopens"),
+    );
+    let durable = MindHandle::profile(handle)
+        .await
+        .expect("the reopened handle reads")
+        .expect("the definition survived the close");
+    assert_eq!(durable.profile_digest, saved.profile_digest);
+    assert_eq!(durable.saved_at, saved.saved_at);
+    MindcoreClient::close(reopened)
+        .await
+        .expect("the client closes");
+
+    let mut stranger_options = options(&root);
+    stranger_options.principal_id = "caller_two".to_owned();
+    let stranger = Instance::new(
+        MindcoreClient::open(stranger_options)
+            .await
+            .expect("another caller opens its own client"),
+    );
+    let (code, _, _) = refusal(
+        MindcoreClient::save_profile(
+            stranger.clone(),
+            "mind_defined".to_owned(),
+            definition("白湖科考站", &["科考"], None, &[]),
+        )
+        .await
+        .expect_err("an invisible Mind is refused before the write"),
+    );
+    assert_eq!(code, "NOT_FOUND");
+    MindcoreClient::close(stranger)
+        .await
+        .expect("the stranger's client closes");
 }
 
 #[tokio::test]

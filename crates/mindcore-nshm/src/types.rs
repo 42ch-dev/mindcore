@@ -19,6 +19,7 @@ use crate::error::{
     MindcoreRefusal, RefusalProbe, SpokeRejectCode, disposed, handle_closed, invalid_input,
     reject_to_js_error, resolve, store_refusal,
 };
+use crate::production::{ProfileInput, ProfileView};
 use crate::reads::{
     CognitionView, ContextPackView, KnowledgeEntryPageView, KnowledgeEntryView,
     KnowledgeListPageOptions, MemoryRecallPageView, MemoryRecordsPageView, RecallContextInput,
@@ -143,7 +144,7 @@ impl MindInfo {
 /// `close` awaits both connections' workers before it drops this value, so the file claim is
 /// released and the SQLite workers are gone by the time the caches drop.
 struct ClientState {
-    store: MindStore,
+    store: Arc<MindStore>,
     /// The tenant's own connection: `close` stops its worker beside the store's.
     tenant: Arc<TenantDb>,
     repos: Arc<TenantRepos>,
@@ -288,7 +289,7 @@ impl MindcoreClient {
             tenant,
             closed: Arc::new(AtomicBool::new(false)),
             state: Some(Arc::new(ClientState {
-                store,
+                store: Arc::new(store),
                 tenant: tenant_db,
                 repos,
                 principal,
@@ -403,8 +404,23 @@ impl MindcoreClient {
             record,
             mind,
             state.caller.as_str().to_owned(),
+            Arc::clone(&state.store),
             closed,
         ))
+    }
+
+    /// Saves one Mind's definition once, under this client's principal and its live `admin`.
+    ///
+    /// The module enforces the definition's own bounds before any byte is stored. The same
+    /// content replays the stored definition and its original `savedAt`; other content refuses
+    /// `IDEMPOTENCY_CONFLICT` and rewrites nothing.
+    pub async fn save_profile(
+        this: Instance<Self>,
+        mind_id: String,
+        input: ProfileInput,
+    ) -> Result<ProfileView, JsError> {
+        let (state, _) = Self::live(&this)?;
+        crate::production::save_profile(&state.store, &state.caller, mind_id, input).await
     }
 
     /// Opens an independent handle on `mind_id` for another principal, over this client's own
@@ -447,7 +463,13 @@ impl MindcoreClient {
         if let Some(route) = &state.adoption {
             mind = mind.with_adoption_route(route.clone());
         }
-        Ok(MindHandle::of(record, mind, principal_id, closed))
+        Ok(MindHandle::of(
+            record,
+            mind,
+            principal_id,
+            Arc::clone(&state.store),
+            closed,
+        ))
     }
 
     /// Closes this client and the handles it opened.
@@ -510,6 +532,8 @@ pub struct MindHandle {
     principal_id: String,
     /// The live handle every read runs on; `close` drops it while sibling handles keep theirs.
     mind: Option<Arc<Mind>>,
+    /// The client's authority, so a profile read re-admits this handle's own principal.
+    store: Arc<MindStore>,
     /// The owning client's flag: closing the client closes every handle it opened.
     client_closed: Arc<AtomicBool>,
     closed: bool,
@@ -558,6 +582,16 @@ impl MindHandle {
     pub fn info(&self) -> Result<MindInfo, JsError> {
         self.check()?;
         Ok(self.info.clone())
+    }
+
+    /// This Mind's saved definition, or `null` while its setup is unfinished.
+    ///
+    /// The read re-admits this handle's own principal through the registry's live-grant
+    /// visibility rule; no definition is answered without it.
+    pub async fn profile(this: Instance<Self>) -> Result<Option<ProfileView>, JsError> {
+        let (_, principal_id, mind_id) = Self::writer(&this)?;
+        let store = this.with(|handle| Arc::clone(&handle.store));
+        crate::production::profile(&store, &principal_id, &mind_id).await
     }
 
     /// Reads one entry of this Mind's Knowledge collection.
@@ -834,12 +868,14 @@ impl MindHandle {
         record: MindRecord,
         mind: Mind,
         principal_id: String,
+        store: Arc<MindStore>,
         client_closed: Arc<AtomicBool>,
     ) -> Self {
         Self {
             info: MindInfo::of(record),
             principal_id,
             mind: Some(Arc::new(mind)),
+            store,
             client_closed,
             closed: false,
         }
