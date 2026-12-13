@@ -5788,6 +5788,178 @@ mod tests {
         );
     }
 
+    // The documented repair after a release: the decision and heads are durable in Git, while the
+    // intent was released and the claim and metadata rows are gone. The replay settles from that
+    // proof, restores the claim the reserved-prefix rule needs, and writes the declared rows. A
+    // reservation another request holds is never taken, and a direct write still meets the guard.
+    #[tokio::test]
+    async fn a_released_claim_is_restored_by_the_settlement_that_proves_the_publication() {
+        let fixture = fixture().await;
+        let request = GateRequest {
+            principal_id: PRINCIPAL,
+            session_id: SESSION,
+            request_id: "req-released-claim",
+            request_digest: &digest(73),
+            tool: "knowledge-port",
+            targets: vec![
+                target("spec.a", None, &document(PATH_A, "part", "A.")),
+                target("spec.b", None, &document("docs/spec.b", "part", "B.")),
+            ],
+            dependencies: None,
+            lease_expires_at: LEASE,
+        };
+        let declared = [
+            DeclaredAnchor {
+                collection: COLLECTION.to_string(),
+                entry_id: "spec.a".to_string(),
+                anchor: path_anchor("docs/spec.a"),
+            },
+            DeclaredAnchor {
+                collection: COLLECTION.to_string(),
+                entry_id: "spec.b".to_string(),
+                anchor: path_anchor("docs/spec.b"),
+            },
+        ];
+        expect_ok(
+            super::write_declared(
+                &fixture.db.connection,
+                &fixture.store,
+                &request,
+                bare_services(),
+                &declared,
+            )
+            .await,
+            "the batch",
+        );
+        let entries = |entry_id: &str| {
+            let connection = fixture.db.connection.clone();
+            let entry_id = entry_id.to_string();
+            async move {
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT COUNT(*) FROM knowledge_entries \
+                     WHERE collection = ? AND entry_id = ?",
+                )
+                .bind(COLLECTION)
+                .bind(&entry_id)
+                .fetch_one(&mut *connection.acquire().await.expect("the tenant's connection"))
+                .await
+                .expect("the row count")
+            }
+        };
+
+        // The crash-after-publish state a lease expiry leaves: the decision and heads stay in Git,
+        // the receipt is unwritten, the intent is released, the claims and metadata rows are gone.
+        {
+            let mut lease = fixture.lease().await;
+            for statement in [
+                "UPDATE write_intents SET state = 'released', receipt = NULL, outcomes = NULL \
+                 WHERE principal_id = 'peer.acme' AND request_id = 'req-released-claim'",
+                "DELETE FROM knowledge_claims WHERE collection = 'mind_wren' \
+                 AND entry_id IN ('spec.a', 'spec.b')",
+                "DELETE FROM knowledge_entries WHERE collection = 'mind_wren' \
+                 AND entry_id IN ('spec.a', 'spec.b')",
+            ] {
+                sqlx::query(statement)
+                    .execute(&mut *lease)
+                    .await
+                    .expect("the crash state");
+            }
+        }
+        assert_eq!(entries("spec.a").await, 0);
+
+        // Without a settlement the reserved-prefix guard still refuses the row.
+        let (collection, entry) =
+            declared_metadata_row(COLLECTION, "spec.a", &declared).expect("the declared row");
+        let mut lease = fixture.lease().await;
+        let direct =
+            mindcore_sqlite::write_document_metadata_row_in(&mut lease, &collection, entry).await;
+        drop(lease);
+        let refused = expect_reject(direct, "a direct write with no claim");
+        assert_eq!(
+            refused.code,
+            SpokeRejectCode::InvalidInput,
+            "the reserved-prefix guard still refuses: {refused:?}"
+        );
+
+        // Another request's reservation is never taken: the replay refuses and leaves it in place.
+        {
+            let mut lease = fixture.lease().await;
+            expect_ok(
+                reserve_claim_row(
+                    &mut lease,
+                    "peer.other",
+                    "req-other",
+                    &ClaimTarget {
+                        collection: COLLECTION,
+                        entry_id: "spec.a",
+                    },
+                )
+                .await,
+                "the other reservation",
+            );
+        }
+        let contested = expect_reject(
+            super::write_declared(
+                &fixture.db.connection,
+                &fixture.store,
+                &request,
+                bare_services(),
+                &declared,
+            )
+            .await,
+            "the contested replay",
+        );
+        let other = expect_ok(
+            mindcore_sqlite::entry::read_claim(&fixture.db.connection, COLLECTION, "spec.a").await,
+            "the other claim",
+        );
+        assert_eq!(
+            other.map(|claim| (claim.state, claim.request_id)),
+            Some((ClaimState::Reserved, Some("req-other".to_string()))),
+            "the other request's reservation is untouched: {contested:?}"
+        );
+
+        // Release the other reservation: the same request's replay restores the claim and rows.
+        {
+            let mut lease = fixture.lease().await;
+            sqlx::query(
+                "DELETE FROM knowledge_claims WHERE collection = 'mind_wren' \
+                 AND entry_id = 'spec.a'",
+            )
+            .execute(&mut *lease)
+            .await
+            .expect("the released reservation");
+        }
+        expect_ok(
+            super::write_declared(
+                &fixture.db.connection,
+                &fixture.store,
+                &request,
+                bare_services(),
+                &declared,
+            )
+            .await,
+            "the repaired replay",
+        );
+        for (entry_id, path) in [("spec.a", "docs/spec.a"), ("spec.b", "docs/spec.b")] {
+            assert_eq!(
+                anchor_path(&fixture, entry_id).await.as_deref(),
+                Some(path),
+                "{entry_id} keeps its declared path"
+            );
+            let claim = expect_ok(
+                mindcore_sqlite::entry::read_claim(&fixture.db.connection, COLLECTION, entry_id)
+                    .await,
+                "the restored claim",
+            );
+            assert_eq!(
+                claim.map(|claim| claim.state),
+                Some(ClaimState::Published),
+                "{entry_id}'s claim is restored published"
+            );
+        }
+    }
+
     // A document published before the metadata row existed — or whose row a crash between I2 and
     // step 8 lost — is backfilled by the tenant's pass, and a tombstone's leftover row is removed by
     // it. The pass reuses step 8's fenced pair, so the row it writes is the row a publish would.

@@ -6,12 +6,12 @@
 //! of at most 4,096 bytes each, cut on lines where that keeps the text and on UTF-8 scalar
 //! boundaries where a long paragraph would otherwise be dropped.
 //!
-//! A decision other than `none` is journaled once per document and run only after at least one
-//! quoted receipt occurs exactly once in the pinned document; `none` carries no quote. The module
-//! compares no dates and matches no perspective name or alias in text: it checks where a quote is
-//! written, and whether the quoted material belongs to the perspective stays the reviewer's
-//! question. No provider is called here, so a refused decision leaves the document undecided and
-//! the document leg never starts for it.
+//! Every validated decision is journaled once per document; a decision other than `none` is run
+//! only after at least one quoted receipt occurs exactly once in the pinned document, and `none`
+//! carries no quote. The module compares no dates and matches no perspective name or alias in
+//! text: it checks where a quote is written, and whether the quoted material belongs to the
+//! perspective stays the reviewer's question. No provider is called here, so a refused decision
+//! leaves the document undecided and the document leg never starts for it.
 
 use std::sync::LazyLock;
 
@@ -104,7 +104,9 @@ pub struct AccessRecord {
     pub date: Option<AccessQuote>,
 }
 
-/// The document's bounded head and tail, each at most [`ACCESS_WINDOW_BYTES`] on line boundaries.
+/// The document's bounded head and tail: the whole document once it fits the 8,192-byte window
+/// (`2 * ACCESS_WINDOW_BYTES`), otherwise at most [`ACCESS_WINDOW_BYTES`] at each end on line
+/// boundaries.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AccessWindow {
     pub head: String,

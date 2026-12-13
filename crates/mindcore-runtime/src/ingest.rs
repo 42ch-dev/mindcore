@@ -359,7 +359,7 @@ impl Mind {
     /// The library derives each source's entry id and digest from its exact bytes, so equal bytes
     /// answer one document, and a path, when present, is written into the source anchor as a
     /// display location rather than into the entry id. The caller's key is the batch identity;
-    /// resending the same key and bytes replays the retained receipt.
+    /// resending the same key, bytes and declared path replays the retained receipt.
     pub async fn import_source_documents(
         &self,
         batch_id: &str,

@@ -83,6 +83,9 @@ struct Fixture {
     root: PathBuf,
     /// The journal medium every handle publishes settlements into.
     journal: PathBuf,
+    /// The authority root's cache: a test that reproduces a crash window mutates the tenant's own
+    /// rows through the connection the gate holds.
+    authorities: Arc<TenantAuthorities>,
     repos: Arc<TenantRepos>,
     principal: Principal,
     mind: String,
@@ -133,6 +136,7 @@ async fn fixture_with(providers: IngestProviders) -> Fixture {
         store_path,
         root,
         journal,
+        authorities,
         repos,
         principal,
         mind: created.id.as_str().to_owned(),
@@ -600,6 +604,97 @@ async fn a_batch_of_distinct_documents_keeps_every_path_without_step_eight_or_re
     assert_eq!(imported.documents.len(), 2, "two distinct documents");
 
     // Closed and reopened before any run, and the import is never resent.
+    drop(fixture.handle);
+    let reopened = ok(Mind::open_authenticated(
+        &fixture.store,
+        fixture.principal.clone(),
+        &fixture.mind,
+        &fixture.repos,
+    )
+    .await)
+    .with_journal_publisher(journal_dir(fixture.journal.clone()))
+    .with_ingest_providers(default_providers());
+    let one = ok(reopened.read_source(&first.entry_id, 1).await);
+    assert_eq!(one.bytes, FIRST);
+    assert_eq!(one.path.as_deref(), Some("notes/first.md"));
+    let two = ok(reopened.read_source(&second.entry_id, 1).await);
+    assert_eq!(two.bytes, SECOND);
+    assert_eq!(two.path.as_deref(), Some("notes/second.md"));
+}
+
+// A released claim is the crash-after-publish state a lease expiry leaves: the decision and heads
+// are durable in Git, the receipt is unwritten, the intent is released, and the claim and metadata
+// rows are gone. The same import, resent, settles from that proof, restores the claim, and answers
+// both exact byte payloads and paths after a cold reopen.
+#[tokio::test]
+async fn a_released_claim_repairs_the_same_import_and_keeps_both_paths() {
+    const FIRST: &str = "Released claim first\nThe decision is durable before the receipt.\n";
+    const SECOND: &str = "Released claim second\nThe lease expiry left no claim row.\n";
+    let fixture = fixture().await;
+    let first = source_identity(FIRST);
+    let second = source_identity(SECOND);
+    let batch_id = "source-released-claim";
+    let gate_request_id = ok(BatchIdentity {
+        batch_id: batch_id.to_owned(),
+        family: Family::Documents,
+        correction_round: 0,
+    }
+    .request_id(&fixture.mind, ""));
+    let documents = [
+        SourceDocumentInput {
+            bytes: FIRST.to_owned(),
+            path: Some("notes/first.md".to_owned()),
+        },
+        SourceDocumentInput {
+            bytes: SECOND.to_owned(),
+            path: Some("notes/second.md".to_owned()),
+        },
+    ];
+    let imported = ok(fixture
+        .handle
+        .import_source_documents(batch_id, &documents)
+        .await);
+    assert_eq!(imported.receipt.state, BatchState::Committed);
+
+    // The crash state: the receipt was never written, the intent was released, and the claim and
+    // metadata rows are gone.
+    {
+        let authority = ok(fixture.authorities.for_tenant(TENANT).await);
+        let mut lease = authority
+            .connection
+            .acquire()
+            .await
+            .expect("the tenant's connection");
+        sqlx::query(
+            "UPDATE write_intents SET state = 'released', receipt = NULL, outcomes = NULL \
+             WHERE request_id = ?",
+        )
+        .bind(&gate_request_id)
+        .execute(&mut *lease)
+        .await
+        .expect("the released intent");
+        for entry_id in [&first.entry_id, &second.entry_id] {
+            sqlx::query("DELETE FROM knowledge_claims WHERE entry_id = ?")
+                .bind(entry_id)
+                .execute(&mut *lease)
+                .await
+                .expect("the released claim");
+            sqlx::query("DELETE FROM knowledge_entries WHERE entry_id = ?")
+                .bind(entry_id)
+                .execute(&mut *lease)
+                .await
+                .expect("the removed metadata row");
+        }
+    }
+
+    // The same import, resent, settles from the decision's proof and restores the claim.
+    let repaired = ok(fixture
+        .handle
+        .import_source_documents(batch_id, &documents)
+        .await);
+    assert_eq!(repaired.receipt.state, BatchState::Committed);
+
+    // Closed and reopened before any run: both paths and both exact payloads come back.
     drop(fixture.handle);
     let reopened = ok(Mind::open_authenticated(
         &fixture.store,
