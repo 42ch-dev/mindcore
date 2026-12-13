@@ -47,28 +47,29 @@ pub(crate) const SYNTHESIS_PROMPT: &str =
     "Produce the judgments this perspective now holds from the \
      items it settled in this run and the judgments it already holds. Read batch_items, the items \
      settled in this run with their facts and each fact's document date, and current_judgments, \
-     the judgments the perspective currently holds. Return one judgments array. target names the \
-     proposition the judgment is about, in one stable phrase; statement restates the judgment in \
-     one self-contained sentence; as_of is the date the perspective made it, copied byte for byte \
-     from a batch item's fact text or from the date of a document its evidence cites; supersedes \
-     is the id of the current judgment this one revises, or null; evidence lists at least one \
-     batch_item id the judgment rests on, and no other id. A new or changed judgment cites at \
-     least one item settled in this run. Repeating the current statement for the same target \
-     appends nothing. Never invent an id or a date, and never return a member beyond target, \
-     statement, as_of, supersedes and evidence.";
+     the judgments the perspective currently holds with the evidence ids they cite. Return one \
+     judgments array. target names the proposition the judgment is about, in one stable phrase; \
+     statement restates the judgment in one self-contained sentence; as_of is the date the \
+     perspective made it, copied byte for byte from a batch item's fact text or from the date of a \
+     document its evidence cites; supersedes is the id of the current judgment this one revises, \
+     or null; evidence lists at least one batch_item id, and may also list ids of the evidence \
+     current_judgments cite; no other id. A new or changed judgment cites at least one item \
+     settled in this run. Repeating the current statement for the same target appends nothing. \
+     Never invent an id or a date, and never return a member beyond target, statement, as_of, \
+     supersedes and evidence.";
 
 /// The fixed skeleton of the judgments leg's reviewer call. The reviewer decides the synthesis
 /// judgments and never supplies evidence, a date or a superseded judgment of its own.
-pub(crate) const JUDGMENT_REVIEW_PROMPT: &str = "Review the judgments one synthesis batch produced \
-     for this perspective. Read batch_items, current_judgments, document_date values and judgments. \
-     Return one decisions array with exactly one decision for every judgment index; when \
-     judgments is empty, return an empty decisions array. accept keeps the judgment as \
-     synthesized. reject refuses it: reason says why the batch items or the current judgments do \
-     not support it. revise replaces the judgment's statement when the evidence supports a truer \
-     sentence: content.text is the replacement and must be non-empty; a judgment carries no kind, \
-     so never supply one. accept and reject carry no replacement. Every decision carries a reason. \
-     The target, the date, the superseded judgment and the evidence belong to the synthesis: \
-     never supply, widen, move or replace one.";
+pub(crate) const JUDGMENT_REVIEW_PROMPT: &str =
+    "Review the judgments one synthesis batch produced for this perspective. Read batch_items, \
+     current_judgments, the facts' document dates and judgments. Return one decisions array with \
+     exactly one decision for every judgment index; when judgments is empty, return an empty \
+     decisions array. accept keeps the judgment as synthesized. reject refuses it: reason says why \
+     the batch items or the current judgments do not support it. revise replaces the judgment's \
+     statement when the evidence supports a truer sentence: content.text is the replacement and \
+     must be non-empty; a judgment carries no kind, so never supply one. accept and reject carry no \
+     replacement. Every decision carries a reason. The target, the date, the superseded judgment \
+     and the evidence belong to the synthesis: never supply, widen, move or replace one.";
 
 /// One validated receipt date of a document a judgment's evidence cites.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -179,6 +180,7 @@ pub(crate) struct CurrentJudgment {
     statement: String,
     as_of: String,
     fact_texts: Vec<String>,
+    evidence: Vec<String>,
 }
 
 impl CurrentJudgment {
@@ -188,6 +190,7 @@ impl CurrentJudgment {
         statement: &str,
         as_of: &str,
         fact_texts: Vec<String>,
+        evidence: Vec<String>,
     ) -> Self {
         Self {
             id: id.to_owned(),
@@ -195,6 +198,7 @@ impl CurrentJudgment {
             statement: statement.to_owned(),
             as_of: as_of.to_owned(),
             fact_texts,
+            evidence,
         }
     }
 
@@ -216,6 +220,11 @@ impl CurrentJudgment {
 
     pub fn fact_texts(&self) -> &[String] {
         &self.fact_texts
+    }
+
+    /// The settled items this current judgment's record cites.
+    pub fn evidence(&self) -> &[String] {
+        &self.evidence
     }
 }
 
@@ -720,6 +729,7 @@ pub(crate) fn current_judgments(
             continue;
         };
         let mut fact_texts = Vec::new();
+        let mut evidence = Vec::new();
         for reference in record
             .get("basis")
             .and_then(|basis| basis.get("evidence"))
@@ -730,6 +740,7 @@ pub(crate) fn current_judgments(
             let Some(item_id) = reference.get("id").and_then(Value::as_str) else {
                 continue;
             };
+            evidence.push(item_id.to_owned());
             if let Some(item) = admitted.iter().find(|item| item.item.item_id() == item_id) {
                 fact_texts.extend(item.item.fact_texts().iter().cloned());
             } else {
@@ -745,6 +756,7 @@ pub(crate) fn current_judgments(
             statement: statement.to_owned(),
             as_of: as_of.to_owned(),
             fact_texts,
+            evidence,
         });
     }
     SpokeResult::Ok(current)
@@ -826,6 +838,11 @@ fn validated_judgments(
             judgments.len()
         )));
     }
+    let visible_prior: BTreeSet<&str> = batch
+        .current
+        .iter()
+        .flat_map(|current| current.evidence.iter().map(String::as_str))
+        .collect();
     let mut targets = BTreeSet::new();
     let mut validated = Vec::with_capacity(judgments.len());
     for (position, judgment) in judgments.into_iter().enumerate() {
@@ -864,6 +881,15 @@ fn validated_judgments(
                     "judgment {index} cites {id}, which is not a settled item of this Mind"
                 )));
             };
+            let from_batch = batch
+                .settled_in_run
+                .iter()
+                .any(|item| item.item.item_id() == id);
+            if !from_batch && !visible_prior.contains(id.as_str()) {
+                return Err(refused(format!(
+                    "judgment {index} cites {id}, which is not a batch item or a current judgment's citation"
+                )));
+            }
             cited.push(item);
         }
         let current = batch
@@ -1166,24 +1192,31 @@ fn reference(kind: &str, id: &str) -> Value {
 }
 
 fn judgment_item_value(item: &JudgmentItem) -> Value {
-    let document_date = item.item.facts().first().and_then(|fact| {
-        item.dates()
-            .iter()
-            .find(|date| date.document_id == fact.document_id && date.version == fact.version)
-            .map(|date| date.date.text.as_str())
-    });
+    let facts = item
+        .item
+        .facts()
+        .iter()
+        .zip(item.item.fact_texts())
+        .map(|(fact, text)| {
+            let document_date = item
+                .dates()
+                .iter()
+                .find(|date| date.document_id == fact.document_id && date.version == fact.version)
+                .map(|date| date.date.text.as_str());
+            json!({
+                "text": clip(text, MAX_FACT_TEXT_BYTES),
+                "document_id": &fact.document_id,
+                "version": fact.version,
+                "document_date": document_date,
+            })
+        })
+        .collect::<Vec<_>>();
     json!({
         "id": item.item.item_id(),
         "family": item.item.family(),
         "text": item.item.text(),
         "as_of": item.item.as_of(),
-        "document_date": document_date,
-        "facts": item
-            .item
-            .fact_texts()
-            .iter()
-            .map(|text| clip(text, MAX_FACT_TEXT_BYTES))
-            .collect::<Vec<_>>(),
+        "facts": facts,
     })
 }
 
@@ -1198,5 +1231,6 @@ fn current_judgment_value(judgment: &CurrentJudgment) -> Value {
             .iter()
             .map(|text| clip(text, MAX_FACT_TEXT_BYTES))
             .collect::<Vec<_>>(),
+        "evidence": &judgment.evidence,
     })
 }
