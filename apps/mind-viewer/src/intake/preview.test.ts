@@ -1,8 +1,7 @@
-// One preview for both containers, against a folder listing answered here and
-// an archive built byte by byte: the same documents and exclusions either way,
-// no dialog, no file and no network. One test asks the real generated identity
-// query; every other test answers it deterministically.
+// Headless previews use a folder selection adapter and archive bytes. The
+// offline fixture runner supplies the real synthetic folders and deflated ZIPs.
 import { expect, test } from "nsh/test";
+import process from "process";
 import { MindcoreClient } from "mindcore";
 import type { FolderListing, FolderReason } from "folder-source";
 
@@ -65,7 +64,7 @@ interface ArchiveMember {
   mode?: number;
 }
 
-/** A stored-only archive: enough for every preview case, and a few hundred bytes. */
+/** A stored-only archive for small, individually constructed cases. */
 function buildZip(members: readonly ArchiveMember[]): Uint8Array {
   const local: number[] = [];
   const central: number[] = [];
@@ -406,38 +405,31 @@ test("a non-BMP name takes the same place in both containers, and the byte budge
 });
 
 test("photos a folder lists never spend the notes' budget, and both containers agree", async () => {
-  // Three photos sort before two notes and together are larger than the batch;
-  // the name rule refuses them, so they are never read and charge nothing.
-  const photos = ["IMG_0001.jpg", "IMG_0002.jpg", "IMG_0003.jpg"];
-  const notes = [
-    { path: "笔记一.md", text: "# 笔记一\n" },
-    { path: "笔记二.md", text: "# 笔记二\n" },
+  const skipped = [
+    { path: "IMG_0001.jpg", data: new Uint8Array(200).fill(0x89) },
+    { path: "IMG_0002.jpg", data: bytes("jpeg") },
+    { path: "map.pdf", data: bytes("%PDF") },
   ];
-  const budget = 100;
-  const folder = folderOf(
-    [
-      ...photos.map((path) => ({ path, data: new Uint8Array(200).fill(0x89) })),
-      ...notes.map((note) => ({ path: note.path, data: bytes(note.text) })),
-    ],
-    false,
-    { maxFileBytes: 8 * 1024 * 1024, maxTotalBytes: budget },
-  );
+  const notes = [
+    { path: "笔记一.md", data: bytes("# 笔记一\n") },
+    { path: "笔记二.txt", data: bytes("笔记二\n") },
+  ];
+  const budget = notes[0].data.length + notes[1].data.length;
+  const listed = [...skipped, ...notes, { path: "追加.txt", data: bytes("x") }];
+  const folder = folderOf(listed, false, { maxTotalBytes: budget });
   const fromFolder = await previewFolder(folder.intake, contentIdentity);
-  expect(folder.reads).toEqual(notes.map((note) => note.path));
+  expect(folder.reads).toEqual(["笔记一.md", "笔记二.txt", "追加.txt"]);
   expect(fromFolder.documents.map((document) => document.path)).toEqual([
     "笔记一.md",
-    "笔记二.md",
+    "笔记二.txt",
   ]);
-  expect(fromFolder.excluded.map((item) => [item.path, item.reason])).toEqual(
-    photos.map((path) => [path, "not_text"]),
-  );
+  expect(fromFolder.excluded.map((item) => [item.path, item.reason])).toEqual([
+    ...skipped.map(({ path }) => [path, "not_text"]),
+    ["追加.txt", "total"],
+  ]);
 
-  const archive = buildZip([
-    ...photos.map((name) => ({ name, data: new Uint8Array(200).fill(0x89) })),
-    ...notes.map((note) => ({ name: note.path, data: bytes(note.text) })),
-  ]);
+  const archive = buildZip(listed.map(({ path, data }) => ({ name: path, data })));
   const fromZip = await previewZip({ name: "照片.zip", bytes: archive }, contentIdentity, {
-    maxMemberBytes: 8 * 1024 * 1024,
     maxTotalBytes: budget,
   });
   expect(fromZip.documents.map((document) => document.path)).toEqual(
@@ -559,8 +551,11 @@ test("equal content is one document at its first path, and the rest are aliases"
   expect(preview.documents.map((document) => document.path)).toEqual(["a.md", "c.md", "d.md"]);
   expect(preview.documents[0].aliases).toEqual(["b.md"]);
   // Already analyzed: nothing to run. Present but unfinished: still eligible.
-  expect(preview.documents[1].eligible).toBe(false);
-  expect(preview.documents[2].eligible).toBe(true);
+  expect(preview.documents.map((d) => [d.present, d.analyzed, d.eligible])).toEqual([
+    [false, false, true],
+    [true, true, false],
+    [true, false, true],
+  ]);
   expect(preview.excluded.map((item) => [item.path, item.reason])).toEqual([["b.md", "alias"]]);
 });
 
@@ -627,10 +622,79 @@ test("a picked archive over its bound is refused before any member is read", asy
   expect((thrown as ZipError).code).toBe("archive_too_large");
 });
 
+interface FixtureBatch {
+  name: string;
+  zip: number[];
+  entries: {
+    path: string;
+    size: number;
+    text?: string;
+    reason?: "system" | "temp" | "empty" | "not_text";
+  }[];
+}
+
+const input = process.env.MIND_VIEWER_INTAKE;
+const staged: { root: string; batches: FixtureBatch[] } | undefined =
+  input ? JSON.parse(input) : undefined;
+
+if (staged) {
+  for (const { name, zip, entries } of staged.batches) {
+    test(`folder and deflated ZIP preview without importing: ${name}`, async () => {
+      const client = await MindcoreClient.open({
+        authorityRoot: `${staged.root}/${name}`,
+        tenant: "viewer_intake",
+        principalId: "caller_viewer",
+      });
+      try {
+        const mind = await client.openMind((await client.createMind({ displayName: "白湖科考站" })).id);
+        const identify: Identify = (batch) => mind.sourceIdentities(batch);
+        const documents = entries.filter((entry) => !entry.reason);
+        const maxTotalBytes = documents.reduce((total, entry) => total + entry.size, 0);
+        const folder = folderOf(
+          entries.map(({ path, size, text }) => ({
+            path, size, data: text === undefined ? undefined : bytes(text),
+          })),
+          false,
+          { maxTotalBytes },
+        );
+        const fromFolder = await pickedFolder(folder.intake, identify);
+        const fromZip = await previewZip(
+          { name: `${name}.zip`, bytes: new Uint8Array(zip) },
+          identify,
+          { maxTotalBytes },
+        );
+        expect(folder.closes()).toBe(1);
+        expect(folder.reads).toEqual(entries.filter((e) => e.text !== undefined).map((e) => e.path));
+        expect(fromZip).toEqual(fromFolder);
+        expect(fromZip.truncated).toBe(false);
+        expect(fromZip.documents.map((d) => [d.path, d.text, d.bytes])).toEqual(
+          documents.map((d) => [d.path, d.text, d.size]),
+        );
+        expect(fromZip.excluded).toEqual(entries.flatMap(({ path, size, reason }) =>
+          reason ? [{ path, bytes: size, reason, sentence: REASONS[reason] }] : [],
+        ));
+        const after = await mind.sourceIdentities({
+          documents: fromZip.documents.map(({ path, text }) => ({ path, bytes: text })),
+        });
+        expect(after.map(({ present, analyzed }) => [present, analyzed])).toEqual(
+          documents.map(() => [false, false]),
+        );
+        expect(fromZip.documents.map((d) => [d.digest, d.present, d.analyzed, d.eligible])).toEqual(
+          after.map(({ digest }) => [digest, false, false, true]),
+        );
+      } finally {
+        await client.close();
+      }
+    }, 120_000);
+  }
+}
+
 test("the generated identity query answers equal content, and the preview follows it", async () => {
   // A test engine has no app data directory, so this run's authority lives in
   // the operating system's temporary storage; the preview itself writes nothing.
-  const root = `/tmp/mind-viewer-intake-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  const root = staged
+    ? `${staged.root}/identity`
+    : `/tmp/mind-viewer-intake-${Date.now()}-${Math.random().toString(36).slice(2)}`;
   const client = await MindcoreClient.open({
     authorityRoot: root,
     tenant: "viewer_intake",

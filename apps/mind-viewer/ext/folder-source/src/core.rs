@@ -1053,21 +1053,29 @@ mod tests {
 
     #[test]
     fn a_file_nobody_reads_never_charges_the_notes_their_budget() {
-        // The ordinary folder: photos the name policy refuses, then notes. The
-        // photos are listed, never read, and charge nothing; the notes fit.
         let dir = TempDir::new().expect("a temporary folder");
         write(dir.path(), "IMG_0001.jpg", &[b'p'; 100]);
-        write(dir.path(), "IMG_0002.jpg", &[b'p'; 100]);
-        write(dir.path(), "note-a.md", &[b'n'; 10]);
-        write(dir.path(), "note-b.md", &[b'n'; 10]);
+        write(dir.path(), "IMG_0002.jpg", b"jpeg");
+        write(dir.path(), "map.pdf", b"%PDF");
+        write(dir.path(), "note-a.md", b"# Markdown");
+        write(dir.path(), "note-b.txt", b"plain text");
+        write(dir.path(), "tail.txt", b"x");
 
         let mut source = Folder::open(
             dir.path(),
-            Limits::new(None, None, None, Some(25)).expect("25 bytes is within the cap"),
+            Limits::new(None, None, None, Some(20)).expect("the two notes fit exactly"),
         )
         .expect("the folder opens");
         let listing = source.list(&keep_going()).expect("the listing answers");
-        assert_eq!(listing.entries.len(), 4);
+        let paths = listing.entries.iter().map(|entry| entry.path.as_str());
+        assert!(paths.eq([
+            "IMG_0001.jpg",
+            "IMG_0002.jpg",
+            "map.pdf",
+            "note-a.md",
+            "note-b.txt",
+            "tail.txt",
+        ]));
         assert!(listing.entries.iter().all(|entry| entry.reason.is_none()));
 
         // A refused body is not charged either: the notes still fit after it.
@@ -1077,11 +1085,21 @@ mod tests {
         );
         assert_eq!(
             source.read("note-a.md").expect("the first note reads"),
-            [b'n'; 10].as_slice()
+            b"# Markdown"
         );
         assert_eq!(
-            source.read("note-b.md").expect("the second note reads"),
-            [b'n'; 10].as_slice()
+            source.read("note-b.txt").expect("the second note reads"),
+            b"plain text"
+        );
+        assert_eq!(source.read("tail.txt").unwrap_err().code, "BUDGET_EXHAUSTED");
+
+        // The module charges actual reads, even if the caller chooses a photo.
+        source.list(&keep_going()).expect("a fresh listing");
+        assert_eq!(source.read("IMG_0002.jpg").unwrap(), b"jpeg");
+        assert_eq!(source.read("note-a.md").unwrap(), b"# Markdown");
+        assert_eq!(
+            source.read("note-b.txt").unwrap_err().code,
+            "BUDGET_EXHAUSTED"
         );
     }
 
