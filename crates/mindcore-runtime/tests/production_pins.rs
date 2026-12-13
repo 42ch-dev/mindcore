@@ -119,6 +119,56 @@ impl PinsFixture {
     }
 }
 
+/// The batch declaration answers every item's display path before the declaration row exists: the
+/// gate's own path check runs only after that row would be durable, so a direct batch caller with
+/// an invalid anchor refuses at the declaration instead of binding an identity it cannot publish
+/// under.
+#[tokio::test]
+async fn a_batch_declaration_refuses_an_invalid_display_path_before_declaring() {
+    use mindcore_spoke::entry::batch::{
+        declare_document_batch, BatchIdentity, DocumentItem, Family,
+    };
+
+    let fixture = PinsFixture::open().await;
+    let scope: spoke_schemas::Scope =
+        serde_json::from_value(json!({ "scope_id": &fixture.mind })).expect("the batch scope");
+    let item = |path: &str| DocumentItem {
+        item_id: "spec.invalid-path".to_owned(),
+        entry: serde_json::from_value(json!({
+            "schema_version": 1,
+            "entry_id": "spec.invalid-path",
+            "entry_type": "spec",
+            "canonical_name": "docs/spec.invalid-path.md",
+            "status": "confirmed",
+            "body": {},
+            "extensions": {},
+            "source_anchor": {
+                "schema_version": 1,
+                "source_id": "docs/spec.invalid-path",
+                "extensions": { "mindcore": { "path": path } }
+            }
+        }))
+        .expect("the document entry"),
+        collection: None,
+        base: None,
+        bytes: Some(b"a declared document\n".to_vec()),
+    };
+    let identity = BatchIdentity {
+        batch_id: "batch.invalid-path".to_owned(),
+        family: Family::Documents,
+        correction_round: 0,
+    };
+    assert_invalid(
+        declare_document_batch(&scope, &identity, &[item("../escape.md")], None),
+        "the source anchor path is invalid",
+    );
+    // The same declaration under a path the contract promises answers its identity.
+    assert!(matches!(
+        declare_document_batch(&scope, &identity, &[item("notes/plain.md")], None),
+        SpokeResult::Ok(_)
+    ));
+}
+
 /// Import one document through the real gate and answer the pin its admission names.
 async fn admit(
     handle: &mindcore_runtime::Mind,
@@ -391,11 +441,39 @@ async fn public_import_identity_starts_from_the_real_receipt_and_replays_across_
     let by_pins = ok(restarted
         .start_production_pins(&ProductionPinsStart {
             run_id: "run.import".to_owned(),
-            sources: pins,
+            sources: pins.clone(),
             source_note: Some("a generated import".to_owned()),
         })
         .await);
     assert_eq!(by_pins.documents, status.documents);
+
+    // A replay under the run's own id re-verifies the projected receipt before it answers the
+    // journal: a forged digest, an unseen request id and another ordered selection each refuse,
+    // and the run the id already holds is untouched.
+    let mut forged_digest = import_start(&imported, "run.import", pins.clone());
+    forged_digest.request_digest = "0".repeat(64);
+    assert_eq!(
+        refused(restarted.start_production_import(&forged_digest).await).code,
+        SpokeRejectCode::IdempotencyConflict
+    );
+    let mut unseen_request = import_start(&imported, "run.import", pins.clone());
+    unseen_request.request_id = "request.never".to_owned();
+    assert_invalid(
+        restarted.start_production_import(&unseen_request).await,
+        "receipt",
+    );
+    let reordered = import_start(
+        &imported,
+        "run.import",
+        vec![pins[1].clone(), pins[0].clone()],
+    );
+    assert_invalid(
+        restarted.start_production_import(&reordered).await,
+        "receipt",
+    );
+    let untouched = ok(restarted.start_production_import(&request).await);
+    assert_eq!(untouched.documents, status.documents);
+
     let runs = ok(restarted.list_ingest_runs().await);
     assert_eq!(runs.len(), 1);
     assert_eq!(runs[0].run_id, "run.import");
