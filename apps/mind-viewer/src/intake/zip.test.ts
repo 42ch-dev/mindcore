@@ -110,7 +110,6 @@ function buildZip(specs: readonly MemberSpec[], options: ArchiveOptions = {}): U
     const crc = spec.crc ?? oracleCrc(data);
     const flags = spec.flags ?? 0;
     const method = spec.method ?? 0;
-    const mode = spec.mode ?? 0o100644;
     offsets.push(local.length);
     put(local, [
       ...le32(0x04034b50),
@@ -444,12 +443,27 @@ test("a cancelled picker is no error, and a too-large pick is refused", async ()
   expect(picked?.name).toBe("notes.zip");
   expect(sameBytes(picked?.bytes ?? null, source)).toBe(true);
 
+  let thrown: unknown = null;
   try {
     await pickedArchive([{ file: null, name: "huge.zip", size: 1_000_000, status: "tooLarge" }]);
   } catch (error) {
-    expect(error instanceof ZipError).toBe(true);
-    expect((error as ZipError).code).toBe("archive_too_large");
+    thrown = error;
   }
+  expect(thrown instanceof ZipError).toBe(true);
+  expect((thrown as ZipError).code).toBe("archive_too_large");
+});
+
+test("a member the caller's own policy refuses is listed, never inflated", () => {
+  const archive = buildZip([
+    // Its CRC is wrong, so an inflate would answer `corrupt` instead.
+    { name: "报告.pdf", data: bytes("%PDF-1.7"), crc: 0x12345678 },
+    { name: "记录.md", data: bytes("ok") },
+  ]);
+  const listing = readZip(archive, { select: (path) => path.endsWith(".md") });
+  expect(reasonOf(listing, "报告.pdf")).toBe("not_selected");
+  expect(entryOf(listing, "报告.pdf").bytes).toBe(null);
+  expect(entryOf(listing, "记录.md").kind).toBe("file");
+  expect(entryOf(listing, "记录.md").reason).toBe(null);
 });
 
 test("a refused bound is answered before the picker opens", async () => {

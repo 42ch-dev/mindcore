@@ -1,16 +1,67 @@
 // The loopback provider fixture: one OpenAI-compatible endpoint bound to
-// 127.0.0.1 only. It answers fixed JSON, so the process-boundary test can
-// prove the real omp child reached this destination without a provider,
-// account, credential or external network. Keep LOOPBACK_PORT in step with
-// agent-dir/models.yml, runner.ts and process-boundary.test.ts.
+// 127.0.0.1 only. Its default answers fixed JSON, so the process-boundary
+// test can prove the real omp child reached this destination without a
+// provider, account, credential or external network. The opt-in annotated
+// entry answers the real role frames from the author-reviewed corpus instead,
+// for the host integration and the native capture; it is test-only, and no
+// product code can select it or map a name to a result. Keep LOOPBACK_PORT in
+// step with agent-dir/models.yml, runner.ts and process-boundary.test.ts.
+import process from "node:process";
+import { ANNOTATION_ROOT, answerCompletion, loadCorpus, resolveDocuments } from "./responder.mjs";
+
 export const LOOPBACK_PORT = 43117;
 export const FIXED_RESPONSE = Object.freeze({ answer: "loopback-ok", echo: true });
 
-export function startLoopbackProvider() {
+function streamAnswer(text) {
+  const chunks = [
+    {
+      id: "chatcmpl-synthetic",
+      object: "chat.completion.chunk",
+      created: 1,
+      model: "synthetic-model",
+      choices: [{ index: 0, delta: { role: "assistant", content: text }, finish_reason: null }],
+    },
+    {
+      id: "chatcmpl-synthetic",
+      object: "chat.completion.chunk",
+      created: 1,
+      model: "synthetic-model",
+      choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+      usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+    },
+  ];
+  const sse = `${chunks.map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`).join("")}data: [DONE]\n\n`;
+  return new Response(sse, { headers: { "content-type": "text/event-stream" } });
+}
+
+/**
+ * Starts the loopback endpoint. `port` lets a scoped check take an ephemeral
+ * port instead of the shared fixture port. `annotated` switches to the
+ * corpus-backed role answers, `uncertainDocuments` names the sources whose
+ * access stays unconfirmed (V8), and `failAfter` stops answering after that
+ * many completions (V7's failed request). The fixed echo stays the default.
+ */
+export function startLoopbackProvider(options = {}) {
+  const {
+    port = LOOPBACK_PORT,
+    annotated = false,
+    corpusRoot = ANNOTATION_ROOT,
+    uncertainDocuments = [],
+    failAfter = Number.POSITIVE_INFINITY,
+  } = options;
+  if (!Number.isInteger(port) || port < 0 || port > 65535) {
+    throw new Error("port must be an integer between 0 and 65535");
+  }
+  if (failAfter !== Number.POSITIVE_INFINITY && (!Number.isInteger(failAfter) || failAfter < 0)) {
+    throw new Error("failAfter must be a non-negative integer");
+  }
+  const corpus = annotated ? loadCorpus(corpusRoot) : null;
+  const uncertain = annotated ? resolveDocuments(corpus, uncertainDocuments) : new Set();
   const requests = [];
+  let calls = 0;
   const server = Bun.serve({
     hostname: "127.0.0.1",
-    port: LOOPBACK_PORT,
+    port,
     async fetch(request) {
       const url = new URL(request.url);
       const entry = {
@@ -30,26 +81,19 @@ export function startLoopbackProvider() {
       }
       if (url.pathname.endsWith("/chat/completions")) {
         entry.body = await request.text();
-        const text = JSON.stringify(FIXED_RESPONSE);
-        const chunks = [
-          {
-            id: "chatcmpl-synthetic",
-            object: "chat.completion.chunk",
-            created: 1,
-            model: "synthetic-model",
-            choices: [{ index: 0, delta: { role: "assistant", content: text }, finish_reason: null }],
-          },
-          {
-            id: "chatcmpl-synthetic",
-            object: "chat.completion.chunk",
-            created: 1,
-            model: "synthetic-model",
-            choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
-            usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
-          },
-        ];
-        const sse = `${chunks.map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`).join("")}data: [DONE]\n\n`;
-        return new Response(sse, { headers: { "content-type": "text/event-stream" } });
+        calls += 1;
+        if (calls > failAfter) {
+          return new Response("scripted interruption: no further answer", { status: 503 });
+        }
+        if (!annotated) {
+          const text = JSON.stringify({ ...FIXED_RESPONSE, call: calls });
+          return streamAnswer(text);
+        }
+        const outcome = answerCompletion(corpus, entry.body, { uncertain });
+        if (!outcome.ok) {
+          return new Response(outcome.reason, { status: 400 });
+        }
+        return streamAnswer(outcome.text);
       }
       return new Response("not found", { status: 404 });
     },
@@ -63,7 +107,22 @@ export function startLoopbackProvider() {
   };
 }
 
+function optionValue(argv, name) {
+  const index = argv.indexOf(name);
+  return index === -1 ? undefined : argv[index + 1];
+}
+
 if (import.meta.main) {
-  const provider = startLoopbackProvider();
-  console.log(`loopback provider listening on 127.0.0.1:${provider.port}`);
+  const argv = process.argv.slice(2);
+  const uncertain = optionValue(argv, "--uncertain");
+  const failAfter = optionValue(argv, "--fail-after");
+  const annotated = argv.includes("--annotated");
+  const provider = startLoopbackProvider({
+    annotated,
+    ...(uncertain === undefined ? {} : { uncertainDocuments: uncertain.split(",").filter(Boolean) }),
+    ...(failAfter === undefined ? {} : { failAfter: Number(failAfter) }),
+  });
+  console.log(
+    `${annotated ? "annotated" : "echo"} loopback provider listening on 127.0.0.1:${provider.port}`,
+  );
 }
