@@ -536,7 +536,8 @@ impl<'a> Session<'a> {
         self.reload_batches().await
     }
 
-    /// The settled artifacts and carrier positions one run contributed.
+    /// The settled artifacts and carrier positions one run contributed. A memory record deleted
+    /// after the run still reports its committed id; its content is never read back.
     pub(super) async fn contributions(&mut self) -> Result<RunContributions, SpokeReject> {
         let mut memory = Vec::new();
         let mut knowledge = Vec::new();
@@ -556,12 +557,25 @@ impl<'a> Session<'a> {
                     ItemFamily::Memory => memory.push(item.item_id().to_owned()),
                     ItemFamily::Knowledge => knowledge.push(item.item_id().to_owned()),
                 },
-                // A committed origin that no longer reads back would silently shorten the
-                // contribution list, so the run refuses instead of reporting less than it wrote.
+                // The store's own marker decides, not a record read the caller may not be
+                // admitted to: a permitted delete keeps the committed id in the list, while a
+                // gone or unverifiable origin would silently shorten it and the run refuses.
                 SpokeResult::Ok(None) => {
-                    return Err(internal_reject(format!(
-                        "the journal committed {item_id}, which this Mind cannot read back"
-                    )))
+                    match journal::record_tombstone(
+                        &self.authority.connection,
+                        &self.space_id,
+                        item_id,
+                    )
+                    .await
+                    {
+                        SpokeResult::Ok(Some(true)) => memory.push(item_id.clone()),
+                        SpokeResult::Ok(_) => {
+                            return Err(internal_reject(format!(
+                                "the journal committed {item_id}, which this Mind cannot read back"
+                            )))
+                        }
+                        SpokeResult::Reject(reject) => return Err(reject),
+                    }
                 }
                 SpokeResult::Reject(reject) => return Err(reject),
             }
