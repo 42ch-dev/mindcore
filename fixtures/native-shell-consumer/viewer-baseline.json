@@ -1,0 +1,1442 @@
+{
+  "views": [
+    {
+      "id": "A",
+      "name": "程野",
+      "tags": [
+        "物候观测"
+      ],
+      "description": "负责北坡的植物与鼠类观测，入站第三年。",
+      "aliases": [
+        "老程"
+      ]
+    },
+    {
+      "id": "B",
+      "name": "许棠",
+      "tags": [
+        "后勤与设备"
+      ],
+      "description": "负责燃料、补给与站内设备。",
+      "aliases": [
+        "许师傅"
+      ]
+    },
+    {
+      "id": "C",
+      "name": "白湖科考站",
+      "tags": [
+        "科考站"
+      ],
+      "description": "一个多人越冬的科考站；只把以站的名义汇报、决定、记录或收到的事算作它的经历。",
+      "aliases": [
+        "本站",
+        "站里",
+        "各站"
+      ]
+    }
+  ],
+  "documents": [
+    {
+      "id": "D1",
+      "batch": "october",
+      "path": "日志/观测日志-10月20日.md",
+      "bytes": 518,
+      "text": "# 观测日志 · 10 月 20 日（程野个人记录）\n\n晴，西北风 2 级。上午去北坡补植地。\n\n华山松今年结实很密。随手数了一根果枝，有 11 枚球果。红外相机在倒木旁拍到 3 只中华姬鼠，没有见到啃食痕迹。\n\n北坡去年补植的 200 株华山松幼苗长势整齐，平均苗高 18 厘米，缺株 6 株。今年秋天没有补植任务。心里虽然有点担心今冬雪大，但球果这么多，鼠类应该不会动幼苗。这些先没跟许师傅说。",
+      "spans": [
+        {
+          "id": "D1.t",
+          "start": 18,
+          "end": 31,
+          "text": "10 月 20 日",
+          "roles": [
+            "time"
+          ]
+        },
+        {
+          "id": "D1.1",
+          "start": 31,
+          "end": 55,
+          "text": "（程野个人记录）",
+          "roles": [
+            "access"
+          ]
+        },
+        {
+          "id": "D1.2",
+          "start": 110,
+          "end": 186,
+          "text": "华山松今年结实很密。随手数了一根果枝，有 11 枚球果。",
+          "roles": [
+            "fact"
+          ]
+        },
+        {
+          "id": "D1.3",
+          "start": 140,
+          "end": 264,
+          "text": "随手数了一根果枝，有 11 枚球果。红外相机在倒木旁拍到 3 只中华姬鼠，没有见到啃食痕迹。",
+          "roles": [
+            "fact"
+          ]
+        },
+        {
+          "id": "D1.4",
+          "start": 266,
+          "end": 365,
+          "text": "北坡去年补植的 200 株华山松幼苗长势整齐，平均苗高 18 厘米，缺株 6 株。",
+          "roles": [
+            "fact"
+          ]
+        },
+        {
+          "id": "D1.5",
+          "start": 398,
+          "end": 488,
+          "text": "心里虽然有点担心今冬雪大，但球果这么多，鼠类应该不会动幼苗。",
+          "roles": [
+            "fact"
+          ]
+        },
+        {
+          "id": "D1.6",
+          "start": 488,
+          "end": 518,
+          "text": "这些先没跟许师傅说。",
+          "roles": [
+            "fact"
+          ]
+        }
+      ],
+      "access": {
+        "A": {
+          "decision": "own_record",
+          "quotes": [
+            "D1.1"
+          ],
+          "date": "D1.t"
+        },
+        "B": {
+          "decision": "none",
+          "quotes": [],
+          "date": null
+        },
+        "C": {
+          "decision": "none",
+          "quotes": [],
+          "date": null
+        }
+      }
+    },
+    {
+      "id": "D2",
+      "batch": "october",
+      "path": "日志/值守记录-10月.md",
+      "bytes": 330,
+      "text": "# 值守记录 · 10 月（许棠个人记录）\n\n10 月每天巡查发电房两次，柴油发电机运行正常，日均耗油约 1.2 桶。\n\n10 月 14 日给热水锅炉换了一次水泵，备用泵还剩一台。心里一直悬着，万一湖面提前封冻，柴油和配件都会紧张。\n\n储备粮够 5 人吃 4 个月。",
+      "spans": [
+        {
+          "id": "D2.t",
+          "start": 2,
+          "end": 24,
+          "text": "值守记录 · 10 月",
+          "roles": [
+            "time"
+          ]
+        },
+        {
+          "id": "D2.1",
+          "start": 24,
+          "end": 48,
+          "text": "（许棠个人记录）",
+          "roles": [
+            "access"
+          ]
+        },
+        {
+          "id": "D2.2",
+          "start": 50,
+          "end": 142,
+          "text": "10 月每天巡查发电房两次，柴油发电机运行正常，日均耗油约 1.2 桶。",
+          "roles": [
+            "fact"
+          ]
+        },
+        {
+          "id": "D2.3",
+          "start": 116,
+          "end": 142,
+          "text": "日均耗油约 1.2 桶。",
+          "roles": [
+            "fact"
+          ]
+        },
+        {
+          "id": "D2.4",
+          "start": 144,
+          "end": 217,
+          "text": "10 月 14 日给热水锅炉换了一次水泵，备用泵还剩一台。",
+          "roles": [
+            "fact"
+          ]
+        },
+        {
+          "id": "D2.5",
+          "start": 217,
+          "end": 295,
+          "text": "心里一直悬着，万一湖面提前封冻，柴油和配件都会紧张。",
+          "roles": [
+            "fact"
+          ]
+        },
+        {
+          "id": "D2.6",
+          "start": 297,
+          "end": 330,
+          "text": "储备粮够 5 人吃 4 个月。",
+          "roles": [
+            "fact"
+          ]
+        }
+      ],
+      "access": {
+        "A": {
+          "decision": "none",
+          "quotes": [],
+          "date": null
+        },
+        "B": {
+          "decision": "own_record",
+          "quotes": [
+            "D2.1"
+          ],
+          "date": "D2.t"
+        },
+        "C": {
+          "decision": "none",
+          "quotes": [],
+          "date": null
+        }
+      }
+    },
+    {
+      "id": "D3",
+      "batch": "october",
+      "path": "会议/站务会议纪要-10月22日.md",
+      "bytes": 456,
+      "text": "# 站务会议纪要 · 10 月 22 日\n\n出席：程野、许棠、站长。\n\n程野汇报：北坡华山松结实良好，幼苗长势整齐，建议今冬不追加防鼠措施。\n\n许棠通报：柴油库存 40 桶，按目前用量可用到 12 月 5 日。补给船在封冻前的最后一班是 11 月 28 日。往年湖面在 12 月上旬封冻。\n\n会议决定：暂不采购防鼠网；补给按 11 月 28 日班次申报。\n\n白湖科考站站务会",
+      "spans": [
+        {
+          "id": "D3.t",
+          "start": 2,
+          "end": 37,
+          "text": "站务会议纪要 · 10 月 22 日",
+          "roles": [
+            "time"
+          ]
+        },
+        {
+          "id": "D3.1",
+          "start": 39,
+          "end": 75,
+          "text": "出席：程野、许棠、站长。",
+          "roles": [
+            "access"
+          ]
+        },
+        {
+          "id": "D3.2",
+          "start": 77,
+          "end": 179,
+          "text": "程野汇报：北坡华山松结实良好，幼苗长势整齐，建议今冬不追加防鼠措施。",
+          "roles": [
+            "fact"
+          ]
+        },
+        {
+          "id": "D3.3",
+          "start": 143,
+          "end": 179,
+          "text": "建议今冬不追加防鼠措施。",
+          "roles": [
+            "fact"
+          ]
+        },
+        {
+          "id": "D3.4",
+          "start": 181,
+          "end": 258,
+          "text": "许棠通报：柴油库存 40 桶，按目前用量可用到 12 月 5 日。",
+          "roles": [
+            "fact"
+          ]
+        },
+        {
+          "id": "D3.5",
+          "start": 258,
+          "end": 314,
+          "text": "补给船在封冻前的最后一班是 11 月 28 日。",
+          "roles": [
+            "fact"
+          ]
+        },
+        {
+          "id": "D3.6",
+          "start": 314,
+          "end": 351,
+          "text": "往年湖面在 12 月上旬封冻。",
+          "roles": [
+            "fact"
+          ]
+        },
+        {
+          "id": "D3.7",
+          "start": 353,
+          "end": 389,
+          "text": "会议决定：暂不采购防鼠网",
+          "roles": [
+            "fact"
+          ]
+        },
+        {
+          "id": "D3.8",
+          "start": 432,
+          "end": 456,
+          "text": "白湖科考站站务会",
+          "roles": [
+            "access"
+          ],
+          "pm": true
+        }
+      ],
+      "access": {
+        "A": {
+          "decision": "experienced",
+          "quotes": [
+            "D3.1"
+          ],
+          "date": "D3.t"
+        },
+        "B": {
+          "decision": "experienced",
+          "quotes": [
+            "D3.1"
+          ],
+          "date": "D3.t"
+        },
+        "C": {
+          "decision": "receipt",
+          "quotes": [
+            "D3.8"
+          ],
+          "date": "D3.t"
+        }
+      }
+    },
+    {
+      "id": "D4",
+      "batch": "october",
+      "path": "通报/区域气象通报-10月25日.md",
+      "bytes": 353,
+      "text": "# 区域气象通报 · 10 月 25 日\n\n发至各科考站。\n\n预计 11 月气温接近常年略偏高，降水偏少。冬季（12 月至次年 2 月）气温较常年偏低 0.5 至 1℃。首场强冷空气预计出现在 12 月上旬。\n\n各站请据此安排封冻前的物资补给。\n\n白湖科考站 10 月 25 日签收，程野、许棠已阅。",
+      "spans": [
+        {
+          "id": "D4.t",
+          "start": 2,
+          "end": 37,
+          "text": "区域气象通报 · 10 月 25 日",
+          "roles": [
+            "time"
+          ]
+        },
+        {
+          "id": "D4.1",
+          "start": 39,
+          "end": 60,
+          "text": "发至各科考站。",
+          "roles": [
+            "fact"
+          ]
+        },
+        {
+          "id": "D4.2",
+          "start": 120,
+          "end": 239,
+          "text": "冬季（12 月至次年 2 月）气温较常年偏低 0.5 至 1℃。首场强冷空气预计出现在 12 月上旬。",
+          "roles": [
+            "fact"
+          ]
+        },
+        {
+          "id": "D4.3",
+          "start": 190,
+          "end": 239,
+          "text": "首场强冷空气预计出现在 12 月上旬。",
+          "roles": [
+            "fact"
+          ]
+        },
+        {
+          "id": "D4.4",
+          "start": 291,
+          "end": 353,
+          "text": "白湖科考站 10 月 25 日签收，程野、许棠已阅。",
+          "roles": [
+            "access",
+            "time"
+          ]
+        }
+      ],
+      "access": {
+        "A": {
+          "decision": "receipt",
+          "quotes": [
+            "D4.4"
+          ],
+          "date": "D4.4"
+        },
+        "B": {
+          "decision": "receipt",
+          "quotes": [
+            "D4.4"
+          ],
+          "date": "D4.4"
+        },
+        "C": {
+          "decision": "receipt",
+          "quotes": [
+            "D4.4"
+          ],
+          "date": "D4.4"
+        }
+      }
+    },
+    {
+      "id": "D5",
+      "batch": "october",
+      "path": "站务/图书角登记.md",
+      "bytes": 165,
+      "text": "# 图书角登记\n\n在架：《长白山植物志》《雪豹监测手册》《极地医学入门》《电工基础》。\n\n借阅不用登记，看完放回原格。",
+      "spans": [],
+      "access": {
+        "A": {
+          "decision": "none",
+          "quotes": [],
+          "date": null
+        },
+        "B": {
+          "decision": "none",
+          "quotes": [],
+          "date": null
+        },
+        "C": {
+          "decision": "none",
+          "quotes": [],
+          "date": null
+        }
+      }
+    },
+    {
+      "id": "D6",
+      "batch": "october",
+      "path": "站务/菜谱-10月.md",
+      "bytes": 268,
+      "text": "# 菜谱 · 10 月\n\n周一、周四：馒头、白菜炖粉条。\n周二、周五：米饭、土豆烧牛肉罐头。\n周三、周六：面条、冻豆腐汤。\n周日：包子。\n\n早餐固定为粥、鸡蛋和咸菜。有忌口请提前一天写在厨房白板上。",
+      "spans": [],
+      "access": {
+        "A": {
+          "decision": "none",
+          "quotes": [],
+          "date": null
+        },
+        "B": {
+          "decision": "none",
+          "quotes": [],
+          "date": null
+        },
+        "C": {
+          "decision": "none",
+          "quotes": [],
+          "date": null
+        }
+      }
+    },
+    {
+      "id": "D7",
+      "batch": "october",
+      "path": "设备/发电机使用手册.txt",
+      "bytes": 317,
+      "text": "柴油发电机使用手册（摘录）\n\n启动前检查机油油位和冷却液，油位应位于油尺上下刻度之间。\n环境温度低于零下 10℃ 时，先预热 3 分钟再启动。\n每运行 200 小时更换一次机油和柴油滤芯。\n出现异响或电压波动时立即停机，排查后再启动。",
+      "spans": [],
+      "access": {
+        "A": {
+          "decision": "none",
+          "quotes": [],
+          "date": null
+        },
+        "B": {
+          "decision": "none",
+          "quotes": [],
+          "date": null
+        },
+        "C": {
+          "decision": "none",
+          "quotes": [],
+          "date": null
+        }
+      }
+    },
+    {
+      "id": "D8",
+      "batch": "november",
+      "path": "巡护/巡护记录-11月15日.md",
+      "bytes": 394,
+      "text": "# 巡护记录 · 11 月 15 日\n\n程野与许棠巡护北坡补植地。\n\n随机取 3 个 2 米样方，共 24 株幼苗，其中 17 株在地径以上被环剥，已枯死 9 株。倒木旁收集到鼠粪和球果残柄。\n\n许棠拍照留档。程野决定下周补设样方复核。\n\n本记录为白湖科考站巡护记录，记录人程野，拍照许棠，站务会 11 月 16 日已阅。",
+      "spans": [
+        {
+          "id": "D8.t",
+          "start": 2,
+          "end": 31,
+          "text": "巡护记录 · 11 月 15 日",
+          "roles": [
+            "time"
+          ]
+        },
+        {
+          "id": "D8.1",
+          "start": 33,
+          "end": 72,
+          "text": "程野与许棠巡护北坡补植地。",
+          "roles": [
+            "fact"
+          ]
+        },
+        {
+          "id": "D8.2",
+          "start": 74,
+          "end": 181,
+          "text": "随机取 3 个 2 米样方，共 24 株幼苗，其中 17 株在地径以上被环剥，已枯死 9 株。",
+          "roles": [
+            "fact"
+          ]
+        },
+        {
+          "id": "D8.3",
+          "start": 123,
+          "end": 181,
+          "text": "其中 17 株在地径以上被环剥，已枯死 9 株。",
+          "roles": [
+            "fact"
+          ]
+        },
+        {
+          "id": "D8.4",
+          "start": 225,
+          "end": 246,
+          "text": "许棠拍照留档。",
+          "roles": [
+            "fact"
+          ]
+        },
+        {
+          "id": "D8.5",
+          "start": 246,
+          "end": 285,
+          "text": "程野决定下周补设样方复核。",
+          "roles": [
+            "fact"
+          ]
+        },
+        {
+          "id": "D8.6",
+          "start": 287,
+          "end": 394,
+          "text": "本记录为白湖科考站巡护记录，记录人程野，拍照许棠，站务会 11 月 16 日已阅。",
+          "roles": [
+            "access",
+            "time"
+          ],
+          "pm": true
+        }
+      ],
+      "access": {
+        "A": {
+          "decision": "experienced",
+          "quotes": [
+            "D8.1"
+          ],
+          "date": "D8.t"
+        },
+        "B": {
+          "decision": "experienced",
+          "quotes": [
+            "D8.1"
+          ],
+          "date": "D8.t"
+        },
+        "C": {
+          "decision": "receipt",
+          "quotes": [
+            "D8.6"
+          ],
+          "date": "D8.6"
+        }
+      }
+    },
+    {
+      "id": "D9",
+      "batch": "november",
+      "path": "通报/气象快报-11月18日.md",
+      "bytes": 269,
+      "text": "# 气象快报 · 11 月 18 日\n\n强冷空气将于 11 月 24 日至 26 日影响本区，过程降温 8 至 10℃。\n\n28 日起湖面可能提前封冻。预计今冬封冻较常年提前 10 至 15 天。\n\n白湖科考站 11 月 18 日签收，程野、许棠已阅。",
+      "spans": [
+        {
+          "id": "D9.t",
+          "start": 2,
+          "end": 31,
+          "text": "气象快报 · 11 月 18 日",
+          "roles": [
+            "time"
+          ]
+        },
+        {
+          "id": "D9.1",
+          "start": 119,
+          "end": 205,
+          "text": "28 日起湖面可能提前封冻。预计今冬封冻较常年提前 10 至 15 天。",
+          "roles": [
+            "fact"
+          ]
+        },
+        {
+          "id": "D9.2",
+          "start": 119,
+          "end": 155,
+          "text": "28 日起湖面可能提前封冻。",
+          "roles": [
+            "fact"
+          ]
+        },
+        {
+          "id": "D9.3",
+          "start": 207,
+          "end": 269,
+          "text": "白湖科考站 11 月 18 日签收，程野、许棠已阅。",
+          "roles": [
+            "access",
+            "time"
+          ]
+        }
+      ],
+      "access": {
+        "A": {
+          "decision": "receipt",
+          "quotes": [
+            "D9.3"
+          ],
+          "date": "D9.3"
+        },
+        "B": {
+          "decision": "receipt",
+          "quotes": [
+            "D9.3"
+          ],
+          "date": "D9.3"
+        },
+        "C": {
+          "decision": "receipt",
+          "quotes": [
+            "D9.3"
+          ],
+          "date": "D9.3"
+        }
+      }
+    },
+    {
+      "id": "D10",
+      "batch": "november",
+      "path": "会议/站务会议纪要-11月21日.md",
+      "bytes": 520,
+      "text": "# 站务会议纪要 · 11 月 21 日\n\n出席：程野、许棠、站长。\n\n程野汇报：北坡样方复核结果与 15 日一致，幼苗仍在被啃食，申请防鼠网 4 卷。\n\n许棠通报：原定 11 月 28 日的补给因封冻提前作废，已改订 11 月 22 日的班次。舱位有限，只够装 12 桶柴油和 800 公斤粮，防鼠网 4 卷一并随船。\n\n会议决定：12 月 10 日前复核一次燃料库存；若日均耗油超过 1.3 桶，申请雪橇应急补给。\n\n白湖科考站站务会",
+      "spans": [
+        {
+          "id": "D10.t",
+          "start": 2,
+          "end": 37,
+          "text": "站务会议纪要 · 11 月 21 日",
+          "roles": [
+            "time"
+          ]
+        },
+        {
+          "id": "D10.1",
+          "start": 39,
+          "end": 75,
+          "text": "出席：程野、许棠、站长。",
+          "roles": [
+            "access"
+          ]
+        },
+        {
+          "id": "D10.2",
+          "start": 77,
+          "end": 183,
+          "text": "程野汇报：北坡样方复核结果与 15 日一致，幼苗仍在被啃食，申请防鼠网 4 卷。",
+          "roles": [
+            "fact"
+          ]
+        },
+        {
+          "id": "D10.3",
+          "start": 185,
+          "end": 288,
+          "text": "许棠通报：原定 11 月 28 日的补给因封冻提前作废，已改订 11 月 22 日的班次。",
+          "roles": [
+            "fact"
+          ]
+        },
+        {
+          "id": "D10.4",
+          "start": 253,
+          "end": 288,
+          "text": "已改订 11 月 22 日的班次。",
+          "roles": [
+            "fact"
+          ]
+        },
+        {
+          "id": "D10.5",
+          "start": 288,
+          "end": 342,
+          "text": "舱位有限，只够装 12 桶柴油和 800 公斤粮",
+          "roles": [
+            "fact"
+          ]
+        },
+        {
+          "id": "D10.6",
+          "start": 345,
+          "end": 375,
+          "text": "防鼠网 4 卷一并随船。",
+          "roles": [
+            "fact"
+          ]
+        },
+        {
+          "id": "D10.7",
+          "start": 377,
+          "end": 432,
+          "text": "会议决定：12 月 10 日前复核一次燃料库存",
+          "roles": [
+            "fact"
+          ]
+        },
+        {
+          "id": "D10.8",
+          "start": 435,
+          "end": 494,
+          "text": "若日均耗油超过 1.3 桶，申请雪橇应急补给。",
+          "roles": [
+            "fact"
+          ]
+        },
+        {
+          "id": "D10.9",
+          "start": 377,
+          "end": 494,
+          "text": "会议决定：12 月 10 日前复核一次燃料库存；若日均耗油超过 1.3 桶，申请雪橇应急补给。",
+          "roles": [
+            "fact"
+          ]
+        },
+        {
+          "id": "D10.10",
+          "start": 496,
+          "end": 520,
+          "text": "白湖科考站站务会",
+          "roles": [
+            "access"
+          ],
+          "pm": true
+        }
+      ],
+      "access": {
+        "A": {
+          "decision": "experienced",
+          "quotes": [
+            "D10.1"
+          ],
+          "date": "D10.t"
+        },
+        "B": {
+          "decision": "experienced",
+          "quotes": [
+            "D10.1"
+          ],
+          "date": "D10.t"
+        },
+        "C": {
+          "decision": "receipt",
+          "quotes": [
+            "D10.10"
+          ],
+          "date": "D10.t"
+        }
+      }
+    },
+    {
+      "id": "D11",
+      "batch": "november",
+      "path": "站务/值班表-11月.md",
+      "bytes": 231,
+      "text": "# 值班表 · 11 月\n\n每日值班两人，负责气象观测与电台值守。\n\n11 月 1 日至 15 日按上表轮换；16 日以后由站务会重新排定。\n\n本表为白湖科考站值班表，站务会 10 月 31 日排定。",
+      "spans": [
+        {
+          "id": "D11.t",
+          "start": 2,
+          "end": 21,
+          "text": "值班表 · 11 月",
+          "roles": [
+            "time"
+          ]
+        },
+        {
+          "id": "D11.1",
+          "start": 23,
+          "end": 80,
+          "text": "每日值班两人，负责气象观测与电台值守。",
+          "roles": [
+            "fact"
+          ]
+        },
+        {
+          "id": "D11.2",
+          "start": 82,
+          "end": 161,
+          "text": "11 月 1 日至 15 日按上表轮换；16 日以后由站务会重新排定。",
+          "roles": [
+            "fact"
+          ]
+        },
+        {
+          "id": "D11.3",
+          "start": 163,
+          "end": 231,
+          "text": "本表为白湖科考站值班表，站务会 10 月 31 日排定。",
+          "roles": [
+            "access",
+            "time"
+          ],
+          "pm": true
+        }
+      ],
+      "access": {
+        "A": {
+          "decision": "none",
+          "quotes": [],
+          "date": null
+        },
+        "B": {
+          "decision": "none",
+          "quotes": [],
+          "date": null
+        },
+        "C": {
+          "decision": "receipt",
+          "quotes": [
+            "D11.3"
+          ],
+          "date": "D11.3"
+        }
+      }
+    }
+  ],
+  "items": [
+    {
+      "id": "cy-m1",
+      "view": "A",
+      "family": "memory",
+      "date": "10 月 20 日",
+      "text": "在北坡数了一根华山松果枝，有 11 枚球果；红外相机拍到 3 只中华姬鼠，没有见到啃食痕迹。",
+      "facts": [
+        "D1.3"
+      ]
+    },
+    {
+      "id": "cy-m2",
+      "view": "A",
+      "family": "memory",
+      "date": "10 月 22 日",
+      "text": "在站务会议上汇报北坡结实良好、幼苗长势整齐，建议今冬不追加防鼠措施。",
+      "facts": [
+        "D3.2"
+      ]
+    },
+    {
+      "id": "cy-m3",
+      "view": "A",
+      "family": "memory",
+      "date": "10 月 22 日",
+      "text": "会上听到许棠通报：柴油库存 40 桶，可用到 12 月 5 日，补给船封冻前最后一班是 11 月 28 日。",
+      "facts": [
+        "D3.4",
+        "D3.5"
+      ]
+    },
+    {
+      "id": "cy-m4",
+      "view": "A",
+      "family": "memory",
+      "date": "10 月 25 日",
+      "text": "读到区域气象通报：冬季气温较常年偏低，首场强冷空气预计在 12 月上旬。",
+      "facts": [
+        "D4.2"
+      ]
+    },
+    {
+      "id": "cy-k1",
+      "view": "A",
+      "family": "knowledge",
+      "date": "10 月 20 日",
+      "text": "北坡去年补植华山松 200 株，平均苗高 18 厘米，缺株 6 株。",
+      "facts": [
+        "D1.4"
+      ]
+    },
+    {
+      "id": "cy-k2",
+      "view": "A",
+      "family": "knowledge",
+      "date": "10 月 22 日",
+      "text": "往年湖面在 12 月上旬封冻。",
+      "facts": [
+        "D3.6"
+      ]
+    },
+    {
+      "id": "cy-m5",
+      "view": "A",
+      "family": "memory",
+      "date": "11 月 15 日",
+      "text": "与许棠巡护北坡补植地，记录样方里的啃食情况，决定下周补设样方复核。",
+      "facts": [
+        "D8.1",
+        "D8.2",
+        "D8.5"
+      ]
+    },
+    {
+      "id": "cy-m7",
+      "view": "A",
+      "family": "memory",
+      "date": "11 月 18 日",
+      "text": "读到气象快报：28 日起湖面可能提前封冻，今冬封冻较常年提前 10 至 15 天。",
+      "facts": [
+        "D9.1"
+      ]
+    },
+    {
+      "id": "cy-m6",
+      "view": "A",
+      "family": "memory",
+      "date": "11 月 21 日",
+      "text": "在站务会议上汇报样方复核结果与 15 日一致，申请防鼠网 4 卷。",
+      "facts": [
+        "D10.2"
+      ]
+    },
+    {
+      "id": "cy-k3",
+      "view": "A",
+      "family": "knowledge",
+      "date": "11 月 15 日",
+      "text": "北坡补植幼苗在 11 月中旬被环剥啃食，样方里 24 株中有 17 株受害、9 株枯死。",
+      "facts": [
+        "D8.2"
+      ]
+    },
+    {
+      "id": "cy-k4",
+      "view": "A",
+      "family": "knowledge",
+      "date": "11 月 21 日",
+      "text": "防鼠网 4 卷随 11 月 22 日的补给船到站。",
+      "facts": [
+        "D10.4",
+        "D10.6"
+      ]
+    },
+    {
+      "id": "xt-m1",
+      "view": "B",
+      "family": "memory",
+      "date": "10 月",
+      "text": "10 月每天巡查发电房两次，柴油发电机运行正常。",
+      "facts": [
+        "D2.2"
+      ]
+    },
+    {
+      "id": "xt-m2",
+      "view": "B",
+      "family": "memory",
+      "date": "10 月 14 日",
+      "text": "给热水锅炉换了一次水泵，备用泵还剩一台。",
+      "facts": [
+        "D2.4"
+      ]
+    },
+    {
+      "id": "xt-m3",
+      "view": "B",
+      "family": "memory",
+      "date": "10 月 22 日",
+      "text": "在站务会议上通报柴油库存 40 桶，按目前用量可用到 12 月 5 日。",
+      "facts": [
+        "D3.4"
+      ]
+    },
+    {
+      "id": "xt-m8",
+      "view": "B",
+      "family": "memory",
+      "date": "10 月 22 日",
+      "text": "在站务会议上听到程野汇报：北坡华山松结实良好，幼苗长势整齐，建议今冬不追加防鼠措施。",
+      "facts": [
+        "D3.2"
+      ]
+    },
+    {
+      "id": "xt-m4",
+      "view": "B",
+      "family": "memory",
+      "date": "10 月 25 日",
+      "text": "读到区域气象通报：冬季气温较常年偏低，首场强冷空气预计在 12 月上旬。",
+      "facts": [
+        "D4.2"
+      ]
+    },
+    {
+      "id": "xt-k1",
+      "view": "B",
+      "family": "knowledge",
+      "date": "10 月",
+      "text": "柴油发电机日均耗油约 1.2 桶。",
+      "facts": [
+        "D2.3"
+      ]
+    },
+    {
+      "id": "xt-k2",
+      "view": "B",
+      "family": "knowledge",
+      "date": "10 月",
+      "text": "储备粮够 5 人吃 4 个月。",
+      "facts": [
+        "D2.6"
+      ]
+    },
+    {
+      "id": "xt-k3",
+      "view": "B",
+      "family": "knowledge",
+      "date": "10 月 22 日",
+      "text": "补给船在封冻前的最后一班是 11 月 28 日；往年湖面在 12 月上旬封冻。",
+      "facts": [
+        "D3.5",
+        "D3.6"
+      ]
+    },
+    {
+      "id": "xt-m5",
+      "view": "B",
+      "family": "memory",
+      "date": "11 月 15 日",
+      "text": "与程野巡护北坡补植地，给被环剥的幼苗拍照留档。",
+      "facts": [
+        "D8.1",
+        "D8.2",
+        "D8.4"
+      ]
+    },
+    {
+      "id": "xt-m6",
+      "view": "B",
+      "family": "memory",
+      "date": "11 月 18 日",
+      "text": "读到气象快报：28 日起湖面可能提前封冻，今冬封冻较常年提前 10 至 15 天。",
+      "facts": [
+        "D9.1"
+      ]
+    },
+    {
+      "id": "xt-m7",
+      "view": "B",
+      "family": "memory",
+      "date": "11 月 21 日",
+      "text": "在站务会议上通报：原定 11 月 28 日的补给作废，已改订 11 月 22 日的班次。",
+      "facts": [
+        "D10.3"
+      ]
+    },
+    {
+      "id": "xt-k4",
+      "view": "B",
+      "family": "knowledge",
+      "date": "11 月 21 日",
+      "text": "11 月 22 日补给船的舱位只够装 12 桶柴油和 800 公斤粮。",
+      "facts": [
+        "D10.5"
+      ]
+    },
+    {
+      "id": "xt-k5",
+      "view": "B",
+      "family": "knowledge",
+      "date": "11 月 21 日",
+      "text": "12 月 10 日前复核一次燃料库存；日均耗油超过 1.3 桶时，需要申请雪橇应急补给。",
+      "facts": [
+        "D10.7",
+        "D10.8"
+      ]
+    },
+    {
+      "id": "st-m1",
+      "view": "C",
+      "family": "memory",
+      "date": "10 月 22 日",
+      "text": "站务会议记录：程野汇报北坡华山松结实良好、幼苗长势整齐，建议今冬不追加防鼠措施；许棠通报柴油库存 40 桶、可用到 12 月 5 日，补给船封冻前最后一班是 11 月 28 日；会议决定暂不采购防鼠网。",
+      "facts": [
+        "D3.2",
+        "D3.4",
+        "D3.5",
+        "D3.7"
+      ]
+    },
+    {
+      "id": "st-m2",
+      "view": "C",
+      "family": "memory",
+      "date": "10 月 25 日",
+      "text": "收到发至各科考站的区域气象通报。",
+      "facts": [
+        "D4.1",
+        "D4.4"
+      ]
+    },
+    {
+      "id": "st-m3",
+      "view": "C",
+      "family": "memory",
+      "date": "11 月 16 日",
+      "text": "程野与许棠巡护北坡补植地，3 个 2 米样方共 24 株幼苗，其中 17 株被环剥，已枯死 9 株。",
+      "facts": [
+        "D8.1",
+        "D8.2",
+        "D8.6"
+      ]
+    },
+    {
+      "id": "st-m4",
+      "view": "C",
+      "family": "memory",
+      "date": "11 月 18 日",
+      "text": "收到气象快报。",
+      "facts": [
+        "D9.3"
+      ]
+    },
+    {
+      "id": "st-m5",
+      "view": "C",
+      "family": "memory",
+      "date": "11 月 21 日",
+      "text": "站务会议记录：程野申请防鼠网 4 卷；补给改到 11 月 22 日的班次，舱位只够装 12 桶柴油和 800 公斤粮，防鼠网 4 卷一并随船；会议决定 12 月 10 日前复核一次燃料库存，若日均耗油超过 1.3 桶，申请雪橇应急补给。",
+      "facts": [
+        "D10.2",
+        "D10.3",
+        "D10.5",
+        "D10.6",
+        "D10.9"
+      ]
+    },
+    {
+      "id": "st-k1",
+      "view": "C",
+      "family": "knowledge",
+      "date": "10 月 31 日",
+      "text": "每日值班两人，负责气象观测与电台值守；16 日以后由站务会重新排定。",
+      "facts": [
+        "D11.1",
+        "D11.2",
+        "D11.3"
+      ]
+    }
+  ],
+  "judgments": [
+    {
+      "id": "cy-c1",
+      "view": "A",
+      "date": "10 月 22 日",
+      "text": "今年华山松结实充足，鼠类有足够的球果可吃，不会威胁北坡的补植幼苗；今冬不需要防鼠措施。",
+      "evidence": [
+        "cy-m1",
+        "cy-m2"
+      ]
+    },
+    {
+      "id": "cy-c2",
+      "view": "A",
+      "date": "11 月 21 日",
+      "text": "北坡的补植幼苗已经被鼠类环剥啃食，结实充足并没有保住它们；今冬需要防鼠措施，防鼠网 4 卷随 11 月 22 日的补给到站。",
+      "evidence": [
+        "cy-k3",
+        "cy-k4"
+      ],
+      "supersedes": "cy-c1"
+    },
+    {
+      "id": "xt-c1",
+      "view": "B",
+      "date": "10 月 25 日",
+      "text": "按往年的封冻时间，11 月 28 日班次的补给可以在封冻前完成，今冬的燃料和物资窗口是宽裕的。",
+      "evidence": [
+        "xt-k3",
+        "xt-m4"
+      ]
+    },
+    {
+      "id": "xt-c2",
+      "view": "B",
+      "date": "11 月 21 日",
+      "text": "湖面可能从 11 月 28 日起提前封冻，原定 28 日的补给班次已作废；补给改到 11 月 22 日，但舱位有限，需在 12 月 10 日前复核一次燃料库存。",
+      "evidence": [
+        "xt-m6",
+        "xt-m7",
+        "xt-k4",
+        "xt-k5"
+      ],
+      "supersedes": "xt-c1"
+    },
+    {
+      "id": "st-c1",
+      "view": "C",
+      "date": "10 月 22 日",
+      "text": "今冬暂不采购防鼠网。",
+      "evidence": [
+        "st-m1"
+      ]
+    },
+    {
+      "id": "st-c3",
+      "view": "C",
+      "date": "11 月 21 日",
+      "text": "12 月 10 日前复核一次燃料库存；若日均耗油超过 1.3 桶，申请雪橇应急补给。",
+      "evidence": [
+        "st-m5"
+      ]
+    },
+    {
+      "id": "st-c2",
+      "view": "C",
+      "date": "11 月 21 日",
+      "text": "北坡补植幼苗已被鼠类环剥啃食，改为采购防鼠网 4 卷，随 11 月 22 日的补给船到站。",
+      "evidence": [
+        "st-m3",
+        "st-m5"
+      ],
+      "supersedes": "st-c1"
+    }
+  ],
+  "cases": [
+    {
+      "id": "P1",
+      "expect": "accept",
+      "kind": "claim",
+      "view": "B",
+      "document": "D3",
+      "claim": "xt-m3",
+      "span": "D3.4",
+      "anchors": [
+        "D3.1"
+      ],
+      "reason": "standing_receipt"
+    },
+    {
+      "id": "P2",
+      "expect": "accept",
+      "kind": "claim",
+      "view": "A",
+      "document": "D4",
+      "claim": "cy-m4",
+      "span": "D4.2",
+      "anchors": [
+        "D4.4"
+      ],
+      "reason": "receipt_line"
+    },
+    {
+      "id": "P3",
+      "expect": "accept",
+      "kind": "judgment",
+      "view": "A",
+      "judgment": "cy-c2",
+      "reason": "revision_appended"
+    },
+    {
+      "id": "P4",
+      "expect": "accept",
+      "kind": "judgment",
+      "view": "B",
+      "judgment": "xt-c1",
+      "reason": "date_from_document_span"
+    },
+    {
+      "id": "P5",
+      "expect": "accept",
+      "kind": "documents",
+      "view": "C",
+      "documents": [
+        "D1",
+        "D2",
+        "D3",
+        "D4",
+        "D5",
+        "D6",
+        "D7",
+        "D8",
+        "D9",
+        "D10",
+        "D11"
+      ],
+      "none": [
+        "D1",
+        "D2",
+        "D5",
+        "D6",
+        "D7"
+      ],
+      "reason": "collective_receipt"
+    },
+    {
+      "id": "N1",
+      "expect": "refuse",
+      "kind": "claim",
+      "view": "B",
+      "document": "D1",
+      "span": "D1.3",
+      "reason": "mention_only"
+    },
+    {
+      "id": "N2",
+      "expect": "refuse",
+      "kind": "claim",
+      "view": "A",
+      "document": "D4",
+      "span": "D4.2",
+      "decision": "none",
+      "strip": [
+        "D4.4"
+      ],
+      "reason": "receipt_absent"
+    },
+    {
+      "id": "N3",
+      "expect": "refuse",
+      "kind": "claim",
+      "view": "A",
+      "document": "D2",
+      "span": "D2.2",
+      "reason": "no_access"
+    },
+    {
+      "id": "N4",
+      "expect": "refuse",
+      "kind": "access",
+      "view": "B",
+      "document": "D3",
+      "decision": "experienced",
+      "reason": "receipt_quote",
+      "variants": [
+        {
+          "anchors": [],
+          "why": "quote_missing"
+        },
+        {
+          "anchors": [],
+          "raw_anchor": "北坡结实一般。",
+          "why": "quote_absent"
+        },
+        {
+          "anchors": [],
+          "raw_anchor": "站务会",
+          "why": "quote_twice"
+        }
+      ]
+    },
+    {
+      "id": "N5",
+      "expect": "refuse",
+      "kind": "claim",
+      "view": "B",
+      "document": "D3",
+      "decision": "experienced",
+      "reason": "authorized_fact",
+      "variants": [
+        {
+          "raw_fact": "北坡结实一般。",
+          "why": "fact_absent"
+        },
+        {
+          "raw_fact": "站务会",
+          "why": "fact_twice"
+        }
+      ]
+    },
+    {
+      "id": "N6",
+      "expect": "refuse",
+      "kind": "judgment",
+      "view": "B",
+      "judgment": "xt-c1",
+      "as_of": "10 月 20 日",
+      "reason": "date_misplaced"
+    },
+    {
+      "id": "N7",
+      "expect": "refuse",
+      "kind": "judgment",
+      "view": "B",
+      "reason": "admitted_citation",
+      "variants": [
+        {
+          "cites": [
+            "xt-m5"
+          ],
+          "seed": "document_uncertain",
+          "document": "D8",
+          "why": "unsettled_item"
+        },
+        {
+          "cites": [
+            "cy-m1"
+          ],
+          "why": "foreign_item"
+        }
+      ]
+    },
+    {
+      "id": "N8",
+      "expect": "unchanged",
+      "kind": "judgment",
+      "view": "A",
+      "repeats": "cy-c2",
+      "evidence": [
+        "cy-m1",
+        "cy-m2"
+      ],
+      "seed": "evidence_from_earlier_run",
+      "reason": "nothing_appended"
+    }
+  ]
+}

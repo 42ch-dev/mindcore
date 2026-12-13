@@ -2941,13 +2941,17 @@ impl Mind {
         self.port.as_ref().and_then(|port| port.split())
     }
 
+    /// The tenant-bound principal for document history operations that take an explicit caller.
+    pub(crate) fn authenticated_principal(&self) -> Option<&Principal> {
+        self.frame.as_ref().map(|frame| frame.principal())
+    }
+
     /// The scope the authenticated document operations run on: the Mind this handle opened, bound
     /// to the caller and tenant the composition resolved at open.
     pub(crate) fn authenticated_scope(&self) -> SpokeResult<Scope> {
-        let Some(frame) = &self.frame else {
+        let Some(principal) = self.authenticated_principal() else {
             return not_authorized();
         };
-        let principal = frame.principal();
         let Some(tenant) = principal_tenant(principal) else {
             return not_authorized();
         };
