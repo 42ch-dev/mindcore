@@ -50,6 +50,15 @@ pub use mindcore_sqlite::ingest::IngestChunk;
 pub mod methodology;
 pub mod perspective;
 
+mod production;
+#[allow(unused_imports)] // Task 7's driver consumes this handoff.
+pub(crate) use production::{
+    ProductionManifest, ProductionPin, ProductionRun, ProductionRunSummary, ProductionSources,
+    StartProduction, MAX_SOURCE_NOTE_CHARS, PROFILE_ABSENT,
+};
+#[cfg(test)]
+mod production_tests;
+
 /// One UTF-8 source document to admit.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceDocument {
