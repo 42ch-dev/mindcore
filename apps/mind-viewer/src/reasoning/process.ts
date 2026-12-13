@@ -143,16 +143,14 @@ class Session implements OmpHost {
       if (found) {
         return found;
       }
-      const { promise, resolve } = Promise.withResolvers<void>();
-      this.wake = resolve;
-      const timer = setTimeout(() => {
-        if (this.wake === resolve) {
-          this.wake = null;
-        }
-        resolve();
-      }, 25);
-      await promise;
-      clearTimeout(timer);
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, 25);
+        this.wake = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+      });
+      this.wake = null;
     }
     throw new Error("the omp frame timed out");
   }

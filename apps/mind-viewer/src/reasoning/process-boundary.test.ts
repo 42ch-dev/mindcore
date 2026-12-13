@@ -75,9 +75,7 @@ async function boundaryCase() {
     }
     // A headless integration test: the app writes the result when the real
     // child answers, so there is no deterministic clock to advance here.
-    const { promise, resolve } = Promise.withResolvers<void>();
-    setTimeout(resolve, 100);
-    await promise;
+    await new Promise<void>((resolve) => setTimeout(resolve, 100));
   }
   if (boundary === null) {
     throw new Error("the process-boundary runner wrote no result");
