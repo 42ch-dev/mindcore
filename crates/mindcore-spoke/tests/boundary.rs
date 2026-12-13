@@ -413,6 +413,11 @@ fn unexpected_write_declarations(root: &Path) -> Vec<String> {
              create_record update_record promote_record delete_record write_document \
              write_document_with_receipt adopt_with_receipt admit_adoption",
         ),
+        // The Mind profile's one write, approved by the locked task contract: the runtime entry
+        // owns the one `BEGIN IMMEDIATE` transaction and the store operation writes the profile
+        // row and its primary Subject inside it.
+        ("mindcore-runtime/src/minds.rs", "save_profile"),
+        ("mindcore-sqlite/src/minds.rs", "save_profile"),
         ("mindcore-runtime/src/scoped_read.rs", "delete write_receipt write_receipt_value"),
         ("mindcore-sqlite/src/cognition.rs", "write_carrier"),
         // The owned connection's own transaction terminus: the lease seam every migrated caller
@@ -420,12 +425,19 @@ fn unexpected_write_declarations(root: &Path) -> Vec<String> {
         ("mindcore-sqlite/src/connection.rs", "commit_transaction"),
         ("mindcore-sqlite/src/derived_views.rs", "write_cache_identity write_cited_shapes write_decision"),
         ("mindcore-sqlite/src/batch.rs", "admit_batch settle_item"),
-        ("mindcore-sqlite/src/entry.rs", "admit_claim_row insert_intent insert_intent_row publish_claim publish_claim_row settle_intent settle_intent_row settle_intent_on"),
+        (
+            "mindcore-sqlite/src/entry.rs",
+            "admit_claim_row insert_intent insert_intent_row publish_claim publish_claim_row \
+             settle_intent settle_intent_row settle_intent_on settle_intent_with_metadata \
+             settle_intent_with_metadata_on",
+        ),
         // The scoped put's one boundary, with the caller's guard inside its transaction: the ordinary
         // put is this method with a no-op guard.
         (
             "mindcore-sqlite/src/knowledge.rs",
-            "append_cognition document_in_transaction put_scoped_knowledge_entry_guarded served write_carrier_entry write_entry write_served_entry",
+            "append_cognition document_in_transaction \
+             put_scoped_knowledge_entry_guarded served write_carrier_entry write_entry write_entry_in \
+             write_served_entry write_document_metadata_row_in fail_document_metadata_write_for",
         ),
         (
             "mindcore-spoke/src/served_knowledge.rs",
@@ -1078,6 +1090,9 @@ fn four_write_boundaries_are_present() {
                 // The fence's remaining window is a pure computation over the handle's budget: no
                 // store, no transaction, `doc(hidden)` for the fence-window regressions.
                 "remaining_fence_window",
+                // The interruption seam arms one in-process fault; it writes nothing and exists
+                // only in a build that opts into the gate's test seams.
+                "skip_step_eight_for",
             ],
         ),
         (
@@ -1131,6 +1146,14 @@ fn four_write_boundaries_are_present() {
                 "read_entry_at_revision",
                 "read_carrier_header",
                 "write_entry",
+                // The same row writer on a connection already inside its transaction: I2 writes
+                // the declaration's metadata row with the receipt, and crosses no new boundary.
+                "write_entry_in",
+                // I2's metadata row itself: create-or-fill on the same transaction, and the
+                // test-only failure arm. Neither opens a boundary the receipt does not already
+                // hold.
+                "write_document_metadata_row_in",
+                "fail_document_metadata_write_for",
                 "write_served_entry",
                 "put_scoped_knowledge_entry_guarded",
                 "document_in_transaction",
@@ -1142,6 +1165,9 @@ fn four_write_boundaries_are_present() {
                 "candidate_versions_in",
                 "candidate_versions_in_container",
                 "disclosed_head_in",
+                // The batched form of the same disclosed read: one statement over the requested
+                // ids, writing nothing and revealing only the ids the caller's disclosure admits.
+                "disclosed_entries_in",
                 // M23 wp1 cold-path admission helper.
                 "history_document_admitted_in",
                 // The page continues the admitted-set read: it decodes the same live/non-`spec`

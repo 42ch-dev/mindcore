@@ -48,6 +48,21 @@ use self::methodology::{
 pub use mindcore_sqlite::ingest::IngestChunk;
 
 pub mod methodology;
+pub mod perspective;
+
+mod production;
+mod production_judgment;
+mod production_report;
+mod production_step;
+#[cfg(test)]
+mod production_step_tests;
+pub use production_step::{
+    DocumentProgress, DocumentProgressState, IngestRole, IngestRunSummary, IngestStatusView,
+    IngestStep, ProductionImportStart, ProductionPinsStart, ProductionStart, RoleReply,
+    RoleRequest, RunContributions, SourcePin,
+};
+#[cfg(test)]
+mod production_tests;
 
 /// One UTF-8 source document to admit.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,6 +71,50 @@ pub struct SourceDocument {
     pub entry_id: String,
     /// The exact UTF-8 source text; `read_document` restores it byte for byte.
     pub bytes: String,
+}
+
+/// One source as the new contract takes it: its exact UTF-8 bytes and an optional relative display
+/// path, which rides in the source anchor instead of the entry id.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceDocumentInput {
+    pub bytes: String,
+    pub path: Option<String>,
+}
+
+/// The content identity one source's exact bytes give the document gate.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceIdentity {
+    /// The gate's reserved document id: [`DOCUMENT_PREFIX`] and the digest prefix below.
+    pub entry_id: String,
+    /// Lowercase BLAKE3 of the exact UTF-8 source bytes.
+    pub digest: String,
+}
+
+/// One source's content identity with the two dispositions a caller acts on: whether this Mind
+/// holds a live document for that content, and whether a finished perspective run settled it in
+/// full. The pure identity above derives from bytes alone; only this projection knows storage.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceIdentityView {
+    pub entry_id: String,
+    pub digest: String,
+    pub present: bool,
+    pub analyzed: bool,
+}
+
+/// The digest hex characters an entry id carries. The store caps an entry id at 64 bytes and the
+/// reserved label takes five, so the id keeps the leading 128 bits of the digest, the prefix
+/// length this repository's other content identities use.
+const SOURCE_ENTRY_DIGEST_HEX: usize = 32;
+
+/// Derive one source's entry id and digest from its exact bytes: equal bytes answer one identity,
+/// so changed bytes are a new document and an unchanged one can only be created once.
+#[must_use]
+pub fn source_identity(bytes: &str) -> SourceIdentity {
+    let digest = blake3::hash(bytes.as_bytes()).to_hex().to_string();
+    SourceIdentity {
+        entry_id: format!("{DOCUMENT_PREFIX}{}", &digest[..SOURCE_ENTRY_DIGEST_HEX]),
+        digest,
+    }
 }
 
 /// One document batch: the caller's identity and the sources it declares.
@@ -93,12 +152,32 @@ pub struct DocumentImportResult {
     pub documents: Vec<AdmittedDocument>,
 }
 
+/// What the new path-aware import answers: the gate's unchanged result and the gate's own
+/// fresh-versus-retained verdict. `replayed` is true exactly when a terminal receipt already stood
+/// for this request when the call arrived, so this call replayed it instead of publishing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceImportResult {
+    pub result: DocumentImportResult,
+    pub replayed: bool,
+}
+
 /// One pinned source version, read back byte-faithfully.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceDocumentBytes {
     pub entry_id: String,
     pub version: u64,
     pub bytes: String,
+}
+
+/// One pinned source version with the display path its document declared: the read surface
+/// [`Mind::read_source`] answers, and the source of a `SourceDocumentView` projection.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceDocumentView {
+    pub entry_id: String,
+    pub version: u64,
+    pub bytes: String,
+    /// The first admitted relative path this document declared, or `None` for a pathless document.
+    pub path: Option<String>,
 }
 
 /// One role's immutable binding: the implementation the run names, under its binding id.
@@ -300,6 +379,266 @@ impl Mind {
         &self,
         import: &DocumentImport,
     ) -> SpokeResult<DocumentImportResult> {
+        let sources: Vec<DeclaredSource<'_>> = import
+            .documents
+            .iter()
+            .map(DeclaredSource::of_document)
+            .collect();
+        match self
+            .import_declared(&import.batch_id, import.correction_round, &sources, &[])
+            .await
+        {
+            SpokeResult::Ok((result, _)) => SpokeResult::Ok(result),
+            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        }
+    }
+
+    /// Import the new contract's path-carrying sources through the same document gate.
+    ///
+    /// The library derives each source's entry id and digest from its exact bytes, so equal bytes
+    /// answer one document, and a path, when present, is written into the source anchor as a
+    /// display location rather than into the entry id. The caller's key is the batch identity;
+    /// resending the same key, bytes and declared path replays the retained receipt.
+    pub async fn import_source_documents(
+        &self,
+        batch_id: &str,
+        documents: &[SourceDocumentInput],
+    ) -> SpokeResult<SourceImportResult> {
+        // Equal bytes declared twice are one document, not a batch that refuses its own duplicate
+        // item id: the first declared source is admitted, and the later copies are aliases of it,
+        // so the first declared path is the one the document keeps. Sources compare on their full
+        // digest, the identity the store and the replay rule both use.
+        let mut seen = BTreeSet::new();
+        let mut sources = Vec::with_capacity(documents.len());
+        // A duplicate the content dedupe leaves out is still a declaration the caller made: the
+        // import checks every declared path, so an invalid one on an alias refuses instead of
+        // being dropped with the alias.
+        let mut aliases: Vec<Option<&str>> = Vec::new();
+        for document in documents {
+            let source = DeclaredSource::of_input(document);
+            if seen.insert(source.digest.clone()) {
+                sources.push(source);
+            } else {
+                aliases.push(source.path);
+            }
+        }
+        match self.import_declared(batch_id, 0, &sources, &aliases).await {
+            SpokeResult::Ok((result, replayed)) => {
+                SpokeResult::Ok(SourceImportResult { result, replayed })
+            }
+            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        }
+    }
+
+    /// One source's content identity and the two dispositions a caller decides on, in declared
+    /// order: whether this Mind already holds a live document for the content, and whether a
+    /// finished perspective run settled it in full.
+    ///
+    /// The projection is caller-authorized and Mind-scoped: the caller's live `knowledge_read`
+    /// grant is read before any row, the answer is limited to this Mind's registered collection
+    /// and each document's own disclosure record, and a source this caller cannot see answers
+    /// `present: false` rather than an error. The analysis bit is answered only for a source that
+    /// is already present in that caller-scoped answer: hidden and absent content both answer
+    /// `false`/`false`, and a hidden candidate never reaches the journal read. For a document the
+    /// caller may see, `analyzed` is document-level — a finished perspective run whose manifest
+    /// pinned exactly these bytes and whose every chunk settled — and never names a run or another
+    /// requester. A merely present, partly settled or differently pinned source answers `false`.
+    /// Each half of the batch is one bounded query, never one per source. The caller's live
+    /// `knowledge_read` grant is read before the batch shape decides anything, so an empty batch
+    /// answers an authorized caller with an empty list and a revoked caller with the one fixed
+    /// refusal, exactly like every other read of this handle.
+    pub async fn source_identities(
+        &self,
+        documents: &[SourceDocumentInput],
+    ) -> SpokeResult<Vec<SourceIdentityView>> {
+        let Some(port) = self.knowledge_port() else {
+            return refuse();
+        };
+        let scope = match self.authenticated_scope() {
+            SpokeResult::Ok(scope) => scope,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let (authority, principal) = match port.read_context(&scope).await {
+            SpokeResult::Ok(context) => context,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        // An empty batch is still a read: the grant above is the authority, and the empty answer
+        // runs no presence or journal query.
+        if documents.is_empty() {
+            return SpokeResult::Ok(Vec::new());
+        }
+        let identities: Vec<SourceIdentity> = documents
+            .iter()
+            .map(|document| source_identity(&document.bytes))
+            .collect();
+        let present = match self
+            .present_sources(&authority, &principal, &scope, &identities)
+            .await
+        {
+            SpokeResult::Ok(present) => present,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        // The disclosure boundary is enforced before the journal read: only a source this caller
+        // can currently see may reveal its settled analysis, and a hidden or absent candidate
+        // costs no journal work and can never answer `analyzed: true`.
+        let pins: Vec<ingest::SourcePin<'_>> = identities
+            .iter()
+            .filter(|identity| present.contains(&identity.entry_id))
+            .map(|identity| ingest::SourcePin {
+                document_id: identity.entry_id.as_str(),
+                digest: identity.digest.as_str(),
+            })
+            .collect();
+        let analyzed: BTreeSet<String> = if pins.is_empty() {
+            BTreeSet::new()
+        } else {
+            match ingest::analyzed_sources(
+                &authority.connection,
+                &scope.scope_id,
+                ingest::PERSPECTIVE_METHODOLOGY_VERSION,
+                &pins,
+            )
+            .await
+            {
+                SpokeResult::Ok(analyzed) => analyzed,
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            }
+        };
+        SpokeResult::Ok(
+            identities
+                .into_iter()
+                .map(|identity| {
+                    let present = present.contains(&identity.entry_id);
+                    SourceIdentityView {
+                        // Defense in depth: the filtered query already answers nothing for a
+                        // hidden source, and the composed bit repeats the gate.
+                        analyzed: present && analyzed.contains(&identity.entry_id),
+                        present,
+                        entry_id: identity.entry_id,
+                        digest: identity.digest,
+                    }
+                })
+                .collect(),
+        )
+    }
+
+    /// The requested sources this Mind's registered collection holds as a live, disclosed
+    /// document. One transaction and one id batch: no per-source read, and no error for a source
+    /// this caller cannot see.
+    async fn present_sources(
+        &self,
+        authority: &TenantDb,
+        principal: &str,
+        scope: &Scope,
+        identities: &[SourceIdentity],
+    ) -> SpokeResult<BTreeSet<String>> {
+        let collection = self.row().knowledge.collection.as_str();
+        let mut lease = match authority.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return crate::mind::retryable_internal("mind storage is unavailable"),
+        };
+        let mut guard = match TransactionGuard::begin(&mut lease, "BEGIN").await {
+            Ok(guard) => guard,
+            Err(error) => {
+                return crate::mind::retryable_internal(format!(
+                    "knowledge read transaction could not begin: {error}"
+                ))
+            }
+        };
+        let collections =
+            match mindcore_sqlite::admitted_collections_in(&mut guard, &scope.scope_id).await {
+                SpokeResult::Ok(collections) => collections,
+                SpokeResult::Reject(reject) => {
+                    let _ = guard.rollback().await;
+                    return SpokeResult::Reject(reject);
+                }
+            };
+        let present = if collections.iter().any(|admitted| admitted == collection) {
+            let ids: Vec<&str> = identities
+                .iter()
+                .map(|identity| identity.entry_id.as_str())
+                .collect();
+            match mindcore_sqlite::disclosed_entries_in(&mut guard, collection, &ids, principal)
+                .await
+            {
+                SpokeResult::Ok(present) => present,
+                SpokeResult::Reject(reject) => {
+                    let _ = guard.rollback().await;
+                    return SpokeResult::Reject(reject);
+                }
+            }
+        } else {
+            BTreeSet::new()
+        };
+        let _ = guard.rollback().await;
+        SpokeResult::Ok(present)
+    }
+
+    /// How many documents this caller may currently see in this Mind's registered collection,
+    /// without an analysis and without listing or reading one.
+    ///
+    /// This is the answer that tells a Mind holding no material from a Mind whose material is
+    /// imported but not yet analyzed: [`Self::knowledge_list`] lists ordinary knowledge only, and
+    /// no run, receipt or history carries it before a first run. The scope and disclosure boundary
+    /// are [`Self::read_source`]'s — the caller's live `knowledge_read` grant is read before any
+    /// row, the answer is limited to this Mind's registered collection, and each document is
+    /// counted only through its own disclosure record. One committed row is one document: a
+    /// version, a replay or a path alias counts once, and an ordinary knowledge entry is not a
+    /// document. One aggregate, so no source body is loaded and nothing is written.
+    ///
+    /// A handle opened without the authenticated composition, or one whose last covering grant is
+    /// gone, refuses `NOT_AUTHORIZED` — an unreadable set is never answered as an empty one.
+    pub async fn document_count(&self) -> SpokeResult<u64> {
+        let Some(port) = self.knowledge_port() else {
+            return refuse();
+        };
+        let scope = match self.authenticated_scope() {
+            SpokeResult::Ok(scope) => scope,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let (authority, principal) = match port.read_context(&scope).await {
+            SpokeResult::Ok(context) => context,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let collection = self.row().knowledge.collection.as_str();
+        let mut lease = match authority.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return crate::mind::retryable_internal("mind storage is unavailable"),
+        };
+        let mut guard = match TransactionGuard::begin(&mut lease, "BEGIN").await {
+            Ok(guard) => guard,
+            Err(error) => {
+                return crate::mind::retryable_internal(format!(
+                    "the document count transaction could not begin: {error}"
+                ))
+            }
+        };
+        let collections =
+            match mindcore_sqlite::admitted_collections_in(&mut guard, &scope.scope_id).await {
+                SpokeResult::Ok(collections) => collections,
+                SpokeResult::Reject(reject) => {
+                    let _ = guard.rollback().await;
+                    return SpokeResult::Reject(reject);
+                }
+            };
+        let counted = if collections.iter().any(|admitted| admitted == collection) {
+            mindcore_sqlite::document_count_in(&mut guard, collection, &principal).await
+        } else {
+            SpokeResult::Ok(0)
+        };
+        let _ = guard.rollback().await;
+        counted
+    }
+
+    /// One import over sources the gate's items already describe: the current encoding, the
+    /// recorded-digest probe and the legacy re-encoding it may need, then one decision point.
+    async fn import_declared(
+        &self,
+        batch_id: &str,
+        correction_round: u32,
+        sources: &[DeclaredSource<'_>],
+        aliases: &[Option<&str>],
+    ) -> SpokeResult<(DocumentImportResult, bool)> {
         let Some(port) = self.knowledge_port() else {
             return refuse();
         };
@@ -315,14 +654,21 @@ impl Mind {
         if let SpokeResult::Reject(reject) = port.batch_context(&scope).await {
             return SpokeResult::Reject(reject);
         }
-        let mut items = match document_items(import, EnvelopeFormat::Current) {
+        // A duplicate the content dedupe left out is a declaration too: its display path is the
+        // caller's own claim, refused here before any item is declared or written.
+        for path in aliases {
+            if let SpokeResult::Reject(reject) = validate_source_path(*path) {
+                return SpokeResult::Reject(reject);
+            }
+        }
+        let mut items = match declared_items(sources, EnvelopeFormat::Current) {
             SpokeResult::Ok(items) => items,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
         let identity = BatchIdentity {
-            batch_id: import.batch_id.clone(),
+            batch_id: batch_id.to_owned(),
             family: Family::Documents,
-            correction_round: import.correction_round,
+            correction_round,
         };
         // The current encoding is declared once here so its digest can be compared with the
         // recorded one. The recorded-digest probe always runs; only the legacy re-encoding is
@@ -342,7 +688,7 @@ impl Mind {
         };
         if let Some(recorded) = recorded {
             if declared.request_digest() != recorded.as_str() {
-                let legacy = match document_items(import, EnvelopeFormat::Legacy) {
+                let legacy = match declared_items(sources, EnvelopeFormat::Legacy) {
                     SpokeResult::Ok(items) => items,
                     SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
                 };
@@ -359,16 +705,13 @@ impl Mind {
         // The chosen encoding runs through the facade that derives its declaration from these
         // items, so the gate always binds a declaration the items actually describe. The returned
         // digest is the operation digest the receipt was written under.
-        let (receipt, request_digest) = match batch::documents_with_request_digest(
-            split, &scope, &identity, &items, None,
-        )
-        .await
-        {
-            SpokeResult::Ok(bound) => bound,
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-        };
+        let (receipt, request_digest, replayed) =
+            match batch::documents_with_admission(split, &scope, &identity, &items, None).await {
+                SpokeResult::Ok(bound) => bound,
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            };
         let documents = if receipt.state == BatchState::Committed {
-            match admitted(&receipt, &import.documents) {
+            match admitted(&receipt, sources) {
                 SpokeResult::Ok(documents) => documents,
                 SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
             }
@@ -379,24 +722,112 @@ impl Mind {
             SpokeResult::Ok(request_id) => request_id,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        SpokeResult::Ok(DocumentImportResult {
-            request_id,
-            request_digest,
-            receipt,
-            documents,
-        })
+        SpokeResult::Ok((
+            DocumentImportResult {
+                request_id,
+                request_digest,
+                receipt,
+                documents,
+            },
+            replayed,
+        ))
     }
 
     /// Read one pinned version of a source document in this Mind's registered collection.
     ///
     /// The read re-admits the caller through the existing scoped history face and restores the
     /// exact original bytes from the canonical source envelope. It accepts no collection, owner or
-    /// raw store handle.
+    /// raw store handle, and it answers exactly the version this crate always answered.
     pub async fn read_document(
         &self,
         entry_id: &str,
         version: u64,
     ) -> SpokeResult<SourceDocumentBytes> {
+        let (version, bytes) = match self.pinned_source(entry_id, version).await {
+            SpokeResult::Ok(source) => source,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        SpokeResult::Ok(SourceDocumentBytes {
+            entry_id: entry_id.to_owned(),
+            version,
+            bytes,
+        })
+    }
+
+    /// Read one pinned version of a source document with the display path its document declared.
+    ///
+    /// The path is answered from the document's own metadata row, so it survives reopening before
+    /// any run, and only when the pinned bytes are the content the entry id derives from. The read
+    /// re-admits the caller exactly as [`Self::read_document`] does: no path is answered without
+    /// the history admission the bytes already require.
+    pub async fn read_source(
+        &self,
+        entry_id: &str,
+        version: u64,
+    ) -> SpokeResult<SourceDocumentView> {
+        self.read_source_at(entry_id, Some(version)).await
+    }
+
+    /// Read one source version, or the current one when the caller names none.
+    ///
+    /// A named version is the pinned read exactly as [`Self::read_source`] answers it. Without a
+    /// version the authorized head is resolved first — the real head under the same admission and
+    /// disclosure, never a guessed or remembered version — and that resolved version then takes
+    /// the same pinned path and byte-integrity checks. A missing or tombstoned head is the one
+    /// absence, and another caller or Mind cannot resolve it at all.
+    pub async fn read_source_at(
+        &self,
+        entry_id: &str,
+        version: Option<u64>,
+    ) -> SpokeResult<SourceDocumentView> {
+        let version = match version {
+            Some(version) => version,
+            None => match self.current_source_version(entry_id).await {
+                SpokeResult::Ok(version) => version,
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            },
+        };
+        let (version, bytes) = match self.pinned_source(entry_id, version).await {
+            SpokeResult::Ok(source) => source,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let path = self.declared_source_path(entry_id, &bytes).await;
+        SpokeResult::Ok(SourceDocumentView {
+            entry_id: entry_id.to_owned(),
+            version,
+            bytes,
+            path,
+        })
+    }
+
+    /// The document's current authorized head version, resolved through the same history
+    /// admission and disclosure a pinned read uses.
+    async fn current_source_version(&self, entry_id: &str) -> SpokeResult<u64> {
+        let Some(port) = self.knowledge_port() else {
+            return refuse();
+        };
+        let Some(repos) = port.repos() else {
+            return spoke_reject(
+                SpokeRejectCode::InternalError,
+                "the knowledge port was built over a document store of another authority root",
+                None,
+            );
+        };
+        let scope = match self.authenticated_scope() {
+            SpokeResult::Ok(scope) => scope,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let reads = MindHistoryReads::new(Arc::clone(port.authorities()), Arc::clone(repos));
+        let document = DocumentRef {
+            collection: self.row().knowledge.collection.clone(),
+            entry_id: entry_id.to_owned(),
+        };
+        reads.current_scoped(&scope, &document).await
+    }
+
+    /// The admitted pinned read both source surfaces share: the caller's admission, the disclosed
+    /// history revision and the exact original bytes.
+    async fn pinned_source(&self, entry_id: &str, version: u64) -> SpokeResult<(u64, String)> {
         let Some(port) = self.knowledge_port() else {
             return refuse();
         };
@@ -424,15 +855,31 @@ impl Mind {
             Ok(document) => document,
             Err(_) => return corrupt_envelope(),
         };
-        let bytes = match restore_source(entry_id, &document) {
-            SpokeResult::Ok(bytes) => bytes,
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        match restore_source(entry_id, &document) {
+            SpokeResult::Ok(bytes) => SpokeResult::Ok((revision.version.version, bytes)),
+            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        }
+    }
+
+    /// The display path this Mind recorded for one pinned version, or `None` for a pathless or
+    /// legacy document.
+    ///
+    /// The row is the document's own metadata record, written by the publish that admitted it and
+    /// create-only afterwards, so a replay, an alias or a later version cannot rewrite the first
+    /// admitted path. A pinned version answers the path only when its bytes are the content the
+    /// entry id derives from: a version whose bytes moved under a legacy id would otherwise borrow
+    /// the path of the document that id once named. The caller has already been admitted to the
+    /// document by the history read, and a row the read cannot reach answers no path rather than
+    /// failing the bytes it was admitted to.
+    async fn declared_source_path(&self, entry_id: &str, bytes: &str) -> Option<String> {
+        if source_identity(bytes).entry_id != entry_id {
+            return None;
+        }
+        let entry = match self.knowledge_get(entry_id, None).await {
+            SpokeResult::Ok(entry) => entry,
+            SpokeResult::Reject(_) => return None,
         };
-        SpokeResult::Ok(SourceDocumentBytes {
-            entry_id: entry_id.to_owned(),
-            version: revision.version.version,
-            bytes,
-        })
+        declared_path(&entry)
     }
 
     /// Start one production run over documents an import already committed.
@@ -485,7 +932,7 @@ impl Mind {
             SpokeResult::Ok(digest) => digest,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let chunks = match chunk_sources(&sources) {
+        let chunks = match chunk_sources(&sources, CHUNK_VERSION) {
             SpokeResult::Ok(chunks) => chunks,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
@@ -2592,20 +3039,20 @@ enum RoleCall<'a> {
 }
 
 /// One completed role call: its chunk ordinal, the claims a reviewer decided, and the reply.
-type RoleReply = (u32, Vec<ValidatedClaim>, Result<Value, SpiError>);
+type PhaseReply = (u32, Vec<ValidatedClaim>, Result<Value, SpiError>);
 
 /// One completed role call as its thread hands it back: `Err(())` is a panic the seam mapped to
 /// the phase's join failure.
-type RoleOutcome = Result<RoleReply, ()>;
+type RoleOutcome = Result<PhaseReply, ()>;
 
 /// The answers one phase has not taken yet, with the phase's waiter parked on them.
 #[derive(Default)]
 struct RoleReplies {
-    state: Mutex<RoleReplyState>,
+    state: Mutex<PhaseReplyState>,
 }
 
 #[derive(Default)]
-struct RoleReplyState {
+struct PhaseReplyState {
     done: VecDeque<RoleOutcome>,
     waiters: Vec<Waker>,
 }
@@ -2825,7 +3272,7 @@ impl<'a> RoleCalls<'a> {
     }
 
     /// The next completed reply, after filling the free slots of the bounded set.
-    async fn next(&mut self) -> Option<SpokeResult<RoleReply>> {
+    async fn next(&mut self) -> Option<SpokeResult<PhaseReply>> {
         while self.in_flight < self.bound {
             let Some(call) = self.pending.next() else {
                 break;
@@ -2906,7 +3353,7 @@ fn drive_role_call(
     ordinal: u32,
     claims: Vec<ValidatedClaim>,
     cancellation: &Arc<RoleCancellation>,
-) -> Result<Option<RoleReply>, ()> {
+) -> Result<Option<PhaseReply>, ()> {
     // The phase may have been dropped before this call started: never submit work nobody reads.
     if cancellation.cancelled() {
         return Ok(None);
@@ -2938,7 +3385,7 @@ fn drive_role_call(
         .complete_erased(task)
         .map_err(|_| ())?;
     answer
-        .downcast::<Option<RoleReply>>()
+        .downcast::<Option<PhaseReply>>()
         .map(|outcome| *outcome)
         .map_err(|_| ())
 }
@@ -2995,10 +3442,10 @@ impl Drop for PollAdmission<'_> {
 /// The mark is checked before the provider is polled; when the provider is pending the wake
 /// registration and the cancelled check are one critical section, and the registration is removed
 /// when the call answers. `None` is the cancelled outcome both drivers hand back.
-fn poll_cancellable<F: Future<Output = RoleReply>>(
+fn poll_cancellable<F: Future<Output = PhaseReply>>(
     work: F,
     cancellation: Arc<RoleCancellation>,
-) -> impl Future<Output = Option<RoleReply>> {
+) -> impl Future<Output = Option<PhaseReply>> {
     let mut work = Box::pin(work);
     let mut call = CallRegistration::default();
     poll_fn(move |cx| {
@@ -3356,16 +3803,48 @@ fn corrupt_envelope<T>() -> SpokeResult<T> {
     )
 }
 
-/// The batch's declared items: one envelope per source, with the label rule checked before the
-/// gate's declaration so a half-labelled id refuses without pinning the identity. The caller's
-/// live grant has already been read, so this parse never runs for a revoked caller.
-fn document_items(
-    import: &DocumentImport,
+/// One source an import declares: the entry the gate will see, the digest of its exact bytes and
+/// the optional display path the new contract carries beside them.
+struct DeclaredSource<'a> {
+    entry_id: String,
+    digest: String,
+    bytes: &'a str,
+    path: Option<&'a str>,
+}
+
+impl<'a> DeclaredSource<'a> {
+    /// An existing [`SourceDocument`]: the caller names the entry and carries no path.
+    fn of_document(source: &'a SourceDocument) -> Self {
+        Self {
+            entry_id: source.entry_id.clone(),
+            digest: blake3::hash(source.bytes.as_bytes()).to_hex().to_string(),
+            bytes: &source.bytes,
+            path: None,
+        }
+    }
+
+    /// A new-contract [`SourceDocumentInput`]: the library derives the entry and keeps the path.
+    fn of_input(document: &'a SourceDocumentInput) -> Self {
+        let identity = source_identity(&document.bytes);
+        Self {
+            entry_id: identity.entry_id,
+            digest: identity.digest,
+            bytes: &document.bytes,
+            path: document.path.as_deref(),
+        }
+    }
+}
+
+/// The declared items of either source shape, in declared order: the label rule is checked before
+/// the gate's declaration so a half-labelled id refuses without pinning the identity. The
+/// caller's live grant has already been read, so this parse never runs for a revoked caller.
+fn declared_items(
+    sources: &[DeclaredSource<'_>],
     format: EnvelopeFormat,
 ) -> SpokeResult<Vec<DocumentItem<'static>>> {
-    let mut items = Vec::with_capacity(import.documents.len());
-    for source in &import.documents {
-        match source_item_in(source, None, format) {
+    let mut items = Vec::with_capacity(sources.len());
+    for source in sources {
+        match source_item_in(&source.entry_id, source.bytes, source.path, None, format) {
             SpokeResult::Ok(item) => items.push(item),
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         }
@@ -3380,15 +3859,23 @@ pub(crate) fn source_item(
     source: &SourceDocument,
     base: Option<u64>,
 ) -> SpokeResult<DocumentItem<'static>> {
-    source_item_in(source, base, EnvelopeFormat::Current)
+    source_item_in(
+        &source.entry_id,
+        &source.bytes,
+        None,
+        base,
+        EnvelopeFormat::Current,
+    )
 }
 
 fn source_item_in(
-    source: &SourceDocument,
+    entry_id: &str,
+    bytes: &str,
+    path: Option<&str>,
     base: Option<u64>,
     format: EnvelopeFormat,
 ) -> SpokeResult<DocumentItem<'static>> {
-    let Some(suffix) = source.entry_id.strip_prefix(DOCUMENT_PREFIX) else {
+    let Some(suffix) = entry_id.strip_prefix(DOCUMENT_PREFIX) else {
         return SpokeResult::Reject(SpokeReject {
             code: SpokeRejectCode::InvalidInput,
             message: format!("a {DOCUMENT_TYPE} entry id must start with {DOCUMENT_PREFIX}"),
@@ -3398,21 +3885,20 @@ fn source_item_in(
             )])),
         });
     };
-    if let SpokeResult::Reject(reject) = validate_source_id(&source.entry_id, suffix) {
+    if let SpokeResult::Reject(reject) = validate_source_id(entry_id, suffix) {
         return SpokeResult::Reject(reject);
     }
-    let entry = match source_entry(&source.entry_id) {
+    let entry = match source_entry(entry_id, path) {
         SpokeResult::Ok(entry) => entry,
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
     };
     SpokeResult::Ok(DocumentItem {
-        item_id: source.entry_id.clone(),
+        item_id: entry_id.to_owned(),
         entry,
         collection: None,
         base,
         bytes: Some(
-            source_envelope_versioned(format.version(), &source.entry_id, source.bytes.as_bytes())
-                .into_bytes(),
+            source_envelope_versioned(format.version(), entry_id, bytes.as_bytes()).into_bytes(),
         ),
     })
 }
@@ -3447,8 +3933,20 @@ fn validate_source_id(entry_id: &str, suffix: &str) -> SpokeResult<()> {
     SpokeResult::Ok(())
 }
 
-/// The document entry the gate projects: a confirmed document with its own source anchor.
-fn source_entry(entry_id: &str) -> SpokeResult<KnowledgeEntry> {
+/// The document entry the gate projects: a confirmed document with its own source anchor. A path,
+/// when the new contract carried one, rides in `source_anchor.extensions.mindcore.path`; without
+/// it the anchor is exactly the one an existing import declared.
+fn source_entry(entry_id: &str, path: Option<&str>) -> SpokeResult<KnowledgeEntry> {
+    if let SpokeResult::Reject(reject) = validate_source_path(path) {
+        return SpokeResult::Reject(reject);
+    }
+    let mut namespace = Map::new();
+    if let Some(path) = path {
+        namespace.insert(PATH_MEMBER.to_owned(), Value::String(path.to_owned()));
+    }
+    let mut anchor_extensions = Map::new();
+    anchor_extensions.insert(PATH_ANCHOR_NAMESPACE.to_owned(), Value::Object(namespace));
+    let anchor_extensions = Value::Object(anchor_extensions);
     match serde_json::from_value(json!({
         "schema_version": 1,
         "entry_id": entry_id,
@@ -3460,7 +3958,7 @@ fn source_entry(entry_id: &str) -> SpokeResult<KnowledgeEntry> {
         "source_anchor": {
             "schema_version": 1,
             "source_id": format!("docs/{entry_id}"),
-            "extensions": {"mindcore": {}},
+            "extensions": anchor_extensions,
         },
     })) {
         Ok(entry) => SpokeResult::Ok(entry),
@@ -3472,10 +3970,52 @@ fn source_entry(entry_id: &str) -> SpokeResult<KnowledgeEntry> {
     }
 }
 
+/// The display path a source declares, refused when the public contract cannot promise it. Every
+/// declared path rides through this one rule, a pathless source trivially.
+fn validate_source_path(path: Option<&str>) -> SpokeResult<()> {
+    if let Some(path) = path {
+        if let Err(reason) = mindcore_base::knowledge::validate_display_path(path) {
+            return spoke_reject(
+                SpokeRejectCode::InvalidInput,
+                format!("the source display path is invalid: {reason}"),
+                None,
+            );
+        }
+    }
+    SpokeResult::Ok(())
+}
+
+/// The source-anchor extension namespace and the member that carries a document's display path.
+const PATH_ANCHOR_NAMESPACE: &str = "mindcore";
+const PATH_MEMBER: &str = "path";
+
+/// The display path a document's declared source anchor carries, when it carries one. The typed
+/// access keeps the extension namespace and member one definition, so a future rename cannot leave
+/// the read answering nothing.
+fn declared_path(entry: &KnowledgeEntry) -> Option<String> {
+    let namespace = entry
+        .source_anchor
+        .as_ref()?
+        .extensions
+        .0
+        .get(&path_anchor_key())?;
+    let path = namespace.get(PATH_MEMBER)?.as_str()?;
+    // A row written before the bound existed is not a display path the contract can answer.
+    mindcore_base::knowledge::validate_display_path(path)
+        .is_ok()
+        .then(|| path.to_owned())
+}
+
+fn path_anchor_key() -> spoke_schemas::knowledge_entry::ExtensionKey {
+    PATH_ANCHOR_NAMESPACE
+        .try_into()
+        .expect("the source anchor namespace matches the extension grammar")
+}
+
 /// The committed documents in declared order, projected from the gate's own outcomes.
 fn admitted(
     receipt: &BatchReceipt,
-    sources: &[SourceDocument],
+    sources: &[DeclaredSource<'_>],
 ) -> SpokeResult<Vec<AdmittedDocument>> {
     let mut documents = Vec::with_capacity(receipt.committed.len());
     for committed in &receipt.committed {
@@ -3510,7 +4050,7 @@ fn admitted(
             entry_id: entry_id.clone(),
             version: *version,
             commit: commit.clone(),
-            digest: blake3::hash(source.bytes.as_bytes()).to_hex().to_string(),
+            digest: source.digest.clone(),
         });
     }
     SpokeResult::Ok(documents)
@@ -3524,8 +4064,14 @@ struct VerifiedSource {
     bytes: String,
 }
 
-/// The chunking scheme the run's spans and identities are fixed under.
+/// The chunking scheme the v1 run's spans and identities are fixed under.
 pub const CHUNK_VERSION: &str = "utf8-lines-v1";
+
+/// The chunking scheme a fresh production run fixes: adjacent complete lines gathered greedily up
+/// to the byte target, so evidence that spans lines in a short document stays citable within one
+/// chunk instead of being split at its first newline. Its partition differs from [`CHUNK_VERSION`],
+/// so it has its own identity and never reinterprets a v1 run's stored spans.
+pub(crate) const PRODUCTION_CHUNK_VERSION: &str = "utf8-window-v1";
 
 /// The byte target a chunk is cut at when a line crosses it.
 const CHUNK_TARGET: usize = 4096;
@@ -3555,12 +4101,17 @@ fn manifest_of(request: &StartIngest, sources: &[VerifiedSource]) -> IngestManif
     }
 }
 
-/// Every source's chunks, in declared document order and one running ordinal.
-fn chunk_sources(sources: &[VerifiedSource]) -> SpokeResult<Vec<IngestChunk>> {
+/// Every source's chunks under one recorded scheme, in declared document order and one running
+/// ordinal. A scheme this build does not serve is refused rather than reproduced by another rule.
+fn chunk_sources(sources: &[VerifiedSource], chunk_version: &str) -> SpokeResult<Vec<IngestChunk>> {
     let mut chunks = Vec::new();
     for source in sources {
         let bytes = source.bytes.as_bytes();
-        for (start, end) in spans(&source.bytes) {
+        let spans = match spans(chunk_version, &source.bytes) {
+            SpokeResult::Ok(spans) => spans,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        for (start, end) in spans {
             let Ok(ordinal) = u32::try_from(chunks.len()) else {
                 return invalid("the run needs more chunks than the journal can order");
             };
@@ -3572,6 +4123,7 @@ fn chunk_sources(sources: &[VerifiedSource]) -> SpokeResult<Vec<IngestChunk>> {
                 start,
                 end,
                 &digest,
+                chunk_version,
             ) {
                 SpokeResult::Ok(chunk_id) => chunk_id,
                 SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
@@ -3594,12 +4146,19 @@ fn chunk_sources(sources: &[VerifiedSource]) -> SpokeResult<Vec<IngestChunk>> {
     SpokeResult::Ok(chunks)
 }
 
-/// The half-open byte spans of one source body under [`CHUNK_VERSION`].
-///
-/// The first newline in the window ends a chunk and stays in it; a line whose newline falls beyond
-/// the target is cut at the last code-point boundary at or before it, so no span splits a UTF-8
-/// code point and the spans cover `0..bytes.len()` with no gap or overlap.
-fn spans(bytes: &str) -> Vec<(usize, usize)> {
+/// The half-open byte spans of one source body under one recorded scheme.
+fn spans(chunk_version: &str, bytes: &str) -> SpokeResult<Vec<(usize, usize)>> {
+    match chunk_version {
+        CHUNK_VERSION => SpokeResult::Ok(line_spans(bytes)),
+        PRODUCTION_CHUNK_VERSION => SpokeResult::Ok(window_spans(bytes)),
+        other => invalid(format!("chunking {other} is not served by this runtime")),
+    }
+}
+
+/// The v1 spans: the first newline in the window ends a chunk and stays in it; a line whose
+/// newline falls beyond the target is cut at the last code-point boundary at or before it, so no
+/// span splits a UTF-8 code point and the spans cover `0..bytes.len()` with no gap or overlap.
+fn line_spans(bytes: &str) -> Vec<(usize, usize)> {
     let mut spans = Vec::new();
     let mut start = 0;
     while start < bytes.len() {
@@ -3625,6 +4184,40 @@ fn spans(bytes: &str) -> Vec<(usize, usize)> {
     spans
 }
 
+/// The production spans: the largest run of adjacent complete lines that fits the target, the
+/// whole body once what remains fits, and a line longer than a whole window cut at the last
+/// code-point boundary at or before the target. Every line break, CRLF included, stays inside its
+/// chunk and every byte is kept, so the spans still cover `0..bytes.len()` with no gap or overlap.
+fn window_spans(bytes: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut start = 0;
+    while start < bytes.len() {
+        let limit = (start + CHUNK_TARGET).min(bytes.len());
+        let end = if limit == bytes.len() {
+            limit
+        } else {
+            match bytes.as_bytes()[start..limit]
+                .iter()
+                .rposition(|byte| *byte == b'\n')
+            {
+                // Complete lines only: the partial line past the last newline waits for the next
+                // window rather than being cut into mid-line.
+                Some(offset) => start + offset + 1,
+                None => {
+                    let mut end = limit;
+                    while !bytes.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    end
+                }
+            }
+        };
+        spans.push((start, end));
+        start = end;
+    }
+    spans
+}
+
 /// The versioned chunk identity: `chunk_` plus the JCS SHA-256 of the span's coordinates.
 fn chunk_identity(
     document_id: &str,
@@ -3633,6 +4226,7 @@ fn chunk_identity(
     start: usize,
     end: usize,
     digest: &str,
+    chunk_version: &str,
 ) -> SpokeResult<String> {
     match jcs_sha256_hex(&json!({
         "document_id": document_id,
@@ -3641,7 +4235,7 @@ fn chunk_identity(
         "start": start,
         "end": end,
         "digest": digest,
-        "chunk_version": CHUNK_VERSION,
+        "chunk_version": chunk_version,
     })) {
         SpokeResult::Ok(digest) => SpokeResult::Ok(format!("chunk_{digest}")),
         SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
@@ -4304,7 +4898,13 @@ mod legacy_replay_tests {
             correction_round: 0,
         };
         // The earlier build's own write: the version 1 envelope through the same gate.
-        let legacy_items = match document_items(&import(), EnvelopeFormat::Legacy) {
+        let original = import();
+        let sources: Vec<DeclaredSource<'_>> = original
+            .documents
+            .iter()
+            .map(DeclaredSource::of_document)
+            .collect();
+        let legacy_items = match declared_items(&sources, EnvelopeFormat::Legacy) {
             SpokeResult::Ok(items) => items,
             SpokeResult::Reject(reject) => panic!("the legacy items were refused: {reject:?}"),
         };
@@ -4329,7 +4929,7 @@ mod legacy_replay_tests {
             SpokeResult::Ok(handle) => handle,
             SpokeResult::Reject(reject) => panic!("the reopened handle did not open: {reject:?}"),
         };
-        let replay = match reopened.import_documents(&import()).await {
+        let replay = match reopened.import_documents(&original).await {
             SpokeResult::Ok(replay) => replay,
             SpokeResult::Reject(reject) => panic!("the same input did not replay: {reject:?}"),
         };
@@ -4464,9 +5064,9 @@ mod role_call_tests {
     }
 
     impl Future for SecondPoll {
-        type Output = RoleReply;
+        type Output = PhaseReply;
 
-        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<RoleReply> {
+        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<PhaseReply> {
             let seen = self.polls.fetch_add(1, Ordering::SeqCst);
             if seen == 0 {
                 cx.waker().wake_by_ref();
@@ -4508,9 +5108,9 @@ mod role_call_tests {
         }
 
         impl Future for Parked {
-            type Output = RoleReply;
+            type Output = PhaseReply;
 
-            fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<RoleReply> {
+            fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<PhaseReply> {
                 self.polls.fetch_add(1, Ordering::SeqCst);
                 let _ = self.started.send(());
                 Poll::Pending
@@ -4572,9 +5172,9 @@ mod role_call_tests {
     }
 
     impl Future for ThirdPoll {
-        type Output = RoleReply;
+        type Output = PhaseReply;
 
-        fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<RoleReply> {
+        fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<PhaseReply> {
             let seen = self.polls.fetch_add(1, Ordering::SeqCst);
             if seen < 2 {
                 return Poll::Pending;
@@ -4663,9 +5263,9 @@ mod role_call_tests {
         }
 
         impl Future for CountingPending {
-            type Output = RoleReply;
+            type Output = PhaseReply;
 
-            fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<RoleReply> {
+            fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<PhaseReply> {
                 self.polls.fetch_add(1, Ordering::SeqCst);
                 Poll::Pending
             }
@@ -5190,6 +5790,31 @@ mod role_call_tests {
             cancellation.parked(),
             0,
             "the mark drained the registration"
+        );
+    }
+}
+
+#[cfg(test)]
+mod source_anchor_tests {
+    use super::*;
+
+    fn entry(entry_id: &str, path: Option<&str>) -> Value {
+        match source_entry(entry_id, path) {
+            SpokeResult::Ok(entry) => serde_json::to_value(entry).expect("the entry encodes"),
+            SpokeResult::Reject(reject) => panic!("the source entry was refused: {reject:?}"),
+        }
+    }
+
+    #[test]
+    fn a_path_rides_in_the_anchor_and_an_absent_path_adds_none() {
+        assert_eq!(
+            entry("spec.notes", Some("notes/a.md"))["source_anchor"]["extensions"]["mindcore"],
+            json!({"path": "notes/a.md"})
+        );
+        assert_eq!(
+            entry("spec.notes", None)["source_anchor"]["extensions"]["mindcore"],
+            json!({}),
+            "the anchor an existing import declared has no path key"
         );
     }
 }

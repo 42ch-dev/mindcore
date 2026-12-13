@@ -1210,6 +1210,15 @@ pub struct DocumentItem<'a> {
     pub bytes: Option<Vec<u8>>,
 }
 
+/// The display path an item declares, refused before the declaration row exists: the gate's own
+/// path check runs only after that row would be durable.
+fn validate_item_path(entry: &KnowledgeEntry) -> SpokeResult<()> {
+    match crate::entry::split::path_anchor(entry) {
+        SpokeResult::Ok(_) => SpokeResult::Ok(()),
+        SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+    }
+}
+
 /// One batch document write: one gate request, one decision point, per-target outcomes.
 ///
 /// The batch identity's declaration is bound before the decision point — the same record the
@@ -1287,6 +1296,9 @@ pub fn declare_document_batch(
                 "empty document bytes are not content; omit the bytes to delete",
             );
         }
+        if let SpokeResult::Reject(reject) = validate_item_path(&item.entry) {
+            return SpokeResult::Reject(reject);
+        }
     }
     let mut declared = Vec::with_capacity(items.len());
     for (position, item) in items.iter().enumerate() {
@@ -1335,6 +1347,23 @@ pub async fn documents_with_request_digest(
     items: &[DocumentItem<'_>],
     dependencies: Option<&Value>,
 ) -> SpokeResult<(BatchReceipt, String)> {
+    match documents_with_admission(port, scope, identity, items, dependencies).await {
+        SpokeResult::Ok((receipt, request_digest, _)) => SpokeResult::Ok((receipt, request_digest)),
+        SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+    }
+}
+
+/// [`documents_with_request_digest`] carrying the gate's own admission verdict: `true` exactly
+/// when a terminal receipt already stood for this request when the call arrived, so this call
+/// replayed it instead of publishing. The flag comes from the gate's settlement and is never
+/// inferred from the declaration, a row count or a repair signal.
+pub async fn documents_with_admission(
+    port: &crate::entry::split::SplitKnowledgePort,
+    scope: &Scope,
+    identity: &BatchIdentity,
+    items: &[DocumentItem<'_>],
+    dependencies: Option<&Value>,
+) -> SpokeResult<(BatchReceipt, String, bool)> {
     let declared = match declare_document_batch(scope, identity, items, dependencies) {
         SpokeResult::Ok(declared) => declared,
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
@@ -1357,7 +1386,7 @@ pub(crate) async fn documents_with_declared_batch(
     items: &[DocumentItem<'_>],
     dependencies: Option<&Value>,
     declared: DeclaredDocumentBatch,
-) -> SpokeResult<(BatchReceipt, String)> {
+) -> SpokeResult<(BatchReceipt, String, bool)> {
     let DeclaredDocumentBatch {
         list_digest,
         request_digest,
@@ -1404,11 +1433,11 @@ pub(crate) async fn documents_with_declared_batch(
         SpokeResult::Ok(request_id) => request_id,
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
     };
-    let receipt = match port
+    let (receipt, replayed) = match port
         .publish_documents(scope, &request_id, &request_digest, &targets, dependencies)
         .await
     {
-        SpokeResult::Ok(receipt) => receipt,
+        SpokeResult::Ok(bound) => bound,
         SpokeResult::Reject(reject)
             if reject.code == SpokeRejectCode::RevisionConflict
                 && reject
@@ -1430,6 +1459,7 @@ pub(crate) async fn documents_with_declared_batch(
                     GateAnswer::Unknown,
                 ),
                 &request_digest,
+                false,
             );
         }
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
@@ -1450,6 +1480,7 @@ pub(crate) async fn documents_with_declared_batch(
                     GateAnswer::InFlight,
                 ),
                 &request_digest,
+                false,
             )
         }
         crate::entry::receipt::Receipt::Unknown => {
@@ -1465,6 +1496,7 @@ pub(crate) async fn documents_with_declared_batch(
                     GateAnswer::Unknown,
                 ),
                 &request_digest,
+                false,
             )
         }
     };
@@ -1516,16 +1548,18 @@ pub(crate) async fn documents_with_declared_batch(
             GateAnswer::Decided,
         ),
         &request_digest,
+        replayed,
     )
 }
 
-/// One derived receipt with the request digest its declaration bound.
+/// One derived receipt with the request digest its declaration bound and the gate's replay flag.
 fn bound(
     receipt: SpokeResult<BatchReceipt>,
     request_digest: &str,
-) -> SpokeResult<(BatchReceipt, String)> {
+    replayed: bool,
+) -> SpokeResult<(BatchReceipt, String, bool)> {
     match receipt {
-        SpokeResult::Ok(receipt) => SpokeResult::Ok((receipt, request_digest.to_owned())),
+        SpokeResult::Ok(receipt) => SpokeResult::Ok((receipt, request_digest.to_owned(), replayed)),
         SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
     }
 }

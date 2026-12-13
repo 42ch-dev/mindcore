@@ -6,10 +6,10 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
-use sqlx::{Executor, Sqlite, SqliteConnection, Transaction};
+use sqlx::{Executor, QueryBuilder, Sqlite, SqliteConnection, Transaction};
 
 use crate::connection::{ConnectionHandle, TransactionGuard};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::poll_fn;
 use std::sync::Arc;
 
@@ -27,7 +27,9 @@ use spoke_operations::{
     SpokeReject, SpokeRejectCode, SpokeResult,
 };
 use spoke_schemas::data::revision_snapshot::{RevisionSnapshotSnapshot, Shared2};
-use spoke_schemas::knowledge_entry::{KnowledgeEntryModulesKey, KnowledgeEntryModulesValue};
+use spoke_schemas::knowledge_entry::{
+    KnowledgeEntryModulesKey, KnowledgeEntryModulesValue, SourceAnchor,
+};
 use spoke_schemas::{ExtensionKey, KnowledgeEntry, Principal, RevisionSnapshot, Scope};
 
 use crate::cognition::{
@@ -3006,6 +3008,20 @@ type StoredEntryRow = (i64, String, Option<String>, Option<String>, String);
 pub async fn write_entry(
     tx: &mut Transaction<'_, Sqlite>,
     collection: &str,
+    entry: KnowledgeEntry,
+    expected_base_revision: Option<u64>,
+) -> SpokeResult<KnowledgeEntry> {
+    write_entry_in(tx, collection, entry, expected_base_revision).await
+}
+
+/// [`write_entry`] on a connection already inside its transaction.
+///
+/// Transaction I2 writes a published document's metadata row with its receipt, in the same
+/// `BEGIN IMMEDIATE` that makes the receipt terminal, so a crash after the receipt can never lose
+/// the declaration the publication committed. The invariants are `write_entry`'s own.
+pub(crate) async fn write_entry_in(
+    conn: &mut SqliteConnection,
+    collection: &str,
     mut entry: KnowledgeEntry,
     expected_base_revision: Option<u64>,
 ) -> SpokeResult<KnowledgeEntry> {
@@ -3031,12 +3047,12 @@ pub async fn write_entry(
     // has published — which is what carries the disclosure record review admission reads
     // (`tenant-authority.md` §3.3).
     if entry.entry_id.starts_with(DOCUMENT_PREFIX) {
-        let activated = match activation_marker(&mut **tx).await {
+        let activated = match activation_marker(&mut *conn).await {
             SpokeResult::Ok(activated) => activated,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
         if activated {
-            let claim = crate::entry::read_claim_row(tx, collection, &entry.entry_id).await;
+            let claim = crate::entry::read_claim_row(&mut *conn, collection, &entry.entry_id).await;
             let admissible = match claim {
                 SpokeResult::Ok(Some(claim))
                     if claim.state == crate::entry::ClaimState::LegacyOccupied =>
@@ -3063,7 +3079,7 @@ pub async fn write_entry(
     )
     .bind(collection)
     .bind(&entry.entry_id)
-    .fetch_optional(&mut **tx)
+    .fetch_optional(&mut *conn)
     .await;
     let stored = match stored {
         Ok(stored) => stored,
@@ -3153,7 +3169,7 @@ pub async fn write_entry(
     )
     .bind(collection)
     .bind(&entry.entry_id)
-    .fetch_one(&mut **tx)
+    .fetch_one(&mut *conn)
     .await;
     let registered = match registered {
         Ok(registered) => registered,
@@ -3196,7 +3212,7 @@ pub async fn write_entry(
     }
 
     let committed = match stored {
-        Some(_) => match read_records(&mut **tx, collection, &entry.entry_id).await {
+        Some(_) => match read_records(&mut *conn, collection, &entry.entry_id).await {
             SpokeResult::Ok(records) => records,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         },
@@ -3249,15 +3265,15 @@ pub async fn write_entry(
         .bind(&payload)
         .bind(&created_at)
         .bind(&updated_at)
-        .execute(&mut **tx)
+        .execute(&mut *conn)
         .await;
         if let Err(error) = written {
             return internal(format!("knowledge entry could not be written: {error}"));
         }
     }
     for (offset, record) in suffix.iter().enumerate() {
-        if let SpokeResult::Reject(reject) = insert_record(
-            tx,
+        if let SpokeResult::Reject(reject) = crate::cognition::insert_record_in(
+            &mut *conn,
             collection,
             &entry.entry_id,
             committed.len() as i64 + offset as i64 + 1,
@@ -3281,7 +3297,7 @@ pub async fn write_entry(
         .bind(&updated_at)
         .bind(collection)
         .bind(&entry.entry_id)
-        .execute(&mut **tx)
+        .execute(&mut *conn)
         .await
         .map(|_| ()),
         None => match head {
@@ -3293,7 +3309,7 @@ pub async fn write_entry(
             .bind(head)
             .bind(collection)
             .bind(&entry.entry_id)
-            .execute(&mut **tx)
+            .execute(conn)
             .await
             .map(|_| ()),
         },
@@ -3307,6 +3323,120 @@ pub async fn write_entry(
         }
     }
     SpokeResult::Ok(entry)
+}
+
+/// Write one published document's metadata row, transaction I2's and step 8's shared writer.
+///
+/// The row is the durable record the declaration's display path lives on. A settlement that cannot
+/// land it answers a refusal, so a caller is never told an import succeeded whose path has no
+/// durable evidence; step 8's caller decides whether a reconciliation refusal is the caller's
+/// answer. A row that is already there is this document's earlier record — a declaration carrying
+/// an anchor fills a row that has none, and a row that already carries a path keeps the first
+/// admitted declaration.
+pub async fn write_document_metadata_row_in(
+    conn: &mut SqliteConnection,
+    collection: &str,
+    entry: KnowledgeEntry,
+) -> SpokeResult<()> {
+    let entry_id = entry.entry_id.clone();
+    let declared = entry.source_anchor.clone();
+    // Test seam: the next row write for this id answers a storage failure, so a regression can
+    // prove the settlement refuses instead of acknowledging an import whose path was not written.
+    #[cfg(any(test, feature = "test-gates"))]
+    if faults::fires(&entry_id) {
+        return internal(format!(
+            "knowledge entry {entry_id} could not be written: the test's armed failure"
+        ));
+    }
+    match write_entry_in(conn, collection, entry, None).await {
+        SpokeResult::Ok(_) => SpokeResult::Ok(()),
+        SpokeResult::Reject(reject)
+            if reject.code == SpokeRejectCode::KnowledgeEntryAlreadyExists =>
+        {
+            match declared {
+                Some(source_anchor) => {
+                    match fill_source_anchor_in(conn, collection, &entry_id, source_anchor).await {
+                        SpokeResult::Ok(_) => SpokeResult::Ok(()),
+                        SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+                    }
+                }
+                None => SpokeResult::Ok(()),
+            }
+        }
+        SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+    }
+}
+
+/// Fill a declared source anchor onto an entry that exists without one.
+///
+/// The row's own revision is the compare-and-swap base: a row that moved under the read answers
+/// stale instead of overwriting the fields that moved with it. `false` answers a row that already
+/// carries an anchor — the first admitted declaration is the one the document keeps.
+pub(crate) async fn fill_source_anchor_in(
+    conn: &mut SqliteConnection,
+    collection: &str,
+    entry_id: &str,
+    source_anchor: SourceAnchor,
+) -> SpokeResult<bool> {
+    let stored: Result<Option<(i64, String)>, sqlx::Error> = sqlx::query_as(
+        "SELECT revision, payload FROM knowledge_entries \
+         WHERE collection = ? AND entry_id = ? AND superseded_by IS NULL AND revoked_at IS NULL",
+    )
+    .bind(collection)
+    .bind(entry_id)
+    .fetch_optional(&mut *conn)
+    .await;
+    let (revision, payload) = match stored {
+        Ok(Some(stored)) => stored,
+        Ok(None) => return entry_not_found(collection, entry_id),
+        Err(error) => return internal(format!("knowledge entry could not be read: {error}")),
+    };
+    let mut entry = match decode(&payload) {
+        SpokeResult::Ok(entry) => entry,
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    if entry.source_anchor.is_some() {
+        return SpokeResult::Ok(false);
+    }
+    entry.source_anchor = Some(source_anchor);
+    match write_entry_in(conn, collection, entry, Some(revision as u64)).await {
+        SpokeResult::Ok(_) => SpokeResult::Ok(true),
+        SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+    }
+}
+
+/// Test seam: fail the next I2 metadata row write for `entry_id`.
+#[cfg(any(test, feature = "test-gates"))]
+#[doc(hidden)]
+pub fn fail_document_metadata_write_for(entry_id: &str) {
+    faults::arm(entry_id);
+}
+
+#[cfg(any(test, feature = "test-gates"))]
+mod faults {
+    use std::sync::{LazyLock, Mutex};
+
+    static ARMED: LazyLock<Mutex<Vec<String>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+
+    /// Arm one failure at `key`; the next [`fires`] for it answers `true` and no later one does.
+    pub(super) fn arm(key: &str) {
+        ARMED
+            .lock()
+            .expect("metadata write faults")
+            .push(key.to_string());
+    }
+
+    /// Whether `key` is armed, consuming the arm.
+    pub(super) fn fires(key: &str) -> bool {
+        let mut armed = ARMED.lock().expect("metadata write faults");
+        match armed.iter().position(|armed| armed == key) {
+            Some(index) => {
+                armed.remove(index);
+                true
+            }
+            None => false,
+        }
+    }
 }
 
 /// Withdraw `entry_id` without naming a successor through the caller's transaction: set the
@@ -3890,6 +4020,9 @@ fn disclosed_to(payload: Option<&str>, retired: bool, principal: &str) -> bool {
 /// The `knowledge_entries` columns the cold path's admission selects: payload and both markers.
 type DisclosureRecord = (String, Option<String>, Option<String>);
 
+/// One row of the batched disclosure read: the entry id plus the same payload and markers.
+type DisclosedRow = (String, String, Option<String>, Option<String>);
+
 /// Whether one document's versions are replayable under `collections`, the admitted read set of
 /// the Mind the request scope named, by `principal`.
 ///
@@ -3930,6 +4063,55 @@ pub async fn history_document_admitted_in(
             "the document disclosure record could not be read: {error}"
         )),
     }
+}
+
+/// The requested ids of one collection that a live, disclosed record admits to `principal`.
+///
+/// One statement for the whole list: a source batch costs one read, not one per source. The
+/// answer names only the ids whose own disclosure record admits `principal`; a missing, retired,
+/// undecodable or other-viewpoint record is simply absent, exactly as that id answers the one
+/// absence on its history read. Nothing about a hidden row's content or existence crosses here.
+pub async fn disclosed_entries_in(
+    transaction: &mut Transaction<'_, Sqlite>,
+    collection: &str,
+    entry_ids: &[&str],
+    principal: &str,
+) -> SpokeResult<BTreeSet<String>> {
+    if entry_ids.is_empty() {
+        return SpokeResult::Ok(BTreeSet::new());
+    }
+    let mut builder = QueryBuilder::<Sqlite>::new(
+        "SELECT entry_id, payload, revoked_at, superseded_by FROM knowledge_entries \
+         WHERE collection = ",
+    );
+    builder.push_bind(collection);
+    builder.push(" AND entry_id IN (");
+    let mut ids = builder.separated(", ");
+    for entry_id in entry_ids {
+        ids.push_bind(*entry_id);
+    }
+    ids.push_unseparated(")");
+    let rows: Result<Vec<DisclosedRow>, sqlx::Error> =
+        builder.build_query_as().fetch_all(&mut **transaction).await;
+    let rows = match rows {
+        Ok(rows) => rows,
+        Err(error) => {
+            return internal(format!(
+                "the document disclosure records could not be read: {error}"
+            ))
+        }
+    };
+    let mut admitted = BTreeSet::new();
+    for (entry_id, payload, revoked_at, superseded_by) in rows {
+        if disclosed_to(
+            Some(payload.as_str()),
+            revoked_at.is_some() || superseded_by.is_some(),
+            principal,
+        ) {
+            admitted.insert(entry_id);
+        }
+    }
+    SpokeResult::Ok(admitted)
 }
 
 /// The disclosed head of one projected document, on the caller's transaction: `None` when the
@@ -3983,6 +4165,41 @@ async fn disclosed_head_on(
     }
     let version: i64 = row.get("version");
     SpokeResult::Ok(Some(version.max(0) as u64))
+}
+
+/// One collection's live document count as `principal` currently sees it.
+///
+/// The disclosure rule is the served list's, in the one form a count can take without fetching a
+/// payload: a document is a live row of the reserved [`DOCUMENT_ENTRY_TYPE`], an absent
+/// `disclosure` is shared within the collection, `owner-private` is admitted only by the row's own
+/// `owner`, and any other value hides the row — the rule
+/// `spoke_operations::knowledge_entry_visible_to_viewpoint` applies to a decoded entry, answered
+/// here as one aggregate that returns no payload. One row is one committed document: a version, a
+/// replay or a path alias is the same row and counts once, and an ordinary knowledge entry is not
+/// a document. A payload the aggregate cannot read is a storage refusal, never a smaller count.
+pub async fn document_count_in(
+    transaction: &mut Transaction<'_, Sqlite>,
+    collection: &str,
+    principal: &str,
+) -> SpokeResult<u64> {
+    let count: Result<i64, sqlx::Error> = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM knowledge_entries \
+         WHERE collection = ? \
+           AND superseded_by IS NULL AND revoked_at IS NULL \
+           AND json_extract(payload, '$.entry_type') = ? \
+           AND (json_extract(payload, '$.disclosure') IS NULL \
+                OR (json_extract(payload, '$.disclosure') = 'owner-private' \
+                    AND json_extract(payload, '$.owner') = ?))",
+    )
+    .bind(collection)
+    .bind(DOCUMENT_ENTRY_TYPE)
+    .bind(principal)
+    .fetch_one(&mut **transaction)
+    .await;
+    match count {
+        Ok(count) => SpokeResult::Ok(count.max(0) as u64),
+        Err(error) => internal(format!("the document count could not be read: {error}")),
+    }
 }
 
 #[cfg(test)]

@@ -43,7 +43,9 @@
 use std::num::NonZeroU64;
 
 use serde_json::{Map, Value};
-use spoke_schemas::knowledge_entry::{KnowledgeEntryBody, KnowledgeEntryCanonicalName};
+use spoke_schemas::knowledge_entry::{
+    KnowledgeEntryBody, KnowledgeEntryCanonicalName, SourceAnchor,
+};
 use spoke_schemas::KnowledgeEntry;
 
 use mindcore_knowledge::compiler;
@@ -59,10 +61,10 @@ use mindcore_spi::knowledge::{
 };
 use mindcore_spi::HostServices;
 use mindcore_sqlite::entry::{
-    read_claim, read_intent_in, record_staged_commits_on, settle_intent, AdmittedTarget,
-    ClaimState, ClaimTarget, Dependency, DependencyMove, FindingRow, IntentState, IntentTarget,
-    NewIntent, ReceiptState, Settlement, StagedCommit, TargetOperation, WriteIntent,
-    CLAIM_RESERVED, LEGACY_OCCUPIED, REQUEST_ID_REQUIRED,
+    read_claim, read_intent_in, record_staged_commits_on, settle_intent_with_metadata,
+    AdmittedTarget, ClaimState, ClaimTarget, Dependency, DependencyMove, FindingRow, IntentState,
+    IntentTarget, MetadataRow, NewIntent, ReceiptState, Settlement, StagedCommit, TargetOperation,
+    WriteIntent, CLAIM_RESERVED, LEGACY_OCCUPIED, REQUEST_ID_REQUIRED,
 };
 use spoke_operations::{spoke_reject, SpokeReject, SpokeRejectCode, SpokeResult};
 
@@ -102,7 +104,7 @@ pub const WRITE_UNSETTLED: &str = "WRITE_UNSETTLED";
 /// The same shape `receipt::gate` and `sweep::gate` use for their interleavings: armed by a test,
 /// consumed on first read, and compiled out of every non-test build. The key is the request's,
 /// so two tests cannot disarm each other.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-gates"))]
 pub(crate) mod faults {
     use std::sync::{LazyLock, Mutex};
 
@@ -115,15 +117,18 @@ pub(crate) mod faults {
 
     /// A park between step 8's head observation and its metadata mutation: the fence is held there,
     /// so a test can prove that a publish cannot land inside it.
+    #[cfg(test)]
     type Park = (
         tokio::sync::mpsc::UnboundedSender<()>,
         tokio::sync::mpsc::UnboundedReceiver<()>,
     );
+    #[cfg(test)]
     static PARKS: LazyLock<Mutex<std::collections::BTreeMap<String, Park>>> =
         LazyLock::new(|| Mutex::new(std::collections::BTreeMap::new()));
 
     /// Arm the next step 8 of `root`'s tenant: `arrived` fires after the head read, `release` lets it
     /// go. The key is the store's own root, so two tests in one process cannot trigger each other.
+    #[cfg(test)]
     pub(crate) fn arm_metadata_park(
         root: &str,
         arrived: tokio::sync::mpsc::UnboundedSender<()>,
@@ -137,6 +142,7 @@ pub(crate) mod faults {
 
     /// Park the calling step 8 of `root` when armed, once. A test that panics while a call is parked
     /// drops its sender, so the park returns instead of holding the process.
+    #[cfg(test)]
     pub(crate) async fn park_metadata(root: &str) {
         let taken = PARKS.lock().expect("the metadata park").remove(root);
         let Some((arrived, mut release)) = taken else {
@@ -167,6 +173,18 @@ pub struct Target {
     pub base: Option<u64>,
     /// The submitted bytes. Empty is a tombstone, which is a delete.
     pub bytes: Vec<u8>,
+}
+
+/// One document's declared source anchor, addressed by the document it declares.
+///
+/// The anchor is not part of [`Target`]: a target is every caller's write, while only a declaration
+/// that carries display metadata has an anchor to keep. Step 8 records it on the published
+/// document's own metadata row, so metadata the declaration carried — the display path of the new
+/// source contract — survives reopening instead of living only in the response.
+pub(crate) struct DeclaredAnchor {
+    pub collection: String,
+    pub entry_id: String,
+    pub anchor: SourceAnchor,
 }
 
 /// One write, as the gate admits it.
@@ -229,6 +247,30 @@ pub async fn write(
     }
 }
 
+/// Test seam: skip step 8 for one request, so a regression can prove the declaration's metadata is
+/// durable at I2 without it. Compiled out of every build that does not opt in.
+#[cfg(any(test, feature = "test-gates"))]
+pub fn skip_step_eight_for(request_id: &str) {
+    faults::arm(&format!("gate-metadata-skip:{request_id}"));
+}
+
+/// [`write`] for a caller that still holds the declarations: each published document's metadata
+/// row keeps the source anchor its declaration carried. Kept for the gate's own tests; the
+/// production paths take [`write_declared_with_replay`] so the replay verdict is not discarded.
+#[cfg(test)]
+pub(crate) async fn write_declared(
+    connection: &mindcore_sqlite::ConnectionHandle,
+    store: &GitDocumentStore,
+    request: &GateRequest<'_>,
+    services: &HostServices,
+    anchors: &[DeclaredAnchor],
+) -> SpokeResult<Receipt> {
+    match write_declared_with_replay(connection, store, request, services, anchors).await {
+        SpokeResult::Ok((receipt, _)) => SpokeResult::Ok(receipt),
+        SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+    }
+}
+
 /// The same write, carrying whether **this call** replayed a persisted receipt instead of writing.
 ///
 /// A replay is a request id whose terminal receipt already stood when the call arrived: the gate
@@ -241,12 +283,24 @@ pub async fn write_with_replay(
     request: &GateRequest<'_>,
     services: &HostServices,
 ) -> SpokeResult<(Receipt, bool)> {
+    write_declared_with_replay(connection, store, request, services, &[]).await
+}
+
+/// [`write_with_replay`] carrying the declarations the caller still holds: each published
+/// document's metadata row keeps the source anchor its declaration carried.
+pub(crate) async fn write_declared_with_replay(
+    connection: &mindcore_sqlite::ConnectionHandle,
+    store: &GitDocumentStore,
+    request: &GateRequest<'_>,
+    services: &HostServices,
+    anchors: &[DeclaredAnchor],
+) -> SpokeResult<(Receipt, bool)> {
     // A direct gate call is an assembly point too: the store it mutates and the seams it was handed
     // must name one composition, or the same write would run deadlines and Git jobs on two hosts.
     if !store.services().same_composition(services) {
         return SpokeResult::Reject(super::composition_refusal());
     }
-    match steps(connection, store, request, services).await {
+    match steps(connection, store, request, services, anchors).await {
         SpokeResult::Ok((Receipt::Unknown, _)) => unsettled(),
         other => other,
     }
@@ -295,8 +349,14 @@ struct PublishedJob<T> {
 }
 
 /// The post-commit step one publication worker runs on the lease it still holds.
-type PublishedAfterCommit<T> =
-    Box<dyn FnOnce(&mut mindcore_sqlite::ConnectionLease, &T) -> SpokeResult<()> + Send>;
+type PublishedAfterCommit<T> = Box<
+    dyn FnOnce(
+            &mut mindcore_sqlite::ConnectionLease,
+            &T,
+            &[(String, KnowledgeEntry)],
+        ) -> SpokeResult<()>
+        + Send,
+>;
 
 /// What a fence may still use of the window its acquisition was handed.
 ///
@@ -327,6 +387,9 @@ struct PublicationGuard {
     /// the host's queue is not charged, while the wait the acquisition itself did spend is: the two
     /// together never exceed the window the handle handed out.
     fence_window: std::time::Duration,
+    /// The declared metadata rows this write may yet settle, so the receipt transaction writes them
+    /// whichever path settles it — the worker's own I2 or its release cleanup.
+    metadata: Vec<(String, KnowledgeEntry)>,
 }
 
 /// Publish under the fence with worker-owned cleanup.
@@ -365,6 +428,7 @@ async fn publish_guarded<T: Send + 'static>(
             let PublicationGuard {
                 mut lease,
                 ownership,
+                metadata,
                 ..
             } = guard;
             let _ = sweep::release_owned(
@@ -373,6 +437,7 @@ async fn publish_guarded<T: Send + 'static>(
                 &abandon_observed,
                 ownership,
                 sweep::FenceWait::Wait,
+                &metadata,
             );
         },
         move |cancelled: mindcore_spi::Cancelled, guard: PublicationGuard| {
@@ -380,6 +445,7 @@ async fn publish_guarded<T: Send + 'static>(
                 mut lease,
                 ownership,
                 fence_window,
+                metadata,
             } = guard;
             #[cfg(test)]
             receipt::gate::park_armed(
@@ -464,7 +530,7 @@ async fn publish_guarded<T: Send + 'static>(
                     // caller cancellation or competing writer can enter between them.
                     let i2 = match (&answer, after_commit) {
                         (Ok(value), Some(after_commit)) if committed => {
-                            Some(after_commit(&mut lease, value))
+                            Some(after_commit(&mut lease, value, &metadata))
                         }
                         _ => None,
                     };
@@ -481,6 +547,7 @@ async fn publish_guarded<T: Send + 'static>(
                             &observed,
                             ownership,
                             sweep::FenceWait::Wait,
+                            &metadata,
                         ))
                     } else {
                         None
@@ -517,6 +584,7 @@ async fn publish_guarded<T: Send + 'static>(
                             &observed,
                             ownership,
                             sweep::FenceWait::Wait,
+                            &metadata,
                         ))
                     } else {
                         None
@@ -557,6 +625,7 @@ async fn publish_guarded<T: Send + 'static>(
                             &observed,
                             ownership,
                             sweep::FenceWait::Wait,
+                            &metadata,
                         );
                     }
                     std::panic::resume_unwind(payload);
@@ -573,12 +642,17 @@ async fn steps(
     store: &GitDocumentStore,
     request: &GateRequest<'_>,
     services: &HostServices,
+    anchors: &[DeclaredAnchor],
 ) -> SpokeResult<(Receipt, bool)> {
     // Step 1: the members this gate owns, in the order §2.3's rows name them.
     ok!(label_grammar(request));
     ok!(request_id_domain(request.request_id));
     ok!(attribution_grammar(request));
     ok!(activation::require_activated(connection).await);
+    // The declarations' own metadata rows, so every settlement that can prove this request's
+    // publication writes them: the publication worker's I2, the batch settlement, and the release
+    // cleanup a refusal or a retry runs while this call still holds the declaration.
+    let declared_rows = declared_metadata_for(&request.targets, anchors);
 
     // One write is one Mind's operation: the intent key is scoped by the collection the targets
     // name, so another Mind reusing this caller's request id is a different write, not a conflict.
@@ -712,7 +786,7 @@ async fn steps(
     // A replay stages nothing unless its records say nothing was published: `unknown` is the one
     // answer that authorizes a resend (§2.4).
     if !admitted_fresh {
-        match ok!(decide(connection, store, request, services).await) {
+        match ok!(decide(connection, store, request, services, anchors).await) {
             // §2.4: a retry makes the previous attempt unable to publish before it re-fences.
             // The release has to have happened for that to hold: `Skipped` means a ref lock was busy,
             // so the old attempt is still live and the claims are still reserved — advancing now
@@ -722,7 +796,17 @@ async fn steps(
                     let _registration = store
                         .mutating_work_registry()
                         .map(|registry| registry.register());
-                    match ok!(sweep::release(connection, store, &observed).await) {
+                    match ok!(sweep::release_holding(
+                        connection,
+                        store,
+                        &observed,
+                        None,
+                        sweep::FenceWait::Wait,
+                        None,
+                        &declared_rows,
+                    )
+                    .await)
+                    {
                         Release::Released | Release::Settled | Release::NotReleased => {}
                         Release::Skipped | Release::NeedsDecision => {
                             // No terminal receipt stands for this request, so nothing replays.
@@ -735,8 +819,9 @@ async fn steps(
                 // A replay is the repair path: a call that committed its receipt and then lost the
                 // process — or whose metadata row write failed — answers the same receipt and
                 // re-runs step 8 here. The flag is `decide`'s: only a terminal receipt that stood
-                // on arrival is a replay.
-                ensure_metadata_for(connection, store, request.request_id, &answer).await;
+                // on arrival is a replay. A declared path this call could not secure refuses the
+                // answer instead of reporting a success whose path is not durable.
+                ok!(ensure_metadata_for(connection, store, request, &answer, anchors).await);
                 return SpokeResult::Ok((answer, replayed));
             }
         }
@@ -757,7 +842,7 @@ async fn steps(
         match fence(store, target).await {
             SpokeResult::Ok(fence) => fenced.push(fence),
             SpokeResult::Reject(reject) => {
-                ok!(unwind(connection, store, &observed, held.take()).await);
+                ok!(unwind(connection, store, &observed, held.take(), &declared_rows).await);
                 return SpokeResult::Reject(reject);
             }
         }
@@ -767,7 +852,7 @@ async fn steps(
         let resolution = match validate(store, index, target, &fenced[index]).await {
             SpokeResult::Ok(resolution) => resolution,
             SpokeResult::Reject(reject) => {
-                ok!(unwind(connection, store, &observed, held.take()).await);
+                ok!(unwind(connection, store, &observed, held.take(), &declared_rows).await);
                 return SpokeResult::Reject(reject);
             }
         };
@@ -778,11 +863,11 @@ async fn steps(
     let attempt = match super::begin_attempt_owned(store).await {
         Ok(Ok(attempt)) => attempt,
         Ok(Err(error)) => {
-            ok!(unwind(connection, store, &observed, held.take()).await);
+            ok!(unwind(connection, store, &observed, held.take(), &declared_rows).await);
             return SpokeResult::Reject(store_refusal(error, "the attempt"));
         }
         Err(reject) => {
-            ok!(unwind(connection, store, &observed, held.take()).await);
+            ok!(unwind(connection, store, &observed, held.take(), &declared_rows).await);
             return SpokeResult::Reject(reject);
         }
     };
@@ -845,7 +930,7 @@ async fn steps(
         // it arrived: whatever settles here is this call's work, never a replay. `unknown` says no
         // durable record proves this request published — the put boundary refuses it rather than
         // echo the submitted entry.
-        return match settle_receipt(connection, store, request, services).await {
+        return match settle_receipt(connection, store, request, services, anchors).await {
             SpokeResult::Ok(receipt) => SpokeResult::Ok((receipt, false)),
             SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
         };
@@ -892,7 +977,14 @@ async fn steps(
         let mut lease = match super::acquire(connection).await {
             SpokeResult::Ok(lease) => lease,
             SpokeResult::Reject(reject) => {
-                ok!(unwind(connection, store, &observed, Some(ownership)).await);
+                ok!(unwind(
+                    connection,
+                    store,
+                    &observed,
+                    Some(ownership),
+                    &declared_rows
+                )
+                .await);
                 return SpokeResult::Reject(reject);
             }
         };
@@ -952,7 +1044,7 @@ async fn steps(
         {
             Ok(triple) => triple,
             Err(reject) => {
-                ok!(unwind(connection, store, &observed, held.take()).await);
+                ok!(unwind(connection, store, &observed, held.take(), &declared_rows).await);
                 return SpokeResult::Reject(reject);
             }
         };
@@ -961,7 +1053,7 @@ async fn steps(
         let candidate = match staged {
             SpokeResult::Ok(candidate) => candidate,
             SpokeResult::Reject(reject) => {
-                ok!(unwind(connection, store, &observed, held.take()).await);
+                ok!(unwind(connection, store, &observed, held.take(), &declared_rows).await);
                 return SpokeResult::Reject(reject);
             }
         };
@@ -979,12 +1071,12 @@ async fn steps(
     {
         Ok(result) => result,
         Err(reject) => {
-            ok!(unwind(connection, store, &observed, held.take()).await);
+            ok!(unwind(connection, store, &observed, held.take(), &declared_rows).await);
             return SpokeResult::Reject(reject);
         }
     };
     if let SpokeResult::Reject(reject) = checked {
-        ok!(unwind(connection, store, &observed, held.take()).await);
+        ok!(unwind(connection, store, &observed, held.take(), &declared_rows).await);
         return SpokeResult::Reject(reject);
     }
 
@@ -1004,7 +1096,7 @@ async fn steps(
     let operation = match operation_id_of(request) {
         SpokeResult::Ok(operation) => operation,
         SpokeResult::Reject(reject) => {
-            ok!(unwind(connection, store, &observed, held.take()).await);
+            ok!(unwind(connection, store, &observed, held.take(), &declared_rows).await);
             return SpokeResult::Reject(reject);
         }
     };
@@ -1014,7 +1106,7 @@ async fn steps(
     let legacy_operation = match operation_id(request.principal_id, request.request_id) {
         Ok(operation) => operation,
         Err(error) => {
-            ok!(unwind(connection, store, &observed, held.take()).await);
+            ok!(unwind(connection, store, &observed, held.take(), &declared_rows).await);
             return SpokeResult::Reject(store_refusal(error, "the legacy operation id"));
         }
     };
@@ -1023,7 +1115,7 @@ async fn steps(
         match receipt::decided_operation(&reads, operation, legacy_operation, collection).await {
             SpokeResult::Ok(operation) => operation,
             SpokeResult::Reject(reject) => {
-                ok!(unwind(connection, store, &observed, held.take()).await);
+                ok!(unwind(connection, store, &observed, held.take(), &declared_rows).await);
                 return SpokeResult::Reject(reject);
             }
         };
@@ -1049,7 +1141,7 @@ async fn steps(
             // A refused observation is a pre-publication refusal like the ones above: its ordered
             // release runs while the attempt is still this frame's.
             SpokeResult::Reject(reject) => {
-                ok!(unwind(connection, store, &observed, held.take()).await);
+                ok!(unwind(connection, store, &observed, held.take(), &declared_rows).await);
                 return SpokeResult::Reject(reject);
             }
         }
@@ -1067,7 +1159,7 @@ async fn steps(
             Err(_) => {
                 // Nothing was submitted: the ownership is still this frame's, and no lease was
                 // taken, so the unwind takes it back.
-                ok!(unwind(connection, store, &observed, held.take()).await);
+                ok!(unwind(connection, store, &observed, held.take(), &declared_rows).await);
                 return internal("the tenant's publication fence could not be taken");
             }
         };
@@ -1075,10 +1167,14 @@ async fn steps(
         let ownership = held
             .take()
             .expect("an installed attempt holds the write's ownership");
+        // The worker's own I2 and its release cleanup take the same rows: a crash after the
+        // receipt cannot lose them, and a caller that disappears is still covered.
+        let declared = declared_rows.clone();
         let guard = PublicationGuard {
             lease,
             ownership,
             fence_window: remaining_fence_window(window, started),
+            metadata: declared,
         };
         if let [candidate] = &candidates[..] {
             let attempt = attempt.clone();
@@ -1087,7 +1183,9 @@ async fn steps(
                 let observed = observed.clone();
                 let moves = moves.clone();
                 let candidate = candidate.clone();
-                move |lease: &mut mindcore_sqlite::ConnectionLease, version: &DocumentVersion| {
+                move |lease: &mut mindcore_sqlite::ConnectionLease,
+                      version: &DocumentVersion,
+                      declared: &[(String, KnowledgeEntry)]| {
                     let outcome = Outcome {
                         collection: candidate.document.collection.clone(),
                         entry_id: candidate.document.entry_id.clone(),
@@ -1096,7 +1194,11 @@ async fn steps(
                         commit: Some(candidate.commit.0.clone()),
                         reason: None,
                     };
-                    settle_publication_i2(lease, &observed, &[outcome], &moves)
+                    let metadata: Vec<MetadataRow<'_>> = declared
+                        .iter()
+                        .map(|(collection, entry)| MetadataRow { collection, entry })
+                        .collect();
+                    settle_publication_i2(lease, &observed, &[outcome], &moves, &metadata)
                 }
             }) as PublishedAfterCommit<DocumentVersion>);
             let done = match publish_guarded(
@@ -1151,7 +1253,7 @@ async fn steps(
         // before the receipt answers. This call's I1 was fresh, so no terminal receipt stood when
         // it arrived: the settlement it runs is its own work, never a replay.
         Published::Batch(Err(KnowledgeError::AlreadyExists(_))) => {
-            return match settle_receipt(connection, store, request, services).await {
+            return match settle_receipt(connection, store, request, services, anchors).await {
                 SpokeResult::Ok(receipt) => SpokeResult::Ok((receipt, false)),
                 SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
             };
@@ -1188,7 +1290,15 @@ async fn steps(
                 SpokeResult::Ok(row) => row,
                 SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
             };
-            ok!(settle_own_batch(connection, store, &operation, services, decided.as_ref()).await);
+            ok!(settle_own_batch(
+                connection,
+                store,
+                &operation,
+                services,
+                decided.as_ref(),
+                &declared_rows,
+            )
+            .await);
             match super::git_job(store, {
                 let operation = operation.clone();
                 move |store| store.has_batch(&operation)
@@ -1240,7 +1350,7 @@ async fn steps(
     // caller; nothing here retries or masks the failure.
     if !single {
         let moves = ok!(deps::observe_dependency_moves(store, &observed).await);
-        ok!(terminal(connection, request, state, &outcomes, &moves).await);
+        ok!(terminal(connection, request, state, &outcomes, &moves, anchors).await);
     }
     if candidates.len() == 1 {
         // The discard mutates refs after I2. It runs as one registered cleanup job: the drain
@@ -1270,7 +1380,7 @@ async fn steps(
     // ensures one. It runs after I2 — the claim is `published` only then — and outside the
     // publication fence: the row write takes the tenant's write lock, which the fence held for the
     // Git move.
-    ensure_metadata_rows(connection, store, &outcomes, request.request_id).await;
+    ok!(ensure_metadata_rows(connection, store, &outcomes, request, anchors).await);
     SpokeResult::Ok((outcome_receipt(state, outcomes), false))
 }
 
@@ -1279,14 +1389,15 @@ async fn steps(
 async fn ensure_metadata_for(
     connection: &mindcore_sqlite::ConnectionHandle,
     store: &GitDocumentStore,
-    request_id: &str,
+    request: &GateRequest<'_>,
     receipt: &Receipt,
-) {
+    anchors: &[DeclaredAnchor],
+) -> SpokeResult<()> {
     match receipt {
         Receipt::Committed(outcomes) | Receipt::Incomplete(outcomes) => {
-            ensure_metadata_rows(connection, store, outcomes, request_id).await;
+            ensure_metadata_rows(connection, store, outcomes, request, anchors).await
         }
-        Receipt::InFlight | Receipt::Unknown => {}
+        Receipt::InFlight | Receipt::Unknown => SpokeResult::Ok(()),
     }
 }
 
@@ -1318,6 +1429,22 @@ pub(crate) async fn reconcile_document_metadata(
     wait: super::sweep::FenceWait,
     key: &str,
 ) -> Reconciled {
+    reconcile_document_metadata_with(connection, store, collection, entry_id, None, wait, key).await
+}
+
+/// [`reconcile_document_metadata`] for a call that still holds the declaration: the anchor the
+/// write declared is written onto the row this call creates, and onto a row that already exists
+/// without one — a backfill that won the race, or a first write that lost the declaration. The
+/// anchor is fill-only: the first admitted declaration is the one the document keeps.
+pub(crate) async fn reconcile_document_metadata_with(
+    connection: &mindcore_sqlite::ConnectionHandle,
+    store: &GitDocumentStore,
+    collection: &str,
+    entry_id: &str,
+    source_anchor: Option<SourceAnchor>,
+    wait: super::sweep::FenceWait,
+    key: &str,
+) -> Reconciled {
     // A caller that owes an answer waits; the background pass waits the same patience its
     // settlement does and leaves this document to the next pass, so a held fence never stalls the
     // pass or the daemon's shutdown. The patience is the acquisition deadline: the whole head read
@@ -1326,7 +1453,8 @@ pub(crate) async fn reconcile_document_metadata(
         collection: collection.to_string(),
         entry_id: entry_id.to_string(),
     };
-    let metadata_entry = document_metadata_entry(entry_id);
+    let mut metadata_entry = document_metadata_entry(entry_id);
+    metadata_entry.source_anchor = source_anchor.clone();
     let collection = collection.to_string();
     let entry_id = entry_id.to_string();
     let key = key.to_owned();
@@ -1383,8 +1511,10 @@ pub(crate) async fn reconcile_document_metadata(
                         SpokeResult::Reject(_)
                     )
                 } else {
-                    // A row that is already there is this document's earlier record — the
-                    // idempotent answer every pass after the first meets — never a failure.
+                    // The row writer I2 shares: a create, or the declaration's anchor filled onto
+                    // a row that is already there without one. A row that already carries a path
+                    // keeps the first admitted declaration, the idempotent answer every pass
+                    // after the first meets — never a failure.
                     match mindcore_sqlite::LocalExecutor::run(
                         super::review::write_document_metadata_in(
                             fence,
@@ -1392,12 +1522,7 @@ pub(crate) async fn reconcile_document_metadata(
                             metadata_entry,
                         ),
                     ) {
-                        SpokeResult::Ok(_) => false,
-                        SpokeResult::Reject(reject)
-                            if reject.code == SpokeRejectCode::KnowledgeEntryAlreadyExists =>
-                        {
-                            false
-                        }
+                        SpokeResult::Ok(()) => false,
                         SpokeResult::Reject(_) => true,
                     }
                 };
@@ -1435,26 +1560,98 @@ pub(crate) async fn reconcile_document_metadata(
 /// The row says nothing the gate decides: the claim stays `published`, the head stays where the
 /// publish put it, and the receipt is already written. A document that already has one answers
 /// `KnowledgeEntryAlreadyExists` on every publish after the first, so the first write is the only
-/// one that creates; a row that still cannot be written is the next write's to ensure, because this
-/// call's receipt is committed and is the answer it owes. A tombstone keeps none: the document is
-/// deleted, and its disclosure record would outlive it.
+/// one that creates. A row that still cannot be written is the next write's to ensure when the
+/// declaration carried no path; a declaration that did carry one is a claim about the caller's
+/// own path, so a row step 8 could not secure refuses the answer — the receipt stays committed and
+/// the retry repairs the row. A tombstone keeps none: the document is deleted, and its disclosure
+/// record would outlive it.
 async fn ensure_metadata_rows(
     connection: &mindcore_sqlite::ConnectionHandle,
     store: &GitDocumentStore,
     outcomes: &[Outcome],
-    request_id: &str,
-) {
+    request: &GateRequest<'_>,
+    anchors: &[DeclaredAnchor],
+) -> SpokeResult<()> {
+    // Test seam: the write's step 8 never runs, so a regression can prove I2 alone kept the row.
+    #[cfg(any(test, feature = "test-gates"))]
+    if faults::fires(&format!("gate-metadata-skip:{}", request.request_id)) {
+        return SpokeResult::Ok(());
+    }
+    // Each published document takes the anchor its own declaration carried, matched by the
+    // document both name: a declaration never lends its anchor to another target's row.
     for outcome in outcomes.iter().filter(|outcome| outcome.published) {
-        let _ = reconcile_document_metadata(
+        let source_anchor = anchors
+            .iter()
+            .find(|anchors| {
+                anchors.collection == outcome.collection && anchors.entry_id == outcome.entry_id
+            })
+            .map(|anchors| anchors.anchor.clone());
+        let declared = source_anchor.is_some();
+        let reconciled = reconcile_document_metadata_with(
             connection,
             store,
             &outcome.collection,
             &outcome.entry_id,
+            source_anchor,
             super::sweep::FenceWait::Wait,
-            request_id,
+            request.request_id,
         )
         .await;
+        // `Wait` never answers `Skipped`: both non-`Done` answers mean the row is still owed.
+        match reconciled {
+            Reconciled::Done => {}
+            Reconciled::Skipped | Reconciled::Failed if declared => {
+                return internal("the declared document display path could not be written")
+            }
+            // A pathless declaration owes no path: its row stays the next write's to ensure, as
+            // before, so v1 and pathless publishes inherit no new admission failure.
+            Reconciled::Skipped | Reconciled::Failed => {}
+        }
     }
+    SpokeResult::Ok(())
+}
+
+/// The metadata row one published document's declaration earns, when it declared an anchor.
+///
+/// The row is built for I2, so the declaration is durable in the transaction that makes the
+/// receipt terminal; step 8 remains the fallback for a publish whose caller did not carry one.
+fn declared_metadata_row(
+    collection: &str,
+    entry_id: &str,
+    anchors: &[DeclaredAnchor],
+) -> Option<(String, KnowledgeEntry)> {
+    let anchor = anchors
+        .iter()
+        .find(|anchor| anchor.collection == collection && anchor.entry_id == entry_id)?;
+    let mut entry = document_metadata_entry(entry_id);
+    entry.source_anchor = Some(anchor.anchor.clone());
+    Some((collection.to_owned(), entry))
+}
+
+/// The metadata rows a request's declarations earn, before its settlement has outcomes: the rows
+/// a batch's own I2 writes with the receipt that proves it.
+fn declared_metadata_for(
+    targets: &[Target],
+    anchors: &[DeclaredAnchor],
+) -> Vec<(String, KnowledgeEntry)> {
+    targets
+        .iter()
+        .filter_map(|target| declared_metadata_row(&target.collection, &target.entry_id, anchors))
+        .collect()
+}
+
+/// The metadata rows of the published outcomes, each matched to its own declaration.
+fn declared_metadata_rows(
+    outcomes: &[Outcome],
+    anchors: &[DeclaredAnchor],
+) -> Vec<(String, KnowledgeEntry)> {
+    outcomes
+        .iter()
+        .filter(|outcome| outcome.published)
+        .filter_map(|outcome| {
+            declared_metadata_row(&outcome.collection, &outcome.entry_id, anchors)
+        })
+        .collect()
 }
 
 /// The row a published document carries: the reserved document type under its own id, with no
@@ -1703,6 +1900,7 @@ fn settle_publication_i2(
     intent: &WriteIntent,
     outcomes: &[Outcome],
     moves: &[DependencyMove],
+    metadata: &[MetadataRow<'_>],
 ) -> SpokeResult<()> {
     let state = receipt::terminal_state(outcomes);
     // The single document's own I2 site, keyed apart from the batch step-7 one: a test that arms
@@ -1714,8 +1912,8 @@ fn settle_publication_i2(
     )) {
         return internal("the receipt transaction failed");
     }
-    match mindcore_sqlite::LocalExecutor::run(receipt::settle_proven_on(
-        lease, intent, state, outcomes, moves,
+    match mindcore_sqlite::LocalExecutor::run(receipt::settle_proven_with_metadata_on(
+        lease, intent, state, outcomes, moves, metadata,
     )) {
         SpokeResult::Ok(_) => SpokeResult::Ok(()),
         SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
@@ -1737,6 +1935,7 @@ async fn terminal(
     state: ReceiptState,
     outcomes: &[Outcome],
     moves: &[DependencyMove],
+    anchors: &[DeclaredAnchor],
 ) -> SpokeResult<()> {
     let published = claim_targets(outcomes, true);
     let unpublished = claim_targets(outcomes, false);
@@ -1770,7 +1969,13 @@ async fn terminal(
         .first()
         .map(|target| target.collection.as_str())
         .unwrap_or("");
-    ok!(settle_intent(
+    // The published documents' declared metadata, written with the receipt that proves them.
+    let metadata = declared_metadata_rows(outcomes, anchors);
+    let metadata_rows: Vec<MetadataRow<'_>> = metadata
+        .iter()
+        .map(|(collection, entry)| MetadataRow { collection, entry })
+        .collect();
+    ok!(settle_intent_with_metadata(
         connection,
         &Settlement {
             collection: settlement_collection,
@@ -1783,6 +1988,7 @@ async fn terminal(
             findings: &findings,
             moves,
         },
+        &metadata_rows,
     )
     .await);
     SpokeResult::Ok(())
@@ -1797,6 +2003,7 @@ async fn unwind(
     store: &GitDocumentStore,
     observed: &WriteIntent,
     held: Option<mindcore_knowledge::store::StoreOwnership>,
+    metadata: &[(String, KnowledgeEntry)],
 ) -> SpokeResult<()> {
     match sweep::release_holding(
         connection,
@@ -1805,6 +2012,7 @@ async fn unwind(
         held,
         sweep::FenceWait::Wait,
         None,
+        metadata,
     )
     .await
     {
@@ -1827,6 +2035,7 @@ async fn decide(
     store: &GitDocumentStore,
     request: &GateRequest<'_>,
     services: &HostServices,
+    anchors: &[DeclaredAnchor],
 ) -> SpokeResult<(Receipt, bool)> {
     let collection = request
         .targets
@@ -1847,7 +2056,7 @@ async fn decide(
         // A decided-but-unsettled batch this call completes answers terminal: the settlement is
         // this call's own work, so it is not a replay.
         Receipt::InFlight => SpokeResult::Ok((
-            ok!(settle_receipt(connection, store, request, services).await),
+            ok!(settle_receipt(connection, store, request, services, anchors).await),
             false,
         )),
         answer => {
@@ -1864,6 +2073,7 @@ async fn settle_receipt(
     store: &GitDocumentStore,
     request: &GateRequest<'_>,
     services: &HostServices,
+    anchors: &[DeclaredAnchor],
 ) -> SpokeResult<Receipt> {
     let collection = request
         .targets
@@ -1891,7 +2101,8 @@ async fn settle_receipt(
             }
             Err(_) => operation,
         };
-        // The replay's own row, so the settlement worker submits its I2 itself.
+        // The replay's own row, so the settlement worker submits its I2 itself — with the
+        // declarations this call still holds, exactly as the first attempt's settlement would.
         let decided = match read_intent_in(
             connection,
             collection,
@@ -1903,7 +2114,16 @@ async fn settle_receipt(
             SpokeResult::Ok(row) => row,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        ok!(settle_own_batch(connection, store, &operation, services, decided.as_ref()).await);
+        let declared = declared_metadata_for(&request.targets, anchors);
+        ok!(settle_own_batch(
+            connection,
+            store,
+            &operation,
+            services,
+            decided.as_ref(),
+            &declared,
+        )
+        .await);
     }
     // The settlement this replay may run registers itself, together with the tenant's writer
     // exclusion, inside the surviving cleanup job (`settle_tenant`/`sweep::release`); no entry is
@@ -1919,7 +2139,7 @@ async fn settle_receipt(
     .await;
     // The receipt a decided batch answers owes the same rows a fresh publish does.
     if let SpokeResult::Ok(receipt) = &answer {
-        ensure_metadata_for(connection, store, request.request_id, receipt).await;
+        ok!(ensure_metadata_for(connection, store, request, receipt, anchors).await);
     }
     answer
 }
@@ -1945,6 +2165,7 @@ async fn settle_own_batch(
     operation: &OperationId,
     services: &HostServices,
     decided: Option<&WriteIntent>,
+    metadata: &[(String, KnowledgeEntry)],
 ) -> SpokeResult<()> {
     // The second replay probe: a worker that did not finish keeps its own refusal. Only the
     // authoritative `Ok(false)` means "this operation owns no decision"; a refusal is never read as
@@ -1969,6 +2190,7 @@ async fn settle_own_batch(
         super::sweep::FenceWait::Wait,
         services,
         decided.map(|row| (operation.clone(), row.clone())),
+        metadata,
     )
     .await
     {
@@ -3288,7 +3510,15 @@ mod tests {
             .with_host_services(services.clone());
         let operation = operation_id(PRINCIPAL, "req-second-probe").expect("an operation id");
         let refusal = expect_reject(
-            settle_own_batch(&fixture.db.connection, &store, &operation, &services, None).await,
+            settle_own_batch(
+                &fixture.db.connection,
+                &store,
+                &operation,
+                &services,
+                None,
+                &[],
+            )
+            .await,
             "the second probe",
         );
         assert_eq!(refusal.code, SpokeRejectCode::InternalError);
@@ -4336,6 +4566,29 @@ mod tests {
         format!("{seed:02x}").repeat(32)
     }
 
+    /// The declared source anchor one document's display path rides in.
+    fn path_anchor(path: &str) -> SourceAnchor {
+        serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "source_id": PATH_A,
+            "extensions": {"mindcore": {"path": path}},
+        }))
+        .expect("the declared anchor parses")
+    }
+
+    /// The display path the document's own metadata row carries, if any.
+    async fn anchor_path(fixture: &Fixture, entry_id: &str) -> Option<String> {
+        sqlx::query_scalar(
+            "SELECT json_extract(payload, '$.source_anchor.extensions.mindcore.path') \
+             FROM knowledge_entries WHERE collection = ? AND entry_id = ?",
+        )
+        .bind(COLLECTION)
+        .bind(entry_id)
+        .fetch_one(&mut *fixture.lease().await)
+        .await
+        .expect("the metadata row's anchor path")
+    }
+
     fn target(entry_id: &str, base: Option<u64>, bytes: &[u8]) -> Target {
         Target {
             collection: COLLECTION.to_string(),
@@ -5346,6 +5599,455 @@ mod tests {
         assert!(
             head(&fixture, "spec.a").await.is_some(),
             "the retry published"
+        );
+    }
+
+    // The row a publish leaves behind is create-only, so a row the tenant's pass backfilled first —
+    // or one whose first write lost the declaration — would keep no anchor. A call that still holds
+    // the declaration fills it on its replay, once: the first admitted path wins, and a later
+    // declaration never replaces it.
+    #[tokio::test]
+    async fn a_replay_fills_the_declared_anchor_onto_a_row_the_backfill_won() {
+        let fixture = fixture().await;
+        let request = GateRequest {
+            principal_id: PRINCIPAL,
+            session_id: SESSION,
+            request_id: "req-anchor-repair",
+            request_digest: &digest(70),
+            tool: "knowledge-port",
+            targets: vec![target("spec.a", None, &document(PATH_A, "part", "A."))],
+            dependencies: None,
+            lease_expires_at: LEASE,
+        };
+        // The first publish declares no path: its row is the state a backfill that won the race —
+        // or a first write that lost the declaration — leaves behind, and a v1 import's own.
+        expect_ok(gate(&fixture, &request).await, "the create");
+        assert_eq!(
+            anchor_path(&fixture, "spec.a").await,
+            None,
+            "a publish that declares no path keeps a null anchor"
+        );
+        let declared = [DeclaredAnchor {
+            collection: COLLECTION.to_string(),
+            entry_id: "spec.a".to_string(),
+            anchor: path_anchor("docs/spec.a"),
+        }];
+        expect_ok(
+            super::write_declared(
+                &fixture.db.connection,
+                &fixture.store,
+                &request,
+                bare_services(),
+                &declared,
+            )
+            .await,
+            "the replay",
+        );
+        assert_eq!(
+            anchor_path(&fixture, "spec.a").await.as_deref(),
+            Some("docs/spec.a"),
+            "the replay fills the anchor the row lost"
+        );
+        assert_eq!(
+            head(&fixture, "spec.a").await.expect("the head").version,
+            1,
+            "the repair moves no head"
+        );
+
+        // A later declaration of the same request cannot replace the first admitted path.
+        let replaced = [DeclaredAnchor {
+            collection: COLLECTION.to_string(),
+            entry_id: "spec.a".to_string(),
+            anchor: path_anchor("docs/late.a"),
+        }];
+        expect_ok(
+            super::write_declared(
+                &fixture.db.connection,
+                &fixture.store,
+                &request,
+                bare_services(),
+                &replaced,
+            )
+            .await,
+            "the second declaration",
+        );
+        assert_eq!(
+            anchor_path(&fixture, "spec.a").await.as_deref(),
+            Some("docs/spec.a"),
+            "an anchor the row already carries is never replaced"
+        );
+    }
+
+    // I2's own metadata write meets a row the backfill already created: the declared anchor fills
+    // the empty row at the row's own revision, and a row that carries one keeps the first admitted
+    // path. This is the ordering a sweep that won the race leaves behind, without a crash.
+    #[tokio::test]
+    async fn the_i2_metadata_write_fills_a_row_the_backfill_left_empty() {
+        let fixture = fixture().await;
+        let request = GateRequest {
+            principal_id: PRINCIPAL,
+            session_id: SESSION,
+            request_id: "req-i2-fill",
+            request_digest: &digest(71),
+            tool: "knowledge-port",
+            targets: vec![target("spec.a", None, &document(PATH_A, "part", "B."))],
+            dependencies: None,
+            lease_expires_at: LEASE,
+        };
+        // A publish that declares no path leaves the row the tenant's own backfill writes.
+        expect_ok(gate(&fixture, &request).await, "the create");
+        assert_eq!(anchor_path(&fixture, "spec.a").await, None);
+
+        let declared = [DeclaredAnchor {
+            collection: COLLECTION.to_string(),
+            entry_id: "spec.a".to_string(),
+            anchor: path_anchor("docs/spec.a"),
+        }];
+        let (collection, entry) =
+            declared_metadata_row(COLLECTION, "spec.a", &declared).expect("the declared row");
+        let mut lease = fixture.lease().await;
+        expect_ok(
+            mindcore_sqlite::write_document_metadata_row_in(&mut lease, &collection, entry).await,
+            "the i2 row",
+        );
+        drop(lease);
+        assert_eq!(
+            anchor_path(&fixture, "spec.a").await.as_deref(),
+            Some("docs/spec.a"),
+            "I2 fills the anchor the backfill left empty"
+        );
+
+        let replaced = [DeclaredAnchor {
+            collection: COLLECTION.to_string(),
+            entry_id: "spec.a".to_string(),
+            anchor: path_anchor("docs/late.a"),
+        }];
+        let (collection, entry) =
+            declared_metadata_row(COLLECTION, "spec.a", &replaced).expect("the late row");
+        let mut lease = fixture.lease().await;
+        expect_ok(
+            mindcore_sqlite::write_document_metadata_row_in(&mut lease, &collection, entry).await,
+            "the late row",
+        );
+        drop(lease);
+        assert_eq!(
+            anchor_path(&fixture, "spec.a").await.as_deref(),
+            Some("docs/spec.a"),
+            "an anchor the row already carries is never replaced"
+        );
+    }
+
+    // A replay whose receipt was already settled without the declaration is repaired by step 8.
+    // When that write fails, the call refuses instead of answering a path it did not make durable;
+    // the receipt stands and the next replay fills the row.
+    #[tokio::test]
+    async fn a_replay_refuses_when_step_eight_cannot_write_the_declared_path() {
+        let fixture = fixture().await;
+        let request = GateRequest {
+            principal_id: PRINCIPAL,
+            session_id: SESSION,
+            request_id: "req-step-eight-only",
+            request_digest: &digest(72),
+            tool: "knowledge-port",
+            targets: vec![target(
+                "spec.eight",
+                None,
+                &document("docs/spec.eight", "part", "E."),
+            )],
+            dependencies: None,
+            lease_expires_at: LEASE,
+        };
+        // The first publish declares no path: its row is the state a receipt settled without the
+        // declaration leaves behind, and only step 8 can repair it.
+        expect_ok(gate(&fixture, &request).await, "the create");
+        assert_eq!(anchor_path(&fixture, "spec.eight").await, None);
+
+        mindcore_sqlite::fail_document_metadata_write_for("spec.eight");
+        let declared = [DeclaredAnchor {
+            collection: COLLECTION.to_string(),
+            entry_id: "spec.eight".to_string(),
+            anchor: path_anchor("docs/spec.eight"),
+        }];
+        let reject = expect_reject(
+            super::write_declared(
+                &fixture.db.connection,
+                &fixture.store,
+                &request,
+                bare_services(),
+                &declared,
+            )
+            .await,
+            "the failed step 8",
+        );
+        assert_eq!(
+            reject.code,
+            SpokeRejectCode::InternalError,
+            "a declared path step 8 could not write refuses the answer: {reject:?}"
+        );
+        assert_eq!(
+            anchor_path(&fixture, "spec.eight").await,
+            None,
+            "the failed write left no path behind"
+        );
+
+        // The one-shot failure is spent: the next replay fills the row and answers the receipt.
+        expect_ok(
+            super::write_declared(
+                &fixture.db.connection,
+                &fixture.store,
+                &request,
+                bare_services(),
+                &declared,
+            )
+            .await,
+            "the repaired replay",
+        );
+        assert_eq!(
+            anchor_path(&fixture, "spec.eight").await.as_deref(),
+            Some("docs/spec.eight"),
+            "the retry repairs the row"
+        );
+    }
+
+    // The documented repair after a release: the decision and heads are durable in Git, while the
+    // intent was released and the claim and metadata rows are gone. The replay settles from that
+    // proof, restores the claim the reserved-prefix rule needs, and writes the declared rows. A
+    // reservation another request holds is never taken, and a direct write still meets the guard.
+    #[tokio::test]
+    async fn a_released_claim_is_restored_by_the_settlement_that_proves_the_publication() {
+        let fixture = fixture().await;
+        let request = GateRequest {
+            principal_id: PRINCIPAL,
+            session_id: SESSION,
+            request_id: "req-released-claim",
+            request_digest: &digest(73),
+            tool: "knowledge-port",
+            targets: vec![
+                target("spec.a", None, &document(PATH_A, "part", "A.")),
+                target("spec.b", None, &document("docs/spec.b", "part", "B.")),
+            ],
+            dependencies: None,
+            lease_expires_at: LEASE,
+        };
+        let declared = [
+            DeclaredAnchor {
+                collection: COLLECTION.to_string(),
+                entry_id: "spec.a".to_string(),
+                anchor: path_anchor("docs/spec.a"),
+            },
+            DeclaredAnchor {
+                collection: COLLECTION.to_string(),
+                entry_id: "spec.b".to_string(),
+                anchor: path_anchor("docs/spec.b"),
+            },
+        ];
+        expect_ok(
+            super::write_declared(
+                &fixture.db.connection,
+                &fixture.store,
+                &request,
+                bare_services(),
+                &declared,
+            )
+            .await,
+            "the batch",
+        );
+        let entries = |entry_id: &str| {
+            let connection = fixture.db.connection.clone();
+            let entry_id = entry_id.to_string();
+            async move {
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT COUNT(*) FROM knowledge_entries \
+                     WHERE collection = ? AND entry_id = ?",
+                )
+                .bind(COLLECTION)
+                .bind(&entry_id)
+                .fetch_one(&mut *connection.acquire().await.expect("the tenant's connection"))
+                .await
+                .expect("the row count")
+            }
+        };
+
+        // The crash-after-publish state a lease expiry leaves: the decision and heads stay in Git,
+        // the receipt is unwritten, the intent is released, the claims and metadata rows are gone.
+        {
+            let mut lease = fixture.lease().await;
+            for statement in [
+                "UPDATE write_intents SET state = 'released', receipt = NULL, outcomes = NULL \
+                 WHERE principal_id = 'peer.acme' AND request_id = 'req-released-claim'",
+                "DELETE FROM knowledge_claims WHERE collection = 'mind_wren' \
+                 AND entry_id IN ('spec.a', 'spec.b')",
+                "DELETE FROM knowledge_entries WHERE collection = 'mind_wren' \
+                 AND entry_id IN ('spec.a', 'spec.b')",
+            ] {
+                sqlx::query(statement)
+                    .execute(&mut *lease)
+                    .await
+                    .expect("the crash state");
+            }
+        }
+        assert_eq!(entries("spec.a").await, 0);
+
+        // Without a settlement the reserved-prefix guard still refuses the row.
+        let (collection, entry) =
+            declared_metadata_row(COLLECTION, "spec.a", &declared).expect("the declared row");
+        let mut lease = fixture.lease().await;
+        let direct =
+            mindcore_sqlite::write_document_metadata_row_in(&mut lease, &collection, entry).await;
+        drop(lease);
+        let refused = expect_reject(direct, "a direct write with no claim");
+        assert_eq!(
+            refused.code,
+            SpokeRejectCode::InvalidInput,
+            "the reserved-prefix guard still refuses: {refused:?}"
+        );
+
+        // Another request's reservation is never taken: the replay refuses and leaves it in place.
+        {
+            let mut lease = fixture.lease().await;
+            expect_ok(
+                reserve_claim_row(
+                    &mut lease,
+                    "peer.other",
+                    "req-other",
+                    &ClaimTarget {
+                        collection: COLLECTION,
+                        entry_id: "spec.a",
+                    },
+                )
+                .await,
+                "the other reservation",
+            );
+        }
+        let contested = expect_reject(
+            super::write_declared(
+                &fixture.db.connection,
+                &fixture.store,
+                &request,
+                bare_services(),
+                &declared,
+            )
+            .await,
+            "the contested replay",
+        );
+        let other = expect_ok(
+            mindcore_sqlite::entry::read_claim(&fixture.db.connection, COLLECTION, "spec.a").await,
+            "the other claim",
+        );
+        assert_eq!(
+            other.map(|claim| (claim.state, claim.request_id)),
+            Some((ClaimState::Reserved, Some("req-other".to_string()))),
+            "the other request's reservation is untouched: {contested:?}"
+        );
+
+        // Release the other reservation: the same request's replay restores the claim and rows.
+        {
+            let mut lease = fixture.lease().await;
+            sqlx::query(
+                "DELETE FROM knowledge_claims WHERE collection = 'mind_wren' \
+                 AND entry_id = 'spec.a'",
+            )
+            .execute(&mut *lease)
+            .await
+            .expect("the released reservation");
+        }
+        expect_ok(
+            super::write_declared(
+                &fixture.db.connection,
+                &fixture.store,
+                &request,
+                bare_services(),
+                &declared,
+            )
+            .await,
+            "the repaired replay",
+        );
+        for (entry_id, path) in [("spec.a", "docs/spec.a"), ("spec.b", "docs/spec.b")] {
+            assert_eq!(
+                anchor_path(&fixture, entry_id).await.as_deref(),
+                Some(path),
+                "{entry_id} keeps its declared path"
+            );
+            let claim = expect_ok(
+                mindcore_sqlite::entry::read_claim(&fixture.db.connection, COLLECTION, entry_id)
+                    .await,
+                "the restored claim",
+            );
+            assert_eq!(
+                claim.map(|claim| claim.state),
+                Some(ClaimState::Published),
+                "{entry_id}'s claim is restored published"
+            );
+        }
+    }
+
+    // The release a retry or a refusal runs settles a publication the failed I2 left proven. It
+    // carries the declaration this call still holds, so the path is durable in that one recovery
+    // cycle — no later replay or reconciliation is needed to answer it.
+    #[tokio::test]
+    async fn a_release_settling_a_proven_publication_writes_the_declared_path() {
+        let fixture = fixture().await;
+        faults::arm("gate-i2-single:peer.acme/req-release-settle");
+        let request = GateRequest {
+            principal_id: PRINCIPAL,
+            session_id: SESSION,
+            request_id: "req-release-settle",
+            request_digest: &digest(74),
+            tool: "knowledge-port",
+            targets: vec![target("spec.a", None, &document(PATH_A, "part", "A."))],
+            dependencies: None,
+            lease_expires_at: LEASE,
+        };
+        let declared = [DeclaredAnchor {
+            collection: COLLECTION.to_string(),
+            entry_id: "spec.a".to_string(),
+            anchor: path_anchor("docs/spec.a"),
+        }];
+        let reject = expect_reject(
+            super::write_declared(
+                &fixture.db.connection,
+                &fixture.store,
+                &request,
+                bare_services(),
+                &declared,
+            )
+            .await,
+            "the failed I2",
+        );
+        assert_eq!(reject.code, SpokeRejectCode::InternalError, "{reject:?}");
+        // The publication stands; the receipt and the declared row do not.
+        assert_eq!(head(&fixture, "spec.a").await.expect("the head").version, 1);
+        let rows = declared_metadata_for(&request.targets, &declared);
+        assert!(!rows.is_empty(), "the declaration carries a row");
+
+        let observed = row(&fixture, "req-release-settle").await;
+        let released = expect_ok(
+            super::sweep::release_holding(
+                &fixture.db.connection,
+                &fixture.store,
+                &observed,
+                None,
+                super::sweep::FenceWait::Wait,
+                None,
+                &rows,
+            )
+            .await,
+            "the release settlement",
+        );
+        assert!(matches!(released, Release::Settled), "{released:?}");
+        assert_eq!(
+            anchor_path(&fixture, "spec.a").await.as_deref(),
+            Some("docs/spec.a"),
+            "the release wrote the declaration it still held"
+        );
+        let claim = expect_ok(
+            mindcore_sqlite::entry::read_claim(&fixture.db.connection, COLLECTION, "spec.a").await,
+            "the claim",
+        );
+        assert_eq!(
+            claim.map(|claim| claim.state),
+            Some(ClaimState::Published),
+            "the release settlement published the claim"
         );
     }
 

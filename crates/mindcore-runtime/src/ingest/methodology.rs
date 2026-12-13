@@ -127,53 +127,71 @@ pub fn extractor_schema() -> &'static Value {
 /// Output schema handed to the reviewer reasoner: one decision per claim, and no anchor member
 /// anywhere, so the reviewer cannot supply or move the source of a claim.
 pub fn reviewer_schema() -> &'static Value {
-    static SCHEMA: LazyLock<Value> = LazyLock::new(|| {
-        let index = json!({ "type": "integer", "minimum": 0 });
-        let reason = json!({ "type": "string", "minLength": 1 });
-        let replacement = json!({
-            "type": "object",
-            "properties": { "text": { "type": "string", "minLength": 1 } },
-            "required": ["text"],
-            "additionalProperties": false,
-        });
-        let decide = |action: &str, extra: Value, required: Value| {
-            let mut properties = serde_json::Map::new();
-            properties.insert("index".to_owned(), index.clone());
-            properties.insert("action".to_owned(), json!({ "const": action }));
-            properties.insert("reason".to_owned(), reason.clone());
-            if let Value::Object(members) = extra {
-                properties.extend(members);
-            }
-            json!({
-                "type": "object",
-                "properties": properties,
-                "required": required,
-                "additionalProperties": false,
-            })
-        };
+    reviewer_schema_for(true)
+}
+
+/// The reviewer schema for one leg. `kind_allowed` also decides whether a revise may replace a
+/// claim's kind; the judgments role has no kind and uses the closed variant without it.
+pub(crate) fn reviewer_schema_for(kind_allowed: bool) -> &'static Value {
+    static WITH_KIND: LazyLock<Value> = LazyLock::new(|| reviewer_schema_value(true));
+    static WITHOUT_KIND: LazyLock<Value> = LazyLock::new(|| reviewer_schema_value(false));
+    if kind_allowed {
+        &WITH_KIND
+    } else {
+        &WITHOUT_KIND
+    }
+}
+
+fn reviewer_schema_value(kind_allowed: bool) -> Value {
+    let index = json!({ "type": "integer", "minimum": 0 });
+    let reason = json!({ "type": "string", "minLength": 1 });
+    let replacement = json!({
+        "type": "object",
+        "properties": { "text": { "type": "string", "minLength": 1 } },
+        "required": ["text"],
+        "additionalProperties": false,
+    });
+    let decide = |action: &str, extra: Value, required: Value| {
+        let mut properties = serde_json::Map::new();
+        properties.insert("index".to_owned(), index.clone());
+        properties.insert("action".to_owned(), json!({ "const": action }));
+        properties.insert("reason".to_owned(), reason.clone());
+        if let Value::Object(members) = extra {
+            properties.extend(members);
+        }
         json!({
             "type": "object",
-            "properties": {
-                "decisions": {
-                    "type": "array",
-                    "items": {
-                        "oneOf": [
-                            decide("accept", json!({}), json!(["index", "action", "reason"])),
-                            decide("reject", json!({}), json!(["index", "action", "reason"])),
-                            decide(
-                                "revise",
-                                json!({ "kind": { "type": "string", "minLength": 1 }, "content": replacement }),
-                                json!(["index", "action", "reason", "content"]),
-                            ),
-                        ],
-                    },
-                },
-            },
-            "required": ["decisions"],
+            "properties": properties,
+            "required": required,
             "additionalProperties": false,
         })
-    });
-    &SCHEMA
+    };
+    let revise = if kind_allowed {
+        json!({ "kind": { "type": "string", "minLength": 1 }, "content": replacement })
+    } else {
+        json!({ "content": replacement })
+    };
+    json!({
+        "type": "object",
+        "properties": {
+            "decisions": {
+                "type": "array",
+                "items": {
+                    "oneOf": [
+                        decide("accept", json!({}), json!(["index", "action", "reason"])),
+                        decide("reject", json!({}), json!(["index", "action", "reason"])),
+                        decide(
+                            "revise",
+                            revise,
+                            json!(["index", "action", "reason", "content"]),
+                        ),
+                    ],
+                },
+            },
+        },
+        "required": ["decisions"],
+        "additionalProperties": false,
+    })
 }
 
 /// The extractor's one request shape over an already-authorized chunk payload.
@@ -288,11 +306,39 @@ struct ReviewDecision {
     reason: String,
 }
 
+/// The judgment reviewer's closed shape: it declares no `kind` member at all, so the decoder
+/// refuses a reply that carries one instead of silently accepting the default.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewerOutputWithoutKind {
+    decisions: Vec<ReviewDecisionWithoutKind>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewDecisionWithoutKind {
+    index: u32,
+    action: ReviewAction,
+    #[serde(default, deserialize_with = "omitted_not_null")]
+    content: Option<ClaimContent>,
+    reason: String,
+}
+
+/// One decoded decision, whatever decoder shape the role declared.
+#[derive(Debug)]
+struct MatchedDecision {
+    index: u32,
+    action: ReviewAction,
+    kind: Option<String>,
+    content: Option<ClaimContent>,
+    reason: String,
+}
+
 /// Decode a member the closed schema may omit but never declare `null`.
 ///
 /// Omission still yields `None` through `#[serde(default)]`; an explicit `null` reaches the value's
 /// own decoder and refuses, so a reply cannot smuggle a schema-invalid member past validation.
-fn omitted_not_null<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+pub(crate) fn omitted_not_null<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
     T: Deserialize<'de>,
@@ -359,16 +405,67 @@ pub fn validate_reviewer_output(
     finish(reviewed(value, claims))
 }
 
-fn reviewed(value: &Value, claims: &[ValidatedClaim]) -> Result<Vec<ReviewedClaim>, SpokeReject> {
-    let ReviewerOutput { decisions } = decode(value, "reviewer")?;
-    if decisions.len() != claims.len() {
+/// One reviewer decision resolved against the claim it names, before the claim is rebuilt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ReviewOutcome {
+    pub action: ReviewAction,
+    /// The replacement kind for a revise; the extractor's kind otherwise.
+    pub kind: String,
+    /// The replacement text for a revise; the extractor's text otherwise.
+    pub text: String,
+    pub reason: String,
+}
+
+/// Match one reviewer reply against `count` claims, whatever leg they belong to.
+///
+/// Every claim index is decided exactly once and carries a reason; accept and reject carry no
+/// replacement, and a revise needs a non-empty text with an optional non-empty kind when the role
+/// allows one. `kind_allowed` selects the decoder and schema variant: the judgments role has no
+/// kind, so a reply carrying one is refused as schema-invalid. `kind_of` and `text_of` return the
+/// extractor's values a decision keeps or replaces, so the legs share one matcher.
+pub(crate) fn match_reviewer<'a, K, T>(
+    value: &Value,
+    count: usize,
+    kind_allowed: bool,
+    kind_of: K,
+    text_of: T,
+) -> Result<Vec<ReviewOutcome>, SpokeReject>
+where
+    K: Fn(usize) -> &'a str,
+    T: Fn(usize) -> &'a str,
+{
+    let decisions: Vec<MatchedDecision> = if kind_allowed {
+        let ReviewerOutput { decisions } = decode(value, "reviewer")?;
+        decisions
+            .into_iter()
+            .map(|decision| MatchedDecision {
+                index: decision.index,
+                action: decision.action,
+                kind: decision.kind,
+                content: decision.content,
+                reason: decision.reason,
+            })
+            .collect()
+    } else {
+        let ReviewerOutputWithoutKind { decisions } = decode(value, "reviewer")?;
+        decisions
+            .into_iter()
+            .map(|decision| MatchedDecision {
+                index: decision.index,
+                action: decision.action,
+                kind: None,
+                content: decision.content,
+                reason: decision.reason,
+            })
+            .collect()
+    };
+    if decisions.len() != count {
         return Err(refused(format!(
-            "the reviewer returned {} decisions for {} claims",
-            decisions.len(),
-            claims.len()
+            "the reviewer returned {} decisions for {count} claims",
+            decisions.len()
         )));
     }
-    let mut decided: Vec<Option<ReviewedClaim>> = vec![None; claims.len()];
+    let mut decided: Vec<Option<ReviewOutcome>> = vec![None; count];
     for decision in decisions {
         let Some(slot) = decided.get_mut(decision.index as usize) else {
             return Err(refused(format!(
@@ -388,7 +485,6 @@ fn reviewed(value: &Value, claims: &[ValidatedClaim]) -> Result<Vec<ReviewedClai
                 decision.index
             )));
         }
-        let claim = &claims[decision.index as usize];
         let (kind, text) = match decision.action {
             ReviewAction::Accept | ReviewAction::Reject => {
                 if decision.kind.is_some() || decision.content.is_some() {
@@ -397,7 +493,10 @@ fn reviewed(value: &Value, claims: &[ValidatedClaim]) -> Result<Vec<ReviewedClai
                         decision.index
                     )));
                 }
-                (claim.kind.clone(), claim.text.clone())
+                (
+                    kind_of(decision.index as usize).to_owned(),
+                    text_of(decision.index as usize).to_owned(),
+                )
             }
             ReviewAction::Revise => {
                 let Some(content) = decision.content else {
@@ -412,7 +511,9 @@ fn reviewed(value: &Value, claims: &[ValidatedClaim]) -> Result<Vec<ReviewedClai
                         decision.index
                     )));
                 }
-                let kind = decision.kind.unwrap_or_else(|| claim.kind.clone());
+                let kind = decision
+                    .kind
+                    .unwrap_or_else(|| kind_of(decision.index as usize).to_owned());
                 if kind.trim().is_empty() {
                     return Err(refused(format!(
                         "the revise of claim {} carries no kind",
@@ -422,24 +523,45 @@ fn reviewed(value: &Value, claims: &[ValidatedClaim]) -> Result<Vec<ReviewedClai
                 (kind, content.text)
             }
         };
-        *slot = Some(ReviewedClaim {
-            claim: claim.clone(),
+        *slot = Some(ReviewOutcome {
             action: decision.action,
             kind,
             text,
             reason: decision.reason,
         });
     }
-    let mut reviewed = Vec::with_capacity(claims.len());
+    let mut outcomes = Vec::with_capacity(count);
     for (position, slot) in decided.into_iter().enumerate() {
-        let Some(claim) = slot else {
+        let Some(outcome) = slot else {
             return Err(refused(format!(
                 "the reviewer decided no claim at index {position}"
             )));
         };
-        reviewed.push(claim);
+        outcomes.push(outcome);
     }
-    Ok(reviewed)
+    Ok(outcomes)
+}
+
+fn reviewed(value: &Value, claims: &[ValidatedClaim]) -> Result<Vec<ReviewedClaim>, SpokeReject> {
+    let outcomes = match_reviewer(
+        value,
+        claims.len(),
+        true,
+        |index| claims[index].kind.as_str(),
+        |index| claims[index].text.as_str(),
+    )?;
+    Ok(claims
+        .iter()
+        .cloned()
+        .zip(outcomes)
+        .map(|(claim, outcome)| ReviewedClaim {
+            claim,
+            action: outcome.action,
+            kind: outcome.kind,
+            text: outcome.text,
+            reason: outcome.reason,
+        })
+        .collect())
 }
 
 /// Prove the bytes being validated are the journaled chunk's own.

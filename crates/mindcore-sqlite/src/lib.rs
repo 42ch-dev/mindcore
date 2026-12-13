@@ -31,10 +31,10 @@ pub use tenants::{
 
 pub use knowledge::{
     admitted_collections_in, append_cognition, bind_caller, bound_caller, bound_tenant,
-    candidate_versions_in, candidate_versions_in_container, disclosed_head_in,
-    document_in_transaction, history_document_admitted_in, knowledge_entry_page, knowledge_pin,
-    knowledge_release, list_entries_in, load_retirement_entry, principal_tenant,
-    prune_entry_history, read_carrier_header, read_entry, read_entry_at_revision,
+    candidate_versions_in, candidate_versions_in_container, disclosed_entries_in,
+    disclosed_head_in, document_count_in, document_in_transaction, history_document_admitted_in,
+    knowledge_entry_page, knowledge_pin, knowledge_release, list_entries_in, load_retirement_entry,
+    principal_tenant, prune_entry_history, read_carrier_header, read_entry, read_entry_at_revision,
     retirement_successors_of, served, validate_admission_scope, write_entry, CarrierHeader,
     KnowledgeEntryLifecycle, KnowledgeEntryPage, KnowledgePageQuery, KnowledgePin,
     KnowledgePinQuery, KnowledgeRelease, KnowledgeReleaseQuery, NoGuard, PruneReport,
@@ -43,6 +43,12 @@ pub use knowledge::{
     DOCUMENT_NAMESPACE_RESERVED, DOCUMENT_PREFIX, PRINCIPAL_NAMESPACE, SERVED_KNOWLEDGE_LIST_LIMIT,
     SESSION_MEMBER, TENANT_MEMBER,
 };
+// Transaction I2's metadata row, between the receipt transaction and the knowledge module: the
+// gate's step 8 fills the same row, so the write is shared rather than duplicated.
+#[cfg(any(test, feature = "test-gates"))]
+pub use knowledge::fail_document_metadata_write_for;
+#[doc(hidden)]
+pub use knowledge::write_document_metadata_row_in;
 pub use repository::{
     decodable_grants, MemoryExportRow, MemoryImportRow, MemoryReceiptSummary,
     SqliteMemoryRepository, SqliteRepositoryError,
