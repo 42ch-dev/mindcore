@@ -81,6 +81,7 @@ export interface BaselineCase {
   strip?: string[];
   evidence?: string[];
   variants?: Array<{
+    why: string;
     anchors?: string[];
     raw_anchor?: string;
     raw_fact?: string;
@@ -215,7 +216,7 @@ export function decisionOf(documentId: string, view: string): BaselineDecision {
 }
 
 /** The annotated access answer: its decision, the full receipt quotes and its date quote. */
-export function decisionValue(documentId: string, view: string): unknown {
+export function decisionValue(documentId: string, view: string) {
   const decision = decisionOf(documentId, view);
   return {
     access: decision.decision,
@@ -239,7 +240,7 @@ function occurrences(haystack: string, needle: string): number {
 }
 
 /** The claim one annotated item makes, when the chunk really carries every fact it quotes. */
-function claimValue(item: BaselineItem, chunk: string): unknown | null {
+function claimValue(item: BaselineItem, chunk: string) {
   const facts: string[] = [];
   for (const fact of item.facts) {
     const span = spanOf(fact).span;
@@ -263,7 +264,7 @@ function claimValue(item: BaselineItem, chunk: string): unknown | null {
  * and whose every fact the chunk carries exactly once, because the library locates each fact
  * inside the window being read.
  */
-export function claimsFor(view: string, documentId: string, chunk: string): unknown[] {
+export function claimsFor(view: string, documentId: string, chunk: string) {
   return BASELINE.items
     .filter((item) => item.view === view)
     .filter((item) => item.facts.every((fact) => spanOf(fact).document.id === documentId))
@@ -297,7 +298,7 @@ interface Fault {
   role: IngestRole;
   document: string | null;
   reply: RoleReply | ((payload: Record<string, unknown>) => RoleReply);
-  used: boolean;
+  cause: string;
 }
 
 /** One role call the driver made, as the test reads it back. */
@@ -318,6 +319,7 @@ export class Script {
   readonly items = new Map<string, string>();
   readonly observed: Observed[] = [];
   readonly refusals: MindcoreRefusal[] = [];
+  readonly refusedAccessStates: DocumentProgressState[] = [];
   /** Every role call with the payload the driver sent, for the isolation assertions. */
   readonly callsWithPayload: Array<{
     request: RoleRequest;
@@ -386,26 +388,12 @@ export class Script {
   }
 
   /** Queue one answer that must be refused, for one role and, when named, one document. */
-  fault(role: IngestRole, document: string | null, reply: RoleReply): void {
+  fault(role: IngestRole, document: string | null, cause: string, reply: Fault["reply"]): void {
     this.faults.push({
       role,
       document: document === null ? null : this.entryOf(document),
+      cause,
       reply,
-      used: false,
-    });
-  }
-
-  /** Queue an answer built from the payload the driver sent. */
-  buildFault(
-    role: IngestRole,
-    document: string | null,
-    build: (payload: Record<string, unknown>) => RoleReply,
-  ): void {
-    this.faults.push({
-      role,
-      document: document === null ? null : this.entryOf(document),
-      reply: build,
-      used: false,
     });
   }
 
@@ -449,28 +437,53 @@ export class Script {
   ): Promise<IngestStatusView> {
     let handle = await client.openMind(mindId);
     try {
-      await handle.startIngest({ runId, import: imported, sourceNote: null });
+      let step: IngestStep = await handle.startIngest({ runId, import: imported, sourceNote: null });
       for (let round = 0; round < 4_000; round += 1) {
-        const step: IngestStep = await handle.ingestStep(runId);
         if (step.kind === "finished") {
+          expect(this.faults.length).toBe(0);
           if (!step.status) {
             throw new Error(`run ${runId} finished without a status`);
           }
+          expect(step.status.runId).toBe(runId);
+          expect(step.status.state).toBe("completed");
           return step.status;
         }
         const request = step.request;
         if (!request) {
           throw new Error(`run ${runId} asked for an answer without a request`);
         }
-        const reply = this.reply(request);
-        try {
-          await handle.ingestAnswer({ runId, callId: request.callId, reply });
-        } catch (error) {
-          this.refusals.push(refusalOf(error));
+        const fault = this.faults[0];
+        const expected = fault && fault.role === request.role &&
+          fault.document === (request.documentId ?? null);
+        const reply = this.reply(request, expected ? fault : undefined);
+        const answer = { runId, callId: request.callId, reply };
+        if (expected) {
+          const refusal = await refused(handle.ingestAnswer(answer));
+          expect(refusal.code).toBe("INVALID_INPUT");
+          expect(refusal.message).toContain(fault.cause);
+          this.refusals.push(refusal);
+          this.faults.shift();
+          if (request.role === "synthesis") {
+            expect((await handle.runContributions(runId)).cognitionAppendSeqs).toEqual([]);
+          }
+          if (request.role === "access" && request.documentId) {
+            const status = await handle.ingestStatus(runId);
+            const progress = status.documents.find((row) => row.documentId === request.documentId);
+            if (!progress) throw new Error(`missing access progress for ${request.callId}`);
+            this.refusedAccessStates.push(progress.state);
+          }
+          const pending = await handle.ingestStep(runId);
+          expect(pending).toEqual(step);
+          step = pending;
+          continue;
         }
+        step = await handle.ingestAnswer(answer);
         if (this.reopenEach) {
           handle.close();
           handle = await client.openMind(mindId);
+          const resumed = await handle.ingestStep(runId);
+          expect(resumed).toEqual(step);
+          step = resumed;
         }
       }
       throw new Error(`run ${runId} did not finish inside the scripted bound`);
@@ -480,7 +493,7 @@ export class Script {
   }
 
   /** The scripted answer to one role call. */
-  reply(request: RoleRequest): RoleReply {
+  reply(request: RoleRequest, fault?: Fault): RoleReply {
     const payload = objectOf(JSON.parse(request.payload)) ?? {};
     this.observed.push({
       role: request.role,
@@ -488,15 +501,7 @@ export class Script {
       callId: request.callId,
     });
     this.callsWithPayload.push({ request, payload });
-    const index = this.faults.findIndex(
-      (fault) =>
-        !fault.used &&
-        fault.role === request.role &&
-        fault.document === (request.documentId ?? null),
-    );
-    if (index >= 0) {
-      const fault = this.faults[index];
-      fault.used = true;
+    if (fault) {
       return typeof fault.reply === "function" ? fault.reply(payload) : fault.reply;
     }
     const document = this.documentOfEntry(request.documentId ?? null);
@@ -582,6 +587,15 @@ export class Script {
       }
     }
   }
+}
+
+export async function refused(operation: Promise<unknown>): Promise<MindcoreRefusal> {
+  try {
+    await operation;
+  } catch (error) {
+    return refusalOf(error);
+  }
+  throw new Error("expected a Mindcore refusal, but the operation succeeded");
 }
 
 /** The structured refusal a call threw. */
@@ -806,6 +820,7 @@ export async function assertJudgmentFacts(
     if (!span) {
       throw new Error(`judgment ${judgment.id} references ${key}, which no cited fact covers`);
     }
+    expected.delete(key);
     const document = spanOf(span.id).document;
     let digest = digests.get(document.id);
     if (!digest) {
@@ -816,6 +831,20 @@ export async function assertJudgmentFacts(
     expect(member(reference, "digest")).toBe(digest);
     await assertPassage(handle, documentId, version, span);
   }
+  expect(expected.size).toBe(0);
+  const date = member(record, "extensions", "mindcore", "as_of_span");
+  const dateDocument = memberText(date, "document_id");
+  const byteStart = member(date, "byte_start");
+  const byteEnd = member(date, "byte_end");
+  const source = script.documentOfEntry(dateDocument ?? null);
+  if (!dateDocument || !source || !digests.has(source) ||
+      typeof byteStart !== "number" || typeof byteEnd !== "number") {
+    throw new Error(`judgment ${judgment.id} has no date pointer into its cited sources`);
+  }
+  expect(member(date, "version")).toBe(1);
+  expect(member(date, "digest")).toBe(digests.get(source));
+  const passage = await handle.sourcePassage({ entryId: dateDocument, version: 1, byteStart, byteEnd });
+  expect(passage.text).toBe(judgment.date);
 }
 
 /** One committed judgment against the annotation: target, statement, date, citations, predecessor. */
