@@ -113,7 +113,6 @@ fn request<'a>(request_id: &'a str, digest: &'a str, entry_id: &'a str) -> GateR
             entry_id: entry_id.to_owned(),
             base: None,
             bytes: body("docs", entry_id),
-            source_anchor: None,
         }],
         dependencies: None,
         lease_expires_at: "2027-01-01T00:00:00.000Z",

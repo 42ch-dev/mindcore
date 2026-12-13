@@ -137,7 +137,6 @@ impl Harness {
                 entry_id: "spec.source".to_owned(),
                 base,
                 bytes: body,
-                source_anchor: None,
             }],
             dependencies: None,
             lease_expires_at: "2030-01-01T00:00:00.000000000Z",

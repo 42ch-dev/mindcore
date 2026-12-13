@@ -2887,8 +2887,6 @@ impl MindKnowledgePort {
                 entry_id: document.entry_id.clone(),
                 base: Some(head.version),
                 bytes: Vec::new(),
-                // A delete declares no document, so it keeps no source anchor.
-                source_anchor: None,
             }],
             dependencies: None,
             lease_expires_at: &lease,

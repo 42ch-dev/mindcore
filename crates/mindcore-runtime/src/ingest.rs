@@ -114,11 +114,6 @@ pub struct AdmittedDocument {
     pub commit: String,
     /// Lowercase BLAKE3 of the exact admitted bytes.
     pub digest: String,
-    /// The relative display path the new contract declared beside the bytes, when it gave one.
-    /// Omitted from the encoding when absent, so an import without a path answers the same bytes
-    /// as before this field existed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub path: Option<String>,
 }
 
 /// What one import answered: the gate's operation identity and receipt, and the committed
@@ -137,10 +132,16 @@ pub struct SourceDocumentBytes {
     pub entry_id: String,
     pub version: u64,
     pub bytes: String,
-    /// The first admitted relative path this document declared, when the new contract carried one.
-    /// Omitted from the encoding when absent, so a pathless read answers the same bytes as before
-    /// this field existed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+}
+
+/// One pinned source version with the display path its document declared: the read surface
+/// [`Mind::read_source`] answers, and the source of a `SourceDocumentView` projection.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceDocumentView {
+    pub entry_id: String,
+    pub version: u64,
+    pub bytes: String,
+    /// The first admitted relative path this document declared, or `None` for a pathless document.
     pub path: Option<String>,
 }
 
@@ -477,14 +478,50 @@ impl Mind {
     ///
     /// The read re-admits the caller through the existing scoped history face and restores the
     /// exact original bytes from the canonical source envelope. It accepts no collection, owner or
-    /// raw store handle. The display path the document declared is answered from the document's own
-    /// metadata row, so it survives reopening before any run, and only when the pinned bytes are the
-    /// content the entry id derives from.
+    /// raw store handle, and it answers exactly the version this crate always answered.
     pub async fn read_document(
         &self,
         entry_id: &str,
         version: u64,
     ) -> SpokeResult<SourceDocumentBytes> {
+        let (version, bytes) = match self.pinned_source(entry_id, version).await {
+            SpokeResult::Ok(source) => source,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        SpokeResult::Ok(SourceDocumentBytes {
+            entry_id: entry_id.to_owned(),
+            version,
+            bytes,
+        })
+    }
+
+    /// Read one pinned version of a source document with the display path its document declared.
+    ///
+    /// The path is answered from the document's own metadata row, so it survives reopening before
+    /// any run, and only when the pinned bytes are the content the entry id derives from. The read
+    /// re-admits the caller exactly as [`Self::read_document`] does: no path is answered without
+    /// the history admission the bytes already require.
+    pub async fn read_source(
+        &self,
+        entry_id: &str,
+        version: u64,
+    ) -> SpokeResult<SourceDocumentView> {
+        let (version, bytes) = match self.pinned_source(entry_id, version).await {
+            SpokeResult::Ok(source) => source,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let path = self.declared_source_path(entry_id, &bytes).await;
+        SpokeResult::Ok(SourceDocumentView {
+            entry_id: entry_id.to_owned(),
+            version,
+            bytes,
+            path,
+        })
+    }
+
+    /// The admitted pinned read both source surfaces share: the caller's admission, the disclosed
+    /// history revision and the exact original bytes.
+    async fn pinned_source(&self, entry_id: &str, version: u64) -> SpokeResult<(u64, String)> {
         let Some(port) = self.knowledge_port() else {
             return refuse();
         };
@@ -512,17 +549,10 @@ impl Mind {
             Ok(document) => document,
             Err(_) => return corrupt_envelope(),
         };
-        let bytes = match restore_source(entry_id, &document) {
-            SpokeResult::Ok(bytes) => bytes,
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-        };
-        let path = self.declared_source_path(entry_id, &bytes).await;
-        SpokeResult::Ok(SourceDocumentBytes {
-            entry_id: entry_id.to_owned(),
-            version: revision.version.version,
-            bytes,
-            path,
-        })
+        match restore_source(entry_id, &document) {
+            SpokeResult::Ok(bytes) => SpokeResult::Ok((revision.version.version, bytes)),
+            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        }
     }
 
     /// The display path this Mind recorded for one pinned version, or `None` for a pathless or
@@ -3601,10 +3631,13 @@ fn validate_source_id(entry_id: &str, suffix: &str) -> SpokeResult<()> {
 /// when the new contract carried one, rides in `source_anchor.extensions.mindcore.path`; without
 /// it the anchor is exactly the one an existing import declared.
 fn source_entry(entry_id: &str, path: Option<&str>) -> SpokeResult<KnowledgeEntry> {
-    let anchor_extensions = match path {
-        Some(path) => json!({"mindcore": {"path": path}}),
-        None => json!({"mindcore": {}}),
-    };
+    let mut namespace = Map::new();
+    if let Some(path) = path {
+        namespace.insert(PATH_MEMBER.to_owned(), Value::String(path.to_owned()));
+    }
+    let mut anchor_extensions = Map::new();
+    anchor_extensions.insert(PATH_ANCHOR_NAMESPACE.to_owned(), Value::Object(namespace));
+    let anchor_extensions = Value::Object(anchor_extensions);
     match serde_json::from_value(json!({
         "schema_version": 1,
         "entry_id": entry_id,
@@ -3628,15 +3661,27 @@ fn source_entry(entry_id: &str, path: Option<&str>) -> SpokeResult<KnowledgeEntr
     }
 }
 
-/// The display path a document's declared source anchor carries, when it carries one.
+/// The source-anchor extension namespace and the member that carries a document's display path.
+const PATH_ANCHOR_NAMESPACE: &str = "mindcore";
+const PATH_MEMBER: &str = "path";
+
+/// The display path a document's declared source anchor carries, when it carries one. The typed
+/// access keeps the extension namespace and member one definition, so a future rename cannot leave
+/// the read answering nothing.
 fn declared_path(entry: &KnowledgeEntry) -> Option<String> {
-    let anchor = serde_json::to_value(entry.source_anchor.as_ref()?).ok()?;
-    anchor
-        .get("extensions")?
-        .get("mindcore")?
-        .get("path")?
-        .as_str()
-        .map(str::to_owned)
+    let namespace = entry
+        .source_anchor
+        .as_ref()?
+        .extensions
+        .0
+        .get(&path_anchor_key())?;
+    namespace.get(PATH_MEMBER)?.as_str().map(str::to_owned)
+}
+
+fn path_anchor_key() -> spoke_schemas::knowledge_entry::ExtensionKey {
+    PATH_ANCHOR_NAMESPACE
+        .try_into()
+        .expect("the source anchor namespace matches the extension grammar")
 }
 
 /// The committed documents in declared order, projected from the gate's own outcomes.
@@ -3678,7 +3723,6 @@ fn admitted(
             version: *version,
             commit: commit.clone(),
             digest: source.digest.clone(),
-            path: source.path.map(str::to_owned),
         });
     }
     SpokeResult::Ok(documents)

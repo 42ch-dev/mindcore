@@ -43,7 +43,7 @@ use mindcore_sqlite::{
 use spoke_operations::{
     spoke_reject, ScopedKnowledgePort, SpokeReject, SpokeRejectCode, SpokeResult,
 };
-use spoke_schemas::knowledge_entry::ExtensionKey as EntryKey;
+use spoke_schemas::knowledge_entry::{ExtensionKey as EntryKey, SourceAnchor};
 use spoke_schemas::{ExtensionKey, KnowledgeEntry, Scope};
 
 use super::activation;
@@ -75,6 +75,9 @@ pub(crate) const REQUEST_ID_MEMBER: &str = "request_id";
 
 /// The member carrying the declared dependency fence (§3.1).
 pub(crate) const DEPENDENCIES_MEMBER: &str = "dependencies";
+
+/// The source-anchor member carrying a document's relative display path, when it declares one.
+const PATH_MEMBER: &str = "path";
 
 /// The response member the receipt travels in (§3.4).
 pub(crate) const RECEIPT_MEMBER: &str = "write_receipt";
@@ -183,6 +186,7 @@ impl SplitKnowledgePort {
             }
         };
         let mut written = Vec::with_capacity(targets.len());
+        let mut declared = Vec::new();
         for target in targets {
             let referenced = target
                 .collection
@@ -204,12 +208,18 @@ impl SplitKnowledgePort {
                 }
                 Some(bytes) => bytes.to_vec(),
             };
+            if let Some(anchor) = path_anchor(target.entry) {
+                declared.push(gate::DeclaredAnchor {
+                    collection: addressed.collection.clone(),
+                    entry_id: addressed.entry_id.clone(),
+                    anchor,
+                });
+            }
             written.push(gate::Target {
                 collection: addressed.collection,
                 entry_id: addressed.entry_id,
                 base: target.expected_base,
                 bytes,
-                source_anchor: target.entry.source_anchor.clone(),
             });
         }
         let store = match repos.for_tenant(&admitted.tenant).await {
@@ -228,11 +238,12 @@ impl SplitKnowledgePort {
             dependencies,
             lease_expires_at: &lease,
         };
-        gate::write(
+        gate::write_declared(
             &admitted.authority.connection,
             &store,
             &request,
             repos.services(),
+            &declared,
         )
         .await
     }
@@ -563,6 +574,14 @@ impl SplitKnowledgePort {
         };
         let lease = (Utc::now() + Duration::seconds(LEASE_SECONDS))
             .to_rfc3339_opts(SecondsFormat::Nanos, true);
+        let mut declared = Vec::new();
+        if let Some(anchor) = path_anchor(&entry) {
+            declared.push(gate::DeclaredAnchor {
+                collection: target.collection.clone(),
+                entry_id: target.entry_id.clone(),
+                anchor,
+            });
+        }
         let request = GateRequest {
             principal_id: &admitted.principal,
             session_id: &admitted.session,
@@ -574,18 +593,18 @@ impl SplitKnowledgePort {
                 entry_id: target.entry_id,
                 base: expected_base,
                 bytes,
-                source_anchor: entry.source_anchor.clone(),
             }],
             dependencies,
             lease_expires_at: &lease,
         };
         // §2.3 step 1b and §3.4: `unknown` is a receipt-lookup state, not a put result, and the gate
         // refuses it before answering — a put that published nothing never leaves here as `Ok`.
-        let (receipt, replayed) = match gate::write_with_replay(
+        let (receipt, replayed) = match gate::write_declared_with_replay(
             &admitted.authority.connection,
             &store,
             &request,
             repos.services(),
+            &declared,
         )
         .await
         {
@@ -722,6 +741,15 @@ fn addressed(
         collection,
         entry_id,
     })
+}
+
+/// The anchor a declaration carries when it names the new contract's display path, so a v1 or
+/// pathless write keeps its metadata row exactly as an import before the path contract left it.
+fn path_anchor(entry: &KnowledgeEntry) -> Option<SourceAnchor> {
+    let anchor = entry.source_anchor.as_ref()?;
+    let namespace = anchor.extensions.0.get(&host_key())?;
+    namespace.get(PATH_MEMBER)?;
+    Some(anchor.clone())
 }
 
 /// Omission is the only delete signal: the gate turns the empty candidate into the canonical empty

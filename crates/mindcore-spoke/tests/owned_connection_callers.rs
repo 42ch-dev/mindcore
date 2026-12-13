@@ -207,7 +207,6 @@ impl Harness {
                 entry_id: ENTRY.to_owned(),
                 base,
                 bytes: bytes(alpha),
-                source_anchor: None,
             }],
             dependencies: None,
             lease_expires_at: LEASE,

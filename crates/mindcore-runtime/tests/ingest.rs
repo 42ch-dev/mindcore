@@ -20,10 +20,10 @@ use mindcore_base::boundary::CallerId;
 use mindcore_base::ids::MindId;
 use mindcore_runtime::ingest::methodology::Methodology;
 use mindcore_runtime::ingest::{
-    methodology, source_identity, DocumentImport, DocumentImportResult, IngestManifest,
-    IngestProviders, IngestSource, PolicyBinding, PolicyDescriptor, ProposalOutcome,
-    ProviderBinding, RoleBindingDescriptor, SourceDocument, SourceDocumentInput, StartIngest,
-    CHUNK_VERSION,
+    methodology, source_identity, AdmittedDocument, DocumentImport, DocumentImportResult,
+    IngestManifest, IngestProviders, IngestSource, PolicyBinding, PolicyDescriptor,
+    ProposalOutcome, ProviderBinding, RoleBindingDescriptor, SourceDocument, SourceDocumentBytes,
+    SourceDocumentInput, StartIngest, CHUNK_VERSION,
 };
 use mindcore_runtime::journal_dir;
 use mindcore_runtime::minds::{self, CreateMind};
@@ -367,7 +367,8 @@ async fn a_path_rides_in_the_anchor_and_a_pathless_import_keeps_the_existing_ide
     );
     assert_eq!(pathless_import.documents, existing.documents);
     assert_eq!(
-        pathless_import.documents[0].path, None,
+        ok(fixture.handle.read_source(&identity.entry_id, 1).await).path,
+        None,
         "an absent path answers no path"
     );
 
@@ -396,12 +397,7 @@ async fn a_path_rides_in_the_anchor_and_a_pathless_import_keeps_the_existing_ide
     assert_eq!(written.documents.len(), 1);
     assert_eq!(written.documents[0].entry_id, carried.entry_id);
     assert_eq!(written.documents[0].digest, carried.digest);
-    assert_eq!(
-        written.documents[0].path.as_deref(),
-        Some("notes/plain.md"),
-        "the admitted document carries the path it declared"
-    );
-    let pinned = ok(fixture.handle.read_document(&carried.entry_id, 1).await);
+    let pinned = ok(fixture.handle.read_source(&carried.entry_id, 1).await);
     assert_eq!(
         pinned.bytes, MARKDOWN,
         "the path never enters the pinned bytes"
@@ -412,7 +408,7 @@ async fn a_path_rides_in_the_anchor_and_a_pathless_import_keeps_the_existing_ide
         "the admitted path is readable back, not only echoed in the response"
     );
     assert_eq!(
-        ok(fixture.handle.read_document(&identity.entry_id, 1).await).path,
+        ok(fixture.handle.read_source(&identity.entry_id, 1).await).path,
         None,
         "a document imported without a path answers none"
     );
@@ -459,17 +455,16 @@ async fn a_declared_path_survives_reopen_before_any_run_and_aliases_keep_the_fir
     assert_eq!(imported.receipt.state, BatchState::Committed);
     assert_eq!(imported.documents.len(), 1, "same content is one document");
     assert_eq!(imported.documents[0].entry_id, identity.entry_id);
+
+    // The read answers the path from the Mind's own record, with the same exact bytes.
+    let read = ok(fixture.handle.read_source(&identity.entry_id, 1).await);
+    assert_eq!(read.version, 1);
+    assert_eq!(read.bytes, PLAIN);
     assert_eq!(
-        imported.documents[0].path.as_deref(),
+        read.path.as_deref(),
         Some("notes/first.md"),
         "the first declared path is the admitted one"
     );
-
-    // The read answers the path from the Mind's own record, with the same exact bytes.
-    let read = ok(fixture.handle.read_document(&identity.entry_id, 1).await);
-    assert_eq!(read.version, 1);
-    assert_eq!(read.bytes, PLAIN);
-    assert_eq!(read.path.as_deref(), Some("notes/first.md"));
 
     // The same identity and bytes replay the retained receipt and rewrite nothing.
     let replay = ok(fixture
@@ -490,7 +485,7 @@ async fn a_declared_path_survives_reopen_before_any_run_and_aliases_keep_the_fir
     .await)
     .with_journal_publisher(journal_dir(fixture.journal.clone()))
     .with_ingest_providers(default_providers());
-    let after = ok(reopened.read_document(&identity.entry_id, 1).await);
+    let after = ok(reopened.read_source(&identity.entry_id, 1).await);
     assert_eq!(after.version, 1);
     assert_eq!(after.bytes, PLAIN);
     assert_eq!(after.path.as_deref(), Some("notes/first.md"));
@@ -512,7 +507,7 @@ async fn a_declared_path_survives_reopen_before_any_run_and_aliases_keep_the_fir
         SpokeRejectCode::KnowledgeEntryAlreadyExists
     );
     assert_eq!(
-        ok(reopened.read_document(&identity.entry_id, 1).await)
+        ok(reopened.read_source(&identity.entry_id, 1).await)
             .path
             .as_deref(),
         Some("notes/first.md"),
@@ -537,7 +532,7 @@ async fn a_path_stays_hidden_for_another_mind_an_absent_version_or_moved_bytes()
 
     // The matching version answers its path.
     assert_eq!(
-        ok(fixture.handle.read_document(&identity.entry_id, 1).await)
+        ok(fixture.handle.read_source(&identity.entry_id, 1).await)
             .path
             .as_deref(),
         Some("notes/plain.md")
@@ -545,7 +540,7 @@ async fn a_path_stays_hidden_for_another_mind_an_absent_version_or_moved_bytes()
 
     // A version the document does not have reveals nothing.
     assert!(matches!(
-        fixture.handle.read_document(&identity.entry_id, 2).await,
+        fixture.handle.read_source(&identity.entry_id, 2).await,
         SpokeResult::Reject(_)
     ));
 
@@ -562,14 +557,14 @@ async fn a_path_stays_hidden_for_another_mind_an_absent_version_or_moved_bytes()
             "req-drift",
         )
         .await);
-    let drifted = ok(fixture.handle.read_document(&identity.entry_id, 2).await);
+    let drifted = ok(fixture.handle.read_source(&identity.entry_id, 2).await);
     assert_eq!(drifted.bytes, drifted_bytes);
     assert_eq!(
         drifted.path, None,
         "a version whose bytes moved answers no path"
     );
     assert_eq!(
-        ok(fixture.handle.read_document(&identity.entry_id, 1).await)
+        ok(fixture.handle.read_source(&identity.entry_id, 1).await)
             .path
             .as_deref(),
         Some("notes/plain.md"),
@@ -595,10 +590,43 @@ async fn a_path_stays_hidden_for_another_mind_an_absent_version_or_moved_bytes()
     .await);
     assert!(
         matches!(
-            other_handle.read_document(&identity.entry_id, 1).await,
+            other_handle.read_source(&identity.entry_id, 1).await,
             SpokeResult::Reject(_)
         ),
         "another Mind cannot read the document or its path"
+    );
+}
+
+// The v1 result structs keep the fields and the encoding they always had: a caller's own literal
+// with the members this crate has always declared compiles, and a read or import answer carries no
+// display member of its own.
+#[test]
+fn the_v1_public_struct_literals_keep_their_shape() {
+    let document = AdmittedDocument {
+        entry_id: "spec.notes".to_owned(),
+        version: 1,
+        commit: "0".repeat(40),
+        digest: "a".repeat(64),
+    };
+    assert_eq!(
+        serde_json::to_value(&document).expect("the admitted document encodes"),
+        json!({
+            "entry_id": "spec.notes",
+            "version": 1,
+            "commit": "0".repeat(40),
+            "digest": "a".repeat(64),
+        }),
+        "the admitted document answers exactly its v1 members"
+    );
+    let bytes = SourceDocumentBytes {
+        entry_id: "spec.notes".to_owned(),
+        version: 1,
+        bytes: "Hello\n".to_owned(),
+    };
+    assert_eq!(
+        serde_json::to_value(&bytes).expect("the pinned bytes encode"),
+        json!({"entry_id": "spec.notes", "version": 1, "bytes": "Hello\n"}),
+        "the pinned-bytes answer is exactly its v1 members"
     );
 }
 
@@ -746,7 +774,7 @@ async fn a_revoked_caller_gets_the_same_fixed_refusal_for_valid_and_malformed_in
         )
         .await);
     assert_eq!(
-        ok(fixture.handle.read_document(&hidden.entry_id, 1).await)
+        ok(fixture.handle.read_source(&hidden.entry_id, 1).await)
             .path
             .as_deref(),
         Some("notes/revoked.md")
@@ -794,7 +822,7 @@ async fn a_revoked_caller_gets_the_same_fixed_refusal_for_valid_and_malformed_in
         expected
     );
     assert_eq!(
-        rejected(fixture.handle.read_document(&hidden.entry_id, 1).await),
+        rejected(fixture.handle.read_source(&hidden.entry_id, 1).await),
         expected,
         "a denied read reveals no path"
     );
@@ -1868,7 +1896,6 @@ async fn start_refuses_without_a_receipt_that_names_the_committed_documents() {
             version: 1,
             commit: "0".repeat(40),
             digest: "a".repeat(64),
-            path: None,
         });
     assert_eq!(
         rejected(fixture.handle.start_ingest(&extended).await).code,

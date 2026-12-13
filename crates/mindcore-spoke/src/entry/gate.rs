@@ -169,10 +169,18 @@ pub struct Target {
     pub base: Option<u64>,
     /// The submitted bytes. Empty is a tombstone, which is a delete.
     pub bytes: Vec<u8>,
-    /// The document's declared source anchor, when the write declared one. The published document's
-    /// own metadata row keeps it, so metadata the declaration carried — the display path of the new
-    /// source contract — survives reopening instead of living only in the response.
-    pub source_anchor: Option<SourceAnchor>,
+}
+
+/// One document's declared source anchor, addressed by the document it declares.
+///
+/// The anchor is not part of [`Target`]: a target is every caller's write, while only a declaration
+/// that carries display metadata has an anchor to keep. Step 8 records it on the published
+/// document's own metadata row, so metadata the declaration carried — the display path of the new
+/// source contract — survives reopening instead of living only in the response.
+pub(crate) struct DeclaredAnchor {
+    pub collection: String,
+    pub entry_id: String,
+    pub anchor: SourceAnchor,
 }
 
 /// One write, as the gate admits it.
@@ -235,6 +243,21 @@ pub async fn write(
     }
 }
 
+/// [`write`] for a caller that still holds the declarations: each published document's metadata
+/// row keeps the source anchor its declaration carried.
+pub(crate) async fn write_declared(
+    connection: &mindcore_sqlite::ConnectionHandle,
+    store: &GitDocumentStore,
+    request: &GateRequest<'_>,
+    services: &HostServices,
+    anchors: &[DeclaredAnchor],
+) -> SpokeResult<Receipt> {
+    match write_declared_with_replay(connection, store, request, services, anchors).await {
+        SpokeResult::Ok((receipt, _)) => SpokeResult::Ok(receipt),
+        SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+    }
+}
+
 /// The same write, carrying whether **this call** replayed a persisted receipt instead of writing.
 ///
 /// A replay is a request id whose terminal receipt already stood when the call arrived: the gate
@@ -247,12 +270,24 @@ pub async fn write_with_replay(
     request: &GateRequest<'_>,
     services: &HostServices,
 ) -> SpokeResult<(Receipt, bool)> {
+    write_declared_with_replay(connection, store, request, services, &[]).await
+}
+
+/// [`write_with_replay`] carrying the declarations the caller still holds: each published
+/// document's metadata row keeps the source anchor its declaration carried.
+pub(crate) async fn write_declared_with_replay(
+    connection: &mindcore_sqlite::ConnectionHandle,
+    store: &GitDocumentStore,
+    request: &GateRequest<'_>,
+    services: &HostServices,
+    anchors: &[DeclaredAnchor],
+) -> SpokeResult<(Receipt, bool)> {
     // A direct gate call is an assembly point too: the store it mutates and the seams it was handed
     // must name one composition, or the same write would run deadlines and Git jobs on two hosts.
     if !store.services().same_composition(services) {
         return SpokeResult::Reject(super::composition_refusal());
     }
-    match steps(connection, store, request, services).await {
+    match steps(connection, store, request, services, anchors).await {
         SpokeResult::Ok((Receipt::Unknown, _)) => unsettled(),
         other => other,
     }
@@ -579,6 +614,7 @@ async fn steps(
     store: &GitDocumentStore,
     request: &GateRequest<'_>,
     services: &HostServices,
+    anchors: &[DeclaredAnchor],
 ) -> SpokeResult<(Receipt, bool)> {
     // Step 1: the members this gate owns, in the order §2.3's rows name them.
     ok!(label_grammar(request));
@@ -718,7 +754,7 @@ async fn steps(
     // A replay stages nothing unless its records say nothing was published: `unknown` is the one
     // answer that authorizes a resend (§2.4).
     if !admitted_fresh {
-        match ok!(decide(connection, store, request, services).await) {
+        match ok!(decide(connection, store, request, services, anchors).await) {
             // §2.4: a retry makes the previous attempt unable to publish before it re-fences.
             // The release has to have happened for that to hold: `Skipped` means a ref lock was busy,
             // so the old attempt is still live and the claims are still reserved — advancing now
@@ -742,7 +778,7 @@ async fn steps(
                 // process — or whose metadata row write failed — answers the same receipt and
                 // re-runs step 8 here. The flag is `decide`'s: only a terminal receipt that stood
                 // on arrival is a replay.
-                ensure_metadata_for(connection, store, request, &answer).await;
+                ensure_metadata_for(connection, store, request, &answer, anchors).await;
                 return SpokeResult::Ok((answer, replayed));
             }
         }
@@ -851,7 +887,7 @@ async fn steps(
         // it arrived: whatever settles here is this call's work, never a replay. `unknown` says no
         // durable record proves this request published — the put boundary refuses it rather than
         // echo the submitted entry.
-        return match settle_receipt(connection, store, request, services).await {
+        return match settle_receipt(connection, store, request, services, anchors).await {
             SpokeResult::Ok(receipt) => SpokeResult::Ok((receipt, false)),
             SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
         };
@@ -1157,7 +1193,7 @@ async fn steps(
         // before the receipt answers. This call's I1 was fresh, so no terminal receipt stood when
         // it arrived: the settlement it runs is its own work, never a replay.
         Published::Batch(Err(KnowledgeError::AlreadyExists(_))) => {
-            return match settle_receipt(connection, store, request, services).await {
+            return match settle_receipt(connection, store, request, services, anchors).await {
                 SpokeResult::Ok(receipt) => SpokeResult::Ok((receipt, false)),
                 SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
             };
@@ -1276,7 +1312,7 @@ async fn steps(
     // ensures one. It runs after I2 — the claim is `published` only then — and outside the
     // publication fence: the row write takes the tenant's write lock, which the fence held for the
     // Git move.
-    ensure_metadata_rows(connection, store, &outcomes, request).await;
+    ensure_metadata_rows(connection, store, &outcomes, request, anchors).await;
     SpokeResult::Ok((outcome_receipt(state, outcomes), false))
 }
 
@@ -1287,10 +1323,11 @@ async fn ensure_metadata_for(
     store: &GitDocumentStore,
     request: &GateRequest<'_>,
     receipt: &Receipt,
+    anchors: &[DeclaredAnchor],
 ) {
     match receipt {
         Receipt::Committed(outcomes) | Receipt::Incomplete(outcomes) => {
-            ensure_metadata_rows(connection, store, outcomes, request).await;
+            ensure_metadata_rows(connection, store, outcomes, request, anchors).await;
         }
         Receipt::InFlight | Receipt::Unknown => {}
     }
@@ -1328,8 +1365,9 @@ pub(crate) async fn reconcile_document_metadata(
 }
 
 /// [`reconcile_document_metadata`] for a call that still holds the declaration: the anchor the
-/// write declared is written onto the row this call creates. The row is create-only, so the first
-/// admitted declaration is the one it keeps.
+/// write declared is written onto the row this call creates, and onto a row that already exists
+/// without one — a backfill that won the race, or a first write that lost the declaration. The
+/// anchor is fill-only: the first admitted declaration is the one the document keeps.
 pub(crate) async fn reconcile_document_metadata_with(
     connection: &mindcore_sqlite::ConnectionHandle,
     store: &GitDocumentStore,
@@ -1348,7 +1386,7 @@ pub(crate) async fn reconcile_document_metadata_with(
         entry_id: entry_id.to_string(),
     };
     let mut metadata_entry = document_metadata_entry(entry_id);
-    metadata_entry.source_anchor = source_anchor;
+    metadata_entry.source_anchor = source_anchor.clone();
     let collection = collection.to_string();
     let entry_id = entry_id.to_string();
     let key = key.to_owned();
@@ -1418,7 +1456,23 @@ pub(crate) async fn reconcile_document_metadata_with(
                         SpokeResult::Reject(reject)
                             if reject.code == SpokeRejectCode::KnowledgeEntryAlreadyExists =>
                         {
-                            false
+                            match source_anchor {
+                                // A row that exists without the declaration — the backfill that
+                                // won the race, or a first write that lost it — takes the anchor
+                                // here, once. A row that already carries one keeps it.
+                                Some(anchor) => matches!(
+                                    mindcore_sqlite::LocalExecutor::run(
+                                        super::review::fill_document_metadata_in(
+                                            fence,
+                                            &collection,
+                                            &entry_id,
+                                            anchor,
+                                        )
+                                    ),
+                                    SpokeResult::Reject(_)
+                                ),
+                                None => false,
+                            }
                         }
                         SpokeResult::Reject(_) => true,
                     }
@@ -1465,17 +1519,17 @@ async fn ensure_metadata_rows(
     store: &GitDocumentStore,
     outcomes: &[Outcome],
     request: &GateRequest<'_>,
+    anchors: &[DeclaredAnchor],
 ) {
-    // The outcomes are the request's targets in declared order, so the anchor each published
-    // document declared travels from the request to the row this call creates.
-    for (position, outcome) in outcomes.iter().enumerate() {
-        if !outcome.published {
-            continue;
-        }
-        let source_anchor = request
-            .targets
-            .get(position)
-            .and_then(|target| target.source_anchor.clone());
+    // Each published document takes the anchor its own declaration carried, matched by the
+    // document both name: a declaration never lends its anchor to another target's row.
+    for outcome in outcomes.iter().filter(|outcome| outcome.published) {
+        let source_anchor = anchors
+            .iter()
+            .find(|anchors| {
+                anchors.collection == outcome.collection && anchors.entry_id == outcome.entry_id
+            })
+            .map(|anchors| anchors.anchor.clone());
         let _ = reconcile_document_metadata_with(
             connection,
             store,
@@ -1859,6 +1913,7 @@ async fn decide(
     store: &GitDocumentStore,
     request: &GateRequest<'_>,
     services: &HostServices,
+    anchors: &[DeclaredAnchor],
 ) -> SpokeResult<(Receipt, bool)> {
     let collection = request
         .targets
@@ -1879,7 +1934,7 @@ async fn decide(
         // A decided-but-unsettled batch this call completes answers terminal: the settlement is
         // this call's own work, so it is not a replay.
         Receipt::InFlight => SpokeResult::Ok((
-            ok!(settle_receipt(connection, store, request, services).await),
+            ok!(settle_receipt(connection, store, request, services, anchors).await),
             false,
         )),
         answer => {
@@ -1896,6 +1951,7 @@ async fn settle_receipt(
     store: &GitDocumentStore,
     request: &GateRequest<'_>,
     services: &HostServices,
+    anchors: &[DeclaredAnchor],
 ) -> SpokeResult<Receipt> {
     let collection = request
         .targets
@@ -1951,7 +2007,7 @@ async fn settle_receipt(
     .await;
     // The receipt a decided batch answers owes the same rows a fresh publish does.
     if let SpokeResult::Ok(receipt) = &answer {
-        ensure_metadata_for(connection, store, request, receipt).await;
+        ensure_metadata_for(connection, store, request, receipt, anchors).await;
     }
     answer
 }
@@ -4368,13 +4424,35 @@ mod tests {
         format!("{seed:02x}").repeat(32)
     }
 
+    /// The declared source anchor one document's display path rides in.
+    fn path_anchor(path: &str) -> SourceAnchor {
+        serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "source_id": PATH_A,
+            "extensions": {"mindcore": {"path": path}},
+        }))
+        .expect("the declared anchor parses")
+    }
+
+    /// The display path the document's own metadata row carries, if any.
+    async fn anchor_path(fixture: &Fixture, entry_id: &str) -> Option<String> {
+        sqlx::query_scalar(
+            "SELECT json_extract(payload, '$.source_anchor.extensions.mindcore.path') \
+             FROM knowledge_entries WHERE collection = ? AND entry_id = ?",
+        )
+        .bind(COLLECTION)
+        .bind(entry_id)
+        .fetch_one(&mut *fixture.lease().await)
+        .await
+        .expect("the metadata row's anchor path")
+    }
+
     fn target(entry_id: &str, base: Option<u64>, bytes: &[u8]) -> Target {
         Target {
             collection: COLLECTION.to_string(),
             entry_id: entry_id.to_string(),
             base,
             bytes: bytes.to_vec(),
-            source_anchor: None,
         }
     }
 
@@ -5379,6 +5457,82 @@ mod tests {
         assert!(
             head(&fixture, "spec.a").await.is_some(),
             "the retry published"
+        );
+    }
+
+    // The row a publish leaves behind is create-only, so a row the tenant's pass backfilled first —
+    // or one whose first write lost the declaration — would keep no anchor. A call that still holds
+    // the declaration fills it on its replay, once: the first admitted path wins, and a later
+    // declaration never replaces it.
+    #[tokio::test]
+    async fn a_replay_fills_the_declared_anchor_onto_a_row_the_backfill_won() {
+        let fixture = fixture().await;
+        let request = GateRequest {
+            principal_id: PRINCIPAL,
+            session_id: SESSION,
+            request_id: "req-anchor-repair",
+            request_digest: &digest(70),
+            tool: "knowledge-port",
+            targets: vec![target("spec.a", None, &document(PATH_A, "part", "A."))],
+            dependencies: None,
+            lease_expires_at: LEASE,
+        };
+        // The first publish declares no path: its row is the state a backfill that won the race —
+        // or a first write that lost the declaration — leaves behind, and a v1 import's own.
+        expect_ok(gate(&fixture, &request).await, "the create");
+        assert_eq!(
+            anchor_path(&fixture, "spec.a").await,
+            None,
+            "a publish that declares no path keeps a null anchor"
+        );
+        let declared = [DeclaredAnchor {
+            collection: COLLECTION.to_string(),
+            entry_id: "spec.a".to_string(),
+            anchor: path_anchor("docs/spec.a"),
+        }];
+        expect_ok(
+            super::write_declared(
+                &fixture.db.connection,
+                &fixture.store,
+                &request,
+                bare_services(),
+                &declared,
+            )
+            .await,
+            "the replay",
+        );
+        assert_eq!(
+            anchor_path(&fixture, "spec.a").await.as_deref(),
+            Some("docs/spec.a"),
+            "the replay fills the anchor the row lost"
+        );
+        assert_eq!(
+            head(&fixture, "spec.a").await.expect("the head").version,
+            1,
+            "the repair moves no head"
+        );
+
+        // A later declaration of the same request cannot replace the first admitted path.
+        let replaced = [DeclaredAnchor {
+            collection: COLLECTION.to_string(),
+            entry_id: "spec.a".to_string(),
+            anchor: path_anchor("docs/late.a"),
+        }];
+        expect_ok(
+            super::write_declared(
+                &fixture.db.connection,
+                &fixture.store,
+                &request,
+                bare_services(),
+                &replaced,
+            )
+            .await,
+            "the second declaration",
+        );
+        assert_eq!(
+            anchor_path(&fixture, "spec.a").await.as_deref(),
+            Some("docs/spec.a"),
+            "an anchor the row already carries is never replaced"
         );
     }
 
