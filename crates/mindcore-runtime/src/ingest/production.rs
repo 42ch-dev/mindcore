@@ -1,4 +1,3 @@
-#![allow(dead_code)] // Task 7's driver consumes this handoff; remove the allow with it.
 //! The `mindcore-perspective-v2` production run's start, reopen and caller-scoped discovery.
 //!
 //! This module is the internal half of the step driver Task 7 exposes as `startProduction`,
@@ -16,6 +15,11 @@
 //! grants, the saved profile, the space's freeze state, the handle's bound settlement policy and
 //! every pin are checked first, so a refused start reads no source bytes into the run and writes
 //! nothing.
+//!
+//! The handoff surface below is staged: the per-call driver is built in its own checkout on this
+//! precursor, so exactly the exported items carry `#[allow(dead_code)]` until it lands and removes
+//! them. Private helpers are deliberately unsuppressed, so a later dead item still fails a
+//! `-D warnings` build.
 
 use std::collections::BTreeMap;
 
@@ -32,19 +36,22 @@ use mindcore_sqlite::{SqliteMemoryRepository, TransactionGuard};
 use spoke_operations::{jcs_sha256_hex, spoke_reject, SpokeRejectCode, SpokeResult};
 
 use super::{
-    chunk_identity, chunk_sources, internal, invalid, run_not_found, validate_run_id,
-    DocumentImportResult, IngestSource, PolicyDescriptor, VerifiedSource, CHUNK_VERSION,
+    chunk_sources, internal, invalid, run_not_found, validate_run_id, DocumentImportResult,
+    IngestSource, PolicyDescriptor, VerifiedSource, CHUNK_VERSION,
 };
 use crate::Mind;
 
 /// The most characters one batch note may carry. The note is journaled once and rendered into
 /// every payload, so it is bounded before it can enter either.
+#[allow(dead_code)] // The staged handoff surface; the T7 driver removes this.
 pub(crate) const MAX_SOURCE_NOTE_CHARS: usize = 500;
 
 /// `details.reason` of the refusal a Mind whose profile was never saved answers.
+#[allow(dead_code)] // The staged handoff surface; the T7 driver removes this.
 pub(crate) const PROFILE_ABSENT: &str = "PROFILE_ABSENT";
 
 /// One source the caller selected, already authorized and read at an exact document version.
+#[allow(dead_code)] // The staged handoff surface; the T7 driver removes this.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ProductionPin<'a> {
     pub document_id: &'a str,
@@ -54,14 +61,17 @@ pub(crate) struct ProductionPin<'a> {
 
 /// The ordered source selection a run starts from: the import result that committed exactly these
 /// documents, or the same ordered documents as pins after a reopen.
+#[allow(dead_code)] // The staged handoff surface; the T7 driver removes this.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum ProductionSources<'a> {
     Import(&'a DocumentImportResult),
     Pins(&'a [ProductionPin<'a>]),
 }
 
-/// One internal start request. The host's `startProduction` resolves its own DTO into this; the
-/// settlement policy is the one the driver intends to apply, or `None` for an unbound run.
+/// One internal start request. The host's `startProduction` resolves its own DTO into this. The
+/// settlement policy must be the handle's own bound policy when it supplies one; an unbound
+/// handle records none, so a supplied descriptor there is refused before the journal.
+#[allow(dead_code)] // The staged handoff surface; the T7 driver removes this.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct StartProduction<'a> {
     pub run_id: &'a str,
@@ -73,6 +83,7 @@ pub(crate) struct StartProduction<'a> {
 /// The immutable manifest one production run journals. It names the methodology, the saved
 /// profile and its subject, the batch note, the settlement policy the run binds (when one is
 /// bound), the chunking scheme and the exact ordered source versions.
+#[allow(dead_code)] // The staged handoff surface; the T7 driver removes this.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ProductionManifest {
@@ -90,6 +101,7 @@ pub(crate) struct ProductionManifest {
 /// One started or recovered run: what the driver needs to continue it and nothing a provider
 /// answered. `chunks` are the journal's own rows in ordinal order and `report` is the journal's
 /// persisted terminal report, when the run wrote one.
+#[allow(dead_code)] // The staged handoff surface; the T7 driver removes this.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ProductionRun {
     pub run_id: String,
@@ -101,6 +113,7 @@ pub(crate) struct ProductionRun {
 }
 
 /// One run as the caller-scoped, bounded discovery answers it.
+#[allow(dead_code)] // The staged handoff surface; the T7 driver removes this.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ProductionRunSummary {
     pub run_id: String,
@@ -121,6 +134,7 @@ impl Mind {
     /// the freeze gate; a replay of an already journaled run answers its row without one, exactly
     /// as a profile replay does. A run id already journaled under another manifest is the
     /// journal's own `IDEMPOTENCY_CONFLICT` and writes nothing.
+    #[allow(dead_code)] // The staged handoff surface; the T7 driver removes this.
     pub(crate) async fn start_production(
         &self,
         request: &StartProduction<'_>,
@@ -234,6 +248,7 @@ impl Mind {
     /// bound settlement policy must be the one it bound, every pin must still resolve to the same
     /// version and bytes, and every chunk must still cut from those bytes. The driver then
     /// continues from the journal, never from a re-derived request.
+    #[allow(dead_code)] // The staged handoff surface; the T7 driver removes this.
     pub(crate) async fn recover_production(&self, run_id: &str) -> SpokeResult<ProductionRun> {
         let (_, authority, requester, scope) = match self.ingest_authority().await {
             SpokeResult::Ok(context) => context,
@@ -288,12 +303,7 @@ impl Mind {
             SpokeResult::Ok(pinned) => pinned,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let sources: Vec<(&IngestSource, &str)> = manifest
-            .sources
-            .iter()
-            .zip(pinned.iter().map(String::as_str))
-            .collect();
-        if let SpokeResult::Reject(reject) = verify_chunks(&run.chunks, &sources) {
+        if let SpokeResult::Reject(reject) = verify_chunks(&run.chunks, &pinned) {
             return SpokeResult::Reject(reject);
         }
         SpokeResult::Ok(ProductionRun {
@@ -311,6 +321,7 @@ impl Mind {
     /// newest first, and another requester's runs are never among them. Each manifest is decoded
     /// leniently, so a stored v1 run lists with its own methodology and no profile digest instead
     /// of failing the whole listing.
+    #[allow(dead_code)] // The staged handoff surface; the T7 driver removes this.
     pub(crate) async fn production_runs(&self) -> SpokeResult<Vec<ProductionRunSummary>> {
         let Some(port) = self.knowledge_port() else {
             return super::refuse();
@@ -357,9 +368,11 @@ impl Mind {
         )
     }
 
-    /// The settlement policy this run fixes: the supplied one, or the one this handle binds when
-    /// the host supplied none. A supplied policy the handle contradicts is refused here, before a
-    /// row, so a host's explicit restriction is never silently overridden.
+    /// The settlement policy this run fixes: the one this handle binds, recorded when the host
+    /// supplied none. A supplied policy the handle contradicts is refused, and an unbound handle
+    /// refuses any supplied policy because it holds no hook to enforce it; both refusals happen
+    /// before a row. A run this layer starts therefore always reopens under the same effective
+    /// policy, and an explicit host restriction is never silently replaced.
     fn production_policy(
         &self,
         supplied: Option<&PolicyDescriptor>,
@@ -372,7 +385,10 @@ impl Mind {
                 "the requested settlement policy {} is not the policy {} this handle binds",
                 supplied.policy_id, bound.policy_id
             )),
-            (Some(supplied), _) => SpokeResult::Ok(Some(supplied.clone())),
+            (Some(_), None) => invalid(
+                "this handle binds no settlement policy, so it cannot enforce the requested one",
+            ),
+            (Some(supplied), Some(_)) => SpokeResult::Ok(Some(supplied.clone())),
             (None, Some(bound)) => SpokeResult::Ok(Some(bound.clone())),
             (None, None) => SpokeResult::Ok(None),
         }
@@ -442,7 +458,10 @@ impl Mind {
     /// Every manifest source re-read through the caller's own admission and answered as its exact
     /// bytes, in manifest order. A source that no longer resolves, moved or was replaced under a
     /// different digest is a refusal: a resumed run never reads bytes its manifest did not pin.
-    async fn production_pins(&self, manifest: &ProductionManifest) -> SpokeResult<Vec<String>> {
+    async fn production_pins(
+        &self,
+        manifest: &ProductionManifest,
+    ) -> SpokeResult<Vec<VerifiedSource>> {
         let mut pinned = Vec::with_capacity(manifest.sources.len());
         for source in &manifest.sources {
             let (version, bytes) = match self
@@ -452,12 +471,16 @@ impl Mind {
                 SpokeResult::Ok(source) => source,
                 SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
             };
-            if version != source.version
-                || blake3::hash(bytes.as_bytes()).to_hex().to_string() != source.digest
-            {
+            let digest = blake3::hash(bytes.as_bytes()).to_hex().to_string();
+            if version != source.version || digest != source.digest {
                 return pin_refusal();
             }
-            pinned.push(bytes);
+            pinned.push(VerifiedSource {
+                document_id: source.document_id.clone(),
+                version,
+                digest,
+                bytes,
+            });
         }
         SpokeResult::Ok(pinned)
     }
@@ -536,6 +559,11 @@ fn production_manifest(value: Value) -> SpokeResult<ProductionManifest> {
             manifest.chunk_version
         ));
     }
+    // This layer refuses to start a run over no sources, so a perspective manifest without one is
+    // an incomplete journal row, not a run with no work.
+    if manifest.sources.is_empty() {
+        return invalid("the journaled production manifest pins no source documents");
+    }
     SpokeResult::Ok(manifest)
 }
 
@@ -574,57 +602,34 @@ fn production_replay(
     if &journaled != manifest || journaled.profile_digest != profile.digest {
         return internal("the journaled production run does not hold this request's manifest");
     }
-    let sources: Vec<(&IngestSource, &str)> = manifest
-        .sources
-        .iter()
-        .zip(sources.iter().map(|source| source.bytes.as_str()))
-        .collect();
-    if let SpokeResult::Reject(reject) = verify_chunks(&run.chunks, &sources) {
+    if let SpokeResult::Reject(reject) = verify_chunks(&run.chunks, sources) {
         return SpokeResult::Reject(reject);
     }
     production_run(run, journaled, profile)
 }
 
-/// Every journaled chunk still has to cut from the bytes its manifest pinned: the document and
-/// version exist there, the half-open span fits the UTF-8 bytes, the span's digest matches, and
-/// the chunk's identity recomputes from the same coordinates. This is a read-side integrity
-/// check, not a re-chunk: the journaled ordinals stay the run's own.
-fn verify_chunks(chunks: &[IngestChunk], sources: &[(&IngestSource, &str)]) -> SpokeResult<()> {
-    let index: BTreeMap<&str, &(&IngestSource, &str)> = sources
-        .iter()
-        .map(|source| (source.0.document_id.as_str(), source))
-        .collect();
-    for chunk in chunks {
-        let Some(source) = index.get(chunk.document_id.as_str()) else {
-            return internal("a journaled chunk names a source this run's manifest does not");
-        };
-        if chunk.version != source.0.version {
-            return internal("a journaled chunk pins a version the manifest does not");
-        }
-        let (Ok(start), Ok(end)) = (usize::try_from(chunk.start), usize::try_from(chunk.end))
-        else {
-            return internal("a journaled chunk span does not fit this machine");
-        };
-        let Some(body) = source.1.get(start..end) else {
-            return internal("a journaled chunk span is outside its pinned source");
-        };
-        let digest = blake3::hash(body.as_bytes()).to_hex().to_string();
-        if digest != chunk.digest {
-            return internal("a journaled chunk digest does not match its pinned source");
-        }
-        let identity = match chunk_identity(
-            &chunk.document_id,
-            chunk.version,
-            chunk.ordinal,
-            start,
-            end,
-            &digest,
-        ) {
-            SpokeResult::Ok(identity) => identity,
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-        };
-        if identity != chunk.chunk_id {
-            return internal("a journaled chunk identity does not match its coordinates");
+/// Every journaled chunk must be exactly the deterministic chunk its manifest's pinned bytes
+/// produce. Regenerating the canonical list is what fails closed on an incomplete row: missing,
+/// extra, reordered or rewritten chunks, an empty chunk list over a non-empty source and any
+/// tampered identity all refuse instead of becoming a run with less work than it started with.
+fn verify_chunks(journaled: &[IngestChunk], sources: &[VerifiedSource]) -> SpokeResult<()> {
+    let expected = match chunk_sources(sources) {
+        SpokeResult::Ok(expected) => expected,
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    if expected.len() != journaled.len() {
+        return internal("the journaled run does not carry the chunks its manifest pins");
+    }
+    for (expected, journaled) in expected.iter().zip(journaled) {
+        if expected.chunk_id != journaled.chunk_id
+            || expected.document_id != journaled.document_id
+            || expected.version != journaled.version
+            || expected.ordinal != journaled.ordinal
+            || expected.start != journaled.start
+            || expected.end != journaled.end
+            || expected.digest != journaled.digest
+        {
+            return internal("the journaled run's chunks do not match its pinned sources");
         }
     }
     SpokeResult::Ok(())
