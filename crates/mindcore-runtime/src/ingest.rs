@@ -568,6 +568,62 @@ impl Mind {
         SpokeResult::Ok(present)
     }
 
+    /// How many documents this caller may currently see in this Mind's registered collection,
+    /// without an analysis and without listing or reading one.
+    ///
+    /// This is the answer that tells a Mind holding no material from a Mind whose material is
+    /// imported but not yet analyzed: [`Self::knowledge_list`] lists ordinary knowledge only, and
+    /// no run, receipt or history carries it before a first run. The scope and disclosure boundary
+    /// are [`Self::read_source`]'s — the caller's live `knowledge_read` grant is read before any
+    /// row, the answer is limited to this Mind's registered collection, and each document is
+    /// counted only through its own disclosure record. One committed row is one document: a
+    /// version, a replay or a path alias counts once, and an ordinary knowledge entry is not a
+    /// document. One aggregate, so no source body is loaded and nothing is written.
+    ///
+    /// A handle opened without the authenticated composition, or one whose last covering grant is
+    /// gone, refuses `NOT_AUTHORIZED` — an unreadable set is never answered as an empty one.
+    pub async fn document_count(&self) -> SpokeResult<u64> {
+        let Some(port) = self.knowledge_port() else {
+            return refuse();
+        };
+        let scope = match self.authenticated_scope() {
+            SpokeResult::Ok(scope) => scope,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let (authority, principal) = match port.read_context(&scope).await {
+            SpokeResult::Ok(context) => context,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let collection = self.row().knowledge.collection.as_str();
+        let mut lease = match authority.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return crate::mind::retryable_internal("mind storage is unavailable"),
+        };
+        let mut guard = match TransactionGuard::begin(&mut lease, "BEGIN").await {
+            Ok(guard) => guard,
+            Err(error) => {
+                return crate::mind::retryable_internal(format!(
+                    "the document count transaction could not begin: {error}"
+                ))
+            }
+        };
+        let collections =
+            match mindcore_sqlite::admitted_collections_in(&mut guard, &scope.scope_id).await {
+                SpokeResult::Ok(collections) => collections,
+                SpokeResult::Reject(reject) => {
+                    let _ = guard.rollback().await;
+                    return SpokeResult::Reject(reject);
+                }
+            };
+        let counted = if collections.iter().any(|admitted| admitted == collection) {
+            mindcore_sqlite::document_count_in(&mut guard, collection, &principal).await
+        } else {
+            SpokeResult::Ok(0)
+        };
+        let _ = guard.rollback().await;
+        counted
+    }
+
     /// One import over sources the gate's items already describe: the current encoding, the
     /// recorded-digest probe and the legacy re-encoding it may need, then one decision point.
     async fn import_declared(
