@@ -109,6 +109,28 @@ test("an access reply outside the closed shape is refused", () => {
   ).toBeNull();
 });
 
+test("a required nullable integer applies its minimum only to numbers", () => {
+  const schema = {
+    type: "object",
+    properties: { index: { type: ["integer", "null"], minimum: 0 } },
+    required: ["index"],
+    additionalProperties: false,
+  };
+  expect(schemaSatisfied({ index: null }, schema)).toBeNull();
+  expect(schemaSatisfied({ index: 0 }, schema)).toBeNull();
+  expect(schemaSatisfied({ index: -1 }, schema)).not.toBeNull();
+  expect(schemaSatisfied({ index: "0" }, schema)).not.toBeNull();
+  expect(schemaSatisfied({ index: 0.5 }, schema)).not.toBeNull();
+  expect(schemaSatisfied({}, schema)).not.toBeNull();
+  expect(schemaSatisfied({ index: null, extra: true }, schema)).not.toBeNull();
+});
+
+test("an unreadable minimum is refused even for a null reply", () => {
+  const schema = { type: ["integer", "null"], minimum: "0" };
+  expect(schemaSatisfied(null, schema)).not.toBeNull();
+  expect(schemaSatisfied(0, schema)).not.toBeNull();
+});
+
 test("a reviewer decision is one of the three closed alternatives", () => {
   expect(
     schemaSatisfied(
