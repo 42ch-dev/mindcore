@@ -157,8 +157,13 @@ async function drive(options: DriveOptions): Promise<RunOutcome> {
     return { kind: "finished", status };
   }
   const sourceNote = plan.kind === "fresh" ? plan.sourceNote : undefined;
-  if (sourceNote != null && [...sourceNote].length > MAX_SOURCE_NOTE_CHARS) {
-    throw new Error("the batch note is longer than the library accepts");
+  if (sourceNote && sourceNote.length > MAX_SOURCE_NOTE_CHARS) {
+    let count = 0;
+    for (const _ of sourceNote) {
+      if (++count > MAX_SOURCE_NOTE_CHARS) {
+        return { kind: "needs_consent", reason: "the batch note exceeds 500 characters", status: null };
+      }
+    }
   }
   const profile = await mind.profile();
   if (profile === null) {
@@ -230,20 +235,17 @@ async function drive(options: DriveOptions): Promise<RunOutcome> {
   // A batch of fresh documents starts from the import's own identity; anything
   // that the Mind already held starts from the ordered pins, fresh documents
   // included, so one selection covers the whole batch in reviewed order.
-  const step =
-    imported !== null && fresh.length === eligible.length
-      ? await mind.startIngest({
-          runId,
-          import: imported,
-          sources: null,
-          sourceNote,
-        })
-      : await mind.startIngest({
-          runId,
-          import: null,
-          sources: await selectionOf(mind, identities, imported),
-          sourceNote,
-        });
+  const allFresh = fresh.length === eligible.length;
+  const sources = allFresh ? null : await selectionOf(mind, identities, imported, eligible);
+  if (!allFresh && !sources) {
+    return { kind: "needs_consent", reason: "the batch changed", status: null };
+  }
+  const step = await mind.startIngest({
+    runId,
+    import: allFresh ? imported : null,
+    sources,
+    sourceNote,
+  });
   return advance(options, binding, step);
 }
 
@@ -252,13 +254,14 @@ async function selectionOf(
   mind: RunMind,
   identities: readonly SourceIdentity[],
   imported: DocumentImportResult | null,
-): Promise<SourcePin[]> {
+  approved: readonly { text: string }[],
+): Promise<SourcePin[] | null> {
   const admitted = new Map<string, DocumentImportResult["documents"][number]>();
   for (const document of imported?.documents ?? []) {
     admitted.set(document.entryId, document);
   }
   const pins: SourcePin[] = [];
-  for (const identity of identities) {
+  for (const [index, identity] of identities.entries()) {
     const committed = admitted.get(identity.entryId);
     if (committed !== undefined) {
       pins.push({
@@ -269,6 +272,8 @@ async function selectionOf(
       continue;
     }
     const head = await mind.readSource(identity.entryId, null);
+    // Display paths can be aliases. Only the exact approved bytes justify this version.
+    if (head.entryId !== identity.entryId || head.bytes !== approved[index].text) return null;
     pins.push({ entryId: identity.entryId, version: head.version, digest: identity.digest });
   }
   return pins;
