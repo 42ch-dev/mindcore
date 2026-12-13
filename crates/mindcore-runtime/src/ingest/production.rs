@@ -15,11 +15,6 @@
 //! grants, the saved profile, the space's freeze state, the handle's bound settlement policy and
 //! every pin are checked first, so a refused start reads no source bytes into the run and writes
 //! nothing.
-//!
-//! The handoff surface below is staged: the per-call driver is built in its own checkout on this
-//! precursor, so exactly the exported items carry `#[allow(dead_code)]` until it lands and removes
-//! them. Private helpers are deliberately unsuppressed, so a later dead item still fails a
-//! `-D warnings` build.
 
 use std::collections::BTreeMap;
 
@@ -61,8 +56,6 @@ pub(crate) struct ProductionPin<'a> {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum ProductionSources<'a> {
     Import(&'a DocumentImportResult),
-    // The reopen branch a restarted host uses; the public start always carries an import.
-    #[allow(dead_code)]
     Pins(&'a [ProductionPin<'a>]),
 }
 
