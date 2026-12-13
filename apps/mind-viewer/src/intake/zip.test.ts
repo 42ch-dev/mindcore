@@ -4,6 +4,7 @@
 import { expect, test } from "nsh/test";
 import { deflateRawSync } from "zlib";
 
+import { previewZip } from "./preview";
 import {
   ZIP_LIMITS,
   ZipError,
@@ -464,6 +465,28 @@ test("a member the caller's own policy refuses is listed, never inflated", () =>
   expect(entryOf(listing, "报告.pdf").bytes).toBe(null);
   expect(entryOf(listing, "记录.md").kind).toBe("file");
   expect(entryOf(listing, "记录.md").reason).toBe(null);
+});
+
+test("a deflated member with the UTF-8 name flag reads through the preview path", async () => {
+  // The acceptance fixture is deflated and carries bit 11 on both header copies;
+  // this is the same shape, small enough to build here.
+  const archive = buildZip([
+    { name: "10-21 观测记录.md", data: bytes(TEXT), method: 8, flags: 0x0800 },
+    { name: "10-25 巡检报告.pdf", data: bytes("%PDF-1.7"), method: 8, flags: 0x0800 },
+  ]);
+  const preview = await previewZip({ name: "folder.zip", bytes: archive }, async ({ documents }) =>
+    documents.map((document) => ({
+      digest: document.bytes,
+      present: false,
+      analyzed: false,
+    })),
+  );
+  expect(preview.documents.map((document) => [document.path, document.text])).toEqual([
+    ["10-21 观测记录.md", TEXT],
+  ]);
+  expect(preview.excluded.map((item) => [item.path, item.reason])).toEqual([
+    ["10-25 巡检报告.pdf", "not_text"],
+  ]);
 });
 
 test("a refused bound is answered before the picker opens", async () => {
