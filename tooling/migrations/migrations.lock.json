@@ -94,5 +94,9 @@
   {
     "file": "0024_ingest_settlement_decision.sql",
     "sha256": "9e1b14ed84db010f0b122131543229b2be7f83bde02b514886c9e81ec71c3f52"
+  },
+  {
+    "file": "0025_mind_profiles.sql",
+    "sha256": "11c5db94e35e6fa42356275cf0de632f7a3a9c68302ed1f6e993efe6e680a150"
   }
 ]
