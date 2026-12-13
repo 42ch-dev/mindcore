@@ -607,6 +607,83 @@ async fn a_run_listing_is_bounded_ordered_and_answers_only_its_requesters() {
 }
 
 #[tokio::test]
+async fn an_unfinished_run_stays_listed_behind_newer_finished_runs() {
+    let _serial = serial().await;
+    let dir = TempDir::new().expect("temporary directory");
+    let path = dir.path().join("authority.sqlite3");
+    let store = MindStore::open(&path).await.expect("open store");
+    let connection = store.connection();
+    let perspective =
+        json!({"request_id": "b.active", "methodology_version": "mindcore-perspective-v2"});
+    ok(ingest::start_exclusive(
+        &connection,
+        SPACE,
+        REQUESTER,
+        "run-active",
+        &perspective,
+        &"a".repeat(64),
+        perspective_chunks(),
+    )
+    .await);
+    // The still-supported v1 entry point can journal more newer runs than the listing bound: the
+    // unfinished perspective run must stay discoverable above them.
+    let v1 = json!({"request_id": "b.fill", "methodology_version": "mindcore-source-memory-v1"});
+    for index in 0..ingest::RUN_LIST_LIMIT {
+        let run_id = format!("run-v1-fill-{index:04}");
+        ok(ingest::start(
+            &connection,
+            SPACE,
+            REQUESTER,
+            &run_id,
+            &v1,
+            &"b".repeat(64),
+            Vec::new(),
+        )
+        .await);
+        ok(ingest::finish(
+            &connection,
+            RunKey {
+                space_id: SPACE,
+                requester: REQUESTER,
+                run_id: &run_id,
+            },
+            "completed",
+            &json!({"run_id": run_id}),
+        )
+        .await);
+    }
+
+    let listed = ok(ingest::runs(&connection, SPACE, REQUESTER).await);
+    assert_eq!(
+        listed.len(),
+        usize::try_from(ingest::RUN_LIST_LIMIT).expect("the limit fits a length")
+    );
+    assert_eq!(
+        listed[0].run_id, "run-active",
+        "the unfinished run stays listed ahead of newer finished v1 runs"
+    );
+    assert_eq!(listed[0].state, STATE_DECLARED);
+    assert!(
+        listed[1..].iter().all(|run| run.state == "completed"),
+        "the bounded window keeps the newer finished runs"
+    );
+    assert_eq!(
+        listed[1].run_id,
+        format!("run-v1-fill-{:04}", ingest::RUN_LIST_LIMIT - 1),
+        "finished runs stay newest first"
+    );
+    // The order and the bound survive reopening.
+    store.close().await;
+    let store = MindStore::open(&path).await.expect("reopen the store");
+    let connection = store.connection();
+    assert_eq!(
+        ok(ingest::runs(&connection, SPACE, REQUESTER).await),
+        listed
+    );
+    store.close().await;
+}
+
+#[tokio::test]
 async fn one_documents_access_decision_is_read_by_point_and_a_corrupt_one_is_not_empty() {
     let _serial = serial().await;
     let dir = TempDir::new().expect("temporary directory");
@@ -707,7 +784,34 @@ async fn one_documents_access_decision_is_read_by_point_and_a_corrupt_one_is_not
     assert_eq!(
         rejected(ingest::access_checkpoint(&connection, key, "spec.doc_a").await),
         SpokeRejectCode::InternalError,
-        "a corrupt checkpoint is not an empty answer"
+        "a decision without its digest is corrupt, not empty"
+    );
+    // The other half is equally corrupt: an orphan digest must not read as an undecided document
+    // whose next decision would overwrite the pinned record.
+    let corrupted = sqlx::query(
+        "UPDATE ingest_chunks SET access_json = NULL, access_digest = ? \
+         WHERE space_id = ? AND requester = ? AND run_id = ? AND document_id = ? \
+           AND ordinal = (SELECT MIN(ordinal) FROM ingest_chunks \
+                          WHERE space_id = ? AND requester = ? AND run_id = ? \
+                            AND document_id = ?)",
+    )
+    .bind(&digest)
+    .bind(SPACE)
+    .bind(REQUESTER)
+    .bind("run-point")
+    .bind("spec.doc_a")
+    .bind(SPACE)
+    .bind(REQUESTER)
+    .bind("run-point")
+    .bind("spec.doc_a")
+    .execute(&mut *connection.acquire().await.expect("the store's connection"))
+    .await
+    .expect("corrupt the checkpoint");
+    assert_eq!(corrupted.rows_affected(), 1);
+    assert_eq!(
+        rejected(ingest::access_checkpoint(&connection, key, "spec.doc_a").await),
+        SpokeRejectCode::InternalError,
+        "a digest without its decision is corrupt, not empty"
     );
     store.close().await;
 }
@@ -883,5 +987,70 @@ async fn one_unfinished_perspective_run_refuses_without_naming_its_identifier() 
         ok(ingest::status(&connection, SPACE, REQUESTER, "run-third").await),
         None
     );
+
+    // Every terminal state releases the guard, not only `completed`: a run that ends partial or
+    // failed left no work open, so the Mind can accept the next perspective run.
+    let other_key = RunKey {
+        space_id: SPACE,
+        requester: "p_stranger",
+        run_id: "run-other",
+    };
+    ok(ingest::finish(
+        &connection,
+        other_key,
+        "partial",
+        &json!({"run_id": "run-other"}),
+    )
+    .await);
+    assert!(!ok(ingest::has_unfinished_run(
+        &connection,
+        SPACE,
+        perspective
+    )
+    .await));
+    assert!(matches!(
+        ok(ingest::start_exclusive(
+            &connection,
+            SPACE,
+            REQUESTER,
+            "run-after-partial",
+            &v2,
+            &"f".repeat(64),
+            Vec::new(),
+        )
+        .await),
+        StartOutcome::Created(_)
+    ));
+    let after_partial = RunKey {
+        space_id: SPACE,
+        requester: REQUESTER,
+        run_id: "run-after-partial",
+    };
+    ok(ingest::finish(
+        &connection,
+        after_partial,
+        "failed",
+        &json!({"run_id": "run-after-partial"}),
+    )
+    .await);
+    assert!(!ok(ingest::has_unfinished_run(
+        &connection,
+        SPACE,
+        perspective
+    )
+    .await));
+    assert!(matches!(
+        ok(ingest::start_exclusive(
+            &connection,
+            SPACE,
+            REQUESTER,
+            "run-after-failed",
+            &v2,
+            &"a1".repeat(32),
+            Vec::new(),
+        )
+        .await),
+        StartOutcome::Created(_)
+    ));
     store.close().await;
 }
