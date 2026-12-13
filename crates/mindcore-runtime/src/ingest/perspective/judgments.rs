@@ -48,15 +48,16 @@ pub(crate) const SYNTHESIS_PROMPT: &str =
      items it settled in this run and the judgments it already holds. Read batch_items, the items \
      settled in this run with their facts and each fact's document date, and current_judgments, \
      the judgments the perspective currently holds with the evidence ids they cite. Return one \
-     judgments array. target names the proposition the judgment is about, in one stable phrase; \
-     statement restates the judgment in one self-contained sentence; as_of is the date the \
-     perspective made it, copied byte for byte from a batch item's fact text or from the date of a \
-     document its evidence cites; supersedes is the id of the current judgment this one revises, \
-     or null; evidence lists at least one batch_item id, and may also list ids of the evidence \
-     current_judgments cite; no other id. A new or changed judgment cites at least one item \
-     settled in this run. Repeating the current statement for the same target appends nothing. \
-     Never invent an id or a date, and never return a member beyond target, statement, as_of, \
-     supersedes and evidence.";
+     judgments array; return it empty when no new or changed judgment is supported. target names \
+     the proposition the judgment is about, in one stable phrase; statement restates the judgment \
+     in one self-contained sentence; as_of is the date the perspective made it, copied byte for \
+     byte from a batch item's fact text or from the date of a document its evidence cites; \
+     supersedes is the id of the current judgment this one revises, or null; evidence lists the \
+     ids the judgment rests on: a new or changed judgment cites at least one batch_item id, and \
+     may also cite ids of the evidence current_judgments cite; a judgment that repeats its \
+     target's current statement may cite only the evidence current_judgments cite; no other id. \
+     Repeating the current statement for the same target appends nothing. Never invent an id or a \
+     date, and never return a member beyond target, statement, as_of, supersedes and evidence.";
 
 /// The fixed skeleton of the judgments leg's reviewer call. The reviewer decides the synthesis
 /// judgments and never supplies evidence, a date or a superseded judgment of its own.
@@ -220,11 +221,6 @@ impl CurrentJudgment {
 
     pub fn fact_texts(&self) -> &[String] {
         &self.fact_texts
-    }
-
-    /// The settled items this current judgment's record cites.
-    pub fn evidence(&self) -> &[String] {
-        &self.evidence
     }
 }
 

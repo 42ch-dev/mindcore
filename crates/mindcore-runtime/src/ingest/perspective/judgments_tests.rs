@@ -1742,6 +1742,13 @@ async fn a_changed_judgment_dates_from_a_prior_runs_document() {
         .into_iter()
         .next()
         .expect("one record");
+    let evidence: Vec<&str> = record["basis"]["evidence"]
+        .as_array()
+        .expect("evidence")
+        .iter()
+        .map(|reference| reference["id"].as_str().expect("an id"))
+        .collect();
+    assert_eq!(evidence, ["xt-k3", "cy-k4"]);
     let pointer = &record["extensions"]["mindcore"]["as_of_span"];
     assert_eq!(pointer["document_id"], json!("spec.d10"));
     assert_eq!(pointer["version"], json!(1));
