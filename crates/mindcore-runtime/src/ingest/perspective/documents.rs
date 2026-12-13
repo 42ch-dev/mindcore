@@ -650,6 +650,7 @@ fn reviewed_claims(
     let outcomes = match_reviewer(
         value,
         claims.len(),
+        true,
         |index| claims[index].kind(),
         |index| claims[index].text(),
     )?;
