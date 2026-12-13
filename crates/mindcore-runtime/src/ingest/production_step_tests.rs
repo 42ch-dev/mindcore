@@ -904,6 +904,115 @@ async fn a_judgment_settles_and_a_later_run_revises_it_without_rewriting_the_fir
     );
 }
 
+/// Seed one older, unrelated belief: it carries the mindcore extension and a supersede link, but
+/// its method differs (so it is not a perspective judgment) and its evidence id cannot be read back.
+async fn seed_unrelated_belief(handle: &Mind, space_id: &str, supersedes: &str) {
+    let carrier = ok(handle.knowledge_get(handle.carrier_entry_id(), None).await);
+    let revision = carrier.revision.expect("the carrier revision");
+    let carrier_id = handle.carrier_entry_id().to_owned();
+    let reference =
+        |kind: &str, id: &str| json!({ "kind": kind, "namespace": "mindcore", "id": id });
+    let record = json!({
+        "kind": "belief",
+        "order": 1,
+        "record_id": "foreign_belief_1",
+        "holder": reference("knowledge_entry", &carrier_id),
+        "target": {
+            "carrier": reference("knowledge_entry", &carrier_id),
+            "target_id": "foreign_target",
+            "kind": "proposition",
+        },
+        "assessor": reference("principal", OWNER),
+        "assessor_role": "holder_self_report",
+        "basis": {
+            "kind": "evidence",
+            "evidence": [reference("memory_record", "missing_foreign_item")],
+        },
+        "assessment_context": { "context_id": space_id },
+        "assessed_at": "2026-12-14T00:00:00Z",
+        "effective_at": "2026-12-14T00:00:00Z",
+        "view": "current",
+        "q": {
+            "value": 0.9,
+            "assertion": "belief_attribution",
+            "method": "belief_attribution",
+            "calibration": "uncalibrated",
+        },
+        "extensions": { "mindcore": {
+            "note": "older provenance",
+            "supersedes": supersedes,
+        } },
+    });
+    let next = mindcore_base::cognition::append_cognition_record(&carrier, record)
+        .expect("the unrelated belief appends");
+    ok(handle
+        .knowledge_put_carrier(next, Some(revision), "seed_unrelated_belief")
+        .await);
+}
+
+#[tokio::test]
+async fn an_unrelated_belief_neither_suppresses_a_current_judgment_nor_has_its_evidence_resolved() {
+    let fixture = Fixture::open().await;
+    let import = fixture.import("batch.anchor.a", &[DOC_A]).await;
+    let handle = fixture.start("run.anchor.a", &import).await;
+    let (handle, status) = drive_with(&fixture, handle, "run.anchor.a", |batch| {
+        let id = batch["batch_items"][0]["id"]
+            .as_str()
+            .expect("a batch item");
+        json!({ "judgments": [{
+            "target": "north_slope",
+            "statement": "北坡幼苗需要防鼠。",
+            "as_of": "10 月 22 日",
+            "supersedes": null,
+            "evidence": [id],
+        }] })
+    })
+    .await;
+    assert_eq!(status.state, journal::STATE_COMPLETED);
+    let first = carrier_records_of(&handle).await;
+    assert_eq!(first.len(), 1);
+    let first_record = first[0].clone();
+    let first_id = first_record["record_id"]
+        .as_str()
+        .expect("a record id")
+        .to_owned();
+
+    // The unrelated belief names the current record in supersedes and cites an item this Mind
+    // cannot read back. Neither may reach the batch.
+    seed_unrelated_belief(&handle, &fixture.mind, &first_id).await;
+
+    let import = fixture.import("batch.anchor.b", &[DOC_B]).await;
+    let handle = fixture.start("run.anchor.b", &import).await;
+    let (handle, status) = drive_with(&fixture, handle, "run.anchor.b", |batch| {
+        let id = batch["batch_items"][0]["id"]
+            .as_str()
+            .expect("a batch item");
+        let current = batch["current_judgments"][0]["id"]
+            .as_str()
+            .expect("the current judgment survives the unrelated belief");
+        json!({ "judgments": [{
+            "target": "north_slope",
+            "statement": "北坡幼苗需要防鼠网。",
+            "as_of": "11 月 28 日",
+            "supersedes": current,
+            "evidence": [id],
+        }] })
+    })
+    .await;
+    assert_eq!(status.state, journal::STATE_COMPLETED);
+    let records = carrier_records_of(&handle).await;
+    assert_eq!(records.len(), 3);
+    assert_eq!(
+        records[0], first_record,
+        "the earlier record stays byte-identical"
+    );
+    assert_eq!(records[1]["record_id"], json!("foreign_belief_1"));
+    assert_eq!(
+        records[2]["extensions"]["mindcore"]["supersedes"],
+        json!(first_id)
+    );
+}
+
 #[tokio::test]
 async fn a_claim_citing_an_unsettled_item_or_quoting_a_missing_fact_is_refused() {
     let fixture = Fixture::open().await;

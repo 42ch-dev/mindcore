@@ -2221,7 +2221,10 @@ async fn an_unmarked_belief_with_partial_mindcore_metadata_is_skipped() {
     let mut historical = valid.clone();
     historical["record_id"] = json!("hist_1");
     historical["q"]["method"] = json!("belief_attribution");
-    historical["extensions"] = json!({ "mindcore": { "note": "older provenance" } });
+    historical["extensions"] = json!({ "mindcore": {
+        "note": "older provenance",
+        "supersedes": valid["record_id"],
+    } });
     let carrier = carrier_with_records(&mind, vec![valid.clone(), historical]);
     let current = match current_judgments(&carrier, &items) {
         SpokeResult::Ok(current) => current,
@@ -2234,7 +2237,6 @@ async fn an_unmarked_belief_with_partial_mindcore_metadata_is_skipped() {
         current[0].id(),
         valid["record_id"].as_str().expect("a record id")
     );
-    assert_eq!(carrier_records(&carrier).len(), 2, "history is preserved");
 }
 
 #[tokio::test]
@@ -2260,5 +2262,4 @@ async fn an_unmarked_belief_without_extensions_is_skipped() {
         current[0].id(),
         valid["record_id"].as_str().expect("a record id")
     );
-    assert_eq!(carrier_records(&carrier).len(), 2, "history is preserved");
 }
