@@ -12,8 +12,10 @@ use std::sync::Arc;
 
 use mindcore_runtime::ingest::perspective::{
     access_payload, access_schema, access_window, is_supported, journaled_access, record_access,
-    validate_access_output, AccessDecision, Perspective, ACCESS_WINDOW_BYTES, METHODOLOGY_VERSION,
+    validate_access_output, AccessDecision, Perspective, ACCESS_WINDOW_BYTES, MAX_RECEIPT_ANCHORS,
+    METHODOLOGY_VERSION,
 };
+use mindcore_runtime::minds::ProfileInput;
 use mindcore_sqlite::ingest::{
     self, access_checkpoints, IngestChunk, RunKey, StartOutcome, STATE_DECLARED,
 };
@@ -163,6 +165,7 @@ impl Corpus {
 /// One real authority database with a journaled run over the corpus documents.
 struct Journal {
     _dir: TempDir,
+    root: PathBuf,
     _authorities: Arc<TenantAuthorities>,
     authority: Arc<TenantDb>,
 }
@@ -179,6 +182,30 @@ impl Journal {
             run_id: RUN,
         }
     }
+
+    /// Reopen the authority database from its root, as a resumed run does after the app returns.
+    async fn reopen(&mut self) {
+        let authorities = Arc::new(ok(TenantAuthorities::open(self.root.clone()).await));
+        let authority = ok(authorities.for_tenant(TENANT).await);
+        self._authorities = authorities;
+        self.authority = authority;
+    }
+}
+
+/// Replace one journaled access digest, proving a corrupt checkpoint is refused, never re-asked.
+async fn tamper_digest(journal: &Journal, document_id: &str) {
+    sqlx::query("UPDATE ingest_chunks SET access_digest = ? WHERE document_id = ?")
+        .bind("0".repeat(64))
+        .bind(document_id)
+        .execute(
+            &mut *journal
+                .connection()
+                .acquire()
+                .await
+                .expect("the journal connection"),
+        )
+        .await
+        .expect("the damaged digest");
 }
 
 async fn journal(corpus: &Corpus, documents: &[&str]) -> Journal {
@@ -229,6 +256,7 @@ async fn journal(corpus: &Corpus, documents: &[&str]) -> Journal {
         "a new test run"
     );
     Journal {
+        root: dir.path().join("root"),
         _dir: dir,
         _authorities: authorities,
         authority,
@@ -246,7 +274,15 @@ fn the_access_call_sends_one_closed_payload_through_the_bounded_window() {
     assert_eq!(window.head, document);
     assert!(window.tail.is_empty());
 
-    let perspective = corpus.perspective("B");
+    // The payload's perspective is the saved definition, not a second field list.
+    let profile = ProfileInput {
+        name: "许棠".to_owned(),
+        tags: vec!["后勤与设备".to_owned()],
+        description: Some("负责燃料、补给与站内设备。".to_owned()),
+        aliases: vec!["许师傅".to_owned()],
+    };
+    let perspective = Perspective::from(&profile);
+    assert_eq!(perspective, corpus.perspective("B"));
     let payload: Value = serde_json::from_str(&access_payload(&perspective, None, &window))
         .expect("the payload is one JSON object");
     let members: BTreeSet<&str> = payload
@@ -284,48 +320,95 @@ fn the_access_call_sends_one_closed_payload_through_the_bounded_window() {
         schema["required"],
         json!(["access", "anchors", "date_quote"])
     );
+    assert_eq!(
+        schema["properties"]["anchors"]["maxItems"],
+        json!(MAX_RECEIPT_ANCHORS)
+    );
 }
 
 #[test]
-fn the_access_window_cuts_both_ends_on_line_boundaries() {
+fn the_access_window_reaches_short_documents_whole_and_keeps_long_ones_non_empty() {
     let short = "# 标题\n\n观测记录。\n";
     let window = access_window(short);
     assert_eq!(window.head, short);
     assert!(window.tail.is_empty());
 
-    let many: String = (0..600)
-        .map(|line| format!("第 {line} 行：白湖科考站的观测记录。\n"))
-        .collect();
-    assert!(many.len() > 2 * ACCESS_WINDOW_BYTES);
-    let window = access_window(&many);
+    // The combined budget is inclusive: exactly 8,192 bytes of multi-byte text arrive whole.
+    let exact = format!("{}ab", "白".repeat(2_730));
+    assert_eq!(exact.len(), 2 * ACCESS_WINDOW_BYTES);
+    let window = access_window(&exact);
+    assert_eq!(window.head, exact);
+    assert!(window.tail.is_empty());
+
+    // One byte over the budget splits into two ends that never overlap or split a character.
+    let over = format!("{exact}x");
+    assert_eq!(over.len(), 2 * ACCESS_WINDOW_BYTES + 1);
+    let window = access_window(&over);
     assert!(window.head.len() <= ACCESS_WINDOW_BYTES);
     assert!(window.tail.len() <= ACCESS_WINDOW_BYTES);
-    assert!(window.head.ends_with('\n'));
-    assert!(many.starts_with(&window.head));
-    assert!(many.ends_with(&window.tail));
-    let tail_start = many.len() - window.tail.len();
-    assert!(tail_start >= window.head.len());
-    assert!(tail_start == 0 || many.as_bytes()[tail_start - 1] == b'\n');
+    assert!(over.is_char_boundary(window.head.len()));
+    let tail_start = over.len() - window.tail.len();
+    assert!(over.is_char_boundary(tail_start));
+    assert!(window.head.len() <= tail_start);
+    assert!(window.head.len() + window.tail.len() <= 2 * ACCESS_WINDOW_BYTES);
 
-    // A document shorter than the two ends together reaches the caller whole.
-    let middle = "第一行\n".repeat(500);
-    assert_eq!(middle.len(), 5_000);
-    let window = access_window(&middle);
-    assert_eq!(format!("{}{}", window.head, window.tail), middle);
+    // A long paragraph after a short title keeps both ends: the head carries the body, not the
+    // title alone, and the trailing newline does not empty the tail.
+    let title = "# 白湖科考站 10 月 22 日观测\n";
+    let titled = format!("{title}{}\n", "白湖".repeat(2_400));
+    let window = access_window(&titled);
+    assert!(window.head.len() <= ACCESS_WINDOW_BYTES);
+    assert!(window.head.len() > title.len());
+    assert!(window.head.contains("白湖"));
+    assert!(!window.tail.is_empty());
+    assert!(window.tail.ends_with('\n'));
+    assert!(titled.starts_with(&window.head));
+    assert!(titled.ends_with(&window.tail));
+    let tail_start = titled.len() - window.tail.len();
+    assert!(window.head.len() <= tail_start);
+    assert!(window.tail.contains("白湖"));
+    assert!(titled.is_char_boundary(window.head.len()));
+    assert!(titled.is_char_boundary(tail_start));
 
-    // A single line longer than the window is cut on character boundaries, never mid-character.
+    // Short lines and one long paragraph mix: the head still reaches the paragraph.
+    let mut mixed = String::from("# 标题\n");
+    for line in 0..100 {
+        mixed.push_str(&format!("第 {line} 行。\n"));
+    }
+    mixed.push_str(&"长篇段落".repeat(800));
+    mixed.push('\n');
+    let window = access_window(&mixed);
+    assert!(window.head.len() <= ACCESS_WINDOW_BYTES);
+    assert!(window.tail.len() <= ACCESS_WINDOW_BYTES);
+    assert!(!window.tail.is_empty());
+    assert!(mixed.starts_with(&window.head));
+    assert!(mixed.ends_with(&window.tail));
+    assert!(mixed.is_char_boundary(window.head.len()));
+    assert!(mixed.is_char_boundary(mixed.len() - window.tail.len()));
+    assert!(window.head.len() <= mixed.len() - window.tail.len());
+
+    // A single unbroken line past both ends is cut on scalar boundaries, never mid-character.
     let unbroken = "白".repeat(3_000);
     let window = access_window(&unbroken);
     assert!(window.head.len() <= ACCESS_WINDOW_BYTES);
     assert!(window.tail.len() <= ACCESS_WINDOW_BYTES);
     assert!(unbroken.is_char_boundary(window.head.len()));
     assert!(unbroken.is_char_boundary(unbroken.len() - window.tail.len()));
+
+    // Both cut points land inside multi-byte characters; the ends move to a scalar boundary.
+    let multibyte = "白".repeat(2_731);
+    assert_eq!(multibyte.len(), 8_193);
+    let window = access_window(&multibyte);
+    assert!(multibyte.is_char_boundary(window.head.len()));
+    assert!(multibyte.is_char_boundary(multibyte.len() - window.tail.len()));
+    assert!(window.head.len() <= ACCESS_WINDOW_BYTES);
+    assert!(window.tail.len() <= ACCESS_WINDOW_BYTES);
 }
 
 #[tokio::test]
 async fn an_accepted_decision_is_journaled_and_a_resume_reads_the_stored_answer() {
     let corpus = Corpus::load();
-    let journal = journal(&corpus, &["D3"]).await;
+    let mut journal = journal(&corpus, &["D3"]).await;
     let document = corpus.bytes("D3");
     let digest = digest_of(&document);
     let reply = corpus.decision("D3", "B");
@@ -383,6 +466,36 @@ async fn an_accepted_decision_is_journaled_and_a_resume_reads_the_stored_answer(
     .expect("the decision is journaled");
     assert_eq!(resumed, record);
 
+    // A reopened authority reads the same decision; the run is not asked again.
+    journal.reopen().await;
+    assert_eq!(
+        ok(journaled_access(
+            journal.connection(),
+            journal.key(),
+            &source_id("D3"),
+            1,
+            &digest,
+            &document,
+        )
+        .await),
+        Some(record.clone())
+    );
+
+    // A checkpoint bound to another version is a refusal, never empty work.
+    let version = refused(
+        journaled_access(
+            journal.connection(),
+            journal.key(),
+            &source_id("D3"),
+            2,
+            &digest,
+            &document,
+        )
+        .await,
+    );
+    assert_eq!(version.code, SpokeRejectCode::InternalError);
+    assert!(version.message.contains("version"), "{}", version.message);
+
     // The same decision replays without rewriting; another valid decision conflicts.
     ok(record_access(
         journal.connection(),
@@ -429,6 +542,22 @@ async fn an_accepted_decision_is_journaled_and_a_resume_reads_the_stored_answer(
         .await,
         "pinned document version",
     );
+
+    // A damaged digest is a corrupt checkpoint, not an undecided document.
+    tamper_digest(&journal, &source_id("D3")).await;
+    let corrupt = refused(
+        journaled_access(
+            journal.connection(),
+            journal.key(),
+            &source_id("D3"),
+            1,
+            &digest,
+            &document,
+        )
+        .await,
+    );
+    assert_eq!(corrupt.code, SpokeRejectCode::InternalError);
+    assert!(corrupt.message.contains("digest"), "{}", corrupt.message);
 }
 
 #[tokio::test]
@@ -439,6 +568,7 @@ async fn a_missing_absent_or_ambiguous_receipt_is_refused_and_the_document_stays
     let digest = digest_of(&document);
     let (_, _, date) = corpus.span("D3", "D3.t");
     let (_, _, quote) = corpus.span("D3", "D3.1");
+    let too_many = vec![quote.clone(); MAX_RECEIPT_ANCHORS + 1];
 
     let refused_replies = [
         (
@@ -465,19 +595,31 @@ async fn a_missing_absent_or_ambiguous_receipt_is_refused_and_the_document_stays
             json!({ "access": "none", "anchors": [], "date_quote": null, "note": "extra" }),
             "closed schema",
         ),
+        (json!({ "access": "none", "anchors": [] }), "missing field"),
+        (
+            json!({ "access": "experienced", "anchors": too_many, "date_quote": date }),
+            "at most 8 receipt quotes",
+        ),
     ];
-    for (reply, expected) in refused_replies {
-        assert_invalid(
-            record_access(
-                journal.connection(),
-                journal.key(),
-                &source_id("D3"),
-                &digest,
-                &document,
-                &reply,
-            )
-            .await,
-            expected,
+    for (case, (reply, expected)) in refused_replies.into_iter().enumerate() {
+        let outcome = record_access(
+            journal.connection(),
+            journal.key(),
+            &source_id("D3"),
+            &digest,
+            &document,
+            &reply,
+        )
+        .await;
+        let reject = match outcome {
+            SpokeResult::Reject(reject) => reject,
+            SpokeResult::Ok(_) => panic!("case {case} was accepted: {reply}"),
+        };
+        assert_eq!(reject.code, SpokeRejectCode::InvalidInput, "{reject:?}");
+        assert!(
+            reject.message.contains(expected),
+            "{} does not mention {expected}",
+            reject.message
         );
         assert!(
             ok(access_checkpoints(journal.connection(), journal.key()).await).is_empty(),
@@ -530,7 +672,7 @@ async fn contrasting_admissions_resolve_to_the_annotated_bytes() {
         (start, end)
     );
 
-    let none_run = journal(&corpus, &["D1"]).await;
+    let mut none_run = journal(&corpus, &["D1"]).await;
     let none = ok(record_access(
         none_run.connection(),
         none_run.key(),
@@ -543,6 +685,21 @@ async fn contrasting_admissions_resolve_to_the_annotated_bytes() {
     assert_eq!(none.access, AccessDecision::None);
     assert!(none.anchors.is_empty());
     assert!(none.date.is_none());
+
+    // A `none` decision also survives a reopen and is not asked again.
+    none_run.reopen().await;
+    assert_eq!(
+        ok(journaled_access(
+            none_run.connection(),
+            none_run.key(),
+            &source_id("D1"),
+            1,
+            &digest_of(&d1),
+            &d1,
+        )
+        .await),
+        Some(none)
+    );
 
     // The station's receipt on D4: the signed-for line is both receipt and date span.
     let receipt_run = journal(&corpus, &["D4"]).await;

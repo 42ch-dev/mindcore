@@ -2,6 +2,10 @@
 //! bounded head and tail window one document is read through, the receipt and date anchors
 //! resolved in the pinned bytes, and the journal checkpoint a resume revalidates.
 //!
+//! The window is at most 8,192 bytes: the whole document once it fits, otherwise a head and a tail
+//! of at most 4,096 bytes each, cut on lines where that keeps the text and on UTF-8 scalar
+//! boundaries where a long paragraph would otherwise be dropped.
+//!
 //! A decision other than `none` is journaled once per document and run only after at least one
 //! quoted receipt occurs exactly once in the pinned document; `none` carries no quote. The module
 //! compares no dates and matches no perspective name or alias in text: it checks where a quote is
@@ -24,6 +28,9 @@ pub const METHODOLOGY_VERSION: &str = "mindcore-perspective-v2";
 
 /// The most bytes each end of the access window carries.
 pub const ACCESS_WINDOW_BYTES: usize = 4_096;
+
+/// The most receipt quotes one access decision may carry.
+pub const MAX_RECEIPT_ANCHORS: usize = 8;
 
 /// The fixed skeleton of the access leg; the run's bound host receives it verbatim.
 pub const ACCESS_PROMPT: &str = "Decide whether the perspective may draw facts from one source \
@@ -50,6 +57,19 @@ pub struct Perspective {
     pub description: Option<String>,
     #[serde(default)]
     pub aliases: Vec<String>,
+}
+
+impl From<&crate::minds::ProfileInput> for Perspective {
+    /// Build the payload's perspective from the one saved definition, so the four fields exist in
+    /// one place instead of a parallel list here.
+    fn from(profile: &crate::minds::ProfileInput) -> Self {
+        Self {
+            name: profile.name.clone(),
+            tags: profile.tags.clone(),
+            description: profile.description.clone(),
+            aliases: profile.aliases.clone(),
+        }
+    }
 }
 
 /// What the access leg decided about one document.
@@ -108,6 +128,7 @@ pub fn access_schema() -> &'static Value {
                 },
                 "anchors": {
                     "type": "array",
+                    "maxItems": MAX_RECEIPT_ANCHORS,
                     "items": { "type": "string", "minLength": 1 },
                 },
                 "date_quote": { "type": ["string", "null"], "minLength": 1 },
@@ -119,23 +140,24 @@ pub fn access_schema() -> &'static Value {
     &SCHEMA
 }
 
-/// The document's head and tail on line boundaries, or the whole document when it is short.
+/// The whole document when it fits both ends' combined budget, otherwise its head and tail.
+///
+/// The head prefers a complete line when that keeps at least half its budget, so a document
+/// written as one long paragraph after a short title falls back to the scalar boundary instead of
+/// reaching the caller as a bare title. The tail starts at a line start only when one lies within
+/// the first half of its budget; a trailing newline after a long paragraph therefore never leaves
+/// an empty tail. The two ends never overlap.
 pub fn access_window(document: &str) -> AccessWindow {
-    if document.len() <= ACCESS_WINDOW_BYTES {
+    if document.len() <= 2 * ACCESS_WINDOW_BYTES {
         return AccessWindow {
             head: document.to_owned(),
             tail: String::new(),
         };
     }
-    let head_end = line_end_at_or_before(document, ACCESS_WINDOW_BYTES);
-    let tail_start = if document.len() - head_end <= ACCESS_WINDOW_BYTES {
-        head_end
-    } else {
-        line_start_at_or_after(document, document.len() - ACCESS_WINDOW_BYTES).max(head_end)
-    };
+    let head_end = head_end(document);
     AccessWindow {
         head: document[..head_end].to_owned(),
-        tail: document[tail_start..].to_owned(),
+        tail: document[tail_start(document)..].to_owned(),
     }
 }
 
@@ -201,30 +223,76 @@ pub async fn journaled_access(
     finish(journaled(connection, key, document_id, version, digest, document).await)
 }
 
-/// The access reply as the closed schema declares it. `date_quote` may be omitted or null.
+/// The access reply as the closed schema declares it: all three members, `date_quote` nullable.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AccessOutput {
     access: AccessDecision,
     anchors: Vec<String>,
-    #[serde(default, deserialize_with = "nullable_quote")]
-    date_quote: Option<String>,
+    date_quote: DateQuote,
 }
 
-fn nullable_quote<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    Option::<String>::deserialize(deserializer)
+/// A required `date_quote` member that may still be JSON null. A missing member is refused, so the
+/// reply always carries the closed schema's three members.
+#[derive(Debug)]
+struct DateQuote(Option<String>);
+
+impl<'de> Deserialize<'de> for DateQuote {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct DateQuoteVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for DateQuoteVisitor {
+            type Value = DateQuote;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a date quotation or null")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(DateQuote(Some(value.to_owned())))
+            }
+
+            fn visit_string<E: serde::de::Error>(self, value: String) -> Result<Self::Value, E> {
+                Ok(DateQuote(Some(value)))
+            }
+
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(DateQuote(None))
+            }
+
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(DateQuote(None))
+            }
+
+            fn visit_some<D2: serde::Deserializer<'de>>(
+                self,
+                deserializer: D2,
+            ) -> Result<Self::Value, D2::Error> {
+                DateQuote::deserialize(deserializer)
+            }
+        }
+
+        // A self-describing reply calls `visit_unit` for null; the missing-field deserializer calls
+        // `deserialize_any`, which refuses, so presence is enforced by the decoder itself.
+        deserializer.deserialize_any(DateQuoteVisitor)
+    }
 }
 
 fn validated(value: &Value, document: &str) -> Result<AccessRecord, SpokeReject> {
     let output: AccessOutput = decode(value)?;
+    if output.anchors.len() > MAX_RECEIPT_ANCHORS {
+        return Err(refused(format!(
+            "an access decision carries at most {MAX_RECEIPT_ANCHORS} receipt quotes"
+        )));
+    }
     if output.access == AccessDecision::None {
         if !output.anchors.is_empty() {
             return Err(refused("a none access decision carries no receipt quote"));
         }
-        if output.date_quote.is_some() {
+        if output.date_quote.0.is_some() {
             return Err(refused("a none access decision carries no date quote"));
         }
         return Ok(AccessRecord {
@@ -242,7 +310,7 @@ fn validated(value: &Value, document: &str) -> Result<AccessRecord, SpokeReject>
     for quote in &output.anchors {
         anchors.push(locate(document, quote, "receipt quote")?);
     }
-    let date = match output.date_quote.as_deref() {
+    let date = match output.date_quote.0.as_deref() {
         Some(quote) => Some(locate_date(document, quote)?),
         None => None,
     };
@@ -380,23 +448,27 @@ fn decode<T: DeserializeOwned>(value: &Value) -> Result<T, SpokeReject> {
     })
 }
 
-/// The last byte offset at or before `at` that closes a line, or the offset itself when the
-/// document carries no newline there.
-fn line_end_at_or_before(document: &str, at: usize) -> usize {
-    let bound = floor_char_boundary(document, at);
+/// Where the head ends: the last complete line that keeps at least half the budget, otherwise the
+/// scalar boundary, so a short title followed by one long paragraph still carries the paragraph.
+fn head_end(document: &str) -> usize {
+    let bound = floor_char_boundary(document, ACCESS_WINDOW_BYTES);
     match document[..bound].rfind('\n') {
-        Some(newline) => newline + 1,
-        None => bound,
+        Some(newline) if newline + 1 >= bound / 2 => newline + 1,
+        _ => bound,
     }
 }
 
-/// The first byte offset at or after `at` that starts a line, or the offset itself when the
-/// remaining document carries no newline.
-fn line_start_at_or_after(document: &str, at: usize) -> usize {
-    let bound = ceil_char_boundary(document, at);
-    match document[bound..].find('\n') {
-        Some(newline) => bound + newline + 1,
-        None => bound,
+/// Where the tail starts: the first line start within the first half of its budget, otherwise the
+/// scalar boundary. Either way the tail is non-empty, so a trailing newline cannot erase it.
+fn tail_start(document: &str) -> usize {
+    let lower = document.len() - ACCESS_WINDOW_BYTES;
+    let search = lower + ACCESS_WINDOW_BYTES / 2;
+    match document.as_bytes()[lower..search]
+        .iter()
+        .position(|byte| *byte == b'\n')
+    {
+        Some(offset) => lower + offset + 1,
+        None => ceil_char_boundary(document, lower),
     }
 }
 
