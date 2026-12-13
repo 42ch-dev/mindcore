@@ -115,7 +115,7 @@ async function run(): Promise<BoundaryResult> {
       api: stringValue(model.api),
       baseUrl: stringValue(model.baseUrl),
       messageCount: typeof state.messageCount === "number" ? state.messageCount : undefined,
-      tools: Array.isArray(state.dumpTools) ? state.dumpTools : [],
+      tools: Array.isArray(state.dumpTools) ? state.dumpTools : undefined,
       available,
       status: stringValue(promptResult.status),
       settled: promptResult.sessionSettled === true,

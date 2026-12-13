@@ -8,7 +8,7 @@
     "picker": true,
     "process": {
       "execute": ["omp"],
-      "env": ["MIND_VIEWER_OMP", "PI_CODING_AGENT_DIR"]
+      "env": ["PI_CODING_AGENT_DIR"]
     },
     "fs": {
       "write": ["${dataDir}"]

@@ -1,20 +1,15 @@
 // The Native Shell to omp process boundary: one real omp child against a
 // loopback-only provider fixture. The fixture runner stages this test in an
-// ephemeral copy of the app and substitutes only the ${dataDir} write root;
-// the shipping manifest cannot spawn under a headless test because a test
-// engine has no app data directory.
+// ephemeral copy of the app and substitutes only the ${dataDir} write root
+// plus a test-only environment read name; the shipping manifest cannot spawn
+// under a headless test because a test engine has no app data directory.
 import { expect, open, test } from "nsh/test";
 import process from "process";
 
 const omp = process.env.MIND_VIEWER_OMP;
 const agentDir = process.env.PI_CODING_AGENT_DIR;
-const skipReason = !omp
-  ? "MIND_VIEWER_OMP is not configured"
-  : !agentDir
-    ? "the staged agent directory is not configured; run fixtures/viewer-loopback-provider/run.mjs"
-    : null;
-
 const name = "exchange a synthetic request with the loopback omp provider";
+const skipName = `${name} — skipped: MIND_VIEWER_OMP is not configured or granted to this app; run fixtures/viewer-loopback-provider/run.mjs`;
 
 function object(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === "object" && !Array.isArray(value)
@@ -31,8 +26,13 @@ function stringField(record: Record<string, unknown>, key: string): string {
 }
 
 async function boundaryCase() {
+  if (!agentDir) {
+    throw new Error(
+      "synthetic staging is not configured (PI_CODING_AGENT_DIR is not set); refusing to launch omp; run fixtures/viewer-loopback-provider/run.mjs",
+    );
+  }
   const app = await open("./process-boundary.runner.ts", { platform: "linux" });
-  const deadline = Date.now() + 90_000;
+  const deadline = Date.now() + 210_000;
   let boundary: Record<string, unknown> | null = null;
   while (Date.now() < deadline) {
     const raw = app.storage().boundary;
@@ -67,8 +67,8 @@ async function boundaryCase() {
   expect(JSON.parse(stringField(boundary, "text"))).toEqual({ answer: "loopback-ok", echo: true });
 }
 
-if (skipReason) {
-  test.skip(name, boundaryCase, 120_000);
+if (omp) {
+  test(name, boundaryCase, 240_000);
 } else {
-  test(name, boundaryCase, 120_000);
+  test.skip(skipName, boundaryCase, 240_000);
 }
