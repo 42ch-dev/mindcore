@@ -156,6 +156,129 @@ fn record_create(space: &str, key: &str, text: &str) -> MemoryRecordsCreateReque
     .expect("a record creation request")
 }
 
+/// One fact reference in the shape the settlement stores on a record.
+fn fact(document: &str, start: u64, end: u64) -> JsonValue {
+    json!({
+        "documentId": document,
+        "version": 1,
+        "byteStart": start,
+        "byteEnd": end,
+        "digest": "a".repeat(64),
+    })
+}
+
+/// One Knowledge row whose source anchor carries the settlement's reference set, or an older row
+/// whose anchor carries none.
+fn evidence_row(entry_id: &str, facts: Option<JsonValue>) -> KnowledgeEntry {
+    let quote_span = match facts {
+        Some(facts) => json!({
+            "byte_start": 10,
+            "byte_end": 30,
+            "as_of": "10 月 22 日",
+            "facts": facts,
+            "prior": [],
+        }),
+        None => json!({}),
+    };
+    serde_json::from_value(json!({
+        "schema_version": 1,
+        "entry_id": entry_id,
+        "entry_type": "fact",
+        "canonical_name": format!("fact {entry_id}"),
+        "status": "confirmed",
+        "body": {"summary": "a settled claim"},
+        "extensions": {},
+        "revision": 1,
+        "source_anchor": {
+            "schema_version": 1,
+            "source_id": "docs/spec.d1",
+            "span": {"start": 10, "end": 30},
+            "extensions": {"mindcore": {"quote_span": quote_span}},
+        },
+    }))
+    .expect("a valid knowledge row")
+}
+
+/// One Memory record whose capture anchor carries the settlement's reference set when it has one.
+fn evidence_record(
+    space: &str,
+    key: &str,
+    text: &str,
+    facts: Option<JsonValue>,
+) -> MemoryRecordsCreateRequest {
+    let mut request = json!({
+        "space_id": space,
+        "subject_id": SUBJECT,
+        "kind": "fact",
+        "content": { "text": text },
+        "scope": { "visibility": "shared" },
+        "idempotency_key": key,
+    });
+    if let Some(facts) = facts {
+        request["anchors"] = json!([{
+            "schema_version": 1,
+            "source_id": "docs/spec.d1",
+            "span": {"start": 10, "end": 30},
+            "extensions": {"mindcore": {"quote_span": {
+                "byte_start": 10,
+                "byte_end": 30,
+                "as_of": "10 月 22 日",
+                "facts": facts,
+            }}},
+        }]);
+    }
+    serde_json::from_value(request).expect("a record creation request")
+}
+
+/// One current-view judgment record under the given settlement metadata and citations.
+fn judgment(
+    carrier: &str,
+    record_id: &str,
+    target: &str,
+    evidence: JsonValue,
+    metadata: JsonValue,
+    method: &str,
+) -> JsonValue {
+    json!({
+        "kind": "belief",
+        "order": 1,
+        "record_id": record_id,
+        "holder": {"kind": "knowledge_entry", "namespace": "mindcore", "id": carrier},
+        "target": {
+            "carrier": {"kind": "knowledge_entry", "namespace": "mindcore", "id": carrier},
+            "target_id": target,
+            "kind": "proposition",
+        },
+        "assessor": {"kind": "principal", "namespace": "mindcore", "id": OWNER},
+        "assessor_role": "holder_self_report",
+        "basis": {"kind": "evidence", "evidence": evidence},
+        "assessment_context": {"context_id": MIND},
+        "assessed_at": "2026-11-20T09:00:00Z",
+        "effective_at": "2026-11-20T09:00:00Z",
+        "view": "current",
+        "q": {
+            "value": 0.8,
+            "assertion": "belief_attribution",
+            "method": method,
+            "calibration": "uncalibrated",
+        },
+        "extensions": {"mindcore": metadata},
+    })
+}
+
+/// The first textual member of that name anywhere in one answer.
+fn find_text(value: &JsonValue, name: &str) -> Option<String> {
+    match value {
+        JsonValue::Object(members) => members
+            .get(name)
+            .and_then(JsonValue::as_str)
+            .map(str::to_owned)
+            .or_else(|| members.values().find_map(|value| find_text(value, name))),
+        JsonValue::Array(items) => items.iter().find_map(|value| find_text(value, name)),
+        _ => None,
+    }
+}
+
 fn grant_request(space: &str, principal: &str, key: &str) -> MemoryGrantsGrantRequest {
     serde_json::from_value(json!({
         "space_id": space,
@@ -395,6 +518,224 @@ fn mutated(cursor: &str, member: &str) -> String {
     let mut bytes = cursor.as_bytes().to_vec();
     bytes[start] = if bytes[start] == b'0' { b'1' } else { b'0' };
     String::from_utf8(bytes).expect("the cursor stays UTF-8")
+}
+
+#[tokio::test]
+async fn settlement_evidence_is_projected_and_an_older_record_reads_null() {
+    let dir = TempDir::new().expect("temporary root");
+    let root = dir.path().join("root");
+    let runtime = Runtime::open(&root).await;
+    let mind = ok(minds::create(
+        &runtime.store,
+        &CreateMind {
+            mind_id: Some(MindId::new(MIND)),
+            display_name: None,
+            owner: CallerId::new(OWNER),
+        },
+    )
+    .await)
+    .id
+    .as_str()
+    .to_owned();
+    std::fs::create_dir_all(root.join("journal")).expect("the journal root the host owns");
+    let owner = ok(Mind::open(
+        &runtime.store,
+        &CallerId::new(OWNER),
+        &MindId::new(mind.clone()),
+    )
+    .await)
+    .with_journal_publisher(journal_dir(root.join("journal")));
+    let facts = json!([fact("spec.d1", 10, 30), fact("spec.d1", 40, 60)]);
+    ok(owner
+        .knowledge_put(
+            evidence_row("ke_evidence", Some(facts.clone())),
+            None,
+            "seed-evidence",
+        )
+        .await);
+    ok(owner
+        .knowledge_put(evidence_row("ke_older", None), None, "seed-older")
+        .await);
+    ok(owner.ensure_subject(&subject_ensure(&mind)).await);
+    let created = ok(owner
+        .create_record(&evidence_record(
+            &mind,
+            "r-evidence",
+            "a settled item",
+            Some(json!([fact("spec.d1", 70, 90)])),
+        ))
+        .await);
+    let created = serde_json::to_value(&created).expect("the record answer prints");
+    let memory_id = find_text(&created, "record_id").expect("the record id");
+    ok(owner
+        .create_record(&evidence_record(&mind, "r-older", "an older item", None))
+        .await);
+    // One current-view judgment cites both items from its settlement metadata; an older belief
+    // cites one without that metadata and must never borrow its facts.
+    let carrier = ok(owner.knowledge_get(owner.carrier_entry_id(), None).await);
+    let revision = carrier.revision.expect("the carrier holds a revision");
+    let carrier_id = carrier.entry_id.clone();
+    let mut carrier_json = serde_json::to_value(&carrier).expect("the carrier prints");
+    carrier_json["modules"]["cognition"] = json!({
+        "records": [
+            judgment(
+                &carrier_id,
+                "cog_perspective",
+                "prop_gate",
+                json!([
+                    {"kind": "knowledge_entry", "namespace": "mindcore", "id": "ke_evidence"},
+                    {"kind": "memory_record", "namespace": "mindcore", "id": memory_id},
+                    {"kind": "knowledge_entry", "namespace": "mindcore", "id": "ke_evidence"},
+                ]),
+                json!({
+                    "run_id": "run-evidence",
+                    "batch": 0,
+                    "as_of": "10 月 22 日",
+                    "statement": "the station recorded the trees",
+                    "as_of_span": {
+                        "document_id": "spec.d1",
+                        "version": 1,
+                        "digest": "a".repeat(64),
+                        "byte_start": 900,
+                        "byte_end": 940,
+                    },
+                }),
+                "ingest_judgment",
+            ),
+            judgment(
+                &carrier_id,
+                "cog_older",
+                "prop_old",
+                json!([
+                    {"kind": "knowledge_entry", "namespace": "mindcore", "id": "ke_evidence"},
+                ]),
+                json!({}),
+                "two_witness_reports",
+            ),
+        ],
+        "world_facts": [],
+        "extensions": {},
+    });
+    let entry: KnowledgeEntry = serde_json::from_value(carrier_json).expect("the carrier entry");
+    ok(owner
+        .knowledge_put_carrier(entry, Some(revision), "carrier-evidence")
+        .await);
+    runtime.close().await;
+
+    let client = client(&root, OWNER).await;
+    let handle = open_handle(&client, &mind).await;
+
+    // One entry crosses its settlement references, and the same row on a page does too.
+    let entry = MindHandle::knowledge_get(handle.clone(), "ke_evidence".to_owned(), None)
+        .await
+        .expect("the settled row reads");
+    let evidence = entry.evidence.expect("the settlement references cross");
+    assert_eq!(evidence.len(), 2);
+    assert_eq!(evidence[0].document_id, "spec.d1");
+    assert_eq!(evidence[0].version, 1);
+    assert_eq!((evidence[0].byte_start, evidence[0].byte_end), (10, 30));
+    assert_eq!(evidence[1].byte_start, 40);
+    assert_eq!(evidence[0].digest, "a".repeat(64));
+    let page = page(&handle, 10, None).await.expect("the page reads");
+    let paged = page
+        .entries
+        .iter()
+        .find(|entry| entry.entry_id == "ke_evidence")
+        .expect("the settled row is on the page");
+    assert_eq!(
+        paged.evidence.as_ref().map(Vec::len),
+        Some(2),
+        "the page carries the same projection"
+    );
+
+    // An entry settled before the reference-set contract answers null, not an empty set.
+    let older = MindHandle::knowledge_get(handle.clone(), "ke_older".to_owned(), None)
+        .await
+        .expect("the older row reads");
+    assert!(older.evidence.is_none(), "no stored reference set");
+
+    // The perspective judgment's evidence is the fact set of the items it cites, deduplicated and
+    // resolved through this caller's own reads; the date span stays where settlement wrote it.
+    let cognition = MindHandle::cognition_read(handle.clone())
+        .await
+        .expect("the cognition read answers")
+        .expect("the carrier holds judgments");
+    let current = cognition
+        .records
+        .iter()
+        .find(|record| record["record_id"] == "cog_perspective")
+        .expect("the perspective judgment is current");
+    let evidence = current["evidence"]
+        .as_array()
+        .expect("the judgment carries its supporting facts");
+    assert_eq!(
+        evidence.len(),
+        3,
+        "two knowledge facts and one memory fact, deduplicated"
+    );
+    assert!(evidence.iter().all(|fact| fact["documentId"] == "spec.d1"));
+    assert!(
+        evidence.iter().all(|fact| fact["byteStart"] != json!(900)),
+        "the date span is never served as evidence"
+    );
+    assert_eq!(
+        current["extensions"]["mindcore"]["as_of_span"]["byte_start"],
+        json!(900),
+        "the date stays where settlement wrote it"
+    );
+    assert_eq!(
+        current["basis"]["evidence"].as_array().map(Vec::len),
+        Some(3),
+        "the citations themselves stay visible"
+    );
+    let older = cognition
+        .records
+        .iter()
+        .find(|record| record["record_id"] == "cog_older")
+        .expect("the older belief is current too");
+    assert!(
+        older["evidence"].is_null(),
+        "a record without settlement metadata answers null and borrows nothing"
+    );
+
+    // A Memory record carries the references its capture anchor kept, and an older one null.
+    let records = MindHandle::records_list(
+        handle.clone(),
+        RecordsListInput {
+            subject_id: Some(SUBJECT.to_owned()),
+            scope: None,
+            include_tombstoned: None,
+            limit: None,
+            cursor: None,
+        },
+    )
+    .await
+    .expect("the records list answers");
+    let with_facts = records
+        .records
+        .iter()
+        .find(|record| {
+            record.content.get("text").and_then(JsonValue::as_str) == Some("a settled item")
+        })
+        .expect("the settled record is listed");
+    assert_eq!(
+        with_facts.evidence.as_ref().map(|refs| refs.len()),
+        Some(1),
+        "the capture anchor's one fact crosses"
+    );
+    let older_record = records
+        .records
+        .iter()
+        .find(|record| {
+            record.content.get("text").and_then(JsonValue::as_str) == Some("an older item")
+        })
+        .expect("the older record is listed");
+    assert!(
+        older_record.evidence.is_none(),
+        "a record with no stored reference set answers null"
+    );
+
+    close_session(handle, client).await;
 }
 
 #[tokio::test]

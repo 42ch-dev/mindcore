@@ -10,8 +10,16 @@
 
 use std::path::Path;
 
+use mindcore_runtime::ingest::perspective;
 use mindcore_runtime::ingest::{
+    DocumentProgress as RuntimeDocumentProgress,
+    DocumentProgressState as RuntimeDocumentProgressState, IngestRole as RuntimeIngestRole,
+    IngestRunSummary as RuntimeIngestRunSummary, IngestStatusView as RuntimeIngestStatusView,
+    IngestStep as RuntimeIngestStep, ProductionImportStart as RuntimeProductionImportStart,
+    ProductionPinsStart as RuntimeProductionPinsStart, RoleReply as RuntimeRoleReply,
+    RoleRequest as RuntimeRoleRequest, RunContributions as RuntimeRunContributions,
     SourceDocumentInput as RuntimeSourceDocument, SourceIdentityView as RuntimeSourceIdentity,
+    SourcePin as RuntimeSourcePin,
 };
 use mindcore_runtime::minds::{MindProfile, ProfileInput as RuntimeProfileInput};
 use mindcore_runtime::{BatchReceipt, BatchState, CallerId, Mind, MindId, MindStore, minds};
@@ -39,6 +47,8 @@ const MAX_DOCUMENTS: usize = 2_000;
 const MAX_PATH_BYTES: usize = 1_024;
 /// The most bytes one import's caller key may carry.
 const MAX_BATCH_BYTES: usize = 128;
+/// The most characters one run's batch note may carry.
+const MAX_SOURCE_NOTE_CHARS: usize = 500;
 
 /// How the host saves one Mind's definition.
 #[derive(Debug, Clone, JsObject)]
@@ -539,4 +549,541 @@ fn member(value: &JsonValue, name: &str) -> String {
         .and_then(JsonValue::as_str)
         .unwrap_or_default()
         .to_owned()
+}
+
+/// The production state a Mind is in, as the rail reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
+pub enum ProductionKind {
+    /// No definition is saved yet, so the setup is unfinished.
+    #[prop(rename = "unfinished_setup")]
+    UnfinishedSetup,
+    /// The definition is saved and no material has been importd.
+    #[prop(rename = "blank")]
+    Blank,
+    /// The definition is saved and the Mind holds material.
+    #[prop(rename = "readable")]
+    Readable,
+    /// One of this caller's runs stopped before it finished.
+    #[prop(rename = "interrupted")]
+    Interrupted,
+}
+
+/// One Mind's production summary: its state, its authorized document count and its newest
+/// perspective run.
+#[derive(Debug, Clone, JsObject)]
+pub struct ProductionStateView {
+    /// The state the rail shows.
+    pub kind: ProductionKind,
+    /// How many documents this caller may read in the Mind, or null when the answer is only known
+    /// as a count of a just-created Mind.
+    pub document_count: Option<u64>,
+    /// The newest perspective run of this caller, or null before the first run.
+    pub run: Option<IngestRunSummary>,
+}
+
+impl ProductionStateView {
+    /// The true summary of a Mind this client has only just created: no definition, no material,
+    /// no run. This is the one state that needs no authority read to state truthfully.
+    pub(crate) fn brand_new() -> Self {
+        Self {
+            kind: ProductionKind::UnfinishedSetup,
+            document_count: Some(0),
+            run: None,
+        }
+    }
+}
+
+/// One Mind's current production summary, read under the caller's own live grants.
+///
+/// The profile read uses the registry's visibility rule; the document count and the run listing
+/// each read the caller's live `knowledge_read` before any row, so a caller that cannot read the
+/// Mind refuses instead of being shown an empty or blank state.
+pub(crate) async fn production_state(
+    store: &MindStore,
+    caller: &CallerId,
+    mind_id: &str,
+    mind: &Mind,
+) -> Result<ProductionStateView, JsError> {
+    let profile = resolve(minds::profile(store, caller, &MindId::new(mind_id.to_owned())).await)?;
+    let documents = resolve(mind.document_count().await)?;
+    let runs = resolve(mind.list_ingest_runs().await)?;
+    let run = runs
+        .into_iter()
+        .find(|run| run.methodology == perspective::METHODOLOGY_VERSION);
+    let kind = if profile.is_none() {
+        ProductionKind::UnfinishedSetup
+    } else if run.as_ref().is_some_and(|run| !run_is_terminal(&run.state)) {
+        ProductionKind::Interrupted
+    } else if documents == 0 {
+        ProductionKind::Blank
+    } else {
+        ProductionKind::Readable
+    };
+    Ok(ProductionStateView {
+        kind,
+        document_count: Some(documents),
+        run: run.map(IngestRunSummary::of),
+    })
+}
+
+/// Whether a journaled run state is terminal: `completed`, `failed` and `partial` are, and the
+/// three work states are not.
+fn run_is_terminal(state: &str) -> bool {
+    matches!(state, "completed" | "failed" | "partial")
+}
+
+/// Starts one production run from exactly one of the two branch inputs and answers the run's
+/// actual next step.
+///
+/// The fresh-import branch names the public identity the gate's result answered; the authority
+/// resolves the real receipt through this caller's own admission and refuses an altered, foreign
+/// or differently ordered identity before the journal. The ordered branch takes admitted sources
+/// only and pins each one through the same admission. Repeating the same start and run id answers
+/// the journaled run; the next step is read from the journal, never from the start's status.
+pub(crate) async fn start_ingest(
+    mind: &Mind,
+    input: StartIngestRequest,
+) -> Result<IngestStep, JsError> {
+    if input
+        .source_note
+        .as_ref()
+        .is_some_and(|note| note.chars().count() > MAX_SOURCE_NOTE_CHARS)
+    {
+        return Err(invalid_input(
+            "SOURCE_NOTE_INVALID",
+            format!("`sourceNote` carries at most {MAX_SOURCE_NOTE_CHARS} characters"),
+        ));
+    }
+    let run_id = input.run_id.clone();
+    match (input.import, input.sources) {
+        (Some(import), None) => {
+            let sources: Vec<RuntimeSourcePin> = import
+                .documents
+                .into_iter()
+                .map(|document| RuntimeSourcePin {
+                    entry_id: document.entry_id,
+                    version: document.version,
+                    digest: document.digest,
+                })
+                .collect();
+            resolve(
+                mind.start_production_import(&RuntimeProductionImportStart {
+                    run_id: run_id.clone(),
+                    request_id: import.request_id,
+                    request_digest: import.request_digest,
+                    sources,
+                    source_note: input.source_note,
+                })
+                .await,
+            )?;
+        }
+        (None, Some(selection)) => {
+            let sources: Vec<RuntimeSourcePin> = selection
+                .into_iter()
+                .map(|pin| RuntimeSourcePin {
+                    entry_id: pin.entry_id,
+                    version: pin.version,
+                    digest: pin.digest,
+                })
+                .collect();
+            resolve(
+                mind.start_production_pins(&RuntimeProductionPinsStart {
+                    run_id: run_id.clone(),
+                    sources,
+                    source_note: input.source_note,
+                })
+                .await,
+            )?;
+        }
+        _ => {
+            return Err(invalid_input(
+                "INGEST_SELECTION_INVALID",
+                "exactly one of `import` or `sources` starts a run",
+            ));
+        }
+    }
+    let step = resolve(mind.ingest_step(&run_id).await)?;
+    Ok(IngestStep::of(step))
+}
+
+/// One source an ordered start names: an admitted document, its pinned version and the full
+/// digest of that version's bytes. A pin conveys no authority.
+#[derive(Debug, Clone, JsObject)]
+#[prop(exact)]
+pub struct SourcePin {
+    /// The document gate's reserved id.
+    pub entry_id: String,
+    /// The pinned version the run reads.
+    pub version: u64,
+    /// The lowercase BLAKE3 of that version's exact bytes.
+    pub digest: String,
+}
+
+/// What one start asks for: a run id, exactly one of a fresh import's public identity or an
+/// ordered selection of admitted sources, and the batch's optional note.
+#[derive(Debug, Clone, JsObject)]
+#[prop(exact)]
+pub struct StartIngestRequest {
+    /// The caller-chosen run id the journal files the run under.
+    pub run_id: String,
+    /// The result a fresh import answered; its request identity and ordered documents start the
+    /// run. Never together with `sources`.
+    pub import: Option<DocumentImportResult>,
+    /// An ordered selection of already-admitted sources, present documents and fresh ones alike.
+    /// Never together with `import`.
+    pub sources: Option<Vec<SourcePin>>,
+    /// One descriptive line about where the batch came from, at most 500 characters.
+    pub source_note: Option<String>,
+}
+
+/// One role a host answers for a production run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
+pub enum IngestRole {
+    /// The view's access decision for one document.
+    #[prop(rename = "access")]
+    Access,
+    /// The durable claims one document chunk states.
+    #[prop(rename = "extractor")]
+    Extractor,
+    /// The reviewer's decisions on one chunk's claims.
+    #[prop(rename = "reviewer")]
+    Reviewer,
+    /// The view's judgments over the items of a batch.
+    #[prop(rename = "synthesis")]
+    Synthesis,
+}
+
+/// One role call the host answers: the stable call identity, the document it reads, the fixed
+/// prompt and closed output schema, and the bounded payload.
+#[derive(Debug, Clone, JsObject)]
+pub struct RoleRequest {
+    /// The stable call identity an answer names.
+    pub call_id: String,
+    /// The document a document leg belongs to; null only for a judgment batch.
+    pub document_id: Option<String>,
+    /// The role the answer is for.
+    pub role: IngestRole,
+    /// The fixed system prompt the host sends verbatim.
+    pub system_prompt: String,
+    /// The closed schema the host checks the reply against.
+    pub output_schema: JsonValue,
+    /// The bounded payload, an ordinary JSON object the host sends.
+    pub payload: String,
+}
+
+/// What a run's continuation answers: one role call or its finished status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
+pub enum IngestStepKind {
+    /// One role call is waiting for the host's answer.
+    #[prop(rename = "needs")]
+    Needs,
+    /// The run has no call left and answers its status.
+    #[prop(rename = "finished")]
+    Finished,
+}
+
+/// The next thing a run needs, as the host reads it.
+#[derive(Debug, Clone, JsObject)]
+pub struct IngestStep {
+    /// Whether this step needs a reply or carries the finished status.
+    pub kind: IngestStepKind,
+    /// The call to answer, present only for a `needs` step.
+    #[prop(skip_none)]
+    pub request: Option<RoleRequest>,
+    /// The finished run's status, present only for a `finished` step.
+    #[prop(skip_none)]
+    pub status: Option<IngestStatusView>,
+}
+
+/// What one host answer says about the call it answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
+pub enum RoleReplyKind {
+    /// The role's output, as the closed schema admits it.
+    #[prop(rename = "output")]
+    Output,
+    /// The role failed; no checkpoint is written and the call is asked again.
+    #[prop(rename = "failed")]
+    Failed,
+}
+
+/// One host answer to a [`RoleRequest`]: exactly one of an output value or a failure detail.
+#[derive(Debug, Clone, JsObject)]
+#[prop(exact)]
+pub struct RoleReply {
+    /// Whether this answer carries an output or a failure.
+    pub kind: RoleReplyKind,
+    /// The role's output, present only for an `output` reply.
+    pub value: Option<JsonValue>,
+    /// Why the role failed, present only for a `failed` reply.
+    pub detail: Option<String>,
+}
+
+/// One role answer to checkpoint under the call it names.
+#[derive(Debug, Clone, JsObject)]
+#[prop(exact)]
+pub struct IngestAnswerInput {
+    /// The run the answer belongs to.
+    pub run_id: String,
+    /// The call id this answer replies to, exactly as the step named it.
+    pub call_id: String,
+    /// The host's answer to that call.
+    pub reply: RoleReply,
+}
+
+/// One document's progress as the caller reads it.
+#[derive(Debug, Clone, JsObject)]
+pub struct DocumentProgress {
+    /// The document's gate id.
+    pub document_id: String,
+    /// The pinned version the run reads.
+    pub version: u64,
+    /// The document's display path, when it declared one.
+    pub path: Option<String>,
+    /// The document's settled, pending, uncertain, empty or failed outcome.
+    pub state: DocumentProgressState,
+}
+
+/// The five document outcomes the contract names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
+pub enum DocumentProgressState {
+    /// Every chunk committed or rejected, nothing left to retry.
+    #[prop(rename = "settled")]
+    Settled,
+    /// The run has not finished this document.
+    #[prop(rename = "pending")]
+    Pending,
+    /// A role or settlement answer is not confirmed.
+    #[prop(rename = "uncertain")]
+    Uncertain,
+    /// The document was read and nothing under this perspective supports anything.
+    #[prop(rename = "nothing_to_infer")]
+    NothingToInfer,
+    /// The document ended without a usable result.
+    #[prop(rename = "failed")]
+    Failed,
+}
+
+/// One run's progress, documents and counts.
+#[derive(Debug, Clone, JsObject)]
+pub struct IngestStatusView {
+    /// The run id the status answers for.
+    pub run_id: String,
+    /// The journaled run state.
+    pub state: String,
+    /// Each document's progress, in run order.
+    pub documents: Vec<DocumentProgress>,
+    /// How many documents the run pins.
+    pub total_documents: u32,
+    /// How many of them are settled.
+    pub settled_documents: u32,
+}
+
+/// One run as the caller-scoped listing answers it.
+#[derive(Debug, Clone, JsObject)]
+pub struct IngestRunSummary {
+    /// The run id.
+    pub run_id: String,
+    /// Its journaled state.
+    pub state: String,
+    /// The methodology the run was journaled under.
+    pub methodology: String,
+    /// The profile digest the run pins, absent for an older run.
+    pub profile_digest: Option<String>,
+    /// How many documents it pins.
+    pub total_documents: u32,
+    /// How many of them are settled.
+    pub settled_documents: u32,
+}
+
+/// The artifacts one run contributed.
+#[derive(Debug, Clone, JsObject)]
+pub struct RunContributions {
+    /// The run the contributions belong to.
+    pub run_id: String,
+    /// The settled Memory record ids.
+    pub memory_record_ids: Vec<String>,
+    /// The settled Knowledge entry ids.
+    pub knowledge_entry_ids: Vec<String>,
+    /// The carrier positions of the judgment records it appended.
+    pub cognition_append_seqs: Vec<u64>,
+    /// The carrier positions of the judgment records it revised.
+    pub revised_cognition_append_seqs: Vec<u64>,
+}
+
+impl IngestRole {
+    /// The boundary spelling of one authority role.
+    fn of(role: RuntimeIngestRole) -> Self {
+        match role {
+            RuntimeIngestRole::Access => Self::Access,
+            RuntimeIngestRole::Extractor => Self::Extractor,
+            RuntimeIngestRole::Reviewer => Self::Reviewer,
+            RuntimeIngestRole::Synthesis => Self::Synthesis,
+        }
+    }
+}
+
+impl RoleRequest {
+    /// The boundary shape of one authority role call.
+    fn of(request: RuntimeRoleRequest) -> Self {
+        Self {
+            call_id: request.call_id,
+            document_id: request.document_id,
+            role: IngestRole::of(request.role),
+            system_prompt: request.system_prompt,
+            output_schema: request.output_schema,
+            payload: request.payload,
+        }
+    }
+}
+
+impl IngestStep {
+    /// The boundary shape of one continuation answer.
+    fn of(step: RuntimeIngestStep) -> Self {
+        match step {
+            RuntimeIngestStep::Needs(request) => Self {
+                kind: IngestStepKind::Needs,
+                request: Some(RoleRequest::of(request)),
+                status: None,
+            },
+            RuntimeIngestStep::Finished(status) => Self {
+                kind: IngestStepKind::Finished,
+                request: None,
+                status: Some(IngestStatusView::of(status)),
+            },
+        }
+    }
+}
+
+impl RoleReply {
+    /// The authority's own answer, refusing a reply that does not carry the one member its kind
+    /// names.
+    fn into_reply(self) -> Result<RuntimeRoleReply, JsError> {
+        match self.kind {
+            RoleReplyKind::Output => match (self.value, self.detail) {
+                (Some(value), None) => Ok(RuntimeRoleReply::Output(value)),
+                _ => Err(invalid_input(
+                    "ROLE_REPLY_INVALID",
+                    "an `output` reply carries exactly one `value` and no `detail`",
+                )),
+            },
+            RoleReplyKind::Failed => match (self.value, self.detail) {
+                (None, Some(detail)) => Ok(RuntimeRoleReply::Failed(detail)),
+                _ => Err(invalid_input(
+                    "ROLE_REPLY_INVALID",
+                    "a `failed` reply carries exactly one `detail` and no `value`",
+                )),
+            },
+        }
+    }
+}
+
+impl DocumentProgress {
+    /// The boundary shape of one document's progress.
+    fn of(progress: RuntimeDocumentProgress) -> Self {
+        Self {
+            document_id: progress.document_id,
+            version: progress.version,
+            path: progress.path,
+            state: match progress.state {
+                RuntimeDocumentProgressState::Settled => DocumentProgressState::Settled,
+                RuntimeDocumentProgressState::Pending => DocumentProgressState::Pending,
+                RuntimeDocumentProgressState::Uncertain => DocumentProgressState::Uncertain,
+                RuntimeDocumentProgressState::NothingToInfer => {
+                    DocumentProgressState::NothingToInfer
+                }
+                RuntimeDocumentProgressState::Failed => DocumentProgressState::Failed,
+            },
+        }
+    }
+}
+
+impl IngestStatusView {
+    /// The boundary shape of one run's status.
+    fn of(view: RuntimeIngestStatusView) -> Self {
+        Self {
+            run_id: view.run_id,
+            state: view.state,
+            documents: view
+                .documents
+                .into_iter()
+                .map(DocumentProgress::of)
+                .collect(),
+            total_documents: view.total_documents,
+            settled_documents: view.settled_documents,
+        }
+    }
+}
+
+impl IngestRunSummary {
+    /// The boundary shape of one listed run.
+    fn of(summary: RuntimeIngestRunSummary) -> Self {
+        Self {
+            run_id: summary.run_id,
+            state: summary.state,
+            methodology: summary.methodology,
+            profile_digest: summary.profile_digest,
+            total_documents: summary.total_documents,
+            settled_documents: summary.settled_documents,
+        }
+    }
+}
+
+impl RunContributions {
+    /// The boundary shape of one run's contributions.
+    fn of(contributions: RuntimeRunContributions) -> Self {
+        Self {
+            run_id: contributions.run_id,
+            memory_record_ids: contributions.memory_record_ids,
+            knowledge_entry_ids: contributions.knowledge_entry_ids,
+            cognition_append_seqs: contributions.cognition_append_seqs,
+            revised_cognition_append_seqs: contributions.revised_cognition_append_seqs,
+        }
+    }
+}
+
+/// The next role call one run needs, or its finished status.
+pub(crate) async fn ingest_step(mind: &Mind, run_id: String) -> Result<IngestStep, JsError> {
+    let step = resolve(mind.ingest_step(&run_id).await)?;
+    Ok(IngestStep::of(step))
+}
+
+/// Checkpoints one role answer and answers the next step.
+///
+/// A reply that does not carry the one member its kind names is refused by this module before the
+/// authority is asked; the same call id with the same reply replays, another reply is the
+/// authority's `IDEMPOTENCY_CONFLICT`, and a failed reply writes no checkpoint.
+pub(crate) async fn ingest_answer(
+    mind: &Mind,
+    input: IngestAnswerInput,
+) -> Result<IngestStep, JsError> {
+    let reply = input.reply.into_reply()?;
+    let step = resolve(
+        mind.ingest_answer(&input.run_id, &input.call_id, &reply)
+            .await,
+    )?;
+    Ok(IngestStep::of(step))
+}
+
+/// One run's current progress, documents and counts.
+pub(crate) async fn ingest_status(
+    mind: &Mind,
+    run_id: String,
+) -> Result<IngestStatusView, JsError> {
+    let view = resolve(mind.ingest_status_view(&run_id).await)?;
+    Ok(IngestStatusView::of(view))
+}
+
+/// This caller's runs on this Mind, newest first with the unfinished run leading.
+pub(crate) async fn list_ingest_runs(mind: &Mind) -> Result<Vec<IngestRunSummary>, JsError> {
+    let runs = resolve(mind.list_ingest_runs().await)?;
+    Ok(runs.into_iter().map(IngestRunSummary::of).collect())
+}
+
+/// One run's settled artifacts and the carrier positions of the judgments it wrote.
+pub(crate) async fn run_contributions(
+    mind: &Mind,
+    run_id: String,
+) -> Result<RunContributions, JsError> {
+    let contributions = resolve(mind.run_contributions(&run_id).await)?;
+    Ok(RunContributions::of(contributions))
 }

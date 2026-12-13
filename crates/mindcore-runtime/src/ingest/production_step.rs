@@ -1,0 +1,1605 @@
+//! The `mindcore-perspective-v2` session driver: the next role call a host answers, the answer it
+//! checkpoints, and the settlement that follows.
+//!
+//! The journal is the only recovery authority. Every call the driver asks for is derived from the
+//! journal rows plus the manifest's pinned sources, so a reopened handle continues exactly where
+//! the last call stopped: a checkpointed reply is revalidated and never asked again, an answered
+//! call id replays its reply, and a reply that differs from the committed one is an idempotency
+//! conflict. The driver makes no role call itself; it renders a [`RoleRequest`] and returns it.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use mindcore_sqlite::ingest::{
+    self as journal, access_checkpoints, batch_checkpoints, checkpoints, record_proposal,
+    set_chunk_state, AccessCheckpoint, BatchCheckpoint, ChunkCheckpoint, IngestChunk, ProposalRow,
+    RunKey, STATE_COMMITTED, STATE_FAILED, STATE_PENDING, STATE_REJECTED,
+};
+use mindcore_sqlite::TenantDb;
+use spoke_operations::{jcs_sha256_hex, SpokeReject, SpokeRejectCode, SpokeResult};
+
+use crate::ingest::perspective::{
+    access_payload, access_schema, access_window, claim_review_schema, claim_schema,
+    documents_payload, documents_review_payload, record_access, settle_claims,
+    validate_access_output, validate_claim_output, validate_claim_review, AccessDecision,
+    AccessQuote, AccessRecord, AdmittedItem, DocumentLeg, Perspective, PinnedDocument,
+    ReviewedFactClaim, ValidatedFactClaim, ACCESS_PROMPT, CLAIM_REVIEW_PROMPT, DOCUMENTS_PROMPT,
+};
+use crate::ingest::production::{ProductionPin, ProductionRun, ProductionSources, StartProduction};
+use crate::ingest::{internal, invalid, validate_run_id, DocumentImportResult};
+use crate::mind::Mind;
+
+/// What one production start asks for: a caller-chosen run id, the committed import it reads and
+/// the batch's optional descriptive note.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProductionStart {
+    pub run_id: String,
+    pub import: DocumentImportResult,
+    pub source_note: Option<String>,
+}
+
+/// One source an ordered pins start names: an already admitted document of this Mind, the version
+/// the run reads and the full BLAKE3 digest of that version's bytes. A pin conveys no authority;
+/// the start resolves it through the caller's own admission.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourcePin {
+    pub entry_id: String,
+    pub version: u64,
+    pub digest: String,
+}
+
+/// What one ordered pins start asks for: a caller-chosen run id, the ordered already-admitted
+/// sources and the batch's optional descriptive note.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProductionPinsStart {
+    pub run_id: String,
+    pub sources: Vec<SourcePin>,
+    pub source_note: Option<String>,
+}
+
+/// What one start over a generated import's public identity asks for: a caller-chosen run id, the
+/// document gate identity its import result answered, the ordered committed documents and the
+/// batch's optional descriptive note. The identity is resolved through the real receipt; no
+/// receipt travels here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProductionImportStart {
+    pub run_id: String,
+    pub request_id: String,
+    pub request_digest: String,
+    pub sources: Vec<SourcePin>,
+    pub source_note: Option<String>,
+}
+
+/// The internal pins one public ordered selection resolves to.
+fn ordered_pins(sources: &[SourcePin]) -> Vec<ProductionPin<'_>> {
+    sources
+        .iter()
+        .map(|source| ProductionPin {
+            document_id: source.entry_id.as_str(),
+            version: source.version,
+            digest: source.digest.as_str(),
+        })
+        .collect()
+}
+
+/// One role the host answers for a production run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IngestRole {
+    Access,
+    Extractor,
+    Reviewer,
+    Synthesis,
+}
+
+impl IngestRole {
+    /// The role's name in a role request.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            IngestRole::Access => "access",
+            IngestRole::Extractor => "extractor",
+            IngestRole::Reviewer => "reviewer",
+            IngestRole::Synthesis => "synthesis",
+        }
+    }
+}
+
+/// One role call the host must answer: the stable call identity, the document a document leg
+/// belongs to (`None` only for a judgment batch), the system prompt, the closed output schema and
+/// the bounded payload.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoleRequest {
+    pub call_id: String,
+    pub document_id: Option<String>,
+    pub role: IngestRole,
+    pub system_prompt: String,
+    pub output_schema: Value,
+    pub payload: String,
+}
+
+/// One host answer to a [`RoleRequest`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RoleReply {
+    Output(Value),
+    Failed(String),
+}
+
+/// The next thing a run needs: one role call, or its finished status.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IngestStep {
+    Needs(RoleRequest),
+    Finished(IngestStatusView),
+}
+
+/// One document's progress as the caller reads it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocumentProgress {
+    pub document_id: String,
+    pub version: u64,
+    pub path: Option<String>,
+    pub state: DocumentProgressState,
+}
+
+/// The five document outcomes the contract names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DocumentProgressState {
+    Settled,
+    Pending,
+    Uncertain,
+    NothingToInfer,
+    Failed,
+}
+
+/// One run's progress and counts.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IngestStatusView {
+    pub run_id: String,
+    pub state: String,
+    pub documents: Vec<DocumentProgress>,
+    pub total_documents: u32,
+    pub settled_documents: u32,
+}
+
+/// One run as the caller-scoped listing answers it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IngestRunSummary {
+    pub run_id: String,
+    pub state: String,
+    pub methodology: String,
+    pub profile_digest: Option<String>,
+    pub total_documents: u32,
+    pub settled_documents: u32,
+}
+
+/// The artifacts one run contributed: settled record ids and the carrier positions of the judgment
+/// records it appended or revised.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunContributions {
+    pub run_id: String,
+    pub memory_record_ids: Vec<String>,
+    pub knowledge_entry_ids: Vec<String>,
+    pub cognition_append_seqs: Vec<u64>,
+    pub revised_cognition_append_seqs: Vec<u64>,
+}
+
+/// One document of the run: its pinned version, its chunks in ordinal order and its display path.
+pub(super) struct DocumentPlan {
+    pub(super) document_id: String,
+    pub(super) version: u64,
+    pub(super) digest: String,
+    pub(super) bytes: Arc<String>,
+    pub(super) path: Option<String>,
+    pub(super) chunks: Vec<IngestChunk>,
+}
+
+/// One pinned document version the run reads.
+pub(super) struct PinnedBytes {
+    pub(super) document_id: String,
+    pub(super) version: u64,
+    pub(super) digest: String,
+    pub(super) bytes: Arc<String>,
+}
+
+/// One live driver session over a journaled production run.
+pub(super) struct Session<'a> {
+    pub(super) mind: &'a Mind,
+    pub(super) authority: Arc<TenantDb>,
+    pub(super) requester: String,
+    pub(super) space_id: String,
+    pub(super) run: ProductionRun,
+    pub(super) perspective: Perspective,
+    pub(super) documents: Vec<DocumentPlan>,
+    pub(super) access: BTreeMap<String, AccessCheckpoint>,
+    pub(super) checkpoints: BTreeMap<String, ChunkCheckpoint>,
+    pub(super) proposals: Vec<ProposalRow>,
+    pub(super) batches: BTreeMap<u32, BatchCheckpoint>,
+    pub(super) pins: Vec<PinnedBytes>,
+    /// Validated receipt dates of documents outside this run, cached by document and version.
+    pub(super) prior_dates: BTreeMap<(String, u64), Option<AccessQuote>>,
+    /// Pinned document versions outside this run, read through the caller's own admission.
+    pub(super) extra_pins:
+        BTreeMap<(String, u64), crate::ingest::production_judgment::PinnedDocumentOwned>,
+    pub(super) cited: Option<Vec<AdmittedItem>>,
+}
+
+/// The refusal a plan lookup that found nothing answers.
+fn missing(what: &str) -> SpokeReject {
+    SpokeReject {
+        code: SpokeRejectCode::InvalidInput,
+        message: format!("the answer names no {what} of this run"),
+        details: None,
+    }
+}
+
+impl Mind {
+    /// Start one production run over a committed import and answer its current status.
+    ///
+    /// The caller's live grants, saved profile, freeze state, bound settlement policy and every
+    /// pin are checked by the start itself; a replay of the same run id answers the journaled run.
+    pub async fn start_production(
+        &self,
+        request: &ProductionStart,
+    ) -> SpokeResult<IngestStatusView> {
+        let started = self
+            .start_production_run(&StartProduction {
+                run_id: &request.run_id,
+                sources: ProductionSources::Import(&request.import),
+                source_note: request.source_note.as_deref(),
+                settlement_policy: None,
+            })
+            .await;
+        self.started_status(started).await
+    }
+
+    /// Start one production run over the caller's ordered, already-admitted sources.
+    ///
+    /// This is the companion start for a selection this Mind already holds, wholly or in part: each
+    /// pin must resolve through the caller's own admission to the version and full digest it names,
+    /// so a present document is never imported again. Both starts journal the same canonical
+    /// manifest for the same ordered input, so a replay of either answers the journaled run.
+    pub async fn start_production_pins(
+        &self,
+        request: &ProductionPinsStart,
+    ) -> SpokeResult<IngestStatusView> {
+        let pins = ordered_pins(&request.sources);
+        let started = self
+            .start_production_run(&StartProduction {
+                run_id: &request.run_id,
+                sources: ProductionSources::Pins(&pins),
+                source_note: request.source_note.as_deref(),
+                settlement_policy: None,
+            })
+            .await;
+        self.started_status(started).await
+    }
+
+    /// Start one production run from the public identity a generated import answered.
+    ///
+    /// The request names the gate identity and the ordered documents its result committed; the
+    /// real receipt is resolved through this caller's own admission and must name exactly those
+    /// documents, in that order, at those versions. A changed digest, another caller's or Mind's
+    /// request id, or a reordered, substituted or missing document refuses before the journal, and
+    /// the same ordered input journals the same canonical manifest as the full result start.
+    pub async fn start_production_import(
+        &self,
+        request: &ProductionImportStart,
+    ) -> SpokeResult<IngestStatusView> {
+        let pins = ordered_pins(&request.sources);
+        let started = self
+            .start_production_run(&StartProduction {
+                run_id: &request.run_id,
+                sources: ProductionSources::ImportIdentity {
+                    request_id: &request.request_id,
+                    request_digest: &request.request_digest,
+                    pins: &pins,
+                },
+                source_note: request.source_note.as_deref(),
+                settlement_policy: None,
+            })
+            .await;
+        self.started_status(started).await
+    }
+
+    /// The status both public starts answer for one just-started or replayed run.
+    async fn started_status(
+        &self,
+        started: SpokeResult<ProductionRun>,
+    ) -> SpokeResult<IngestStatusView> {
+        let started = match started {
+            SpokeResult::Ok(run) => run,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let session = match Session::from_run(self, started).await {
+            Ok(session) => session,
+            Err(reject) => return SpokeResult::Reject(reject),
+        };
+        finish(session.status())
+    }
+
+    /// The next role call this run needs, or its finished status.
+    pub async fn ingest_step(&self, run_id: &str) -> SpokeResult<IngestStep> {
+        let mut session = match Session::resume(self, run_id).await {
+            Ok(session) => session,
+            Err(reject) => return SpokeResult::Reject(reject),
+        };
+        finish(session.next().await)
+    }
+
+    /// Validate and checkpoint one role answer, then answer the next step.
+    ///
+    /// The answer must name the call the run is waiting for. The same call id with the same reply
+    /// replays; another reply is `IDEMPOTENCY_CONFLICT`; a failed reply writes no checkpoint and is
+    /// asked again by the next step.
+    pub async fn ingest_answer(
+        &self,
+        run_id: &str,
+        call_id: &str,
+        reply: &RoleReply,
+    ) -> SpokeResult<IngestStep> {
+        onward(self.answer(run_id, call_id, reply).await)
+    }
+
+    /// One production run's current progress, documents and counts.
+    pub async fn ingest_status_view(&self, run_id: &str) -> SpokeResult<IngestStatusView> {
+        let session = match Session::resume(self, run_id).await {
+            Ok(session) => session,
+            Err(reject) => return SpokeResult::Reject(reject),
+        };
+        finish(session.status())
+    }
+
+    /// This caller's runs on this Mind, newest first with the unfinished production run leading.
+    pub async fn list_ingest_runs(&self) -> SpokeResult<Vec<IngestRunSummary>> {
+        let runs = match self.production_runs().await {
+            SpokeResult::Ok(runs) => runs,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        SpokeResult::Ok(
+            runs.into_iter()
+                .map(|run| IngestRunSummary {
+                    run_id: run.run_id,
+                    state: run.state,
+                    methodology: run.methodology,
+                    profile_digest: run.profile_digest,
+                    total_documents: run.total_documents,
+                    settled_documents: run.settled_documents,
+                })
+                .collect(),
+        )
+    }
+
+    /// One run's settled artifacts and the carrier positions of the judgments it wrote.
+    pub async fn run_contributions(&self, run_id: &str) -> SpokeResult<RunContributions> {
+        let mut session = match Session::resume(self, run_id).await {
+            Ok(session) => session,
+            Err(reject) => return SpokeResult::Reject(reject),
+        };
+        finish(session.contributions().await)
+    }
+
+    /// The answer path, in `Result` form so one failure short-circuits cleanly.
+    async fn answer(
+        &self,
+        run_id: &str,
+        call_id: &str,
+        reply: &RoleReply,
+    ) -> Result<IngestStep, SpokeReject> {
+        let mut session = Session::resume(self, run_id).await?;
+        // A frozen Mind writes nothing, not even the replay of an answer already journaled.
+        session.require_writable().await?;
+        if let Some(step) = session.replay(call_id, reply).await? {
+            return Ok(step);
+        }
+        let expected = match session.next().await? {
+            IngestStep::Needs(request) => request,
+            IngestStep::Finished(_) => {
+                return Err(invalid_reject(format!(
+                    "run {run_id} has no call left to answer"
+                )))
+            }
+        };
+        if expected.call_id != call_id {
+            return Err(invalid_reject(format!(
+                "the answer names {call_id}, but the run is waiting for {}",
+                expected.call_id
+            )));
+        }
+        match reply {
+            RoleReply::Failed(detail) => session.failed(&expected, detail).await?,
+            RoleReply::Output(value) => session.checkpoint(&expected, value).await?,
+        }
+        session.next().await
+    }
+}
+
+/// Adapt one internal result to the crate's envelope.
+fn finish<T>(result: Result<T, SpokeReject>) -> SpokeResult<T> {
+    match result {
+        Ok(value) => SpokeResult::Ok(value),
+        Err(reject) => SpokeResult::Reject(reject),
+    }
+}
+
+fn onward(result: Result<IngestStep, SpokeReject>) -> SpokeResult<IngestStep> {
+    finish(result)
+}
+
+/// One refusal in `Result` form, for the internal paths.
+pub(super) fn invalid_reject(message: impl Into<String>) -> SpokeReject {
+    match invalid::<()>(message) {
+        SpokeResult::Reject(reject) => reject,
+        SpokeResult::Ok(_) => unreachable!("invalid always refuses"),
+    }
+}
+
+/// One internal refusal in `Result` form.
+pub(super) fn internal_reject(message: impl Into<String>) -> SpokeReject {
+    match internal::<()>(message) {
+        SpokeResult::Reject(reject) => reject,
+        SpokeResult::Ok(_) => unreachable!("internal always refuses"),
+    }
+}
+
+/// Adapt a crate result to `Result`, so the driver's failures short-circuit with `?`.
+pub(super) fn lift<T>(result: SpokeResult<T>) -> Result<T, SpokeReject> {
+    match result {
+        SpokeResult::Ok(value) => Ok(value),
+        SpokeResult::Reject(reject) => Err(reject),
+    }
+}
+
+impl<'a> Session<'a> {
+    /// Load one run through the production recovery path and its journal rows.
+    async fn resume(mind: &'a Mind, run_id: &str) -> Result<Self, SpokeReject> {
+        lift(validate_run_id(run_id))?;
+        let run = lift(mind.recover_production(run_id).await)?;
+        Self::from_run(mind, run).await
+    }
+
+    /// Build the session over an already recovered run: its journal rows, pinned sources and
+    /// document plan.
+    async fn from_run(mind: &'a Mind, run: ProductionRun) -> Result<Self, SpokeReject> {
+        if run.manifest.methodology_version != journal::PERSPECTIVE_METHODOLOGY_VERSION {
+            return Err(invalid_reject(format!(
+                "run {} journals another methodology",
+                run.run_id
+            )));
+        }
+        // The session runs only for a caller whose live grants still admit this Mind: the
+        // carrier read is the same authorized read every step needs, so it is the probe.
+        lift(mind.knowledge_get(mind.carrier_entry_id(), None).await)?;
+        let (_, authority, requester, scope) = lift(mind.ingest_authority().await)?;
+        let space_id = scope.scope_id.as_str().to_owned();
+        if run.profile.subject_id.is_empty() {
+            return Err(invalid_reject(format!(
+                "run {} pins no primary subject",
+                run.run_id
+            )));
+        }
+        let key = RunKey {
+            space_id: &space_id,
+            requester: &requester,
+            run_id: &run.run_id,
+        };
+        let access: BTreeMap<String, AccessCheckpoint> =
+            lift(access_checkpoints(&authority.connection, key).await)?
+                .into_iter()
+                .map(|checkpoint| (checkpoint.document_id.clone(), checkpoint))
+                .collect();
+        let checkpoints: BTreeMap<String, ChunkCheckpoint> =
+            lift(checkpoints(&authority.connection, key).await)?
+                .into_iter()
+                .map(|checkpoint| (checkpoint.chunk_id.clone(), checkpoint))
+                .collect();
+        let proposals = lift(journal::proposals(&authority.connection, key).await)?;
+        let batches: BTreeMap<u32, BatchCheckpoint> =
+            lift(batch_checkpoints(&authority.connection, key).await)?
+                .into_iter()
+                .map(|batch| (batch.ordinal, batch))
+                .collect();
+        let mut pins = Vec::with_capacity(run.manifest.sources.len());
+        for source in &run.manifest.sources {
+            let bytes = lift(
+                mind.read_document(&source.document_id, source.version)
+                    .await,
+            )?
+            .bytes;
+            if blake3::hash(bytes.as_bytes()).to_hex().to_string() != source.digest {
+                return Err(invalid_reject(
+                    "a pinned source no longer hashes to its manifest digest",
+                ));
+            }
+            pins.push(PinnedBytes {
+                document_id: source.document_id.clone(),
+                version: source.version,
+                digest: source.digest.clone(),
+                bytes: Arc::new(bytes),
+            });
+        }
+        let mut documents = Vec::with_capacity(pins.len());
+        for pin in &pins {
+            let mut chunks: Vec<IngestChunk> = run
+                .chunks
+                .iter()
+                .filter(|chunk| {
+                    chunk.document_id == pin.document_id && chunk.version == pin.version
+                })
+                .cloned()
+                .collect();
+            chunks.sort_by_key(|chunk| chunk.ordinal);
+            if chunks.is_empty() {
+                return Err(
+                    match internal::<()>(format!(
+                        "run {} journals no chunk for {}",
+                        run.run_id, pin.document_id
+                    )) {
+                        SpokeResult::Reject(reject) => reject,
+                        SpokeResult::Ok(_) => unreachable!("internal always refuses"),
+                    },
+                );
+            }
+            let path = match mind.read_source(&pin.document_id, pin.version).await {
+                SpokeResult::Ok(source) => source.path,
+                SpokeResult::Reject(_) => None,
+            };
+            documents.push(DocumentPlan {
+                document_id: pin.document_id.clone(),
+                version: pin.version,
+                digest: pin.digest.clone(),
+                bytes: Arc::clone(&pin.bytes),
+                path,
+                chunks,
+            });
+        }
+        let perspective = Perspective {
+            name: run.profile.name.clone(),
+            tags: run.profile.tags.clone(),
+            description: run.profile.description.clone(),
+            aliases: run.profile.aliases.clone(),
+        };
+        Ok(Session {
+            mind,
+            authority,
+            space_id,
+            requester,
+            run,
+            perspective,
+            documents,
+            access,
+            checkpoints,
+            proposals,
+            batches,
+            pins,
+            prior_dates: BTreeMap::new(),
+            extra_pins: BTreeMap::new(),
+            cited: None,
+        })
+    }
+
+    pub(super) fn key_parts(&self) -> (String, String, String) {
+        (
+            self.space_id.clone(),
+            self.requester.clone(),
+            self.run.run_id.clone(),
+        )
+    }
+
+    pub(super) fn note(&self) -> Option<&str> {
+        self.run.manifest.source_note.as_deref()
+    }
+
+    pub(super) fn is_terminal(&self) -> bool {
+        matches!(
+            self.run.state.as_str(),
+            journal::STATE_COMPLETED | journal::STATE_FAILED | journal::STATE_PARTIAL
+        )
+    }
+
+    pub(super) fn chunk_checkpoint(&self, chunk: &IngestChunk) -> Option<&ChunkCheckpoint> {
+        self.checkpoints.get(&chunk.chunk_id)
+    }
+
+    pub(super) fn checkpoint_exists(&self, chunk: &IngestChunk, reviewer: bool) -> bool {
+        self.chunk_checkpoint(chunk).is_some_and(|checkpoint| {
+            if reviewer {
+                checkpoint.reviewer_output.is_some()
+            } else {
+                checkpoint.extractor_output.is_some()
+            }
+        })
+    }
+
+    /// The documents leg over one chunk and its journaled receipt.
+    pub(super) fn leg<'s>(
+        &'s self,
+        document: &'s DocumentPlan,
+        chunk: &'s IngestChunk,
+        access: &'s AccessRecord,
+    ) -> DocumentLeg<'s> {
+        DocumentLeg {
+            document: PinnedDocument {
+                document_id: &document.document_id,
+                version: document.version,
+                digest: &document.digest,
+                bytes: document.bytes.as_str(),
+            },
+            chunk,
+            access,
+        }
+    }
+
+    /// The Mind's most recently settled citable items, loaded once per session.
+    pub(super) async fn cited(&mut self) -> Result<&[AdmittedItem], SpokeReject> {
+        if self.cited.is_none() {
+            self.cited = Some(lift(AdmittedItem::citable(self.mind).await)?);
+        }
+        Ok(self.cited.as_deref().unwrap_or_default())
+    }
+
+    /// The journaled access decision of one document, revalidated against its pinned bytes.
+    pub(super) fn access_record(
+        &self,
+        document: &DocumentPlan,
+    ) -> Result<Option<AccessRecord>, SpokeReject> {
+        let Some(checkpoint) = self.access.get(&document.document_id) else {
+            return Ok(None);
+        };
+        if checkpoint.version != document.version {
+            return Err(internal_reject(format!(
+                "the journaled access decision for {} is bound to version {}",
+                document.document_id, checkpoint.version
+            )));
+        }
+        let value: Value = serde_json::from_str(&checkpoint.output)
+            .map_err(|_| internal_reject("the journaled access decision is not JSON"))?;
+        if lift(jcs_sha256_hex(&value))? != checkpoint.digest {
+            return Err(internal_reject(
+                "the journaled access decision does not match its digest",
+            ));
+        }
+        match validate_access_output(&value, document.bytes.as_str()) {
+            SpokeResult::Ok(record) => Ok(Some(record)),
+            SpokeResult::Reject(_) => Err(internal_reject(format!(
+                "the journaled access decision for {} no longer resolves in the pinned bytes",
+                document.document_id
+            ))),
+        }
+    }
+
+    /// The stable call identity of one role leg.
+    pub(super) fn call_id(
+        &self,
+        leg: &str,
+        document_id: Option<&str>,
+        chunk_id: Option<&str>,
+        batch: Option<u32>,
+    ) -> Result<String, SpokeReject> {
+        let digest = lift(jcs_sha256_hex(&json!({
+            "space_id": self.space_id,
+            "requester": self.requester,
+            "run_id": self.run.run_id,
+            "leg": leg,
+            "document_id": document_id,
+            "chunk_id": chunk_id,
+            "batch": batch,
+        })))?;
+        Ok(format!("call_{}", &digest[..32]))
+    }
+
+    /// The next thing the run needs.
+    pub(super) async fn next(&mut self) -> Result<IngestStep, SpokeReject> {
+        if self.is_terminal() {
+            return Ok(IngestStep::Finished(self.status()?));
+        }
+        self.require_writable().await?;
+        if self.run.state == journal::STATE_DECLARED {
+            let (space, requester, run_id) = self.key_parts();
+            lift(
+                journal::begin(
+                    &self.authority.connection,
+                    RunKey {
+                        space_id: &space,
+                        requester: &requester,
+                        run_id: &run_id,
+                    },
+                )
+                .await,
+            )?;
+            self.run.state = journal::STATE_EXTRACTING.to_owned();
+        }
+        for index in 0..self.documents.len() {
+            if let Some(request) = self.document_step(index).await? {
+                return Ok(IngestStep::Needs(request));
+            }
+        }
+        self.judgment_step().await
+    }
+
+    /// Advance one document until it needs a role call or has no work left.
+    async fn document_step(&mut self, index: usize) -> Result<Option<RoleRequest>, SpokeReject> {
+        let access = self.access_record(&self.documents[index])?;
+        let Some(access) = access else {
+            return Ok(Some(self.access_request(&self.documents[index])?));
+        };
+        if access.access == AccessDecision::None {
+            self.nothing_to_infer(index).await?;
+            return Ok(None);
+        }
+        for chunk in 0..self.documents[index].chunks.len() {
+            if let Some(request) = self.chunk_step(index, chunk, &access).await? {
+                return Ok(Some(request));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Advance one chunk until it needs a role call or is accounted for.
+    async fn chunk_step(
+        &mut self,
+        document: usize,
+        index: usize,
+        access: &AccessRecord,
+    ) -> Result<Option<RoleRequest>, SpokeReject> {
+        let chunk = self.documents[document].chunks[index].clone();
+        if self.chunk_done(&chunk) {
+            return Ok(None);
+        }
+        if !self.checkpoint_exists(&chunk, false) {
+            let request = self.extractor_request(document, index, access).await?;
+            return Ok(Some(request));
+        }
+        let claims = self.stored_claims(document, index, access).await?;
+        if claims.is_empty() {
+            self.mark_rejected(&chunk, "the extractor yielded no claims for this chunk")
+                .await?;
+            return Ok(None);
+        }
+        if !self.checkpoint_exists(&chunk, true) {
+            let request = self
+                .reviewer_request(document, index, access, &claims)
+                .await?;
+            return Ok(Some(request));
+        }
+        self.settle_chunk(document, index, access, &claims).await?;
+        Ok(None)
+    }
+
+    /// The space's live freeze state: a frozen Mind accepts no journal write from this session.
+    pub(super) async fn require_writable(&self) -> Result<(), SpokeReject> {
+        lift(super::production::production_open(&self.authority, &self.space_id).await)
+    }
+
+    /// Whether one chunk has no work left: nothing to infer, or every claim settled and no
+    /// retryable settlement remains. A role that failed without a checkpoint is not done.
+    fn chunk_done(&self, chunk: &IngestChunk) -> bool {
+        if chunk.state == STATE_REJECTED {
+            return true;
+        }
+        if !self.checkpoint_exists(chunk, true) {
+            return false;
+        }
+        let retryable = self
+            .proposals
+            .iter()
+            .any(|proposal| proposal.chunk_id == chunk.chunk_id && proposal.retryable);
+        !retryable
+            && matches!(
+                chunk.state.as_str(),
+                STATE_COMMITTED | STATE_FAILED | STATE_PENDING
+            )
+    }
+
+    /// The access call one undecided document needs.
+    fn access_request(&self, document: &DocumentPlan) -> Result<RoleRequest, SpokeReject> {
+        let window = access_window(document.bytes.as_str());
+        let payload = access_payload(&self.perspective, self.note(), &window);
+        Ok(RoleRequest {
+            call_id: self.call_id("access", Some(&document.document_id), None, None)?,
+            document_id: Some(document.document_id.clone()),
+            role: IngestRole::Access,
+            system_prompt: ACCESS_PROMPT.to_owned(),
+            output_schema: access_schema().clone(),
+            payload,
+        })
+    }
+
+    /// The extractor call one chunk needs.
+    async fn extractor_request(
+        &mut self,
+        document: usize,
+        index: usize,
+        access: &AccessRecord,
+    ) -> Result<RoleRequest, SpokeReject> {
+        let call_id = {
+            let plan = &self.documents[document];
+            self.call_id(
+                "extractor",
+                Some(&plan.document_id),
+                Some(&plan.chunks[index].chunk_id),
+                None,
+            )?
+        };
+        let document_id = self.documents[document].document_id.clone();
+        let path = self.documents[document].path.clone();
+        let note = self.note().map(str::to_owned);
+        let cited = self.cited().await?.to_vec();
+        let payload = {
+            let plan = &self.documents[document];
+            let leg = self.leg(plan, &plan.chunks[index], access);
+            documents_payload(
+                &self.perspective,
+                note.as_deref(),
+                path.as_deref(),
+                &leg,
+                &cited,
+            )
+        };
+        Ok(RoleRequest {
+            call_id,
+            document_id: Some(document_id),
+            role: IngestRole::Extractor,
+            system_prompt: DOCUMENTS_PROMPT.to_owned(),
+            output_schema: claim_schema().clone(),
+            payload,
+        })
+    }
+
+    /// The documents reviewer call one chunk needs.
+    async fn reviewer_request(
+        &mut self,
+        document: usize,
+        index: usize,
+        access: &AccessRecord,
+        claims: &[ValidatedFactClaim],
+    ) -> Result<RoleRequest, SpokeReject> {
+        let call_id = {
+            let plan = &self.documents[document];
+            self.call_id(
+                "reviewer",
+                Some(&plan.document_id),
+                Some(&plan.chunks[index].chunk_id),
+                None,
+            )?
+        };
+        let document_id = self.documents[document].document_id.clone();
+        let path = self.documents[document].path.clone();
+        let note = self.note().map(str::to_owned);
+        let cited = self.cited().await?.to_vec();
+        let payload = {
+            let plan = &self.documents[document];
+            let leg = self.leg(plan, &plan.chunks[index], access);
+            documents_review_payload(
+                &self.perspective,
+                note.as_deref(),
+                path.as_deref(),
+                &leg,
+                &cited,
+                claims,
+            )
+        };
+        Ok(RoleRequest {
+            call_id,
+            document_id: Some(document_id),
+            role: IngestRole::Reviewer,
+            system_prompt: CLAIM_REVIEW_PROMPT.to_owned(),
+            output_schema: claim_review_schema().clone(),
+            payload,
+        })
+    }
+
+    /// The stored extractor reply, revalidated against the pinned chunk and every cited item.
+    pub(super) async fn stored_claims(
+        &mut self,
+        document: usize,
+        index: usize,
+        access: &AccessRecord,
+    ) -> Result<Vec<ValidatedFactClaim>, SpokeReject> {
+        let chunk = self.documents[document].chunks[index].clone();
+        let Some(checkpoint) = self.chunk_checkpoint(&chunk) else {
+            return Err(internal_reject("a chunk carries no checkpoint row"));
+        };
+        let Some(output) = checkpoint.extractor_output.clone() else {
+            return Err(internal_reject(
+                "the extractor checkpoint of a chunk is missing",
+            ));
+        };
+        let stored = self.documents[document].chunks[index]
+            .extractor_digest
+            .clone();
+        let value: Value = serde_json::from_str(&output)
+            .map_err(|_| internal_reject("the journaled extractor reply is not JSON"))?;
+        if stored.as_deref() != Some(lift(jcs_sha256_hex(&value))?.as_str()) {
+            return Err(internal_reject(
+                "the journaled extractor reply does not match its digest",
+            ));
+        }
+        let admitted = self.admitted_with_priors(&value).await?;
+        let leg = {
+            let plan = &self.documents[document];
+            self.leg(plan, &plan.chunks[index], access)
+        };
+        match validate_claim_output(&value, &leg, &admitted) {
+            SpokeResult::Ok(claims) => Ok(claims),
+            SpokeResult::Reject(_) => Err(internal_reject(
+                "the journaled extractor reply no longer resolves in the pinned chunk",
+            )),
+        }
+    }
+
+    /// The citable list plus every prior id the stored reply cites, each resolved by identity.
+    ///
+    /// The reply was validated against the then-current citable window when it was checkpointed;
+    /// a resume revalidates it against that window widened by the ids it actually cites, so a
+    /// later settlement never invalidates a durable reply while no unseen id can enter.
+    pub(super) async fn admitted_with_priors(
+        &mut self,
+        value: &Value,
+    ) -> Result<Vec<AdmittedItem>, SpokeReject> {
+        let mut admitted: Vec<AdmittedItem> = self.cited().await?.to_vec();
+        let priors: BTreeSet<String> = value
+            .get("claims")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|claim| claim.get("prior").and_then(Value::as_array))
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
+        for prior in priors {
+            if admitted.iter().any(|item| item.item_id() == prior) {
+                continue;
+            }
+            match AdmittedItem::settled(self.mind, &prior).await {
+                SpokeResult::Ok(Some(item)) => admitted.push(item),
+                SpokeResult::Ok(None) => {
+                    return Err(invalid_reject(format!(
+                    "the journaled extractor reply cites {prior}, which this Mind has not settled"
+                )))
+                }
+                SpokeResult::Reject(reject) => return Err(reject),
+            }
+        }
+        Ok(admitted)
+    }
+
+    /// The stored reviewer reply, revalidated against the exact claims it decided.
+    pub(super) fn stored_review(
+        &self,
+        chunk: &IngestChunk,
+        claims: &[ValidatedFactClaim],
+    ) -> Result<Vec<ReviewedFactClaim>, SpokeReject> {
+        let Some(checkpoint) = self.chunk_checkpoint(chunk) else {
+            return Err(internal_reject("a chunk carries no checkpoint row"));
+        };
+        let Some(output) = checkpoint.reviewer_output.as_deref() else {
+            return Err(internal_reject(
+                "the reviewer checkpoint of a chunk is missing",
+            ));
+        };
+        let value: Value = serde_json::from_str(output)
+            .map_err(|_| internal_reject("the journaled reviewer reply is not JSON"))?;
+        if chunk.reviewer_digest.as_deref() != Some(lift(jcs_sha256_hex(&value))?.as_str()) {
+            return Err(internal_reject(
+                "the journaled reviewer reply does not match its digest",
+            ));
+        }
+        match validate_claim_review(&value, claims) {
+            SpokeResult::Ok(reviewed) => Ok(reviewed),
+            SpokeResult::Reject(_) => Err(internal_reject(
+                "the journaled reviewer reply no longer decides the claims it settled",
+            )),
+        }
+    }
+
+    /// Replay detection: whether `call_id` is a journaled answer whose reply matches.
+    async fn replay(
+        &mut self,
+        call_id: &str,
+        reply: &RoleReply,
+    ) -> Result<Option<IngestStep>, SpokeReject> {
+        let RoleReply::Output(value) = reply else {
+            return Ok(None);
+        };
+        for document in 0..self.documents.len() {
+            let document_id = self.documents[document].document_id.clone();
+            if self.call_id("access", Some(&document_id), None, None)? == call_id {
+                if !self.access.contains_key(&document_id) {
+                    return Ok(None);
+                }
+                let digest = self.documents[document].digest.clone();
+                let bytes = Arc::clone(&self.documents[document].bytes);
+                let (space, requester, run_id) = self.key_parts();
+                lift(
+                    record_access(
+                        &self.authority.connection,
+                        RunKey {
+                            space_id: &space,
+                            requester: &requester,
+                            run_id: &run_id,
+                        },
+                        &document_id,
+                        &digest,
+                        bytes.as_str(),
+                        value,
+                    )
+                    .await,
+                )?;
+                return Ok(Some(self.next().await?));
+            }
+            for index in 0..self.documents[document].chunks.len() {
+                let chunk = self.documents[document].chunks[index].clone();
+                if self.call_id("extractor", Some(&document_id), Some(&chunk.chunk_id), None)?
+                    == call_id
+                {
+                    if !self.checkpoint_exists(&chunk, false) {
+                        return Ok(None);
+                    }
+                    let Some(stored) = chunk.extractor_digest.clone() else {
+                        return Ok(None);
+                    };
+                    return self.replayed(&stored, value).await;
+                }
+                if self.call_id("reviewer", Some(&document_id), Some(&chunk.chunk_id), None)?
+                    == call_id
+                {
+                    if !self.checkpoint_exists(&chunk, true) {
+                        return Ok(None);
+                    }
+                    let Some(stored) = chunk.reviewer_digest.clone() else {
+                        return Ok(None);
+                    };
+                    return self.replayed(&stored, value).await;
+                }
+            }
+        }
+        let count = self.batch_count().await?;
+        for ordinal in 0..count {
+            if self.call_id("synthesis", None, None, Some(ordinal))? == call_id {
+                let Some(row) = self
+                    .batches
+                    .get(&crate::ingest::production_judgment::synthesis_row(ordinal))
+                    .cloned()
+                else {
+                    return Ok(None);
+                };
+                return self.replayed(&row.output_digest, value).await;
+            }
+            if self.call_id("judgment-reviewer", None, None, Some(ordinal))? == call_id {
+                let Some(row) = self
+                    .batches
+                    .get(&crate::ingest::production_judgment::review_row(ordinal))
+                    .cloned()
+                else {
+                    return Ok(None);
+                };
+                return self.replayed(&row.output_digest, value).await;
+            }
+        }
+        Ok(None)
+    }
+
+    pub(super) async fn replayed(
+        &mut self,
+        stored: &str,
+        value: &Value,
+    ) -> Result<Option<IngestStep>, SpokeReject> {
+        if lift(jcs_sha256_hex(value))? != stored {
+            return Err(SpokeReject {
+                code: SpokeRejectCode::IdempotencyConflict,
+                message: "the call was answered with another reply".to_owned(),
+                details: None,
+            });
+        }
+        Ok(Some(self.next().await?))
+    }
+
+    /// Record one answered role call on the journal, after validation.
+    pub(super) async fn checkpoint(
+        &mut self,
+        request: &RoleRequest,
+        value: &Value,
+    ) -> Result<(), SpokeReject> {
+        let (space, requester, run_id) = self.key_parts();
+        let key = RunKey {
+            space_id: &space,
+            requester: &requester,
+            run_id: &run_id,
+        };
+        match request.role {
+            IngestRole::Access => {
+                let document = self.document_of(request)?;
+                let (document_id, digest, bytes) = {
+                    let plan = &self.documents[document];
+                    (
+                        plan.document_id.clone(),
+                        plan.digest.clone(),
+                        Arc::clone(&plan.bytes),
+                    )
+                };
+                lift(
+                    record_access(
+                        &self.authority.connection,
+                        key,
+                        &document_id,
+                        &digest,
+                        bytes.as_str(),
+                        value,
+                    )
+                    .await,
+                )?;
+                self.reload_access().await?;
+                let chunks = self.documents[document].chunks.clone();
+                for chunk in chunks {
+                    if chunk.state == STATE_FAILED && !self.checkpoint_exists(&chunk, false) {
+                        self.set_state(&chunk, journal::STATE_DECLARED, None)
+                            .await?;
+                    }
+                }
+                Ok(())
+            }
+            IngestRole::Reviewer if request.document_id.is_none() => {
+                self.checkpoint_judgment_review(request, value).await
+            }
+            IngestRole::Extractor => {
+                let (document, index) = self.chunk_of(request)?;
+                let access = match self.access_record(&self.documents[document])? {
+                    Some(access) => access,
+                    None => {
+                        return Err(internal_reject(
+                            "a chunk answer arrived before its document's receipt",
+                        ))
+                    }
+                };
+                let admitted = self.admitted_with_priors(value).await?;
+                {
+                    let plan = &self.documents[document];
+                    let leg = self.leg(plan, &plan.chunks[index], &access);
+                    lift(validate_claim_output(value, &leg, &admitted))?;
+                }
+                let output = serde_json::to_string(value)
+                    .map_err(|_| internal_reject("the extractor reply is not representable"))?;
+                let digest = lift(jcs_sha256_hex(value))?;
+                let chunk_id = self.documents[document].chunks[index].chunk_id.clone();
+                lift(
+                    journal::checkpoint_extractor(
+                        &self.authority.connection,
+                        key,
+                        &chunk_id,
+                        &output,
+                        &digest,
+                    )
+                    .await,
+                )?;
+                self.reload_checkpoints().await?;
+                self.reload_chunks().await
+            }
+            IngestRole::Reviewer => {
+                let (document, index) = self.chunk_of(request)?;
+                let access = match self.access_record(&self.documents[document])? {
+                    Some(access) => access,
+                    None => {
+                        return Err(internal_reject(
+                            "a chunk answer arrived before its document's receipt",
+                        ))
+                    }
+                };
+                let claims = self.stored_claims(document, index, &access).await?;
+                lift(validate_claim_review(value, &claims))?;
+                let output = serde_json::to_string(value)
+                    .map_err(|_| internal_reject("the reviewer reply is not representable"))?;
+                let digest = lift(jcs_sha256_hex(value))?;
+                let chunk_id = self.documents[document].chunks[index].chunk_id.clone();
+                lift(
+                    journal::checkpoint_reviewer(
+                        &self.authority.connection,
+                        key,
+                        &chunk_id,
+                        &output,
+                        &digest,
+                    )
+                    .await,
+                )?;
+                self.reload_checkpoints().await?;
+                self.reload_chunks().await
+            }
+            IngestRole::Synthesis => self.checkpoint_synthesis(request, value).await,
+        }
+    }
+
+    /// Mark the work one failed reply left undone as uncertain, without a checkpoint.
+    pub(super) async fn failed(
+        &mut self,
+        request: &RoleRequest,
+        detail: &str,
+    ) -> Result<(), SpokeReject> {
+        let reason = format!("the {} role failed: {detail}", request.role.as_str());
+        let affected = self.chunk_of_opt(request).or_else(|| match request.role {
+            IngestRole::Access => self.document_of_opt(request).map(|document| (document, 0)),
+            _ => None,
+        });
+        if let Some((document, index)) = affected {
+            let chunk = self.documents[document].chunks[index].clone();
+            self.mark_failed(&chunk, &reason).await?;
+        }
+        Ok(())
+    }
+
+    /// The document a request names, when the plan holds it.
+    pub(super) fn document_of_opt(&self, request: &RoleRequest) -> Option<usize> {
+        let document_id = request.document_id.as_deref()?;
+        self.documents
+            .iter()
+            .position(|document| document.document_id == document_id)
+    }
+
+    pub(super) fn document_of(&self, request: &RoleRequest) -> Result<usize, SpokeReject> {
+        self.document_of_opt(request)
+            .ok_or_else(|| missing("document"))
+    }
+
+    /// The document and chunk a request names, when the plan holds it.
+    pub(super) fn chunk_of_opt(&self, request: &RoleRequest) -> Option<(usize, usize)> {
+        let document = self.document_of_opt(request)?;
+        let plan = &self.documents[document];
+        let leg = match request.role {
+            IngestRole::Extractor => "extractor",
+            IngestRole::Reviewer => "reviewer",
+            _ => return None,
+        };
+        plan.chunks.iter().enumerate().find_map(|(index, chunk)| {
+            match self.call_id(leg, Some(&plan.document_id), Some(&chunk.chunk_id), None) {
+                Ok(call) if call == request.call_id => Some((document, index)),
+                _ => None,
+            }
+        })
+    }
+
+    pub(super) fn chunk_of(&self, request: &RoleRequest) -> Result<(usize, usize), SpokeReject> {
+        self.chunk_of_opt(request).ok_or_else(|| missing("chunk"))
+    }
+
+    pub(super) async fn reload_access(&mut self) -> Result<(), SpokeReject> {
+        let (space, requester, run_id) = self.key_parts();
+        let access = lift(
+            access_checkpoints(
+                &self.authority.connection,
+                RunKey {
+                    space_id: &space,
+                    requester: &requester,
+                    run_id: &run_id,
+                },
+            )
+            .await,
+        )?;
+        self.access = access
+            .into_iter()
+            .map(|checkpoint| (checkpoint.document_id.clone(), checkpoint))
+            .collect();
+        Ok(())
+    }
+
+    pub(super) async fn reload_checkpoints(&mut self) -> Result<(), SpokeReject> {
+        let (space, requester, run_id) = self.key_parts();
+        let checkpoints = lift(
+            checkpoints(
+                &self.authority.connection,
+                RunKey {
+                    space_id: &space,
+                    requester: &requester,
+                    run_id: &run_id,
+                },
+            )
+            .await,
+        )?;
+        self.checkpoints = checkpoints
+            .into_iter()
+            .map(|checkpoint| (checkpoint.chunk_id.clone(), checkpoint))
+            .collect();
+        Ok(())
+    }
+
+    pub(super) async fn reload_chunks(&mut self) -> Result<(), SpokeReject> {
+        let (space, requester, run_id) = self.key_parts();
+        let run =
+            match journal::status(&self.authority.connection, &space, &requester, &run_id).await {
+                SpokeResult::Ok(Some(run)) => run,
+                SpokeResult::Ok(None) => {
+                    return Err(internal_reject("the run left the journal"));
+                }
+                SpokeResult::Reject(reject) => return Err(reject),
+            };
+        self.run.chunks = run.chunks.clone();
+        self.run.state = run.state;
+        for document in &mut self.documents {
+            for chunk in &mut document.chunks {
+                if let Some(stored) = run
+                    .chunks
+                    .iter()
+                    .find(|stored| stored.chunk_id == chunk.chunk_id)
+                {
+                    chunk.state = stored.state.clone();
+                    chunk.reason = stored.reason.clone();
+                    chunk.extractor_digest = stored.extractor_digest.clone();
+                    chunk.reviewer_digest = stored.reviewer_digest.clone();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) async fn reload_proposals(&mut self) -> Result<(), SpokeReject> {
+        let (space, requester, run_id) = self.key_parts();
+        self.proposals = lift(
+            journal::proposals(
+                &self.authority.connection,
+                RunKey {
+                    space_id: &space,
+                    requester: &requester,
+                    run_id: &run_id,
+                },
+            )
+            .await,
+        )?;
+        Ok(())
+    }
+
+    /// Mark every chunk of a receipt-less document as nothing to infer.
+    async fn nothing_to_infer(&mut self, document: usize) -> Result<(), SpokeReject> {
+        let chunks: Vec<IngestChunk> = self.documents[document].chunks.clone();
+        for chunk in &chunks {
+            if chunk.state == STATE_REJECTED {
+                continue;
+            }
+            self.mark_rejected(
+                chunk,
+                "the document carries no receipt for this perspective",
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn mark_rejected(
+        &mut self,
+        chunk: &IngestChunk,
+        reason: &str,
+    ) -> Result<(), SpokeReject> {
+        self.set_state(chunk, STATE_REJECTED, Some(reason)).await
+    }
+
+    pub(super) async fn mark_failed(
+        &mut self,
+        chunk: &IngestChunk,
+        reason: &str,
+    ) -> Result<(), SpokeReject> {
+        self.set_state(chunk, STATE_FAILED, Some(reason)).await
+    }
+
+    async fn set_state(
+        &mut self,
+        chunk: &IngestChunk,
+        state: &str,
+        reason: Option<&str>,
+    ) -> Result<(), SpokeReject> {
+        let (space, requester, run_id) = self.key_parts();
+        lift(
+            set_chunk_state(
+                &self.authority.connection,
+                RunKey {
+                    space_id: &space,
+                    requester: &requester,
+                    run_id: &run_id,
+                },
+                &chunk.chunk_id,
+                state,
+                reason,
+            )
+            .await,
+        )?;
+        self.reload_chunks().await
+    }
+
+    /// Settle every reviewed claim of one chunk one at a time, recording each proposal.
+    async fn settle_chunk(
+        &mut self,
+        document: usize,
+        index: usize,
+        access: &AccessRecord,
+        claims: &[ValidatedFactClaim],
+    ) -> Result<(), SpokeReject> {
+        let chunk = self.documents[document].chunks[index].clone();
+        let reviewed = self.stored_review(&chunk, claims)?;
+        if self.chunk_checkpoint(&chunk).is_none() {
+            return Err(internal_reject(
+                "a reviewed chunk carries no checkpoint row",
+            ));
+        }
+        let (Some(extractor_digest), Some(reviewer_digest)) = (
+            chunk.extractor_digest.clone(),
+            chunk.reviewer_digest.clone(),
+        ) else {
+            return Err(internal_reject("a reviewed chunk carries no role digest"));
+        };
+        let (space, requester, run_id) = self.key_parts();
+        let bytes = Arc::clone(&self.documents[document].bytes);
+        let digest = self.documents[document].digest.clone();
+        let document_id = self.documents[document].document_id.clone();
+        let subject = self.run.manifest.subject_id.clone();
+        let leg = DocumentLeg {
+            document: PinnedDocument {
+                document_id: &document_id,
+                version: chunk.version,
+                digest: &digest,
+                bytes: bytes.as_str(),
+            },
+            chunk: &chunk,
+            access,
+        };
+        let mut settled_any = false;
+        let mut failed = false;
+        let mut retryable = false;
+        for claim in &reviewed {
+            let proposal_id = match crate::ingest::perspective::claim_proposal_id(
+                RunKey {
+                    space_id: &space,
+                    requester: &requester,
+                    run_id: &run_id,
+                },
+                &chunk,
+                claim.claim().index(),
+            ) {
+                Ok(id) => id,
+                Err(reject) => return Err(reject),
+            };
+            if let Some(existing) = self
+                .proposals
+                .iter()
+                .find(|proposal| proposal.proposal_id == proposal_id)
+            {
+                if !existing.retryable {
+                    match existing.outcome.as_str() {
+                        STATE_COMMITTED => settled_any = true,
+                        STATE_FAILED => failed = true,
+                        _ => {}
+                    }
+                    continue;
+                }
+            }
+            let (outcome, detail, is_retryable, record_ids) =
+                if claim.action() == crate::ingest::methodology::ReviewAction::Reject {
+                    (
+                        "rejected".to_owned(),
+                        Some(claim.reason().to_owned()),
+                        false,
+                        Vec::new(),
+                    )
+                } else {
+                    match settle_claims(
+                        self.mind,
+                        RunKey {
+                            space_id: &space,
+                            requester: &requester,
+                            run_id: &run_id,
+                        },
+                        &subject,
+                        &leg,
+                        std::slice::from_ref(claim),
+                    )
+                    .await
+                    {
+                        SpokeResult::Ok(settled) => (
+                            STATE_COMMITTED.to_owned(),
+                            None,
+                            false,
+                            settled
+                                .first()
+                                .map(|item| item.record_ids.clone())
+                                .unwrap_or_default(),
+                        ),
+                        SpokeResult::Reject(reject)
+                            if reject.code == SpokeRejectCode::OutcomeUncertain =>
+                        {
+                            (
+                                STATE_PENDING.to_owned(),
+                                Some(reject.message),
+                                true,
+                                Vec::new(),
+                            )
+                        }
+                        SpokeResult::Reject(reject) => (
+                            STATE_FAILED.to_owned(),
+                            Some(reject.message),
+                            false,
+                            Vec::new(),
+                        ),
+                    }
+                };
+            let Some(fact) = claim.claim().facts().first() else {
+                return Err(internal_reject("a reviewed claim carries no fact"));
+            };
+            let row = ProposalRow {
+                proposal_id,
+                chunk_id: chunk.chunk_id.clone(),
+                claim_index: claim.claim().index(),
+                kind: claim.kind().to_owned(),
+                text: claim.text().to_owned(),
+                anchor: json!({
+                    "document_id": fact.document_id,
+                    "version": fact.version,
+                    "chunk_id": chunk.chunk_id,
+                    "byte_start": fact.byte_start,
+                    "byte_end": fact.byte_end,
+                    "digest": fact.digest,
+                }),
+                extractor_digest: extractor_digest.clone(),
+                reviewer_digest: Some(reviewer_digest.clone()),
+                action: Some(match claim.action() {
+                    crate::ingest::methodology::ReviewAction::Accept => "accept".to_owned(),
+                    crate::ingest::methodology::ReviewAction::Reject => "reject".to_owned(),
+                    crate::ingest::methodology::ReviewAction::Revise => "revise".to_owned(),
+                }),
+                reviewer_reason: Some(claim.reason().to_owned()),
+                outcome: outcome.clone(),
+                detail,
+                retryable: is_retryable,
+                candidate_id: None,
+                capture_receipt_id: None,
+                review_receipt_id: None,
+                record_ids,
+                decision: None,
+            };
+            lift(
+                record_proposal(
+                    &self.authority.connection,
+                    RunKey {
+                        space_id: &space,
+                        requester: &requester,
+                        run_id: &run_id,
+                    },
+                    &row,
+                )
+                .await,
+            )?;
+            match outcome.as_str() {
+                STATE_COMMITTED => settled_any = true,
+                STATE_FAILED => failed = true,
+                STATE_PENDING => retryable = true,
+                _ => {}
+            }
+        }
+        self.reload_proposals().await?;
+        let state = if retryable {
+            STATE_PENDING
+        } else if failed {
+            STATE_FAILED
+        } else if settled_any {
+            STATE_COMMITTED
+        } else {
+            STATE_REJECTED
+        };
+        let reason = if retryable {
+            "a settlement of this chunk is uncertain and is retried"
+        } else if failed {
+            "a settlement of this chunk failed"
+        } else {
+            "the reviewed claims of this chunk settled"
+        };
+        self.set_state(&chunk, state, Some(reason)).await?;
+        if retryable {
+            return Err(SpokeReject {
+                code: SpokeRejectCode::OutcomeUncertain,
+                message: format!(
+                    "the settlement of chunk {} is uncertain; the next step retries it",
+                    chunk.chunk_id
+                ),
+                details: None,
+            });
+        }
+        Ok(())
+    }
+}

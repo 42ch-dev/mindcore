@@ -97,6 +97,9 @@ fn perspective_chunks() -> Vec<IngestChunk> {
         .collect()
 }
 
+#[path = "ingest_journal/settled_facts.rs"]
+mod settled_facts;
+
 fn ok<T>(result: SpokeResult<T>) -> T {
     match result {
         SpokeResult::Ok(value) => value,

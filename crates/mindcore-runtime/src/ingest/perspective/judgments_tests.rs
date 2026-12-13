@@ -108,12 +108,17 @@ fn current(annotation: &Value, id: &str, target: &str, facts: &[&JudgmentItem]) 
         .iter()
         .flat_map(|item| item.item().fact_texts().iter().cloned())
         .collect();
+    let evidence = facts
+        .iter()
+        .map(|item| item.item().item_id().to_owned())
+        .collect();
     CurrentJudgment::new(
         id,
         target,
         judgment["text"].as_str().expect("a statement"),
         judgment["date"].as_str().expect("a date"),
         fact_texts,
+        evidence,
     )
 }
 
@@ -611,21 +616,20 @@ async fn n8_a_repeated_statement_appends_nothing() {
         SpokeResult::Reject(reject) => panic!("the current judgments read: {reject:?}"),
     };
 
-    // The same statement, supported only by earlier runs' items, appends nothing.
-    let early_pins = owned_pins(&annotation, &root, &["D1", "D3"]);
-    let early_pin_slice = pin_slice(&early_pins);
+    // The same statement, supported only by the current judgment's visible evidence and nothing
+    // settled in this batch, appends nothing.
     let repeat_batch = JudgmentBatch {
-        settled_in_run: &run_items,
+        settled_in_run: &[],
         admitted: &admitted,
         current: &current,
-        pins: &early_pin_slice,
+        pins: &pins,
     };
     let repeat_reply = judgment_reply(
         target,
         cy_c2["text"].as_str().expect("a statement"),
         "11 月 21 日",
         None,
-        &["cy-m1", "cy-m2"],
+        &["cy-k3", "cy-k4"],
     );
     let repeated = match validate_judgment_output(&repeat_reply, &repeat_batch) {
         SpokeResult::Ok(judgments) => judgments,
@@ -750,6 +754,7 @@ async fn duplicate_targets_and_the_batch_bounds_refuse() {
                 &format!("target_{index}"),
                 "one",
                 "10 月 25 日",
+                Vec::new(),
                 Vec::new(),
             )
         })
@@ -967,21 +972,35 @@ fn the_judgments_payloads_render_the_batch_the_dates_and_the_current_history() {
     assert_eq!(payload["leg"], "judgments");
     assert_eq!(payload["batch_items"][0]["id"], "xt-k3");
     assert_eq!(
-        payload["batch_items"][0]["document_date"],
+        payload["batch_items"][0]["facts"][0]["document_id"],
+        "spec.d3"
+    );
+    assert_eq!(payload["batch_items"][0]["facts"][0]["version"], 1);
+    assert_eq!(
+        payload["batch_items"][0]["facts"][0]["document_date"],
         json!(span_of(&annotation, "D3", "D3.t").2)
     );
     assert_eq!(
-        payload["batch_items"][0]["facts"],
-        json!([
-            span_of(&annotation, "D3", "D3.5").2,
-            span_of(&annotation, "D3", "D3.6").2
-        ])
+        payload["batch_items"][0]["facts"][0]["text"],
+        json!(span_of(&annotation, "D3", "D3.5").2)
+    );
+    assert_eq!(
+        payload["batch_items"][0]["facts"][1]["text"],
+        json!(span_of(&annotation, "D3", "D3.6").2)
+    );
+    assert_eq!(
+        payload["batch_items"][0]["facts"][1]["document_date"],
+        json!(span_of(&annotation, "D3", "D3.t").2)
     );
     assert_eq!(payload["current_judgments"][0]["id"], "xt-c1");
     assert_eq!(payload["current_judgments"][0]["target"], "freeze_window");
     assert_eq!(
         payload["current_judgments"][0]["statement"],
         judgment_of(&annotation, "xt-c1")["text"]
+    );
+    assert_eq!(
+        payload["current_judgments"][0]["evidence"],
+        json!(["xt-k3", "xt-m4"])
     );
 
     let xt_c1 = judgment_of(&annotation, "xt-c1");
@@ -1629,7 +1648,7 @@ fn a_judgment_date_must_be_written_where_its_evidence_is() {
         &["cy-m1"],
     );
     let batch = JudgmentBatch {
-        settled_in_run: &[],
+        settled_in_run: std::slice::from_ref(&cy_m1),
         admitted: std::slice::from_ref(&cy_m1),
         current: &[],
         pins: &pins,
@@ -1648,7 +1667,7 @@ fn a_judgment_date_must_be_written_where_its_evidence_is() {
     // A prefix of a longer number in the cited evidence is not a date.
     let prefix = judgment_reply("freeze_window", "一条判断。", "10 月 2", None, &["xt-k3"]);
     let batch = JudgmentBatch {
-        settled_in_run: &[],
+        settled_in_run: std::slice::from_ref(&xt_k3),
         admitted: std::slice::from_ref(&xt_k3),
         current: &[],
         pins: &pins,
@@ -1679,19 +1698,20 @@ async fn a_changed_judgment_dates_from_a_prior_runs_document() {
         .find(|(id, _, _)| id == "spec.d10")
         .map(|(_, _, digest)| digest.clone())
         .expect("the prior document's pin");
-    let cy_c1 = judgment_of(&annotation, "cy-c1");
+    let current = current(&annotation, "cy-c1", "north_slope_mice", &[&cy_k4]);
+    let cy_c2 = judgment_of(&annotation, "cy-c2");
     let reply = judgment_reply(
         "north_slope_mice",
-        cy_c1["text"].as_str().expect("a statement"),
+        cy_c2["text"].as_str().expect("a statement"),
         "11 月 21 日",
-        None,
+        Some(current.id()),
         &["xt-k3", "cy-k4"],
     );
     let admitted = [xt_k3, xt_m4, cy_k4];
     let batch = JudgmentBatch {
         settled_in_run: &run_items,
         admitted: &admitted,
-        current: &[],
+        current: std::slice::from_ref(&current),
         pins: &pins,
     };
     let judgments = match validate_judgment_output(&reply, &batch) {
@@ -1722,6 +1742,13 @@ async fn a_changed_judgment_dates_from_a_prior_runs_document() {
         .into_iter()
         .next()
         .expect("one record");
+    let evidence: Vec<&str> = record["basis"]["evidence"]
+        .as_array()
+        .expect("evidence")
+        .iter()
+        .map(|reference| reference["id"].as_str().expect("an id"))
+        .collect();
+    assert_eq!(evidence, ["xt-k3", "cy-k4"]);
     let pointer = &record["extensions"]["mindcore"]["as_of_span"];
     assert_eq!(pointer["document_id"], json!("spec.d10"));
     assert_eq!(pointer["version"], json!(1));
@@ -1766,6 +1793,7 @@ fn the_judgment_payloads_refuse_an_over_bound_batch() {
                 "one",
                 "10 月 25 日",
                 Vec::new(),
+                Vec::new(),
             )
         })
         .collect();
@@ -1782,6 +1810,7 @@ fn the_judgment_payloads_refuse_an_over_bound_batch() {
         "target_extra",
         "one",
         "10 月 25 日",
+        Vec::new(),
         Vec::new(),
     ));
     let batch = JudgmentBatch {
@@ -1952,4 +1981,285 @@ fn an_empty_synthesis_has_an_empty_review_and_payload() {
         reject.message
     );
     drop(root);
+}
+
+#[test]
+fn an_unapproved_prior_id_is_refused() {
+    let (root, annotation) = fixture();
+    let cy_m1 = judgment_item(&annotation, &root, "cy-m1", "A");
+    let cy_k4 = judgment_item(&annotation, &root, "cy-k4", "A");
+    let owned = owned_pins(&annotation, &root, &["D1", "D10"]);
+    let pins = pin_slice(&owned);
+    let current = current(&annotation, "cy-c1", "north_slope_mice", &[&cy_k4]);
+    let cy_c2 = judgment_of(&annotation, "cy-c2");
+    let reply = judgment_reply(
+        "north_slope_mice",
+        cy_c2["text"].as_str().expect("a statement"),
+        "11 月 21 日",
+        Some(current.id()),
+        &["cy-m1"],
+    );
+    let batch = JudgmentBatch {
+        settled_in_run: &[],
+        admitted: std::slice::from_ref(&cy_m1),
+        current: std::slice::from_ref(&current),
+        pins: &pins,
+    };
+    let reject = match validate_judgment_output(&reply, &batch) {
+        SpokeResult::Reject(reject) => reject,
+        SpokeResult::Ok(_) => panic!("an unapproved prior id is refused"),
+    };
+    assert!(
+        reject
+            .message
+            .contains("not a batch item or a current judgment's citation"),
+        "{}",
+        reject.message
+    );
+}
+
+#[test]
+fn mixed_document_facts_carry_their_own_dates() {
+    let (root, annotation) = fixture();
+    let d3 = document_bytes(&root, &annotation, "D3");
+    let d4 = document_bytes(&root, &annotation, "D4");
+    let d3_digest = blake3::hash(d3.as_bytes()).to_hex().to_string();
+    let d4_digest = blake3::hash(d4.as_bytes()).to_hex().to_string();
+    let (d3_start, d3_end, d3_text) = span_of(&annotation, "D3", "D3.5");
+    let (d4_start, d4_end, d4_text) = span_of(&annotation, "D4", "D4.2");
+    let facts = [
+        EvidenceRef {
+            document_id: "spec.d3".to_owned(),
+            version: 1,
+            byte_start: d3_start,
+            byte_end: d3_end,
+            digest: d3_digest.clone(),
+        },
+        EvidenceRef {
+            document_id: "spec.d4".to_owned(),
+            version: 1,
+            byte_start: d4_start,
+            byte_end: d4_end,
+            digest: d4_digest.clone(),
+        },
+    ];
+    let d3_date = fixture_access(&annotation, &d3, "D3", "B")
+        .date
+        .expect("the D3 receipt date");
+    let d4_date = fixture_access(&annotation, &d4, "D4", "B")
+        .date
+        .expect("the D4 receipt date");
+    let dates = vec![
+        JudgmentDate::new("spec.d3", 1, d3_date.clone()),
+        JudgmentDate::new("spec.d4", 1, d4_date.clone()),
+    ];
+    let pins = [
+        PinnedDocument {
+            document_id: "spec.d3",
+            version: 1,
+            digest: &d3_digest,
+            bytes: &d3,
+        },
+        PinnedDocument {
+            document_id: "spec.d4",
+            version: 1,
+            digest: &d4_digest,
+            bytes: &d4,
+        },
+    ];
+    let admitted = match AdmittedItem::admit(
+        "mixed",
+        ItemFamily::Memory,
+        "一条记录",
+        "10 月 25 日",
+        &facts,
+        &pins,
+    ) {
+        SpokeResult::Ok(item) => item,
+        SpokeResult::Reject(reject) => panic!("the mixed item admits: {reject:?}"),
+    };
+    let item = match JudgmentItem::new(admitted, dates, &pins) {
+        SpokeResult::Ok(item) => item,
+        SpokeResult::Reject(reject) => panic!("the mixed item builds: {reject:?}"),
+    };
+    let batch = JudgmentBatch {
+        settled_in_run: std::slice::from_ref(&item),
+        admitted: std::slice::from_ref(&item),
+        current: &[],
+        pins: &pins,
+    };
+    let payload: Value = serde_json::from_str(&payload_text(synthesis_payload(
+        &perspective_of(&annotation, "B"),
+        None,
+        &batch,
+    )))
+    .expect("the payload is JSON");
+    let facts = &payload["batch_items"][0]["facts"];
+    assert_eq!(facts[0]["document_id"], "spec.d3");
+    assert_eq!(facts[0]["version"], 1);
+    assert_eq!(facts[0]["document_date"], json!(d3_date.text));
+    assert_eq!(facts[0]["text"], json!(d3_text));
+    assert_eq!(facts[1]["document_id"], "spec.d4");
+    assert_eq!(facts[1]["version"], 1);
+    assert_eq!(facts[1]["document_date"], json!(d4_date.text));
+    assert_eq!(facts[1]["text"], json!(d4_text));
+}
+
+/// One carrier whose cognition records are exactly `records`, keeping the real entry fields.
+fn carrier_with_records(mind: &Mind, records: Vec<Value>) -> KnowledgeEntry {
+    let mut value = serde_json::to_value(carrier(mind)).expect("the carrier prints");
+    value["modules"]["cognition"]["records"] = json!(records);
+    serde_json::from_value(value).expect("the carrier parses")
+}
+
+/// A marked perspective judgment with missing projection data refuses, writes nothing and
+/// leaves the history intact.
+fn assert_malformed_projection(carrier: &KnowledgeEntry, admitted: &[JudgmentItem], what: &str) {
+    let records = carrier_records(carrier);
+    let reject = match current_judgments(carrier, admitted) {
+        SpokeResult::Reject(reject) => reject,
+        SpokeResult::Ok(_) => panic!("a marked judgment with {what} fails closed"),
+    };
+    assert_eq!(
+        reject.code,
+        SpokeRejectCode::InternalError,
+        "{what}: {}",
+        reject.message
+    );
+    assert!(
+        reject.message.contains("perspective judgment"),
+        "{what}: {}",
+        reject.message
+    );
+    assert_eq!(
+        carrier_records(carrier),
+        records,
+        "{what}: the projection writes nothing and keeps the history"
+    );
+}
+
+#[tokio::test]
+async fn a_marked_judgment_without_mindcore_metadata_fails_closed() {
+    let (_dir, _store, mind, _annotation, _root, xt_k3, xt_m4, _owned, _current_id) =
+        b_view_current("run_anchor_metadata").await;
+    let items = [xt_k3, xt_m4];
+    let valid = carrier_records(&carrier(&mind))
+        .into_iter()
+        .next()
+        .expect("one settled record");
+    let mut malformed = valid;
+    malformed["extensions"] = json!({});
+    let carrier = carrier_with_records(&mind, vec![malformed]);
+    assert_malformed_projection(&carrier, &items, "no mindcore metadata");
+}
+
+#[tokio::test]
+async fn a_marked_judgment_without_statement_or_as_of_fails_closed() {
+    let (_dir, _store, mind, _annotation, _root, xt_k3, xt_m4, _owned, _current_id) =
+        b_view_current("run_anchor_statement").await;
+    let items = [xt_k3, xt_m4];
+    let valid = carrier_records(&carrier(&mind))
+        .into_iter()
+        .next()
+        .expect("one settled record");
+    for field in ["statement", "as_of"] {
+        let mut malformed = valid.clone();
+        malformed["extensions"]["mindcore"]
+            .as_object_mut()
+            .expect("mindcore metadata")
+            .remove(field);
+        let carrier = carrier_with_records(&mind, vec![malformed]);
+        assert_malformed_projection(&carrier, &items, field);
+    }
+}
+
+#[tokio::test]
+async fn a_marked_judgment_without_a_target_fails_closed() {
+    let (_dir, _store, mind, _annotation, _root, xt_k3, xt_m4, _owned, _current_id) =
+        b_view_current("run_anchor_target").await;
+    let items = [xt_k3, xt_m4];
+    let valid = carrier_records(&carrier(&mind))
+        .into_iter()
+        .next()
+        .expect("one settled record");
+    let mut malformed = valid;
+    malformed["target"]
+        .as_object_mut()
+        .expect("a target")
+        .remove("target_id");
+    let carrier = carrier_with_records(&mind, vec![malformed]);
+    assert_malformed_projection(&carrier, &items, "no target");
+}
+
+#[tokio::test]
+async fn a_marked_judgment_without_a_record_id_fails_closed() {
+    let (_dir, _store, mind, _annotation, _root, xt_k3, xt_m4, _owned, _current_id) =
+        b_view_current("run_anchor_id").await;
+    let items = [xt_k3, xt_m4];
+    let valid = carrier_records(&carrier(&mind))
+        .into_iter()
+        .next()
+        .expect("one settled record");
+    let mut malformed = valid;
+    malformed
+        .as_object_mut()
+        .expect("a record")
+        .remove("record_id");
+    let carrier = carrier_with_records(&mind, vec![malformed]);
+    assert_malformed_projection(&carrier, &items, "no record id");
+}
+
+#[tokio::test]
+async fn an_unmarked_belief_with_partial_mindcore_metadata_is_skipped() {
+    let (_dir, _store, mind, _annotation, _root, xt_k3, xt_m4, _owned, _current_id) =
+        b_view_current("run_anchor_historical").await;
+    let items = [xt_k3, xt_m4];
+    let valid = carrier_records(&carrier(&mind))
+        .into_iter()
+        .next()
+        .expect("one settled record");
+    let mut historical = valid.clone();
+    historical["record_id"] = json!("hist_1");
+    historical["q"]["method"] = json!("belief_attribution");
+    historical["extensions"] = json!({ "mindcore": {
+        "note": "older provenance",
+        "supersedes": valid["record_id"],
+    } });
+    let carrier = carrier_with_records(&mind, vec![valid.clone(), historical]);
+    let current = match current_judgments(&carrier, &items) {
+        SpokeResult::Ok(current) => current,
+        SpokeResult::Reject(reject) => {
+            panic!("an unmarked belief is skipped, not refused: {reject:?}")
+        }
+    };
+    assert_eq!(current.len(), 1);
+    assert_eq!(
+        current[0].id(),
+        valid["record_id"].as_str().expect("a record id")
+    );
+}
+
+#[tokio::test]
+async fn an_unmarked_belief_without_extensions_is_skipped() {
+    let (_dir, _store, mind, _annotation, _root, xt_k3, xt_m4, _owned, _current_id) =
+        b_view_current("run_anchor_plain").await;
+    let items = [xt_k3, xt_m4];
+    let valid = carrier_records(&carrier(&mind))
+        .into_iter()
+        .next()
+        .expect("one settled record");
+    let mut historical = valid.clone();
+    historical["record_id"] = json!("hist_2");
+    historical["q"]["method"] = json!("belief_attribution");
+    historical["extensions"] = json!({});
+    let carrier = carrier_with_records(&mind, vec![valid.clone(), historical]);
+    let current = match current_judgments(&carrier, &items) {
+        SpokeResult::Ok(current) => current,
+        SpokeResult::Reject(reject) => panic!("an unmarked belief is skipped: {reject:?}"),
+    };
+    assert_eq!(current.len(), 1);
+    assert_eq!(
+        current[0].id(),
+        valid["record_id"].as_str().expect("a record id")
+    );
 }
