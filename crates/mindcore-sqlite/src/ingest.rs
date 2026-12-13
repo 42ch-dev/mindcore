@@ -433,14 +433,16 @@ type RunSummaryRow = (String, String, String, i64, i64);
 /// This requester's runs on one Mind, at most [`RUN_LIST_LIMIT`].
 ///
 /// The listing is scoped to the Mind and the requester: another requester's run, even under the
-/// same run id, never appears. Unfinished runs come before the finished ones, so the one run a
-/// mixed v1/v2 Mind must resume stays listed even when newer v1 runs outnumber the bound; within
-/// each group the newest run comes first. A document counts as settled when each of its chunks
-/// reached `committed` or `rejected` and no proposal of those chunks is retryable.
+/// same run id, never appears. The unfinished run whose own manifest names `methodology_version`
+/// comes first, so the one run a mixed v1/v2 Mind must resume stays listed even when newer runs of
+/// either state outnumber the bound; every other run follows newest first. A document counts as
+/// settled when each of its chunks reached `committed` or `rejected` and no proposal of those
+/// chunks is retryable.
 pub async fn runs(
     connection: &ConnectionHandle,
     space_id: &str,
     requester: &str,
+    methodology_version: &str,
 ) -> SpokeResult<Vec<RunSummary>> {
     let mut lease = match connection.acquire().await {
         Ok(lease) => lease,
@@ -465,7 +467,11 @@ pub async fn runs(
                          THEN 0 ELSE 1 END) = 0)) \
          FROM ingest_runs r \
          WHERE r.space_id = ? AND r.requester = ? \
-         ORDER BY CASE WHEN r.state IN (?, ?, ?) THEN 1 ELSE 0 END, \
+         ORDER BY CASE \
+                    WHEN r.state NOT IN (?, ?, ?) \
+                      AND json_extract(r.manifest_json, '$.methodology_version') = ? THEN 0 \
+                    ELSE 1 \
+                  END, \
                   r.created_at DESC, r.run_id DESC \
          LIMIT ?",
     )
@@ -476,6 +482,7 @@ pub async fn runs(
     .bind(STATE_COMPLETED)
     .bind(STATE_FAILED)
     .bind(STATE_PARTIAL)
+    .bind(methodology_version)
     .bind(RUN_LIST_LIMIT)
     .fetch_all(&mut *lease)
     .await;

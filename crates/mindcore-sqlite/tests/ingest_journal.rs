@@ -552,7 +552,7 @@ async fn a_run_listing_is_bounded_ordered_and_answers_only_its_requesters() {
     )
     .await);
 
-    let listed = ok(ingest::runs(&connection, SPACE, REQUESTER).await);
+    let listed = ok(ingest::runs(&connection, SPACE, REQUESTER, "mindcore-source-memory-v1").await);
     assert_eq!(listed.len(), 1, "only this requester's runs on this Mind");
     assert_eq!(listed[0].run_id, "run-docs");
     assert_eq!(listed[0].state, STATE_DECLARED);
@@ -577,7 +577,7 @@ async fn a_run_listing_is_bounded_ordered_and_answers_only_its_requesters() {
         )
         .await);
     }
-    let listed = ok(ingest::runs(&connection, SPACE, REQUESTER).await);
+    let listed = ok(ingest::runs(&connection, SPACE, REQUESTER, "mindcore-source-memory-v1").await);
     assert_eq!(
         listed.len(),
         usize::try_from(ingest::RUN_LIST_LIMIT).expect("the limit fits a length")
@@ -593,43 +593,44 @@ async fn a_run_listing_is_bounded_ordered_and_answers_only_its_requesters() {
     );
     // The order and the bound are stable across reads and survive reopening.
     assert_eq!(
-        ok(ingest::runs(&connection, SPACE, REQUESTER).await),
+        ok(ingest::runs(&connection, SPACE, REQUESTER, "mindcore-source-memory-v1").await),
         listed
     );
     store.close().await;
     let store = MindStore::open(&path).await.expect("reopen the store");
     let connection = store.connection();
     assert_eq!(
-        ok(ingest::runs(&connection, SPACE, REQUESTER).await),
+        ok(ingest::runs(&connection, SPACE, REQUESTER, "mindcore-source-memory-v1").await),
         listed
     );
     store.close().await;
 }
 
 #[tokio::test]
-async fn an_unfinished_run_stays_listed_behind_newer_finished_runs() {
+async fn an_unfinished_run_stays_listed_behind_newer_v1_pressure() {
     let _serial = serial().await;
     let dir = TempDir::new().expect("temporary directory");
     let path = dir.path().join("authority.sqlite3");
     let store = MindStore::open(&path).await.expect("open store");
     let connection = store.connection();
-    let perspective =
-        json!({"request_id": "b.active", "methodology_version": "mindcore-perspective-v2"});
+    let perspective = "mindcore-perspective-v2";
+    let active = json!({"request_id": "b.active", "methodology_version": perspective});
     ok(ingest::start_exclusive(
         &connection,
         SPACE,
         REQUESTER,
         "run-active",
-        &perspective,
+        &active,
         &"a".repeat(64),
         perspective_chunks(),
     )
     .await);
-    // The still-supported v1 entry point can journal more newer runs than the listing bound: the
-    // unfinished perspective run must stay discoverable above them.
+    // The still-supported v1 entry point can journal more newer runs of either state than the
+    // listing bound: the unfinished perspective run must stay discoverable above both.
+    let pressure = ingest::RUN_LIST_LIMIT + 1;
     let v1 = json!({"request_id": "b.fill", "methodology_version": "mindcore-source-memory-v1"});
-    for index in 0..ingest::RUN_LIST_LIMIT {
-        let run_id = format!("run-v1-fill-{index:04}");
+    for index in 0..pressure {
+        let run_id = format!("run-v1-finished-{index:04}");
         ok(ingest::start(
             &connection,
             SPACE,
@@ -652,32 +653,45 @@ async fn an_unfinished_run_stays_listed_behind_newer_finished_runs() {
         )
         .await);
     }
+    for index in 0..pressure {
+        let run_id = format!("run-v1-open-{index:04}");
+        ok(ingest::start(
+            &connection,
+            SPACE,
+            REQUESTER,
+            &run_id,
+            &v1,
+            &"c".repeat(64),
+            Vec::new(),
+        )
+        .await);
+    }
 
-    let listed = ok(ingest::runs(&connection, SPACE, REQUESTER).await);
+    let listed = ok(ingest::runs(&connection, SPACE, REQUESTER, perspective).await);
     assert_eq!(
         listed.len(),
         usize::try_from(ingest::RUN_LIST_LIMIT).expect("the limit fits a length")
     );
     assert_eq!(
         listed[0].run_id, "run-active",
-        "the unfinished run stays listed ahead of newer finished v1 runs"
+        "the unfinished perspective run stays listed ahead of more than the bound of newer v1 runs in either state"
     );
     assert_eq!(listed[0].state, STATE_DECLARED);
-    assert!(
-        listed[1..].iter().all(|run| run.state == "completed"),
-        "the bounded window keeps the newer finished runs"
-    );
     assert_eq!(
         listed[1].run_id,
-        format!("run-v1-fill-{:04}", ingest::RUN_LIST_LIMIT - 1),
-        "finished runs stay newest first"
+        format!("run-v1-open-{:04}", pressure - 1),
+        "the other runs stay newest first"
+    );
+    assert!(
+        listed[1..].iter().all(|run| run.state == STATE_DECLARED),
+        "the newest window is filled by the newer unfinished v1 runs"
     );
     // The order and the bound survive reopening.
     store.close().await;
     let store = MindStore::open(&path).await.expect("reopen the store");
     let connection = store.connection();
     assert_eq!(
-        ok(ingest::runs(&connection, SPACE, REQUESTER).await),
+        ok(ingest::runs(&connection, SPACE, REQUESTER, perspective).await),
         listed
     );
     store.close().await;
