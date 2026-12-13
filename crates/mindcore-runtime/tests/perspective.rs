@@ -17,7 +17,8 @@ use mindcore_runtime::ingest::perspective::{
 };
 use mindcore_runtime::minds::ProfileInput;
 use mindcore_sqlite::ingest::{
-    self, access_checkpoints, IngestChunk, RunKey, StartOutcome, STATE_DECLARED,
+    self, access_checkpoints, IngestChunk, RunKey, StartOutcome, PERSPECTIVE_METHODOLOGY_VERSION,
+    STATE_DECLARED,
 };
 use mindcore_sqlite::{ConnectionHandle, TenantAuthorities, TenantDb};
 use serde_json::{json, Value};
@@ -216,8 +217,10 @@ async fn journal(corpus: &Corpus, documents: &[&str]) -> Journal {
         .iter()
         .map(|document| json!({ "document_id": source_id(document), "version": 1 }))
         .collect();
+    // The journal's exclusivity guard reads the methodology from this manifest, so the run is
+    // journaled under the storage authority's own constant, never a second copy of the string.
     let manifest = json!({
-        "methodology_version": METHODOLOGY_VERSION,
+        "methodology_version": PERSPECTIVE_METHODOLOGY_VERSION,
         "sources": sources,
     });
     let manifest_digest = ok(jcs_sha256_hex(&manifest));
@@ -241,7 +244,7 @@ async fn journal(corpus: &Corpus, documents: &[&str]) -> Journal {
             }
         })
         .collect();
-    let outcome = ok(ingest::start(
+    let outcome = ok(ingest::start_exclusive(
         &authority.connection,
         SPACE,
         REQUESTER,
