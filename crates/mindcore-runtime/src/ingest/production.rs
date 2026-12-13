@@ -5,11 +5,12 @@
 //! immutable manifest and the deterministic chunks over the caller's ordered source selection,
 //! revalidates that journal after a reopen, and lists only the caller's own runs.
 //!
-//! The manifest is canonical over its ordered sources. The import branch resolves the real
-//! admission receipt and pins the versions it committed; the pins branch resolves the same ordered
-//! documents from the Mind's stored versions, so the same ordered input yields the same manifest
-//! bytes whichever branch a restarted host uses. A run therefore replays its journal identity
-//! instead of journaling a second run, and a changed selection under one run id conflicts.
+//! The manifest is canonical over its ordered sources. The import branches resolve the real
+//! admission receipt — from the full result or from the public identity a generated host holds —
+//! and pin the versions it committed; the pins branch resolves the same ordered documents from the
+//! Mind's stored versions, so the same ordered input yields the same manifest bytes whichever
+//! branch a restarted host uses. A run therefore replays its journal identity instead of
+//! journaling a second run, and a changed selection under one run id conflicts.
 //!
 //! Every refusal that is not the journal's own happens before the first row: the caller's live
 //! grants, the saved profile, the space's freeze state, the handle's bound settlement policy and
@@ -31,8 +32,9 @@ use mindcore_sqlite::{SqliteMemoryRepository, TransactionGuard};
 use spoke_operations::{jcs_sha256_hex, spoke_reject, SpokeRejectCode, SpokeResult};
 
 use super::{
-    chunk_sources, internal, invalid, run_not_found, validate_run_id, DocumentImportResult,
-    IngestSource, PolicyDescriptor, VerifiedSource, CHUNK_VERSION, PRODUCTION_CHUNK_VERSION,
+    chunk_sources, internal, invalid, receipt_covers, run_not_found, validate_run_id,
+    DocumentImportResult, IngestSource, PolicyDescriptor, VerifiedSource, CHUNK_VERSION,
+    PRODUCTION_CHUNK_VERSION,
 };
 use crate::Mind;
 
@@ -52,10 +54,16 @@ pub(crate) struct ProductionPin<'a> {
 }
 
 /// The ordered source selection a run starts from: the import result that committed exactly these
-/// documents, or the same ordered documents as pins after a reopen.
+/// documents, the public identity that result carries as a generated host holds it, or the same
+/// ordered documents as pins after a reopen.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum ProductionSources<'a> {
     Import(&'a DocumentImportResult),
+    ImportIdentity {
+        request_id: &'a str,
+        request_digest: &'a str,
+        pins: &'a [ProductionPin<'a>],
+    },
     Pins(&'a [ProductionPin<'a>]),
 }
 
@@ -397,6 +405,29 @@ impl Mind {
         let pins = match selection {
             ProductionSources::Import(import) => {
                 return self.verified_sources(port, scope, import).await;
+            }
+            // The identity a generated host holds is not a receipt: the committed receipt is
+            // resolved through the caller's own admission and must name exactly these ordered
+            // documents before any pin is read.
+            ProductionSources::ImportIdentity {
+                request_id,
+                request_digest,
+                pins,
+            } => {
+                let receipt = match port
+                    .write_receipt(scope, request_id, Some(*request_digest))
+                    .await
+                {
+                    SpokeResult::Ok(receipt) => receipt,
+                    SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                };
+                if let SpokeResult::Reject(reject) = receipt_covers(
+                    &receipt,
+                    pins.iter().map(|pin| (pin.document_id, pin.version)),
+                ) {
+                    return SpokeResult::Reject(reject);
+                }
+                *pins
             }
             ProductionSources::Pins(pins) => *pins,
         };
