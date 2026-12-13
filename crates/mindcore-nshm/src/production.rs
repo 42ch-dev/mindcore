@@ -579,8 +579,7 @@ pub enum ProductionKind {
 pub struct ProductionStateView {
     /// The state the rail shows.
     pub kind: ProductionKind,
-    /// How many documents this caller may read in the Mind, or null when the answer is only known
-    /// as a count of a just-created Mind.
+    /// The caller's readable document count: zero for a new Mind, null only when unavailable.
     pub document_count: Option<u64>,
     /// The newest perspective run of this caller, or null before the first run.
     pub run: Option<IngestRunSummary>,
