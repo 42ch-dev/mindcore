@@ -801,7 +801,16 @@ pub async fn release(
     store: &GitDocumentStore,
     observed: &WriteIntent,
 ) -> SpokeResult<Release> {
-    release_holding(connection, store, observed, None, FenceWait::Wait, None).await
+    release_holding(
+        connection,
+        store,
+        observed,
+        None,
+        FenceWait::Wait,
+        None,
+        &[],
+    )
+    .await
 }
 
 /// The background pass's release: it waits for the tenant exclusion with the same bounded patience
@@ -820,6 +829,7 @@ pub(crate) async fn release_background(
         None,
         FenceWait::Skip,
         Some(deadline),
+        &[],
     )
     .await
 }
@@ -829,6 +839,11 @@ pub(crate) async fn release_background(
 /// A publication that refused after it installed its attempt still holds the exclusion and the
 /// registration: re-acquiring the exclusion here would deadlock the tenant against itself, and
 /// dropping it first would open the rollback-to-I3 window the exclusion exists for.
+///
+/// `metadata` carries the declarations the caller still holds: a release that settles a proven
+/// publication writes their rows in the receipt's own transaction, so the path is durable in this
+/// recovery cycle. A sweep has no declaration to pass — the intent row names no anchor — and its
+/// settlement leaves the row to the owner's replay, which fills it from the request it re-sends.
 pub(crate) async fn release_holding(
     connection: &ConnectionHandle,
     store: &GitDocumentStore,
@@ -836,6 +851,7 @@ pub(crate) async fn release_holding(
     held: Option<mindcore_knowledge::store::StoreOwnership>,
     wait: FenceWait,
     deadline: Option<std::time::Instant>,
+    metadata: &[(String, KnowledgeEntry)],
 ) -> SpokeResult<Release> {
     if let Some(answer) = ReleaseCleanup::terminal(observed) {
         return SpokeResult::Ok(answer);
@@ -911,8 +927,9 @@ pub(crate) async fn release_holding(
     // ownership for their whole duration: a caller that disappears cannot release the exclusion
     // or the connection while the cleanup still owes SQL.
     let observed = observed.clone();
+    let metadata = metadata.to_vec();
     match super::git_job(store, move |store| {
-        release_with_ownership(store, &mut { lease }, &observed, ownership, &[])
+        release_with_ownership(store, &mut { lease }, &observed, ownership, &metadata)
     })
     .await
     {
