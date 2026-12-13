@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use mindcore_sqlite::ingest::{self as journal, access_checkpoints, checkpoint_batch, RunKey};
+use mindcore_sqlite::ingest::{self as journal, checkpoint_batch, RunKey};
 use serde_json::Value;
 use spoke_operations::{jcs_sha256_hex, SpokeReject, SpokeResult};
 
@@ -18,7 +18,7 @@ use crate::ingest::perspective::{
     validate_judgment_output, validate_judgment_review, AccessQuote, AdmittedItem, CurrentJudgment,
     ItemFamily, JudgmentBatch, JudgmentDate, JudgmentItem, PinnedDocument, ReviewedJudgment,
     ValidatedJudgment, JUDGMENT_REVIEW_PROMPT, MAX_BATCH_ITEMS, MAX_CURRENT_JUDGMENTS,
-    METHODOLOGY_VERSION, SYNTHESIS_PROMPT,
+    SYNTHESIS_PROMPT,
 };
 use crate::ingest::production_step::{
     internal_reject, lift, IngestRole, IngestStep, RoleRequest, RunContributions, Session,
@@ -628,7 +628,12 @@ impl<'a> Session<'a> {
         })
     }
 
-    /// The validated receipt date of one document version, from this run or an earlier one.
+    /// The validated receipt date of one document version, from this run or any run of this space.
+    ///
+    /// Another writer's decision answers this exactly as this run's own does, and an earlier
+    /// receipt survives both the run-list horizon and a later `none` decision over the same
+    /// version: the store answers the newest reply that carries a date, never one writer's page of
+    /// runs. A journaled reply that no longer matches its digest or its pinned bytes refuses.
     pub(super) async fn date_for(
         &mut self,
         document_id: &str,
@@ -647,49 +652,31 @@ impl<'a> Session<'a> {
             self.prior_dates.insert(key, date.clone());
             return Ok(date);
         }
-        let (space, requester, _) = self.key_parts();
-        let runs = lift(
-            journal::runs(
-                &self.authority.connection,
-                &space,
-                &requester,
-                METHODOLOGY_VERSION,
-            )
-            .await,
-        )?;
+        let (space, _, _) = self.key_parts();
         let (_, bytes) = self.pin_bytes(document_id, version).await?;
-        let mut found = None;
-        'runs: for run in runs {
-            let checkpoints = lift(
-                access_checkpoints(
-                    &self.authority.connection,
-                    RunKey {
-                        space_id: &space,
-                        requester: &requester,
-                        run_id: &run.run_id,
-                    },
-                )
-                .await,
-            )?;
-            for checkpoint in checkpoints {
-                if checkpoint.document_id != document_id || checkpoint.version != version {
-                    continue;
+        let receipt = lift(
+            journal::access_receipt(&self.authority.connection, &space, document_id, version).await,
+        )?;
+        let found = match receipt {
+            Some(receipt) => {
+                let value: Value = serde_json::from_str(&receipt.output)
+                    .map_err(|_| internal_reject("a journaled access reply is not JSON"))?;
+                if lift(jcs_sha256_hex(&value))? != receipt.digest {
+                    return Err(internal_reject(
+                        "a journaled access reply does not match its digest",
+                    ));
                 }
-                let Ok(value) = serde_json::from_str::<Value>(&checkpoint.output) else {
-                    continue;
-                };
-                let Ok(digest) = lift(jcs_sha256_hex(&value)) else {
-                    continue;
-                };
-                if digest != checkpoint.digest {
-                    continue;
-                }
-                if let SpokeResult::Ok(record) = validate_access_output(&value, bytes.as_str()) {
-                    found = record.date;
-                    break 'runs;
+                match validate_access_output(&value, bytes.as_str()) {
+                    SpokeResult::Ok(record) => record.date,
+                    SpokeResult::Reject(_) => {
+                        return Err(internal_reject(
+                            "a journaled access reply no longer resolves in its pinned bytes",
+                        ))
+                    }
                 }
             }
-        }
+            None => None,
+        };
         self.prior_dates.insert(key, found.clone());
         Ok(found)
     }
