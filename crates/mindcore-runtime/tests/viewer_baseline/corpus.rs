@@ -920,13 +920,15 @@ impl<'a> Case<'a> {
                             })
                     })
                     .collect();
-                let supersedes = judgment.supersedes.as_ref().and_then(|previous| {
+                let supersedes = judgment.supersedes.as_ref().map(|previous| {
                     let text = &self.corpus.judgment(previous).text;
                     currents
                         .iter()
                         .find(|current| current["statement"] == text.as_str())
                         .and_then(|current| current["id"].as_str())
-                        .map(str::to_owned)
+                        .unwrap_or_else(|| {
+                            panic!("judgment {id} supersedes {previous}, which has no current id")
+                        })
                 });
                 json!({
                     "target": target_of(self.corpus, id),
