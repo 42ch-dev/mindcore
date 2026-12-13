@@ -475,12 +475,16 @@ async fn source_identity_import_and_reads_follow_the_authority() {
     assert!(!present[0].analyzed, "no finished run settled it");
     assert!(present[1].present);
 
-    // The same batch replays the retained receipt; the verdict is the gate's own.
+    // Changing an alias does not change the signed declaration or the next document's path.
     let replay = MindHandle::import_documents(
         handle.clone(),
         DocumentImportRequest {
             batch_id: "batch-one".to_owned(),
-            documents: vec![source(PLAIN, Some(SOURCE_PATH)), source(WEATHER, None)],
+            documents: vec![
+                source(PLAIN, Some(SOURCE_PATH)),
+                source(PLAIN, Some("notes/alias.md")),
+                source(WEATHER, None),
+            ],
         },
     )
     .await
@@ -489,7 +493,10 @@ async fn source_identity_import_and_reads_follow_the_authority() {
     assert_eq!(replay.request_id, fresh.request_id);
     assert_eq!(replay.request_digest, fresh.request_digest);
     assert_eq!(replay.receipt.receipt_id, fresh.receipt.receipt_id);
+    assert_eq!(replay.documents.len(), 2);
     assert_eq!(replay.documents[0].path, fresh.documents[0].path);
+    assert_eq!(replay.documents[1].entry_id, unseen[1].entry_id);
+    assert_eq!(replay.documents[1].path, None);
 
     // Changed content under the same key conflicts; another batch cannot replace the document.
     let (code, _, _) = refusal(
@@ -632,7 +639,11 @@ async fn source_identity_import_and_reads_follow_the_authority() {
         handle.clone(),
         DocumentImportRequest {
             batch_id: "batch-one".to_owned(),
-            documents: vec![source(PLAIN, Some(SOURCE_PATH)), source(WEATHER, None)],
+            documents: vec![
+                source(PLAIN, Some(SOURCE_PATH)),
+                source(PLAIN, Some("relocated/other.md")),
+                source(WEATHER, None),
+            ],
         },
     )
     .await
@@ -641,6 +652,8 @@ async fn source_identity_import_and_reads_follow_the_authority() {
         after.receipt.replayed,
         "the retained receipt still stands after a cold reopen"
     );
+    assert_eq!(after.documents[0].path, durable.path);
+    assert_eq!(after.documents[1].path, None);
     MindcoreClient::close(reopened)
         .await
         .expect("the client closes");

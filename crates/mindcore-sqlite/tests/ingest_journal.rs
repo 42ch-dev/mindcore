@@ -1734,6 +1734,107 @@ async fn half_an_access_checkpoint_is_corrupt_to_the_bulk_read_and_is_never_over
 }
 
 #[tokio::test]
+async fn chunk_retries_require_the_same_source_and_exact_reply_without_a_write() {
+    let _serial = serial().await;
+    let dir = TempDir::new().expect("temporary directory");
+    let path = dir.path().join("authority.sqlite3");
+    let store = MindStore::open(&path).await.expect("open store");
+    let connection = store.connection();
+    let key = RunKey {
+        space_id: SPACE,
+        requester: REQUESTER,
+        run_id: "run-retry",
+    };
+    let chunks = start_perspective(
+        &connection,
+        key.run_id,
+        &[("spec.doc", 7, &"a".repeat(64))],
+        vec![chunk_of("spec.doc", 7, 0)],
+    )
+    .await;
+    let id = &chunks[0].chunk_id;
+    let claims = r#"{"claims":[]}"#;
+    let review = r#"{"decisions":[]}"#;
+    let first = "e".repeat(64);
+    let second = "f".repeat(64);
+    ok(ingest::checkpoint_extractor(&connection, key, id, claims, &first).await);
+    ok(ingest::checkpoint_reviewer(&connection, key, id, review, &second).await);
+    ok(ingest::set_chunk_state(
+        &connection,
+        key,
+        id,
+        STATE_FAILED,
+        Some("settlement failed"),
+    )
+    .await);
+    let advanced = ok(ingest::status(&connection, SPACE, REQUESTER, key.run_id).await);
+    store.close().await;
+
+    let store = MindStore::open(&path).await.expect("reopen the store");
+    let connection = store.connection();
+    let other_version = chunk_of("spec.doc", 8, 0);
+    for (scope, chunk) in [
+        (
+            RunKey {
+                space_id: "other",
+                ..key
+            },
+            id,
+        ),
+        (
+            RunKey {
+                requester: "other",
+                ..key
+            },
+            id,
+        ),
+        (
+            RunKey {
+                run_id: "other",
+                ..key
+            },
+            id,
+        ),
+        (key, &other_version.chunk_id),
+    ] {
+        assert_eq!(
+            rejected(ingest::checkpoint_extractor(&connection, scope, chunk, claims, &first).await),
+            SpokeRejectCode::InternalError
+        );
+        assert_eq!(
+            rejected(ingest::checkpoint_reviewer(&connection, scope, chunk, review, &second).await),
+            SpokeRejectCode::InternalError
+        );
+    }
+
+    // Even a conditional UPDATE matching zero rows is forbidden on this connection.
+    sqlx::query("PRAGMA query_only = ON")
+        .execute(&mut *connection.acquire().await.expect("the store's connection"))
+        .await
+        .expect("make the journal read-only");
+    ok(ingest::checkpoint_extractor(&connection, key, id, claims, &first).await);
+    ok(ingest::checkpoint_reviewer(&connection, key, id, review, &second).await);
+    for (output, digest) in [(r#"{"claims": []}"#, &first), (claims, &second)] {
+        assert_eq!(
+            rejected(ingest::checkpoint_extractor(&connection, key, id, output, digest).await),
+            SpokeRejectCode::IdempotencyConflict
+        );
+    }
+    for (output, digest) in [(r#"{"decisions": []}"#, &second), (review, &first)] {
+        assert_eq!(
+            rejected(ingest::checkpoint_reviewer(&connection, key, id, output, digest).await),
+            SpokeRejectCode::IdempotencyConflict
+        );
+    }
+    assert_eq!(
+        ok(ingest::status(&connection, SPACE, REQUESTER, key.run_id).await),
+        advanced,
+        "replay preserves the pinned source, checkpoint digests, state and failure reason"
+    );
+    store.close().await;
+}
+
+#[tokio::test]
 async fn half_a_chunk_checkpoint_is_corrupt_to_the_bulk_read_and_is_never_overwritten() {
     let _serial = serial().await;
     let dir = TempDir::new().expect("temporary directory");
@@ -1808,7 +1909,7 @@ async fn half_a_chunk_checkpoint_is_corrupt_to_the_bulk_read_and_is_never_overwr
             )
             .await
         ),
-        SpokeRejectCode::InternalError,
+        SpokeRejectCode::IdempotencyConflict,
         "a durable extractor reply is not overwritten"
     );
     assert_eq!(
@@ -1822,7 +1923,7 @@ async fn half_a_chunk_checkpoint_is_corrupt_to_the_bulk_read_and_is_never_overwr
             )
             .await
         ),
-        SpokeRejectCode::InternalError,
+        SpokeRejectCode::IdempotencyConflict,
         "a durable reviewer reply is not overwritten"
     );
     let stored: (
