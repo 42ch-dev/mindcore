@@ -1601,15 +1601,19 @@ test(
       const runId = "run.pending";
       const step = await writer.startIngest({ runId, import: imported });
       const access = requestOf(step, "access");
+      const answer = {
+        runId, callId: access.callId, reply: { kind: "output", value: decisionValue("D3", "B") },
+      } as const;
       expect(await writer.ingestStep(runId)).toEqual(step);
       expect(await handle.listIngestRuns()).toEqual([]);
+      expect((await refused(handle.ingestStep(runId))).code).toBe("NOT_FOUND");
+      expect((await refused(handle.ingestAnswer(answer))).code).toBe("NOT_FOUND");
+      expect(await writer.ingestStep(runId)).toEqual(step);
       await handle.revokeGrant({
         grantId: grant.grantId, expectedRevision: grant.revision, idempotencyKey: "revoke-writer",
       });
       expect((await refused(writer.ingestStep(runId))).code).toBe("NOT_AUTHORIZED");
-      expect((await refused(writer.ingestAnswer({
-        runId, callId: access.callId, reply: { kind: "output", value: decisionValue("D3", "B") },
-      }))).code).toBe("NOT_AUTHORIZED");
+      expect((await refused(writer.ingestAnswer(answer))).code).toBe("NOT_AUTHORIZED");
       writer.close();
       handle.close();
       await client.close();
@@ -1632,12 +1636,36 @@ test(
   "authority, ownership and replay refuse before any role work",
   async () => {
     const options = ownerOptions();
-    const client = await MindcoreClient.open(options);
+    let client = await MindcoreClient.open(options);
     try {
       const mindB = await annotatedMind(client, "B", "mind_authority");
       const october = ["D3", "D4", "D1"];
+      const initial = await client.openMind(mindB);
+      const batchId = "batch.authority";
+      const imported = await importPinned(initial, batchId, october);
+      const collection = initial.info().knowledgeCollection;
+      initial.close();
+      await client.close();
+
+      client = await MindcoreClient.open(options);
       const handle = await client.openMind(mindB);
-      const imported = await importPinned(handle, "batch.authority", october);
+      const replay = await importPinned(handle, batchId, october);
+      expect(imported.receipt.replayed).toBe(false);
+      expect(replay.receipt.replayed).toBe(true);
+      expect(replay.receipt.receiptId).toBe(imported.receipt.receiptId);
+      expect(imported.documents).toHaveLength(october.length);
+      expect(imported.receipt.outcomes).toHaveLength(imported.documents.length);
+      expect(replay.receipt.outcomes).toHaveLength(imported.documents.length);
+      for (const document of imported.documents) {
+        const target = imported.receipt.outcomes.find((row) => row.entryId === document.entryId);
+        if (!target) throw new Error(`no publication for ${document.entryId}`);
+        expect(target.published).toBe(true);
+        expect(target.collection).toBe(collection);
+        expect(target.version).toBe(document.version);
+        expect(target.commit?.trim().length).toBeGreaterThan(0);
+        const retained = replay.receipt.outcomes.find((row) => row.entryId === document.entryId);
+        expect(retained).toEqual(target);
+      }
 
       // One client owns one physical authority database per process.
       let second: unknown;
@@ -1758,7 +1786,7 @@ test(
       other.close();
       handle.close();
     } finally {
-      await client.close();
+      if (!client.isClosed) await client.close();
     }
   },
   300_000,
