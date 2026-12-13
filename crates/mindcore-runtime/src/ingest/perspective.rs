@@ -404,12 +404,21 @@ async fn recorded(
 ) -> Result<AccessRecord, SpokeReject> {
     pinned(document, digest)?;
     let record = validated(reply, document)?;
-    let value = access_reply(&record);
+    checkpoint_validated_access(connection, key, document_id, &record).await?;
+    Ok(record)
+}
+
+pub(super) async fn checkpoint_validated_access(
+    connection: &ConnectionHandle,
+    key: RunKey<'_>,
+    document_id: &str,
+    record: &AccessRecord,
+) -> Result<(), SpokeReject> {
+    let value = access_reply(record);
     let output = serde_json::to_string(&value)
         .map_err(|_| internal_reject("the access decision is not representable"))?;
     let output_digest = lifted(jcs_sha256_hex(&value))?;
-    lifted(checkpoint_access(connection, key, document_id, &output, &output_digest).await)?;
-    Ok(record)
+    lifted(checkpoint_access(connection, key, document_id, &output, &output_digest).await)
 }
 
 async fn journaled(

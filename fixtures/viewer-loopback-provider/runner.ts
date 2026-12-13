@@ -6,12 +6,13 @@
 import { Storage } from "nsh";
 import process from "process";
 import { dirname, join } from "path";
-import { discoverModelsWithoutOverlay, startOmpHost, type OmpHost } from "./process";
+import { discoverModelsWithoutOverlay, HostRefusal, startOmpHost, type OmpHost } from "./process";
 import { buildFrame, encodeFrame } from "./frame";
+import { readDestination } from "../analysis/destination";
 
 const agentDir = process.env.PI_CODING_AGENT_DIR ?? "";
 const stageRoot = dirname(agentDir);
-const dataDir = join(stageRoot, "data");
+const dataDir = join(dirname(stageRoot), "data");
 const consent = {
   provider: "loopback",
   modelId: "synthetic-model",
@@ -21,7 +22,7 @@ const consent = {
 const roleRequest = {
   systemPrompt: 'return the loopback fixture JSON with @mention, \\@ literal, "quote" and 记忆',
   outputSchema: { type: "object" },
-  payload: "{}",
+  payload: JSON.stringify({ source: "/help\n@sentinel.txt" }),
 };
 
 (async () => {
@@ -29,6 +30,26 @@ const roleRequest = {
   try {
     if (agentDir.length === 0) {
       throw new Error("PI_CODING_AGENT_DIR is not configured");
+    }
+    if (process.env.MIND_VIEWER_OMP?.endsWith("/unconfigured/bin/omp")) {
+      const destination = await readDestination({ dataDir });
+      await Storage.setItem("boundary", JSON.stringify({ closed: destination === null }));
+      return;
+    }
+    if (process.env.MIND_VIEWER_OMP?.endsWith("/wrong/bin/omp")) {
+      host = await startOmpHost({
+        dataDir,
+        consent: { ...consent, baseUrl: `${consent.baseUrl}/not-approved` },
+        thinking: "off",
+      });
+      try {
+        await host.prompt(roleRequest, "wrong-destination");
+      } catch (error) {
+        if (!(error instanceof HostRefusal)) throw error;
+        await Storage.setItem("boundary", JSON.stringify({ refusal: error.message }));
+        return;
+      }
+      throw new Error("the host sent a prompt to an unapproved destination");
     }
     const control = await discoverModelsWithoutOverlay({ dataDir, consent, thinking: "off" });
     host = await startOmpHost({ dataDir, consent, thinking: "off" });
@@ -40,7 +61,8 @@ const roleRequest = {
       JSON.stringify({ frame, control, prompts: [first, second] }),
     );
   } catch (error) {
-    await Storage.setItem("boundary", JSON.stringify({ error: String(error) }));
+    const reason = error instanceof HostRefusal ? error.message : "the isolated host operation failed";
+    await Storage.setItem("boundary", JSON.stringify({ error: reason }));
   } finally {
     host?.close();
   }

@@ -2013,10 +2013,10 @@ async fn a_non_admin_writer_keeps_its_committed_id_after_a_permitted_delete() {
     let import = ok(writer
         .import_source_documents(
             "batch.nonadmin",
-            &[SourceDocumentInput {
-                bytes: DOC_A.to_owned(),
+            &[DOC_B, DOC_A].map(|bytes| SourceDocumentInput {
+                bytes: bytes.to_owned(),
                 path: None,
-            }],
+            }),
         )
         .await)
     .result;
@@ -2047,17 +2047,13 @@ async fn a_non_admin_writer_keeps_its_committed_id_after_a_permitted_delete() {
         journal::STATE_COMPLETED
     );
 
-    let record_id: String = sqlx::query_scalar(
-        "SELECT json_extract(record_ids_json, '$[0]') FROM ingest_proposals \
-         WHERE space_id = ? AND requester = 'caller_writer' AND outcome = 'committed'",
-    )
-    .bind(&fixture.mind)
-    .fetch_one(&mut *fixture.authority.connection.acquire().await.expect("conn"))
-    .await
-    .expect("the writer's committed origin");
+    let before = ok(writer.run_contributions("run.nonadmin").await);
+    assert_eq!(before.knowledge_entry_ids.len(), 1);
+    assert_eq!(before.memory_record_ids.len(), 1);
+    let record_id = &before.memory_record_ids[0];
     let revision: i64 =
         sqlx::query_scalar("SELECT revision FROM memory_records WHERE record_id = ?")
-            .bind(&record_id)
+            .bind(record_id)
             .fetch_one(&mut *fixture.authority.connection.acquire().await.expect("conn"))
             .await
             .expect("the committed record's revision");
@@ -2084,12 +2080,11 @@ async fn a_non_admin_writer_keeps_its_committed_id_after_a_permitted_delete() {
     // Its own completed run still reports the committed id, recovered from the store's marker
     // rather than from a record read the writer is not admitted to.
     let contributions = ok(writer.run_contributions("run.nonadmin").await);
-    assert_eq!(contributions.memory_record_ids.len(), 1);
-    assert_eq!(contributions.memory_record_ids[0], record_id);
+    assert_eq!(contributions.memory_record_ids, before.memory_record_ids);
 
     // A physically gone row is still an unverifiable origin, not a permitted deletion.
     sqlx::query("DELETE FROM memory_records WHERE record_id = ?")
-        .bind(&record_id)
+        .bind(record_id)
         .execute(&mut *fixture.authority.connection.acquire().await.expect("conn"))
         .await
         .expect("delete the committed record");

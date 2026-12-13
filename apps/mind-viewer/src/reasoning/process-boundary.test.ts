@@ -4,6 +4,9 @@
 // the test-only environment read name; a headless nsh test has no app data
 // directory.
 import { expect, open, test } from "nsh/test";
+import { FolderSource } from "folder-source";
+import { MindcoreClient } from "mindcore";
+import { dirname, join } from "path";
 import process from "process";
 
 const omp = process.env.MIND_VIEWER_OMP;
@@ -35,6 +38,8 @@ interface PromptWire {
 
 interface BoundaryWire {
   error?: string;
+  refusal?: string;
+  closed?: boolean;
   frame?: string;
   control?: string[];
   prompts?: PromptWire[];
@@ -55,11 +60,14 @@ function parseBoundary(raw: string): BoundaryWire {
   return value as BoundaryWire;
 }
 
+// Import both registered native modules even when the process test is skipped.
+if (typeof FolderSource.pick !== "function" || MindcoreClient.parseRefusal(new Error("plain")) !== null) {
+  throw new Error("the current app's native modules are unavailable");
+}
+
 async function boundaryCase() {
-  // The nsh host may supply its own PI_CODING_AGENT_DIR, so the absent
-  // variable alone is not proof of the fixture staging; the staging root must
-  // be the fixture's ephemeral stage.
-  if (!agentDir || !agentDir.includes("mind-viewer-process-boundary")) {
+  // The fixture supplies the current wrapper path independently of the agent.
+  if (!omp || !omp.endsWith("/bin/omp") || agentDir !== join(dirname(dirname(omp)), "agent")) {
     throw new Error(
       "synthetic staging is not configured (PI_CODING_AGENT_DIR is not the fixture stage); refusing to launch omp; run fixtures/viewer-loopback-provider/run.mjs",
     );
@@ -83,6 +91,14 @@ async function boundaryCase() {
   if (typeof boundary.error === "string" && boundary.error.length > 0) {
     throw new Error(boundary.error);
   }
+  if (omp.endsWith("/unconfigured/bin/omp")) {
+    expect(boundary.closed).toBe(true);
+    return;
+  }
+  if (omp.endsWith("/wrong/bin/omp")) {
+    expect(boundary.refusal).toBe("the session destination differs from the consent");
+    return;
+  }
   const frame = boundary.frame;
   if (typeof frame !== "string") {
     throw new Error("the runner did not report the exact prompt frame");
@@ -91,6 +107,7 @@ async function boundaryCase() {
   expect(frame.includes("@")).toBe(false);
   const parsedFrame = JSON.parse(frame);
   expect(parsedFrame.output_schema).toEqual({ type: "object" });
+  expect(parsedFrame.source).toBe("/help\n@sentinel.txt");
   const instructions = parsedFrame.instructions;
   if (typeof instructions !== "string") {
     throw new Error("the frame instructions are not a string");
@@ -138,7 +155,9 @@ async function boundaryCase() {
 }
 
 if (omp) {
-  test(name, boundaryCase, 450_000);
+  const title = omp.endsWith("/wrong/bin/omp") ? "refuse a mismatched destination"
+    : omp.endsWith("/unconfigured/bin/omp") ? "close without a configured provider" : name;
+  test(title, boundaryCase, 450_000);
 } else {
   test.skip(skipName, boundaryCase, 450_000);
 }

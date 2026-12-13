@@ -538,7 +538,7 @@ fn chunks_of_selection(
 
 /// A caller retrying an admitted run with the same ordered selection answers that run after a
 /// newer fresh partition rule lands: the replay adopts the row's recorded, validated strategy for
-/// both the receipt and the ordered-pins branch. Another note or selection under the same id still
+/// all three source selections. Another note or selection under the same id still
 /// conflicts, and a recorded strategy this build does not serve is never adopted.
 #[tokio::test]
 async fn an_older_admitted_run_replays_under_its_recorded_strategy() {
@@ -581,6 +581,22 @@ async fn an_older_admitted_run_replays_under_its_recorded_strategy() {
         legacy.len() as i64,
         "a replay rewrites no chunk"
     );
+
+    // A reopened host holds the gate identity and ordered pins, not the full import result.
+    let by_identity = ok(fixture
+        .reopen()
+        .await
+        .start_production_run(&start(
+            "run.replay.old",
+            ProductionSources::ImportIdentity {
+                request_id: &imported.request_id,
+                request_digest: &imported.request_digest,
+                pins: &pins(&imported),
+            },
+            Some("October batch"),
+        ))
+        .await);
+    assert_eq!(by_identity, replayed);
 
     // The ordered-pins branch resolves the same selection to the same run.
     let by_pins = ok(fixture
