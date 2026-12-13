@@ -75,6 +75,29 @@ fn the_pinned_corpus_refuses_a_changed_length_or_a_split_character() {
     let error =
         corpus::validate_for_test(&changed, &root).expect_err("a split character is refused");
     assert!(error.contains("char boundaries"), "{error}");
+
+    // A supersession chain that names nothing and one that loops on itself are both refused while
+    // the fixture is validated, so no walk can run away on invalid data.
+    let mut changed = corpus.annotation.clone();
+    changed
+        .judgments
+        .iter_mut()
+        .find(|judgment| judgment.id == "cy-c2")
+        .expect("judgment cy-c2")
+        .supersedes = Some("cy-c99".to_owned());
+    let error =
+        corpus::validate_for_test(&changed, &root).expect_err("a missing referent is refused");
+    assert!(error.contains("which is not annotated"), "{error}");
+
+    let mut changed = corpus.annotation.clone();
+    changed
+        .judgments
+        .iter_mut()
+        .find(|judgment| judgment.id == "cy-c1")
+        .expect("judgment cy-c1")
+        .supersedes = Some("cy-c1".to_owned());
+    let error = corpus::validate_for_test(&changed, &root).expect_err("a self-link is refused");
+    assert!(error.contains("never reaches a root"), "{error}");
 }
 
 /// P1, P2, P3, P4, P5 and B1–B8, through actual steps and answers: each view reads its October and
@@ -449,7 +472,7 @@ async fn a_malformed_access_decision_is_refused_and_asked_again() {
     assert!(case
         .refusals
         .iter()
-        .all(|(_, code)| *code == SpokeRejectCode::InvalidInput));
+        .all(|reject| reject.code == SpokeRejectCode::InvalidInput));
     let calls = &case.observed;
     let accepted = calls
         .iter()
@@ -510,7 +533,7 @@ async fn a_claim_outside_its_window_is_refused() {
     assert!(case
         .refusals
         .iter()
-        .all(|(_, code)| *code == SpokeRejectCode::InvalidInput));
+        .all(|reject| reject.code == SpokeRejectCode::InvalidInput));
     for id in ["xt-m3", "xt-m8", "xt-k3"] {
         assert_annotated_item(&corpus, &handle, &b_subject, corpus.item(id), &case).await;
     }
@@ -559,7 +582,7 @@ async fn a_judgment_date_must_be_written_in_its_evidence() {
     let status = case.run(&harness, &b, "run.n6", &import).await;
     assert_eq!(status.state, STATE_COMPLETED);
     assert_eq!(case.refusals.len(), 1, "{:?}", case.refusals);
-    assert_eq!(case.refusals[0].1, SpokeRejectCode::InvalidInput);
+    assert_eq!(case.refusals[0].code, SpokeRejectCode::InvalidInput);
     let xt_c1 = judgment_record(&handle, corpus.judgment("xt-c1")).await;
     assert_eq!(
         xt_c1["extensions"]["mindcore"]["as_of"].as_str(),
@@ -585,13 +608,30 @@ async fn a_judgment_cannot_cite_another_views_or_unsettled_item() {
     a_case.run(&harness, &a, "run.n7.a", &a_import).await;
     let foreign = a_case.items.get("cy-m1").expect("A settled cy-m1").clone();
 
+    // B's own October judgment is the predecessor the November probe names.
     let (b, _) = harness.mind("B").await;
     let handle = harness.reopen(&b).await;
+    let october_import = harness
+        .import(&handle, "batch.n7.b.october", &corpus, &october)
+        .await;
+    let mut october_case =
+        Case::new(&corpus, "B", &october_import, &october).with_judgments(&["xt-c1"]);
+    october_case
+        .run(&harness, &b, "run.n7.b.october", &october_import)
+        .await;
+    let xt_c1_id = judgment_record(&handle, corpus.judgment("xt-c1")).await["record_id"]
+        .as_str()
+        .expect("xt-c1 carries its record id")
+        .to_owned();
+
     let nov = corpus.document_ids("november");
-    let import = harness.import(&handle, "batch.n7.b", &corpus, &nov).await;
+    let import = harness
+        .import(&handle, "batch.n7.b.november", &corpus, &nov)
+        .await;
     let mut case = Case::new(&corpus, "B", &import, &nov).with_judgments(&["xt-c2"]);
-    // A settled item of another Mind, an id nothing settled, and one target named twice.
     let xt_c1_target = target_of(&corpus, "xt-c1");
+    // A settled item of another Mind and an id nothing settled: each reply is otherwise the
+    // shape of a valid revision, so the refusal is the citation.
     for evidence in [
         vec![foreign.clone()],
         vec!["ing_00000000000000000000000000000000".to_owned()],
@@ -603,43 +643,104 @@ async fn a_judgment_cannot_cite_another_views_or_unsettled_item() {
                 "target": xt_c1_target,
                 "statement": "一条引用了不可引用条目的判断。",
                 "as_of": "11 月 21 日",
-                "supersedes": null,
+                "supersedes": xt_c1_id.clone(),
                 "evidence": evidence,
             }] })),
         );
     }
-    case.fault(
-        IngestRole::Synthesis,
-        None,
+    // Two entries that are each a valid revision on their own — real ids settled by this batch,
+    // the current judgment as predecessor, dates its evidence states — differing only in their
+    // target, which both name. The second must be refused by the duplicate-target guard, not by a
+    // citation, date or predecessor defect.
+    let first_statement = corpus.judgment("xt-c2").text.clone();
+    let first_as_of = corpus.judgment("xt-c2").date.clone();
+    let first_evidence: Vec<String> = corpus
+        .judgment("xt-c2")
+        .evidence
+        .iter()
+        .map(|id| corpus.item(id).text.clone())
+        .collect();
+    let second_evidence = corpus.item("xt-k5").text.clone();
+    let second_statement = "同批内重复目标的第二条。".to_owned();
+    let predecessor = xt_c1_id.clone();
+    case.build_fault(IngestRole::Synthesis, None, move |payload| {
+        let batch: Vec<(String, String)> = payload["batch_items"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|item| {
+                Some((
+                    item["text"].as_str()?.to_owned(),
+                    item["id"].as_str()?.to_owned(),
+                ))
+            })
+            .collect();
+        let id_of = |text: &str| {
+            batch
+                .iter()
+                .find(|(settled, _)| settled == text)
+                .map(|(_, id)| id.clone())
+                .unwrap_or_else(|| panic!("the batch settled the cited row: {text}"))
+        };
+        let first: Vec<String> = first_evidence.iter().map(|text| id_of(text)).collect();
+        let second = id_of(&second_evidence);
         RoleReply::Output(json!({ "judgments": [{
             "target": xt_c1_target,
-            "statement": "同批内重复目标。",
-            "as_of": "11 月 21 日",
-            "supersedes": null,
-            "evidence": [],
+            "statement": first_statement,
+            "as_of": first_as_of,
+            "supersedes": predecessor,
+            "evidence": first,
         }, {
             "target": xt_c1_target,
-            "statement": "同批内的第二条。",
+            "statement": second_statement,
             "as_of": "11 月 21 日",
-            "supersedes": null,
-            "evidence": [],
-        }] })),
-    );
-    let status = case.run(&harness, &b, "run.n7.b", &import).await;
+            "supersedes": predecessor,
+            "evidence": [second],
+        }] }))
+    });
+    let status = case.run(&harness, &b, "run.n7.b.november", &import).await;
     assert_eq!(status.state, STATE_COMPLETED);
     assert_eq!(case.refusals.len(), 3, "{:?}", case.refusals);
     assert!(case
         .refusals
         .iter()
-        .all(|(_, code)| *code == SpokeRejectCode::InvalidInput));
+        .all(|reject| reject.code == SpokeRejectCode::InvalidInput));
+    assert!(
+        case.refusals[0]
+            .message
+            .contains("not a settled item of this Mind"),
+        "the foreign id is refused as a citation: {}",
+        case.refusals[0].message
+    );
+    assert!(
+        case.refusals[1]
+            .message
+            .contains("not a settled item of this Mind"),
+        "the unknown id is refused as a citation: {}",
+        case.refusals[1].message
+    );
+    assert!(
+        case.refusals[2].message.contains("repeats target"),
+        "the duplicate target is refused by its own guard: {}",
+        case.refusals[2].message
+    );
     let xt_c2 = judgment_record(&handle, corpus.judgment("xt-c2")).await;
-    assert_judgment(&corpus, &xt_c2, corpus.judgment("xt-c2"), &case, None);
+    assert_judgment(
+        &corpus,
+        &xt_c2,
+        corpus.judgment("xt-c2"),
+        &case,
+        Some(&xt_c1_id),
+    );
+    let contributions = ok(handle.run_contributions("run.n7.b.november").await);
+    assert_eq!(contributions.cognition_append_seqs.len(), 1);
     let beliefs = carrier(&handle)
         .await
         .into_iter()
         .filter(|record| record["kind"] == "belief")
         .count();
-    assert_eq!(beliefs, 1, "only the annotated judgment was appended");
+    assert_eq!(beliefs, 2, "the October judgment and its revision");
 }
 
 /// N8: a judgment that repeats the current statement for its target, citing items the current

@@ -129,6 +129,11 @@ impl Mind {
     /// the freeze gate; a replay of an already journaled run answers its row without one, exactly
     /// as a profile replay does. A run id already journaled under another manifest is the
     /// journal's own `IDEMPOTENCY_CONFLICT` and writes nothing.
+    ///
+    /// A replay adopts the partition strategy the journaled row recorded, once that row is
+    /// validated against this build: a caller retrying an admitted run with the same ordered
+    /// selection and note answers that run even after fresh runs partition differently. Every
+    /// other difference still conflicts, and a row this build cannot serve is never adopted.
     pub(crate) async fn start_production_run(
         &self,
         request: &StartProduction<'_>,
@@ -183,13 +188,24 @@ impl Mind {
             SpokeResult::Ok(sources) => sources,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
+        // A replay answers the journal's own partition: the persisted, validated scheme decides
+        // how this selection is cut, so a newer fresh rule alone never turns an old run id into a
+        // conflict. A row this build cannot serve keeps the fresh scheme, and the journal's digest
+        // comparison then refuses it instead of adopting anything the store did not record.
+        let chunk_version = match existing.as_ref() {
+            Some(run) => match production_manifest(run.manifest.clone()) {
+                SpokeResult::Ok(journaled) => journaled.chunk_version,
+                SpokeResult::Reject(_) => PRODUCTION_CHUNK_VERSION.to_owned(),
+            },
+            None => PRODUCTION_CHUNK_VERSION.to_owned(),
+        };
         let manifest = ProductionManifest {
             methodology_version: PERSPECTIVE_METHODOLOGY_VERSION.to_owned(),
             profile_digest: profile.digest.clone(),
             subject_id: profile.subject_id.clone(),
             source_note: request.source_note.map(str::to_owned),
             settlement_policy: policy,
-            chunk_version: PRODUCTION_CHUNK_VERSION.to_owned(),
+            chunk_version,
             sources: sources
                 .iter()
                 .map(|source| IngestSource {
