@@ -37,6 +37,10 @@ use mindcore_spoke::entry::receipt::{self as receipts, Receipt};
 use mindcore_spoke::entry::split::SplitKnowledgePort;
 use mindcore_spoke::entry::TenantRepos;
 use mindcore_spoke::MindHistoryReads;
+use mindcore_sqlite::ingest::{
+    self as journal, IngestChunk, RunKey, StartOutcome, PERSPECTIVE_METHODOLOGY_VERSION,
+    STATE_COMMITTED, STATE_COMPLETED, STATE_DECLARED, STATE_PARTIAL,
+};
 use mindcore_sqlite::{
     bind_caller, ConnectionHandle, MindStore, RoutedKnowledgeStore, TenantAuthorities,
 };
@@ -364,12 +368,16 @@ async fn a_path_rides_in_the_anchor_and_a_pathless_import_keeps_the_existing_ide
         .handle
         .import_source_documents("source-identity", &[pathless(PLAIN)])
         .await);
-    assert_eq!(pathless_import.request_id, existing.request_id);
+    assert!(
+        pathless_import.replayed,
+        "the existing contract already wrote this receipt, so the new surface replays it"
+    );
+    assert_eq!(pathless_import.result.request_id, existing.request_id);
     assert_eq!(
-        pathless_import.request_digest, existing.request_digest,
+        pathless_import.result.request_digest, existing.request_digest,
         "an absent path moves no declared digest"
     );
-    assert_eq!(pathless_import.documents, existing.documents);
+    assert_eq!(pathless_import.result.documents, existing.documents);
     assert_eq!(
         ok(fixture.handle.read_source(&identity.entry_id, 1).await).path,
         None,
@@ -381,9 +389,11 @@ async fn a_path_rides_in_the_anchor_and_a_pathless_import_keeps_the_existing_ide
         .handle
         .import_source_documents("source-identity", &[pathless(PLAIN)])
         .await);
-    assert_eq!(replay.receipt, pathless_import.receipt);
-    assert_eq!(replay.request_digest, pathless_import.request_digest);
-    assert_eq!(replay.documents, pathless_import.documents);
+    assert!(replay.replayed, "the same terminal receipt is a replay");
+    assert_eq!(
+        replay.result, pathless_import.result,
+        "a replay answers the same canonical result"
+    );
 
     // A carried path is a display location on the anchor, not part of the entry id.
     let carried = source_identity(MARKDOWN);
@@ -397,10 +407,11 @@ async fn a_path_rides_in_the_anchor_and_a_pathless_import_keeps_the_existing_ide
             }],
         )
         .await);
-    assert_eq!(written.receipt.state, BatchState::Committed);
-    assert_eq!(written.documents.len(), 1);
-    assert_eq!(written.documents[0].entry_id, carried.entry_id);
-    assert_eq!(written.documents[0].digest, carried.digest);
+    assert!(!written.replayed, "a new batch publishes");
+    assert_eq!(written.result.receipt.state, BatchState::Committed);
+    assert_eq!(written.result.documents.len(), 1);
+    assert_eq!(written.result.documents[0].entry_id, carried.entry_id);
+    assert_eq!(written.result.documents[0].digest, carried.digest);
     let pinned = ok(fixture.handle.read_source(&carried.entry_id, 1).await);
     assert_eq!(
         pinned.bytes, MARKDOWN,
@@ -456,9 +467,13 @@ async fn a_declared_path_survives_reopen_before_any_run_and_aliases_keep_the_fir
         .handle
         .import_source_documents("source-alias", &aliases)
         .await);
-    assert_eq!(imported.receipt.state, BatchState::Committed);
-    assert_eq!(imported.documents.len(), 1, "same content is one document");
-    assert_eq!(imported.documents[0].entry_id, identity.entry_id);
+    assert_eq!(imported.result.receipt.state, BatchState::Committed);
+    assert_eq!(
+        imported.result.documents.len(),
+        1,
+        "same content is one document"
+    );
+    assert_eq!(imported.result.documents[0].entry_id, identity.entry_id);
 
     // The read answers the path from the Mind's own record, with the same exact bytes.
     let read = ok(fixture.handle.read_source(&identity.entry_id, 1).await);
@@ -475,8 +490,8 @@ async fn a_declared_path_survives_reopen_before_any_run_and_aliases_keep_the_fir
         .handle
         .import_source_documents("source-alias", &aliases)
         .await);
-    assert_eq!(replay.receipt, imported.receipt);
-    assert_eq!(replay.documents, imported.documents);
+    assert!(replay.replayed, "the alias batch replays its receipt");
+    assert_eq!(replay.result, imported.result);
 
     // Closed and reopened before any run: the same path and bytes come back.
     drop(fixture.handle);
@@ -544,7 +559,7 @@ async fn an_interrupted_step_eight_answers_the_declared_path_after_reopen() {
             }],
         )
         .await);
-    assert_eq!(imported.receipt.state, BatchState::Committed);
+    assert_eq!(imported.result.receipt.state, BatchState::Committed);
 
     // Closed and reopened before any run, and the import is never resent.
     drop(fixture.handle);
@@ -600,8 +615,8 @@ async fn a_batch_of_distinct_documents_keeps_every_path_without_step_eight_or_re
             ],
         )
         .await);
-    assert_eq!(imported.receipt.state, BatchState::Committed);
-    assert_eq!(imported.documents.len(), 2, "two distinct documents");
+    assert_eq!(imported.result.receipt.state, BatchState::Committed);
+    assert_eq!(imported.result.documents.len(), 2, "two distinct documents");
 
     // Closed and reopened before any run, and the import is never resent.
     drop(fixture.handle);
@@ -766,7 +781,7 @@ async fn a_failed_i2_metadata_write_is_not_acknowledged_and_the_replay_keeps_the
             }],
         )
         .await);
-    assert_eq!(imported.receipt.state, BatchState::Committed);
+    assert_eq!(imported.result.receipt.state, BatchState::Committed);
     assert_eq!(
         ok(reopened.read_source(&identity.entry_id, 1).await)
             .path
@@ -854,6 +869,373 @@ async fn a_path_stays_hidden_for_another_mind_an_absent_version_or_moved_bytes()
             SpokeResult::Reject(_)
         ),
         "another Mind cannot read the document or its path"
+    );
+}
+
+/// One chunk of one pinned document, in the journal's declared state.
+fn journal_chunk(document_id: &str, version: u64, ordinal: u32) -> IngestChunk {
+    let start = u64::from(ordinal) * 10;
+    IngestChunk {
+        chunk_id: format!("{document_id}.{version}.{ordinal}"),
+        document_id: document_id.to_owned(),
+        version,
+        ordinal,
+        start,
+        end: start + 10,
+        digest: "a".repeat(64),
+        state: STATE_DECLARED.to_owned(),
+        extractor_digest: None,
+        reviewer_digest: None,
+        reason: None,
+    }
+}
+
+/// One perspective manifest over the pinned sources a run reads.
+fn perspective_manifest(sources: &[(&str, u64, &str)]) -> Value {
+    json!({
+        "request_id": "source-identities",
+        "request_digest": "a".repeat(64),
+        "intent": "read the source",
+        "subject_id": "subject-identities",
+        "methodology_version": PERSPECTIVE_METHODOLOGY_VERSION,
+        "extractor": {"binding_id": "extractor", "implementation": "reasoner.a"},
+        "reviewer": {"binding_id": "reviewer", "implementation": "reasoner.b"},
+        "settlement_policy": {"policy_id": "policy.default", "mode": "auto_settle"},
+        "concurrency": 1,
+        "chunk_version": "utf8-lines-v1",
+        "sources": sources
+            .iter()
+            .map(|(document_id, version, digest)| json!({
+                "document_id": document_id,
+                "version": version,
+                "digest": digest,
+            }))
+            .collect::<Vec<_>>(),
+    })
+}
+
+async fn start_perspective_run(
+    fixture: &Fixture,
+    run_id: &str,
+    sources: &[(&str, u64, &str)],
+    chunks: Vec<IngestChunk>,
+) -> Vec<IngestChunk> {
+    let manifest = perspective_manifest(sources);
+    match journal::start_exclusive(
+        &fixture.store.connection(),
+        &fixture.mind,
+        OWNER,
+        run_id,
+        &manifest,
+        &"b".repeat(64),
+        chunks,
+    )
+    .await
+    {
+        SpokeResult::Ok(StartOutcome::Created(run)) => run.chunks,
+        other => panic!("the perspective run did not start: {other:?}"),
+    }
+}
+
+async fn settle_chunks(fixture: &Fixture, run_id: &str, chunks: &[IngestChunk], state: &str) {
+    let key = RunKey {
+        space_id: &fixture.mind,
+        requester: OWNER,
+        run_id,
+    };
+    for chunk in chunks {
+        ok(journal::set_chunk_state(
+            &fixture.store.connection(),
+            key,
+            &chunk.chunk_id,
+            state,
+            None,
+        )
+        .await);
+    }
+}
+
+async fn finish_run(fixture: &Fixture, run_id: &str, state: &str) {
+    let key = RunKey {
+        space_id: &fixture.mind,
+        requester: OWNER,
+        run_id,
+    };
+    ok(journal::finish(&fixture.store.connection(), key, state, &json!({})).await);
+}
+
+// The batch projection over source contents: a source this Mind never admitted is absent, an
+// admitted one is present, and only a finished perspective run whose manifest pinned exactly these
+// bytes and whose every chunk settled reports it analyzed. The states below are created through
+// the real journal, not by asserting a decision table.
+#[tokio::test]
+async fn source_identities_report_presence_and_only_finished_settled_analysis() {
+    let fixture = fixture().await;
+    let plain = source_identity(PLAIN);
+    let markdown = source_identity(MARKDOWN);
+    let sources = [pathless(PLAIN), pathless(MARKDOWN)];
+
+    // Unseen: neither content is in this Mind, and neither has been analyzed.
+    let unseen = ok(fixture.handle.source_identities(&sources).await);
+    assert_eq!(unseen.len(), 2);
+    for (view, identity) in unseen.iter().zip([&plain, &markdown]) {
+        assert_eq!(view.entry_id, identity.entry_id);
+        assert_eq!(view.digest, identity.digest);
+        assert!(!view.present, "an unseen source is absent");
+        assert!(!view.analyzed, "an unseen source was never analyzed");
+    }
+
+    // Admitted, before any run: present, not analyzed.
+    let imported = ok(fixture
+        .handle
+        .import_source_documents("source-identities-import", &sources)
+        .await);
+    assert_eq!(imported.result.receipt.state, BatchState::Committed);
+    let present = ok(fixture.handle.source_identities(&sources).await);
+    assert!(present.iter().all(|view| view.present));
+    assert!(
+        present.iter().all(|view| !view.analyzed),
+        "presence alone is not analysis"
+    );
+
+    // An unfinished run whose chunks are not settled: still not analyzed, even after the run is
+    // terminated as partial with one chunk left behind.
+    let incomplete = start_perspective_run(
+        &fixture,
+        "run-incomplete",
+        &[(markdown.entry_id.as_str(), 1, markdown.digest.as_str())],
+        vec![
+            journal_chunk(&markdown.entry_id, 1, 0),
+            journal_chunk(&markdown.entry_id, 1, 1),
+        ],
+    )
+    .await;
+    settle_chunks(
+        &fixture,
+        "run-incomplete",
+        &incomplete[..1],
+        STATE_COMMITTED,
+    )
+    .await;
+    finish_run(&fixture, "run-incomplete", STATE_PARTIAL).await;
+    let partial = ok(fixture.handle.source_identities(&sources).await);
+    assert!(
+        !partial[1].analyzed,
+        "a document with an unsettled chunk is not analyzed"
+    );
+
+    // A finished run that settled every chunk of this exact pin: analyzed.
+    let settled = start_perspective_run(
+        &fixture,
+        "run-settled",
+        &[(markdown.entry_id.as_str(), 1, markdown.digest.as_str())],
+        vec![journal_chunk(&markdown.entry_id, 1, 0)],
+    )
+    .await;
+    settle_chunks(&fixture, "run-settled", &settled, STATE_COMMITTED).await;
+    finish_run(&fixture, "run-settled", STATE_COMPLETED).await;
+    let analyzed = ok(fixture.handle.source_identities(&sources).await);
+    assert!(
+        analyzed[1].analyzed,
+        "a finished run settled the pinned document in full"
+    );
+    assert!(!analyzed[0].analyzed, "another document stays unanalyzed");
+
+    // A finished run that pinned other bytes under the same document id cannot mark it analyzed.
+    let wrong_digest = "f".repeat(64);
+    let wrong_pin = start_perspective_run(
+        &fixture,
+        "run-wrong-pin",
+        &[(plain.entry_id.as_str(), 1, wrong_digest.as_str())],
+        vec![journal_chunk(&plain.entry_id, 1, 0)],
+    )
+    .await;
+    settle_chunks(&fixture, "run-wrong-pin", &wrong_pin, STATE_COMMITTED).await;
+    finish_run(&fixture, "run-wrong-pin", STATE_COMPLETED).await;
+    let mismatched = ok(fixture.handle.source_identities(&[pathless(PLAIN)]).await);
+    assert!(
+        !mismatched[0].analyzed,
+        "a different pinned digest is not this content's analysis"
+    );
+
+    // A run whose manifest names no source for the chunk's document is a missing pin, not a match.
+    let missing_pin = start_perspective_run(
+        &fixture,
+        "run-missing-pin",
+        &[],
+        vec![journal_chunk(&plain.entry_id, 1, 0)],
+    )
+    .await;
+    settle_chunks(&fixture, "run-missing-pin", &missing_pin, STATE_COMMITTED).await;
+    finish_run(&fixture, "run-missing-pin", STATE_COMPLETED).await;
+    assert!(
+        !ok(fixture.handle.source_identities(&[pathless(PLAIN)]).await)[0].analyzed,
+        "a run that pinned no such source analyzed nothing"
+    );
+
+    // A v1 run that settled the same document is not the perspective contract's analysis.
+    let v1_manifest = json!({
+        "request_id": "source-identities-v1",
+        "methodology_version": "mindcore-source-memory-v1",
+        "sources": [{
+            "document_id": plain.entry_id,
+            "version": 1,
+            "digest": plain.digest,
+        }],
+    });
+    ok(journal::start(
+        &fixture.store.connection(),
+        &fixture.mind,
+        OWNER,
+        "run-v1",
+        &v1_manifest,
+        &"c".repeat(64),
+        vec![journal_chunk(&plain.entry_id, 1, 0)],
+    )
+    .await);
+    let v1_chunks = vec![journal_chunk(&plain.entry_id, 1, 0)];
+    settle_chunks(&fixture, "run-v1", &v1_chunks, STATE_COMMITTED).await;
+    finish_run(&fixture, "run-v1", STATE_COMPLETED).await;
+    assert!(
+        !ok(fixture.handle.source_identities(&[pathless(PLAIN)]).await)[0].analyzed,
+        "an arbitrary v1 run is not the perspective analysis"
+    );
+
+    // Another Mind never sees this Mind's sources, even with identical bytes.
+    let other = ok(minds::create(
+        &fixture.store,
+        &CreateMind {
+            mind_id: Some(MindId::new("mind-source-identities")),
+            display_name: Some("Other".to_owned()),
+            owner: CallerId::new(OWNER),
+        },
+    )
+    .await);
+    let other_handle = ok(Mind::open_authenticated(
+        &fixture.store,
+        fixture.principal.clone(),
+        other.id.as_str(),
+        &fixture.repos,
+    )
+    .await);
+    let elsewhere = ok(other_handle.source_identities(&[pathless(MARKDOWN)]).await);
+    assert_eq!(elsewhere.len(), 1);
+    assert!(!elsewhere[0].present, "another Mind holds no document");
+    assert!(!elsewhere[0].analyzed, "another Mind holds no analysis");
+
+    // The projection is durable and deterministic across a close and reopen.
+    drop(fixture.handle);
+    let reopened = ok(Mind::open_authenticated(
+        &fixture.store,
+        fixture.principal.clone(),
+        &fixture.mind,
+        &fixture.repos,
+    )
+    .await);
+    let stable = ok(reopened.source_identities(&sources).await);
+    assert_eq!(stable, analyzed);
+}
+
+// A frozen Mind keeps its read semantics: the identity projection and the current read still
+// answer, because freezing gates mutations rather than the reads that describe them.
+#[tokio::test]
+async fn source_identities_and_the_current_read_stay_reads_on_a_frozen_mind() {
+    let fixture = fixture().await;
+    let identity = source_identity(PLAIN);
+    ok(fixture
+        .handle
+        .import_source_documents("source-frozen", &[pathless(PLAIN)])
+        .await);
+    sqlx::query("UPDATE memory_spaces SET status = 'frozen' WHERE space_id = ?")
+        .bind(&fixture.mind)
+        .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
+        .await
+        .expect("freeze the Mind's space");
+
+    let frozen = ok(fixture.handle.source_identities(&[pathless(PLAIN)]).await);
+    assert!(
+        frozen[0].present,
+        "the frozen Mind still holds the document"
+    );
+    assert!(!frozen[0].analyzed, "no perspective run settled it");
+    let current = ok(fixture
+        .handle
+        .read_source_at(&identity.entry_id, None)
+        .await);
+    assert_eq!(current.version, 1);
+    assert_eq!(current.bytes, PLAIN);
+}
+
+// The current-version read resolves the real authorized head and then takes the same pinned path
+// and byte-integrity checks; a named version still answers exactly that version.
+#[tokio::test]
+async fn a_source_read_without_a_version_resolves_the_actual_head() {
+    let fixture = fixture().await;
+    let identity = source_identity(PLAIN);
+    ok(fixture
+        .handle
+        .import_source_documents(
+            "source-current",
+            &[SourceDocumentInput {
+                bytes: PLAIN.to_owned(),
+                path: Some("notes/current.md".to_owned()),
+            }],
+        )
+        .await);
+
+    let current = ok(fixture
+        .handle
+        .read_source_at(&identity.entry_id, None)
+        .await);
+    assert_eq!(
+        current.version, 1,
+        "the head of a fresh import is version one"
+    );
+    assert_eq!(current.bytes, PLAIN);
+    assert_eq!(current.path.as_deref(), Some("notes/current.md"));
+
+    // A later version moves the head; the unnamed read follows it and the named one does not.
+    let drifted = format!("{PLAIN}later\n");
+    ok(fixture
+        .handle
+        .write_document(
+            &SourceDocument {
+                entry_id: identity.entry_id.clone(),
+                bytes: drifted.clone(),
+            },
+            Some(1),
+            "req-current-drift",
+        )
+        .await);
+    let head = ok(fixture
+        .handle
+        .read_source_at(&identity.entry_id, None)
+        .await);
+    assert_eq!(head.version, 2);
+    assert_eq!(head.bytes, drifted);
+    assert_eq!(
+        ok(fixture.handle.read_source(&identity.entry_id, 1).await).bytes,
+        PLAIN,
+        "the named version still answers its own immutable bytes"
+    );
+
+    // The current answer is the real head after a cold reopen, not a remembered value.
+    drop(fixture.handle);
+    let reopened = ok(Mind::open_authenticated(
+        &fixture.store,
+        fixture.principal.clone(),
+        &fixture.mind,
+        &fixture.repos,
+    )
+    .await);
+    let reopened_head = ok(reopened.read_source_at(&identity.entry_id, None).await);
+    assert_eq!(reopened_head.version, 2);
+    assert_eq!(reopened_head.bytes, drifted);
+
+    // An absent document answers the same not-found as an absent named version.
+    assert_eq!(
+        rejected(reopened.read_source_at("spec.absent", None).await).code,
+        SpokeRejectCode::NotFound
     );
 }
 
@@ -1085,6 +1467,21 @@ async fn a_revoked_caller_gets_the_same_fixed_refusal_for_valid_and_malformed_in
         rejected(fixture.handle.read_source(&hidden.entry_id, 1).await),
         expected,
         "a denied read reveals no path"
+    );
+    assert_eq!(
+        rejected(fixture.handle.read_source_at(&hidden.entry_id, None).await),
+        expected,
+        "a denied current read reveals no version, path or bytes"
+    );
+    assert_eq!(
+        rejected(
+            fixture
+                .handle
+                .source_identities(&[pathless(MARKDOWN)])
+                .await
+        ),
+        expected,
+        "a denied identity batch reveals no presence or analysis"
     );
 }
 

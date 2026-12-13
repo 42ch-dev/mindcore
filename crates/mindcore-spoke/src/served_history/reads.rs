@@ -88,6 +88,25 @@ impl MindHistoryReads {
         self.replay(store, document, version).await
     }
 
+    /// The document's current version under the same admission and disclosure a history read
+    /// requires: the real head, never a guessed or remembered version.
+    ///
+    /// A head that does not exist, or one that is a tombstone, is the one absence: the current
+    /// state carries no source bytes to resolve. The caller reads the version this answers through
+    /// the ordinary pinned read, so the current answer is the same immutable version a caller that
+    /// named it explicitly would get.
+    pub async fn current_scoped(&self, scope: &Scope, document: &DocumentRef) -> SpokeResult<u64> {
+        let store = match self.admit_scoped(scope, &[document]).await {
+            SpokeResult::Ok(store) => store,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        match store.head(document).await {
+            Ok(Some(head)) if !head.deleted => SpokeResult::Ok(head.version),
+            Ok(_) => history_absent(document),
+            Err(error) => history_refusal(error, document),
+        }
+    }
+
     /// The one-entry replay over an admitted chain.
     async fn replay(
         &self,

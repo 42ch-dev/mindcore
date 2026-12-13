@@ -255,7 +255,9 @@ pub fn skip_step_eight_for(request_id: &str) {
 }
 
 /// [`write`] for a caller that still holds the declarations: each published document's metadata
-/// row keeps the source anchor its declaration carried.
+/// row keeps the source anchor its declaration carried. Kept for the gate's own tests; the
+/// production paths take [`write_declared_with_replay`] so the replay verdict is not discarded.
+#[cfg(test)]
 pub(crate) async fn write_declared(
     connection: &mindcore_sqlite::ConnectionHandle,
     store: &GitDocumentStore,
