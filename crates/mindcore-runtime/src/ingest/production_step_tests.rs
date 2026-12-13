@@ -1623,3 +1623,342 @@ async fn contributions_keep_the_committed_origin_and_refuse_a_missing_one() {
         SpokeRejectCode::NotAuthorized
     );
 }
+
+/// How many journal rows one space-scoped query answers.
+async fn journal_count(fixture: &Fixture, sql: &'static str) -> i64 {
+    sqlx::query_scalar(sql)
+        .bind(&fixture.mind)
+        .fetch_one(
+            &mut *fixture
+                .authority
+                .connection
+                .acquire()
+                .await
+                .expect("the tenant's connection"),
+        )
+        .await
+        .expect("the journal count")
+}
+
+#[tokio::test]
+async fn an_admission_refusal_mid_settlement_is_not_a_failed_document() {
+    let fixture = Fixture::open().await;
+    let import = fixture.import("batch.settlement", &[DOC_A]).await;
+    let handle = fixture.start("run.settlement", &import).await;
+    let access = match ok(handle.ingest_step("run.settlement").await) {
+        IngestStep::Needs(request) => request,
+        IngestStep::Finished(_) => panic!("the run starts with an access call"),
+    };
+    ok(handle
+        .ingest_answer("run.settlement", &access.call_id, &scripted(&access))
+        .await);
+    let extractor = match ok(handle.ingest_step("run.settlement").await) {
+        IngestStep::Needs(request) => request,
+        IngestStep::Finished(_) => panic!("the extractor is owed"),
+    };
+    assert_eq!(extractor.role, IngestRole::Extractor);
+    ok(handle
+        .ingest_answer("run.settlement", &extractor.call_id, &scripted(&extractor))
+        .await);
+    let reviewer = match ok(handle.ingest_step("run.settlement").await) {
+        IngestStep::Needs(request) => request,
+        IngestStep::Finished(_) => panic!("the reviewer is owed"),
+    };
+    assert_eq!(reviewer.role, IngestRole::Reviewer);
+
+    // The caller keeps the ingest authority but loses the settlement grants capture and review
+    // (`admin` would cover every capability, so it goes too).
+    fixture
+        .execute(
+            "UPDATE memory_grants SET capabilities_json = \
+             '[\"recall\",\"records_write\",\"knowledge_read\",\"knowledge_write\"]' \
+             WHERE space_id = ?",
+        )
+        .await;
+    let reply = scripted(&reviewer);
+    assert_eq!(
+        refused(
+            handle
+                .ingest_answer("run.settlement", &reviewer.call_id, &reply)
+                .await
+        )
+        .code,
+        SpokeRejectCode::NotAuthorized,
+        "the live admission refuses the call instead of failing the document"
+    );
+    assert_eq!(
+        journal_count(
+            &fixture,
+            "SELECT COUNT(*) FROM ingest_proposals WHERE space_id = ? AND outcome = 'failed'"
+        )
+        .await,
+        0,
+        "a refusal that wrote nothing is not a failed disposition"
+    );
+    assert_eq!(
+        journal_count(
+            &fixture,
+            "SELECT COUNT(*) FROM ingest_chunks WHERE space_id = ? AND state = 'failed'"
+        )
+        .await,
+        0,
+        "the chunk is not failed by an admission refusal"
+    );
+    assert_eq!(
+        journal_count(
+            &fixture,
+            "SELECT COUNT(*) FROM memory_records WHERE space_id = ?"
+        )
+        .await,
+        0,
+        "the refused settlement wrote no record"
+    );
+
+    // Restoring the grants lets the same run settle the claims it had not written yet.
+    fixture
+        .execute(
+            "UPDATE memory_grants SET capabilities_json = \
+             '[\"recall\",\"capture\",\"review\",\"records_write\",\"knowledge_read\",\
+             \"knowledge_write\",\"admin\"]' WHERE space_id = ?",
+        )
+        .await;
+    let (handle, status) = drive(&fixture, handle, "run.settlement").await;
+    assert_eq!(status.state, journal::STATE_COMPLETED);
+    assert_eq!(
+        journal_count(
+            &fixture,
+            "SELECT COUNT(*) FROM memory_records WHERE space_id = ?"
+        )
+        .await,
+        1,
+        "the restored grant settled the claim once"
+    );
+    let contributions = ok(handle.run_contributions("run.settlement").await);
+    assert_eq!(contributions.memory_record_ids.len(), 1);
+}
+
+#[tokio::test]
+async fn a_settled_chunk_is_citable_by_the_next_chunk_of_the_same_answer() {
+    let fixture = Fixture::open().await;
+    let mut note = String::from("# 记录 · 10 月 20 日\n观测：华山松结实良好。\n");
+    while note.len() < 5_000 {
+        note.push_str("补记：今日无事。\n");
+    }
+    let import = fixture.import("batch.citations", &[note.as_str()]).await;
+    let handle = fixture.start("run.citations", &import).await;
+    let access = match ok(handle.ingest_step("run.citations").await) {
+        IngestStep::Needs(request) => request,
+        IngestStep::Finished(_) => panic!("the run starts with an access call"),
+    };
+    ok(handle
+        .ingest_answer(
+            "run.citations",
+            &access.call_id,
+            &RoleReply::Output(json!({
+                "access": "experienced",
+                "anchors": ["观测：华山松结实良好。"],
+                "date_quote": "记录 · 10 月 20 日",
+            })),
+        )
+        .await);
+
+    let extractor = match ok(handle.ingest_step("run.citations").await) {
+        IngestStep::Needs(request) => request,
+        IngestStep::Finished(_) => panic!("the first chunk needs its extractor"),
+    };
+    assert_eq!(extractor.role, IngestRole::Extractor);
+    assert!(
+        payload(&extractor)["chunk_text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("观测："),
+        "the claim's own window is asked first"
+    );
+    ok(handle
+        .ingest_answer(
+            "run.citations",
+            &extractor.call_id,
+            &RoleReply::Output(json!({ "claims": [{
+                "family": "memory",
+                "kind": "observation",
+                "text": "华山松结实良好。",
+                "as_of": "10 月 20 日",
+                "facts": ["观测：华山松结实良好。"],
+                "prior": [],
+            }] })),
+        )
+        .await);
+
+    let reviewer = match ok(handle.ingest_step("run.citations").await) {
+        IngestStep::Needs(request) => request,
+        IngestStep::Finished(_) => panic!("the first chunk needs its reviewer"),
+    };
+    assert_eq!(reviewer.role, IngestRole::Reviewer);
+    // One answer call settles the first chunk and renders the second chunk's extractor call.
+    let next = match ok(handle
+        .ingest_answer("run.citations", &reviewer.call_id, &scripted(&reviewer))
+        .await)
+    {
+        IngestStep::Needs(request) => request,
+        IngestStep::Finished(_) => panic!("the second chunk still needs its extractor"),
+    };
+    assert_eq!(next.role, IngestRole::Extractor);
+    let second = payload(&next);
+    assert!(
+        !second["chunk_text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("观测："),
+        "the second window is the one without the claim"
+    );
+    let cited = second["cited_items"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        cited
+            .iter()
+            .any(|item| item["text"] == json!("华山松结实良好。")),
+        "the next chunk must see the newly settled citation: {cited:?}"
+    );
+
+    let (_handle, status) = drive(&fixture, handle, "run.citations").await;
+    assert_eq!(status.state, journal::STATE_COMPLETED);
+}
+
+#[tokio::test]
+async fn a_chunk_left_pending_after_its_proposals_committed_converges_without_a_duplicate() {
+    let fixture = Fixture::open().await;
+    let import = fixture.import("batch.pending", &[DOC_A]).await;
+    let handle = fixture.start("run.pending", &import).await;
+    let (handle, status) = drive(&fixture, handle, "run.pending").await;
+    assert_eq!(status.state, journal::STATE_COMPLETED);
+    let records = journal_count(
+        &fixture,
+        "SELECT COUNT(*) FROM memory_records WHERE space_id = ?",
+    )
+    .await;
+    let proposals = journal_count(
+        &fixture,
+        "SELECT COUNT(*) FROM ingest_proposals WHERE space_id = ?",
+    )
+    .await;
+
+    // The crash window: every claim's proposal is committed, the chunk never left pending.
+    fixture
+        .execute("UPDATE ingest_chunks SET state = 'pending' WHERE space_id = ?")
+        .await;
+    fixture
+        .execute("UPDATE ingest_runs SET state = 'extracting' WHERE space_id = ?")
+        .await;
+    match ok(handle.ingest_step("run.pending").await) {
+        IngestStep::Finished(status) => assert_eq!(status.state, journal::STATE_COMPLETED),
+        IngestStep::Needs(request) => panic!("the next step still asks for {}", request.call_id),
+    }
+    assert_eq!(
+        journal_count(
+            &fixture,
+            "SELECT COUNT(*) FROM memory_records WHERE space_id = ?"
+        )
+        .await,
+        records,
+        "recovery does not settle the claim twice"
+    );
+    assert_eq!(
+        journal_count(
+            &fixture,
+            "SELECT COUNT(*) FROM ingest_proposals WHERE space_id = ?"
+        )
+        .await,
+        proposals,
+        "recovery appends no proposal"
+    );
+}
+
+#[tokio::test]
+async fn a_changed_or_failed_answer_to_a_checkpointed_call_conflicts() {
+    let fixture = Fixture::open().await;
+    let import = fixture.import("batch.answered", &[DOC_A]).await;
+    let handle = fixture.start("run.answered", &import).await;
+    let run = "run.answered";
+    let access = match ok(handle.ingest_step(run).await) {
+        IngestStep::Needs(request) => request,
+        IngestStep::Finished(_) => panic!("the run starts with an access call"),
+    };
+    ok(handle
+        .ingest_answer(run, &access.call_id, &scripted(&access))
+        .await);
+
+    // A divergent payload that would not validate on its own is a conflict, not invalid input.
+    assert_eq!(
+        refused(
+            handle
+                .ingest_answer(
+                    run,
+                    &access.call_id,
+                    &RoleReply::Output(json!({ "access": "experienced" }))
+                )
+                .await
+        )
+        .code,
+        SpokeRejectCode::IdempotencyConflict
+    );
+    // A failed reply for a completed call is refused like any other changed answer.
+    assert_eq!(
+        refused(
+            handle
+                .ingest_answer(run, &access.call_id, &RoleReply::Failed("late".to_owned()))
+                .await
+        )
+        .code,
+        SpokeRejectCode::IdempotencyConflict
+    );
+    // An answer naming no journaled call keeps the invalid-input answer.
+    assert_eq!(
+        refused(
+            handle
+                .ingest_answer(run, "call_unknown", &RoleReply::Failed("late".to_owned()))
+                .await
+        )
+        .code,
+        SpokeRejectCode::InvalidInput
+    );
+
+    let extractor = match ok(handle.ingest_step(run).await) {
+        IngestStep::Needs(request) => request,
+        IngestStep::Finished(_) => panic!("the extractor is owed"),
+    };
+    assert_eq!(extractor.role, IngestRole::Extractor);
+    ok(handle
+        .ingest_answer(run, &extractor.call_id, &scripted(&extractor))
+        .await);
+    assert_eq!(
+        refused(
+            handle
+                .ingest_answer(
+                    run,
+                    &extractor.call_id,
+                    &RoleReply::Failed("late".to_owned())
+                )
+                .await
+        )
+        .code,
+        SpokeRejectCode::IdempotencyConflict
+    );
+    assert_eq!(
+        refused(
+            handle
+                .ingest_answer(
+                    run,
+                    &extractor.call_id,
+                    &RoleReply::Output(json!({ "claims": [] }))
+                )
+                .await
+        )
+        .code,
+        SpokeRejectCode::IdempotencyConflict
+    );
+
+    let (_handle, status) = drive(&fixture, handle, run).await;
+    assert_eq!(status.state, journal::STATE_COMPLETED);
+}
