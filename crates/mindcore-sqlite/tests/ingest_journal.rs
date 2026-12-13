@@ -8,7 +8,9 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use mindcore_sqlite::ingest::{self, AccessCheckpoint, IngestChunk, RunKey, StartOutcome};
+use mindcore_sqlite::ingest::{
+    self, AccessCheckpoint, IngestChunk, ProposalRow, RunKey, StartOutcome,
+};
 use mindcore_sqlite::MindStore;
 use serde_json::json;
 use spoke_operations::{SpokeReject, SpokeRejectCode, SpokeResult};
@@ -1218,5 +1220,320 @@ async fn the_store_owner_settles_an_abandoned_perspective_run_offline() {
         .expect("the abandoned run stays listed");
     assert_eq!(old.state, "failed");
     assert_eq!(old.total_documents, 2);
+    store.close().await;
+}
+
+/// One committed proposal naming `record_id`, as a settlement pass journals it.
+fn committed(proposal_id: &str, chunk_id: &str, text: &str, record_id: &str) -> ProposalRow {
+    ProposalRow {
+        proposal_id: proposal_id.to_owned(),
+        chunk_id: chunk_id.to_owned(),
+        claim_index: 0,
+        kind: "observation".to_owned(),
+        text: text.to_owned(),
+        anchor: json!({
+            "document_id": "spec.dense",
+            "version": 1,
+            "chunk_id": chunk_id,
+            "byte_start": 0,
+            "byte_end": 1,
+            "digest": "a".repeat(64),
+        }),
+        extractor_digest: "b".repeat(64),
+        reviewer_digest: Some("c".repeat(64)),
+        action: Some("accept".to_owned()),
+        reviewer_reason: Some("supported".to_owned()),
+        outcome: "committed".to_owned(),
+        detail: None,
+        retryable: false,
+        candidate_id: None,
+        capture_receipt_id: None,
+        review_receipt_id: None,
+        record_ids: vec![record_id.to_owned()],
+        decision: None,
+    }
+}
+
+/// Journal one perspective run and its chunks; the caller settles and finishes it.
+async fn start_perspective(
+    connection: &mindcore_sqlite::ConnectionHandle,
+    space: &str,
+    requester: &str,
+    run_id: &str,
+    chunks: Vec<IngestChunk>,
+) {
+    let manifest = json!({ "methodology_version": ingest::PERSPECTIVE_METHODOLOGY_VERSION });
+    ok(ingest::start_exclusive(
+        connection,
+        space,
+        requester,
+        run_id,
+        &manifest,
+        &"d".repeat(64),
+        chunks,
+    )
+    .await);
+}
+
+async fn finish_run(
+    connection: &mindcore_sqlite::ConnectionHandle,
+    space: &str,
+    requester: &str,
+    run_id: &str,
+) {
+    ok(ingest::finish(
+        connection,
+        RunKey {
+            space_id: space,
+            requester,
+            run_id,
+        },
+        "completed",
+        &json!({}),
+    )
+    .await);
+}
+
+async fn propose(
+    connection: &mindcore_sqlite::ConnectionHandle,
+    space: &str,
+    requester: &str,
+    run_id: &str,
+    proposal: &ProposalRow,
+) {
+    ok(ingest::record_proposal(
+        connection,
+        RunKey {
+            space_id: space,
+            requester,
+            run_id,
+        },
+        proposal,
+    )
+    .await);
+}
+
+#[tokio::test]
+async fn a_settled_fact_page_crosses_empty_runs_and_answers_newest_first() {
+    let _serial = serial().await;
+    let dir = TempDir::new().expect("temporary directory");
+    let store = MindStore::open(&dir.path().join("authority.sqlite3"))
+        .await
+        .expect("open store");
+    let connection = store.connection();
+
+    // The oldest settlement of the Mind.
+    start_perspective(&connection, SPACE, REQUESTER, "run-old", chunks(1)).await;
+    propose(
+        &connection,
+        SPACE,
+        REQUESTER,
+        "run-old",
+        &committed("p_old", "chunk_00000000", "第一段", "rec_old"),
+    )
+    .await;
+    finish_run(&connection, SPACE, REQUESTER, "run-old").await;
+
+    // 51 later perspective runs with no settlement at all.
+    for ordinal in 0..51 {
+        let run_id = format!("run-empty-{ordinal:02}");
+        start_perspective(&connection, SPACE, REQUESTER, &run_id, chunks(1)).await;
+        finish_run(&connection, SPACE, REQUESTER, &run_id).await;
+    }
+
+    // A later run settles more facts than one page carries.
+    start_perspective(&connection, SPACE, REQUESTER, "run-new", chunks(1)).await;
+    for ordinal in 0..40 {
+        propose(
+            &connection,
+            SPACE,
+            REQUESTER,
+            "run-new",
+            &committed(
+                &format!("p_new_{ordinal:03}"),
+                "chunk_00000000",
+                &format!("第{ordinal}段"),
+                &format!("rec_new_{ordinal:03}"),
+            ),
+        )
+        .await;
+    }
+    finish_run(&connection, SPACE, REQUESTER, "run-new").await;
+
+    // The first page is the newest settlement the run window cannot hide.
+    let (first, cursor) = ok(ingest::settled_facts(&connection, SPACE, None).await);
+    assert_eq!(first.len() as i64, ingest::SETTLED_FACT_PAGE);
+    assert_eq!(first[0].record_id, "rec_new_039");
+    assert_eq!(first[0].text, "第39段");
+    let cursor = cursor.expect("a full page continues");
+
+    // The next page finishes the later run and still reaches the oldest settlement.
+    let (second, cursor) = ok(ingest::settled_facts(&connection, SPACE, Some(&cursor)).await);
+    assert_eq!(second.len(), 9);
+    assert_eq!(second[0].record_id, "rec_new_007");
+    assert_eq!(second[8].record_id, "rec_old");
+    assert!(cursor.is_none(), "the last page ends the walk");
+
+    // The requested fact resolves outside both the run window and the first page.
+    assert_eq!(
+        ok(ingest::settled_fact(&connection, SPACE, "rec_old").await),
+        Some(ingest::SettledFact {
+            record_id: "rec_old".to_owned(),
+            text: "第一段".to_owned(),
+        })
+    );
+    assert_eq!(
+        ok(ingest::settled_fact(&connection, SPACE, "rec_new_000").await),
+        Some(ingest::SettledFact {
+            record_id: "rec_new_000".to_owned(),
+            text: "第0段".to_owned(),
+        })
+    );
+    assert_eq!(
+        ok(ingest::settled_fact(&connection, SPACE, "rec_unknown").await),
+        None
+    );
+    store.close().await;
+}
+
+#[tokio::test]
+async fn one_runs_settlements_answer_newest_first_under_ties() {
+    let _serial = serial().await;
+    let dir = TempDir::new().expect("temporary directory");
+    let store = MindStore::open(&dir.path().join("authority.sqlite3"))
+        .await
+        .expect("open store");
+    let connection = store.connection();
+    start_perspective(&connection, SPACE, REQUESTER, "run-single", chunks(1)).await;
+    for ordinal in 0..70 {
+        propose(
+            &connection,
+            SPACE,
+            REQUESTER,
+            "run-single",
+            &committed(
+                &format!("p{ordinal:03}"),
+                "chunk_00000000",
+                &format!("第{ordinal}段"),
+                &format!("rec{ordinal:03}"),
+            ),
+        )
+        .await;
+    }
+    finish_run(&connection, SPACE, REQUESTER, "run-single").await;
+    // Equal settlement instants: the proposal id alone decides the order.
+    sqlx::query(
+        "UPDATE ingest_proposals SET updated_at = '2026-12-01T00:00:00Z' WHERE space_id = ?",
+    )
+    .bind(SPACE)
+    .execute(&mut *connection.acquire().await.expect("conn"))
+    .await
+    .expect("the settlements share one instant");
+
+    let mut seen = Vec::new();
+    let mut cursor = None;
+    loop {
+        let (page, next) = ok(ingest::settled_facts(&connection, SPACE, cursor.as_ref()).await);
+        seen.extend(page.into_iter().map(|fact| fact.record_id));
+        match next {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+    let expected: Vec<String> = (0..70)
+        .rev()
+        .map(|ordinal| format!("rec{ordinal:03}"))
+        .collect();
+    assert_eq!(
+        seen, expected,
+        "every settlement is answered exactly once, newest first"
+    );
+    store.close().await;
+}
+
+#[tokio::test]
+async fn only_committed_perspective_facts_of_this_space_are_candidates() {
+    let _serial = serial().await;
+    let dir = TempDir::new().expect("temporary directory");
+    let store = MindStore::open(&dir.path().join("authority.sqlite3"))
+        .await
+        .expect("open store");
+    let connection = store.connection();
+
+    start_perspective(&connection, SPACE, REQUESTER, "run-a", chunks(1)).await;
+    propose(
+        &connection,
+        SPACE,
+        REQUESTER,
+        "run-a",
+        &committed("p_committed", "chunk_00000000", "已结算", "rec_committed"),
+    )
+    .await;
+    let mut pending = committed("p_pending", "chunk_00000000", "待定", "rec_pending");
+    pending.outcome = "pending".to_owned();
+    pending.retryable = true;
+    propose(&connection, SPACE, REQUESTER, "run-a", &pending).await;
+    let mut rejected = committed("p_rejected", "chunk_00000000", "被拒", "rec_rejected");
+    rejected.outcome = "rejected".to_owned();
+    rejected.action = Some("reject".to_owned());
+    propose(&connection, SPACE, REQUESTER, "run-a", &rejected).await;
+    finish_run(&connection, SPACE, REQUESTER, "run-a").await;
+
+    // Another writer of the same space: its committed artifact is a candidate too.
+    start_perspective(&connection, SPACE, "p_other", "run-other", chunks(1)).await;
+    propose(
+        &connection,
+        SPACE,
+        "p_other",
+        "run-other",
+        &committed("p_other", "chunk_00000000", "他人结算", "rec_other"),
+    )
+    .await;
+    finish_run(&connection, SPACE, "p_other", "run-other").await;
+
+    // A v1 run's committed proposal is not a perspective settlement.
+    ok(ingest::start(
+        &connection,
+        SPACE,
+        REQUESTER,
+        "run-v1",
+        &json!({ "request_id": "v1" }),
+        &"e".repeat(64),
+        chunks(1),
+    )
+    .await);
+    propose(
+        &connection,
+        SPACE,
+        REQUESTER,
+        "run-v1",
+        &committed("p_v1", "chunk_00000000", "旧方法学", "rec_v1"),
+    )
+    .await;
+    finish_run(&connection, SPACE, REQUESTER, "run-v1").await;
+
+    // Another Mind's settlement never appears in this Mind's candidates.
+    start_perspective(&connection, "spc_another", REQUESTER, "run-b", chunks(1)).await;
+    propose(
+        &connection,
+        "spc_another",
+        REQUESTER,
+        "run-b",
+        &committed("p_b", "chunk_00000000", "另一个 Mind", "rec_foreign"),
+    )
+    .await;
+    finish_run(&connection, "spc_another", REQUESTER, "run-b").await;
+
+    let (page, _) = ok(ingest::settled_facts(&connection, SPACE, None).await);
+    let ids: Vec<&str> = page.iter().map(|fact| fact.record_id.as_str()).collect();
+    assert_eq!(ids, ["rec_other", "rec_committed"]);
+    assert_eq!(
+        ok(ingest::settled_fact(&connection, SPACE, "rec_foreign").await),
+        None
+    );
+    assert_eq!(
+        ok(ingest::settled_fact(&connection, SPACE, "rec_rejected").await),
+        None
+    );
     store.close().await;
 }

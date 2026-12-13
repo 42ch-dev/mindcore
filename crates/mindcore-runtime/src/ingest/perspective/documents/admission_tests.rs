@@ -25,6 +25,7 @@ use crate::minds::{self, CreateMind};
 const OWNER: &str = "caller_admission";
 const TENANT: &str = "acme";
 const SUBJECT: &str = "subj_admission";
+const OTHER: &str = "other_writer";
 const DOCUMENT: &str =
     "# 观测记录 · 10 月 22 日\n\n观测：华山松结实良好。\n备忘：补给船 11 月 28 日到站。\n";
 const FACT: &str = "观测：华山松结实良好。";
@@ -175,21 +176,31 @@ impl Fixture {
     }
 }
 
-fn key<'a>(space: &'a str, run_id: &'a str) -> RunKey<'a> {
+fn key_as<'a>(space: &'a str, requester: &'a str, run_id: &'a str) -> RunKey<'a> {
     RunKey {
         space_id: space,
-        requester: OWNER,
+        requester,
         run_id,
     }
 }
 
 async fn journal_run(fixture: &Fixture, space: &str, run_id: &str, chunks: Vec<IngestChunk>) {
+    journal_run_as(fixture, space, OWNER, run_id, chunks).await;
+}
+
+async fn journal_run_as(
+    fixture: &Fixture,
+    space: &str,
+    requester: &str,
+    run_id: &str,
+    chunks: Vec<IngestChunk>,
+) {
     let manifest = json!({ "methodology_version": METHODOLOGY_VERSION });
     let digest = ok(jcs_sha256_hex(&manifest));
     ok(ingest::start_exclusive(
         &fixture.store.connection(),
         space,
-        OWNER,
+        requester,
         run_id,
         &manifest,
         &digest,
@@ -199,9 +210,13 @@ async fn journal_run(fixture: &Fixture, space: &str, run_id: &str, chunks: Vec<I
 }
 
 async fn finish_run(fixture: &Fixture, space: &str, run_id: &str) {
+    finish_run_as(fixture, space, OWNER, run_id).await;
+}
+
+async fn finish_run_as(fixture: &Fixture, space: &str, requester: &str, run_id: &str) {
     ok(ingest::finish(
         &fixture.store.connection(),
-        key(space, run_id),
+        key_as(space, requester, run_id),
         "completed",
         &json!({}),
     )
@@ -212,6 +227,34 @@ async fn finish_run(fixture: &Fixture, space: &str, run_id: &str) {
 async fn journal(
     fixture: &Fixture,
     space: &str,
+    run_id: &str,
+    chunk_id: &str,
+    proposal: &str,
+    claim_index: u32,
+    text: &str,
+    history: &str,
+    record_ids: Vec<String>,
+) {
+    journal_as(
+        fixture,
+        space,
+        OWNER,
+        run_id,
+        chunk_id,
+        proposal,
+        claim_index,
+        text,
+        history,
+        record_ids,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn journal_as(
+    fixture: &Fixture,
+    space: &str,
+    requester: &str,
     run_id: &str,
     chunk_id: &str,
     proposal: &str,
@@ -247,7 +290,12 @@ async fn journal(
         record_ids,
         decision: None,
     };
-    ok(ingest::record_proposal(&fixture.store.connection(), key(space, run_id), &row).await);
+    ok(ingest::record_proposal(
+        &fixture.store.connection(),
+        key_as(space, requester, run_id),
+        &row,
+    )
+    .await);
 }
 
 async fn import(handle: &Mind) {
@@ -271,7 +319,19 @@ async fn settle(
     leg: &DocumentLeg<'_>,
     claims: &[super::ReviewedFactClaim],
 ) -> String {
-    let settled = ok(settle_claims(mind, key(space, run_id), SUBJECT, leg, claims).await);
+    settle_as(mind, space, OWNER, run_id, leg, claims).await
+}
+
+async fn settle_as(
+    mind: &Mind,
+    space: &str,
+    requester: &str,
+    run_id: &str,
+    leg: &DocumentLeg<'_>,
+    claims: &[super::ReviewedFactClaim],
+) -> String {
+    let settled =
+        ok(settle_claims(mind, key_as(space, requester, run_id), SUBJECT, leg, claims).await);
     assert_eq!(settled.len(), 1, "the claim settles");
     settled[0].item_id.clone()
 }
@@ -334,7 +394,7 @@ async fn settled_facts_are_recovered_after_reopen_and_unsettled_or_foreign_work_
         &space,
         "run_admission",
         "chunk.admission.memory",
-        "p.memory",
+        "p0002.memory",
         0,
         "华山松结实良好。",
         "committed",
@@ -346,7 +406,7 @@ async fn settled_facts_are_recovered_after_reopen_and_unsettled_or_foreign_work_
         &space,
         "run_admission",
         "chunk.admission.knowledge",
-        "p.knowledge",
+        "p0003.knowledge",
         0,
         SHIP,
         "committed",
@@ -487,19 +547,19 @@ async fn settled_facts_are_recovered_after_reopen_and_unsettled_or_foreign_work_
     let items = ok(AdmittedItem::citable(&reopened).await);
     assert_eq!(
         item_ids(&items),
-        [memory.as_str(), knowledge.as_str()],
-        "only the committed, resolvable items of this Mind enter"
+        [knowledge.as_str(), memory.as_str()],
+        "only the committed, resolvable items of this Mind enter, newest settlement first"
     );
-    assert_eq!(items[0].family(), ItemFamily::Memory);
-    assert_eq!(items[0].text(), "华山松结实良好。");
-    assert_eq!(items[0].as_of(), DATE);
-    assert_eq!(items[0].fact_texts(), [FACT.to_owned()]);
-    assert_eq!(items[0].facts()[0].document_id, identity);
-    assert_eq!(items[0].facts()[0].version, 1);
-    assert_eq!(items[0].facts()[0].digest, digest);
-    assert_eq!(items[1].family(), ItemFamily::Knowledge);
-    assert_eq!(items[1].text(), SHIP);
-    assert_eq!(items[1].fact_texts(), [SHIP.to_owned()]);
+    assert_eq!(items[0].family(), ItemFamily::Knowledge);
+    assert_eq!(items[0].text(), SHIP);
+    assert_eq!(items[0].fact_texts(), [SHIP.to_owned()]);
+    assert_eq!(items[1].family(), ItemFamily::Memory);
+    assert_eq!(items[1].text(), "华山松结实良好。");
+    assert_eq!(items[1].as_of(), DATE);
+    assert_eq!(items[1].fact_texts(), [FACT.to_owned()]);
+    assert_eq!(items[1].facts()[0].document_id, identity);
+    assert_eq!(items[1].facts()[0].version, 1);
+    assert_eq!(items[1].facts()[0].digest, digest);
 
     // A requested settled fact resolves by the identity settlement wrote; anything else does not.
     let requested = ok(AdmittedItem::settled(&reopened, &knowledge).await).expect("the item reads");
@@ -508,6 +568,7 @@ async fn settled_facts_are_recovered_after_reopen_and_unsettled_or_foreign_work_
     assert!(ok(AdmittedItem::settled(&reopened, &tampered).await).is_none());
     assert!(ok(AdmittedItem::settled(&reopened, &rejected).await).is_none());
     assert!(ok(AdmittedItem::settled(&reopened, "rec_missing").await).is_none());
+    assert!(ok(AdmittedItem::settled(&reopened, &foreign_item).await).is_none());
     assert!(matches!(
         AdmittedItem::settled(&reopened, " ").await,
         SpokeResult::Reject(_)
@@ -526,7 +587,7 @@ async fn settled_facts_are_recovered_after_reopen_and_unsettled_or_foreign_work_
 }
 
 #[tokio::test]
-async fn the_cited_bound_is_shared_across_families_and_ties_resolve_deterministically() {
+async fn one_runs_settlements_rank_newest_first_and_the_bound_cuts_the_oldest() {
     let fixture = Fixture::new().await;
     let space = fixture.create_mind("Bounds").await;
     let handle = fixture.open(&space).await;
@@ -535,83 +596,52 @@ async fn the_cited_bound_is_shared_across_families_and_ties_resolve_deterministi
     let digest = digest();
     let access = access();
 
-    // Two finished perspective runs; the newer-by-id one carries the memory item.
-    let mut run_b = Vec::new();
-    let mut run_a = Vec::new();
-    let mut chunks = Vec::new();
-    for ordinal in 0..34 {
-        chunks.push(chunk(&format!("chunk.b.{ordinal}"), ordinal));
-    }
-    let memory_leg = document_leg(&digest, &identity, &chunks[0], &access);
+    // One run, 70 settlements: 69 knowledge claims and one memory claim in the middle.
+    let chunks: Vec<IngestChunk> = (0..70)
+        .map(|ordinal| chunk(&format!("chunk.single.{ordinal:03}"), ordinal))
+        .collect();
+    journal_run(&fixture, &space, "run_single", chunks.clone()).await;
+    let memory_leg = document_leg(&digest, &identity, &chunks[10], &access);
     let memory_reviewed = reviewed(&memory_leg, "memory", "华山松结实良好。", FACT);
-    let knowledge_leg = document_leg(&digest, &identity, &chunks[1], &access);
+    let knowledge_leg = document_leg(&digest, &identity, &chunks[0], &access);
     let knowledge_reviewed = reviewed(&knowledge_leg, "knowledge", SHIP, SHIP);
-    journal_run(&fixture, &space, "run_admission_b", chunks.clone()).await;
+    let mut settled = Vec::new();
     for (ordinal, chunk) in chunks.iter().enumerate() {
         let leg = document_leg(&digest, &identity, chunk, &access);
-        let claims = if ordinal == 0 {
+        let claims = if ordinal == 10 {
             memory_reviewed.clone()
         } else {
             knowledge_reviewed.clone()
         };
-        let item = settle(&handle, &space, "run_admission_b", &leg, &claims).await;
+        let item = settle(&handle, &space, "run_single", &leg, &claims).await;
+        let text = if ordinal == 10 {
+            "华山松结实良好。"
+        } else {
+            SHIP
+        };
         journal(
             &fixture,
             &space,
-            "run_admission_b",
+            "run_single",
             &chunk.chunk_id,
-            &format!("p.b.{ordinal}"),
+            &format!("p.{ordinal:03}"),
             0,
-            if ordinal == 0 {
-                "华山松结实良好。"
-            } else {
-                SHIP
-            },
+            text,
             "committed",
             vec![item.clone()],
         )
         .await;
-        run_b.push(item);
+        settled.push(item);
     }
-    finish_run(&fixture, &space, "run_admission_b").await;
 
-    let mut chunks = Vec::new();
-    for ordinal in 0..33 {
-        chunks.push(chunk(&format!("chunk.a.{ordinal}"), ordinal));
-    }
-    journal_run(&fixture, &space, "run_admission_a", chunks.clone()).await;
-    for (ordinal, chunk) in chunks.iter().enumerate() {
-        let leg = document_leg(&digest, &identity, chunk, &access);
-        let item = settle(
-            &handle,
-            &space,
-            "run_admission_a",
-            &leg,
-            &knowledge_reviewed,
-        )
-        .await;
-        journal(
-            &fixture,
-            &space,
-            "run_admission_a",
-            &chunk.chunk_id,
-            &format!("p.a.{ordinal}"),
-            0,
-            SHIP,
-            "committed",
-            vec![item.clone()],
-        )
-        .await;
-        run_a.push(item);
-    }
-    finish_run(&fixture, &space, "run_admission_a").await;
-
-    // Equal creation instants: the run id alone decides the order, deterministically.
-    sqlx::query("UPDATE ingest_runs SET created_at = '2026-12-01T00:00:00Z' WHERE space_id = ?")
-        .bind(&space)
-        .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
-        .await
-        .expect("the runs share one instant");
+    // Equal settlement instants: the proposal id alone decides the order, deterministically.
+    sqlx::query(
+        "UPDATE ingest_proposals SET updated_at = '2026-12-01T00:00:00Z' WHERE space_id = ?",
+    )
+    .bind(&space)
+    .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
+    .await
+    .expect("the settlements share one instant");
 
     let items = ok(AdmittedItem::citable(&handle).await);
     assert_eq!(
@@ -619,18 +649,135 @@ async fn the_cited_bound_is_shared_across_families_and_ties_resolve_deterministi
         MAX_CITED_ITEMS,
         "one bound covers both families"
     );
-    assert_eq!(items[0].family(), ItemFamily::Memory);
-    let mut expected: Vec<&str> = run_b.iter().map(String::as_str).collect();
-    expected.extend(
-        run_a[..MAX_CITED_ITEMS - run_b.len()]
-            .iter()
-            .map(String::as_str),
+    let expected: Vec<&str> = settled
+        .iter()
+        .rev()
+        .take(MAX_CITED_ITEMS)
+        .map(String::as_str)
+        .collect();
+    assert_eq!(item_ids(&items), expected, "the latest settlements win");
+    assert!(
+        items.iter().any(|item| item.family() == ItemFamily::Memory),
+        "the bound counts both families together"
     );
-    assert_eq!(item_ids(&items), expected);
-    for older in &run_a[MAX_CITED_ITEMS - run_b.len()..] {
+    for older in &settled[..settled.len() - MAX_CITED_ITEMS] {
         assert!(
             !item_ids(&items).contains(&older.as_str()),
-            "the oldest eligible items fall outside the bound"
+            "the oldest eligible settlements fall outside the bound"
         );
     }
+}
+
+#[tokio::test]
+async fn an_old_settlement_outlives_later_empty_runs_and_another_writer_is_citable() {
+    let fixture = Fixture::new().await;
+    let space = fixture.create_mind("History").await;
+    let handle = fixture.open(&space).await;
+    import(&handle).await;
+    let identity = source_identity(DOCUMENT).entry_id;
+    let digest = digest();
+    let access = access();
+
+    // The oldest settlement of this Mind.
+    let old_chunk = chunk("chunk.old", 0);
+    journal_run(&fixture, &space, "run_old", vec![old_chunk.clone()]).await;
+    let old_leg = document_leg(&digest, &identity, &old_chunk, &access);
+    let old = settle(
+        &handle,
+        &space,
+        "run_old",
+        &old_leg,
+        &reviewed(&old_leg, "knowledge", SHIP, SHIP),
+    )
+    .await;
+    journal(
+        &fixture,
+        &space,
+        "run_old",
+        "chunk.old",
+        "p.old",
+        0,
+        SHIP,
+        "committed",
+        vec![old.clone()],
+    )
+    .await;
+    finish_run(&fixture, &space, "run_old").await;
+
+    // 51 later perspective runs with no settlement at all fall past the run-list window.
+    for ordinal in 0..51 {
+        let run_id = format!("run_empty_{ordinal:02}");
+        journal_run(
+            &fixture,
+            &space,
+            &run_id,
+            vec![chunk(&format!("chunk.empty.{ordinal:02}"), 0)],
+        )
+        .await;
+        finish_run(&fixture, &space, &run_id).await;
+    }
+
+    // Another writer settled in this space: its artifact is citable when this handle reads it.
+    let other_chunk = chunk("chunk.other", 0);
+    journal_run_as(
+        &fixture,
+        &space,
+        OTHER,
+        "run_other",
+        vec![other_chunk.clone()],
+    )
+    .await;
+    let other_leg = document_leg(&digest, &identity, &other_chunk, &access);
+    let other = settle_as(
+        &handle,
+        &space,
+        OTHER,
+        "run_other",
+        &other_leg,
+        &reviewed(&other_leg, "knowledge", SHIP, SHIP),
+    )
+    .await;
+    journal_as(
+        &fixture,
+        &space,
+        OTHER,
+        "run_other",
+        "chunk.other",
+        "p0002.other",
+        0,
+        SHIP,
+        "committed",
+        vec![other.clone()],
+    )
+    .await;
+    // The same writer's committed row naming an artifact this Mind cannot read never enters.
+    journal_as(
+        &fixture,
+        &space,
+        OTHER,
+        "run_other",
+        "chunk.other",
+        "p0003.hidden",
+        1,
+        "隐藏的记录。",
+        "committed",
+        vec!["rec_hidden".to_owned()],
+    )
+    .await;
+    finish_run_as(&fixture, &space, OTHER, "run_other").await;
+
+    let items = ok(AdmittedItem::citable(&handle).await);
+    assert_eq!(
+        item_ids(&items),
+        [other.as_str(), old.as_str()],
+        "the newest settlement first, whichever writer settled it"
+    );
+    assert!(
+        ok(AdmittedItem::settled(&handle, &old).await).is_some(),
+        "the requested fact resolves outside the run-list window and the first page"
+    );
+    assert!(
+        ok(AdmittedItem::settled(&handle, "rec_hidden").await).is_none(),
+        "an unreadable artifact never resolves"
+    );
 }
