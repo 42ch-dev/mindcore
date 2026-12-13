@@ -23,9 +23,14 @@ export interface PreparedDestination {
 
 export type PreludeDecision =
   | { ok: true; value: PreparedDestination }
-  | { ok: false; reason: string };
+  | { ok: false; refusal: HostRefusal };
 
 export class HostRefusal extends Error {}
+export class DestinationChanged extends HostRefusal {}
+
+function refuse(reason: string): PreludeDecision {
+  return { ok: false, refusal: new HostRefusal(reason) };
+}
 
 function object(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === "object" && !Array.isArray(value)
@@ -33,18 +38,17 @@ function object(value: unknown): Record<string, unknown> | null {
     : null;
 }
 
-function stringField(record: Record<string, unknown>, key: string): string | null {
-  const value = record[key];
-  return typeof value === "string" ? value : null;
-}
-
-function destinationMatches(record: Record<string, unknown>, consent: HostConsent): boolean {
-  return (
-    stringField(record, "provider") === consent.provider &&
-    stringField(record, "id") === consent.modelId &&
-    stringField(record, "api") === consent.api &&
-    stringField(record, "baseUrl") === consent.baseUrl
-  );
+function readableModel(model: Record<string, unknown>): boolean {
+  for (const field of ["provider", "id", "api"]) {
+    const value = model[field];
+    if (typeof value !== "string" || value.trim().length === 0) return false;
+  }
+  if (typeof model.baseUrl !== "string") return false;
+  try {
+    return new URL(model.baseUrl).host.length > 0;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -58,32 +62,40 @@ export function checkPrelude(
 ): PreludeDecision {
   const snapshot = object(state);
   if (snapshot === null) {
-    return { ok: false, reason: "the session state is missing" };
+    return refuse("the session state is missing");
   }
   if (!Array.isArray(snapshot.systemPrompt) || snapshot.systemPrompt.length !== 0) {
-    return { ok: false, reason: "the system prompt is not explicitly empty" };
+    return refuse("the system prompt is not explicitly empty");
   }
   if (!Array.isArray(snapshot.dumpTools) || snapshot.dumpTools.length !== 0) {
-    return { ok: false, reason: "the tool surface is not explicitly empty" };
+    return refuse("the tool surface is not explicitly empty");
   }
   if (snapshot.messageCount !== 0) {
-    return { ok: false, reason: "the session history is not empty" };
+    return refuse("the session history is not empty");
   }
   const model = object(snapshot.model);
-  if (model === null) {
-    return { ok: false, reason: "the session model is missing" };
+  if (model === null || !readableModel(model)) {
+    return refuse("the session model is missing or unreadable");
   }
-  if (!destinationMatches(model, consent)) {
-    return { ok: false, reason: "the session destination differs from the consent" };
-  }
-  const response = object(availableModels);
-  const models = response?.models;
+  const models = object(availableModels)?.models;
   if (!Array.isArray(models) || models.length !== 1) {
-    return { ok: false, reason: "the model list does not hold the pinned model alone" };
+    return refuse("the model list does not hold the pinned model alone");
   }
   const only = object(models[0]);
-  if (only === null || !destinationMatches(only, consent)) {
-    return { ok: false, reason: "the available model differs from the consent" };
+  if (
+    only === null || only.provider !== model.provider || only.id !== model.id ||
+    only.api !== model.api || only.baseUrl !== model.baseUrl
+  ) {
+    return refuse("the available model differs from the session");
+  }
+  if (
+    model.provider !== consent.provider || model.id !== consent.modelId ||
+    model.api !== consent.api || model.baseUrl !== consent.baseUrl
+  ) {
+    return {
+      ok: false,
+      refusal: new DestinationChanged("the session destination differs from the consent"),
+    };
   }
   return {
     ok: true,
@@ -111,7 +123,7 @@ export function sendRolePrompt(
   message: string,
 ): PreparedDestination {
   if (!decision.ok) {
-    throw new HostRefusal(decision.reason);
+    throw decision.refusal;
   }
   assertPromptMessage(message);
   write(`${JSON.stringify({ id, type: "prompt", message })}\n`);
