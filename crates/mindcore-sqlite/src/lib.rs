@@ -48,7 +48,7 @@ pub use knowledge::{
 #[cfg(any(test, feature = "test-gates"))]
 pub use knowledge::fail_document_metadata_write_for;
 #[doc(hidden)]
-pub use knowledge::{fill_source_anchor_in, write_document_metadata_row_in};
+pub use knowledge::write_document_metadata_row_in;
 pub use repository::{
     decodable_grants, MemoryExportRow, MemoryImportRow, MemoryReceiptSummary,
     SqliteMemoryRepository, SqliteRepositoryError,

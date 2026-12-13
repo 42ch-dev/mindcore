@@ -1385,11 +1385,18 @@ pub async fn settle_intent_with_metadata_on(
     SpokeResult::Ok(true)
 }
 
-/// Mark a reservation this request published, tolerating a reservation that no longer exists.
+/// Mark a reservation this request published, restoring the claim its publication proves.
 ///
-/// The repair path's write: the evidence already proves the publication, so the claim is record
-/// keeping, not a lock. A row a lease expiry released or a later request reserved keeps its own
-/// state; only this request's own `reserved` row moves to `published`.
+/// **Precondition:** the caller holds durable publication evidence for *this* request and target —
+/// the settled record of the request's batch, or the head commit carrying this request id
+/// (`write-entry-orchestration.md` §2.2). The settlement's `published` list is that proof; this
+/// rule cannot see the Git refs.
+///
+/// The evidence already proves the publication, so the claim is record keeping, not a lock. This
+/// request's own `reserved` row moves to `published`; a row a lease expiry released is absent, and
+/// the claim the publication proves is restored as `published` — the reserved-prefix rule and the
+/// published-claims pass both read it, so a replay that settles from proof must not be refused for
+/// the release a crash window left behind. A row another request now holds keeps its own state.
 async fn repair_claim_row(
     conn: &mut SqliteConnection,
     principal_id: &str,
@@ -1409,9 +1416,35 @@ async fn repair_claim_row(
     .bind(request_id)
     .execute(&mut *conn)
     .await;
-    match published {
-        Ok(_) => SpokeResult::Ok(()),
-        Err(error) => storage("the document claim could not be published", &error),
+    let published = match published {
+        Ok(result) => result.rows_affected(),
+        Err(error) => return storage("the document claim could not be published", &error),
+    };
+    if published == 1 {
+        return SpokeResult::Ok(());
+    }
+    match ok!(read_claim_row(conn, target.collection, target.entry_id).await) {
+        // A row another request holds — reserved or published — keeps its own state.
+        Some(_) => SpokeResult::Ok(()),
+        // The reservation this publication proved was released: restore the authority it held.
+        None => {
+            let now = now_stamp();
+            let restored = sqlx::query(
+                "INSERT INTO knowledge_claims (\
+                     collection, entry_id, state, principal_id, request_id, created_at, updated_at\
+                 ) VALUES (?, ?, 'published', NULL, NULL, ?, ?)",
+            )
+            .bind(target.collection)
+            .bind(target.entry_id)
+            .bind(&now)
+            .bind(&now)
+            .execute(&mut *conn)
+            .await;
+            match restored {
+                Ok(_) => SpokeResult::Ok(()),
+                Err(error) => storage("the published document claim could not be restored", &error),
+            }
+        }
     }
 }
 
