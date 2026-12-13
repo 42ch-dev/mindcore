@@ -10,8 +10,9 @@
 //! shipped code implements these rules yet; the consumers in the next layers must carry the
 //! behavioral cases, and the profile test below is the only product-backed one.
 //!
-//! Retirement: once the public driver consumes the exact N4/N5 raw cases, it owns their rejection;
-//! delete this fixture-contract checker and its two tests.
+//! Retirement is per portion: each retires only when the public driver covers its semantics. Once
+//! the driver owns the exact N4/N5 rejections, delete `check_pinned_inputs` and its four drift
+//! mutations; keep the span, perspective, date, citation and §5.3 checks for their consumers.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -186,8 +187,7 @@ struct CaseVariant {
 }
 
 /// Temporary fixture-contract validation, not product behavior: the annotation and the bytes it
-/// names, indexed once so the fixture's own consistency can be checked. Retire it once the public
-/// driver owns the N4/N5 rejections.
+/// names, indexed once. Each portion retires only when the public driver covers its semantics.
 struct FixtureContract<'a> {
     annotation: &'a Annotation,
     view_ids: BTreeSet<&'a str>,
@@ -739,17 +739,17 @@ impl<'a> FixtureContract<'a> {
     }
 
     /// Temporary fixture-contract pin: the declared malformed input occurs exactly the count its
-    /// variant names in the case's document. Deleted with this checker once the public driver owns
-    /// the N4/N5 rejections.
+    /// variant names in the case's document and family; retired when the public driver owns it.
     fn check_pinned_inputs(&self, case: &Case, document: &Document) -> Result<(), String> {
+        let quote = case.kind == "access";
         let text = self.text(&document.id)?;
         for variant in &case.variants {
             let (raw, expected) = match variant.why.as_str() {
-                "quote_absent" => (variant.raw_anchor.as_deref(), 0),
-                "quote_twice" => (variant.raw_anchor.as_deref(), 2),
-                "fact_absent" => (variant.raw_fact.as_deref(), 0),
-                "fact_twice" => (variant.raw_fact.as_deref(), 2),
-                "quote_missing" => {
+                "quote_absent" if quote => (variant.raw_anchor.as_deref(), 0),
+                "quote_twice" if quote => (variant.raw_anchor.as_deref(), 2),
+                "fact_absent" if !quote => (variant.raw_fact.as_deref(), 0),
+                "fact_twice" if !quote => (variant.raw_fact.as_deref(), 2),
+                "quote_missing" if quote => {
                     if variant.anchors.is_empty() && variant.raw_anchor.is_none() {
                         continue;
                     }
@@ -760,7 +760,7 @@ impl<'a> FixtureContract<'a> {
                 }
                 other => {
                     return Err(format!(
-                        "case {} has unknown refused variant {other:?}",
+                        "case {}: variant {other:?} is not valid for this case kind",
                         case.id
                     ))
                 }
@@ -1343,25 +1343,24 @@ fn temporary_fixture_contract_drift_is_refused() {
         .bytes = 1;
     expect_refusal(&changed, &root, "declares 1 bytes");
 
-    // N4/N5's malformed inputs are pinned by occurrence count, not by field presence: a raw
-    // anchor that occurs once is neither absent nor twice.
-    let mut changed = annotation.clone();
-    variant_mut(case_mut(&mut changed, "N4"), "quote_absent").raw_anchor =
-        Some("会议决定".to_owned());
-    expect_refusal(&changed, &root, "is not pinned to");
+    // The N4/N5 malformed inputs are pinned by occurrence count, not field presence: a raw value
+    // that occurs once is neither absent nor twice.
+    for why in ["quote_absent", "quote_twice"] {
+        let mut changed = annotation.clone();
+        variant_mut(case_mut(&mut changed, "N4"), why).raw_anchor = Some("会议决定".to_owned());
+        expect_refusal(&changed, &root, "is not pinned to");
+    }
+    for why in ["fact_absent", "fact_twice"] {
+        let mut changed = annotation.clone();
+        variant_mut(case_mut(&mut changed, "N5"), why).raw_fact = Some("会议决定".to_owned());
+        expect_refusal(&changed, &root, "is not pinned to");
+    }
 
+    // A wrong-family variant is refused instead of silently skipped: N5 may not pass on a
+    // quote_missing pin, and the access branch may not pass on a fact pin.
     let mut changed = annotation.clone();
-    variant_mut(case_mut(&mut changed, "N4"), "quote_twice").raw_anchor =
-        Some("会议决定".to_owned());
-    expect_refusal(&changed, &root, "is not pinned to");
-
-    let mut changed = annotation.clone();
-    variant_mut(case_mut(&mut changed, "N5"), "fact_absent").raw_fact = Some("会议决定".to_owned());
-    expect_refusal(&changed, &root, "is not pinned to");
-
-    let mut changed = annotation.clone();
-    variant_mut(case_mut(&mut changed, "N5"), "fact_twice").raw_fact = Some("会议决定".to_owned());
-    expect_refusal(&changed, &root, "is not pinned to");
+    variant_mut(case_mut(&mut changed, "N5"), "fact_absent").why = "quote_missing".to_owned();
+    expect_refusal(&changed, &root, "not valid for this case kind");
 
     let mut changed = annotation.clone();
     case_mut(&mut changed, "N4").expect = "maybe".to_owned();
