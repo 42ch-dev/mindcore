@@ -67,10 +67,22 @@ def check(root):
     app = root / "apps/mind-viewer"
     shutil.copytree(APP / "src", app / "src", ignore=shutil.ignore_patterns(".nsh"))
     config = json.loads((APP / "nsh.json").read_text())
+    config["entry"] = TEST
     for dependency in config["dependencies"].values():
         dependency["path"] = str((APP / dependency["path"]).resolve())
     config["capabilities"]["process"]["env"].append(INPUT)
     (app / "nsh.json").write_text(json.dumps(config))
+    # The generated workspace optimizes dependencies for interactive development.
+    # A cold headless check only needs a single unoptimized build.
+    (root / ".cargo").mkdir()
+    (root / ".cargo/config.toml").write_text(
+        '[profile.dev.package."*"]\n'
+        "opt-level = 0\n"
+        "debug = false\n"
+        "[profile.dev]\n"
+        "debug = false\n"
+        "incremental = false\n"
+    )
     (root / "home").mkdir()
     env = {
         "PATH": os.environ["PATH"],
@@ -81,14 +93,14 @@ def check(root):
         "RUSTUP_HOME": os.environ.get("RUSTUP_HOME", str(Path.home() / ".rustup")),
         "CARGO_NET_OFFLINE": "true",
         "CARGO_TARGET_DIR": str(root / "target"),
-        "CARGO_PROFILE_DEV_DEBUG": "0",
     }
     subprocess.run(
         [
-            "cargo", "test", "--locked", "--offline", "-p", "mind-viewer-folder-source", "--lib",
+            "cargo", "test", "--manifest-path", str(REPO / "Cargo.toml"), "--locked", "--offline",
+            "-p", "mind-viewer-folder-source", "--lib",
             "--", "the_batch_bound", "the_per_file_bound", "a_file_nobody_reads", "--test-threads=1",
         ],
-        cwd=REPO, env=env, check=True,
+        cwd=root, env=env, check=True,
     )
     env[INPUT] = json.dumps(
         {"root": str(root / "authority"), "batches": batches}, separators=(",", ":")
