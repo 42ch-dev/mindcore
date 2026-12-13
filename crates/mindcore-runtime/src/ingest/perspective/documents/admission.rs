@@ -65,6 +65,16 @@ impl AdmittedItem {
             Err(reject) => SpokeResult::Reject(reject),
         }
     }
+
+    /// Whether this item is a memory record deleted through the write gate — its tombstone still
+    /// reads back — rather than an artifact that is physically gone or fails verification.
+    pub(crate) async fn tombstoned(mind: &Mind, item_id: &str) -> SpokeResult<bool> {
+        match memory_record(mind, item_id).await {
+            Ok(Some(body)) => SpokeResult::Ok(body["record"].get("tombstone").is_some()),
+            Ok(None) => SpokeResult::Ok(false),
+            Err(reject) => SpokeResult::Reject(reject),
+        }
+    }
 }
 
 /// Walk this Mind's committed facts newest settlement first and admit the ones that resolve.
@@ -211,29 +221,35 @@ async fn memory_evidence(
     mind: &Mind,
     item_id: &str,
 ) -> Result<Option<SettledEvidence>, SpokeReject> {
+    let Some(body) = memory_record(mind, item_id).await? else {
+        return Ok(None);
+    };
+    let record = &body["record"];
+    if record.get("tombstone").is_some() {
+        return Ok(None);
+    }
+    let text = record["content"]["text"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    Ok(settled(
+        record["provenance"]["anchors"][0].get("extensions"),
+        ItemFamily::Memory,
+        text,
+    ))
+}
+
+/// One memory record of this Mind's space as the adapter answers it, or `None` when it is gone.
+async fn memory_record(mind: &Mind, item_id: &str) -> Result<Option<Value>, SpokeReject> {
     let request: MemoryRecordsGetRequest = serde_json::from_value(json!({
         "space_id": mind.row().id.as_str(),
         "record_id": item_id,
     }))
     .map_err(|_| internal_reject("the settled record read request is not representable"))?;
     match mind.get_record(&request).await {
-        SpokeResult::Ok(response) => {
-            let body = serde_json::to_value(&response)
-                .map_err(|_| internal_reject("the settled record is not representable"))?;
-            let record = &body["record"];
-            if record.get("tombstone").is_some() {
-                return Ok(None);
-            }
-            let text = record["content"]["text"]
-                .as_str()
-                .unwrap_or_default()
-                .to_owned();
-            Ok(settled(
-                record["provenance"]["anchors"][0].get("extensions"),
-                ItemFamily::Memory,
-                text,
-            ))
-        }
+        SpokeResult::Ok(response) => serde_json::to_value(&response)
+            .map(Some)
+            .map_err(|_| internal_reject("the settled record is not representable")),
         SpokeResult::Reject(reject) if absent(&reject) => Ok(None),
         SpokeResult::Reject(reject) => Err(reject),
     }

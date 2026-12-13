@@ -16,7 +16,8 @@ use spoke_schemas::Principal;
 use tempfile::TempDir;
 
 use crate::ingest::perspective::{
-    settle_claims, validate_claim_output, DocumentLeg, PinnedDocument, MAX_BATCH_ITEMS,
+    settle_claims, validate_claim_output, AdmittedItem, DocumentLeg, PinnedDocument,
+    MAX_BATCH_ITEMS,
 };
 use crate::ingest::production_step::{
     DocumentProgressState, IngestRole, IngestStatusView, IngestStep, ProductionStart, RoleReply,
@@ -24,7 +25,7 @@ use crate::ingest::production_step::{
 };
 use crate::ingest::SourceDocumentInput;
 use crate::minds::{self, CreateMind, ProfileInput};
-use crate::{Mind, TenantAuthorities, TenantRepos};
+use crate::{MemoryRecordsDeleteRequest, Mind, TenantAuthorities, TenantRepos};
 
 const OWNER: &str = "caller_driver";
 const TENANT: &str = "acme";
@@ -1289,7 +1290,35 @@ async fn contributions_keep_the_committed_origin_and_refuse_a_missing_one() {
     assert_eq!(contributions.memory_record_ids.len(), 1);
     assert_eq!(contributions.memory_record_ids[0], record_id);
 
-    // A missing committed origin refuses instead of answering a shorter list.
+    // A legitimate delete removes the content but keeps the run's committed identity, and the
+    // public citable read does not resurrect the deleted record.
+    let revision: i64 =
+        sqlx::query_scalar("SELECT revision FROM memory_records WHERE record_id = ?")
+            .bind(&record_id)
+            .fetch_one(&mut *fixture.authority.connection.acquire().await.expect("conn"))
+            .await
+            .expect("the committed record's revision");
+    let delete: MemoryRecordsDeleteRequest = serde_json::from_value(json!({
+        "space_id": fixture.mind.as_str(),
+        "record_id": record_id.as_str(),
+        "expected_revision": revision,
+        "idempotency_key": "del-contributions",
+    }))
+    .expect("a record deletion request");
+    ok(handle.delete_record(&delete).await);
+    let tombstoned = ok(handle.run_contributions("run.contributions").await);
+    assert_eq!(tombstoned.memory_record_ids.len(), 1);
+    assert_eq!(tombstoned.memory_record_ids[0], record_id);
+    assert!(ok(AdmittedItem::citable(&handle).await)
+        .iter()
+        .all(|item| item.item_id() != record_id));
+
+    // The public read replays the same contribution set, and a physically gone origin still
+    // refuses instead of answering a shorter list.
+    assert_eq!(
+        ok(handle.run_contributions("run.contributions").await),
+        tombstoned
+    );
     sqlx::query("DELETE FROM memory_records WHERE record_id = ?")
         .bind(&record_id)
         .execute(&mut *fixture.authority.connection.acquire().await.expect("conn"))

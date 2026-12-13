@@ -533,7 +533,8 @@ impl<'a> Session<'a> {
         self.reload_batches().await
     }
 
-    /// The settled artifacts and carrier positions one run contributed.
+    /// The settled artifacts and carrier positions one run contributed. A memory record deleted
+    /// after the run still reports its committed id; its content is never read back.
     pub(super) async fn contributions(&mut self) -> Result<RunContributions, SpokeReject> {
         let mut memory = Vec::new();
         let mut knowledge = Vec::new();
@@ -553,13 +554,17 @@ impl<'a> Session<'a> {
                     ItemFamily::Memory => memory.push(item.item_id().to_owned()),
                     ItemFamily::Knowledge => knowledge.push(item.item_id().to_owned()),
                 },
-                // A committed origin that no longer reads back would silently shorten the
-                // contribution list, so the run refuses instead of reporting less than it wrote.
-                SpokeResult::Ok(None) => {
-                    return Err(internal_reject(format!(
-                        "the journal committed {item_id}, which this Mind cannot read back"
-                    )))
-                }
+                // A later legitimate delete keeps the committed identity in the list; any other
+                // unreadable origin would silently shorten it, so the run refuses instead.
+                SpokeResult::Ok(None) => match AdmittedItem::tombstoned(self.mind, item_id).await {
+                    SpokeResult::Ok(true) => memory.push(item_id.clone()),
+                    SpokeResult::Ok(false) => {
+                        return Err(internal_reject(format!(
+                            "the journal committed {item_id}, which this Mind cannot read back"
+                        )))
+                    }
+                    SpokeResult::Reject(reject) => return Err(reject),
+                },
                 SpokeResult::Reject(reject) => return Err(reject),
             }
         }
