@@ -1,0 +1,17 @@
+{
+  "name": "Mind Viewer",
+  "id": "sh.mindcore.mind-viewer",
+  "version": "0.0.1",
+  "build": 1,
+  "entry": "src/reasoning/process-boundary.test.ts",
+  "capabilities": {
+    "picker": true,
+    "process": {
+      "execute": ["omp"],
+      "env": ["PI_CODING_AGENT_DIR"]
+    },
+    "fs": {
+      "write": ["${dataDir}"]
+    }
+  }
+}

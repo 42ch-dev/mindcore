@@ -1,0 +1,19 @@
+# The app-owned overlay for the process-boundary probe: one pinned model,
+# no fallback, no advisor, no magic keywords, no catalog or update traffic.
+enabledModels:
+  - loopback/synthetic-model
+retry:
+  modelFallback: false
+  fallbackOn: any
+advisor:
+  enabled: false
+magicKeywords:
+  enabled: false
+models:
+  offline: true
+  noJudge: true
+  noSpotlight: true
+update:
+  auto: false
+telemetry:
+  otlpExportEnabled: false
