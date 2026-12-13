@@ -10,7 +10,9 @@ use super::*;
 use crate::ingest::methodology::ReviewAction;
 use crate::mind::Mind;
 use mindcore_base::cognition::carrier_records;
+use mindcore_sqlite::MindStore;
 use spoke_schemas::KnowledgeEntry;
+use tempfile::TempDir;
 
 /// Render one payload or panic with the refusal; a test asserts the payload, not the rejection.
 fn payload_text(result: SpokeResult<String>) -> String {
@@ -1056,23 +1058,45 @@ fn judgment_reviews_replace_only_the_statement() {
     assert_eq!(revised[0].judgment().as_of(), "10 月 25 日");
     assert_eq!(revised[0].judgment().evidence(), ["xt-k3", "xt-m4"]);
 
-    // A judgment carries no kind, and accept/reject carry no replacement.
-    let with_kind = validate_judgment_review(
+    // A judgment carries no kind: the closed decoder refuses the member itself, for every value,
+    // rather than accepting the default silently.
+    for kind in ["belief", "judgment"] {
+        let with_kind = validate_judgment_review(
+            &json!({ "decisions": [{
+                    "index": 0,
+                    "action": "revise",
+                    "kind": kind,
+                    "content": { "text": "一条替换" },
+                    "reason": "with a kind",
+                }] }),
+            &judgments,
+        );
+        let reject = match with_kind {
+            SpokeResult::Reject(reject) => reject,
+            SpokeResult::Ok(_) => panic!("a judgment with kind {kind} is refused"),
+        };
+        assert!(
+            reject.message.contains("closed schema"),
+            "{}",
+            reject.message
+        );
+    }
+    // The replacement lives in `content.text`; a bare top-level text is not a member.
+    let bare = validate_judgment_review(
         &json!({ "decisions": [{
                 "index": 0,
                 "action": "revise",
-                "kind": "belief",
-                "content": { "text": "一条替换" },
-                "reason": "with a kind",
+                "text": "一条替换",
+                "reason": "bare text",
             }] }),
         &judgments,
     );
-    let reject = match with_kind {
+    let reject = match bare {
         SpokeResult::Reject(reject) => reject,
-        SpokeResult::Ok(_) => panic!("a judgment with a kind is refused"),
+        SpokeResult::Ok(_) => panic!("a bare replacement text is refused"),
     };
     assert!(
-        reject.message.contains("does not declare"),
+        reject.message.contains("closed schema"),
         "{}",
         reject.message
     );
@@ -1170,16 +1194,18 @@ async fn a_supersede_that_is_not_current_and_a_rejection_append_nothing() {
 async fn b_view_current(
     run_id: &'static str,
 ) -> (
+    TempDir,
+    MindStore,
+    Mind,
     Value,
     std::path::PathBuf,
-    Mind,
     JudgmentItem,
     JudgmentItem,
     Vec<(String, String, String)>,
     String,
 ) {
     let (root, annotation) = fixture();
-    let (_dir, _store, mind) = mind().await;
+    let (dir, store, mind) = mind().await;
     let xt_k3 = judgment_item(&annotation, &root, "xt-k3", "B");
     let xt_m4 = judgment_item(&annotation, &root, "xt-m4", "B");
     let owned = owned_pins(&annotation, &root, &["D3", "D4"]);
@@ -1221,12 +1247,14 @@ async fn b_view_current(
         SpokeResult::Reject(reject) => panic!("the current judgment settles: {reject:?}"),
     };
     let current_id = settled[0].record_id.clone();
-    (annotation, root, mind, xt_k3, xt_m4, owned, current_id)
+    (
+        dir, store, mind, annotation, root, xt_k3, xt_m4, owned, current_id,
+    )
 }
 
 #[tokio::test]
 async fn revise_from_an_unchanged_synthesis_appends_a_superseding_record() {
-    let (annotation, _root, mind, xt_k3, xt_m4, owned, current_id) =
+    let (_dir, _store, mind, annotation, _root, xt_k3, xt_m4, owned, current_id) =
         b_view_current("run_revise_from").await;
     let pins = pin_slice(&owned);
     let items = [xt_k3.clone(), xt_m4.clone()];
@@ -1306,7 +1334,7 @@ async fn revise_from_an_unchanged_synthesis_appends_a_superseding_record() {
 
 #[tokio::test]
 async fn revise_to_the_current_statement_appends_nothing() {
-    let (_annotation, _root, mind, xt_k3, xt_m4, owned, current_id) =
+    let (_dir, _store, mind, _annotation, _root, xt_k3, xt_m4, owned, current_id) =
         b_view_current("run_revise_to").await;
     let pins = pin_slice(&owned);
     let items = [xt_k3, xt_m4];
@@ -1366,7 +1394,7 @@ async fn revise_to_the_current_statement_appends_nothing() {
 
 #[tokio::test]
 async fn a_divergent_replay_is_refused_as_an_idempotency_conflict() {
-    let (_annotation, _root, mind, xt_k3, xt_m4, owned, _current_id) =
+    let (_dir, _store, mind, _annotation, _root, xt_k3, xt_m4, owned, _current_id) =
         b_view_current("run_divergent").await;
     let pins = pin_slice(&owned);
     let items = [xt_k3, xt_m4];
@@ -1776,7 +1804,7 @@ fn the_judgment_payloads_refuse_an_over_bound_batch() {
 
 #[tokio::test]
 async fn current_judgments_fail_closed_when_evidence_is_not_admitted() {
-    let (_annotation, _root, mind, _xt_k3, _xt_m4, _owned, _current_id) =
+    let (_dir, _store, mind, _annotation, _root, _xt_k3, _xt_m4, _owned, _current_id) =
         b_view_current("run_fail_closed").await;
     let reject = match current_judgments(&carrier(&mind), &[]) {
         SpokeResult::Reject(reject) => reject,
@@ -1821,4 +1849,107 @@ fn a_synthesis_change_must_name_the_current_judgment() {
         reject.message
     );
     assert!(reject.message.contains(current.id()), "{}", reject.message);
+}
+
+fn collect_members(schema: &Value, members: &mut BTreeSet<String>) {
+    match schema {
+        Value::Object(map) => {
+            if let Some(Value::Object(properties)) = map.get("properties") {
+                members.extend(properties.keys().cloned());
+            }
+            for value in map.values() {
+                collect_members(value, members);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_members(item, members);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn the_judgments_role_declares_closed_schemas_without_kind() {
+    let schema = judgment_schema();
+    assert_eq!(schema["additionalProperties"], false);
+    assert_eq!(
+        schema["properties"]["judgments"]["maxItems"],
+        json!(MAX_JUDGMENTS_PER_BATCH)
+    );
+    let judgment = &schema["properties"]["judgments"]["items"];
+    assert_eq!(judgment["additionalProperties"], false);
+    assert_eq!(
+        judgment["required"],
+        json!(["target", "statement", "as_of", "supersedes", "evidence"])
+    );
+    assert_eq!(
+        judgment["properties"]["evidence"]["maxItems"],
+        json!(MAX_JUDGMENT_EVIDENCE)
+    );
+    let reviewer = judgment_review_schema();
+    let mut members = BTreeSet::new();
+    collect_members(reviewer, &mut members);
+    for forbidden in [
+        "target",
+        "statement",
+        "as_of",
+        "supersedes",
+        "evidence",
+        "kind",
+    ] {
+        assert!(
+            !members.contains(forbidden),
+            "the judgment reviewer schema declares {forbidden}"
+        );
+    }
+    assert!(members.contains("content"));
+    assert!(members.contains("text"));
+    assert!(SYNTHESIS_PROMPT.contains("current_judgments"));
+    assert!(JUDGMENT_REVIEW_PROMPT.contains("no kind"));
+}
+
+#[test]
+fn an_empty_synthesis_has_an_empty_review_and_payload() {
+    let (root, annotation) = fixture();
+    let perspective = perspective_of(&annotation, "B");
+    let empty: [JudgmentItem; 0] = [];
+    let batch = JudgmentBatch {
+        settled_in_run: &empty,
+        admitted: &empty,
+        current: &[],
+        pins: &[],
+    };
+    let judgments = match validate_judgment_output(&json!({ "judgments": [] }), &batch) {
+        SpokeResult::Ok(judgments) => judgments,
+        SpokeResult::Reject(reject) => panic!("the empty synthesis validates: {reject:?}"),
+    };
+    assert!(judgments.is_empty());
+    let review: Value = serde_json::from_str(&payload_text(synthesis_review_payload(
+        &perspective,
+        None,
+        &batch,
+        &judgments,
+    )))
+    .expect("the payload is JSON");
+    assert_eq!(review["judgments"], json!([]));
+    let reviewed = match validate_judgment_review(&json!({ "decisions": [] }), &judgments) {
+        SpokeResult::Ok(reviewed) => reviewed,
+        SpokeResult::Reject(reject) => panic!("the empty review validates: {reject:?}"),
+    };
+    assert!(reviewed.is_empty());
+    let reject = match validate_judgment_review(
+        &json!({ "decisions": [{ "index": 0, "action": "accept", "reason": "none" }] }),
+        &judgments,
+    ) {
+        SpokeResult::Reject(reject) => reject,
+        SpokeResult::Ok(_) => panic!("a decision for no judgment is refused"),
+    };
+    assert!(
+        reject.message.contains("1 decisions for 0 claims"),
+        "{}",
+        reject.message
+    );
+    drop(root);
 }
