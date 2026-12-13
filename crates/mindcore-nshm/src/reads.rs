@@ -10,6 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
 
+use mindcore_runtime::ingest::perspective::MAX_FACTS_PER_CLAIM;
 use mindcore_runtime::{
     Cognition, KnowledgeEntry, MemoryRecallResponse, MemoryRecordsGetRequest,
     MemoryRecordsListRequest, MemoryRecordsListResponse, Mind, Recall, SpokeReject,
@@ -495,7 +496,7 @@ impl KnowledgeEntryView {
             body: bag(&mut fields, "body"),
             adoption_anchor: optional_bag(&mut fields, "adoption_anchor"),
             modules: bag(&mut fields, "modules"),
-            evidence: source_anchor.as_ref().and_then(settled_evidence),
+            evidence: settled_evidence(source_anchor.as_ref(), entry.body.summary.as_deref()),
             source_anchor,
             extensions,
         })
@@ -510,6 +511,9 @@ impl MemoryRecordView {
     fn of(record: Result<JsonValue, serde_json::Error>) -> Result<Self, JsError> {
         let mut fields = object(record)?;
         let provenance = bag(&mut fields, "provenance");
+        let content = bag(&mut fields, "content");
+        let tombstone = optional_bag(&mut fields, "tombstone");
+        let evidence = memory_evidence(&provenance, &content, tombstone.as_ref());
         Ok(Self {
             record_id: text(&mut fields, "record_id")?,
             space_id: text(&mut fields, "space_id")?,
@@ -520,12 +524,12 @@ impl MemoryRecordView {
                 _ => return Err(unexpected("the authority's record carries no `revision`")),
             },
             scope: bag(&mut fields, "scope"),
-            content: bag(&mut fields, "content"),
-            tombstone: optional_bag(&mut fields, "tombstone"),
+            content,
+            tombstone,
             created_at: text(&mut fields, "created_at")?,
             updated_at: text(&mut fields, "updated_at")?,
             extensions: bag(&mut fields, "extensions"),
-            evidence: settled_evidence(&provenance),
+            evidence,
             provenance,
         })
     }
@@ -615,32 +619,33 @@ impl EvidenceRef {
     }
 }
 
-/// The fact references settlement stored in one provenance subtree, or `None` when the record
-/// carries no reviewed reference set (the contract's `null` for a record settled before it).
-///
-/// The settlement shape carries a date and one to eight facts; a record whose extension has no
-/// date or no fact is not a settled item and is never served as one.
-fn settled_evidence(provenance: &JsonValue) -> Option<Vec<EvidenceRef>> {
-    let span = quote_span(provenance)?;
+/// Settlement writes the complete ordered set on one anchor, never in sibling extensions.
+fn settled_evidence(anchor: Option<&JsonValue>, text: Option<&str>) -> Option<Vec<EvidenceRef>> {
+    let span = anchor?
+        .get("extensions")?
+        .get("mindcore")?
+        .get("quote_span")?;
     span.get("as_of")?.as_str()?;
     let facts = span.get("facts")?.as_array()?;
-    if facts.is_empty() {
+    if text?.trim().is_empty() || !(1..=MAX_FACTS_PER_CLAIM).contains(&facts.len()) {
         return None;
     }
     facts.iter().map(EvidenceRef::of_fact).collect()
 }
 
-/// The first `quote_span` object in a provenance subtree: a Knowledge anchor and a Memory capture
-/// anchor nest it one differently, and a record carrying none has no reference set.
-fn quote_span(value: &JsonValue) -> Option<&JsonValue> {
-    match value {
-        JsonValue::Object(members) => match members.get("quote_span") {
-            Some(span) if span.is_object() => Some(span),
-            _ => members.values().find_map(quote_span),
-        },
-        JsonValue::Array(items) => items.iter().find_map(quote_span),
-        _ => None,
+/// Only the first capture anchor participates in admission. Tombstones retain audit data only.
+fn memory_evidence(
+    provenance: &JsonValue,
+    content: &JsonValue,
+    tombstone: Option<&JsonValue>,
+) -> Option<Vec<EvidenceRef>> {
+    if tombstone.is_some() {
+        return None;
     }
+    settled_evidence(
+        provenance.get("anchors")?.get(0),
+        content.get("text")?.as_str(),
+    )
 }
 
 /// The cited items' facts, resolved once per identity through this caller's authorized reads.
@@ -731,7 +736,10 @@ impl CitedFacts<'_> {
                     .map_err(|error| {
                         unexpected(format!("the entry's anchor does not print: {error}"))
                     })?;
-                Ok(anchor.as_ref().and_then(settled_evidence))
+                Ok(settled_evidence(
+                    anchor.as_ref(),
+                    entry.body.summary.as_deref(),
+                ))
             }
             SpokeResult::Reject(reject) if absent(&reject) => Ok(None),
             SpokeResult::Reject(reject) => Err(reject_to_js_error(reject)),
@@ -755,10 +763,11 @@ impl CitedFacts<'_> {
                 let body = serde_json::to_value(&response)
                     .map_err(|error| unexpected(format!("the record does not print: {error}")))?;
                 let record = &body["record"];
-                if !record["tombstone"].is_null() {
-                    return Ok(None);
-                }
-                Ok(settled_evidence(&record["provenance"]))
+                Ok(memory_evidence(
+                    &record["provenance"],
+                    &record["content"],
+                    record.get("tombstone").filter(|value| !value.is_null()),
+                ))
             }
             SpokeResult::Reject(reject) if absent(&reject) => Ok(None),
             SpokeResult::Reject(reject) => Err(reject_to_js_error(reject)),
