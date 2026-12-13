@@ -48,6 +48,7 @@ use self::methodology::{
 pub use mindcore_sqlite::ingest::IngestChunk;
 
 pub mod methodology;
+pub mod perspective;
 
 /// One UTF-8 source document to admit.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
