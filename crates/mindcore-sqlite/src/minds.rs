@@ -297,7 +297,7 @@ pub async fn create(tx: &mut Transaction<'_, Sqlite>, request: &CreateMind) -> S
 }
 
 /// `details.reason` of the refusal a second save with other content answers.
-const PROFILE_ALREADY_SAVED: &str = "PROFILE_ALREADY_SAVED";
+pub const PROFILE_ALREADY_SAVED: &str = "PROFILE_ALREADY_SAVED";
 
 /// The refusal a second save of other content answers: the stored definition is never rewritten.
 fn profile_conflict<T>(id: &MindId) -> SpokeResult<T> {
