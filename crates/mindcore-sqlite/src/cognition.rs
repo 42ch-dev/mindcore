@@ -3,7 +3,7 @@
 use serde_json::Value;
 use spoke_operations::{spoke_reject, KnowledgeEntryPort, SpokeRejectCode, SpokeResult};
 use spoke_schemas::KnowledgeEntry;
-use sqlx::{Executor, Sqlite, Transaction};
+use sqlx::{Executor, Sqlite, SqliteConnection, Transaction};
 
 use crate::knowledge::{internal, ScopedKnowledgeStore};
 
@@ -45,6 +45,26 @@ pub(crate) async fn insert_record(
     record: &Value,
     append_prior_shape: Option<i64>,
 ) -> SpokeResult<()> {
+    insert_record_in(
+        &mut **tx,
+        collection,
+        entry_id,
+        append_seq,
+        record,
+        append_prior_shape,
+    )
+    .await
+}
+
+/// [`insert_record`] on a connection already inside its transaction.
+pub(crate) async fn insert_record_in(
+    conn: &mut SqliteConnection,
+    collection: &str,
+    entry_id: &str,
+    append_seq: i64,
+    record: &Value,
+    append_prior_shape: Option<i64>,
+) -> SpokeResult<()> {
     let Some(record_id) = record.get("record_id").and_then(Value::as_str) else {
         return spoke_reject(
             SpokeRejectCode::InvalidInput,
@@ -69,7 +89,7 @@ pub(crate) async fn insert_record(
     .bind(record_id)
     .bind(&payload)
     .bind(append_prior_shape)
-    .execute(&mut **tx)
+    .execute(conn)
     .await;
     match written {
         Ok(_) => SpokeResult::Ok(()),

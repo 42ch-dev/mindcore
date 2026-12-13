@@ -43,6 +43,12 @@ pub use knowledge::{
     DOCUMENT_NAMESPACE_RESERVED, DOCUMENT_PREFIX, PRINCIPAL_NAMESPACE, SERVED_KNOWLEDGE_LIST_LIMIT,
     SESSION_MEMBER, TENANT_MEMBER,
 };
+// Transaction I2's metadata row, between the receipt transaction and the knowledge module: the
+// gate's step 8 fills the same row, so the write is shared rather than duplicated.
+#[cfg(any(test, feature = "test-gates"))]
+pub use knowledge::fail_document_metadata_write_for;
+#[doc(hidden)]
+pub use knowledge::{fill_source_anchor_in, write_document_metadata_row_in};
 pub use repository::{
     decodable_grants, MemoryExportRow, MemoryImportRow, MemoryReceiptSummary,
     SqliteMemoryRepository, SqliteRepositoryError,

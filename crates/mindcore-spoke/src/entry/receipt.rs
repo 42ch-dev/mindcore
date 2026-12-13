@@ -36,8 +36,9 @@ use mindcore_knowledge::store::{
 };
 use mindcore_spi::knowledge::{DocumentRef, KnowledgeError};
 use mindcore_sqlite::entry::{
-    read_intent_in, read_staged_commits, settle_intent_on, ClaimTarget, DependencyMove, FindingRow,
-    IntentTarget, ReceiptState, Settlement, StagedCommit, WriteIntent,
+    read_intent_in, read_staged_commits, settle_intent_with_metadata_on, ClaimTarget,
+    DependencyMove, FindingRow, IntentTarget, MetadataRow, ReceiptState, Settlement, StagedCommit,
+    WriteIntent,
 };
 use serde::{Deserialize, Serialize};
 
@@ -798,6 +799,19 @@ pub(crate) async fn settle_proven_on(
     outcomes: &[Outcome],
     moves: &[DependencyMove],
 ) -> SpokeResult<bool> {
+    settle_proven_with_metadata_on(lease, intent, state, outcomes, moves, &[]).await
+}
+
+/// [`settle_proven_on`] carrying the published documents' metadata rows: the declaration's durable
+/// record is written with the receipt that proves the publication, in I2's own transaction.
+pub(crate) async fn settle_proven_with_metadata_on(
+    lease: &mut ConnectionLease,
+    intent: &WriteIntent,
+    state: ReceiptState,
+    outcomes: &[Outcome],
+    moves: &[DependencyMove],
+    metadata: &[MetadataRow<'_>],
+) -> SpokeResult<bool> {
     let published = claim_targets(outcomes, true);
     let unpublished = claim_targets(outcomes, false);
     let findings: Vec<FindingRow<'_>> = outcomes
@@ -822,7 +836,7 @@ pub(crate) async fn settle_proven_on(
             ))
         }
     };
-    let wrote = ok!(settle_intent_on(
+    let wrote = ok!(settle_intent_with_metadata_on(
         lease,
         &Settlement {
             collection: &intent.collection,
@@ -835,6 +849,7 @@ pub(crate) async fn settle_proven_on(
             findings: &findings,
             moves,
         },
+        metadata,
     )
     .await);
     SpokeResult::Ok(wrote)

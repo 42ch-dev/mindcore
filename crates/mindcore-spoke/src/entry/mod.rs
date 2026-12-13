@@ -656,7 +656,7 @@ pub(crate) mod host_fixture {
         connection: &mindcore_sqlite::ConnectionHandle,
         collection: &str,
         entry: spoke_schemas::KnowledgeEntry,
-    ) -> spoke_operations::SpokeResult<spoke_schemas::KnowledgeEntry> {
+    ) -> spoke_operations::SpokeResult<()> {
         let mut lease = match mindcore_sqlite::LocalExecutor::run(connection.acquire()) {
             Ok(lease) => lease,
             Err(error) => {

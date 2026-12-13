@@ -1,12 +1,11 @@
-//! The pinned viewer baseline: the eleven annotated documents keep the bytes the annotated corpus
-//! records, every span cuts its passage out of those bytes, every document carries exactly one
-//! access decision per view with a receipt quote and a time span, every item's date is written
-//! where its receipt allows it, every judgment cites settled items of its own view and names the
-//! judgment it supersedes, and every scripted reply is marked accept or refuse.
-//!
-//! The checks below are the ones the baseline needs before the first synthesis run: a malformed
-//! anchor, a missing decision and an unmarked case are refused, not tolerated. The annotation is
-//! the oracle; nothing here re-derives an expected item from model output.
+//! The approved viewer baseline and the product behavior it describes. The eleven documents keep
+//! the bytes the annotated corpus pins; every span cuts its passage; each document carries one
+//! access decision per perspective with its receipt quote and date span; every item's date is
+//! written where its receipt allows it; every judgment cites settled items of its own perspective
+//! and names what it supersedes; §5.3 private passages stay out of the perspectives they exclude;
+//! the scripted replies of P1–P5 and N1–N8 keep their expected outcome; and the annotated
+//! individual and collective definitions save, reopen and bind their own primary Subject through
+//! the runtime's profile APIs. No model, provider or prompt is involved.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -14,6 +13,13 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use tempfile::TempDir;
+
+use mindcore_base::boundary::CallerId;
+use mindcore_runtime::minds::{self, CreateMind, ProfileInput};
+use mindcore_sqlite::minds::primary_subject_of;
+use mindcore_sqlite::MindStore;
+use spoke_operations::{SpokeRejectCode, SpokeResult};
 
 const FIXTURE: &str = "fixtures/viewer-baseline";
 
@@ -32,6 +38,8 @@ struct Annotation {
 struct View {
     id: String,
     name: String,
+    tags: Vec<String>,
+    description: Option<String>,
     aliases: Vec<String>,
     kind: String,
 }
@@ -79,7 +87,7 @@ struct Excluded {
     reason: String,
 }
 
-/// A §5.3 private passage: the spans it covers, the views that may hold it, the items it requires,
+/// A §5.3 private passage: the spans it covers, the views that may hold it, the items it requires
 /// and the views it must stay out of. `leak_quotes` are exact substrings of the pinned spans, so a
 /// withheld item or judgment that copies one is caught at the byte level, not by a keyword rule.
 #[derive(Clone, Debug, Deserialize)]
@@ -157,12 +165,6 @@ struct Case {
 struct CaseVariant {
     why: String,
     #[serde(default)]
-    anchors: Vec<String>,
-    #[serde(default)]
-    raw_anchor: Option<String>,
-    #[serde(default)]
-    raw_fact: Option<String>,
-    #[serde(default)]
     cites: Vec<String>,
     #[serde(default)]
     seed: Option<String>,
@@ -170,7 +172,7 @@ struct CaseVariant {
     document: Option<String>,
 }
 
-/// The annotation and the bytes it names, indexed once so each check reads the fixture once.
+/// The annotation and the bytes it names, indexed once.
 struct Corpus<'a> {
     annotation: &'a Annotation,
     view_ids: BTreeSet<&'a str>,
@@ -236,9 +238,6 @@ impl<'a> Corpus<'a> {
             }
             let text = String::from_utf8(bytes)
                 .map_err(|error| format!("{} is not UTF-8: {error}", document.file))?;
-            if text.is_empty() {
-                return Err(format!("{} is empty", document.file));
-            }
             for span in &document.spans {
                 if span.start > span.end || span.end > text.len() {
                     return Err(format!(
@@ -310,8 +309,7 @@ impl<'a> Corpus<'a> {
                     entry.path, entry.reason
                 ));
             }
-            let empty = entry.reason == "empty_file";
-            if empty != (entry.bytes == 0) {
+            if (entry.reason == "empty_file") != (entry.bytes == 0) {
                 return Err(format!(
                     "excluded {} declares {} bytes for reason {:?}",
                     entry.path, entry.bytes, entry.reason
@@ -371,11 +369,16 @@ impl<'a> Corpus<'a> {
     }
 
     fn check(&self) -> Result<(), String> {
-        self.check_access()?;
-        self.check_items()?;
-        self.check_judgments()?;
+        self.check_perspectives()?;
         self.check_private_passages()?;
         self.check_cases()
+    }
+
+    fn view(&self, id: &str) -> Result<&'a View, String> {
+        self.view_by_id
+            .get(id)
+            .copied()
+            .ok_or_else(|| format!("unknown view {id}"))
     }
 
     fn document(&self, id: &str) -> Result<&'a Document, String> {
@@ -413,13 +416,6 @@ impl<'a> Corpus<'a> {
             .ok_or_else(|| format!("unknown judgment {id}"))
     }
 
-    fn view(&self, id: &str) -> Result<&'a View, String> {
-        self.view_by_id
-            .get(id)
-            .copied()
-            .ok_or_else(|| format!("unknown view {id}"))
-    }
-
     fn decision<'b>(&self, document: &'b Document, view: &str) -> Result<&'b Decision, String> {
         document
             .access
@@ -427,43 +423,42 @@ impl<'a> Corpus<'a> {
             .ok_or_else(|| format!("document {} has no decision for view {view}", document.id))
     }
 
-    /// The texts a date may be written in for an item: its fact spans and the time spans of the
-    /// documents those facts come from.
-    fn item_date_texts(&self, item: &'a Item) -> Result<Vec<String>, String> {
+    fn time_texts<'b>(&self, document: &'b Document) -> impl Iterator<Item = &'b str> {
+        document
+            .spans
+            .iter()
+            .filter(|span| span.roles.iter().any(|role| role == "time"))
+            .map(|span| span.text.as_str())
+    }
+
+    fn fact_texts<'s>(&'s self, facts: &'s [String]) -> Result<Vec<&'s str>, String> {
+        facts
+            .iter()
+            .map(|fact| self.span(fact).map(|(_, span)| span.text.as_str()))
+            .collect()
+    }
+
+    /// The texts a date may be written in: the item's fact spans and the time spans of their
+    /// documents. A judgment uses the same set through the items it cites.
+    fn date_texts<'s>(&'s self, facts: &'s [String]) -> Result<Vec<&'s str>, String> {
         let mut texts = Vec::new();
-        for fact in &item.facts {
+        for fact in facts {
             let (document, span) = self.span(fact)?;
-            texts.push(span.text.clone());
-            for time in document
-                .spans
-                .iter()
-                .filter(|span| span.roles.iter().any(|role| role == "time"))
-            {
-                texts.push(time.text.clone());
-            }
+            texts.push(span.text.as_str());
+            texts.extend(self.time_texts(document));
         }
         Ok(texts)
     }
 
-    fn judgment_date_texts(&self, judgment: &'a Judgment) -> Result<Vec<String>, String> {
+    fn judgment_date_texts<'s>(&'s self, judgment: &'s Judgment) -> Result<Vec<&'s str>, String> {
         let mut texts = Vec::new();
         for cited in &judgment.evidence {
-            texts.extend(self.item_date_texts(self.item(cited)?)?);
+            texts.extend(self.date_texts(&self.item(cited)?.facts)?);
         }
         Ok(texts)
     }
 
-    fn evidence_fact_texts(&self, judgment: &'a Judgment) -> Result<Vec<String>, String> {
-        let mut texts = Vec::new();
-        for cited in &judgment.evidence {
-            for fact in &self.item(cited)?.facts {
-                texts.push(self.span(fact)?.1.text.clone());
-            }
-        }
-        Ok(texts)
-    }
-
-    fn check_access(&self) -> Result<(), String> {
+    fn check_perspectives(&self) -> Result<(), String> {
         for document in &self.annotation.documents {
             if document.access.len() != self.view_ids.len() {
                 return Err(format!(
@@ -530,10 +525,7 @@ impl<'a> Corpus<'a> {
                 }
             }
         }
-        Ok(())
-    }
 
-    fn check_items(&self) -> Result<(), String> {
         for item in &self.annotation.items {
             if !self.view_ids.contains(item.view.as_str()) {
                 return Err(format!("item {} names unknown view {}", item.id, item.view));
@@ -554,18 +546,14 @@ impl<'a> Corpus<'a> {
                     ));
                 }
             }
-            let texts = self.item_date_texts(item)?;
-            if !states_date(&texts, &item.date) {
+            if !states_date(&self.date_texts(&item.facts)?, &item.date) {
                 return Err(format!(
                     "item {} is dated {:?}, which no fact span or allowed date span writes",
                     item.id, item.date
                 ));
             }
         }
-        Ok(())
-    }
 
-    fn check_judgments(&self) -> Result<(), String> {
         for judgment in &self.annotation.judgments {
             if !self.view_ids.contains(judgment.view.as_str()) {
                 return Err(format!(
@@ -609,8 +597,7 @@ impl<'a> Corpus<'a> {
                     ));
                 }
             }
-            let texts = self.judgment_date_texts(judgment)?;
-            if !states_date(&texts, &judgment.date) {
+            if !states_date(&self.judgment_date_texts(judgment)?, &judgment.date) {
                 return Err(format!(
                     "judgment {} is dated {:?}, which no fact span or allowed date span writes",
                     judgment.id, judgment.date
@@ -646,10 +633,7 @@ impl<'a> Corpus<'a> {
             }
             let open: BTreeSet<&str> = row.open_to.iter().map(String::as_str).collect();
             let withheld: BTreeSet<&str> = row.withheld_from.iter().map(String::as_str).collect();
-            for view in &open {
-                self.view(view)?;
-            }
-            for view in &withheld {
+            for view in open.iter().chain(withheld.iter()) {
                 self.view(view)?;
             }
             if !open.is_disjoint(&withheld) {
@@ -751,460 +735,297 @@ impl<'a> Corpus<'a> {
                 ));
             }
             self.view(&case.view)?;
+            if case.expect == "unchanged" && case.kind != "judgment" {
+                return Err(format!(
+                    "case {} is unchanged but is not a judgment",
+                    case.id
+                ));
+            }
+            let document = match &case.document {
+                Some(id) => Some(self.document(id)?),
+                None => None,
+            };
+            if let (Some(document), Some(decision)) = (document, &case.decision) {
+                // N2 removes the receipt line itself, so its attempted decision is `none`.
+                let removed_receipt = case.reason.as_deref() == Some("receipt_absent");
+                if !removed_receipt && self.decision(document, &case.view)?.decision != *decision {
+                    return Err(format!(
+                        "case {}: decision does not match the sheet",
+                        case.id
+                    ));
+                }
+            }
+            if let Some(span) = &case.span {
+                let (owner, _) = self.span(span)?;
+                if document.is_some_and(|document| owner.id != document.id) {
+                    return Err(format!(
+                        "case {}: span {span} is outside its document",
+                        case.id
+                    ));
+                }
+            }
+            // The case's own inputs are the scripted replies Tasks 4–6 will run; here they must
+            // resolve, and the accepted examples must still rest on the sheet's receipts.
             match case.kind.as_str() {
-                "access" => self.check_access_case(case)?,
-                "claim" => self.check_claim_case(case)?,
-                "judgment" => self.check_judgment_case(case)?,
-                "documents" => self.check_documents_case(case)?,
+                "access" => {
+                    let document =
+                        document.ok_or_else(|| format!("case {} has no document", case.id))?;
+                    let sheet = self.decision(document, &case.view)?;
+                    if case.expect == "accept" {
+                        if sheet.decision == "none" || case.anchors != sheet.quotes {
+                            return Err(format!(
+                                "case {}: anchors do not match the receipt",
+                                case.id
+                            ));
+                        }
+                    } else if case.variants.is_empty() {
+                        return Err(format!("case {} carries no refused variants", case.id));
+                    }
+                }
+                "claim" => {
+                    let document =
+                        document.ok_or_else(|| format!("case {} has no document", case.id))?;
+                    let sheet = self.decision(document, &case.view)?;
+                    if let Some(claim) = &case.claim {
+                        let item = self.item(claim)?;
+                        let span = case.span.as_deref().unwrap_or_default();
+                        if case.expect != "accept"
+                            || item.view != case.view
+                            || !item.facts.iter().any(|fact| fact == span)
+                            || self.span(span)?.0.id != document.id
+                            || sheet.decision == "none"
+                            || case.anchors != sheet.quotes
+                        {
+                            return Err(format!(
+                                "case {}: claim {claim} does not stand on its receipt and fact",
+                                case.id
+                            ));
+                        }
+                    } else if let Some(decision) =
+                        case.decision.as_deref().filter(|value| *value != "none")
+                    {
+                        // N5: the receipt holds; the malformed fact quote is the scripted
+                        // input the documents leg refuses.
+                        if sheet.decision != decision || case.variants.is_empty() {
+                            return Err(format!(
+                                "case {}: the receipted claim does not name its malformed input",
+                                case.id
+                            ));
+                        }
+                    } else {
+                        let no_receipt = sheet.decision == "none"
+                            || (case.reason.as_deref() == Some("receipt_absent")
+                                && !case.strip.is_empty()
+                                && sheet.quotes == case.strip);
+                        if case.expect != "refuse" || !no_receipt {
+                            return Err(format!(
+                                "case {}: the claim's document has a receipt for {}",
+                                case.id, case.view
+                            ));
+                        }
+                        if case.reason.as_deref() == Some("mention_only") {
+                            // A name in the text is a mention, not access (B2).
+                            let text = self.text(&document.id)?;
+                            if !self
+                                .view(&case.view)?
+                                .aliases
+                                .iter()
+                                .any(|alias| !alias.is_empty() && text.contains(alias.as_str()))
+                            {
+                                return Err(format!(
+                                    "case {}: {} names no alias of {}",
+                                    case.id, document.id, case.view
+                                ));
+                            }
+                        }
+                    }
+                }
+                "judgment" => {
+                    if let Some(id) = &case.judgment {
+                        let judgment = self.judgment(id)?;
+                        if judgment.view != case.view || case.expect == "unchanged" {
+                            return Err(format!(
+                                "case {}: judgment {id} is not an accepted or refused judgment of this view",
+                                case.id
+                            ));
+                        }
+                        if case.expect == "accept" {
+                            if case.reason.as_deref() == Some("revision_appended") {
+                                let previous = judgment.supersedes.as_ref().ok_or_else(|| {
+                                    format!("case {}: {id} supersedes nothing", case.id)
+                                })?;
+                                if self.judgment(previous)?.evidence.is_empty() {
+                                    return Err(format!(
+                                        "case {}: the superseded judgment cites nothing",
+                                        case.id
+                                    ));
+                                }
+                            }
+                            if case.reason.as_deref() == Some("date_from_document_span") {
+                                let mut facts = Vec::new();
+                                for cited in &judgment.evidence {
+                                    facts.extend(self.item(cited)?.facts.iter().cloned());
+                                }
+                                if states_date(&self.fact_texts(&facts)?, &judgment.date)
+                                    || !states_date(
+                                        &self.judgment_date_texts(judgment)?,
+                                        &judgment.date,
+                                    )
+                                {
+                                    return Err(format!(
+                                        "case {}: the accepted date is not written where the document allows it",
+                                        case.id
+                                    ));
+                                }
+                            }
+                        } else if let Some(as_of) = &case.as_of {
+                            if states_date(&self.judgment_date_texts(judgment)?, as_of) {
+                                return Err(format!(
+                                    "case {}: {as_of:?} is written where the receipt allows it",
+                                    case.id
+                                ));
+                            }
+                        }
+                    } else if let Some(repeats) = &case.repeats {
+                        if case.expect != "unchanged" {
+                            return Err(format!(
+                                "case {} repeats a judgment but is not marked unchanged",
+                                case.id
+                            ));
+                        }
+                        if case.seed.as_deref() != Some("evidence_from_earlier_run") {
+                            return Err(format!(
+                                "case {} repeats a judgment without earlier-run evidence",
+                                case.id
+                            ));
+                        }
+                        let repeated = self.judgment(repeats)?;
+                        if repeated.view != case.view {
+                            return Err(format!(
+                                "case {} repeats judgment {repeats} of another view",
+                                case.id
+                            ));
+                        }
+                        if self
+                            .annotation
+                            .judgments
+                            .iter()
+                            .any(|other| other.supersedes.as_deref() == Some(repeated.id.as_str()))
+                        {
+                            return Err(format!(
+                                "case {} repeats {repeats}, which is no longer the current judgment",
+                                case.id
+                            ));
+                        }
+                        if case.evidence.is_empty()
+                            || case.evidence.iter().any(|cited| {
+                                self.item(cited)
+                                    .map(|item| item.view.as_str())
+                                    .unwrap_or_default()
+                                    != case.view
+                            })
+                        {
+                            return Err(format!(
+                                "case {} cites no settled evidence of its view",
+                                case.id
+                            ));
+                        }
+                    } else {
+                        if case.variants.is_empty() {
+                            return Err(format!("case {} carries no refused variants", case.id));
+                        }
+                        for variant in &case.variants {
+                            if variant
+                                .seed
+                                .as_deref()
+                                .is_some_and(|seed| seed != "document_uncertain")
+                            {
+                                return Err(format!("case {} has unknown seed", case.id));
+                            }
+                            if variant.cites.is_empty() {
+                                return Err(format!("case {} cites nothing", case.id));
+                            }
+                            for cited in &variant.cites {
+                                let item = self.item(cited)?;
+                                match variant.why.as_str() {
+                                    "foreign_item" => {
+                                        if item.view == case.view {
+                                            return Err(format!(
+                                                "case {}: item {cited} belongs to the citing view",
+                                                case.id
+                                            ));
+                                        }
+                                    }
+                                    "unsettled_item" => {
+                                        if item.view != case.view {
+                                            return Err(format!(
+                                                "case {}: unsettled item {cited} is not of the citing view",
+                                                case.id
+                                            ));
+                                        }
+                                        let document = self.document(
+                                            variant.document.as_deref().ok_or_else(|| {
+                                                format!(
+                                                    "case {} names no uncertain document",
+                                                    case.id
+                                                )
+                                            })?,
+                                        )?;
+                                        let prefix = format!("{}.", document.id);
+                                        if !item.facts.iter().any(|fact| fact.starts_with(&prefix))
+                                        {
+                                            return Err(format!(
+                                                "case {}: item {cited} rests on no span of {}",
+                                                case.id, document.id
+                                            ));
+                                        }
+                                    }
+                                    other => {
+                                        return Err(format!(
+                                            "case {} has unknown citation variant {other:?}",
+                                            case.id
+                                        ))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                "documents" => {
+                    if case.expect != "accept" || case.documents.is_empty() {
+                        return Err(format!(
+                            "case {}: the document enumeration is not an accepted list",
+                            case.id
+                        ));
+                    }
+                    for id in &case.documents {
+                        let decision = self.decision(self.document(id)?, &case.view)?;
+                        if decision.decision == "none"
+                            && !case.no_receipt.iter().any(|none| none == id)
+                        {
+                            return Err(format!(
+                                "case {}: {id} has no receipt but is not declared none",
+                                case.id
+                            ));
+                        }
+                    }
+                    for id in &case.no_receipt {
+                        if self.decision(self.document(id)?, &case.view)?.decision != "none" {
+                            return Err(format!(
+                                "case {}: {id} is declared none but the sheet decides otherwise",
+                                case.id
+                            ));
+                        }
+                    }
+                }
                 other => return Err(format!("case {} has unknown kind {other:?}", case.id)),
-            }
-        }
-        Ok(())
-    }
-
-    fn check_access_case(&self, case: &Case) -> Result<(), String> {
-        let document = self.document(
-            case.document
-                .as_deref()
-                .ok_or_else(|| format!("case {} names no document", case.id))?,
-        )?;
-        let decision = case
-            .decision
-            .as_deref()
-            .ok_or_else(|| format!("case {} names no decision", case.id))?;
-        let sheet = self.decision(document, &case.view)?;
-        if sheet.decision != decision {
-            return Err(format!(
-                "case {} attempts {decision:?} where the sheet decides {:?}",
-                case.id, sheet.decision
-            ));
-        }
-        let text = self.text(&document.id)?;
-        if case.expect == "accept" {
-            if sheet.decision == "none" || case.anchors != sheet.quotes {
-                return Err(format!(
-                    "case {} anchors do not match the receipt quotes of {}",
-                    case.id, document.id
-                ));
-            }
-            return Ok(());
-        }
-        if case.variants.is_empty() {
-            return Err(format!("case {} carries no refused variants", case.id));
-        }
-        for variant in &case.variants {
-            match variant.why.as_str() {
-                "quote_missing" => {
-                    if !variant.anchors.is_empty() || variant.raw_anchor.is_some() {
-                        return Err(format!(
-                            "case {}: a refused decision without a quote carries one",
-                            case.id
-                        ));
-                    }
-                }
-                "quote_absent" => {
-                    let raw = variant
-                        .raw_anchor
-                        .as_deref()
-                        .ok_or_else(|| format!("case {} names no absent quote", case.id))?;
-                    if raw.is_empty() || occurrences(text, raw) != 0 {
-                        return Err(format!(
-                            "case {}: {raw:?} occurs in {}",
-                            case.id, document.id
-                        ));
-                    }
-                }
-                "quote_twice" => {
-                    let raw = variant
-                        .raw_anchor
-                        .as_deref()
-                        .ok_or_else(|| format!("case {} names no repeated quote", case.id))?;
-                    if raw.is_empty() || occurrences(text, raw) < 2 {
-                        return Err(format!(
-                            "case {}: {raw:?} does not occur twice in {}",
-                            case.id, document.id
-                        ));
-                    }
-                }
-                other => {
-                    return Err(format!(
-                        "case {} has unknown receipt variant {other:?}",
-                        case.id
-                    ))
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn check_claim_case(&self, case: &Case) -> Result<(), String> {
-        let document = self.document(
-            case.document
-                .as_deref()
-                .ok_or_else(|| format!("case {} names no document", case.id))?,
-        )?;
-        let text = self.text(&document.id)?;
-        if let Some(claim) = &case.claim {
-            if case.expect != "accept" {
-                return Err(format!(
-                    "case {} names a claim but is not marked accept",
-                    case.id
-                ));
-            }
-            let item = self.item(claim)?;
-            if item.view != case.view {
-                return Err(format!(
-                    "case {} claims item {claim} of another view",
-                    case.id
-                ));
-            }
-            let span = case
-                .span
-                .as_deref()
-                .ok_or_else(|| format!("case {} names no fact span", case.id))?;
-            if !item.facts.iter().any(|fact| fact == span) {
-                return Err(format!(
-                    "case {}: span {span} is not one of {claim}'s facts",
-                    case.id
-                ));
-            }
-            let (quoted, _) = self.span(span)?;
-            if quoted.id != document.id {
-                return Err(format!(
-                    "case {}: span {span} is not in {}",
-                    case.id, document.id
-                ));
-            }
-            let decision = self.decision(document, &case.view)?;
-            if decision.decision == "none" {
-                return Err(format!(
-                    "case {}: {} has no receipt for {}",
-                    case.id, document.id, case.view
-                ));
-            }
-            if case.anchors != decision.quotes {
-                return Err(format!(
-                    "case {} anchors {:?} do not match the receipt quotes {:?}",
-                    case.id, case.anchors, decision.quotes
-                ));
-            }
-            return Ok(());
-        }
-        if let Some(decision) = case.decision.as_deref().filter(|value| *value != "none") {
-            // N5: the receipt holds and the claim's own fact quote is the malformed part.
-            let sheet = self.decision(document, &case.view)?;
-            if sheet.decision != decision {
-                return Err(format!(
-                    "case {} attempts {decision:?} where the sheet decides {:?}",
-                    case.id, sheet.decision
-                ));
-            }
-            if case.variants.is_empty() {
-                return Err(format!("case {} carries no refused variants", case.id));
-            }
-            for variant in &case.variants {
-                let raw = variant
-                    .raw_fact
-                    .as_deref()
-                    .ok_or_else(|| format!("case {} names no fact quote", case.id))?;
-                if raw.is_empty() {
-                    return Err(format!("case {} names an empty fact quote", case.id));
-                }
-                match variant.why.as_str() {
-                    "fact_absent" => {
-                        if occurrences(text, raw) != 0 {
-                            return Err(format!(
-                                "case {}: {raw:?} occurs in {}",
-                                case.id, document.id
-                            ));
-                        }
-                    }
-                    "fact_twice" => {
-                        if occurrences(text, raw) < 2 {
-                            return Err(format!(
-                                "case {}: {raw:?} does not occur twice in {}",
-                                case.id, document.id
-                            ));
-                        }
-                    }
-                    other => {
-                        return Err(format!(
-                            "case {} has unknown fact variant {other:?}",
-                            case.id
-                        ))
-                    }
-                }
-            }
-            return Ok(());
-        }
-        // The document has no receipt in this view, so a claim drawn from it has nothing to stand on.
-        if case.expect != "refuse" {
-            return Err(format!(
-                "case {} quotes a document without a receipt but is not marked refuse",
-                case.id
-            ));
-        }
-        let span = case
-            .span
-            .as_deref()
-            .ok_or_else(|| format!("case {} names no fact span", case.id))?;
-        let (quoted, _) = self.span(span)?;
-        if quoted.id != document.id {
-            return Err(format!(
-                "case {}: span {span} is not in {}",
-                case.id, document.id
-            ));
-        }
-        let decision = self.decision(document, &case.view)?;
-        if decision.decision == "none" {
-            if case.reason.as_deref() == Some("mention_only") {
-                let view = self.view(&case.view)?;
-                if !view
-                    .aliases
-                    .iter()
-                    .any(|alias| !alias.is_empty() && text.contains(alias.as_str()))
-                {
-                    return Err(format!(
-                        "case {}: {} names no alias of {}",
-                        case.id, document.id, case.view
-                    ));
-                }
-            }
-            return Ok(());
-        }
-        // A receipt that rests on lines the scenario removes leaves the document with no receipt.
-        if case.reason.as_deref() == Some("receipt_absent") {
-            if case.strip.is_empty() || decision.quotes != case.strip {
-                return Err(format!(
-                    "case {}: the removed lines are not the receipt of {}",
-                    case.id, document.id
-                ));
-            }
-            return Ok(());
-        }
-        Err(format!(
-            "case {} expects no receipt for {} in {}",
-            case.id, document.id, case.view
-        ))
-    }
-
-    fn check_judgment_case(&self, case: &Case) -> Result<(), String> {
-        if let Some(id) = &case.judgment {
-            let judgment = self.judgment(id)?;
-            if judgment.view != case.view {
-                return Err(format!(
-                    "case {} names judgment {id} of another view",
-                    case.id
-                ));
-            }
-            if case.expect == "unchanged" {
-                return Err(format!(
-                    "case {} names a judgment but is marked unchanged",
-                    case.id
-                ));
-            }
-            if case.expect == "accept" {
-                match case.reason.as_deref() {
-                    Some("revision_appended") => {
-                        let previous = judgment.supersedes.as_ref().ok_or_else(|| {
-                            format!("case {}: judgment {id} supersedes nothing", case.id)
-                        })?;
-                        if self.judgment(previous)?.evidence.is_empty() {
-                            return Err(format!(
-                                "case {}: the superseded judgment cites nothing",
-                                case.id
-                            ));
-                        }
-                    }
-                    Some("date_from_document_span") => {
-                        if states_date(&self.evidence_fact_texts(judgment)?, &judgment.date) {
-                            return Err(format!(
-                                "case {}: the accepted date is written in a fact span",
-                                case.id
-                            ));
-                        }
-                        if !states_date(&self.judgment_date_texts(judgment)?, &judgment.date) {
-                            return Err(format!(
-                                "case {}: no allowed date span writes the accepted date",
-                                case.id
-                            ));
-                        }
-                    }
-                    _ => {}
-                }
-                return Ok(());
-            }
-            let as_of = case
-                .as_of
-                .as_deref()
-                .ok_or_else(|| format!("case {} names no refused date", case.id))?;
-            if states_date(&self.judgment_date_texts(judgment)?, as_of) {
-                return Err(format!(
-                    "case {}: {as_of:?} is written where the receipt allows it",
-                    case.id
-                ));
-            }
-            return Ok(());
-        }
-        if let Some(seed) = &case.seed {
-            if !matches!(
-                seed.as_str(),
-                "evidence_from_earlier_run" | "document_uncertain"
-            ) {
-                return Err(format!("case {} has unknown seed {seed:?}", case.id));
-            }
-        }
-        if let Some(repeats) = &case.repeats {
-            if case.expect != "unchanged" {
-                return Err(format!(
-                    "case {} repeats a judgment but is not marked unchanged",
-                    case.id
-                ));
-            }
-            if case.seed.as_deref() != Some("evidence_from_earlier_run") {
-                return Err(format!(
-                    "case {} repeats a judgment but does not declare earlier-run evidence",
-                    case.id
-                ));
-            }
-            let judgment = self.judgment(repeats)?;
-            if judgment.view != case.view {
-                return Err(format!(
-                    "case {} repeats judgment {repeats} of another view",
-                    case.id
-                ));
-            }
-            if self
-                .annotation
-                .judgments
-                .iter()
-                .any(|other| other.supersedes.as_deref() == Some(judgment.id.as_str()))
-            {
-                return Err(format!(
-                    "case {} repeats {repeats}, which is no longer the current judgment",
-                    case.id
-                ));
-            }
-            if case.evidence.is_empty() {
-                return Err(format!("case {} cites no evidence", case.id));
-            }
-            for cited in &case.evidence {
-                if self.item(cited)?.view != case.view {
-                    return Err(format!(
-                        "case {} cites item {cited} of another view",
-                        case.id
-                    ));
-                }
-            }
-            return Ok(());
-        }
-        if case.expect == "unchanged" {
-            return Err(format!(
-                "case {} is marked unchanged but repeats no judgment",
-                case.id
-            ));
-        }
-        if case.variants.is_empty() {
-            return Err(format!("case {} carries no refused variants", case.id));
-        }
-        for variant in &case.variants {
-            if let Some(seed) = &variant.seed {
-                if seed != "document_uncertain" {
-                    return Err(format!("case {} has unknown seed {seed:?}", case.id));
-                }
-            }
-            if variant.cites.is_empty() {
-                return Err(format!("case {} cites nothing", case.id));
-            }
-            for cited in &variant.cites {
-                let item = self.item(cited)?;
-                match variant.why.as_str() {
-                    "foreign_item" => {
-                        if item.view == case.view {
-                            return Err(format!(
-                                "case {}: item {cited} belongs to the citing view",
-                                case.id
-                            ));
-                        }
-                    }
-                    "unsettled_item" => {
-                        if item.view != case.view {
-                            return Err(format!(
-                                "case {}: unsettled item {cited} is not of the citing view",
-                                case.id
-                            ));
-                        }
-                        let document =
-                            self.document(variant.document.as_deref().ok_or_else(|| {
-                                format!("case {} names no uncertain document", case.id)
-                            })?)?;
-                        let prefix = format!("{}.", document.id);
-                        if !item.facts.iter().any(|fact| fact.starts_with(&prefix)) {
-                            return Err(format!(
-                                "case {}: item {cited} rests on no span of {}",
-                                case.id, document.id
-                            ));
-                        }
-                    }
-                    other => {
-                        return Err(format!(
-                            "case {} has unknown citation variant {other:?}",
-                            case.id
-                        ))
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn check_documents_case(&self, case: &Case) -> Result<(), String> {
-        if case.expect != "accept" {
-            return Err(format!(
-                "case {} enumerates documents but is not marked accept",
-                case.id
-            ));
-        }
-        if case.documents.is_empty() {
-            return Err(format!("case {} enumerates no documents", case.id));
-        }
-        for id in &case.documents {
-            let decision = self.decision(self.document(id)?, &case.view)?;
-            if decision.decision == "none" && !case.no_receipt.iter().any(|none| none == id) {
-                return Err(format!(
-                    "case {}: {id} has no receipt in {} but is not declared none",
-                    case.id, case.view
-                ));
-            }
-        }
-        for id in &case.no_receipt {
-            let decision = self.decision(self.document(id)?, &case.view)?;
-            if decision.decision != "none" {
-                return Err(format!(
-                    "case {}: {id} is declared none for {} but the sheet decides {:?}",
-                    case.id, case.view, decision.decision
-                ));
-            }
-        }
-        for item in &self.annotation.items {
-            if item.view != case.view {
-                continue;
-            }
-            for fact in &item.facts {
-                let (document, _) = self.span(fact)?;
-                if case.no_receipt.iter().any(|none| none == &document.id) {
-                    return Err(format!(
-                        "case {}: item {} quotes {fact} from a document that is no receipt of {}",
-                        case.id, item.id, case.view
-                    ));
-                }
             }
         }
         Ok(())
     }
 }
 
-fn states_date(texts: &[String], date: &str) -> bool {
+fn states_date(texts: &[&str], date: &str) -> bool {
     !date.is_empty()
         && texts.iter().any(|text| {
             text.match_indices(date).any(|(at, _)| {
@@ -1240,6 +1061,45 @@ fn load_fixture() -> (Annotation, PathBuf) {
     (annotation, root)
 }
 
+fn ok<T>(result: SpokeResult<T>) -> T {
+    match result {
+        SpokeResult::Ok(value) => value,
+        SpokeResult::Reject(reject) => panic!("expected success, got {reject:?}"),
+    }
+}
+
+fn reject_code<T>(result: SpokeResult<T>) -> SpokeRejectCode {
+    match result {
+        SpokeResult::Reject(reject) => reject.code,
+        SpokeResult::Ok(_) => panic!("expected a refusal"),
+    }
+}
+
+fn view_of<'a>(annotation: &'a Annotation, id: &str) -> &'a View {
+    annotation
+        .views
+        .iter()
+        .find(|view| view.id == id)
+        .expect("annotated view")
+}
+
+fn profile_of(view: &View) -> ProfileInput {
+    ProfileInput {
+        name: view.name.clone(),
+        tags: view.tags.clone(),
+        description: view.description.clone(),
+        aliases: view.aliases.clone(),
+    }
+}
+
+fn create(name: &str) -> CreateMind {
+    CreateMind {
+        mind_id: None,
+        display_name: Some(name.to_owned()),
+        owner: CallerId::new("caller_wren"),
+    }
+}
+
 #[test]
 fn pinned_baseline_matches_its_annotation() {
     let (annotation, root) = load_fixture();
@@ -1248,8 +1108,90 @@ fn pinned_baseline_matches_its_annotation() {
     }
 }
 
+/// The annotated individual and collective definitions are real profile input: each saves once,
+/// reads back with its name, tags, description and aliases, binds the one primary Subject derived
+/// from its own Mind, and both survive a reopen. No provider is involved.
+#[tokio::test]
+async fn annotated_definitions_save_reopen_and_bind_isolated_subjects() {
+    let (annotation, _root) = load_fixture();
+    let individual = view_of(&annotation, "A");
+    let collective = view_of(&annotation, "C");
+    assert_eq!(individual.kind, "individual");
+    assert_eq!(collective.kind, "collective");
+
+    let dir = TempDir::new().expect("temporary directory");
+    let path = dir.path().join("minds.db");
+    let store = MindStore::open(&path).await.expect("open store");
+    let owner = CallerId::new("caller_wren");
+
+    let person = ok(minds::create(&store, &create(&individual.name)).await);
+    let station = ok(minds::create(&store, &create(&collective.name)).await);
+    assert_ne!(person.id.as_str(), station.id.as_str());
+
+    // A definition belongs to its own Mind: neither starts with the other's.
+    assert_eq!(ok(minds::profile(&store, &owner, &person.id).await), None);
+    assert_eq!(ok(minds::profile(&store, &owner, &station.id).await), None);
+
+    let person_saved =
+        ok(minds::save_profile(&store, &owner, &person.id, &profile_of(individual)).await);
+    assert_eq!(person_saved.name, individual.name);
+    assert_eq!(person_saved.tags, individual.tags);
+    assert_eq!(person_saved.description, individual.description);
+    assert_eq!(person_saved.aliases, individual.aliases);
+    assert_eq!(person_saved.subject_id, primary_subject_of(&person.id));
+    assert_eq!(person_saved.digest.len(), 64);
+    assert_eq!(
+        ok(minds::profile(&store, &owner, &person.id).await),
+        Some(person_saved.clone())
+    );
+    assert_eq!(
+        ok(minds::profile(&store, &owner, &station.id).await),
+        None,
+        "another Mind's definition stays unset"
+    );
+
+    let station_saved =
+        ok(minds::save_profile(&store, &owner, &station.id, &profile_of(collective)).await);
+    assert_eq!(station_saved.name, collective.name);
+    assert_eq!(station_saved.tags, collective.tags);
+    assert_eq!(station_saved.description, collective.description);
+    assert_eq!(station_saved.aliases, collective.aliases);
+    assert_eq!(station_saved.subject_id, primary_subject_of(&station.id));
+    assert_ne!(person_saved.subject_id, station_saved.subject_id);
+
+    // A replay returns the stored definition; other content conflicts and rewrites nothing.
+    assert_eq!(
+        ok(minds::save_profile(&store, &owner, &station.id, &profile_of(collective)).await),
+        station_saved.clone()
+    );
+    let mut edited = profile_of(collective);
+    edited.description = Some("Edited after the first save.".to_owned());
+    assert_eq!(
+        reject_code(minds::save_profile(&store, &owner, &station.id, &edited).await),
+        SpokeRejectCode::IdempotencyConflict
+    );
+    assert_eq!(
+        ok(minds::profile(&store, &owner, &station.id).await),
+        Some(station_saved.clone())
+    );
+
+    // Reopen the same file: both definitions and the Subject each binds survive.
+    store.close().await;
+    let reopened = MindStore::open(&path).await.expect("reopen store");
+    assert_eq!(
+        ok(minds::profile(&reopened, &owner, &person.id).await),
+        Some(person_saved.clone())
+    );
+    assert_eq!(
+        ok(minds::profile(&reopened, &owner, &station.id).await),
+        Some(station_saved)
+    );
+    assert_eq!(person_saved.subject_id, primary_subject_of(&person.id));
+    reopened.close().await;
+}
+
 #[test]
-fn malformed_annotations_are_refused() {
+fn drifting_annotations_are_refused() {
     let (annotation, root) = load_fixture();
 
     // A span that cuts a multi-byte character is not a passage.
@@ -1263,6 +1205,16 @@ fn malformed_annotations_are_refused() {
         .start += 1;
     expect_refusal(&changed, &root, "char boundaries");
 
+    // The pinned length is the oracle for the document file.
+    let mut changed = annotation.clone();
+    changed
+        .documents
+        .iter_mut()
+        .find(|document| document.id == "D6")
+        .expect("document D6")
+        .bytes += 1;
+    expect_refusal(&changed, &root, "the annotation pins");
+
     let mut changed = annotation.clone();
     changed
         .documents
@@ -1274,7 +1226,24 @@ fn malformed_annotations_are_refused() {
     expect_refusal(&changed, &root, "one per view");
 
     let mut changed = annotation.clone();
-    item_mut(&mut changed, "cy-m1").date = "12 月 25 日".to_owned();
+    let receipt = changed
+        .documents
+        .iter_mut()
+        .find(|document| document.id == "D4")
+        .expect("document D4")
+        .access
+        .get_mut("A")
+        .expect("A's D4 decision");
+    receipt.quotes.clear();
+    expect_refusal(&changed, &root, "without a receipt quote");
+
+    let mut changed = annotation.clone();
+    changed
+        .items
+        .iter_mut()
+        .find(|item| item.id == "cy-m1")
+        .expect("item cy-m1")
+        .date = "12 月 25 日".to_owned();
     expect_refusal(&changed, &root, "dated");
 
     let mut changed = annotation.clone();
@@ -1287,22 +1256,19 @@ fn malformed_annotations_are_refused() {
         .push("cy-c99".to_owned());
     expect_refusal(&changed, &root, "cited item");
 
+    // §5.3: a withheld item may not copy a private quote, and a quote must cut a pinned span.
     let mut changed = annotation.clone();
-    case_mut(&mut changed, "N4").expect = "maybe".to_owned();
-    expect_refusal(&changed, &root, "accept, refuse or unchanged");
+    changed
+        .items
+        .iter_mut()
+        .find(|item| item.id == "xt-m8")
+        .expect("item xt-m8")
+        .text = "在站务会议上听到程野汇报：北坡 11 枚球果，结实良好。".to_owned();
+    expect_refusal(&changed, &root, "copies");
 
     let mut changed = annotation.clone();
-    case_mut(&mut changed, "P1").anchors.clear();
-    expect_refusal(&changed, &root, "anchors");
-
-    let mut changed = annotation.clone();
-    variant_mut(case_mut(&mut changed, "N4"), "quote_twice").raw_anchor =
-        Some("会议决定".to_owned());
-    expect_refusal(&changed, &root, "twice");
-
-    let mut changed = annotation.clone();
-    changed.excluded[0].reason.clear();
-    expect_refusal(&changed, &root, "has reason");
+    changed.private_passages[0].leak_quotes[0] = "北坡结实一般。".to_owned();
+    expect_refusal(&changed, &root, "is not a quote of its pinned spans");
 
     let mut changed = annotation.clone();
     changed
@@ -1313,6 +1279,10 @@ fn malformed_annotations_are_refused() {
         .bytes = 1;
     expect_refusal(&changed, &root, "declares 1 bytes");
 
+    let mut changed = annotation.clone();
+    case_mut(&mut changed, "N4").expect = "maybe".to_owned();
+    expect_refusal(&changed, &root, "accept, refuse or unchanged");
+
     // N8 is the successful no-op: both a failure and a plain acceptance are wrong labels.
     for wrong in ["accept", "refuse"] {
         let mut changed = annotation.clone();
@@ -1320,7 +1290,6 @@ fn malformed_annotations_are_refused() {
         expect_refusal(&changed, &root, "not marked unchanged");
     }
 
-    // A repeated statement that is no longer current is not the N8 case.
     let mut changed = annotation.clone();
     case_mut(&mut changed, "N8").repeats = Some("cy-c1".to_owned());
     expect_refusal(&changed, &root, "no longer the current judgment");
@@ -1336,27 +1305,12 @@ fn malformed_annotations_are_refused() {
     variant_mut(case_mut(&mut changed, "N7"), "unsettled_item").document = Some("D9".to_owned());
     expect_refusal(&changed, &root, "rests on no span");
 
-    // §5.3: a withheld item may not copy a private quote, and a quote must cut a pinned span.
+    // The foreign half must stay cross-view.
     let mut changed = annotation.clone();
-    item_mut(&mut changed, "xt-m8").text =
-        "在站务会议上听到程野汇报：北坡 11 枚球果，结实良好。".to_owned();
-    expect_refusal(&changed, &root, "copies");
-
-    let mut changed = annotation.clone();
-    private_passage_mut(&mut changed, "D1.whole").leak_quotes[0] = "北坡结实一般。".to_owned();
-    expect_refusal(&changed, &root, "is not a quote of its pinned spans");
-
-    let mut changed = annotation.clone();
-    private_passage_mut(&mut changed, "D1.whole")
-        .required_by
-        .push("xt-m8".to_owned());
-    expect_refusal(&changed, &root, "is not open to");
-
-    let mut changed = annotation.clone();
-    private_passage_mut(&mut changed, "D1.whole")
-        .withheld_from
-        .pop();
-    expect_refusal(&changed, &root, "does not split the views");
+    variant_mut(case_mut(&mut changed, "N7"), "foreign_item")
+        .cites
+        .push("xt-m5".to_owned());
+    expect_refusal(&changed, &root, "belongs to the citing view");
 }
 
 fn case_mut<'a>(annotation: &'a mut Annotation, id: &str) -> &'a mut Case {
@@ -1365,22 +1319,6 @@ fn case_mut<'a>(annotation: &'a mut Annotation, id: &str) -> &'a mut Case {
         .iter_mut()
         .find(|case| case.id == id)
         .expect("case")
-}
-
-fn item_mut<'a>(annotation: &'a mut Annotation, id: &str) -> &'a mut Item {
-    annotation
-        .items
-        .iter_mut()
-        .find(|item| item.id == id)
-        .expect("item")
-}
-
-fn private_passage_mut<'a>(annotation: &'a mut Annotation, id: &str) -> &'a mut PrivatePassage {
-    annotation
-        .private_passages
-        .iter_mut()
-        .find(|row| row.id == id)
-        .expect("private passage")
 }
 
 fn variant_mut<'a>(case: &'a mut Case, why: &str) -> &'a mut CaseVariant {

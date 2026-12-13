@@ -18,6 +18,7 @@
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use spoke_operations::{spoke_reject, SpokeReject, SpokeRejectCode, SpokeResult};
+use spoke_schemas::KnowledgeEntry;
 use sqlx::sqlite::SqliteConnection;
 use sqlx::Row;
 
@@ -1242,6 +1243,15 @@ pub struct FindingRow<'a> {
     pub document_commit: &'a str,
 }
 
+/// One document metadata row transaction I2 creates with its receipt.
+///
+/// Only a published target's row is ever passed here: the receipt is what proves the publication,
+/// so a row can never expose an unpublished declaration.
+pub struct MetadataRow<'a> {
+    pub collection: &'a str,
+    pub entry: &'a KnowledgeEntry,
+}
+
 /// Everything transaction I2 writes for one request.
 ///
 /// `findings` and `moves` are the post-publication evidence the caller observed before the
@@ -1296,6 +1306,31 @@ pub async fn settle_intent_on(
     lease: &mut ConnectionLease,
     settlement: &Settlement<'_>,
 ) -> SpokeResult<bool> {
+    settle_intent_with_metadata_on(lease, settlement, &[]).await
+}
+
+/// [`settle_intent_with_metadata_on`] over the handle: the settlement takes the connection itself.
+pub async fn settle_intent_with_metadata(
+    connection: &ConnectionHandle,
+    settlement: &Settlement<'_>,
+    metadata: &[MetadataRow<'_>],
+) -> SpokeResult<bool> {
+    let mut lease = ok!(acquire(connection).await);
+    settle_intent_with_metadata_on(&mut lease, settlement, metadata).await
+}
+
+/// Transaction I2 with the published documents' metadata rows.
+///
+/// A declaration that carries display metadata is written here, with the receipt that proves the
+/// publication, in the same `BEGIN IMMEDIATE`: a crash after I2 can never leave a published
+/// document without the path its declaration carried. A row that cannot be written refuses the
+/// settlement, because an import is never acknowledged with a path that has no durable evidence;
+/// the replay, the next publish and the background pass still repair a row this transaction lost.
+pub async fn settle_intent_with_metadata_on(
+    lease: &mut ConnectionLease,
+    settlement: &Settlement<'_>,
+    metadata: &[MetadataRow<'_>],
+) -> SpokeResult<bool> {
     let collection = settlement.collection;
     ok!(begin(lease, "the receipt transaction").await);
     let settled = ok!(settle_intent_row(
@@ -1330,6 +1365,16 @@ pub async fn settle_intent_on(
             settlement.unpublished,
         )
         .await);
+    }
+    // The published documents' metadata rows: written with the receipt that proves the publication,
+    // after the claim moved, so the row passes the reserved-prefix rule and no unpublished
+    // declaration is ever exposed. A row that cannot be written is the settlement's own failure:
+    // the receipt is not committed, so no caller is told the import succeeded without its path.
+    for row in metadata {
+        ok!(
+            crate::write_document_metadata_row_in(&mut *lease, row.collection, row.entry.clone(),)
+                .await
+        );
     }
     if !settlement.moves.is_empty() {
         for finding in settlement.findings {
