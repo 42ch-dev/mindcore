@@ -37,6 +37,23 @@ pub struct KnowledgeListPageOptions {
     pub cursor: Option<String>,
 }
 
+/// One reference into a pinned document version: the exact bytes a settled item's fact, or a
+/// judgment's date, occupies. Settlement derives it from the pinned bytes; nothing here computes
+/// an offset or trusts a caller-supplied one.
+#[derive(Debug, Clone, JsObject)]
+pub struct EvidenceRef {
+    /// The document gate id the reference reads.
+    pub document_id: String,
+    /// The pinned version the reference points into.
+    pub version: u64,
+    /// The reference's first byte, in UTF-8 bytes of that version.
+    pub byte_start: u64,
+    /// The reference's end, exclusive, in UTF-8 bytes of that version.
+    pub byte_end: u64,
+    /// The lowercase BLAKE3 of the pinned version's exact bytes.
+    pub digest: String,
+}
+
 /// One Knowledge entry as JS reads it.
 #[derive(Debug, Clone, JsObject)]
 pub struct KnowledgeEntryView {
@@ -64,6 +81,9 @@ pub struct KnowledgeEntryView {
     pub modules: JsonValue,
     /// Its product-namespace bag, untouched.
     pub extensions: JsonValue,
+    /// The settlement provenance's fact references, or null for an entry settled before the
+    /// reference-set contract.
+    pub evidence: Option<Vec<EvidenceRef>>,
 }
 
 /// One page of a Mind's Knowledge collection.
@@ -131,6 +151,9 @@ pub struct MemoryRecordView {
     pub updated_at: String,
     /// Its product-namespace bag, untouched.
     pub extensions: JsonValue,
+    /// The settlement provenance's fact references, or null for a record settled before the
+    /// reference-set contract.
+    pub evidence: Option<Vec<EvidenceRef>>,
 }
 
 /// One page of ranked Memory records.
@@ -393,11 +416,16 @@ pub(crate) async fn records_list(
 }
 
 impl CognitionView {
-    /// The boundary shape of one cognition read.
+    /// The boundary shape of one cognition read: each current record carries the settlement
+    /// provenance its judgment stored, and a record settled before the contract answers `null`.
     fn of(cognition: Cognition) -> Self {
         Self {
             carrier_revision: cognition.carrier_revision,
-            records: cognition.records,
+            records: cognition
+                .records
+                .into_iter()
+                .map(with_record_evidence)
+                .collect(),
             mind_state: cognition.mind_state,
         }
     }
@@ -407,6 +435,8 @@ impl KnowledgeEntryView {
     /// The boundary shape of one stored entry: its typed identity, its bags untouched.
     pub(crate) fn of(entry: KnowledgeEntry) -> Result<Self, JsError> {
         let mut fields = object(serde_json::to_value(&entry))?;
+        let source_anchor = optional_bag(&mut fields, "source_anchor");
+        let extensions = bag(&mut fields, "extensions");
         Ok(Self {
             entry_id: text(&mut fields, "entry_id")?,
             entry_type: text(&mut fields, "entry_type")?,
@@ -419,10 +449,11 @@ impl KnowledgeEntryView {
             owner: optional_text(&mut fields, "owner"),
             disclosure: optional_text(&mut fields, "disclosure"),
             body: bag(&mut fields, "body"),
-            source_anchor: optional_bag(&mut fields, "source_anchor"),
             adoption_anchor: optional_bag(&mut fields, "adoption_anchor"),
             modules: bag(&mut fields, "modules"),
-            extensions: bag(&mut fields, "extensions"),
+            evidence: source_anchor.as_ref().and_then(settled_evidence),
+            source_anchor,
+            extensions,
         })
     }
 }
@@ -434,6 +465,7 @@ impl MemoryRecordView {
     /// object rather than naming one of them.
     fn of(record: Result<JsonValue, serde_json::Error>) -> Result<Self, JsError> {
         let mut fields = object(record)?;
+        let provenance = bag(&mut fields, "provenance");
         Ok(Self {
             record_id: text(&mut fields, "record_id")?,
             space_id: text(&mut fields, "space_id")?,
@@ -445,11 +477,12 @@ impl MemoryRecordView {
             },
             scope: bag(&mut fields, "scope"),
             content: bag(&mut fields, "content"),
-            provenance: bag(&mut fields, "provenance"),
             tombstone: optional_bag(&mut fields, "tombstone"),
             created_at: text(&mut fields, "created_at")?,
             updated_at: text(&mut fields, "updated_at")?,
             extensions: bag(&mut fields, "extensions"),
+            evidence: settled_evidence(&provenance),
+            provenance,
         })
     }
 }
@@ -523,6 +556,86 @@ fn bag(fields: &mut Map<String, JsonValue>, member: &str) -> JsonValue {
 /// One bag member a record may or may not carry.
 fn optional_bag(fields: &mut Map<String, JsonValue>, member: &str) -> Option<JsonValue> {
     fields.remove(member).filter(|value| !value.is_null())
+}
+
+impl EvidenceRef {
+    /// One fact reference as the settlement stored it: the camel-case record shape.
+    fn of_fact(value: &JsonValue) -> Option<Self> {
+        Some(Self {
+            document_id: value.get("documentId")?.as_str()?.to_owned(),
+            version: value.get("version")?.as_u64()?,
+            byte_start: value.get("byteStart")?.as_u64()?,
+            byte_end: value.get("byteEnd")?.as_u64()?,
+            digest: value.get("digest")?.as_str()?.to_owned(),
+        })
+    }
+
+    /// One judgment's date span as the settlement stored it: the snake-case record shape.
+    fn of_span(value: &JsonValue) -> Option<Self> {
+        Some(Self {
+            document_id: value.get("document_id")?.as_str()?.to_owned(),
+            version: value.get("version")?.as_u64()?,
+            byte_start: value.get("byte_start")?.as_u64()?,
+            byte_end: value.get("byte_end")?.as_u64()?,
+            digest: value.get("digest")?.as_str()?.to_owned(),
+        })
+    }
+}
+
+/// The fact references settlement stored in one provenance subtree, or `None` when the record
+/// carries no reference set (the contract's `null` for a record settled before it).
+fn settled_evidence(provenance: &JsonValue) -> Option<Vec<EvidenceRef>> {
+    let facts = quote_span(provenance)?.get("facts")?.as_array()?;
+    facts.iter().map(EvidenceRef::of_fact).collect()
+}
+
+/// The first `quote_span` object in a provenance subtree: a Knowledge anchor and a Memory capture
+/// anchor nest it one differently, and a record carrying none has no reference set.
+fn quote_span(value: &JsonValue) -> Option<&JsonValue> {
+    match value {
+        JsonValue::Object(members) => match members.get("quote_span") {
+            Some(span) if span.is_object() => Some(span),
+            _ => members.values().find_map(quote_span),
+        },
+        JsonValue::Array(items) => items.iter().find_map(quote_span),
+        _ => None,
+    }
+}
+
+/// One current cognition record with the date span its settlement wrote, or `evidence: null` for a
+/// record settled before the reference-set contract.
+fn with_record_evidence(record: JsonValue) -> JsonValue {
+    let JsonValue::Object(mut members) = record else {
+        return record;
+    };
+    let evidence = members
+        .get("extensions")
+        .and_then(|extensions| extensions.get("mindcore"))
+        .and_then(|metadata| metadata.get("as_of_span"))
+        .and_then(EvidenceRef::of_span);
+    let evidence = match evidence {
+        Some(span) => evidence_json(&[span]),
+        None => JsonValue::Null,
+    };
+    members.insert("evidence".to_owned(), evidence);
+    JsonValue::Object(members)
+}
+
+/// The wire shape of one reference set, the same member names the settlement stores.
+fn evidence_json(refs: &[EvidenceRef]) -> JsonValue {
+    JsonValue::Array(
+        refs.iter()
+            .map(|reference| {
+                serde_json::json!({
+                    "documentId": reference.document_id,
+                    "version": reference.version,
+                    "byteStart": reference.byte_start,
+                    "byteEnd": reference.byte_end,
+                    "digest": reference.digest,
+                })
+            })
+            .collect(),
+    )
 }
 
 /// A refusal for an authority answer this surface cannot project: the module's own fault, so the

@@ -20,8 +20,9 @@ use crate::error::{
     reject_to_js_error, resolve, store_refusal,
 };
 use crate::production::{
-    DocumentImportRequest, DocumentImportResult, PassageRequest, PassageView, ProfileInput,
-    ProfileView, SourceDocumentView, SourceIdentity, SourceIdentityQuery,
+    DocumentImportRequest, DocumentImportResult, IngestAnswerInput, IngestRunSummary,
+    IngestStatusView, IngestStep, PassageRequest, PassageView, ProfileInput, ProfileView,
+    RunContributions, SourceDocumentView, SourceIdentity, SourceIdentityQuery,
 };
 use crate::reads::{
     CognitionView, ContextPackView, KnowledgeEntryPageView, KnowledgeEntryView,
@@ -651,6 +652,54 @@ impl MindHandle {
     ) -> Result<PassageView, JsError> {
         let mind = Self::live(&this)?;
         crate::production::source_passage(&mind, input).await
+    }
+
+    /// The next role call one run needs, or its finished status.
+    ///
+    /// The journal is the only recovery authority: a check-pointed reply is revalidated and never
+    /// asked again, so a reopened handle continues exactly where the last answer stopped.
+    pub async fn ingest_step(this: Instance<Self>, run_id: String) -> Result<IngestStep, JsError> {
+        let mind = Self::live(&this)?;
+        crate::production::ingest_step(&mind, run_id).await
+    }
+
+    /// Checkpoints one role answer and answers the next step.
+    ///
+    /// The answer must name the call the run is waiting for: the same call id with the same reply
+    /// replays, another reply refuses `IDEMPOTENCY_CONFLICT`, and a `failed` reply writes no
+    /// checkpoint so the next step asks again.
+    pub async fn ingest_answer(
+        this: Instance<Self>,
+        input: IngestAnswerInput,
+    ) -> Result<IngestStep, JsError> {
+        let mind = Self::live(&this)?;
+        crate::production::ingest_answer(&mind, input).await
+    }
+
+    /// One production run's current progress, documents and counts.
+    ///
+    /// Another requester's run id answers the same `NOT_FOUND` a never-seen id answers.
+    pub async fn ingest_status(
+        this: Instance<Self>,
+        run_id: String,
+    ) -> Result<IngestStatusView, JsError> {
+        let mind = Self::live(&this)?;
+        crate::production::ingest_status(&mind, run_id).await
+    }
+
+    /// This caller's runs on this Mind, newest first with the unfinished run leading.
+    pub async fn list_ingest_runs(this: Instance<Self>) -> Result<Vec<IngestRunSummary>, JsError> {
+        let mind = Self::live(&this)?;
+        crate::production::list_ingest_runs(&mind).await
+    }
+
+    /// One run's settled artifacts and the carrier positions of the judgments it wrote.
+    pub async fn run_contributions(
+        this: Instance<Self>,
+        run_id: String,
+    ) -> Result<RunContributions, JsError> {
+        let mind = Self::live(&this)?;
+        crate::production::run_contributions(&mind, run_id).await
     }
 
     /// Reads one entry of this Mind's Knowledge collection.

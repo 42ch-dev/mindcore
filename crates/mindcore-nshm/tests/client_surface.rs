@@ -7,13 +7,14 @@
 use std::path::Path;
 
 use mindcore_nshm::{
-    CreateMindOptions, DocumentImportRequest, GrantIssueInput, GrantRevokeInput, MindHandle,
-    MindStatusKind, MindcoreClient, OpenClientOptions, PassageRequest, ProfileInput, RefusalProbe,
-    SourceDocumentInput, SourceIdentityQuery, SpokeRejectCode, WriteOperationKind,
-    WriteReceiptState,
+    CreateMindOptions, DocumentImportRequest, GrantIssueInput, GrantRevokeInput, IngestAnswerInput,
+    MindHandle, MindStatusKind, MindcoreClient, OpenClientOptions, PassageRequest, ProfileInput,
+    RefusalProbe, RoleReply, RoleReplyKind, SourceDocumentInput, SourceIdentityQuery,
+    SpokeRejectCode, WriteOperationKind, WriteReceiptState,
 };
 use nsh_core::JsonValue;
 use nsh_core::element::{Instance, JsError};
+use serde_json::json;
 use tempfile::TempDir;
 
 fn options(root: &Path) -> OpenClientOptions {
@@ -841,11 +842,134 @@ async fn source_bounds_and_live_revocation_refuse_before_any_read() {
     );
     assert_eq!(code, "NOT_AUTHORIZED");
     let (code, _, _) = refusal(
-        MindHandle::profile(cell)
+        MindHandle::profile(cell.clone())
             .await
             .expect_err("a revoked caller no longer sees the Mind"),
     );
     assert_eq!(code, "NOT_FOUND");
+    let (code, _, _) = refusal(
+        MindHandle::ingest_status(cell.clone(), "run-cell".to_owned())
+            .await
+            .expect_err("a revoked grant refuses a run status"),
+    );
+    assert_eq!(code, "NOT_AUTHORIZED");
+    let (code, _, _) = refusal(
+        MindHandle::list_ingest_runs(cell.clone())
+            .await
+            .expect_err("a revoked grant refuses the run listing"),
+    );
+    assert_eq!(code, "NOT_AUTHORIZED");
+}
+
+#[tokio::test]
+async fn a_run_continuation_refuses_what_the_authority_never_journaled() {
+    let dir = TempDir::new().expect("a temporary root");
+    let root = dir.path().join("authority");
+    let client = open(&root).await;
+    create(&client, "mind_runs").await;
+    let handle = Instance::new(
+        MindcoreClient::open_mind(client.clone(), "mind_runs".to_owned())
+            .await
+            .expect("the handle opens"),
+    );
+
+    // A fresh Mind journals no run.
+    assert!(
+        MindHandle::list_ingest_runs(handle.clone())
+            .await
+            .expect("the listing answers")
+            .is_empty(),
+        "no run is invented for a Mind that never started one"
+    );
+    for error in [
+        MindHandle::ingest_step(handle.clone(), "run-missing".to_owned())
+            .await
+            .expect_err("an unseen run has no step"),
+        MindHandle::ingest_status(handle.clone(), "run-missing".to_owned())
+            .await
+            .expect_err("an unseen run has no status"),
+        MindHandle::run_contributions(handle.clone(), "run-missing".to_owned())
+            .await
+            .expect_err("an unseen run contributed nothing"),
+    ] {
+        assert_eq!(refusal(error).0, "NOT_FOUND");
+    }
+
+    // An answer names a journaled run before its reply is interpreted.
+    let (code, _, _) = refusal(
+        MindHandle::ingest_answer(
+            handle.clone(),
+            IngestAnswerInput {
+                run_id: "run-missing".to_owned(),
+                call_id: "call-one".to_owned(),
+                reply: RoleReply {
+                    kind: RoleReplyKind::Output,
+                    value: Some(json!({"claims": []})),
+                    detail: None,
+                },
+            },
+        )
+        .await
+        .expect_err("an unseen run answers no call"),
+    );
+    assert_eq!(code, "NOT_FOUND");
+
+    // A reply that does not carry exactly the one member its kind names is this module's refusal.
+    for reply in [
+        RoleReply {
+            kind: RoleReplyKind::Output,
+            value: None,
+            detail: None,
+        },
+        RoleReply {
+            kind: RoleReplyKind::Output,
+            value: Some(json!({})),
+            detail: Some("why".to_owned()),
+        },
+        RoleReply {
+            kind: RoleReplyKind::Failed,
+            value: Some(json!({})),
+            detail: Some("why".to_owned()),
+        },
+        RoleReply {
+            kind: RoleReplyKind::Failed,
+            value: None,
+            detail: None,
+        },
+    ] {
+        let (code, _, details) = refusal(
+            MindHandle::ingest_answer(
+                handle.clone(),
+                IngestAnswerInput {
+                    run_id: "run-missing".to_owned(),
+                    call_id: "call-one".to_owned(),
+                    reply,
+                },
+            )
+            .await
+            .expect_err("a malformed reply is refused"),
+        );
+        assert_eq!(code, "INVALID_INPUT");
+        assert_eq!(details["reason"], "ROLE_REPLY_INVALID");
+    }
+
+    // The closed and disposed checks precede any authority read.
+    handle.with_mut(|handle| handle.close());
+    let (code, _, details) = refusal(
+        MindHandle::ingest_step(handle.clone(), "run-missing".to_owned())
+            .await
+            .expect_err("a closed handle refuses the step"),
+    );
+    assert_eq!(code, "INVALID_INPUT");
+    assert_eq!(details["reason"], "HANDLE_CLOSED");
+    handle.dispose();
+    let error = MindHandle::ingest_status(handle.clone(), "run-missing".to_owned())
+        .await
+        .expect_err("a disposed handle refuses the status");
+    assert!(
+        matches!(&error, JsError::Type(message) if message.contains("disposed")),
+        "expected a disposal TypeError, got {error:?}"
+    );
 }
 
 #[tokio::test]

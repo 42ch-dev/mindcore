@@ -16,12 +16,14 @@ mod write;
 
 pub use error::{MindcoreRefusal, RefusalProbe, SpokeRejectCode};
 pub use production::{
-    AdmittedDocument, DocumentImportRequest, DocumentImportResult, PassageRequest, PassageView,
-    ProfileInput, ProfileView, SourceDocumentInput, SourceDocumentView, SourceIdentity,
-    SourceIdentityQuery,
+    AdmittedDocument, DocumentImportRequest, DocumentImportResult, DocumentProgress,
+    DocumentProgressState, IngestAnswerInput, IngestRole, IngestRunSummary, IngestStatusView,
+    IngestStep, IngestStepKind, PassageRequest, PassageView, ProfileInput, ProfileView, RoleReply,
+    RoleReplyKind, RoleRequest, RunContributions, SourceDocumentInput, SourceDocumentView,
+    SourceIdentity, SourceIdentityQuery,
 };
 pub use reads::{
-    CognitionView, ContextPackView, KnowledgeEntryPageView, KnowledgeEntryView,
+    CognitionView, ContextPackView, EvidenceRef, KnowledgeEntryPageView, KnowledgeEntryView,
     KnowledgeListPageOptions, KnowledgeReadPlan, MemoryRecallPageView, MemoryRecordView,
     MemoryRecordsPageView, RecallContextInput, RecallInput, RecordsListInput,
 };
