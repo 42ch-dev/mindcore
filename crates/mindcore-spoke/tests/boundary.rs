@@ -413,6 +413,11 @@ fn unexpected_write_declarations(root: &Path) -> Vec<String> {
              create_record update_record promote_record delete_record write_document \
              write_document_with_receipt adopt_with_receipt admit_adoption",
         ),
+        // The Mind profile's one write, approved by the locked task contract: the runtime entry
+        // owns the one `BEGIN IMMEDIATE` transaction and the store operation writes the profile
+        // row and its primary Subject inside it.
+        ("mindcore-runtime/src/minds.rs", "save_profile"),
+        ("mindcore-sqlite/src/minds.rs", "save_profile"),
         ("mindcore-runtime/src/scoped_read.rs", "delete write_receipt write_receipt_value"),
         ("mindcore-sqlite/src/cognition.rs", "write_carrier"),
         // The owned connection's own transaction terminus: the lease seam every migrated caller

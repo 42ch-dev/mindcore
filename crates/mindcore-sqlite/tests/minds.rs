@@ -13,7 +13,7 @@ use mindcore_sqlite::minds::{
     self, primary_subject_of, read_profile, save_profile, CreateMind, Mind, MindProfile,
     MindStatus, ProfileInput, CARRIER_ENTRY_ID, MIND_ALREADY_EXISTS,
     MIND_CARRIER_CANNOT_BE_SUPERSEDED, MIND_COLLECTION_OCCUPIED, MIND_ID_INVALID,
-    PROFILE_SUBJECT_OCCUPIED,
+    PROFILE_ALREADY_SAVED, PROFILE_SUBJECT_OCCUPIED,
 };
 use mindcore_sqlite::{
     write_entry, ConnectionHandle, ConnectionLease, MindStore, SqliteMemoryRepository,
@@ -1224,6 +1224,15 @@ async fn other_profile_content_is_refused_and_the_same_content_replays() {
     other.tags = vec!["station".to_string(), "collective".to_string()];
     let refused = reject(save(&store, "wren", &other).await);
     assert_eq!(refused.code, SpokeRejectCode::IdempotencyConflict);
+    assert_eq!(
+        refused
+            .details
+            .as_ref()
+            .and_then(|details| details.get("reason"))
+            .and_then(|reason| reason.as_str()),
+        Some(PROFILE_ALREADY_SAVED),
+        "the conflict names the reason the binding reads"
+    );
     assert_eq!(ok(read(&store, "wren").await), Some(saved));
     assert_eq!(count(&store.connection(), "mind_profiles").await, 1);
 }
