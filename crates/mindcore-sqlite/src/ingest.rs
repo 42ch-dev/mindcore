@@ -1445,6 +1445,66 @@ fn proposal_of(columns: ProposalColumns) -> Option<ProposalRow> {
     })
 }
 
+/// The provenance a proposal journaled, or `null` when it does not decode: a candidate whose
+/// journaled evidence is unreadable is never admitted rather than falling back to the artifact.
+fn journaled_anchor(anchor_json: &str) -> Value {
+    serde_json::from_str(anchor_json).unwrap_or(Value::Null)
+}
+
+/// One document version's validated access reply, as some perspective run of this space journaled
+/// it. Only the reply and its digest leave the store: the run id, its requester and its state stay
+/// in the row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccessReceipt {
+    pub output: String,
+    pub digest: String,
+}
+
+/// The newest journaled access reply carrying a date for one document version, whatever run or
+/// writer of this space decided it.
+///
+/// The answer is space-wide, never one writer's bounded run list: a document another authorized
+/// writer decided, or one decided long before the listing horizon, still answers its receipt. A
+/// later `none` decision of the same version journals no date, so it is not a candidate here and
+/// never replaces a date an earlier run read. A row whose reply and digest do not agree is
+/// answered as it is: the caller's validation refuses it as a corrupt checkpoint, never as an
+/// undecided document.
+pub async fn access_receipt(
+    connection: &ConnectionHandle,
+    space_id: &str,
+    document_id: &str,
+    version: u64,
+) -> SpokeResult<Option<AccessReceipt>> {
+    let Ok(version) = i64::try_from(version) else {
+        return SpokeResult::Ok(None);
+    };
+    let mut lease = match connection.acquire().await {
+        Ok(lease) => lease,
+        Err(_) => return storage(),
+    };
+    let row: Result<Option<(String, String)>, sqlx::Error> = sqlx::query_as(
+        "SELECT c.access_json, c.access_digest FROM ingest_chunks c \
+         JOIN ingest_runs r ON r.space_id = c.space_id AND r.requester = c.requester \
+                           AND r.run_id = c.run_id \
+         WHERE c.space_id = ? AND c.document_id = ? AND c.document_version = ? \
+           AND c.access_json IS NOT NULL AND c.access_digest IS NOT NULL \
+           AND json_extract(c.access_json, '$.date_quote') IS NOT NULL \
+           AND json_extract(r.manifest_json, '$.methodology_version') = ? \
+         ORDER BY r.updated_at DESC, r.run_id DESC LIMIT 1",
+    )
+    .bind(space_id)
+    .bind(document_id)
+    .bind(version)
+    .bind(PERSPECTIVE_METHODOLOGY_VERSION)
+    .fetch_optional(&mut *lease)
+    .await;
+    match row {
+        Ok(Some((output, digest))) => SpokeResult::Ok(Some(AccessReceipt { output, digest })),
+        Ok(None) => SpokeResult::Ok(None),
+        Err(_) => storage(),
+    }
+}
+
 /// The most committed-fact candidates one candidate page answers.
 pub const SETTLED_FACT_PAGE: i64 = 32;
 
@@ -1604,66 +1664,6 @@ pub async fn settled_fact(
             text: row.text,
             anchor: journaled_anchor(&row.anchor_json),
         })),
-        Ok(None) => SpokeResult::Ok(None),
-        Err(_) => storage(),
-    }
-}
-
-/// The provenance a proposal journaled, or `null` when it does not decode: a candidate whose
-/// journaled evidence is unreadable is never admitted rather than falling back to the artifact.
-fn journaled_anchor(anchor_json: &str) -> Value {
-    serde_json::from_str(anchor_json).unwrap_or(Value::Null)
-}
-
-/// One document version's validated access reply, as some perspective run of this space journaled
-/// it. Only the reply and its digest leave the store: the run id, its requester and its state stay
-/// in the row.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AccessReceipt {
-    pub output: String,
-    pub digest: String,
-}
-
-/// The newest journaled access reply carrying a date for one document version, whatever run or
-/// writer of this space decided it.
-///
-/// The answer is space-wide, never one writer's bounded run list: a document another authorized
-/// writer decided, or one decided long before the listing horizon, still answers its receipt. A
-/// later `none` decision of the same version journals no date, so it is not a candidate here and
-/// never replaces a date an earlier run read. A row whose reply and digest do not agree is
-/// answered as it is: the caller's validation refuses it as a corrupt checkpoint, never as an
-/// undecided document.
-pub async fn access_receipt(
-    connection: &ConnectionHandle,
-    space_id: &str,
-    document_id: &str,
-    version: u64,
-) -> SpokeResult<Option<AccessReceipt>> {
-    let Ok(version) = i64::try_from(version) else {
-        return SpokeResult::Ok(None);
-    };
-    let mut lease = match connection.acquire().await {
-        Ok(lease) => lease,
-        Err(_) => return storage(),
-    };
-    let row: Result<Option<(String, String)>, sqlx::Error> = sqlx::query_as(
-        "SELECT c.access_json, c.access_digest FROM ingest_chunks c \
-         JOIN ingest_runs r ON r.space_id = c.space_id AND r.requester = c.requester \
-                           AND r.run_id = c.run_id \
-         WHERE c.space_id = ? AND c.document_id = ? AND c.document_version = ? \
-           AND c.access_json IS NOT NULL AND c.access_digest IS NOT NULL \
-           AND json_extract(c.access_json, '$.date_quote') IS NOT NULL \
-           AND json_extract(r.manifest_json, '$.methodology_version') = ? \
-         ORDER BY r.updated_at DESC, r.run_id DESC LIMIT 1",
-    )
-    .bind(space_id)
-    .bind(document_id)
-    .bind(version)
-    .bind(PERSPECTIVE_METHODOLOGY_VERSION)
-    .fetch_optional(&mut *lease)
-    .await;
-    match row {
-        Ok(Some((output, digest))) => SpokeResult::Ok(Some(AccessReceipt { output, digest })),
         Ok(None) => SpokeResult::Ok(None),
         Err(_) => storage(),
     }
