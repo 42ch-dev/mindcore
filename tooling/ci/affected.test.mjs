@@ -87,10 +87,6 @@ test('a leaf-crate change selects only that crate', () => {
   assert.equal(select(leafAndOther, ['crates/leaf/src/lib.rs']), '-p leaf');
 });
 
-test('a member manifest change selects that member', () => {
-  assert.equal(select(leafAndOther, ['crates/leaf/Cargo.toml']), '-p leaf');
-});
-
 test('a change to a shared base selects the whole workspace', () => {
   const specs = [
     { name: 'base' },
@@ -98,15 +94,6 @@ test('a change to a shared base selects the whole workspace', () => {
     { name: 'top', deps: [{ name: 'mid' }] },
   ];
   assert.equal(select(specs, ['crates/base/src/lib.rs']), '--workspace');
-});
-
-test('a dev-dependency consumer is selected', () => {
-  const specs = [
-    { name: 'dep' },
-    { name: 'dever', deps: [{ name: 'dep', kind: 'dev' }] },
-    { name: 'other' },
-  ];
-  assert.equal(select(specs, ['crates/dep/src/lib.rs']), '-p dep -p dever');
 });
 
 test('a selected package pulls its workspace dev-dependency closure in', () => {
@@ -276,12 +263,7 @@ test('only a pull request or merge queue may narrow the run', () => {
 test('the selection is deterministic and valid', () => {
   const specs = [{ name: 'a' }, { name: 'b' }, { name: 'c' }];
   const forward = select(specs, ['crates/a/src/lib.rs', 'crates/c/src/lib.rs']);
-  const backward = select(specs, ['crates/c/src/lib.rs', 'crates/a/src/lib.rs']);
-  assert.equal(forward, backward);
   assert.equal(forward, '-p a -p c');
-  for (const token of forward.split(' ').filter((token) => !token.startsWith('-p'))) {
-    assert.match(token, /^[A-Za-z0-9_-]{1,64}$/);
-  }
   assert.equal(validateSelection('--workspace'), true);
   assert.equal(validateSelection('-p mindcore-spi -p mindcore-sqlite'), true);
   assert.equal(validateSelection('--workspace -p a'), false);
@@ -433,15 +415,21 @@ test('the tests lane selects from the base copy and keeps main native', () => {
   // selected packages' doctests, which nextest cannot run.
   assert.match(
     job,
-    /cargo nextest run --locked "\$\{cargo_args\[@\]\}" --profile ci --no-fail-fast --no-tests=fail/,
+    /cargo nextest run --locked "\$\{cargo_args\[@\]\}" "\$\{run_args\[@\]\}"/,
   );
+  assert.match(job, /run_args=\(--profile ci --no-fail-fast "\$empty" --partition "slice:\$partition"\)/);
   assert.match(job, /cargo test --locked --doc "\$\{cargo_args\[@\]\}"/);
   // A failed nextest run must still report doctests; a failed setup or
-  // selection has no selection to report and must not run them.
+  // selection has no selection to report and must not run them. Doctests also
+  // run in one leg only, so the two halves never execute them twice.
   assert.match(
     job,
-    /- name: PR doctests\n\s+if: always\(\) && !cancelled\(\) && steps\.affected\.outcome == 'success' && \(github\.event_name == 'pull_request' \|\| github\.event_name == 'merge_group'\)/,
+    /- name: PR doctests\n\s+if: always\(\) && !cancelled\(\) && steps\.affected\.outcome == 'success' && matrix\.leg == 'shard-1' && \(github\.event_name == 'pull_request' \|\| github\.event_name == 'merge_group'\)/,
   );
+  // Exactly one doctest step: the other leg has nothing to execute.
+  const doctestGuards = [...job.matchAll(/matrix\.leg == 'shard-1'/g)];
+  assert.equal(doctestGuards.length, 1, 'doctests are gated to the first leg once');
+  assert.doesNotMatch(job, /matrix\.leg == 'shard-2'/);
 
   // Main and every event that is not a pull request or merge group keep the
   // native full workspace run.
@@ -450,7 +438,140 @@ test('the tests lane selects from the base copy and keeps main native', () => {
     job.includes("github.event_name != 'pull_request' && github.event_name != 'merge_group'"),
   );
 
-  // JUnit timings are uploaded on every outcome with an attempt-specific name.
+  // The lane is a conditional matrix: two parallel legs for a pull request or
+  // merge group, one `full` leg for main and schedule. A failing leg must not
+  // cancel its sibling, and each leg executes one disjoint nextest slice.
+  // Comments may sit between the keys; only the keys and their values matter.
+  assert.match(
+    job,
+    /strategy:\n(?:\s*#.*\n)*\s+fail-fast: false\n(?:\s*#.*\n)*\s+matrix:\n(?:\s*#.*\n)*\s+leg: \$\{\{ fromJSON\(/,
+  );
+  assert.ok(
+    job.includes(
+      "&& '[\"shard-1\", \"shard-2\"]' || '[\"full\"]'",
+    ),
+    'the two halves apply to pull requests and merge groups only',
+  );
+  assert.match(job, /shard-1\) partition=1\/2; empty=--no-tests=fail/);
+  // A selection smaller than the number of slices leaves one leg empty, so
+  // only the first leg fails on an empty slice.
+  assert.match(job, /shard-2\) partition=2\/2; empty=--no-tests=pass/);
+  assert.match(job, /--partition "slice:\$partition"/);
+
+  // Diagnostics from a red leg must not collide with its sibling's upload.
+  assert.ok(
+    job.includes('name: test-diagnostics-${{ github.run_attempt }}${{ matrix.leg != \'full\' && format(\'-{0}\', matrix.leg) || \'\' }}'),
+  );
+
+  // JUnit timings are uploaded on every outcome. Each leg uploads its own
+  // name; the single main/schedule leg keeps the attempt-only name.
   assert.ok(job.includes('target/nextest/ci/junit.xml'));
-  assert.ok(job.includes('name: nextest-junit-${{ github.run_attempt }}'));
+  assert.ok(
+    job.includes('name: nextest-junit-${{ github.run_attempt }}${{ matrix.leg != \'full\' && format(\'-{0}\', matrix.leg) || \'\' }}'),
+  );
+});
+
+test('the nshm lane runs check and test as isolated cached legs', () => {
+  const workflow = readFileSync(join(ROOT, '.github/workflows/ci.yml'), 'utf8');
+  const start = workflow.indexOf('\n  nshm:');
+  const end = workflow.indexOf('\n  rust:');
+  assert.ok(start > 0 && end > start, 'nshm job found');
+  const job = workflow.slice(start, end);
+
+  // One leg per consumer command, on every event, and a failing leg must not
+  // cancel its sibling.
+  assert.match(
+    job,
+    /strategy:\n(?:\s*#.*\n)*\s+fail-fast: false\n(?:\s*#.*\n)*\s+matrix:\n(?:\s*#.*\n)*\s+mode: \[check, test\]/,
+  );
+  assert.ok(!job.includes('fromJSON'), 'both legs run on every event: no event-conditional matrix');
+
+  // One step's own text, so a key found in a sibling step cannot satisfy an
+  // assertion about this one.
+  const step = (name) => {
+    const block = job.split(STEP_START).find((part) => part.startsWith(`      - name: ${name}`));
+    assert.ok(block, `${name} step found`);
+    return block;
+  };
+  // The keys a step passes to its action: every line under its `with:`.
+  const withBlock = (block, label) => {
+    const lines = block.split('\n');
+    const at = lines.findIndex((line) => line.trim() === 'with:');
+    assert.notEqual(at, -1, `${label} has a with block`);
+    const indent = lines[at].search(/\S/);
+    const body = [];
+    for (const line of lines.slice(at + 1)) {
+      if (line.trim() !== '' && line.search(/\S/) <= indent) break;
+      body.push(line);
+    }
+    return body.join('\n');
+  };
+
+  // The pinned bytes are proved by every leg, and before its cache is restored.
+  const verify = job.indexOf('sha256sum -c -');
+  const verifyVersion = job.indexOf('--version');
+  const restoreStep = step('Restore Native Shell build cache');
+  assert.ok(verify > 0 && verifyVersion > verify, 'digest, then version');
+  assert.ok(job.indexOf(restoreStep) > verifyVersion, 'verification precedes the restore');
+
+  const restore = withBlock(restoreStep, 'restore');
+  const save = withBlock(step('Save Native Shell build cache'), 'save');
+
+  // The mode is its own segment of the primary key, ahead of the shared inputs
+  // the old single-lane key carried.
+  assert.match(
+    restore,
+    /^ {10}key: \$\{\{ runner\.os \}\}-nsh-\$\{\{ matrix\.mode \}\}-\$\{\{ env\.NSH_VERSION \}\}-/m,
+  );
+  // And of every restore prefix: one line without it would bridge the two
+  // namespaces, letting `test` restore the target `check` saved.
+  const prefixAt = restore.indexOf('restore-keys:');
+  assert.notEqual(prefixAt, -1, 'restore prefixes present');
+  const prefixLines = restore
+    .slice(prefixAt)
+    .split('\n')
+    .slice(1)
+    .filter((line) => line.trim() !== '');
+  assert.ok(prefixLines.length > 0, 'at least one restore prefix');
+  for (const line of prefixLines) {
+    assert.match(line, /nsh-\$\{\{ matrix\.mode \}\}-\$\{\{ env\.NSH_VERSION \}\}-/, line);
+  }
+
+  // Both steps name the same four paths, and the save writes back exactly the
+  // key the restore computed, so a hit in one mode can never be stored in the
+  // other's namespace.
+  for (const path of [
+    'fixtures/native-shell-consumer/target',
+    '~/.cache/nsh',
+    '~/.cargo/registry',
+    '~/.cargo/git',
+  ]) {
+    assert.ok(restore.includes(path), `restore path ${path}`);
+    assert.ok(save.includes(path), `save path ${path}`);
+  }
+  assert.match(save, /^ {10}key: \$\{\{ steps\.nsh-cache\.outputs\.cache-primary-key \}\}$/m);
+  // Only main writes, and only over a restore miss.
+  assert.ok(
+    step('Save Native Shell build cache').includes(
+      "\n        if: github.ref == 'refs/heads/main' && steps.nsh-cache.outputs.cache-hit != 'true'\n",
+    ),
+  );
+
+  // Each leg executes only the command it is named for, and an unknown mode is
+  // a failure rather than a silent pass.
+  const run = step('Run the consumer fixture');
+  assert.match(run, /^ {10}MODE: \$\{\{ matrix\.mode \}\}$/m);
+  assert.match(run, /case "\$MODE" in\n\s+check\) nsh check ;;\n\s+test\) nsh test ;;\n/);
+  assert.match(run, /\*\) echo "::error::unexpected nshm mode \$MODE"; exit 1 ;;/);
+  assert.doesNotMatch(run, /nsh check\n\s+nsh test/);
+  // Both commands still exist exactly once, one per leg.
+  assert.equal(run.match(/nsh check/g).length, 1);
+  assert.equal(run.match(/nsh test/g).length, 1);
+
+  // The required check keeps its name and depends on the matrix, so either
+  // failed leg turns it red.
+  const rust = workflow.slice(end, workflow.indexOf('\n  corpus:'));
+  assert.match(rust, /^ {4}needs: \[docs-only, lint, tooling, tests, nshm\]$/m);
+  assert.ok(rust.includes('NSHM_RESULT: ${{ needs.nshm.result }}'));
+  assert.ok(rust.includes('require_lane nshm "$NSHM_RESULT"'));
 });

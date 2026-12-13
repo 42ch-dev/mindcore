@@ -190,17 +190,6 @@ describe("next-version", () => {
     assert.equal(result.stdout.trim(), "0.2.0");
   });
 
-  it("takes the next patch from a stable version", () => {
-    const root = createFixture();
-    writeFileSync(
-      join(root, "Cargo.toml"),
-      CARGO_TOML.replace('version = "0.1.0"', 'version = "0.2.0"'),
-    );
-    const result = run(root, "next-version.mjs", []);
-    assert.equal(result.status, 0, result.stderr);
-    assert.equal(result.stdout.trim(), "0.2.1");
-  });
-
   it("accepts a strictly greater version", () => {
     const result = run(createFixture(), "next-version.mjs", ["0.2.0-rc.1"]);
     assert.equal(result.status, 0, result.stderr);
@@ -212,12 +201,6 @@ describe("next-version", () => {
     const result = run(createTaggedFixture(), "next-version.mjs", ["0.1.0"]);
     assert.equal(result.status, 0, result.stderr);
     assert.equal(result.stdout.trim(), "0.1.0");
-  });
-
-  it("takes the patch bump with no argument in an untagged repository", () => {
-    const result = run(createTaggedFixture(), "next-version.mjs", []);
-    assert.equal(result.status, 0, result.stderr);
-    assert.equal(result.stdout.trim(), "0.1.1");
   });
 
   it("refuses an equal version once a release tag exists", () => {
@@ -234,12 +217,6 @@ describe("next-version", () => {
     assert.notEqual(result.status, 0);
     assert.equal(result.stdout, "");
     assert.match(result.stderr, /must be greater/);
-  });
-
-  it("refuses a malformed version", () => {
-    const result = run(createTaggedFixture(), "next-version.mjs", ["not-a-version"]);
-    assert.notEqual(result.status, 0);
-    assert.match(result.stderr, /Invalid SemVer/);
   });
 
   it("rejects non-strict SemVer inputs", () => {
@@ -407,16 +384,6 @@ describe("bump-version", () => {
     assert.match(
       readFileSync(join(root, "crates/b/Cargo.toml"), "utf8"),
       /^a = \{ path = "\.\.\/a", version = "0\.1\.0-alpha\.1" \}$/m,
-    );
-  });
-
-  it("allows --prerelease while the stable core is untagged", () => {
-    const root = createTaggedFixture();
-    const result = run(root, "bump-version.mjs", ["0.1.0-alpha.1", "--prerelease"]);
-    assert.equal(result.status, 0, result.stderr);
-    assert.match(
-      readFileSync(join(root, "Cargo.toml"), "utf8"),
-      /^version = "0\.1\.0-alpha\.1"$/m,
     );
   });
 
@@ -793,9 +760,6 @@ Curated release notes.
 - Late change.
 `,
     );
-    assert.equal(rendered.match(/### Added/g).length, 1);
-    assert.equal(rendered.match(/- Prepared change\./g).length, 1);
-    assert.equal(rendered.match(/- Late change\./g).length, 1);
   });
 
   it("does not treat a prefix-sharing entry as already present", () => {

@@ -223,6 +223,8 @@ test('resolves a workspace-inherited dependency against the root entry', () => {
 });
 
 test('resolves a quoted key in [workspace.dependencies]', () => {
+  // A quoted key is legal TOML; parseToml must unquote it to match the
+  // member's `workspace = true` reference.
   const root = fixture((r) => {
     workspace(r, '0.2.0', '\n[workspace.dependencies]\n"foo" = { path = "crates/foo" }\n');
     for (const name of PUBLISHABLE) crateToml(r, name);

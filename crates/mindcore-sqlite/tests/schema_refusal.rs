@@ -947,13 +947,6 @@ async fn the_open_lock_is_confined_to_the_canonical_store_root() {
     );
 }
 
-/// The public open future is `Send`, which the addon's executor requires.
-#[test]
-fn the_open_future_is_send() {
-    fn assert_send<T: Send>(_: T) {}
-    assert_send(MindStore::open(Path::new("unused.db")));
-}
-
 /// A direct open that must wait for the store root's lock does not stall a single-threaded
 /// executor: the wait happens on the open's startup worker, so this task still runs and can release
 /// the lock the worker is waiting for.

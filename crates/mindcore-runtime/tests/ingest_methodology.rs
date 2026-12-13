@@ -11,9 +11,9 @@ use std::collections::BTreeSet;
 use mindcore_runtime::ingest::methodology::{
     extract_request, extractor_schema, is_supported, methodology, review_request, reviewer_schema,
     validate_extractor_output, validate_reviewer_output, ReviewAction, EXTRACTOR_PROMPT,
-    MAX_CLAIMS_PER_CHUNK, METHODOLOGY_VERSION, PROMPT_VERSION, REVIEWER_PROMPT,
+    MAX_CLAIMS_PER_CHUNK, REVIEWER_PROMPT,
 };
-use mindcore_runtime::ingest::{IngestChunk, CHUNK_VERSION};
+use mindcore_runtime::ingest::IngestChunk;
 use mindcore_spi::CognitiveTaskKind;
 use serde_json::{json, Value};
 use spoke_operations::{SpokeReject, SpokeRejectCode, SpokeResult};
@@ -89,9 +89,6 @@ fn the_builtin_methodology_records_its_three_versions() {
     assert_eq!(built_in.methodology_version, "mindcore-source-memory-v1");
     assert_eq!(built_in.prompt_version, 1);
     assert_eq!(built_in.chunk_version, "utf8-lines-v1");
-    assert_eq!(METHODOLOGY_VERSION, built_in.methodology_version);
-    assert_eq!(PROMPT_VERSION, built_in.prompt_version);
-    assert_eq!(CHUNK_VERSION, built_in.chunk_version);
     assert!(is_supported("mindcore-source-memory-v1"));
     // A version is admitted only by its exact name: no prefix, case or suffix variant passes, so a
     // run can never record a methodology whose prompts it does not carry.

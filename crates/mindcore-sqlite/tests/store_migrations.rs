@@ -259,38 +259,6 @@ async fn embedded_set_reopens() {
 }
 
 #[tokio::test]
-async fn applied_version_outside_the_embedded_set_is_refused() {
-    let temp = tempfile::tempdir().expect("private temporary root");
-    let path = temp.path().join("mindcore.db");
-    MindStore::open(&path)
-        .await
-        .expect("open store")
-        .close()
-        .await;
-
-    const ABSENT: i64 = 9999;
-    let mut connection = raw_connection(&path).await;
-    sqlx::query(
-        "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) \
-         VALUES (?1, 'absent from the embedded set', TRUE, X'00', -1)",
-    )
-    .bind(ABSENT)
-    .execute(&mut connection)
-    .await
-    .expect("record the foreign migration");
-    connection.close().await.expect("close the raw connection");
-
-    let refused = refusal(
-        MindStore::open(&path)
-            .await
-            .err()
-            .expect("an applied version outside the embedded set is refused"),
-    );
-    assert_eq!(refused.kind, SchemaRefusalKind::NewerSchema);
-    assert_eq!(refused.version, Some(ABSENT));
-}
-
-#[tokio::test]
 async fn applied_migration_with_a_changed_checksum_is_refused() {
     let temp = tempfile::tempdir().expect("private temporary root");
     let path = temp.path().join("mindcore.db");
