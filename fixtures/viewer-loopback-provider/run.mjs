@@ -1,7 +1,9 @@
 #!/usr/bin/env bun
-// Usage: MIND_VIEWER_OMP=/absolute/path/to/omp bun fixtures/viewer-loopback-provider/run.mjs
-// Requires macOS /usr/bin/sandbox-exec. Missing confinement is a failure,
-// not a skip. Omit MIND_VIEWER_OMP to check the plain and staged SKIP paths.
+// Usage: NSH_BIN=/absolute/path/to/nsh CARGO_HOME=/absolute/isolated/offline/cargo \
+//   MIND_VIEWER_OMP=/absolute/path/to/omp bun fixtures/viewer-loopback-provider/run.mjs
+// Requires Bun, cargo on PATH, and macOS /usr/bin/sandbox-exec. Missing
+// confinement is a failure, not a skip. Omit MIND_VIEWER_OMP to check the
+// plain and staged SKIP paths.
 // This headless probe runs the test by path, not the manifest entry.
 //
 // Stages an ephemeral copy outside this checkout, runs the process-boundary
@@ -350,13 +352,19 @@ try {
   if (ompPath && !path.isAbsolute(ompPath)) fail("MIND_VIEWER_OMP must be absolute");
   const cargoHome = process.env.CARGO_HOME;
   if (!cargoHome || !path.isAbsolute(cargoHome)) fail("provide an isolated offline CARGO_HOME");
+  const explicitRustupHome = process.env.RUSTUP_HOME;
+  if (explicitRustupHome && !path.isAbsolute(explicitRustupHome)) fail("RUSTUP_HOME must be absolute");
   const cargoBin = path.dirname(Bun.which("cargo") ?? fail("cargo is unavailable"));
+  // An explicit caller home wins; otherwise the cargo bin at <cargo-home>/bin
+  // derives rustup's sibling home.
+  const rustupHome = explicitRustupHome || path.join(path.dirname(path.dirname(cargoBin)), ".rustup");
   const baseEnv = {
     PATH: `${cargoBin}:/usr/bin:/bin`,
     HOME: path.join(stage, "home"),
     TMPDIR: path.join(stage, "tmp"),
     LANG: "en_US.UTF-8",
     CARGO_HOME: cargoHome,
+    RUSTUP_HOME: rustupHome,
     CARGO_NET_OFFLINE: "true",
     CARGO_TARGET_DIR: path.join(stage, "target"),
     SQLX_OFFLINE: "true",
