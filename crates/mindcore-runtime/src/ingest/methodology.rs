@@ -292,7 +292,7 @@ struct ReviewDecision {
 ///
 /// Omission still yields `None` through `#[serde(default)]`; an explicit `null` reaches the value's
 /// own decoder and refuses, so a reply cannot smuggle a schema-invalid member past validation.
-fn omitted_not_null<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+pub(crate) fn omitted_not_null<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
     T: Deserialize<'de>,
@@ -359,16 +359,41 @@ pub fn validate_reviewer_output(
     finish(reviewed(value, claims))
 }
 
-fn reviewed(value: &Value, claims: &[ValidatedClaim]) -> Result<Vec<ReviewedClaim>, SpokeReject> {
+/// One reviewer decision resolved against the claim it names, before the claim is rebuilt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ReviewOutcome {
+    pub action: ReviewAction,
+    /// The replacement kind for a revise; the extractor's kind otherwise.
+    pub kind: String,
+    /// The replacement text for a revise; the extractor's text otherwise.
+    pub text: String,
+    pub reason: String,
+}
+
+/// Match one reviewer reply against `count` claims, whatever leg they belong to.
+///
+/// Every claim index is decided exactly once and carries a reason; accept and reject carry no
+/// replacement, and a revise needs a non-empty text with an optional non-empty kind. `kind_of` and
+/// `text_of` return the extractor's values a decision keeps or replaces, so the two methods share
+/// one matcher instead of a copy per leg.
+pub(crate) fn match_reviewer<'a, K, T>(
+    value: &Value,
+    count: usize,
+    kind_of: K,
+    text_of: T,
+) -> Result<Vec<ReviewOutcome>, SpokeReject>
+where
+    K: Fn(usize) -> &'a str,
+    T: Fn(usize) -> &'a str,
+{
     let ReviewerOutput { decisions } = decode(value, "reviewer")?;
-    if decisions.len() != claims.len() {
+    if decisions.len() != count {
         return Err(refused(format!(
-            "the reviewer returned {} decisions for {} claims",
-            decisions.len(),
-            claims.len()
+            "the reviewer returned {} decisions for {count} claims",
+            decisions.len()
         )));
     }
-    let mut decided: Vec<Option<ReviewedClaim>> = vec![None; claims.len()];
+    let mut decided: Vec<Option<ReviewOutcome>> = vec![None; count];
     for decision in decisions {
         let Some(slot) = decided.get_mut(decision.index as usize) else {
             return Err(refused(format!(
@@ -388,7 +413,6 @@ fn reviewed(value: &Value, claims: &[ValidatedClaim]) -> Result<Vec<ReviewedClai
                 decision.index
             )));
         }
-        let claim = &claims[decision.index as usize];
         let (kind, text) = match decision.action {
             ReviewAction::Accept | ReviewAction::Reject => {
                 if decision.kind.is_some() || decision.content.is_some() {
@@ -397,7 +421,10 @@ fn reviewed(value: &Value, claims: &[ValidatedClaim]) -> Result<Vec<ReviewedClai
                         decision.index
                     )));
                 }
-                (claim.kind.clone(), claim.text.clone())
+                (
+                    kind_of(decision.index as usize).to_owned(),
+                    text_of(decision.index as usize).to_owned(),
+                )
             }
             ReviewAction::Revise => {
                 let Some(content) = decision.content else {
@@ -412,7 +439,9 @@ fn reviewed(value: &Value, claims: &[ValidatedClaim]) -> Result<Vec<ReviewedClai
                         decision.index
                     )));
                 }
-                let kind = decision.kind.unwrap_or_else(|| claim.kind.clone());
+                let kind = decision
+                    .kind
+                    .unwrap_or_else(|| kind_of(decision.index as usize).to_owned());
                 if kind.trim().is_empty() {
                     return Err(refused(format!(
                         "the revise of claim {} carries no kind",
@@ -422,24 +451,44 @@ fn reviewed(value: &Value, claims: &[ValidatedClaim]) -> Result<Vec<ReviewedClai
                 (kind, content.text)
             }
         };
-        *slot = Some(ReviewedClaim {
-            claim: claim.clone(),
+        *slot = Some(ReviewOutcome {
             action: decision.action,
             kind,
             text,
             reason: decision.reason,
         });
     }
-    let mut reviewed = Vec::with_capacity(claims.len());
+    let mut outcomes = Vec::with_capacity(count);
     for (position, slot) in decided.into_iter().enumerate() {
-        let Some(claim) = slot else {
+        let Some(outcome) = slot else {
             return Err(refused(format!(
                 "the reviewer decided no claim at index {position}"
             )));
         };
-        reviewed.push(claim);
+        outcomes.push(outcome);
     }
-    Ok(reviewed)
+    Ok(outcomes)
+}
+
+fn reviewed(value: &Value, claims: &[ValidatedClaim]) -> Result<Vec<ReviewedClaim>, SpokeReject> {
+    let outcomes = match_reviewer(
+        value,
+        claims.len(),
+        |index| claims[index].kind.as_str(),
+        |index| claims[index].text.as_str(),
+    )?;
+    Ok(claims
+        .iter()
+        .cloned()
+        .zip(outcomes)
+        .map(|(claim, outcome)| ReviewedClaim {
+            claim,
+            action: outcome.action,
+            kind: outcome.kind,
+            text: outcome.text,
+            reason: outcome.reason,
+        })
+        .collect())
 }
 
 /// Prove the bytes being validated are the journaled chunk's own.

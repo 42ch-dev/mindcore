@@ -1,10 +1,11 @@
-//! The `mindcore-perspective-v2` access leg: its fixed prompt, its closed output schema, the
-//! bounded head and tail window one document is read through, the receipt and date anchors
-//! resolved in the pinned bytes, and the journal checkpoint a resume revalidates.
+//! The `mindcore-perspective-v2` access leg and the shared byte, date and refusal primitives both
+//! legs build on: its fixed prompt and closed output schema, the bounded head and tail window one
+//! document is read through, the receipt and date anchors resolved in the pinned bytes, and the
+//! journal checkpoint a resume revalidates.
 //!
-//! The window is at most 8,192 bytes: the whole document once it fits, otherwise a head and a tail
-//! of at most 4,096 bytes each, cut on lines where that keeps the text and on UTF-8 scalar
-//! boundaries where a long paragraph would otherwise be dropped.
+//! A document of at most 8,192 bytes arrives whole; a longer one arrives as a head and a tail of at
+//! most 4,096 bytes each, cut on lines where that keeps the text and on UTF-8 scalar boundaries
+//! where a long paragraph would otherwise be dropped.
 //!
 //! Every validated decision is journaled once per document; a decision other than `none` is run
 //! only after at least one quoted receipt occurs exactly once in the pinned document, and `none`
@@ -23,14 +24,33 @@ use mindcore_sqlite::ingest::{access_checkpoints, checkpoint_access, RunKey};
 use mindcore_sqlite::ConnectionHandle;
 use spoke_operations::{jcs_sha256_hex, SpokeReject, SpokeRejectCode, SpokeResult};
 
+mod documents;
+#[allow(unused_imports)] // the authorized driver (Task 7) calls this.
+pub(crate) use documents::settle_claims;
+pub use documents::{
+    claim_review_schema, claim_schema, documents_payload, documents_review_payload,
+    validate_claim_output, validate_claim_review, AdmittedItem, DocumentLeg, EvidenceRef,
+    ItemFamily, PinnedDocument, ReviewedFactClaim, SettledItem, ValidatedFactClaim,
+    CLAIM_REVIEW_PROMPT, DOCUMENTS_PROMPT, MAX_CITED_ITEMS, MAX_CLAIMS_PER_CHUNK,
+    MAX_FACTS_PER_CLAIM, MAX_FACT_TEXT_BYTES, MAX_PRIOR_CITATIONS,
+};
+
+#[cfg(test)]
+mod documents_tests;
+
 /// The methodology this access leg belongs to.
 pub const METHODOLOGY_VERSION: &str = "mindcore-perspective-v2";
 
-/// The most bytes each end of the access window carries.
+/// The most bytes one end of a split access window carries. A document no longer than twice this
+/// budget is sent whole in `head`, and `tail` is empty.
 pub const ACCESS_WINDOW_BYTES: usize = 4_096;
 
 /// The most receipt quotes one access decision may carry.
 pub const MAX_RECEIPT_ANCHORS: usize = 8;
+
+/// The most UTF-8 bytes one validated receipt date quotation may carry. A longer quote refuses;
+/// it is never truncated, so a document's own text is never silently rewritten.
+pub const MAX_DATE_QUOTE_BYTES: usize = 240;
 
 /// The fixed skeleton of the access leg; the run's bound host receives it verbatim.
 pub const ACCESS_PROMPT: &str = "Decide whether the perspective may draw facts from one source \
@@ -40,10 +60,13 @@ pub const ACCESS_PROMPT: &str = "Decide whether the perspective may draw facts f
      told its content; receipt, when the perspective holds a document issued to or addressed to \
      it; own_record, when the document is the perspective's own record; none, when the document \
      belongs to another's perspective, only mentions the perspective, or is public text without a \
-     receipt. A decision other than none carries at least one quotation in anchors: copy each one \
+     receipt. A decision other than none carries one to 8 quotations in anchors: copy each one \
      byte for byte from the document, and make sure it appears exactly once in the whole document. \
-     date_quote is the exact quotation of the date the document was written or issued, or null. \
-     none carries no anchors and no date_quote. Never infer access from a name, tag or alias \
+     date_quote is the exact quotation of the date the document was written or issued, at most \
+     240 bytes, copied from document_head or document_tail, and it occurs exactly once in the \
+     whole document; it may be neither preceded nor followed by a digit. It is null when the \
+     document carries no such date. none carries no anchors \
+     and a null date_quote. Never infer access from a name, tag or alias \
      alone, only from what the document itself records. Return no member beyond access, anchors \
      and date_quote.";
 
@@ -104,9 +127,9 @@ pub struct AccessRecord {
     pub date: Option<AccessQuote>,
 }
 
-/// The document's bounded head and tail: the whole document once it fits the 8,192-byte window
-/// (`2 * ACCESS_WINDOW_BYTES`), otherwise at most [`ACCESS_WINDOW_BYTES`] at each end on line
-/// boundaries.
+/// The document's bounded access window: the whole document in `head` when it is at most twice
+/// [`ACCESS_WINDOW_BYTES`], otherwise a head and a tail of at most [`ACCESS_WINDOW_BYTES`] each,
+/// cut on line boundaries where that keeps the text and on UTF-8 scalar boundaries otherwise.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AccessWindow {
     pub head: String,
@@ -133,7 +156,13 @@ pub fn access_schema() -> &'static Value {
                     "maxItems": MAX_RECEIPT_ANCHORS,
                     "items": { "type": "string", "minLength": 1 },
                 },
-                "date_quote": { "type": ["string", "null"], "minLength": 1 },
+                // JSON Schema counts characters, so this mirrors the 240-byte number as the
+                // nearest closed bound; the validator's byte check is the strict gate.
+                "date_quote": {
+                    "type": ["string", "null"],
+                    "minLength": 1,
+                    "maxLength": MAX_DATE_QUOTE_BYTES,
+                },
             },
             "required": ["access", "anchors", "date_quote"],
             "additionalProperties": false,
@@ -142,7 +171,8 @@ pub fn access_schema() -> &'static Value {
     &SCHEMA
 }
 
-/// The whole document when it fits both ends' combined budget, otherwise its head and tail.
+/// The whole document when it is at most twice [`ACCESS_WINDOW_BYTES`], otherwise its head and
+/// tail.
 ///
 /// The head prefers a complete line when that keeps at least half its budget, so a document
 /// written as one long paragraph after a short title falls back to the scalar boundary instead of
@@ -184,9 +214,10 @@ pub fn access_payload(
 /// Validate one access reply against the pinned document bytes.
 ///
 /// A decision other than `none` needs at least one quote, each of which must occur exactly once in
-/// the whole document; a date quote must occur exactly once and must not begin inside a longer
-/// number (`1 月` never matches `11 月`). `none` carries no quote. Every located span is returned in
-/// document bytes, so the caller never derives an offset from what the model saw.
+/// the whole document; a date quote must occur exactly once and may be neither preceded nor
+/// followed by a digit (`1 月` never matches `11 月`, and `10 月 2` never matches inside
+/// `10 月 22 日`). `none` carries no quote. Every located span is returned in document bytes, so
+/// the caller never derives an offset from what the model saw.
 pub fn validate_access_output(value: &Value, document: &str) -> SpokeResult<AccessRecord> {
     finish(validated(value, document))
 }
@@ -223,6 +254,14 @@ pub async fn journaled_access(
     document: &str,
 ) -> SpokeResult<Option<AccessRecord>> {
     finish(journaled(connection, key, document_id, version, digest, document).await)
+}
+
+fn decode_role<T: DeserializeOwned>(value: &Value, role: &str) -> Result<T, SpokeReject> {
+    T::deserialize(value).map_err(|error| {
+        refused(format!(
+            "the {role} reply does not match the closed schema: {error}"
+        ))
+    })
 }
 
 /// The access reply as the closed schema declares it: all three members, `date_quote` nullable.
@@ -313,7 +352,25 @@ fn validated(value: &Value, document: &str) -> Result<AccessRecord, SpokeReject>
         anchors.push(locate(document, quote, "receipt quote")?);
     }
     let date = match output.date_quote.0.as_deref() {
-        Some(quote) => Some(locate_date(document, quote)?),
+        Some(quote) => {
+            if quote.len() > MAX_DATE_QUOTE_BYTES {
+                return Err(refused(format!(
+                    "the access date quote carries {} bytes, more than the {MAX_DATE_QUOTE_BYTES} the methodology admits",
+                    quote.len()
+                )));
+            }
+            let located = locate_date(document, quote)?;
+            if !visible(
+                document,
+                located.byte_start as usize,
+                located.byte_end as usize,
+            ) {
+                return Err(refused(
+                    "the access date quote is outside the document window the model read",
+                ));
+            }
+            Some(located)
+        }
         None => None,
     };
     Ok(AccessRecord {
@@ -400,30 +457,86 @@ fn pinned(document: &str, digest: &str) -> Result<(), SpokeReject> {
     Ok(())
 }
 
-/// Resolve one exact quotation to its only occurrence in the document.
+/// Every byte offset `needle` occurs at, including overlapping occurrences, lazily.
 ///
-/// Occurrences are counted on every character boundary, not only on the non-overlapping ones a
-/// `match_indices` walk yields: a quote that repeats inside itself ("aa" in "aaa") is two anchors,
-/// not one, and an ambiguous receipt is refused. The first occurrence fixes the deterministic byte
-/// offsets, and the scan starts one character past it so overlapping repeats are seen.
+/// `str::find` uses the standard optimized searcher; after a hit the scan resumes one Unicode
+/// scalar past the match start, so a self-overlapping repeat (`白白` inside `白白白`) is seen
+/// twice while a disjoint match is seen once. The iterator allocates nothing, so a uniqueness
+/// check stops at the second hit and a date scan stops at the first placement that fits. An empty
+/// needle, or one longer than the haystack, has zero occurrences: a model-supplied quotation
+/// longer than the bytes it is searched in is refused, never a panic.
+fn occurrence_offsets<'a>(haystack: &'a str, needle: &'a str) -> Occurrences<'a> {
+    Occurrences {
+        haystack,
+        needle,
+        next: 0,
+    }
+}
+
+/// The lazy overlapping-occurrence iterator behind [`occurrence_offsets`].
+struct Occurrences<'a> {
+    haystack: &'a str,
+    needle: &'a str,
+    /// The next byte offset to search from; always a character boundary at or before the end.
+    next: usize,
+}
+
+impl Iterator for Occurrences<'_> {
+    type Item = usize;
+
+    fn next(&mut self) -> Option<usize> {
+        if self.needle.is_empty() {
+            return None;
+        }
+        let start = self.next + self.haystack.get(self.next..)?.find(self.needle)?;
+        // The match is non-empty, so its first character exists and keeps the next search on a
+        // character boundary; advancing one scalar sees an overlapping repeat.
+        self.next = start + self.haystack[start..].chars().next()?.len_utf8();
+        Some(start)
+    }
+}
+
+/// Whether a span was inside the head or tail the model actually read.
+fn visible(document: &str, start: usize, end: usize) -> bool {
+    if document.len() <= 2 * ACCESS_WINDOW_BYTES {
+        return end <= document.len();
+    }
+    end <= head_end(document) || start >= tail_start(document)
+}
+
+/// Whether an occurrence at `start` is only part of a longer number, at either edge.
+fn numeric_edge(document: &str, start: usize, quote: &str) -> bool {
+    let end = start + quote.len();
+    let starts_with_digit = quote
+        .as_bytes()
+        .first()
+        .is_some_and(|byte| byte.is_ascii_digit());
+    let ends_with_digit = quote
+        .as_bytes()
+        .last()
+        .is_some_and(|byte| byte.is_ascii_digit());
+    let preceded_by_digit = document[..start]
+        .chars()
+        .next_back()
+        .is_some_and(|previous| previous.is_ascii_digit());
+    let followed_by_digit = document[end..]
+        .chars()
+        .next()
+        .is_some_and(|next| next.is_ascii_digit());
+    (starts_with_digit && preceded_by_digit) || (ends_with_digit && followed_by_digit)
+}
+
 fn locate(document: &str, quote: &str, what: &str) -> Result<AccessQuote, SpokeReject> {
     if quote.is_empty() {
         return Err(refused(format!("the access {what} is empty")));
     }
-    let Some(start) = document.find(quote) else {
+    let mut found = occurrence_offsets(document, quote);
+    let Some(start) = found.next() else {
         return Err(refused(format!(
             "the access {what} does not occur in the document"
         )));
     };
-    // A later match always starts on a character boundary, so the smallest possible second start
-    // is the next character after the first occurrence. A multibyte first character keeps the
-    // slice on its boundary.
-    let after_first = start
-        + document[start..]
-            .chars()
-            .next()
-            .map_or(0, |first| first.len_utf8());
-    if document[after_first..].find(quote).is_some() {
+    if found.next().is_some() {
         return Err(refused(format!(
             "the access {what} occurs more than once in the document"
         )));
@@ -435,21 +548,11 @@ fn locate(document: &str, quote: &str, what: &str) -> Result<AccessQuote, SpokeR
     })
 }
 
-/// Resolve the date quotation, refusing one that is only the tail of a longer number.
+/// Resolve the date quotation, refusing one that is only part of a longer number.
 fn locate_date(document: &str, quote: &str) -> Result<AccessQuote, SpokeReject> {
     let found = locate(document, quote, "date quote")?;
-    let starts_with_digit = quote
-        .as_bytes()
-        .first()
-        .is_some_and(|byte| byte.is_ascii_digit());
-    let preceded_by_digit = document[..found.byte_start as usize]
-        .chars()
-        .next_back()
-        .is_some_and(|previous| previous.is_ascii_digit());
-    if starts_with_digit && preceded_by_digit {
-        return Err(refused(
-            "the access date quote begins inside a longer number",
-        ));
+    if numeric_edge(document, found.byte_start as usize, quote) {
+        return Err(refused("the access date quote is part of a longer number"));
     }
     Ok(found)
 }

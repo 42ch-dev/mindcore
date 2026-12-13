@@ -10,10 +10,14 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use mindcore_runtime::ingest::methodology::ReviewAction;
 use mindcore_runtime::ingest::perspective::{
-    access_payload, access_schema, access_window, is_supported, journaled_access, record_access,
-    validate_access_output, AccessDecision, Perspective, ACCESS_WINDOW_BYTES, MAX_RECEIPT_ANCHORS,
-    METHODOLOGY_VERSION,
+    access_payload, access_schema, access_window, claim_review_schema, claim_schema,
+    documents_payload, documents_review_payload, is_supported, journaled_access, record_access,
+    validate_access_output, validate_claim_output, validate_claim_review, AccessDecision,
+    AccessQuote, AccessRecord, DocumentLeg, Perspective, PinnedDocument, ACCESS_PROMPT,
+    ACCESS_WINDOW_BYTES, DOCUMENTS_PROMPT, MAX_CLAIMS_PER_CHUNK, MAX_DATE_QUOTE_BYTES,
+    MAX_FACTS_PER_CLAIM, MAX_PRIOR_CITATIONS, MAX_RECEIPT_ANCHORS, METHODOLOGY_VERSION,
 };
 use mindcore_runtime::minds::ProfileInput;
 use mindcore_sqlite::ingest::{
@@ -125,6 +129,121 @@ impl Corpus {
         )
     }
 
+    /// One annotated item, by the id the corpus gives it.
+    fn item(&self, item_id: &str) -> &Value {
+        self.annotation["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .find(|item| item["id"] == item_id)
+            .unwrap_or_else(|| panic!("item {item_id} is annotated"))
+    }
+
+    /// One annotated span by id, with the document that carries it.
+    fn span_any(&self, span_id: &str) -> (String, usize, usize, String) {
+        for document in self.annotation["documents"].as_array().expect("documents") {
+            let document_id = document["id"].as_str().expect("a document id");
+            let found = document["spans"]
+                .as_array()
+                .expect("spans")
+                .iter()
+                .find(|span| span["id"] == span_id);
+            if let Some(span) = found {
+                return (
+                    document_id.to_owned(),
+                    usize::try_from(span["start"].as_u64().expect("a span start"))
+                        .expect("a bounded span"),
+                    usize::try_from(span["end"].as_u64().expect("a span end"))
+                        .expect("a bounded span"),
+                    span["text"].as_str().expect("a span text").to_owned(),
+                );
+            }
+        }
+        panic!("span {span_id} is annotated");
+    }
+
+    /// One extractor claim for an annotated item, quoting the given annotated spans as its facts.
+    fn claim(&self, item_id: &str, facts: &[&str], prior: &[&str]) -> Value {
+        let item = self.item(item_id);
+        json!({
+            "family": item["family"],
+            "kind": match item["family"].as_str().expect("a family") {
+                "memory" => "observation",
+                _ => "condition",
+            },
+            "text": item["text"],
+            "as_of": item["date"],
+            "facts": facts
+                .iter()
+                .map(|span| self.span_any(span).3)
+                .collect::<Vec<_>>(),
+            "prior": prior,
+        })
+    }
+
+    /// One whole-document chunk, the material the documents leg reads.
+    fn chunk(&self, document_id: &str) -> IngestChunk {
+        let bytes = self.bytes(document_id);
+        IngestChunk {
+            chunk_id: format!("chunk.{document_id}"),
+            document_id: source_id(document_id),
+            version: 1,
+            ordinal: 0,
+            start: 0,
+            end: u64::try_from(bytes.len()).expect("a bounded document"),
+            digest: digest_of(&bytes),
+            state: STATE_DECLARED.to_owned(),
+            extractor_digest: None,
+            reviewer_digest: None,
+            reason: None,
+        }
+    }
+
+    /// The ordinary line chunk that carries one fact, separate from the document's title line.
+    ///
+    /// The run's chunker ends a chunk at a newline, so the fact's own line is the material the
+    /// documents leg really reads; the document's title date is not part of it.
+    fn line_chunk(&self, document_id: &str, span_id: &str) -> IngestChunk {
+        let bytes = self.bytes(document_id);
+        let (start, end, _) = self.span(document_id, span_id);
+        let line_start = bytes[..start].rfind('\n').map_or(0, |newline| newline + 1);
+        let line_end = bytes[end..]
+            .find('\n')
+            .map_or(bytes.len(), |newline| end + newline + 1);
+        let line = &bytes[line_start..line_end];
+        IngestChunk {
+            chunk_id: format!("chunk.{document_id}.{line_start}"),
+            document_id: source_id(document_id),
+            version: 1,
+            ordinal: 0,
+            start: line_start as u64,
+            end: line_end as u64,
+            digest: digest_of(line),
+            state: STATE_DECLARED.to_owned(),
+            extractor_digest: None,
+            reviewer_digest: None,
+            reason: None,
+        }
+    }
+
+    /// One scripted case of the annotated baseline, by its case id.
+    fn case(&self, case_id: &str) -> &Value {
+        self.annotation["cases"]
+            .as_array()
+            .expect("cases")
+            .iter()
+            .find(|case| case["id"] == case_id)
+            .unwrap_or_else(|| panic!("case {case_id} is annotated"))
+    }
+
+    /// The annotated access record of one document under one view.
+    fn access(&self, document_id: &str, view_id: &str) -> AccessRecord {
+        ok(validate_access_output(
+            &self.decision(document_id, view_id),
+            &self.bytes(document_id),
+        ))
+    }
+
     fn perspective(&self, view_id: &str) -> Perspective {
         let view = self.annotation["views"]
             .as_array()
@@ -207,6 +326,26 @@ async fn tamper_digest(journal: &Journal, document_id: &str) {
         )
         .await
         .expect("the damaged digest");
+}
+
+/// The documents leg over one pinned document and its journaled access record.
+fn document_leg<'a>(
+    bytes: &'a str,
+    chunk: &'a IngestChunk,
+    access: &'a AccessRecord,
+    document_id: &'a str,
+    digest: &'a str,
+) -> DocumentLeg<'a> {
+    DocumentLeg {
+        document: PinnedDocument {
+            document_id,
+            version: 1,
+            digest,
+            bytes,
+        },
+        chunk,
+        access,
+    }
 }
 
 async fn journal(corpus: &Corpus, documents: &[&str]) -> Journal {
@@ -327,6 +466,20 @@ fn the_access_call_sends_one_closed_payload_through_the_bounded_window() {
         schema["properties"]["anchors"]["maxItems"],
         json!(MAX_RECEIPT_ANCHORS)
     );
+    assert_eq!(schema["properties"]["date_quote"]["maxLength"], json!(240));
+    // The prompt mirrors the same bounds and the one unique receipt date rule.
+    assert!(
+        ACCESS_PROMPT.contains("one to 8 quotations"),
+        "{ACCESS_PROMPT}"
+    );
+    assert!(
+        ACCESS_PROMPT.contains("at most 240 bytes"),
+        "{ACCESS_PROMPT}"
+    );
+    assert!(
+        ACCESS_PROMPT.contains("occurs exactly once in the whole document"),
+        "{ACCESS_PROMPT}"
+    );
 }
 
 #[test]
@@ -406,6 +559,19 @@ fn the_access_window_reaches_short_documents_whole_and_keeps_long_ones_non_empty
     assert!(multibyte.is_char_boundary(multibyte.len() - window.tail.len()));
     assert!(window.head.len() <= ACCESS_WINDOW_BYTES);
     assert!(window.tail.len() <= ACCESS_WINDOW_BYTES);
+
+    // Equal-length lines reach the line-aligned branch at both ends: the head ends on a newline
+    // and the tail starts one byte after one.
+    let lines = "第一行。\n".repeat(700);
+    assert!(lines.len() > 2 * ACCESS_WINDOW_BYTES);
+    let window = access_window(&lines);
+    assert!(window.head.ends_with('\n'));
+    assert!(!window.tail.is_empty());
+    let tail_start = lines.len() - window.tail.len();
+    assert_eq!(lines.as_bytes()[tail_start - 1], b'\n');
+    assert!(window.head.len() <= ACCESS_WINDOW_BYTES);
+    assert!(window.tail.len() <= ACCESS_WINDOW_BYTES);
+    assert!(window.head.len() <= tail_start);
 }
 
 #[tokio::test]
@@ -820,6 +986,20 @@ fn a_date_quote_never_begins_inside_a_longer_number() {
         "11 月"
     );
 
+    // A date that is only the leading part of a longer number is refused at the other edge too.
+    let prefix_document = "# 站务会议纪要 · 10 月 22 日\n\n出席：程野、许棠、站长。\n";
+    let prefix = json!({
+        "access": "experienced",
+        "anchors": ["出席：程野、许棠、站长。"],
+        "date_quote": "10 月 2",
+    });
+    let reject = refused(validate_access_output(&prefix, prefix_document));
+    assert!(
+        reject.message.contains("longer number"),
+        "{}",
+        reject.message
+    );
+
     // A multi-byte quotation resolves to its exact UTF-8 span, never to the model's offsets.
     let document = "观测 🔭 记录\n日期 10 月 20 日\n";
     let reply = json!({
@@ -912,5 +1092,945 @@ async fn decided_documents_read_in_run_order_and_another_requester_sees_nothing(
         )
         .await,
         "no chunk for this document",
+    );
+}
+
+/// Every property name one schema declares, at any depth.
+fn collect_members(schema: &Value, members: &mut BTreeSet<String>) {
+    if let Some(properties) = schema.get("properties").and_then(Value::as_object) {
+        for (name, member) in properties {
+            members.insert(name.clone());
+            collect_members(member, members);
+        }
+    }
+    if let Some(items) = schema.get("items") {
+        collect_members(items, members);
+    }
+    if let Some(variants) = schema.get("oneOf").and_then(Value::as_array) {
+        for variant in variants {
+            collect_members(variant, members);
+        }
+    }
+}
+
+#[test]
+fn the_documents_call_sends_the_receipt_and_the_chunk() {
+    let corpus = Corpus::load();
+    let bytes = corpus.bytes("D3");
+    let digest = digest_of(&bytes);
+    let document_id = source_id("D3");
+    let chunk = corpus.chunk("D3");
+    let access = corpus.access("D3", "B");
+    let leg = document_leg(&bytes, &chunk, &access, &document_id, &digest);
+    let path = corpus.entry("D3")["path"].as_str();
+    let perspective = corpus.perspective("B");
+    let cited = Vec::new();
+
+    let payload: Value =
+        serde_json::from_str(&documents_payload(&perspective, None, path, &leg, &cited))
+            .expect("the payload is one JSON object");
+    let members: BTreeSet<&str> = payload
+        .as_object()
+        .expect("an object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        members,
+        BTreeSet::from([
+            "methodology",
+            "leg",
+            "perspective",
+            "source_note",
+            "document",
+            "chunk_text",
+            "cited_items",
+        ])
+    );
+    assert_eq!(payload["methodology"], METHODOLOGY_VERSION);
+    assert_eq!(payload["leg"], "documents");
+    assert_eq!(payload["document"]["id"], document_id);
+    assert_eq!(payload["document"]["version"], 1);
+    assert_eq!(payload["document"]["path"], path.expect("the pinned path"));
+    assert_eq!(payload["document"]["access"], "experienced");
+    let (_, _, anchor) = corpus.span("D3", "D3.1");
+    assert_eq!(payload["document"]["anchors"], json!([anchor]));
+    let document_members: BTreeSet<&str> = payload["document"]
+        .as_object()
+        .expect("a document")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        document_members,
+        BTreeSet::from(["id", "version", "path", "access", "anchors", "date_quote"])
+    );
+    assert_eq!(payload["chunk_text"], bytes);
+    assert_eq!(payload["cited_items"], json!([]));
+
+    // The reviewer reads the same document and chunk and the validated claims.
+    let reply = json!({ "claims": [corpus.claim("xt-m3", &["D3.4"], &[])] });
+    let claims = ok(validate_claim_output(&reply, &leg, &cited));
+    let review: Value = serde_json::from_str(&documents_review_payload(
+        &perspective,
+        None,
+        path,
+        &leg,
+        &cited,
+        &claims,
+    ))
+    .expect("the payload is one JSON object");
+    assert_eq!(review["leg"], "documents");
+    assert_eq!(review["claims"][0]["index"], 0);
+    assert_eq!(review["claims"][0]["family"], "memory");
+    assert_eq!(review["claims"][0]["as_of"], corpus.item("xt-m3")["date"]);
+    assert_eq!(
+        review["claims"][0]["facts"],
+        json!([corpus.span_any("D3.4").3])
+    );
+
+    // The extractor schema stays closed and bounded; the reviewer schema cannot name a fact.
+    let schema = claim_schema();
+    assert_eq!(schema["additionalProperties"], false);
+    assert_eq!(
+        schema["properties"]["claims"]["maxItems"],
+        json!(MAX_CLAIMS_PER_CHUNK)
+    );
+    let claim = &schema["properties"]["claims"]["items"];
+    assert_eq!(claim["additionalProperties"], false);
+    assert_eq!(
+        claim["required"],
+        json!(["family", "kind", "text", "as_of", "facts", "prior"])
+    );
+    assert_eq!(
+        claim["properties"]["facts"]["maxItems"],
+        json!(MAX_FACTS_PER_CLAIM)
+    );
+    assert_eq!(
+        claim["properties"]["prior"]["maxItems"],
+        json!(MAX_PRIOR_CITATIONS)
+    );
+    let reviewer = claim_review_schema();
+    assert_eq!(reviewer["additionalProperties"], false);
+    let mut members = BTreeSet::new();
+    collect_members(reviewer, &mut members);
+    for forbidden in ["facts", "prior", "as_of", "anchor", "family"] {
+        assert!(
+            !members.contains(forbidden),
+            "the reviewer schema declares {forbidden}"
+        );
+    }
+    // The prompts mirror the claim, fact, prior and date bounds and rules the validators apply.
+    assert!(
+        DOCUMENTS_PROMPT.contains("at most 32 claims"),
+        "{DOCUMENTS_PROMPT}"
+    );
+    assert!(
+        DOCUMENTS_PROMPT.contains("one to 8 quotations"),
+        "{DOCUMENTS_PROMPT}"
+    );
+    assert!(
+        DOCUMENTS_PROMPT.contains("at most 8 ids"),
+        "{DOCUMENTS_PROMPT}"
+    );
+    assert!(
+        DOCUMENTS_PROMPT.contains("inside one of the facts you quote"),
+        "{DOCUMENTS_PROMPT}"
+    );
+    assert!(
+        DOCUMENTS_PROMPT.contains("document.date_quote"),
+        "{DOCUMENTS_PROMPT}"
+    );
+    assert!(
+        DOCUMENTS_PROMPT.contains("part of a longer number"),
+        "{DOCUMENTS_PROMPT}"
+    );
+    assert!(
+        !DOCUMENTS_PROMPT.contains("or from chunk_text"),
+        "the prompt must not advertise a date its validator refuses"
+    );
+}
+
+#[test]
+fn accepting_a_claim_resolves_its_fact_and_date_to_the_annotated_bytes() {
+    let corpus = Corpus::load();
+    for case_id in ["P1", "P2"] {
+        let case = corpus.case(case_id);
+        let view = case["view"].as_str().expect("a view");
+        let document_id = case["document"].as_str().expect("a document");
+        let item_id = case["claim"].as_str().expect("a claim");
+        let span_id = case["span"].as_str().expect("a fact span");
+        let bytes = corpus.bytes(document_id);
+        let digest = digest_of(&bytes);
+        let gate_id = source_id(document_id);
+        let chunk = corpus.line_chunk(document_id, span_id);
+        let access = corpus.access(document_id, view);
+        assert_ne!(access.access, AccessDecision::None);
+        let leg = document_leg(&bytes, &chunk, &access, &gate_id, &digest);
+        let chunk_slice = &bytes[chunk.start as usize..chunk.end as usize];
+
+        let reply = json!({ "claims": [corpus.claim(item_id, &[span_id], &[])] });
+        let claims = ok(validate_claim_output(&reply, &leg, &[]));
+        assert_eq!(claims.len(), 1, "{case_id}");
+        let claim = &claims[0];
+        let (start, end, text) = corpus.span(document_id, span_id);
+        assert_eq!(claim.facts()[0].document_id, gate_id);
+        assert_eq!(claim.facts()[0].version, 1);
+        assert_eq!(claim.facts()[0].digest, digest);
+        assert_eq!(
+            (
+                claim.facts()[0].byte_start as usize,
+                claim.facts()[0].byte_end as usize
+            ),
+            (start, end)
+        );
+        assert_eq!(&bytes[start..end], text);
+
+        // The date is located inside the document's annotated date span, never at the model's
+        // offset.
+        let date_span = corpus.entry(document_id)["access"][view]["date"]
+            .as_str()
+            .expect("a date span");
+        let (date_start, date_end, date_text) = corpus.span(document_id, date_span);
+        assert!(
+            claim.as_of_span().byte_start as usize >= date_start
+                && claim.as_of_span().byte_end as usize <= date_end,
+            "{case_id}: {} is outside {date_span}",
+            claim.as_of()
+        );
+        assert!(date_text.contains(claim.as_of()));
+        assert_eq!(
+            &bytes[claim.as_of_span().byte_start as usize..claim.as_of_span().byte_end as usize],
+            claim.as_of()
+        );
+
+        // The fact's line does not carry the title date, yet both legs see the validated receipt
+        // date; neither receives extra document lines.
+        assert!(chunk_slice.contains(text.as_str()));
+        assert!(!chunk_slice.contains(date_text.as_str()), "{case_id}");
+        assert!(!chunk_slice.contains(claim.as_of()), "{case_id}");
+        let perspective = corpus.perspective(view);
+        let extractor: Value =
+            serde_json::from_str(&documents_payload(&perspective, None, None, &leg, &[]))
+                .expect("the payload is JSON");
+        assert_eq!(extractor["document"]["date_quote"], date_text, "{case_id}");
+        assert_eq!(extractor["chunk_text"], chunk_slice, "{case_id}");
+        assert!(!extractor["chunk_text"]
+            .as_str()
+            .expect("a chunk text")
+            .contains(date_text.as_str()));
+        assert!(!extractor["chunk_text"]
+            .as_str()
+            .expect("a chunk text")
+            .contains(claim.as_of()));
+        let reviewer: Value = serde_json::from_str(&documents_review_payload(
+            &perspective,
+            None,
+            None,
+            &leg,
+            &[],
+            &claims,
+        ))
+        .expect("the payload is JSON");
+        assert_eq!(reviewer["document"]["date_quote"], date_text, "{case_id}");
+        assert_eq!(reviewer["chunk_text"], chunk_slice, "{case_id}");
+
+        let reviewed = ok(validate_claim_review(
+            &json!({ "decisions": [{ "index": 0, "action": "accept", "reason": "the bytes support it" }] }),
+            &claims,
+        ));
+        assert_eq!(reviewed[0].action(), ReviewAction::Accept);
+        assert_eq!(reviewed[0].claim(), claim);
+    }
+}
+
+#[test]
+fn a_document_without_a_receipt_refuses_every_claim() {
+    let corpus = Corpus::load();
+    let stripped = json!({ "access": "none", "anchors": [], "date_quote": null });
+    let cases = [
+        ("N1", "B", "D1", "D1.3", None),
+        ("N2", "A", "D4", "D4.2", Some(stripped)),
+        ("N3", "A", "D2", "D2.2", None),
+    ];
+    for (case_id, view, document_id, span_id, forced) in cases {
+        let bytes = corpus.bytes(document_id);
+        let digest = digest_of(&bytes);
+        let gate_id = source_id(document_id);
+        let chunk = corpus.chunk(document_id);
+        let access = match forced {
+            Some(reply) => ok(validate_access_output(&reply, &bytes)),
+            None => corpus.access(document_id, view),
+        };
+        assert_eq!(access.access, AccessDecision::None, "{case_id}");
+        let leg = document_leg(&bytes, &chunk, &access, &gate_id, &digest);
+        let (_, _, fact) = corpus.span(document_id, span_id);
+        let reply = json!({
+            "claims": [{
+                "family": "memory",
+                "kind": "observation",
+                "text": "一条声称",
+                "as_of": "10 月 22 日",
+                "facts": [fact],
+                "prior": [],
+            }]
+        });
+        assert_invalid(validate_claim_output(&reply, &leg, &[]), "no receipt");
+    }
+}
+
+#[test]
+fn a_fact_that_is_absent_or_occurs_twice_refuses_the_claim() {
+    let corpus = Corpus::load();
+    let bytes = corpus.bytes("D3");
+    let digest = digest_of(&bytes);
+    let document_id = source_id("D3");
+    let chunk = corpus.chunk("D3");
+    let access = corpus.access("D3", "B");
+    let leg = document_leg(&bytes, &chunk, &access, &document_id, &digest);
+    let date = corpus.span("D3", "D3.t").2;
+
+    for (fact, expected) in [
+        ("北坡结实一般。", "does not occur in the chunk"),
+        ("站务会", "occurs more than once in the chunk"),
+    ] {
+        let reply = json!({
+            "claims": [{
+                "family": "memory",
+                "kind": "observation",
+                "text": "一条声称",
+                "as_of": date,
+                "facts": [fact],
+                "prior": [],
+            }]
+        });
+        assert_invalid(validate_claim_output(&reply, &leg, &[]), expected);
+    }
+}
+
+#[test]
+fn a_claim_date_must_be_written_where_its_evidence_is() {
+    let corpus = Corpus::load();
+
+    // A date the document never wrote is refused.
+    let bytes = corpus.bytes("D3");
+    let digest = digest_of(&bytes);
+    let document_id = source_id("D3");
+    let chunk = corpus.chunk("D3");
+    let access = corpus.access("D3", "B");
+    let leg = document_leg(&bytes, &chunk, &access, &document_id, &digest);
+    let mut claim = corpus.claim("xt-m3", &["D3.4"], &[]);
+    claim["as_of"] = json!("11 月 21 日");
+    assert_invalid(
+        validate_claim_output(&json!({ "claims": [claim] }), &leg, &[]),
+        "does not occur in the document",
+    );
+
+    // A date that only occurs as the tail of a longer number never settles.
+    let bytes = corpus.bytes("D4");
+    let digest = digest_of(&bytes);
+    let document_id = source_id("D4");
+    let chunk = corpus.chunk("D4");
+    let access = corpus.access("D4", "B");
+    let leg = document_leg(&bytes, &chunk, &access, &document_id, &digest);
+    let mut claim = corpus.claim("xt-m4", &["D4.2"], &[]);
+    claim["as_of"] = json!("1 月");
+    assert_invalid(
+        validate_claim_output(&json!({ "claims": [claim] }), &leg, &[]),
+        "longer number",
+    );
+
+    // A date that is only the leading part of a longer number never settles either.
+    let bytes = corpus.bytes("D4");
+    let digest = digest_of(&bytes);
+    let document_id = source_id("D4");
+    let chunk = corpus.chunk("D4");
+    let access = corpus.access("D4", "B");
+    let leg = document_leg(&bytes, &chunk, &access, &document_id, &digest);
+    let mut claim = corpus.claim("xt-m4", &["D4.2"], &[]);
+    claim["as_of"] = json!("10 月 2");
+    assert_invalid(
+        validate_claim_output(&json!({ "claims": [claim] }), &leg, &[]),
+        "longer number",
+    );
+
+    // A date carried inside the fact span itself settles there.
+    let bytes = corpus.bytes("D2");
+    let digest = digest_of(&bytes);
+    let document_id = source_id("D2");
+    let chunk = corpus.chunk("D2");
+    let access = corpus.access("D2", "B");
+    let leg = document_leg(&bytes, &chunk, &access, &document_id, &digest);
+    let claims = ok(validate_claim_output(
+        &json!({ "claims": [corpus.claim("xt-m2", &["D2.4"], &[])] }),
+        &leg,
+        &[],
+    ));
+    let (start, end, _) = corpus.span("D2", "D2.4");
+    assert!(claims[0].as_of_span().byte_start as usize >= start);
+    assert!(claims[0].as_of_span().byte_end as usize <= end);
+    assert_eq!(
+        &bytes
+            [claims[0].as_of_span().byte_start as usize..claims[0].as_of_span().byte_end as usize],
+        "10 月 14 日"
+    );
+}
+
+#[test]
+fn the_reviewer_decides_every_claim_once_and_cannot_replace_evidence() {
+    let corpus = Corpus::load();
+    let bytes = corpus.bytes("D3");
+    let digest = digest_of(&bytes);
+    let document_id = source_id("D3");
+    let chunk = corpus.chunk("D3");
+    let access = corpus.access("D3", "B");
+    let leg = document_leg(&bytes, &chunk, &access, &document_id, &digest);
+    let claims = ok(validate_claim_output(
+        &json!({
+            "claims": [
+                corpus.claim("xt-m3", &["D3.4"], &[]),
+                corpus.claim("xt-k3", &["D3.5", "D3.6"], &[]),
+                corpus.claim("cy-m2", &["D3.2"], &[]),
+            ]
+        }),
+        &leg,
+        &[],
+    ));
+    assert_eq!(claims.len(), 3);
+
+    // The mixed reply uses the closed schema's exact shapes: accept and reject carry no
+    // replacement, and a revise carries its replacement inside `content`.
+    let reviewed = ok(validate_claim_review(
+        &json!({ "decisions": [
+            { "index": 0, "action": "accept", "reason": "the minutes record it" },
+            {
+                "index": 1,
+                "action": "revise",
+                "kind": "equipment",
+                "content": { "text": "柴油库存四十桶，可用到 12 月 5 日。" },
+                "reason": "the truer statement"
+            },
+            { "index": 2, "action": "reject", "reason": "the chunk does not support it" }
+        ] }),
+        &claims,
+    ));
+    assert_eq!(reviewed.len(), 3);
+    assert_eq!(reviewed[0].action(), ReviewAction::Accept);
+    assert_eq!(reviewed[0].kind(), "observation");
+    assert_eq!(reviewed[1].action(), ReviewAction::Revise);
+    assert_eq!(reviewed[1].kind(), "equipment");
+    assert_eq!(reviewed[1].text(), "柴油库存四十桶，可用到 12 月 5 日。");
+    assert_eq!(reviewed[2].action(), ReviewAction::Reject);
+    assert_eq!(reviewed[2].kind(), claims[2].kind());
+    assert_eq!(reviewed[2].text(), claims[2].text());
+    // A revise never moves the facts, the date or the citations.
+    assert_eq!(reviewed[1].claim().facts(), claims[1].facts());
+    assert_eq!(reviewed[1].claim().as_of(), claims[1].as_of());
+    assert_eq!(reviewed[1].claim().as_of_span(), claims[1].as_of_span());
+    assert_eq!(reviewed[1].claim().prior(), claims[1].prior());
+
+    let refusals = [
+        (
+            json!({ "decisions": [
+                { "index": 0, "action": "accept", "reason": "ok" }
+            ] }),
+            "decisions for 3 claims",
+        ),
+        (
+            json!({ "decisions": [
+                { "index": 0, "action": "accept", "reason": "ok" },
+                { "index": 0, "action": "accept", "reason": "again" },
+                { "index": 1, "action": "accept", "reason": "ok" }
+            ] }),
+            "more than once",
+        ),
+        (
+            json!({ "decisions": [
+                { "index": 0, "action": "accept", "reason": "ok", "facts": ["x"] },
+                { "index": 1, "action": "accept", "reason": "ok" },
+                { "index": 2, "action": "accept", "reason": "ok" }
+            ] }),
+            "closed schema",
+        ),
+        (
+            json!({ "decisions": [
+                { "index": 0, "action": "accept", "reason": "ok", "content": { "text": "x" } },
+                { "index": 1, "action": "accept", "reason": "ok" },
+                { "index": 2, "action": "accept", "reason": "ok" }
+            ] }),
+            "does not revise",
+        ),
+        (
+            json!({ "decisions": [
+                { "index": 0, "action": "accept", "reason": "ok" },
+                { "index": 1, "action": "accept", "reason": "ok" },
+                { "index": 3, "action": "accept", "reason": "ok" }
+            ] }),
+            "which this chunk did not yield",
+        ),
+        (
+            json!({ "decisions": [
+                { "index": 0, "action": "accept", "reason": "ok" },
+                { "index": 1, "action": "revise", "reason": "no text" },
+                { "index": 2, "action": "accept", "reason": "ok" }
+            ] }),
+            "no replacement text",
+        ),
+        (
+            // A bare top-level text is not a member of the closed schema.
+            json!({ "decisions": [
+                { "index": 0, "action": "accept", "reason": "ok" },
+                { "index": 1, "action": "revise", "text": "柴油库存四十桶。", "reason": "bare text" },
+                { "index": 2, "action": "accept", "reason": "ok" }
+            ] }),
+            "closed schema",
+        ),
+        (
+            json!({ "decisions": [
+                { "index": 0, "action": "accept", "reason": "ok" },
+                { "index": 1, "action": "revise", "content": { "text": "" }, "reason": "empty" },
+                { "index": 2, "action": "accept", "reason": "ok" }
+            ] }),
+            "empty replacement text",
+        ),
+    ];
+    for (reply, expected) in refusals {
+        assert_invalid(validate_claim_review(&reply, &claims), expected);
+    }
+}
+
+/// One `10 月 14 日` receipt line, used where the receipt carries no date of its own.
+const UNDATED: &str = "# 记录 · 10 月 20 日\n记录：补给船 10 月 14 日到站。\n";
+
+fn whole_chunk(document: &str, document_id: &str) -> IngestChunk {
+    IngestChunk {
+        chunk_id: format!("chunk.{document_id}"),
+        document_id: document_id.to_owned(),
+        version: 1,
+        ordinal: 0,
+        start: 0,
+        end: u64::try_from(document.len()).expect("a bounded document"),
+        digest: digest_of(document),
+        state: STATE_DECLARED.to_owned(),
+        extractor_digest: None,
+        reviewer_digest: None,
+        reason: None,
+    }
+}
+
+fn quote_of(document: &str, text: &str) -> AccessQuote {
+    let start = document.find(text).expect("the passage is in the document");
+    AccessQuote {
+        text: text.to_owned(),
+        byte_start: start as u64,
+        byte_end: (start + text.len()) as u64,
+    }
+}
+
+#[test]
+fn a_receipt_without_a_date_renders_null_and_dates_only_inside_a_fact() {
+    let document = UNDATED;
+    let digest = digest_of(document);
+    let chunk = whole_chunk(document, "spec.alpha");
+    let access = AccessRecord {
+        access: AccessDecision::Experienced,
+        anchors: vec![quote_of(document, "记录：补给船 10 月 14 日到站。")],
+        date: None,
+    };
+    let leg = document_leg(document, &chunk, &access, "spec.alpha", &digest);
+    let perspective = Perspective {
+        name: "白湖科考站".to_owned(),
+        tags: Vec::new(),
+        description: None,
+        aliases: Vec::new(),
+    };
+    let extractor: Value =
+        serde_json::from_str(&documents_payload(&perspective, None, None, &leg, &[]))
+            .expect("the payload is JSON");
+    assert!(extractor["document"]["date_quote"].is_null());
+    assert_eq!(extractor["chunk_text"], document);
+
+    let claim = json!({
+        "family": "memory",
+        "kind": "observation",
+        "text": "补给船 10 月 14 日到站。",
+        "as_of": "10 月 14 日",
+        "facts": ["记录：补给船 10 月 14 日到站。"],
+        "prior": [],
+    });
+    let claims = ok(validate_claim_output(
+        &json!({ "claims": [claim] }),
+        &leg,
+        &[],
+    ));
+    let reviewer: Value = serde_json::from_str(&documents_review_payload(
+        &perspective,
+        None,
+        None,
+        &leg,
+        &[],
+        &claims,
+    ))
+    .expect("the payload is JSON");
+    assert!(reviewer["document"]["date_quote"].is_null());
+
+    // Without a receipt date, a date outside the fact spans has nowhere to be written.
+    let outside = json!({
+        "family": "memory",
+        "kind": "observation",
+        "text": "一条声称",
+        "as_of": "10 月 20 日",
+        "facts": ["记录：补给船 10 月 14 日到站。"],
+        "prior": [],
+    });
+    assert_invalid(
+        validate_claim_output(&json!({ "claims": [outside] }), &leg, &[]),
+        "not written inside",
+    );
+}
+
+#[test]
+fn an_overlapping_quote_is_never_exactly_once() {
+    let document = "白白白\n";
+    let rejecting = refused(validate_access_output(
+        &json!({
+            "access": "experienced",
+            "anchors": ["白白"],
+            "date_quote": null,
+        }),
+        document,
+    ));
+    assert!(
+        rejecting.message.contains("occurs more than once"),
+        "{}",
+        rejecting.message
+    );
+
+    let digest = digest_of(document);
+    let chunk = whole_chunk(document, "spec.alpha");
+    let access = AccessRecord {
+        access: AccessDecision::Experienced,
+        anchors: vec![quote_of(document, "白白白")],
+        date: None,
+    };
+    let leg = document_leg(document, &chunk, &access, "spec.alpha", &digest);
+    let reply = json!({ "claims": [{
+        "family": "memory",
+        "kind": "observation",
+        "text": "一条声称",
+        "as_of": "白白白",
+        "facts": ["白白"],
+        "prior": [],
+    }] });
+    assert_invalid(
+        validate_claim_output(&reply, &leg, &[]),
+        "occurs more than once in the chunk",
+    );
+}
+
+#[test]
+fn the_documents_reply_bounds_refuse_before_any_claim() {
+    let document = UNDATED;
+    let digest = digest_of(document);
+    let chunk = whole_chunk(document, "spec.alpha");
+    let access = AccessRecord {
+        access: AccessDecision::Experienced,
+        anchors: vec![quote_of(document, "记录：补给船 10 月 14 日到站。")],
+        date: Some(quote_of(document, "记录：补给船 10 月 14 日到站。")),
+    };
+    let leg = document_leg(document, &chunk, &access, "spec.alpha", &digest);
+    let base = json!({
+        "family": "memory",
+        "kind": "observation",
+        "text": "补给船 10 月 14 日到站。",
+        "as_of": "10 月 14 日",
+        "facts": ["记录：补给船 10 月 14 日到站。"],
+        "prior": [],
+    });
+
+    let too_many_claims = json!({ "claims": vec![base.clone(); MAX_CLAIMS_PER_CHUNK + 1] });
+    assert_invalid(
+        validate_claim_output(&too_many_claims, &leg, &[]),
+        "more than the 32",
+    );
+
+    let mut too_many_facts = base.clone();
+    too_many_facts["facts"] = json!(vec![
+        "记录：补给船 10 月 14 日到站。";
+        MAX_FACTS_PER_CLAIM + 1
+    ]);
+    assert_invalid(
+        validate_claim_output(&json!({ "claims": [too_many_facts] }), &leg, &[]),
+        "one to 8 is the bound",
+    );
+
+    let mut too_many_prior = base;
+    too_many_prior["prior"] = json!((0..MAX_PRIOR_CITATIONS + 1)
+        .map(|i| format!("ke_{i}"))
+        .collect::<Vec<_>>());
+    assert_invalid(
+        validate_claim_output(&json!({ "claims": [too_many_prior] }), &leg, &[]),
+        "more than the 8",
+    );
+}
+
+#[test]
+fn the_access_date_quote_is_bounded_and_visible() {
+    // Exactly 240 UTF-8 bytes is admitted.
+    let date = "日".repeat(MAX_DATE_QUOTE_BYTES / 3);
+    assert_eq!(date.len(), MAX_DATE_QUOTE_BYTES);
+    let document = format!("# 记录\n\n{date}\n");
+    let record = ok(validate_access_output(
+        &json!({
+            "access": "experienced",
+            "anchors": ["# 记录"],
+            "date_quote": date,
+        }),
+        &document,
+    ));
+    assert_eq!(
+        record.date.expect("the date resolves").text.len(),
+        MAX_DATE_QUOTE_BYTES
+    );
+
+    // One byte beyond refuses; the quote is never truncated.
+    let long = format!("{date}a");
+    assert_eq!(long.len(), MAX_DATE_QUOTE_BYTES + 1);
+    let document = format!("# 记录\n\n{long}\n");
+    let reject = refused(validate_access_output(
+        &json!({
+            "access": "experienced",
+            "anchors": ["# 记录"],
+            "date_quote": long,
+        }),
+        &document,
+    ));
+    assert!(
+        reject.message.contains("more than the 240"),
+        "{}",
+        reject.message
+    );
+
+    // A date in the middle of a long document is outside the head and tail the model read.
+    let head = "# 记录 · 10 月 20 日\n";
+    let filler = "填".repeat(3_000);
+    let middle = format!("{}\n", "中".repeat(10));
+    let tail = "尾部 10 月 21 日\n";
+    let document = format!("{head}{filler}{middle}{filler}{tail}");
+    assert!(document.len() > 2 * ACCESS_WINDOW_BYTES);
+    let reject = refused(validate_access_output(
+        &json!({
+            "access": "experienced",
+            "anchors": [head],
+            "date_quote": "中中中中中中中中中中",
+        }),
+        &document,
+    ));
+    assert!(reject.message.contains("window"), "{}", reject.message);
+
+    // The head date and the tail date are both inside the window the model read.
+    let head_record = ok(validate_access_output(
+        &json!({
+            "access": "experienced",
+            "anchors": [head],
+            "date_quote": "10 月 20 日",
+        }),
+        &document,
+    ));
+    assert_eq!(head_record.date.expect("the head date").text, "10 月 20 日");
+    let tail_record = ok(validate_access_output(
+        &json!({
+            "access": "experienced",
+            "anchors": [head],
+            "date_quote": "10 月 21 日",
+        }),
+        &document,
+    ));
+    assert_eq!(tail_record.date.expect("the tail date").text, "10 月 21 日");
+}
+
+#[test]
+fn a_quote_longer_than_its_source_or_chunk_refuses() {
+    // An anchor longer than the document is refused, never a panic.
+    let document = "记录\n";
+    let oversized = format!("{document}x");
+    let anchor = refused(validate_access_output(
+        &json!({
+            "access": "experienced",
+            "anchors": [oversized.clone()],
+            "date_quote": null,
+        }),
+        document,
+    ));
+    assert!(
+        anchor.message.contains("does not occur in the document"),
+        "{}",
+        anchor.message
+    );
+
+    // A date quote longer than the document is refused by the document lookup before the
+    // 240-byte bound is consulted.
+    let date = refused(validate_access_output(
+        &json!({
+            "access": "experienced",
+            "anchors": ["记录"],
+            "date_quote": oversized.clone(),
+        }),
+        document,
+    ));
+    assert!(
+        date.message.contains("does not occur in the document"),
+        "{}",
+        date.message
+    );
+
+    // A fact longer than the chunk and an as_of longer than the document are both refused.
+    let digest = digest_of(document);
+    let chunk = whole_chunk(document, "spec.alpha");
+    let access = AccessRecord {
+        access: AccessDecision::Experienced,
+        anchors: vec![quote_of(document, "记录")],
+        date: None,
+    };
+    let leg = document_leg(document, &chunk, &access, "spec.alpha", &digest);
+    let fact = refused(validate_claim_output(
+        &json!({ "claims": [{
+            "family": "memory",
+            "kind": "observation",
+            "text": "一条声称",
+            "as_of": "记录",
+            "facts": [oversized.clone()],
+            "prior": [],
+        }] }),
+        &leg,
+        &[],
+    ));
+    assert!(
+        fact.message.contains("does not occur in the chunk"),
+        "{}",
+        fact.message
+    );
+    let as_of = refused(validate_claim_output(
+        &json!({ "claims": [{
+            "family": "memory",
+            "kind": "observation",
+            "text": "一条声称",
+            "as_of": oversized,
+            "facts": ["记录"],
+            "prior": [],
+        }] }),
+        &leg,
+        &[],
+    ));
+    assert!(
+        as_of.message.contains("does not occur in the document"),
+        "{}",
+        as_of.message
+    );
+}
+
+#[test]
+fn a_matching_quote_can_equal_its_source_and_empty_quotes_refuse() {
+    let document = "白白白";
+    let digest = digest_of(document);
+    let chunk = whole_chunk(document, "spec.alpha");
+    let access = AccessRecord {
+        access: AccessDecision::Experienced,
+        anchors: vec![quote_of(document, document)],
+        date: None,
+    };
+    let leg = document_leg(document, &chunk, &access, "spec.alpha", &digest);
+    let claims = ok(validate_claim_output(
+        &json!({ "claims": [{
+            "family": "memory",
+            "kind": "observation",
+            "text": "一条声称",
+            "as_of": "白白白",
+            "facts": ["白白白"],
+            "prior": [],
+        }] }),
+        &leg,
+        &[],
+    ));
+    assert_eq!(
+        (
+            claims[0].facts()[0].byte_start,
+            claims[0].facts()[0].byte_end
+        ),
+        (0, 9)
+    );
+    assert_eq!(claims[0].as_of_span().byte_start, 0);
+    assert_eq!(claims[0].as_of_span().byte_end, 9);
+
+    // Empty quotations refuse before any match is attempted.
+    assert_invalid(
+        validate_access_output(
+            &json!({
+                "access": "experienced",
+                "anchors": [""],
+                "date_quote": null,
+            }),
+            document,
+        ),
+        "is empty",
+    );
+    assert_invalid(
+        validate_access_output(
+            &json!({
+                "access": "experienced",
+                "anchors": ["白白白"],
+                "date_quote": "",
+            }),
+            document,
+        ),
+        "is empty",
+    );
+    assert_invalid(
+        validate_claim_output(
+            &json!({ "claims": [{
+                "family": "memory",
+                "kind": "observation",
+                "text": "一条声称",
+                "as_of": "白白白",
+                "facts": [""],
+                "prior": [],
+            }] }),
+            &leg,
+            &[],
+        ),
+        "empty fact",
+    );
+    assert_invalid(
+        validate_claim_output(
+            &json!({ "claims": [{
+                "family": "memory",
+                "kind": "observation",
+                "text": "一条声称",
+                "as_of": "",
+                "facts": ["白白白"],
+                "prior": [],
+            }] }),
+            &leg,
+            &[],
+        ),
+        "no as_of date",
+    );
+}
+
+#[test]
+fn a_receipt_date_must_occur_exactly_once() {
+    let document = "记录 · 10 月 20 日\n\n再记 · 10 月 20 日\n";
+    let reject = refused(validate_access_output(
+        &json!({
+            "access": "experienced",
+            "anchors": ["记录"],
+            "date_quote": "10 月 20 日",
+        }),
+        document,
+    ));
+    assert!(
+        reject.message.contains("more than once"),
+        "{}",
+        reject.message
     );
 }
