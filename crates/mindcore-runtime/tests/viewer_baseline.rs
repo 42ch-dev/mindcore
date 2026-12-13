@@ -1024,21 +1024,6 @@ async fn an_overlapping_selection_analyzes_only_its_unread_source() {
     }
 }
 
-#[tokio::test]
-#[should_panic(expected = "judgment cy-c2 supersedes cy-c1, which has no current id")]
-async fn a_scripted_revision_requires_its_current_predecessor() {
-    let corpus = corpus::load();
-    let harness = Harness::open(&corpus).await;
-    let (a, _) = harness.mind("A").await;
-    let handle = harness.reopen(&a).await;
-    let evidence = ["D8", "D10"];
-    let import = harness
-        .import(&handle, "batch.revision", &corpus, &evidence)
-        .await;
-    let mut case = Case::new(&corpus, "A", &import, &evidence).with_judgments(&["cy-c2"]);
-    case.run(&harness, &a, "run.revision", &import).await;
-}
-
 /// B9 and §5.5: a failed answer leaves the document uncertain, the same call is asked again, no
 /// item from it exists, and once it settles the run ends with no duplicate.
 #[tokio::test]

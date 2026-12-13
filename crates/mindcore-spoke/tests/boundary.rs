@@ -1165,6 +1165,8 @@ fn four_write_boundaries_are_present() {
                 "candidate_versions_in",
                 "candidate_versions_in_container",
                 "disclosed_head_in",
+                // Streams live document metadata in the caller's transaction, counting only disclosed rows.
+                "document_count_in",
                 // The batched form of the same disclosed read: one statement over the requested
                 // ids, writing nothing and revealing only the ids the caller's disclosure admits.
                 "disclosed_entries_in",
