@@ -1,0 +1,24 @@
+[package]
+name = "mind-viewer-folder-source"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "The `folder-source` Native Shell module: one picked folder and its bounded descendants"
+include = ["src/**/*.rs", "Cargo.toml", "LICENSE"]
+# Native Shell links the module into an app; nothing here goes to crates.io.
+publish = false
+
+[dependencies]
+nsh-core = "0.9"
+# `openat` with `O_NOFOLLOW`: the same primitive the platform's own file layer
+# reaches a folder with, already in this workspace's graph through `nsh-core`.
+rustix = { version = "1", features = ["fs"] }
+tokio = { version = "1", features = ["rt", "sync"] }
+
+[dev-dependencies]
+# The declaration test reads the set's TypeScript; a build without it generates none.
+nsh-core = { version = "0.9", features = ["declarations"] }
+tokio = { version = "1", features = ["macros", "rt"] }
+tempfile = "3.27.0"
