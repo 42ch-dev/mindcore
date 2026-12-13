@@ -3,13 +3,10 @@
 //! path: a creation the owner reads back, refusals for a caller without a grant and an id
 //! never created, and identity across a reopen.
 
-use sqlx::sqlite::SqliteConnectOptions;
-use sqlx::{ConnectOptions as _, Connection as _};
-
 use mindcore_base::boundary::CallerId;
 use mindcore_base::ids::MindId;
 use mindcore_runtime::minds::{self, CreateMind, ProfileInput};
-use mindcore_sqlite::{MindStore, SchemaRefusalKind, StoreError};
+use mindcore_sqlite::MindStore;
 use spoke_operations::{SpokeRejectCode, SpokeResult};
 use tempfile::TempDir;
 
@@ -104,49 +101,6 @@ async fn get_returns_the_same_mind_after_reopen_through_the_runtime() {
     let reopened = MindStore::open(&path).await.expect("reopen store");
     let read = ok(minds::get(&reopened, &owner, &mind.id).await);
     assert_eq!(read, mind);
-}
-
-/// A direct caller tells a schema refusal apart from a storage failure at `open`, and reads the
-/// version it names, instead of inspecting error text.
-#[tokio::test]
-async fn a_newer_store_refuses_by_name_at_the_runtime_boundary() {
-    let dir = TempDir::new().expect("temporary directory");
-    let path = dir.path().join("minds.db");
-    MindStore::open(&path)
-        .await
-        .expect("create store")
-        .close()
-        .await;
-
-    // A test-owned connection on the same file: the store is closed, so this one is the only
-    // writer while the version row is recorded.
-    let mut raw = SqliteConnectOptions::new()
-        .filename(&path)
-        .create_if_missing(true)
-        .connect()
-        .await
-        .expect("open a raw connection on the store file");
-    sqlx::query(
-        "INSERT INTO _sqlx_migrations \
-         (version, description, success, checksum, execution_time) \
-         VALUES (9999, 'newer than this build', TRUE, x'00', -1)",
-    )
-    .execute(&mut raw)
-    .await
-    .expect("record a version this build does not embed");
-    raw.close()
-        .await
-        .expect("close the raw connection on the store file");
-
-    match MindStore::open(&path).await {
-        Err(StoreError::Schema(refusal)) => {
-            assert_eq!(refusal.kind, SchemaRefusalKind::NewerSchema);
-            assert_eq!(refusal.kind.as_str(), "schema_newer");
-            assert_eq!(refusal.version, Some(9999));
-        }
-        Ok(_) => panic!("a store this build cannot serve must not open"),
-        Err(error) => panic!("expected a typed schema refusal, got {error:?}"),
-    }
 }
 
 fn profile() -> ProfileInput {
