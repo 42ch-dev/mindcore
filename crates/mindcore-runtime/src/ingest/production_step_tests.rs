@@ -1106,3 +1106,159 @@ async fn the_public_step_exposes_the_closed_role_schemas_and_roles() {
     }
     assert!(saw_extractor && saw_reviewer);
 }
+
+#[tokio::test]
+async fn a_frozen_mind_refuses_a_replay_without_writing() {
+    let fixture = Fixture::open().await;
+    let import = fixture.import("batch.frozen", &[DOC_A]).await;
+    let handle = fixture.start("run.frozen", &import).await;
+    let access = match ok(handle.ingest_step("run.frozen").await) {
+        IngestStep::Needs(request) => request,
+        IngestStep::Finished(_) => panic!("the run starts with an access call"),
+    };
+    let reply = scripted(&access);
+    ok(handle
+        .ingest_answer("run.frozen", &access.call_id, &reply)
+        .await);
+    let before: (i64, Option<String>) =
+        sqlx::query_as("SELECT COUNT(*), MAX(access_digest) FROM ingest_chunks WHERE space_id = ?")
+            .bind(&fixture.mind)
+            .fetch_one(&mut *fixture.authority.connection.acquire().await.expect("conn"))
+            .await
+            .expect("the checkpoint digest");
+
+    fixture
+        .execute("UPDATE memory_spaces SET status = 'frozen' WHERE space_id = ?")
+        .await;
+    assert_eq!(
+        refused(
+            handle
+                .ingest_answer("run.frozen", &access.call_id, &reply)
+                .await
+        )
+        .code,
+        SpokeRejectCode::SpaceFrozen
+    );
+    assert_eq!(
+        refused(handle.ingest_step("run.frozen").await).code,
+        SpokeRejectCode::SpaceFrozen
+    );
+    let after: (i64, Option<String>) =
+        sqlx::query_as("SELECT COUNT(*), MAX(access_digest) FROM ingest_chunks WHERE space_id = ?")
+            .bind(&fixture.mind)
+            .fetch_one(&mut *fixture.authority.connection.acquire().await.expect("conn"))
+            .await
+            .expect("the checkpoint digest");
+    assert_eq!(before, after, "a frozen replay writes nothing");
+
+    fixture
+        .execute("UPDATE memory_spaces SET status = 'active' WHERE space_id = ?")
+        .await;
+    // Once writable, the same reply replays and the run continues.
+    assert!(matches!(
+        ok(handle
+            .ingest_answer("run.frozen", &access.call_id, &reply)
+            .await),
+        IngestStep::Needs(_)
+    ));
+}
+
+#[tokio::test]
+async fn a_corrupt_checkpoint_answers_an_error_instead_of_asking_again() {
+    let fixture = Fixture::open().await;
+    let import = fixture.import("batch.corrupt", &[DOC_A]).await;
+    let handle = fixture.start("run.corrupt", &import).await;
+    let access = match ok(handle.ingest_step("run.corrupt").await) {
+        IngestStep::Needs(request) => request,
+        IngestStep::Finished(_) => panic!("the run starts with an access call"),
+    };
+    ok(handle
+        .ingest_answer("run.corrupt", &access.call_id, &scripted(&access))
+        .await);
+    let original: Option<String> =
+        sqlx::query_scalar("SELECT access_digest FROM ingest_chunks WHERE space_id = ?")
+            .bind(&fixture.mind)
+            .fetch_one(&mut *fixture.authority.connection.acquire().await.expect("conn"))
+            .await
+            .expect("the journal row");
+    assert!(original.is_some(), "the answer wrote its digest");
+    fixture
+        .execute("UPDATE ingest_chunks SET access_digest = '0000000000000000000000000000000000000000000000000000000000000000' WHERE space_id = ?")
+        .await;
+    assert_eq!(
+        refused(handle.ingest_step("run.corrupt").await).code,
+        SpokeRejectCode::InternalError
+    );
+    // The damaged digest is repaired to the one the first answer wrote; the run then continues.
+    sqlx::query("UPDATE ingest_chunks SET access_digest = ? WHERE space_id = ?")
+        .bind(original)
+        .bind(&fixture.mind)
+        .execute(&mut *fixture.authority.connection.acquire().await.expect("conn"))
+        .await
+        .expect("repair the digest");
+    // Answer both chunks' extractor calls: the heading yields no claim, the fact line does.
+    for _ in 0..2 {
+        let extractor = match ok(handle.ingest_step("run.corrupt").await) {
+            IngestStep::Needs(request) => request,
+            IngestStep::Finished(_) => panic!("the extractor is owed"),
+        };
+        assert_eq!(extractor.role, crate::ingest::IngestRole::Extractor);
+        ok(handle
+            .ingest_answer("run.corrupt", &extractor.call_id, &scripted(&extractor))
+            .await);
+    }
+    fixture
+        .execute("UPDATE ingest_chunks SET extractor_digest = '0000000000000000000000000000000000000000000000000000000000000000' WHERE space_id = ?")
+        .await;
+    assert_eq!(
+        refused(handle.ingest_step("run.corrupt").await).code,
+        SpokeRejectCode::InternalError
+    );
+}
+
+#[tokio::test]
+async fn a_retryable_settlement_is_retried_before_the_run_finishes() {
+    let fixture = Fixture::open().await;
+    let import = fixture.import("batch.retry", &[DOC_A]).await;
+    let handle = fixture.start("run.retry", &import).await;
+    let (handle, status) = drive(&fixture, handle, "run.retry").await;
+    assert_eq!(status.state, journal::STATE_COMPLETED);
+    // Stage the same settlement as retryable and reopen the run as unfinished.
+    let before: (String, String) =
+        sqlx::query_as("SELECT outcome, updated_at FROM ingest_proposals WHERE space_id = ?")
+            .bind(&fixture.mind)
+            .fetch_one(&mut *fixture.authority.connection.acquire().await.expect("conn"))
+            .await
+            .expect("the committed proposal");
+    assert_eq!(before.0, journal::STATE_COMMITTED);
+    fixture
+        .execute(
+            "UPDATE ingest_proposals SET outcome = 'pending', retryable = 1 WHERE space_id = ?",
+        )
+        .await;
+    fixture
+        .execute("UPDATE ingest_chunks SET state = 'pending' WHERE space_id = ?")
+        .await;
+    fixture
+        .execute("UPDATE ingest_runs SET state = 'extracting' WHERE space_id = ?")
+        .await;
+    let step = ok(handle.ingest_step("run.retry").await);
+    let after: (String, i64, String) = sqlx::query_as(
+        "SELECT outcome, retryable, updated_at FROM ingest_proposals WHERE space_id = ?",
+    )
+    .bind(&fixture.mind)
+    .fetch_one(&mut *fixture.authority.connection.acquire().await.expect("conn"))
+    .await
+    .expect("the retried proposal");
+    assert_eq!(
+        after.0,
+        journal::STATE_COMMITTED,
+        "the settlement was retried"
+    );
+    assert_eq!(after.1, 0);
+    assert_ne!(after.2, before.1, "the retry rewrote the journal row");
+    assert!(
+        matches!(step, IngestStep::Finished(_)),
+        "the run finishes only after the retry"
+    );
+}
