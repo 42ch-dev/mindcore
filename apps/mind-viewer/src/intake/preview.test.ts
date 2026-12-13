@@ -551,8 +551,11 @@ test("equal content is one document at its first path, and the rest are aliases"
   expect(preview.documents.map((document) => document.path)).toEqual(["a.md", "c.md", "d.md"]);
   expect(preview.documents[0].aliases).toEqual(["b.md"]);
   // Already analyzed: nothing to run. Present but unfinished: still eligible.
-  expect(preview.documents[1].eligible).toBe(false);
-  expect(preview.documents[2].eligible).toBe(true);
+  expect(preview.documents.map((d) => [d.present, d.analyzed, d.eligible])).toEqual([
+    [false, false, true],
+    [true, true, false],
+    [true, false, true],
+  ]);
   expect(preview.excluded.map((item) => [item.path, item.reason])).toEqual([["b.md", "alias"]]);
 });
 
@@ -675,6 +678,9 @@ if (staged) {
         });
         expect(after.map(({ present, analyzed }) => [present, analyzed])).toEqual(
           documents.map(() => [false, false]),
+        );
+        expect(fromZip.documents.map((d) => [d.digest, d.present, d.analyzed, d.eligible])).toEqual(
+          after.map(({ digest }) => [digest, false, false, true]),
         );
       } finally {
         await client.close();
