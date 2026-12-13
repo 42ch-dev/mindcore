@@ -434,21 +434,25 @@ impl Mind {
     ///
     /// The gate binds the exact source bytes to each commit. A one-version history log checks
     /// disclosure and the commit without loading its blob, even when the head has since moved.
+    /// `OUTCOME_UNCERTAIN` with reason `IMPORT_COMMITTED_PATHS_UNAVAILABLE` means the gate
+    /// committed but the paths could not be verified. Replay the same batch under the same key
+    /// once read access is available; no document or path is disclosed by that refusal.
     pub async fn import_source_documents_with_paths(
         &self,
         batch_id: &str,
         documents: &[SourceDocumentInput],
     ) -> SpokeResult<(SourceImportResult, Vec<Option<String>>)> {
-        let imported = match self.import_source_documents(batch_id, documents).await {
-            SpokeResult::Ok(imported) => imported,
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-        };
         let (reads, scope) = match self.source_history() {
             SpokeResult::Ok(context) => context,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
         let Some(principal) = self.authenticated_principal() else {
             return refuse();
+        };
+        // Batch admission checks both read and write grants before publication.
+        let imported = match self.import_source_documents(batch_id, documents).await {
+            SpokeResult::Ok(imported) => imported,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
         let mut paths = Vec::with_capacity(imported.result.documents.len());
         for document in &imported.result.documents {
@@ -459,16 +463,17 @@ impl Mind {
                 },
                 version: document.version,
             };
-            match reads.log(principal, &scope, &pin, &pin).await {
-                SpokeResult::Ok(log) => {
-                    if !matches!(log.as_slice(), [change] if !change.deleted && change.commit.0 == document.commit)
-                    {
-                        return receipt_refusal();
-                    }
-                }
-                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            let SpokeResult::Ok(log) = reads.log(principal, &scope, &pin, &pin).await else {
+                return import_paths_unavailable();
+            };
+            if !matches!(log.as_slice(), [change] if !change.deleted && change.commit.0 == document.commit)
+            {
+                return import_paths_unavailable();
             }
-            paths.push(self.source_path_metadata(&document.entry_id).await);
+            let SpokeResult::Ok(entry) = self.knowledge_get(&document.entry_id, None).await else {
+                return import_paths_unavailable();
+            };
+            paths.push(declared_path(&entry));
         }
         SpokeResult::Ok((imported, paths))
     }
@@ -915,10 +920,6 @@ impl Mind {
         if source_identity(bytes).entry_id != entry_id {
             return None;
         }
-        self.source_path_metadata(entry_id).await
-    }
-
-    async fn source_path_metadata(&self, entry_id: &str) -> Option<String> {
         let entry = match self.knowledge_get(entry_id, None).await {
             SpokeResult::Ok(entry) => entry,
             SpokeResult::Reject(_) => return None,
@@ -4284,6 +4285,21 @@ fn chunk_identity(
         SpokeResult::Ok(digest) => SpokeResult::Ok(format!("chunk_{digest}")),
         SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
     }
+}
+
+/// The gate already committed. Never forward a later read's pre-commit retry advice or targets.
+fn import_paths_unavailable<T>() -> SpokeResult<T> {
+    let mut details = Map::new();
+    details.insert("retry_class".to_owned(), json!("uncertain"));
+    details.insert(
+        "reason".to_owned(),
+        json!("IMPORT_COMMITTED_PATHS_UNAVAILABLE"),
+    );
+    spoke_reject(
+        SpokeRejectCode::OutcomeUncertain,
+        "the import committed but its paths are unavailable; replay the same batch with the same key once readable",
+        Some(details),
+    )
 }
 
 /// The fixed refusal of a receipt that does not prove these documents are committed.
