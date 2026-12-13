@@ -292,7 +292,7 @@ struct ReviewDecision {
 ///
 /// Omission still yields `None` through `#[serde(default)]`; an explicit `null` reaches the value's
 /// own decoder and refuses, so a reply cannot smuggle a schema-invalid member past validation.
-fn omitted_not_null<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+pub(crate) fn omitted_not_null<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
     T: Deserialize<'de>,

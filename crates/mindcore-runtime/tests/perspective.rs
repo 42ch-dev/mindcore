@@ -10,16 +10,23 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use mindcore_base::boundary::CallerId;
+use mindcore_runtime::ingest::methodology::ReviewAction;
 use mindcore_runtime::ingest::perspective::{
-    access_payload, access_schema, access_window, is_supported, journaled_access, record_access,
-    validate_access_output, AccessDecision, Perspective, ACCESS_WINDOW_BYTES, MAX_RECEIPT_ANCHORS,
+    access_payload, access_schema, access_window, claim_review_schema, claim_schema,
+    documents_payload, documents_review_payload, is_supported, journaled_access, record_access,
+    settle_claims, validate_access_output, validate_claim_output, validate_claim_review,
+    AccessDecision, AccessRecord, AdmittedItem, DocumentLeg, EvidenceRef, ItemFamily, Perspective,
+    PinnedDocument, ACCESS_WINDOW_BYTES, CLAIM_REVIEW_PROMPT, DOCUMENTS_PROMPT,
+    MAX_CLAIMS_PER_CHUNK, MAX_FACTS_PER_CLAIM, MAX_PRIOR_CITATIONS, MAX_RECEIPT_ANCHORS,
     METHODOLOGY_VERSION,
 };
-use mindcore_runtime::minds::ProfileInput;
+use mindcore_runtime::minds::{self, CreateMind, ProfileInput};
+use mindcore_runtime::{journal_dir, Mind};
 use mindcore_sqlite::ingest::{
     self, access_checkpoints, IngestChunk, RunKey, StartOutcome, STATE_DECLARED,
 };
-use mindcore_sqlite::{ConnectionHandle, TenantAuthorities, TenantDb};
+use mindcore_sqlite::{ConnectionHandle, MindStore, TenantAuthorities, TenantDb};
 use serde_json::{json, Value};
 use spoke_operations::{jcs_sha256_hex, SpokeReject, SpokeRejectCode, SpokeResult};
 use tempfile::TempDir;
@@ -29,6 +36,8 @@ const TENANT: &str = "acme";
 const SPACE: &str = "space_viewer";
 const REQUESTER: &str = "caller_owner";
 const RUN: &str = "run_viewer";
+const VIEWER_OWNER: &str = "caller_viewer";
+const VIEWER_SUBJECT: &str = "subj_viewer";
 
 fn ok<T>(result: SpokeResult<T>) -> T {
     match result {
@@ -124,6 +133,129 @@ impl Corpus {
         )
     }
 
+    /// One annotated item, by the id the corpus gives it.
+    fn item(&self, item_id: &str) -> &Value {
+        self.annotation["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .find(|item| item["id"] == item_id)
+            .unwrap_or_else(|| panic!("item {item_id} is annotated"))
+    }
+
+    /// One annotated span by id, with the document that carries it.
+    fn span_any(&self, span_id: &str) -> (String, usize, usize, String) {
+        for document in self.annotation["documents"].as_array().expect("documents") {
+            let document_id = document["id"].as_str().expect("a document id");
+            let found = document["spans"]
+                .as_array()
+                .expect("spans")
+                .iter()
+                .find(|span| span["id"] == span_id);
+            if let Some(span) = found {
+                return (
+                    document_id.to_owned(),
+                    usize::try_from(span["start"].as_u64().expect("a span start"))
+                        .expect("a bounded span"),
+                    usize::try_from(span["end"].as_u64().expect("a span end"))
+                        .expect("a bounded span"),
+                    span["text"].as_str().expect("a span text").to_owned(),
+                );
+            }
+        }
+        panic!("span {span_id} is annotated");
+    }
+
+    /// One evidence reference into the pinned document the annotated span belongs to.
+    fn evidence(&self, span_id: &str) -> EvidenceRef {
+        let (document_id, start, end, _) = self.span_any(span_id);
+        EvidenceRef {
+            document_id: source_id(&document_id),
+            version: 1,
+            byte_start: start as u64,
+            byte_end: end as u64,
+            digest: digest_of(&self.bytes(&document_id)),
+        }
+    }
+
+    /// One item as this Mind already settled it, with the fact passages cut from the pins.
+    fn admitted(&self, item_id: &str) -> AdmittedItem {
+        let item = self.item(item_id);
+        let facts: Vec<&str> = item["facts"]
+            .as_array()
+            .expect("facts")
+            .iter()
+            .map(|id| id.as_str().expect("a span id"))
+            .collect();
+        AdmittedItem {
+            item_id: item_id.to_owned(),
+            family: match item["family"].as_str().expect("a family") {
+                "memory" => ItemFamily::Memory,
+                "knowledge" => ItemFamily::Knowledge,
+                other => panic!("unknown family {other}"),
+            },
+            text: item["text"].as_str().expect("an item text").to_owned(),
+            as_of: item["date"].as_str().expect("an item date").to_owned(),
+            facts: facts.iter().map(|span| self.evidence(span)).collect(),
+            fact_texts: facts.iter().map(|span| self.span_any(span).3).collect(),
+        }
+    }
+
+    /// One extractor claim for an annotated item, quoting the given annotated spans as its facts.
+    fn claim(&self, item_id: &str, facts: &[&str], prior: &[&str]) -> Value {
+        let item = self.item(item_id);
+        json!({
+            "family": item["family"],
+            "kind": match item["family"].as_str().expect("a family") {
+                "memory" => "observation",
+                _ => "condition",
+            },
+            "text": item["text"],
+            "as_of": item["date"],
+            "facts": facts
+                .iter()
+                .map(|span| self.span_any(span).3)
+                .collect::<Vec<_>>(),
+            "prior": prior,
+        })
+    }
+
+    /// One whole-document chunk, the material the documents leg reads.
+    fn chunk(&self, document_id: &str) -> IngestChunk {
+        let bytes = self.bytes(document_id);
+        IngestChunk {
+            chunk_id: format!("chunk.{document_id}"),
+            document_id: source_id(document_id),
+            version: 1,
+            ordinal: 0,
+            start: 0,
+            end: u64::try_from(bytes.len()).expect("a bounded document"),
+            digest: digest_of(&bytes),
+            state: STATE_DECLARED.to_owned(),
+            extractor_digest: None,
+            reviewer_digest: None,
+            reason: None,
+        }
+    }
+
+    /// One scripted case of the annotated baseline, by its case id.
+    fn case(&self, case_id: &str) -> &Value {
+        self.annotation["cases"]
+            .as_array()
+            .expect("cases")
+            .iter()
+            .find(|case| case["id"] == case_id)
+            .unwrap_or_else(|| panic!("case {case_id} is annotated"))
+    }
+
+    /// The annotated access record of one document under one view.
+    fn access(&self, document_id: &str, view_id: &str) -> AccessRecord {
+        ok(validate_access_output(
+            &self.decision(document_id, view_id),
+            &self.bytes(document_id),
+        ))
+    }
+
     fn perspective(&self, view_id: &str) -> Perspective {
         let view = self.annotation["views"]
             .as_array()
@@ -206,6 +338,26 @@ async fn tamper_digest(journal: &Journal, document_id: &str) {
         )
         .await
         .expect("the damaged digest");
+}
+
+/// The documents leg over one pinned document and its journaled access record.
+fn document_leg<'a>(
+    bytes: &'a str,
+    chunk: &'a IngestChunk,
+    access: &'a AccessRecord,
+    document_id: &'a str,
+    digest: &'a str,
+) -> DocumentLeg<'a> {
+    DocumentLeg {
+        document: PinnedDocument {
+            document_id,
+            version: 1,
+            digest,
+            bytes,
+        },
+        chunk,
+        access,
+    }
 }
 
 async fn journal(corpus: &Corpus, documents: &[&str]) -> Journal {
@@ -403,6 +555,19 @@ fn the_access_window_reaches_short_documents_whole_and_keeps_long_ones_non_empty
     assert!(multibyte.is_char_boundary(multibyte.len() - window.tail.len()));
     assert!(window.head.len() <= ACCESS_WINDOW_BYTES);
     assert!(window.tail.len() <= ACCESS_WINDOW_BYTES);
+
+    // Equal-length lines reach the line-aligned branch at both ends: the head ends on a newline
+    // and the tail starts one byte after one.
+    let lines = "第一行。\n".repeat(700);
+    assert!(lines.len() > 2 * ACCESS_WINDOW_BYTES);
+    let window = access_window(&lines);
+    assert!(window.head.ends_with('\n'));
+    assert!(!window.tail.is_empty());
+    let tail_start = lines.len() - window.tail.len();
+    assert_eq!(lines.as_bytes()[tail_start - 1], b'\n');
+    assert!(window.head.len() <= ACCESS_WINDOW_BYTES);
+    assert!(window.tail.len() <= ACCESS_WINDOW_BYTES);
+    assert!(window.head.len() <= tail_start);
 }
 
 #[tokio::test]
@@ -847,5 +1012,583 @@ async fn decided_documents_read_in_run_order_and_another_requester_sees_nothing(
         )
         .await,
         "no chunk for this document",
+    );
+}
+
+/// Every property name one schema declares, at any depth.
+fn collect_members(schema: &Value, members: &mut BTreeSet<String>) {
+    if let Some(properties) = schema.get("properties").and_then(Value::as_object) {
+        for (name, member) in properties {
+            members.insert(name.clone());
+            collect_members(member, members);
+        }
+    }
+    if let Some(items) = schema.get("items") {
+        collect_members(items, members);
+    }
+    if let Some(variants) = schema.get("oneOf").and_then(Value::as_array) {
+        for variant in variants {
+            collect_members(variant, members);
+        }
+    }
+}
+
+#[test]
+fn the_documents_call_sends_the_receipt_the_chunk_and_the_cited_items() {
+    let corpus = Corpus::load();
+    let bytes = corpus.bytes("D3");
+    let digest = digest_of(&bytes);
+    let document_id = source_id("D3");
+    let chunk = corpus.chunk("D3");
+    let access = corpus.access("D3", "B");
+    let leg = document_leg(&bytes, &chunk, &access, &document_id, &digest);
+    let path = corpus.entry("D3")["path"].as_str();
+    let perspective = corpus.perspective("B");
+    let cited = vec![corpus.admitted("xt-k3")];
+
+    let payload: Value =
+        serde_json::from_str(&documents_payload(&perspective, None, path, &leg, &cited))
+            .expect("the payload is one JSON object");
+    let members: BTreeSet<&str> = payload
+        .as_object()
+        .expect("an object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        members,
+        BTreeSet::from([
+            "methodology",
+            "leg",
+            "perspective",
+            "source_note",
+            "document",
+            "chunk_text",
+            "cited_items",
+        ])
+    );
+    assert_eq!(payload["methodology"], METHODOLOGY_VERSION);
+    assert_eq!(payload["leg"], "documents");
+    assert_eq!(payload["document"]["id"], document_id);
+    assert_eq!(payload["document"]["version"], 1);
+    assert_eq!(payload["document"]["path"], path.expect("the pinned path"));
+    assert_eq!(payload["document"]["access"], "experienced");
+    let (_, _, anchor) = corpus.span("D3", "D3.1");
+    assert_eq!(payload["document"]["anchors"], json!([anchor]));
+    assert_eq!(payload["chunk_text"], bytes);
+    assert_eq!(payload["cited_items"][0]["id"], "xt-k3");
+    assert_eq!(payload["cited_items"][0]["family"], "knowledge");
+    assert_eq!(
+        payload["cited_items"][0]["facts"],
+        json!([corpus.span_any("D3.5").3, corpus.span_any("D3.6").3])
+    );
+
+    // The reviewer reads the same document and chunk and the validated claims.
+    let reply = json!({ "claims": [corpus.claim("xt-m3", &["D3.4"], &[])] });
+    let claims = ok(validate_claim_output(&reply, &leg, &cited));
+    let review: Value = serde_json::from_str(&documents_review_payload(
+        &perspective,
+        None,
+        path,
+        &leg,
+        &claims,
+    ))
+    .expect("the payload is one JSON object");
+    assert_eq!(review["leg"], "documents");
+    assert_eq!(review["claims"][0]["index"], 0);
+    assert_eq!(review["claims"][0]["family"], "memory");
+    assert_eq!(review["claims"][0]["as_of"], corpus.item("xt-m3")["date"]);
+    assert_eq!(
+        review["claims"][0]["facts"],
+        json!([corpus.span_any("D3.4").3])
+    );
+
+    // The extractor schema stays closed and bounded; the reviewer schema cannot name a fact.
+    let schema = claim_schema();
+    assert_eq!(schema["additionalProperties"], false);
+    assert_eq!(
+        schema["properties"]["claims"]["maxItems"],
+        json!(MAX_CLAIMS_PER_CHUNK)
+    );
+    let claim = &schema["properties"]["claims"]["items"];
+    assert_eq!(claim["additionalProperties"], false);
+    assert_eq!(
+        claim["required"],
+        json!(["family", "kind", "text", "as_of", "facts", "prior"])
+    );
+    assert_eq!(
+        claim["properties"]["facts"]["maxItems"],
+        json!(MAX_FACTS_PER_CLAIM)
+    );
+    assert_eq!(
+        claim["properties"]["prior"]["maxItems"],
+        json!(MAX_PRIOR_CITATIONS)
+    );
+    let reviewer = claim_review_schema();
+    assert_eq!(reviewer["additionalProperties"], false);
+    let mut members = BTreeSet::new();
+    collect_members(reviewer, &mut members);
+    for forbidden in ["facts", "prior", "as_of", "anchor", "family"] {
+        assert!(
+            !members.contains(forbidden),
+            "the reviewer schema declares {forbidden}"
+        );
+    }
+    assert!(DOCUMENTS_PROMPT.contains("as_of"));
+    assert!(DOCUMENTS_PROMPT.contains("prior"));
+    assert!(CLAIM_REVIEW_PROMPT.contains("facts"));
+}
+
+#[test]
+fn accepting_a_claim_resolves_its_fact_and_date_to_the_annotated_bytes() {
+    let corpus = Corpus::load();
+    for case_id in ["P1", "P2"] {
+        let case = corpus.case(case_id);
+        let view = case["view"].as_str().expect("a view");
+        let document_id = case["document"].as_str().expect("a document");
+        let item_id = case["claim"].as_str().expect("a claim");
+        let span_id = case["span"].as_str().expect("a fact span");
+        let bytes = corpus.bytes(document_id);
+        let digest = digest_of(&bytes);
+        let gate_id = source_id(document_id);
+        let chunk = corpus.chunk(document_id);
+        let access = corpus.access(document_id, view);
+        assert_ne!(access.access, AccessDecision::None);
+        let leg = document_leg(&bytes, &chunk, &access, &gate_id, &digest);
+
+        let reply = json!({ "claims": [corpus.claim(item_id, &[span_id], &[])] });
+        let claims = ok(validate_claim_output(&reply, &leg, &[]));
+        assert_eq!(claims.len(), 1, "{case_id}");
+        let claim = &claims[0];
+        let (start, end, text) = corpus.span(document_id, span_id);
+        assert_eq!(claim.facts[0].document_id, gate_id);
+        assert_eq!(claim.facts[0].version, 1);
+        assert_eq!(claim.facts[0].digest, digest);
+        assert_eq!(
+            (
+                claim.facts[0].byte_start as usize,
+                claim.facts[0].byte_end as usize
+            ),
+            (start, end)
+        );
+        assert_eq!(&bytes[start..end], text);
+
+        // The date is located inside the document's annotated date span, never at the model's
+        // offset.
+        let date_span = corpus.entry(document_id)["access"][view]["date"]
+            .as_str()
+            .expect("a date span");
+        let (date_start, date_end, date_text) = corpus.span(document_id, date_span);
+        assert!(
+            claim.as_of_span.byte_start as usize >= date_start
+                && claim.as_of_span.byte_end as usize <= date_end,
+            "{case_id}: {} is outside {date_span}",
+            claim.as_of
+        );
+        assert!(date_text.contains(claim.as_of.as_str()));
+        assert_eq!(
+            &bytes[claim.as_of_span.byte_start as usize..claim.as_of_span.byte_end as usize],
+            claim.as_of
+        );
+
+        let reviewed = ok(validate_claim_review(
+            &json!({ "decisions": [{ "index": 0, "action": "accept", "reason": "the bytes support it" }] }),
+            &claims,
+        ));
+        assert_eq!(reviewed[0].action, ReviewAction::Accept);
+        assert_eq!(&reviewed[0].claim, claim);
+    }
+}
+
+#[test]
+fn a_document_without_a_receipt_refuses_every_claim() {
+    let corpus = Corpus::load();
+    let stripped = json!({ "access": "none", "anchors": [], "date_quote": null });
+    let cases = [
+        ("N1", "B", "D1", "D1.3", None),
+        ("N2", "A", "D4", "D4.2", Some(stripped)),
+        ("N3", "A", "D2", "D2.2", None),
+    ];
+    for (case_id, view, document_id, span_id, forced) in cases {
+        let bytes = corpus.bytes(document_id);
+        let digest = digest_of(&bytes);
+        let gate_id = source_id(document_id);
+        let chunk = corpus.chunk(document_id);
+        let access = match forced {
+            Some(reply) => ok(validate_access_output(&reply, &bytes)),
+            None => corpus.access(document_id, view),
+        };
+        assert_eq!(access.access, AccessDecision::None, "{case_id}");
+        let leg = document_leg(&bytes, &chunk, &access, &gate_id, &digest);
+        let (_, _, fact) = corpus.span(document_id, span_id);
+        let reply = json!({
+            "claims": [{
+                "family": "memory",
+                "kind": "observation",
+                "text": "一条声称",
+                "as_of": "10 月 22 日",
+                "facts": [fact],
+                "prior": [],
+            }]
+        });
+        assert_invalid(validate_claim_output(&reply, &leg, &[]), "no receipt");
+    }
+}
+
+#[test]
+fn a_fact_that_is_absent_or_occurs_twice_refuses_the_claim() {
+    let corpus = Corpus::load();
+    let bytes = corpus.bytes("D3");
+    let digest = digest_of(&bytes);
+    let document_id = source_id("D3");
+    let chunk = corpus.chunk("D3");
+    let access = corpus.access("D3", "B");
+    let leg = document_leg(&bytes, &chunk, &access, &document_id, &digest);
+    let date = corpus.span("D3", "D3.t").2;
+
+    for (fact, expected) in [
+        ("北坡结实一般。", "does not occur in the chunk"),
+        ("站务会", "occurs more than once in the chunk"),
+    ] {
+        let reply = json!({
+            "claims": [{
+                "family": "memory",
+                "kind": "observation",
+                "text": "一条声称",
+                "as_of": date,
+                "facts": [fact],
+                "prior": [],
+            }]
+        });
+        assert_invalid(validate_claim_output(&reply, &leg, &[]), expected);
+    }
+}
+
+#[test]
+fn a_claim_date_must_be_written_where_its_evidence_is() {
+    let corpus = Corpus::load();
+
+    // A date the document never wrote is refused.
+    let bytes = corpus.bytes("D3");
+    let digest = digest_of(&bytes);
+    let document_id = source_id("D3");
+    let chunk = corpus.chunk("D3");
+    let access = corpus.access("D3", "B");
+    let leg = document_leg(&bytes, &chunk, &access, &document_id, &digest);
+    let mut claim = corpus.claim("xt-m3", &["D3.4"], &[]);
+    claim["as_of"] = json!("11 月 21 日");
+    assert_invalid(
+        validate_claim_output(&json!({ "claims": [claim] }), &leg, &[]),
+        "does not occur in the document",
+    );
+
+    // A date that only occurs as the tail of a longer number never settles.
+    let bytes = corpus.bytes("D4");
+    let digest = digest_of(&bytes);
+    let document_id = source_id("D4");
+    let chunk = corpus.chunk("D4");
+    let access = corpus.access("D4", "B");
+    let leg = document_leg(&bytes, &chunk, &access, &document_id, &digest);
+    let mut claim = corpus.claim("xt-m4", &["D4.2"], &[]);
+    claim["as_of"] = json!("1 月");
+    assert_invalid(
+        validate_claim_output(&json!({ "claims": [claim] }), &leg, &[]),
+        "longer number",
+    );
+
+    // A date carried inside the fact span itself settles there.
+    let bytes = corpus.bytes("D2");
+    let digest = digest_of(&bytes);
+    let document_id = source_id("D2");
+    let chunk = corpus.chunk("D2");
+    let access = corpus.access("D2", "B");
+    let leg = document_leg(&bytes, &chunk, &access, &document_id, &digest);
+    let claims = ok(validate_claim_output(
+        &json!({ "claims": [corpus.claim("xt-m2", &["D2.4"], &[])] }),
+        &leg,
+        &[],
+    ));
+    let (start, end, _) = corpus.span("D2", "D2.4");
+    assert!(claims[0].as_of_span.byte_start as usize >= start);
+    assert!(claims[0].as_of_span.byte_end as usize <= end);
+    assert_eq!(
+        &bytes[claims[0].as_of_span.byte_start as usize..claims[0].as_of_span.byte_end as usize],
+        "10 月 14 日"
+    );
+}
+
+#[test]
+fn a_prior_citation_resolves_only_to_a_settled_item_of_this_mind() {
+    let corpus = Corpus::load();
+    let bytes = corpus.bytes("D3");
+    let digest = digest_of(&bytes);
+    let document_id = source_id("D3");
+    let chunk = corpus.chunk("D3");
+    let access = corpus.access("D3", "B");
+    let leg = document_leg(&bytes, &chunk, &access, &document_id, &digest);
+    let admitted = vec![corpus.admitted("xt-k3")];
+
+    let claims = ok(validate_claim_output(
+        &json!({ "claims": [corpus.claim("xt-m3", &["D3.4"], &["xt-k3"])] }),
+        &leg,
+        &admitted,
+    ));
+    assert_eq!(claims[0].prior, vec!["xt-k3"]);
+
+    // The admitted item's references stay bound to the version and bytes it settled under.
+    for (fact, span_id) in admitted[0].facts.iter().zip(["D3.5", "D3.6"]) {
+        let (start, end, text) = corpus.span("D3", span_id);
+        assert_eq!(fact.document_id, document_id);
+        assert_eq!(fact.version, 1);
+        assert_eq!(fact.digest, digest);
+        assert_eq!(
+            (fact.byte_start as usize, fact.byte_end as usize),
+            (start, end)
+        );
+        assert_eq!(&bytes[start..end], text);
+    }
+
+    // A pending item and another Mind's item are not settled here: both are refused.
+    for foreign in ["xt-m5", "cy-m1"] {
+        let reply = json!({ "claims": [corpus.claim("xt-m3", &["D3.4"], &[foreign])] });
+        let reject = refused(validate_claim_output(&reply, &leg, &admitted));
+        assert!(
+            reject.message.contains("has not settled"),
+            "{foreign}: {}",
+            reject.message
+        );
+    }
+}
+
+#[test]
+fn the_reviewer_decides_every_claim_once_and_cannot_replace_evidence() {
+    let corpus = Corpus::load();
+    let bytes = corpus.bytes("D3");
+    let digest = digest_of(&bytes);
+    let document_id = source_id("D3");
+    let chunk = corpus.chunk("D3");
+    let access = corpus.access("D3", "B");
+    let leg = document_leg(&bytes, &chunk, &access, &document_id, &digest);
+    let claims = ok(validate_claim_output(
+        &json!({
+            "claims": [
+                corpus.claim("xt-m3", &["D3.4"], &[]),
+                corpus.claim("xt-k3", &["D3.5", "D3.6"], &[]),
+            ]
+        }),
+        &leg,
+        &[],
+    ));
+    assert_eq!(claims.len(), 2);
+
+    let reviewed = ok(validate_claim_review(
+        &json!({ "decisions": [
+            { "index": 0, "action": "accept", "reason": "the minutes record it" },
+            {
+                "index": 1,
+                "action": "revise",
+                "kind": "equipment",
+                "content": { "text": "柴油库存四十桶，可用到 12 月 5 日。" },
+                "reason": "the truer statement"
+            }
+        ] }),
+        &claims,
+    ));
+    assert_eq!(reviewed[0].action, ReviewAction::Accept);
+    assert_eq!(reviewed[0].kind, "observation");
+    assert_eq!(reviewed[1].action, ReviewAction::Revise);
+    assert_eq!(reviewed[1].kind, "equipment");
+    assert_eq!(reviewed[1].text, "柴油库存四十桶，可用到 12 月 5 日。");
+    // A revise never moves the facts, the date or the citations.
+    assert_eq!(reviewed[1].claim.facts, claims[1].facts);
+    assert_eq!(reviewed[1].claim.as_of, claims[1].as_of);
+    assert_eq!(reviewed[1].claim.as_of_span, claims[1].as_of_span);
+    assert_eq!(reviewed[1].claim.prior, claims[1].prior);
+
+    let refusals = [
+        (
+            json!({ "decisions": [{ "index": 0, "action": "accept", "reason": "ok" }] }),
+            "decisions for 2 claims",
+        ),
+        (
+            json!({ "decisions": [
+                { "index": 0, "action": "accept", "reason": "ok" },
+                { "index": 0, "action": "accept", "reason": "again" }
+            ] }),
+            "more than once",
+        ),
+        (
+            json!({ "decisions": [
+                { "index": 0, "action": "accept", "reason": "ok", "facts": ["x"] },
+                { "index": 1, "action": "accept", "reason": "ok" }
+            ] }),
+            "closed schema",
+        ),
+        (
+            json!({ "decisions": [
+                { "index": 0, "action": "accept", "reason": "ok", "content": { "text": "x" } },
+                { "index": 1, "action": "accept", "reason": "ok" }
+            ] }),
+            "does not revise",
+        ),
+        (
+            json!({ "decisions": [
+                { "index": 0, "action": "accept", "reason": "ok" },
+                { "index": 2, "action": "accept", "reason": "ok" }
+            ] }),
+            "which this chunk did not yield",
+        ),
+        (
+            json!({ "decisions": [
+                { "index": 0, "action": "accept", "reason": "ok" },
+                { "index": 1, "action": "revise", "reason": "no text" }
+            ] }),
+            "no replacement text",
+        ),
+    ];
+    for (reply, expected) in refusals {
+        assert_invalid(validate_claim_review(&reply, &claims), expected);
+    }
+}
+
+/// One real Mind whose space carries the viewer subject the claims settle under.
+async fn viewer_mind() -> (TempDir, MindStore, Mind) {
+    let dir = TempDir::new().expect("a temporary root");
+    let store = MindStore::open(&dir.path().join("minds.db"))
+        .await
+        .expect("the store opens");
+    let created = ok(minds::create(
+        &store,
+        &CreateMind {
+            mind_id: None,
+            display_name: Some("Viewer".to_owned()),
+            owner: CallerId::new(VIEWER_OWNER),
+        },
+    )
+    .await);
+    let adapter = mindcore_spoke::MemoryAdapter::new(false);
+    let caller: spoke_schemas::Principal = serde_json::from_value(json!({
+        "principal_id": VIEWER_OWNER,
+        "extensions": {},
+    }))
+    .expect("the test principal");
+    let mut lease = store.connection().acquire().await.expect("conn");
+    let mut tx = lease.transaction().await.expect("begin the subject write");
+    let staged = adapter
+        .ensure_subject(
+            &mut tx,
+            &caller,
+            json!({ "space_id": created.id.as_str(), "subject_id": VIEWER_SUBJECT }),
+        )
+        .await;
+    assert!(staged.is_ok(), "the subject registers: {staged:?}");
+    tx.commit().await.expect("commit the subject");
+    drop(lease);
+    let mind = ok(Mind::open(&store, &CallerId::new(VIEWER_OWNER), &created.id).await)
+        .with_journal_publisher(journal_dir(dir.path()));
+    (dir, store, mind)
+}
+
+/// One accepted claim, validated against its document and settled in the run.
+async fn settle_annotated(
+    corpus: &Corpus,
+    mind: &Mind,
+    document: &str,
+    view: &str,
+    item_id: &str,
+    fact: &str,
+) -> mindcore_runtime::ingest::perspective::SettledItem {
+    let bytes = corpus.bytes(document);
+    let digest = digest_of(&bytes);
+    let gate_id = source_id(document);
+    let chunk = corpus.chunk(document);
+    let access = corpus.access(document, view);
+    let leg = document_leg(&bytes, &chunk, &access, &gate_id, &digest);
+    let claims = ok(validate_claim_output(
+        &json!({ "claims": [corpus.claim(item_id, &[fact], &[])] }),
+        &leg,
+        &[],
+    ));
+    let reviewed = ok(validate_claim_review(
+        &json!({ "decisions": [{ "index": 0, "action": "accept", "reason": "the bytes support it" }] }),
+        &claims,
+    ));
+    let key = RunKey {
+        space_id: mind.row().id.as_str(),
+        requester: VIEWER_OWNER,
+        run_id: RUN,
+    };
+    let settled = ok(settle_claims(mind, key, VIEWER_SUBJECT, &leg, &reviewed).await);
+    settled.into_iter().next().expect("the claim settles")
+}
+
+#[tokio::test]
+async fn annotated_memory_and_knowledge_claims_settle_through_the_public_gates() {
+    let corpus = Corpus::load();
+    let (_dir, store, mind) = viewer_mind().await;
+
+    // P1 is a memory claim whose date the receipt's date span carries.
+    let memory = settle_annotated(&corpus, &mind, "D3", "B", "xt-m3", "D3.4").await;
+    assert_eq!(memory.family, ItemFamily::Memory);
+    assert_eq!(memory.as_of, "10 月 22 日");
+    let provenance: String =
+        sqlx::query_scalar("SELECT provenance_json FROM memory_records WHERE record_id = ?")
+            .bind(&memory.item_id)
+            .fetch_one(&mut *store.connection().acquire().await.expect("conn"))
+            .await
+            .expect("the memory record's provenance");
+    let provenance: Value = serde_json::from_str(&provenance).expect("the provenance is JSON");
+    let span = &provenance["anchors"][0]["extensions"]["mindcore"]["quote_span"];
+    assert_eq!(span["facts"][0]["documentId"], source_id("D3"));
+    assert_eq!(span["facts"][0]["version"], 1);
+    assert_eq!(span["as_of"], "10 月 22 日");
+    let (start, end, _) = corpus.span("D3", "D3.4");
+    assert_eq!(
+        (
+            span["facts"][0]["byteStart"]
+                .as_u64()
+                .expect("a byte start"),
+            span["facts"][0]["byteEnd"].as_u64().expect("a byte end"),
+        ),
+        (start as u64, end as u64)
+    );
+
+    // The same run's knowledge claim goes through `knowledge_put`.
+    let knowledge = settle_annotated(&corpus, &mind, "D2", "B", "xt-k1", "D2.3").await;
+    assert_eq!(knowledge.family, ItemFamily::Knowledge);
+    let entry = ok(mind.knowledge_get(&knowledge.item_id, None).await);
+    assert_eq!(
+        entry.body.summary.as_deref(),
+        Some("柴油发电机日均耗油约 1.2 桶。")
+    );
+    let anchor = serde_json::to_value(entry.source_anchor.expect("the entry's anchor"))
+        .expect("the anchor is JSON");
+    assert_eq!(anchor["source_id"], source_id("D2"));
+    let (start, end, _) = corpus.span("D2", "D2.3");
+    assert_eq!(
+        (
+            anchor["extensions"]["mindcore"]["quote_span"]["facts"][0]["byteStart"]
+                .as_u64()
+                .expect("a byte start"),
+            anchor["extensions"]["mindcore"]["quote_span"]["facts"][0]["byteEnd"]
+                .as_u64()
+                .expect("a byte end"),
+        ),
+        (start as u64, end as u64)
+    );
+
+    // Both replays write nothing new: one record, one entry at revision 1.
+    let replay = settle_annotated(&corpus, &mind, "D3", "B", "xt-m3", "D3.4").await;
+    assert_eq!(replay.item_id, memory.item_id);
+    let records: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memory_records")
+        .fetch_one(&mut *store.connection().acquire().await.expect("conn"))
+        .await
+        .expect("the record count");
+    assert_eq!(records, 1);
+    let knowledge_replay = settle_annotated(&corpus, &mind, "D2", "B", "xt-k1", "D2.3").await;
+    assert_eq!(knowledge_replay.item_id, knowledge.item_id);
+    assert_eq!(
+        ok(mind.knowledge_get(&knowledge.item_id, None).await).revision,
+        Some(1)
     );
 }
