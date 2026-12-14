@@ -370,15 +370,13 @@ export function readZip(bytes: Uint8Array, options?: ZipIntakeOptions): ZipListi
       answered.push({ kind: "excluded", path: clean, size, bytes: null, reason: "ambiguous" });
       continue;
     }
-    // The caller's policy runs before anything is inflated, so a body it refuses is never read.
+    seen.add(clean);
+    folded.add(foldedPath);
+    // Duplicate identity is settled before selection; selected-out bytes are never read.
     if (select !== null && !select(clean)) {
-      seen.add(clean);
-      folded.add(foldedPath);
       answered.push({ kind: "excluded", path: clean, size, bytes: null, reason: "not_selected" });
       continue;
     }
-    seen.add(clean);
-    folded.add(foldedPath);
     if (path === null) {
       answered.push({ kind: "excluded", path: clean, size, bytes: null, reason: "name_not_utf8" });
       continue;
@@ -421,12 +419,13 @@ export function readZip(bytes: Uint8Array, options?: ZipIntakeOptions): ZipListi
       answered.push({ kind: "excluded", path: member.path, size: member.size, bytes: null, reason: "total" });
       continue;
     }
+    // The attempt spends its declared bytes even when inflate or verification fails.
+    total += member.size;
     const memberBytes = inflateMember(bytes, member, limits);
     if (memberBytes === null) {
       answered.push({ kind: "excluded", path: member.path, size: member.size, bytes: null, reason: "corrupt" });
       continue;
     }
-    total += member.size;
     answered.push({ kind: "file", path: member.path, size: member.size, bytes: memberBytes, reason: null });
   }
   answered.sort((left, right) => comparePaths(left.path, right.path));
