@@ -202,12 +202,18 @@ fn assert_interface_fields(dts: &str, name: &str, fields: &str) {
     let header = format!("export interface {name} {{");
     let mut lines = dts.lines().map(str::trim);
     assert!(lines.any(|line| line == header), "missing interface {name}");
-    let body = normalized(
-        &lines
-            .take_while(|line| !line.starts_with('}'))
-            .collect::<Vec<_>>()
-            .join(" "),
-    );
+    let mut body = lines
+        .take_while(|line| !line.starts_with('}'))
+        .collect::<Vec<_>>()
+        .join(" ");
+    while let Some(start) = body.find("/**") {
+        let end = body[start + 3..]
+            .find("*/")
+            .map(|offset| start + 3 + offset + 2)
+            .expect("a declaration doc comment closes");
+        body.replace_range(start..end, " ");
+    }
+    let body = normalized(&body);
     let present: Vec<&str> = body.split_inclusive(';').map(str::trim).collect();
     for field in normalized(fields).split_inclusive(';').map(str::trim) {
         assert!(
