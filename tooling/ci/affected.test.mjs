@@ -488,3 +488,39 @@ test('the tests lane selects from the base copy and keeps main native', () => {
     job.includes('name: nextest-junit-${{ github.run_attempt }}${{ matrix.leg != \'full\' && format(\'-{0}\', matrix.leg) || \'\' }}'),
   );
 });
+
+test('the nshm lane runs check and test as isolated cached legs', () => {
+  const workflow = readFileSync(join(ROOT, '.github/workflows/ci.yml'), 'utf8');
+  const start = workflow.indexOf('\n  nshm:');
+  const end = workflow.indexOf('\n  rust:');
+  assert.ok(start > 0 && end > start, 'nshm job found');
+  const job = workflow.slice(start, end);
+
+  // Exactly the two consumer commands, on every event, and a failing leg must
+  // not cancel its sibling.
+  assert.match(
+    job,
+    /strategy:\n(?:\s*#.*\n)*\s+fail-fast: false\n(?:\s*#.*\n)*\s+matrix:\n(?:\s*#.*\n)*\s+mode: \[check, test\]/,
+  );
+  assert.ok(!job.includes('fromJSON'), 'both legs run on every event: no event-conditional matrix');
+
+  // The pinned bytes are proved by every leg, and before its cache is restored.
+  const verify = job.indexOf('sha256sum -c -');
+  const verifyVersion = job.indexOf('--version');
+  const restore = job.indexOf('name: Restore Native Shell build cache');
+  assert.ok(verify > 0 && verifyVersion > verify && restore > verifyVersion);
+
+  // The mode is in the primary key and in the restore prefix, ahead of the
+  // shared inputs, so one leg cannot restore the other's target.
+  assert.ok(job.includes('key: ${{ runner.os }}-nsh-${{ matrix.mode }}-${{ env.NSH_VERSION }}-'));
+  assert.ok(job.includes('${{ runner.os }}-nsh-${{ matrix.mode }}-${{ env.NSH_VERSION }}-'));
+  assert.equal(job.match(/matrix\.mode \}\}-(?:check|test)/g), null, 'no hardcoded mode in a key');
+
+  // Each leg executes only its own command; the sequential pair is gone.
+  const run = job.slice(job.indexOf('name: Run the consumer fixture'));
+  assert.match(run, /case "\$MODE" in\n\s+check\) nsh check ;;\n\s+test\) nsh test ;;/);
+  assert.doesNotMatch(run, /nsh check\n\s+nsh test/);
+  // Both commands still exist exactly once, one per leg.
+  assert.equal(run.match(/nsh check/g).length, 1);
+  assert.equal(run.match(/nsh test/g).length, 1);
+});

@@ -494,12 +494,21 @@ jobs:
     if: "!cancelled() && (github.event_name == 'push' || needs.docs-only.result != 'success' || needs.docs-only.outputs.is-docs-only != 'true')"
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    # One leg per command, on every event. Both commands build the same nshm
+    # into the fixture's own target directory, so a single lane paid that
+    # compile twice in sequence; the two legs compile once each in parallel.
+    # A failing leg must not cancel its sibling: a red run should show both
+    # results, and the aggregate consumes the matrix job's result.
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [check, test]
     env:
       # The fixture's `nsh` build compiles its `mindcore-nshm` path dependency, whose compile-time
       # SQLx checks read the offline data in the tree rather than a database on this runner.
       SQLX_OFFLINE: "true"
       # Incremental artefacts bloat the restored/saved target directory without
-      # speeding this twice-per-run lane up; CI wants whole-crate reuse instead.
+      # speeding a fresh runner's single compile up; CI wants whole-crate reuse.
       CARGO_INCREMENTAL: "0"
       NSH_VERSION: "v0.9.0"
       # SHA-256 of the release's `nsh-linux-x86_64.tar.gz`, as published in the
@@ -551,12 +560,13 @@ jobs:
       # `~/.nsh/builds`, which only registry and nightly nshms use — is where the
       # minutes go. The fixture's `.nsh/` is deliberately not cached: it holds the
       # generated declarations, and restoring them could make a type check pass
-      # against the previous run. The key binds the bytes this job proved (version
-      # and archive digest), the Rust compiler that will build the nshm, the two
-      # sqlx compile inputs, the fixture's manifest and lock, and the workspace
-      # lock — never Rust sources, which Cargo fingerprints itself. A lock-only
-      # change still finds the previous entry through the prefix restore below,
-      # which stops before that last segment.
+      # against the previous run. The key binds the mode (the two legs only ever
+      # restore their own command's entry), the bytes this job proved (version and
+      # archive digest), the Rust compiler that will build the nshm, the two sqlx
+      # compile inputs, the fixture's manifest and lock, and the workspace lock —
+      # never Rust sources, which Cargo fingerprints itself. A lock-only change
+      # still finds the previous entry through the prefix restore below, which
+      # stops before that last segment.
       - name: Restore Native Shell build cache
         id: nsh-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -566,20 +576,27 @@ jobs:
             ~/.cache/nsh
             ~/.cargo/registry
             ~/.cargo/git
-          key: ${{ runner.os }}-nsh-${{ env.NSH_VERSION }}-${{ env.NSH_ARCHIVE_SHA256 }}-${{ env.NSH_RUSTC }}-${{ hashFiles('.sqlx/**', 'crates/mindcore-sqlite/migrations/**') }}-${{ hashFiles('fixtures/native-shell-consumer/nsh.json', 'fixtures/native-shell-consumer/nsh.lock', 'Cargo.lock') }}
-          # The prefix ends after the same sqlx segment the primary key carries,
-          # so changed offline data or migrations cannot fall back to a target
-          # built from the old ones; only the manifest/lock segment may differ.
-          # A stable upgrade still starts cold rather than restoring artefacts
-          # another compiler produced.
+          key: ${{ runner.os }}-nsh-${{ matrix.mode }}-${{ env.NSH_VERSION }}-${{ env.NSH_ARCHIVE_SHA256 }}-${{ env.NSH_RUSTC }}-${{ hashFiles('.sqlx/**', 'crates/mindcore-sqlite/migrations/**') }}-${{ hashFiles('fixtures/native-shell-consumer/nsh.json', 'fixtures/native-shell-consumer/nsh.lock', 'Cargo.lock') }}
+          # The prefix ends after the same mode and sqlx segments the primary key
+          # carries, so the `test` leg can never restore what `check` saved, and
+          # changed offline data or migrations cannot fall back to a target built
+          # from the old ones; only the manifest/lock segment may differ. A stable
+          # upgrade still starts cold rather than restoring artefacts another
+          # compiler produced.
           restore-keys: |
-            ${{ runner.os }}-nsh-${{ env.NSH_VERSION }}-${{ env.NSH_ARCHIVE_SHA256 }}-${{ env.NSH_RUSTC }}-${{ hashFiles('.sqlx/**', 'crates/mindcore-sqlite/migrations/**') }}-
-      - name: Check and test the consumer fixture
+            ${{ runner.os }}-nsh-${{ matrix.mode }}-${{ env.NSH_VERSION }}-${{ env.NSH_ARCHIVE_SHA256 }}-${{ env.NSH_RUSTC }}-${{ hashFiles('.sqlx/**', 'crates/mindcore-sqlite/migrations/**') }}-
+      # Each leg executes only the command it is named for.
+      - name: Run the consumer fixture
+        env:
+          MODE: ${{ matrix.mode }}
         run: |
           set -euo pipefail
           cd fixtures/native-shell-consumer
-          nsh check
-          nsh test
+          case "$MODE" in
+            check) nsh check ;;
+            test) nsh test ;;
+            *) echo "::error::unexpected nshm mode $MODE"; exit 1 ;;
+          esac
       # Only main writes, and only over a restore miss: a pull-request entry is
       # unreachable from other pull requests and would evict main's.
       - name: Save Native Shell build cache
