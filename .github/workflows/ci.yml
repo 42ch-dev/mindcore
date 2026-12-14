@@ -420,13 +420,18 @@ jobs:
           if [ -n "${AFFECTED_ARGS:-}" ]; then args=$AFFECTED_ARGS; fi
           read -r -a cargo_args <<< "$args"
           # Only the two pull-request legs reach here; the leg name is the
-          # half of the two-way partition it executes.
+          # half of the two-way partition it executes. A selection small enough
+          # to land entirely in one slice leaves the other empty, and an empty
+          # slice is not a failure: build and selection errors already failed
+          # their own steps, and the first leg keeps --no-tests=fail so a broken
+          # selection still turns the lane red.
           case "$LEG" in
-            shard-1) partition=1/2 ;;
-            shard-2) partition=2/2 ;;
+            shard-1) partition=1/2; empty=--no-tests=fail ;;
+            shard-2) partition=2/2; empty=--no-tests=pass ;;
             *) echo "::error::unexpected test leg $LEG"; exit 1 ;;
           esac
-          bash tooling/ci/test-supervisor.sh cargo nextest run --locked "${cargo_args[@]}" --profile ci --no-fail-fast --no-tests=fail --partition "slice:$partition"
+          run_args=(--profile ci --no-fail-fast "$empty" --partition "slice:$partition")
+          bash tooling/ci/test-supervisor.sh cargo nextest run --locked "${cargo_args[@]}" "${run_args[@]}"
       # nextest cannot run doctests; this keeps the selected packages' doctests,
       # including the compile_fail blocks in mindcore-spi, in the lane. It runs
       # after a nextest failure (a red test must still show doctest results) but

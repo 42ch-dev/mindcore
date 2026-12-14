@@ -433,8 +433,9 @@ test('the tests lane selects from the base copy and keeps main native', () => {
   // selected packages' doctests, which nextest cannot run.
   assert.match(
     job,
-    /cargo nextest run --locked "\$\{cargo_args\[@\]\}" --profile ci --no-fail-fast --no-tests=fail/,
+    /cargo nextest run --locked "\$\{cargo_args\[@\]\}" "\$\{run_args\[@\]\}"/,
   );
+  assert.match(job, /run_args=\(--profile ci --no-fail-fast "\$empty" --partition "slice:\$partition"\)/);
   assert.match(job, /cargo test --locked --doc "\$\{cargo_args\[@\]\}"/);
   // A failed nextest run must still report doctests; a failed setup or
   // selection has no selection to report and must not run them. Doctests also
@@ -469,9 +470,16 @@ test('the tests lane selects from the base copy and keeps main native', () => {
     ),
     'the two halves apply to pull requests and merge groups only',
   );
-  assert.match(job, /shard-1\) partition=1\/2/);
-  assert.match(job, /shard-2\) partition=2\/2/);
+  assert.match(job, /shard-1\) partition=1\/2; empty=--no-tests=fail/);
+  // A selection smaller than the number of slices leaves one leg empty, so
+  // only the first leg fails on an empty slice.
+  assert.match(job, /shard-2\) partition=2\/2; empty=--no-tests=pass/);
   assert.match(job, /--partition "slice:\$partition"/);
+
+  // Diagnostics from a red leg must not collide with its sibling's upload.
+  assert.ok(
+    job.includes('name: test-diagnostics-${{ github.run_attempt }}${{ matrix.leg != \'full\' && format(\'-{0}\', matrix.leg) || \'\' }}'),
+  );
 
   // JUnit timings are uploaded on every outcome. Each leg uploads its own
   // name; the single main/schedule leg keeps the attempt-only name.
