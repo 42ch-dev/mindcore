@@ -352,9 +352,12 @@ try {
   if (ompPath && !path.isAbsolute(ompPath)) fail("MIND_VIEWER_OMP must be absolute");
   const cargoHome = process.env.CARGO_HOME;
   if (!cargoHome || !path.isAbsolute(cargoHome)) fail("provide an isolated offline CARGO_HOME");
+  const explicitRustupHome = process.env.RUSTUP_HOME;
+  if (explicitRustupHome && !path.isAbsolute(explicitRustupHome)) fail("RUSTUP_HOME must be absolute");
   const cargoBin = path.dirname(Bun.which("cargo") ?? fail("cargo is unavailable"));
-  // The cargo bin lives at <cargo-home>/bin; preserve rustup's sibling home.
-  const rustupHome = path.join(path.dirname(path.dirname(cargoBin)), ".rustup");
+  // An explicit caller home wins; otherwise the cargo bin at <cargo-home>/bin
+  // derives rustup's sibling home.
+  const rustupHome = explicitRustupHome || path.join(path.dirname(path.dirname(cargoBin)), ".rustup");
   const baseEnv = {
     PATH: `${cargoBin}:/usr/bin:/bin`,
     HOME: path.join(stage, "home"),
