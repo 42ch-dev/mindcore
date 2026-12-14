@@ -81,6 +81,13 @@ test("a path the identity query would refuse never reaches it", () => {
     expect(pathExclusion(path)).toBe(null);
     expect(pathRefusal(path)).toBe(null);
   }
+  // The drive rule reads the second byte, not the second UTF-16 unit: a multi-byte
+  // first character puts a continuation byte there, so its colon stays a plain name.
+  for (const path of ["北:说明.md", "é:说明.md", "😀:说明.md", "北:/说明.md"]) {
+    expect(pathExclusion(path)).toBe(null);
+  }
+  expect(pathExclusion("C:notes.md")).toBe("unsafe_path");
+  expect(pathExclusion("c:/notes.md")).toBe("unsafe_path");
   expect(pathRefusal("照片.pdf")).toBe("not_text");
   expect(pathRefusal("../照片.pdf")).toBe("unsafe_path");
 });

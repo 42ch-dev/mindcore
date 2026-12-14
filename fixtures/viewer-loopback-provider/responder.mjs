@@ -486,6 +486,7 @@ function judgmentsAnswer(corpus, frame, view) {
   }
 
   const currentByJudgment = new Map();
+  const currentIds = new Set();
   for (const entry of current) {
     if (
       !isObject(entry) ||
@@ -497,6 +498,10 @@ function judgmentsAnswer(corpus, frame, view) {
     ) {
       return refused("a current judgment is malformed");
     }
+    if (currentIds.has(entry.id)) {
+      return refused(`the current judgment id ${entry.id} appears twice`);
+    }
+    currentIds.add(entry.id);
     const judgment = annotated.find((candidate) => candidate.text === entry.statement);
     if (!judgment) {
       return refused(`the current judgment is not annotated for ${view.id}`);

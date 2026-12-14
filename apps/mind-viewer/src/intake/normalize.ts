@@ -191,8 +191,14 @@ export function pathExclusion(path: string): ExclusionReason | null {
       return "invalid_name";
     }
   }
-  // The query's own idea of absolute: no root, no UNC share, no drive letter.
-  if (path.startsWith("/") || path.startsWith("\\") || path.charCodeAt(1) === 0x3a) {
+  // The query's own idea of absolute: no root, no UNC share, no drive letter. The colon is the
+  // second byte, so only an ASCII first character can carry one: a multi-byte first character
+  // puts a continuation byte there instead.
+  if (
+    path.startsWith("/") ||
+    path.startsWith("\\") ||
+    (path.charCodeAt(0) < 0x80 && path.charCodeAt(1) === 0x3a)
+  ) {
     return "unsafe_path";
   }
   if (path.includes("\\")) {
