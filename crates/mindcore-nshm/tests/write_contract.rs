@@ -33,8 +33,10 @@ const DOCUMENT: &str = "spec.notes";
 const ENTRY: &str = "ke_notes";
 const CELL_ENTRY: &str = "ke_cell_notes";
 
-/// The native runner drives these journeys concurrently, and every fixture opens its own store
-/// under a shared temporary parent; one gate keeps a single authority open at a time.
+/// A dropped fixture's asynchronous store worker can outlive its temporary directory. The next
+/// fixture may reuse that directory's inode while the old process ownership claim is still live,
+/// so unrelated paths collide under `OwnerToken`'s physical-identity key. Keep the gate for the
+/// whole journey, including `Host` teardown, so no fixture is removed before its claim is released.
 static FIXTURE_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// One open client and the Mind handle it opened, over its own temporary authority root.
