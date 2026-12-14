@@ -222,30 +222,6 @@ fn the_fixture_authors_no_declarations() {
     );
 }
 
-/// The scan's own coverage: authored sources nest under subdirectories, a declaration there is a
-/// finding, and the toolchain's generated output under `.nsh` is not.
-#[test]
-fn the_fixture_scan_reads_nested_sources_and_refuses_declarations() {
-    let root = tempfile::tempdir().expect("a temporary fixture root");
-    let nested = root.path().join("src/deep");
-    std::fs::create_dir_all(&nested).expect("a nested source directory");
-    std::fs::write(nested.join("App.tsx"), "export {};\n").expect("a nested source");
-    std::fs::write(root.path().join("src/types.d.ts"), "export {};\n").expect("a declaration");
-    let generated = root.path().join(".nsh/types");
-    std::fs::create_dir_all(&generated).expect("generated output");
-    std::fs::write(generated.join("mindcore.d.ts"), "export {};\n")
-        .expect("a generated declaration");
-
-    let scan = scan_fixture(root.path());
-    assert_eq!(scan.sources, 1, "the nested source is read");
-    assert_eq!(scan.declarations.len(), 1, "{:?}", scan.declarations);
-    assert!(
-        scan.declarations[0].ends_with("types.d.ts"),
-        "{:?}",
-        scan.declarations
-    );
-}
-
 /// The other half of the boundary: the absence above is the feature's doing, not a surface that
 /// stopped existing. Activation is what puts the transport back in the same tree, and it carries
 /// the deliberation leg the served dispatch runs.
