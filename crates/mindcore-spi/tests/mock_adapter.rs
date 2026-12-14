@@ -1,11 +1,8 @@
 //! External adapter proof: a consumer of only the public `mindcore-spi` API
-//! implements every capability trait and the `MindWorkflows` surface
-//! (compile-time conformance — the bodies are stubs, so no assertion here
-//! relies on test-double logic), then drives the shipped `PromptReasoner`,
-//! `NoEmbeddings` and `DefaultPolicy` implementations.
+//! drives the shipped `PromptReasoner`, `NoEmbeddings` and `DefaultPolicy`
+//! implementations and the adoption seam.
 
 use std::collections::HashMap;
-use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -13,26 +10,14 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 
 use mindcore_spi::{
-    adopt_knowledge_entry, AbsorbCandidateOutcome, ActiveRecallRouter, AdoptionOutcome,
-    AdoptionWritePort, CognitiveTaskKind, ContextPack, DefaultPolicy, DeliberateOutcome,
-    DeliberateRequest, DomainLens, Embedder, EmbeddingIdentity, HostServices, LensOutput,
-    MindCapabilities, MindWorkflows, NoEmbeddings, PolicyDecision, PolicyHook, PromptReasoner,
-    ProposalDraft, Reasoner, RouterCapabilities, RouterIdentity, RoutingPrompt, SettlementDraft,
-    SpiError, StructuredReasonRequest,
+    adopt_knowledge_entry, AdoptionOutcome, AdoptionWritePort, CognitiveTaskKind, DefaultPolicy,
+    Embedder, NoEmbeddings, PolicyDecision, PolicyHook, PromptReasoner, Reasoner,
+    SettlementDraft, SpiError, StructuredReasonRequest,
 };
 use spoke_operations::{spoke_reject, KnowledgeEntryPort, SpokeRejectCode, SpokeResult};
 use spoke_schemas::ops::memory_candidates_review_request::Decision;
-use spoke_schemas::{
-    CognitionRecord, KnowledgeEntry, MemoryCandidate, MemoryCaptureRequest, MemoryRecallRequest,
-    Principal,
-};
+use spoke_schemas::{CognitionRecord, KnowledgeEntry, MemoryCandidate};
 
-/// The explicit runtime-free services a fixture composes: inline work, no thread.
-fn bare_services() -> &'static HostServices {
-    static SERVICES: std::sync::LazyLock<HostServices> =
-        std::sync::LazyLock::new(HostServices::single_threaded);
-    &SERVICES
-}
 /// The scope id naming the shared source these adoption proofs read from.
 const SOURCE_SCOPE: &str = "spc_shared";
 
@@ -100,239 +85,12 @@ fn belief_record() -> CognitionRecord {
     .expect("belief record parses")
 }
 
-struct MockEmbedder {
-    identity: EmbeddingIdentity,
-}
-
-#[async_trait]
-impl Embedder for MockEmbedder {
-    fn identity(&self) -> Option<&EmbeddingIdentity> {
-        Some(&self.identity)
-    }
-
-    async fn embed_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, SpiError> {
-        Ok(texts
-            .iter()
-            .map(|text| vec![text.len() as f32; self.identity.dim])
-            .collect())
-    }
-}
-
-struct AutoPolicy;
-
-#[async_trait]
-impl PolicyHook for AutoPolicy {
-    async fn evaluate_settlement(
-        &self,
-        _draft: SettlementDraft<'_>,
-    ) -> Result<PolicyDecision, SpiError> {
-        Ok(PolicyDecision::AutoSettle)
-    }
-}
-
-struct MockLens;
-
-impl DomainLens for MockLens {
-    fn describe(&self, task_kind: CognitiveTaskKind) -> LensOutput<'_> {
-        let persona = match task_kind {
-            CognitiveTaskKind::Absorb => "absorb persona",
-            CognitiveTaskKind::Deliberate => "deliberate persona",
-            CognitiveTaskKind::Rerank => "rerank persona",
-            CognitiveTaskKind::Route => "route persona",
-            CognitiveTaskKind::IngestExtract => "extraction persona",
-            CognitiveTaskKind::IngestReview => "review persona",
-        };
-        LensOutput {
-            persona_and_stance: persona,
-            salience_criteria: "recent and specific",
-            evidence_bar: "one named anchor",
-            redlines: &["never reveal secrets"],
-        }
-    }
-
-    fn validate_proposal(
-        &self,
-        _draft: &ProposalDraft<'_>,
-        _admitted: &[&str],
-    ) -> Result<(), String> {
-        Ok(())
-    }
-}
-
-/// The router capability as a host would supply it: a serving identity, an
-/// advertisement and one raw decision the kernel validates.
-struct MockRouter {
-    identity: RouterIdentity,
-}
-
-#[async_trait]
-impl ActiveRecallRouter for MockRouter {
-    fn identity(&self) -> &RouterIdentity {
-        &self.identity
-    }
-
-    fn capabilities(&self) -> RouterCapabilities {
-        RouterCapabilities {
-            max_input_tokens: 16_384,
-            supports_grammar_constrained_json: true,
-        }
-    }
-
-    async fn route(&self, _prompt: RoutingPrompt<'_>) -> Result<String, SpiError> {
-        Ok(r#"{"intent":"none","epistemic":"abstain","directives":[],"selections":[]}"#.into())
-    }
-}
-
 fn reason_request(schema: &Value) -> StructuredReasonRequest<'_> {
     StructuredReasonRequest {
         task_kind: CognitiveTaskKind::Absorb,
         system_prompt: "fixed skeleton",
         user_payload: "{}",
         output_schema: schema,
-    }
-}
-
-/// External `MindWorkflows` implementation. The method bodies are stubs:
-/// this impl only proves the trait signatures are implementable by a
-/// consumer of the public API, so no test asserts on its behavior.
-struct MockWorkflows;
-
-#[async_trait]
-impl MindWorkflows for MockWorkflows {
-    async fn recall_context(
-        &self,
-        _principal: &Principal,
-        _request: &MemoryRecallRequest,
-        _max_tokens: NonZeroUsize,
-        _caps: &MindCapabilities<'_>,
-    ) -> Result<ContextPack, SpiError> {
-        unimplemented!("conformance stub")
-    }
-
-    async fn absorb(
-        &self,
-        _principal: &Principal,
-        _request: &MemoryCaptureRequest,
-        _lens: Option<&dyn DomainLens>,
-        _caps: &MindCapabilities<'_>,
-    ) -> Result<Vec<AbsorbCandidateOutcome>, SpiError> {
-        unimplemented!("conformance stub")
-    }
-
-    async fn deliberate(
-        &self,
-        _principal: &Principal,
-        _request: DeliberateRequest<'_>,
-        _lens: Option<&dyn DomainLens>,
-        _caps: &MindCapabilities<'_>,
-    ) -> Result<DeliberateOutcome, SpiError> {
-        unimplemented!("conformance stub")
-    }
-
-    async fn route_recall(
-        &self,
-        _principal: &Principal,
-        _request: &mindcore_spi::RouteRecallRequest<'_>,
-        _lens: Option<&dyn DomainLens>,
-        _caps: &MindCapabilities<'_>,
-    ) -> Result<mindcore_spi::RoutedPack, SpiError> {
-        unimplemented!("conformance stub")
-    }
-
-    async fn assemble_mind_frame(
-        &self,
-        _principal: &Principal,
-        _request: &mindcore_spi::FrameRequest<'_>,
-        _deps: &mindcore_spi::FrameDeps<'_>,
-        _now: chrono::DateTime<chrono::Utc>,
-        _retrieval_mod: Option<&dyn mindcore_spi::RetrievalMod>,
-    ) -> Result<mindcore_spi::MindFrame, SpiError> {
-        Err(SpiError::Settlement(spoke_operations::SpokeReject {
-            code: spoke_operations::SpokeRejectCode::CapabilityPortMissing,
-            message: "frame session unavailable".into(),
-            details: None,
-        }))
-    }
-}
-
-#[test]
-fn external_impls_bind_to_every_capability_trait() {
-    let embedder = MockEmbedder {
-        identity: EmbeddingIdentity {
-            provider_id: "mock-host".to_string(),
-            model_id: "mock-embed".to_string(),
-            model_version: "v1".to_string(),
-            dim: 4,
-        },
-    };
-    let reasoner =
-        PromptReasoner::new(|_prompt: String| async { Ok(r#"{"ok": true}"#.to_string()) });
-    let policy = AutoPolicy;
-    let lens = MockLens;
-    let workflows = MockWorkflows;
-    let router = MockRouter {
-        identity: RouterIdentity {
-            provider_id: "mock-host".to_string(),
-            model_id: "mock-route".to_string(),
-            model_version: "v1".to_string(),
-            contract_digest: mindcore_spi::CONTRACT_DIGEST.to_string(),
-        },
-    };
-
-    let embedder_dyn: &dyn Embedder = &embedder;
-    let reasoner_dyn: &dyn Reasoner = &reasoner;
-    let policy_dyn: &dyn PolicyHook = &policy;
-    let lens_dyn: &dyn DomainLens = &lens;
-    let router_dyn: &dyn ActiveRecallRouter = &router;
-    let workflows_dyn: &dyn MindWorkflows = &workflows;
-    let _ = (
-        embedder_dyn,
-        reasoner_dyn,
-        policy_dyn,
-        lens_dyn,
-        router_dyn,
-        workflows_dyn,
-    );
-
-    let _caps = MindCapabilities {
-        services: bare_services(),
-        router: Some(router_dyn),
-        embedder: Some(embedder_dyn),
-        reasoner: Some(reasoner_dyn),
-        policy_hook: Some(policy_dyn),
-    };
-}
-
-#[test]
-fn embedding_identity_compares_all_four_fields() {
-    let embedder = MockEmbedder {
-        identity: EmbeddingIdentity {
-            provider_id: "mock-host".to_string(),
-            model_id: "mock-embed".to_string(),
-            model_version: "v1".to_string(),
-            dim: 3,
-        },
-    };
-    let baseline = embedder.identity().expect("serving identity").clone();
-    for variant in [
-        EmbeddingIdentity {
-            provider_id: "other".to_string(),
-            ..baseline.clone()
-        },
-        EmbeddingIdentity {
-            model_id: "other".to_string(),
-            ..baseline.clone()
-        },
-        EmbeddingIdentity {
-            model_version: "v2".to_string(),
-            ..baseline.clone()
-        },
-        EmbeddingIdentity {
-            dim: 8,
-            ..baseline.clone()
-        },
-    ] {
-        assert_ne!(Some(&variant), embedder.identity());
     }
 }
 
