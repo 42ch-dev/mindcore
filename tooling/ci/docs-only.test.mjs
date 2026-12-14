@@ -334,3 +334,101 @@ test('a head commit the clone does not have fails closed', (t) => {
   assert.equal(result.stdout, '');
   assert.match(result.stderr, /head commit .* is not in this clone/);
 });
+
+// Rollout fallback: while the base commit has no gate script, the docs-only
+// job's workflow definition carries the same judgement itself. Both workflows
+// embed the program; they must stay byte-identical and the shared text is run
+// against real Git once, rather than once per copy.
+const FALLBACK_START = '# >>> docs-only fallback';
+const FALLBACK_END = '# <<< docs-only fallback';
+
+function embeddedFallback(workflow) {
+  const lines = readFileSync(join(HERE, '..', '..', '.github', 'workflows', workflow), 'utf8').split('\n');
+  const start = lines.findIndex((line) => line.trim() === FALLBACK_START);
+  assert.notEqual(start, -1, `${workflow}: fallback start marker missing`);
+  const end = lines.findIndex((line, index) => index > start && line.trim() === FALLBACK_END);
+  assert.notEqual(end, -1, `${workflow}: fallback end marker missing`);
+  return `${lines.slice(start, end + 1).join('\n')}\n`;
+}
+
+test('the embedded workflow fallbacks are byte-identical', () => {
+  // One program, two workflows: a divergence would make the two jobs judge the
+  // same change differently, so equality is the property under test.
+  assert.equal(embeddedFallback('ci.yml'), embeddedFallback('codeql.yml'));
+});
+
+test('the embedded fallback classifies with the same allowlist', (t) => {
+  const s = sandbox();
+  t.after(() => rmSync(s.root, { recursive: true, force: true }));
+  const dir = mkdtempSync(join(tmpdir(), 'docs-only-fallback-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const program = join(dir, 'fallback.sh');
+  writeFileSync(program, embeddedFallback('ci.yml'));
+
+  // The rollout state: code at the base, no gate script in it.
+  s.write('crates/lib.rs', 'pub fn a() {}\n');
+  const base = s.commit('base without the gate');
+
+  const runFallback = (head, extraEnv = {}) =>
+    // Absolute: the missing-Git case empties PATH, and bash must still start.
+    spawnSync('/bin/bash', [program], {
+      cwd: s.root,
+      encoding: 'utf8',
+      env: { ...process.env, ...GIT_ENV, BASE_SHA: base, HEAD_SHA: head, ...extraEnv },
+    });
+  const scenario = (files) => {
+    // Each scenario is a commit on the same base, so its diff is only its files.
+    s.git('checkout', '--quiet', '--force', base);
+    for (const [path, body] of Object.entries(files)) s.write(path, body ?? 'body\n');
+    return s.commit('scenario');
+  };
+
+  let result = runFallback(scenario({ 'README.md': undefined }));
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, 'true\n');
+
+  // The root-README branch still accepts the other root README variants.
+  result = runFallback(scenario({ 'README.zh-CN.md': undefined }));
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, 'true\n');
+
+  result = runFallback(scenario({ 'README.md': undefined, 'crates/lib.rs': 'pub fn b() {}\n' }));
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, 'false\n');
+
+  // The allowlist is the classifier's: a script below docs/ is code, a
+  // .gitkeep below docs/ is documentation.
+  result = runFallback(scenario({ 'docs/tool.mjs': undefined }));
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, 'false\n');
+
+  result = runFallback(scenario({ 'docs/.gitkeep': '' }));
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, 'true\n');
+
+  // Markdown outside the documentation trees is not documentation, so a head
+  // that only edits a fixture, tooling or workflow Markdown file runs the jobs.
+  // `README-fixtures/input.md` covers the root-README pattern reaching a nested
+  // path, which a bare `README*.md` case pattern would accept.
+  for (const path of [
+    'crates/mindcore-knowledge/tests/fixtures/answer.md',
+    'tooling/guide.md',
+    '.github/x.md',
+    'README-fixtures/input.md',
+  ]) {
+    result = runFallback(scenario({ [path]: undefined }));
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, 'false\n');
+  }
+
+  // A Git failure must not produce a verdict at all.
+  result = runFallback('0'.repeat(40));
+  assert.notEqual(result.status, 0);
+  assert.equal(result.stdout, '');
+
+  const empty = join(s.root, 'empty-bin');
+  mkdirSync(empty);
+  result = runFallback(s.git('rev-parse', 'HEAD'), { PATH: empty });
+  assert.notEqual(result.status, 0);
+  assert.equal(result.stdout, '');
+});

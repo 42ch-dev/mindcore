@@ -276,8 +276,9 @@ jobs:
     # selection, so feature unification is identical to the single-leg run.
     # Main and the nightly schedule stay one leg that executes the whole
     # workspace natively, exactly as before: `full` names that leg and no step
-    # on those events reads it. The leg name doubles as the artifact suffix,
-    # which cannot carry the partition's slash.
+    # selects a partition; artifact-name expressions read it to preserve legacy
+    # names. The leg name doubles as the artifact suffix, which cannot carry the
+    # partition's slash.
     strategy:
       # A failing partition must not cancel its sibling: a red run should show
       # both halves, and the aggregate consumes the matrix job's result.
