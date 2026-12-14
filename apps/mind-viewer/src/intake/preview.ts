@@ -20,6 +20,7 @@ import {
   REASONS,
   comparePaths,
   decodeSource,
+  nameExclusion,
   pathRefusal,
   type ExclusionReason,
 } from "./normalize";
@@ -223,7 +224,7 @@ export async function previewZip(
 ): Promise<Preview> {
   const listing = readZip(archive.bytes, {
     ...options,
-    select: (path) => pathRefusal(path) === null,
+    select: (path) => pathRefusal(path) === null && (options?.select?.(path) ?? true),
   });
   const admitted: Candidate[] = [];
   const excluded: PreviewExclusion[] = [];
@@ -249,13 +250,10 @@ function zipReason(entry: ZipEntry): ExclusionReason {
     throw new Error(`the archive listed \`${entry.path}\` as excluded without a reason`);
   }
   if (reason === "not_selected") {
-    // The reader skipped a member the preview's own rule refuses; the rule is
-    // asked again so the item reaches the user with that reason, not a generic one.
-    const refused = pathRefusal(entry.path);
-    if (refused === null) {
-      throw new Error(`the archive skipped \`${entry.path}\`, but no preview rule refuses it`);
-    }
-    return refused;
+    return pathRefusal(entry.path) ?? "not_selected";
+  }
+  if (reason === "name_not_utf8") {
+    return nameExclusion(entry.path) ?? "not_utf8";
   }
   switch (reason) {
     case "size":
@@ -264,8 +262,6 @@ function zipReason(entry: ZipEntry): ExclusionReason {
     case "depth":
     case "link":
       return reason;
-    case "name_not_utf8":
-      return "not_utf8";
     case "encrypted":
       return "encrypted";
     case "unsupported_compression":

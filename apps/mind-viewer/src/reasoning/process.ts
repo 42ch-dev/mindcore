@@ -9,6 +9,7 @@ import { buildFrame, encodeFrame, type RoleFrameRequest } from "./frame";
 import { FrameAssembler, type JsonFrame } from "./frames";
 import {
   checkPrelude,
+  HostRefusal,
   sendRolePrompt,
   type HostConsent,
   type PreparedDestination,
@@ -42,8 +43,8 @@ export interface OmpHost {
   readonly pid: number;
   /** Clears context and verifies the empty system/tools/history and pinned model. */
   prepare(): Promise<PreparedDestination>;
-  /** Verifies again, sends one exact frame, and returns the completed turn. */
-  prompt(request: RoleFrameRequest, callId?: string): Promise<HostTurn>;
+  /** Signals only a completed role-frame write, never a control command or an attempted write. */
+  prompt(request: RoleFrameRequest, callId?: string, onWritten?: () => void): Promise<HostTurn>;
   /** The currently available model selectors; the fixture control uses it. */
   availableModels(): Promise<string[]>;
   /** Progress frames only; command responses (including get_state) stay internal. */
@@ -51,7 +52,7 @@ export interface OmpHost {
   close(): void;
 }
 
-export { HostRefusal } from "./prelude";
+export { HostRefusal };
 export type { HostConsent, PreparedDestination } from "./prelude";
 
 function object(value: unknown): Record<string, unknown> | null {
@@ -129,7 +130,7 @@ export class RpcInbox {
   }
 }
 
-class Session implements OmpHost {
+export class Session implements OmpHost {
   readonly pid: number;
   private readonly consent: HostConsent;
   private readonly child: ChildProcess;
@@ -143,7 +144,7 @@ class Session implements OmpHost {
   private closed = false;
   private queue: Promise<unknown> = Promise.resolve();
 
-  constructor(child: ChildProcess, consent: HostConsent) {
+  constructor(child: ChildProcess, consent: HostConsent, private readonly commandTimeoutMs = 10_000) {
     this.child = child;
     this.pid = child.pid;
     this.consent = consent;
@@ -225,7 +226,7 @@ class Session implements OmpHost {
   private async request(
     id: string,
     command: Record<string, unknown>,
-    ms = 10_000,
+    ms = this.commandTimeoutMs,
   ): Promise<Record<string, unknown>> {
     this.inbox.begin(id);
     this.write(`${JSON.stringify({ id, ...command })}\n`);
@@ -310,7 +311,7 @@ class Session implements OmpHost {
     });
   }
 
-  prompt(request: RoleFrameRequest, callId?: string): Promise<HostTurn> {
+  prompt(request: RoleFrameRequest, callId?: string, onWritten?: () => void): Promise<HostTurn> {
     return this.runExclusive(async () => {
       const decision = await this.verify();
       const wireId = `wire-${++this.counter}`;
@@ -324,7 +325,8 @@ class Session implements OmpHost {
         wireId,
         message,
       );
-      const response = await this.waitFor("response", 10_000);
+      onWritten?.();
+      const response = await this.waitFor("response", this.commandTimeoutMs);
       if (response.success !== true || object(response.data)?.agentInvoked === false) {
         throw new Error("the prompt was not accepted as a role call");
       }

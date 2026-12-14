@@ -50,6 +50,8 @@ export type ExclusionReason =
   | "duplicate"
   /** The same path as an earlier entry once case and composition are folded. */
   | "ambiguous"
+  /** The caller's selection kept this path out before its body was read. */
+  | "not_selected"
   /** The same content as an earlier document, whose first path is kept. */
   | "alias"
   /** An encrypted member, whose bytes the ZIP reader cannot open. */
@@ -78,6 +80,7 @@ export const REASONS: Record<ExclusionReason, string> = {
   path_too_long: "路径太长，超过了 1024 字节",
   duplicate: "和前面的文件路径相同",
   ambiguous: "和前面的文件路径只差大小写或写法",
+  not_selected: "没有选择这份材料",
   alias: "内容和另一份文档相同，只保留第一份",
   encrypted: "文件已加密，读不出内容",
   unsupported: "压缩方式不受支持",
@@ -154,7 +157,8 @@ export function comparePaths(left: string, right: string): number {
  */
 export function nameExclusion(path: string): ExclusionReason | null {
   const base = path.slice(path.lastIndexOf("/") + 1).toLowerCase();
-  if (SYSTEM_NAMES[base] === true || path.split("/").some((segment) => segment.toLowerCase() === "__macosx")) {
+  if (SYSTEM_NAMES[base] === true || base.startsWith("._") ||
+    path.split("/").some((segment) => segment.toLowerCase() === "__macosx")) {
     return "system";
   }
   if (base.endsWith("~") || base.startsWith("~$")) {

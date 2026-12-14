@@ -1,0 +1,331 @@
+---
+version: 0.1.0
+name: "Mind Viewer"
+description: "Mind Viewer is a restrained paper-and-green design reference for one light native desktop application. This is the only theme: there is no dark variant."
+
+colors:
+  background-100: "#fbfaf7"
+  background-200: "#f3f0e9"
+  background-300: "#ebe8e1"
+  gray-100: "#f7f5f0"
+  gray-200: "#ece8df"
+  gray-300: "#ddd8cc"
+  gray-400: "#e6e2d8"
+  gray-500: "#dad5ca"
+  gray-600: "#cfc9bc"
+  gray-700: "#a39c8d"
+  gray-800: "#6b6457"
+  gray-900: "#5b564c"
+  gray-1000: "#1f1d19"
+  gray-alpha-100: "#1f1d1908"
+  gray-alpha-200: "#1f1d190b"
+  gray-alpha-300: "#1f1d190f"
+  gray-alpha-400: "#1f1d1914"
+  gray-alpha-500: "#1f1d191f"
+  gray-alpha-600: "#1f1d1929"
+  ink-overlay: "#1f1d1947"
+  blue-700: "#006bff"
+  blue-800: "#0059ec"
+  blue-900: "#005ff2"
+  blue-1000: "#002359"
+  red-700: "#fc0035"
+  red-800: "#ea001d"
+  red-900: "#d8001b"
+  red-1000: "#47000c"
+  amber-700: "#ffae00"
+  amber-800: "#ff9300"
+  amber-900: "#aa4d00"
+  amber-1000: "#561900"
+  green-100: "#e3efe8"
+  green-700: "#2c674c"
+  green-800: "#23543d"
+  green-900: "#1c4432"
+  green-1000: "#12301f"
+  teal-700: "#00ac96"
+  teal-800: "#00927f"
+  teal-900: "#007f70"
+  teal-1000: "#003f34"
+  purple-700: "#a000f8"
+  purple-800: "#8500d1"
+  purple-900: "#7d00cc"
+  purple-1000: "#2f004e"
+  pink-700: "#f22782"
+  pink-800: "#e4106e"
+  pink-900: "#c41562"
+  pink-1000: "#460523"
+
+typography:
+  heading-19:
+    fontFamily: '-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", "Source Han Sans SC", sans-serif'
+    fontSize: 19px
+    fontWeight: 600
+    lineHeight: 1.3
+    letterSpacing: 0
+  heading-18:
+    fontFamily: '-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", "Source Han Sans SC", sans-serif'
+    fontSize: 17.5px
+    fontWeight: 600
+    lineHeight: 1.3
+    letterSpacing: 0
+  heading-17:
+    fontFamily: '-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", "Source Han Sans SC", sans-serif'
+    fontSize: 17px
+    fontWeight: 600
+    lineHeight: 1.3
+    letterSpacing: 0
+  heading-14:
+    fontFamily: '-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", "Source Han Sans SC", sans-serif'
+    fontSize: 14px
+    fontWeight: 600
+    lineHeight: 1.4
+    letterSpacing: 0
+  label-14:
+    fontFamily: '-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", "Source Han Sans SC", sans-serif'
+    fontSize: 14px
+    fontWeight: 600
+    lineHeight: 1.4
+    letterSpacing: 0.04em
+  label-13:
+    fontFamily: '-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", "Source Han Sans SC", sans-serif'
+    fontSize: 13.5px
+    fontWeight: 600
+    lineHeight: 1.4
+    letterSpacing: 0
+  label-12:
+    fontFamily: '-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", "Source Han Sans SC", sans-serif'
+    fontSize: 12.5px
+    fontWeight: 400
+    lineHeight: 1.5
+    letterSpacing: 0
+  label-11:
+    fontFamily: '-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", "Source Han Sans SC", sans-serif'
+    fontSize: 11.5px
+    fontWeight: 400
+    lineHeight: 1.6
+    letterSpacing: 0
+  button-14:
+    fontFamily: '-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", "Source Han Sans SC", sans-serif'
+    fontSize: 13.5px
+    fontWeight: 500
+    lineHeight: 1.4
+    letterSpacing: 0
+  copy-16:
+    fontFamily: '-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", "Source Han Sans SC", sans-serif'
+    fontSize: 16px
+    fontWeight: 400
+    lineHeight: 1.7
+    letterSpacing: 0
+  copy-15:
+    fontFamily: '-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", "Source Han Sans SC", sans-serif'
+    fontSize: 15.5px
+    fontWeight: 400
+    lineHeight: 1.7
+    letterSpacing: 0
+  copy-14:
+    fontFamily: '-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", "Source Han Sans SC", sans-serif'
+    fontSize: 14px
+    fontWeight: 400
+    lineHeight: 1.55
+    letterSpacing: 0
+  copy-13:
+    fontFamily: '-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", "Source Han Sans SC", sans-serif'
+    fontSize: 13px
+    fontWeight: 400
+    lineHeight: 1.6
+    letterSpacing: 0
+  label-12-mono:
+    fontFamily: 'ui-monospace, "SF Mono", Menlo, Consolas, monospace'
+    fontSize: 12.5px
+    fontWeight: 400
+    lineHeight: 1.5
+    letterSpacing: 0
+
+spacing:
+  base: 4px
+  1: 4px
+  2: 8px
+  3: 12px
+  4: 16px
+  5: 20px
+  6: 24px
+  8: 32px
+  10: 40px
+  16: 64px
+  24: 96px
+
+rounded:
+  sm: 8px
+  md: 12px
+  lg: 16px
+  full: 9999px
+
+components:
+  button-primary:
+    backgroundColor: "{colors.green-700}"
+    textColor: "#ffffff"
+    typography: "{typography.button-14}"
+    rounded: "{rounded.sm}"
+    padding: "0 16px"
+    height: 34px
+    borderColor: "{colors.green-700}"
+  button-secondary:
+    backgroundColor: "{colors.background-100}"
+    textColor: "{colors.gray-1000}"
+    typography: "{typography.button-14}"
+    rounded: "{rounded.sm}"
+    padding: "0 16px"
+    height: 34px
+    borderColor: "{colors.gray-600}"
+  button-small:
+    backgroundColor: "{colors.background-200}"
+    textColor: "{colors.gray-1000}"
+    typography: "{typography.label-12}"
+    rounded: "{rounded.sm}"
+    padding: "0 12px"
+    height: 30px
+    borderColor: "{colors.gray-600}"
+  input:
+    backgroundColor: "{colors.background-100}"
+    textColor: "{colors.gray-1000}"
+    typography: "{typography.copy-13}"
+    rounded: "{rounded.sm}"
+    padding: "8px 12px"
+    borderColor: "{colors.gray-600}"
+---
+
+<!-- COMPLETENESS_LEVEL: 2 — last audited 2026-12-13 -->
+
+# Mind Viewer
+
+## Overview
+
+Mind Viewer is a quiet reading application: warm paper, one ink scale and one green accent, one window and one column to read. A person creates a Mind for any cognitive entity, imports a local folder or ZIP, agrees once to a destination, then reads what the entity experienced, knows and currently judges. Hierarchy comes from alignment, spacing and weight; nothing decorates.
+
+Any Mind can be a nonhuman entity. Copy never assumes a person: there is no role or occupation field, no preset cast and no human-only wording. A name is never a dispatch key.
+
+All token values live in the YAML frontmatter above. The sections below state intent, composition and behavior, and never repeat a value.
+
+This is the only theme. There is no dark variant.
+<!-- LEVEL3_PLACEHOLDER: a dark theme, an elevation table and an extended component library are not planned; the application is one light window with one sheet. -->
+
+## Colors
+
+Three paper surfaces carry the whole window: the page, the sunken rail and panels, and the paper outside the window. Ink has three weights: primary text, secondary text, and the labels and status lines that explain a state. Lines come in two strengths: a separator inside a group, and the border of a control.
+
+Green is the only accent the application uses. It marks the five primary actions, the current judgment's edge, the tags 「新增」 and 「更新」, a completed document in the run bar, and the focus ring. Accent covers about a tenth of a view; the rest stays neutral.
+
+- `background-100` is the window, the import sheet, the current Mind row and an evidence card. `background-200` is the rail, the definition panel, the run bar and an expanded item. `background-300` is the paper outside the window.
+- `gray-1000`, `gray-900` and `gray-800` are primary, secondary and explanatory text. `gray-400` separates rows; `gray-600` borders a control.
+- `gray-alpha-200` is the hover wash on rows and ghost buttons. It layers over any surface.
+- `green-700` and `green-800` are the primary button at rest and under the pointer. `green-100` is the bed of a tag and of a text button under the pointer.
+- The other accent families complete the token set. Nothing in this application uses them. A view that needs red, amber, blue, teal, purple or pink is a design change, not an implementation choice.
+
+State is never carried by color alone: every colored mark also has text or a shape. The secondary and explanatory inks, the accent and the primary button's label each hold a contrast of at least 4.5:1 on the surface they sit on.
+
+## Typography
+
+- **Headings** name things: the Mind in the window title and the creation form (`heading-19`, `heading-18` when the window is narrow), the import sheet (`heading-17`), the run bar title and a source button (`heading-14`).
+- **Labels** are single lines: the brand in the rail (`label-14`), a Mind's name in the rail (`label-13`), field labels, status lines, scope text and disclosure triggers (`label-12`), and the tags 「新增」 and 「更新」 (`label-11`).
+- **Copy** is read: a judgment (`copy-16`), an item sentence and a passage (`copy-15`), body text and a blank-family sentence (`copy-14`), and the running notes under a title, in the sheet and in a definition value (`copy-13`).
+- **Button** labels are medium weight (`button-14`). Ghost buttons and segment labels share it.
+- **Mono** is for a source path only (`label-12-mono`).
+
+The body, item and judgment sizes are exact. Half-pixel neighbors in the approved drawing share the nearest token: a status line with the labels, a running note with `copy-13`, a passage with the item sentence.
+
+Regular carries reading, semibold carries names and titles, and medium appears only on a button label. Counts and dates use tabular figures. A long Mind name truncates with an ellipsis on one line; an item sentence wraps anywhere.
+
+## Spacing & Layout
+
+### Spacing scale
+
+Keep a three-step rhythm: `spacing.2` inside a group (a label and its input, a sentence and its status line), `spacing.4` between related groups, and `spacing.8` between sections. The content column keeps `spacing.8` at each side. A panel is padded with `spacing.4` and the sheet with `spacing.5` to `spacing.6`. Leave space empty rather than filling it.
+
+### Breakpoints
+
+| Name | Applies at | What changes |
+|------|-----------|--------------|
+| lg | 860px and above | Default: a 224px rail beside the content column |
+| md | 859px and below | The content column's side padding narrows to `spacing.5` |
+| sm | 719px and below | The rail becomes one top row that scrolls sideways; the title uses the narrow heading |
+| xs | 479px and below | Definition rows and file rows stack; the sheet's inner padding narrows and the sheet is the one scrolling surface |
+
+## Layout specification
+
+One window, two regions, one sheet. The window and the sheet take `rounded.md`.
+
+- **Rail (224px).** The brand, 「新建 Mind」, and the list of Minds. A Mind is a name on one line and a status line under it. Nothing else lives in the rail.
+- **Content column.** The header holds the Mind's name, one line naming the entity with 「定义」, the three segments 「记忆」, 「知识」 and 「认知」, and 「导入」. Below it sit the definition panel while it is open, the 「本次导入 / 全部」 switch from the second batch on, the run bar, and one scrolling column of items.
+- **Import sheet.** One dialog at most 680px wide, opened over the dimmed window: the rest of the window sits under the native dialog dimmer, or `ink-overlay` (28% ink) where the platform draws the dim in the app, and takes no input. Inside: two source buttons, the parsed document list with the first document open, the collapsible list of excluded items, and the tail with the optional 「本批备注」 field, the destination sentence naming host, provider and model, and the actions.
+- **Creation form.** One column at most 560px wide with the four fields: 名称, 标签, 简介 and 别名 / 关键词.
+
+One obvious action per state: 「创建 Mind」, 「完成创建」, 「导入」, 「同意并开始分析」, 「继续分析」, 「看判断」 or 「关闭」. 「关闭」, 「重新选择」 and 「取消」 are the only secondary actions.
+
+Only five of these take the primary button: 「创建 Mind」, 「完成创建」, 「导入」, 「同意并开始分析」 and 「继续分析」. 「看判断」 is the small secondary button and 「取消」 the secondary button. 「关闭」 and 「重新选择」 are quiet: the ghost small button in the run bar and the sheet body, and the secondary button when they stand in the sheet's action row. 「定义」 and an item row are quiet reading actions: accent text or no fill, never a green fill.
+
+## Components
+
+Component tokens are in the frontmatter `components:` map. Controls take `rounded.sm`; the window and the sheet take `rounded.md`; the 「新增」 and 「更新」 tags take `rounded.full`. A count is text, never a pill. `rounded.lg` is the scale's fourth step and no surface of this application uses it.
+
+- **Primary button** (`button-primary`): the action that creates, imports, consents or continues. It is the only green fill on a view, and it is never a dismissal or a reading action. Consent is given only by 「同意并开始分析」.
+- **Secondary button** (`button-secondary`): paper fill and a control border.
+- **Ghost button**: no fill and no border, secondary ink: 「新建 Mind」 in the rail and the small 「关闭」 and 「重新选择」 in place. Under the pointer it takes the hover wash and its text turns primary ink. It is a quiet action and never green.
+- **Small button** (`button-small`), text button and inline text button: secondary actions. A text button is accent text and takes the tag bed under the pointer. An inline text button sits inside a sentence line, as 「定义」 does.
+- **Input** (`input`): paper fill and a control border. A multi-line field grows from a minimum height and is padded vertically with `spacing.2`. Its placeholder holds the explanatory-text contrast. An input takes the focus and disabled states below, has no hover change, and shows a wrong or missing required value as the invalid state.
+- **Segments**: a sunken bed holding three tabs. The selected tab is a paper chip with a semibold label; the others are secondary ink. 「本次导入 / 全部」 is the same control in its small size.
+- **Mind row**: a name and a status line. The current Mind sits on the page surface inside a separator-strength outline.
+- **Item row**: one sentence, a status line (the date, the source path in monospace, and 「等 N 处」 when more than one passage supports it) and a chevron.
+- **Tag**: a pill on the tag bed with accent text: 「新增」 and 「更新」.
+- **Run bar**: a sunken, control-bordered panel holding a title, one sentence and the list of documents; a document is an open ring until it settles and a filled accent ring after.
+
+### States
+
+- **Hover** lays the hover wash on a row or a ghost button and steps its text one step darker. The primary button deepens one step; the secondary button takes the sunken surface.
+- **Active** steps the text once more.
+- **Disabled** keeps a button at reduced opacity and takes no pointer. No state of this product disables a start: while a run is in progress the sheet previews locally, offers no start and reads 「等当前分析完成后再开始。」, and 「导入」 stays available because reading continues.
+- **Focus** is a two-layer ring shown for keyboard focus only: a gap in the surface color, then an accent ring two pixels wide set two pixels outside the control. A pointer click shows no ring. The ring stays whole on a rail row, a list row and the sheet's edge row.
+- **Invalid** marks the field, shows 「请先填写名称。」 in secondary ink under it and moves focus to the field. The sentence is not red and no other color is introduced.
+- **Unknown destination.** Before the first send, an empty destination reads 「还不知道分析会发送到哪里：本机的 omp 没有给出可用的模型去向。没有发送任何内容。」 Later, a failed destination check says only that this request did not go out. Both offer 关闭 only.
+- **Uncertain delivery.** Name the document and say it is not counted or shown. Say 「已经发出」 only after a confirmed write without a usable answer. If the write is unknown, including after reopening, make no claim about delivery.
+
+## Interaction
+
+- **Keyboard.** Tab and Shift+Tab follow reading order. A Mind row and an item row are each one stop and press with Space or Return. The three segments share one stop: arrow keys, Home and End move and select. Escape closes the sheet and nothing else; a passage closes by its row.
+- **Focus return.** After a Mind is created, and whenever the sheet closes, focus lands on 「导入」. Opening or closing a passage keeps focus on its row.
+- **Motion.** The only motion is the chevron's 120ms turn (ease) when a passage opens. Under reduced motion there is none, and the sheet opens without animation. Nothing loops or calls for attention.
+- **Announcements.** The run bar's sentence is announced politely when it changes. The x/y count changes silently.
+- **Active selection.** An open preview keeps its documents and note when a previous batch stops. Its confirmation covers only the visible selection. Continuing an interrupted run requires fresh consent for its original documents.
+- **Inline evidence.** An item expands in place under its row, on the sunken surface. Each passage is a card with its source path and the exact sentence from the Markdown, selectable as text.
+- **Judgment.** A judgment appears once, with a two-pixel accent edge running down its row and its expanded body, and its status line reads 「依据 N 处」 instead of 「等 N 处」. When it revises an earlier one, 「此前的判断 · <date>」 is a line under the evidence that opens the earlier judgment and its evidence. History is never overwritten.
+- **Narrow windows.** At `sm` the rail is a top row and every Mind stays reachable by keyboard. At `xs` definition rows and file rows stack. Every state stays readable and operable at each size.
+
+## Voice and labels
+
+Labels are the product's exact Chinese; they are quoted, never translated or reworded.
+
+- A status line names the state and, when it helps, the reason in one everyday clause. No identifier, score, receipt, cursor, error code or stack trace appears on the reading path.
+- Uncertain, nothing to infer and stopped each have their own sentence and never share one.
+- A family can be validly empty. Its sentence is a result, not an error.
+- A name, tag, description or alias describes the entity. It is never an access grant, an asserted fact or a role filter.
+
+## Layout & Interaction Discipline
+
+The default rules apply, with one override. These are this application's own statements of them:
+
+- One surface level per block. The definition panel, the run bar and an expanded item each sit directly on the content column. An evidence card is the only nested surface, and it holds text only.
+- No taglines, subtitles or copy that explains the interface. The consent sentence and the status sentences are content.
+- Override: reveal secondary actions by intent (the default) → secondary actions are always visible → the product hides nothing and has no hover-only control, at any width.
+- The contract fixes the heights of the buttons. A button's height is a size, not a spacing value, so it stands outside the base-multiple rule; every other element's height comes from its content and padding.
+- No icons besides the chevron and the two document markers. No decorative chrome, no second rail, no metrics, no model picker and no settings.
+- The rendered window is the acceptance standard, not the values in the code.
+
+## Do's and Don'ts
+
+- Use `gray-1000` for a sentence, `gray-900` for a status line or a passage, and `gray-800` for a label or a source path.
+- Keep green for the five primary actions, the current judgment, the two tags, the completed marker and the focus ring.
+- Keep a dismissal or a reading action quiet: ghost, secondary or accent text, never a green fill.
+- Show the focus ring for keyboard focus on every control.
+- Take every size, color and radius from the frontmatter; never set one by hand.
+- Write copy for any cognitive entity, human or not.
+- Don't signal state with color alone.
+- Don't add a second theme, a panel, a feature or a control the confirmed workflow does not have.
+- Don't put an identifier, a score, a receipt or an error code on the reading path.

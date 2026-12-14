@@ -255,6 +255,12 @@ jobs:
         run: node --test tooling/ci/docs-only.test.mjs
       - name: Test the affected-package selector
         run: node --test tooling/ci/affected.test.mjs
+      - name: Test the consumer oracle freshness
+        run: node --test tooling/ci/viewer-oracle.test.mjs
+      - name: Test the Viewer import boundary
+        run: node --test tooling/ci/viewer-imports.test.mjs
+      - name: Check the Viewer import boundary
+        run: node tooling/ci/viewer-imports.mjs apps/mind-viewer
       - name: Test the test supervisor
         run: bash tooling/ci/test-supervisor.test.sh
       - name: Upload supervisor fixture diagnostics

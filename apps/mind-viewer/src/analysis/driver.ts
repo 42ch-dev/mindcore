@@ -99,6 +99,8 @@ export interface DriveOptions {
   plan: DrivePlan;
   /** Asked once before the import and the first prompt; `false` is 关闭. */
   approve: (request: ConsentRequest) => boolean | Promise<boolean>;
+  /** Observe a pending step without changing the driver's write or retry decisions. */
+  onStep?: (status?: IngestStatusView | null) => Promise<void>;
   /** The longest one role call may take; the host's own default otherwise. */
   deadlineMs?: number;
 }
@@ -118,7 +120,7 @@ export type RunOutcome =
   /** The destination, definition or batch changed: ask again before sending. */
   | { kind: "needs_consent"; reason: string; status: IngestStatusView | null }
   /** 分析中断: settled documents stay, 继续分析 asks only for the rest. */
-  | { kind: "interrupted"; reason: string; status: IngestStatusView };
+  | { kind: "interrupted"; reason: string; status: IngestStatusView; written: boolean; timedOut: boolean };
 
 /**
  * Drives one run from the agreed documents to its terminal state.
@@ -301,6 +303,14 @@ async function advance(
       throw new Error("a needs step carries no request");
     }
 
+    if (options.onStep) {
+      try {
+        await options.onStep(current.status);
+      } catch {
+        // A detached window or a failed progress read must not abort or replay this call.
+      }
+    }
+
     // The definition must still be the one the consent named.
     const profile = await mind.profile();
     if (profile === null || profile.profileDigest !== binding.profileDigest) {
@@ -337,6 +347,8 @@ async function advance(
       // Stopping here is what keeps 继续分析 the only retry.
       return {
         kind: "interrupted",
+        written: answered.written === true,
+        timedOut: answered.timedOut === true,
         reason: answered.reply.detail ?? "the role call failed",
         status: await mind.ingestStatus(runId),
       };

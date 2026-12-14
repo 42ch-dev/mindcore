@@ -1,0 +1,643 @@
+import { expect, open, test, type App } from "nsh/test";
+import type { DocumentProgress, IngestRunSummary, ProductionStateView } from "mindcore";
+import { ANALYZED_SENTENCE, UNKNOWN_DESTINATION } from "./consent";
+import { createSession, readMinds } from "./minds";
+import { DESTINATION, scriptedHost } from "../analysis/scripted.fixture";
+import { windowFlow } from "./windowFlow";
+import { A, B } from "./station.fixture";
+
+const NAME = "白湖科考站";
+const MEMORY = "华山松结实良好。";
+const KNOWLEDGE = "补给船 11 月 28 日到站。";
+
+function database() {
+  return `.nsh/mind-viewer-test-${Date.now()}-${crypto.randomUUID()}`;
+}
+
+async function launch(authorityRoot: string, scenario = "completed") {
+  return open("./test-app.tsx", { platform: "macos", width: 860, height: 760, storage: { authorityRoot, scenario } });
+}
+
+async function create(app: App, name: string) {
+  await app.waitFor("id:create-submit");
+  await app.type("label:名称", name);
+  await app.press("id:create-submit");
+  await app.waitFor("id:family-empty");
+  await app.press("id:definition-toggle");
+}
+
+async function select(app: App, source = "folder") {
+  await app.press("id:open-import");
+  await app.waitFor(`id:pick-${source}`);
+  await app.press(`id:pick-${source}`);
+  await app.waitFor("id:consent-sentence");
+}
+
+function disclosure(app: App, count: number, note: "fresh" | "resume" | null, host = "first.invalid") {
+  const sentences = app.texts().filter((text) => text.includes("同意后，这"));
+  expect(sentences.length).toBe(1);
+  const sentence = sentences[0];
+  expect(sentence).toContain(`这 ${count} 份文档、「${NAME}」的定义`);
+  expect(sentence).toContain("相关的过往事实、判断及其证据（如有）");
+  expect(sentence).toContain(`${host} 上的 loopback / synthetic-model`);
+  if (note) expect(sentence).toContain(note === "fresh" ? "本批备注" : "本批原有备注（如有）");
+  else expect(sentence).not.toContain("备注");
+  expect(sentence).not.toContain("联合巡查");
+  expect(app.texts().join(" ")).not.toContain("private-path");
+  expect(app.texts().join(" ")).not.toContain("token=");
+}
+
+interface Station {
+  production: ProductionStateView;
+  runs: IngestRunSummary[];
+  documents: DocumentProgress[];
+  settled: number;
+  sent: { head: string; note: string | null }[];
+  commands: string[];
+}
+
+async function readStation(app: App): Promise<Station> {
+  const key = crypto.randomUUID();
+  await app.host.send("read-station", key);
+  await app.waitUntil(() => !!app.storage()[key]);
+  return JSON.parse(app.storage()[key]);
+}
+
+async function startInterrupted(root: string, scenario: string) {
+  const app = await launch(root, scenario);
+  await create(app, NAME);
+  await select(app);
+  await app.press("id:consent-confirm");
+  await app.waitFor(scenario === "final-refusal" ? "id:run-retry" : "id:run-continue");
+  await app.waitFor(`text:${MEMORY}`);
+  return app;
+}
+
+async function resume(app: App) {
+  await app.press("id:run-continue");
+  await app.waitFor("id:resume-confirm");
+  disclosure(app, 2, "resume");
+  await app.press("id:resume-confirm");
+}
+
+async function assertContinued(app: App, runId: string) {
+  await app.waitFor("text:分析完成：2 份文档，新增 3 条。");
+  await app.waitFor(`text:${MEMORY}`);
+  expect(app.count(`text:${MEMORY}`)).toBe(1);
+  const after = await readStation(app);
+  expect(after.runs.map((run) => run.runId)).toEqual([runId]);
+  expect(after.runs[0].settledDocuments).toBe(2);
+}
+
+test("a failed final read keeps the interrupted run recoverable after a read-only retry or switching Minds", async () => {
+  for (const action of ["retry", "switch"]) {
+    const root = database();
+    const app = await startInterrupted(root, "final-refusal");
+    try {
+      expect(app.shows("id:run-close")).toBe(false);
+      expect(app.shows("id:analysis-notice")).toBe(false);
+      const before = await readStation(app);
+      await select(app);
+      expect(app.shows("id:consent-confirm")).toBe(false);
+      await app.press("id:sheet-close");
+      if (action === "retry") {
+        await app.press("id:run-retry");
+      } else {
+        await app.press("id:new-mind");
+        await create(app, "程野");
+        await app.press(`text:${NAME}`);
+      }
+      await app.waitFor("id:run-continue");
+      await app.waitFor(`text:${MEMORY}`);
+      const afterRetry = await readStation(app);
+      expect(afterRetry.runs).toEqual(before.runs);
+      await resume(app);
+      await assertContinued(app, before.runs[0].runId);
+    } finally {
+      app.dispose();
+    }
+  }
+}, 60_000);
+
+test("a refused first progress read retries only the read; host startup failure offers continuation, not re-import", async () => {
+  const root = database();
+  const initial = await startInterrupted(root, "interrupt");
+  const before = await readStation(initial);
+  initial.dispose();
+  const refused = await launch(root, "load-refusal");
+  try {
+    await refused.waitFor("id:run-retry");
+    await select(refused);
+    expect(refused.shows("id:consent-confirm")).toBe(false);
+    await refused.press("id:sheet-close");
+    await refused.press("id:run-retry");
+    await refused.waitFor("id:run-continue");
+    await refused.waitFor(`text:${MEMORY}`);
+    expect((await readStation(refused)).runs).toEqual(before.runs);
+  } finally {
+    refused.dispose();
+  }
+  const app = await launch(root, "start-refusal");
+  try {
+    await app.waitFor("id:run-continue");
+    await resume(app);
+    await app.waitFor("text:分析在 1/2 份文档后中断（请求失败）");
+    expect(app.shows("id:analysis-notice")).toBe(false);
+    expect(app.shows("id:run-continue")).toBe(true);
+    await resume(app);
+    await assertContinued(app, before.runs[0].runId);
+  } finally {
+    app.dispose();
+  }
+}, 60_000);
+
+test("a fresh drive throwing after admission keeps continuation; confirmation hides the stale action before a delayed start", async () => {
+  const root = database();
+  const initial = await startInterrupted(root, "close-refusal");
+  const before = await readStation(initial);
+  try {
+    expect(initial.shows("id:analysis-notice")).toBe(false);
+    expect(initial.shows("id:run-continue")).toBe(true);
+  } finally {
+    initial.dispose();
+  }
+  const app = await launch(root, "delayed");
+  try {
+    await app.waitFor("id:run-continue");
+    await app.waitFor(`text:${MEMORY}`);
+    await resume(app);
+    await app.waitFor("text:分析中");
+    expect(app.shows("id:run-continue")).toBe(false);
+    expect(app.shows("id:run-bar")).toBe(false);
+    expect(app.shows(`text:${MEMORY}`)).toBe(true);
+    await select(app, "zip");
+    expect(app.shows("id:consent-confirm")).toBe(false);
+    await app.press("id:sheet-close");
+    await app.host.send("release-start", true);
+    await assertContinued(app, before.runs[0].runId);
+  } finally {
+    app.dispose();
+  }
+}, 60_000);
+
+test("a new batch hides the prior completed bar before the first step and keeps settled evidence readable", async () => {
+  const root = database();
+  const app = await launch(root, "delayed-fresh");
+  try {
+    await create(app, NAME);
+    await select(app);
+    await app.press("id:consent-confirm");
+    await app.waitFor("id:run-close");
+    await app.waitFor(`text:${MEMORY}`);
+    await select(app, "zip");
+    await app.press("id:consent-confirm");
+    await app.waitFor("id:run-judge");
+    await app.press("id:family-knowledge");
+    await app.waitFor(`text:${KNOWLEDGE}`);
+    await select(app);
+    await app.press("id:consent-confirm");
+    await app.waitFor("text:分析中");
+    expect(app.shows("id:run-judge")).toBe(false);
+    expect(app.shows("id:run-bar")).toBe(false);
+    await app.press("id:item-0");
+    await app.waitFor(`text:${B.path}`);
+    const before = await readStation(app);
+    await select(app);
+    expect(app.shows("id:consent-confirm")).toBe(false);
+    await app.press("id:sheet-close");
+    await app.host.send("release-start", true);
+    await app.waitFor("text:未能开始分析，请重新导入材料。");
+    await app.press("id:notice-close");
+    expect(app.shows("id:run-judge")).toBe(false);
+    expect(app.shows("id:run-bar")).toBe(false);
+    expect((await readStation(app)).runs).toEqual(before.runs);
+    await select(app);
+    await app.waitFor("id:consent-confirm");
+    await app.press("id:sheet-close");
+  } finally {
+    app.dispose();
+  }
+}, 60_000);
+
+for (const scenario of ["overlap-failure", "overlap-change"]) {
+  test(`the still-open second preview owns its note and only its source is admitted after ${scenario}`, async () => {
+    const app = await launch(database(), scenario);
+    try {
+      await create(app, NAME);
+      await select(app);
+      await app.type("id:batch-note", "前一批");
+      disclosure(app, 1, "fresh");
+      await app.press("id:consent-confirm");
+      await app.waitFor("text:分析中");
+      await select(app, "zip");
+      expect(app.texts()).toContain(B.path);
+      expect(app.shows("id:consent-confirm")).toBe(false);
+      await app.type("id:batch-note", "后一批");
+      await app.host.send("release-start", true);
+      await app.waitFor("id:consent-confirm");
+      await app.waitFor(scenario === "overlap-change" ? "text:上一批的分析去向已变更，未继续分析。" :
+        "text:上一批未能开始分析。");
+      expect(app.texts()).toContain(B.path);
+      expect(app.texts()).not.toContain(A.path);
+      expect(app.value("id:batch-note")).toBe("后一批");
+      disclosure(app, 1, "fresh");
+      const before = await readStation(app);
+      expect(before.runs).toEqual([]);
+      expect(before.sent).toEqual([]);
+      await app.press("id:consent-confirm");
+      await app.waitFor("id:run-close");
+      expect(app.shows("id:analysis-notice")).toBe(false);
+      expect(app.shows("id:renew-confirm")).toBe(false);
+      const after = await readStation(app);
+      expect(after.runs.length).toBe(1);
+      expect(after.production.documentCount).toBe(1);
+      expect(after.documents.map((item) => item.path)).toEqual([B.path]);
+      expect(after.sent.map((frame) => frame.note)).toEqual(["后一批"]);
+      expect(after.sent[0].head).toContain("备忘");
+      expect(after.sent[0].head).not.toContain("观测记录");
+    } finally {
+      app.dispose();
+    }
+  }, 30_000);
+}
+
+for (const scenario of ["blocked-change", "blocked-unknown"]) {
+  test(`the second access stops before writing: ${scenario} keeps the first result and a scoped continuation`, async () => {
+    const root = database();
+    let app = await launch(root, scenario);
+    try {
+      await create(app, NAME);
+      await select(app);
+      disclosure(app, 2, null);
+      await app.press("id:consent-confirm");
+      if (scenario === "blocked-change") {
+        await app.waitFor("id:resume-confirm");
+        disclosure(app, 2, "resume", "second.invalid");
+      } else {
+        await app.waitFor("id:analysis-notice");
+        expect(app.shows("id:resume-confirm")).toBe(false);
+        expect(app.shows("id:renew-confirm")).toBe(false);
+      }
+      expect(app.texts().some((text) => text.includes("这次请求没有发出"))).toBe(true);
+      expect(app.texts().join(" ")).not.toContain("没有发送任何内容");
+      const before = await readStation(app);
+      expect(before.sent.length).toBe(1);
+      expect(before.sent[0].head).toContain("观测记录");
+      expect(before.documents.map(({ state }) => state)).toEqual(["nothing_to_infer", "uncertain"]);
+      // An access-only answer contributes no settled document to ingestStatus.
+      expect(before.settled).toBe(0);
+      await app.press("id:notice-close");
+      await app.waitFor("id:run-continue");
+      expect(app.texts()).toContain("分析在 0/2 份文档后中断（请求失败）");
+      expect(app.texts()).toContain(`「${B.path}」的这次请求没有发出。这份文档没有计入，也没有显示。`);
+      expect(app.texts().join(" ")).not.toContain("已经发出");
+      expect((await readStation(app)).sent).toEqual(before.sent);
+      if (scenario === "blocked-unknown") {
+        app.dispose();
+        app = await launch(root, scenario);
+        await app.waitFor("id:run-continue");
+        expect(app.texts()).toContain(`「${B.path}」的结果还不确定。它没有计入，也没有显示。`);
+        expect(app.texts().join(" ")).not.toContain("已经发出");
+        expect(app.texts().join(" ")).not.toContain("没有发出");
+        const after = await readStation(app);
+        expect(after.runs).toEqual(before.runs);
+        expect(after.sent).toEqual([]);
+        return;
+      }
+      await app.press("id:run-continue");
+      await app.waitFor("id:resume-confirm");
+      expect((await readStation(app)).sent).toEqual(before.sent);
+      await app.press("id:resume-confirm");
+      await app.waitFor("id:run-close");
+      const after = await readStation(app);
+      expect(after.runs.map((run) => run.runId)).toEqual([before.runs[0].runId]);
+      expect(after.runs[0].state).toBe("completed");
+      expect(after.documents.map(({ state }) => state)).toEqual(["nothing_to_infer", "nothing_to_infer"]);
+      expect(after.settled).toBe(0);
+      expect(after.sent.length).toBe(2);
+      expect(after.sent[1].head).toContain("备忘");
+    } finally {
+      app.dispose();
+    }
+  }, 30_000);
+}
+
+test("the mounted window closes without writing, settles once, rejects duplicate input and opens the revised judgment", async () => {
+  const root = database();
+  const app = await launch(root);
+  try {
+    await create(app, NAME);
+    await select(app);
+    disclosure(app, 1, null);
+    await app.press("id:sheet-close");
+    await app.waitFor("id:sheet-close", { state: "gone" });
+    expect((await readStation(app)).production.documentCount).toBe(0);
+    await app.keyboard.press("enter");
+    await app.waitFor("id:pick-folder");
+    await app.press("id:pick-folder");
+    await app.waitFor("id:consent-confirm");
+    await app.type("id:batch-note", "十月");
+    disclosure(app, 1, "fresh");
+    await app.press("id:consent-confirm");
+    await app.waitFor("text:分析完成：1 份文档，新增 2 条。");
+    await app.waitFor(`text:${MEMORY}`);
+    await app.press("id:item-0");
+    await app.waitFor(`text:${A.path}`);
+    await app.press("id:run-close");
+    await select(app);
+    expect(app.texts()).toContain(ANALYZED_SENTENCE);
+    expect(app.shows("id:consent-confirm")).toBe(false);
+    await app.press("id:sheet-close");
+    await app.waitFor("id:run-close");
+    expect(app.texts()).toContain("这批材料已经分析过：没有新的证据，没有新增或修改任何条目。");
+    await app.press("id:run-close");
+    await select(app);
+    await app.press("id:sheet-reselect");
+    await app.press("id:pick-zip");
+    await app.waitFor("id:consent-confirm");
+    await app.press("id:consent-confirm");
+    await app.waitFor("text:分析完成：1 份文档，新增 1 条，更新 1 个判断。");
+    await app.press("id:run-judge");
+    await app.waitFor("text:北坡幼苗需要防鼠网。");
+    expect(app.texts()).toContain("更新");
+    await app.press("id:family-memory");
+    await app.waitFor("id:family-empty");
+    await app.press("id:scope-all");
+    await app.waitFor(`text:${MEMORY}`);
+    await app.press("id:family-knowledge");
+    await app.waitFor(`text:${KNOWLEDGE}`);
+    expect((await readStation(app)).runs.length).toBe(2);
+    await app.press("id:new-mind");
+    await create(app, "程野");
+    expect(app.texts()).not.toContain(KNOWLEDGE);
+    await app.press(`text:${NAME}`);
+    await app.waitFor("id:scope-all");
+    await app.press("id:scope-all");
+    await app.waitFor(`text:${MEMORY}`);
+    await app.setViewport(360, 680);
+    expect(app.layout("id:open-import")?.clipped).toBe(false);
+  } finally {
+    app.dispose();
+  }
+}, 60_000);
+
+for (const scenario of ["state-error", "state-timeout", "write-error"]) {
+  test(`the second prompt cannot prove delivery after ${scenario}; only explicit continuation retries it`, async () => {
+    const app = await launch(database(), scenario);
+    try {
+      await create(app, NAME);
+      await select(app);
+      disclosure(app, 2, null);
+      await app.press("id:consent-confirm");
+      await app.waitFor("id:run-continue");
+      await app.waitFor(`text:${MEMORY}`);
+      const before = await readStation(app);
+      expect(before.commands).toContain("get_state");
+      expect(before.commands.includes("prompt")).toBe(scenario === "write-error");
+      expect(before.sent.length).toBe(1);
+      expect(before.sent[0].head).toContain("观测记录");
+      expect(before.settled).toBe(1);
+      expect(before.documents.map(({ state }) => state)).toEqual(["settled", "uncertain"]);
+      expect(app.texts()).toContain(`「${B.path}」的结果还不确定。它没有计入，也没有显示。`);
+      const text = app.texts().join(" ");
+      expect(text).not.toContain("已经发出");
+      expect(text).not.toContain("private-write-error");
+      expect(text).not.toContain("get_state");
+      expect(text).not.toContain("timed out");
+      await app.press("id:run-continue");
+      await app.waitFor("id:resume-confirm");
+      disclosure(app, 2, "resume");
+      expect((await readStation(app)).sent).toEqual(before.sent);
+      await app.press("id:resume-confirm");
+      await assertContinued(app, before.runs[0].runId);
+      const after = await readStation(app);
+      expect(after.sent.length).toBe(2);
+      expect(after.sent[1].head).toContain("备忘");
+    } finally {
+      app.dispose();
+    }
+  }, 30_000);
+}
+
+test("a second document with no confirmed answer remains uncertain; reopening resumes the same pins after explicit consent", async () => {
+  const root = database();
+  const app = await launch(root, "interrupt");
+  let before: Station;
+  try {
+    await create(app, NAME);
+    await select(app);
+    await app.type("id:batch-note", "联合巡查");
+    disclosure(app, 2, "fresh");
+    await app.press("id:consent-confirm");
+    await app.waitFor("id:run-continue");
+    await app.waitFor(`text:${MEMORY}`);
+    expect(app.texts()).toContain(`「${B.path}」的结果还不确定：已经发出，但没有收到可以确认的回答。它没有计入，也没有显示。`);
+    await app.press("id:family-knowledge");
+    await app.waitFor(`text:${MEMORY}`, { state: "gone" });
+    expect(app.texts()).not.toContain(KNOWLEDGE);
+    expect(app.shows("id:family-empty")).toBe(false);
+    before = await readStation(app);
+    expect(before.commands).toContain("prompt");
+    expect(before.sent.length).toBe(2);
+    expect(before.sent[1].head).toContain("备忘");
+  } finally {
+    app.dispose();
+  }
+  expect(before.runs[0].settledDocuments).toBe(1);
+  const reopened = await launch(root);
+  try {
+    await reopened.waitFor("text:分析在 1/2 份文档后中断（应用被关闭）");
+    await reopened.press("id:run-continue");
+    await reopened.waitFor("id:resume-confirm");
+    disclosure(reopened, 2, "resume");
+    await reopened.press("id:notice-close");
+    expect(reopened.shows("id:run-continue")).toBe(true);
+    await reopened.press("id:run-continue");
+    await reopened.waitFor("id:resume-confirm");
+    await reopened.press("id:resume-confirm");
+    await reopened.waitFor("text:分析完成：2 份文档，新增 3 条。");
+    await reopened.press("id:family-knowledge");
+    await reopened.waitFor(`text:${KNOWLEDGE}`);
+    await reopened.press("id:family-memory");
+    await reopened.waitFor(`text:${MEMORY}`);
+    expect(reopened.count(`text:${MEMORY}`)).toBe(1);
+    const after = await readStation(reopened);
+    expect(after.runs.map((run) => run.runId)).toEqual([before.runs[0].runId]);
+    expect(after.runs[0].settledDocuments).toBe(2);
+  } finally {
+    reopened.dispose();
+  }
+}, 60_000);
+
+test("a pending role shares its owner, blocks another start and cannot overwrite a different Mind", async () => {
+  const session = createSession(database());
+  const [station, group] = await session(async (client) => {
+    for (const name of [NAME, "程野"]) {
+      const info = await client.createMind({ displayName: name });
+      await client.saveProfile(info.id, { name, tags: [], aliases: [], description: null });
+    }
+    return readMinds(client);
+  });
+  if (!station.definition || !group.definition) throw new Error("Expected two definitions");
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const worker = scriptedHost({ prepared: () => DESTINATION, answer: () => new Error("no answer") });
+  const updates: string[] = [];
+  const flow = windowFlow(session, {
+    async discover() { return DESTINATION; },
+    async pick(_source, identify) {
+      const [identity] = await identify({ documents: [A] });
+      return {
+        truncated: false, excluded: [],
+        documents: [{ ...identity, path: A.path, text: A.bytes, bytes: new TextEncoder().encode(A.bytes).length,
+          eligible: true, aliases: [] }],
+      };
+    },
+    async start() {
+      return {
+        prepare: () => worker.prepare(),
+        async prompt(frame) {
+          started.resolve();
+          await release.promise;
+          return worker.prompt(frame);
+        },
+        close: () => worker.close(),
+      };
+    },
+  }, (info) => updates.push(info.id));
+  flow.select({ ...station, definition: station.definition });
+  flow.openImport();
+  const preview = await flow.pickSource("folder");
+  const destination = flow.destination();
+  if (!preview || !destination) throw new Error("No station batch");
+  const batch = { documents: preview.documents, destination, note: "十月" };
+  const driving = flow.confirm(batch);
+  await started.promise;
+  try {
+    expect(flow.page()?.bar?.title).toBe("正在分析 · 0/1 份文档");
+    flow.openImport();
+    expect(flow.blocked()).toBe(true);
+    await flow.confirm(batch);
+    expect((await session(readMinds)).length).toBe(2);
+    flow.select({ ...group, definition: group.definition });
+    expect(flow.importing()).toBe(false);
+    expect(flow.blocked()).toBe(false);
+  } finally {
+    release.resolve();
+    await driving;
+  }
+  expect(worker.frames.length).toBe(1);
+  expect(JSON.parse(worker.frames[0].payload).source_note).toBe("十月");
+  expect(worker.closed).toBe(true);
+  expect(updates).toEqual([station.id]);
+  expect(flow.page()?.id).toBe(group.id);
+  expect(flow.page()?.bar).toBeNull();
+}, 30_000);
+
+test("a path change on rediscovery asks once for the latest destination and narrow keyboard approval can decline", async () => {
+  for (const approve of [false, true]) {
+    const root = database();
+    const app = await launch(root, "discovery-drift");
+    try {
+      await create(app, NAME);
+      await app.setViewport(360, 680);
+      await select(app);
+      disclosure(app, 1, null);
+      await app.type("id:batch-note", "联合巡查");
+      disclosure(app, 1, "fresh");
+      await app.keyboard.press("tab");
+      await app.keyboard.press("tab");
+      expect(app.layout("id:consent-confirm")?.clipped).toBe(false);
+      expect(app.layout("id:consent-sentence")?.clipped).toBe(false);
+      await app.keyboard.press("enter");
+      await app.waitFor("id:renew-confirm");
+      disclosure(app, 1, "fresh", "second.invalid");
+      expect(app.layout("id:analysis-notice")?.clipped).toBe(false);
+      expect(app.layout("id:renew-confirm")?.clipped).toBe(false);
+      expect((await readStation(app)).production.documentCount).toBe(0);
+      if (approve) {
+        await app.keyboard.press("tab");
+        await app.keyboard.press("enter");
+        await app.waitFor(`text:${MEMORY}`);
+        expect((await readStation(app)).runs.length).toBe(1);
+      } else {
+        await app.keyboard.press("escape");
+        await app.waitFor("id:renew-confirm", { state: "gone" });
+        expect((await readStation(app)).runs).toEqual([]);
+      }
+    } finally {
+      app.dispose();
+    }
+  }
+}, 60_000);
+
+test("a changed destination on resume asks for the same pins, with no implicit replay before reapproval", async () => {
+  const root = database();
+  const interrupted = await startInterrupted(root, "interrupt");
+  const before = await readStation(interrupted);
+  interrupted.dispose();
+  const app = await launch(root, "discovery-drift");
+  try {
+    await app.waitFor("id:run-continue");
+    await app.setViewport(360, 680);
+    await resume(app);
+    await app.waitFor("id:resume-confirm");
+    disclosure(app, 2, "resume", "second.invalid");
+    expect(app.layout("id:analysis-notice")?.clipped).toBe(false);
+    expect(app.layout("id:resume-confirm")?.clipped).toBe(false);
+    expect((await readStation(app)).runs).toEqual(before.runs);
+    await app.press("id:resume-confirm");
+    await assertContinued(app, before.runs[0].runId);
+  } finally {
+    app.dispose();
+  }
+}, 30_000);
+
+test("a verified path-only change during worker preparation requires a new approval, not an unknown destination", async () => {
+  const root = database();
+  const app = await launch(root, "drift");
+  try {
+    await create(app, NAME);
+    await select(app);
+    await app.press("id:consent-confirm");
+    await app.waitFor("id:analysis-notice");
+    expect(app.texts()).not.toContain(UNKNOWN_DESTINATION);
+    await app.waitFor("id:renew-confirm");
+    disclosure(app, 1, null);
+    expect((await readStation(app)).production.documentCount).toBe(0);
+    await app.press("id:renew-confirm");
+    await app.waitFor(`text:${MEMORY}`);
+    expect((await readStation(app)).runs.length).toBe(1);
+  } finally {
+    app.dispose();
+  }
+}, 30_000);
+
+test("unknown destinations before and after approval remain close-only", async () => {
+  for (const scenario of ["unknown", "lost"]) {
+    const root = database();
+    const app = await launch(root, scenario);
+    try {
+      await create(app, NAME);
+      await select(app);
+      if (scenario === "unknown") {
+        expect(app.shows("id:consent-confirm")).toBe(false);
+        expect(app.shows("id:sheet-reselect")).toBe(false);
+        await app.waitFor(`text:${UNKNOWN_DESTINATION}`);
+        await app.press("id:sheet-close");
+      } else {
+        await app.press("id:consent-confirm");
+        await app.waitFor(`text:${UNKNOWN_DESTINATION}`);
+        expect(app.shows("id:renew-confirm")).toBe(false);
+        expect(app.shows("id:resume-confirm")).toBe(false);
+        await app.press("id:notice-close");
+      }
+      await app.waitFor("id:family-empty");
+      const station = await readStation(app);
+      expect(station.runs).toEqual([]);
+      expect(station.production.documentCount).toBe(0);
+    } finally {
+      app.dispose();
+    }
+  }
+}, 30_000);

@@ -1,0 +1,391 @@
+// The boundary checker is driven through the real script against throwaway app
+// trees, and once against the shipping application: an allowed module set
+// passes, a private Mindcore path, a second dependency, a MindCore Cargo edge
+// and a renamed lock module each fail, and a specifier inside a comment is not
+// an import.
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, relative } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import test from 'node:test';
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const SCRIPT = join(HERE, 'viewer-imports.mjs');
+const APPLICATION = join(HERE, '..', '..', 'apps', 'mind-viewer');
+
+const ALLOWED_MODULES = [
+  'import { mount, signal, View } from "nsh";',
+  'import type { ViewRef } from "nsh";',
+  'import { registry } from "nsh/base";',
+  'import { expect, open, test } from "nsh/test";',
+  'import zlib from "zlib";',
+  'import process from "process";',
+  'import { MindcoreClient } from "mindcore";',
+  'import type { FolderListing } from "folder-source";',
+  'import { later } from "./src/later";',
+];
+
+const MANIFEST = {
+  name: 'Mind Viewer',
+  id: 'sh.mindcore.mind-viewer',
+  version: '0.0.1',
+  build: 1,
+  entry: 'App.tsx',
+  dependencies: {
+    'mindcore-nshm': { path: '../../crates/mindcore-nshm', version: '^0.2.0-alpha.1' },
+    'mind-viewer-folder-source': { path: 'ext/folder-source', version: '^0.2.0-alpha.1' },
+  },
+};
+
+const LOCK = {
+  version: 2,
+  packages: [
+    {
+      name: 'mind-viewer-folder-source',
+      version: '0.2.0-alpha.1',
+      path: 'ext/folder-source',
+      module: 'folder-source',
+    },
+    {
+      name: 'mindcore-nshm',
+      version: '0.2.0-alpha.1',
+      path: '../../crates/mindcore-nshm',
+      module: 'mindcore',
+    },
+  ],
+};
+
+function write(path, body) {
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, body);
+}
+
+function packageHeader(name) {
+  return `[package]\nname = "${name}"\nversion = "0.2.0-alpha.1"\nedition = "2021"\n`;
+}
+
+// One throwaway repository with the shipping application's shape: the two
+// declared modules, their Cargo packages, the lock, an entry naming every
+// allowed module and one relative import.
+function app() {
+  const root = mkdtempSync(join(tmpdir(), 'viewer-imports-'));
+  const appDir = join(root, 'apps', 'mind-viewer');
+  for (const name of ['mindcore-nshm', 'mindcore-runtime']) {
+    write(join(root, 'crates', name, 'Cargo.toml'), packageHeader(name));
+    write(join(root, 'crates', name, 'src', 'lib.rs'), '');
+  }
+  write(join(appDir, 'ext', 'folder-source', 'src', 'lib.rs'), '');
+  write(join(appDir, 'nsh.json'), `${JSON.stringify(MANIFEST, null, 2)}\n`);
+  write(join(appDir, 'nsh.lock'), `${JSON.stringify(LOCK, null, 2)}\n`);
+  write(
+    join(appDir, 'ext', 'folder-source', 'Cargo.toml'),
+    packageHeader('mind-viewer-folder-source') + '[dependencies]\nnsh-core = "0.9"\nrustix = "1"\n',
+  );
+  write(join(appDir, 'App.tsx'), `${ALLOWED_MODULES.join('\n')}\n`);
+  write(join(appDir, 'src', 'later.ts'), 'export const later = 1;\n');
+  return { root, appDir, run: () => run(appDir) };
+}
+
+function run(appDir) {
+  return spawnSync(process.execPath, [SCRIPT, appDir], { encoding: 'utf8' });
+}
+
+function assertRefused(result, ...expected) {
+  assert.equal(result.status, 1, `expected a refusal; stdout: ${result.stdout} stderr: ${result.stderr}`);
+  for (const text of expected) {
+    assert.match(result.stderr, new RegExp(text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+  }
+}
+
+test('accepts the shipping application', () => {
+  const result = run(APPLICATION);
+  assert.equal(result.status, 0, `stdout: ${result.stdout} stderr: ${result.stderr}`);
+  assert.match(result.stdout, /boundary ok/);
+});
+
+test('accepts every allowed module and a relative import', () => {
+  const fixture = app();
+  try {
+    const result = fixture.run();
+    assert.equal(result.status, 0, `stdout: ${result.stdout} stderr: ${result.stderr}`);
+    assert.match(result.stdout, /boundary ok/);
+  } finally {
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('limits host built-ins to the consent, overlay and process probe files', () => {
+  const fixture = app();
+  try {
+    const src = join(fixture.appDir, 'src');
+    const overlay = 'import fs from "fs/promises";\nimport { join } from "path";\n';
+    write(join(src, 'analysis', 'consent.ts'), 'import { createHash } from "crypto";\n');
+    write(join(src, 'analysis', 'destination.ts'), overlay);
+    write(join(src, 'reasoning', 'process.ts'), overlay);
+    write(join(src, 'reasoning', 'process-boundary.test.ts'), 'import { dirname } from "path";\n');
+    const allowed = fixture.run();
+    assert.equal(allowed.status, 0, allowed.stderr);
+
+    const denied = [
+      ['intake/preview.ts', 'fs/promises'],
+      ['ui/reader.tsx', 'fs/promises'],
+      ['reasoning/process-boundary.test.ts', 'fs/promises'],
+      ['analysis/consent.ts', 'path'],
+      ['analysis/destination.ts', 'crypto'],
+      ['reasoning/process.ts', 'crypto'],
+      ['copy/src/analysis/consent.ts', 'crypto'],
+      ['copy/src/reasoning/process.ts', 'path'],
+    ];
+    for (const [file, specifier] of denied) {
+      write(join(src, file), `import "${specifier}";\n`);
+    }
+    assertRefused(fixture.run(), ...denied.map(([file, specifier]) =>
+      `::error::${relative(process.cwd(), join(src, file))}:1: "${specifier}" is restricted to`));
+  } finally {
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('checks compact imports and literal calls against the same importer policy', () => {
+  const fixture = app();
+  try {
+    const src = join(fixture.appDir, 'src');
+    write(join(src, 'analysis', 'destination.ts'), [
+      'import"fs/promises";',
+      "import'path';",
+      'const overlay = import(/* host */ `fs/promises`);',
+      'const paths = require((`path`));',
+    ].join('\n'));
+    const file = join(src, 'intake', 'preview.ts');
+    write(file, 'import"mindcore";\nconst picker = import(`folder-source`);\n');
+    const allowed = fixture.run();
+    assert.equal(allowed.status, 0, allowed.stderr);
+
+    write(file, [
+      'import"fs/promises";',
+      "import'crypto';",
+      'const paths = import(`path`);',
+      'const fs = require(/* comment */ `fs/promises`);',
+      'const hidden = import((`mindcore/private`));',
+      'const local = import(("node:path"));',
+      'export * from"other-package";',
+      'const message = `result: ${import("mindcore/internal")}`;',
+    ].join('\n'));
+    const location = relative(process.cwd(), file);
+    assertRefused(fixture.run(),
+      `${location}:1: "fs/promises" is restricted to`,
+      `${location}:2: "crypto" is restricted to`,
+      `${location}:3: "path" is restricted to`,
+      `${location}:4: "fs/promises" is restricted to`,
+      `${location}:5: "mindcore/private" is not an allowed module`,
+      `${location}:6: "node:path" is not an allowed module`,
+      `${location}:7: "other-package" is not an allowed module`,
+      `${location}:8: "mindcore/internal" is not an allowed module`);
+  } finally {
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('quote characters in regexps do not hide later imports or turn division into a regexp', () => {
+  const fixture = app();
+  try {
+    const file = join(fixture.appDir, 'src', 'intake', 'preview.ts');
+    const apostrophe = "const apostrophe = /'/g;";
+    write(file, [
+      apostrophe,
+      'const example = /import"crypto"/;',
+      'const slash = () => /[/\\]"\']/g;',
+      'const ratio = total / count / 2;',
+      'const escaped = /a\\/"b/g;',
+      'import"mindcore";',
+      'const picker = import(`folder-source`);',
+    ].join('\n'));
+    const allowed = fixture.run();
+    assert.equal(allowed.status, 0, allowed.stderr);
+
+    write(file, [
+      apostrophe,
+      'const paths = import(`path`);',
+      'import"fs/promises";',
+      'const plain = import("path");',
+      'const quote = /* matcher */ /"/; import("crypto");',
+      'const slash = () => /[/\\]"\']/g; import(`mindcore/private`);',
+      'const ratio = total / (await import("fs/promises")).size / 2;',
+      'const value = stats.return / (await import("path")).size / 2;',
+    ].join('\n'));
+    const location = relative(process.cwd(), file);
+    assertRefused(fixture.run(),
+      `${location}:2: "path" is restricted to`,
+      `${location}:3: "fs/promises" is restricted to`,
+      `${location}:4: "path" is restricted to`,
+      `${location}:5: "crypto" is restricted to`,
+      `${location}:6: "mindcore/private" is not an allowed module`,
+      `${location}:7: "fs/promises" is restricted to`,
+      `${location}:8: "path" is restricted to`);
+  } finally {
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('host files cannot import Node aliases, other packages or private Mind modules', () => {
+  const fixture = app();
+  try {
+    const denied = ['node:crypto', 'node:fs/promises', 'node:path', 'fs', 'fs-extra', 'mindcore/private'];
+    write(join(fixture.appDir, 'src', 'reasoning', 'process.ts'),
+      denied.map((name) => `import "${name}";`).join('\n'));
+    assertRefused(fixture.run(), ...denied.map((name) => `"${name}" is not an allowed module`));
+  } finally {
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('refuses a private Mindcore path hidden in a source file', () => {
+  const fixture = app();
+  try {
+    write(
+      join(fixture.appDir, 'src', 'state', 'store.ts'),
+      'import { openStore } from "mindcore/dist/store";\nexport const store = openStore;\n',
+    );
+    assertRefused(fixture.run(), 'mindcore/dist/store', `${join('src', 'state', 'store.ts')}:1`);
+  } finally {
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('refuses a relative import that reaches the MindCore crates', () => {
+  const fixture = app();
+  try {
+    write(
+      join(fixture.appDir, 'src', 'escape.ts'),
+      'import { open } from "../../../crates/mindcore-nshm/src/lib";\nexport const reach = open;\n',
+    );
+    assertRefused(fixture.run(), '../../../crates/mindcore-nshm/src/lib', 'leaves the application');
+  } finally {
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('refuses a second dependency in the manifest', () => {
+  const fixture = app();
+  try {
+    const manifest = structuredClone(MANIFEST);
+    manifest.dependencies['mindcore-runtime'] = {
+      path: '../../crates/mindcore-runtime',
+      version: '^0.2.0-alpha.1',
+    };
+    write(join(fixture.appDir, 'nsh.json'), `${JSON.stringify(manifest, null, 2)}\n`);
+    assertRefused(fixture.run(), 'nsh.json', 'mindcore-runtime');
+  } finally {
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('refuses a MindCore edge in the application crate', () => {
+  const fixture = app();
+  try {
+    write(
+      join(fixture.appDir, 'ext', 'folder-source', 'Cargo.toml'),
+      packageHeader('mind-viewer-folder-source') + '[dependencies]\nnsh-core = "0.9"\nmindcore-runtime = "0.2"\n',
+    );
+    assertRefused(fixture.run(), 'Cargo.toml', 'mindcore-runtime is a MindCore dependency');
+  } finally {
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('checks the package behind Cargo aliases, including target and build dependencies', () => {
+  const fixture = app();
+  try {
+    const path = join(fixture.appDir, 'ext', 'folder-source', 'Cargo.toml');
+    const header = packageHeader('mind-viewer-folder-source');
+    write(path, `${header}[dependencies]
+nsh-core = "0.9"
+files = { package = "serde", version = "1" }
+[dev-dependencies.tmp]
+package = "tempfile"
+version = "3"
+[target.'cfg(unix)']
+dependencies.worker = { package = "tokio", version = "1" }
+[target.'cfg(unix)'.dependencies.mindcore-files]
+package = "rustix"
+version = "1"
+`);
+    const result = fixture.run();
+    assert.equal(result.status, 0, result.stderr);
+
+    for (const declaration of [
+      '[dependencies.alias]\npackage = "mindcore-runtime"\nversion = "*"',
+      '[dependencies]\nstorage = { package = "mindcore-runtime", version = "*" }',
+      '[build-dependencies]\nstorage = { version = "*", package = "mindcore-runtime" }',
+      `[target.'cfg(unix)'.build-dependencies.binding]\npackage = 'mindcore-runtime'\nversion = "*"`,
+      `[target.'cfg(unix)'.dependencies]\nmindcore-runtime = "*"`,
+      `[target.'cfg(unix)']\ndependencies.mindcore-runtime = { path = "../../../../crates/mindcore-runtime" }`,
+      `[target.'cfg(unix)']\ndependencies.storage = { package = "mindcore-runtime", path = "../../../../crates/mindcore-runtime" }`,
+      `[target.'cfg(unix)'.dev-dependencies.mindcore-runtime]\nversion = "*"`,
+    ]) {
+      write(path, `${header}${declaration}\n`);
+      assertRefused(fixture.run(), 'Cargo.toml', 'mindcore-runtime is a MindCore dependency');
+    }
+  } finally {
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('fails closed when Cargo is unavailable', () => {
+  const fixture = app();
+  try {
+    const result = spawnSync(process.execPath, [SCRIPT, fixture.appDir], {
+      encoding: 'utf8',
+      env: { ...process.env, PATH: fixture.root },
+    });
+    assertRefused(result, 'cargo metadata failed', 'ENOENT');
+  } finally {
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('refuses private side-effect imports, dynamic imports and re-exports', () => {
+  const fixture = app();
+  try {
+    write(join(fixture.appDir, 'src', 'private.ts'), `import "mindcore/init";
+const store = import("mindcore/store");
+export * from "mindcore/internal";
+`);
+    assertRefused(fixture.run(), 'mindcore/init', 'mindcore/store', 'mindcore/internal');
+  } finally {
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('refuses a lock entry that renames the single Mind module', () => {
+  const fixture = app();
+  try {
+    const lock = structuredClone(LOCK);
+    lock.packages.find((entry) => entry.name === 'mindcore-nshm').module = 'mindcore-private';
+    write(join(fixture.appDir, 'nsh.lock'), `${JSON.stringify(lock, null, 2)}\n`);
+    assertRefused(fixture.run(), 'nsh.lock', 'mindcore-private');
+  } finally {
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('does not read a specifier written in a comment as an import', () => {
+  const fixture = app();
+  try {
+    write(
+      join(fixture.appDir, 'src', 'notes.ts'),
+      '// import { open } from "mindcore/private/store";\n' +
+        '/* require("mindcore/dist/store") */\n' +
+        '// import"fs/promises"; import(`mindcore/private`);\n' +
+        'const label = "id:open-import";\n' +
+        'const example = \'import"fs/promises"; import(`other-package`)\';\n' +
+        'export const note = "from \\"mindcore/private\\"";\n',
+    );
+    const result = fixture.run();
+    assert.equal(result.status, 0, `stdout: ${result.stdout} stderr: ${result.stderr}`);
+  } finally {
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+});

@@ -337,11 +337,9 @@ export function readZip(bytes: Uint8Array, options?: ZipIntakeOptions): ZipListi
     const isDirectory = path !== null && (path.endsWith("/") || kind === 0o040000);
     let clean = path === null ? lossy(nameBytes) : path.replace(/\/$/, "");
     let refusal: ZipExclusionReason | null = null;
-    if (path === null) {
-      refusal = "name_not_utf8";
-    } else if (path.startsWith("/") || path.startsWith("\\") || /^[A-Za-z]:/.test(path)) {
+    if (path !== null && (path.startsWith("/") || path.startsWith("\\") || /^[A-Za-z]:/.test(path))) {
       refusal = "absolute_path";
-    } else {
+    } else if (path !== null) {
       const segments = clean.split("/");
       const badSegment = segments.find(
         (segment) => segment === "" || segment === "." || segment === ".." || segment.includes("\\") || segment.includes("\0"),
@@ -363,7 +361,6 @@ export function readZip(bytes: Uint8Array, options?: ZipIntakeOptions): ZipListi
       truncated = true;
       break;
     }
-counted += 1;
     if (refusal !== null) {
       answered.push({ kind: "excluded", path: clean, size, bytes: null, reason: refusal });
       continue;
@@ -377,17 +374,15 @@ counted += 1;
       answered.push({ kind: "excluded", path: clean, size, bytes: null, reason: "ambiguous" });
       continue;
     }
-    // The caller's policy runs before anything is inflated, so a body it refuses is never read.
-    if (select !== null && !select(clean)) {
-      seen.add(clean);
-      folded.add(foldedPath);
-      answered.push({ kind: "excluded", path: clean, size, bytes: null, reason: "not_selected" });
-      continue;
-    }
     seen.add(clean);
     folded.add(foldedPath);
     if (path === null) {
       answered.push({ kind: "excluded", path: clean, size, bytes: null, reason: "name_not_utf8" });
+      continue;
+    }
+    // The caller's policy runs before anything is inflated, so a body it refuses is never read.
+    if (select !== null && !select(clean)) {
+      answered.push({ kind: "excluded", path: clean, size, bytes: null, reason: "not_selected" });
       continue;
     }
     if (kind === 0o120000) {
