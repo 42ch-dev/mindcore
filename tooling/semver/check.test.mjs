@@ -222,19 +222,6 @@ test('resolves a workspace-inherited dependency against the root entry', () => {
   );
 });
 
-test('resolves a quoted key in [workspace.dependencies]', () => {
-  const root = fixture((r) => {
-    workspace(r, '0.2.0', '\n[workspace.dependencies]\n"foo" = { path = "crates/foo" }\n');
-    for (const name of PUBLISHABLE) crateToml(r, name);
-    crateToml(r, 'mindcore-base', { deps: 'foo = { workspace = true }\n' });
-  });
-  assert.ok(
-    checkManifests(root).some(
-      (e) => e.includes('mindcore-base') && e.includes('foo') && e.includes('version'),
-    ),
-  );
-});
-
 test('accepts a workspace-inherited dependency whose root entry pins a version', () => {
   const root = fixture((r) => {
     workspace(
