@@ -20,7 +20,7 @@ export const ZIP_LIMITS = {
   entries: 2_000,
   /** The largest member the listing inflates. */
   memberBytes: 8 * 1024 * 1024,
-  /** The most bytes the listing admits across all its members. */
+  /** The most output bytes attempted, including corrupt members. */
   totalBytes: 64 * 1024 * 1024,
 } as const;
 
@@ -40,7 +40,7 @@ export interface ZipIntakeOptions {
   maxEntries?: number;
   /** The largest member inflated, up to 64 MiB; absent: 8 MiB. */
   maxMemberBytes?: number;
-  /** The most bytes admitted across members, up to 256 MiB; absent: 64 MiB. */
+  /** The most output bytes attempted, up to 256 MiB; absent: 64 MiB. */
   maxTotalBytes?: number;
 }
 
