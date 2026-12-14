@@ -141,11 +141,12 @@ jobs:
     if: "!cancelled() && (github.event_name == 'push' || needs.docs-only.result != 'success' || needs.docs-only.outputs.is-docs-only != 'true')"
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    # Must equal `tests`: identical RUSTFLAGS are part of the rust-cache
-    # environment hash, so a value that drifts between the lanes silently
-    # invalidates one lane's entry. Job-level RUSTFLAGS currently replaces any
-    # future config-file rustflags, so such flags must be added here too.
-    # Build scripts link even under check/clippy, so both lanes install mold.
+    # RUSTFLAGS belongs to this lane's own cache key: rust-cache hashes the
+    # RUST* environment into it. The two lanes carry the same value because they
+    # compile the same crates, not because they share an entry — each lane names
+    # its own. Job-level RUSTFLAGS currently replaces any future config-file
+    # rustflags, so such flags must be added here too. Build scripts link even
+    # under check/clippy, so both lanes install mold.
     env:
       RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
     steps:
@@ -168,13 +169,15 @@ jobs:
           tool: mold
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          # Each lane runs on its own runner, so they gain nothing from each
-          # other's live artefacts, and they cannot share the *key*: one entry
-          # for both lanes let whichever saved first own it, so `tests` restored
-          # `lint`'s cargo-check artefacts and its nextest rlibs and test
-          # binaries were never stored — every pull request relinked them.
-          # `shared-key` replaces the job-based key, so the job id cannot split
-          # this namespace again.
+          # Each lane runs on its own runner and owns its own cache entry. In the
+          # pinned d1527c8f `src/config.ts`, a non-empty `shared-key` replaces the
+          # default job-based key outright — nothing appends the job id to it —
+          # so the string below is this lane's complete namespace, and it is the
+          # distinct prefix (`lint-` versus `tests-`) that isolates the lanes.
+          # One shared key for both lanes let whichever saved first own the
+          # entry: `tests` then restored `lint`'s cargo-check artefacts while its
+          # own test binaries were never stored, so every pull request relinked
+          # them.
           # The `.sqlx` hash belongs in the key because sqlx's proc-macros read
           # that offline JSON at compile time and Cargo does not fingerprint it;
           # `sqlx::migrate!` embeds the migration SQL the same way.
@@ -268,7 +271,8 @@ jobs:
     if: "!cancelled() && (github.event_name == 'push' || needs.docs-only.result != 'success' || needs.docs-only.outputs.is-docs-only != 'true')"
     runs-on: ubuntu-latest
     timeout-minutes: 60
-    # Same value as `lint`; see the cache comment there.
+    # Same value as `lint`, which compiles the same crates; each lane's own
+    # cache key hashes it. See the cache comment there.
     env:
       RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
     steps:
@@ -309,9 +313,11 @@ jobs:
           echo "Prepared synthetic merge $commit"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          # This lane's own entry: what a warm run restores here is the nextest
-          # rlibs and test binaries this lane compiled. `lint` writes its own;
-          # see the cache step there for the shared-key and `.sqlx` reasoning.
+          # This lane's own namespace under the `tests-` prefix; see the `lint`
+          # cache step for how `shared-key` replaces the job-based key and for
+          # the `.sqlx` reasoning. What a warm run restores here is the workspace
+          # test rlibs and test binaries: `save-if` admits only main, and main runs
+          # `cargo test` rather than nextest, so that is what fills this entry.
           # It runs after the synthetic merge commit is checked out, so hashFiles
           # sees the tree this run will actually compile.
           shared-key: tests-${{ hashFiles('.sqlx/**', 'crates/mindcore-sqlite/migrations/**') }}
