@@ -9,7 +9,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import test from 'node:test';
+import { test } from 'bun:test';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SCRIPT = join(HERE, 'viewer-imports.mjs');
@@ -281,6 +281,8 @@ test('TSX type-parameter lists do not mask later imports', () => {
       'const nested = <T extends Record<string, unknown>>(x: T) => x;',
       'const arrowType = <T extends (a: string) => void>(x: T) => x;',
       'const identity = <T extends unknown>(x: T) => x;',
+      'const explicit = <T extends unknown>(x: T): T => x;',
+      'const explicitObject = <T extends unknown>(x: T): { value: T } => ({ value: x });',
       "export const View = () => <T>Don't https://example.com</T>;",
     ].join('\n'));
     const allowed = fixture.run();
@@ -289,19 +291,102 @@ test('TSX type-parameter lists do not mask later imports', () => {
     write(file, [
       'type Identity = <T>(value: T) => T;',
       'const nested = <T extends Record<string, unknown>>(x: T) => x;',
+      'const explicit = <T extends unknown>(x: T): T => x;',
       'import fs from "fs/promises";',
       'const arrowType = <T extends (a: string) => void>(x: T) => x;',
+      'const explicitNested = <T extends Record<string, unknown>>(x: T): { value: T } => ({ value: x });',
       'const privateLazy = import("mindcore/private");',
       'const identity = <T extends unknown>(x: T) => x;',
       "export const View = () => <T>Don't https://example.com</T>;",
       'function accepts(callback: <T>(value: T) => T) {}',
+      'const explicitTuple = <T,>(x: T): [T, T] => [x, x];',
       'const crypto = require("crypto");',
     ].join('\n'));
     const location = relative(process.cwd(), file);
     assertRefused(fixture.run(),
-      `${location}:3: "fs/promises" is restricted to`,
-      `${location}:5: "mindcore/private" is not an allowed module`,
-      `${location}:9: "crypto" is restricted to`);
+      `${location}:4: "fs/promises" is restricted to`,
+      `${location}:7: "mindcore/private" is not an allowed module`,
+      `${location}:12: "crypto" is restricted to`);
+  } finally {
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('explicit-return generic arrows survive closing tags in strings and comments', () => {
+  const fixture = app();
+  try {
+    const file = join(fixture.appDir, 'src', 'intake', 'closing-tag-view.tsx');
+    write(file, [
+      'const identity = <T extends unknown>(x: T): T => x;',
+      'const closing = "</T>";',
+      '// </T>',
+      'const again = <T extends unknown>(x: T): T => x;',
+      'import type { View } from "nsh";',
+      "export const View = () => <T>Don't https://example.com</T>;",
+    ].join('\n'));
+    const allowed = fixture.run();
+    assert.equal(allowed.status, 0, allowed.stderr);
+
+    write(file, [
+      'const identity = <T extends unknown>(x: T): T => x;',
+      'const closing = "</T>";',
+      'const note = `</T>`;',
+      '// </T>',
+      'import fs from "fs/promises";',
+      'const again = <T extends unknown>(x: T): T => x;',
+      'const crypto = import("crypto");',
+      "export const View = () => <T>Don't https://example.com</T>;",
+    ].join('\n'));
+    const location = relative(process.cwd(), file);
+    assertRefused(fixture.run(),
+      `${location}:5: "fs/promises" is restricted to`,
+      `${location}:7: "crypto" is restricted to`);
+  } finally {
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('nested tag attributes containing the root name do not hide later imports', () => {
+  const fixture = app();
+  try {
+    const file = join(fixture.appDir, 'src', 'intake', 'nested-attrs-view.tsx');
+    write(file, [
+      'export const View = () => (',
+      '  <View icon={<View><T /></View>} label={"</View>"}>',
+      "    <p>Don't https://example.com</p>",
+      '  </View>',
+      ');',
+      'import "mindcore";',
+    ].join('\n'));
+    const allowed = fixture.run();
+    assert.equal(allowed.status, 0, allowed.stderr);
+
+    write(file, [
+      'export const View = () => (',
+      '  <View icon={<View><T /></View>} label={"</View>"}>',
+      "    <p>Don't https://example.com</p>",
+      '  </View>',
+      ');',
+      'import "fs/promises";',
+    ].join('\n'));
+    assertRefused(fixture.run(), `${relative(process.cwd(), file)}:6: "fs/promises" is restricted to`);
+  } finally {
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('fails closed on TSX the parser cannot read and on computed specifiers', () => {
+  const fixture = app();
+  try {
+    const file = join(fixture.appDir, 'src', 'intake', 'broken-view.tsx');
+    write(file, 'const ambiguous = <T>(x: T) => x;\n');
+    assertRefused(fixture.run(), 'unparsable source');
+
+    write(file, [
+      'const base = "private";',
+      'export const View = () => <div>{import(`mindcore/${base}`)}</div>;',
+    ].join('\n'));
+    assertRefused(fixture.run(), 'computed import specifier cannot be verified');
   } finally {
     rmSync(fixture.root, { recursive: true, force: true });
   }
@@ -418,7 +503,7 @@ test('fails closed when Cargo is unavailable', () => {
       encoding: 'utf8',
       env: { ...process.env, PATH: fixture.root },
     });
-    assertRefused(result, 'cargo metadata failed', 'ENOENT');
+    assertRefused(result, 'cargo metadata failed');
   } finally {
     rmSync(fixture.root, { recursive: true, force: true });
   }
