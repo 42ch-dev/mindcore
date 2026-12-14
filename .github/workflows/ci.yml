@@ -600,7 +600,7 @@ jobs:
       # Only main writes, and only over a restore miss: a pull-request entry is
       # unreachable from other pull requests and would evict main's.
       - name: Save Native Shell build cache
-        # A failed test step skips the save by the default `success()` condition.
+        # A failed consumer step skips the save by the default `success()` condition.
         if: github.ref == 'refs/heads/main' && steps.nsh-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:

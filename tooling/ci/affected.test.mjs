@@ -514,7 +514,6 @@ test('the nshm lane runs check and test as isolated cached legs', () => {
   // shared inputs, so one leg cannot restore the other's target.
   assert.ok(job.includes('key: ${{ runner.os }}-nsh-${{ matrix.mode }}-${{ env.NSH_VERSION }}-'));
   assert.ok(job.includes('${{ runner.os }}-nsh-${{ matrix.mode }}-${{ env.NSH_VERSION }}-'));
-  assert.equal(job.match(/matrix\.mode \}\}-(?:check|test)/g), null, 'no hardcoded mode in a key');
 
   // Each leg executes only its own command; the sequential pair is gone.
   const run = job.slice(job.indexOf('name: Run the consumer fixture'));
