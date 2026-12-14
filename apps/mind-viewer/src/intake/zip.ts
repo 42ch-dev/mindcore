@@ -359,6 +359,13 @@ export function readZip(bytes: Uint8Array, options?: ZipIntakeOptions): ZipListi
       answered.push({ kind: "excluded", path: clean, size, bytes: null, reason: "ambiguous" });
       continue;
     }
+    // The caller's policy runs before anything is inflated, so a body it refuses is never read.
+    if (select !== null && !select(clean)) {
+      seen.add(clean);
+      folded.add(foldedPath);
+      answered.push({ kind: "excluded", path: clean, size, bytes: null, reason: "not_selected" });
+      continue;
+    }
     seen.add(clean);
     folded.add(foldedPath);
     if (kind === 0o120000) {
