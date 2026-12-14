@@ -287,9 +287,10 @@ jobs:
     # cache key hashes it. See the cache comment there.
     env:
       RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
-      # Tests need symbols and backtraces, not full debug info. Keep the profile
-      # job-local so local builds and the separate lint cache are unchanged.
-      CARGO_PROFILE_TEST_DEBUG: "1"
+      # Tests keep symbol names but omit object-level debug data; CI failures
+      # and nextest reports do not need a debuggable test binary.
+      # Job-local so local builds and the separate lint cache are unchanged.
+      CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_PROFILE_TEST_INCREMENTAL: "false"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -336,7 +337,7 @@ jobs:
           # Only main saves this entry, after nextest has built the full workspace.
           # It runs after the synthetic merge commit is checked out, so hashFiles
           # sees the compiled tree.
-          shared-key: tests-${{ hashFiles('.sqlx/**', 'crates/mindcore-sqlite/migrations/**') }}
+          shared-key: tests-profile0-${{ hashFiles('.sqlx/**', 'crates/mindcore-sqlite/migrations/**') }}
           cache-workspace-crates: false
           save-if: ${{ github.ref == 'refs/heads/main' && matrix.leg == 'shard-2' }}
           cache-on-failure: true
