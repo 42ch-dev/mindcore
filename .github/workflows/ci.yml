@@ -263,6 +263,9 @@ jobs:
         run: node tooling/ci/viewer-imports.mjs apps/mind-viewer
       - name: Test the Viewer intake fixtures
         run: node --test fixtures/viewer-intake/fixture.test.mjs
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
       - name: Test the loopback responder
         run: bun test fixtures/viewer-loopback-provider/responder.test.mjs
       - name: Test the test supervisor
