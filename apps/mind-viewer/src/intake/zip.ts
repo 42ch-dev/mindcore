@@ -82,7 +82,9 @@ export type ZipExclusionReason =
   /** The same path an earlier member already answered. */
   | "duplicate"
   /** The same path as an earlier member once case and composition are folded. */
-  | "ambiguous";
+  | "ambiguous"
+  /** The caller's path policy refused this member before inflation. */
+  | "not_selected";
 
 /** One member as the preview reads it. */
 export interface ZipEntry {
@@ -285,7 +287,6 @@ export function readZip(bytes: Uint8Array, options?: ZipIntakeOptions): ZipListi
     const extraLength = view.getUint16(at + 30, true);
     const commentLength = view.getUint16(at + 32, true);
     const madeBy = view.getUint16(at + 4, true);
-    const diskStart = view.getUint16(at + 34, true);
     const external = view.getUint32(at + 38, true);
     const declaredOffset = view.getUint32(at + 42, true);
     const next = at + 46 + nameLength + extraLength + commentLength;
