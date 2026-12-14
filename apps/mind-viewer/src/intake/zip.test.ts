@@ -283,6 +283,18 @@ test("the total bound follows the listing order, not the archive's", () => {
   expect(listing.truncated).toBe(false);
 });
 
+test("a corrupt member spends its attempted bytes exactly once", () => {
+  const listing = readZip(
+    buildZip([
+      { name: "b.md", data: bytes("good") },
+      { name: "a.md", data: bytes("bad!"), crc: 0 },
+    ]),
+    { maxTotalBytes: 4 },
+  );
+  expect(reasonOf(listing, "a.md")).toBe("corrupt");
+  expect(reasonOf(listing, "b.md")).toBe("total");
+});
+
 test("the entry bound answers one marker and says it is truncated", () => {
   const listing = readZip(
     buildZip([
@@ -316,6 +328,21 @@ test("a size or CRC mismatch is corrupt, and a CRC passes only when exact", () =
   );
   expect(reasonOf(listing, "short.md")).toBe("corrupt");
   expect(reasonOf(listing, "crc.md")).toBe("corrupt");
+});
+
+test("an exclusion before inflate does not spend the total budget", () => {
+  const listing = readZip(
+    buildZip([
+      { name: "a.md", data: bytes("bad!"), crc: 0 },
+      { name: "b.md", data: bytes("good") },
+      { name: "c.md", data: bytes("packed"), method: 12 as 0 },
+    ]),
+    { maxTotalBytes: 8 },
+  );
+  expect(reasonOf(listing, "a.md")).toBe("corrupt");
+  expect(entryOf(listing, "b.md").kind).toBe("file");
+  expect(sameBytes(entryOf(listing, "b.md").bytes, bytes("good"))).toBe(true);
+  expect(reasonOf(listing, "c.md")).toBe("unsupported_compression");
 });
 
 test("a member whose local header is not where it says is corrupt", () => {
@@ -384,6 +411,30 @@ test("a non-UTF-8 name cannot duplicate or shadow a valid path", () => {
     expect(collisions.filter((entry) => entry.reason === "duplicate").length).toBe(1);
     expect(collisions.filter((entry) => entry.reason === "name_not_utf8").length).toBe(validFirst ? 0 : 1);
   }
+});
+
+test("a caller's path policy narrows admission after duplicate identity", () => {
+  const selected: string[] = [];
+  const listing = readZip(
+    buildZip([
+      { name: "kept.md", data: bytes("kept") },
+      { name: "skip.md", data: bytes("first"), crc: 0 },
+      { name: "skip.md", data: bytes("second"), crc: 0 },
+    ]),
+    {
+      select: (path) => {
+        selected.push(path);
+        return path === "kept.md";
+      },
+    },
+  );
+  expect(selected).toEqual(["kept.md", "skip.md"]);
+  expect(entryOf(listing, "kept.md").kind).toBe("file");
+  expect(sameBytes(entryOf(listing, "kept.md").bytes, bytes("kept"))).toBe(true);
+  expect(listing.entries.filter((entry) => entry.path === "skip.md").map((entry) => entry.reason)).toEqual([
+    "not_selected",
+    "duplicate",
+  ]);
 });
 
 test("duplicate and ambiguous paths keep the first and name the second", () => {

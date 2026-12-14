@@ -42,6 +42,8 @@ export interface ZipIntakeOptions {
   maxMemberBytes?: number;
   /** The most output bytes attempted, up to 256 MiB; absent: 64 MiB. */
   maxTotalBytes?: number;
+  /** The caller's path policy: a member it answers `false` for is never inflated. */
+  select?: (path: string) => boolean;
 }
 
 /** Whether a listing entry is a member within every bound or one kept out. */
@@ -246,6 +248,7 @@ const CRC_TABLE = (() => {
 /** Reads one archive's central directory and answers its bounded listing. */
 export function readZip(bytes: Uint8Array, options?: ZipIntakeOptions): ZipListing {
   const limits = limitsOf(options);
+  const select = options?.select ?? null;
   if (bytes.length > limits.maxArchiveBytes) {
     throw new ZipError(
       "archive_too_large",
@@ -361,15 +364,13 @@ export function readZip(bytes: Uint8Array, options?: ZipIntakeOptions): ZipListi
       answered.push({ kind: "excluded", path: clean, size, bytes: null, reason: "ambiguous" });
       continue;
     }
-    // The caller's policy runs before anything is inflated, so a body it refuses is never read.
+    seen.add(clean);
+    folded.add(foldedPath);
+    // Duplicate identity is settled before selection; selected-out bytes are never read.
     if (select !== null && !select(clean)) {
-      seen.add(clean);
-      folded.add(foldedPath);
       answered.push({ kind: "excluded", path: clean, size, bytes: null, reason: "not_selected" });
       continue;
     }
-    seen.add(clean);
-    folded.add(foldedPath);
     if (path === null) {
       answered.push({ kind: "excluded", path: clean, size, bytes: null, reason: "name_not_utf8" });
       continue;
@@ -412,12 +413,13 @@ export function readZip(bytes: Uint8Array, options?: ZipIntakeOptions): ZipListi
       answered.push({ kind: "excluded", path: member.path, size: member.size, bytes: null, reason: "total" });
       continue;
     }
+    // The attempt spends its declared bytes even when inflate or verification fails.
+    total += member.size;
     const memberBytes = inflateMember(bytes, member, limits);
     if (memberBytes === null) {
       answered.push({ kind: "excluded", path: member.path, size: member.size, bytes: null, reason: "corrupt" });
       continue;
     }
-    total += member.size;
     answered.push({ kind: "file", path: member.path, size: member.size, bytes: memberBytes, reason: null });
   }
   answered.sort((left, right) => (left.path === right.path ? 0 : left.path < right.path ? -1 : 1));
