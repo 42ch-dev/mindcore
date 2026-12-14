@@ -255,13 +255,15 @@ test("a long completed sentence stays readable above the close button at 470px",
     const title = bar.layout("id:run-title");
     const close = bar.layout("id:run-close");
     if (!title || !close) throw new Error("missing progress or close layout");
+
     expect(title.clipped).toBe(false);
     expect(close.clipped).toBe(false);
     expect(title.x).toBeGreaterThanOrEqual(0);
     expect(title.x + title.width).toBeLessThanOrEqual(470);
     expect(title.y + title.height).toBeLessThanOrEqual(close.y);
     expect(title.width).toBeGreaterThan(close.width);
-    expect(bar.texts()).toContain(model.title);
+    expect(title.height).toBeGreaterThan(20);
+    expect(bar.texts()).toContain(model.title.replace("；", "；\n"));
     expect(bar.accessibility("id:run-close")?.name).toBe("关闭");
   } finally {
     bar.dispose();

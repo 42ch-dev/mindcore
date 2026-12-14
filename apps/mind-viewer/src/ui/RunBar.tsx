@@ -46,6 +46,10 @@ const buttons = {
 };
 const labelColors = { continue: "#ffffff", retry: "#ffffff", judge: tokens.ink, close: tokens.inkSecondary };
 
+function narrowText(sentence: string, narrow: boolean) {
+  return narrow ? sentence.replace(/([；。])/g, "$1\n").trimEnd() : sentence;
+}
+
 export function RunBar(props: {
   model: RunBarModel;
   onContinue: () => void;
@@ -89,9 +93,13 @@ export function RunBar(props: {
         minWidth: 0,
         gap: 3,
       }}>
-        <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
-          <Text testID="run-title" accessibilityLiveRegion="polite" style={titleStyle}>
-            {announcement()}
+        <View style={{ flexDirection: "row", flexWrap: "wrap", width: stacked() ? "100%" : undefined }}>
+          <Text
+            testID="run-title"
+            accessibilityLiveRegion="polite"
+            style={titleStyle}
+          >
+            {narrowText(announcement(), stacked() && props.model.kind !== "running")}
           </Text>
           <If when={props.model.kind === "running"}>
             <Text testID="run-count" accessibilityLiveRegion="none" style={titleStyle}>
@@ -102,14 +110,14 @@ export function RunBar(props: {
         <If when={props.model.note}>
           {(note) => (
             <Text testID="run-note" accessibilityLiveRegion="polite" style={sentenceStyle}>
-              {note()}
+              {narrowText(note(), stacked())}
             </Text>
           )}
         </If>
         <Each of={props.model.uncertain} key="index">
           {(sentence, index) => (
             <Text testID={`run-uncertain-${index()}`} accessibilityLiveRegion="polite" style={sentenceStyle}>
-              {sentence()}
+              {narrowText(sentence(), stacked())}
             </Text>
           )}
         </Each>
