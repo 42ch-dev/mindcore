@@ -420,11 +420,11 @@ test('the tests lane selects from the base copy and shards every event', () => {
   // No event runs the native full workspace runner; build, execution and
   // doctests each default to the full workspace when selection produces no args.
   assert.doesNotMatch(job, /cargo test --locked --workspace(?:\s|$)/);
-  assert.equal(
-    [...job.matchAll(/^ {10}args=--workspace$/gm)].length,
-    3,
-    'build, test and doctest steps each retain the full-workspace fallback',
-  );
+  for (const name of ['Build workspace tests', 'Workspace tests', 'Doctests']) {
+    const block = job.split(STEP_START).find((part) => part.startsWith(`      - name: ${name}\n`));
+    assert.ok(block, `${name} step found`);
+    assert.match(block, /^ {10}args=--workspace$/m, `${name} retains the full-workspace fallback`);
+  }
   // Only one main shard writes the shared immutable cache key.
   assert.ok(
     job.includes("save-if: ${{ github.ref == 'refs/heads/main' && matrix.leg == 'shard-2' }}"),
