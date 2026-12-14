@@ -129,9 +129,10 @@ jobs:
           fi
           printf 'is-docs-only=%s\n' "$result" >> "$GITHUB_OUTPUT"
   # The three lanes below — `lint`, `tooling` and `tests` — are independent: none
-  # needs another, so a code change starts all of them at once and each restores
-  # the same Rust cache namespace. `nshm` is independent of them for the same
-  # reason and skips on the identical docs-only verdict.
+  # needs another, so a code change starts all of them at once. `lint` and `tests`
+  # each own a Rust cache namespace; see the cache steps for why they cannot
+  # share one. `nshm` is independent of them for the same reason and skips on
+  # the identical docs-only verdict.
   lint:
     needs: docs-only
     # A prerequisite that fails or is skipped must still let the lane run;
@@ -140,9 +141,10 @@ jobs:
     if: "!cancelled() && (github.event_name == 'push' || needs.docs-only.result != 'success' || needs.docs-only.outputs.is-docs-only != 'true')"
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    # Must equal `tests`: identical RUSTFLAGS keep both lanes on one Cargo
-    # fingerprint and rust-cache entry. Job-level RUSTFLAGS currently replaces
-    # any future config-file rustflags, so such flags must be added here too.
+    # Must equal `tests`: identical RUSTFLAGS are part of the rust-cache
+    # environment hash, so a value that drifts between the lanes silently
+    # invalidates one lane's entry. Job-level RUSTFLAGS currently replaces any
+    # future config-file rustflags, so such flags must be added here too.
     # Build scripts link even under check/clippy, so both lanes install mold.
     env:
       RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
@@ -167,17 +169,21 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           # Each lane runs on its own runner, so they gain nothing from each
-          # other's live artefacts; what they must share is the *key*. Dropping
-          # the job id keeps one main entry (~1.8 GB) for the same lockfile
-          # instead of one per lane against the repository's 10 GB budget.
-          # Entries are immutable per key, so concurrent lanes on main all try to
-          # save the same key: the first save wins, the rest log that the cache
-          # already exists, and the loser still restores the winner on its next
-          # run.
-          add-job-id-key: false
+          # other's live artefacts, and they cannot share the *key*: one entry
+          # for both lanes let whichever saved first own it, so `tests` restored
+          # `lint`'s cargo-check artefacts and its nextest rlibs and test
+          # binaries were never stored — every pull request relinked them.
+          # `shared-key` replaces the job-based key, so the job id cannot split
+          # this namespace again.
+          # The `.sqlx` hash belongs in the key because sqlx's proc-macros read
+          # that offline JSON at compile time and Cargo does not fingerprint it.
+          shared-key: lint-${{ hashFiles('.sqlx/**') }}
+          # Each lane type-checks all eleven workspace crates; without this only
+          # dependent crates are cached and those artefacts are rebuilt every run.
+          cache-workspace-crates: true
           # Only main writes: a pull request's cache lands under refs/pull/<N>/merge,
           # which no other pull request can read, and every write evicts main's
-          # 1.78 GB entry from the repository's 10 GB budget.
+          # entry for this lane from the repository's 10 GB budget.
           save-if: ${{ github.ref == 'refs/heads/main' }}
           # A red main run still holds the artefacts it compiled before the failure;
           # without this the entry freezes at an old Cargo.lock and every run recompiles.
@@ -286,7 +292,11 @@ jobs:
           tool: mold
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          add-job-id-key: false
+          # This lane's own entry: what a warm run restores here is the nextest
+          # rlibs and test binaries this lane compiled. `lint` writes its own;
+          # see the cache step there for the shared-key and `.sqlx` reasoning.
+          shared-key: tests-${{ hashFiles('.sqlx/**') }}
+          cache-workspace-crates: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
       # The supervisor's deadline diagnostics attach gdb to every cargo/test
@@ -477,12 +487,45 @@ jobs:
           read -r _ actual _ <<< "$version"
           [ "$actual" = "${NSH_VERSION#v}" ] ||
             { printf '::error::expected nsh %s, got %s\n' "${NSH_VERSION#v}" "$version"; exit 1; }
+      # `nsh check`/`nsh test` compile the nshm into a build cache under
+      # `~/.nsh`; a cold runner recompiles it every run. The key binds the bytes
+      # this job proved (version and archive digest), the fixture's manifest and
+      # lock, and the workspace lock — never Rust sources, which Cargo
+      # fingerprints itself. A lock-only change still finds the previous entry
+      # through the prefix restore below.
+      - name: Restore Native Shell build cache
+        id: nsh-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.nsh/builds
+            ~/.nsh/nshms
+            ~/.cache/nsh
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-nsh-${{ env.NSH_VERSION }}-${{ env.NSH_ARCHIVE_SHA256 }}-${{ hashFiles('fixtures/native-shell-consumer/nsh.json', 'fixtures/native-shell-consumer/nsh.lock', 'Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-nsh-${{ env.NSH_VERSION }}-${{ env.NSH_ARCHIVE_SHA256 }}-
       - name: Check and test the consumer fixture
         run: |
           set -euo pipefail
           cd fixtures/native-shell-consumer
           nsh check
           nsh test
+      # Only main writes, and only over a restore miss: a pull-request entry is
+      # unreachable from other pull requests and would evict main's.
+      - name: Save Native Shell build cache
+        # A failed test step skips the save by the default `success()` condition.
+        if: github.ref == 'refs/heads/main' && steps.nsh-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.nsh/builds
+            ~/.nsh/nshms
+            ~/.cache/nsh
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ steps.nsh-cache.outputs.cache-primary-key }}
 
   # The required check keeps its name while the work moved into the lanes above.
   # `always()` makes it run after a failed or skipped lane instead of being
