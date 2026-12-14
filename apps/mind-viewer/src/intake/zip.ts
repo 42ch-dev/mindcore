@@ -337,7 +337,12 @@ export function readZip(bytes: Uint8Array, options?: ZipIntakeOptions): ZipListi
     const isDirectory = path !== null && (path.endsWith("/") || kind === 0o040000);
     let clean = path === null ? lossy(nameBytes) : path.replace(/\/$/, "");
     let refusal: ZipExclusionReason | null = null;
-    if (path !== null && (path.startsWith("/") || path.startsWith("\\") || /^[A-Za-z]:/.test(path))) {
+    if (
+      path !== null &&
+      (path.startsWith("/") ||
+        path.startsWith("\\") ||
+        (path.charCodeAt(0) < 0x80 && path.charCodeAt(1) === 0x3a))
+    ) {
       refusal = "absolute_path";
     } else if (path !== null) {
       const segments = clean.split("/");
