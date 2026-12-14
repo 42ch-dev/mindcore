@@ -33,12 +33,6 @@ const DOCUMENT: &str = "spec.notes";
 const ENTRY: &str = "ke_notes";
 const CELL_ENTRY: &str = "ke_cell_notes";
 
-/// The native runner drives these journeys concurrently. Serialize each whole test body so
-/// fixture teardown and the next fixture's open do not overlap while a previous asynchronous
-/// store worker may still hold a process-wide physical-identity claim. This reduces inode-reuse
-/// collisions; `MindcoreClient::drop` does not itself await worker shutdown.
-static FIXTURE_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
 /// One open client and the Mind handle it opened, over its own temporary authority root.
 struct Host {
     _dir: TempDir,
@@ -47,6 +41,16 @@ struct Host {
     /// Held for the handle's lifetime: dropping the client closes every handle it opened.
     client: Instance<MindcoreClient>,
     handle: Instance<MindHandle>,
+}
+
+impl Host {
+    /// Awaits the client's worker exit before the temporary root drops: a dropped fixture would
+    /// otherwise leave the process-wide file claim live while the next fixture reuses its inode.
+    /// A panicking body skips this call; the run is already failing and `drop` still requests the
+    /// release.
+    async fn shutdown(self) {
+        let _ = MindcoreClient::close(self.client.clone()).await;
+    }
 }
 
 async fn host() -> Host {
@@ -312,7 +316,6 @@ async fn records(host: &Host) -> usize {
 
 #[tokio::test]
 async fn every_write_requires_a_caller_key() {
-    let _gate = FIXTURE_GATE.lock().await;
     let host = host().await;
     registered(&host).await;
     let over_long = "k".repeat(129);
@@ -422,11 +425,11 @@ async fn every_write_requires_a_caller_key() {
     }
 
     assert_eq!(records(&host).await, 0, "a refused key wrote nothing");
+    host.shutdown().await;
 }
 
 #[tokio::test]
 async fn a_repeated_capture_key_replays_one_receipt_and_classifies_one_candidate() {
-    let _gate = FIXTURE_GATE.lock().await;
     let host = host().await;
     registered(&host).await;
 
@@ -473,11 +476,11 @@ async fn a_repeated_capture_key_replays_one_receipt_and_classifies_one_candidate
     let again = capture(&host, "cap-1", "silver birch bark").await;
     assert_eq!(again.candidate_ids, first.candidate_ids);
     assert_eq!(again.classified, 1, "the conflict wrote nothing");
+    host.shutdown().await;
 }
 
 #[tokio::test]
 async fn a_repeated_review_key_creates_one_record() {
-    let _gate = FIXTURE_GATE.lock().await;
     let host = host().await;
     registered(&host).await;
     let captured = capture(&host, "cap-review", "silver birch bark").await;
@@ -513,11 +516,11 @@ async fn a_repeated_review_key_creates_one_record() {
         1,
         "the conflicting decision created no record"
     );
+    host.shutdown().await;
 }
 
 #[tokio::test]
 async fn an_absorb_replays_the_capture_receipt_it_shares() {
-    let _gate = FIXTURE_GATE.lock().await;
     let host = host().await;
     registered(&host).await;
     let inputs = || AbsorbWriteRequest {
@@ -567,11 +570,11 @@ async fn an_absorb_replays_the_capture_receipt_it_shares() {
     let held = receipt(&host.handle, WriteOperationKind::MemoryCapture, "abs-1").await;
     assert_eq!(held.state, WriteReceiptState::Committed);
     assert_eq!(held.receipt_id, first.receipt.receipt_id);
+    host.shutdown().await;
 }
 
 #[tokio::test]
 async fn a_document_write_replays_one_version_and_reports_its_receipt() {
-    let _gate = FIXTURE_GATE.lock().await;
     let host = host().await;
     let bytes = "silver birch bark\n";
     let write = |content: &str, revision: Option<u64>| DocumentWriteRequest {
@@ -622,11 +625,11 @@ async fn a_document_write_replays_one_version_and_reports_its_receipt() {
     assert_eq!(held.receipt_id, "doc-1");
     assert_eq!(held.provenance.artifact_ids, vec![DOCUMENT.to_owned()]);
     assert_eq!(held.provenance.committed_revision, first.entry.revision);
+    host.shutdown().await;
 }
 
 #[tokio::test]
 async fn a_repeated_knowledge_key_replays_one_entry_and_reports_its_provenance() {
-    let _gate = FIXTURE_GATE.lock().await;
     let host = host().await;
 
     let first = MindHandle::knowledge_put(
@@ -697,11 +700,11 @@ async fn a_repeated_knowledge_key_replays_one_entry_and_reports_its_provenance()
         .expect("the entry is readable");
     assert_eq!(stored.revision, Some(1), "the conflict wrote nothing");
     assert_eq!(stored.canonical_name, "the note");
+    host.shutdown().await;
 }
 
 #[tokio::test]
 async fn the_knowledge_put_gate_keeps_cas_and_the_document_label() {
-    let _gate = FIXTURE_GATE.lock().await;
     let host = host().await;
 
     MindHandle::knowledge_put(
@@ -734,11 +737,11 @@ async fn the_knowledge_put_gate_keeps_cas_and_the_document_label() {
     let (code, details) = refused(refusal);
     assert_eq!(code, "INVALID_INPUT");
     assert_eq!(details["reason"], "DOCUMENT_LABEL_INVALID");
+    host.shutdown().await;
 }
 
 #[tokio::test]
 async fn a_repeated_carrier_key_replays_one_revision() {
-    let _gate = FIXTURE_GATE.lock().await;
     let host = host().await;
     let carrier_id = host.handle.with(|handle| handle.carrier_entry_id());
     let carrier = MindHandle::knowledge_get(host.handle.clone(), carrier_id.clone(), None)
@@ -789,11 +792,11 @@ async fn a_repeated_carrier_key_replays_one_revision() {
     .await;
     assert_eq!(held.state, WriteReceiptState::Committed);
     assert_eq!(held.provenance.artifact_ids, vec![carrier_id]);
+    host.shutdown().await;
 }
 
 #[tokio::test]
 async fn write_receipt_reports_the_state_and_provenance_it_holds() {
-    let _gate = FIXTURE_GATE.lock().await;
     let host = host().await;
     registered(&host).await;
 
@@ -853,11 +856,11 @@ async fn write_receipt_reports_the_state_and_provenance_it_holds() {
     .expect("the reused collection never settles a record");
     assert_eq!(verified.state, WriteReceiptState::Committed);
     assert_eq!(verified.request_digest, captured.receipt.request_digest);
+    host.shutdown().await;
 }
 
 #[tokio::test]
 async fn an_ungranted_cell_principal_opens_no_handle() {
-    let _gate = FIXTURE_GATE.lock().await;
     let host = host().await;
 
     let (code, details) = refused(
@@ -883,11 +886,11 @@ async fn an_ungranted_cell_principal_opens_no_handle() {
     )
     .await
     .expect("the owner's handle still serves");
+    host.shutdown().await;
 }
 
 #[tokio::test]
 async fn a_granted_cell_writes_and_reads_its_receipt_under_its_own_principal() {
-    let _gate = FIXTURE_GATE.lock().await;
     let host = host().await;
     let issued = MindHandle::issue_grant(
         host.handle.clone(),
@@ -951,11 +954,11 @@ async fn a_granted_cell_writes_and_reads_its_receipt_under_its_own_principal() {
         .await
         .expect("the owner reads the cell's entry in the shared Mind");
     assert_eq!(stored.canonical_name, "the cell note");
+    host.shutdown().await;
 }
 
 #[tokio::test]
 async fn revoking_a_cell_grant_refuses_the_next_operation_on_the_open_handle() {
-    let _gate = FIXTURE_GATE.lock().await;
     let host = host().await;
     let issued = MindHandle::issue_grant(
         host.handle.clone(),
@@ -1065,11 +1068,11 @@ async fn revoking_a_cell_grant_refuses_the_next_operation_on_the_open_handle() {
             .expect_err("the revoked grant opens no new handle"),
     );
     assert_eq!(code, "NOT_FOUND");
+    host.shutdown().await;
 }
 
 #[tokio::test]
 async fn a_cell_grant_opens_only_the_mind_it_covers() {
-    let _gate = FIXTURE_GATE.lock().await;
     let host = host().await;
     MindcoreClient::create_mind(
         host.client.clone(),
@@ -1136,6 +1139,7 @@ async fn a_cell_grant_opens_only_the_mind_it_covers() {
     )
     .await
     .expect("the unrelated authorized write still runs");
+    host.shutdown().await;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1208,12 +1212,7 @@ async fn seed_shared_source(root: &Path) {
 }
 
 /// One open client with the host's adoption route configured, and the Mind handle it opened.
-async fn adoption_host() -> (
-    TempDir,
-    Instance<MindcoreClient>,
-    Instance<MindHandle>,
-    PathBuf,
-) {
+async fn adoption_host() -> Host {
     let dir = TempDir::new().expect("a temporary root");
     let root = dir.path().join("authority");
     seed_shared_source(&root).await;
@@ -1247,7 +1246,12 @@ async fn adoption_host() -> (
             .await
             .expect("the Mind opens"),
     );
-    (dir, client, handle, root)
+    Host {
+        _dir: dir,
+        root,
+        client,
+        handle,
+    }
 }
 
 fn adopt_input(key: &str, revision: u64) -> AdoptWriteRequest {
@@ -1264,10 +1268,9 @@ fn adopt_input(key: &str, revision: u64) -> AdoptWriteRequest {
 /// copy was updated or the row is gone.
 #[tokio::test]
 async fn a_host_configured_route_adopts_replays_and_projects_the_receipt_bound_copy() {
-    let _gate = FIXTURE_GATE.lock().await;
-    let (_dir, _client, handle, root) = adoption_host().await;
+    let host = adoption_host().await;
 
-    let adopted = MindHandle::adopt(handle.clone(), adopt_input("adopt-1", 1))
+    let adopted = MindHandle::adopt(host.handle.clone(), adopt_input("adopt-1", 1))
         .await
         .expect("the shared entry is adopted");
     assert_eq!(adopted.outcome, "adopted");
@@ -1289,14 +1292,14 @@ async fn a_host_configured_route_adopts_replays_and_projects_the_receipt_bound_c
     );
     assert_eq!(adopted.receipt.provenance.committed_revision, Some(1));
 
-    let replay = MindHandle::adopt(handle.clone(), adopt_input("adopt-1", 1))
+    let replay = MindHandle::adopt(host.handle.clone(), adopt_input("adopt-1", 1))
         .await
         .expect("the repeated key replays");
     assert!(replay.receipt.replayed);
     assert_eq!(replay.receipt.receipt_id, adopted.receipt.receipt_id);
     assert_eq!(replay.entry.revision, Some(1));
 
-    let present = MindHandle::adopt(handle.clone(), adopt_input("adopt-2", 1))
+    let present = MindHandle::adopt(host.handle.clone(), adopt_input("adopt-2", 1))
         .await
         .expect("a distinct key reports the copy it found");
     assert_eq!(present.outcome, "already_present");
@@ -1306,16 +1309,17 @@ async fn a_host_configured_route_adopts_replays_and_projects_the_receipt_bound_c
         "a fresh key commits its own receipt"
     );
 
-    let conflict = MindHandle::adopt(handle.clone(), adopt_input("adopt-1", 2))
+    let conflict = MindHandle::adopt(host.handle.clone(), adopt_input("adopt-1", 2))
         .await
         .expect_err("another request under one key conflicts");
     assert_eq!(refused(conflict).0, "IDEMPOTENCY_CONFLICT");
 
-    let collection = handle
+    let collection = host
+        .handle
         .with(|handle| handle.info())
         .expect("the handle info")
         .knowledge_collection;
-    let (_authorities, tenant) = tenant_authority(&root).await;
+    let (_authorities, tenant) = tenant_authority(&host.root).await;
     {
         let mut lease = tenant
             .connection
@@ -1334,7 +1338,7 @@ async fn a_host_configured_route_adopts_replays_and_projects_the_receipt_bound_c
         .await
         .expect("advance the copy's current state");
     }
-    let after_update = MindHandle::adopt(handle.clone(), adopt_input("adopt-1", 1))
+    let after_update = MindHandle::adopt(host.handle.clone(), adopt_input("adopt-1", 1))
         .await
         .expect("the replay still answers");
     assert_eq!(
@@ -1362,7 +1366,7 @@ async fn a_host_configured_route_adopts_replays_and_projects_the_receipt_bound_c
             .await
             .expect("remove the copy");
     }
-    let after_delete = MindHandle::adopt(handle.clone(), adopt_input("adopt-1", 1))
+    let after_delete = MindHandle::adopt(host.handle.clone(), adopt_input("adopt-1", 1))
         .await
         .expect("a deletion does not break the replay");
     assert_eq!(after_delete.entry.revision, Some(1));
@@ -1370,12 +1374,12 @@ async fn a_host_configured_route_adopts_replays_and_projects_the_receipt_bound_c
         after_delete.entry.canonical_name, adopted.entry.canonical_name,
         "the receipt's own copy, not the collection's current state"
     );
+    host.shutdown().await;
 }
 
 /// Without the host's route the exported method keeps its fixed refusal, and nothing is read.
 #[tokio::test]
 async fn a_client_without_an_adoption_route_keeps_the_fixed_refusal() {
-    let _gate = FIXTURE_GATE.lock().await;
     let host = host().await;
     let over_long = "k".repeat(129);
     for key in ["adopt-noroute", "", over_long.as_str(), "key\u{7}one"] {
@@ -1390,40 +1394,40 @@ async fn a_client_without_an_adoption_route_keeps_the_fixed_refusal() {
             "the refusal names no route or key: {details:?}"
         );
     }
+    host.shutdown().await;
 }
 
 /// On an admitted handle a malformed key is still the key refusal, judged after live admission.
 #[tokio::test]
 async fn an_admitted_adoption_judges_its_key_after_admission() {
-    let _gate = FIXTURE_GATE.lock().await;
-    let (_dir, _client, handle, _root) = adoption_host().await;
+    let host = adoption_host().await;
     let (code, details) = refused(
-        MindHandle::adopt(handle, adopt_input("", 1))
+        MindHandle::adopt(host.handle.clone(), adopt_input("", 1))
             .await
             .expect_err("an empty key adopts nothing"),
     );
     assert_eq!(code, "INVALID_INPUT");
     assert_eq!(details["reason"], "IDEMPOTENCY_KEY_INVALID");
+    host.shutdown().await;
 }
 
 /// A revoked handle answers the fixed refusal before the boundary judges its key or its source.
 #[tokio::test]
 async fn a_revoked_handle_refuses_adoption_before_its_key() {
-    let _gate = FIXTURE_GATE.lock().await;
-    let (_dir, client, owner, _root) = adoption_host().await;
+    let host = adoption_host().await;
     let grant = MindHandle::issue_grant(
-        owner.clone(),
+        host.handle.clone(),
         grant_input(CELL, &["knowledge_read", "knowledge_write"], "g-cell-adopt"),
     )
     .await
     .expect("the cell grant issues");
     let cell = Instance::new(
-        MindcoreClient::open_mind_as(client.clone(), MIND.to_owned(), CELL.to_owned())
+        MindcoreClient::open_mind_as(host.client.clone(), MIND.to_owned(), CELL.to_owned())
             .await
             .expect("the granted cell opens"),
     );
     MindHandle::revoke_grant(
-        owner,
+        host.handle.clone(),
         GrantRevokeInput {
             grant_id: grant.grant_id,
             expected_revision: 1,
@@ -1446,12 +1450,12 @@ async fn a_revoked_handle_refuses_adoption_before_its_key() {
             "the refusal names no key: {details:?}"
         );
     }
+    host.shutdown().await;
 }
 
 /// A document replay projects the version its receipt bound, not the head a later write left.
 #[tokio::test]
 async fn a_document_write_replays_the_version_its_receipt_bound() {
-    let _gate = FIXTURE_GATE.lock().await;
     let host = host().await;
     let document = |key: &str, bytes: &str, base: Option<u64>| DocumentWriteRequest {
         idempotency_key: key.to_owned(),
@@ -1490,13 +1494,13 @@ async fn a_document_write_replays_the_version_its_receipt_bound() {
         "the receipt-bound version, never the current head"
     );
     assert_eq!(replay.receipt.provenance.committed_revision, Some(1));
+    host.shutdown().await;
 }
 
 /// A document receipt answers the digest its stored intent binds, and an unmatched lookup names no
 /// receipt at all.
 #[tokio::test]
 async fn a_document_receipt_answers_its_stored_digest_and_an_unknown_names_none() {
-    let _gate = FIXTURE_GATE.lock().await;
     let host = host().await;
     MindHandle::write_document(
         host.handle.clone(),
@@ -1560,13 +1564,13 @@ async fn a_document_receipt_answers_its_stored_digest_and_an_unknown_names_none(
         Some(declared.as_str()),
         "a digest the caller supplied is echoed, never dropped"
     );
+    host.shutdown().await;
 }
 
 /// A repeat after an interrupted settlement reads the receipt the write settled, not the in-flight
 /// row the pre-probe saw.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_in_flight_review_receipt_is_re_read_once_the_repeat_settles_it() {
-    let _gate = FIXTURE_GATE.lock().await;
     let host = host().await;
     registered(&host).await;
     let captured = capture(&host, "cap-recover", "silver birch bark").await;
@@ -1630,13 +1634,13 @@ async fn an_in_flight_review_receipt_is_re_read_once_the_repeat_settles_it() {
         .expect("a settled key replays");
     assert!(replay.receipt.replayed);
     assert_eq!(replay.receipt.state, WriteReceiptState::Committed);
+    host.shutdown().await;
 }
 
 /// A receipt answers only under the capability its write path needed: an unrelated live grant in
 /// the same Mind never stands in for the revoked one.
 #[tokio::test]
 async fn a_receipt_lookup_needs_the_capability_its_write_used() {
-    let _gate = FIXTURE_GATE.lock().await;
     let host = host().await;
     MindHandle::issue_grant(
         host.handle.clone(),
@@ -1708,12 +1712,12 @@ async fn a_receipt_lookup_needs_the_capability_its_write_used() {
     )
     .await;
     assert_eq!(owner.state, WriteReceiptState::Committed);
+    host.shutdown().await;
 }
 
 /// A revoked handle answers the authorization refusal before it interprets any input.
 #[tokio::test]
 async fn a_revoked_handle_answers_authorization_before_interpreting_its_input() {
-    let _gate = FIXTURE_GATE.lock().await;
     let host = host().await;
     let grant = MindHandle::issue_grant(
         host.handle.clone(),
@@ -1765,13 +1769,13 @@ async fn a_revoked_handle_answers_authorization_before_interpreting_its_input() 
         .expect_err("the carrier mismatch is never interpreted first"),
     );
     assert_eq!(code, "NOT_AUTHORIZED");
+    host.shutdown().await;
 }
 
 /// F-005: a least-privilege subject-scoped capture grant runs capture, absorb and the receipt
 /// lookups their shared `memory.capture` row answers.
 #[tokio::test]
 async fn a_subject_scoped_capture_grant_captures_and_reads_its_receipt() {
-    let _gate = FIXTURE_GATE.lock().await;
     let host = host().await;
     registered(&host).await;
     MindHandle::issue_grant(
@@ -1815,13 +1819,13 @@ async fn a_subject_scoped_capture_grant_captures_and_reads_its_receipt() {
     assert_eq!(absorbed.receipt.state, WriteReceiptState::Committed);
     let held_absorb = receipt(&cell, WriteOperationKind::MemoryAbsorb, "abs-cell-subject").await;
     assert_eq!(held_absorb.receipt_id, absorbed.receipt.receipt_id);
+    host.shutdown().await;
 }
 
 /// F-005: a subject-scoped `review` + `records_write` grant decides one candidate of that subject
 /// and reads the review receipt back.
 #[tokio::test]
 async fn a_subject_scoped_review_grant_reviews_and_reads_its_receipt() {
-    let _gate = FIXTURE_GATE.lock().await;
     let host = host().await;
     registered(&host).await;
     MindHandle::issue_grant(
@@ -1858,13 +1862,13 @@ async fn a_subject_scoped_review_grant_reviews_and_reads_its_receipt() {
     assert_eq!(held.state, WriteReceiptState::Committed);
     assert_eq!(held.receipt_id, reviewed.receipt.receipt_id);
     assert_eq!(held.provenance.artifact_ids, reviewed.record_ids);
+    host.shutdown().await;
 }
 
 /// F-005: another subject's live grant with the same capability never authorizes this subject's
 /// receipt, and still serves its own subject.
 #[tokio::test]
 async fn a_live_grant_on_another_subject_never_reads_this_subjects_receipt() {
-    let _gate = FIXTURE_GATE.lock().await;
     let host = host().await;
     registered(&host).await;
     register(&host, OTHER_SUBJECT).await;
@@ -1922,13 +1926,13 @@ async fn a_live_grant_on_another_subject_never_reads_this_subjects_receipt() {
     .expect("the subject B capture settles");
     let held_b = receipt(&cell, WriteOperationKind::MemoryCapture, "cap-cell-b").await;
     assert_eq!(held_b.receipt_id, captured_b.receipt.receipt_id);
+    host.shutdown().await;
 }
 
 /// F-005: a revoked or expired subject grant refuses `NOT_AUTHORIZED` before any stored result
 /// answers, even while another live grant keeps the handle admitted.
 #[tokio::test]
 async fn a_revoked_or_expired_subject_grant_reads_no_receipt() {
-    let _gate = FIXTURE_GATE.lock().await;
     let host = host().await;
     registered(&host).await;
     register(&host, OTHER_SUBJECT).await;
@@ -2015,6 +2019,7 @@ async fn a_revoked_or_expired_subject_grant_reads_no_receipt() {
         .expect_err("an expired subject grant reads no receipt"),
     );
     assert_eq!(code, "NOT_AUTHORIZED", "{details:?}");
+    host.shutdown().await;
 }
 
 /// F-009: a subject-scoped `drop` decision settles and replays one receipt, and the candidate is
@@ -2022,7 +2027,6 @@ async fn a_revoked_or_expired_subject_grant_reads_no_receipt() {
 /// of the answer is a lookup that could refuse it.
 #[tokio::test]
 async fn a_subject_scoped_drop_review_settles_and_replays_one_receipt() {
-    let _gate = FIXTURE_GATE.lock().await;
     let host = host().await;
     registered(&host).await;
     MindHandle::issue_grant(
@@ -2085,13 +2089,13 @@ async fn a_subject_scoped_drop_review_settles_and_replays_one_receipt() {
             .expect_err("the consumed candidate is never decided twice"),
     );
     assert_eq!(code, "CANDIDATE_CONSUMED", "{details:?}");
+    host.shutdown().await;
 }
 
 /// F-009: a capture or absorb the classifier leaves with no candidate still commits its receipt,
 /// and a subject-scoped `capture` grant reads that receipt back from the write itself.
 #[tokio::test]
 async fn a_subject_scoped_zero_candidate_capture_and_absorb_settle_their_receipts() {
-    let _gate = FIXTURE_GATE.lock().await;
     let host = host().await;
     registered(&host).await;
     MindHandle::issue_grant(
@@ -2131,13 +2135,13 @@ async fn a_subject_scoped_zero_candidate_capture_and_absorb_settle_their_receipt
     assert!(absorbed.outcomes.is_empty());
     assert_eq!(absorbed.receipt.state, WriteReceiptState::Committed);
     assert!(absorbed.receipt.provenance.artifact_ids.is_empty());
+    host.shutdown().await;
 }
 
 /// F-009: a repeat after an interrupted settlement settles the retained receipt under the same
 /// subject-scoped grant and answers the receipt it just committed, not the stale in-flight row.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_subject_scoped_in_flight_review_retry_settles_its_receipt() {
-    let _gate = FIXTURE_GATE.lock().await;
     let host = host().await;
     registered(&host).await;
     MindHandle::issue_grant(
@@ -2210,13 +2214,13 @@ async fn a_subject_scoped_in_flight_review_retry_settles_its_receipt() {
         .await
         .expect("a settled key replays");
     assert!(replay.receipt.replayed);
+    host.shutdown().await;
 }
 
 /// F-009: a reclaimed key resend answers the adapter's own expiry or conflict refusal under a
 /// subject-scoped grant, because the write path no longer probes its receipt first.
 #[tokio::test]
 async fn a_subject_scoped_evicted_key_answers_expiry_and_conflict() {
-    let _gate = FIXTURE_GATE.lock().await;
     let host = host().await;
     registered(&host).await;
     MindHandle::issue_grant(
@@ -2267,6 +2271,7 @@ async fn a_subject_scoped_evicted_key_answers_expiry_and_conflict() {
             .expect_err("a changed payload under the key conflicts"),
     );
     assert_eq!(code, "IDEMPOTENCY_CONFLICT", "{details:?}");
+    host.shutdown().await;
 }
 
 /// F-010: an absent receipt key answers `unknown` only to a caller that holds a live grant for the
@@ -2274,7 +2279,6 @@ async fn a_subject_scoped_evicted_key_answers_expiry_and_conflict() {
 /// key was ever used.
 #[tokio::test]
 async fn an_absent_receipt_lookup_needs_a_live_grant_for_its_capabilities() {
-    let _gate = FIXTURE_GATE.lock().await;
     let host = host().await;
     registered(&host).await;
     MindHandle::issue_grant(
@@ -2328,4 +2332,5 @@ async fn an_absent_receipt_lookup_needs_a_live_grant_for_its_capabilities() {
         .expect_err("a capture grant never answers a review lookup"),
     );
     assert_eq!(code, "NOT_AUTHORIZED");
+    host.shutdown().await;
 }
