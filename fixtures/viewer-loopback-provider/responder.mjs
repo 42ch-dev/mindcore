@@ -518,11 +518,22 @@ function judgmentsAnswer(corpus, frame, view) {
     currentByJudgment.set(judgment.id, entry);
   }
 
+  const superseded = new Set();
+  for (const current of currentByJudgment.values()) {
+    let ancestor = corpus.judgmentsById.get(
+      annotated.find((candidate) => candidate.text === current.statement).id,
+    ).supersedes;
+    while (ancestor != null) {
+      superseded.add(ancestor);
+      ancestor = corpus.judgmentsById.get(ancestor).supersedes;
+    }
+  }
+
   if (frame.judgments === undefined) {
     const judgments = [];
     for (const judgment of annotated) {
-      if (currentByJudgment.has(judgment.id)) {
-        // The statement is already current for its target: a repeat appends nothing.
+      if (currentByJudgment.has(judgment.id) || superseded.has(judgment.id)) {
+        // The statement is already current or superseded for its target: a repeat appends nothing.
         continue;
       }
       const evidence = [];

@@ -211,7 +211,7 @@ function assertSkip(result, label) {
     fail(`${label} exited ${result.status}:\n${tail(output)}`);
   }
   // The app's own test skips; the registered crates' unit tests still run.
-  if (!output.includes(`○ ${testFile} › ${appTestName}`) || !/1 skipped/.test(output)) {
+  if (!output.includes(`○ ${testFile} › ${appTestName}`) || !/\b1 skipped\b/.test(output)) {
     fail(`${label} did not report the app test as one skip:\n${tail(output)}`);
   }
   if (output.includes(`✓ ${testFile} › ${appTestName}`)) {
@@ -220,7 +220,7 @@ function assertSkip(result, label) {
   if (!output.includes(skipReason)) {
     fail(`${label} did not put the skip reason in the test name:\n${tail(output)}`);
   }
-  if (!/0 failed/.test(output)) {
+  if (!/\b0 failed\b/.test(output)) {
     fail(`${label} reported a failed test:\n${tail(output)}`);
   }
   console.log(`${label}: the app test skipped with the reason in the test name`);
@@ -470,7 +470,7 @@ env: missingEnv,
     if (probe.status !== 0) {
       fail(`${label} exited ${probe.status}`);
     }
-    if (!output.includes(`✓ ${testFile} › ${appTestName}`) || !/0 failed/.test(output)) {
+    if (!output.includes(`✓ ${testFile} › ${appTestName}`) || !/\b0 failed\b/.test(output)) {
       fail(`${label} did not report the app test as a pass:\n${tail(output)}`);
     }
     if (!fs.existsSync(marker)) {

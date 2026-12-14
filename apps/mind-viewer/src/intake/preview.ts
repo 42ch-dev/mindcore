@@ -205,7 +205,7 @@ export async function previewZip(
 ): Promise<Preview> {
   const listing = readZip(archive.bytes, {
     ...options,
-    select: (path) => pathRefusal(path) === null,
+    select: (path) => pathRefusal(path) === null && (options?.select?.(path) ?? true),
   });
   const admitted: Candidate[] = [];
   const excluded: PreviewExclusion[] = [];
@@ -230,16 +230,9 @@ function zipReason(entry: ZipEntry): ExclusionReason {
   if (reason === null) {
     throw new Error(`the archive listed \`${entry.path}\` as excluded without a reason`);
   }
-  if (reason === "not_selected") {
-    // The reader skipped a member the preview's own rule refuses; the rule is
-    // asked again so the item reaches the user with that reason, not a generic one.
-    const refused = pathRefusal(entry.path);
-    if (refused === null) {
-      throw new Error(`the archive skipped \`${entry.path}\`, but no preview rule refuses it`);
-    }
-    return refused;
-  }
   switch (reason) {
+    case "not_selected":
+      return pathRefusal(entry.path) ?? "not_selected";
     case "size":
     case "total":
     case "entries":

@@ -34,7 +34,7 @@ const roleRequest = {
     host = await startOmpHost({ dataDir, consent, thinking: "off" });
     const frame = encodeFrame(buildFrame(roleRequest));
     const first = await host.prompt(roleRequest, "call-1");
-    const second = await host.prompt(roleRequest, "call-1");
+    const second = await host.prompt(roleRequest, "call-2");
     await Storage.setItem(
       "boundary",
       JSON.stringify({ frame, control, prompts: [first, second] }),

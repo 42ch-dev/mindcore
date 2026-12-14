@@ -534,6 +534,19 @@ describe("judgments", () => {
     ).toEqual([]);
   });
 
+  test("a current successor suppresses its superseded predecessors", () => {
+    const octoberA = batchItems("A", "october");
+    expect(
+      answer(
+        completion(synthesisFrame("A", octoberA, [currentOf("cy-c2", "cog-c2")])),
+      ).judgments,
+    ).toEqual([]);
+    // The same sources still settle when no current successor exists.
+    const settled = answer(completion(synthesisFrame("A", octoberA))).judgments;
+    expect(settled.map((judgment) => judgmentByText(judgment.statement).id)).toEqual(["cy-c1"]);
+    expect(settled[0].supersedes).toBeNull();
+  });
+
   test("the judgment reviewer accepts every index it was given", () => {
     const batch = batchItems("A", "october");
     const synthesized = answer(completion(synthesisFrame("A", batch, []))).judgments;
