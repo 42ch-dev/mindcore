@@ -504,6 +504,12 @@ function judgmentsAnswer(corpus, frame, view) {
     if (entry.target !== corpus.targetOf(judgment) || entry.as_of !== judgment.date) {
       return refused(`the current judgment ${entry.id} differs from its annotated identity`);
     }
+    const named = currentByJudgment.get(judgment.id);
+    if (named !== undefined) {
+      return refused(
+        `the current judgment ${judgment.id} is named by ${named.id} and ${entry.id}`,
+      );
+    }
     currentByJudgment.set(judgment.id, entry);
   }
 

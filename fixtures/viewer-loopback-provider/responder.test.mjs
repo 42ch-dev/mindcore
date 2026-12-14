@@ -486,6 +486,36 @@ describe("judgments", () => {
     expect(addition.supersedes).toBeNull();
   });
 
+  test("the same current judgment twice is refused instead of overwritten", () => {
+    const novemberA = batchItems("A", "november");
+    // One runtime id for two different statements: the second would replace the first, so the
+    // refusal names the runtime id itself, not either statement.
+    expect(
+      refusal(
+        completion(
+          synthesisFrame("A", novemberA, [currentOf("cy-c1", "cog-c1"), currentOf("cy-c2", "cog-c1")]),
+        ),
+      ),
+    ).toContain("the current judgment id cog-c1 appears twice");
+    // Two runtime ids for one annotated judgment: the same overwrite, so the refusal names both
+    // ids the frame carried.
+    expect(
+      refusal(
+        completion(
+          synthesisFrame("A", novemberA, [currentOf("cy-c1", "cog-c1"), currentOf("cy-c1", "cog-c9")]),
+        ),
+      ),
+    ).toContain("the current judgment cy-c1 is named by cog-c1 and cog-c9");
+    // Distinct current judgments still read as before.
+    expect(
+      answer(
+        completion(
+          synthesisFrame("A", novemberA, [currentOf("cy-c1", "cog-c1"), currentOf("cy-c2", "cog-c2")]),
+        ),
+      ).judgments,
+    ).toEqual([]);
+  });
+
   test("a repeated current judgment appends nothing", () => {
     const novemberA = batchItems("A", "november");
     expect(
