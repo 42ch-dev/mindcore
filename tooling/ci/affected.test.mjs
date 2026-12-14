@@ -437,11 +437,16 @@ test('the tests lane selects from the base copy and keeps main native', () => {
   );
   assert.match(job, /cargo test --locked --doc "\$\{cargo_args\[@\]\}"/);
   // A failed nextest run must still report doctests; a failed setup or
-  // selection has no selection to report and must not run them.
+  // selection has no selection to report and must not run them. Doctests also
+  // run in one leg only, so the two halves never execute them twice.
   assert.match(
     job,
-    /- name: PR doctests\n\s+if: always\(\) && !cancelled\(\) && steps\.affected\.outcome == 'success' && \(github\.event_name == 'pull_request' \|\| github\.event_name == 'merge_group'\)/,
+    /- name: PR doctests\n\s+if: always\(\) && !cancelled\(\) && steps\.affected\.outcome == 'success' && matrix\.leg == 'shard-1' && \(github\.event_name == 'pull_request' \|\| github\.event_name == 'merge_group'\)/,
   );
+  // Exactly one doctest step: the other leg has nothing to execute.
+  const doctestGuards = [...job.matchAll(/matrix\.leg == 'shard-1'/g)];
+  assert.equal(doctestGuards.length, 1, 'doctests are gated to the first leg once');
+  assert.doesNotMatch(job, /matrix\.leg == 'shard-2'/);
 
   // Main and every event that is not a pull request or merge group keep the
   // native full workspace run.
@@ -450,7 +455,28 @@ test('the tests lane selects from the base copy and keeps main native', () => {
     job.includes("github.event_name != 'pull_request' && github.event_name != 'merge_group'"),
   );
 
-  // JUnit timings are uploaded on every outcome with an attempt-specific name.
+  // The lane is a conditional matrix: two parallel legs for a pull request or
+  // merge group, one `full` leg for main and schedule. A failing leg must not
+  // cancel its sibling, and each leg executes one disjoint nextest slice.
+  // Comments may sit between the keys; only the keys and their values matter.
+  assert.match(
+    job,
+    /strategy:\n(?:\s*#.*\n)*\s+fail-fast: false\n(?:\s*#.*\n)*\s+matrix:\n(?:\s*#.*\n)*\s+leg: \$\{\{ fromJSON\(/,
+  );
+  assert.ok(
+    job.includes(
+      "&& '[\"shard-1\", \"shard-2\"]' || '[\"full\"]'",
+    ),
+    'the two halves apply to pull requests and merge groups only',
+  );
+  assert.match(job, /shard-1\) partition=1\/2/);
+  assert.match(job, /shard-2\) partition=2\/2/);
+  assert.match(job, /--partition "slice:\$partition"/);
+
+  // JUnit timings are uploaded on every outcome. Each leg uploads its own
+  // name; the single main/schedule leg keeps the attempt-only name.
   assert.ok(job.includes('target/nextest/ci/junit.xml'));
-  assert.ok(job.includes('name: nextest-junit-${{ github.run_attempt }}'));
+  assert.ok(
+    job.includes('name: nextest-junit-${{ github.run_attempt }}${{ matrix.leg != \'full\' && format(\'-{0}\', matrix.leg) || \'\' }}'),
+  );
 });
