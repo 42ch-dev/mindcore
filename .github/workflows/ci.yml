@@ -418,8 +418,8 @@ jobs:
           bash tooling/ci/test-supervisor.sh cargo nextest run --locked "${cargo_args[@]}" "${run_args[@]}"
       # nextest cannot run doctests; this keeps the selected packages' doctests,
       # including the compile_fail blocks in mindcore-spi, in the lane. It runs
-      # after a nextest failure (a red test must still show doctest results) but
-      # not when setup, selection or the test build failed.
+      # after a nextest failure (a red test must still show doctest results). The
+      # build step's default success condition already covers setup and selection.
       - name: Doctests
         if: always() && !cancelled() && steps.build-tests.outcome == 'success' && matrix.leg == 'shard-1' && (github.event_name != 'pull_request' && github.event_name != 'merge_group' || steps.affected.outcome == 'success')
         env:
