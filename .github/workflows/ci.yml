@@ -459,6 +459,9 @@ jobs:
       # The fixture's `nsh` build compiles its `mindcore-nshm` path dependency, whose compile-time
       # SQLx checks read the offline data in the tree rather than a database on this runner.
       SQLX_OFFLINE: "true"
+      # Incremental artefacts bloat the restored/saved target directory without
+      # speeding this twice-per-run lane up; CI wants whole-crate reuse instead.
+      CARGO_INCREMENTAL: "0"
       NSH_VERSION: "v0.9.0"
       # SHA-256 of the release's `nsh-linux-x86_64.tar.gz`, as published in the
       # `nsh-linux-x86_64.tar.gz.sha256` asset next to it. The downloaded bytes
@@ -513,7 +516,8 @@ jobs:
       # and archive digest), the Rust compiler that will build the nshm, the two
       # sqlx compile inputs, the fixture's manifest and lock, and the workspace
       # lock — never Rust sources, which Cargo fingerprints itself. A lock-only
-      # change still finds the previous entry through the prefix restore below.
+      # change still finds the previous entry through the prefix restore below,
+      # which stops before that last segment.
       - name: Restore Native Shell build cache
         id: nsh-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -523,12 +527,14 @@ jobs:
             ~/.cache/nsh
             ~/.cargo/registry
             ~/.cargo/git
-          key: ${{ runner.os }}-nsh-${{ env.NSH_VERSION }}-${{ env.NSH_ARCHIVE_SHA256 }}-${{ env.NSH_RUSTC }}-${{ hashFiles('.sqlx/**', 'crates/mindcore-sqlite/migrations/**', 'fixtures/native-shell-consumer/nsh.json', 'fixtures/native-shell-consumer/nsh.lock', 'Cargo.lock') }}
-          # The prefix keeps the toolchain segment: a lock change falls back to
-          # this toolchain's previous entry, while a stable upgrade starts cold
-          # rather than restoring artefacts another compiler produced.
+          key: ${{ runner.os }}-nsh-${{ env.NSH_VERSION }}-${{ env.NSH_ARCHIVE_SHA256 }}-${{ env.NSH_RUSTC }}-${{ hashFiles('.sqlx/**', 'crates/mindcore-sqlite/migrations/**') }}-${{ hashFiles('fixtures/native-shell-consumer/nsh.json', 'fixtures/native-shell-consumer/nsh.lock', 'Cargo.lock') }}
+          # The prefix ends after the same sqlx segment the primary key carries,
+          # so changed offline data or migrations cannot fall back to a target
+          # built from the old ones; only the manifest/lock segment may differ.
+          # A stable upgrade still starts cold rather than restoring artefacts
+          # another compiler produced.
           restore-keys: |
-            ${{ runner.os }}-nsh-${{ env.NSH_VERSION }}-${{ env.NSH_ARCHIVE_SHA256 }}-${{ env.NSH_RUSTC }}-
+            ${{ runner.os }}-nsh-${{ env.NSH_VERSION }}-${{ env.NSH_ARCHIVE_SHA256 }}-${{ env.NSH_RUSTC }}-${{ hashFiles('.sqlx/**', 'crates/mindcore-sqlite/migrations/**') }}-
       - name: Check and test the consumer fixture
         run: |
           set -euo pipefail
