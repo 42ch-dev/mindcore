@@ -238,6 +238,36 @@ test("an uncertain document is named but not credited until the same call settle
   }
 });
 
+test("a long completed sentence stays readable above the close button at 470px", async () => {
+  const model = {
+    kind: "completed",
+    title: "分析完成：7 份文档，新增 3 条；其中 5 份没有与白湖科考站有关的内容。",
+    note: null,
+    uncertain: [],
+    documents: [],
+    actions: [{ id: "close", label: "关闭" }],
+  };
+  const bar = await open("./RunBarHarness.tsx", {
+    platform: "macos", width: 470, height: 400, storage: { model: JSON.stringify(model) },
+  });
+  try {
+    await bar.waitFor("id:run-close");
+    const title = bar.layout("id:run-title");
+    const close = bar.layout("id:run-close");
+    if (!title || !close) throw new Error("missing progress or close layout");
+    expect(title.clipped).toBe(false);
+    expect(close.clipped).toBe(false);
+    expect(title.x).toBeGreaterThanOrEqual(0);
+    expect(title.x + title.width).toBeLessThanOrEqual(470);
+    expect(title.y + title.height).toBeLessThanOrEqual(close.y);
+    expect(title.width).toBeGreaterThan(close.width);
+    expect(bar.texts()).toContain(model.title);
+    expect(bar.accessibility("id:run-close")?.name).toBe("关闭");
+  } finally {
+    bar.dispose();
+  }
+});
+
 test("a terminal failure credits settled work but offers no impossible continuation", async () => {
   // Without the host's journal the Memory write fails; Knowledge can still settle.
   const client = await MindcoreClient.open({ ...owner(), journalDir: null });

@@ -1,7 +1,7 @@
 import { computed, Text, View } from "nsh";
 import { RUNNING_TITLE } from "../state/run";
 import type { RunBarAction, RunBarModel } from "../state/run";
-import { focusRing, hoverWash, tokens, useNarrowWindow } from "./Window";
+import { focusRing, hoverWash, tokens, useNarrowWindow, useStackedLayout } from "./Window";
 
 const titleStyle = {
   fontFamily: tokens.sans,
@@ -54,6 +54,7 @@ export function RunBar(props: {
   onClose: () => void;
 }) {
   const narrow = useNarrowWindow();
+  const stacked = useStackedLayout();
   // Only state transitions change the live text. Progress stays in its non-live sibling.
   const announcement = computed(() => props.model.kind === "running" ? RUNNING_TITLE : props.model.title);
   const handlers: Record<RunBarAction, () => void> = {
@@ -68,8 +69,8 @@ export function RunBar(props: {
       role="region"
       accessibilityLabel="分析进度"
       style={{
-        flexDirection: "row",
-        flexWrap: "wrap",
+        flexDirection: stacked() ? "column" : "row",
+        flexWrap: stacked() ? "nowrap" : "wrap",
         alignItems: "flex-start",
         gap: 14,
         paddingHorizontal: 14,
@@ -80,7 +81,14 @@ export function RunBar(props: {
         backgroundColor: tokens.panel,
       }}
     >
-      <View style={{ flexGrow: 1, flexShrink: 1, flexBasis: 240, minWidth: 0, gap: 3 }}>
+      <View style={{
+        width: stacked() ? "100%" : undefined,
+        flexGrow: stacked() ? 0 : 1,
+        flexShrink: stacked() ? 0 : 1,
+        flexBasis: stacked() ? undefined : 240,
+        minWidth: 0,
+        gap: 3,
+      }}>
         <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
           <Text testID="run-title" accessibilityLiveRegion="polite" style={titleStyle}>
             {announcement()}
@@ -144,7 +152,7 @@ export function RunBar(props: {
         </If>
       </View>
       <If when={props.model.actions.length > 0}>
-        <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+        <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8, flexShrink: 0 }}>
           <Each of={props.model.actions} key={(action) => action.id}>
             {(action) => (
               <View
