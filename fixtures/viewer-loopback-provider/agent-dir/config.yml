@@ -1,0 +1,8 @@
+# A synthetic user settings file that enables fallback and a second model.
+# No probe path may use either; the runner's consent and frames override both.
+enabledModels:
+  - loopback/synthetic-model
+  - loopback/other-model
+retry:
+  modelFallback: true
+  fallbackOn: any

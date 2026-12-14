@@ -1,0 +1,11 @@
+models.db
+models.db-*
+agent.db
+agent.db-*
+sessions/
+logs/
+nsh/
+cache/
+blobs/
+codex-client-version.json
+*.lock

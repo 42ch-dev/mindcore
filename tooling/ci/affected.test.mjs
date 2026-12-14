@@ -493,12 +493,18 @@ test('the nshm lane runs check and test as isolated cached legs', () => {
   // The pinned bytes are proved by every leg, and before its cache is restored.
   const verify = job.indexOf('sha256sum -c -');
   const verifyVersion = job.indexOf('--version');
+  const cargoRestoreStep = step('Restore Native Shell Cargo cache');
   const restoreStep = step('Restore Native Shell build cache');
+  const saveStep = step('Save Native Shell build cache');
+  const cargoSaveStep = step('Save Native Shell Cargo cache');
   assert.ok(verify > 0 && verifyVersion > verify, 'digest, then version');
-  assert.ok(job.indexOf(restoreStep) > verifyVersion, 'verification precedes the restore');
+  assert.ok(job.indexOf(cargoRestoreStep) > verifyVersion, 'verification precedes the Cargo restore');
+  assert.ok(job.indexOf(restoreStep) > job.indexOf(cargoRestoreStep), 'Cargo restore precedes build restore');
 
+  const cargoRestore = withBlock(cargoRestoreStep, 'Cargo restore');
   const restore = withBlock(restoreStep, 'restore');
-  const save = withBlock(step('Save Native Shell build cache'), 'save');
+  const save = withBlock(saveStep, 'save');
+  const cargoSave = withBlock(cargoSaveStep, 'Cargo save');
 
   // The mode is its own segment of the primary key, ahead of the shared inputs
   // the old single-lane key carried.
@@ -520,23 +526,52 @@ test('the nshm lane runs check and test as isolated cached legs', () => {
     assert.match(line, /nsh-\$\{\{ matrix\.mode \}\}-\$\{\{ env\.NSH_VERSION \}\}-/, line);
   }
 
-  // Both steps name the same four paths, and the save writes back exactly the
-  // key the restore computed, so a hit in one mode can never be stored in the
-  // other's namespace.
-  for (const path of [
-    'fixtures/native-shell-consumer/target',
-    '~/.cache/nsh',
-    '~/.cargo/registry',
-    '~/.cargo/git',
-  ]) {
+  // Build and Cargo entries own disjoint paths, and each save writes back the
+  // exact key its own restore computed.
+  const buildPaths = ['fixtures/native-shell-consumer/target', '~/.cache/nsh'];
+  for (const path of buildPaths) {
     assert.ok(restore.includes(path), `restore path ${path}`);
     assert.ok(save.includes(path), `save path ${path}`);
+    assert.ok(!cargoRestore.includes(path), `Cargo restore excludes ${path}`);
+    assert.ok(!cargoSave.includes(path), `Cargo save excludes ${path}`);
+  }
+  for (const path of ['~/.cargo/registry', '~/.cargo/git']) {
+    assert.ok(!restore.includes(path), `build restore excludes ${path}`);
+    assert.ok(!save.includes(path), `build save excludes ${path}`);
+    assert.ok(cargoRestore.includes(path), `Cargo restore path ${path}`);
+    assert.ok(cargoSave.includes(path), `Cargo save path ${path}`);
   }
   assert.match(save, /^ {10}key: \$\{\{ steps\.nsh-cache\.outputs\.cache-primary-key \}\}$/m);
-  // Only main writes, and only over a restore miss.
+  assert.match(
+    cargoSave,
+    /^ {10}key: \$\{\{ steps\.nsh-cargo-cache\.outputs\.cache-primary-key \}\}$/m,
+  );
+
+  // Cargo dependencies are shared by both commands and identified by the lock.
+  assert.match(
+    cargoRestore,
+    /^ {10}key: \$\{\{ runner\.os \}\}-nsh-cargo-\$\{\{ hashFiles\('Cargo\.lock'\) \}\}$/m,
+  );
+  assert.ok(!cargoRestore.includes('matrix.mode'), 'Cargo restore is mode-less');
+  const cargoPrefixAt = cargoRestore.indexOf('restore-keys:');
+  assert.notEqual(cargoPrefixAt, -1, 'Cargo restore prefixes present');
+  const cargoPrefixLines = cargoRestore
+    .slice(cargoPrefixAt)
+    .split('\n')
+    .slice(1)
+    .filter((line) => line.trim() !== '');
+  assert.ok(cargoPrefixLines.length > 0, 'at least one Cargo restore prefix');
+  for (const line of cargoPrefixLines) {
+    assert.match(line, /^ {12}\$\{\{ runner\.os \}\}-nsh-cargo-$/, line);
+  }
+
+  // Only main writes, and only over a restore miss. The two legs share the
+  // mode-less Cargo entry, so only the check leg saves it.
+  const saveCondition = "\n        if: github.ref == 'refs/heads/main' && ";
+  assert.ok(saveStep.includes(`${saveCondition}steps.nsh-cache.outputs.cache-hit != 'true'\n`));
   assert.ok(
-    step('Save Native Shell build cache').includes(
-      "\n        if: github.ref == 'refs/heads/main' && steps.nsh-cache.outputs.cache-hit != 'true'\n",
+    cargoSaveStep.includes(
+      `${saveCondition}matrix.mode == 'check' && steps.nsh-cargo-cache.outputs.cache-hit != 'true'\n`,
     ),
   );
 
@@ -550,6 +585,14 @@ test('the nshm lane runs check and test as isolated cached legs', () => {
   // Both commands still exist exactly once, one per leg.
   assert.equal(run.match(/nsh check/g).length, 1);
   assert.equal(run.match(/nsh test/g).length, 1);
+
+  assert.ok(
+    job.indexOf(cargoRestoreStep) < job.indexOf(restoreStep) &&
+      job.indexOf(restoreStep) < job.indexOf(run) &&
+      job.indexOf(run) < job.indexOf(saveStep) &&
+      job.indexOf(saveStep) < job.indexOf(cargoSaveStep),
+    'Cargo restore, build restore, consumer, build save, Cargo save',
+  );
 
   // The required check keeps its name and depends on the matrix, so either
   // failed leg turns it red.

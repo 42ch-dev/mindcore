@@ -1,0 +1,7 @@
+{
+  "extends": "./.nsh/tsconfig.json",
+  "compilerOptions": {
+    "lib": ["ES2024", "ESNext.Disposable"]
+  },
+  "include": ["**/*.ts", "**/*.tsx"]
+}

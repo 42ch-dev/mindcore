@@ -247,6 +247,9 @@ jobs:
         with:
           node-version: 24.18.1
           package-manager-cache: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
       # Every test here builds its own throwaway repository, so no tags or
       # history are needed from this checkout.
       - name: Test the release checkers
@@ -257,6 +260,17 @@ jobs:
         run: node --test tooling/ci/affected.test.mjs
       - name: Test the consumer oracle freshness
         run: node --test tooling/ci/viewer-oracle.test.mjs
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
+      - name: Test the Viewer import boundary
+        run: bun test tooling/ci/viewer-imports.test.mjs
+      - name: Check the Viewer import boundary
+        run: bun tooling/ci/viewer-imports.mjs apps/mind-viewer
+      - name: Test the Viewer intake fixtures
+        run: node --test fixtures/viewer-intake/fixture.test.mjs
+      - name: Test the loopback responder
+        run: bun test fixtures/viewer-loopback-provider/responder.test.mjs
       - name: Test the test supervisor
         run: bash tooling/ci/test-supervisor.test.sh
       - name: Upload supervisor fixture diagnostics
@@ -540,15 +554,28 @@ jobs:
       # fixture's own workspace with CARGO_TARGET_DIR at
       # `fixtures/native-shell-consumer/target`, so that directory — not
       # `~/.nsh/builds`, which only registry and nightly nshms use — is where the
-      # minutes go. The fixture's `.nsh/` is deliberately not cached: it holds the
-      # generated declarations, and restoring them could make a type check pass
-      # against the previous run. The key binds the mode (the two legs only ever
-      # restore their own command's entry), the bytes this job proved (version and
-      # archive digest), the Rust compiler that will build the nshm, the two sqlx
-      # compile inputs, the fixture's manifest and lock, and the workspace lock —
+      # minutes go. The fixture target and `~/.cache/nsh` stay mode-keyed; Cargo
+      # registry/git use one mode-less entry because both commands resolve the same
+      # locked dependencies. The fixture's `.nsh/` is deliberately not cached: it
+      # holds the generated declarations, and restoring them could make a type
+      # check pass against the previous run. The build key binds the mode (the two
+      # legs only ever restore their own command's entry), the bytes this job
+      # proved (version and archive digest), the Rust compiler that will build the
+      # nshm, the two sqlx compile inputs, the fixture's manifest and lock, and the
+      # workspace lock —
       # never Rust sources, which Cargo fingerprints itself. A lock-only change
       # still finds the previous entry through the prefix restore below, which
       # stops before that last segment.
+      - name: Restore Native Shell Cargo cache
+        id: nsh-cargo-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-nsh-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-nsh-cargo-
       - name: Restore Native Shell build cache
         id: nsh-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -556,8 +583,6 @@ jobs:
           path: |
             fixtures/native-shell-consumer/target
             ~/.cache/nsh
-            ~/.cargo/registry
-            ~/.cargo/git
           key: ${{ runner.os }}-nsh-${{ matrix.mode }}-${{ env.NSH_VERSION }}-${{ env.NSH_ARCHIVE_SHA256 }}-${{ env.NSH_RUSTC }}-${{ hashFiles('.sqlx/**', 'crates/mindcore-sqlite/migrations/**') }}-${{ hashFiles('fixtures/native-shell-consumer/nsh.json', 'fixtures/native-shell-consumer/nsh.lock', 'Cargo.lock') }}
           # The prefix ends after the same mode and sqlx segments the primary key
           # carries, so the `test` leg can never restore what `check` saved, and
@@ -589,9 +614,17 @@ jobs:
           path: |
             fixtures/native-shell-consumer/target
             ~/.cache/nsh
+          key: ${{ steps.nsh-cache.outputs.cache-primary-key }}
+      - name: Save Native Shell Cargo cache
+        # A failed consumer step skips the save by the default `success()` condition.
+        # Both legs share the mode-less key, so only the check leg saves it.
+        if: github.ref == 'refs/heads/main' && matrix.mode == 'check' && steps.nsh-cargo-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
             ~/.cargo/registry
             ~/.cargo/git
-          key: ${{ steps.nsh-cache.outputs.cache-primary-key }}
+          key: ${{ steps.nsh-cargo-cache.outputs.cache-primary-key }}
 
   # The required check keeps its name while the work moved into the lanes above.
   # `always()` makes it run after a failed or skipped lane instead of being

@@ -496,7 +496,7 @@ impl KnowledgeEntryView {
             body: bag(&mut fields, "body"),
             adoption_anchor: optional_bag(&mut fields, "adoption_anchor"),
             modules: bag(&mut fields, "modules"),
-            evidence: settled_evidence(source_anchor.as_ref(), entry.body.summary.as_deref()),
+            evidence: settled_evidence(source_anchor.as_ref()),
             source_anchor,
             extensions,
         })
@@ -620,14 +620,14 @@ impl EvidenceRef {
 }
 
 /// Settlement writes the complete ordered set on one anchor, never in sibling extensions.
-fn settled_evidence(anchor: Option<&JsonValue>, text: Option<&str>) -> Option<Vec<EvidenceRef>> {
+fn settled_evidence(anchor: Option<&JsonValue>) -> Option<Vec<EvidenceRef>> {
     let span = anchor?
         .get("extensions")?
         .get("mindcore")?
         .get("quote_span")?;
     span.get("as_of")?.as_str()?;
     let facts = span.get("facts")?.as_array()?;
-    if text?.trim().is_empty() || !(1..=MAX_FACTS_PER_CLAIM).contains(&facts.len()) {
+    if !(1..=MAX_FACTS_PER_CLAIM).contains(&facts.len()) {
         return None;
     }
     facts.iter().map(EvidenceRef::of_fact).collect()
@@ -639,13 +639,10 @@ fn memory_evidence(
     content: &JsonValue,
     tombstone: Option<&JsonValue>,
 ) -> Option<Vec<EvidenceRef>> {
-    if tombstone.is_some() {
+    if tombstone.is_some() || content.get("text")?.as_str()?.trim().is_empty() {
         return None;
     }
-    settled_evidence(
-        provenance.get("anchors")?.get(0),
-        content.get("text")?.as_str(),
-    )
+    settled_evidence(provenance.get("anchors")?.get(0))
 }
 
 /// The cited items' facts, resolved once per identity through this caller's authorized reads.
@@ -790,10 +787,7 @@ fn entry_facts(entry: KnowledgeEntry) -> Result<Option<Vec<EvidenceRef>>, JsErro
         .map(serde_json::to_value)
         .transpose()
         .map_err(|error| unexpected(format!("the entry's anchor does not print: {error}")))?;
-    Ok(settled_evidence(
-        anchor.as_ref(),
-        entry.body.summary.as_deref(),
-    ))
+    Ok(settled_evidence(anchor.as_ref()))
 }
 
 /// One settled Memory record's facts, from the provenance the read served.
