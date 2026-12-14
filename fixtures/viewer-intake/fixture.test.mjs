@@ -84,12 +84,15 @@ test('the intake fixture scripts exclude dotfiles and pass valid libtest filters
   assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
 });
 
-test('fixture scripts run from a percent-encoded checkout path', () => {
+// The copied file would spawn another copy forever; the marker lets it prove
+// one real run from the copied path and stop there.
+test('fixture scripts run from a percent-encoded checkout path', { skip: process.env.VIEWER_FIXTURE_COPY === '1' }, () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'viewer fixture % # 观测 '));
   try {
     fs.cpSync(here, root, { recursive: true });
     const result = spawnSync(process.execPath, ['--test', path.join(root, 'fixture.test.mjs')], {
       encoding: 'utf8',
+      env: { ...process.env, VIEWER_FIXTURE_COPY: '1' },
     });
     assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
   } finally {

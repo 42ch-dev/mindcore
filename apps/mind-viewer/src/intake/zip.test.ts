@@ -352,6 +352,8 @@ test("a custom depth applies to implicit and empty directories, not root files",
     ["one", "depth"], ["root.md", null], ["two", "depth"],
   ]);
   expectZipError(() => readZip(archive, { maxDepth: 33 }), "invalid_input");
+});
+
 test("a corrupt member spends its attempted bytes exactly once", () => {
   const listing = readZip(
     buildZip([
@@ -489,22 +491,31 @@ test("absolute, escaping and malformed names are refused", () => {
   expect(listing.entries.some((entry) => entry.path === "b\u{fffd}.md")).toBe(true);
 });
 
-test("a non-UTF-8 name cannot duplicate or shadow a valid path", () => {
+test("a non-UTF-8 name cannot claim a valid path", () => {
   for (const validFirst of [false, true]) {
     const invalid = { name: new Uint8Array([0xff, 0x2e, 0x6d, 0x64]), data: bytes("invalid") };
     const valid = { name: "\u{fffd}.md", data: bytes("valid") };
     const listing = readZip(buildZip(validFirst ? [valid, invalid] : [invalid, valid]));
     const collisions = listing.entries.filter((entry) => entry.path === "\u{fffd}.md");
     expect(collisions.length).toBe(2);
-    expect(collisions.filter((entry) => entry.kind === "file").length).toBe(validFirst ? 1 : 0);
-    expect(collisions.filter((entry) => entry.kind === "excluded").length).toBe(validFirst ? 1 : 2);
-    if (validFirst) {
-      const kept = collisions.find((entry) => entry.kind === "file");
-      expect(sameBytes(kept?.bytes ?? null, bytes("valid"))).toBe(true);
-    }
-    expect(collisions.filter((entry) => entry.reason === "duplicate").length).toBe(1);
-    expect(collisions.filter((entry) => entry.reason === "name_not_utf8").length).toBe(validFirst ? 0 : 1);
+    expect(collisions.filter((entry) => entry.kind === "file").length).toBe(1);
+    expect(collisions.filter((entry) => entry.kind === "excluded").length).toBe(1);
+    const kept = collisions.find((entry) => entry.kind === "file");
+    expect(sameBytes(kept?.bytes ?? null, bytes("valid"))).toBe(true);
+    // A lossy name is named not UTF-8 either way; it never claims the valid path.
+    expect(collisions.filter((entry) => entry.reason === "duplicate").length).toBe(0);
+    expect(collisions.filter((entry) => entry.reason === "name_not_utf8").length).toBe(1);
   }
+});
+
+test("two distinct non-UTF-8 names are both named not UTF-8, not duplicates", () => {
+  const listing = readZip(
+    buildZip([
+      { name: new Uint8Array([0xff, 0x2e, 0x6d, 0x64]), data: bytes("one") },
+      { name: new Uint8Array([0xfe, 0x2e, 0x6d, 0x64]), data: bytes("two") },
+    ]),
+  );
+  expect(listing.entries.map((entry) => entry.reason)).toEqual(["name_not_utf8", "name_not_utf8"]);
 });
 
 test("a caller's path policy narrows admission after duplicate identity", () => {

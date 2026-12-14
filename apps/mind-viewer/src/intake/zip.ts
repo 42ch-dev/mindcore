@@ -370,6 +370,10 @@ export function readZip(bytes: Uint8Array, options?: ZipIntakeOptions): ZipListi
       answered.push({ kind: "excluded", path: clean, size, bytes: null, reason: refusal });
       continue;
     }
+    if (path === null) {
+      answered.push({ kind: "excluded", path: clean, size, bytes: null, reason: "name_not_utf8" });
+      continue;
+    }
     const foldedPath = clean.normalize("NFC").toLowerCase();
     if (seen.has(clean)) {
       answered.push({ kind: "excluded", path: clean, size, bytes: null, reason: "duplicate" });
@@ -381,10 +385,6 @@ export function readZip(bytes: Uint8Array, options?: ZipIntakeOptions): ZipListi
     }
     seen.add(clean);
     folded.add(foldedPath);
-    if (path === null) {
-      answered.push({ kind: "excluded", path: clean, size, bytes: null, reason: "name_not_utf8" });
-      continue;
-    }
     // The caller's policy runs before anything is inflated, so a body it refuses is never read.
     if (select !== null && !select(clean)) {
       answered.push({ kind: "excluded", path: clean, size, bytes: null, reason: "not_selected" });
