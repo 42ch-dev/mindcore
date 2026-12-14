@@ -20,6 +20,8 @@ export const ZIP_LIMITS = {
   archiveBytes: 64 * 1024 * 1024,
   /** The most entries one listing answers, admitted and excluded together. */
   entries: 2_000,
+  /** The first directory level excluded, matching the folder walk. */
+  depth: 16,
   /** The largest member the listing inflates. */
   memberBytes: 8 * 1024 * 1024,
   /** The most output bytes attempted, including corrupt members. */
@@ -30,6 +32,7 @@ export const ZIP_LIMITS = {
 const CAP = {
   maxArchiveBytes: 128 * 1024 * 1024,
   maxEntries: 20_000,
+  maxDepth: 32,
   maxMemberBytes: 64 * 1024 * 1024,
   maxTotalBytes: 256 * 1024 * 1024,
 } as const;
@@ -40,6 +43,8 @@ export interface ZipIntakeOptions {
   maxArchiveBytes?: number;
   /** The most entries a listing answers, up to 20,000; absent: 2,000. */
   maxEntries?: number;
+  /** The first directory level excluded, up to 32; absent: 16. */
+  maxDepth?: number;
   /** The largest member inflated, up to 64 MiB; absent: 8 MiB. */
   maxMemberBytes?: number;
   /** The most output bytes attempted, up to 256 MiB; absent: 64 MiB. */
@@ -68,6 +73,8 @@ export type ZipExclusionReason =
   | "total"
   /** The entry bound stopped the listing; this entry is the first past it. */
   | "entries"
+  /** A directory at the depth bound, standing for its whole subtree. */
+  | "depth"
   /** A symlink, which the intake never follows. */
   | "link"
   /** An encrypted member, whose bytes this reader cannot open. */
@@ -160,6 +167,7 @@ export interface PickedZipFile {
 interface Limits {
   maxArchiveBytes: number;
   maxEntries: number;
+  maxDepth: number;
   maxMemberBytes: number;
   maxTotalBytes: number;
 }
@@ -170,6 +178,7 @@ function limitsOf(options: ZipIntakeOptions | undefined): Limits {
   const limits = {
     maxArchiveBytes: given.maxArchiveBytes ?? ZIP_LIMITS.archiveBytes,
     maxEntries: given.maxEntries ?? ZIP_LIMITS.entries,
+    maxDepth: given.maxDepth ?? ZIP_LIMITS.depth,
     maxMemberBytes: given.maxMemberBytes ?? ZIP_LIMITS.memberBytes,
     maxTotalBytes: given.maxTotalBytes ?? ZIP_LIMITS.totalBytes,
   };
@@ -237,6 +246,7 @@ const ZIP64_EOCD = 0x06064b50;
 const ZIP64_LOCATOR = 0x07064b50;
 const CENTRAL = 0x02014b50;
 const LOCAL = 0x04034b50;
+const ENCRYPTION_FLAGS = 0x0001 | 0x0040 | 0x2000;
 const MAX_U16 = 0xffff;
 const MAX_U32 = 0xffffffff;
 const UTF8 = new TextDecoder("utf-8", { fatal: true });
@@ -272,8 +282,8 @@ export function readZip(bytes: Uint8Array, options?: ZipIntakeOptions): ZipListi
   const members: Member[] = [];
   const seen = new Set<string>();
   const folded = new Set<string>();
+  const cutoffs = new Set<string>();
   let truncated = false;
-  let counted = 0;
 
   let at = directory.offset;
   for (let index = 0; index < directory.count; index += 1) {
@@ -324,38 +334,39 @@ export function readZip(bytes: Uint8Array, options?: ZipIntakeOptions): ZipListi
     }
     const mode = madeBy >> 8 === 3 ? external >>> 16 : 0;
     const kind = mode & 0o170000;
-    // A directory is structure, not material: the preview lists files only.
-    if (path !== null && (path.endsWith("/") || kind === 0o040000)) {
-      continue;
-    }
-    if (counted >= limits.maxEntries) {
-      answered.push({
-        kind: "excluded",
-        path: path === null ? lossy(nameBytes) : path.replace(/\/$/, ""),
-        size,
-        bytes: null,
-        reason: "entries",
-      });
-      truncated = true;
-      break;
-    }
-    counted += 1;
-    const clean = path === null ? lossy(nameBytes) : path.replace(/\/$/, "");
-    if (path !== null) {
-      if (path.startsWith("/") || path.startsWith("\\") || /^[A-Za-z]:/.test(path)) {
-        answered.push({ kind: "excluded", path, size, bytes: null, reason: "absolute_path" });
-        continue;
-      }
+    const isDirectory = path !== null && (path.endsWith("/") || kind === 0o040000);
+    let clean = path === null ? lossy(nameBytes) : path.replace(/\/$/, "");
+    let refusal: ZipExclusionReason | null = null;
+    if (path === null) {
+      refusal = "name_not_utf8";
+    } else if (path.startsWith("/") || path.startsWith("\\") || /^[A-Za-z]:/.test(path)) {
+      refusal = "absolute_path";
+    } else {
       const segments = clean.split("/");
       const badSegment = segments.find(
         (segment) => segment === "" || segment === "." || segment === ".." || segment.includes("\\") || segment.includes("\0"),
       );
       if (badSegment !== undefined) {
-        const reason: ZipExclusionReason =
-          badSegment === ".." || badSegment === "." ? "path_escape" : "invalid_name";
-        answered.push({ kind: "excluded", path, size, bytes: null, reason });
-        continue;
+        refusal = badSegment === ".." || badSegment === "." ? "path_escape" : "invalid_name";
+      } else if (segments.length > limits.maxDepth || (isDirectory && segments.length === limits.maxDepth)) {
+        // Explicit directories and implicit parents share one listing slot.
+        clean = segments.slice(0, limits.maxDepth).join("/");
+        if (cutoffs.has(clean)) continue;
+        cutoffs.add(clean);
+        size = 0;
+        refusal = "depth";
       }
+    }
+    if (isDirectory && refusal !== "depth") continue;
+    if (answered.length + members.length >= limits.maxEntries) {
+      answered.push({ kind: "excluded", path: clean, size, bytes: null, reason: "entries" });
+      truncated = true;
+      break;
+    }
+counted += 1;
+    if (refusal !== null) {
+      answered.push({ kind: "excluded", path: clean, size, bytes: null, reason: refusal });
+      continue;
     }
     const foldedPath = clean.normalize("NFC").toLowerCase();
     if (seen.has(clean)) {
@@ -383,7 +394,7 @@ export function readZip(bytes: Uint8Array, options?: ZipIntakeOptions): ZipListi
       answered.push({ kind: "excluded", path: clean, size, bytes: null, reason: "link" });
       continue;
     }
-    if ((flags & 0x0001) !== 0 || (flags & 0x0040) !== 0) {
+    if ((flags & ENCRYPTION_FLAGS) !== 0) {
       answered.push({ kind: "excluded", path: clean, size, bytes: null, reason: "encrypted" });
       continue;
     }
@@ -395,13 +406,23 @@ export function readZip(bytes: Uint8Array, options?: ZipIntakeOptions): ZipListi
       answered.push({ kind: "excluded", path: clean, size, bytes: null, reason: "size" });
       continue;
     }
-    if (localOffset + 30 > bytes.length || view.getUint32(localOffset, true) !== LOCAL) {
+    const localName = localOffset + 30;
+    if (
+      localName > directory.offset ||
+      view.getUint32(localOffset, true) !== LOCAL ||
+      (view.getUint16(localOffset + 6, true) & ENCRYPTION_FLAGS) !== 0 ||
+      view.getUint16(localOffset + 8, true) !== method ||
+      view.getUint16(localOffset + 26, true) !== nameLength
+    ) {
       answered.push({ kind: "excluded", path: clean, size, bytes: null, reason: "corrupt" });
       continue;
     }
-    const dataOffset =
-      localOffset + 30 + view.getUint16(localOffset + 26, true) + view.getUint16(localOffset + 28, true);
-    if (dataOffset + compressedSize > bytes.length) {
+    // With a data descriptor the local CRC and sizes may be zero.
+    const dataOffset = localName + nameLength + view.getUint16(localOffset + 28, true);
+    if (
+      dataOffset + compressedSize > directory.offset ||
+      !nameBytes.every((byte, index) => byte === bytes[localName + index])
+    ) {
       answered.push({ kind: "excluded", path: clean, size, bytes: null, reason: "corrupt" });
       continue;
     }
@@ -417,12 +438,13 @@ export function readZip(bytes: Uint8Array, options?: ZipIntakeOptions): ZipListi
       answered.push({ kind: "excluded", path: member.path, size: member.size, bytes: null, reason: "total" });
       continue;
     }
+    // A failed inflate or checksum still spent its output allowance.
+    total += member.size;
     const memberBytes = inflateMember(bytes, member, limits);
     if (memberBytes === null) {
       answered.push({ kind: "excluded", path: member.path, size: member.size, bytes: null, reason: "corrupt" });
       continue;
     }
-    total += member.size;
     answered.push({ kind: "file", path: member.path, size: member.size, bytes: memberBytes, reason: null });
   }
   answered.sort((left, right) => comparePaths(left.path, right.path));

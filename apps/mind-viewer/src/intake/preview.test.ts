@@ -1,8 +1,7 @@
-// One preview for both containers, against a folder listing answered here and
-// an archive built byte by byte: the same documents and exclusions either way,
-// no dialog, no file and no network. One test asks the real generated identity
-// query; every other test answers it deterministically.
+// Headless previews use a folder selection adapter and archive bytes. The
+// offline fixture runner supplies the real synthetic folders and deflated ZIPs.
 import { expect, test } from "nsh/test";
+import process from "process";
 import { MindcoreClient } from "mindcore";
 import type { FolderListing, FolderReason } from "folder-source";
 
@@ -65,7 +64,7 @@ interface ArchiveMember {
   mode?: number;
 }
 
-/** A stored-only archive for preview tests. */
+/** A stored-only archive for small, individually constructed cases. */
 function buildZip(members: readonly ArchiveMember[]): Uint8Array {
   const local: number[] = [];
   const central: number[] = [];
@@ -114,15 +113,39 @@ interface Listed {
   reason?: FolderReason;
   /** The size the listing declares; absent: its body's. */
   size?: number;
+  /** The refusal its read answers before any bytes; absent: it reads. */
+  refuse?: "TOO_LARGE" | "BUDGET_EXHAUSTED";
+}
+
+/** The pick's byte bounds, as the real module keeps them. */
+interface FolderLimits {
+  maxFileBytes?: number;
+  maxTotalBytes?: number;
 }
 
 /** One folder listing and its reads, as the module would answer them. */
-function folderOf(listed: readonly Listed[], truncated = false) {
+function folderOf(
+  listed: readonly Listed[],
+  truncated = false,
+  limits: FolderLimits = {},
+) {
   const bodies = new Map(listed.map((entry) => [entry.path, entry.data]));
+  const sizes = new Map(
+    listed.map((entry) => [entry.path, entry.size ?? entry.data?.length ?? 0]),
+  );
+  const refusals = new Map(
+    listed
+      .filter((entry) => entry.refuse !== undefined)
+      .map((entry) => [entry.path, entry.refuse]),
+  );
   const reads: string[] = [];
+  const charged = new Set<string>();
+  let total = 0;
   let closes = 0;
   const intake: FolderIntake = {
     async list(): Promise<FolderListing> {
+      charged.clear();
+      total = 0;
       return {
         entries: listed.map((entry) => ({
           name: entry.path,
@@ -136,12 +159,31 @@ function folderOf(listed: readonly Listed[], truncated = false) {
     },
     async read(name: string) {
       reads.push(name);
+      const refused = refusals.get(name);
+      if (refused !== undefined) {
+        throw Object.assign(new Error(`\`${name}\` is refused`), { code: refused });
+      }
       const body = bodies.get(name);
       if (body === undefined) {
         throw Object.assign(new Error(`\`${name}\` changed since the listing`), {
           code: "ENTRY_CHANGED",
         });
       }
+      // The module's own accounting: the per-file bound, then the batch's, and
+      // a second read of an already charged file is free.
+      const size = sizes.get(name) ?? 0;
+      if (!charged.has(name)) {
+        if (limits.maxFileBytes !== undefined && size > limits.maxFileBytes) {
+          throw Object.assign(new Error(`\`${name}\` is too large`), { code: "TOO_LARGE" });
+        }
+        if (limits.maxTotalBytes !== undefined && total + size > limits.maxTotalBytes) {
+          throw Object.assign(new Error(`\`${name}\` passes the batch bound`), {
+            code: "BUDGET_EXHAUSTED",
+          });
+        }
+      }
+      charged.add(name);
+      total += size;
       return { name, bytes: body };
     },
     close(): void {
@@ -237,8 +279,8 @@ test("every reason a folder reports reaches the user in the words for it", async
     { path: "链接.md", reason: "link" },
     { path: "深层", reason: "depth" },
     { path: "停止.md", reason: "entries" },
-    { path: "太大.md", reason: "size", size: 9_000_000 },
-    { path: "超量.md", reason: "total", size: 10 },
+    { path: "太大.md", data: bytes("1234567890"), refuse: "TOO_LARGE" },
+    { path: "超量.md", data: bytes("x"), refuse: "BUDGET_EXHAUSTED" },
     { path: "通道.sock", reason: "not_file" },
     { path: "\u{fffd}.md", reason: "not_utf8" },
     { path: "关闭.md", reason: "unreadable" },
@@ -432,6 +474,74 @@ test("a non-BMP name takes the same place in both containers, and the byte budge
   ]);
 });
 
+test("photos a folder lists never spend the notes' budget, and both containers agree", async () => {
+  const skipped = [
+    { path: "IMG_0001.jpg", data: new Uint8Array(200).fill(0x89) },
+    { path: "IMG_0002.jpg", data: bytes("jpeg") },
+    { path: "map.pdf", data: bytes("%PDF") },
+  ];
+  const notes = [
+    { path: "笔记一.md", data: bytes("# 笔记一\n") },
+    { path: "笔记二.txt", data: bytes("笔记二\n") },
+  ];
+  const budget = notes[0].data.length + notes[1].data.length;
+  const listed = [...skipped, ...notes, { path: "追加.txt", data: bytes("x") }];
+  const folder = folderOf(listed, false, { maxTotalBytes: budget });
+  const fromFolder = await previewFolder(folder.intake, contentIdentity);
+  expect(folder.reads).toEqual(["笔记一.md", "笔记二.txt", "追加.txt"]);
+  expect(fromFolder.documents.map((document) => document.path)).toEqual([
+    "笔记一.md",
+    "笔记二.txt",
+  ]);
+  expect(fromFolder.excluded.map((item) => [item.path, item.reason])).toEqual([
+    ...skipped.map(({ path }) => [path, "not_text"]),
+    ["追加.txt", "total"],
+  ]);
+
+  const archive = buildZip(listed.map(({ path, data }) => ({ name: path, data })));
+  const fromZip = await previewZip({ name: "照片.zip", bytes: archive }, contentIdentity, {
+    maxTotalBytes: budget,
+  });
+  expect(fromZip.documents.map((document) => document.path)).toEqual(
+    fromFolder.documents.map((document) => document.path),
+  );
+  expect(fromZip.documents.map((document) => document.text)).toEqual(
+    fromFolder.documents.map((document) => document.text),
+  );
+  expect(fromZip.excluded.map((item) => [item.path, item.reason])).toEqual(
+    fromFolder.excluded.map((item) => [item.path, item.reason]),
+  );
+});
+
+test("an oversize photo is not_text either way, and an oversize note is size", async () => {
+  const listed = [
+    { path: "照片.jpg", data: new Uint8Array(200).fill(0x89) },
+    { path: "笔记.md", data: bytes("# 笔记\n") },
+    { path: "长篇.md", data: new Uint8Array(200).fill(0x23) },
+  ];
+  const folder = folderOf(listed, false, { maxFileBytes: 100, maxTotalBytes: 1_000 });
+  const fromFolder = await previewFolder(folder.intake, contentIdentity);
+  expect(folder.reads).toEqual(["笔记.md", "长篇.md"]);
+  expect(fromFolder.documents.map((document) => document.path)).toEqual(["笔记.md"]);
+  expect(fromFolder.excluded.map((item) => [item.path, item.reason])).toEqual([
+    ["照片.jpg", "not_text"],
+    ["长篇.md", "size"],
+  ]);
+
+  const archive = buildZip(
+    listed.map((entry) => ({ name: entry.path, data: entry.data })),
+  );
+  const fromZip = await previewZip({ name: "混合.zip", bytes: archive }, contentIdentity, {
+    maxMemberBytes: 100,
+    maxTotalBytes: 1_000,
+  });
+  expect(fromZip.documents.map((document) => document.path)).toEqual(["笔记.md"]);
+  expect(fromZip.excluded.map((item) => [item.path, item.reason])).toEqual([
+    ["照片.jpg", "not_text"],
+    ["长篇.md", "size"],
+  ]);
+});
+
 test("each container's own bounds keep their own reasons", async () => {
   const archive = buildZip([
     { name: "a.md", data: bytes("aa") },
@@ -534,8 +644,11 @@ test("equal content is one document at its first path, and the rest are aliases"
   expect(preview.documents.map((document) => document.path)).toEqual(["a.md", "c.md", "d.md"]);
   expect(preview.documents[0].aliases).toEqual(["b.md"]);
   // Already analyzed: nothing to run. Present but unfinished: still eligible.
-  expect(preview.documents[1].eligible).toBe(false);
-  expect(preview.documents[2].eligible).toBe(true);
+  expect(preview.documents.map((d) => [d.present, d.analyzed, d.eligible])).toEqual([
+    [false, false, true],
+    [true, true, false],
+    [true, false, true],
+  ]);
   expect(preview.excluded.map((item) => [item.path, item.reason])).toEqual([["b.md", "alias"]]);
 });
 
@@ -602,10 +715,79 @@ test("a picked archive over its bound is refused before any member is read", asy
   expect((thrown as ZipError).code).toBe("archive_too_large");
 });
 
+interface FixtureBatch {
+  name: string;
+  zip: number[];
+  entries: {
+    path: string;
+    size: number;
+    text?: string;
+    reason?: "system" | "temp" | "empty" | "not_text";
+  }[];
+}
+
+const input = process.env.MIND_VIEWER_INTAKE;
+const staged: { root: string; batches: FixtureBatch[] } | undefined =
+  input ? JSON.parse(input) : undefined;
+
+if (staged) {
+  for (const { name, zip, entries } of staged.batches) {
+    test(`folder and deflated ZIP preview without importing: ${name}`, async () => {
+      const client = await MindcoreClient.open({
+        authorityRoot: `${staged.root}/${name}`,
+        tenant: "viewer_intake",
+        principalId: "caller_viewer",
+      });
+      try {
+        const mind = await client.openMind((await client.createMind({ displayName: "白湖科考站" })).id);
+        const identify: Identify = (batch) => mind.sourceIdentities(batch);
+        const documents = entries.filter((entry) => !entry.reason);
+        const maxTotalBytes = documents.reduce((total, entry) => total + entry.size, 0);
+        const folder = folderOf(
+          entries.map(({ path, size, text }) => ({
+            path, size, data: text === undefined ? undefined : bytes(text),
+          })),
+          false,
+          { maxTotalBytes },
+        );
+        const fromFolder = await pickedFolder(folder.intake, identify);
+        const fromZip = await previewZip(
+          { name: `${name}.zip`, bytes: new Uint8Array(zip) },
+          identify,
+          { maxTotalBytes },
+        );
+        expect(folder.closes()).toBe(1);
+        expect(folder.reads).toEqual(entries.filter((e) => e.text !== undefined).map((e) => e.path));
+        expect(fromZip).toEqual(fromFolder);
+        expect(fromZip.truncated).toBe(false);
+        expect(fromZip.documents.map((d) => [d.path, d.text, d.bytes])).toEqual(
+          documents.map((d) => [d.path, d.text, d.size]),
+        );
+        expect(fromZip.excluded).toEqual(entries.flatMap(({ path, size, reason }) =>
+          reason ? [{ path, bytes: size, reason, sentence: REASONS[reason] }] : [],
+        ));
+        const after = await mind.sourceIdentities({
+          documents: fromZip.documents.map(({ path, text }) => ({ path, bytes: text })),
+        });
+        expect(after.map(({ present, analyzed }) => [present, analyzed])).toEqual(
+          documents.map(() => [false, false]),
+        );
+        expect(fromZip.documents.map((d) => [d.digest, d.present, d.analyzed, d.eligible])).toEqual(
+          after.map(({ digest }) => [digest, false, false, true]),
+        );
+      } finally {
+        await client.close();
+      }
+    }, 120_000);
+  }
+}
+
 test("the generated identity query answers equal content, and the preview follows it", async () => {
   // A test engine has no app data directory, so this run's authority lives in
   // the operating system's temporary storage; the preview itself writes nothing.
-  const root = `/tmp/mind-viewer-intake-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  const root = staged
+    ? `${staged.root}/identity`
+    : `/tmp/mind-viewer-intake-${Date.now()}-${Math.random().toString(36).slice(2)}`;
   const client = await MindcoreClient.open({
     authorityRoot: root,
     tenant: "viewer_intake",

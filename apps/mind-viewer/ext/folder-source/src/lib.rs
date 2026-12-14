@@ -22,7 +22,7 @@ use nsh_core::file_dialog::OpenDialog;
 
 mod core;
 
-/// How deep and how wide a listing walks, and how much of each file it answers.
+/// How deep and how wide a listing walks, and how much of each file `read` answers.
 ///
 /// Absent fields take the module's defaults; a field of zero or past the
 /// module's cap is refused with `INVALID_INPUT` before the dialog opens.
@@ -32,9 +32,9 @@ pub struct FolderPickOptions {
     pub max_depth: Option<u64>,
     /// The most entries a listing answers, up to 20,000; absent: 2,000.
     pub max_entries: Option<u64>,
-    /// The largest file a listing answers in bytes, up to 64 MiB; absent: 8 MiB.
+    /// The largest file `read` answers in bytes, up to 64 MiB; absent: 8 MiB.
     pub max_file_bytes: Option<u64>,
-    /// The most bytes a listing answers across its files, up to 256 MiB; absent: 64 MiB.
+    /// The most bytes `read` answers across this listing's files, up to 256 MiB; absent: 64 MiB.
     pub max_total_bytes: Option<u64>,
 }
 
@@ -50,6 +50,9 @@ pub enum FolderEntryKind {
 }
 
 /// Why a listing kept an entry out.
+///
+/// The byte bounds are `read`'s, not the listing's: a file past them is listed
+/// and answers `TOO_LARGE` or `BUDGET_EXHAUSTED` when it is read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
 pub enum FolderReason {
     /// A link, at any level below the selection.
@@ -61,12 +64,6 @@ pub enum FolderReason {
     /// The entry bound: the walk stopped and the listing is truncated.
     #[prop(rename = "entries")]
     Entries,
-    /// A file larger than the per-file bound.
-    #[prop(rename = "size")]
-    Size,
-    /// A file that would pass the total bound the listing fixed.
-    #[prop(rename = "total")]
-    Total,
     /// A directory entry that is no regular file: a socket, a device, a fifo.
     #[prop(rename = "not_file")]
     NotFile,
@@ -84,8 +81,6 @@ impl From<core::Reason> for FolderReason {
             core::Reason::Link => Self::Link,
             core::Reason::Depth => Self::Depth,
             core::Reason::Entries => Self::Entries,
-            core::Reason::Size => Self::Size,
-            core::Reason::Total => Self::Total,
             core::Reason::NotFile => Self::NotFile,
             core::Reason::NotUtf8 => Self::NotUtf8,
             core::Reason::Unreadable => Self::Unreadable,
@@ -191,7 +186,9 @@ impl FolderSelection {
     /// Walks the selected folder within the pick's bounds and answers every entry.
     ///
     /// Each excluded entry carries the reason it was kept out; a directory past
-    /// the depth bound stands for its whole subtree in one entry.
+    /// the depth bound stands for its whole subtree in one entry. No body is
+    /// read and no byte is charged: a caller applies its own name policy to
+    /// these paths and reads only what it means to keep.
     pub async fn list(this: Instance<Self>) -> Result<FolderListing, JsError> {
         let state = live(&this)?;
         detach(move || {
@@ -221,18 +218,23 @@ impl FolderSelection {
     /// name, a `..` segment, a link, or an entry that is no longer the listed
     /// regular file of that size is refused rather than answered. That is
     /// metadata, not byte identity, so the caller checks the content.
+    ///
+    /// The pick's byte bounds are enforced here, before any allocation or read:
+    /// a file past `maxFileBytes` answers `TOO_LARGE` and one whose bytes would
+    /// pass `maxTotalBytes` answers `BUDGET_EXHAUSTED`. Reading the same file
+    /// again answers its bytes without charging twice.
     pub async fn read(this: Instance<Self>, entry: String) -> Result<SourceBytes, JsError> {
         let state = live(&this)?;
         detach(move || {
             if state.closed.load(Ordering::SeqCst) {
                 return Err(core::Failure::closed());
             }
-            let folder = state
+            let mut folder = state
                 .folder
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
             let bytes = folder
-                .as_ref()
+                .as_mut()
                 .ok_or_else(core::Failure::closed)?
                 .read(&entry)?;
             Ok(SourceBytes { name: entry, bytes })
@@ -411,7 +413,7 @@ mod tests {
         }
         assert!(
             dts.contains(
-                "export type FolderReason = \"link\" | \"depth\" | \"entries\" | \"size\" | \"total\" | \"not_file\" | \"not_utf8\" | \"unreadable\";"
+                "export type FolderReason = \"link\" | \"depth\" | \"entries\" | \"not_file\" | \"not_utf8\" | \"unreadable\";"
             ),
             "missing the reason union in:\n{dts}"
         );
@@ -450,6 +452,46 @@ mod tests {
             .await
             .expect_err("an unseen name is refused");
         assert_eq!(failure.code(), Some("ENTRY_NOT_LISTED"));
+    }
+
+    #[tokio::test]
+    async fn the_pick_bounds_answer_at_read() {
+        let dir = TempDir::new().expect("a temporary folder");
+        fs::write(dir.path().join("a.md"), b"aaaa").expect("the file writes");
+        fs::write(dir.path().join("b.md"), b"bbbb").expect("the file writes");
+        fs::write(dir.path().join("big.md"), b"0123456789").expect("the file writes");
+        let source = selection(
+            core::Folder::open(
+                dir.path(),
+                core::Limits::new(None, None, Some(4), Some(4)).expect("4 bytes is within the cap"),
+            )
+            .expect("the temporary folder opens"),
+        );
+        let listing = FolderSelection::list(source.clone())
+            .await
+            .expect("the listing answers");
+        assert_eq!(listing.entries.len(), 3);
+        assert!(listing
+            .entries
+            .iter()
+            .all(|entry| entry.kind == FolderEntryKind::File));
+
+        let bytes = FolderSelection::read(source.clone(), "a.md".to_owned())
+            .await
+            .expect("the listed file reads");
+        assert_eq!(bytes.bytes, b"aaaa");
+        // A charged file reads again without a second charge.
+        FolderSelection::read(source.clone(), "a.md".to_owned())
+            .await
+            .expect("the charged file reads again");
+        let failure = FolderSelection::read(source.clone(), "b.md".to_owned())
+            .await
+            .expect_err("the batch bound is spent");
+        assert_eq!(failure.code(), Some("BUDGET_EXHAUSTED"));
+        let failure = FolderSelection::read(source, "big.md".to_owned())
+            .await
+            .expect_err("the per-file bound refuses it");
+        assert_eq!(failure.code(), Some("TOO_LARGE"));
     }
 
     #[tokio::test]
