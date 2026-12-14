@@ -33,10 +33,10 @@ const DOCUMENT: &str = "spec.notes";
 const ENTRY: &str = "ke_notes";
 const CELL_ENTRY: &str = "ke_cell_notes";
 
-/// A dropped fixture's asynchronous store worker can outlive its temporary directory. The next
-/// fixture may reuse that directory's inode while the old process ownership claim is still live,
-/// so unrelated paths collide under `OwnerToken`'s physical-identity key. Keep the gate for the
-/// whole journey, including `Host` teardown, so no fixture is removed before its claim is released.
+/// A fixture's temporary directory can outlive its store's process ownership claim. Native tests
+/// may then reuse the inode under a new path while the old claim is still live, colliding under
+/// `OwnerToken`'s physical-identity key. Serialize each whole test body, including its explicit
+/// handle drops and temporary-directory removal, so the next fixture does not reuse that inode.
 static FIXTURE_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// One open client and the Mind handle it opened, over its own temporary authority root.
