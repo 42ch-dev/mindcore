@@ -256,6 +256,8 @@ function zipReason(entry: ZipEntry): ExclusionReason {
     return nameExclusion(entry.path) ?? "not_utf8";
   }
   switch (reason) {
+    case "not_selected":
+      return pathRefusal(entry.path) ?? "not_selected";
     case "size":
     case "total":
     case "entries":

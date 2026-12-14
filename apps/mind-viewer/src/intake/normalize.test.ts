@@ -51,7 +51,15 @@ test("a name is refused before anything is read, by extension and by kind", () =
   for (const path of ["报告.pdf", "照片.JPG", "录音.m4a", "归档.zip", "没有后缀"]) {
     expect(nameExclusion(path)).toBe("not_text");
   }
-  for (const path of [".DS_Store", "资料/Thumbs.db", "desktop.ini", "__MACOSX/._a.md"]) {
+  for (const path of [
+    ".DS_Store",
+    "资料/Thumbs.db",
+    "desktop.ini",
+    "._a.md",
+    "资料/._note.txt",
+    "._10-21 观测记录.md",
+    "__MACOSX/._a.md",
+  ]) {
     expect(nameExclusion(path)).toBe("system");
   }
   for (const path of ["~$会议.md", "草稿.md~", "写入.tmp", "交换.swp", "旧版.bak"]) {
