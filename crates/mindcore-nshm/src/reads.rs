@@ -787,7 +787,7 @@ fn citations(members: &Map<String, JsonValue>) -> impl Iterator<Item = &JsonValu
 fn entry_facts(entry: KnowledgeEntry) -> Result<Option<Vec<EvidenceRef>>, JsError> {
     let anchor = entry
         .source_anchor
-        .map(|anchor| serde_json::to_value(anchor))
+        .map(serde_json::to_value)
         .transpose()
         .map_err(|error| unexpected(format!("the entry's anchor does not print: {error}")))?;
     Ok(settled_evidence(
