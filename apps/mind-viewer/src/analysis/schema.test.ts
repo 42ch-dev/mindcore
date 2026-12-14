@@ -191,6 +191,28 @@ test("omitted additionalProperties allows extras while explicit constraints stil
   ).toBeNull();
 });
 
+test("additionalProperties is enforced when properties is omitted", () => {
+  const closed = { type: "object", additionalProperties: false };
+  expect(schemaSatisfied({}, closed)).toBeNull();
+  expect(schemaSatisfied({ extra: 1 }, closed)).not.toBeNull();
+
+  const shaped = { type: "object", additionalProperties: { type: "string" } };
+  expect(schemaSatisfied({ extra: "ok" }, shaped)).toBeNull();
+  expect(schemaSatisfied({ extra: 1 }, shaped)).not.toBeNull();
+
+  const open = { type: "object" };
+  expect(schemaSatisfied({ extra: { nested: true } }, open)).toBeNull();
+  expect(schemaSatisfied({ extra: 1 }, { type: "object", additionalProperties: true })).toBeNull();
+});
+
+test("additionalProperties without properties keeps own-property checks", () => {
+  const closed = { type: "object", additionalProperties: false };
+  for (const key of ["__proto__", "constructor", "toString"]) {
+    expect(schemaSatisfied({ [key]: "own" }, closed)).not.toBeNull();
+  }
+  expect(schemaSatisfied(Object.create({ extra: "inherited" }), closed)).toBeNull();
+});
+
 test("prototype-chain members neither declare properties nor satisfy required", () => {
   const schema = {
     type: "object",

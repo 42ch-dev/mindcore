@@ -162,8 +162,8 @@ export function schemaSatisfied(value: unknown, schema: unknown): string | null 
 
   const members = object(value);
   const properties = rule.properties;
-  if (members !== null && properties !== undefined) {
-    const declared = object(properties);
+  if (members !== null && (properties !== undefined || rule.additionalProperties !== undefined)) {
+    const declared = properties === undefined ? {} : object(properties);
     if (declared === null) {
       return "the reply schema's properties are unreadable";
     }
