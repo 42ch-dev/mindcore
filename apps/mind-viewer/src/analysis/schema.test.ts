@@ -167,6 +167,30 @@ test("a reviewer decision is one of the three closed alternatives", () => {
   expect(schemaSatisfied({ decisions: "none" }, REVIEWER_SCHEMA)).not.toBeNull();
 });
 
+test("omitted additionalProperties allows extras while explicit constraints still apply", () => {
+  const schema = { type: "object", properties: { a: { type: "string" } } };
+  expect(schemaSatisfied({ a: "x", extra: { nested: true } }, schema)).toBeNull();
+  expect(schemaSatisfied({ a: 1 }, schema)).not.toBeNull();
+  expect(
+    schemaSatisfied({ a: "x", extra: 1 }, { ...schema, additionalProperties: false }),
+  ).not.toBeNull();
+  expect(
+    schemaSatisfied({ a: "x", extra: 1 }, { ...schema, additionalProperties: true }),
+  ).toBeNull();
+  expect(
+    schemaSatisfied(
+      { a: "x", extra: 1 },
+      { ...schema, additionalProperties: { type: "string" } },
+    ),
+  ).not.toBeNull();
+  expect(
+    schemaSatisfied(
+      { a: "x", extra: "ok" },
+      { ...schema, additionalProperties: { type: "string" } },
+    ),
+  ).toBeNull();
+});
+
 test("a schema member this host does not check is refused, never skipped", () => {
   expect(schemaSatisfied({ any: 1 }, { type: "object", patternProperties: {} })).not.toBeNull();
   expect(schemaSatisfied("x", { type: "string", format: "date" })).not.toBeNull();

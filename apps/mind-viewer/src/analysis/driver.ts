@@ -271,9 +271,11 @@ async function selectionOf(
       });
       continue;
     }
+    const document = approved[index];
+    if (document === undefined) return null;
     const head = await mind.readSource(identity.entryId, null);
     // Display paths can be aliases. Only the exact approved bytes justify this version.
-    if (head.entryId !== identity.entryId || head.bytes !== approved[index].text) return null;
+    if (head.entryId !== identity.entryId || head.bytes !== document.text) return null;
     pins.push({ entryId: identity.entryId, version: head.version, digest: identity.digest });
   }
   return pins;

@@ -674,6 +674,16 @@ async fn settlement_evidence_is_projected_and_an_older_record_reads_null() {
     .await)
     .with_journal_publisher(journal_dir(root.join("journal")));
     let facts = json!([fact("spec.d1", 10, 30), fact("spec.d1", 40, 60)]);
+    let mut no_summary = evidence_row("ke_no_summary", Some(facts.clone()));
+    no_summary.body.summary = None;
+    ok(owner
+        .knowledge_put(no_summary, None, "seed-no-summary")
+        .await);
+    let mut blank_summary = evidence_row("ke_blank_summary", Some(facts.clone()));
+    blank_summary.body.summary = Some("  ".to_owned());
+    ok(owner
+        .knowledge_put(blank_summary, None, "seed-blank-summary")
+        .await);
     ok(owner
         .knowledge_put(
             evidence_row("ke_evidence", Some(facts.clone())),
@@ -754,6 +764,8 @@ async fn settlement_evidence_is_projected_and_an_older_record_reads_null() {
                 "prop_gate",
                 json!([
                     {"kind": "knowledge_entry", "namespace": "mindcore", "id": "ke_evidence"},
+                    {"kind": "knowledge_entry", "namespace": "mindcore", "id": "ke_no_summary"},
+                    {"kind": "knowledge_entry", "namespace": "mindcore", "id": "ke_blank_summary"},
                     {"kind": "memory_record", "namespace": "mindcore", "id": memory_id},
                     {"kind": "memory_record", "namespace": "mindcore", "id": deleted_id},
                     {"kind": "knowledge_entry", "namespace": "mindcore", "id": "ke_evidence"},
@@ -809,8 +821,8 @@ async fn settlement_evidence_is_projected_and_an_older_record_reads_null() {
     assert_eq!((evidence[0].byte_start, evidence[0].byte_end), (10, 30));
     assert_eq!(evidence[1].byte_start, 40);
     assert_eq!(evidence[0].digest, "a".repeat(64));
-    let page = page(&handle, 10, None).await.expect("the page reads");
-    let paged = page
+    let first_page = page(&handle, 10, None).await.expect("the page reads");
+    let paged = first_page
         .entries
         .iter()
         .find(|entry| entry.entry_id == "ke_evidence")
@@ -820,6 +832,37 @@ async fn settlement_evidence_is_projected_and_an_older_record_reads_null() {
         Some(2),
         "the page carries the same projection"
     );
+    for id in ["ke_no_summary", "ke_blank_summary"] {
+        let entry = MindHandle::knowledge_get(handle.clone(), id.to_owned(), None)
+            .await
+            .expect("the summary-less settled row reads");
+        let evidence = entry
+            .evidence
+            .expect("the anchor alone carries the evidence");
+        assert_eq!(evidence.len(), 2, "{id}");
+        assert_eq!((evidence[0].byte_start, evidence[0].byte_end), (10, 30));
+        assert_eq!(evidence[1].byte_start, 40);
+        let summary = entry
+            .body
+            .get("summary")
+            .and_then(JsonValue::as_str)
+            .map(str::trim);
+        assert_eq!(
+            summary,
+            if id == "ke_no_summary" {
+                None
+            } else {
+                Some("")
+            }
+        );
+        let summary_page = page(&handle, 10, None).await.expect("the page reads");
+        let paged = summary_page
+            .entries
+            .iter()
+            .find(|entry| entry.entry_id == id)
+            .expect("the summary-less settled row is on the page");
+        assert_eq!(paged.evidence.as_ref().map(Vec::len), Some(2), "{id}");
+    }
 
     // An entry settled before the reference-set contract answers null, not an empty set.
     let older = MindHandle::knowledge_get(handle.clone(), "ke_older".to_owned(), None)
@@ -858,7 +901,7 @@ async fn settlement_evidence_is_projected_and_an_older_record_reads_null() {
     );
     assert_eq!(
         current["basis"]["evidence"].as_array().map(Vec::len),
-        Some(6),
+        Some(8),
         "the citations themselves stay visible, present or not"
     );
     let older = cognition

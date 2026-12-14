@@ -171,10 +171,10 @@ export function schemaSatisfied(value: unknown, schema: unknown): string | null 
       const property = declared[key];
       if (property === undefined) {
         const extra = rule.additionalProperties;
-        if (extra === false || extra === undefined) {
+        if (extra === false) {
           return "the reply carries a member the schema does not declare";
         }
-        if (extra !== true) {
+        if (extra !== true && extra !== undefined) {
           const problem = schemaSatisfied(member, extra);
           if (problem !== null) {
             return problem;
