@@ -496,30 +496,100 @@ test('the nshm lane runs check and test as isolated cached legs', () => {
   assert.ok(start > 0 && end > start, 'nshm job found');
   const job = workflow.slice(start, end);
 
-  // Exactly the two consumer commands, on every event, and a failing leg must
-  // not cancel its sibling.
+  // One leg per consumer command, on every event, and a failing leg must not
+  // cancel its sibling.
   assert.match(
     job,
     /strategy:\n(?:\s*#.*\n)*\s+fail-fast: false\n(?:\s*#.*\n)*\s+matrix:\n(?:\s*#.*\n)*\s+mode: \[check, test\]/,
   );
   assert.ok(!job.includes('fromJSON'), 'both legs run on every event: no event-conditional matrix');
 
+  // One step's own text, so a key found in a sibling step cannot satisfy an
+  // assertion about this one.
+  const step = (name) => {
+    const block = job.split(STEP_START).find((part) => part.startsWith(`      - name: ${name}`));
+    assert.ok(block, `${name} step found`);
+    return block;
+  };
+  // The keys a step passes to its action: every line under its `with:`.
+  const withBlock = (block, label) => {
+    const lines = block.split('\n');
+    const at = lines.findIndex((line) => line.trim() === 'with:');
+    assert.notEqual(at, -1, `${label} has a with block`);
+    const indent = lines[at].search(/\S/);
+    const body = [];
+    for (const line of lines.slice(at + 1)) {
+      if (line.trim() !== '' && line.search(/\S/) <= indent) break;
+      body.push(line);
+    }
+    return body.join('\n');
+  };
+
   // The pinned bytes are proved by every leg, and before its cache is restored.
   const verify = job.indexOf('sha256sum -c -');
   const verifyVersion = job.indexOf('--version');
-  const restore = job.indexOf('name: Restore Native Shell build cache');
-  assert.ok(verify > 0 && verifyVersion > verify && restore > verifyVersion);
+  const restoreStep = step('Restore Native Shell build cache');
+  assert.ok(verify > 0 && verifyVersion > verify, 'digest, then version');
+  assert.ok(job.indexOf(restoreStep) > verifyVersion, 'verification precedes the restore');
 
-  // The mode is in the primary key and in the restore prefix, ahead of the
-  // shared inputs, so one leg cannot restore the other's target.
-  assert.ok(job.includes('key: ${{ runner.os }}-nsh-${{ matrix.mode }}-${{ env.NSH_VERSION }}-'));
-  assert.ok(job.includes('${{ runner.os }}-nsh-${{ matrix.mode }}-${{ env.NSH_VERSION }}-'));
+  const restore = withBlock(restoreStep, 'restore');
+  const save = withBlock(step('Save Native Shell build cache'), 'save');
 
-  // Each leg executes only its own command; the sequential pair is gone.
-  const run = job.slice(job.indexOf('name: Run the consumer fixture'));
-  assert.match(run, /case "\$MODE" in\n\s+check\) nsh check ;;\n\s+test\) nsh test ;;/);
+  // The mode is its own segment of the primary key, ahead of the shared inputs
+  // the old single-lane key carried.
+  assert.match(
+    restore,
+    /^ {10}key: \$\{\{ runner\.os \}\}-nsh-\$\{\{ matrix\.mode \}\}-\$\{\{ env\.NSH_VERSION \}\}-/m,
+  );
+  // And of every restore prefix: one line without it would bridge the two
+  // namespaces, letting `test` restore the target `check` saved.
+  const prefixAt = restore.indexOf('restore-keys:');
+  assert.notEqual(prefixAt, -1, 'restore prefixes present');
+  const prefixLines = restore
+    .slice(prefixAt)
+    .split('\n')
+    .slice(1)
+    .filter((line) => line.trim() !== '');
+  assert.ok(prefixLines.length > 0, 'at least one restore prefix');
+  for (const line of prefixLines) {
+    assert.match(line, /nsh-\$\{\{ matrix\.mode \}\}-\$\{\{ env\.NSH_VERSION \}\}-/, line);
+  }
+
+  // Both steps name the same four paths, and the save writes back exactly the
+  // key the restore computed, so a hit in one mode can never be stored in the
+  // other's namespace.
+  for (const path of [
+    'fixtures/native-shell-consumer/target',
+    '~/.cache/nsh',
+    '~/.cargo/registry',
+    '~/.cargo/git',
+  ]) {
+    assert.ok(restore.includes(path), `restore path ${path}`);
+    assert.ok(save.includes(path), `save path ${path}`);
+  }
+  assert.match(save, /^ {10}key: \$\{\{ steps\.nsh-cache\.outputs\.cache-primary-key \}\}$/m);
+  // Only main writes, and only over a restore miss.
+  assert.ok(
+    step('Save Native Shell build cache').includes(
+      "\n        if: github.ref == 'refs/heads/main' && steps.nsh-cache.outputs.cache-hit != 'true'\n",
+    ),
+  );
+
+  // Each leg executes only the command it is named for, and an unknown mode is
+  // a failure rather than a silent pass.
+  const run = step('Run the consumer fixture');
+  assert.match(run, /^ {10}MODE: \$\{\{ matrix\.mode \}\}$/m);
+  assert.match(run, /case "\$MODE" in\n\s+check\) nsh check ;;\n\s+test\) nsh test ;;\n/);
+  assert.match(run, /\*\) echo "::error::unexpected nshm mode \$MODE"; exit 1 ;;/);
   assert.doesNotMatch(run, /nsh check\n\s+nsh test/);
   // Both commands still exist exactly once, one per leg.
   assert.equal(run.match(/nsh check/g).length, 1);
   assert.equal(run.match(/nsh test/g).length, 1);
+
+  // The required check keeps its name and depends on the matrix, so either
+  // failed leg turns it red.
+  const rust = workflow.slice(end, workflow.indexOf('\n  corpus:'));
+  assert.match(rust, /^ {4}needs: \[docs-only, lint, tooling, tests, nshm\]$/m);
+  assert.ok(rust.includes('NSHM_RESULT: ${{ needs.nshm.result }}'));
+  assert.ok(rust.includes('require_lane nshm "$NSHM_RESULT"'));
 });
