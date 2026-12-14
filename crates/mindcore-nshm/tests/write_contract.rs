@@ -49,7 +49,9 @@ impl Host {
     /// A panicking body skips this call; the run is already failing and `drop` still requests the
     /// release.
     async fn shutdown(self) {
-        let _ = MindcoreClient::close(self.client.clone()).await;
+        MindcoreClient::close(self.client.clone())
+            .await
+            .expect("fixture close releases its process claim");
     }
 }
 
