@@ -346,7 +346,7 @@ test('fails closed when Cargo is unavailable', () => {
   }
 });
 
-test('refuses private side-effect imports, dynamic imports and re-exports', () => {
+test('refuses private side-effect imports, literal dynamic imports and re-exports', () => {
   const fixture = app();
   try {
     write(join(fixture.appDir, 'src', 'private.ts'), `import "mindcore/init";
@@ -354,6 +354,45 @@ const store = import("mindcore/store");
 export * from "mindcore/internal";
 `);
     assertRefused(fixture.run(), 'mindcore/init', 'mindcore/store', 'mindcore/internal');
+  } finally {
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('applies import policy to literal first arguments with trailing content', () => {
+  const fixture = app();
+  try {
+    const file = join(fixture.appDir, 'src', 'computed.ts');
+    write(file, [
+      'const privateStore = import("mindcore/private", {});',
+      'const fs = import("fs/promises", {});',
+      'const relative = import("../../../crates/mindcore-runtime/src/lib.rs", {});',
+    ].join('\n'));
+    assertRefused(fixture.run(),
+      `${relative(process.cwd(), file)}:1: "mindcore/private" is not an allowed module`,
+      `${relative(process.cwd(), file)}:2: "fs/promises" is restricted to`,
+      `${relative(process.cwd(), file)}:3: "../../../crates/mindcore-runtime/src/lib.rs" leaves the application`);
+  } finally {
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('refuses non-literal dynamic import specifiers', () => {
+  const fixture = app();
+  try {
+    const file = join(fixture.appDir, 'src', 'computed.ts');
+    const denied = [
+      'const privateStore = import(`mindcore/${"private"}`);',
+      'const privateStore = import(`mindcore/${"private"}`, {});',
+      'const unknownBase = import(`nsh/${base}`);',
+      'const privateStore = import("mindcore/" + "private");',
+      'const privateStore = import(/* comment */ name);',
+    ];
+    for (const source of denied) {
+      write(file, source);
+      assertRefused(fixture.run(),
+        `${relative(process.cwd(), file)}:1: computed import specifier cannot be verified`);
+    }
   } finally {
     rmSync(fixture.root, { recursive: true, force: true });
   }

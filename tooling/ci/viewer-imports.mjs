@@ -49,10 +49,8 @@ const MODULES = new Map([
 const SOURCE_EXTENSIONS = new Set(['.js', '.jsx', '.mjs', '.ts', '.tsx']);
 // Generated declarations and installed packages are output, not app source.
 const SKIPPED_DIRECTORIES = new Set(['.git', '.nsh', 'node_modules']);
-// Side-effect imports need no space. Calls can wrap a literal in parentheses
-// and use a template literal instead of a quoted string.
-const IMPORT_SPECIFIER =
-  /(?:\b(?:import|require)\s*(?:\(\s*)+|\b(?:from|import)\s*)(['"`])(_*)\1/g;
+const STATIC_IMPORT_SPECIFIER = /\b(?:from|import)\s*(?!\()(['"])(.*?)\1/g;
+const COMPUTED_IMPORT_SPECIFIER = /\b(?:import|require)\s*(?:\(\s*)+/g;
 
 // A slash after a value is division. Only skip a complete, single-line
 // regexp where an expression can start; a slash in a character class is data.
@@ -130,6 +128,54 @@ function maskSource(source) {
     index += 1;
   }
   return out;
+}
+
+function skipTrivia(source, index) {
+  while (index < source.length) {
+    if (/\s/.test(source[index])) {
+      index += 1;
+    } else if (source[index] === '/' && source[index + 1] === '/') {
+      const end = source.indexOf('\n', index);
+      index = end === -1 ? source.length : end + 1;
+    } else if (source[index] === '/' && source[index + 1] === '*') {
+      const end = source.indexOf('*/', index + 2);
+      index = end === -1 ? source.length : end + 2;
+    } else {
+      break;
+    }
+  }
+  return index;
+}
+
+// Read the complete first argument from the original source so template
+// substitutions cannot be hidden by masking. A closing delimiter or an
+// interpolation makes the argument incomplete or computed.
+function literalCall(source, masked, match) {
+  const start = skipTrivia(source, match.index + match[0].length);
+  const quote = source[start];
+  if (!['"', "'", '`'].includes(quote)) return null;
+  let value = '';
+  for (let index = start + 1; index < source.length; index += 1) {
+    const char = source[index];
+    if (char === '\\') {
+      value += char + (source[index + 1] ?? '');
+      index += 1;
+    } else if (char === '$' && source[index + 1] === '{') {
+      return null;
+    } else if (char === quote) {
+      const next = skipTrivia(source, index + 1);
+      if (source[next] !== ',' && source[next] !== ')') return null;
+      return {
+        index: match.index,
+        0: source.slice(match.index, index + 1),
+        1: quote,
+        2: value,
+      };
+    } else {
+      value += char;
+    }
+  }
+  return null;
 }
 
 function lineAt(source, index) {
@@ -274,10 +320,21 @@ function checkViewer(appDir) {
       continue;
     }
     const masked = maskSource(source);
-    for (const match of masked.matchAll(IMPORT_SPECIFIER)) {
+    const literalImports = [...masked.matchAll(STATIC_IMPORT_SPECIFIER)];
+    const computedImports = [];
+    for (const match of masked.matchAll(COMPUTED_IMPORT_SPECIFIER)) {
+      const literal = literalCall(source, masked, match);
+      if (literal) literalImports.push(literal);
+      else computedImports.push(match);
+    }
+    for (const match of literalImports) {
       const end = match.index + match[0].length - 1;
       const specifier = source.slice(end - match[2].length, end);
       const at = `${shown}:${lineAt(source, match.index)}`;
+      if (match[1] === '`' && /\$\{/.test(source.slice(end - match[2].length, end))) {
+        fail(at, 'computed import specifier cannot be verified');
+        continue;
+      }
       if (ALLOWED_MODULES.has(specifier)) continue;
       const importers = HOST_IMPORTERS.get(specifier);
       if (importers) {
@@ -294,6 +351,12 @@ function checkViewer(appDir) {
       fail(
         at,
         `"${specifier}" is not an allowed module; Mind operations use "mindcore", the picker "folder-source"`,
+      );
+    }
+    for (const match of computedImports) {
+      fail(
+        `${shown}:${lineAt(source, match.index)}`,
+        'computed import specifier cannot be verified',
       );
     }
   }
