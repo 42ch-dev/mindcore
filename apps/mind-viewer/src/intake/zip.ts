@@ -365,13 +365,15 @@ export function readZip(bytes: Uint8Array, options?: ZipIntakeOptions): ZipListi
       answered.push({ kind: "excluded", path: clean, size, bytes: null, reason: "ambiguous" });
       continue;
     }
+    // An exact duplicate is answered before the policy, so each distinct path reaches select once.
     seen.add(clean);
-    folded.add(foldedPath);
-    // Duplicate identity is settled before selection; selected-out bytes are never read.
+    // The caller's policy runs before anything is inflated, so a body it refuses is never read.
     if (select !== null && !select(clean)) {
       answered.push({ kind: "excluded", path: clean, size, bytes: null, reason: "not_selected" });
       continue;
     }
+    // A refused variant reserves no folded identity, so a later accepted one is not ambiguous.
+    folded.add(foldedPath);
     if (path === null) {
       answered.push({ kind: "excluded", path: clean, size, bytes: null, reason: "name_not_utf8" });
       continue;
