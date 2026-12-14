@@ -19,6 +19,7 @@ default = []
 deliberation = ["mindcore-runtime/deliberation"]
 
 [dependencies]
+mindcore-base = { path = "../mindcore-base", version = "0.2.0-alpha.1" }
 mindcore-runtime = { path = "../mindcore-runtime", version = "0.2.0-alpha.1", default-features = false }
 nsh-core = "0.9"
 serde_json.workspace = true

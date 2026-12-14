@@ -798,6 +798,9 @@ fn four_write_boundaries_are_present() {
                 "dismiss_candidate",
                 "create_record",
                 "get_record",
+                // The batched form of the same disclosed read: one transaction and one Mind
+                // admission for every requested id, each keeping its own record decision.
+                "get_records",
                 "list_records",
                 "update_record",
                 "promote_record",

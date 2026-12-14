@@ -7,11 +7,13 @@
 //! body, anchors and modules; a record's scope, content, provenance and tombstone) cross as
 //! `unknown` so no field of the stored value is dropped or reinterpreted here.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
 
+use mindcore_runtime::ingest::perspective::MAX_FACTS_PER_CLAIM;
 use mindcore_runtime::{
-    Cognition, KnowledgeEntry, MemoryRecallResponse, MemoryRecordsListRequest,
-    MemoryRecordsListResponse, Mind, Recall,
+    Cognition, KnowledgeEntry, MemoryRecallResponse, MemoryRecordsGetResponse,
+    MemoryRecordsListRequest, MemoryRecordsListResponse, Mind, Recall,
 };
 use nsh_core::JsonValue;
 use nsh_core::element::{JsError, JsObject, PropEnum};
@@ -35,6 +37,23 @@ pub struct KnowledgeListPageOptions {
     pub limit: u32,
     /// The `nextCursor` of the previous page; absent starts at the first row.
     pub cursor: Option<String>,
+}
+
+/// One reference into a pinned document version: the exact bytes a settled item's fact, or a
+/// judgment's date, occupies. Settlement derives it from the pinned bytes; nothing here computes
+/// an offset or trusts a caller-supplied one.
+#[derive(Debug, Clone, JsObject)]
+pub struct EvidenceRef {
+    /// The document gate id the reference reads.
+    pub document_id: String,
+    /// The pinned version the reference points into.
+    pub version: u64,
+    /// The reference's first byte, in UTF-8 bytes of that version.
+    pub byte_start: u64,
+    /// The reference's end, exclusive, in UTF-8 bytes of that version.
+    pub byte_end: u64,
+    /// The lowercase BLAKE3 of the pinned version's exact bytes.
+    pub digest: String,
 }
 
 /// One Knowledge entry as JS reads it.
@@ -64,6 +83,9 @@ pub struct KnowledgeEntryView {
     pub modules: JsonValue,
     /// Its product-namespace bag, untouched.
     pub extensions: JsonValue,
+    /// The settlement provenance's fact references, or null for an entry settled before the
+    /// reference-set contract.
+    pub evidence: Option<Vec<EvidenceRef>>,
 }
 
 /// One page of a Mind's Knowledge collection.
@@ -131,6 +153,9 @@ pub struct MemoryRecordView {
     pub updated_at: String,
     /// Its product-namespace bag, untouched.
     pub extensions: JsonValue,
+    /// The settlement provenance's fact references, or null for a record settled before the
+    /// reference-set contract.
+    pub evidence: Option<Vec<EvidenceRef>>,
 }
 
 /// One page of ranked Memory records.
@@ -184,6 +209,11 @@ pub struct ContextPackView {
 pub struct RecordsListInput {
     /// The subject listed; absent names the handle's own authenticated principal.
     pub subject_id: Option<String>,
+    /// Whether to read the saved definition's primary subject instead of the authenticated
+    /// caller. `true` resolves it through this Mind's own authorized profile read; it is mutually
+    /// exclusive with `subjectId`, and a Mind without a saved definition refuses `PROFILE_ABSENT`.
+    /// Omitted, `null` or `false` keeps the caller-default subject.
+    pub profile_subject: Option<bool>,
     /// The read selection member; absent lists every record of the subject.
     pub scope: Option<JsonValue>,
     /// Whether deleted records are listed too.
@@ -237,7 +267,10 @@ pub(crate) async fn knowledge_list_page(
 /// This Mind's committed cognition, or `null` for a Mind that has judged nothing.
 pub(crate) async fn cognition_read(mind: &Mind) -> Result<Option<CognitionView>, JsError> {
     let cognition = resolve(mind.cognition_read().await)?;
-    Ok(cognition.map(CognitionView::of))
+    match cognition {
+        Some(cognition) => Ok(Some(CognitionView::of(mind, cognition).await?)),
+        None => Ok(None),
+    }
 }
 
 /// One page of this Mind's settled Memory records.
@@ -342,6 +375,8 @@ pub(crate) async fn recall_context(
 /// selection defaults to every record of that subject.
 pub(crate) async fn records_list(
     mind: &Mind,
+    store: &mindcore_runtime::MindStore,
+    caller: &mindcore_runtime::CallerId,
     space_id: String,
     principal_id: String,
     input: RecordsListInput,
@@ -350,12 +385,37 @@ pub(crate) async fn records_list(
         Some(limit) => Some(memory_page_size(limit, "limit")?.get()),
         None => None,
     };
-    let subject_id = match input.subject_id {
-        Some(subject) => {
+    let subject_id = match (input.profile_subject.unwrap_or(false), input.subject_id) {
+        (true, Some(_)) => {
+            return Err(invalid_input(
+                "SUBJECT_SELECTION_INVALID",
+                "`subjectId` and `profileSubject` are exclusive",
+            ));
+        }
+        (true, None) => {
+            let profile = resolve(
+                mindcore_runtime::minds::profile(
+                    store,
+                    caller,
+                    &mindcore_runtime::MindId::new(space_id.clone()),
+                )
+                .await,
+            )?;
+            match profile {
+                Some(profile) => profile.subject_id,
+                None => {
+                    return Err(invalid_input(
+                        "PROFILE_ABSENT",
+                        "the Mind has no saved definition to read a subject from",
+                    ));
+                }
+            }
+        }
+        (false, Some(subject)) => {
             validate_text(&subject, "SUBJECT_INVALID", "the subject id")?;
             subject
         }
-        None => principal_id,
+        (false, None) => principal_id,
     };
     let selection = input
         .scope
@@ -393,13 +453,26 @@ pub(crate) async fn records_list(
 }
 
 impl CognitionView {
-    /// The boundary shape of one cognition read.
-    fn of(cognition: Cognition) -> Self {
-        Self {
-            carrier_revision: cognition.carrier_revision,
-            records: cognition.records,
-            mind_state: cognition.mind_state,
+    /// The boundary shape of one cognition read: each perspective judgment carries the fact
+    /// references of the settled items it cites, resolved through this caller's own reads; the
+    /// record's date anchor stays in its settlement metadata, untouched, and a record settled
+    /// before the contract answers `null`.
+    ///
+    /// The distinct citation identities are resolved before any record projects: one admitted read
+    /// covers the Knowledge entries and one the Memory records, so a carrier's citation graph costs
+    /// two authority reads rather than one per cited item, and the answers do not change.
+    async fn of(mind: &Mind, cognition: Cognition) -> Result<Self, JsError> {
+        let mut cited = CitedFacts::default();
+        cited.collect(mind, &cognition.records).await?;
+        let mut records = Vec::with_capacity(cognition.records.len());
+        for record in cognition.records {
+            records.push(cited.project(record));
         }
+        Ok(Self {
+            carrier_revision: cognition.carrier_revision,
+            records,
+            mind_state: cognition.mind_state,
+        })
     }
 }
 
@@ -407,6 +480,8 @@ impl KnowledgeEntryView {
     /// The boundary shape of one stored entry: its typed identity, its bags untouched.
     pub(crate) fn of(entry: KnowledgeEntry) -> Result<Self, JsError> {
         let mut fields = object(serde_json::to_value(&entry))?;
+        let source_anchor = optional_bag(&mut fields, "source_anchor");
+        let extensions = bag(&mut fields, "extensions");
         Ok(Self {
             entry_id: text(&mut fields, "entry_id")?,
             entry_type: text(&mut fields, "entry_type")?,
@@ -419,10 +494,11 @@ impl KnowledgeEntryView {
             owner: optional_text(&mut fields, "owner"),
             disclosure: optional_text(&mut fields, "disclosure"),
             body: bag(&mut fields, "body"),
-            source_anchor: optional_bag(&mut fields, "source_anchor"),
             adoption_anchor: optional_bag(&mut fields, "adoption_anchor"),
             modules: bag(&mut fields, "modules"),
-            extensions: bag(&mut fields, "extensions"),
+            evidence: settled_evidence(source_anchor.as_ref(), entry.body.summary.as_deref()),
+            source_anchor,
+            extensions,
         })
     }
 }
@@ -434,6 +510,10 @@ impl MemoryRecordView {
     /// object rather than naming one of them.
     fn of(record: Result<JsonValue, serde_json::Error>) -> Result<Self, JsError> {
         let mut fields = object(record)?;
+        let provenance = bag(&mut fields, "provenance");
+        let content = bag(&mut fields, "content");
+        let tombstone = optional_bag(&mut fields, "tombstone");
+        let evidence = memory_evidence(&provenance, &content, tombstone.as_ref());
         Ok(Self {
             record_id: text(&mut fields, "record_id")?,
             space_id: text(&mut fields, "space_id")?,
@@ -444,12 +524,13 @@ impl MemoryRecordView {
                 _ => return Err(unexpected("the authority's record carries no `revision`")),
             },
             scope: bag(&mut fields, "scope"),
-            content: bag(&mut fields, "content"),
-            provenance: bag(&mut fields, "provenance"),
-            tombstone: optional_bag(&mut fields, "tombstone"),
+            content,
+            tombstone,
             created_at: text(&mut fields, "created_at")?,
             updated_at: text(&mut fields, "updated_at")?,
             extensions: bag(&mut fields, "extensions"),
+            evidence,
+            provenance,
         })
     }
 }
@@ -523,6 +604,225 @@ fn bag(fields: &mut Map<String, JsonValue>, member: &str) -> JsonValue {
 /// One bag member a record may or may not carry.
 fn optional_bag(fields: &mut Map<String, JsonValue>, member: &str) -> Option<JsonValue> {
     fields.remove(member).filter(|value| !value.is_null())
+}
+
+impl EvidenceRef {
+    /// One fact reference as the settlement stored it: the camel-case record shape.
+    fn of_fact(value: &JsonValue) -> Option<Self> {
+        Some(Self {
+            document_id: value.get("documentId")?.as_str()?.to_owned(),
+            version: value.get("version")?.as_u64()?,
+            byte_start: value.get("byteStart")?.as_u64()?,
+            byte_end: value.get("byteEnd")?.as_u64()?,
+            digest: value.get("digest")?.as_str()?.to_owned(),
+        })
+    }
+}
+
+/// Settlement writes the complete ordered set on one anchor, never in sibling extensions.
+fn settled_evidence(anchor: Option<&JsonValue>, text: Option<&str>) -> Option<Vec<EvidenceRef>> {
+    let span = anchor?
+        .get("extensions")?
+        .get("mindcore")?
+        .get("quote_span")?;
+    span.get("as_of")?.as_str()?;
+    let facts = span.get("facts")?.as_array()?;
+    if text?.trim().is_empty() || !(1..=MAX_FACTS_PER_CLAIM).contains(&facts.len()) {
+        return None;
+    }
+    facts.iter().map(EvidenceRef::of_fact).collect()
+}
+
+/// Only the first capture anchor participates in admission. Tombstones retain audit data only.
+fn memory_evidence(
+    provenance: &JsonValue,
+    content: &JsonValue,
+    tombstone: Option<&JsonValue>,
+) -> Option<Vec<EvidenceRef>> {
+    if tombstone.is_some() {
+        return None;
+    }
+    settled_evidence(
+        provenance.get("anchors")?.get(0),
+        content.get("text")?.as_str(),
+    )
+}
+
+/// The cited items' facts, resolved once per identity through this caller's authorized reads.
+#[derive(Default)]
+struct CitedFacts {
+    /// `"<kind>:<id>"` to that identity's facts: `None` for an item this caller may not read, and
+    /// no entry for a citation kind this boundary does not resolve.
+    facts: BTreeMap<String, Option<Vec<EvidenceRef>>>,
+}
+
+impl CitedFacts {
+    /// Resolve every distinct identity the carrier's judgments cite, one admitted read per family.
+    ///
+    /// Only a perspective judgment carries the settlement marker; an older or unrelated belief
+    /// cites nothing this boundary resolves, exactly as its projection answers. A missing or
+    /// unreadable artifact contributes no facts; any other refusal refuses the whole read.
+    async fn collect(&mut self, mind: &Mind, records: &[JsonValue]) -> Result<(), JsError> {
+        let mut knowledge: Vec<String> = Vec::new();
+        let mut memory: Vec<String> = Vec::new();
+        let mut seen = BTreeSet::new();
+        for record in records {
+            let Some(members) = record.as_object() else {
+                continue;
+            };
+            if !judgment(members) {
+                continue;
+            }
+            for citation in citations(members) {
+                let Some(id) = citation.get("id").and_then(JsonValue::as_str) else {
+                    continue;
+                };
+                let kind = citation
+                    .get("kind")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or_default();
+                if !seen.insert(format!("{kind}:{id}")) {
+                    continue;
+                }
+                match kind {
+                    "knowledge_entry" => knowledge.push(id.to_owned()),
+                    "memory_record" => memory.push(id.to_owned()),
+                    _ => {}
+                }
+            }
+        }
+        let ids: Vec<&str> = knowledge.iter().map(String::as_str).collect();
+        for (id, answer) in knowledge
+            .iter()
+            .zip(resolve(mind.knowledge_get_many(&ids).await)?)
+        {
+            self.facts.insert(
+                format!("knowledge_entry:{id}"),
+                answer.map(entry_facts).transpose()?.flatten(),
+            );
+        }
+        for (id, answer) in memory.iter().zip(resolve(mind.get_records(&memory).await)?) {
+            self.facts.insert(
+                format!("memory_record:{id}"),
+                answer.map(record_facts).transpose()?.flatten(),
+            );
+        }
+        Ok(())
+    }
+
+    /// One current cognition record with the fact references of the settled items it cites.
+    ///
+    /// The date span stays where settlement wrote it, beside `evidence` in the same raw record.
+    fn project(&self, record: JsonValue) -> JsonValue {
+        let JsonValue::Object(mut members) = record else {
+            return record;
+        };
+        if !judgment(&members) {
+            members.insert("evidence".to_owned(), JsonValue::Null);
+            return JsonValue::Object(members);
+        }
+        let mut facts: Vec<EvidenceRef> = Vec::new();
+        let mut seen = BTreeSet::new();
+        for citation in citations(&members) {
+            let Some(id) = citation.get("id").and_then(JsonValue::as_str) else {
+                continue;
+            };
+            let kind = citation
+                .get("kind")
+                .and_then(JsonValue::as_str)
+                .unwrap_or_default();
+            for fact in self.item_facts(kind, id) {
+                let identity = (
+                    fact.document_id.clone(),
+                    fact.version,
+                    fact.byte_start,
+                    fact.byte_end,
+                    fact.digest.clone(),
+                );
+                if seen.insert(identity) {
+                    facts.push(fact.clone());
+                }
+            }
+        }
+        let evidence = if facts.is_empty() {
+            JsonValue::Null
+        } else {
+            evidence_json(&facts)
+        };
+        members.insert("evidence".to_owned(), evidence);
+        JsonValue::Object(members)
+    }
+
+    /// One cited identity's facts; a kind this boundary does not resolve carries none.
+    fn item_facts(&self, kind: &str, id: &str) -> &[EvidenceRef] {
+        self.facts
+            .get(&format!("{kind}:{id}"))
+            .and_then(Option::as_deref)
+            .unwrap_or_default()
+    }
+}
+
+/// Only a perspective judgment carries the settlement marker `extensions.mindcore.as_of_span`;
+/// an older or unrelated belief has no basis this boundary resolves.
+fn judgment(members: &Map<String, JsonValue>) -> bool {
+    members
+        .get("extensions")
+        .and_then(|extensions| extensions.get("mindcore"))
+        .and_then(|metadata| metadata.get("as_of_span"))
+        .is_some()
+}
+
+/// The item citations one judgment's basis names, in order; any other shape cites nothing.
+fn citations(members: &Map<String, JsonValue>) -> impl Iterator<Item = &JsonValue> {
+    members
+        .get("basis")
+        .and_then(|basis| basis.get("evidence"))
+        .and_then(JsonValue::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+}
+
+/// One settled Knowledge entry's facts, from the anchor the read served.
+fn entry_facts(entry: KnowledgeEntry) -> Result<Option<Vec<EvidenceRef>>, JsError> {
+    let anchor = entry
+        .source_anchor
+        .map(serde_json::to_value)
+        .transpose()
+        .map_err(|error| unexpected(format!("the entry's anchor does not print: {error}")))?;
+    Ok(settled_evidence(
+        anchor.as_ref(),
+        entry.body.summary.as_deref(),
+    ))
+}
+
+/// One settled Memory record's facts, from the provenance the read served.
+fn record_facts(response: MemoryRecordsGetResponse) -> Result<Option<Vec<EvidenceRef>>, JsError> {
+    let body = serde_json::to_value(&response)
+        .map_err(|error| unexpected(format!("the record does not print: {error}")))?;
+    let record = &body["record"];
+    Ok(memory_evidence(
+        &record["provenance"],
+        &record["content"],
+        record.get("tombstone").filter(|value| !value.is_null()),
+    ))
+}
+
+/// The wire shape of one reference set, the same member names the settlement stores.
+fn evidence_json(refs: &[EvidenceRef]) -> JsonValue {
+    JsonValue::Array(
+        refs.iter()
+            .map(|reference| {
+                serde_json::json!({
+                    "documentId": reference.document_id,
+                    "version": reference.version,
+                    "byteStart": reference.byte_start,
+                    "byteEnd": reference.byte_end,
+                    "digest": reference.digest,
+                })
+            })
+            .collect(),
+    )
 }
 
 /// A refusal for an authority answer this surface cannot project: the module's own fault, so the

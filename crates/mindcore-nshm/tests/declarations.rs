@@ -55,11 +55,9 @@ fn the_paged_reads_are_declared() {
     assert_eq!(set.undocumented, Vec::<String>::new());
     for expected in [
         "export interface KnowledgeListPageOptions",
-        "export interface KnowledgeEntryView",
         "export interface KnowledgeEntryPageView",
         "export interface CognitionView",
         "export interface RecallInput",
-        "export interface MemoryRecordView",
         "export interface MemoryRecallPageView",
         "export interface RecordsListInput",
         "export interface MemoryRecordsPageView",
@@ -93,6 +91,7 @@ fn the_paged_reads_are_declared() {
     // `recordsList` takes the subject and the selection it applies, both optional.
     for expected in [
         "subjectId?: string | null;",
+        "profileSubject?: boolean | null;",
         "scope?: unknown | null;",
         "includeTombstoned?: boolean | null;",
         "limit?: number | null;",
@@ -132,22 +131,13 @@ fn the_write_surface_is_declared() {
         "export interface EnsureSubjectInput",
         "export interface SubjectInfo",
         "export interface CaptureWriteRequest",
-        "export interface CaptureWriteResult",
         "export interface ReviewWriteRequest",
-        "export interface ReviewWriteResult",
         "export interface AbsorbWriteRequest",
         "export interface AbsorbCandidateView",
-        "export interface AbsorbWriteResult",
         "export interface AdoptWriteRequest",
-        "export interface AdoptWriteResult",
         "export interface KnowledgePutWriteRequest",
         "export interface KnowledgePutCarrierWriteRequest",
         "export interface DocumentWriteRequest",
-        "export interface KnowledgePutWriteResult",
-        "export interface WriteReceipt",
-        "export interface WriteProvenance",
-        "export interface WriteTargetOutcome",
-        "export interface WriteReceiptQuery",
         "ensureSubject(input: EnsureSubjectInput): Promise<SubjectInfo>;",
         "capture(input: CaptureWriteRequest): Promise<CaptureWriteResult>;",
         "review(input: ReviewWriteRequest): Promise<ReviewWriteResult>;",
@@ -160,22 +150,6 @@ fn the_write_surface_is_declared() {
         // The state and operation vocabularies are the wire's own strings.
         "export type WriteReceiptState = \"committed\" | \"incomplete\" | \"in_flight\" | \"unknown\" | \"failed\";",
         "export type WriteOperationKind = \"memory.capture\" | \"memory.candidates.review\" | \"memory.absorb\" | \"knowledge.put\" | \"knowledge.put_carrier\" | \"knowledge.adopt\" | \"knowledge.document.write\";",
-        "receiptId: string;",
-        "idempotencyKey: string;",
-        "requestDigest?: string | null;",
-        "state: WriteReceiptState;",
-        "replayed: boolean;",
-        "provenance: WriteProvenance;",
-        "outcomes: (WriteTargetOutcome)[];",
-        "failure?: MindcoreRefusal | null;",
-        "principalId: string;",
-        "mindId: string;",
-        "operation: WriteOperationKind;",
-        "artifactIds: (string)[];",
-        "committedRevision?: number | null;",
-        "createdAt?: string | null;",
-        "completedAt?: string | null;",
-        "published: boolean;",
         "candidateIds: (string)[];",
         "recordIds: (string)[];",
         "classified: number;",
@@ -185,7 +159,6 @@ fn the_write_surface_is_declared() {
         // The write request carries the entry as the wire supplies it, open and untyped here.
         "entry: unknown;",
         "expectedBaseRevision?: number | null;",
-        "receipt: WriteReceipt;",
     ] {
         assert!(dts.contains(expected), "missing `{expected}` in:\n{dts}");
     }
@@ -221,6 +194,176 @@ fn the_principal_and_grant_surface_is_declared() {
         "revoked: boolean;",
     ] {
         assert!(dts.contains(expected), "missing `{expected}` in:\n{dts}");
+    }
+}
+
+fn assert_interface_fields(dts: &str, name: &str, fields: &str) {
+    let normalized = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let header = format!("export interface {name} {{");
+    let mut lines = dts.lines().map(str::trim);
+    assert!(lines.any(|line| line == header), "missing interface {name}");
+    let body: Vec<String> = lines
+        .take_while(|line| !line.starts_with('}'))
+        .map(normalized)
+        .collect();
+    for field in normalized(fields).split_inclusive(';').map(str::trim) {
+        assert!(
+            body.iter().any(|line| line == field),
+            "missing `{field}` in interface {name}"
+        );
+    }
+}
+
+#[test]
+fn interface_field_matching_ignores_source_line_wrapping() {
+    let dts = "export interface Wrapped {\n  first: string;\n  second?: number | null;\n}\n";
+    assert_interface_fields(dts, "Wrapped", "first: string;\n  second?: number | null;");
+}
+
+#[test]
+#[should_panic(expected = "missing `second: boolean;`")]
+fn interface_field_matching_refuses_a_missing_field() {
+    assert_interface_fields(
+        "export interface Wrapped {\n  first: string;\n}\n",
+        "Wrapped",
+        "first: string; second: boolean;",
+    );
+}
+
+#[test]
+fn the_production_surface_is_declared() {
+    let dts = &declarations().declarations;
+    for expected in [
+        "saveProfile(mindId: string, input: ProfileInput): Promise<ProfileView>;",
+        "profile(): Promise<ProfileView | null>;",
+        "sourceIdentities(input: SourceIdentityQuery): Promise<(SourceIdentity)[]>;",
+        "importDocuments(input: DocumentImportRequest): Promise<DocumentImportResult>;",
+        "readSource(entryId: string, version?: number | null): Promise<SourceDocumentView>;",
+        "sourcePassage(input: PassageRequest): Promise<PassageView>;",
+        "startIngest(input: StartIngestRequest): Promise<IngestStep>;",
+        "ingestStep(runId: string): Promise<IngestStep>;",
+        "ingestAnswer(input: IngestAnswerInput): Promise<IngestStep>;",
+        "ingestStatus(runId: string): Promise<IngestStatusView>;",
+        "listIngestRuns(): Promise<(IngestRunSummary)[]>;",
+        "runContributions(runId: string): Promise<RunContributions>;",
+        "export type ProductionKind = \"unfinished_setup\" | \"blank\" | \"readable\" | \"interrupted\" | \"unavailable\";",
+        "export type IngestRole = \"access\" | \"extractor\" | \"reviewer\" | \"synthesis\";",
+        "export type IngestStepKind = \"needs\" | \"finished\";",
+        "export type RoleReplyKind = \"output\" | \"failed\";",
+        "export type DocumentProgressState = \"settled\" | \"pending\" | \"uncertain\" | \"nothing_to_infer\" | \"failed\";",
+    ] {
+        assert!(dts.contains(expected), "missing `{expected}`");
+    }
+
+    let profile =
+        "name: string; tags: (string)[]; description?: string | null; aliases: (string)[];";
+    let pin = "entryId: string; version: number; digest: string;";
+    let source = "bytes: string; path?: string | null;";
+    let receipt = "receipt: WriteReceipt;";
+    let request_key = "idempotencyKey: string; requestDigest?: string | null;";
+    let counts = "runId: string; state: string; totalDocuments: number; settledDocuments: number;";
+    let evidence = "evidence?: (EvidenceRef)[] | null;";
+    for (name, fields) in [
+        ("ProfileInput", profile),
+        ("ProfileView", profile),
+        ("ProfileView", "profileDigest: string; savedAt: string;"),
+        ("MindInfo", "production: ProductionStateView;"),
+        (
+            "ProductionStateView",
+            "kind: ProductionKind; documentCount?: number | null; run?: IngestRunSummary | null;",
+        ),
+        ("SourceDocumentInput", source),
+        ("SourceIdentityQuery", "documents: (SourceDocumentInput)[];"),
+        (
+            "SourceIdentity",
+            "entryId: string; digest: string; present: boolean; analyzed: boolean;",
+        ),
+        (
+            "DocumentImportRequest",
+            "batchId: string; documents: (SourceDocumentInput)[];",
+        ),
+        ("DocumentImportResult", receipt),
+        (
+            "DocumentImportResult",
+            "requestId: string; requestDigest: string; documents: (AdmittedDocument)[];",
+        ),
+        ("AdmittedDocument", pin),
+        ("AdmittedDocument", "path?: string | null;"),
+        ("SourceDocumentView", "entryId: string; version: number;"),
+        ("SourceDocumentView", source),
+        (
+            "PassageRequest",
+            "entryId: string; version: number; byteStart: number; byteEnd: number;",
+        ),
+        ("PassageView", "path?: string | null; text: string;"),
+        ("SourcePin", pin),
+        (
+            "StartIngestRequest",
+            "runId: string; import?: DocumentImportResult | null;
+             sources?: (SourcePin)[] | null; sourceNote?: string | null;",
+        ),
+        (
+            "RoleRequest",
+            "callId: string; documentId?: string | null; role: IngestRole;
+             systemPrompt: string; outputSchema: unknown; payload: string;",
+        ),
+        (
+            "IngestStep",
+            "kind: IngestStepKind; request?: RoleRequest | null; status?: IngestStatusView | null;",
+        ),
+        (
+            "RoleReply",
+            "kind: RoleReplyKind; value?: unknown | null; detail?: string | null;",
+        ),
+        (
+            "IngestAnswerInput",
+            "runId: string; callId: string; reply: RoleReply;",
+        ),
+        (
+            "DocumentProgress",
+            "documentId: string; version: number; path?: string | null; state: DocumentProgressState;",
+        ),
+        ("IngestStatusView", counts),
+        ("IngestStatusView", "documents: (DocumentProgress)[];"),
+        ("IngestRunSummary", counts),
+        (
+            "IngestRunSummary",
+            "methodology: string; profileDigest?: string | null;",
+        ),
+        (
+            "RunContributions",
+            "runId: string; memoryRecordIds: (string)[]; knowledgeEntryIds: (string)[];
+             cognitionAppendSeqs: (number)[]; revisedCognitionAppendSeqs: (number)[];",
+        ),
+        ("MemoryRecordView", evidence),
+        ("KnowledgeEntryView", evidence),
+        (
+            "EvidenceRef",
+            "documentId: string; version: number; byteStart: number; byteEnd: number; digest: string;",
+        ),
+        ("CaptureWriteResult", receipt),
+        ("ReviewWriteResult", receipt),
+        ("AbsorbWriteResult", receipt),
+        ("AdoptWriteResult", receipt),
+        ("KnowledgePutWriteResult", receipt),
+        ("WriteReceiptQuery", request_key),
+        ("WriteReceiptQuery", "operation: WriteOperationKind;"),
+        ("WriteReceipt", request_key),
+        (
+            "WriteReceipt",
+            "receiptId: string; state: WriteReceiptState; replayed: boolean;
+             provenance: WriteProvenance; outcomes: (WriteTargetOutcome)[];
+             failure?: MindcoreRefusal | null;",
+        ),
+        (
+            "WriteProvenance",
+            "principalId: string; mindId: string; operation: WriteOperationKind;
+             artifactIds: (string)[]; committedRevision?: number | null;
+             createdAt?: string | null; completedAt?: string | null;",
+        ),
+        ("WriteTargetOutcome", "published: boolean;"),
+    ] {
+        assert_interface_fields(dts, name, fields);
     }
 }
 

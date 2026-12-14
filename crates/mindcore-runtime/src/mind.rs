@@ -1757,6 +1757,47 @@ impl Mind {
         ready(stage)
     }
 
+    /// Read several records by id over one read transaction, rolled back after the reads.
+    ///
+    /// The Mind admission and the caller's live grants are read once for the whole set, and each
+    /// id then keeps exactly the head, scope, tombstone and withholding decision
+    /// [`Self::get_record`] makes for it, so a citation set costs one authority read instead of
+    /// one per item. The answers are aligned with `record_ids`: a record that is absent, outside
+    /// this caller's coverage or tombstoned without admin answers `None`, the concealment the
+    /// single read answers as `NOT_FOUND`, while any other refusal ends the whole read. An empty
+    /// list opens no transaction.
+    pub async fn get_records(
+        &self,
+        record_ids: &[String],
+    ) -> SpokeResult<Vec<Option<MemoryRecordsGetResponse>>> {
+        if record_ids.is_empty() {
+            return SpokeResult::Ok(Vec::new());
+        }
+        let mut lease = match self.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return retryable_internal("mind storage is unavailable"),
+        };
+        let mut guard = match TransactionGuard::begin(&mut lease, "BEGIN DEFERRED").await {
+            Ok(guard) => guard,
+            Err(error) => {
+                return retryable_internal(format!(
+                    "the record read transaction could not begin: {error}"
+                ))
+            }
+        };
+        let answers = self
+            .adapter
+            .get_records(
+                &mut guard,
+                &principal(&self.caller),
+                self.row.id.as_str(),
+                record_ids,
+            )
+            .await;
+        let _ = guard.rollback().await;
+        answers
+    }
+
     /// List the caller-named subject's records: the adapter's `list_records` over one read
     /// transaction, rolled back after the read, with the Mind's id forced as `space_id`.
     /// Selection, visibility, pagination and tombstone filtering are the adapter's.
@@ -2073,21 +2114,9 @@ impl Mind {
                 ))
             }
         };
-        if let Err(error) = self
-            .adapter
-            .require_space_grants(
-                &mut guard,
-                &principal(&self.caller),
-                self.row.id.as_str(),
-                &["knowledge_read"],
-            )
-            .await
-        {
+        if let Err(reject) = self.admit_knowledge_read(&mut guard).await {
             let _ = guard.rollback().await;
-            return match error {
-                SpiError::Settlement(reject) => SpokeResult::Reject(reject),
-                other => retryable_internal(format!("knowledge admission failed: {other}")),
-            };
+            return SpokeResult::Reject(reject);
         }
         let result = match revision {
             Some(revision) => {
@@ -2103,6 +2132,81 @@ impl Mind {
         };
         let _ = guard.rollback().await;
         result
+    }
+
+    /// Read several entries of this Mind's collection over one admitted read transaction.
+    ///
+    /// The live `knowledge_read` admission runs once for the whole set, and each id then reads
+    /// through the store's own current-entry read on that transaction, so a citation set costs one
+    /// authority read instead of one per item. The answers are aligned with `entry_ids`: an id the
+    /// collection does not hold — or holds only as a superseded or revoked row — answers `None`,
+    /// the absence [`Self::knowledge_get`] refuses with `KNOWLEDGE_ENTRY_NOT_FOUND`, while any
+    /// other refusal ends the whole read. An empty list opens no transaction.
+    pub async fn knowledge_get_many(
+        &self,
+        entry_ids: &[&str],
+    ) -> SpokeResult<Vec<Option<KnowledgeEntry>>> {
+        if entry_ids.is_empty() {
+            return SpokeResult::Ok(Vec::new());
+        }
+        let mut lease = match self.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return retryable_internal("mind storage is unavailable"),
+        };
+        let mut guard = match TransactionGuard::begin(&mut lease, "BEGIN DEFERRED").await {
+            Ok(guard) => guard,
+            Err(error) => {
+                return retryable_internal(format!(
+                    "knowledge read transaction could not begin: {error}"
+                ))
+            }
+        };
+        if let Err(reject) = self.admit_knowledge_read(&mut guard).await {
+            let _ = guard.rollback().await;
+            return SpokeResult::Reject(reject);
+        }
+        let mut answers = Vec::with_capacity(entry_ids.len());
+        for entry_id in entry_ids {
+            match read_entry(&mut guard, &self.row.knowledge.collection, entry_id).await {
+                SpokeResult::Ok(entry) => answers.push(Some(entry)),
+                SpokeResult::Reject(reject)
+                    if reject.code == SpokeRejectCode::KnowledgeEntryNotFound =>
+                {
+                    answers.push(None);
+                }
+                SpokeResult::Reject(reject) => {
+                    let _ = guard.rollback().await;
+                    return SpokeResult::Reject(reject);
+                }
+            }
+        }
+        let _ = guard.rollback().await;
+        SpokeResult::Ok(answers)
+    }
+
+    /// The live `knowledge_read` admission every read of this Mind's own collection carries, run
+    /// on an open read transaction. The refusal is the admission's own, so a caller rolls the
+    /// transaction back before answering it.
+    async fn admit_knowledge_read(
+        &self,
+        guard: &mut TransactionGuard<'_>,
+    ) -> Result<(), SpokeReject> {
+        match self
+            .adapter
+            .require_space_grants(
+                guard,
+                &principal(&self.caller),
+                self.row.id.as_str(),
+                &["knowledge_read"],
+            )
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(SpiError::Settlement(reject)) => Err(reject),
+            Err(other) => Err(retryable_refusal(format!(
+                "knowledge admission failed: {other}"
+            ))),
+        }
     }
 
     /// Write one entry of this Mind's collection under the caller's idempotency key.
@@ -2941,13 +3045,17 @@ impl Mind {
         self.port.as_ref().and_then(|port| port.split())
     }
 
+    /// The tenant-bound principal for document history operations that take an explicit caller.
+    pub(crate) fn authenticated_principal(&self) -> Option<&Principal> {
+        self.frame.as_ref().map(|frame| frame.principal())
+    }
+
     /// The scope the authenticated document operations run on: the Mind this handle opened, bound
     /// to the caller and tenant the composition resolved at open.
     pub(crate) fn authenticated_scope(&self) -> SpokeResult<Scope> {
-        let Some(frame) = &self.frame else {
+        let Some(principal) = self.authenticated_principal() else {
             return not_authorized();
         };
-        let principal = frame.principal();
         let Some(tenant) = principal_tenant(principal) else {
             return not_authorized();
         };
