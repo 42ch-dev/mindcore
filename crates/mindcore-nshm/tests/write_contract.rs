@@ -33,10 +33,10 @@ const DOCUMENT: &str = "spec.notes";
 const ENTRY: &str = "ke_notes";
 const CELL_ENTRY: &str = "ke_cell_notes";
 
-/// A fixture's temporary directory can outlive its store's process ownership claim. Native tests
-/// may then reuse the inode under a new path while the old claim is still live, colliding under
-/// `OwnerToken`'s physical-identity key. Serialize each whole test body, including its explicit
-/// handle drops and temporary-directory removal, so the next fixture does not reuse that inode.
+/// The native runner drives these journeys concurrently. Serialize each whole test body so
+/// fixture teardown and the next fixture's open do not overlap while a previous asynchronous
+/// store worker may still hold a process-wide physical-identity claim. This reduces inode-reuse
+/// collisions; `MindcoreClient::drop` does not itself await worker shutdown.
 static FIXTURE_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// One open client and the Mind handle it opened, over its own temporary authority root.
