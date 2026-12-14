@@ -63,17 +63,18 @@ ADR fails before merge. A main push always runs the full suite: it has no base t
 Workspace tests run under `tooling/ci/test-supervisor.sh`. It preserves the command's output and
 exit status, applies the documented credential masking, and on its deadline retains process/thread
 diagnostics before terminating the supervised tree. CI builds test binaries with `--no-run` under a
-compile budget, then executes the unchanged workspace under a separate deadline. Pull requests use
-nextest's process-per-test isolation and a 360-second per-test bound; doctests run separately under
-the same supervisor. A hang must be fixed at its owning test or synchronization boundary; a longer
-timeout, retry or manual waiver is not a root-cause fix.
+compile budget, then executes them in two disjoint nextest partitions. Every event uses nextest's
+process-per-test isolation and a 360-second per-test bound; doctests run separately under the same
+supervisor. A hang must be fixed at its owning test or synchronization boundary; a longer timeout,
+retry or manual waiver is not a root-cause fix.
 
-A pull request or merge-queue entry runs `cargo nextest run` under the supervisor with the `ci`
-profile in `.config/nextest.toml`: one process per test, no retries, no fail-fast, a 360-second
-per-test bound and a JUnit report of per-test timings. Nextest cannot run doctests, so
-`cargo test --locked --doc` follows under the same supervisor for the same packages. A push to
-`main`, the nightly schedule and every other event run the native `cargo test --locked --workspace`
-instead; main is never narrowed and remains the full correctness and cache anchor.
+Every event runs `cargo nextest run` under the supervisor with the `ci` profile in
+`.config/nextest.toml`: one process per test, no retries, no fail-fast, a 360-second per-test bound
+and a JUnit report of per-test timings. Pull requests and merge-queue entries select affected
+packages; main, the nightly schedule and every other event always use the full workspace. Nextest
+cannot run doctests, so the first partition runs `cargo test --locked --doc` once for the same
+packages. Main remains the full correctness and cache anchor; only its second partition saves the
+shared test cache, avoiding concurrent writes to one immutable cache key.
 
 A pull request or merge-queue entry builds and runs only the packages its change can affect when
 the selector's dependency and feature checks permit narrowing. `tooling/ci/affected.mjs` computes

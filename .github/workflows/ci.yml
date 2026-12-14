@@ -11,7 +11,7 @@ on:
   pull_request:
   merge_group:
     types: [checks_requested]
-  # Nightly anchor: the full native run main gets, on a quiet main, so the
+  # Nightly anchor: the full workspace run main gets, on a quiet main, so the
   # workspace is still proven against a fresh cache. Affected selection only
   # ever applies to a pull request or merge-queue entry.
   schedule:
@@ -331,7 +331,7 @@ jobs:
           # merge commit is checked out, so hashFiles sees the compiled tree.
           shared-key: tests-${{ hashFiles('.sqlx/**', 'crates/mindcore-sqlite/migrations/**') }}
           cache-workspace-crates: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.leg == 'shard-2' }}
           cache-on-failure: true
       # The supervisor's deadline diagnostics attach gdb to every cargo/test
       # process to name the blocked thread; without it a timeout reports no
@@ -378,6 +378,7 @@ jobs:
       # Build the selected binaries under the compile budget before nextest's
       # process-per-test execution, so a cold compile cannot consume its wall.
       - name: Build workspace tests
+        id: build-tests
         env:
           AFFECTED_ARGS: ${{ steps.affected.outputs.args }}
           SQLX_OFFLINE: "true"
@@ -404,11 +405,10 @@ jobs:
           args=--workspace
           if [ -n "${AFFECTED_ARGS:-}" ]; then args=$AFFECTED_ARGS; fi
           read -r -a cargo_args <<< "$args"
-          # The leg name is the half of the two-way partition it executes. A selection small enough
-          # to land entirely in one slice leaves the other empty, and an empty
-          # slice is not a failure: build and selection errors already failed
-          # their own steps, and the first leg keeps --no-tests=fail so a broken
-          # selection still turns the lane red.
+          # The leg name is the half of the two-way partition it executes. A
+          # selection small enough to land entirely in one slice leaves the
+          # other empty. Build and selection errors fail their own steps; the
+          # first leg keeps --no-tests=fail so a broken selection turns red.
           case "$LEG" in
             shard-1) partition=1/2; empty=--no-tests=fail ;;
             shard-2) partition=2/2; empty=--no-tests=pass ;;
@@ -419,9 +419,9 @@ jobs:
       # nextest cannot run doctests; this keeps the selected packages' doctests,
       # including the compile_fail blocks in mindcore-spi, in the lane. It runs
       # after a nextest failure (a red test must still show doctest results) but
-      # not when setup or selection failed, because then there is no selection.
+      # not when setup, selection or the test build failed.
       - name: Doctests
-        if: always() && !cancelled() && matrix.leg == 'shard-1' && (github.event_name != 'pull_request' && github.event_name != 'merge_group' || steps.affected.outcome == 'success')
+        if: always() && !cancelled() && steps.build-tests.outcome == 'success' && matrix.leg == 'shard-1' && (github.event_name != 'pull_request' && github.event_name != 'merge_group' || steps.affected.outcome == 'success')
         env:
           AFFECTED_ARGS: ${{ steps.affected.outputs.args }}
           CI_TEST_DIAGNOSTICS_DIR: ${{ runner.temp }}/mindcore-test-diagnostics-doctests
