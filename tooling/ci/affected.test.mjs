@@ -73,13 +73,6 @@ function select(specs, paths, { event = 'pull_request', tree } = {}) {
 // keeps each step's keys and body together without parsing the YAML.
 const STEP_START = /(?=^ {6}- (?:name|uses):)/m;
 
-// The nextest install is needed only by the nextest commands, so its own step
-// must be gated to the events that run them.
-function nextestInstallIsGated(job) {
-  const step = job.split(STEP_START).find((block) => block.includes('nextest@0.9.152'));
-  const guard = step?.match(/^ {8}if: .*$/m);
-  return Boolean(guard && guard[0].includes('pull_request') && guard[0].includes('merge_group'));
-}
 
 const leafAndOther = [{ name: 'leaf' }, { name: 'other' }];
 
@@ -375,7 +368,7 @@ test('the nextest ci profile keeps native semantics and bounds a hung test', () 
   assert.doesNotMatch(config, /default-filter/);
 });
 
-test('the tests lane selects from the base copy and keeps main native', () => {
+test('the tests lane selects from the base copy and shards every event', () => {
   const workflow = readFileSync(join(ROOT, '.github/workflows/ci.yml'), 'utf8');
   const start = workflow.indexOf('\n  tests:');
   const end = workflow.indexOf('\n  rust:');
@@ -384,16 +377,10 @@ test('the tests lane selects from the base copy and keeps main native', () => {
 
   // The clone must carry the merge base and the base's own classifier.
   assert.match(job, /fetch-depth: 0/);
-  // nextest is installed at the profile's required version and only where the
-  // nextest commands run; main's native lane must not depend on that install.
-  // The event guard must belong to the install step itself, not to another
-  // step, so the label, comments, key order and pinned SHA stay ignored.
-  assert.ok(nextestInstallIsGated(job), 'the nextest install step is gated');
-  const ungated = job
-    .split(STEP_START)
-    .map((block) => (block.includes('nextest@0.9.152') ? block.replace(/^ {8}if: .*\n/m, '') : block))
-    .join('');
-  assert.equal(nextestInstallIsGated(ungated), false);
+  // Every event uses nextest, so its pinned install must not be event-gated.
+  const install = job.split(STEP_START).find((block) => block.includes('nextest@0.9.152'));
+  assert.ok(install, 'nextest install step found');
+  assert.doesNotMatch(install, /^ {8}if:/m);
 
   // Trusted classifier: base-commit copy, validated output, no eval, and a
   // --workspace fallback for every failure.
@@ -411,8 +398,8 @@ test('the tests lane selects from the base copy and keeps main native', () => {
   assert.ok(job.includes('git merge-tree --write-tree'));
   assert.ok(!job.includes('github.event.pull_request.merge_commit_sha'));
 
-  // Pull requests and merge queues run nextest (process-per-test) plus the
-  // selected packages' doctests, which nextest cannot run.
+  // Pull requests and merge queues run selected-package nextest plus doctests,
+  // which nextest cannot run; main and schedule use the full workspace.
   assert.match(
     job,
     /cargo nextest run --locked "\$\{cargo_args\[@\]\}" "\$\{run_args\[@\]\}"/,
@@ -424,34 +411,31 @@ test('the tests lane selects from the base copy and keeps main native', () => {
   // run in one leg only, so the two halves never execute them twice.
   assert.match(
     job,
-    /- name: PR doctests\n\s+if: always\(\) && !cancelled\(\) && steps\.affected\.outcome == 'success' && matrix\.leg == 'shard-1' && \(github\.event_name == 'pull_request' \|\| github\.event_name == 'merge_group'\)/,
+    /- name: Doctests\n\s+if: always\(\) && !cancelled\(\) && steps\.build-tests\.outcome == 'success' && matrix\.leg == 'shard-1' && \(github\.event_name != 'pull_request' && github\.event_name != 'merge_group' \|\| steps\.affected\.outcome == 'success'\)/,
   );
-  // Exactly one doctest step: the other leg has nothing to execute.
-  const doctestGuards = [...job.matchAll(/matrix\.leg == 'shard-1'/g)];
+  // Exactly one doctest guard belongs to a step; cache saving uses shard-2.
+  const doctestGuards = [...job.matchAll(/^ {8}if:.*matrix\.leg == 'shard-1'.*$/gm)];
   assert.equal(doctestGuards.length, 1, 'doctests are gated to the first leg once');
-  assert.doesNotMatch(job, /matrix\.leg == 'shard-2'/);
 
-  // Main and every event that is not a pull request or merge group keep the
-  // native full workspace run.
-  assert.match(job, /test-supervisor\.sh cargo test --locked --workspace/);
+  // No event runs the native full workspace runner; build, execution and
+  // doctests each default to the full workspace when selection produces no args.
+  assert.doesNotMatch(job, /cargo test --locked --workspace(?:\s|$)/);
+  for (const name of ['Build workspace tests', 'Workspace tests', 'Doctests']) {
+    const block = job.split(STEP_START).find((part) => part.startsWith(`      - name: ${name}\n`));
+    assert.ok(block, `${name} step found`);
+    assert.match(block, /^ {10}args=--workspace$/m, `${name} retains the full-workspace fallback`);
+  }
+  // Only one main shard writes the shared immutable cache key.
   assert.ok(
-    job.includes("github.event_name != 'pull_request' && github.event_name != 'merge_group'"),
+    job.includes("save-if: ${{ github.ref == 'refs/heads/main' && matrix.leg == 'shard-2' }}"),
   );
 
-  // The lane is a conditional matrix: two parallel legs for a pull request or
-  // merge group, one `full` leg for main and schedule. A failing leg must not
-  // cancel its sibling, and each leg executes one disjoint nextest slice.
-  // Comments may sit between the keys; only the keys and their values matter.
+  // Every event has two parallel legs; each executes one disjoint nextest slice.
   assert.match(
     job,
-    /strategy:\n(?:\s*#.*\n)*\s+fail-fast: false\n(?:\s*#.*\n)*\s+matrix:\n(?:\s*#.*\n)*\s+leg: \$\{\{ fromJSON\(/,
+    /strategy:\n(?:\s*#.*\n)*\s+fail-fast: false\n(?:\s*#.*\n)*\s+matrix:\n(?:\s*#.*\n)*\s+leg: \[shard-1, shard-2\]/,
   );
-  assert.ok(
-    job.includes(
-      "&& '[\"shard-1\", \"shard-2\"]' || '[\"full\"]'",
-    ),
-    'the two halves apply to pull requests and merge groups only',
-  );
+  assert.doesNotMatch(job, /fromJSON/);
   assert.match(job, /shard-1\) partition=1\/2; empty=--no-tests=fail/);
   // A selection smaller than the number of slices leaves one leg empty, so
   // only the first leg fails on an empty slice.
@@ -460,14 +444,13 @@ test('the tests lane selects from the base copy and keeps main native', () => {
 
   // Diagnostics from a red leg must not collide with its sibling's upload.
   assert.ok(
-    job.includes('name: test-diagnostics-${{ github.run_attempt }}${{ matrix.leg != \'full\' && format(\'-{0}\', matrix.leg) || \'\' }}'),
+    job.includes('name: test-diagnostics-${{ github.run_attempt }}-${{ matrix.leg }}'),
   );
 
-  // JUnit timings are uploaded on every outcome. Each leg uploads its own
-  // name; the single main/schedule leg keeps the attempt-only name.
+  // JUnit timings are uploaded on every outcome under each leg's own name.
   assert.ok(job.includes('target/nextest/ci/junit.xml'));
   assert.ok(
-    job.includes('name: nextest-junit-${{ github.run_attempt }}${{ matrix.leg != \'full\' && format(\'-{0}\', matrix.leg) || \'\' }}'),
+    job.includes('name: nextest-junit-${{ github.run_attempt }}-${{ matrix.leg }}'),
   );
 });
 

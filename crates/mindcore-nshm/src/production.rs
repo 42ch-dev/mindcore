@@ -8,8 +8,7 @@
 //! `analyzed`, `replayed` and the current version — is the authority's own; nothing here infers
 //! storage state, and no name, id, key or version is guessed.
 
-use std::path::Path;
-
+use mindcore_base::knowledge::validate_display_path;
 use mindcore_runtime::ingest::perspective;
 use mindcore_runtime::ingest::{
     DocumentProgress as RuntimeDocumentProgress,
@@ -46,8 +45,7 @@ const MAX_TERM_CHARS: usize = 200;
 const MAX_DESCRIPTION_CHARS: usize = 2_000;
 /// The most sources one identity query or one import may carry.
 const MAX_DOCUMENTS: usize = 2_000;
-/// The most bytes one display path may carry.
-const MAX_PATH_BYTES: usize = 1_024;
+
 /// The most bytes one import's caller key may carry.
 const MAX_BATCH_BYTES: usize = 128;
 /// The most characters one run's batch note may carry.
@@ -429,27 +427,14 @@ fn validate_documents(documents: &[SourceDocumentInput]) -> Result<(), JsError> 
     Ok(())
 }
 
-/// One relative display path: bounded, control-free, without a `..` segment and never absolute.
+/// One display path under the authority's public source-path contract.
 fn validate_path(path: &str) -> Result<(), JsError> {
-    let refused = |reason: &str| invalid_input("SOURCE_PATH_INVALID", reason.to_owned());
-    if path.len() > MAX_PATH_BYTES {
-        return Err(refused(&format!(
-            "a path carries at most {MAX_PATH_BYTES} bytes"
-        )));
-    }
-    if path.chars().any(char::is_control) {
-        return Err(refused("a path carries no control characters"));
-    }
-    if path.split(['/', '\\']).any(|segment| segment == "..") {
-        return Err(refused("a path carries no `..` segment"));
-    }
-    if Path::new(path).is_absolute()
-        || path.starts_with('\\')
-        || path.as_bytes().get(1) == Some(&b':')
-    {
-        return Err(refused("a path is relative, never absolute"));
-    }
-    Ok(())
+    validate_display_path(path).map_err(|reason| {
+        invalid_input(
+            "SOURCE_PATH_INVALID",
+            format!("a path is invalid: {reason}"),
+        )
+    })
 }
 
 /// The batch key every import requires: `1` to `128` bytes and no control characters.
@@ -1121,4 +1106,84 @@ pub(crate) async fn run_contributions(
 ) -> Result<RunContributions, JsError> {
     let contributions = resolve(mind.run_contributions(&run_id).await)?;
     Ok(RunContributions::of(contributions))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_paths_follow_the_authority_contract() {
+        for path in [
+            "",
+            "a:b.md",
+            "1:notes.md",
+            "C:/notes/plain.md",
+            "/notes/plain.md",
+            "\\\\server\\share\\plain.md",
+            "notes\\plain.md",
+            "../plain.md",
+            "notes/../plain.md",
+            "./plain.md",
+            "notes//plain.md",
+            "notes/",
+            "notes/plain\0.md",
+        ] {
+            assert!(
+                validate_path(path).is_err(),
+                "the authority accepted path {path:?}"
+            );
+            let error = validate_path(path).expect_err("the authority refuses this path");
+            let JsError::Fields(fields) = error else {
+                panic!("the path refusal keeps its wire envelope");
+            };
+            assert_eq!(
+                fields.field("code"),
+                Some(&JsonValue::String("INVALID_INPUT".to_owned())),
+                "path {path:?}"
+            );
+            let Some(JsonValue::Object(details)) = fields.field("details") else {
+                panic!("the path refusal carries details");
+            };
+            assert_eq!(
+                details.get("reason"),
+                Some(&JsonValue::String("SOURCE_PATH_INVALID".to_owned())),
+                "path {path:?}"
+            );
+        }
+        for path in [
+            "plain.md",
+            "notes/station.md",
+            "s3:key.txt",
+            "资料/2024 年/会议纪要.md",
+            &"a".repeat(1_024),
+        ] {
+            validate_path(path).unwrap_or_else(|error| panic!("path {path:?} is valid: {error:?}"));
+        }
+        assert!(validate_path(&"a".repeat(1_025)).is_err());
+    }
+
+    #[test]
+    fn an_empty_source_path_is_refused_not_normalized_to_absence() {
+        let error = validate_documents(&[SourceDocumentInput {
+            bytes: "a note\n".to_owned(),
+            path: Some(String::new()),
+        }])
+        .expect_err("an empty declared path is invalid");
+        let JsError::Fields(fields) = error else {
+            panic!("the document refusal keeps its wire envelope");
+        };
+        let Some(JsonValue::Object(details)) = fields.field("details") else {
+            panic!("the document refusal carries details");
+        };
+        assert_eq!(
+            details.get("reason"),
+            Some(&JsonValue::String("SOURCE_PATH_INVALID".to_owned()))
+        );
+        validate_documents(&[SourceDocumentInput {
+            bytes: "a note\n".to_owned(),
+            path: None,
+        }])
+        .expect("an absent display path stays valid");
+    }
 }
