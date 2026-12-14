@@ -31,7 +31,9 @@ export function stageBoundary(stagedApp, stage, scenario) {
   ].join("\n"), path.join(here, "../viewer-intake/stage-baseline.py")], {
     env: { PATH: "/usr/bin:/bin", HOME: path.join(stage, "home") },
   });
-  check(zip.status === 0, "could not build the approved ZIP");
+  if (zip.error) throw zip.error;
+  if (zip.signal) check(false, `could not build the approved ZIP: signal ${zip.signal}`);
+  check(zip.status === 0, `could not build the approved ZIP: ${zip.stderr.toString().trim()}`);
   const input = {
     scenario, agentDir: path.join(stage, "agent"), profile: { name, tags, description, aliases },
     archive: [...zip.stdout],

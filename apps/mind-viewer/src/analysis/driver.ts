@@ -99,6 +99,8 @@ export interface DriveOptions {
   plan: DrivePlan;
   /** Asked once before the import and the first prompt; `false` is 关闭. */
   approve: (request: ConsentRequest) => boolean | Promise<boolean>;
+  /** Observe a pending step without changing the driver's write or retry decisions. */
+  onStep?: (status?: IngestStatusView | null) => Promise<void>;
   /** The longest one role call may take; the host's own default otherwise. */
   deadlineMs?: number;
 }
@@ -118,7 +120,7 @@ export type RunOutcome =
   /** The destination, definition or batch changed: ask again before sending. */
   | { kind: "needs_consent"; reason: string; status: IngestStatusView | null }
   /** 分析中断: settled documents stay, 继续分析 asks only for the rest. */
-  | { kind: "interrupted"; reason: string; status: IngestStatusView };
+  | { kind: "interrupted"; reason: string; status: IngestStatusView; written: boolean; timedOut: boolean };
 
 /**
  * Drives one run from the agreed documents to its terminal state.
@@ -157,8 +159,13 @@ async function drive(options: DriveOptions): Promise<RunOutcome> {
     return { kind: "finished", status };
   }
   const sourceNote = plan.kind === "fresh" ? plan.sourceNote : undefined;
-  if (sourceNote != null && [...sourceNote].length > MAX_SOURCE_NOTE_CHARS) {
-    throw new Error("the batch note is longer than the library accepts");
+  if (sourceNote && sourceNote.length > MAX_SOURCE_NOTE_CHARS) {
+    let count = 0;
+    for (const _ of sourceNote) {
+      if (++count > MAX_SOURCE_NOTE_CHARS) {
+        return { kind: "needs_consent", reason: "the batch note exceeds 500 characters", status: null };
+      }
+    }
   }
   const profile = await mind.profile();
   if (profile === null) {
@@ -230,20 +237,17 @@ async function drive(options: DriveOptions): Promise<RunOutcome> {
   // A batch of fresh documents starts from the import's own identity; anything
   // that the Mind already held starts from the ordered pins, fresh documents
   // included, so one selection covers the whole batch in reviewed order.
-  const step =
-    imported !== null && fresh.length === eligible.length
-      ? await mind.startIngest({
-          runId,
-          import: imported,
-          sources: null,
-          sourceNote,
-        })
-      : await mind.startIngest({
-          runId,
-          import: null,
-          sources: await selectionOf(mind, identities, imported),
-          sourceNote,
-        });
+  const allFresh = fresh.length === eligible.length;
+  const sources = allFresh ? null : await selectionOf(mind, identities, imported, eligible);
+  if (!allFresh && !sources) {
+    return { kind: "needs_consent", reason: "the batch changed", status: null };
+  }
+  const step = await mind.startIngest({
+    runId,
+    import: allFresh ? imported : null,
+    sources,
+    sourceNote,
+  });
   return advance(options, binding, step);
 }
 
@@ -252,13 +256,14 @@ async function selectionOf(
   mind: RunMind,
   identities: readonly SourceIdentity[],
   imported: DocumentImportResult | null,
-): Promise<SourcePin[]> {
+  approved: readonly { text: string }[],
+): Promise<SourcePin[] | null> {
   const admitted = new Map<string, DocumentImportResult["documents"][number]>();
   for (const document of imported?.documents ?? []) {
     admitted.set(document.entryId, document);
   }
   const pins: SourcePin[] = [];
-  for (const identity of identities) {
+  for (const [index, identity] of identities.entries()) {
     const committed = admitted.get(identity.entryId);
     if (committed !== undefined) {
       pins.push({
@@ -268,7 +273,11 @@ async function selectionOf(
       });
       continue;
     }
+    const document = approved[index];
+    if (document === undefined) return null;
     const head = await mind.readSource(identity.entryId, null);
+    // Display paths can be aliases. Only the exact approved bytes justify this version.
+    if (head.entryId !== identity.entryId || head.bytes !== document.text) return null;
     pins.push({ entryId: identity.entryId, version: head.version, digest: identity.digest });
   }
   return pins;
@@ -292,6 +301,14 @@ async function advance(
     const request = current.request;
     if (request == null) {
       throw new Error("a needs step carries no request");
+    }
+
+    if (options.onStep) {
+      try {
+        await options.onStep(current.status);
+      } catch {
+        // A detached window or a failed progress read must not abort or replay this call.
+      }
     }
 
     // The definition must still be the one the consent named.
@@ -330,6 +347,8 @@ async function advance(
       // Stopping here is what keeps 继续分析 the only retry.
       return {
         kind: "interrupted",
+        written: answered.written === true,
+        timedOut: answered.timedOut === true,
         reason: answered.reply.detail ?? "the role call failed",
         status: await mind.ingestStatus(runId),
       };

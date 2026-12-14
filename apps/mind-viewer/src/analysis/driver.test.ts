@@ -980,3 +980,130 @@ test("a call answered outside the schema interrupts the run and is retried only 
     await client.close();
   }
 }, 120_000);
+
+test("an unfinished alias pins only the approved bytes, not a different head", async () => {
+  const { client, mind } = await opened();
+  try {
+    const text = "观测\r\n";
+    await mind.importDocuments({
+      batchId: "original",
+      documents: [{ bytes: text, path: "original.md" }],
+    });
+    const documents = await agreed(mind, [{ text, path: "alias.md" }]);
+    const spy = spied(mind);
+    const plan = { kind: "fresh" as const, documents, sourceNote: null };
+    const host = scriptedHost({ prepared: () => DESTINATION, answer: scriptedReply });
+    let starts = 0;
+    const changed = await driveRun({
+      mind: {
+        ...spy.mind,
+        async readSource(entryId, version) {
+          const head = await mind.readSource(entryId, version);
+          return { ...head, version: head.version + 1, bytes: "观测\n" };
+        },
+        startIngest(input) {
+          starts++;
+          return mind.startIngest(input);
+        },
+      },
+      host, plan, runId: "changed_head", approve: () => true,
+    });
+    expect(changed.kind).toBe("needs_consent");
+    expect(starts).toBe(0);
+    expect(host.frames.length).toBe(0);
+    expect((await mind.listIngestRuns()).length).toBe(0);
+
+    const original = await driveRun({
+      mind: spy.mind, plan, runId: "original_head", approve: () => true,
+      host: scriptedHost({ prepared: () => DESTINATION, answer: scriptedReply }),
+    });
+    expect(original.kind).toBe("finished");
+    expect(spy.imports.length).toBe(0);
+  } finally {
+    mind.close();
+    await client.close();
+  }
+}, 120_000);
+
+test("an over-long identity answer needs consent before import", async () => {
+  const { client, mind } = await opened();
+  try {
+    const earlier = "# 观测\n今天结冰。\n";
+    await mind.importDocuments({
+      batchId: "earlier_batch",
+      documents: [{ bytes: earlier, path: "10-21 观测.md" }],
+    });
+    const documents = await agreed(mind, [
+      { path: "10-21 观测.md", text: earlier },
+      { path: "10-22 公告.md", text: "# 公告\n明日停航。\n" },
+    ]);
+    expect(documents.map((document) => document.present)).toEqual([true, false]);
+    const original = await mind.sourceIdentities({
+      documents: documents.map((document) => ({ bytes: document.text, path: document.path })),
+    });
+    const spy = spied(mind);
+    let starts = 0;
+    const host = scriptedHost({ prepared: () => DESTINATION, answer: scriptedReply });
+    const outcome = await driveRun({
+      mind: {
+        ...spy.mind,
+        async sourceIdentities() {
+          const answer = await spy.mind.sourceIdentities({
+            documents: documents.map((document) => ({ bytes: document.text, path: document.path })),
+          });
+          answer.push({ ...original[0], entryId: `${original[0].entryId}-extra` });
+          return answer;
+        },
+        startIngest(input) {
+          starts++;
+          return mind.startIngest(input);
+        },
+      },
+      host,
+      runId: "extra_identity",
+      plan: { kind: "fresh", documents, sourceNote: null },
+      approve: () => true,
+    });
+    expect(outcome.kind).toBe("needs_consent");
+    expect(starts).toBe(0);
+    expect(host.frames.length).toBe(0);
+    expect(host.closed).toBe(true);
+    expect((await mind.listIngestRuns()).length).toBe(0);
+  } finally {
+    mind.close();
+    await client.close();
+  }
+}, 120_000);
+
+test("a fresh note accepts 500 Unicode characters and refuses 501 before consent or import", async () => {
+  const { client, mind } = await opened();
+  try {
+    const documents = await agreed(mind, [{ text: "观测", path: "day.md" }]);
+    const spy = spied(mind);
+    const limit = "𠀀".repeat(500);
+    const host = scriptedHost({ prepared: () => DESTINATION, answer: scriptedReply });
+    const refused = await driveRun({
+      mind: spy.mind, host, runId: "long_note",
+      plan: { kind: "fresh", documents, sourceNote: limit + "甲" },
+      approve: () => { throw new Error("an invalid note must not ask for consent"); },
+    });
+    expect(refused.kind).toBe("needs_consent");
+    expect(host.prepares).toBe(0);
+    expect(host.frames.length).toBe(0);
+    expect(host.closed).toBe(true);
+    expect(spy.imports.length).toBe(0);
+    expect((await mind.listIngestRuns()).length).toBe(0);
+
+    const accepted = scriptedHost({ prepared: () => DESTINATION, answer: scriptedReply });
+    const outcome = await driveRun({
+      mind: spy.mind, host: accepted, runId: "limit_note",
+      plan: { kind: "fresh", documents, sourceNote: limit },
+      approve: () => true,
+    });
+    expect(outcome.kind).toBe("finished");
+    expect(JSON.parse(accepted.frames[0].payload).source_note).toBe(limit);
+  } finally {
+    mind.close();
+    await client.close();
+  }
+}, 120_000);

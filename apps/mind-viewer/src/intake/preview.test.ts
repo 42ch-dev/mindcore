@@ -374,6 +374,76 @@ test("what the preview would refuse is skipped before its body is read or inflat
   ]);
 });
 
+test("folder and ZIP agree on second-byte colons and bare AppleDouble names", async () => {
+  const documents = ["a:记录.md", "1:会议.md", "C:notes.md", "北:说明.md"].map((path) => ({
+    path,
+    text: `# ${path}\n`,
+  }));
+  const refused = ["._note.md", "资料/._note.txt"].map((path) => ({
+    path,
+    data: new Uint8Array([0xff]),
+  }));
+  const folder = folderOf([...documents.map((item) => ({ path: item.path, data: bytes(item.text) })), ...refused]);
+  const archive = buildZip([
+    ...documents.map((item) => ({ name: item.path, data: bytes(item.text) })),
+    ...refused.map((item) => ({ name: item.path, data: item.data })),
+  ]);
+  const fromFolder = await previewFolder(folder.intake, contentIdentity);
+  const fromZip = await previewZip({ name: "colon.zip", bytes: archive }, contentIdentity);
+  const admitted = fromZip.documents.map((document) => document.path).sort();
+  expect(admitted).toEqual(["北:说明.md"]);
+  expect(fromZip.documents.map((document) => document.path)).toEqual(
+    fromFolder.documents.map((document) => document.path),
+  );
+  expect(fromZip.excluded.map((item) => [item.path, item.reason])).toEqual([
+    ["._note.md", "system"],
+    ["1:会议.md", "unsafe_path"],
+    ["C:notes.md", "unsafe_path"],
+    ["a:记录.md", "unsafe_path"],
+    ["资料/._note.txt", "system"],
+  ]);
+  expect(fromZip.excluded.map((item) => [item.path, item.reason])).toEqual(
+    fromFolder.excluded.map((item) => [item.path, item.reason]),
+  );
+  expect(folder.reads).not.toContain("._note.md");
+});
+
+test("a caller's ZIP policy narrows admission and keeps repeated refusals distinct", async () => {
+  const archive = buildZip([
+    { name: "保留.md", data: bytes("kept") },
+    { name: "跳过.md", data: bytes("skipped"), crc: 0x12345678 },
+    { name: "跳过.md", data: bytes("duplicate"), crc: 0x12345678 },
+    { name: "报告.pdf", data: bytes("not text") },
+  ]);
+  const selected: string[] = [];
+  const preview = await previewZip({ name: "select.zip", bytes: archive }, contentIdentity, {
+    select: (path) => {
+      selected.push(path);
+      return path === "保留.md";
+    },
+  });
+  expect(selected.sort()).toEqual(["保留.md", "跳过.md"]);
+  expect(preview.documents.map((document) => document.path)).toEqual(["保留.md"]);
+  expect(preview.excluded.map((item) => [item.path, item.reason])).toEqual([
+    ["报告.pdf", "not_text"],
+    ["跳过.md", "not_selected"],
+    ["跳过.md", "duplicate"],
+  ]);
+  expect(preview.excluded[1].sentence).toBe(REASONS.not_selected);
+});
+
+test("repeated preview-refused names keep the first reason and mark the duplicate", async () => {
+  const archive = buildZip([
+    { name: "报告.pdf", data: bytes("first") },
+    { name: "报告.pdf", data: bytes("second") },
+  ]);
+  const preview = await previewZip({ name: "duplicates.zip", bytes: archive }, contentIdentity);
+  expect(preview.excluded.map((item) => [item.path, item.reason])).toEqual([
+    ["报告.pdf", "not_text"],
+    ["报告.pdf", "duplicate"],
+  ]);
+});
+
 test("a non-BMP name takes the same place in both containers, and the byte budget follows it", async () => {
   const astral = "😀.md";
   const bmp = "\u{fffd}.md";
@@ -482,11 +552,13 @@ test("each container's own bounds keep their own reasons", async () => {
     maxMemberBytes: 2,
   });
   expect(byMember.excluded.map((item) => [item.path, item.reason])).toEqual([["c.md", "size"]]);
+  expect(byMember.truncated).toBe(false);
   const byTotal = await previewZip({ name: "x.zip", bytes: archive }, contentIdentity, {
     maxTotalBytes: 4,
   });
   expect(byTotal.documents.map((document) => document.path)).toEqual(["a.md", "b.md"]);
   expect(byTotal.excluded.map((item) => [item.path, item.reason])).toEqual([["c.md", "total"]]);
+  expect(byTotal.truncated).toBe(false);
   const byEntries = await previewZip({ name: "x.zip", bytes: archive }, contentIdentity, {
     maxEntries: 1,
   });
@@ -509,20 +581,30 @@ test("each container's own bounds keep their own reasons", async () => {
 });
 
 test("the document bound is the identity query's own, not the picker's", async () => {
-  const listed = Array.from({ length: MAX_DOCUMENTS + 1 }, (_, index) => ({
+  const listed = Array.from({ length: MAX_DOCUMENTS }, (_, index) => ({
     path: `d${String(index).padStart(4, "0")}.md`,
     data: bytes(`# ${index}\n`),
   }));
-  let asked = -1;
-  const preview = await previewFolder(folderOf(listed).intake, async ({ documents }) => {
-    asked = documents.length;
-    return documents.map((document) => ({
-      digest: document.bytes,
-      present: false,
-      analyzed: false,
-    }));
-  });
-  expect(asked).toBe(MAX_DOCUMENTS);
+  const requests: number[] = [];
+  const identify: Identify = (batch) => {
+    requests.push(batch.documents.length);
+    return contentIdentity(batch);
+  };
+  const exact = await previewFolder(
+    folderOf([...listed, listed[0], { path: "photo.jpg" }]).intake,
+    identify,
+  );
+  expect(exact.truncated).toBe(false);
+  expect(exact.documents.length).toBe(MAX_DOCUMENTS);
+  expect(exact.excluded.map(({ path, reason }) => [path, reason])).toEqual([
+    ["d0000.md", "duplicate"],
+    ["photo.jpg", "not_text"],
+  ]);
+
+  // The overflow path comes first in the listing but last in display order.
+  listed.unshift({ path: `d${MAX_DOCUMENTS}.md`, data: bytes(`# ${MAX_DOCUMENTS}\n`) });
+  const preview = await previewFolder(folderOf(listed).intake, identify);
+  expect(preview.truncated).toBe(true);
   expect(preview.documents.length).toBe(MAX_DOCUMENTS);
   expect(preview.excluded).toEqual([
     {
@@ -532,6 +614,17 @@ test("the document bound is the identity query's own, not the picker's", async (
       sentence: REASONS.entries,
     },
   ]);
+
+  const members = listed.map(({ path, data }) => ({ name: path, data }));
+  const options = { maxEntries: MAX_DOCUMENTS + 2 };
+  const overflow = await previewZip({ name: "over.zip", bytes: buildZip(members) }, identify, options);
+  expect(overflow.truncated).toBe(true);
+  expect(overflow.excluded).toEqual(preview.excluded);
+  members.shift();
+  const full = await previewZip({ name: "full.zip", bytes: buildZip(members) }, identify, options);
+  expect(full.truncated).toBe(false);
+  expect(full.excluded).toEqual([]);
+  expect(requests).toEqual([MAX_DOCUMENTS, MAX_DOCUMENTS, MAX_DOCUMENTS, MAX_DOCUMENTS]);
 });
 
 test("equal content is one document at its first path, and the rest are aliases", async () => {

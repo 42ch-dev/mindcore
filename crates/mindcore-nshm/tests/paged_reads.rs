@@ -17,8 +17,9 @@ use mindcore_nshm::{
 use mindcore_runtime::minds::{self, CreateMind, ProfileInput};
 use mindcore_runtime::{
     CallerId, KnowledgeEntry, MemoryGrantsGrantRequest, MemoryGrantsRevokeRequest,
-    MemoryRecordsCreateRequest, MemorySubjectsEnsureRequest, Mind, MindId, MindStore, SpokeResult,
-    TenantAuthorities, TenantDb, TenantRepos, activation, authority_database, journal_dir,
+    MemoryRecordsCreateRequest, MemoryRecordsDeleteRequest, MemorySubjectsEnsureRequest, Mind,
+    MindId, MindStore, SpokeResult, TenantAuthorities, TenantDb, TenantRepos, activation,
+    authority_database, journal_dir,
 };
 use nsh_core::JsonValue;
 use nsh_core::element::{Instance, JsError};
@@ -90,6 +91,16 @@ impl Runtime {
             tenant,
             repos,
         }
+    }
+
+    async fn create_mind(&self, id: &str) -> String {
+        let request = CreateMind {
+            mind_id: Some(MindId::new(id)),
+            display_name: None,
+            owner: CallerId::new(OWNER),
+        };
+        let mind = ok(minds::create(&self.store, &request).await);
+        mind.id.as_str().to_owned()
     }
 
     /// Releases every connection the phase opened, so the next client may claim the database.
@@ -206,41 +217,31 @@ fn evidence_row(entry_id: &str, facts: Option<JsonValue>) -> KnowledgeEntry {
             "schema_version": 1,
             "source_id": "docs/spec.d1",
             "span": {"start": 10, "end": 30},
-            "extensions": {"mindcore": {"quote_span": quote_span}},
+            "extensions": {
+                "archive": {"quote_span": {"as_of": "old", "facts": [fact("foreign", 1, 5)]}},
+                "mindcore": {"quote_span": quote_span},
+            },
         },
     }))
     .expect("a valid knowledge row")
 }
 
-/// One Memory record whose capture anchor carries the settlement's reference set when it has one.
 fn evidence_record(
     space: &str,
     key: &str,
     text: &str,
-    facts: Option<JsonValue>,
+    anchors: JsonValue,
 ) -> MemoryRecordsCreateRequest {
-    let mut request = json!({
+    serde_json::from_value(json!({
         "space_id": space,
         "subject_id": SUBJECT,
         "kind": "fact",
         "content": { "text": text },
         "scope": { "visibility": "shared" },
         "idempotency_key": key,
-    });
-    if let Some(facts) = facts {
-        request["anchors"] = json!([{
-            "schema_version": 1,
-            "source_id": "docs/spec.d1",
-            "span": {"start": 10, "end": 30},
-            "extensions": {"mindcore": {"quote_span": {
-                "byte_start": 10,
-                "byte_end": 30,
-                "as_of": "10 月 22 日",
-                "facts": facts,
-            }}},
-        }]);
-    }
-    serde_json::from_value(request).expect("a record creation request")
+        "anchors": anchors,
+    }))
+    .expect("a record creation request")
 }
 
 /// One current-view judgment record under the given settlement metadata and citations.
@@ -663,18 +664,7 @@ async fn settlement_evidence_is_projected_and_an_older_record_reads_null() {
     let dir = TempDir::new().expect("temporary root");
     let root = dir.path().join("root");
     let runtime = Runtime::open(&root).await;
-    let mind = ok(minds::create(
-        &runtime.store,
-        &CreateMind {
-            mind_id: Some(MindId::new(MIND)),
-            display_name: None,
-            owner: CallerId::new(OWNER),
-        },
-    )
-    .await)
-    .id
-    .as_str()
-    .to_owned();
+    let mind = runtime.create_mind(MIND).await;
     std::fs::create_dir_all(root.join("journal")).expect("the journal root the host owns");
     let owner = ok(Mind::open(
         &runtime.store,
@@ -684,6 +674,16 @@ async fn settlement_evidence_is_projected_and_an_older_record_reads_null() {
     .await)
     .with_journal_publisher(journal_dir(root.join("journal")));
     let facts = json!([fact("spec.d1", 10, 30), fact("spec.d1", 40, 60)]);
+    let mut no_summary = evidence_row("ke_no_summary", Some(facts.clone()));
+    no_summary.body.summary = None;
+    ok(owner
+        .knowledge_put(no_summary, None, "seed-no-summary")
+        .await);
+    let mut blank_summary = evidence_row("ke_blank_summary", Some(facts.clone()));
+    blank_summary.body.summary = Some("  ".to_owned());
+    ok(owner
+        .knowledge_put(blank_summary, None, "seed-blank-summary")
+        .await);
     ok(owner
         .knowledge_put(
             evidence_row("ke_evidence", Some(facts.clone())),
@@ -695,21 +695,63 @@ async fn settlement_evidence_is_projected_and_an_older_record_reads_null() {
         .knowledge_put(evidence_row("ke_older", None), None, "seed-older")
         .await);
     ok(owner.ensure_subject(&subject_ensure(&mind)).await);
+    let anchor = json!({
+        "schema_version": 1,
+        "source_id": "spec.d1",
+        "span": {"start": 70, "end": 90},
+        "extensions": {"mindcore": {"quote_span": {
+            "byte_start": 70,
+            "byte_end": 90,
+            "as_of": "10 月 22 日",
+            "facts": [fact("spec.d1", 70, 90), fact("spec.d1", 61, 66)],
+        }}},
+    });
     let created = ok(owner
         .create_record(&evidence_record(
             &mind,
             "r-evidence",
             "a settled item",
-            Some(json!([fact("spec.d1", 70, 90)])),
+            json!([anchor]),
         ))
         .await);
     let created = serde_json::to_value(&created).expect("the record answer prints");
     let memory_id = find_text(&created, "record_id").expect("the record id");
+    let legacy = json!({
+        "schema_version": 1,
+        "source_id": "legacy",
+        "span": {"start": 1, "end": 5},
+        "extensions": {},
+    });
     ok(owner
-        .create_record(&evidence_record(&mind, "r-older", "an older item", None))
+        .create_record(&evidence_record(
+            &mind,
+            "r-older",
+            "an older item",
+            json!([legacy, anchor]),
+        ))
         .await);
-    // One current-view judgment cites both items from its settlement metadata; an older belief
-    // cites one without that metadata and must never borrow its facts.
+    let mut deleted_anchor = anchor;
+    deleted_anchor["source_id"] = json!("spec.deleted");
+    deleted_anchor["extensions"]["mindcore"]["quote_span"]["facts"] =
+        json!([fact("spec.deleted", 70, 90)]);
+    let deleted = ok(owner
+        .create_record(&evidence_record(
+            &mind,
+            "r-deleted",
+            "a deleted item",
+            json!([deleted_anchor]),
+        ))
+        .await);
+    let deleted_id = find_text(&json!(deleted), "record_id").expect("the record id");
+    let delete: MemoryRecordsDeleteRequest = serde_json::from_value(json!({
+        "space_id": mind,
+        "record_id": deleted_id,
+        "expected_revision": 1,
+        "idempotency_key": "delete-evidence",
+    }))
+    .expect("a record deletion request");
+    ok(owner.delete_record(&delete).await);
+    // The deleted citation remains on the judgment but must contribute no facts.
     let carrier = ok(owner.knowledge_get(owner.carrier_entry_id(), None).await);
     let revision = carrier.revision.expect("the carrier holds a revision");
     let carrier_id = carrier.entry_id.clone();
@@ -722,8 +764,13 @@ async fn settlement_evidence_is_projected_and_an_older_record_reads_null() {
                 "prop_gate",
                 json!([
                     {"kind": "knowledge_entry", "namespace": "mindcore", "id": "ke_evidence"},
+                    {"kind": "knowledge_entry", "namespace": "mindcore", "id": "ke_no_summary"},
+                    {"kind": "knowledge_entry", "namespace": "mindcore", "id": "ke_blank_summary"},
                     {"kind": "memory_record", "namespace": "mindcore", "id": memory_id},
+                    {"kind": "memory_record", "namespace": "mindcore", "id": deleted_id},
                     {"kind": "knowledge_entry", "namespace": "mindcore", "id": "ke_evidence"},
+                    {"kind": "knowledge_entry", "namespace": "mindcore", "id": "ke_missing"},
+                    {"kind": "memory_record", "namespace": "mindcore", "id": "rec_missing"},
                 ]),
                 json!({
                     "run_id": "run-evidence",
@@ -774,8 +821,8 @@ async fn settlement_evidence_is_projected_and_an_older_record_reads_null() {
     assert_eq!((evidence[0].byte_start, evidence[0].byte_end), (10, 30));
     assert_eq!(evidence[1].byte_start, 40);
     assert_eq!(evidence[0].digest, "a".repeat(64));
-    let page = page(&handle, 10, None).await.expect("the page reads");
-    let paged = page
+    let first_page = page(&handle, 10, None).await.expect("the page reads");
+    let paged = first_page
         .entries
         .iter()
         .find(|entry| entry.entry_id == "ke_evidence")
@@ -785,6 +832,37 @@ async fn settlement_evidence_is_projected_and_an_older_record_reads_null() {
         Some(2),
         "the page carries the same projection"
     );
+    for id in ["ke_no_summary", "ke_blank_summary"] {
+        let entry = MindHandle::knowledge_get(handle.clone(), id.to_owned(), None)
+            .await
+            .expect("the summary-less settled row reads");
+        let evidence = entry
+            .evidence
+            .expect("the anchor alone carries the evidence");
+        assert_eq!(evidence.len(), 2, "{id}");
+        assert_eq!((evidence[0].byte_start, evidence[0].byte_end), (10, 30));
+        assert_eq!(evidence[1].byte_start, 40);
+        let summary = entry
+            .body
+            .get("summary")
+            .and_then(JsonValue::as_str)
+            .map(str::trim);
+        assert_eq!(
+            summary,
+            if id == "ke_no_summary" {
+                None
+            } else {
+                Some("")
+            }
+        );
+        let summary_page = page(&handle, 10, None).await.expect("the page reads");
+        let paged = summary_page
+            .entries
+            .iter()
+            .find(|entry| entry.entry_id == id)
+            .expect("the summary-less settled row is on the page");
+        assert_eq!(paged.evidence.as_ref().map(Vec::len), Some(2), "{id}");
+    }
 
     // An entry settled before the reference-set contract answers null, not an empty set.
     let older = MindHandle::knowledge_get(handle.clone(), "ke_older".to_owned(), None)
@@ -807,14 +885,14 @@ async fn settlement_evidence_is_projected_and_an_older_record_reads_null() {
         .as_array()
         .expect("the judgment carries its supporting facts");
     assert_eq!(
-        evidence.len(),
-        3,
-        "two knowledge facts and one memory fact, deduplicated"
-    );
-    assert!(evidence.iter().all(|fact| fact["documentId"] == "spec.d1"));
-    assert!(
-        evidence.iter().all(|fact| fact["byteStart"] != json!(900)),
-        "the date span is never served as evidence"
+        evidence,
+        &[
+            fact("spec.d1", 10, 30),
+            fact("spec.d1", 40, 60),
+            fact("spec.d1", 70, 90),
+            fact("spec.d1", 61, 66),
+        ],
+        "keep first citation order and every fact in settlement order"
     );
     assert_eq!(
         current["extensions"]["mindcore"]["as_of_span"]["byte_start"],
@@ -823,8 +901,8 @@ async fn settlement_evidence_is_projected_and_an_older_record_reads_null() {
     );
     assert_eq!(
         current["basis"]["evidence"].as_array().map(Vec::len),
-        Some(3),
-        "the citations themselves stay visible"
+        Some(8),
+        "the citations themselves stay visible, present or not"
     );
     let older = cognition
         .records
@@ -836,14 +914,14 @@ async fn settlement_evidence_is_projected_and_an_older_record_reads_null() {
         "a record without settlement metadata answers null and borrows nothing"
     );
 
-    // A Memory record carries the references its capture anchor kept, and an older one null.
+    // An authorized audit list retains provenance but must not revive deleted evidence.
     let records = MindHandle::records_list(
         handle.clone(),
         RecordsListInput {
             subject_id: Some(SUBJECT.to_owned()),
             profile_subject: None,
             scope: None,
-            include_tombstoned: None,
+            include_tombstoned: Some(true),
             limit: None,
             cursor: None,
         },
@@ -857,11 +935,24 @@ async fn settlement_evidence_is_projected_and_an_older_record_reads_null() {
             record.content.get("text").and_then(JsonValue::as_str) == Some("a settled item")
         })
         .expect("the settled record is listed");
-    assert_eq!(
-        with_facts.evidence.as_ref().map(|refs| refs.len()),
-        Some(1),
-        "the capture anchor's one fact crosses"
-    );
+    let refs = with_facts
+        .evidence
+        .as_ref()
+        .expect("the complete capture set");
+    assert_eq!(refs.len(), 2);
+    assert_eq!((refs[0].byte_start, refs[1].byte_start), (70, 61));
+    let deleted = records
+        .records
+        .iter()
+        .find(|record| record.record_id == deleted_id)
+        .expect("the owner sees the tombstone");
+    assert!(deleted.tombstone.is_some());
+    assert!(deleted.evidence.is_none());
+    let audit = &deleted.provenance["anchors"][0];
+    assert_eq!(audit["source_id"], deleted_anchor["source_id"]);
+    assert_eq!(audit["extensions"], deleted_anchor["extensions"]);
+    assert_eq!(audit["span"]["start"].as_f64(), Some(70.0));
+    assert_eq!(audit["span"]["end"].as_f64(), Some(90.0));
     let older_record = records
         .records
         .iter()
@@ -871,7 +962,7 @@ async fn settlement_evidence_is_projected_and_an_older_record_reads_null() {
         .expect("the older record is listed");
     assert!(
         older_record.evidence.is_none(),
-        "a record with no stored reference set answers null"
+        "a later anchor cannot substitute for the legacy first anchor"
     );
 
     close_session(handle, client).await;
@@ -882,30 +973,8 @@ async fn the_profile_subject_selector_reads_the_saved_definition_subject() {
     let dir = TempDir::new().expect("temporary root");
     let root = dir.path().join("root");
     let runtime = Runtime::open(&root).await;
-    let mind = ok(minds::create(
-        &runtime.store,
-        &CreateMind {
-            mind_id: Some(MindId::new(MIND)),
-            display_name: None,
-            owner: CallerId::new(OWNER),
-        },
-    )
-    .await)
-    .id
-    .as_str()
-    .to_owned();
-    let other = ok(minds::create(
-        &runtime.store,
-        &CreateMind {
-            mind_id: Some(MindId::new(OTHER)),
-            display_name: None,
-            owner: CallerId::new(OWNER),
-        },
-    )
-    .await)
-    .id
-    .as_str()
-    .to_owned();
+    let mind = runtime.create_mind(MIND).await;
+    let other = runtime.create_mind(OTHER).await;
     std::fs::create_dir_all(root.join("journal")).expect("the journal root the host owns");
     let owner = ok(Mind::open(
         &runtime.store,
@@ -1114,18 +1183,7 @@ async fn every_authorized_append_is_retained_and_the_current_selection_is_separa
     let dir = TempDir::new().expect("temporary root");
     let root = dir.path().join("root");
     let runtime = Runtime::open(&root).await;
-    let mind = ok(minds::create(
-        &runtime.store,
-        &CreateMind {
-            mind_id: Some(MindId::new(MIND)),
-            display_name: None,
-            owner: CallerId::new(OWNER),
-        },
-    )
-    .await)
-    .id
-    .as_str()
-    .to_owned();
+    let mind = runtime.create_mind(MIND).await;
     let owner = ok(Mind::open(
         &runtime.store,
         &CallerId::new(OWNER),

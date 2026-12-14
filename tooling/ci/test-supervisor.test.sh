@@ -368,8 +368,6 @@ while read -r pid; do
   grep -qx "$pid" "$GDB_LOG" || seven_missing=$(( seven_missing + 1 ))
 done <"$seven_dir/relevant.pids"
 check "backtraces: all seven cargo/test pids were attempted" test "$seven_missing" -eq 0
-check "backtraces: seven-relevant fixture recorded seven attempts" \
-  test "$(wc -l <"$GDB_LOG")" -ge 7
 
 # --- a missing diagnostic tool is visible, the timeout still fails ---------
 # Restricted PATH with the utilities the supervisor needs and no debugger.

@@ -3348,6 +3348,7 @@ dependencies = [
 name = "mindcore-nshm"
 version = "0.2.0-alpha.1"
 dependencies = [
+ "mindcore-base",
  "mindcore-runtime",
  "nsh-core",
  "serde_json",

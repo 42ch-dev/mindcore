@@ -3017,6 +3017,69 @@ async fn cognition_read_reads_only_the_collection_of_the_admitted_mind() {
     );
 }
 
+/// One citation set costs one authority read per family: the batched reads resolve every named
+/// artifact — present, absent or concealed — over a single transaction each, whatever the count,
+/// and answer the same bodies the per-id reads do.
+#[tokio::test]
+async fn batched_citation_reads_share_one_admission_per_family() {
+    let (dir, store) = fixture().await;
+    let owner = CallerId::new(OWNER);
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    let space = created.id.as_str();
+    let handle = ok(Mind::open(&store, &owner, &created.id).await)
+        .with_journal_publisher(journal_dir(dir.path()));
+    ok(handle
+        .knowledge_put(entry("ke_one", "fact one"), None, "kp-many-1")
+        .await);
+    ok(handle
+        .knowledge_put(entry("ke_two", "fact two"), None, "kp-many-2")
+        .await);
+    ok(handle.ensure_subject(&subjects_ensure(space)).await);
+    let record = value_of(&ok(handle
+        .create_record(&record_create(space, "rec-many", "a cited memory"))
+        .await));
+    let record_id = record["result"]["record_id"]
+        .as_str()
+        .expect("a record id")
+        .to_owned();
+
+    let before = store.connection().transactions();
+    let entries = ok(handle
+        .knowledge_get_many(&["ke_one", "ke_missing", "ke_two"])
+        .await);
+    let records = ok(handle
+        .get_records(&[record_id.clone(), "rec_missing".to_owned()])
+        .await);
+    assert_eq!(
+        store.connection().transactions() - before,
+        2,
+        "one transaction per family, not one per cited item"
+    );
+
+    assert_eq!(
+        entries
+            .iter()
+            .map(|entry| entry.as_ref().map(|entry| entry.entry_id.as_str()))
+            .collect::<Vec<_>>(),
+        vec![Some("ke_one"), None, Some("ke_two")],
+        "the answers stay aligned with the ids, and an absent id is the single read's absence"
+    );
+    assert!(records[0].is_some(), "the cited record reads");
+    assert!(records[1].is_none(), "an absent record answers no body");
+    let body = value_of(records[0].as_ref().expect("the record body"));
+    assert_eq!(body["record"]["content"]["text"], "a cited memory");
+
+    // The empty set opens no transaction at all.
+    let before = store.connection().transactions();
+    assert!(ok(handle.knowledge_get_many(&[]).await).is_empty());
+    assert!(ok(handle.get_records(&[]).await).is_empty());
+    assert_eq!(
+        store.connection().transactions(),
+        before,
+        "an empty citation set reads nothing"
+    );
+}
+
 /// The publisher's confinement is filesystem resolution: a target whose parent resolves
 /// through a symlink inside the root to a destination outside it is refused, and the external
 /// destination is never written.

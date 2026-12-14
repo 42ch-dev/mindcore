@@ -6,25 +6,17 @@
 // succeeding; a destination that can no longer be verified sends nothing.
 import type { RoleReply, RoleRequest } from "mindcore";
 
-import type { RoleFrameRequest } from "../reasoning/frame";
-import { DestinationChanged, HostRefusal, type PreparedDestination } from "../reasoning/prelude";
-import type { HostTurn } from "../reasoning/process";
+import { DestinationChanged, HostRefusal } from "../reasoning/prelude";
+import type { HostTurn, OmpHost } from "../reasoning/process";
 import { schemaSatisfied } from "./schema";
 
 /** What one turn needs of the host; the real omp adapter satisfies it. */
-export interface TurnHost {
-  /** Clears context and verifies the destination before a prompt. */
-  prepare(): Promise<PreparedDestination>;
-  /** Sends one exact frame and answers the completed turn. */
-  prompt(request: RoleFrameRequest, callId?: string): Promise<HostTurn>;
-  /** Releases the process, whatever happened. */
-  close(): void;
-}
+export type TurnHost = Pick<OmpHost, "prepare" | "prompt" | "close">;
 
 /** What one role call answered. */
 export type TurnResult =
   /** The library's reply: an output the schema admits, or a failure it retries. */
-  | { kind: "reply"; reply: RoleReply }
+  | { kind: "reply"; reply: RoleReply; written?: boolean; timedOut?: boolean }
   /** The final preflight verified a different destination before writing. */
   | { kind: "destination_changed" }
   /** No replacement could be verified. */
@@ -66,6 +58,7 @@ export async function answerRequest(
   deadlineMs = DEFAULT_DEADLINE_MS,
 ): Promise<TurnResult> {
   let turn: HostTurn;
+  let written = false;
   try {
     turn = await withinDeadline(
       host.prompt(
@@ -75,6 +68,7 @@ export async function answerRequest(
           payload: request.payload,
         },
         request.callId,
+        () => { written = true; },
       ),
       deadlineMs,
     );
@@ -86,19 +80,20 @@ export async function answerRequest(
       return { kind: "unknown_destination" };
     }
     // Process errors may contain credentials or excerpts from the prompt.
-    const detail = error instanceof Deadline ? "the role call timed out" : "the role call failed";
-    return { kind: "reply", reply: roleFailure(detail) };
+    const timedOut = error instanceof Deadline;
+    const detail = timedOut ? "the role call timed out" : "the role call failed";
+    return { kind: "reply", reply: roleFailure(detail), written, timedOut };
   }
 
   let value: unknown;
   try {
     value = JSON.parse(turn.text);
   } catch {
-    return { kind: "reply", reply: roleFailure("the reply is not one JSON document") };
+    return { kind: "reply", reply: roleFailure("the reply is not one JSON document"), written: true };
   }
   const problem = schemaSatisfied(value, request.outputSchema);
   if (problem !== null) {
-    return { kind: "reply", reply: roleFailure("the reply does not match the schema") };
+    return { kind: "reply", reply: roleFailure("the reply does not match the schema"), written: true };
   }
   return { kind: "reply", reply: { kind: "output", value, detail: null } };
 }

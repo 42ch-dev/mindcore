@@ -49,10 +49,12 @@ impl Limits {
     ) -> Result<Self, Failure> {
         Ok(Self {
             max_depth: bounded("maxDepth", max_depth, u64::from(MAX_DEPTH), 16)? as u32,
-            max_entries: usize::try_from(bounded("maxEntries", max_entries, MAX_ENTRIES, 2_000)?)
-                .map_err(|_| {
-                Failure::invalid("`maxEntries` is past what this platform holds")
-            })?,
+            max_entries: {
+                let entries = bounded("maxEntries", max_entries, MAX_ENTRIES, 2_000)?;
+                usize::try_from(entries).map_err(|_| {
+                    Failure::invalid("`maxEntries` is past what this platform holds")
+                })?
+            },
             max_file_bytes: bounded(
                 "maxFileBytes",
                 max_file_bytes,
@@ -1091,7 +1093,10 @@ mod tests {
             source.read("note-b.txt").expect("the second note reads"),
             b"plain text"
         );
-        assert_eq!(source.read("tail.txt").unwrap_err().code, "BUDGET_EXHAUSTED");
+        assert_eq!(
+            source.read("tail.txt").unwrap_err().code,
+            "BUDGET_EXHAUSTED"
+        );
 
         // The module charges actual reads, even if the caller chooses a photo.
         source.list(&keep_going()).expect("a fresh listing");

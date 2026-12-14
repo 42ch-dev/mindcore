@@ -14,7 +14,7 @@ import { inflateRawSync } from "zlib";
 
 import { comparePaths } from "./normalize";
 
-/** The module's own ceilings: a caller's bound may only be lower. */
+/** The defaults: a caller may lower any bound, or raise it up to the per-option ceilings below. */
 export const ZIP_LIMITS = {
   /** The largest archive read, in bytes. */
   archiveBytes: 64 * 1024 * 1024,
@@ -337,11 +337,14 @@ export function readZip(bytes: Uint8Array, options?: ZipIntakeOptions): ZipListi
     const isDirectory = path !== null && (path.endsWith("/") || kind === 0o040000);
     let clean = path === null ? lossy(nameBytes) : path.replace(/\/$/, "");
     let refusal: ZipExclusionReason | null = null;
-    if (path === null) {
-      refusal = "name_not_utf8";
-    } else if (path.startsWith("/") || path.startsWith("\\") || /^[A-Za-z]:/.test(path)) {
+    if (
+      path !== null &&
+      (path.startsWith("/") ||
+        path.startsWith("\\") ||
+        (path.charCodeAt(0) < 0x80 && path.charCodeAt(1) === 0x3a))
+    ) {
       refusal = "absolute_path";
-    } else {
+    } else if (path !== null) {
       const segments = clean.split("/");
       const badSegment = segments.find(
         (segment) => segment === "" || segment === "." || segment === ".." || segment.includes("\\") || segment.includes("\0"),
@@ -353,7 +356,7 @@ export function readZip(bytes: Uint8Array, options?: ZipIntakeOptions): ZipListi
         clean = segments.slice(0, limits.maxDepth).join("/");
         if (cutoffs.has(clean)) continue;
         cutoffs.add(clean);
-        size = 0;
+        if (isDirectory) size = 0;
         refusal = "depth";
       }
     }
@@ -367,10 +370,8 @@ export function readZip(bytes: Uint8Array, options?: ZipIntakeOptions): ZipListi
       answered.push({ kind: "excluded", path: clean, size, bytes: null, reason: refusal });
       continue;
     }
-    // The caller's policy runs before anything is claimed or inflated, so a
-    // body it refuses is listed and never read.
-    if (select !== null && !select(clean)) {
-      answered.push({ kind: "excluded", path: clean, size, bytes: null, reason: "not_selected" });
+    if (path === null) {
+      answered.push({ kind: "excluded", path: clean, size, bytes: null, reason: "name_not_utf8" });
       continue;
     }
     const foldedPath = clean.normalize("NFC").toLowerCase();
@@ -382,7 +383,15 @@ export function readZip(bytes: Uint8Array, options?: ZipIntakeOptions): ZipListi
       answered.push({ kind: "excluded", path: clean, size, bytes: null, reason: "ambiguous" });
       continue;
     }
+    // An exact duplicate is answered before the policy, so each distinct path reaches select once.
     seen.add(clean);
+    // The caller's policy runs before anything is inflated, so a body it refuses is never read.
+    if (select !== null && !select(clean)) {
+      answered.push({ kind: "excluded", path: clean, size, bytes: null, reason: "not_selected" });
+      continue;
+    }
+    // Only a `select` refusal skips folded reservation; the container refusals
+    // below still keep foldedPath reserved for a later variant.
     folded.add(foldedPath);
     if (kind === 0o120000) {
       answered.push({ kind: "excluded", path: clean, size, bytes: null, reason: "link" });

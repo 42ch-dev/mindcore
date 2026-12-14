@@ -31,8 +31,7 @@ test("the decoded text re-encodes to the admitted bytes, byte order mark and all
 test("the path order is the code points', which is the bytes' and not JavaScript's", () => {
   const astral = "😀.md";
   const bmp = "\u{fffd}.md";
-  // JavaScript's `<` compares UTF-16 code units, so it puts the astral name first.
-  expect(astral < bmp).toBe(true);
+  // JavaScript's `<` would compare UTF-16 units; the path order compares code points.
   expect(comparePaths(astral, bmp)).toBe(1);
   expect(comparePaths(bmp, astral)).toBe(-1);
   expect(comparePaths("a.md", "a.md")).toBe(0);
@@ -52,7 +51,15 @@ test("a name is refused before anything is read, by extension and by kind", () =
   for (const path of ["报告.pdf", "照片.JPG", "录音.m4a", "归档.zip", "没有后缀"]) {
     expect(nameExclusion(path)).toBe("not_text");
   }
-  for (const path of [".DS_Store", "资料/Thumbs.db", "desktop.ini", "__MACOSX/._a.md"]) {
+  for (const path of [
+    ".DS_Store",
+    "资料/Thumbs.db",
+    "desktop.ini",
+    "._a.md",
+    "资料/._note.txt",
+    "._10-21 观测记录.md",
+    "__MACOSX/._a.md",
+  ]) {
     expect(nameExclusion(path)).toBe("system");
   }
   for (const path of ["~$会议.md", "草稿.md~", "写入.tmp", "交换.swp", "旧版.bak"]) {
@@ -81,6 +88,13 @@ test("a path the identity query would refuse never reaches it", () => {
     expect(pathExclusion(path)).toBe(null);
     expect(pathRefusal(path)).toBe(null);
   }
+  // The drive rule reads the second byte, not the second UTF-16 unit: a multi-byte
+  // first character puts a continuation byte there, so its colon stays a plain name.
+  for (const path of ["北:说明.md", "é:说明.md", "😀:说明.md", "北:/说明.md"]) {
+    expect(pathExclusion(path)).toBe(null);
+  }
+  expect(pathExclusion("C:notes.md")).toBe("unsafe_path");
+  expect(pathExclusion("c:/notes.md")).toBe("unsafe_path");
   expect(pathRefusal("照片.pdf")).toBe("not_text");
   expect(pathRefusal("../照片.pdf")).toBe("unsafe_path");
 });

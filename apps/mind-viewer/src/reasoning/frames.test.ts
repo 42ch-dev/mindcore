@@ -66,3 +66,29 @@ test("refuses a wrong byte length and a malformed line", () => {
   expect(() => assembler.pushLine(chunk("short", 0, 1, 99, "x"))).toThrow();
   expect(() => assembler.pushLine("not-json")).toThrow();
 });
+
+test("releases pending bytes when a frame completes", () => {
+  const assembler = new FrameAssembler({ maxReassembledBytes: 2 });
+  expect(assembler.pushLine(chunk("a", 0, 2, 2, "{"))).toEqual([]);
+  expect(assembler.pushLine(chunk("a", 1, 2, 2, "}"))).toEqual([{}]);
+  expect(assembler.pushLine(chunk("b", 0, 1, 2, "{}"))).toEqual([{}]);
+});
+
+test("refuses interleaved frames past the aggregate byte limit", () => {
+  const assembler = new FrameAssembler({ maxReassembledBytes: 2 });
+  expect(assembler.pushLine(chunk("a", 0, 2, 2, "{"))).toEqual([]);
+  expect(assembler.pushLine(chunk("b", 0, 2, 2, "{"))).toEqual([]);
+  expect(() => assembler.pushLine(chunk("a", 1, 2, 2, "}"))).toThrow(
+    "exceeds the byte limit",
+  );
+  expect(assembler.pushLine(chunk("b", 1, 2, 2, "}"))).toEqual([{}]);
+});
+
+test("releases a frame's pending bytes after a per-frame overflow", () => {
+  const assembler = new FrameAssembler({ maxReassembledBytes: 3 });
+  expect(assembler.pushLine(chunk("a", 0, 2, 2, "ab"))).toEqual([]);
+  expect(() => assembler.pushLine(chunk("a", 1, 2, 2, "cd"))).toThrow(
+    "exceeds the byte limit",
+  );
+  expect(assembler.pushLine(chunk("b", 0, 1, 2, "{}"))).toEqual([{}]);
+});

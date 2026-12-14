@@ -120,7 +120,10 @@ export function schemaSatisfied(value: unknown, schema: unknown): string | null 
 
   const minimum = rule.minimum;
   if (minimum !== undefined) {
-    if (typeof minimum !== "number" || typeof value !== "number" || value < minimum) {
+    if (typeof minimum !== "number") {
+      return "the reply schema's bound is unreadable";
+    }
+    if (typeof value === "number" && value < minimum) {
       return "the reply is below the schema's minimum";
     }
   }
@@ -159,19 +162,19 @@ export function schemaSatisfied(value: unknown, schema: unknown): string | null 
 
   const members = object(value);
   const properties = rule.properties;
-  if (members !== null && properties !== undefined) {
-    const declared = object(properties);
+  if (members !== null && (properties !== undefined || rule.additionalProperties !== undefined)) {
+    const declared = properties === undefined ? {} : object(properties);
     if (declared === null) {
       return "the reply schema's properties are unreadable";
     }
     for (const [key, member] of Object.entries(members)) {
-      const property = declared[key];
+      const property = Object.hasOwn(declared, key) ? declared[key] : undefined;
       if (property === undefined) {
         const extra = rule.additionalProperties;
-        if (extra === false || extra === undefined) {
+        if (extra === false) {
           return "the reply carries a member the schema does not declare";
         }
-        if (extra !== true) {
+        if (extra !== true && extra !== undefined) {
           const problem = schemaSatisfied(member, extra);
           if (problem !== null) {
             return problem;
@@ -185,7 +188,7 @@ export function schemaSatisfied(value: unknown, schema: unknown): string | null 
       }
     }
     for (const [key, property] of Object.entries(declared)) {
-      if (!(key in members)) {
+      if (!Object.hasOwn(members, key)) {
         const required = rule.required;
         if (Array.isArray(required) && required.includes(key)) {
           return "the reply is missing a member the schema requires";
@@ -208,7 +211,7 @@ export function schemaSatisfied(value: unknown, schema: unknown): string | null 
       return "the reply is not an object";
     }
     for (const key of required) {
-      if (!(key in members)) {
+      if (!Object.hasOwn(members, key)) {
         return "the reply is missing a member the schema requires";
       }
     }

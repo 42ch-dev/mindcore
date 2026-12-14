@@ -327,9 +327,18 @@ test("a depth cutoff represents the whole subtree before reads, limits and ident
   expect(preview.truncated).toBe(false);
   expect(preview.documents.map(({ path, aliases }) => [path, aliases])).toEqual([[allowed, ["z.md"]]]);
   expect(preview.excluded.map(({ path, reason, bytes }) => [path, reason, bytes])).toEqual([
-    [cutoff, "depth", 0],
+    [cutoff, "depth", 2],
     ["z.md", "alias", 2],
   ]);
+});
+
+test("a real member past the depth bound keeps its declared size", () => {
+  const listing = readZip(buildZip([
+    { name: "a/b/deep.md", data: bytes("x"), declaredSize: 9 * 1024 * 1024, localOffset: 999_999 },
+  ]), { maxDepth: 2 });
+  expect(entryOf(listing, "a/b").reason).toBe("depth");
+  expect(entryOf(listing, "a/b").size).toBe(9 * 1024 * 1024);
+  expect(entryOf(listing, "a/b").bytes).toBe(null);
 });
 
 test("a custom depth applies to implicit and empty directories, not root files", () => {
@@ -343,6 +352,18 @@ test("a custom depth applies to implicit and empty directories, not root files",
     ["one", "depth"], ["root.md", null], ["two", "depth"],
   ]);
   expectZipError(() => readZip(archive, { maxDepth: 33 }), "invalid_input");
+});
+
+test("a corrupt member spends its attempted bytes exactly once", () => {
+  const listing = readZip(
+    buildZip([
+      { name: "b.md", data: bytes("good") },
+      { name: "a.md", data: bytes("bad!"), crc: 0 },
+    ]),
+    { maxTotalBytes: 4 },
+  );
+  expect(reasonOf(listing, "a.md")).toBe("corrupt");
+  expect(reasonOf(listing, "b.md")).toBe("total");
 });
 
 test("the entry bound answers one marker and says it is truncated", () => {
@@ -378,6 +399,21 @@ test("a size or CRC mismatch is corrupt, and a CRC passes only when exact", () =
   );
   expect(reasonOf(listing, "short.md")).toBe("corrupt");
   expect(reasonOf(listing, "crc.md")).toBe("corrupt");
+});
+
+test("an exclusion before inflate does not spend the total budget", () => {
+  const listing = readZip(
+    buildZip([
+      { name: "a.md", data: bytes("bad!"), crc: 0 },
+      { name: "b.md", data: bytes("good") },
+      { name: "c.md", data: bytes("packed"), method: 12 as 0 },
+    ]),
+    { maxTotalBytes: 8 },
+  );
+  expect(reasonOf(listing, "a.md")).toBe("corrupt");
+  expect(entryOf(listing, "b.md").kind).toBe("file");
+  expect(sameBytes(entryOf(listing, "b.md").bytes, bytes("good"))).toBe(true);
+  expect(reasonOf(listing, "c.md")).toBe("unsupported_compression");
 });
 
 test("a member whose local header is not where it says is corrupt", () => {
@@ -455,6 +491,73 @@ test("absolute, escaping and malformed names are refused", () => {
   expect(listing.entries.some((entry) => entry.path === "b\u{fffd}.md")).toBe(true);
 });
 
+test("a non-UTF-8 name cannot claim a valid path", () => {
+  for (const validFirst of [false, true]) {
+    const invalid = { name: new Uint8Array([0xff, 0x2e, 0x6d, 0x64]), data: bytes("invalid") };
+    const valid = { name: "\u{fffd}.md", data: bytes("valid") };
+    const listing = readZip(buildZip(validFirst ? [valid, invalid] : [invalid, valid]));
+    const collisions = listing.entries.filter((entry) => entry.path === "\u{fffd}.md");
+    expect(collisions.length).toBe(2);
+    expect(collisions.filter((entry) => entry.kind === "file").length).toBe(1);
+    expect(collisions.filter((entry) => entry.kind === "excluded").length).toBe(1);
+    const kept = collisions.find((entry) => entry.kind === "file");
+    expect(sameBytes(kept?.bytes ?? null, bytes("valid"))).toBe(true);
+    // A lossy name is named not UTF-8 either way; it never claims the valid path.
+    expect(collisions.filter((entry) => entry.reason === "duplicate").length).toBe(0);
+    expect(collisions.filter((entry) => entry.reason === "name_not_utf8").length).toBe(1);
+  }
+});
+
+test("two distinct non-UTF-8 names are both named not UTF-8, not duplicates", () => {
+  const listing = readZip(
+    buildZip([
+      { name: new Uint8Array([0xff, 0x2e, 0x6d, 0x64]), data: bytes("one") },
+      { name: new Uint8Array([0xfe, 0x2e, 0x6d, 0x64]), data: bytes("two") },
+    ]),
+  );
+  expect(listing.entries.map((entry) => entry.reason)).toEqual(["name_not_utf8", "name_not_utf8"]);
+});
+
+test("a caller's path policy narrows admission after duplicate identity", () => {
+  const selected: string[] = [];
+  const listing = readZip(
+    buildZip([
+      { name: "kept.md", data: bytes("kept") },
+      { name: "skip.md", data: bytes("first"), crc: 0 },
+      { name: "skip.md", data: bytes("second"), crc: 0 },
+    ]),
+    {
+      select: (path) => {
+        selected.push(path);
+        return path === "kept.md";
+      },
+    },
+  );
+  expect(selected).toEqual(["kept.md", "skip.md"]);
+  expect(entryOf(listing, "kept.md").kind).toBe("file");
+  expect(sameBytes(entryOf(listing, "kept.md").bytes, bytes("kept"))).toBe(true);
+  expect(listing.entries.filter((entry) => entry.path === "skip.md").map((entry) => entry.reason)).toEqual([
+    "not_selected",
+    "duplicate",
+  ]);
+});
+
+test("a refused variant does not reserve the folded identity a later accepted variant needs", () => {
+  for (const refusedFirst of [true, false]) {
+    const refused = { name: "Case.md", data: bytes("upper") };
+    const accepted = { name: "case.md", data: bytes("lower") };
+    const listing = readZip(
+      buildZip(refusedFirst ? [refused, accepted] : [accepted, refused]),
+      { select: (path) => path === "case.md" },
+    );
+    expect(entryOf(listing, "case.md").kind).toBe("file");
+    expect(sameBytes(entryOf(listing, "case.md").bytes, bytes("lower"))).toBe(true);
+    // Refused first: the variant is merely not selected and the accepted one keeps its body.
+    // Accepted first: the reservation stands and the later variant is ambiguous.
+    expect(reasonOf(listing, "Case.md")).toBe(refusedFirst ? "not_selected" : "ambiguous");
+  }
+});
+
 test("duplicate and ambiguous paths keep the first and name the second", () => {
   const listing = readZip(
     buildZip([
@@ -519,6 +622,18 @@ test("the archive bound and the option bounds are enforced up front", () => {
   expectZipError(() => readZip(archive, { maxArchiveBytes: archive.length - 1 }), "archive_too_large");
   for (const bad of [0, -1, 1.5, Number.NaN, ZIP_LIMITS.entries + 20_000]) {
     expectZipError(() => readZip(archive, { maxEntries: bad }), "invalid_input");
+  }
+});
+
+test("a refused ZIP variant reserves no folded identity", () => {
+  for (const names of [["Case.md", "case.md"], ["case.md", "Case.md"]]) {
+    const listing = readZip(
+      buildZip(names.map((name) => ({ name, data: bytes("ok") }))),
+      { select: (path) => path === "case.md" },
+    );
+    expect(reasonOf(listing, "case.md")).toBe(null);
+    expect(entryOf(listing, "case.md").kind).toBe("file");
+    expect(reasonOf(listing, "Case.md")).toBe(names[0] === "Case.md" ? "not_selected" : "ambiguous");
   }
 });
 

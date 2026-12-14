@@ -3,6 +3,7 @@
 
 import json
 import os
+import re
 import runpy
 import shutil
 import subprocess
@@ -55,6 +56,22 @@ def batch(folder, exclusions):
     return {"name": folder.name, "entries": entries, "zip": list(archive.read_bytes())}
 
 
+def passed_tests(output, tests):
+    plain = re.sub(r"\x1b\[[0-9;]*m", "", output)
+    totals = re.findall(r"(?m)^.*?\b\d+ tests: (\d+) passed, \d+ failed", plain)
+    count = sum(map(int, totals))
+    if count < tests:
+        raise SystemExit(f"expected at least {tests} passing preview tests, got {count}")
+
+
+def cargo_passed(output, tests):
+    plain = re.sub(r"\x1b\[[0-9;]*m", "", output)
+    totals = re.findall(r"(?m)^test result: .*?\b(\d+) passed; \d+ failed", plain)
+    count = sum(map(int, totals))
+    if count < tests:
+        raise SystemExit(f"expected at least {tests} passing cargo tests, got {count}")
+
+
 def check(root):
     baseline = runpy.run_path(str(HERE / "stage-baseline.py"))
     manifest = baseline["stage"](root, baseline["corpus"]())
@@ -94,29 +111,58 @@ def check(root):
         "CARGO_NET_OFFLINE": "true",
         "CARGO_TARGET_DIR": str(root / "target"),
     }
-    subprocess.run(
+    result = subprocess.run(
         [
             "cargo", "test", "--manifest-path", str(REPO / "Cargo.toml"), "--locked", "--offline",
             "-p", "mind-viewer-folder-source", "--lib",
-            "--", "the_batch_bound", "the_per_file_bound", "a_file_nobody_reads", "--test-threads=1",
+            "--", "--test-threads=1",
+            "the_batch_bound", "the_per_file_bound", "a_file_nobody_reads",
         ],
-        cwd=root, env=env, check=True,
+        cwd=root, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
     )
+    print(result.stdout, end="")
+    result.check_returncode()
+    cargo_passed(result.stdout, 3)
     env[INPUT] = json.dumps(
         {"root": str(root / "authority"), "batches": batches}, separators=(",", ":")
     )
     result = subprocess.run(
-        ["nsh", "test", TEST], cwd=app, env=env, text=True,
+        ["nsh", "test", TEST, "--verbose"], cwd=app, env=env, text=True,
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
     )
     print(result.stdout, end="")
     result.check_returncode()
+    passed_tests(result.stdout, len(batches))
     for item in batches:
         label = f"folder and deflated ZIP preview without importing: {item['name']}"
         if f"✓ {TEST} › {label}" not in result.stdout:
             raise SystemExit(f"no passing staged case: {label}")
 
 
+def self_check():
+    cargo_passed("test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out", 3)
+    cargo_passed("\x1b[32mtest result: ok. 1 passed; 0 failed\x1b[0m\ntest result: ok. 2 passed; 0 failed", 3)
+    for output in ["test result: ok. 0 passed; 0 failed; 3 filtered out", "test result: ok. 2 passed; 0 failed"]:
+        try:
+            cargo_passed(output, 3)
+        except SystemExit:
+            pass
+        else:
+            raise AssertionError(f"insufficient passing cargo tests must be refused: {output}")
+    passed_tests("2 tests: 2 passed, 0 failed", 2)
+    passed_tests("1 tests: 1 passed, 0 failed\n1 tests: 1 passed, 0 failed\n", 2)
+    passed_tests("\x1b[32m✓\x1b[0m 2 tests: 2 passed, 0 failed (1s)\n", 2)
+    passed_tests("✓ 21 tests: 21 passed, 0 failed (1m 9s)\n", 4)
+    for output in ["1 tests: 0 passed, 0 failed", "1 tests: 1 passed, 1 failed"]:
+        try:
+            passed_tests(output, 2)
+        except SystemExit:
+            pass
+        else:
+            raise AssertionError(f"insufficient passing tests must be refused: {output}")
+
+
 if __name__ == "__main__":
+    self_check()
     with tempfile.TemporaryDirectory(prefix="mind-viewer-intake-") as directory:
         check(Path(directory).resolve())

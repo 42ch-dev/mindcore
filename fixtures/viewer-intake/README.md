@@ -14,7 +14,10 @@ outside version control by the reader's own global ignore).
 
 From the repository root, regenerate `folder.zip` with
 `python3 fixtures/viewer-intake/build.py`. The writer flags non-ASCII names
-as UTF-8 and deflates every non-empty text document.
+as UTF-8 and deflates every non-empty text document. The writer ignores
+dot-prefixed filesystem entries, so a stray `.DS_Store` or AppleDouble file
+cannot change the archive. Run `node --test fixtures/viewer-intake/fixture.test.mjs`
+to check the fixture scripts.
 
 ## Offline preview check
 

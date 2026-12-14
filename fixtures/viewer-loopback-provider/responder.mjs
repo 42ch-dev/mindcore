@@ -126,6 +126,7 @@ export function loadCorpus(root = ANNOTATION_ROOT) {
           span.end <= bytes.length,
         `span ${span.id} lies outside ${document.file}`,
       );
+      ensure(span.start !== span.end, `span ${span.id} is empty in ${document.file}`);
       ensure(
         (span.start === bytes.length || (bytes[span.start] & 0xc0) !== 0x80) &&
           (span.end === bytes.length || (bytes[span.end] & 0xc0) !== 0x80),
@@ -485,6 +486,7 @@ function judgmentsAnswer(corpus, frame, view) {
   }
 
   const currentByJudgment = new Map();
+  const currentIds = new Set();
   for (const entry of current) {
     if (
       !isObject(entry) ||
@@ -496,6 +498,10 @@ function judgmentsAnswer(corpus, frame, view) {
     ) {
       return refused("a current judgment is malformed");
     }
+    if (currentIds.has(entry.id)) {
+      return refused(`the current judgment id ${entry.id} appears twice`);
+    }
+    currentIds.add(entry.id);
     const judgment = annotated.find((candidate) => candidate.text === entry.statement);
     if (!judgment) {
       return refused(`the current judgment is not annotated for ${view.id}`);
@@ -503,14 +509,31 @@ function judgmentsAnswer(corpus, frame, view) {
     if (entry.target !== corpus.targetOf(judgment) || entry.as_of !== judgment.date) {
       return refused(`the current judgment ${entry.id} differs from its annotated identity`);
     }
+    const named = currentByJudgment.get(judgment.id);
+    if (named !== undefined) {
+      return refused(
+        `the current judgment ${judgment.id} is named by ${named.id} and ${entry.id}`,
+      );
+    }
     currentByJudgment.set(judgment.id, entry);
+  }
+
+  const superseded = new Set();
+  for (const current of currentByJudgment.values()) {
+    let ancestor = corpus.judgmentsById.get(
+      annotated.find((candidate) => candidate.text === current.statement).id,
+    ).supersedes;
+    while (ancestor != null) {
+      superseded.add(ancestor);
+      ancestor = corpus.judgmentsById.get(ancestor).supersedes;
+    }
   }
 
   if (frame.judgments === undefined) {
     const judgments = [];
     for (const judgment of annotated) {
-      if (currentByJudgment.has(judgment.id)) {
-        // The statement is already current for its target: a repeat appends nothing.
+      if (currentByJudgment.has(judgment.id) || superseded.has(judgment.id)) {
+        // The statement is already current or superseded for its target: a repeat appends nothing.
         continue;
       }
       const evidence = [];
