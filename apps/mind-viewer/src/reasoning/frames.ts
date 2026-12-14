@@ -1,5 +1,6 @@
 // Incoming RPC frames: one JSON object per line, with protocol v2
-// `rpc_chunk` reassembly bounded by the protocol's reassembled-frame limit.
+// `rpc_chunk` reassembly bounded per frame and across pending frames by the
+// protocol's reassembled-frame limit.
 export type JsonFrame = Record<string, unknown>;
 
 export const MAX_REASSEMBLED_BYTES = 64 * 1024 * 1024;
@@ -42,6 +43,7 @@ export class FrameAssembler {
   private readonly maxLineBytes: number;
   private readonly maxPendingChunks: number;
   private readonly pending = new Map<string, PendingChunk>();
+  private pendingBytes = 0;
 
   constructor(options?: {
     maxReassembledBytes?: number;
@@ -99,8 +101,14 @@ export class FrameAssembler {
       this.pending.set(chunkId, chunk);
     }
     const bytes = Buffer.from(parsed.data, "base64");
+    this.pendingBytes += bytes.length;
     chunk.total += bytes.length;
-    if (chunk.total > this.maxReassembledBytes || chunk.total > byteLength) {
+    if (
+      chunk.total > this.maxReassembledBytes ||
+      chunk.total > byteLength ||
+      this.pendingBytes > this.maxReassembledBytes
+    ) {
+      this.pendingBytes -= chunk.total;
       this.pending.delete(chunkId);
       throw new FrameOverflowError("the reassembled frame exceeds the byte limit");
     }
@@ -110,6 +118,7 @@ export class FrameAssembler {
       return [];
     }
     this.pending.delete(chunkId);
+    this.pendingBytes -= chunk.total;
     if (chunk.total !== byteLength) {
       throw new Error("the reassembled frame has the wrong byte length");
     }
