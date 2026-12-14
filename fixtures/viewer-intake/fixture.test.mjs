@@ -34,7 +34,7 @@ class FixtureTests(unittest.TestCase):
             (folder / "note.txt").write_bytes(b"note")
             with contextlib.redirect_stdout(io.StringIO()):
                 builder["main"]()
-            plain = Path(builder["ARCHIVE"]).read_bytes()
+            plain = (root / "plain.zip").read_bytes()
             (folder / ".DS_Store").write_bytes(b"stray")
             (folder / "._keep.md").write_bytes(b"appledouble")
             (folder / ".hidden").mkdir()
@@ -42,7 +42,7 @@ class FixtureTests(unittest.TestCase):
             builder["main"].__globals__["ARCHIVE"] = str(root / "dotted.zip")
             with contextlib.redirect_stdout(io.StringIO()):
                 builder["main"]()
-            self.assertEqual(Path(builder["ARCHIVE"]).read_bytes(), plain)
+            self.assertEqual((root / "dotted.zip").read_bytes(), plain)
             with zipfile.ZipFile(root / "dotted.zip") as archive:
                 self.assertEqual(archive.namelist(), ["keep.md", "note.txt"])
                 self.assertEqual(archive.read("keep.md"), "观测\r\n".encode())
@@ -76,7 +76,7 @@ class FixtureTests(unittest.TestCase):
 unittest.main()
 `;
 
-const here = path.dirname(fileURLToPath(import.meta.url));
+const here = fs.realpathSync(path.dirname(fileURLToPath(import.meta.url)));
 
 test('the intake fixture scripts exclude dotfiles and pass valid libtest filters', () => {
   const result = spawnSync('python3', ['-c', PYTHON], {
@@ -88,16 +88,30 @@ test('the intake fixture scripts exclude dotfiles and pass valid libtest filters
 
 // The copied file would spawn another copy forever; the marker lets it prove
 // one real run from the copied path and stop there.
-test('fixture scripts run from a percent-encoded checkout path', { skip: process.env.VIEWER_FIXTURE_COPY === '1' }, () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'viewer fixture % # 观测 '));
-  try {
-    fs.cpSync(here, root, { recursive: true });
-    const result = spawnSync(process.execPath, ['--test', path.join(root, 'fixture.test.mjs')], {
-      encoding: 'utf8',
-      env: { ...process.env, VIEWER_FIXTURE_COPY: '1' },
-    });
-    assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-  }
-});
+test(
+  'fixture scripts run from a percent-encoded checkout path',
+  { skip: process.env.VIEWER_FIXTURE_COPY === here },
+  () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'viewer fixture % # 观测 '));
+    try {
+      const repo = path.resolve(here, '..', '..');
+      const copied = path.join(root, 'fixtures', 'viewer-intake');
+      fs.cpSync(here, copied, { recursive: true });
+      fs.symlinkSync(
+        path.join(repo, 'fixtures', 'viewer-baseline'),
+        path.join(root, 'fixtures', 'viewer-baseline'),
+      );
+      fs.symlinkSync(path.join(repo, 'apps'), path.join(root, 'apps'));
+      fs.symlinkSync(path.join(repo, 'Cargo.toml'), path.join(root, 'Cargo.toml'));
+      const env = { ...process.env, VIEWER_FIXTURE_COPY: fs.realpathSync(copied) };
+      delete env.NODE_TEST_CONTEXT;
+      const result = spawnSync(process.execPath, ['--test', path.join(copied, 'fixture.test.mjs')], {
+        encoding: 'utf8',
+        env,
+      });
+      assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  },
+);

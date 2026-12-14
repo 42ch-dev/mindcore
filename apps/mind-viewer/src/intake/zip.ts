@@ -14,7 +14,7 @@ import { inflateRawSync } from "zlib";
 
 import { comparePaths } from "./normalize";
 
-/** The defaults: a caller may lower any bound, or raise it up to `CAP`. */
+/** The defaults: a caller may lower any bound, or raise it up to the per-option ceilings below. */
 export const ZIP_LIMITS = {
   /** The largest archive read, in bytes. */
   archiveBytes: 64 * 1024 * 1024,
@@ -390,7 +390,8 @@ export function readZip(bytes: Uint8Array, options?: ZipIntakeOptions): ZipListi
       answered.push({ kind: "excluded", path: clean, size, bytes: null, reason: "not_selected" });
       continue;
     }
-    // A refused variant reserves no folded identity, so a later accepted one is not ambiguous.
+    // Only a `select` refusal skips folded reservation; the container refusals
+    // below still keep foldedPath reserved for a later variant.
     folded.add(foldedPath);
     if (kind === 0o120000) {
       answered.push({ kind: "excluded", path: clean, size, bytes: null, reason: "link" });

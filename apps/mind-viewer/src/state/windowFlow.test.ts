@@ -142,8 +142,11 @@ test("a refused first progress read retries only the read; host startup failure 
     await app.waitFor("id:run-continue");
     await resume(app);
     await app.waitFor("text:分析在 1/2 份文档后中断（请求失败）");
-    expect(app.shows("id:analysis-notice")).toBe(false);
+    await app.waitFor("text:未能继续分析，请再试一次。");
+    expect(app.shows("id:analysis-notice")).toBe(true);
     expect(app.shows("id:run-continue")).toBe(true);
+    await app.press("id:notice-close");
+    await app.waitFor("id:analysis-notice", { state: "gone" });
     await resume(app);
     await assertContinued(app, before.runs[0].runId);
   } finally {

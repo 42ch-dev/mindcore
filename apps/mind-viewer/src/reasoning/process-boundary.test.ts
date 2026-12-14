@@ -147,7 +147,6 @@ async function boundaryCase() {
   const [first, second] = prompts;
   expect(first.callId).toBe("call-1");
   expect(second.callId).toBe("call-2");
-  expect(first.callId).not.toBe(second.callId);
   if (typeof first.wireId !== "string" || typeof second.wireId !== "string") {
     throw new Error("the runner did not report a wire id per call");
   }

@@ -294,7 +294,8 @@ export function MindWindow(props: { useClient: UseClient; host: WindowHost }) {
               {(mind) => <StateSentence>{stateSentence(mind())}</StateSentence>}
             </If>
             <Families
-              mindId={page().id} name={finished()?.name ?? ""} latestRunId={page().run?.runId ?? null}
+              mindId={page().id} name={finished()?.name ?? ""}
+              latestRunId={page().run?.state === "completed" ? page().run.runId : null}
               runs={page().runs} revision={page().revision} family={family}
             />
           </View>

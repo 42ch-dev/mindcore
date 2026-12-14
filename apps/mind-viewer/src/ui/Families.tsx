@@ -29,9 +29,9 @@ type LoadState =
 /**
  * The reading column of `mindId`, mounted by the window under its header.
  *
- * `latestRunId` is the run whose settled items 本次导入 shows; `runs` is how many batches the
- * Mind has, which shows the switch from the second batch on. `client` is the window's own open
- * client while an analysis holds the store; without one each load opens and closes its own.
+ * `latestRunId` is the completed latest run whose settled items 本次导入 shows; `runs` is how many
+ * batches the Mind has, which shows the switch from the second batch on. `client` is the window's
+ * own open client while an analysis holds the store; without one each load opens and closes its own.
  */
 export function Families(props: {
   mindId: string;
@@ -47,6 +47,12 @@ export function Families(props: {
   const kind = props.family ?? signal<FamilyKind>("memory");
   const scope = signal<ReadingScope>("current");
   const loaded = signal<LoadState>({ status: "loading" });
+  const latestCompleted = computed(() => {
+    const state = loaded();
+    if (state.status !== "ready" || props.runs < 2 || props.latestRunId === null) return false;
+    const run = state.view.production.run;
+    return run?.state === "completed" && run.runId === props.latestRunId;
+  });
   let previousMind: string | undefined;
   let previousFamily: FamilyKind | undefined;
   let previousRun: string | null | undefined;
@@ -84,7 +90,7 @@ export function Families(props: {
     const state = loaded();
     if (state.status !== "ready") return [];
     const { items } = state.view;
-    return props.runs >= 2 && props.latestRunId !== null && scope() === "current"
+    return latestCompleted() && scope() === "current"
       ? items.filter(belongsToLatestRun)
       : items;
   });
@@ -157,7 +163,7 @@ export function Families(props: {
             )}
           </Each>
         </Tabs>
-        <If when={props.runs >= 2 && props.latestRunId !== null}>
+        <If when={latestCompleted()}>
           <ScopeRow scope={scope()} onScope={(next) => scope.set(next)} />
         </If>
       </View>

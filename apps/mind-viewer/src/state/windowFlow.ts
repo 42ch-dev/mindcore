@@ -42,6 +42,7 @@ interface Notice {
 
 const CHANGED = "分析去向、定义或材料已变更，请重新确认。";
 const FAILED = "未能开始分析，请重新导入材料。";
+const RESUME_FAILED = "未能继续分析，请再试一次。";
 const REFUSED = "无法确认分析去向，这次请求没有发出。已完成的分析不受影响。";
 
 function matches(a: ResolvedDestination, b: ResolvedDestination) {
@@ -311,12 +312,15 @@ export function windowFlow(
     reading++;
     page.update((current) => current && { ...current, bar: null, trusted: false });
     let outcome: RunOutcome | undefined;
+    let startFailed = false;
     try {
       outcome = await withMind(mind.id, (handle) => drive(approved, handle));
     } catch (error) {
       // A refused start can still have committed a run. Reconcile from the authority below.
       if (error instanceof DestinationChanged) {
         outcome = { kind: "needs_consent", reason: "the destination changed", status: null };
+      } else if (approved.plan.kind === "resume") {
+        startFailed = true;
       }
     }
     const beforeFirstStep = starting.delete(mind.id);
@@ -354,6 +358,7 @@ export function windowFlow(
     } else if (outcome?.kind === "declined" || outcome?.kind === "needs_consent") present({ sentence: CHANGED });
     else if (!outcome || outcome.kind === "no_profile") {
       if (!blocked() && !admitted) present({ sentence: FAILED });
+      else if (startFailed) present({ sentence: RESUME_FAILED });
     } else if (outcome.kind === "already_analyzed") {
       page.update((value) => value && { ...value, bar: alreadyAnalyzedBar() });
     }

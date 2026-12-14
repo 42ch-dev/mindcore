@@ -202,13 +202,16 @@ fn assert_interface_fields(dts: &str, name: &str, fields: &str) {
     let header = format!("export interface {name} {{");
     let mut lines = dts.lines().map(str::trim);
     assert!(lines.any(|line| line == header), "missing interface {name}");
-    let body: Vec<String> = lines
-        .take_while(|line| !line.starts_with('}'))
-        .map(normalized)
-        .collect();
+    let body = normalized(
+        &lines
+            .take_while(|line| !line.starts_with('}'))
+            .collect::<Vec<_>>()
+            .join(" "),
+    );
+    let present: Vec<&str> = body.split_inclusive(';').map(str::trim).collect();
     for field in normalized(fields).split_inclusive(';').map(str::trim) {
         assert!(
-            body.iter().any(|line| line == field),
+            present.iter().any(|entry| *entry == field),
             "missing `{field}` in interface {name}"
         );
     }
@@ -216,7 +219,7 @@ fn assert_interface_fields(dts: &str, name: &str, fields: &str) {
 
 #[test]
 fn interface_field_matching_ignores_source_line_wrapping() {
-    let dts = "export interface Wrapped {\n  first: string;\n  second?: number | null;\n}\n";
+    let dts = "export interface Wrapped {\n  first: string;\n  second?: number |\n    null;\n}\n";
     assert_interface_fields(dts, "Wrapped", "first: string;\n  second?: number | null;");
 }
 

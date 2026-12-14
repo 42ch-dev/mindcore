@@ -617,7 +617,8 @@ jobs:
           key: ${{ steps.nsh-cache.outputs.cache-primary-key }}
       - name: Save Native Shell Cargo cache
         # A failed consumer step skips the save by the default `success()` condition.
-        if: github.ref == 'refs/heads/main' && steps.nsh-cargo-cache.outputs.cache-hit != 'true'
+        # Both legs share the mode-less key, so only the check leg saves it.
+        if: github.ref == 'refs/heads/main' && matrix.mode == 'check' && steps.nsh-cargo-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |

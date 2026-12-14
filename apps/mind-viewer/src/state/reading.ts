@@ -94,7 +94,7 @@ export function evidenceCount(kind: FamilyKind, item: ReadingItem): string | nul
   return item.evidence.length > 1 ? `等 ${item.evidence.length} 处` : null;
 }
 
-/** One family of `handle`'s Mind, with the latest run's marks when `runId` names it. */
+/** One family of `handle`'s Mind, with the completed latest run's marks when `runId` names it. */
 export async function readFamily(
   handle: MindHandle,
   kind: FamilyKind,
@@ -168,7 +168,12 @@ export async function loadFamily(
     // Each load opens a fresh handle; its summary is authorized for the same principal as the list.
     const { production } = handle.info();
     if (production.kind === "unavailable") throw new ReadingShapeError("production is unavailable");
-    return { production, items: await readFamily(handle, kind, runId) };
+    // Run marks belong only to the completed latest run.
+    const latest = production.run;
+    const completedRun = runId !== null && latest?.state === "completed" && latest.runId === runId
+      ? runId
+      : null;
+    return { production, items: await readFamily(handle, kind, completedRun) };
   }, access);
 }
 

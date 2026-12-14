@@ -565,11 +565,14 @@ test('the nshm lane runs check and test as isolated cached legs', () => {
     assert.match(line, /^ {12}\$\{\{ runner\.os \}\}-nsh-cargo-$/, line);
   }
 
-  // Only main writes, and only over a restore miss in each own namespace.
+  // Only main writes, and only over a restore miss. The two legs share the
+  // mode-less Cargo entry, so only the check leg saves it.
   const saveCondition = "\n        if: github.ref == 'refs/heads/main' && ";
   assert.ok(saveStep.includes(`${saveCondition}steps.nsh-cache.outputs.cache-hit != 'true'\n`));
   assert.ok(
-    cargoSaveStep.includes(`${saveCondition}steps.nsh-cargo-cache.outputs.cache-hit != 'true'\n`),
+    cargoSaveStep.includes(
+      `${saveCondition}matrix.mode == 'check' && steps.nsh-cargo-cache.outputs.cache-hit != 'true'\n`,
+    ),
   );
 
   // Each leg executes only the command it is named for, and an unknown mode is
