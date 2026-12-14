@@ -11,8 +11,8 @@ use serde_json::{json, Value};
 
 use mindcore_spi::{
     adopt_knowledge_entry, AdoptionOutcome, AdoptionWritePort, CognitiveTaskKind, DefaultPolicy,
-    Embedder, NoEmbeddings, PolicyDecision, PolicyHook, PromptReasoner, Reasoner,
-    SettlementDraft, SpiError, StructuredReasonRequest,
+    Embedder, NoEmbeddings, PolicyDecision, PolicyHook, PromptReasoner, Reasoner, SettlementDraft,
+    SpiError, StructuredReasonRequest,
 };
 use spoke_operations::{spoke_reject, KnowledgeEntryPort, SpokeRejectCode, SpokeResult};
 use spoke_schemas::ops::memory_candidates_review_request::Decision;
