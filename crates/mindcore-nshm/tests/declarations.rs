@@ -198,16 +198,36 @@ fn the_principal_and_grant_surface_is_declared() {
 }
 
 fn assert_interface_fields(dts: &str, name: &str, fields: &str) {
+    let normalized = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
     let header = format!("export interface {name} {{");
     let mut lines = dts.lines().map(str::trim);
     assert!(lines.any(|line| line == header), "missing interface {name}");
-    let body = lines.take_while(|line| !line.starts_with('}'));
-    for field in fields.split_inclusive(';').map(str::trim) {
+    let body: Vec<String> = lines
+        .take_while(|line| !line.starts_with('}'))
+        .map(normalized)
+        .collect();
+    for field in normalized(fields).split_inclusive(';').map(str::trim) {
         assert!(
-            body.clone().any(|line| line == field),
+            body.iter().any(|line| line == field),
             "missing `{field}` in interface {name}"
         );
     }
+}
+
+#[test]
+fn interface_field_matching_ignores_source_line_wrapping() {
+    let dts = "export interface Wrapped {\n  first: string;\n  second?: number | null;\n}\n";
+    assert_interface_fields(dts, "Wrapped", "first: string;\n  second?: number | null;");
+}
+
+#[test]
+#[should_panic(expected = "missing `second: boolean;`")]
+fn interface_field_matching_refuses_a_missing_field() {
+    assert_interface_fields(
+        "export interface Wrapped {\n  first: string;\n}\n",
+        "Wrapped",
+        "first: string; second: boolean;",
+    );
 }
 
 #[test]

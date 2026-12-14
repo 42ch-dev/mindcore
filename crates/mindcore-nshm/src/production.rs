@@ -8,8 +8,7 @@
 //! `analyzed`, `replayed` and the current version — is the authority's own; nothing here infers
 //! storage state, and no name, id, key or version is guessed.
 
-use std::path::Path;
-
+use mindcore_base::knowledge::validate_display_path;
 use mindcore_runtime::ingest::perspective;
 use mindcore_runtime::ingest::{
     DocumentProgress as RuntimeDocumentProgress,
@@ -46,8 +45,7 @@ const MAX_TERM_CHARS: usize = 200;
 const MAX_DESCRIPTION_CHARS: usize = 2_000;
 /// The most sources one identity query or one import may carry.
 const MAX_DOCUMENTS: usize = 2_000;
-/// The most bytes one display path may carry.
-const MAX_PATH_BYTES: usize = 1_024;
+
 /// The most bytes one import's caller key may carry.
 const MAX_BATCH_BYTES: usize = 128;
 /// The most characters one run's batch note may carry.
@@ -429,7 +427,7 @@ fn validate_documents(documents: &[SourceDocumentInput]) -> Result<(), JsError> 
     Ok(())
 }
 
-/// One relative display path: bounded, control-free, without a `..` segment and never absolute.
+/// One display path under the authority's public source-path contract.
 fn validate_path(path: &str) -> Result<(), JsError> {
     let refused = |reason: &str| invalid_input("SOURCE_PATH_INVALID", reason.to_owned());
     if path.len() > MAX_PATH_BYTES {
