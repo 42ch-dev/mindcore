@@ -625,6 +625,18 @@ test("the archive bound and the option bounds are enforced up front", () => {
   }
 });
 
+test("a refused ZIP variant reserves no folded identity", () => {
+  for (const names of [["Case.md", "case.md"], ["case.md", "Case.md"]]) {
+    const listing = readZip(
+      buildZip(names.map((name) => ({ name, data: bytes("ok") }))),
+      { select: (path) => path === "case.md" },
+    );
+    expect(reasonOf(listing, "case.md")).toBe(null);
+    expect(entryOf(listing, "case.md").kind).toBe("file");
+    expect(reasonOf(listing, "Case.md")).toBe(names[0] === "Case.md" ? "not_selected" : "ambiguous");
+  }
+});
+
 test("a cancelled picker is no error, and a too-large pick is refused", async () => {
   expect(await pickedArchive([])).toBe(null);
   const source = buildZip([{ name: "a.md", data: bytes("a") }]);
