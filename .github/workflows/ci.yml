@@ -247,6 +247,9 @@ jobs:
         with:
           node-version: 24.18.1
           package-manager-cache: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
       # Every test here builds its own throwaway repository, so no tags or
       # history are needed from this checkout.
       - name: Test the release checkers
@@ -255,6 +258,9 @@ jobs:
         run: node --test tooling/ci/docs-only.test.mjs
       - name: Test the affected-package selector
         run: node --test tooling/ci/affected.test.mjs
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
       - name: Test the test supervisor
         run: bash tooling/ci/test-supervisor.test.sh
       - name: Upload supervisor fixture diagnostics
