@@ -229,6 +229,84 @@ test('quote characters in regexps do not hide later imports or turn division int
   }
 });
 
+test('JSX text quotes and slashes do not hide later imports', () => {
+  const fixture = app();
+  try {
+    const file = join(fixture.appDir, 'src', 'intake', 'jsx-view.tsx');
+    write(file, [
+      'export function View() {',
+      '  return (',
+      '    <View>',
+      "      <p>Don't</p>",
+      '      <p>https://example.com</p>',
+      '      <p>import "crypto"</p>',
+      '      {import("mindcore")}',
+      '    </View>',
+      '  );',
+      '}',
+    ].join('\n'));
+    const allowed = fixture.run();
+    assert.equal(allowed.status, 0, allowed.stderr);
+
+    write(file, [
+      'export function View() {',
+      '  return (',
+      '    <View>',
+      "      <p>Don't</p>",
+      '      <p>https://example.com</p>',
+      '      {import("fs/promises")}',
+      '      {import(`mindcore/private`)}',
+      "      <p>Don't // https://example.com</p>{import('crypto')}",
+      '    </View>',
+      '  );',
+      '}',
+    ].join('\n'));
+    const location = relative(process.cwd(), file);
+    assertRefused(fixture.run(),
+      `${location}:6: "fs/promises" is restricted to`,
+      `${location}:7: "mindcore/private" is not an allowed module`,
+      `${location}:8: "crypto" is restricted to`);
+  } finally {
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('TSX type-parameter lists do not mask later imports', () => {
+  const fixture = app();
+  try {
+    const file = join(fixture.appDir, 'src', 'intake', 'generic-view.tsx');
+    write(file, [
+      'type Identity = <T>(value: T) => T;',
+      'import type { View } from "nsh";',
+      'const nested = <T extends Record<string, unknown>>(x: T) => x;',
+      'const arrowType = <T extends (a: string) => void>(x: T) => x;',
+      'const identity = <T extends unknown>(x: T) => x;',
+      "export const View = () => <T>Don't https://example.com</T>;",
+    ].join('\n'));
+    const allowed = fixture.run();
+    assert.equal(allowed.status, 0, allowed.stderr);
+
+    write(file, [
+      'type Identity = <T>(value: T) => T;',
+      'const nested = <T extends Record<string, unknown>>(x: T) => x;',
+      'import fs from "fs/promises";',
+      'const arrowType = <T extends (a: string) => void>(x: T) => x;',
+      'const privateLazy = import("mindcore/private");',
+      'const identity = <T extends unknown>(x: T) => x;',
+      "export const View = () => <T>Don't https://example.com</T>;",
+      'function accepts(callback: <T>(value: T) => T) {}',
+      'const crypto = require("crypto");',
+    ].join('\n'));
+    const location = relative(process.cwd(), file);
+    assertRefused(fixture.run(),
+      `${location}:3: "fs/promises" is restricted to`,
+      `${location}:5: "mindcore/private" is not an allowed module`,
+      `${location}:9: "crypto" is restricted to`);
+  } finally {
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+});
+
 test('host files cannot import Node aliases, other packages or private Mind modules', () => {
   const fixture = app();
   try {

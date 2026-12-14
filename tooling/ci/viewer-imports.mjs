@@ -59,22 +59,110 @@ const REGEXP_PREFIX =
 const REGEXP_LITERAL =
   /\/(?:\\[^\r\n]|[^\r\n/\\[]|\[(?:\\[^\r\n]|[^\r\n\]\\])*\])+\/[a-z]*/y;
 
+// JSX opens only where an expression can start and only with a tag-like head,
+// so comparison operators stay JavaScript. A TSX type-parameter list such as
+// `<T>(x: T) => T` or `<T extends unknown>(x: T) => x` also closes its head at
+// `>` (balancing nested type arguments and skipping type-level `=>` arrows),
+// but the following `(...) =>` marks it as a generic function signature
+// or arrow function instead of a JSX tag.
+function jsxTagStart(source, index, masked) {
+  if (!REGEXP_PREFIX.test(masked)) return false;
+  const first = source[index + 1];
+  if (first === '>') return true;
+  if (first === undefined || !/[A-Za-z_$]/.test(first)) return false;
+  let at = index + 2;
+  while (at < source.length && /[\w$.:-]/.test(source[at])) at += 1;
+  const after = source[at];
+  if (after === undefined || !(/[\s>/]/.test(after) || after === '{')) return false;
+  let cursor = at;
+  for (let quote = null, braces = 0, angles = 1; cursor < source.length; cursor += 1) {
+    const char = source[cursor];
+    if (quote !== null) {
+      if (char === '\\') cursor += 1;
+      else if (char === quote) quote = null;
+    } else if (char === '"' || char === "'" || char === '`') {
+      quote = char;
+    } else if (char === '{') {
+      braces += 1;
+    } else if (char === '}') {
+      braces -= 1;
+    } else if (braces === 0 && char === '<') {
+      angles += 1;
+    } else if (braces === 0 && char === '>' && source[cursor - 1] !== '=') {
+      angles -= 1;
+      if (angles === 0) break;
+    }
+  }
+  if (cursor >= source.length) return false;
+  let open = cursor + 1;
+  while (/\s/.test(source[open] ?? '')) open += 1;
+  if (source[open] !== '(') return true;
+  let depth = 0;
+  let close = open;
+  for (let quote = null; close < source.length; close += 1) {
+    const char = source[close];
+    if (quote !== null) {
+      if (char === '\\') close += 1;
+      else if (char === quote) quote = null;
+    } else if (char === '"' || char === "'" || char === '`') {
+      quote = char;
+    } else if (char === '(') {
+      depth += 1;
+    } else if (char === ')' && --depth === 0) {
+      break;
+    }
+  }
+  let arrow = close + 1;
+  while (/\s/.test(source[arrow] ?? '')) arrow += 1;
+  return !(source[arrow] === '=' && source[arrow + 1] === '>');
+}
+
 // Keep offsets and delimiters, not words like "import" inside UI strings.
-// Template substitutions are code and can themselves contain literal imports.
-function maskSource(source) {
+// Template substitutions and JSX expressions are code and can themselves
+// contain literal imports. JSX text is masked so its quotes and slashes cannot
+// open strings or comments that hide later imports.
+function maskSource(source, jsx = false) {
   let out = '';
   let quote = null;
-  const substitutions = [];
+  let mode = 'js';
+  const interpolations = [];
+  const jsxStack = [];
   let depth = 0;
   for (let index = 0; index < source.length; ) {
     const char = source[index];
     const next = source[index + 1];
+    if (mode === 'jsxText') {
+      if (char === '{') {
+        interpolations.push({ kind: 'jsx', depth, mode: 'jsxText' });
+        mode = 'js';
+        out += char;
+        index += 1;
+      } else if (char === '<' && next === '/') {
+        const end = source.indexOf('>', index + 2);
+        const stop = end === -1 ? source.length : end + 1;
+        for (let at = index; at < stop; at += 1) {
+          out += source[at] === '\n' ? '\n' : '_';
+        }
+        const parent = jsxStack.pop();
+        mode = parent ? parent.mode : 'js';
+        index = stop;
+      } else if (char === '<' && (next === '>' || (next !== undefined && /[A-Za-z_$]/.test(next)))) {
+        jsxStack.push({ mode: 'jsxText' });
+        mode = 'jsxTag';
+        out += char;
+        index += 1;
+      } else {
+        out += char === '\n' || char === '\r' ? char : '_';
+        index += 1;
+      }
+      continue;
+    }
     if (quote !== null) {
       if (char === '\\') {
         out += '__';
         index += 2;
       } else if (quote === '`' && char === '$' && next === '{') {
-        substitutions.push(depth);
+        interpolations.push({ kind: 'template', depth });
         quote = null;
         out += '${';
         index += 2;
@@ -85,11 +173,38 @@ function maskSource(source) {
       }
       continue;
     }
+    if (mode === 'jsxTag') {
+      if (char === '"' || char === "'") {
+        quote = char;
+        out += char;
+        index += 1;
+      } else if (char === '{') {
+        interpolations.push({ kind: 'jsx', depth, mode: 'jsxTag' });
+        mode = 'js';
+        out += char;
+        index += 1;
+      } else if (char === '/' && next === '>') {
+        const parent = jsxStack.pop();
+        mode = parent ? parent.mode : 'js';
+        out += '/>';
+        index += 2;
+      } else if (char === '>') {
+        mode = 'jsxText';
+        out += char;
+        index += 1;
+      } else {
+        out += char;
+        index += 1;
+      }
+      continue;
+    }
     if (char === '{') depth += 1;
     if (char === '}') {
-      if (substitutions.at(-1) === depth) {
-        substitutions.pop();
-        quote = '`';
+      const top = interpolations.at(-1);
+      if (top !== undefined && top.depth === depth) {
+        interpolations.pop();
+        if (top.kind === 'template') quote = '`';
+        else mode = top.mode;
       } else {
         depth -= 1;
       }
@@ -114,6 +229,13 @@ function maskSource(source) {
       }
       out += '  ';
       index += 2;
+      continue;
+    }
+    if (jsx && char === '<' && jsxTagStart(source, index, out)) {
+      jsxStack.push({ mode: 'js' });
+      mode = 'jsxTag';
+      out += char;
+      index += 1;
       continue;
     }
     if (char === '/' && source[index - 1] !== '<') {
@@ -319,7 +441,7 @@ function checkViewer(appDir) {
       fail(shown, `unreadable (${error.message})`);
       continue;
     }
-    const masked = maskSource(source);
+    const masked = maskSource(source, extname(file) === '.tsx' || extname(file) === '.jsx');
     const literalImports = [...masked.matchAll(STATIC_IMPORT_SPECIFIER)];
     const computedImports = [];
     for (const match of masked.matchAll(COMPUTED_IMPORT_SPECIFIER)) {
