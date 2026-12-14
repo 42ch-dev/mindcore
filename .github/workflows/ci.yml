@@ -329,10 +329,11 @@ jobs:
         with:
           # This lane's own namespace under the `tests-` prefix; see the `lint`
           # cache step for how `shared-key` replaces the job-based key and for
-          # the `.sqlx` reasoning. What a warm run restores here is the workspace
-          # test rlibs and test binaries. Only main saves this entry, after
-          # nextest has built the full workspace. It runs after the synthetic
-          # merge commit is checked out, so hashFiles sees the compiled tree.
+          # the `.sqlx` reasoning. A warm run restores external-dependency test
+          # artifacts; workspace crates are rebuilt from the checked-out tree.
+          # Only main saves this entry, after nextest has built the full workspace.
+          # It runs after the synthetic merge commit is checked out, so hashFiles
+          # sees the compiled tree.
           shared-key: tests-${{ hashFiles('.sqlx/**', 'crates/mindcore-sqlite/migrations/**') }}
           cache-workspace-crates: false
           save-if: ${{ github.ref == 'refs/heads/main' && matrix.leg == 'shard-2' }}
