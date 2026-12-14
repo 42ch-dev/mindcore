@@ -247,6 +247,9 @@ jobs:
         with:
           node-version: 24.18.1
           package-manager-cache: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
       # Every test here builds its own throwaway repository, so no tags or
       # history are needed from this checkout.
       - name: Test the release checkers

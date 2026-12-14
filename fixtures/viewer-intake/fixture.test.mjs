@@ -3,7 +3,11 @@
 // libtest its filters as positional arguments after the harness separator.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 
 const PYTHON = String.raw`
 import contextlib
@@ -70,10 +74,25 @@ class FixtureTests(unittest.TestCase):
 unittest.main()
 `;
 
+const here = path.dirname(fileURLToPath(import.meta.url));
+
 test('the intake fixture scripts exclude dotfiles and pass valid libtest filters', () => {
   const result = spawnSync('python3', ['-c', PYTHON], {
-    env: { ...process.env, VIEWER_INTAKE_FIXTURE: new URL('.', import.meta.url).pathname },
+    env: { ...process.env, VIEWER_INTAKE_FIXTURE: here },
     encoding: 'utf8',
   });
   assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+});
+
+test('fixture scripts run from a percent-encoded checkout path', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'viewer fixture % # 观测 '));
+  try {
+    fs.cpSync(here, root, { recursive: true });
+    const result = spawnSync(process.execPath, ['--test', path.join(root, 'fixture.test.mjs')], {
+      encoding: 'utf8',
+    });
+    assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
