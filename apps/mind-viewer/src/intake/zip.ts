@@ -333,7 +333,11 @@ export function readZip(bytes: Uint8Array, options?: ZipIntakeOptions): ZipListi
     counted += 1;
     const clean = path === null ? lossy(nameBytes) : path.replace(/\/$/, "");
     if (path !== null) {
-      if (path.startsWith("/") || path.startsWith("\\") || /^[A-Za-z]:/.test(path)) {
+      if (
+        path.startsWith("/") ||
+        path.startsWith("\\") ||
+        (path.charCodeAt(0) < 0x80 && path.charCodeAt(1) === 0x3a)
+      ) {
         answered.push({ kind: "excluded", path, size, bytes: null, reason: "absolute_path" });
         continue;
       }
