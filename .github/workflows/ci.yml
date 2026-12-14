@@ -487,19 +487,22 @@ jobs:
           read -r _ actual _ <<< "$version"
           [ "$actual" = "${NSH_VERSION#v}" ] ||
             { printf '::error::expected nsh %s, got %s\n' "${NSH_VERSION#v}" "$version"; exit 1; }
-      # `nsh check`/`nsh test` compile the nshm into a build cache under
-      # `~/.nsh`; a cold runner recompiles it every run. The key binds the bytes
-      # this job proved (version and archive digest), the fixture's manifest and
-      # lock, and the workspace lock — never Rust sources, which Cargo
-      # fingerprints itself. A lock-only change still finds the previous entry
-      # through the prefix restore below.
+      # A path dependency is never a shared build: `nsh check`/`nsh test` build the
+      # fixture's own workspace with CARGO_TARGET_DIR at
+      # `fixtures/native-shell-consumer/target`, so that directory — not
+      # `~/.nsh/builds`, which only registry and nightly nshms use — is where the
+      # minutes go. The fixture's `.nsh/` is deliberately not cached: it holds the
+      # generated declarations, and restoring them could make a type check pass
+      # against the previous run. The key binds the bytes this job proved (version
+      # and archive digest), the fixture's manifest and lock, and the workspace
+      # lock — never Rust sources, which Cargo fingerprints itself. A lock-only
+      # change still finds the previous entry through the prefix restore below.
       - name: Restore Native Shell build cache
         id: nsh-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            ~/.nsh/builds
-            ~/.nsh/nshms
+            fixtures/native-shell-consumer/target
             ~/.cache/nsh
             ~/.cargo/registry
             ~/.cargo/git
@@ -520,8 +523,7 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            ~/.nsh/builds
-            ~/.nsh/nshms
+            fixtures/native-shell-consumer/target
             ~/.cache/nsh
             ~/.cargo/registry
             ~/.cargo/git
