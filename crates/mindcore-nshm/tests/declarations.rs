@@ -211,7 +211,7 @@ fn assert_interface_fields(dts: &str, name: &str, fields: &str) {
     let present: Vec<&str> = body.split_inclusive(';').map(str::trim).collect();
     for field in normalized(fields).split_inclusive(';').map(str::trim) {
         assert!(
-            present.iter().any(|entry| *entry == field),
+            present.contains(&field),
             "missing `{field}` in interface {name}"
         );
     }
