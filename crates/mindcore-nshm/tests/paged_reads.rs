@@ -657,6 +657,8 @@ async fn settlement_evidence_is_projected_and_an_older_record_reads_null() {
                     {"kind": "memory_record", "namespace": "mindcore", "id": memory_id},
                     {"kind": "memory_record", "namespace": "mindcore", "id": deleted_id},
                     {"kind": "knowledge_entry", "namespace": "mindcore", "id": "ke_evidence"},
+                    {"kind": "knowledge_entry", "namespace": "mindcore", "id": "ke_missing"},
+                    {"kind": "memory_record", "namespace": "mindcore", "id": "rec_missing"},
                 ]),
                 json!({
                     "run_id": "run-evidence",
@@ -756,8 +758,8 @@ async fn settlement_evidence_is_projected_and_an_older_record_reads_null() {
     );
     assert_eq!(
         current["basis"]["evidence"].as_array().map(Vec::len),
-        Some(4),
-        "the citations themselves stay visible"
+        Some(6),
+        "the citations themselves stay visible, present or not"
     );
     let older = cognition
         .records

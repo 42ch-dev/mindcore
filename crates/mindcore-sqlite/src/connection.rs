@@ -627,6 +627,7 @@ impl<'a> TransactionGuard<'a> {
         terminal.begin_unproven = false;
         let transaction = begun?;
         terminal.transaction_owed = true;
+        inner.transactions.fetch_add(1, Ordering::SeqCst);
         Ok(Self {
             transaction: Some(transaction),
             terminal,
@@ -1232,6 +1233,7 @@ impl ConnectionHandle {
             begin_suspensions: AtomicUsize::new(0),
             policy_restores: AtomicUsize::new(0),
             terminal_suspensions: AtomicUsize::new(0),
+            transactions: AtomicUsize::new(0),
             state: Mutex::new(State {
                 commands,
                 acquire_timeout,
@@ -1321,6 +1323,15 @@ impl ConnectionHandle {
         }
     }
 
+    /// How many transactions this handle's leases opened.
+    ///
+    /// Test seam: one read that resolves a whole citation set opens one, whatever the item count,
+    /// so a regression can tell a batched read from one round trip per item.
+    #[doc(hidden)]
+    pub fn transactions(&self) -> usize {
+        self.inner.transactions.load(Ordering::SeqCst)
+    }
+
     /// How many drop-time busy-policy restores this handle's leases drove.
     ///
     /// Test seam. A lease that returns retired, or with an unproven `BEGIN`, closes without running
@@ -1354,6 +1365,10 @@ struct ConnectionInner {
     /// How many terminal statement futures reached their first suspension. Test seam, so a
     /// cancellation case can prove it cancelled the terminal while it was in flight.
     terminal_suspensions: AtomicUsize,
+    /// How many transactions this handle's leases opened. Test seam: one read that resolves a
+    /// whole citation set opens one, whatever the item count, so a regression can tell a batched
+    /// read from one round trip per item.
+    transactions: AtomicUsize,
 }
 
 /// What one worker command asks for.
