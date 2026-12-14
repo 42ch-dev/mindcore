@@ -271,6 +271,19 @@ jobs:
     if: "!cancelled() && (github.event_name == 'push' || needs.docs-only.result != 'success' || needs.docs-only.outputs.is-docs-only != 'true')"
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    # A pull request or merge-queue entry runs the selected binaries as two
+    # disjoint nextest partitions in parallel; both legs build the same
+    # selection, so feature unification is identical to the single-leg run.
+    # Main and the nightly schedule stay one leg that executes the whole
+    # workspace natively, exactly as before: `full` names that leg and no step
+    # on those events reads it. The leg name doubles as the artifact suffix,
+    # which cannot carry the partition's slash.
+    strategy:
+      # A failing partition must not cancel its sibling: a red run should show
+      # both halves, and the aggregate consumes the matrix job's result.
+      fail-fast: false
+      matrix:
+        leg: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'merge_group') && '["shard-1", "shard-2"]' || '["full"]') }}
     # Same value as `lint`, which compiles the same crates; each lane's own
     # cache key hashes it. See the cache comment there.
     env:
@@ -391,10 +404,13 @@ jobs:
       # Process-per-test: a hung test is killed by the ci profile's 360s bound
       # instead of the supervisor ending the whole lane. Nextest also stops
       # after a failure by default, which is why the profile disables fail-fast.
+      # Each leg executes one disjoint `slice:` half of the same selection, so
+      # the two runs together cover what the single leg used to run.
       - name: PR workspace tests
         if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
         env:
           AFFECTED_ARGS: ${{ steps.affected.outputs.args }}
+          LEG: ${{ matrix.leg }}
           SQLX_OFFLINE: "true"
           CI_TEST_TIMEOUT_SECONDS: "600"
         run: |
@@ -403,13 +419,20 @@ jobs:
           args=--workspace
           if [ -n "${AFFECTED_ARGS:-}" ]; then args=$AFFECTED_ARGS; fi
           read -r -a cargo_args <<< "$args"
-          bash tooling/ci/test-supervisor.sh cargo nextest run --locked "${cargo_args[@]}" --profile ci --no-fail-fast --no-tests=fail
+          # Only the two pull-request legs reach here; the leg name is the
+          # half of the two-way partition it executes.
+          case "$LEG" in
+            shard-1) partition=1/2 ;;
+            shard-2) partition=2/2 ;;
+            *) echo "::error::unexpected test leg $LEG"; exit 1 ;;
+          esac
+          bash tooling/ci/test-supervisor.sh cargo nextest run --locked "${cargo_args[@]}" --profile ci --no-fail-fast --no-tests=fail --partition "slice:$partition"
       # nextest cannot run doctests; this keeps the selected packages' doctests,
       # including the compile_fail blocks in mindcore-spi, in the lane. It runs
       # after a nextest failure (a red test must still show doctest results) but
       # not when setup or selection failed, because then there is no selection.
       - name: PR doctests
-        if: always() && !cancelled() && steps.affected.outcome == 'success' && (github.event_name == 'pull_request' || github.event_name == 'merge_group')
+        if: always() && !cancelled() && steps.affected.outcome == 'success' && matrix.leg == 'shard-1' && (github.event_name == 'pull_request' || github.event_name == 'merge_group')
         env:
           AFFECTED_ARGS: ${{ steps.affected.outputs.args }}
           CI_TEST_DIAGNOSTICS_DIR: ${{ runner.temp }}/mindcore-test-diagnostics-doctests
@@ -435,8 +458,10 @@ jobs:
         if: failure() || cancelled()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
-          # Artifacts are immutable per run, so a re-run needs its own name.
-          name: test-diagnostics-${{ github.run_attempt }}
+          # Artifacts are immutable per run and named per uploader, so a re-run
+          # and each matrix leg need their own name. The single main/schedule
+          # leg keeps the name it always had.
+          name: test-diagnostics-${{ github.run_attempt }}${{ matrix.leg != 'full' && format('-{0}', matrix.leg) || '' }}
           path: |
             ${{ runner.temp }}/mindcore-test-diagnostics
             ${{ runner.temp }}/mindcore-test-diagnostics-doctests
@@ -447,7 +472,10 @@ jobs:
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
-          name: nextest-junit-${{ github.run_attempt }}
+          # Each leg writes the same path; the leg name keeps the two reports
+          # apart, and the run attempt apart from a re-run. The single
+          # main/schedule leg keeps the name it always had.
+          name: nextest-junit-${{ github.run_attempt }}${{ matrix.leg != 'full' && format('-{0}', matrix.leg) || '' }}
           path: target/nextest/ci/junit.xml
           if-no-files-found: warn
           retention-days: 7
