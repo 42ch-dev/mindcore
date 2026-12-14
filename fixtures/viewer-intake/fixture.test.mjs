@@ -54,7 +54,7 @@ class FixtureTests(unittest.TestCase):
                     stdout = "".join(
                         f"✓ src/intake/preview.test.ts › folder and deflated ZIP preview without importing: {batch}\n"
                         for batch in ("folder", "october", "november", "mixed")
-                    )
+                    ) + "4 tests: 4 passed, 0 failed\n"
                     return mock.Mock(stdout=stdout)
                 return mock.Mock()
 
