@@ -327,9 +327,18 @@ test("a depth cutoff represents the whole subtree before reads, limits and ident
   expect(preview.truncated).toBe(false);
   expect(preview.documents.map(({ path, aliases }) => [path, aliases])).toEqual([[allowed, ["z.md"]]]);
   expect(preview.excluded.map(({ path, reason, bytes }) => [path, reason, bytes])).toEqual([
-    [cutoff, "depth", 0],
+    [cutoff, "depth", 2],
     ["z.md", "alias", 2],
   ]);
+});
+
+test("a real member past the depth bound keeps its declared size", () => {
+  const listing = readZip(buildZip([
+    { name: "a/b/deep.md", data: bytes("x"), declaredSize: 9 * 1024 * 1024, localOffset: 999_999 },
+  ]), { maxDepth: 2 });
+  expect(entryOf(listing, "a/b").reason).toBe("depth");
+  expect(entryOf(listing, "a/b").size).toBe(9 * 1024 * 1024);
+  expect(entryOf(listing, "a/b").bytes).toBe(null);
 });
 
 test("a custom depth applies to implicit and empty directories, not root files", () => {

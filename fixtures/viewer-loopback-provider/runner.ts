@@ -66,7 +66,7 @@ const roleRequest = {
     phase = "run the first role call";
     const first = await host.prompt(roleRequest, "call-1");
     phase = "run the second role call";
-    const second = await host.prompt(roleRequest, "call-1");
+    const second = await host.prompt(roleRequest, "call-2");
     phase = "record the role call results";
     await Storage.setItem(
       "boundary",

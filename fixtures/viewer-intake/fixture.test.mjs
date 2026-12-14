@@ -1,0 +1,79 @@
+// Exercise the fixture scripts themselves against temporary inputs: the archive
+// is byte-identical with or without stray dotfiles, and the preview check sends
+// libtest its filters as positional arguments after the harness separator.
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import test from 'node:test';
+
+const PYTHON = String.raw`
+import contextlib
+import io
+import os
+import runpy
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+from unittest import mock
+
+FIXTURE = Path(os.environ["VIEWER_INTAKE_FIXTURE"])
+
+class FixtureTests(unittest.TestCase):
+    def test_dotfiles_do_not_change_the_archive(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            builder = runpy.run_path(str(FIXTURE / "build.py"))
+            folder = root / "folder"
+            builder["main"].__globals__.update(FOLDER=str(folder), ARCHIVE=str(root / "plain.zip"))
+            folder.mkdir()
+            (folder / "keep.md").write_bytes("观测\r\n".encode())
+            (folder / "note.txt").write_bytes(b"note")
+            with contextlib.redirect_stdout(io.StringIO()):
+                builder["main"]()
+            plain = Path(builder["ARCHIVE"]).read_bytes()
+            (folder / ".DS_Store").write_bytes(b"stray")
+            (folder / "._keep.md").write_bytes(b"appledouble")
+            (folder / ".hidden").mkdir()
+            (folder / ".hidden" / "secret.md").write_bytes(b"hidden")
+            builder["main"].__globals__["ARCHIVE"] = str(root / "dotted.zip")
+            with contextlib.redirect_stdout(io.StringIO()):
+                builder["main"]()
+            self.assertEqual(Path(builder["ARCHIVE"]).read_bytes(), plain)
+            with zipfile.ZipFile(root / "dotted.zip") as archive:
+                self.assertEqual(archive.namelist(), ["keep.md", "note.txt"])
+                self.assertEqual(archive.read("keep.md"), "观测\r\n".encode())
+
+    def test_preview_passes_positional_libtest_filters(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            calls = []
+
+            def run(command, **kwargs):
+                calls.append(command)
+                if command[0] == "nsh":
+                    stdout = "".join(
+                        f"✓ src/intake/preview.test.ts › folder and deflated ZIP preview without importing: {batch}\n"
+                        for batch in ("folder", "october", "november", "mixed")
+                    )
+                    return mock.Mock(stdout=stdout)
+                return mock.Mock()
+
+            checker = runpy.run_path(str(FIXTURE / "check-preview.py"))
+            with mock.patch("subprocess.run", side_effect=run), contextlib.redirect_stdout(io.StringIO()):
+                checker["check"](root.resolve())
+            cargo = next(command for command in calls if command[0] == "cargo")
+            separator = cargo.index("--")
+            harness = cargo[separator + 1:]
+            self.assertEqual(harness[0], "--test-threads=1")
+            self.assertEqual(harness[1:], ["the_batch_bound", "the_per_file_bound", "a_file_nobody_reads"])
+
+unittest.main()
+`;
+
+test('the intake fixture scripts exclude dotfiles and pass valid libtest filters', () => {
+  const result = spawnSync('python3', ['-c', PYTHON], {
+    env: { ...process.env, VIEWER_INTAKE_FIXTURE: new URL('.', import.meta.url).pathname },
+    encoding: 'utf8',
+  });
+  assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+});

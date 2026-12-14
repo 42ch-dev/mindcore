@@ -98,7 +98,8 @@ def check(root):
         [
             "cargo", "test", "--manifest-path", str(REPO / "Cargo.toml"), "--locked", "--offline",
             "-p", "mind-viewer-folder-source", "--lib",
-            "--", "the_batch_bound", "the_per_file_bound", "a_file_nobody_reads", "--test-threads=1",
+            "--", "--test-threads=1",
+            "the_batch_bound", "the_per_file_bound", "a_file_nobody_reads",
         ],
         cwd=root, env=env, check=True,
     )

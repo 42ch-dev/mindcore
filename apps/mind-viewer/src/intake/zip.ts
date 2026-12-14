@@ -356,7 +356,7 @@ export function readZip(bytes: Uint8Array, options?: ZipIntakeOptions): ZipListi
         clean = segments.slice(0, limits.maxDepth).join("/");
         if (cutoffs.has(clean)) continue;
         cutoffs.add(clean);
-        size = 0;
+        if (isDirectory) size = 0;
         refusal = "depth";
       }
     }

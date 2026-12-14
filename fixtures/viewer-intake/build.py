@@ -8,8 +8,9 @@ properties the fixture must prove are not reachable from Info-ZIP on macOS:
 * the non-empty text documents are deflated, so the preview path really inflates
   a member instead of only reading stored bytes.
 
-Every name, byte and count is copied unchanged from `folder/`, and one fixed
-timestamp keeps two builds of the same contents byte-identical.
+Every visible name, byte and count is copied unchanged from `folder/`, and one
+fixed timestamp keeps two builds of the same contents byte-identical. Dot-prefixed
+filesystem entries are not archive members.
 
 Run from anywhere: `python3 fixtures/viewer-intake/build.py`.
 """
@@ -34,8 +35,7 @@ UTF8_NAME = 0x800
 def names():
     """The folder's entries in the same order the preview sorts them: by code point."""
     listed = os.listdir(FOLDER)
-    listed.sort()
-    return listed
+    return sorted(name for name in listed if not name.startswith("."))
 
 
 def main():

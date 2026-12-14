@@ -261,6 +261,10 @@ jobs:
         run: node --test tooling/ci/viewer-imports.test.mjs
       - name: Check the Viewer import boundary
         run: node tooling/ci/viewer-imports.mjs apps/mind-viewer
+      - name: Test the Viewer intake fixtures
+        run: node --test fixtures/viewer-intake/fixture.test.mjs
+      - name: Test the loopback responder
+        run: bun test fixtures/viewer-loopback-provider/responder.test.mjs
       - name: Test the test supervisor
         run: bash tooling/ci/test-supervisor.test.sh
       - name: Upload supervisor fixture diagnostics

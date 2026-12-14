@@ -31,8 +31,7 @@ test("the decoded text re-encodes to the admitted bytes, byte order mark and all
 test("the path order is the code points', which is the bytes' and not JavaScript's", () => {
   const astral = "😀.md";
   const bmp = "\u{fffd}.md";
-  // JavaScript's `<` compares UTF-16 code units, so it puts the astral name first.
-  expect(astral < bmp).toBe(true);
+  // JavaScript's `<` would compare UTF-16 units; the path order compares code points.
   expect(comparePaths(astral, bmp)).toBe(1);
   expect(comparePaths(bmp, astral)).toBe(-1);
   expect(comparePaths("a.md", "a.md")).toBe(0);
