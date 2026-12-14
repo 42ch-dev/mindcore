@@ -60,6 +60,8 @@ class FixtureTests(unittest.TestCase):
                         for batch in ("folder", "october", "november", "mixed")
                     ) + "4 tests: 4 passed, 0 failed\n"
                     return mock.Mock(stdout=stdout)
+                if command[0] == "cargo":
+                    return mock.Mock(stdout="test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out\n")
                 return mock.Mock()
 
             checker = runpy.run_path(str(FIXTURE / "check-preview.py"))

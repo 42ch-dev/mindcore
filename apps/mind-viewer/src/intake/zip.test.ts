@@ -542,6 +542,22 @@ test("a caller's path policy narrows admission after duplicate identity", () => 
   ]);
 });
 
+test("a refused variant does not reserve the folded identity a later accepted variant needs", () => {
+  for (const refusedFirst of [true, false]) {
+    const refused = { name: "Case.md", data: bytes("upper") };
+    const accepted = { name: "case.md", data: bytes("lower") };
+    const listing = readZip(
+      buildZip(refusedFirst ? [refused, accepted] : [accepted, refused]),
+      { select: (path) => path === "case.md" },
+    );
+    expect(entryOf(listing, "case.md").kind).toBe("file");
+    expect(sameBytes(entryOf(listing, "case.md").bytes, bytes("lower"))).toBe(true);
+    // Refused first: the variant is merely not selected and the accepted one keeps its body.
+    // Accepted first: the reservation stands and the later variant is ambiguous.
+    expect(reasonOf(listing, "Case.md")).toBe(refusedFirst ? "not_selected" : "ambiguous");
+  }
+});
+
 test("duplicate and ambiguous paths keep the first and name the second", () => {
   const listing = readZip(
     buildZip([
