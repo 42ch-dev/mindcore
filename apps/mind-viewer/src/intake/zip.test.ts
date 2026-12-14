@@ -368,6 +368,24 @@ test("absolute, escaping and malformed names are refused", () => {
   expect(listing.entries.some((entry) => entry.path === "b\u{fffd}.md")).toBe(true);
 });
 
+test("a non-UTF-8 name cannot duplicate or shadow a valid path", () => {
+  for (const validFirst of [false, true]) {
+    const invalid = { name: new Uint8Array([0xff, 0x2e, 0x6d, 0x64]), data: bytes("invalid") };
+    const valid = { name: "\u{fffd}.md", data: bytes("valid") };
+    const listing = readZip(buildZip(validFirst ? [valid, invalid] : [invalid, valid]));
+    const collisions = listing.entries.filter((entry) => entry.path === "\u{fffd}.md");
+    expect(collisions.length).toBe(2);
+    expect(collisions.filter((entry) => entry.kind === "file").length).toBe(validFirst ? 1 : 0);
+    expect(collisions.filter((entry) => entry.kind === "excluded").length).toBe(validFirst ? 1 : 2);
+    if (validFirst) {
+      const kept = collisions.find((entry) => entry.kind === "file");
+      expect(sameBytes(kept?.bytes ?? null, bytes("valid"))).toBe(true);
+    }
+    expect(collisions.filter((entry) => entry.reason === "duplicate").length).toBe(1);
+    expect(collisions.filter((entry) => entry.reason === "name_not_utf8").length).toBe(validFirst ? 0 : 1);
+  }
+});
+
 test("duplicate and ambiguous paths keep the first and name the second", () => {
   const listing = readZip(
     buildZip([

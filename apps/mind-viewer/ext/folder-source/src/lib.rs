@@ -292,7 +292,8 @@ fn entry(entry: core::Entry) -> FolderEntry {
 /// The selection `this` holds, refusing a disposed instance without borrowing it.
 fn live(this: &Instance<FolderSelection>) -> Result<Arc<Selection>, JsError> {
     if this.is_disposed() {
-        return Err(JsError::Type("FolderSelection is disposed".to_owned()));
+        return Err(JsError::Type("FolderSelection is disposed".to_owned())
+            .with_code(core::Failure::closed().code));
     }
     Ok(this.with(|selection| Arc::clone(&selection.state)))
 }
@@ -478,6 +479,7 @@ mod tests {
         source.dispose();
         let failure = live(&source).expect_err("a disposed selection refuses");
         assert!(failure.message().contains("disposed"));
+        assert_eq!(failure.code(), Some("HANDLE_CLOSED"));
     }
 
     #[test]

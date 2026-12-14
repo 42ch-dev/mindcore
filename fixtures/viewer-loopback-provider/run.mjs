@@ -131,6 +131,12 @@ async function runAsync(command, args, options) {
   return promise;
 }
 
+function assertWrapperPath(env, binDir) {
+  if (env.PATH?.split(path.delimiter)[0] !== binDir) {
+    fail(`the omp wrapper directory is not first on PATH: ${env.PATH ?? ""}`);
+  }
+}
+
 function assertSkip(result, label) {
   const output = `${result.stdout ?? ""}${result.stderr ?? ""}`;
   if (result.error) {
@@ -294,9 +300,11 @@ try {
     `confinement negative: 127.0.0.1:${deniedPort} denied with EPERM; allowlisted 127.0.0.1:${LOOPBACK_PORT} permitted`,
   );
 
+  const missingEnv = { ...baseEnv, PATH: `${binDir}:${baseEnv.PATH}`, [testOnlyEnv]: ompPath };
+  assertWrapperPath(missingEnv, binDir);
   const missingStage = await runAsync(nsh, ["test", testFile], {
     cwd: stagedApp,
-    env: { ...baseEnv, [testOnlyEnv]: ompPath },
+    env: missingEnv,
     timeout: 120_000,
   });
   const missingOutput = `${missingStage.stdout ?? ""}${missingStage.stderr ?? ""}`;
@@ -318,6 +326,7 @@ try {
     [testOnlyEnv]: ompPath,
     PI_CODING_AGENT_DIR: path.join(stage, "agent"),
   };
+  assertWrapperPath(probeEnv, binDir);
   const probe = await runAsync(nsh, ["test", testFile], {
     cwd: stagedApp,
     env: probeEnv,

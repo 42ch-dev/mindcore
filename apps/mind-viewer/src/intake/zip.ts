@@ -331,25 +331,23 @@ export function readZip(bytes: Uint8Array, options?: ZipIntakeOptions): ZipListi
       break;
     }
     counted += 1;
-    if (path === null) {
-      answered.push({ kind: "excluded", path: lossy(nameBytes), size, bytes: null, reason: "name_not_utf8" });
-      continue;
+    const clean = path === null ? lossy(nameBytes) : path.replace(/\/$/, "");
+    if (path !== null) {
+      if (path.startsWith("/") || path.startsWith("\\") || /^[A-Za-z]:/.test(path)) {
+        answered.push({ kind: "excluded", path, size, bytes: null, reason: "absolute_path" });
+        continue;
+      }
+      const segments = clean.split("/");
+      const badSegment = segments.find(
+        (segment) => segment === "" || segment === "." || segment === ".." || segment.includes("\\") || segment.includes("\0"),
+      );
+      if (badSegment !== undefined) {
+        const reason: ZipExclusionReason =
+          badSegment === ".." || badSegment === "." ? "path_escape" : "invalid_name";
+        answered.push({ kind: "excluded", path, size, bytes: null, reason });
+        continue;
+      }
     }
-    if (path.startsWith("/") || path.startsWith("\\") || /^[A-Za-z]:/.test(path)) {
-      answered.push({ kind: "excluded", path, size, bytes: null, reason: "absolute_path" });
-      continue;
-    }
-    const segments = path.replace(/\/$/, "").split("/");
-    const badSegment = segments.find(
-      (segment) => segment === "" || segment === "." || segment === ".." || segment.includes("\\") || segment.includes("\0"),
-    );
-    if (badSegment !== undefined) {
-      const reason: ZipExclusionReason =
-        badSegment === ".." || badSegment === "." ? "path_escape" : "invalid_name";
-      answered.push({ kind: "excluded", path, size, bytes: null, reason });
-      continue;
-    }
-    const clean = path.replace(/\/$/, "");
     const foldedPath = clean.normalize("NFC").toLowerCase();
     if (seen.has(clean)) {
       answered.push({ kind: "excluded", path: clean, size, bytes: null, reason: "duplicate" });
@@ -368,6 +366,10 @@ export function readZip(bytes: Uint8Array, options?: ZipIntakeOptions): ZipListi
     }
     seen.add(clean);
     folded.add(foldedPath);
+    if (path === null) {
+      answered.push({ kind: "excluded", path: clean, size, bytes: null, reason: "name_not_utf8" });
+      continue;
+    }
     if (kind === 0o120000) {
       answered.push({ kind: "excluded", path: clean, size, bytes: null, reason: "link" });
       continue;
