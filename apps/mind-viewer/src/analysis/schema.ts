@@ -168,7 +168,7 @@ export function schemaSatisfied(value: unknown, schema: unknown): string | null 
       return "the reply schema's properties are unreadable";
     }
     for (const [key, member] of Object.entries(members)) {
-      const property = declared[key];
+      const property = Object.hasOwn(declared, key) ? declared[key] : undefined;
       if (property === undefined) {
         const extra = rule.additionalProperties;
         if (extra === false) {
@@ -188,7 +188,7 @@ export function schemaSatisfied(value: unknown, schema: unknown): string | null 
       }
     }
     for (const [key, property] of Object.entries(declared)) {
-      if (!(key in members)) {
+      if (!Object.hasOwn(members, key)) {
         const required = rule.required;
         if (Array.isArray(required) && required.includes(key)) {
           return "the reply is missing a member the schema requires";
@@ -211,7 +211,7 @@ export function schemaSatisfied(value: unknown, schema: unknown): string | null 
       return "the reply is not an object";
     }
     for (const key of required) {
-      if (!(key in members)) {
+      if (!Object.hasOwn(members, key)) {
         return "the reply is missing a member the schema requires";
       }
     }

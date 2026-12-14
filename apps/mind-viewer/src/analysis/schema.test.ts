@@ -191,9 +191,38 @@ test("omitted additionalProperties allows extras while explicit constraints stil
   ).toBeNull();
 });
 
+test("prototype-chain members neither declare properties nor satisfy required", () => {
+  const schema = {
+    type: "object",
+    properties: { value: { type: "string" } },
+    required: ["value"],
+    additionalProperties: false,
+  };
+  for (const key of ["__proto__", "constructor", "toString"]) {
+    expect(schemaSatisfied({}, { ...schema, required: [key] })).not.toBeNull();
+    expect(schemaSatisfied({ [key]: "ok" }, schema)).not.toBeNull();
+  }
+  expect(schemaSatisfied(Object.create({ value: "inherited" }), schema)).not.toBeNull();
+  expect(schemaSatisfied({ value: "own" }, schema)).toBeNull();
+});
+
 test("a schema member this host does not check is refused, never skipped", () => {
   expect(schemaSatisfied({ any: 1 }, { type: "object", patternProperties: {} })).not.toBeNull();
   expect(schemaSatisfied("x", { type: "string", format: "date" })).not.toBeNull();
   expect(schemaSatisfied({ a: 1 }, { type: "object", properties: { a: true } })).not.toBeNull();
   expect(schemaSatisfied(null, null)).not.toBeNull();
+});
+
+test("a schema may explicitly declare prototype-chain property names", () => {
+  for (const key of ["__proto__", "constructor", "toString"]) {
+    const schema = {
+      type: "object",
+      properties: { [key]: { type: "string" } },
+      required: [key],
+      additionalProperties: false,
+    };
+    expect(schemaSatisfied({ [key]: "own" }, schema)).toBeNull();
+    expect(schemaSatisfied({}, schema)).not.toBeNull();
+    expect(schemaSatisfied({ [key]: 1 }, schema)).not.toBeNull();
+  }
 });

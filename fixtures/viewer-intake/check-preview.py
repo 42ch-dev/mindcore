@@ -3,6 +3,7 @@
 
 import json
 import os
+import re
 import runpy
 import shutil
 import subprocess
@@ -53,6 +54,14 @@ def batch(folder, exclusions):
                 raise ValueError(f"{archive}: {name} must be deflated")
             entries.append(entry)
     return {"name": folder.name, "entries": entries, "zip": list(archive.read_bytes())}
+
+
+def passed_tests(output, tests):
+    plain = re.sub(r"\x1b\[[0-9;]*m", "", output)
+    totals = re.findall(r"(?m)^.*?\b\d+ tests: (\d+) passed, \d+ failed", plain)
+    count = sum(map(int, totals))
+    if count < tests:
+        raise SystemExit(f"expected at least {tests} passing preview tests, got {count}")
 
 
 def check(root):
@@ -112,12 +121,28 @@ def check(root):
     )
     print(result.stdout, end="")
     result.check_returncode()
+    passed_tests(result.stdout, len(batches))
     for item in batches:
         label = f"folder and deflated ZIP preview without importing: {item['name']}"
         if f"✓ {TEST} › {label}" not in result.stdout:
             raise SystemExit(f"no passing staged case: {label}")
 
 
+def self_check():
+    passed_tests("2 tests: 2 passed, 0 failed", 2)
+    passed_tests("1 tests: 1 passed, 0 failed\n1 tests: 1 passed, 0 failed\n", 2)
+    passed_tests("\x1b[32m✓\x1b[0m 2 tests: 2 passed, 0 failed (1s)\n", 2)
+    passed_tests("✓ 21 tests: 21 passed, 0 failed (1m 9s)\n", 4)
+    for output in ["1 tests: 0 passed, 0 failed", "1 tests: 1 passed, 1 failed"]:
+        try:
+            passed_tests(output, 2)
+        except SystemExit:
+            pass
+        else:
+            raise AssertionError(f"insufficient passing tests must be refused: {output}")
+
+
 if __name__ == "__main__":
+    self_check()
     with tempfile.TemporaryDirectory(prefix="mind-viewer-intake-") as directory:
         check(Path(directory).resolve())
