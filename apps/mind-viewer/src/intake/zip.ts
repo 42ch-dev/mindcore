@@ -12,7 +12,7 @@
 import { Picker } from "nsh";
 import { inflateRawSync } from "zlib";
 
-/** The module's own ceilings: a caller's bound may only be lower. */
+/** The defaults: a caller may lower any bound, or raise it up to `CAP`. */
 export const ZIP_LIMITS = {
   /** The largest archive read, in bytes. */
   archiveBytes: 64 * 1024 * 1024,

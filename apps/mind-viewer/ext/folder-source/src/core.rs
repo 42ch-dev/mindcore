@@ -49,10 +49,12 @@ impl Limits {
     ) -> Result<Self, Failure> {
         Ok(Self {
             max_depth: bounded("maxDepth", max_depth, u64::from(MAX_DEPTH), 16)? as u32,
-            max_entries: usize::try_from(bounded("maxEntries", max_entries, MAX_ENTRIES, 2_000)?)
-                .map_err(|_| {
-                Failure::invalid("`maxEntries` is past what this platform holds")
-            })?,
+            max_entries: {
+                let entries = bounded("maxEntries", max_entries, MAX_ENTRIES, 2_000)?;
+                usize::try_from(entries).map_err(|_| {
+                    Failure::invalid("`maxEntries` is past what this platform holds")
+                })?
+            },
             max_file_bytes: bounded(
                 "maxFileBytes",
                 max_file_bytes,

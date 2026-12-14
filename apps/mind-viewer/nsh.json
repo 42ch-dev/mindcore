@@ -4,6 +4,16 @@
   "version": "0.0.1",
   "build": 1,
   "entry": "src/intake/zip.ts",
+  "dependencies": {
+    "mindcore-nshm": {
+      "path": "../../crates/mindcore-nshm",
+      "version": "^0.2.0-alpha.1"
+    },
+    "mind-viewer-folder-source": {
+      "path": "ext/folder-source",
+      "version": "^0.2.0-alpha.1"
+    }
+  },
   "capabilities": {
     "picker": true,
     "process": {
