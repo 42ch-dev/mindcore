@@ -2,13 +2,13 @@
 
 - Path symbols. The values below are the **bootstrap default** layout — the paths
   this scaffold creates when the repository declares nothing; a `.mstarc` declaration
-  overrides them (resolve the live values with `mstar path resolve`):
+  overrides them (resolve the live values with `mstar harness paths`):
   {HARNESS_DIR} = .mstar/; {PLAN_DIR} = .mstar/plans/; {SDD_DIR} = .mstar/sdd/<plan-id>/;
   {ITERATION_DIR} = .mstar/iterations/; {KNOWLEDGE_DIR} = .agents/knowledge/;
   {SPECS_DIR} = .agents/specs/; {ADR_DIR} = .agents/adr/; {WORKFLOW_DIR} = .mstar/workflows/;
-  {PROJECT_DIR} = .mstar/projects/ (SSOT: skills/mstar-conventions; .mstarc declares the layout).
+  {NOTES_DIR} = .mstar/notes/ (SSOT: skills/mstar-conventions; .mstarc declares the layout).
 - Process vs results: process artifacts (plans/, iterations/, sdd/, status.json, workflows/,
-  projects/) stay under {HARNESS_DIR} and are gitignored; results (this file, {KNOWLEDGE_DIR},
+  notes/) stay under {HARNESS_DIR} and are gitignored; results (this file, {KNOWLEDGE_DIR},
   {SPECS_DIR}, {ADR_DIR}) are tracked and shared across clones.
 - Done: only @project-manager may set Done; implementers set InReview.
 - Upstream changes are the owner's decision: when a task requires modifying or improving an
@@ -28,10 +28,11 @@
   README, `docs/`, specs, ADR and knowledge MUST NOT copy scalar version pins, version-derived
   counts, copied membership lists or version-pinned source line numbers. Name the symbol or behavior
   and link the owning machine file. Historical release identity belongs to the repository's
-  tags/releases, not a restated number. Until upstream MStar lint enforces this
-  (btspoony/mstar-harness#1132), authors
-  and reviewers enforce it manually; a documentation comparison check must not become a second
-  authority.
+  tags/releases, not a restated number. Upstream `mstar lint` enforces this with its
+  version-pin rules (`lint.markdown.version-pin`, `lint.specs.version-pin`,
+  `lint.adr.version-pin`); until this repository wires that lint into CI, authors and
+  reviewers enforce it manually, and a documentation comparison check must not become a
+  second authority.
 - Do not restate `CONTRIBUTING.md` or `CHANGELOG.md` in either README; link to them.
 - SemVer & storage-compatibility policy → `docs/semver.md` (machine-checked by
   `tooling/semver/check.mjs` in CI).
