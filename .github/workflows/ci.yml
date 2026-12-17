@@ -506,12 +506,12 @@ jobs:
       # Incremental artefacts bloat the restored/saved target directory without
       # speeding a fresh runner's single compile up; CI wants whole-crate reuse.
       CARGO_INCREMENTAL: "0"
-      NSH_VERSION: "v0.9.0"
+      NSH_VERSION: "v0.10.0"
       # SHA-256 of the release's `nsh-linux-x86_64.tar.gz`, as published in the
       # `nsh-linux-x86_64.tar.gz.sha256` asset next to it. The downloaded bytes
       # must match this file before anything is extracted, so a re-tagged or
       # altered release fails the lane instead of running.
-      NSH_ARCHIVE_SHA256: "d6fd87bed647299bafbe81da9b1f5d65a035e4c8af420a237c285cbd632cd200"
+      NSH_ARCHIVE_SHA256: "e3cf02629ba3efc781f76a60a29b7a85d89c5fba700dc868f346136f987e7f01"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

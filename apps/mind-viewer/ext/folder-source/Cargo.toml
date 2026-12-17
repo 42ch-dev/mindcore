@@ -11,7 +11,7 @@ include = ["src/**/*.rs", "Cargo.toml", "LICENSE"]
 publish = false
 
 [dependencies]
-nsh-core = "0.9"
+nsh-core = "0.10"
 # `openat` with `O_NOFOLLOW`: the same primitive the platform's own file layer
 # reaches a folder with, already in this workspace's graph through `nsh-core`.
 rustix = { version = "1", features = ["fs"] }
@@ -19,6 +19,6 @@ tokio = { workspace = true, features = ["rt", "sync"] }
 
 [dev-dependencies]
 # The declaration test reads the set's TypeScript; a build without it generates none.
-nsh-core = { version = "0.9", features = ["declarations"] }
+nsh-core = { version = "0.10", features = ["declarations"] }
 tokio = { workspace = true, features = ["macros", "rt"] }
 tempfile = "3.27.0"
