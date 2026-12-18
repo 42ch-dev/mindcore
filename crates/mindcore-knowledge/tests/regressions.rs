@@ -1,6 +1,6 @@
-//! One regression per finding of the task-3 review (F1–F8). Each asserts the
-//! behaviour the review named, on the exact bytes it named, so a later change
-//! that reintroduces the defect fails here rather than only in review.
+//! Regression tests for specific defects. Each asserts the behaviour on
+//! the exact bytes that exposed it, so a later change that reintroduces the
+//! defect fails here.
 
 use std::ops::Range;
 
@@ -43,7 +43,7 @@ fn section<'a>(compilation: &'a Compilation, id: &str) -> &'a mindcore_spi::know
         .unwrap_or_else(|| panic!("section `{id}` compiled"))
 }
 
-/// F1: the parser records a heading's offset at its first `#`, past any consumed
+/// The parser records a heading's offset at its first `#`, past any consumed
 /// indentation. A span anchored there would start two bytes late and would hash
 /// the child's spaces as the parent's body bytes.
 #[test]
@@ -85,7 +85,7 @@ fn indented_child_heading_anchors_both_spans_at_the_physical_line_start() {
     );
 }
 
-/// F1 (second half): the parent's body slice must not end in the child's
+/// The parent's body slice must not end in the child's
 /// indentation, whatever that indentation is.
 #[test]
 fn a_parents_body_slice_excludes_the_following_line_indent() {
@@ -112,7 +112,7 @@ fn fingerprint(document: &str, id: &str) -> String {
     section(&compile(document), id).fingerprint.clone()
 }
 
-/// F2: an input ending in `\n` ends with a terminator, not with a blank line.
+/// An input ending in `\n` ends with a terminator, not with a blank line.
 /// `normalise` must be the identity on a fenced body for every count of terminal
 /// newlines; an extra synthetic one would be hashed into two digests.
 #[test]
@@ -146,7 +146,7 @@ fn an_unclosed_fences_fingerprint_distinguishes_every_terminal_newline_count() {
     );
 }
 
-/// F2 (document level): the same holds for the whole-document digest input.
+/// The same holds for the whole-document digest input.
 #[test]
 fn the_document_digest_distinguishes_terminal_newlines_inside_a_fence() {
     let short = format!("{PRE}## Sec {{#s kind=n}}\n\n~~~\ncode\n");
@@ -160,7 +160,7 @@ fn the_document_digest_distinguishes_terminal_newlines_inside_a_fence() {
     );
 }
 
-/// F3: encoding and carriage-return diagnostics are ordinary violations and take
+/// Encoding and carriage-return diagnostics are ordinary violations and take
 /// part in the one `(start, rule)` sort, in either byte order.
 #[test]
 fn mixed_encoding_and_carriage_return_sort_by_position_then_rule() {
@@ -187,7 +187,7 @@ fn mixed_encoding_and_carriage_return_sort_by_position_then_rule() {
     assert_eq!(encoding_first.sections.len(), 0);
 }
 
-/// F4: the parser trims tabs as well as spaces before recognizing an attribute
+/// The parser trims tabs as well as spaces before recognizing an attribute
 /// block, so a tab-suffixed block is a real block with a valid id and kind. The
 /// only refusal is the trailing whitespace itself.
 #[test]
@@ -198,7 +198,7 @@ fn a_tab_suffixed_attribute_block_still_yields_its_section() {
     assert_eq!(section(&compilation, "c").heading, "Child");
 }
 
-/// F4 (second half): a space-suffixed block behaves the same, and the two differ
+/// A space-suffixed block behaves the same, and the two differ
 /// only in the byte the whitespace rule points at.
 #[test]
 fn a_space_suffixed_attribute_block_still_yields_its_section() {
@@ -208,7 +208,7 @@ fn a_space_suffixed_attribute_block_still_yields_its_section() {
     assert_eq!(section(&compilation, "c").span_digest.len(), 32);
 }
 
-/// F5: the canonical metadata block is the one at byte zero. A metadata event the
+/// The canonical metadata block is the one at byte zero. A metadata event the
 /// parser recognizes after a leading blank line is an ordinary block before the
 /// H1, so the document has no metadata and that block is reported.
 #[test]
@@ -223,7 +223,7 @@ fn a_metadata_block_away_from_byte_zero_is_not_the_documents_metadata() {
     );
 }
 
-/// F5 (second half): a first line that is not exactly `---` cannot be the
+/// A first line that is not exactly `---` cannot be the
 /// canonical opener even when the parser still reports a block at byte zero — a
 /// form feed after the hyphens is ASCII whitespace to the parser's scanner. The
 /// document therefore has no metadata, and the block before the H1 is reported.
@@ -241,7 +241,7 @@ fn a_form_feed_after_the_opening_hyphens_is_not_a_canonical_opener() {
     );
 }
 
-/// F5 (third half): a metadata block later in the document must not replace the
+/// A metadata block later in the document must not replace the
 /// canonical event at byte zero. Keeping the first event is what makes the valid
 /// preamble still compile; replacing it would falsely report `metadata_unterminated`.
 #[test]
@@ -267,7 +267,7 @@ fn a_second_metadata_block_does_not_displace_the_canonical_one() {
     );
 }
 
-/// R1: a heading inside a container is still an ATX heading. The span must start at
+/// A heading inside a container is still an ATX heading. The span must start at
 /// the physical line (`>` included, so it holds the quote marker), but the syntax
 /// test must read from the parser's `#` offset — testing the line would see `>` and
 /// wrongly report `heading_not_atx`.
@@ -292,7 +292,7 @@ fn a_quoted_atx_heading_is_not_a_setext_heading() {
     );
 }
 
-/// F6: fence state comes from the parser, so the two-space closer closes — the
+/// Fence state comes from the parser, so the two-space closer closes — the
 /// parser consumes up to the opener's indent from the closing line, then has the
 /// remaining columns, rather than charging both indents together. That makes
 /// `after` ordinary body text, so its trailing run is refused and the terminal
@@ -325,7 +325,7 @@ fn a_two_space_opener_and_closer_close_the_fence() {
     );
 }
 
-/// F6: a tab-suffixed delimiter does not close the fence, so everything after it
+/// A tab-suffixed delimiter does not close the fence, so everything after it
 /// — including a later blank run and a trailing-space line — is fence content and
 /// is emitted verbatim.
 ///
@@ -359,7 +359,7 @@ fn a_tab_suffixed_closing_delimiter_does_not_close_the_fence() {
     );
 }
 
-/// F6: the parser strips container markers before recognizing a fence, so a quoted
+/// The parser strips container markers before recognizing a fence, so a quoted
 /// fenced block is a fence — its contents' trailing spaces are content, not a
 /// refusal, and its blank lines survive normalisation.
 ///
@@ -382,7 +382,7 @@ fn a_quoted_fenced_block_is_fence_content() {
     );
 }
 
-/// F6: the parser refuses a backtick opener whose info string holds a backtick, so
+/// The parser refuses a backtick opener whose info string holds a backtick, so
 /// that line is a paragraph and the later ``` opens a fence that swallows the rest.
 ///
 /// This fixture discriminates: treating the backticked line as an opener would end
@@ -409,7 +409,7 @@ fn a_backtick_info_string_holding_a_backtick_opens_no_fence() {
     );
 }
 
-/// F6: an indented fence's opener line is fence content, info-string trailing
+/// An indented fence's opener line is fence content, info-string trailing
 /// spaces included. The parser's block start is the marker offset, past the indent,
 /// so a line-start containment test would miss the opener and refuse those spaces.
 #[test]
@@ -441,7 +441,7 @@ fn an_indented_openers_info_string_trailing_whitespace_is_fence_content() {
     );
 }
 
-/// F6: the fence map comes from the whole-document parse, so a section body is
+/// The fence map comes from the whole-document parse, so a section body is
 /// normalised inside the container that decides where its fence ends. Here the list
 /// ends at `outside`, so the trailing blank run is outside any fence and both
 /// documents share one document digest.
@@ -477,7 +477,7 @@ fn a_list_context_fence_end_is_the_documents_not_the_slices() {
     );
 }
 
-/// F6 (reverse direction): five spaces continue a list, so genuinely empty lines
+/// Five spaces continue a list, so genuinely empty lines
 /// stay inside its fenced body. Standalone the same bytes would be indented code,
 /// and a slice-local normaliser would collapse those blank lines.
 #[test]
@@ -517,7 +517,7 @@ fn an_ordered_list_continuation_keeps_its_fenced_blank_lines() {
     );
 }
 
-/// D22 / QC2-001: the invisible-definition scan is fence-aware. A `[label]: dest`
+/// D22: the invisible-definition scan is fence-aware. A `[label]: dest`
 /// line inside a fence is content, so it is not a definition and earns no extra
 /// diagnostic. Without the fence map this line would be reported twice: once as
 /// fence content and once as a definition.
@@ -542,7 +542,7 @@ fn a_definition_shaped_line_inside_a_pre_h1_fence_is_content() {
     assert!(compilation.metadata.is_some());
 }
 
-/// D22 / QC2-001: the scan requires a destination per the pinned parser's own rule,
+/// D22: the scan requires a destination per the pinned parser's own rule,
 /// so `[label]:` with nothing after it is a paragraph, not a definition, and the
 /// document is refused for that paragraph rather than for an invisible definition.
 #[test]
@@ -557,7 +557,7 @@ fn a_definition_without_a_destination_is_not_a_definition() {
     );
 }
 
-/// D22 / QC2-001: a real definition before the H1 is reported at exactly its own
+/// D22: a real definition before the H1 is reported at exactly its own
 /// byte range, `[` through the destination.
 #[test]
 fn a_real_definition_before_the_h1_reports_its_exact_range() {
@@ -620,7 +620,7 @@ fn the_first_blank_line_inside_a_section_body_changes_the_fingerprint() {
     );
 }
 
-/// QC3-02 (setext): the pinned parser DOES admit two attributed setext headings on one
+/// The pinned parser DOES admit two attributed setext headings on one
 /// physical LF line, separated by a bare `\r` — measured, not assumed:
 /// `A {#a kind=n}\n===\rB {#b kind=n}\n===\r` yields headings at `0..18` and `18..36`,
 /// both on line 6. So the token scan must be bounded to each heading's own extent, which
@@ -654,7 +654,7 @@ fn two_setext_headings_share_one_physical_line_and_stay_separate() {
     );
 }
 
-/// QC3-02 (setext, one physical line): a genuine setext pair — bare heading text with a
+/// A genuine setext pair — bare heading text with a
 /// `---` underline, no `## ` marker — with **every** line break inside the pair a bare `\r`,
 /// so both headings really do share one LF-delimited physical line. An LF anywhere between
 /// them would split the line and make the claim false.
@@ -705,7 +705,7 @@ fn a_cr_only_setext_pair_shares_one_lf_line() {
     assert_eq!(&document.as_bytes()[84..87], b"Bad");
 }
 
-/// PR #76 round 2, finding 1: the attribute block is the trailing `{…}` the parser
+/// PR #76: the attribute block is the trailing `{…}` the parser
 /// recognises, not "everything from the last `{`". The parser scans back from the final `}`
 /// over anything that is not `{`, `}`, `<`, `>`, `\` or a line break, and needs a `{` there.
 ///
@@ -765,7 +765,7 @@ fn the_attribute_block_is_the_trailing_brace_run_only() {
     );
 }
 
-/// PR #76 round 2, finding 2 / inspector round 3, finding 4: a link title stops at a blank
+/// PR #76: a link title stops at a blank
 /// continuation line. The discriminating shape is an open title, a **blank** line, then a line
 /// holding the closing quote: if the title scanned through the blank line it would close on
 /// that quote and swallow both lines into one definition diagnostic.
@@ -818,9 +818,9 @@ fn a_link_title_does_not_run_through_an_interrupting_heading_line() {
     assert_eq!(&document.as_bytes()[40..59], b"[a]: http://x \"cap\n");
 }
 
-/// QC3-02: many headings on one physical line/// QC3-02: many headings on one physical line/// QC3-02: many headings on one physical line
-/// QC3-02: many headings on one physical line/// PR #76 finding 1: a definition directly after the metadata closing delimiter, with no blank line between, is still invisible content before the H1. The closer ends a block, so the
-/// next line is a block start.
+/// PR #76: a definition directly after the metadata closing delimiter, with no blank line
+/// between, is still invisible content before the H1. The closer ends a block, so the next
+/// line is a block start.
 ///
 /// Measured against the pinned parser first: the document emits no paragraph, so the bytes are
 /// consumed invisibly and must be reported.
@@ -840,7 +840,7 @@ fn a_definition_immediately_after_the_metadata_closer_is_reported() {
     assert!(compilation.metadata.is_some());
 }
 
-/// PR #76 finding 2: the heading text is the source slice, so inline markup is preserved.
+/// PR #76: the heading text is the source slice, so inline markup is preserved.
 /// The parser's text events omit the delimiters (`**Setup**` arrives as `Setup` plus
 /// ` notes`), so concatenating them drops the opening `**` and keeps the closing one.
 #[test]
@@ -866,7 +866,7 @@ fn heading_text_keeps_inline_markup_verbatim() {
     }
 }
 
-/// QC3-02: many headings on one physical line must not cost a rescan of that line
+/// Many headings on one physical line must not cost a rescan of that line
 /// per heading. A bare `\r` ends an ATX heading for the pinned parser, so `n` copies
 /// of `##\r` with no LF between them are `n` headings whose physical line start is the
 /// same offset. A per-heading backward scan would walk that prefix `n` times.
@@ -907,7 +907,7 @@ fn many_headings_on_one_physical_line_stay_correct() {
     );
 }
 
-/// R2: a bodyless final section has an empty body, so its fingerprint must be the
+/// A bodyless final section has an empty body, so its fingerprint must be the
 /// digest of zero bytes. The body range is `N..N`, and a line lookup at the document
 /// length resolves to the last physical line — the heading itself — unless empty
 /// ranges yield no lines.
@@ -927,7 +927,7 @@ fn a_bodyless_final_section_fingerprints_the_empty_body() {
     );
 }
 
-/// R2: the same empty body fingerprints identically without a final LF, and a
+/// The same empty body fingerprints identically without a final LF, and a
 /// rename that changes only the heading line cannot reach the fingerprint.
 #[test]
 fn a_bodyless_final_sections_fingerprint_ignores_its_heading() {
@@ -952,7 +952,7 @@ fn a_bodyless_final_sections_fingerprint_ignores_its_heading() {
     );
 }
 
-/// R2: one added blank line after a bodyless section is a blank-line-only change, so
+/// One added blank line after a bodyless section is a blank-line-only change, so
 /// it must leave the fingerprint at the empty-body value rather than moving it away
 /// from the heading and back.
 #[test]
@@ -968,7 +968,7 @@ fn a_bodyless_final_sections_fingerprint_survives_an_added_blank_line() {
     assert_eq!(section(&compile(&padded), "last").fingerprint, empty);
 }
 
-/// F6: duplicate detection tracks membership, and the
+/// Duplicate detection tracks membership, and the
 /// emitted order is still source order for a document with many distinct ids.
 #[test]
 fn many_distinct_section_ids_keep_source_order() {

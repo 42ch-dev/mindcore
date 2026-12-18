@@ -77,7 +77,7 @@ pub(crate) mod gate {
     struct Parked {
         /// The registration's identity. A `Handle` only ever removes the entry carrying its own
         /// token, so a stale handle from an earlier test cannot delete a later registration that
-        /// happens to reuse the key (QC1-05).
+        /// happens to reuse the key.
         token: u64,
         arrived: Sender<()>,
         release: Receiver<()>,
@@ -176,7 +176,7 @@ pub(crate) mod gate {
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         // Check-and-insert under one lock: a duplicate key panics *instead of* displacing the
         // first registration, so the first test's operation cannot be silently handed to the
-        // second test's handle (QC1-05).
+        // second test's handle.
         let mut registry = lock_registry();
         assert!(
             !registry.contains_key(key),
@@ -299,7 +299,7 @@ impl Fence {
             // handle — or a stale holder — could stall a write, and `open()` with it, with no
             // bound at all. The fence is held only for one operation's critical section, so a
             // hold longer than this budget is either a stuck peer or a leak; either way the
-            // caller gets an answer instead of hanging (QC3-04).
+            // caller gets an answer instead of hanging.
             lock_within(&file, &file_key)?;
         }
         Ok(Self { file })
@@ -349,7 +349,7 @@ pub(crate) fn fence_file_name(file_key: &str) -> String {
 /// `enc` refuses an empty or over-long component — a `DocumentRef` the seam accepts never holds
 /// one — and a gate key must not panic the store, so the refusal becomes a marker containing `!`,
 /// a byte `enc` never emits. A refused component therefore cannot collide with an encoded one,
-/// which a raw-string fallback could (QC1-05).
+/// which a raw-string fallback could.
 #[cfg(test)]
 fn gate_component(field: &str, value: &str) -> String {
     refs::enc(field, value.as_bytes()).unwrap_or_else(|_| format!("!{field}!"))
@@ -361,7 +361,7 @@ fn gate_component(field: &str, value: &str) -> String {
 pub(crate) fn head_cas_gate_key(repo: &Repo, document: &DocumentRef, identity: &str) -> String {
     // The document part is keyed in **`enc` space**, not on the raw strings: `enc` is injective
     // over bytes and never emits NUL, so two distinct identities cannot render one key — not even
-    // ones that embed NUL or a separator themselves (QC1-05). It is also the identity the CAS
+    // ones that embed NUL or a separator themselves. It is also the identity the CAS
     // actually targets, since the head ref is built from the same components.
     format!(
         "head-cas:{}\0{}\0{}\0{identity}",
@@ -642,7 +642,7 @@ fn find_repeat(
         // The path is part of the candidate's identity: the tree spells it, so two requests that
         // differ only in path are different candidates. A tombstone has the empty tree, which spells
         // no path at all — so the comparison is only meaningful for a live document, and an empty
-        // body must not be rejected for having no path to compare (QC2-05 tombstone repeat). The
+        // body must not be rejected for having no path to compare. The
         // bytes are compared immediately below for every candidate, so a tombstone still matches
         // only a tombstone.
         if !request.bytes.is_empty()
@@ -1329,7 +1329,7 @@ mod tests {
         );
     }
 
-    /// QC2-05: the same stage request repeated inside one wall-clock second must answer with the
+    /// The same stage request repeated inside one wall-clock second must answer with the
     /// candidate it already composed, not fail as a storage fault.
     ///
     /// Identical address, parent, path and bytes compose one commit, so the second create finds its
@@ -1390,7 +1390,7 @@ mod tests {
         assert_ne!(other.staging, first.staging);
     }
 
-    /// QC2-05 residual: the repeat is idempotent **across** a wall-clock boundary, which is where
+    /// The repeat is idempotent **across** a wall-clock boundary, which is where
     /// the clock used to make the answer depend on timing.
     #[tokio::test]
     async fn repeating_a_stage_across_a_second_boundary_is_still_idempotent() {
@@ -1427,7 +1427,7 @@ mod tests {
         );
     }
 
-    /// QC2-05 tombstone repeat: an empty body is a valid document state, so repeating a tombstone
+    /// An empty body is a valid document state, so repeating a tombstone
     /// stage must answer the same candidate across a clock boundary rather than mint a second one.
     ///
     /// The tombstone's empty tree spells no path, so the repeat lookup must not require one; the
@@ -1509,7 +1509,7 @@ mod tests {
         );
     }
 
-    /// QC1-05: gate keys join their fields with NUL, so two distinct identities cannot render one
+    /// Gate keys join their fields with NUL, so two distinct identities cannot render one
     /// key. Slash-joining would make `("a/b","c")` and `("a","b/c")` both `a/b/c`.
     #[test]
     fn gate_keys_do_not_collide_across_field_boundaries() {

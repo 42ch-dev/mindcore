@@ -64,7 +64,7 @@ pub fn publish(
     // very call saved. An unparseable credential carries no ref to consume, which is the same
     // answer as a claimed one: nothing for this call to remove.
     let unclaimed = match refs::parse_staging_credential(&candidate.staging.0) {
-        // QC2-03: a pending decision on this attempt may still name this candidate — a non-strict
+        // A pending decision on this attempt may still name this candidate — a non-strict
         // batch that returned `RefBusy` leaves its target decided with its credential in place.
         // The credential is the decision's until it settles, so it is not this call's to remove.
         Some((_, commit))

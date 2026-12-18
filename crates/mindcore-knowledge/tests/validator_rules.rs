@@ -523,7 +523,7 @@ fn lineage_split_out_of_bounds_refuses_wrong_target_counts() {
 
 #[test]
 fn lineage_move_fingerprint_proves_source_target_equality() {
-    // The reviewer's counterexample: parent alpha has fingerprint A, the
+    // A counterexample: parent alpha has fingerprint A, the
     // candidate drops alpha and introduces gamma with a *different* body, and
     // the declaration honestly names gamma's own fingerprint. Under the old
     // reading this was accepted; the amended rule compares the parent's
@@ -1272,7 +1272,7 @@ fn classify_foreign_entry_never_captures_a_same_id_deletion() {
 }
 
 // ---------------------------------------------------------------------------
-// QC2-004: target-side move negative and the upper-bound split witness
+// Target-side move negative and the upper-bound split witness
 // ---------------------------------------------------------------------------
 
 #[test]

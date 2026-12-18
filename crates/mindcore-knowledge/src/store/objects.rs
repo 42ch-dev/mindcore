@@ -761,7 +761,7 @@ fn repeated_attribution(commit: ObjectId) -> KnowledgeError {
 /// A ref that exists but whose object cannot be read is corruption: answering `NotFound` there
 /// would tell a caller the record was never written, and a reader would take the "absent" branch
 /// over a store that has lost data. Only a missing **ref** is absence; once the ref is found, an
-/// object-level miss is `ProviderFailed` (QC2-06).
+/// object-level miss is `ProviderFailed`.
 pub fn read_record_bytes(
     repo: &gix::Repository,
     name: &str,

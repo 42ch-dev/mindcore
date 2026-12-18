@@ -2,13 +2,13 @@
 //!
 //! The definition scanner has to agree with the pinned parser about which bytes the parser
 //! consumes **without emitting any event**. Rather than assert a hand-written list of cases
-//! (which would drift with each reviewer counterexample), this file takes the parser's own
+//! (which would drift with each counterexample), this file takes the parser's own
 //! event stream as the oracle: any byte range in the pre-H1 region that the parser consumed
 //! but never covered with an event is invisible, and every maximal run of such bytes must
 //! appear as exactly one `content_before_h1` diagnostic.
 //!
 //! The matrix is generated from a grammar of fragments, so a future divergence fails here
-//! instead of in a review round.
+//! instead of later.
 
 use std::ops::Range;
 
@@ -230,11 +230,11 @@ fn matrix() -> Vec<String> {
         cases.push(format!("{META}```\n{defect}```\n\n# Title\n"));
     }
     // A definition directly after the metadata closing delimiter, with no blank line: the
-    // closer ends a block, so the next line is a block start. (PR #76 finding 1.)
+    // closer ends a block, so the next line is a block start (PR #76).
     for defect in DEFECTS {
         cases.push(format!("{HEADER}{defect}\n# Title\n"));
     }
-    // Escaped-title and duplicate-label forms the reviewer named.
+    // Escaped-title and duplicate-label forms.
     for body in [
         "[a]: http://x \"ti\\\"tle\"\n",
         "[a]: http://x 'ti\\'tle'\n",

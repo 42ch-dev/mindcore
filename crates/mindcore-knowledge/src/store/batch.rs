@@ -271,7 +271,7 @@ pub(crate) fn publish_target(
 ) -> Result<PublishOutcome, KnowledgeError> {
     let name = refs::document_head(document)?;
 
-    // QC2-01: the recorded OID is a claim, not proof. Before this target can move a head — or be
+    // The recorded OID is a claim, not proof. Before this target can move a head — or be
     // certified `Published` — its commit must exist and carry the address it is filed under, or a
     // dangling object behind an existing ref would be recorded as a publication. `ProviderFailed`
     // here leaves the decision recoverable, which is what the caller needs to retry.
@@ -347,7 +347,7 @@ fn verify_candidate(
     expected_parent: Option<gix::hash::ObjectId>,
 ) -> Result<(), KnowledgeError> {
     // A recorded OID whose object is gone is corruption, not absence: `NotFound` here would
-    // travel out as "no such version" and read like a normal empty answer (QC2-01).
+    // travel out as "no such version" and read like a normal empty answer.
     let trailers = objects::read_trailers(&repo.local(), commit).map_err(|error| match error {
         KnowledgeError::NotFound(_) => KnowledgeError::ProviderFailed(format!(
             "decision candidate {commit} for {} is missing from the store",
@@ -387,7 +387,7 @@ fn resolve_outcome(
     version: u64,
     parent: Option<gix::hash::ObjectId>,
 ) -> Result<Resolution, KnowledgeError> {
-    // QC3-03: the exact parent is the cheapest and most likely answer, and a current parent can
+    // The exact parent is the cheapest and most likely answer, and a current parent can
     // never contain its own child. Comparing it first keeps a persistently held lock from paying
     // a full first-parent walk on every refusal.
     let head = repo.read_ref(&refs::document_head(document)?)?;
@@ -407,7 +407,7 @@ fn resolve_outcome(
     };
     if head == commit {
         // The candidate is the head. Confirm it is readable and address-bound before certifying
-        // it: a ref can outlive its object (QC2-01).
+        // it: a ref can outlive its object.
         verify_candidate(repo, document, commit, version, parent)?;
         return Ok(Resolution::Published);
     }
@@ -543,7 +543,7 @@ fn decide(
 /// its sibling scans, and `decided_operation` — so a dangling or malformed payload has one policy:
 /// `ProviderFailed`. A syntactically valid record missing its `attempt` is refused rather than read
 /// as "no match", because treating it as no match would let an ownership scan authorize a revoke
-/// on an attempt whose records it could not interpret (QC1-04, QC2-06).
+/// on an attempt whose records it could not interpret.
 pub(crate) fn read_record(
     repo: &Repo,
     commit: gix::hash::ObjectId,
@@ -590,7 +590,7 @@ pub(crate) struct BatchTarget {
 /// appears in a surviving `batch/<op>` record belongs to that operation until it settles.
 /// `publish` asks this before deleting a credential: a non-strict batch that returned `RefBusy`
 /// left the target decided and its credential in place, and a later standalone publish of the
-/// same candidate must not consume it out from under the settlement (QC2-03).
+/// same candidate must not consume it out from under the settlement.
 pub fn claimed_by_pending(
     repo: &Repo,
     attempt: &str,
@@ -603,7 +603,7 @@ pub fn claimed_by_pending(
         }
         // Every recorded candidate id must parse. An unparseable one is a malformed record, and
         // reading it as "does not name this commit" would let the caller delete a credential the
-        // record owns — the same fail-closed rule the settlement scan follows (QC1-04).
+        // record owns — the same fail-closed rule the settlement scan follows.
         let names_this = record
             .targets
             .iter()
@@ -633,7 +633,7 @@ pub fn decided_operation(repo: &Repo, attempt: &str) -> Result<Option<String>, K
     for (name, commit) in repo.list_refs(&format!("{}/batch/", refs::ROOT))? {
         // One reader, one policy: a record this scan cannot interpret is a fault, not a
         // non-match — treating it as no match would let `discard` revoke an attempt whose
-        // decision it could not read (QC1-04).
+        // decision it could not read.
         let record = read_record(repo, commit).map_err(|error| match error {
             KnowledgeError::ProviderFailed(message) => {
                 KnowledgeError::ProviderFailed(format!("{name}: {message}"))
@@ -1743,7 +1743,7 @@ mod tests {
         // nothing from its siblings. The trailing slash on the scope additionally makes
         // gix start the *walk* at the namespace directory, which this cannot observe —
         // a filtered walk returns the same rows. That part is asserted only by the
-        // scope string itself, and the review's F5 note records the limit.
+        // scope string itself; this test cannot observe the walk start.
         let (_dir, store) = store().await;
         let attempt = store.begin_attempt().await.expect("attempt");
         // A document head and a staging ref are siblings of `batch/`.
@@ -2116,7 +2116,7 @@ mod tests {
         );
     }
 
-    /// QC2-01 residual (A): a decision record whose `expected_parent` disagrees with the candidate
+    /// A decision record whose `expected_parent` disagrees with the candidate
     /// commit's actual parent is refused, even when every other field matches.
     ///
     /// The commit is address-bound and version-bound, so only the parent can be wrong; the check
@@ -2143,7 +2143,7 @@ mod tests {
             .expect("the true parent binds");
     }
 
-    /// QC2-01 strict parent equality: a merge commit is not a knowledge document.
+    /// Strict parent equality: a merge commit is not a knowledge document.
     ///
     /// A candidate whose commit carries two parents cannot be a document version even when its first
     /// parent is the recorded one, so the check compares the whole parent list.

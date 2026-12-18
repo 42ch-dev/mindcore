@@ -85,7 +85,7 @@ impl SettledRecord {
     ///
     /// `cfg(test)`: a settled record is a retained fact, and this projection exists only so
     /// recovery's own tests can read it back as the seam's outcome. Nothing in the provider calls
-    /// it, and a public projection would be a second outcome contract beside the seam's (QC1-07).
+    /// it, and a public projection would be a second outcome contract beside the seam's.
     #[cfg(test)]
     pub(crate) fn outcome(&self, operation_id: &str) -> BatchOutcome {
         BatchOutcome {
@@ -143,7 +143,7 @@ pub(crate) fn settle_pending_with(
 ) -> Result<Vec<refs::OperationId>, KnowledgeError> {
     // Every pending decision is listed and decoded **once** for the whole pass, so a backlog of `B`
     // independent decisions costs `B` decodes, not `B(B-1)/2` — the ownership question is then
-    // answered from this snapshot instead of by re-reading the namespace per settlement (QC3-02).
+    // answered from this snapshot instead of by re-reading the namespace per settlement.
     // The snapshot is taken before any settlement; a decision created while the pass runs is simply
     // not in it, and its own settlement happens on the next pass.
     cache.refresh(repo)?;
@@ -165,7 +165,7 @@ pub(crate) fn settle_pending_with(
 /// Every pending decision, decoded at most once per settlement pass.
 ///
 /// Two different questions need different views of the namespace, and conflating them was the
-/// last-owner race (QC3-02-final A):
+/// last-owner race:
 ///
 /// - The **sweep targets** a settled operation owns come from the pass snapshot. A peer that
 ///   decides during the pass has no credential this settlement may remove, so missing it there is
@@ -507,7 +507,7 @@ fn revoke_then_clean(
     // Ownership is decided from the namespace as it is **now**, under the attempt fence: a batch
     // writer creates its decision ref while holding the same fence, so any decision that will
     // exist is already visible here. The pass snapshot was taken before the fence and can miss a
-    // peer that decided in between, which is the last-owner race (QC3-02-final A).
+    // peer that decided in between, which is the last-owner race.
     let last_owner = attempt_ownership(repo, pending, &record.attempt, operation)?;
 
     // Step 3: the marker, live → revoked.
@@ -567,7 +567,7 @@ fn complete_settled(
     // not outlive the revoke. A non-last owner sweeps only its own targets, because the peer's
     // candidates are still needed.
     //
-    // The revoke precedes the decision delete (R12, now part of the spec): an interruption must
+    // The revoke precedes the decision delete, now part of the spec: an interruption must
     // always leave a discoverable artefact. Revoking first means a crash leaves either the
     // decision ref, which phase 1 replays, or the revoked marker, whose staging phase 3 sweeps —
     // never a live attempt with no evidence at all.
@@ -662,7 +662,7 @@ pub(crate) struct AttemptPending {
 ///
 /// Both questions settlement asks — "is this the last owner?" and "does a peer still name this
 /// commit?" — are answered here from a single pass, so a settlement performs one scan of the
-/// pending namespace rather than two (QC3-02).
+/// pending namespace rather than two.
 ///
 /// **True attempt scoping needs an attempt-keyed record**, which the layout does not have: the
 /// `batch/<op>` ref name carries the operation id only, and the record's `attempt` field is inside
@@ -700,7 +700,7 @@ fn attempt_pending(
         for target in &peer.targets {
             // A candidate id the store cannot parse is a malformed record, and the ownership check
             // must not read it as "no shared commit" — that would sweep a credential the peer names.
-            // Same discipline as the typed reader: fail closed at the boundary (QC1-04).
+            // Same discipline as the typed reader: fail closed at the boundary.
             let commit = gix::hash::ObjectId::from_hex(target.commit.as_bytes()).map_err(|_| {
                 KnowledgeError::ProviderFailed(format!(
                     "batch record {name} names a malformed candidate id: {}",
@@ -810,7 +810,7 @@ pub fn recover(repo: &Repo) -> Result<(), KnowledgeError> {
     // A staging ref with no decision is legal (an undecided candidate) and does not mean there is
     // settled work: phase 1 is driven by the **pending decision list**, not by the settled
     // archive. That keeps a reopen proportional to outstanding decisions rather than to every
-    // operation the store has ever run (QC3-01).
+    // operation the store has ever run.
     let pending_staging = repo.list_refs(&format!("{}/staging/", refs::ROOT))?;
     let pending_batch = repo.list_refs(&format!("{}/batch/", refs::ROOT))?;
     if pending_staging.is_empty() && pending_batch.is_empty() {
@@ -823,9 +823,8 @@ pub fn recover(repo: &Repo) -> Result<(), KnowledgeError> {
     // 1. Settled operations that still have a decision ref complete their own settlement and are
     //    never re-decided. The scan is driven by **point reads of the residual `batch/` refs** — the
     //    namespace listing below plus one `settled/<op>` read each — not by traversing the retained
-    //    settled archive: R12 guarantees every interrupted settled operation keeps its decision ref,
-    //    so the pending list is the complete candidate set and the archive is never enumerated
-    //    (QC3-01).
+    //    settled archive: every interrupted settled operation keeps its decision ref,
+    //    so the pending list is the complete candidate set and the archive is never enumerated.
     for (name, batch_commit) in &pending_batch {
         let Some(operation) = refs::operation_of(name, "batch") else {
             continue;
@@ -839,12 +838,12 @@ pub fn recover(repo: &Repo) -> Result<(), KnowledgeError> {
     }
 
     // 2. Decided, unsettled operations roll forward, through this pass's cache: one decode per
-    //    record for the whole replay (QC3-02 #4).
+    //    record for the whole replay.
     settle_pending_with(repo, &mut pending)?;
 
     // 3. A revoked attempt's remaining staging refs belong to an interrupted discard. The
     //    authoritative marker read and the sweep both happen under the attempt fence, so two
-    //    openers — or an opener and a `discard` — cannot race each other's deletes (QC2-04).
+    //    openers — or an opener and a `discard` — cannot race each other's deletes.
     let mut attempts: Vec<String> = Vec::new();
     for (name, _) in &pending_staging {
         if let Some(attempt) = name.split('/').nth(3) {
@@ -964,7 +963,7 @@ fn to_settled(
             // Only a terminal refusal reaches a record: the settlement pass aborts on `RefBusy`
             // before writing anything, because that answer is never terminal. The `Option` is what
             // the record schema uses for "no terminal reason", and a retryable one must never be
-            // spelled into it (QC1-07).
+            // spelled into it.
             reason: terminal_reason(reason).map(str::to_owned),
         },
     }
@@ -2621,7 +2620,7 @@ mod tests {
         );
     }
 
-    /// QC2-01: a decision whose recorded candidate object is gone must fail as corruption, not
+    /// A decision whose recorded candidate object is gone must fail as corruption, not
     /// be certified `Published` and discarded.
     ///
     /// The head ref is made to *equal* the recorded candidate OID while that object is deleted. The
@@ -2677,7 +2676,7 @@ mod tests {
             .is_some());
     }
 
-    /// QC2-04: phase 3 reads the marker and sweeps under the attempt fence, so a concurrent opener
+    /// Phase 3 reads the marker and sweeps under the attempt fence, so a concurrent opener
     /// cannot race its deletes.
     ///
     /// With one opener parked inside the fence, a second `recover` must block rather than sweep
@@ -2737,7 +2736,7 @@ mod tests {
             .is_empty());
     }
 
-    /// QC2-03: a single publish must not consume a credential a pending decision still owns.
+    /// A single publish must not consume a credential a pending decision still owns.
     ///
     /// A non-strict batch under a held head lock returns `RefBusy` with its target decided and the
     /// credential retained. A later standalone `publish` of the same candidate may advance the head
@@ -2796,7 +2795,7 @@ mod tests {
         );
     }
 
-    /// QC2-06 residual (C): a retained settled or lineage ref whose object is missing is
+    /// A retained settled or lineage ref whose object is missing is
     /// corruption, not absence — the same rule the batch reader follows.
     #[tokio::test]
     async fn retained_record_refs_fail_closed_when_their_object_is_missing() {
@@ -2867,7 +2866,7 @@ mod tests {
         std::fs::remove_file(loose).expect("remove the object");
     }
 
-    /// QC1-04 residual: a pending record whose candidate id cannot be parsed is a fault at the
+    /// A pending record whose candidate id cannot be parsed is a fault at the
     /// ownership boundary, not "no shared commit".
     ///
     /// The scan must not read an uninterpretable peer record as carrying nothing, because that would
@@ -2939,7 +2938,7 @@ mod tests {
         ));
     }
 
-    /// QC3-02-final A: a peer decision written between the pass snapshot and this settlement's
+    /// A peer decision written between the pass snapshot and this settlement's
     /// ownership check must prevent the revoke.
     ///
     /// The settling operation holds the attempt fence and is parked just before it decides

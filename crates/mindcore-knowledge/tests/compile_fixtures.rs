@@ -284,8 +284,7 @@ fn negative_fixtures_report_their_complete_diagnostic_set() {
         .filter(|name| name.starts_with("negative-") && name.ends_with(".md"))
         .collect();
     names.sort();
-    // 23 rule-named fixtures, plus the document-shape and definition-form cases D22
-    // and the QC2-001 transcription matrix add.
+    // 23 rule-named fixtures, plus the 5 document-shape and definition-form cases.
     assert_eq!(
         names.len(),
         28,

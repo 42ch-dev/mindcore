@@ -42,7 +42,7 @@ pub fn chain(repo: &Repo, document: &DocumentRef) -> Result<Option<Vec<Version>>
 }
 
 /// The chain entry named by `version`, reading **only** the commits between the head and that
-/// version — no blob, and no commit the caller did not ask for (QC3-05).
+/// version — no blob, and no commit the caller did not ask for.
 ///
 /// Versions are contiguous from 1, so the distance to walk is the head's own version minus the
 /// requested one; each step decodes one commit once, for both its trailers and its parent link.
@@ -126,7 +126,7 @@ pub fn range_at(
     };
     let local = repo.local();
     // Read the head's own version first: an upper endpoint above the chain is `NotFound` without
-    // walking to the root, which is the case the reviewer named (QC3-05).
+    // walking to the root.
     let (head_trailers, head_parent) = objects::version_and_parent(&local, head)?;
     if to.version > head_trailers.version {
         return Err(KnowledgeError::NotFound(label(to)));
@@ -299,12 +299,12 @@ pub fn diff(
         ));
     }
     // Both endpoints are resolved from **one** head snapshot: two independent lookups could read
-    // two different heads and describe a document that never existed (QC3-05).
+    // two different heads and describe a document that never existed.
     let head = repo
         .read_ref(&refs::document_head(&from.document)?)?
         .ok_or_else(|| KnowledgeError::NotFound(label(from)))?;
     // One walk from the head to the *older* endpoint, collecting every commit it passes — the newer
-    // endpoint is on that same path, so the shared prefix is read once rather than twice (QC3-05).
+    // endpoint is on that same path, so the shared prefix is read once rather than twice.
     let older = if from.version <= to.version { from } else { to };
     let mut prefix = Vec::new();
     let local = repo.local();
@@ -335,8 +335,7 @@ pub fn diff(
     let from_sections = heading_ids(&from_bytes);
     let to_sections = heading_ids(&to_bytes);
     // Membership sets of borrowed strings: the output still iterates the original vectors, so
-    // document order and duplicate behaviour are unchanged, but the comparison is not H₁ × H₂
-    // (QC3-07).
+    // document order and duplicate behaviour are unchanged, but the comparison is not H₁ × H₂.
     let from_set: std::collections::HashSet<&str> =
         from_sections.iter().map(String::as_str).collect();
     let to_set: std::collections::HashSet<&str> = to_sections.iter().map(String::as_str).collect();
