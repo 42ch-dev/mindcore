@@ -155,7 +155,7 @@ async fn heads_costs_one_commit_read_per_head_and_nothing_else() {
         );
     }
 
-    // QC3-05: a bounded read touches only the commits between the head and the requested version.
+    // A bounded read touches only the commits between the head and the requested version.
     // Eight versions of one document, then reads of the newest ones: the work must be local, not
     // linear in the document's whole history.
     {

@@ -32,7 +32,7 @@
 
 // The implementation modules are private: consumers need `GitDocumentStore` and its documented
 // inherent methods, not writable `Repo` handles, ref edits or object helpers that would let a
-// caller bypass the store's fences and state transitions (QC1-03). The crate's own tests and the
+// caller bypass the store's fences and state transitions. The crate's own tests and the
 // contract fixture reach the provider only through this surface.
 mod batch;
 mod history;
@@ -59,7 +59,7 @@ mod stage;
 /// The counters are process-global because the cost claim is asserted from an integration test binary,
 /// which links this crate as an ordinary dependency, so `cfg(test)` cannot hide them from the test
 /// that needs them — every store handle in the process adds to the same three statics. Nothing in a
-/// running store reads them (QC3-06).
+/// running store reads them.
 ///
 /// Diagnostic only: the counters are not an authorization check, a synchronization primitive, or an
 /// input to any decision, and [`tally`](reads::tally) reports counts — never document bytes, tenant
@@ -360,8 +360,7 @@ fn storage_fault(error: &gix::Error) -> bool {
 /// `gix`'s defaults are a 100 ms backoff for loose refs and 1000 ms for packed refs, and a negative
 /// configuration value means "wait forever". Inheriting them would make the store's three-attempt
 /// budget a fiction: a single CAS could sit in gix longer than the whole retry policy, and
-/// `set_config_overrides` applies only to this handle — it never writes the repository's config
-/// (QC3-04).
+/// `set_config_overrides` applies only to this handle — it never writes the repository's config.
 fn open_with_bounded_ref_locks(path: &Path) -> Result<gix::Repository, gix::Error> {
     // 250 ms: long enough to ride out a real concurrent edit, short enough that three attempts
     // still finish inside a second. Both lock kinds are set, since either can be the one a ref
@@ -689,7 +688,7 @@ impl GitDocumentStore {
     ///
     /// This is the escape hatch, not the interface: it is `pub(crate)` so no consumer can open a
     /// handle that skips recovery, and the crate's own tests reach it directly. A production
-    /// caller wants [`GitDocumentStore::open`], which recovers (QC1-03).
+    /// caller wants [`GitDocumentStore::open`], which recovers.
     pub(crate) fn open_raw(path: impl AsRef<Path>) -> Result<Self, KnowledgeError> {
         Ok(Self {
             repo: Arc::new(Repo::open(path)?),
@@ -713,7 +712,7 @@ impl GitDocumentStore {
     ///
     /// `pub(crate)`: the raw handle exposes `cas_*` and object helpers that bypass the store's
     /// fences and state transitions, so it stays inside the crate. Consumers use the documented
-    /// methods on this type (QC1-03).
+    /// methods on this type.
     pub(crate) fn repo(&self) -> &Repo {
         &self.repo
     }
@@ -1463,8 +1462,8 @@ impl DocumentStore for GitDocumentStore {
 ///
 /// **A repository leaf is never a link.** The writing side resolves the leaf once, at startup, and
 /// keeps that repository for the process's life; a leaf that is a link can be re-pointed under a
-/// running server, and each boundary that re-resolves it would then name a different repository
-/// (QC1-R2-02). One lifecycle closes that: the configured leaf is a directory in the tenant, all
+/// running server, and each boundary that re-resolves it would then name a different repository.
+/// One lifecycle closes that: the configured leaf is a directory in the tenant, all
 /// three boundaries refuse a link with the same words, and a re-point is refused by both reads
 /// rather than read from two stores.
 pub fn open_contained(
