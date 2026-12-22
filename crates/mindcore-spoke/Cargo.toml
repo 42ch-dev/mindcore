@@ -31,7 +31,7 @@ blake3 = "1"
 sha2 = "0.11"
 # RFC 8785 canonical bytes, pinned to the version `spoke-operations` itself digests with: the
 # document digest writes those same bytes into SHA-256 instead of a `Value` per payload byte.
-serde_jcs = "0.4"
+serde_jcs = "1.0"
 base64 = "0.23"
 # The served faces bind it; every other module is transport-free.
 spoke-connect = { workspace = true, optional = true }
