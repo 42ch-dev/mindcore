@@ -2,6 +2,14 @@
   "version": 2,
   "packages": [
     {
+      "name": "agents-hub-nshm",
+      "version": "0.2.0",
+      "source": "crates.io",
+      "checksum": "sha256-4ffeffa938191945970010a38f7fdc016d882b9e74d2742da20c01521a43c7fc",
+      "dir": "agents-hub-nshm/0.2.0",
+      "module": "agents-hub"
+    },
+    {
       "name": "mind-viewer-folder-source",
       "version": "0.2.0-alpha.1",
       "path": "ext/folder-source",

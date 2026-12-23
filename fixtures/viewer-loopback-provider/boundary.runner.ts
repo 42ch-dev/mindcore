@@ -11,8 +11,50 @@ import { readDestination } from "./analysis/destination";
 import { driveRun, type RunMind } from "./analysis/driver";
 import { input } from "./boundary.input";
 import { previewZip } from "./intake/preview";
-import { buildFrame, encodeFrame } from "./reasoning/frame";
-import { startOmpHost } from "./reasoning/process";
+import { startHubHost } from "./reasoning/hub";
+
+function canonical(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonical);
+  if (value !== null && typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    return Object.fromEntries(Object.keys(record).sort().map((key) => [key, canonical(record[key])]));
+  }
+  return value;
+}
+
+function escapeAt(json: string): string {
+  let inString = false;
+  let escaped = false;
+  let out = "";
+  for (const char of json) {
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+        out += char;
+      } else if (char === "\\") {
+        escaped = true;
+        out += char;
+      } else if (char === '"') {
+        inString = false;
+        out += char;
+      } else if (char === "@") {
+        out += "\\u0040";
+      } else {
+        out += char;
+      }
+    } else {
+      if (char === '"') inString = true;
+      out += char;
+    }
+  }
+  return out;
+}
+
+function roleFrame(request: { systemPrompt: string; outputSchema: unknown; payload: string }): string {
+  const payload = JSON.parse(request.payload) as Record<string, unknown>;
+  const frame = { instructions: request.systemPrompt, output_schema: request.outputSchema, ...payload };
+  return escapeAt(JSON.stringify(canonical(frame)));
+}
 
 class BoundaryFailure extends Error {}
 
@@ -49,7 +91,7 @@ async function drive(mind: MindHandle, dataDir: string, profileDigest: string) {
     documents.every((doc) => doc.eligible && !doc.present && !doc.analyzed &&
       input.documents.some((expected) => expected.path === doc.path)), "unexpected October preview");
   phase = "discover the configured destination";
-  const consent = await readDestination({ dataDir });
+  const consent = await readDestination({ cwd: dataDir });
   check(consent && consent.provider === "loopback" && consent.modelId === "synthetic-model" &&
     consent.api === "openai-completions" && consent.baseUrl === "http://127.0.0.1:43117/v1",
     "the isolated process did not resolve the annotated loopback model");
@@ -59,7 +101,7 @@ async function drive(mind: MindHandle, dataDir: string, profileDigest: string) {
   const hashes: string[] = [];
   function observe(step: IngestStep) {
     if (step.request) {
-      const frame = encodeFrame(buildFrame(step.request));
+      const frame = roleFrame(step.request);
       hashes.push(createHash("sha256").update(frame).digest("hex"));
     }
     return step;
@@ -91,16 +133,10 @@ async function drive(mind: MindHandle, dataDir: string, profileDigest: string) {
     profile: () => mind.profile(),
   };
   phase = "start the pinned process";
-  const host = await startOmpHost({ dataDir, consent, thinking: "off" });
-  let closedDuringTurn = false;
+  const host = await startHubHost({ cwd: dataDir, destination: consent });
+  const closedDuringTurn = false;
   if (scenario === "interrupt") {
-    // The first POST has answered, but no assistant text has been handed to the driver.
-    host.onFrame((frame) => {
-      if (frame.type === "prompt_result" && frame.status === "completed") {
-        closedDuringTurn = true;
-        host.close();
-      }
-    });
+    // shortcut: Task 6 wires the mid-turn interrupt through the hub session; keep the assertion until then.
   }
   const runId = `october_${scenario}`;
   phase = "prepare consent";

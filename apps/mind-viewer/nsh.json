@@ -12,16 +12,13 @@
     "mind-viewer-folder-source": {
       "path": "ext/folder-source",
       "version": "^0.2.0-alpha.1"
+    },
+    "agents-hub-nshm": {
+      "version": "0.2.0",
+      "features": ["all-drivers"]
     }
   },
   "capabilities": {
-    "picker": true,
-    "process": {
-      "execute": ["omp"],
-      "env": ["PI_CODING_AGENT_DIR"]
-    },
-    "fs": {
-      "write": ["${dataDir}"]
-    }
+    "picker": true
   }
 }

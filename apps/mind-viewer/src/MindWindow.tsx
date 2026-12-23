@@ -1,7 +1,6 @@
 import { computed, effect, Scroll, signal, Text, untracked, View, windowSize } from "nsh";
 import { Dialog } from "nsh/base";
 import type { InputRef, ViewRef } from "nsh";
-import process from "process";
 import type { ProfileView } from "mindcore";
 import {
   CREATE_FAILED, LOAD_FAILED, SAVE_FAILED, UNFINISHED_SENTENCE,
@@ -57,7 +56,7 @@ export function createViewer(useClient: UseClient) {
   }
 
   function focusName() {
-    process.nextTick(() => nameInput?.focus());
+    queueMicrotask(() => nameInput?.focus());
   }
 
   function selectMind(id: string) {
@@ -191,7 +190,7 @@ export function createViewer(useClient: UseClient) {
   }
 
   function focusImport() {
-    process.nextTick(() => importButton?.focus());
+    queueMicrotask(() => importButton?.focus());
   }
 
   return { view, current, finishing, finished, load, selectMind, newMind, cancelForm, editDraft, submit,
@@ -295,7 +294,7 @@ export function MindWindow(props: { useClient: UseClient; host: WindowHost }) {
             </If>
             <Families
               mindId={page().id} name={finished()?.name ?? ""}
-              latestRunId={page().run?.state === "completed" ? page().run.runId : null}
+              latestRunId={page().run?.state === "completed" ? (page().run?.runId ?? null) : null}
               runs={page().runs} revision={page().revision} family={family}
             />
           </View>

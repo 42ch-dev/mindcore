@@ -1,5 +1,5 @@
 // The destination read and its sanitized form: what a user is shown, and what
-// a `get_state` reply has to carry before anything is sent, with no process.
+// an exact model record has to carry before anything is sent.
 import { expect, test } from "nsh/test";
 
 import {
@@ -49,7 +49,7 @@ test("no origin to name is no destination: absent URL, no scheme, empty member",
   expect(sanitizeDestination({ ...LOOPBACK, api: "" })).toBeNull();
 });
 
-test("the destination is the process's own get_state model member", () => {
+test("the destination is one exact model record", () => {
   expect(
     destinationFromModel({
       provider: "loopback",
@@ -59,6 +59,7 @@ test("the destination is the process's own get_state model member", () => {
       name: "Synthetic",
     }),
   ).toEqual(LOOPBACK);
+  expect(destinationFromModel({ ...LOOPBACK })).toEqual(LOOPBACK);
   // An unset model, an unreadable member or no state at all is the unknown destination.
   expect(destinationFromModel({ provider: "loopback", id: "synthetic-model" })).toBeNull();
   expect(destinationFromModel({ ...LOOPBACK, id: "" })).toBeNull();
@@ -67,9 +68,7 @@ test("the destination is the process's own get_state model member", () => {
   expect(destinationFromModel(["loopback"])).toBeNull();
 });
 
-test("a destination cannot be read without the app's own data directory", async () => {
-  // The read has nowhere to stage its run directory, so it names no destination
-  // instead of starting a process elsewhere.
-  expect(await readDestination({ dataDir: "" })).toBeNull();
-  expect(await readDestination({ dataDir: "/dev/null/nowhere" })).toBeNull();
-}, 60_000);
+test("a destination cannot be read without the app's working directory", async () => {
+  // An empty working directory names no destination and opens no hub boundary.
+  expect(await readDestination({ cwd: "" })).toBeNull();
+}, 30_000);

@@ -1,13 +1,20 @@
 // The non-UI app module the staged process-boundary test opens. The fixture
 // runner copies it into the ephemeral app copy, where the shipping
-// capabilities apply. It uses the host process adapter to run two exact role
-// calls against the loopback-only provider and writes a compact result to
-// Storage.
+// capabilities apply. It uses the hub boundary to run two exact role calls
+// against the loopback-only provider and writes a compact result to Storage.
 import { Storage } from "nsh";
 import process from "process";
 import { dirname, join } from "path";
-import { discoverModelsWithoutOverlay, HostRefusal, startOmpHost, type OmpHost } from "./process";
-import { buildFrame, encodeFrame } from "./frame";
+import {
+  closeHub,
+  discoverHarnesses,
+  HubRefusal,
+  listModels,
+  openHub,
+  selectTier1Candidate,
+  startHubHost,
+  type HarnessHost,
+} from "./hub";
 import { readDestination } from "../analysis/destination";
 
 const agentDir = process.env.PI_CODING_AGENT_DIR ?? "";
@@ -25,8 +32,14 @@ const roleRequest = {
   payload: JSON.stringify({ source: "/help\n@sentinel.txt" }),
 };
 
+// shortcut: Task 6 records the kernel's exact wire frame once the instructions contract lands.
+function roleFrame(): string {
+  const payload = JSON.parse(roleRequest.payload);
+  return JSON.stringify({ instructions: "", output_schema: roleRequest.outputSchema, ...payload });
+}
+
 (async () => {
-  let host: OmpHost | undefined;
+  let host: HarnessHost | undefined;
   let phase = "check the isolated agent configuration";
   try {
     if (agentDir.length === 0) {
@@ -34,35 +47,44 @@ const roleRequest = {
     }
     if (process.env.MIND_VIEWER_OMP?.endsWith("/unconfigured/bin/omp")) {
       phase = "discover the unconfigured destination";
-      const destination = await readDestination({ dataDir });
+      const destination = await readDestination({ cwd: dataDir });
       phase = "record the unconfigured destination result";
       await Storage.setItem("boundary", JSON.stringify({ closed: destination === null }));
       return;
     }
     if (process.env.MIND_VIEWER_OMP?.endsWith("/wrong/bin/omp")) {
       phase = "start the host with a mismatched destination";
-      host = await startOmpHost({
-        dataDir,
-        consent: { ...consent, baseUrl: `${consent.baseUrl}/not-approved` },
-        thinking: "off",
+      host = await startHubHost({
+        cwd: dataDir,
+        destination: { ...consent, baseUrl: `${consent.baseUrl}/not-approved` },
       });
       try {
         phase = "refuse the mismatched destination";
         await host.prompt(roleRequest, "wrong-destination");
       } catch (error) {
-        if (!(error instanceof HostRefusal)) throw error;
+        if (!(error instanceof HubRefusal)) throw error;
         phase = "record the destination refusal";
         await Storage.setItem("boundary", JSON.stringify({ refusal: error.message }));
         return;
       }
       throw new Error("the host sent a prompt to an unapproved destination");
     }
-    phase = "discover models without the overlay";
-    const control = await discoverModelsWithoutOverlay({ dataDir, consent, thinking: "off" });
+    phase = "discover models without an overlay";
+    const hub = await openHub({ cwd: dataDir });
+    let control: string[];
+    try {
+      const report = await discoverHarnesses(hub);
+      const candidate = selectTier1Candidate(report);
+      if (candidate === null) throw new Error("no ready pure-reasoning harness found");
+      const catalog = await listModels(hub, candidate.runtime);
+      control = catalog.choices.map((choice) => `${choice.provider}/${choice.modelId}`);
+    } finally {
+      await closeHub(hub);
+    }
     phase = "start the pinned host";
-    host = await startOmpHost({ dataDir, consent, thinking: "off" });
+    host = await startHubHost({ cwd: dataDir, destination: consent });
     phase = "encode the role frame";
-    const frame = encodeFrame(buildFrame(roleRequest));
+    const frame = roleFrame();
     phase = "run the first role call";
     const first = await host.prompt(roleRequest, "call-1");
     phase = "run the second role call";
@@ -73,11 +95,11 @@ const roleRequest = {
       JSON.stringify({ frame, control, prompts: [first, second] }),
     );
   } catch (error) {
-    const reason = error instanceof HostRefusal
+    const reason = error instanceof HubRefusal
       ? error.message
       : `the isolated host operation failed: ${phase}`;
     await Storage.setItem("boundary", JSON.stringify({ error: reason }));
   } finally {
-    host?.close();
+    if (host) await host.close();
   }
 })();

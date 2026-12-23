@@ -4,9 +4,13 @@
 import { expect, test } from "nsh/test";
 import type { RoleRequest } from "mindcore";
 
-import type { RoleFrameRequest } from "../reasoning/frame";
-import { HostRefusal, type PreparedDestination } from "../reasoning/prelude";
-import type { HostTurn } from "../reasoning/process";
+import {
+  DestinationChanged,
+  HubRefusal,
+  type HostTurn,
+  type ResolvedDestination,
+  type RoleFrameRequest,
+} from "../reasoning/hub";
 import { answerRequest, type TurnHost } from "./turn";
 
 const SCHEMA = {
@@ -33,15 +37,11 @@ interface FakeHost extends TurnHost {
 /** A host whose one turn is answered by `turn`, or throws what `turn` throws. */
 function hostOf(turn: (callId: string | undefined) => Promise<HostTurn>): FakeHost {
   const frames: { callId: string | undefined; request: RoleFrameRequest }[] = [];
-  const prepared: PreparedDestination = {
+  const prepared: ResolvedDestination = {
     provider: "loopback",
     modelId: "synthetic-model",
     api: "openai-completions",
     baseUrl: "http://127.0.0.1:43117/v1",
-    systemPrompt: [],
-    tools: [],
-    messageCount: 0,
-    available: ["loopback/synthetic-model"],
   };
   let closed = false;
   return {
@@ -64,22 +64,10 @@ function hostOf(turn: (callId: string | undefined) => Promise<HostTurn>): FakeHo
 
 function completed(text: string): HostTurn {
   return {
-    status: "completed",
     text,
-    provider: "loopback",
-    modelId: "synthetic-model",
-    settled: true,
-    prepared: {
-      provider: "loopback",
-      modelId: "synthetic-model",
-      api: "openai-completions",
-      baseUrl: "http://127.0.0.1:43117/v1",
-      systemPrompt: [],
-      tools: [],
-      messageCount: 0,
-      available: ["loopback/synthetic-model"],
-    },
-    wireId: "wire-1",
+    delivery: "sent",
+    stopReason: "end_turn",
+    frames: [],
   };
 }
 
@@ -134,10 +122,35 @@ test("an abort, a stream end or a foreign identity is a failed call the library 
 
 test("a destination the host refuses sends nothing and is no failed call", async () => {
   const host = hostOf(async () => {
-    throw new HostRefusal("the session model is missing: private-token");
+    throw new HubRefusal("PRELUDE_MODEL_UNREADABLE", "the session model is missing: private-token");
   });
   const result = await answerRequest(host, REQUEST);
   expect(result).toEqual({ kind: "unknown_destination" });
+}, 30_000);
+
+test("a changed destination asks again instead of failing the call", async () => {
+  for (const code of ["DESTINATION_CHANGED", "UPSTREAM_CHANGED"]) {
+    const host = hostOf(async () => {
+      throw new DestinationChanged(code, "the session destination differs from the consent");
+    });
+    const result = await answerRequest(host, REQUEST);
+    expect(result).toEqual({ kind: "destination_changed" });
+  }
+}, 30_000);
+
+test("a turn that times out after acceptance stays retryable and writes nothing new", async () => {
+  const host = hostOf(async () => {
+    const error = new HubRefusal("TIMEOUT", "the turn timed out");
+    error.delivery = "sent";
+    throw error;
+  });
+  const result = await answerRequest(host, REQUEST);
+  expect(result).toEqual({
+    kind: "reply",
+    reply: { kind: "failed", value: null, detail: "the role call timed out" },
+    written: true,
+    timedOut: true,
+  });
 }, 30_000);
 
 test("a call that never answers hits the deadline and is retryable", async () => {

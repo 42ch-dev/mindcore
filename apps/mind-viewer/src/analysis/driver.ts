@@ -23,7 +23,7 @@ import type {
   StartIngestRequest,
 } from "mindcore";
 
-import { DestinationChanged } from "../reasoning/prelude";
+import { DestinationChanged } from "../reasoning/hub";
 import {
   batchDigest,
   bindConsent,
@@ -136,7 +136,7 @@ export async function driveRun(options: DriveOptions): Promise<RunOutcome> {
   try {
     return await drive({ ...options });
   } finally {
-    host.close();
+    await host.close();
   }
 }
 

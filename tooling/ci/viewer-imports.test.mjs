@@ -23,6 +23,7 @@ const ALLOWED_MODULES = [
   'import zlib from "zlib";',
   'import process from "process";',
   'import { MindcoreClient } from "mindcore";',
+  'import { AgentsHub } from "agents-hub";',
   'import type { FolderListing } from "folder-source";',
   'import { later } from "./src/later";',
 ];
@@ -36,12 +37,19 @@ const MANIFEST = {
   dependencies: {
     'mindcore-nshm': { path: '../../crates/mindcore-nshm', version: '^0.2.0-alpha.1' },
     'mind-viewer-folder-source': { path: 'ext/folder-source', version: '^0.2.0-alpha.1' },
+    'agents-hub-nshm': { version: '0.2.0', features: ['all-drivers'] },
   },
 };
 
 const LOCK = {
   version: 2,
   packages: [
+    {
+      name: 'agents-hub-nshm',
+      version: '0.2.0',
+      source: 'crates.io',
+      module: 'agents-hub',
+    },
     {
       name: 'mind-viewer-folder-source',
       version: '0.2.0-alpha.1',
@@ -66,13 +74,13 @@ function packageHeader(name) {
   return `[package]\nname = "${name}"\nversion = "0.2.0-alpha.1"\nedition = "2021"\n`;
 }
 
-// One throwaway repository with the shipping application's shape: the two
-// declared modules, their Cargo packages, the lock, an entry naming every
-// allowed module and one relative import.
+// One throwaway repository with the shipping application's shape: the declared
+// modules, their Cargo packages, the lock, an entry naming every allowed module
+// and one relative import.
 function app() {
   const root = mkdtempSync(join(tmpdir(), 'viewer-imports-'));
   const appDir = join(root, 'apps', 'mind-viewer');
-  for (const name of ['mindcore-nshm', 'mindcore-runtime']) {
+  for (const name of ['mindcore-nshm', 'mindcore-runtime', 'agents-hub-nshm']) {
     write(join(root, 'crates', name, 'Cargo.toml'), packageHeader(name));
     write(join(root, 'crates', name, 'src', 'lib.rs'), '');
   }
@@ -116,33 +124,46 @@ test('accepts every allowed module and a relative import', () => {
   }
 });
 
-test('limits host built-ins to the consent, overlay and process probe files', () => {
+test('limits host built-ins to consent and the files that read app data or test env', () => {
   const fixture = app();
   try {
     const src = join(fixture.appDir, 'src');
-    const overlay = 'import fs from "fs/promises";\nimport { join } from "path";\n';
     write(join(src, 'analysis', 'consent.ts'), 'import { createHash } from "crypto";\n');
-    write(join(src, 'analysis', 'destination.ts'), overlay);
-    write(join(src, 'reasoning', 'process.ts'), overlay);
-    write(join(src, 'reasoning', 'process-boundary.test.ts'), 'import { dirname } from "path";\n');
+    write(join(src, 'state', 'minds.ts'), 'import process from "process";\n');
+    write(join(src, 'boundary.test.ts'), 'import process from "process";\n');
+    write(join(src, 'intake', 'preview.test.ts'), 'import process from "process";\n');
     const allowed = fixture.run();
     assert.equal(allowed.status, 0, allowed.stderr);
 
-    const denied = [
-      ['intake/preview.ts', 'fs/promises'],
-      ['ui/reader.tsx', 'fs/promises'],
-      ['reasoning/process-boundary.test.ts', 'fs/promises'],
-      ['analysis/consent.ts', 'path'],
-      ['analysis/destination.ts', 'crypto'],
-      ['reasoning/process.ts', 'crypto'],
-      ['copy/src/analysis/consent.ts', 'crypto'],
-      ['copy/src/reasoning/process.ts', 'path'],
-    ];
-    for (const [file, specifier] of denied) {
-      write(join(src, file), `import "${specifier}";\n`);
+    const denied = {
+      'intake/preview.ts': [['fs/promises', 'is not an allowed module']],
+      'analysis/destination.ts': [
+        ['fs/promises', 'is not an allowed module'],
+        ['crypto', 'is restricted to'],
+      ],
+      'reasoning/hub.ts': [
+        ['path', 'is not an allowed module'],
+        ['process', 'is restricted to'],
+        ['crypto', 'is restricted to'],
+      ],
+      'ui/reader.tsx': [['process', 'is restricted to']],
+      'analysis/consent.ts': [
+        ['process', 'is restricted to'],
+        ['path', 'is not an allowed module'],
+      ],
+      'copy/src/analysis/consent.ts': [['crypto', 'is restricted to']],
+      'copy/src/App.tsx': [['process', 'is restricted to']],
+    };
+    const expected = [];
+    for (const [file, entries] of Object.entries(denied)) {
+      write(join(src, file), `${entries.map(([specifier]) => `import "${specifier}";`).join('\n')}\n`);
+      entries.forEach(([specifier, kind], index) => {
+        expected.push(
+          `::error::${relative(process.cwd(), join(src, file))}:${index + 1}: "${specifier}" ${kind}`,
+        );
+      });
     }
-    assertRefused(fixture.run(), ...denied.map(([file, specifier]) =>
-      `::error::${relative(process.cwd(), join(src, file))}:1: "${specifier}" is restricted to`));
+    assertRefused(fixture.run(), ...expected);
   } finally {
     rmSync(fixture.root, { recursive: true, force: true });
   }
@@ -152,14 +173,9 @@ test('checks compact imports and literal calls against the same importer policy'
   const fixture = app();
   try {
     const src = join(fixture.appDir, 'src');
-    write(join(src, 'analysis', 'destination.ts'), [
-      'import"fs/promises";',
-      "import'path';",
-      'const overlay = import(/* host */ `fs/promises`);',
-      'const paths = require((`path`));',
-    ].join('\n'));
+    write(join(fixture.appDir, 'App.tsx'), `${ALLOWED_MODULES.join('\n')}\nimport"process";\n`);
     const file = join(src, 'intake', 'preview.ts');
-    write(file, 'import"mindcore";\nconst picker = import(`folder-source`);\n');
+    write(file, 'import"mindcore";\nconst picker = import(`folder-source`);\nconst harness = import("agents-hub");\n');
     const allowed = fixture.run();
     assert.equal(allowed.status, 0, allowed.stderr);
 
@@ -172,17 +188,19 @@ test('checks compact imports and literal calls against the same importer policy'
       'const local = import(("node:path"));',
       'export * from"other-package";',
       'const message = `result: ${import("mindcore/internal")}`;',
+      'const proc = import("process");',
     ].join('\n'));
     const location = relative(process.cwd(), file);
     assertRefused(fixture.run(),
-      `${location}:1: "fs/promises" is restricted to`,
+      `${location}:1: "fs/promises" is not an allowed module`,
       `${location}:2: "crypto" is restricted to`,
-      `${location}:3: "path" is restricted to`,
-      `${location}:4: "fs/promises" is restricted to`,
+      `${location}:3: "path" is not an allowed module`,
+      `${location}:4: "fs/promises" is not an allowed module`,
       `${location}:5: "mindcore/private" is not an allowed module`,
       `${location}:6: "node:path" is not an allowed module`,
       `${location}:7: "other-package" is not an allowed module`,
-      `${location}:8: "mindcore/internal" is not an allowed module`);
+      `${location}:8: "mindcore/internal" is not an allowed module`,
+      `${location}:9: "process" is restricted to`);
   } finally {
     rmSync(fixture.root, { recursive: true, force: true });
   }
@@ -217,13 +235,13 @@ test('quote characters in regexps do not hide later imports or turn division int
     ].join('\n'));
     const location = relative(process.cwd(), file);
     assertRefused(fixture.run(),
-      `${location}:2: "path" is restricted to`,
-      `${location}:3: "fs/promises" is restricted to`,
-      `${location}:4: "path" is restricted to`,
+      `${location}:2: "path" is not an allowed module`,
+      `${location}:3: "fs/promises" is not an allowed module`,
+      `${location}:4: "path" is not an allowed module`,
       `${location}:5: "crypto" is restricted to`,
       `${location}:6: "mindcore/private" is not an allowed module`,
-      `${location}:7: "fs/promises" is restricted to`,
-      `${location}:8: "path" is restricted to`);
+      `${location}:7: "fs/promises" is not an allowed module`,
+      `${location}:8: "path" is not an allowed module`);
   } finally {
     rmSync(fixture.root, { recursive: true, force: true });
   }
@@ -263,7 +281,7 @@ test('JSX text quotes and slashes do not hide later imports', () => {
     ].join('\n'));
     const location = relative(process.cwd(), file);
     assertRefused(fixture.run(),
-      `${location}:6: "fs/promises" is restricted to`,
+      `${location}:6: "fs/promises" is not an allowed module`,
       `${location}:7: "mindcore/private" is not an allowed module`,
       `${location}:8: "crypto" is restricted to`);
   } finally {
@@ -304,7 +322,7 @@ test('TSX type-parameter lists do not mask later imports', () => {
     ].join('\n'));
     const location = relative(process.cwd(), file);
     assertRefused(fixture.run(),
-      `${location}:4: "fs/promises" is restricted to`,
+      `${location}:4: "fs/promises" is not an allowed module`,
       `${location}:7: "mindcore/private" is not an allowed module`,
       `${location}:12: "crypto" is restricted to`);
   } finally {
@@ -339,7 +357,7 @@ test('explicit-return generic arrows survive closing tags in strings and comment
     ].join('\n'));
     const location = relative(process.cwd(), file);
     assertRefused(fixture.run(),
-      `${location}:5: "fs/promises" is restricted to`,
+      `${location}:5: "fs/promises" is not an allowed module`,
       `${location}:7: "crypto" is restricted to`);
   } finally {
     rmSync(fixture.root, { recursive: true, force: true });
@@ -369,7 +387,7 @@ test('nested tag attributes containing the root name do not hide later imports',
       ');',
       'import "fs/promises";',
     ].join('\n'));
-    assertRefused(fixture.run(), `${relative(process.cwd(), file)}:6: "fs/promises" is restricted to`);
+    assertRefused(fixture.run(), `${relative(process.cwd(), file)}:6: "fs/promises" is not an allowed module`);
   } finally {
     rmSync(fixture.root, { recursive: true, force: true });
   }
@@ -440,6 +458,54 @@ test('refuses a second dependency in the manifest', () => {
     };
     write(join(fixture.appDir, 'nsh.json'), `${JSON.stringify(manifest, null, 2)}\n`);
     assertRefused(fixture.run(), 'nsh.json', 'mindcore-runtime');
+  } finally {
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('accepts a repository path dependency for the harness boundary', () => {
+  const fixture = app();
+  try {
+    const manifest = structuredClone(MANIFEST);
+    manifest.dependencies['agents-hub-nshm'] = {
+      path: '../../crates/agents-hub-nshm',
+      version: '0.2.0',
+      features: ['all-drivers'],
+    };
+    write(join(fixture.appDir, 'nsh.json'), `${JSON.stringify(manifest, null, 2)}\n`);
+    const result = fixture.run();
+    assert.equal(result.status, 0, `stdout: ${result.stdout} stderr: ${result.stderr}`);
+  } finally {
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('refuses a malformed registry dependency for the harness boundary', () => {
+  for (const dependency of [
+    {},
+    { version: '' },
+    { version: '0.2.0', features: [''] },
+    { version: '0.2.0', features: 'all-drivers' },
+  ]) {
+    const fixture = app();
+    try {
+      const manifest = structuredClone(MANIFEST);
+      manifest.dependencies['agents-hub-nshm'] = dependency;
+      write(join(fixture.appDir, 'nsh.json'), `${JSON.stringify(manifest, null, 2)}\n`);
+      assertRefused(fixture.run(), 'nsh.json', 'agents-hub-nshm');
+    } finally {
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  }
+});
+
+test('refuses a lock entry that renames the harness module', () => {
+  const fixture = app();
+  try {
+    const lock = structuredClone(LOCK);
+    lock.packages.find((entry) => entry.name === 'agents-hub-nshm').module = 'agents-hub-private';
+    write(join(fixture.appDir, 'nsh.lock'), `${JSON.stringify(lock, null, 2)}\n`);
+    assertRefused(fixture.run(), 'nsh.lock', 'agents-hub-private');
   } finally {
     rmSync(fixture.root, { recursive: true, force: true });
   }
@@ -533,7 +599,7 @@ test('applies import policy to literal first arguments with trailing content', (
     ].join('\n'));
     assertRefused(fixture.run(),
       `${relative(process.cwd(), file)}:1: "mindcore/private" is not an allowed module`,
-      `${relative(process.cwd(), file)}:2: "fs/promises" is restricted to`,
+      `${relative(process.cwd(), file)}:2: "fs/promises" is not an allowed module`,
       `${relative(process.cwd(), file)}:3: "../../../crates/mindcore-runtime/src/lib.rs" leaves the application`);
   } finally {
     rmSync(fixture.root, { recursive: true, force: true });

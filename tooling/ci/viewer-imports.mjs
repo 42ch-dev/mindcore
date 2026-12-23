@@ -1,12 +1,14 @@
 #!/usr/bin/env bun
 // Fail-closed boundary check for the Mind Viewer application: every Mind
-// operation goes through the one generated `mindcore` module, and the app's
-// only other module is its own `folder-source` picker, beside the Native Shell
-// built-ins the runtime supplies. Only the named host files may use the
-// additional built-ins for consent, process overlays and the process probe.
-// No second Mind or external dependency, no private Mindcore path,
-// no MindCore edge in the app's own crate, and no lock entry that renames the
-// single Mind module.
+// operation goes through the one generated `mindcore` module, harness
+// discovery and execution go through the one generated `agents-hub` module,
+// and the app's only other module is its own `folder-source` picker, beside
+// the Native Shell built-ins the runtime supplies. Only the named files may
+// import the additional host built-ins for consent hashing, the app's data
+// directory and staged test environment reads. No second Mind or harness
+// dependency, no private Mindcore path, no fs/path capability in the app, no
+// MindCore edge in the app's own crate, and no lock entry that renames the
+// registered modules.
 //
 //   bun tooling/ci/viewer-imports.mjs [appDir]
 //
@@ -22,30 +24,33 @@ import { fileURLToPath } from 'node:url';
 
 // These modules are available throughout the application.
 const ALLOWED_MODULES = new Set([
+  'agents-hub',
   'folder-source',
   'mindcore',
   'nsh',
   'nsh/base',
   'nsh/test',
-  'process',
   'zlib',
 ]);
 // Match the native relative path exactly, not a basename or a path suffix.
-const overlayWriters = [
-  join('src', 'analysis', 'destination.ts'),
-  join('src', 'reasoning', 'process.ts'),
-];
 const HOST_IMPORTERS = new Map([
   ['crypto', [join('src', 'analysis', 'consent.ts')]],
-  ['fs/promises', overlayWriters],
-  ['path', [...overlayWriters, join('src', 'reasoning', 'process-boundary.test.ts')]],
+  ['process', [
+    'App.tsx',
+    join('src', 'state', 'minds.ts'),
+    join('src', 'boundary.test.ts'),
+    join('src', 'intake', 'preview.test.ts'),
+  ]],
 ]);
-// The one MindCore registration and the one application-owned native module,
-// each with the module name the lock must give it.
+// The one MindCore registration, the harness boundary and the one
+// application-owned native module, each with the module name the lock must
+// give it. Only the harness boundary admits a crates.io registry dependency.
 const MODULES = new Map([
   ['mindcore-nshm', 'mindcore'],
   ['mind-viewer-folder-source', 'folder-source'],
+  ['agents-hub-nshm', 'agents-hub'],
 ]);
+const REGISTRY_MODULES = { 'agents-hub-nshm': true };
 const SOURCE_EXTENSIONS = new Set(['.js', '.jsx', '.mjs', '.ts', '.tsx']);
 // Generated declarations and installed packages are output, not app source.
 const SKIPPED_DIRECTORIES = new Set(['.git', '.nsh', 'node_modules']);
@@ -277,7 +282,25 @@ function checkViewer(appDir) {
     for (const [name, module] of MODULES) {
       if (!(name in declared)) continue;
       const dependency = declared[name];
-      if (!plainObject(dependency) || typeof dependency.path !== 'string') {
+      if (!plainObject(dependency)) {
+        fail('nsh.json', `${name} must be a dependency object`);
+        continue;
+      }
+      const hasPath = typeof dependency.path === 'string' && dependency.path.length > 0;
+      if (!hasPath && REGISTRY_MODULES[name] === true) {
+        if (typeof dependency.version !== 'string' || dependency.version.length === 0) {
+          fail('nsh.json', `${name} must pin a registry version or a repository path`);
+          continue;
+        }
+        if (dependency.features !== undefined && (
+          !Array.isArray(dependency.features) ||
+          dependency.features.some((feature) => typeof feature !== 'string' || feature.length === 0)
+        )) {
+          fail('nsh.json', `${name} features must be a list of non-empty names`);
+        }
+        continue;
+      }
+      if (!hasPath) {
         fail('nsh.json', `${name} must be a path dependency inside this repository`);
         continue;
       }
@@ -347,7 +370,7 @@ function checkViewer(appDir) {
       }
       fail(
         where,
-        `"${specifier}" is not an allowed module; Mind operations use "mindcore", the picker "folder-source"`,
+        `"${specifier}" is not an allowed module; Mind operations use "mindcore", the picker "folder-source" and harness operations use "agents-hub"`,
       );
     };
     const extension = extname(file);

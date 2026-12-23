@@ -2,10 +2,10 @@ import { signal } from "nsh";
 import type { IngestStatusView, MindHandle, MindInfo, ProfileView } from "mindcore";
 import { batchDigest, bindConsent, consentSentence, pinnedDigest, sameBinding } from "../analysis/consent";
 import type { ConsentBinding } from "../analysis/consent";
-import { sanitizeDestination, type ResolvedDestination } from "../analysis/destination";
+import { sanitizeDestination } from "../analysis/destination";
 import { driveRun, type DrivePlan, type RunOutcome } from "../analysis/driver";
 import type { TurnHost } from "../analysis/turn";
-import { DestinationChanged } from "../reasoning/prelude";
+import { DestinationChanged, type ResolvedDestination } from "../reasoning/hub";
 import type { Identify, Preview } from "../intake/preview";
 import { UNKNOWN_DESTINATION, type ConsentBatch, type Destination } from "./consent";
 import type { MindEntry, UseClient } from "./minds";
@@ -265,7 +265,7 @@ export function windowFlow(
     const { mind, destination, runId, plan, count, binding } = approved;
     const now = await host.discover();
     if (!now || !sanitizeDestination(now)) return { kind: "unknown_destination" };
-    if (!matches(now, destination)) throw new DestinationChanged("The discovered destination changed");
+    if (!matches(now, destination)) throw new DestinationChanged("DESTINATION_CHANGED", "The discovered destination changed");
     const worker = await host.start(now, runId);
     return driveRun({
       mind: handle, runId, plan,
@@ -273,7 +273,7 @@ export function windowFlow(
         async prepare() {
           const resolved = await worker.prepare();
           if (!matches(resolved, now) && sanitizeDestination(resolved)) {
-            throw new DestinationChanged("The prepared destination changed");
+            throw new DestinationChanged("DESTINATION_CHANGED", "The prepared destination changed");
           }
           return resolved;
         },

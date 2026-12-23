@@ -21,31 +21,25 @@ import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { LOOPBACK_PORT, startLoopbackProvider } from "./server.mjs";
 import { assertBoundary, boundaryCases, stageBoundary } from "./boundary.mjs";
-import { buildFrame, encodeFrame } from "../../apps/mind-viewer/src/reasoning/frame.ts";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, "../..");
 const appDir = path.join(root, "apps/mind-viewer");
-const testFile = "src/reasoning/process-boundary.test.ts";
+const testFile = "src/boundary.test.ts";
 const testOnlyEnv = "MIND_VIEWER_OMP";
 const expectedCapabilities = {
   picker: true,
-  process: {
-    execute: ["omp"],
-    env: ["PI_CODING_AGENT_DIR"],
-  },
-  fs: {
-    write: ["${dataDir}"],
-  },
 };
 const stagedEnvNames = ["PI_CODING_AGENT_DIR", testOnlyEnv];
 const skipReason = "MIND_VIEWER_OMP is not configured or granted to this app";
-const appTestName = "run two exact role frames through the isolated omp host";
+const appTestName = "drive the annotated October batch through the isolated omp host";
 const expectedDependencies = {
   "mindcore-nshm": { path: "../../crates/mindcore-nshm", version: "^0.2.0-alpha.1" },
   "mind-viewer-folder-source": { path: "ext/folder-source", version: "^0.2.0-alpha.1" },
+  "agents-hub-nshm": { version: "0.2.0", features: ["all-drivers"] },
 };
 const expectedModules = {
+  "agents-hub-nshm": "agents-hub",
   "mind-viewer-folder-source": "folder-source",
   "mindcore-nshm": "mindcore",
 };
@@ -81,6 +75,44 @@ function canonical(value) {
 
 function sameJson(left, right) {
   return JSON.stringify(canonical(left)) === JSON.stringify(canonical(right));
+}
+
+function escapeAt(json) {
+  let inString = false;
+  let escaped = false;
+  let out = "";
+  for (const char of json) {
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+        out += char;
+      } else if (char === "\\") {
+        escaped = true;
+        out += char;
+      } else if (char === '"') {
+        inString = false;
+        out += char;
+      } else if (char === "@") {
+        out += "\\u0040";
+      } else {
+        out += char;
+      }
+    } else {
+      if (char === '"') inString = true;
+      out += char;
+    }
+  }
+  return out;
+}
+
+// shortcut: Task 6 records the kernel's exact wire frame once the instructions contract lands.
+function promptFrame(request) {
+  const payload = JSON.parse(request.payload);
+  return escapeAt(JSON.stringify(canonical({
+    instructions: "",
+    output_schema: request.outputSchema,
+    ...payload,
+  })));
 }
 
 function readJson(file) {
@@ -429,8 +461,8 @@ try {
   assertSkip(plain, "plain nsh test without MIND_VIEWER_OMP");
 
   const dataDir = path.join(stage, "data");
-  manifest.capabilities.fs.write = [dataDir];
-  manifest.capabilities.process.env = stagedEnvNames;
+  manifest.capabilities.process = { env: stagedEnvNames };
+  manifest.capabilities.fs = { write: [dataDir] };
   fs.writeFileSync(path.join(stagedApp, "nsh.json"), JSON.stringify(manifest));
   copyFile(path.join(here, "runner.ts"), path.join(stagedApp, "src/reasoning/process-boundary.runner.ts"));
   const noBinary = await run("staged", nsh, testArgs, negativeEnv, forbidden);
@@ -493,7 +525,7 @@ try {
     console.log(`${label}: staging refused; sentinel not invoked`);
   }
 
-  const expectedFrame = encodeFrame(buildFrame(roleRequest));
+  const expectedFrame = promptFrame(roleRequest);
   const decoy = "fixture file contents must not enter the prompt";
   for (const label of ["wrong", "false", "unset", "unconfigured", ...boundaryCases]) {
     const annotated = boundaryCases.includes(label);

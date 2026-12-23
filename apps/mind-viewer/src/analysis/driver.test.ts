@@ -8,9 +8,13 @@ import type { DocumentImportRequest, IngestAnswerInput, IngestStatusView, MindHa
 
 import type { AgreedDocument } from "./consent";
 import { driveRun, type RunMind } from "./driver";
-import type { RoleFrameRequest } from "../reasoning/frame";
-import { checkPrelude, HostRefusal, type PreparedDestination } from "../reasoning/prelude";
-import type { HostTurn } from "../reasoning/process";
+import {
+  DestinationChanged,
+  HubRefusal,
+  type HostTurn,
+  type ResolvedDestination,
+  type RoleFrameRequest,
+} from "../reasoning/hub";
 import type { TurnHost } from "./turn";
 
 const TENANT = "viewer_analysis";
@@ -118,7 +122,7 @@ function scriptedReply(request: RoleFrameRequest): string {
 
 interface HostScript {
   /** The destination `prepare` reports for its n-th check, or the reason it cannot. */
-  prepared: (attempt: number) => typeof DESTINATION | Error;
+  prepared: (attempt: number) => ResolvedDestination | Error;
   /** The completed reply text, the error the turn throws, or a turn that never answers. */
   answer: (request: RoleFrameRequest) => string | Error | "hang";
 }
@@ -134,7 +138,6 @@ function scriptedHost(script: HostScript): ScriptedHost {
   const frames: RoleFrameRequest[] = [];
   let prepares = 0;
   let closed = false;
-  let target = DESTINATION;
   return {
     frames,
     get prepares() {
@@ -143,24 +146,17 @@ function scriptedHost(script: HostScript): ScriptedHost {
     get closed() {
       return closed;
     },
-    async prepare(): Promise<PreparedDestination> {
+    async prepare(): Promise<ResolvedDestination> {
       const value = script.prepared(prepares);
       prepares += 1;
       if (value instanceof Error) {
         throw value;
       }
-      target = value;
-      return {
-        ...value,
-        systemPrompt: [],
-        tools: [],
-        messageCount: 0,
-        available: [`${value.provider}/${value.modelId}`],
-      };
+      return { ...value };
     },
     async prompt(request: RoleFrameRequest): Promise<HostTurn> {
       const reply = script.answer(request);
-      if (reply instanceof HostRefusal) throw reply;
+      if (reply instanceof HubRefusal) throw reply;
       frames.push(request);
       if (reply instanceof Error) {
         throw reply;
@@ -169,19 +165,10 @@ function scriptedHost(script: HostScript): ScriptedHost {
         return new Promise<HostTurn>(() => {});
       }
       return {
-        status: "completed",
         text: reply,
-        provider: target.provider,
-        modelId: target.modelId,
-        settled: true,
-        prepared: {
-          ...target,
-          systemPrompt: [],
-          tools: [],
-          messageCount: 0,
-          available: [`${target.provider}/${target.modelId}`],
-        },
-        wireId: `wire-${frames.length}`,
+        delivery: "sent",
+        stopReason: "end_turn",
+        frames: [],
       };
     },
     close() {
@@ -225,7 +212,7 @@ test("no destination: nothing is imported, nothing is sent and no consent is ask
   try {
     const documents = await agreed(mind, [{ path: "10-21 观测.md", text: "# 观测\n" }]);
     const host = scriptedHost({
-      prepared: () => new HostRefusal("the session model is missing"),
+      prepared: () => new HubRefusal("PRELUDE_MODEL_UNREADABLE", "the session model is missing"),
       answer: scriptedReply,
     });
     const outcome = await driveRun({
@@ -727,7 +714,7 @@ test("a missing destination between prompts records one failure and permits clos
     ]);
     const spy = spied(mind);
     const host = scriptedHost({
-      prepared: (attempt) => attempt < 2 ? DESTINATION : new HostRefusal("private-token"),
+      prepared: (attempt) => attempt < 2 ? DESTINATION : new HubRefusal("PRELUDE_MODEL_UNREADABLE", "private-token"),
       answer: scriptedReply,
     });
     let approvals = 0;
@@ -750,7 +737,7 @@ test("a missing destination between prompts records one failure and permits clos
 
     const refused = scriptedHost({
       prepared: () => DESTINATION,
-      answer: () => new HostRefusal("private-token"),
+      answer: () => new HubRefusal("PRELUDE_MODEL_UNREADABLE", "private-token"),
     });
     const outcome = await driveRun({
       mind: spy.mind,
@@ -778,14 +765,11 @@ for (const phase of ["initial", "prepare", "prompt"]) {
       const { client, mind } = await opened();
       try {
         const replacement = { ...DESTINATION, baseUrl: `${DESTINATION.baseUrl}/private-route` };
-        const { provider, modelId: id, api, baseUrl } = replacement;
-        const model = { provider, id, api, baseUrl };
-        const decision = checkPrelude(
-          { model, systemPrompt: [], dumpTools: [], messageCount: 0 },
-          { models: ambiguous ? [model, { ...model, id: "other" }] : [model] },
-          DESTINATION,
-        );
-        if (decision.ok) throw new Error("the original pin must not authorize the replacement");
+        // The original pin never authorizes the replacement: an ambiguous catalog is
+        // close-only, while a verified path change asks for consent again.
+        const refusal = ambiguous
+          ? new HubRefusal("PRELUDE_MODEL_LIST_NOT_PINNED", "the available model differs from the session")
+          : new DestinationChanged("UPSTREAM_CHANGED", "the session destination differs from the consent");
 
         const documents = await agreed(mind, [
           { path: "a.md", text: "观测" },
@@ -795,9 +779,9 @@ for (const phase of ["initial", "prepare", "prompt"]) {
         const runId = "run_prelude";
         const host = scriptedHost({
           prepared: (attempt) => phase === "initial" || (phase === "prepare" && attempt === 2)
-            ? decision.refusal : DESTINATION,
+            ? refusal : DESTINATION,
           answer: (request) => phase === "prompt" && request.payload.includes("公告")
-            ? decision.refusal : scriptedReply(request),
+            ? refusal : scriptedReply(request),
         });
         let approvals = 0;
         const stopped = await driveRun({

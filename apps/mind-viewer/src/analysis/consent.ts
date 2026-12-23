@@ -4,7 +4,7 @@
 // sending under the old agreement.
 import { createHash } from "crypto";
 
-import type { HostDestination } from "./destination";
+import type { HostDestination } from "../reasoning/hub";
 
 /**
  * One document the consent covers, as the preview answered it: the display

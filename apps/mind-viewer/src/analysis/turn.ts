@@ -6,12 +6,26 @@
 // succeeding; a destination that can no longer be verified sends nothing.
 import type { RoleReply, RoleRequest } from "mindcore";
 
-import { DestinationChanged, HostRefusal } from "../reasoning/prelude";
-import type { HostTurn, OmpHost } from "../reasoning/process";
+import {
+  DestinationChanged,
+  HubRefusal,
+  isPreflightRefusalCode,
+  type HostTurn,
+  type ResolvedDestination,
+  type RoleFrameRequest,
+} from "../reasoning/hub";
 import { schemaSatisfied } from "./schema";
 
-/** What one turn needs of the host; the real omp adapter satisfies it. */
-export type TurnHost = Pick<OmpHost, "prepare" | "prompt" | "close">;
+/** What one turn needs of the host; the real hub adapter satisfies it. */
+export type TurnHost = {
+  prepare(): Promise<ResolvedDestination>;
+  prompt(
+    request: RoleFrameRequest,
+    callId?: string,
+    onWritten?: () => void,
+  ): Promise<HostTurn>;
+  close(): void | Promise<void>;
+};
 
 /** What one role call answered. */
 export type TurnResult =
@@ -76,8 +90,14 @@ export async function answerRequest(
     if (error instanceof DestinationChanged) {
       return { kind: "destination_changed" };
     }
-    if (error instanceof HostRefusal) {
-      return { kind: "unknown_destination" };
+    if (error instanceof HubRefusal) {
+      if (isPreflightRefusalCode(error.code)) {
+        return { kind: "unknown_destination" };
+      }
+      if (error.delivery === "sent") written = true;
+      const timedOut = error.code === "TIMEOUT";
+      const detail = timedOut ? "the role call timed out" : "the role call failed";
+      return { kind: "reply", reply: roleFailure(detail), written, timedOut };
     }
     // Process errors may contain credentials or excerpts from the prompt.
     const timedOut = error instanceof Deadline;
