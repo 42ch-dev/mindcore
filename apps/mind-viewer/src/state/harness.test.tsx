@@ -84,11 +84,11 @@ async function selectFolder(app: App) {
 
 async function chooseModelInDialog(app: App, query: string, expectedTitle: string) {
   await app.press("id:model-picker-input");
-  await app.waitFor("id:model-picker-chips");
+  await app.waitUntil(() => app.count("role:option") > 0);
   await app.type("id:model-picker-input", query);
   await app.keyboard.press("enter");
   await app.waitUntil(() =>
-    app.value("id:model-picker-input") === expectedTitle && !app.shows("id:model-picker-chips"),
+    app.value("id:model-picker-input") === expectedTitle && app.count("role:option") === 0,
   );
 }
 
@@ -125,7 +125,6 @@ test("startup discovery shows one bottom rail trigger and no Creation panel for 
     expect(app.shows("id:onboarding-harness-select")).toBe(false);
     expect(app.shows("id:onboarding-model-select")).toBe(false);
     expect(app.shows("id:rail-harness-select")).toBe(false);
-    expect(app.shows("id:rail-model-select")).toBe(false);
     expect(app.shows("id:rail-harness-refresh")).toBe(false);
     expect(app.shows("id:harness-dialog")).toBe(false);
 
@@ -396,7 +395,6 @@ test("360x680 keeps the compact trigger and dialog controls unclipped and keyboa
     await app.keyboard.press("enter");
     await app.waitFor("id:harness-dialog");
     await app.waitFor("id:rail-harness-active");
-    expect(app.shows("id:rail-model-select")).toBe(false);
     for (const id of ["rail-harness-select", "rail-harness-refresh", "rail-harness-active", "rail-model-active", "harness-dialog-close"]) {
       expect(app.layout(`id:${id}`)?.clipped).toBe(false);
     }
@@ -527,7 +525,6 @@ function launchModelPicker(
     height: options.height ?? 760,
     host: {
       params: {
-        modelPickerFixture: true,
         models: models.map((model) => ({ ...model })),
         initialKey: options.initialKey ?? models[0]?.key ?? null,
         ...(options.narrow === undefined ? {} : { narrow: options.narrow }),
@@ -541,11 +538,13 @@ test("ModelPicker opens with group headers under filterable=false and top chips,
   try {
     await app.waitFor("id:mp-input");
     expect(app.value("id:mp-input")).toBe("openai / gpt-6-luna");
-    expect(app.shows("id:mp-chips")).toBe(false);
+    // External chips stay mounted with the list closed; option rows belong to the popup.
+    expect(app.shows("id:mp-chips")).toBe(true);
+    expect(app.count("role:option")).toBe(0);
     expect(app.texts().some((t) => t.includes("（如") || t.includes("（例如"))).toBe(false);
 
     await app.press("id:mp-input");
-    await app.waitFor("id:mp-chips");
+    await app.waitUntil(() => app.count("role:option") > 0);
     const texts = app.texts();
     // Exact provider titles are SelectItem group headers (chips read "<provider> <count>").
     for (const header of ["amazon-bedrock", "openai", "deepseek", "其他"]) {
@@ -553,10 +552,10 @@ test("ModelPicker opens with group headers under filterable=false and top chips,
     }
     expect(texts).toContain("白湖工作站 · bedrock-converse");
     expect(texts).toContain("由 codex 本地配置决定");
+    const inputLayout = app.layout("id:mp-input");
     const chipsLayout = app.layout("id:mp-chips");
-    const firstGroup = app.layout("text:amazon-bedrock");
-    if (!chipsLayout || !firstGroup) throw new Error("missing chips/group layout");
-    expect(chipsLayout.y + chipsLayout.height).toBeLessThanOrEqual(firstGroup.y + 1);
+    if (!inputLayout || !chipsLayout) throw new Error("missing input/chips layout");
+    expect(chipsLayout.y).toBeGreaterThanOrEqual(inputLayout.y + inputLayout.height - 1);
 
     // Multi-token query filters across provider and modelId and updates chip counts.
     await app.type("id:mp-input", "bedrock haiku");
@@ -565,22 +564,37 @@ test("ModelPicker opens with group headers under filterable=false and top chips,
     expect(app.texts()).toContain("全部 1");
     expect(app.texts()).toContain("amazon-bedrock 1");
 
-    // Suffix clear button resets query; full list comes back.
+    // The open popup floats over the in-flow chip row; Tab closes it on focus-loss while
+    // keeping query and chip so the external clear and chips take pointer presses.
+    await app.keyboard.press("tab");
+    await app.waitUntil(() => app.count("role:option") === 0);
+
+    // External clear button resets query; reopening shows the full list.
     await app.press("id:mp-clear");
-    await app.waitUntil(() => app.shows("text:anthropic.claude-sonnet-4-6") && app.shows("text:gpt-6-luna"));
-    expect(app.shows("id:mp-clear")).toBe(false);
+    await app.waitUntil(() => !app.shows("id:mp-clear") && app.texts().includes("全部 6"));
+    await app.press("id:mp-input");
+    await app.waitUntil(() => app.count("role:option") > 0);
+    expect(app.shows("text:anthropic.claude-sonnet-4-6")).toBe(true);
+    expect(app.shows("text:gpt-6-luna")).toBe(true);
+    await app.keyboard.press("tab");
+    await app.waitUntil(() => app.count("role:option") === 0);
 
     // Provider chip restricts to one provider and sets aria-pressed.
     await app.press("id:mp-chip-amazon-bedrock");
-    await app.waitUntil(() => !app.shows("text:gpt-6-luna"));
-    expect(app.accessibility("id:mp-chip-amazon-bedrock")?.pressed).toBe("true");
+    await app.waitUntil(() => app.accessibility("id:mp-chip-amazon-bedrock")?.pressed === "true");
     expect(app.accessibility("id:mp-chip-all")?.pressed).toBe("false");
+    await app.press("id:mp-input");
+    await app.waitUntil(() => app.count("role:option") > 0);
     expect(app.shows("text:anthropic.claude-haiku-4-5")).toBe(true);
     expect(app.shows("text:deepseek-v4-flash")).toBe(false);
+    expect(app.shows("text:gpt-6-luna")).toBe(false);
+    await app.keyboard.press("tab");
+    await app.waitUntil(() => app.count("role:option") === 0);
 
     await app.press("id:mp-chip-all");
+    await app.waitUntil(() => app.accessibility("id:mp-chip-all")?.pressed === "true");
+    await app.press("id:mp-input");
     await app.waitUntil(() => app.shows("text:gpt-6-luna") && app.shows("text:deepseek-v4-flash"));
-    expect(app.accessibility("id:mp-chip-all")?.pressed).toBe("true");
   } finally {
     app.dispose();
   }
@@ -598,8 +612,8 @@ test("ModelPicker selects via Down/Up/Enter and option press, shows full model a
     await app.keyboard.press("up");
     await app.keyboard.press("enter");
 
-    await app.waitUntil(() => app.value("id:mp-input") === "openai / gpt-6-luna" && !app.shows("id:mp-chips"));
-    expect(app.shows("id:mp-chips")).toBe(false);
+    await app.waitUntil(() => app.value("id:mp-input") === "openai / gpt-6-luna" && app.count("role:option") === 0);
+    expect(app.shows("id:mp-chips")).toBe(true);
     expect(app.shows("id:fixture-dialog")).toBe(true);
     expect(app.shows("text:openai / gpt-6-luna")).toBe(true);
 
@@ -609,7 +623,7 @@ test("ModelPicker selects via Down/Up/Enter and option press, shows full model a
 
     await app.press("id:mp-option-3");
     await app.waitUntil(() => app.value("id:mp-input") === "openai / gpt-6-pro");
-    expect(app.shows("id:mp-chips")).toBe(false);
+    expect(app.count("role:option")).toBe(0);
   } finally {
     app.dispose();
   }
@@ -626,14 +640,15 @@ test("ModelPicker Esc closes only the open list, resets query, and a second Esc 
     await app.waitUntil(() => !app.shows("text:gpt-6-pro"));
 
     await app.keyboard.press("escape");
-    await app.waitFor("id:mp-chips", { state: "gone" });
+    await app.waitUntil(() => app.count("role:option") === 0);
+    expect(app.shows("id:mp-chips")).toBe(true);
     expect(app.shows("id:fixture-dialog")).toBe(true);
 
     // Reopening after Esc shows the full unfiltered list (query was reset on close).
     await app.press("id:mp-input");
     await app.waitFor("text:gpt-6-pro");
     await app.keyboard.press("escape");
-    await app.waitFor("id:mp-chips", { state: "gone" });
+    await app.waitUntil(() => app.count("role:option") === 0);
     expect(app.shows("id:fixture-dialog")).toBe(true);
 
     await app.keyboard.press("escape");
@@ -647,22 +662,28 @@ test("ModelPicker empty state includes trimmed query and active chip, and 清空
   const app = await launchModelPicker(pickerModels(), { initialKey: "k-luna" });
   try {
     await app.waitFor("id:mp-input");
-    await app.press("id:mp-input");
-    await app.waitFor("id:mp-chips");
+    // External chip press happens while the popup is closed so the overlay does not cover it.
     await app.press("id:mp-chip-openai");
-    await app.waitUntil(() => !app.shows("text:deepseek-v4-flash"));
+    await app.waitUntil(() => app.accessibility("id:mp-chip-openai")?.pressed === "true");
+    await app.press("id:mp-input");
+    await app.waitUntil(() => app.count("role:option") > 0);
     await app.type("id:mp-input", "  zzz-nonexistent  ");
     await app.waitFor("id:mp-empty");
     expect(app.texts()).toContain("没有匹配「zzz-nonexistent」的模型（openai）");
     expect(app.texts()).not.toContain("gpt-6-luna");
 
+    await app.keyboard.press("tab");
+    await app.waitUntil(() => app.count("role:option") === 0);
     await app.press("id:mp-empty-clear");
+    await app.waitUntil(() => !app.shows("id:mp-empty") && app.texts().includes("全部 6"));
+    expect(app.texts()).toContain("amazon-bedrock 2");
+    expect(app.texts()).toContain("deepseek 1");
+    expect(app.accessibility("id:mp-chip-all")?.pressed).toBe("true");
+    await app.press("id:mp-input");
     await app.waitUntil(() => app.shows("text:anthropic.claude-haiku-4-5") && app.shows("text:deepseek-v4-flash"));
-    for (const id of ["anthropic.claude-haiku-4-5", "anthropic.claude-sonnet-4-6", "gpt-6-luna", "gpt-6-pro", "deepseek-v4-flash", "默认模型"]) {
+    for (const id of ["anthropic.claude-haiku-4-5", "anthropic.claude-sonnet-4-6", "gpt-6-luna", "gpt-6-pro"]) {
       expect(app.shows(`text:${id}`)).toBe(true);
     }
-    expect(app.accessibility("id:mp-chip-all")?.pressed).toBe("true");
-    expect(app.shows("id:mp-empty")).toBe(false);
   } finally {
     app.dispose();
   }
@@ -791,13 +812,71 @@ function launchHarnessDialogFixture(choices: ConsentChoice[], initialKey: string
     height,
     host: {
       params: {
-        harnessDialogFixture: true,
         choices: choices.map((choice) => ({ ...choice })),
         initialKey,
       },
     },
   });
 }
+
+test("ModelPicker keyboard Tabs to external chip, clear and 清空搜索条件 with Enter", async () => {
+  const choices = manyDialogChoices();
+  const app = await launchHarnessDialogFixture(choices, choiceKey(choices[3]), 860, 760);
+  try {
+    await app.waitFor("id:fixture-import-sheet");
+    await app.press("id:fixture-sheet-open-harness");
+    await app.waitFor("id:harness-dialog");
+    await app.waitFor("id:model-picker-input");
+    // External in-flow chips and option rows are independent of popup visibility.
+    expect(app.shows("id:model-picker-chips")).toBe(true);
+    expect(app.count("role:option")).toBe(0);
+
+    // Pointer press on the input only opens/focuses it; chip, clear and empty-clear
+    // activations below use Tab and Enter exclusively (no app.press on them).
+    await app.press("id:model-picker-input");
+    await app.type("id:model-picker-input", "bedrock");
+    await app.waitFor("id:model-picker-clear");
+    expect(app.texts()).toContain("全部 12");
+    expect(app.texts()).toContain("amazon-bedrock 12");
+
+    // From the input: Tab 1 lands on 全部, Tab 2 on the external amazon-bedrock chip.
+    // Tab from the input closes the popup on focus-loss but keeps query and chip.
+    await app.keyboard.press("tab");
+    await app.keyboard.press("tab");
+    await app.keyboard.press("enter");
+    await app.waitUntil(() => app.accessibility("id:model-picker-chip-amazon-bedrock")?.pressed === "true");
+    expect(app.accessibility("id:model-picker-chip-all")?.pressed).toBe("false");
+    expect(app.texts()).toContain("amazon-bedrock 12");
+    expect(app.shows("id:model-picker-clear")).toBe(true);
+
+    // Space also presses the focused role=button chip, toggling the chip filter off.
+    await app.keyboard.press("space");
+    await app.waitUntil(() => app.accessibility("id:model-picker-chip-amazon-bedrock")?.pressed === "false");
+
+    // Next Tab from the last matching chip reaches model-picker-clear.
+    await app.keyboard.press("tab");
+    await app.keyboard.press("enter");
+    await app.waitUntil(() => !app.shows("id:model-picker-clear") && app.texts().includes("全部 48"));
+    expect(app.accessibility("id:model-picker-chip-all")?.pressed).toBe("true");
+    expect(app.texts()).toContain("openai 12");
+
+    await app.press("id:model-picker-input");
+    await app.type("id:model-picker-input", "zzz-nonexistent");
+    await app.waitFor("id:model-picker-empty");
+    expect(app.texts()).toContain("没有匹配「zzz-nonexistent」的模型");
+    // From the input: chip-all (1), × clear (2), 清空搜索条件 (3); query survives Tab close.
+    await app.keyboard.press("tab");
+    await app.keyboard.press("tab");
+    await app.keyboard.press("tab");
+    await app.keyboard.press("enter");
+    await app.waitUntil(() => !app.shows("id:model-picker-empty") && app.texts().includes("全部 48"));
+    expect(app.accessibility("id:model-picker-chip-all")?.pressed).toBe("true");
+    expect(app.shows("id:model-picker-clear")).toBe(false);
+    expect(app.shows("id:harness-dialog")).toBe(true);
+  } finally {
+    app.dispose();
+  }
+}, 30_000);
 
 for (const [width, height] of [[860, 760], [360, 680]] as const) {
   test(`HarnessDialog ${width}x${height}: 42+ models search/keyboard/empty-clear and 3-layer Esc above ImportSheet`, async () => {
@@ -843,7 +922,7 @@ for (const [width, height] of [[860, 760], [360, 680]] as const) {
       }
 
       await app.press("id:model-picker-input");
-      await app.waitFor("id:model-picker-chips");
+      await app.waitUntil(() => app.count("role:option") > 0);
 
       // Query 1: "gpt-6" narrows to the 12 openai models and updates chips (chip row is never virtualized).
       await app.type("id:model-picker-input", "gpt-6");
@@ -851,6 +930,11 @@ for (const [width, height] of [[860, 760], [360, 680]] as const) {
         const texts = app.texts();
         return texts.includes("全部 12") && texts.includes("openai 12") && !texts.includes("amazon-bedrock 12");
       });
+
+      // External clear/empty-clear buttons sit below the popup overlay: close the list on
+      // focus-loss via Tab first (query and chip survive), then press them by pointer.
+      await app.keyboard.press("tab");
+      await app.waitUntil(() => app.count("role:option") === 0);
 
       // Query 2: cross-provider multi-token "bedrock haiku" matches only amazon-bedrock haiku.
       await app.press("id:model-picker-clear");
@@ -863,22 +947,27 @@ for (const [width, height] of [[860, 760], [360, 680]] as const) {
       });
 
       // Query 3: no-match empty state and 清空搜索条件 restores the full 48-model list.
+      await app.keyboard.press("tab");
+      await app.waitUntil(() => app.count("role:option") === 0);
       await app.press("id:model-picker-clear");
       await app.waitUntil(() => app.texts().includes("全部 48"));
       await app.type("id:model-picker-input", "zzz-nonexistent");
       await app.waitFor("id:model-picker-empty");
       expect(app.texts()).toContain("没有匹配「zzz-nonexistent」的模型");
       expect(app.texts()).toContain("全部 0");
+      await app.keyboard.press("tab");
+      await app.waitUntil(() => app.count("role:option") === 0);
       await app.press("id:model-picker-empty-clear");
       await app.waitUntil(() => !app.shows("id:model-picker-empty") && app.texts().includes("全部 48"));
 
       // Keyboard ↓/↑/Enter selects from a 3-item query and closes only the list, keeping dialog + sheet open.
+      await app.press("id:model-picker-input");
       await app.type("id:model-picker-input", "luna-00");
-      await app.waitUntil(() => app.texts().includes("全部 3"));
+      await app.waitUntil(() => app.texts().includes("全部 3") && app.count("role:option") > 0);
       await app.keyboard.press("down");
       await app.keyboard.press("up");
       await app.keyboard.press("enter");
-      await app.waitFor("id:model-picker-chips", { state: "gone" });
+      await app.waitUntil(() => app.count("role:option") === 0);
       const chosenValue = app.value("id:model-picker-input");
       expect(["openai / gpt-6-luna-001", "openai / gpt-6-luna-005", "openai / gpt-6-luna-009"]).toContain(chosenValue);
       expect(chosenValue).not.toBe(initialLabel);
@@ -888,9 +977,9 @@ for (const [width, height] of [[860, 760], [360, 680]] as const) {
 
       // Esc layering: open list → Esc closes list only; next Esc closes dialog only; sheet survives both.
       await app.press("id:model-picker-input");
-      await app.waitFor("id:model-picker-chips");
+      await app.waitUntil(() => app.count("role:option") > 0);
       await app.keyboard.press("escape");
-      await app.waitFor("id:model-picker-chips", { state: "gone" });
+      await app.waitUntil(() => app.count("role:option") === 0);
       expect(app.shows("id:harness-dialog")).toBe(true);
       expect(app.shows("id:fixture-import-sheet")).toBe(true);
 

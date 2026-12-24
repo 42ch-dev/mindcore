@@ -1,6 +1,6 @@
 // Searchable Provider/model combobox on `nsh/base`'s Combobox (`filterable={false}`):
-// the app filters, counts, chip-filters and groups SelectorModels itself, and renders
-// provider chips above the scrolling list inside the popup.
+// the popup carries only the grouped list; provider chips, clear and the empty state
+// live in-flow below the input so keyboard focus can Tab to them.
 import { computed, signal, Text, View, windowSize } from "nsh";
 import { Combobox } from "nsh/base";
 import type { SelectEntry, SelectItem } from "nsh/base";
@@ -11,7 +11,7 @@ import {
   modelProviderCounts,
   type SelectorModel,
 } from "../state/consent";
-import { focusRing, tokens } from "./Window";
+import { focusRing, hoverWash, tokens } from "./Window";
 
 const mono = 'ui-monospace, "SF Mono", Menlo, Consolas, monospace';
 
@@ -46,7 +46,7 @@ const inputStyle = {
 } as const;
 
 const popupStyle = {
-  flexDirection: "column-reverse",
+  flexDirection: "column",
   backgroundColor: tokens.paper,
   borderWidth: 1,
   borderColor: tokens.control,
@@ -95,6 +95,7 @@ export function ModelPicker(props: ModelPickerProps) {
       })),
     ),
   );
+  const filteredEmpty = computed(() => items().length === 0);
   const clearFilters = () => {
     query.set("");
     chip.set(null);
@@ -127,7 +128,8 @@ export function ModelPicker(props: ModelPickerProps) {
         open={open()}
         onOpenChange={(event) => {
           open.set(event.open);
-          if (!event.open) clearFilters();
+          // Focus-loss and outside-press closes keep filters for the external controls.
+          if (!event.open && event.reason !== "focus" && event.reason !== "pressOutside") clearFilters();
         }}
         value={props.value === null ? [] : [props.value]}
         onChange={(event) => {
@@ -159,79 +161,7 @@ export function ModelPicker(props: ModelPickerProps) {
             </Text>
           </View>
         }
-        suffix={
-          <If when={query() !== "" || chip() !== null}>
-            <View
-              testID={`${props.testID}-clear`}
-              role="button"
-              accessibilityLabel="清空搜索"
-              focusable={false}
-              focusVisibleStyle={focusRing}
-              onPress={clearFilters}
-              style={{ paddingHorizontal: 6, paddingVertical: 4, borderRadius: 999, flexShrink: 0 }}
-            >
-              <Text style={{ fontFamily: tokens.sans, fontSize: 13, lineHeight: 16, color: tokens.inkSecondary }}>
-                ×
-              </Text>
-            </View>
-          </If>
-        }
-        footer={
-          <View
-            testID={`${props.testID}-chips`}
-            role="group"
-            accessibilityLabel="按 Provider 筛选"
-            style={{
-              flexDirection: "row",
-              flexWrap: "wrap",
-              gap: 6,
-              paddingHorizontal: 12,
-              paddingVertical: 8,
-              backgroundColor: tokens.rail,
-            }}
-          >
-            <View
-              testID={`${props.testID}-chip-all`}
-              role="button"
-              focusable={false}
-              accessibilityLabel="全部"
-              accessibilityState={{ pressed: chip() === null }}
-              focusVisibleStyle={focusRing}
-              onPress={() => chip.set(null)}
-              style={chipStyle(chip() === null)}
-            >
-              <Text style={{
-                fontFamily: tokens.sans, fontSize: 11.5, lineHeight: 16,
-                color: chip() === null ? tokens.accent : tokens.inkSecondary,
-                fontWeight: chip() === null ? 600 : 400,
-              }}>
-                {`全部 ${queryMatches().length}`}
-              </Text>
-            </View>
-            <Each of={chips()} key={(entry) => entry.provider}>
-              {(entry) => (
-                <View
-                  testID={`${props.testID}-chip-${entry().provider}`}
-                  role="button"
-                  focusable={false}
-                  accessibilityLabel={entry().provider}
-                  accessibilityState={{ pressed: chip() === entry().provider }}
-                  focusVisibleStyle={focusRing}
-                  onPress={() => chip.set(chip() === entry().provider ? null : entry().provider)}
-                  style={chipStyle(chip() === entry().provider)}
-                >
-                  <Text style={{
-                    fontFamily: tokens.sans, fontSize: 11.5, lineHeight: 16,
-                    color: chip() === entry().provider ? tokens.accent : tokens.inkSecondary,
-                    fontWeight: chip() === entry().provider ? 600 : 400,
-                  }}>
-                    {`${entry().provider} ${entry().count}`}
-                  </Text>
-                </View>
-              )}
-            </Each>
-          </View>
-        }
+        empty={<View style={{ height: 0 }} />}
         renderGroup={(group) => <Text style={groupTitleStyle}>{group.title}</Text>}
         renderItem={(entry: SelectEntry) => {
           const model = () => byKey().get(entry.value);
@@ -265,34 +195,102 @@ export function ModelPicker(props: ModelPickerProps) {
             </If>
           );
         }}
-        empty={
-          <View
-            testID={`${props.testID}-empty`}
-            style={{ paddingHorizontal: 16, paddingVertical: 20, alignItems: "center", gap: 10 }}
-          >
-            <Text testID={`${props.testID}-empty-text`} style={{
-              fontFamily: tokens.sans, fontSize: 13, lineHeight: 19, color: tokens.inkSecondary,
-            }}>
-              {`没有匹配「${query().trim()}」的模型${chip() !== null ? `（${chip()}）` : ""}`}
-            </Text>
+      />
+      <View
+        testID={`${props.testID}-chips`}
+        role="group"
+        accessibilityLabel="按 Provider 筛选"
+        style={{
+          flexDirection: "row",
+          flexWrap: "wrap",
+          alignItems: "center",
+          gap: 6,
+        }}
+      >
+        <View
+          testID={`${props.testID}-chip-all`}
+          role="button"
+          accessibilityLabel="全部"
+          accessibilityState={{ pressed: chip() === null }}
+          focusVisibleStyle={focusRing}
+          hoverStyle={hoverWash}
+          onPress={() => chip.set(null)}
+          style={chipStyle(chip() === null)}
+        >
+          <Text style={{
+            fontFamily: tokens.sans, fontSize: 11.5, lineHeight: 16,
+            color: chip() === null ? tokens.accent : tokens.inkSecondary,
+            fontWeight: chip() === null ? 600 : 400,
+          }}>
+            {`全部 ${queryMatches().length}`}
+          </Text>
+        </View>
+        <Each of={chips()} key={(entry) => entry.provider}>
+          {(entry) => (
             <View
-              testID={`${props.testID}-empty-clear`}
+              testID={`${props.testID}-chip-${entry().provider}`}
               role="button"
-              focusable={false}
+              accessibilityLabel={entry().provider}
+              accessibilityState={{ pressed: chip() === entry().provider }}
               focusVisibleStyle={focusRing}
-              onPress={clearFilters}
-              style={{
-                paddingHorizontal: 12, paddingVertical: 5, borderRadius: 6,
-                borderWidth: 1, borderColor: tokens.control, backgroundColor: tokens.paper,
-              }}
+              hoverStyle={hoverWash}
+              onPress={() => chip.set(chip() === entry().provider ? null : entry().provider)}
+              style={chipStyle(chip() === entry().provider)}
             >
-              <Text style={{ fontFamily: tokens.sans, fontSize: 12.5, lineHeight: 18, color: tokens.accent }}>
-                清空搜索条件
+              <Text style={{
+                fontFamily: tokens.sans, fontSize: 11.5, lineHeight: 16,
+                color: chip() === entry().provider ? tokens.accent : tokens.inkSecondary,
+                fontWeight: chip() === entry().provider ? 600 : 400,
+              }}>
+                {`${entry().provider} ${entry().count}`}
               </Text>
             </View>
+          )}
+        </Each>
+        <If when={query() !== "" || chip() !== null}>
+          <View
+            testID={`${props.testID}-clear`}
+            role="button"
+            accessibilityLabel="清空搜索"
+            focusVisibleStyle={focusRing}
+            hoverStyle={hoverWash}
+            onPress={clearFilters}
+            style={{ paddingHorizontal: 6, paddingVertical: 4, borderRadius: 999, flexShrink: 0 }}
+          >
+            <Text style={{ fontFamily: tokens.sans, fontSize: 13, lineHeight: 16, color: tokens.inkSecondary }}>
+              ×
+            </Text>
           </View>
-        }
-      />
+        </If>
+      </View>
+      <If when={filteredEmpty()}>
+        <View
+          testID={`${props.testID}-empty`}
+          style={{ paddingHorizontal: 12, paddingVertical: 8, alignItems: "center", gap: 8 }}
+        >
+          <Text testID={`${props.testID}-empty-text`} style={{
+            fontFamily: tokens.sans, fontSize: 13, lineHeight: 19, color: tokens.inkSecondary,
+          }}>
+            {`没有匹配「${query().trim()}」的模型${chip() !== null ? `（${chip()}）` : ""}`}
+          </Text>
+          <View
+            testID={`${props.testID}-empty-clear`}
+            role="button"
+            accessibilityLabel="清空搜索条件"
+            focusVisibleStyle={focusRing}
+            hoverStyle={hoverWash}
+            onPress={clearFilters}
+            style={{
+              paddingHorizontal: 12, paddingVertical: 5, borderRadius: 6,
+              borderWidth: 1, borderColor: tokens.control, backgroundColor: tokens.paper,
+            }}
+          >
+            <Text style={{ fontFamily: tokens.sans, fontSize: 12.5, lineHeight: 18, color: tokens.accent }}>
+              清空搜索条件
+            </Text>
+          </View>
+        </View>
+      </If>
     </View>
   );
 }

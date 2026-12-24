@@ -1120,9 +1120,9 @@ test("consent opens the shared dialog from 更改分析工具 with keyboard and 
 
     // Esc layering: first Esc closes only the model list, second closes only the dialog.
     await app.press("id:model-picker-input");
-    await app.waitFor("id:model-picker-chips");
+    await app.waitUntil(() => app.count("role:option") > 0);
     await app.keyboard.press("escape");
-    await app.waitFor("id:model-picker-chips", { state: "gone" });
+    await app.waitUntil(() => app.count("role:option") === 0);
     expect(app.shows("id:harness-dialog")).toBe(true);
     expect(app.shows("id:import-sheet")).toBe(true);
     await app.keyboard.press("escape");

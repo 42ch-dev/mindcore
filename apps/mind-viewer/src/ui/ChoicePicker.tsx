@@ -1,5 +1,5 @@
 // Restrained Select over a small labelled target set: currently the analysis-tool
-// harness switcher and the import sheet's destination selector (models use ModelPicker).
+// harness switcher in HarnessDialog (models use ModelPicker).
 import { Text, View } from "nsh";
 import { Select } from "nsh/base";
 import { focusRing, tokens } from "./Window";

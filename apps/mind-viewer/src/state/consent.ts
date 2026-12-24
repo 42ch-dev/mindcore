@@ -523,6 +523,7 @@ export function importSession(props: SheetProps) {
     return owner?.name === props.mindName && owner.identify === props.identify;
   }
 
+  // importSession keeps state across close; currentOwner() masks stale view/preview while closed or for another Mind.
   function currentOwner() {
     return props.open && (owner === null || sameMind());
   }

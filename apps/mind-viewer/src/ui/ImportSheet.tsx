@@ -69,7 +69,7 @@ export function ImportSheet(props: SheetProps & {
 }) {
   const stacked = useStackedLayout();
   const {
-    view, picking, preview, selection, excludedOpen, selector, plan, reset, close, pick, choose, confirm,
+    view, picking, preview, selection, excludedOpen, selector, plan, reset, close, pick, confirm,
   } = importSession(props);
 
   const summary = computed(() => {
