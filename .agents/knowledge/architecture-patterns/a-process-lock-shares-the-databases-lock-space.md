@@ -1,3 +1,23 @@
+---
+module: mindcore-daemon
+date: 2026-11-27
+problem_type: architecture_pattern
+category: architecture-patterns
+severity: high
+applies_when:
+  - A sidecar process must refuse a second instance over one SQLite database file.
+  - A lock file or socket name is derived from the store path.
+  - The daemon runs on a platform where SQLite and flock may share a lock space.
+tags:
+  - sqlite
+  - process-lock
+  - flock
+  - daemon
+  - macos
+related_components:
+  - mindcore-sqlite
+---
+
 # A process lock on a database file shares SQLite's lock space
 
 **Problem.** A sidecar process that must refuse a second instance over one database looks for a

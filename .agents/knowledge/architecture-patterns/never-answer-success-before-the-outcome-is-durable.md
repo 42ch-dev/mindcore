@@ -1,3 +1,22 @@
+---
+module: mindcore-runtime
+date: 2026-11-27
+problem_type: architecture_pattern
+category: architecture-patterns
+severity: high
+applies_when:
+  - A destructive operation commits state and then records its own outcome.
+  - A retry under the same key depends on the recorded outcome.
+  - The transport has a per-request fault channel that can carry a task failure.
+tags:
+  - durability
+  - idempotency
+  - settlement
+  - fault-channel
+related_components:
+  - mindcore-spoke
+---
+
 # Never answer success before the outcome is durable
 
 **Kind**: architecture pattern · **Date**: 2026-11-27 · **Origin**: iteration

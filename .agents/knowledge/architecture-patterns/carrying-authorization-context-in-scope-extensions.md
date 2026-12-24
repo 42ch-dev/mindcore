@@ -1,3 +1,24 @@
+---
+module: mindcore-runtime
+date: 2026-11-27
+problem_type: architecture_pattern
+category: architecture-patterns
+severity: high
+applies_when:
+  - A served port takes only a Scope and does not carry the authenticated caller.
+  - Per-operation grant checks must run before the wrapped store is touched.
+  - A responder merges an admitted scope with a peer-supplied request scope.
+tags:
+  - authorization
+  - scope-extensions
+  - admission
+  - fail-closed
+  - spoke
+related_components:
+  - mindcore-spoke
+  - mindcore-base
+---
+
 # Carrying authorization context in `Scope.extensions`
 
 **Kind**: architecture pattern · **Date**: 2026-11-27 · **Origin**: iteration

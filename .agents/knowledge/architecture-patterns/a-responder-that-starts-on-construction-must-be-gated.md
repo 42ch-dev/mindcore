@@ -1,3 +1,22 @@
+---
+module: mindcore-daemon
+date: 2026-11-27
+problem_type: architecture_pattern
+category: architecture-patterns
+severity: medium
+applies_when:
+  - A Connect responder spawns work in its constructor before tool handlers are registered.
+  - A socket name must be guarded from bind to hand-over.
+tags:
+  - connect
+  - responder
+  - gating
+  - transport
+  - race
+related_components:
+  - mindcore-spoke
+---
+
 # A responder that starts on construction must be gated, not raced
 
 **Problem.** A process hands a transport to a Connect responder and then registers the tool handlers

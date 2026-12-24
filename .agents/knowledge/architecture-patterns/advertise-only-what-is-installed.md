@@ -1,3 +1,22 @@
+---
+module: mindcore-spoke
+date: 2026-11-22
+problem_type: architecture_pattern
+category: architecture-patterns
+severity: high
+applies_when:
+  - A served surface derives its signed manifest from the operations a bound service implements.
+  - A trait is opaque to the runtime and cannot be queried for its operations directly.
+tags:
+  - manifest
+  - capabilities
+  - serving
+  - transfer
+  - honesty
+related_components:
+  - mindcore-runtime
+---
+
 # Advertise only what is installed
 
 ## Problem

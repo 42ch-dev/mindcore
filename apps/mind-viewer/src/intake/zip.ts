@@ -73,7 +73,7 @@ export type ZipExclusionReason =
   | "total"
   /** The entry bound stopped the listing; this entry is the first past it. */
   | "entries"
-  /** A directory at the depth bound, standing for its whole subtree. */
+  /** A file or directory at the depth bound, standing for its whole subtree; its size is zero. */
   | "depth"
   /** A symlink, which the intake never follows. */
   | "link"
@@ -104,7 +104,7 @@ export interface ZipEntry {
   kind: ZipEntryKind;
   /** The member's path below the archive root, `/`-separated and sorted by it. */
   path: string;
-  /** The uncompressed size the central directory declared, in bytes. */
+  /** The declared uncompressed size in bytes, or zero for a depth-cutoff subtree. */
   size: number;
   /** The member's exact original bytes, for a `"file"`; `null` otherwise. */
   bytes: Uint8Array | null;
@@ -352,11 +352,12 @@ export function readZip(bytes: Uint8Array, options?: ZipIntakeOptions): ZipListi
       if (badSegment !== undefined) {
         refusal = badSegment === ".." || badSegment === "." ? "path_escape" : "invalid_name";
       } else if (segments.length > limits.maxDepth || (isDirectory && segments.length === limits.maxDepth)) {
-        // Explicit directories and implicit parents share one listing slot.
+        // Explicit directories and implicit parents share one listing slot, and
+        // every cutoff entry stands for a subtree whose size is not its own.
         clean = segments.slice(0, limits.maxDepth).join("/");
         if (cutoffs.has(clean)) continue;
         cutoffs.add(clean);
-        if (isDirectory) size = 0;
+        size = 0;
         refusal = "depth";
       }
     }
@@ -390,9 +391,6 @@ export function readZip(bytes: Uint8Array, options?: ZipIntakeOptions): ZipListi
       answered.push({ kind: "excluded", path: clean, size, bytes: null, reason: "not_selected" });
       continue;
     }
-    // Only a `select` refusal skips folded reservation; the container refusals
-    // below still keep foldedPath reserved for a later variant.
-    folded.add(foldedPath);
     if (kind === 0o120000) {
       answered.push({ kind: "excluded", path: clean, size, bytes: null, reason: "link" });
       continue;
@@ -429,6 +427,9 @@ export function readZip(bytes: Uint8Array, options?: ZipIntakeOptions): ZipListi
       answered.push({ kind: "excluded", path: clean, size, bytes: null, reason: "corrupt" });
       continue;
     }
+    // Folded identity is reserved only for admitted members, so a variant an
+    // earlier refusal kept out cannot block a later accepted member.
+    folded.add(foldedPath);
     members.push({ path: clean, method, crc: declaredCrc, compressedSize, size, dataOffset });
   }
 

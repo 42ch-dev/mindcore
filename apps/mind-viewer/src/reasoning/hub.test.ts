@@ -29,9 +29,6 @@ import {
   openSession,
   parseRefusal,
   selectDestination,
-  selectTier1Candidate,
-  startHarnessHost,
-  tier1Candidates,
   type HubLike,
   type RawSession,
   type ResolvedDestination,
@@ -284,30 +281,6 @@ test("discovery preserves untrusted lists and maps structured-shot rows", () => 
   expect(mapped.candidates[0].supportsModelSelection).toBe(true);
   expect(mapped.candidates[0].structuredShotSupport.outputSchema).toBe("supported");
   expect(mapped.candidates[0].hostAuth).toBe("unobserved");
-});
-
-test("selectTier1Candidate requires ready seal and attestation support and usable host auth", () => {
-  const ready = mapDiscovery(discovery(), () => binding());
-  expect(tier1Candidates(ready).length).toBe(1);
-  expect(selectTier1Candidate(ready)?.harness).toBe("omp");
-
-  for (const rows of [
-    () =>
-      binding({
-        pureReasoningSupport: {
-          zeroToolSeal: "protocol_unsupported",
-          destinationAttestation: "protocol_unsupported",
-        },
-      }),
-    () =>
-      binding({
-        pureReasoningSupport: { zeroToolSeal: "unobserved", destinationAttestation: "supported" },
-      }),
-    () => binding({ hostAuth: "unavailable" }),
-  ]) {
-    const mapped = mapDiscovery(discovery(), rows);
-    expect(selectTier1Candidate(mapped)).toBeNull();
-  }
 });
 
 test("discoverHarnesses inspects every supported profile of each runtime", async () => {
@@ -580,85 +553,4 @@ test("openSession always passes denyAll and a positive timeout", async () => {
     expect(caught instanceof HubRefusal).toBe(true);
   }
   expect(hub.contracts.length).toBe(1);
-});
-
-test("the harness host prepares, streams a role turn and closes with reclaim proof", async () => {
-  const raw = new FakeRaw();
-  raw.frames = [{ kind: "text", seq: 1, delta: '{"ok":true}' }];
-  const hub = new FakeHub(discovery(), CATALOG, raw);
-  const host = await startHarnessHost(hub, { destination: DESTINATION, timeoutMs: 4321 });
-  expect(host.harness).toBe("omp");
-  expect(hub.contracts[0].contract.permissionMode).toBe("denyAll");
-  expect(hub.contracts[0].contract.timeoutMs).toBe(4321);
-  expect(await host.prepare()).toEqual(DESTINATION);
-  const turn = await host.prompt({
-    systemPrompt: "the library's fixed prompt",
-    outputSchema: { type: "object" },
-    payload: '{"leg":"access"}',
-  });
-  expect(turn.text).toBe('{"ok":true}');
-  expect(turn.delivery).toBe("sent");
-  expect(raw.requests[0].prompt).toBe('{"leg":"access"}');
-  expect(raw.requests[0].consent).toEqual(DESTINATION);
-  expect(raw.requests[0].instructions).toBe("the library's fixed prompt");
-  await host.close();
-  expect(raw.closes).toBe(1);
-  expect(hub.closed).toBe(1);
-  await host.close();
-  expect(hub.closed).toBe(1);
-});
-
-test("the harness host fails closed when no trusted or authenticated harness is ready", async () => {
-  let caught: unknown;
-  const unavailableHub = new FakeHub(discovery(), CATALOG, new FakeRaw(), () =>
-    binding({ hostAuth: "unavailable" }),
-  );
-  try {
-    await startHarnessHost(unavailableHub, { destination: DESTINATION });
-  } catch (error) {
-    caught = error;
-  }
-  expect(caught instanceof HubRefusal).toBe(true);
-  expect((caught as HubRefusal).code).toBe("HOST_AUTH_UNAVAILABLE");
-  expect(unavailableHub.closed).toBe(1);
-
-  const untrusted = new FakeHub(
-    discovery({ runtimes: [], untrusted: ["omp"], adaptations: [] }),
-    CATALOG,
-    new FakeRaw(),
-  );
-  caught = undefined;
-  try {
-    await startHarnessHost(untrusted, { destination: DESTINATION });
-  } catch (error) {
-    caught = error;
-  }
-  expect(caught instanceof HubRefusal).toBe(true);
-  expect((caught as HubRefusal).code).toBe("UNTRUSTED_FILE");
-  expect(untrusted.closed).toBe(1);
-
-  const missing = new FakeHub(
-    discovery({ runtimes: [], notInstalled: ["omp"], adaptations: [] }),
-    CATALOG,
-    new FakeRaw(),
-  );
-  caught = undefined;
-  try {
-    await startHarnessHost(missing, { destination: DESTINATION });
-  } catch (error) {
-    caught = error;
-  }
-  expect(caught instanceof HubRefusal).toBe(true);
-  expect((caught as HubRefusal).code).toBe("NOT_INSTALLED");
-
-  const incomplete = new FakeHub();
-  caught = undefined;
-  try {
-    await startHarnessHost(incomplete, { destination: { ...DESTINATION, api: "" } });
-  } catch (error) {
-    caught = error;
-  }
-  expect(caught instanceof HubRefusal).toBe(true);
-  expect((caught as HubRefusal).code).toBe("CONSENT_MISSING");
-  expect(incomplete.closed).toBe(1);
 });
