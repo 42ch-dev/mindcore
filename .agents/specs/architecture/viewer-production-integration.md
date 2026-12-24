@@ -2,7 +2,7 @@
 
 ## Scope
 
-This page describes the production extension exercised by Mind Viewer: the public Native Shell operations, persisted profile and source metadata, step/answer continuation, evidence reference sets and settlement rules. The v1 import, constructor and driver behavior remains compatible. Host-specific omp framing and destination rules are application duties described by the Viewer application spec.
+This page describes the production extension exercised by Mind Viewer: the public Native Shell operations, persisted profile and source metadata, step/answer continuation, evidence reference sets and settlement rules. The v1 import, constructor and driver behavior remains compatible. Host-specific framing and destination rules are application duties described by the Viewer application spec.
 
 ## Current state
 

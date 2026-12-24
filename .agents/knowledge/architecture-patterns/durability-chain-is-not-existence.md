@@ -1,3 +1,21 @@
+---
+module: mindcore-runtime
+date: 2026-11-26
+problem_type: architecture_pattern
+category: architecture-patterns
+severity: high
+applies_when:
+  - A publisher persists a path's ancestry and must fsync every directory entry that names a new file.
+  - The filesystem already contains some ancestors from a previous failed attempt.
+tags:
+  - durability
+  - fsync
+  - journal
+  - persistence
+related_components:
+  - mindcore-sqlite
+---
+
 # A durability chain must not infer durability from existence
 
 ## Context
