@@ -477,7 +477,8 @@ function targetPlanOf(plan: TierPlan): TierTargetPlan {
 /**
  * Enumerates every ready harness/tier/model choice from one discovery pass.
  * Tier 1 choices carry their exact destination; Tier 2 choices carry their
- * honest structured target. A read-only catalog keeps only the harness default.
+ * honest structured target. A read-only catalog exposes every catalog model
+ * when the binding's `supportsModelSelection` is true, alongside the harness default.
  */
 export async function discoverTargets(
   hub: HubLike,

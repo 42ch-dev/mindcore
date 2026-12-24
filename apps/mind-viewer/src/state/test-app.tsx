@@ -207,6 +207,7 @@ async function start() {
     return result;
   });
   const pick: WindowHost["pick"] = async (source, identify) => {
+    if (scenario === "harness-empty-pick") return { truncated: false, excluded: [], documents: [] };
     // The native picker is exercised separately. Both inputs here use the real local preview.
     const docs = midRun || finalCheck || scenario === "interrupt" || scenario === "final-refusal" || scenario === "close-refusal"
       ? [A, B] : [source === "folder" ? A : B];
@@ -214,7 +215,7 @@ async function start() {
       docs[0] = { path: "雪线记录.md", bytes: "十一月，北坡雪线降至营地。" };
     }
     const entries = docs.map(({ bytes, path }) => ({ path, data: new TextEncoder().encode(bytes) }));
-    return previewFolder({
+    const preview = await previewFolder({
       async list() {
         return { truncated: false, entries: entries.map(({ path, data }) => ({
           name: path, path, kind: "file", bytes: data.length, reason: null,
@@ -227,6 +228,13 @@ async function start() {
       },
       close() { entries.length = 0; },
     }, identify);
+    if (scenario === "harness-analyzed-pick") {
+      return {
+        ...preview,
+        documents: preview.documents.map((doc) => ({ ...doc, present: true, analyzed: true, eligible: false })),
+      };
+    }
+    return preview;
   };
   const HARNESS_PURE = {
     entry: "omp",
@@ -269,7 +277,9 @@ async function start() {
     async discover() {
       discoveries++;
       if (scenario === "harness-single") return { choices: [HARNESS_PURE] };
-      if (scenario === "harness-multi") return HARNESS_MULTI;
+      if (scenario === "harness-multi" || scenario === "harness-empty-pick" || scenario === "harness-analyzed-pick") {
+        return HARNESS_MULTI;
+      }
       if (scenario === "harness-slow") {
         await releaseDiscovery.promise;
         return HARNESS_MULTI;

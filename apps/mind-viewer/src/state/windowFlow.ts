@@ -504,14 +504,15 @@ export function windowFlow(
       return identify(input);
     });
     if (!preview || turn !== visit) return null;
-    // Return the local preview at once; the read-only harness check finishes
-    // asynchronously in the consent tail and the launch path re-verifies live.
-    destination.set(null);
-    launchOptions = new Map();
+    // Only a batch with eligible documents needs a fresh harness check. An empty
+    // or already-analyzed preview is local to the sheet and must not disturb the
+    // shared harness status shown on the rail and onboarding.
     if (preview.documents.some((doc) => doc.eligible)) {
+      // Return the local preview at once; the read-only harness check finishes
+      // asynchronously in the consent tail and the launch path re-verifies live.
+      destination.set(null);
+      launchOptions = new Map();
       void refreshHarnessDiscovery();
-    } else {
-      discovering.set(false);
     }
     return preview;
   }
@@ -567,7 +568,7 @@ export function windowFlow(
       present({ sentence: failureSentence(normalized.offer.failure) });
       return;
     }
-    const selector = selectorOf(normalized.offer?.choices ?? [], null);
+    const selector = selectorOf(normalized.offer?.choices ?? [], selectedKey());
     const option = selector.selectedKey === null ? undefined : normalized.launch.get(selector.selectedKey);
     if (selector.choice === null || option === undefined) {
       present({ sentence: plan.kind === "resume" ? REFUSED : UNKNOWN_DESTINATION });

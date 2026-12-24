@@ -17,7 +17,7 @@ import { createSession, readMinds } from "./minds";
 import { DESTINATION, scriptedHost, shapeOf } from "../analysis/scripted.fixture";
 import type { StructuredShotTarget } from "../analysis/tiers";
 import type { HubLike, RawSession } from "../reasoning/hub";
-import { memoryPreferences } from "./harness";
+import { harnessViewOf, memoryPreferences } from "./harness";
 import { createWindowHost, windowFlow, type WindowDiscovery } from "./windowFlow";
 import { A, B, answer } from "./station.fixture";
 
@@ -1269,3 +1269,127 @@ test("pickSource returns the local preview immediately while harness discovery s
   expect(flow.discovering()).toBe(false);
   expect(flow.destination()).toEqual({ choices: [], failure: "HOST_AUTH_UNAVAILABLE" });
 }, 30_000);
+
+test("empty and analyzed previews keep the last offered harness destination and selection on the rail", async () => {
+  const pureChoice = {
+    entry: "omp",
+    tier: "pure_reasoning" as const,
+    target: {
+      tier: "pure_reasoning" as const,
+      harness: "omp",
+      host: "first.invalid",
+      provider: "loopback",
+      id: "synthetic-model",
+      api: "openai-completions",
+    },
+    destination: DESTINATION,
+  };
+  const lunaChoice = {
+    entry: "codex",
+    tier: "structured_shot" as const,
+    target: {
+      tier: "structured_shot" as const,
+      harness: "codex",
+      model: { provider: "openai", modelId: "gpt-6-luna" },
+      permissionMode: "denyAll" as const,
+    },
+  };
+  const lunaKey = choiceKey(lunaChoice);
+  const session = createSession(database());
+  const [station] = await session(async (client) => {
+    const info = await client.createMind({ displayName: NAME });
+    await client.saveProfile(info.id, { name: NAME, tags: [], aliases: [], description: null });
+    return readMinds(client);
+  });
+  if (!station.definition) throw new Error("Expected a definition");
+  let mode: "empty" | "analyzed" = "empty";
+  let discoverCalls = 0;
+  const flow = windowFlow(session, {
+    async discover() {
+      discoverCalls += 1;
+      return { choices: [pureChoice, lunaChoice] };
+    },
+    async pick(_source, identify) {
+      if (mode === "empty") return { truncated: false, excluded: [], documents: [] };
+      const [identity] = await identify({ documents: [A] });
+      return {
+        truncated: false, excluded: [],
+        documents: [{
+          ...identity, path: A.path, text: A.bytes,
+          bytes: new TextEncoder().encode(A.bytes).length,
+          present: true, analyzed: true, eligible: false, aliases: [],
+        }],
+      };
+    },
+    async startTarget() { throw new Error("a pick must not start a worker"); },
+  }, () => {});
+  await flow.startHarnessDiscovery();
+  expect(flow.choose(lunaKey)).toBe(true);
+  const before = flow.destination();
+  expect(before).not.toBeNull();
+  expect(discoverCalls).toBe(1);
+
+  flow.select({ ...station, definition: station.definition });
+  flow.openImport();
+  for (const nextMode of ["empty", "analyzed"] as const) {
+    mode = nextMode;
+    const preview = await flow.pickSource("folder");
+    expect(preview).not.toBeNull();
+    expect(preview?.documents.every((doc) => !doc.eligible) ?? false).toBe(true);
+    expect(flow.destination()).toBe(before);
+    expect(flow.discovering()).toBe(false);
+    expect(flow.selectedKey()).toBe(lunaKey);
+    expect(discoverCalls).toBe(1);
+    const rail = harnessViewOf(flow.discovering(), flow.destination(), flow.selectedKey());
+    expect(rail.status).toBe("ready");
+    expect(rail.activeHarness).toBe("codex · 零工具结构化");
+    expect(rail.activeModel).toBe("openai / gpt-6-luna");
+    expect(rail.selector.selectedKey).toBe(lunaKey);
+  }
+}, 30_000);
+
+test("continuation approval prefers the shared selectedKey over the highest-trust default", async () => {
+  const root = database();
+  const interrupted = await startInterrupted(root, "interrupt");
+  const before = await readStation(interrupted);
+  interrupted.dispose();
+  const lunaKey = choiceKey({
+    entry: "codex",
+    tier: "structured_shot",
+    target: {
+      tier: "structured_shot",
+      harness: "codex",
+      model: { provider: "openai", modelId: "gpt-6-luna" },
+      permissionMode: "denyAll",
+    },
+  });
+  const app = await open("./test-app.tsx", {
+    platform: "macos",
+    width: 860,
+    height: 760,
+    storage: { authorityRoot: root, scenario: "harness-multi", selectedKey: lunaKey },
+  });
+  try {
+    await app.waitFor("id:run-continue");
+    await app.waitFor("id:rail-harness-active");
+    await app.waitUntil(() => app.storage().selectedKey === lunaKey);
+    expect(app.texts()).toContain("openai / gpt-6-luna");
+
+    await app.press("id:run-continue");
+    await app.waitFor("id:resume-confirm");
+    const sentences = app.texts().filter((text) => text.includes("同意后，这"));
+    expect(sentences.length).toBe(1);
+    expect(sentences[0]).toContain("将通过 codex 以零工具权限模式（denyAll）和模型 openai / gpt-6-luna 读取");
+    expect(sentences[0]).toContain("本批原有备注（如有）");
+    expect(sentences[0]).not.toContain("first.invalid");
+
+    // Opening continuation approval with a preference still sends nothing by itself.
+    const during = await readStation(app);
+    expect(during.runs.length).toBe(before.runs.length);
+    expect(during.sent).toEqual([]);
+    await app.press("id:notice-close");
+    await app.waitFor("id:analysis-notice", { state: "gone" });
+  } finally {
+    app.dispose();
+  }
+}, 60_000);

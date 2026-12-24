@@ -2,7 +2,7 @@
 // shared selection and Storage persistence, refresh, keyboard, narrow layout,
 // import-sheet sync and unchanged fail-closed consent.
 import { expect, open, test, type App } from "nsh/test";
-import { DISCOVERING_SENTENCE, choiceKey } from "./consent";
+import { ANALYZED_SENTENCE, DISCOVERING_SENTENCE, EMPTY_SENTENCE, choiceKey } from "./consent";
 import { HARNESS_AUTH_MISSING, HARNESS_UNAVAILABLE } from "./harness";
 import { A } from "./station.fixture";
 
@@ -344,5 +344,45 @@ test("pickSource shows the local preview immediately while the harness check is 
     await app.waitUntil(() => app.storage().selectedKey === PURE_KEY);
   } finally {
     app.dispose();
+  }
+}, 60_000);
+
+test("empty and analyzed picks report locally in the sheet while the Rail keeps the active harness and model", async () => {
+  for (const [scenario, expected] of [
+    ["harness-empty-pick", EMPTY_SENTENCE],
+    ["harness-analyzed-pick", ANALYZED_SENTENCE],
+  ] as const) {
+    const app = await launch(scenario);
+    try {
+      await app.waitFor("id:rail-harness-active");
+      await app.press("id:rail-harness-select");
+      await app.press("text:codex · 零工具结构化");
+      await app.waitFor("id:rail-model-select");
+      await app.press("id:rail-model-select");
+      await app.press("text:openai / gpt-6-luna");
+      await app.waitUntil(() => app.storage().selectedKey === LUNA_KEY);
+
+      await createMind(app);
+      await app.waitFor("id:rail-harness-active");
+      await app.press("id:open-import");
+      await app.waitFor("id:pick-folder");
+      await app.press("id:pick-folder");
+      await app.waitUntil(() => app.texts().includes(expected));
+
+      expect(app.shows("id:consent-confirm")).toBe(false);
+      expect(app.shows("id:rail-harness-unavailable")).toBe(false);
+      expect(app.shows("id:rail-harness-active")).toBe(true);
+      expect(app.texts()).not.toContain(HARNESS_UNAVAILABLE);
+      expect(app.texts()).toContain("codex · 零工具结构化");
+      expect(app.texts()).toContain("openai / gpt-6-luna");
+      expect(app.storage().selectedKey).toBe(LUNA_KEY);
+
+      await app.press("id:sheet-close");
+      await app.waitFor("id:sheet-close", { state: "gone" });
+      expect(app.shows("id:rail-harness-active")).toBe(true);
+      expect(app.texts()).toContain("openai / gpt-6-luna");
+    } finally {
+      app.dispose();
+    }
   }
 }, 60_000);
