@@ -146,7 +146,7 @@ not dispatch it without the owner's authorization.
 ## Publish order
 
 ```
-mindcore-base → mindcore-spi → mindcore-sqlite → mindcore-knowledge → mindcore-spoke → mindcore-runtime
+mindcore-base → mindcore-spi → mindcore-sqlite → mindcore-knowledge → mindcore-spoke → mindcore-runtime → mindcore-nshm
 ```
 
 crates.io resolves a dependency only after it is already published, and each public crate pins the
@@ -160,9 +160,8 @@ those edges — not a claim that every crate depends on every earlier one:
 - `mindcore-spoke` depends on `mindcore-base`, `mindcore-spi`, `mindcore-sqlite` and
   `mindcore-knowledge`.
 - `mindcore-runtime` depends on every earlier package in that list.
-
-`mindcore-nshm` is the seventh public crate: `PUBLISHABLE` in `tooling/semver/check.mjs` lists it
-last because it depends on `mindcore-base` and `mindcore-runtime`.
+- `mindcore-nshm` is the seventh public crate and depends on `mindcore-base` and
+  `mindcore-runtime`; `PUBLISHABLE` in `tooling/semver/check.mjs` lists it last.
 
 The workflow's `verify-*`/`publish-*` chain publishes in the chain order above, and stops on the
 first failure: a crate that cannot be published leaves the later crates unpublished rather than half

@@ -292,13 +292,14 @@ The `scoped_parity` target declares `required-features = ["serving"]`: it constr
 composed responder as well as the in-process facade, so every command below enables
 `--features serving` instead of selecting zero tests.
 
-## Seeded fixture entrypoint
+## Seeded fixture entrypoints
 
-An external harness does not construct the declared state itself. The test
-`seed_parity_fixture_for_the_binding_form` builds it through the production paths in the
-declared order — Minds and subject, direct documents with their disclosure rows, shared
-admission, claim activation, the gate write, then reflection generation and capture —
-and leaves it on disk:
+`seed_parity_fixture_for_the_binding_form` and
+`apply_parity_prelude_to_the_seeded_fixture` are retained Rust reference entrypoints with no
+external binding consumer (there is no addon shim). The seed entrypoint builds the declared
+state through the production paths in the declared order — Minds and subject, direct documents
+with their disclosure rows, shared admission, claim activation, the gate write, then reflection
+generation and capture — and leaves it on disk:
 
 ```
 MINDCORE_PARITY_SEED_ROOT=/tmp/parity-seed \
@@ -325,7 +326,7 @@ MINDCORE_PARITY_SEED_REFLECTIONS=false \
   attribution and settled request intent while a direct document carries neither, and
   that the captured record holds the rendered body.
 - The report's `documents[].commit`, `reflection.record_id` and `grant_snapshot` are
-  the identities to substitute when comparing an external answer against
+  the identities to substitute when comparing a normalized answer against
   `rust-results.json`. A value that is not one of those identities stays literal.
 
 ## nshm parity coverage
@@ -337,5 +338,5 @@ deterministically against the facade reference: success values, idempotent repla
 binding-only `assemble_frame`/`knowledge_view*` vectors are covered by the facade and
 SPOKE only; there is no addon shim.
 
-The prelude entrypoint accepts only a root carrying the seed lock and a valid
-`parity-seed.json`; an unrelated directory is refused.
+The prelude entrypoint `apply_parity_prelude_to_the_seeded_fixture` accepts only a root carrying
+the seed lock and a valid `parity-seed.json`; an unrelated directory is refused.
