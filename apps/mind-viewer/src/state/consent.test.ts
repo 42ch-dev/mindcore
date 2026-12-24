@@ -20,8 +20,12 @@ import {
   confirmBatch,
   consentPlan,
   failureSentence,
+  filterModelsByProvider,
+  filterModelsByQuery,
+  groupModelsByProvider,
   importSession,
   initialSelection,
+  modelProviderCounts,
   normalizeChoice,
   noteOf,
   offerSignature,
@@ -645,6 +649,40 @@ test("finishing a run refreshes the open preview before offering only the unread
   }
 });
 
+test("a run starting and finishing after an idle preview refreshes stale eligibility", async () => {
+  const running = signal(false);
+  const reply = Promise.withResolvers<readonly Identity[]>();
+  let identifyCalls = 0;
+  const sheet = importSession({
+    open: true,
+    mindName: "白湖科考站",
+    destination: OFFER,
+    get running() { return running(); },
+    identify: ({ documents }) => {
+      identifyCalls += 1;
+      expect(documents).toEqual(preview.documents.map(({ path, text }) => ({ path, bytes: text })));
+      return reply.promise;
+    },
+    onClose() { throw new Error("refresh must not close the preview"); },
+    onConfirm() { throw new Error("an analyzed batch must not confirm"); },
+  });
+  const preview = await previewFolder(folderOf([{ path: "A.md", text: "# 十月\r\n记录" }]), freshIdentity);
+  await sheet.pick(async () => preview);
+  expect(identifyCalls).toBe(0);
+  expect(sheet.plan().kind).toBe("ready");
+
+  running.set(true);
+  expect(sheet.plan().kind).toBe("running");
+  running.set(false);
+  expect(sheet.plan().kind).toBe("refreshing");
+  expect(identifyCalls).toBe(1);
+
+  reply.resolve(preview.documents.map(({ digest }) => ({ digest, present: true, analyzed: true })));
+  await reply.promise;
+  expect(sheet.preview()?.documents[0].eligible).toBe(false);
+  expect(sheet.plan().kind).toBe("analyzed");
+});
+
 test("late identity reads cannot revive a closed or reselected batch or cross Minds", async () => {
   const first = await previewFolder(folderOf([{ path: "A.md", text: "十月" }]), freshIdentity);
   const second = await previewFolder(folderOf([{ path: "B.md", text: "十一月" }]), freshIdentity);
@@ -773,4 +811,122 @@ test("a single-model harness exposes one model and Consent choice updates the sh
   expect(sheet.plan().sentence).toContain("claude");
   expect(sheet.plan().sentence).toContain("anthropic / sonnet");
   expect(sheet.selector().models.length).toBe(1);
+});
+
+const SEARCH_CHOICES: ConsentChoice[] = [
+  pure("omp", "白湖工作站", "amazon-bedrock", "anthropic.claude-haiku-4-5"),
+  pure("omp", "白湖工作站", "amazon-bedrock", "anthropic.claude-sonnet-4-6"),
+  pure("omp", "另一台工作站", "openai", "gpt-6-luna"),
+  pure("omp", "另一台工作站", "openai", "gpt-6-pro"),
+  pure("omp", "本地推理机", "deepseek", "deepseek-v4-flash"),
+];
+
+function searchModels() {
+  const tier1 = selectorOf(SEARCH_CHOICES).models;
+  const tier2 = selectorOf([
+    structured("codex", null),
+    structured("codex", { provider: "openai", modelId: "gpt-6-mini" }),
+  ]).models;
+  return [...tier1, ...tier2];
+}
+
+test("SelectorModel carries provider, modelId, tier, harness and sub metadata without changing labels", () => {
+  const models = selectorOf(SEARCH_CHOICES).models;
+  expect(models[0]).toEqual({
+    key: choiceKey(SEARCH_CHOICES[0]),
+    label: "amazon-bedrock / anthropic.claude-haiku-4-5",
+    provider: "amazon-bedrock",
+    modelId: "anthropic.claude-haiku-4-5",
+    tier: "pure_reasoning",
+    harness: "omp",
+    sub: "白湖工作站 · openai-completions",
+  });
+  expect(models.map((model) => model.label)).toEqual([
+    "amazon-bedrock / anthropic.claude-haiku-4-5",
+    "amazon-bedrock / anthropic.claude-sonnet-4-6",
+    "openai / gpt-6-luna",
+    "openai / gpt-6-pro",
+    "deepseek / deepseek-v4-flash",
+  ]);
+
+  const t2 = selectorOf([
+    structured("codex", null),
+    structured("codex", { provider: "openai", modelId: "gpt-6-mini" }),
+  ]).models;
+  expect(t2[0]).toMatchObject({
+    label: "默认模型", provider: null, modelId: "默认模型", tier: "structured_shot",
+    harness: "codex", sub: "由 codex 本地配置决定",
+  });
+  expect(t2[1]).toMatchObject({
+    label: "openai / gpt-6-mini", provider: "openai", modelId: "gpt-6-mini", tier: "structured_shot",
+    harness: "codex", sub: "零工具结构化（denyAll）",
+  });
+
+  // Existing selectorOf semantics stay intact: single-model collapse, preferred retention, dedupe and tier priority.
+  expect(selectorOf([DESTINATION]).visible).toBe(false);
+  expect(selectorOf([DESTINATION]).models).toHaveLength(1);
+  expect(selectorOf(SEARCH_CHOICES).visible).toBe(true);
+  const kept = selectorOf(SEARCH_CHOICES, choiceKey(SEARCH_CHOICES[3]));
+  expect(kept.selectedKey).toBe(choiceKey(SEARCH_CHOICES[3]));
+  const deduped = selectorOf([SEARCH_CHOICES[0], SEARCH_CHOICES[0], structured("omp", { provider: "openai", modelId: "gpt-6-mini" })]);
+  expect(deduped.models).toHaveLength(1);
+  expect(deduped.models[0].tier).toBe("pure_reasoning");
+});
+
+test("filterModelsByQuery matches multi-token AND across provider and modelId, ignoring case", () => {
+  const all = searchModels();
+  expect(filterModelsByQuery(all, "gpt-6").map((m) => m.modelId)).toEqual([
+    "gpt-6-luna", "gpt-6-pro", "gpt-6-mini",
+  ]);
+  expect(filterModelsByQuery(all, "bedrock haiku").map((m) => m.modelId)).toEqual([
+    "anthropic.claude-haiku-4-5",
+  ]);
+  expect(filterModelsByQuery(all, "deepseek").map((m) => m.provider)).toEqual(["deepseek"]);
+  expect(filterModelsByQuery(all, "GPT-6  LUNA").map((m) => m.modelId)).toEqual(["gpt-6-luna"]);
+  expect(filterModelsByQuery(all, "BEDROCK  HAIKU").map((m) => m.modelId)).toEqual([
+    "anthropic.claude-haiku-4-5",
+  ]);
+  // Tokens must all hit the same model's provider/modelId/label, never different providers.
+  expect(filterModelsByQuery(all, "openai haiku")).toEqual([]);
+  expect(filterModelsByQuery(all, "bedrock nonexistent-model")).toEqual([]);
+});
+
+test("no-match returns empty list and clearing the query restores the full list", () => {
+  const all = searchModels();
+  expect(filterModelsByQuery(all, "zzz-nonexistent")).toEqual([]);
+  const narrowed = filterModelsByQuery(all, "bedrock");
+  expect(narrowed).toHaveLength(2);
+  expect(filterModelsByQuery(narrowed, "  ")).toHaveLength(2);
+  expect(filterModelsByQuery(filterModelsByQuery(all, "zzz-nonexistent"), "")).toEqual([]);
+  expect(filterModelsByQuery(all, "")).toEqual(all);
+});
+
+test("provider counts come from query-filtered set, chips filter one provider and groups stay stable", () => {
+  const all = searchModels();
+  expect(modelProviderCounts(all, "")).toEqual([
+    { provider: "amazon-bedrock", count: 2 },
+    { provider: "openai", count: 3 },
+    { provider: "deepseek", count: 1 },
+    { provider: "其他", count: 1 },
+  ]);
+  // Query-filtered counts: bedrock 0 on "gpt-6" drops out of the query-filtered list.
+  expect(modelProviderCounts(all, "gpt-6")).toEqual([
+    { provider: "openai", count: 3 },
+  ]);
+  expect(modelProviderCounts(all, "gpt-6-mini")).toEqual([
+    { provider: "openai", count: 1 },
+  ]);
+
+  const bedrock = filterModelsByProvider(filterModelsByQuery(all, "claude"), "amazon-bedrock");
+  expect(bedrock.map((m) => m.modelId)).toEqual([
+    "anthropic.claude-haiku-4-5", "anthropic.claude-sonnet-4-6",
+  ]);
+  expect(filterModelsByProvider(all, "deepseek").map((m) => m.modelId)).toEqual(["deepseek-v4-flash"]);
+  expect(filterModelsByProvider(all, "其他").map((m) => m.modelId)).toEqual(["默认模型"]);
+  expect(filterModelsByProvider(all, null)).toHaveLength(all.length);
+
+  const groups = groupModelsByProvider(filterModelsByProvider(all, null));
+  expect(groups.map((g) => g.provider)).toEqual(["amazon-bedrock", "openai", "deepseek", "其他"]);
+  expect(groups.map((g) => g.models.length)).toEqual([2, 3, 1, 1]);
+  expect(groupModelsByProvider([])).toEqual([]);
 });

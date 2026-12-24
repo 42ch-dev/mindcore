@@ -1,5 +1,6 @@
+import { effect } from "nsh";
 import { expect, open, test, type App } from "nsh/test";
-import type { DocumentProgress, IngestRunSummary, ProductionStateView } from "mindcore";
+import type { DocumentProgress, IngestRunSummary, MindHandle, ProductionStateView } from "mindcore";
 import type {
   ContractView,
   DiscoveryView,
@@ -13,12 +14,12 @@ import type {
   TurnRequestView,
 } from "agents-hub";
 import { ANALYZED_SENTENCE, DISCOVERING_SENTENCE, UNKNOWN_DESTINATION, choiceKey, selectorOf } from "./consent";
-import { createSession, readMinds } from "./minds";
+import { createSession, readMinds, type UseClient } from "./minds";
 import { DESTINATION, scriptedHost, shapeOf } from "../analysis/scripted.fixture";
 import type { StructuredShotTarget } from "../analysis/tiers";
-import type { HubLike, RawSession } from "../reasoning/hub";
+import { DestinationChanged, HubRefusal, HubSession, type HubLike, type RawSession, type RoleFrameRequest } from "../reasoning/hub";
 import { harnessViewOf, memoryPreferences } from "./harness";
-import { createWindowHost, windowFlow, type WindowDiscovery } from "./windowFlow";
+import { createWindowHost, windowFlow, type WindowDiscovery, type WindowHost } from "./windowFlow";
 import { A, B, answer } from "./station.fixture";
 
 const NAME = "白湖科考站";
@@ -830,6 +831,8 @@ test("a path change on rediscovery asks once for the latest destination and narr
       disclosure(app, 1, null);
       await app.type("id:batch-note", "联合巡查");
       disclosure(app, 1, "fresh");
+      // Tab order from 本批备注: 更改分析工具 (always in the target row) → 关闭 → 同意并开始分析.
+      await app.keyboard.press("tab");
       await app.keyboard.press("tab");
       await app.keyboard.press("tab");
       expect(app.layout("id:consent-confirm")?.clipped).toBe(false);
@@ -1065,17 +1068,19 @@ test("the production window host discovers every harness and tier, shows the sel
   expect(raw.closes).toBe(2);
 }, 30_000);
 
-test("consent hides pickers until 更改分析工具, then keyboard-orders them unclipped at 360x680", async () => {
+test("consent opens the shared dialog from 更改分析工具 with keyboard and Esc layering at 360x680", async () => {
   const app = await launch(database(), "production-host");
   try {
     await create(app, NAME);
     await app.setViewport(360, 680);
     await select(app);
-    // Normal flow is note → honest sentence → 更改分析工具 → confirm, with pickers collapsed.
+    // Normal flow is note → honest sentence → current target row + 更改分析工具 → confirm, never inline pickers.
     expect(app.shows("id:consent-selector")).toBe(false);
     expect(app.shows("id:harness-select")).toBe(false);
     expect(app.shows("id:model-select")).toBe(false);
+    expect(app.shows("id:model-picker-input")).toBe(false);
     expect(app.shows("id:consent-change-harness")).toBe(true);
+    expect(app.shows("id:consent-target-row")).toBe(true);
     expect(app.shows("id:harness-dialog")).toBe(false);
     const tier1 = app.texts().filter((text) => text.includes("同意后，这"));
     expect(tier1.length).toBe(1);
@@ -1098,34 +1103,50 @@ test("consent hides pickers until 更改分析工具, then keyboard-orders them 
     expect(link.y).toBeGreaterThanOrEqual(sentence.y + sentence.height);
     expect(confirm.y).toBeGreaterThanOrEqual(link.y + link.height);
 
-    // From the note, one Tab reaches 更改分析工具 and Enter expands inline pickers without a Dialog.
+    // From the note, one Tab reaches 更改分析工具 and Enter opens the shared Dialog above ImportSheet.
     await app.type("id:batch-note", "十月");
     await app.keyboard.press("tab");
     await app.keyboard.press("enter");
-    await app.waitFor("id:consent-selector");
-    expect(app.accessibility("id:consent-change-harness")?.expanded).toBe(true);
-    expect(app.shows("id:harness-select")).toBe(true);
-    expect(app.shows("id:model-select")).toBe(true);
-    expect(app.shows("id:harness-dialog")).toBe(false);
+    await app.waitFor("id:harness-dialog");
+    expect(app.shows("id:consent-selector")).toBe(false);
+    expect(app.shows("id:rail-harness-select")).toBe(true);
+    expect(app.shows("id:model-picker-input")).toBe(true);
     expect(app.shows("id:import-sheet")).toBe(true);
-    for (const id of ["consent-change-harness", "harness-select", "model-select"]) {
+    for (const id of ["rail-harness-active", "rail-model-active", "rail-harness-select", "model-picker-input", "rail-harness-refresh", "harness-dialog-close"]) {
       const box = app.layout(`id:${id}`);
       expect(box?.clipped).toBe(false);
       expect(box !== null && box.x >= 0 && box.x + box.width <= 360).toBe(true);
     }
 
-    // Tab order with expanded pickers: harness-select, model-select, sheet-close, consent-confirm.
-    await app.keyboard.press("tab");
-    await app.keyboard.press("enter");
-    expect(app.texts()).toContain("claude · 零工具结构化");
+    // Esc layering: first Esc closes only the model list, second closes only the dialog.
+    await app.press("id:model-picker-input");
+    await app.waitUntil(() => app.count("role:option") > 0);
     await app.keyboard.press("escape");
-    await app.keyboard.press("tab");
-    await app.keyboard.press("enter");
+    await app.waitUntil(() => app.count("role:option") === 0);
+    expect(app.shows("id:harness-dialog")).toBe(true);
+    expect(app.shows("id:import-sheet")).toBe(true);
+    await app.keyboard.press("escape");
+    await app.waitFor("id:harness-dialog", { state: "gone" });
+    expect(app.shows("id:import-sheet")).toBe(true);
+    expect(app.shows("id:consent-selector")).toBe(false);
+
+    // Reopen from Consent and switch model; selection stays a preference until 同意并开始分析.
+    await app.press("id:consent-change-harness");
+    await app.waitFor("id:harness-dialog");
+    await app.press("id:model-picker-input");
+    await app.waitFor("text:other-model");
+    await app.press("text:other-model");
+    await app.waitUntil(() => app.value("id:model-picker-input") === "loopback / other-model");
+    expect(app.shows("id:harness-dialog")).toBe(true);
+    await app.press("id:harness-dialog-close");
+    await app.waitFor("id:harness-dialog", { state: "gone" });
+    expect(app.shows("id:import-sheet")).toBe(true);
     expect(app.texts()).toContain("loopback / other-model");
-    await app.keyboard.press("escape");
-    await app.keyboard.press("tab");
-    await app.keyboard.press("tab");
-    await app.keyboard.press("enter");
+    expect(app.accessibility("id:rail-harness-trigger")?.label).toContain("loopback / other-model");
+    expect(app.shows("id:consent-selector")).toBe(false);
+    expect((await readStation(app)).sent).toEqual([]);
+
+    await app.press("id:consent-confirm");
     await app.waitFor("id:run-close");
     await app.waitFor("text:分析完成：1 份文档，新增 2 条。");
     expect((await readStation(app)).sent.length).toBeGreaterThan(0);
@@ -1134,16 +1155,23 @@ test("consent hides pickers until 更改分析工具, then keyboard-orders them 
   }
 }, 60_000);
 
-test("the production host launches a selected Tier 2 harness with its honest consent", async () => {
+test("the production host launches a selected Tier 2 harness from the shared dialog with its honest consent", async () => {
   const app = await launch(database(), "production-host");
   try {
     await create(app, NAME);
     await select(app);
     expect(app.shows("id:harness-select")).toBe(false);
+    expect(app.shows("id:model-select")).toBe(false);
     await app.press("id:consent-change-harness");
-    await app.waitFor("id:harness-select");
-    await app.press("id:harness-select");
+    await app.waitFor("id:harness-dialog");
+    await app.press("id:rail-harness-select");
     await app.press("text:claude · 零工具结构化");
+    await app.waitFor("id:model-picker-input");
+    expect(app.texts()).toContain("权限 denyAll · 上游由 claude 配置管理");
+    await app.press("id:harness-dialog-close");
+    await app.waitFor("id:harness-dialog", { state: "gone" });
+    // Closing the dialog returns to ImportSheet with its sentence and the Rail trigger synced.
+    expect(app.shows("id:import-sheet")).toBe(true);
     const tier2 = app.texts().filter((text) => text.includes("同意后，这"));
     expect(tier2.length).toBe(1);
     expect(tier2[0]).toContain("将通过 claude 以零工具权限模式（denyAll）和模型 claude 的默认模型 读取");
@@ -1152,8 +1180,13 @@ test("the production host launches a selected Tier 2 harness with its honest con
     expect(tier2[0]).not.toContain("first.invalid");
     expect(tier2[0]).not.toContain("8 步密封");
     expect(tier2[0]).not.toContain("omp");
-    // A read-only claude catalog still exposes its models because selection is supported.
-    expect(app.shows("id:model-select")).toBe(true);
+    expect(app.accessibility("id:rail-harness-trigger")?.label).toContain("claude · 零工具结构化");
+    // A read-only claude catalog still exposes ModelPicker inside the dialog.
+    await app.press("id:consent-change-harness");
+    await app.waitFor("id:model-picker-input");
+    await app.keyboard.press("escape");
+    await app.waitFor("id:harness-dialog", { state: "gone" });
+    expect(app.shows("id:import-sheet")).toBe(true);
     await app.press("id:consent-confirm");
     await app.waitFor("id:run-close");
     await app.waitFor("text:分析完成：1 份文档，新增 2 条。");
@@ -1418,3 +1451,339 @@ test("continuation approval prefers the shared selectedKey over the highest-trus
     app.dispose();
   }
 }, 60_000);
+
+function whenSignal(check: () => boolean): Promise<void> {
+  if (check()) return Promise.resolve();
+  const gate = Promise.withResolvers<void>();
+  effect(() => {
+    if (check()) gate.resolve();
+  });
+  return gate.promise;
+}
+
+async function definedMind(session: UseClient, name = NAME) {
+  const [entry] = await session(async (client) => {
+    const info = await client.createMind({ displayName: name });
+    await client.saveProfile(info.id, { name, tags: [], description: null, aliases: [] });
+    return readMinds(client);
+  });
+  if (!entry || !entry.definition) throw new Error("Expected a saved definition");
+  return { ...entry, definition: entry.definition };
+}
+
+async function freshMind(session: UseClient, id: string) {
+  const entry = (await session(readMinds)).find((item) => item.id === id);
+  if (!entry?.definition) throw new Error("Expected a fresh defined Mind");
+  return { ...entry, definition: entry.definition };
+}
+
+function frameReplyText(frame: RoleFrameRequest): string {
+  const shape = shapeOf(frame);
+  const payload = JSON.parse(frame.payload);
+  const role = shape === "access" ? "access" : shape === "claims" ? "extractor" :
+    shape === "judgments" ? "synthesis" : "reviewer";
+  return JSON.stringify(answer({ role, payload: frame.payload, documentId: payload.claims ? "document" : null }, true).value);
+}
+
+async function seedRun(
+  session: UseClient,
+  mindId: string,
+  documents: { path: string; bytes: string }[],
+  complete: boolean,
+): Promise<string> {
+  return session(async (client) => {
+    const handle: MindHandle = await client.openMind(mindId);
+    try {
+      const imported = await handle.importDocuments({
+        batchId: `batch.${crypto.randomUUID()}`,
+        documents: documents.map(({ path, bytes }) => ({ path, bytes })),
+      });
+      const runId = crypto.randomUUID();
+      let step = await handle.startIngest({ runId, import: imported, sourceNote: null });
+      for (let i = 0; complete && step.kind !== "finished" && i < 40; i++) {
+        const request = step.request;
+        if (!request) throw new Error("Expected a role request");
+        step = await handle.ingestAnswer({ runId, callId: request.callId, reply: answer(request, false) });
+      }
+      if (complete && step.kind !== "finished") throw new Error("Expected run to finish");
+      return runId;
+    } finally {
+      handle.close();
+    }
+  });
+}
+
+function previewOf(documents: { path: string; bytes: string }[]): WindowHost["pick"] {
+  return async (_source, identify) => {
+    const identities = await identify({ documents: documents.map(({ path, bytes }) => ({ path, bytes })) });
+    return {
+      truncated: false, excluded: [],
+      documents: documents.map((doc, index) => {
+        const identity = identities[index];
+        if (!identity) throw new Error("Missing source identity");
+        return {
+          ...identity, path: doc.path, text: doc.bytes,
+          bytes: new TextEncoder().encode(doc.bytes).length, eligible: true, aliases: [],
+        };
+      }),
+    };
+  };
+}
+
+test("I-000454 progress read failure blocks fresh starts and retry restores the same interrupted run", async () => {
+  const session = createSession(database());
+  const mind = await definedMind(session);
+  const runId = await seedRun(session, mind.id, [A, B], false);
+  let failNextRead = true;
+  let starts = 0;
+  const pick = previewOf([B]);
+  const flaky: UseClient = (work) => session(async (client) => {
+    if (failNextRead) {
+      failNextRead = false;
+      throw new Error("injected authority read failure");
+    }
+    return work(client);
+  });
+  const flow = windowFlow(flaky, {
+    async discover() { return DESTINATION; },
+    pick,
+    async start() { starts += 1; throw new Error("must not start while progress is unknown"); },
+  }, () => {});
+  flow.select(await freshMind(session, mind.id));
+  await whenSignal(() => flow.page()?.bar?.kind === "unreadable");
+  expect(flow.blocked()).toBe(true);
+  flow.dismiss();
+  expect(flow.page()?.bar?.kind).toBe("unreadable");
+
+  flow.openImport();
+  const picked = await flow.pickSource("folder");
+  await flow.settled();
+  const choice = flow.destination()?.choices[0];
+  if (!picked || !choice) throw new Error("Expected local preview and choice");
+  await flow.confirm({ documents: picked.documents, note: null, choice });
+  expect(starts).toBe(0);
+  flow.closePreview(false);
+
+  flow.retry();
+  await whenSignal(() => flow.page()?.bar?.kind === "interrupted");
+  expect(flow.page()?.run?.runId).toBe(runId);
+  expect(flow.page()?.bar?.actions.map((action) => action.id)).toContain("continue");
+  expect((await session(async (client) => {
+    const handle = await client.openMind(mind.id);
+    try { return await handle.listIngestRuns(); } finally { handle.close(); }
+  })).map((run) => run.runId)).toEqual([runId]);
+}, 30_000);
+
+test("I-000455 resume failure after the run completed does not recommend unavailable continuation", async () => {
+  const session = createSession(database());
+  const mind = await definedMind(session);
+  await seedRun(session, mind.id, [A], false);
+  const flow = windowFlow(session, {
+    async discover() { return DESTINATION; },
+    async pick() { return null; },
+    async start() {
+      return {
+        prepare: () => Promise.resolve(DESTINATION),
+        prompt(frame) {
+          return Promise.resolve({
+            text: frameReplyText(frame), delivery: "sent" as const, stopReason: "end_turn", frames: [],
+          });
+        },
+        async close() { throw new Error("host close failed after completion"); },
+      };
+    },
+  }, () => {});
+  flow.select(await freshMind(session, mind.id));
+  await whenSignal(() => flow.page()?.bar?.kind === "interrupted");
+  flow.resume();
+  await whenSignal(() => !!flow.notice()?.approval);
+  flow.approve();
+  await whenSignal(() => flow.page()?.bar?.kind === "completed" && !flow.active().has(mind.id));
+  for (let i = 0; i < 16; i++) await new Promise<void>((resolve) => queueMicrotask(resolve));
+  expect(flow.page()?.bar?.actions.map((action) => action.id)).not.toContain("continue");
+  expect(flow.notice()).toBeNull();
+}, 30_000);
+
+test("I-000457 opening and closing a local preview keeps the latest launch failure visible", async () => {
+  const session = createSession(database());
+  const mind = await definedMind(session);
+  await seedRun(session, mind.id, [A], true);
+  const flow = windowFlow(session, {
+    async discover() { return DESTINATION; },
+    async pick(source, identify) { return previewOf([B])(source, identify); },
+    async start() { throw new Error("fresh launch failed"); },
+  }, () => {});
+  flow.select(await freshMind(session, mind.id));
+  await whenSignal(() => flow.page()?.bar?.kind === "completed");
+
+  flow.openImport();
+  const preview = await flow.pickSource("folder");
+  await flow.settled();
+  const choice = flow.destination()?.choices[0];
+  if (!preview || !choice) throw new Error("Expected preview and destination");
+  await flow.confirm({ documents: preview.documents, note: "new-note", choice });
+  expect(flow.notice()?.sentence).toBe("未能开始分析，请重新导入材料。");
+
+  flow.openImport();
+  await flow.pickSource("zip");
+  flow.closePreview(false);
+  expect(flow.notice()?.sentence).toBe("未能开始分析，请重新导入材料。");
+  expect(flow.notice()?.approval).toBeUndefined();
+  expect(flow.blocked()).toBe(false);
+
+  flow.closePreview(false);
+  expect(flow.notice()).toBeNull();
+}, 30_000);
+
+test("I-000459 a delayed renewal for A cannot surface over preview B after B is closed", async () => {
+  const session = createSession(database());
+  const mind = await definedMind(session);
+  let pickCalls = 0;
+  let discoverCalls = 0;
+  const pendingA = Promise.withResolvers<WindowDiscovery>();
+  const flow = windowFlow(session, {
+    async discover() {
+      discoverCalls += 1;
+      if (discoverCalls === 3) return pendingA.promise;
+      return DESTINATION;
+    },
+    async pick(source, identify) {
+      pickCalls += 1;
+      return previewOf(pickCalls === 1 ? [A] : [B])(source, identify);
+    },
+    async start() {
+      throw new DestinationChanged("DESTINATION_CHANGED", "A destination moved");
+    },
+  }, () => {});
+  flow.select(mind);
+  await whenSignal(() => flow.page() !== null);
+
+  flow.openImport();
+  const previewA = await flow.pickSource("folder");
+  await flow.settled();
+  const choiceA = flow.destination()?.choices[0];
+  if (!previewA || !choiceA) throw new Error("Expected batch A preview");
+  const confirmA = flow.confirm({ documents: previewA.documents, note: "A-note", choice: choiceA });
+  await whenSignal(() => flow.notice()?.sentence === "正在确认分析去向…");
+  expect(discoverCalls).toBe(3);
+
+  flow.openImport();
+  const previewB = await flow.pickSource("zip");
+  await flow.settled();
+  expect(previewB?.documents[0]?.path).toBe(B.path);
+  flow.closePreview(false);
+  pendingA.resolve(DESTINATION);
+  await confirmA;
+  await new Promise<void>((resolve) => queueMicrotask(() => queueMicrotask(() => queueMicrotask(() => resolve()))));
+
+  expect(flow.notice()).toBeNull();
+  expect(flow.notice()?.approval).toBeUndefined();
+}, 30_000);
+
+async function seedSentUncertain(onResume: "start-throw" | "prepare-refusal" | "prepare-unknown" | "hub-preflight") {
+  const session = createSession(database());
+  const mind = await definedMind(session);
+  let startCalls = 0;
+  const flow = windowFlow(session, {
+    async discover() { return DESTINATION; },
+    async pick(source, identify) { return previewOf([A, B])(source, identify); },
+    async start() {
+      startCalls += 1;
+      if (startCalls === 1) {
+        return {
+          prepare: () => Promise.resolve(DESTINATION),
+          async prompt(frame: RoleFrameRequest, _id?: string, onWritten?: () => void) {
+            onWritten?.();
+            if (shapeOf(frame) === "access" && JSON.parse(frame.payload).document_head.includes("备忘")) {
+              throw new Error("answer lost after write");
+            }
+            return { text: frameReplyText(frame), delivery: "sent" as const, stopReason: "end_turn", frames: [] };
+          },
+          close() {},
+        };
+      }
+      if (onResume === "start-throw") throw new Error("resume host start failed before preflight");
+      if (onResume === "prepare-refusal") {
+        return {
+          prepare: async () => { throw new HubRefusal("HOST_AUTH_UNAVAILABLE", "auth unavailable"); },
+          async prompt() { throw new Error("preflight must stop before prompt"); },
+          close() {},
+        };
+      }
+      if (onResume === "prepare-unknown") {
+        return {
+          prepare: async () => { throw new HubRefusal("PRELUDE_MODEL_LIST_NOT_PINNED", "ambiguous model"); },
+          async prompt() { throw new Error("preflight must stop before prompt"); },
+          close() {},
+        };
+      }
+      return {
+        prepare: () => Promise.resolve(DESTINATION),
+        async prompt(frame: RoleFrameRequest) {
+          const raw: RawSession = {
+            async turn(): Promise<never> { throw new HubRefusal("HOST_AUTH_UNAVAILABLE", "preflight auth refused"); },
+            async cancel() {},
+            async close() {
+              return {
+                reason: "shutdown", leaderExit: "gone", treeExit: "gone", survivors: 0,
+                abort: "not_requested", cleanup: "done", escalatedToKill: false, class: "reclaimed",
+              };
+            },
+          };
+          const sessionHost = new HubSession(raw, "pure_reasoning");
+          try {
+            const result = await sessionHost.turn({
+              instructions: frame.systemPrompt, prompt: frame.payload,
+              outputSchema: frame.outputSchema, consent: DESTINATION,
+            });
+            return {
+              text: result.text, delivery: result.delivery, stopReason: result.stopReason, frames: result.frames,
+            };
+          } finally {
+            await sessionHost.close();
+          }
+        },
+        close() {},
+      };
+    },
+  }, () => {});
+  flow.select(mind);
+  await whenSignal(() => flow.page() !== null);
+  flow.openImport();
+  const preview = await flow.pickSource("folder");
+  await flow.settled();
+  const choice = flow.destination()?.choices[0];
+  if (!preview || !choice) throw new Error("Expected seed batch");
+  await flow.confirm({ documents: preview.documents, note: null, choice });
+  expect(flow.page()?.bar?.kind).toBe("interrupted");
+  expect(flow.page()?.bar?.uncertain.join(" ")).toContain("已经发出");
+  return { flow, mind };
+}
+
+test("I-000460 refusal or failed resume after an earlier send never infers sent from stale uncertainty", async () => {
+  const seeded = await seedSentUncertain("start-throw");
+  const { flow } = seeded;
+  flow.resume();
+  await whenSignal(() => !!flow.notice()?.approval);
+  flow.approve();
+  await whenSignal(() => flow.notice()?.sentence === "未能继续分析，请再试一次。");
+  expect(flow.page()?.bar?.uncertain.join(" ")).toContain("结果还不确定");
+  expect(flow.page()?.bar?.uncertain.join(" ")).not.toContain("已经发出");
+  expect(flow.page()?.bar?.uncertain.join(" ")).not.toContain("没有发出");
+}, 30_000);
+
+test("I-000462 final preflight failures after a prior send are never labelled sent in window and protocol cases", async () => {
+  for (const mode of ["prepare-refusal", "prepare-unknown", "hub-preflight"] as const) {
+    const seeded = await seedSentUncertain(mode);
+    const { flow } = seeded;
+    flow.resume();
+    await whenSignal(() => !!flow.notice()?.approval);
+    flow.approve();
+    await whenSignal(() => flow.notice() !== null && flow.page()?.bar?.kind === "interrupted" && !flow.active().has(seeded.mind.id));
+    const barText = flow.page()?.bar?.uncertain.join(" ") ?? "";
+    expect(barText).not.toContain("已经发出");
+    if (mode !== "hub-preflight") expect(barText).toContain("这次请求没有发出");
+    expect(flow.notice()?.sentence).toContain("这次请求没有发出");
+    expect(flow.notice()?.sentence).not.toContain("没有发送任何内容");
+  }
+}, 30_000);

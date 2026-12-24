@@ -3,7 +3,14 @@
 // switchers and 重新检测, shared selection and Storage persistence, keyboard and unclipped
 // layout, import-sheet consent collapsed by default, and fail-closed sanitized states.
 import { expect, open, test, type App } from "nsh/test";
-import { ANALYZED_SENTENCE, DISCOVERING_SENTENCE, EMPTY_SENTENCE, choiceKey } from "./consent";
+import {
+  ANALYZED_SENTENCE,
+  DISCOVERING_SENTENCE,
+  EMPTY_SENTENCE,
+  choiceKey,
+  type ConsentChoice,
+  type SelectorModel,
+} from "./consent";
 import { HARNESS_AUTH_MISSING, HARNESS_UNAVAILABLE } from "./harness";
 import { A } from "./station.fixture";
 
@@ -75,6 +82,16 @@ async function selectFolder(app: App) {
   await app.waitFor("id:consent-sentence");
 }
 
+async function chooseModelInDialog(app: App, query: string, expectedTitle: string) {
+  await app.press("id:model-picker-input");
+  await app.waitUntil(() => app.count("role:option") > 0);
+  await app.type("id:model-picker-input", query);
+  await app.keyboard.press("enter");
+  await app.waitUntil(() =>
+    app.value("id:model-picker-input") === expectedTitle && app.count("role:option") === 0,
+  );
+}
+
 interface Station {
   production: { documentCount: number };
   runs: unknown[];
@@ -108,7 +125,6 @@ test("startup discovery shows one bottom rail trigger and no Creation panel for 
     expect(app.shows("id:onboarding-harness-select")).toBe(false);
     expect(app.shows("id:onboarding-model-select")).toBe(false);
     expect(app.shows("id:rail-harness-select")).toBe(false);
-    expect(app.shows("id:rail-model-select")).toBe(false);
     expect(app.shows("id:rail-harness-refresh")).toBe(false);
     expect(app.shows("id:harness-dialog")).toBe(false);
 
@@ -134,50 +150,52 @@ test("startup discovery shows one bottom rail trigger and no Creation panel for 
   }
 }, 30_000);
 
-test("rail trigger opens the one settings dialog; single-model hides 模型 and selection stays shared with Consent", async () => {
+test("rail trigger opens the one settings dialog; ModelPicker and selection stay shared with Consent", async () => {
   const app = await launch("harness-multi");
   try {
     await app.waitFor("id:rail-harness-trigger");
     // Clean Creation canvas: zero dropdowns until the rail dialog is opened.
     expect(app.shows("id:onboarding-harness")).toBe(false);
     expect(app.shows("id:rail-harness-select")).toBe(false);
-    expect(app.shows("id:rail-model-select")).toBe(false);
+    expect(app.shows("id:model-picker-input")).toBe(false);
 
     await app.press("id:rail-harness-trigger");
     await app.waitFor("id:harness-dialog");
+    expect(app.count("id:harness-dialog")).toBe(1);
     expect(app.texts()).toContain("分析工具与模型");
     expect(app.shows("id:rail-harness-select")).toBe(true);
-    // omp offers one model in this offer, so 模型 stays hidden even with two harnesses.
-    expect(app.shows("id:rail-model-select")).toBe(false);
+    // omp offers one model in this offer, so ModelPicker stays hidden while 分析工具 stays.
+    expect(app.shows("id:model-picker-input")).toBe(false);
+    expect(app.shows("id:dialog-single-collapsed")).toBe(false);
+    expect(app.texts()).toContain("主机 first.invalid · 协议 openai-completions");
     expect(app.shows("id:rail-harness-refresh")).toBe(true);
-    expect(app.shows("id:onboarding-harness")).toBe(false);
 
-    // Dialog switches harness then model; the rail trigger and Storage follow.
+    // Dialog switches harness then model via ModelPicker; Rail trigger and Storage follow.
     await app.press("id:rail-harness-select");
     await app.press("text:codex · 零工具结构化");
-    await app.waitFor("id:rail-model-select");
+    await app.waitFor("id:model-picker-input");
     await app.waitUntil(() => app.storage().selectedKey === DEFAULT_KEY);
-    await app.press("id:rail-model-select");
-    await app.press("text:openai / gpt-6-luna");
+    expect(app.texts()).toContain("权限 denyAll · 上游由 codex 配置管理");
+    await chooseModelInDialog(app, "luna", "openai / gpt-6-luna");
     await app.waitUntil(() => app.storage().selectedKey === LUNA_KEY);
-    expect(app.shows("id:rail-model-select")).toBe(true);
+    expect(app.shows("id:harness-dialog")).toBe(true);
+    expect(app.layout("id:rail-model-active")?.clipped).toBe(false);
 
-    // Switching back to the single-model omp hides 模型 again.
+    // Switching back to the single-model omp hides ModelPicker again.
     await app.press("id:rail-harness-select");
     await app.press("text:omp · 纯推理");
     await app.waitUntil(() => app.storage().selectedKey === PURE_KEY);
-    expect(app.shows("id:rail-model-select")).toBe(false);
+    expect(app.shows("id:model-picker-input")).toBe(false);
 
     await app.press("id:rail-harness-select");
     await app.press("text:codex · 零工具结构化");
-    await app.waitFor("id:rail-model-select");
-    await app.press("id:rail-model-select");
-    await app.press("text:openai / gpt-6-luna");
+    await app.waitFor("id:model-picker-input");
+    await chooseModelInDialog(app, "luna", "openai / gpt-6-luna");
     await app.waitUntil(() => app.storage().selectedKey === LUNA_KEY);
     await app.press("id:rail-harness-refresh");
     await app.press("id:harness-dialog-close");
     await app.waitFor("id:harness-dialog", { state: "gone" });
-    expect(app.shows("id:rail-model-select")).toBe(false);
+    expect(app.shows("id:model-picker-input")).toBe(false);
     expect(app.shows("id:rail-harness-select")).toBe(false);
     expect(app.accessibility("id:rail-harness-trigger")?.label).toBe(
       "分析工具与模型：codex · 零工具结构化 · openai / gpt-6-luna",
@@ -191,34 +209,41 @@ test("rail trigger opens the one settings dialog; single-model hides 模型 and 
     expect(sentences[0]).toContain("将通过 codex 以零工具权限模式（denyAll）和模型 openai / gpt-6-luna 读取");
     expect(sentences[0]).not.toContain("first.invalid");
 
-    // Consent collapses its pickers by default; 更改分析工具 reveals them inline, never in a Dialog.
+    // Consent never mounts inline pickers; 更改分析工具 opens the same single dialog above ImportSheet.
     expect(app.shows("id:consent-selector")).toBe(false);
     expect(app.shows("id:harness-select")).toBe(false);
     expect(app.shows("id:model-select")).toBe(false);
     expect(app.shows("id:consent-change-harness")).toBe(true);
+    expect(app.shows("id:consent-target-row")).toBe(true);
     await app.press("id:consent-change-harness");
-    await app.waitFor("id:consent-selector");
-    expect(app.accessibility("id:consent-change-harness")?.expanded).toBe(true);
-    expect(app.shows("id:harness-select")).toBe(true);
-    expect(app.shows("id:model-select")).toBe(true);
-    expect(app.shows("id:harness-dialog")).toBe(false);
+    await app.waitFor("id:harness-dialog");
+    expect(app.count("id:harness-dialog")).toBe(1);
+    expect(app.shows("id:consent-selector")).toBe(false);
+    expect(app.shows("id:model-picker-input")).toBe(true);
     expect(app.shows("id:import-sheet")).toBe(true);
 
-    await app.press("id:model-select");
-    await app.press("text:默认模型");
+    await chooseModelInDialog(app, "默认模型", "默认模型");
     await app.waitUntil(() => app.storage().selectedKey === DEFAULT_KEY);
     const updated = app.texts().filter((text) => text.includes("同意后，这"));
     expect(updated.length).toBe(1);
     expect(updated[0]).toContain("模型 codex 的默认模型");
     expect(app.accessibility("id:rail-harness-trigger")?.label).toContain("默认模型");
 
-    // A single-model harness selected inside Consent also hides 模型 while keeping 分析工具.
-    await app.press("id:harness-select");
+    // Closing the dialog returns to ImportSheet; Esc closes only the dialog layer too.
+    await app.press("id:harness-dialog-close");
+    await app.waitFor("id:harness-dialog", { state: "gone" });
+    expect(app.shows("id:import-sheet")).toBe(true);
+    await app.press("id:consent-change-harness");
+    await app.waitFor("id:harness-dialog");
+    await app.press("id:rail-harness-select");
     await app.press("text:omp · 纯推理");
     await app.waitUntil(() => app.storage().selectedKey === PURE_KEY);
-    expect(app.shows("id:harness-select")).toBe(true);
-    expect(app.shows("id:model-select")).toBe(false);
-    expect(app.shows("id:harness-dialog")).toBe(false);
+    expect(app.shows("id:rail-harness-select")).toBe(true);
+    expect(app.shows("id:model-picker-input")).toBe(false);
+    expect(app.shows("id:consent-selector")).toBe(false);
+    await app.keyboard.press("escape");
+    await app.waitFor("id:harness-dialog", { state: "gone" });
+    expect(app.shows("id:import-sheet")).toBe(true);
     await app.press("id:sheet-close");
     await app.waitFor("id:sheet-close", { state: "gone" });
 
@@ -268,11 +293,16 @@ test("unavailable harness states show one quiet Creation notice and keep 重新�
 
     await auth.press("id:onboarding-harness-open");
     await auth.waitFor("id:harness-dialog");
+    expect(auth.count("id:harness-dialog")).toBe(1);
+    expect(auth.shows("id:rail-harness-unavailable")).toBe(true);
+    expect(auth.texts()).toContain("本机 harness 的认证当前不可用，这次请求没有发出。请完成登录后重新检测。");
+    expect(auth.texts()).toContain("已隐藏本地路径、密钥与不可用模型列表。");
     expect(auth.shows("id:rail-harness-refresh")).toBe(true);
     expect(auth.shows("id:rail-harness-select")).toBe(false);
-    expect(auth.shows("id:rail-model-select")).toBe(false);
+    expect(auth.shows("id:model-picker-input")).toBe(false);
     await auth.press("id:harness-dialog-close");
     await auth.waitFor("id:harness-dialog", { state: "gone" });
+    expect(auth.shows("id:onboarding-harness-unavailable")).toBe(true);
     expect(auth.storage().selectedKey).toBe(undefined);
   } finally {
     auth.dispose();
@@ -303,7 +333,7 @@ test("重新检测 inside the settings dialog refreshes offered harnesses and re
     await refreshed.waitFor("id:rail-harness-select");
     await refreshed.waitFor("id:rail-harness-active");
     expect(refreshed.texts()).toContain("omp · 纯推理");
-    expect(refreshed.shows("id:rail-model-select")).toBe(false);
+    expect(refreshed.shows("id:model-picker-input")).toBe(false);
   } finally {
     refreshed.dispose();
   }
@@ -327,6 +357,7 @@ test("keyboard reaches the rail trigger from Creation and operates its settings 
   const app = await launch("harness-refresh");
   try {
     await app.waitFor("id:rail-harness-trigger");
+    await app.waitFor("id:name");
     await app.type("id:name", NAME);
     await app.keyboard.press("shift+tab");
     await app.keyboard.press("enter");
@@ -358,20 +389,19 @@ test("360x680 keeps the compact trigger and dialog controls unclipped and keyboa
     }
 
     // Keyboard reaches the compact trigger from 名称 and opens the dialog.
+    await app.waitFor("id:name");
     await app.type("id:name", NAME);
     await app.keyboard.press("shift+tab");
     await app.keyboard.press("enter");
     await app.waitFor("id:harness-dialog");
     await app.waitFor("id:rail-harness-active");
-    expect(app.shows("id:rail-model-select")).toBe(false);
-    for (const id of ["rail-harness-select", "rail-harness-refresh", "rail-harness-active", "harness-dialog-close"]) {
+    for (const id of ["rail-harness-select", "rail-harness-refresh", "rail-harness-active", "rail-model-active", "harness-dialog-close"]) {
       expect(app.layout(`id:${id}`)?.clipped).toBe(false);
     }
     await app.press("id:rail-harness-select");
     await app.press("text:codex · 零工具结构化");
-    await app.waitFor("id:rail-model-select");
-    await app.press("id:rail-model-select");
-    await app.press("text:openai / gpt-6-luna");
+    await app.waitFor("id:model-picker-input");
+    await chooseModelInDialog(app, "luna", "openai / gpt-6-luna");
     await app.waitUntil(() => app.storage().selectedKey === LUNA_KEY);
     await app.press("id:harness-dialog-close");
     await app.waitFor("id:harness-dialog", { state: "gone" });
@@ -437,9 +467,8 @@ test("empty and analyzed picks report locally in the sheet while the Rail keeps 
       await app.waitFor("id:harness-dialog");
       await app.press("id:rail-harness-select");
       await app.press("text:codex · 零工具结构化");
-      await app.waitFor("id:rail-model-select");
-      await app.press("id:rail-model-select");
-      await app.press("text:openai / gpt-6-luna");
+      await app.waitFor("id:model-picker-input");
+      await chooseModelInDialog(app, "luna", "openai / gpt-6-luna");
       await app.waitUntil(() => app.storage().selectedKey === LUNA_KEY);
       await app.press("id:harness-dialog-close");
       await app.waitFor("id:harness-dialog", { state: "gone" });
@@ -465,3 +494,547 @@ test("empty and analyzed picks report locally in the sheet while the Rail keeps 
     }
   }
 }, 60_000);
+
+function pickerModels(): SelectorModel[] {
+  const pureModel = (
+    key: string, provider: string, modelId: string, host: string, api = "openai-completions",
+  ): SelectorModel => ({
+    key, label: `${provider} / ${modelId}`, provider, modelId,
+    tier: "pure_reasoning", harness: "omp", sub: `${host} · ${api}`,
+  });
+  return [
+    pureModel("k-haiku", "amazon-bedrock", "anthropic.claude-haiku-4-5", "白湖工作站", "bedrock-converse"),
+    pureModel("k-sonnet", "amazon-bedrock", "anthropic.claude-sonnet-4-6", "白湖工作站", "bedrock-converse"),
+    pureModel("k-luna", "openai", "gpt-6-luna", "另一台工作站"),
+    pureModel("k-pro", "openai", "gpt-6-pro", "另一台工作站"),
+    pureModel("k-deepseek", "deepseek", "deepseek-v4-flash", "本地推理机"),
+    {
+      key: "k-default", label: "默认模型", provider: null, modelId: "默认模型",
+      tier: "structured_shot", harness: "codex", sub: "由 codex 本地配置决定",
+    },
+  ];
+}
+
+function launchModelPicker(
+  models: SelectorModel[],
+  options: { initialKey?: string | null; width?: number; height?: number; narrow?: boolean } = {},
+) {
+  return open("./model-picker.fixture.tsx", {
+    platform: "macos",
+    width: options.width ?? 860,
+    height: options.height ?? 760,
+    host: {
+      params: {
+        models: models.map((model) => ({ ...model })),
+        initialKey: options.initialKey ?? models[0]?.key ?? null,
+        ...(options.narrow === undefined ? {} : { narrow: options.narrow }),
+      },
+    },
+  });
+}
+
+test("ModelPicker opens with group headers under filterable=false and top chips, filters by query and chip, and clears", async () => {
+  const app = await launchModelPicker(pickerModels(), { initialKey: "k-luna" });
+  try {
+    await app.waitFor("id:mp-input");
+    expect(app.value("id:mp-input")).toBe("openai / gpt-6-luna");
+    // External chips stay mounted with the list closed; option rows belong to the popup.
+    expect(app.shows("id:mp-chips")).toBe(true);
+    expect(app.count("role:option")).toBe(0);
+    expect(app.texts().some((t) => t.includes("（如") || t.includes("（例如"))).toBe(false);
+
+    await app.press("id:mp-input");
+    await app.waitUntil(() => app.count("role:option") > 0);
+    const texts = app.texts();
+    // Exact provider titles are SelectItem group headers (chips read "<provider> <count>").
+    for (const header of ["amazon-bedrock", "openai", "deepseek", "其他"]) {
+      expect(texts).toContain(header);
+    }
+    expect(texts).toContain("白湖工作站 · bedrock-converse");
+    expect(texts).toContain("由 codex 本地配置决定");
+    const inputLayout = app.layout("id:mp-input");
+    const chipsLayout = app.layout("id:mp-chips");
+    if (!inputLayout || !chipsLayout) throw new Error("missing input/chips layout");
+    expect(chipsLayout.y).toBeGreaterThanOrEqual(inputLayout.y + inputLayout.height - 1);
+
+    // Multi-token query filters across provider and modelId and updates chip counts.
+    await app.type("id:mp-input", "bedrock haiku");
+    await app.waitUntil(() => !app.shows("text:anthropic.claude-sonnet-4-6"));
+    expect(app.shows("text:anthropic.claude-haiku-4-5")).toBe(true);
+    expect(app.texts()).toContain("全部 1");
+    expect(app.texts()).toContain("amazon-bedrock 1");
+
+    // The open popup floats over the in-flow chip row; Tab closes it on focus-loss while
+    // keeping query and chip so the external clear and chips take pointer presses.
+    await app.keyboard.press("tab");
+    await app.waitUntil(() => app.count("role:option") === 0);
+
+    // External clear button resets query; reopening shows the full list.
+    await app.press("id:mp-clear");
+    await app.waitUntil(() => !app.shows("id:mp-clear") && app.texts().includes("全部 6"));
+    await app.press("id:mp-input");
+    await app.waitUntil(() => app.count("role:option") > 0);
+    expect(app.shows("text:anthropic.claude-sonnet-4-6")).toBe(true);
+    expect(app.shows("text:gpt-6-luna")).toBe(true);
+    await app.keyboard.press("tab");
+    await app.waitUntil(() => app.count("role:option") === 0);
+
+    // Provider chip restricts to one provider and sets aria-pressed.
+    await app.press("id:mp-chip-amazon-bedrock");
+    await app.waitUntil(() => app.accessibility("id:mp-chip-amazon-bedrock")?.pressed === "true");
+    expect(app.accessibility("id:mp-chip-all")?.pressed).toBe("false");
+    await app.press("id:mp-input");
+    await app.waitUntil(() => app.count("role:option") > 0);
+    expect(app.shows("text:anthropic.claude-haiku-4-5")).toBe(true);
+    expect(app.shows("text:deepseek-v4-flash")).toBe(false);
+    expect(app.shows("text:gpt-6-luna")).toBe(false);
+    await app.keyboard.press("tab");
+    await app.waitUntil(() => app.count("role:option") === 0);
+
+    await app.press("id:mp-chip-all");
+    await app.waitUntil(() => app.accessibility("id:mp-chip-all")?.pressed === "true");
+    await app.press("id:mp-input");
+    await app.waitUntil(() => app.shows("text:gpt-6-luna") && app.shows("text:deepseek-v4-flash"));
+  } finally {
+    app.dispose();
+  }
+}, 30_000);
+
+test("ModelPicker selects via Down/Up/Enter and option press, shows full model and one check mark", async () => {
+  const app = await launchModelPicker(pickerModels(), { initialKey: "k-haiku" });
+  try {
+    await app.waitFor("id:mp-input");
+    await app.press("id:mp-input");
+    await app.waitFor("text:gpt-6-luna");
+    await app.keyboard.press("down");
+    await app.keyboard.press("down");
+    await app.keyboard.press("down");
+    await app.keyboard.press("up");
+    await app.keyboard.press("enter");
+
+    await app.waitUntil(() => app.value("id:mp-input") === "openai / gpt-6-luna" && app.count("role:option") === 0);
+    expect(app.shows("id:mp-chips")).toBe(true);
+    expect(app.shows("id:fixture-dialog")).toBe(true);
+    expect(app.shows("text:openai / gpt-6-luna")).toBe(true);
+
+    await app.press("id:mp-input");
+    await app.waitFor("text:gpt-6-pro");
+    expect(app.texts().filter((t) => t === "✓")).toHaveLength(1);
+
+    await app.press("id:mp-option-3");
+    await app.waitUntil(() => app.value("id:mp-input") === "openai / gpt-6-pro");
+    expect(app.count("role:option")).toBe(0);
+  } finally {
+    app.dispose();
+  }
+}, 30_000);
+
+test("ModelPicker Esc closes only the open list, resets query, and a second Esc closes the outer Dialog", async () => {
+  const app = await launchModelPicker(pickerModels(), { initialKey: "k-luna" });
+  try {
+    await app.waitFor("id:mp-input");
+    expect(app.shows("id:fixture-dialog")).toBe(true);
+    await app.press("id:mp-input");
+    await app.waitFor("text:gpt-6-pro");
+    await app.type("id:mp-input", "deepseek");
+    await app.waitUntil(() => !app.shows("text:gpt-6-pro"));
+
+    await app.keyboard.press("escape");
+    await app.waitUntil(() => app.count("role:option") === 0);
+    expect(app.shows("id:mp-chips")).toBe(true);
+    expect(app.shows("id:fixture-dialog")).toBe(true);
+
+    // Reopening after Esc shows the full unfiltered list (query was reset on close).
+    await app.press("id:mp-input");
+    await app.waitFor("text:gpt-6-pro");
+    await app.keyboard.press("escape");
+    await app.waitUntil(() => app.count("role:option") === 0);
+    expect(app.shows("id:fixture-dialog")).toBe(true);
+
+    await app.keyboard.press("escape");
+    await app.waitFor("id:fixture-dialog", { state: "gone" });
+  } finally {
+    app.dispose();
+  }
+}, 30_000);
+
+test("ModelPicker empty state includes trimmed query and active chip, and 清空搜索条件 restores all models", async () => {
+  const app = await launchModelPicker(pickerModels(), { initialKey: "k-luna" });
+  try {
+    await app.waitFor("id:mp-input");
+    // External chip press happens while the popup is closed so the overlay does not cover it.
+    await app.press("id:mp-chip-openai");
+    await app.waitUntil(() => app.accessibility("id:mp-chip-openai")?.pressed === "true");
+    await app.press("id:mp-input");
+    await app.waitUntil(() => app.count("role:option") > 0);
+    await app.type("id:mp-input", "  zzz-nonexistent  ");
+    await app.waitFor("id:mp-empty");
+    expect(app.texts()).toContain("没有匹配「zzz-nonexistent」的模型（openai）");
+    expect(app.texts()).not.toContain("gpt-6-luna");
+
+    await app.keyboard.press("tab");
+    await app.waitUntil(() => app.count("role:option") === 0);
+    await app.press("id:mp-empty-clear");
+    await app.waitUntil(() => !app.shows("id:mp-empty") && app.texts().includes("全部 6"));
+    expect(app.texts()).toContain("amazon-bedrock 2");
+    expect(app.texts()).toContain("deepseek 1");
+    expect(app.accessibility("id:mp-chip-all")?.pressed).toBe("true");
+    await app.press("id:mp-input");
+    await app.waitUntil(() => app.shows("text:anthropic.claude-haiku-4-5") && app.shows("text:deepseek-v4-flash"));
+    for (const id of ["anthropic.claude-haiku-4-5", "anthropic.claude-sonnet-4-6", "gpt-6-luna", "gpt-6-pro"]) {
+      expect(app.shows(`text:${id}`)).toBe(true);
+    }
+  } finally {
+    app.dispose();
+  }
+}, 30_000);
+
+test("ModelPicker 360x680 narrow popup and scrolling list render 42+ models unclipped with full trigger modelId", async () => {
+  const providers = ["amazon-bedrock", "openai", "deepseek", "google-vertex-ai"];
+  const many: SelectorModel[] = Array.from({ length: 48 }, (_, i) => {
+    const provider = providers[i % providers.length];
+    const modelId = `${provider}-claude-haiku-extended-model-id-${String(i).padStart(3, "0")}`;
+    return {
+      key: `m-${i}`, label: `${provider} / ${modelId}`, provider, modelId,
+      tier: "pure_reasoning", harness: "omp", sub: `工作站 ${i} · openai-completions`,
+    };
+  });
+  const app = await launchModelPicker(many, {
+    initialKey: "m-0", width: 360, height: 680, narrow: true,
+  });
+  try {
+    await app.waitFor("id:mp-input");
+    expect(app.value("id:mp-input")).toBe(many[0].label);
+    await app.press("id:mp-input");
+    await app.waitFor("id:mp-chips");
+    expect(app.shows("id:mp-chip-google-vertex-ai")).toBe(true);
+
+    for (const id of ["mp", "mp-input", "mp-chips", "mp-chip-all", "mp-chip-google-vertex-ai"]) {
+      const frame = app.layout(`id:${id}`);
+      if (!frame) throw new Error(`missing layout for ${id}`);
+      expect(frame.clipped).toBe(false);
+      expect(frame.x).toBeGreaterThanOrEqual(0);
+      expect(frame.x + frame.width).toBeLessThanOrEqual(360);
+      expect(frame.y).toBeGreaterThanOrEqual(0);
+      expect(frame.y + frame.height).toBeLessThanOrEqual(680);
+    }
+
+    // The popup's scrolling list viewport itself stays inside the 360x680 window.
+    const findScroll = (nodes: { type: string; frame: { x: number; y: number; width: number; height: number }; children: unknown[] }[]): { x: number; y: number; width: number; height: number } | null => {
+      for (const node of nodes) {
+        if (node.type === "scroll") return node.frame;
+        const nested = findScroll(node.children as typeof nodes);
+        if (nested) return nested;
+      }
+      return null;
+    };
+    const scroll = findScroll(app.layoutTree() as unknown as { type: string; frame: { x: number; y: number; width: number; height: number }; children: unknown[] }[]);
+    if (!scroll) throw new Error("missing popup list scroll viewport");
+    expect(scroll.x).toBeGreaterThanOrEqual(0);
+    expect(scroll.x + scroll.width).toBeLessThanOrEqual(360);
+    expect(scroll.y).toBeGreaterThanOrEqual(0);
+    expect(scroll.y + scroll.height).toBeLessThanOrEqual(680);
+
+    // First row sits fully inside the unclipped viewport; its 14px-separated group header is visible above it.
+    const firstOption = app.layout("id:mp-option-0");
+    if (!firstOption) throw new Error("missing first option layout");
+    expect(firstOption.clipped).toBe(false);
+    expect(firstOption.y).toBeGreaterThanOrEqual(scroll.y);
+    expect(firstOption.y + firstOption.height).toBeLessThanOrEqual(scroll.y + scroll.height + 1);
+
+    // Search narrows to a single match (group header for that provider renders) and selects cleanly.
+    await app.type("id:mp-input", "deepseek 006");
+    await app.waitUntil(() => app.shows("text:deepseek-claude-haiku-extended-model-id-006") && !app.shows("text:deepseek-claude-haiku-extended-model-id-002"));
+    expect(app.texts()).toContain("deepseek");
+    await app.keyboard.press("enter");
+    await app.waitUntil(() => app.value("id:mp-input") === many[6].label);
+    expect(app.shows("id:fixture-dialog")).toBe(true);
+  } finally {
+    app.dispose();
+  }
+}, 30_000);
+
+test("settings dialog shows polite discovering sentence and 重新检测 before discovery resolves", async () => {
+  const app = await launch("harness-slow");
+  try {
+    await app.waitFor("id:rail-harness-trigger");
+    await app.press("id:rail-harness-trigger");
+    await app.waitFor("id:rail-harness-discovering");
+    expect(app.count("id:harness-dialog")).toBe(1);
+    expect(app.texts()).toContain(DISCOVERING_SENTENCE);
+    expect(app.shows("id:rail-harness-refresh")).toBe(true);
+    expect(app.shows("id:model-picker-input")).toBe(false);
+    expect(app.texts().some((t) => t.includes("（如") || t.includes("（例如"))).toBe(false);
+    await app.keyboard.press("escape");
+    await app.waitFor("id:harness-dialog", { state: "gone" });
+  } finally {
+    app.dispose();
+  }
+}, 30_000);
+
+function manyDialogChoices(): ConsentChoice[] {
+  const providers = ["amazon-bedrock", "openai", "deepseek", "google-vertex-ai"];
+  const choices: ConsentChoice[] = Array.from({ length: 48 }, (_, i) => {
+    const provider = providers[i % providers.length];
+    const pad = String(i).padStart(3, "0");
+    const modelId = provider === "openai"
+      ? `gpt-6-luna-${pad}`
+      : provider === "amazon-bedrock"
+        ? `claude-haiku-bedrock-${pad}`
+        : i === 3
+          ? `google-vertex-claude-haiku-ultra-long-context-experimental-preview-${pad}`
+          : `${provider}-model-${pad}`;
+    return {
+      entry: "omp",
+      tier: "pure_reasoning" as const,
+      target: {
+        tier: "pure_reasoning" as const,
+        harness: "omp",
+        host: `station-${i}.invalid`,
+        provider,
+        id: modelId,
+        api: "openai-completions",
+      },
+    };
+  });
+  choices.push({
+    entry: "codex",
+    tier: "structured_shot" as const,
+    target: { tier: "structured_shot" as const, harness: "codex", model: null, permissionMode: "denyAll" as const },
+  });
+  return choices;
+}
+
+function launchHarnessDialogFixture(choices: ConsentChoice[], initialKey: string | null, width: number, height: number) {
+  return open("./harness-dialog.fixture.tsx", {
+    platform: "macos",
+    width,
+    height,
+    host: {
+      params: {
+        choices: choices.map((choice) => ({ ...choice })),
+        initialKey,
+      },
+    },
+  });
+}
+
+test("ModelPicker keyboard Tabs to external chip, clear and 清空搜索条件 with Enter", async () => {
+  const choices = manyDialogChoices();
+  const app = await launchHarnessDialogFixture(choices, choiceKey(choices[3]), 860, 760);
+  try {
+    await app.waitFor("id:fixture-import-sheet");
+    await app.press("id:fixture-sheet-open-harness");
+    await app.waitFor("id:harness-dialog");
+    await app.waitFor("id:model-picker-input");
+    // External in-flow chips and option rows are independent of popup visibility.
+    expect(app.shows("id:model-picker-chips")).toBe(true);
+    expect(app.count("role:option")).toBe(0);
+
+    // Pointer press on the input only opens/focuses it; chip, clear and empty-clear
+    // activations below use Tab and Enter exclusively (no app.press on them).
+    await app.press("id:model-picker-input");
+    await app.type("id:model-picker-input", "bedrock");
+    await app.waitFor("id:model-picker-clear");
+    expect(app.texts()).toContain("全部 12");
+    expect(app.texts()).toContain("amazon-bedrock 12");
+
+    // From the input: Tab 1 lands on 全部, Tab 2 on the external amazon-bedrock chip.
+    // Tab from the input closes the popup on focus-loss but keeps query and chip.
+    await app.keyboard.press("tab");
+    await app.keyboard.press("tab");
+    await app.keyboard.press("enter");
+    await app.waitUntil(() => app.accessibility("id:model-picker-chip-amazon-bedrock")?.pressed === "true");
+    expect(app.accessibility("id:model-picker-chip-all")?.pressed).toBe("false");
+    expect(app.texts()).toContain("amazon-bedrock 12");
+    expect(app.shows("id:model-picker-clear")).toBe(true);
+
+    // Space also presses the focused role=button chip, toggling the chip filter off.
+    await app.keyboard.press("space");
+    await app.waitUntil(() => app.accessibility("id:model-picker-chip-amazon-bedrock")?.pressed === "false");
+
+    // Next Tab from the last matching chip reaches model-picker-clear.
+    await app.keyboard.press("tab");
+    await app.keyboard.press("enter");
+    await app.waitUntil(() => !app.shows("id:model-picker-clear") && app.texts().includes("全部 48"));
+    expect(app.accessibility("id:model-picker-chip-all")?.pressed).toBe("true");
+    expect(app.texts()).toContain("openai 12");
+
+    await app.press("id:model-picker-input");
+    await app.type("id:model-picker-input", "zzz-nonexistent");
+    await app.waitFor("id:model-picker-empty");
+    expect(app.texts()).toContain("没有匹配「zzz-nonexistent」的模型");
+    // From the input: chip-all (1), × clear (2), 清空搜索条件 (3); query survives Tab close.
+    await app.keyboard.press("tab");
+    await app.keyboard.press("tab");
+    await app.keyboard.press("tab");
+    await app.keyboard.press("enter");
+    await app.waitUntil(() => !app.shows("id:model-picker-empty") && app.texts().includes("全部 48"));
+    expect(app.accessibility("id:model-picker-chip-all")?.pressed).toBe("true");
+    expect(app.shows("id:model-picker-clear")).toBe(false);
+    expect(app.shows("id:harness-dialog")).toBe(true);
+  } finally {
+    app.dispose();
+  }
+}, 30_000);
+
+for (const [width, height] of [[860, 760], [360, 680]] as const) {
+  test(`HarnessDialog ${width}x${height}: 42+ models search/keyboard/empty-clear and 3-layer Esc above ImportSheet`, async () => {
+    const choices = manyDialogChoices();
+    const initialChoice = choices[3];
+    const initialLabel = `google-vertex-ai / google-vertex-claude-haiku-ultra-long-context-experimental-preview-003`;
+    const app = await launchHarnessDialogFixture(choices, choiceKey(initialChoice), width, height);
+    try {
+      // Underlying sheet stays mounted; opening from sheet stacks one harness-dialog above it.
+      await app.waitFor("id:fixture-import-sheet");
+      expect(app.shows("id:harness-dialog")).toBe(false);
+      expect(app.accessibility("id:rail-harness-trigger")?.label).toContain(initialLabel);
+      await app.press("id:fixture-sheet-open-harness");
+      await app.waitFor("id:harness-dialog");
+      expect(app.count("id:harness-dialog")).toBe(1);
+      expect(app.shows("id:fixture-import-sheet")).toBe(true);
+
+      // Active harness/model/meta: full untruncated active model (wraps at narrow width), no parenthetical examples.
+      expect(app.texts()).toContain(initialLabel);
+      expect(app.texts()).toContain("主机 station-3.invalid · 协议 openai-completions");
+      expect(app.texts()).toContain("omp · 纯推理");
+      const activeModelFrame = app.layout("id:rail-model-active");
+      if (!activeModelFrame) throw new Error("missing rail-model-active layout");
+      expect(activeModelFrame.clipped).toBe(false);
+      if (width === 360) expect(activeModelFrame.height).toBeGreaterThan(22);
+
+      // Vertical section hierarchy: sections sit below one another with clear whitespace (gap 16–24 + divider).
+      const metaFrame = app.layout("id:harness-dialog-meta");
+      const harnessSelectFrame = app.layout("id:rail-harness-select");
+      const pickerFrame = app.layout("id:model-picker");
+      if (!metaFrame || !harnessSelectFrame || !pickerFrame) throw new Error("missing section layout");
+      expect(harnessSelectFrame.y).toBeGreaterThanOrEqual(metaFrame.y + metaFrame.height + 16);
+      expect(pickerFrame.y).toBeGreaterThan(harnessSelectFrame.y + harnessSelectFrame.height);
+
+      for (const id of ["harness-dialog-title", "rail-harness-active", "rail-model-active", "rail-harness-select", "model-picker", "model-picker-input", "rail-harness-refresh", "harness-dialog-close"]) {
+        const box = app.layout(`id:${id}`);
+        if (!box) throw new Error(`missing ${id} layout`);
+        expect(box.clipped).toBe(false);
+        expect(box.x).toBeGreaterThanOrEqual(0);
+        expect(box.x + box.width).toBeLessThanOrEqual(width);
+        expect(box.y).toBeGreaterThanOrEqual(0);
+        expect(box.y + box.height).toBeLessThanOrEqual(height);
+      }
+
+      await app.press("id:model-picker-input");
+      await app.waitUntil(() => app.count("role:option") > 0);
+
+      // Query 1: "gpt-6" narrows to the 12 openai models and updates chips (chip row is never virtualized).
+      await app.type("id:model-picker-input", "gpt-6");
+      await app.waitUntil(() => {
+        const texts = app.texts();
+        return texts.includes("全部 12") && texts.includes("openai 12") && !texts.includes("amazon-bedrock 12");
+      });
+
+      // External clear/empty-clear buttons sit below the popup overlay: close the list on
+      // focus-loss via Tab first (query and chip survive), then press them by pointer.
+      await app.keyboard.press("tab");
+      await app.waitUntil(() => app.count("role:option") === 0);
+
+      // Query 2: cross-provider multi-token "bedrock haiku" matches only amazon-bedrock haiku.
+      await app.press("id:model-picker-clear");
+      await app.waitUntil(() => app.texts().includes("全部 48"));
+      await app.type("id:model-picker-input", "bedrock haiku");
+      await app.waitUntil(() => {
+        const texts = app.texts();
+        return texts.includes("全部 12") && texts.includes("amazon-bedrock 12") &&
+          !texts.includes("openai 12") && !texts.includes("google-vertex-ai 12");
+      });
+
+      // Query 3: no-match empty state and 清空搜索条件 restores the full 48-model list.
+      await app.keyboard.press("tab");
+      await app.waitUntil(() => app.count("role:option") === 0);
+      await app.press("id:model-picker-clear");
+      await app.waitUntil(() => app.texts().includes("全部 48"));
+      await app.type("id:model-picker-input", "zzz-nonexistent");
+      await app.waitFor("id:model-picker-empty");
+      expect(app.texts()).toContain("没有匹配「zzz-nonexistent」的模型");
+      expect(app.texts()).toContain("全部 0");
+      await app.keyboard.press("tab");
+      await app.waitUntil(() => app.count("role:option") === 0);
+      await app.press("id:model-picker-empty-clear");
+      await app.waitUntil(() => !app.shows("id:model-picker-empty") && app.texts().includes("全部 48"));
+
+      // Keyboard ↓/↑/Enter selects from a 3-item query and closes only the list, keeping dialog + sheet open.
+      await app.press("id:model-picker-input");
+      await app.type("id:model-picker-input", "luna-00");
+      await app.waitUntil(() => app.texts().includes("全部 3") && app.count("role:option") > 0);
+      await app.keyboard.press("down");
+      await app.keyboard.press("up");
+      await app.keyboard.press("enter");
+      await app.waitUntil(() => app.count("role:option") === 0);
+      const chosenValue = app.value("id:model-picker-input");
+      expect(["openai / gpt-6-luna-001", "openai / gpt-6-luna-005", "openai / gpt-6-luna-009"]).toContain(chosenValue);
+      expect(chosenValue).not.toBe(initialLabel);
+      expect(app.shows("id:harness-dialog")).toBe(true);
+      expect(app.shows("id:fixture-import-sheet")).toBe(true);
+      expect(app.layout("id:rail-model-active")?.clipped).toBe(false);
+
+      // Esc layering: open list → Esc closes list only; next Esc closes dialog only; sheet survives both.
+      await app.press("id:model-picker-input");
+      await app.waitUntil(() => app.count("role:option") > 0);
+      await app.keyboard.press("escape");
+      await app.waitUntil(() => app.count("role:option") === 0);
+      expect(app.shows("id:harness-dialog")).toBe(true);
+      expect(app.shows("id:fixture-import-sheet")).toBe(true);
+
+      await app.keyboard.press("escape");
+      await app.waitFor("id:harness-dialog", { state: "gone" });
+      expect(app.shows("id:fixture-import-sheet")).toBe(true);
+      expect(app.shows("id:fixture-sheet-marker")).toBe(true);
+      expect(app.accessibility("id:rail-harness-trigger")?.label).toContain(chosenValue ?? "");
+
+      // Reopen from sheet, close with 关闭 button, then close sheet itself with Esc.
+      await app.press("id:fixture-sheet-open-harness");
+      await app.waitFor("id:harness-dialog");
+      await app.press("id:harness-dialog-close");
+      await app.waitFor("id:harness-dialog", { state: "gone" });
+      expect(app.shows("id:fixture-import-sheet")).toBe(true);
+      await app.keyboard.press("escape");
+      await app.waitFor("id:fixture-import-sheet", { state: "gone" });
+
+      // With no sheet open, the real Rail trigger also opens the same single dialog and Esc closes it.
+      await app.press("id:rail-harness-trigger");
+      await app.waitFor("id:harness-dialog");
+      expect(app.count("id:harness-dialog")).toBe(1);
+      for (const id of ["rail-harness-trigger-text", "rail-harness-trigger-model"]) {
+        expect(app.layout(`id:${id}`)?.clipped).toBe(false);
+      }
+      await app.keyboard.press("escape");
+      await app.waitFor("id:harness-dialog", { state: "gone" });
+      expect(app.texts().some((t) => t.includes("（如") || t.includes("（例如"))).toBe(false);
+    } finally {
+      app.dispose();
+    }
+  }, 60_000);
+}
+
+test("HarnessDialog single-model collapse hides both switchers and shows the convergence hint", async () => {
+  const single: ConsentChoice[] = [manyDialogChoices()[0]];
+  const key = choiceKey(single[0]);
+  const app = await launchHarnessDialogFixture(single, key, 360, 680);
+  try {
+    await app.waitFor("id:fixture-import-sheet");
+    await app.press("id:fixture-sheet-open-harness");
+    await app.waitFor("id:harness-dialog");
+    expect(app.shows("id:dialog-single-collapsed")).toBe(true);
+    expect(app.texts()).toContain("仅探测到 1 个可用工具与模型，已自动收起选择器。");
+    expect(app.shows("id:model-picker-input")).toBe(false);
+    expect(app.shows("id:rail-harness-select")).toBe(false);
+    expect(app.shows("id:rail-harness-refresh")).toBe(true);
+    expect(app.texts()).toContain("amazon-bedrock / claude-haiku-bedrock-000");
+    expect(app.texts()).toContain("主机 station-0.invalid · 协议 openai-completions");
+    for (const id of ["rail-harness-active", "rail-model-active", "dialog-single-collapsed", "rail-harness-refresh", "harness-dialog-close"]) {
+      const box = app.layout(`id:${id}`);
+      expect(box?.clipped).toBe(false);
+      expect(box !== null && box.x + box.width <= 360).toBe(true);
+    }
+  } finally {
+    app.dispose();
+  }
+}, 30_000);

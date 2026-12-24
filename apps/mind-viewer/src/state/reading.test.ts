@@ -624,3 +624,60 @@ test("read three families, their exact passages and their judgment history", asy
     }
   }
 }, 600_000);
+
+test("an undecided follow-up run never renders an empty family as a completed negative result (I-000445)", async () => {
+  const root = `.nsh/mind-viewer-test-${Date.now()}-${crypto.randomUUID()}`;
+  const client = await MindcoreClient.open({
+    authorityRoot: root,
+    journalDir: `${root}/tenants/${TENANT}`,
+    tenant: TENANT,
+    principalId: PRINCIPAL,
+  });
+  let mindId = "";
+  try {
+    mindId = await makeMind(client, STATION);
+    const handle = await client.openMind(mindId);
+    const firstImport = await handle.importDocuments({
+      batchId: "first-only-memory", documents: [{ bytes: OCTOBER, path: "october.md" }],
+    });
+    await run(handle, "first-completed", firstImport, {
+      anchor: F1A, dateQuote: "10 月 22 日",
+      claims: [{ family: "memory", kind: "decision", text: M1, asOf: "10 月 22 日", facts: [F1A] }],
+      judgment: null,
+    });
+    const secondImport = await handle.importDocuments({
+      batchId: "second-pending-batch", documents: [{ bytes: NOVEMBER, path: "november.md" }],
+    });
+    const pending = await handle.startIngest({ runId: "second-pending", import: secondImport });
+    expect(pending.kind).toBe("needs");
+    handle.close();
+  } finally {
+    await client.close();
+  }
+
+  for (const latestRunId of [null, "second-pending"]) {
+    const app = await open("./reading.fixture.tsx", {
+      platform: "macos",
+      width: 760,
+      height: 800,
+      storage: {
+        authorityRoot: root,
+        [FIXTURE_KEY]: JSON.stringify({
+          current: { mindId, name: STATION, latestRunId, runs: 2 },
+        }),
+      },
+    });
+    try {
+      await app.waitFor(`text:${M1}`);
+      expect(app.count("id:family-empty")).toBe(0);
+      expect(app.texts()).not.toContain(BLANK);
+      await app.press("id:family-knowledge");
+      await app.waitUntil(() => app.shows("id:family-list") && app.count("id:item-0") === 0);
+      expect(app.count("id:family-empty")).toBe(0);
+      expect(app.texts()).not.toContain(`已分析的文档里没有属于${STATION}视角的知识。`);
+      expect(app.texts()).not.toContain(BLANK);
+    } finally {
+      app.dispose();
+    }
+  }
+}, 120_000);

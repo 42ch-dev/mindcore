@@ -14,6 +14,7 @@ export const tokens = {
   separator: "#e6e2d8",
   control: "#cfc9bc",
   hover: "#1f1d190b",
+  inkOverlay: "#1f1d1947",
   accent: "#2c674c",
   accentPressed: "#23543d",
   accentActive: "#1c4432",

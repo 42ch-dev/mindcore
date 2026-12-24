@@ -9,7 +9,7 @@ import { Consent } from "./Consent";
 import { focusRing, hoverWash, tokens, useStackedLayout } from "./Window";
 
 /** The 28% ink the window dims to where the platform draws the dim inside the app. */
-const inkOverlay = "#1f1d1947";
+const inkOverlay = tokens.inkOverlay;
 
 const heading17 = {
   fontFamily: tokens.sans,
@@ -65,10 +65,11 @@ const ghostSmallLabel = {
 export function ImportSheet(props: SheetProps & {
   pickSource: (source: "folder" | "zip") => Promise<Preview | null>;
   previousBatch: string | null;
+  onOpenHarnessDialog: () => void;
 }) {
   const stacked = useStackedLayout();
   const {
-    view, picking, preview, selection, excludedOpen, selector, plan, reset, close, pick, choose, confirm,
+    view, picking, preview, selection, excludedOpen, selector, plan, reset, close, pick, confirm,
   } = importSession(props);
 
   const summary = computed(() => {
@@ -232,7 +233,7 @@ export function ImportSheet(props: SheetProps & {
               selector={selector()}
               note={selection().note}
               onNote={(note) => selection.update((current) => ({ ...current, note }))}
-              onChoose={choose}
+              onOpenHarnessDialog={props.onOpenHarnessDialog}
               onClose={close}
               onConfirm={confirm}
             />
