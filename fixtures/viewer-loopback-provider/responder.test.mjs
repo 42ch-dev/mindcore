@@ -1,7 +1,7 @@
 // Scoped checks for the test-only annotated loopback provider. Every expected
 // result is read back against the author-reviewed corpus the public baseline
 // test loads, and every server check takes an ephemeral port: the fixed echo
-// proof keeps 127.0.0.1:43117 to itself.
+// proof keeps 127.0.0.1:43119 to itself.
 import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -425,6 +425,8 @@ describe("extraction", () => {
         index,
         action: "accept",
         reason: "supported",
+        kind: null,
+        content: null,
       })),
     });
     const empty = documentsFrame("B", "D1", { claims: [] });
@@ -566,6 +568,7 @@ describe("judgments", () => {
         index,
         action: "accept",
         reason: "supported",
+        content: null,
       })),
     });
     expect(answer(completion(judgmentFrame("A", batch, [], [])))).toEqual({ decisions: [] });

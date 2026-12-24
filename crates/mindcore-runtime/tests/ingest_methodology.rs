@@ -152,6 +152,46 @@ fn both_schemas_are_closed_and_the_reviewer_cannot_supply_an_anchor() {
     for declared in ["index", "action", "reason", "kind", "content"] {
         assert!(members.contains(declared), "{declared} is declared");
     }
+
+    // One closed decision object: enum action and nullable replacement members, with no
+    // oneOf/const construct that strict structured-output providers refuse.
+    let decision = &reviewer_schema()["properties"]["decisions"]["items"];
+    assert_eq!(decision["type"], json!("object"));
+    assert_eq!(decision["additionalProperties"], json!(false));
+    assert_eq!(
+        decision["required"],
+        json!(["index", "action", "reason", "kind", "content"])
+    );
+    assert_eq!(
+        decision["properties"]["action"],
+        json!({ "type": "string", "enum": ["accept", "reject", "revise"] })
+    );
+    assert_eq!(
+        decision["properties"]["kind"],
+        json!({ "type": ["string", "null"], "minLength": 1 })
+    );
+    assert_eq!(
+        decision["properties"]["content"],
+        json!({
+            "type": ["object", "null"],
+            "properties": { "text": { "type": "string", "minLength": 1 } },
+            "required": ["text"],
+            "additionalProperties": false,
+        })
+    );
+    assert!(!contains_key(reviewer_schema(), "oneOf"));
+    assert!(!contains_key(reviewer_schema(), "const"));
+}
+
+/// Whether a schema contains `key` at any depth.
+fn contains_key(schema: &Value, key: &str) -> bool {
+    match schema {
+        Value::Object(members) => {
+            members.contains_key(key) || members.values().any(|child| contains_key(child, key))
+        }
+        Value::Array(items) => items.iter().any(|item| contains_key(item, key)),
+        _ => false,
+    }
 }
 
 /// Every property name a schema declares, at any depth.
@@ -626,34 +666,69 @@ fn a_revise_needs_a_replacement_and_accept_reject_forbid_one() {
 }
 
 #[test]
-fn a_review_decision_may_omit_a_replacement_but_never_declare_null() {
+fn a_review_decision_accepts_omitted_or_null_replacements() {
     let claims = two_claims();
-    // Omission is the only shape the closed schema admits: an explicit null on a member it does not
-    // declare for that action (or on a required member) refuses even though it decodes as absent.
-    for decision in [
-        json!({ "index": 0, "action": "accept", "reason": "ok", "content": null }),
-        json!({ "index": 0, "action": "accept", "reason": "ok", "kind": null }),
-        json!({ "index": 0, "action": "reject", "reason": "no", "content": null }),
-        json!({ "index": 0, "action": "reject", "reason": "no", "kind": null }),
-        json!({ "index": 0, "action": "revise", "reason": "truer", "kind": null, "content": { "text": "fine" } }),
-        json!({ "index": 0, "action": "revise", "reason": "truer", "content": null }),
-        json!({ "index": 0, "action": "accept", "reason": null }),
+    // The closed schema declares nullable replacement members: an explicit null carries no
+    // replacement, exactly like an omitted member, so old and new replies decode alike.
+    let accepted = ok(validate_reviewer_output(
+        &reviewer_reply(vec![
+            json!({ "index": 0, "action": "accept", "reason": "ok", "kind": null, "content": null }),
+            json!({ "index": 1, "action": "reject", "reason": "no", "kind": null, "content": null }),
+        ]),
+        &claims,
+    ));
+    assert_eq!(accepted[0].kind, "requirement");
+    assert_eq!(accepted[0].text, "second line");
+    assert_eq!(accepted[0].action, ReviewAction::Accept);
+    assert_eq!(accepted[1].action, ReviewAction::Reject);
+
+    // A revise with `kind: null` keeps the extracted kind; its replacement text stays required.
+    let revised = ok(validate_reviewer_output(
+        &reviewer_reply(vec![
+            json!({ "index": 0, "action": "revise", "reason": "truer", "kind": null, "content": { "text": "Second line." } }),
+            decide(1, "accept", "fine"),
+        ]),
+        &claims,
+    ));
+    assert_eq!(revised[0].kind, "requirement");
+    assert_eq!(revised[0].text, "Second line.");
+
+    // An accept that omits both replacement members is still admitted: replay compatibility.
+    let omitted = ok(validate_reviewer_output(
+        &reviewer_reply(vec![decide(0, "accept", "ok"), decide(1, "accept", "fine")]),
+        &claims,
+    ));
+    assert_eq!(omitted[0].kind, "requirement");
+    assert_eq!(omitted[0].text, "second line");
+
+    // Cross-field guards stay intact: accept/reject refuse a non-null replacement, revise needs
+    // non-null replacement text, and a required member still refuses null.
+    for (decision, expected) in [
+        (
+            json!({ "index": 0, "action": "accept", "reason": "ok", "content": { "text": "rewritten" } }),
+            "does not revise",
+        ),
+        (
+            json!({ "index": 0, "action": "reject", "reason": "no", "kind": "fact" }),
+            "does not revise",
+        ),
+        (
+            json!({ "index": 0, "action": "revise", "reason": "truer", "content": null }),
+            "no replacement text",
+        ),
+        (
+            json!({ "index": 0, "action": "accept", "reason": null }),
+            "does not match the closed schema",
+        ),
     ] {
         assert_invalid(
             validate_reviewer_output(
                 &reviewer_reply(vec![decision, decide(1, "accept", "fine")]),
                 &claims,
             ),
-            "does not match the closed schema",
+            expected,
         );
     }
-    // An accept that omits both replacement members is still admitted.
-    let accepted = ok(validate_reviewer_output(
-        &reviewer_reply(vec![decide(0, "accept", "ok"), decide(1, "accept", "fine")]),
-        &claims,
-    ));
-    assert_eq!(accepted[0].kind, "requirement");
-    assert_eq!(accepted[0].text, "second line");
 }
 
 /// Two anchored claims of the same chunk, as the extractor already validated them.

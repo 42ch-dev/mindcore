@@ -1,32 +1,299 @@
 import { batch, computed, effect, signal, untracked } from "nsh";
 import { consentSentence } from "../analysis/consent";
+import {
+  structuredShotTarget,
+  type ConsentTarget,
+  type PureReasoningTarget,
+  type StructuredModel,
+  type StructuredShotTarget,
+  type Tier,
+} from "../analysis/tiers";
 import type { Identify, Preview, PreviewDocument } from "../intake/preview";
 
-/** Where the host's omp sends analysis, read from the process; a field it cannot name is empty. */
-export interface Destination {
-  host: string;
-  provider: string;
-  model: string;
+/** One harness/model target the import drawer may offer. */
+export interface ConsentChoice {
+  /** Canonical harness entry, such as omp, claude or codex. */
+  entry: string;
+  tier: Tier;
+  /** The exact destination or managed harness target the sentence names. */
+  target: ConsentTarget;
 }
 
-/** What one confirm covers: these documents, this note and this destination, and nothing else. */
+/** What host discovery offered: ready choices, or a refusal code to sanitize. */
+export interface ConsentOffer {
+  choices: readonly ConsentChoice[];
+  /** The refusal code reported by the host layer; never rendered verbatim. */
+  failure?: string | null;
+}
+
+export type FailureCode =
+  | "HOST_AUTH_UNAVAILABLE"
+  | "UNTRUSTED_FILE"
+  | "DESTINATION_CHANGED"
+  | "UPSTREAM_CHANGED";
+
+/** Sanitized sentences for stable refusal codes; host paths and details never enter the UI. */
+export const FAILURE_SENTENCES: Readonly<Record<FailureCode, string>> = {
+  HOST_AUTH_UNAVAILABLE:
+    "本机 harness 的认证当前不可用，这次请求没有发出。请先在本机 harness 中完成登录后再试。",
+  UNTRUSTED_FILE: "本机的 harness 文件未通过信任校验，因而没有使用它。这次请求没有发出。",
+  DESTINATION_CHANGED: "分析去向已变更，这次请求没有发出。请重新确认后再试。",
+  UPSTREAM_CHANGED: "上游端点已变更，这次请求没有发出。请重新确认后再试。",
+};
+
+export const DEFAULT_REFUSAL = "没有可用的分析去向，这次请求没有发出。请检查本机 harness 后再试。";
+
+/** Maps a stable refusal code to its sanitized sentence; unknown details stay generic. */
+export function failureSentence(code: string | null | undefined): string {
+  switch (code) {
+    case "HOST_AUTH_UNAVAILABLE":
+    case "UNTRUSTED_FILE":
+    case "DESTINATION_CHANGED":
+    case "UPSTREAM_CHANGED":
+      return FAILURE_SENTENCES[code];
+    default:
+      return DEFAULT_REFUSAL;
+  }
+}
+
+function nonEmpty(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+/** Validates one choice with the analysis layer's consent target shapes. */
+export function normalizeChoice(value: unknown): ConsentChoice | null {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return null;
+  const raw = value as Partial<ConsentChoice>;
+  if (!nonEmpty(raw.entry)) return null;
+  if (raw.tier === "pure_reasoning") {
+    const target = raw.target as Partial<PureReasoningTarget> | null | undefined;
+    if (
+      target === null || target === undefined ||
+      target.tier !== "pure_reasoning" ||
+      !nonEmpty(target.host) || !nonEmpty(target.provider) ||
+      !nonEmpty(target.id) || !nonEmpty(target.api)
+    ) {
+      return null;
+    }
+    if (target.harness !== undefined && target.harness !== raw.entry) return null;
+    const pure: PureReasoningTarget = {
+      tier: "pure_reasoning",
+      ...(target.harness === undefined ? {} : { harness: target.harness }),
+      host: target.host,
+      provider: target.provider,
+      id: target.id,
+      api: target.api,
+    };
+    return { entry: raw.entry, tier: "pure_reasoning", target: pure };
+  }
+  if (raw.tier === "structured_shot") {
+    const target = structuredShotTarget(raw.target);
+    if (target === null || target.harness !== raw.entry) return null;
+    return { entry: raw.entry, tier: "structured_shot", target };
+  }
+  return null;
+}
+
+/** Stable identity for one normalized choice; empty when the choice is invalid. */
+export function choiceKey(value: ConsentChoice | null | undefined): string {
+  const choice = normalizeChoice(value);
+  if (choice === null) return "";
+  if (choice.tier === "pure_reasoning") {
+    const target = choice.target as PureReasoningTarget;
+    return JSON.stringify([
+      "pure_reasoning", choice.entry, target.host, target.provider, target.id, target.api,
+      target.harness ?? null,
+    ]);
+  }
+  const target = choice.target as StructuredShotTarget;
+  return JSON.stringify([
+    "structured_shot", choice.entry, target.harness, target.model?.provider ?? null,
+    target.model?.modelId ?? null, target.permissionMode,
+  ]);
+}
+
+function tierRank(tier: Tier): number {
+  return tier === "pure_reasoning" ? 0 : 1;
+}
+
+function modelOf(choice: ConsentChoice): StructuredModel | null {
+  if (choice.tier === "pure_reasoning") {
+    const target = choice.target as PureReasoningTarget;
+    return { provider: target.provider, modelId: target.id };
+  }
+  return (choice.target as StructuredShotTarget).model;
+}
+
+function isDefaultModel(choice: ConsentChoice): boolean {
+  return choice.tier === "structured_shot" &&
+    (choice.target as StructuredShotTarget).model === null;
+}
+
+function modelLabel(model: StructuredModel | null): string {
+  if (model === null) return "默认模型";
+  return model.provider === null || model.provider.trim() === ""
+    ? model.modelId
+    : `${model.provider} / ${model.modelId}`;
+}
+
+function harnessLabel(entry: string, tier: Tier): string {
+  return `${entry} · ${tier === "pure_reasoning" ? "纯推理" : "零工具结构化"}`;
+}
+
+export interface SelectorHarness {
+  entry: string;
+  label: string;
+  /** The choice this harness selects when picked without a model preference. */
+  defaultKey: string;
+}
+
+export interface SelectorModel {
+  key: string;
+  label: string;
+}
+
+/** The restrained selector's resolved state: hidden for one ready runtime/model. */
+export interface SelectorView {
+  visible: boolean;
+  harnesses: SelectorHarness[];
+  models: SelectorModel[];
+  selectedHarness: string | null;
+  selectedModel: string | null;
+  selectedKey: string | null;
+  choice: ConsentChoice | null;
+}
+
+interface PreparedChoice {
+  choice: ConsentChoice;
+  key: string;
+  model: StructuredModel | null;
+}
+
+interface HarnessBucket {
+  entry: string;
+  tier: Tier;
+  choices: PreparedChoice[];
+}
+
+function bucketDefault(bucket: HarnessBucket): PreparedChoice {
+  return bucket.choices.find((entry) => isDefaultModel(entry.choice)) ?? bucket.choices[0];
+}
+
+/**
+ * Resolves the selector from offered choices: hidden when only one ready
+ * runtime/model exists, Tier 1 preferred over Tier 2 by default, and one model
+ * auto-selected (or the preferred choice kept while it is still offered).
+ */
+export function selectorOf(
+  choices: readonly ConsentChoice[],
+  preferredKey?: string | null,
+): SelectorView {
+  const seen = new Set<string>();
+  const buckets = new Map<string, HarnessBucket>();
+  const order: string[] = [];
+  for (const raw of choices) {
+    const choice = normalizeChoice(raw);
+    if (choice === null) continue;
+    const key = choiceKey(choice);
+    if (key === "" || seen.has(key)) continue;
+    seen.add(key);
+    let bucket = buckets.get(choice.entry);
+    if (bucket === undefined) {
+      bucket = { entry: choice.entry, tier: choice.tier, choices: [] };
+      buckets.set(choice.entry, bucket);
+      order.push(choice.entry);
+    } else if (tierRank(choice.tier) < tierRank(bucket.tier)) {
+      bucket.tier = choice.tier;
+      bucket.choices = [];
+    } else if (tierRank(choice.tier) > tierRank(bucket.tier)) {
+      continue;
+    }
+    bucket.choices.push({ choice, key, model: modelOf(choice) });
+  }
+  const active = order
+    .map((entry) => buckets.get(entry))
+    .filter((bucket): bucket is HarnessBucket => bucket !== undefined && bucket.choices.length > 0);
+  if (active.length === 0) {
+    return {
+      visible: false, harnesses: [], models: [],
+      selectedHarness: null, selectedModel: null, selectedKey: null, choice: null,
+    };
+  }
+  const all = active.flatMap((bucket) => bucket.choices);
+  const preferred = preferredKey ? all.find((entry) => entry.key === preferredKey) : undefined;
+  let selectedBucket: HarnessBucket;
+  let selected: PreparedChoice;
+  if (preferred !== undefined) {
+    selected = preferred;
+    selectedBucket = active.find((bucket) => bucket.choices.includes(preferred))!;
+  } else {
+    selectedBucket = active.reduce(
+      (best, bucket) => tierRank(bucket.tier) < tierRank(best.tier) ? bucket : best,
+      active[0],
+    );
+    selected = bucketDefault(selectedBucket);
+  }
+  const visible = active.length > 1 || active.some((bucket) => bucket.choices.length > 1);
+  return {
+    visible,
+    harnesses: active.map((bucket) => ({
+      entry: bucket.entry,
+      label: harnessLabel(bucket.entry, bucket.tier),
+      defaultKey: bucketDefault(bucket).key,
+    })),
+    models: selectedBucket.choices.map((entry) => ({
+      key: entry.key,
+      label: modelLabel(entry.model),
+    })),
+    selectedHarness: selectedBucket.entry,
+    selectedModel: selected.key,
+    selectedKey: selected.key,
+    choice: selected.choice,
+  };
+}
+
+/** A stable fingerprint of what the host offered, used to detect changes while a preview is open. */
+export function offerSignature(offer: ConsentOffer | null): string {
+  if (offer === null) return "";
+  const keys: string[] = [];
+  for (const choice of offer.choices) {
+    const key = choiceKey(choice);
+    if (key !== "") keys.push(key);
+  }
+  return JSON.stringify([offer.failure ?? null, keys]);
+}
+
+/** What one confirm covers: these documents, this note and this chosen target. */
 export interface ConsentBatch {
   /** The documents this Mind has not already settled, in the preview's order. */
   documents: PreviewDocument[];
   /** The optional source note, trimmed; `null` when nothing was written. */
   note: string | null;
-  /** The destination this consent names; the host binds a run to it. */
-  destination: Destination;
+  /** The validated harness/model choice this consent names. */
+  choice: ConsentChoice;
 }
 
 /** The tail's one state. Only `ready` carries something a confirm may send. */
 export type ConsentPlan =
-  | { kind: "ready"; count: number; sentence: string; batch: ConsentBatch }
+  | {
+    kind: "ready";
+    count: number;
+    sentence: string;
+    batch: ConsentBatch;
+    selector: SelectorView;
+  }
+  | { kind: "discovering"; sentence: string }
+  | { kind: "refused"; sentence: string }
   | { kind: "running" | "analyzed" | "empty" | "unknown" | "changed" | "refreshing" | "stale"; sentence: string };
 
-/** An unresolved destination: the host has no usable model destination to name. */
+/**
+ * An unresolved destination: the host has no usable model destination to name.
+ */
 export const UNKNOWN_DESTINATION =
-  "还不知道分析会发送到哪里：本机的 omp 没有给出可用的模型去向。没有发送任何内容。";
+  "还不知道分析会发送到哪里：本机 harness 没有给出可用的模型去向。没有发送任何内容。";
+
+/** The read-only harness check runs asynchronously while the local preview is already shown. */
+export const DISCOVERING_SENTENCE = "正在检测本机 harness…";
 
 /** A run is in progress on this Mind: the sheet previews, but offers no start. */
 export const RUNNING_SENTENCE = "等当前分析完成后再开始。";
@@ -44,16 +311,6 @@ export const EMPTY_SENTENCE = "没有找到可读取的 .md / .txt 文档。";
 export const NOTE_LABEL = "本批备注";
 export const NOTE_LIMIT = 500;
 
-/** Whether the host named a complete destination: host, provider and model together. */
-function resolvedDestination(destination: Destination | null): destination is Destination {
-  return (
-    destination !== null &&
-    destination.host.trim() !== "" &&
-    destination.provider.trim() !== "" &&
-    destination.model.trim() !== ""
-  );
-}
-
 /** The note as the module takes it: trimmed, or `null` when nothing was written. */
 export function noteOf(text: string): string | null {
   const trimmed = text.trim();
@@ -66,16 +323,28 @@ export function previewSentence(preview: Preview): string {
   return preview.truncated ? `${parsed} · 仅列出部分条目` : parsed;
 }
 
-/** The one state the tail is in, from what the host observed and nothing else. */
+/**
+ * The one state the tail is in, from what the host observed and nothing else.
+ * A refusal or an empty offer sends nothing; a multi-choice offer resolves its
+ * default or preferred choice before its consent sentence is formed.
+ */
 export function consentPlan(input: {
   name: string;
   preview: Preview | null;
-  destination: Destination | null;
+  offer: ConsentOffer | null;
   running: boolean;
   note: string;
+  choiceKey?: string | null;
 }): ConsentPlan {
-  if (!resolvedDestination(input.destination)) {
+  if (input.offer === null) {
     return { kind: "unknown", sentence: UNKNOWN_DESTINATION };
+  }
+  if (input.offer.failure !== null && input.offer.failure !== undefined) {
+    return { kind: "refused", sentence: failureSentence(input.offer.failure) };
+  }
+  const selector = selectorOf(input.offer.choices, input.choiceKey);
+  if (selector.choice === null) {
+    return { kind: "refused", sentence: failureSentence(null) };
   }
   const preview = input.preview;
   if (preview === null || preview.documents.length === 0) {
@@ -90,12 +359,14 @@ export function consentPlan(input: {
   }
   const count = documents.length;
   const note = noteOf(input.note);
-  const { host, provider, model } = input.destination;
   return {
     kind: "ready",
     count,
-    sentence: consentSentence({ host, provider, id: model }, { documents: count, name: input.name, sourceNote: note }),
-    batch: { documents, note, destination: { ...input.destination } },
+    sentence: consentSentence(selector.choice.target, {
+      documents: count, name: input.name, sourceNote: note,
+    }),
+    batch: { documents, note, choice: selector.choice },
+    selector,
   };
 }
 
@@ -110,6 +381,8 @@ interface SheetSelection {
   open: string[];
   /** The note as typed, before it becomes the batch's `sourceNote`. */
   note: string;
+  /** The chosen harness/model key, or null to use the highest-trust ready default. */
+  choiceKey: string | null;
 }
 
 /** A freshly opened or reselected batch: its first document open, nothing else. */
@@ -117,6 +390,7 @@ export function initialSelection(preview: Preview): SheetSelection {
   return {
     open: preview.documents.length > 0 ? [preview.documents[0].path] : [],
     note: "",
+    choiceKey: null,
   };
 }
 
@@ -133,7 +407,14 @@ export interface SheetProps {
   mindName: string;
   /** The selected Mind's generated identity read, bound by the shell. */
   identify: Identify;
-  destination: Destination | null;
+  /** The harness/model choices the host offered, or null when none was resolved. */
+  destination: ConsentOffer | null;
+  /** The shared read-only harness check is still running. */
+  discovering?: boolean;
+  /** The one selection shared with onboarding and the rail; omitted in isolated tests. */
+  choiceKey?: string | null;
+  /** Persists a valid selection through the shell; omitted in isolated tests. */
+  onChoose?: (key: string) => void;
   running: boolean;
   onClose: (duplicate: boolean) => void;
   onConfirm: (batch: ConsentBatch) => void;
@@ -143,12 +424,15 @@ export function importSession(props: SheetProps) {
   const view = signal<"choose" | "preview" | "failed">("choose");
   const picking = signal(false);
   const preview = signal<Preview | null>(null);
-  const selection = signal<SheetSelection>({ open: [], note: "" });
+  const selection = signal<SheetSelection>({ open: [], note: "", choiceKey: null });
   const excludedOpen = signal(false);
   const freshness = signal<"current" | "refreshing" | "stale">("current");
+  const preferredKey = computed(() =>
+    props.choiceKey !== undefined ? props.choiceKey : selection().choiceKey);
+  const selector = computed(() => selectorOf(props.destination?.choices ?? [], preferredKey()));
   let owner: { name: string; identify: Identify } | null = null;
-  // Keep the destination shown for this preview, never an authorization.
-  let shown: Destination | null = null;
+  // Keep the offered targets shown for this preview, never an authorization.
+  let shown: string | null = null;
   let visit = 0;
 
   function sameMind() {
@@ -197,8 +481,17 @@ export function importSession(props: SheetProps) {
     }
   });
 
+  // An async discovery fills the offer after pick(); bind the baseline once it
+  // first arrives so a later change to that offer still trips `changed`.
+  effect(() => {
+    const offer = props.destination;
+    if (preview() !== null && shown === null && offer !== null) {
+      shown = offerSignature(offer);
+    }
+  });
+
   function currentPlan(): ConsentPlan {
-    const destination = props.destination;
+    const offer = props.destination;
     const local = preview();
     // Empty and duplicate selections are local outcomes, not destination failures.
     if (local && local.documents.length === 0) return { kind: "empty", sentence: EMPTY_SENTENCE };
@@ -206,14 +499,13 @@ export function importSession(props: SheetProps) {
       return { kind: "analyzed", sentence: ANALYZED_SENTENCE };
     }
     if (local && props.running) return { kind: "running", sentence: RUNNING_SENTENCE };
-    if (preview() && resolvedDestination(destination) && (
-      shown?.host !== destination.host ||
-      shown.provider !== destination.provider ||
-      shown.model !== destination.model
-    )) {
-      return { kind: "changed", sentence: "分析去向已变更，请重新选择材料并确认。没有发送任何内容。" };
+    if (preview() && props.discovering === true) {
+      return { kind: "discovering", sentence: DISCOVERING_SENTENCE };
     }
-    if (preview() && resolvedDestination(destination) && !props.running) {
+    if (preview() && offer !== null && shown !== null && shown !== offerSignature(offer)) {
+      return { kind: "changed", sentence: "分析去向或可选模型已变更，请重新选择材料并确认。没有发送任何内容。" };
+    }
+    if (preview() && offer !== null && !props.running) {
       if (!sameMind() || freshness() === "stale") {
         return { kind: "stale", sentence: "无法确认哪些文档已经分析过，请重新选择材料。" };
       }
@@ -224,9 +516,10 @@ export function importSession(props: SheetProps) {
     return consentPlan({
       name: props.mindName,
       preview: preview(),
-      destination,
+      offer,
       running: props.running,
       note: selection().note,
+      choiceKey: preferredKey(),
     });
   }
 
@@ -238,7 +531,7 @@ export function importSession(props: SheetProps) {
     view.set("choose");
     picking.set(false);
     preview.set(null);
-    selection.set({ open: [], note: "" });
+    selection.set({ open: [], note: "", choiceKey: null });
     excludedOpen.set(false);
   }
 
@@ -257,7 +550,7 @@ export function importSession(props: SheetProps) {
     try {
       const next = await read();
       if (!props.open || turn !== visit || !sameMind() || next === null) return;
-      shown = props.destination && { ...props.destination };
+      shown = props.destination ? offerSignature(props.destination) : null;
       preview.set(next);
       selection.set(initialSelection(next));
       excludedOpen.set(false);
@@ -269,6 +562,13 @@ export function importSession(props: SheetProps) {
     }
   }
 
+  function choose(key: string) {
+    if (!props.open || view() !== "preview") return;
+    if (selectorOf(props.destination?.choices ?? [], key).selectedKey !== key) return;
+    if (props.onChoose !== undefined) props.onChoose(key);
+    else selection.update((current) => ({ ...current, choiceKey: key }));
+  }
+
   function confirm() {
     if (!props.open || view() !== "preview") return;
     const batch = confirmBatch(currentPlan());
@@ -277,5 +577,8 @@ export function importSession(props: SheetProps) {
     props.onConfirm(batch);
   }
 
-  return { view, picking, preview, selection, excludedOpen, plan: computed(currentPlan), reset, close, pick, confirm };
+  return {
+    view, picking, preview, selection, excludedOpen, selector, choose,
+    plan: computed(currentPlan), reset, close, pick, confirm,
+  };
 }

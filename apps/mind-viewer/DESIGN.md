@@ -246,21 +246,21 @@ Keep a three-step rhythm: `spacing.2` inside a group (a label and its input, a s
 |------|-----------|--------------|
 | lg | 860px and above | Default: a 224px rail beside the content column |
 | md | 859px and below | The content column's side padding narrows to `spacing.5` |
-| sm | 719px and below | The rail becomes one top row that scrolls sideways; the title uses the narrow heading |
+| sm | 719px and below | The rail becomes one top row with a sideways-scrolling Mind list and the compact harness trigger; the title uses the narrow heading |
 | xs | 479px and below | Definition rows and file rows stack; the sheet's inner padding narrows and the sheet is the one scrolling surface |
 
 ## Layout specification
 
-One window, two regions, one sheet. The window and the sheet take `rounded.md`.
+One window, two regions, and one modal surface at a time (the import sheet, the narrow harness dialog or an approval dialog). The window, the sheet and the dialogs take `rounded.md`.
 
-- **Rail (224px).** The brand, 「新建 Mind」, and the list of Minds. A Mind is a name on one line and a status line under it. Nothing else lives in the rail.
+- **Rail (224px).** The brand, 「新建 Mind」, the list of Minds, and the persistent harness entry. A Mind is a name on one line and a status line under it. Above `sm` the harness entry is a restrained footer panel separated by a hairline: the active harness with its trust tier (「纯推理」 or 「零工具结构化」), its model, harness/model switchers when more than one choice is offered, and `重新检测` (always present, even for one runtime or model). At `sm` the rail entry is a compact secondary button whose visible summary shows the active harness with its trust tier and model, wrapping within the rail edge, with accessibility label `分析工具与模型：<summary>`; it opens the harness dialog holding the same harness panel plus its own 「关闭」 button.
 - **Content column.** The header holds the Mind's name, one line naming the entity with 「定义」, the three segments 「记忆」, 「知识」 and 「认知」, and 「导入」. Below it sit the definition panel while it is open, the 「本次导入 / 全部」 switch from the second batch on, the run bar, and one scrolling column of items.
 - **Import sheet.** One dialog at most 680px wide, opened over the dimmed window: the rest of the window sits under the native dialog dimmer, or `ink-overlay` (28% ink) where the platform draws the dim in the app, and takes no input. Inside: two source buttons, the parsed document list with the first document open, the collapsible list of excluded items, and the tail with the optional 「本批备注」 field, the destination sentence naming host, provider and model, and the actions.
-- **Creation form.** One column at most 560px wide with the four fields: 名称, 标签, 简介 and 别名 / 关键词.
+- **Creation form.** One column at most 560px wide with the four fields: 名称, 标签, 简介 and 别名 / 关键词. On the no-Mind and unfinished-creation screens the same restrained harness panel sits above this column inside a 560px wrapper, separated by a hairline.
 
-One obvious action per state: 「创建 Mind」, 「完成创建」, 「导入」, 「同意并开始分析」, 「继续分析」, 「看判断」 or 「关闭」. 「关闭」, 「重新选择」 and 「取消」 are the only secondary actions.
+One obvious action per state: 「创建 Mind」, 「完成创建」, 「导入」, 「同意并开始分析」, 「继续分析」, 「看判断」 or 「关闭」. Alongside them, `重新检测`, the compact 「分析工具与模型」 trigger, 「关闭」, 「重新选择」 and 「取消」 are quiet secondary controls; choosing a harness or model is a preference, never a disclosure action.
 
-Only five of these take the primary button: 「创建 Mind」, 「完成创建」, 「导入」, 「同意并开始分析」 and 「继续分析」. 「看判断」 is the small secondary button and 「取消」 the secondary button. 「关闭」 and 「重新选择」 are quiet: the ghost small button in the run bar and the sheet body, and the secondary button when they stand in the sheet's action row. 「定义」 and an item row are quiet reading actions: accent text or no fill, never a green fill.
+Only five of these take the primary button: 「创建 Mind」, 「完成创建」, 「导入」, 「同意并开始分析」 and 「继续分析」. 「看判断」, 「取消」, `重新检测`, the narrow harness trigger and the harness dialog's 「关闭」 are secondary buttons (paper fill and a control border, never a green fill). 「关闭」 and 「重新选择」 are quiet: the ghost small button in the run bar and the sheet body, and the secondary button when they stand in the sheet's action row. 「定义」 and an item row are quiet reading actions: accent text or no fill, never a green fill.
 
 ## Components
 
@@ -284,15 +284,15 @@ Component tokens are in the frontmatter `components:` map. Controls take `rounde
 - **Disabled** keeps a button at reduced opacity and takes no pointer. No state of this product disables a start: while a run is in progress the sheet previews locally, offers no start and reads 「等当前分析完成后再开始。」, and 「导入」 stays available because reading continues.
 - **Focus** is a two-layer ring shown for keyboard focus only: a gap in the surface color, then an accent ring two pixels wide set two pixels outside the control. A pointer click shows no ring. The ring stays whole on a rail row, a list row and the sheet's edge row.
 - **Invalid** marks the field, shows 「请先填写名称。」 in secondary ink under it and moves focus to the field. The sentence is not red and no other color is introduced.
-- **Unknown destination.** Before the first send, an empty destination reads 「还不知道分析会发送到哪里：本机的 omp 没有给出可用的模型去向。没有发送任何内容。」 Later, a failed destination check says only that this request did not go out. Both offer 关闭 only.
+- **Unknown destination.** Before the first send, an empty destination reads 「还不知道分析会发送到哪里：本机 harness 没有给出可用的模型去向。没有发送任何内容。」 Later, a failed destination check says only that this request did not go out. Both offer 关闭 only.
 - **Uncertain delivery.** Name the document and say it is not counted or shown. Say 「已经发出」 only after a confirmed write without a usable answer. If the write is unknown, including after reopening, make no claim about delivery.
 
 ## Interaction
 
-- **Keyboard.** Tab and Shift+Tab follow reading order. A Mind row and an item row are each one stop and press with Space or Return. The three segments share one stop: arrow keys, Home and End move and select. Escape closes the sheet and nothing else; a passage closes by its row.
+- **Keyboard.** Tab and Shift+Tab follow reading order. A Mind row and an item row are each one stop and press with Space or Return. The three segments share one stop: arrow keys, Home and End move and select. Escape closes the import sheet or the narrow harness dialog and nothing else; a passage closes by its row.
 - **Focus return.** After a Mind is created, and whenever the sheet closes, focus lands on 「导入」. Opening or closing a passage keeps focus on its row.
 - **Motion.** The only motion is the chevron's 120ms turn (ease) when a passage opens. Under reduced motion there is none, and the sheet opens without animation. Nothing loops or calls for attention.
-- **Announcements.** The run bar's sentence is announced politely when it changes. The x/y count changes silently.
+- **Announcements.** The run bar's sentence is announced politely when it changes. The harness panel's discovering and unavailable sentences are polite-live (`accessibilityLiveRegion="polite"`), as is the approval notice; the x/y count changes silently.
 - **Active selection.** An open preview keeps its documents and note when a previous batch stops. Its confirmation covers only the visible selection. Continuing an interrupted run requires fresh consent for its original documents.
 - **Inline evidence.** An item expands in place under its row, on the sunken surface. Each passage is a card with its source path and the exact sentence from the Markdown, selectable as text.
 - **Judgment.** A judgment appears once, with a two-pixel accent edge running down its row and its expanded body, and its status line reads 「依据 N 处」 instead of 「等 N 处」. When it revises an earlier one, 「此前的判断 · <date>」 is a line under the evidence that opens the earlier judgment and its evidence. History is never overwritten.
@@ -315,7 +315,7 @@ The default rules apply, with one override. These are this application's own sta
 - No taglines, subtitles or copy that explains the interface. The consent sentence and the status sentences are content.
 - Override: reveal secondary actions by intent (the default) → secondary actions are always visible → the product hides nothing and has no hover-only control, at any width.
 - The contract fixes the heights of the buttons. A button's height is a size, not a spacing value, so it stands outside the base-multiple rule; every other element's height comes from its content and padding.
-- No icons besides the chevron and the two document markers. No decorative chrome, no second rail, no metrics, no model picker and no settings.
+- No icons besides the chevron and the two document markers. No decorative chrome, no second rail and no metrics. Harness/model selection lives only in the persistent harness panel (onboarding, the Rail footer and the narrow harness dialog) and in the import consent selector; there is no separate model-picker page or settings screen.
 - The rendered window is the acceptance standard, not the values in the code.
 
 ## Do's and Don'ts

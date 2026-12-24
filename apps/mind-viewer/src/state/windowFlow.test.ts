@@ -1,14 +1,155 @@
 import { expect, open, test, type App } from "nsh/test";
 import type { DocumentProgress, IngestRunSummary, ProductionStateView } from "mindcore";
-import { ANALYZED_SENTENCE, UNKNOWN_DESTINATION } from "./consent";
+import type {
+  ContractView,
+  DiscoveryView,
+  FrameView,
+  ModelCatalogView,
+  ProfileBindingView,
+  ReclaimProofView,
+  RuntimeView,
+  SessionProfileView,
+  TurnOutcomeView,
+  TurnRequestView,
+} from "agents-hub";
+import { ANALYZED_SENTENCE, DISCOVERING_SENTENCE, UNKNOWN_DESTINATION, choiceKey, selectorOf } from "./consent";
 import { createSession, readMinds } from "./minds";
-import { DESTINATION, scriptedHost } from "../analysis/scripted.fixture";
-import { windowFlow } from "./windowFlow";
-import { A, B } from "./station.fixture";
+import { DESTINATION, scriptedHost, shapeOf } from "../analysis/scripted.fixture";
+import type { StructuredShotTarget } from "../analysis/tiers";
+import type { HubLike, RawSession } from "../reasoning/hub";
+import { harnessViewOf, memoryPreferences } from "./harness";
+import { createWindowHost, windowFlow, type WindowDiscovery } from "./windowFlow";
+import { A, B, answer } from "./station.fixture";
 
 const NAME = "白湖科考站";
 const MEMORY = "华山松结实良好。";
 const KNOWLEDGE = "补给船 11 月 28 日到站。";
+
+const OMP_RUNTIME: RuntimeView = { handle: `rt_${"a".repeat(32)}`, entry: "omp" };
+const CODEX_RUNTIME: RuntimeView = { handle: `rt_${"b".repeat(32)}`, entry: "codex" };
+const WINDOW_EXACT: ModelCatalogView = {
+  providers: [{
+    id: "loopback",
+    models: [
+      { modelId: "synthetic-model", api: "openai-completions", baseUrl: DESTINATION.baseUrl },
+      { modelId: "other-model", api: "openai-completions", baseUrl: "https://second.invalid/v1" },
+    ],
+  }],
+  source: "fixture_catalog",
+  customizable: true,
+  readonlyReason: null,
+};
+const WINDOW_STRUCTURED: ModelCatalogView = {
+  providers: [{ id: "openai", models: [{ modelId: "gpt-5-codex" }, { modelId: "gpt-5-mini" }] }],
+  source: "codex_model_list",
+  customizable: false,
+  readonlyReason: "runtime_managed_destination",
+};
+
+function windowBinding(profile: SessionProfileView): ProfileBindingView {
+  return {
+    binding: `${profile}:binding`,
+    profile,
+    status: "ready",
+    reason: "none",
+    driver: "fake_driver",
+    capabilities: { streaming: true, cancel: true, permissionPolicy: true, mcpInjection: false, resume: false },
+    supportsModelSelection: true,
+    supportsModelProvider: true,
+    support: {
+      streaming: "supported",
+      cancel: "supported",
+      permissionPolicy: "supported",
+      mcpInjection: "not_implemented",
+      resume: "not_implemented",
+    },
+    pureReasoningSupport: { zeroToolSeal: "supported", destinationAttestation: "supported" },
+    structuredShotSupport: { outputSchema: "supported" },
+    hostAuth: "ready",
+  };
+}
+
+function windowDiscovery(
+  entries: { runtime: RuntimeView; profiles: SessionProfileView[] }[],
+): DiscoveryView {
+  return {
+    runtimes: entries.map((entry) => entry.runtime),
+    notInstalled: [],
+    probeFailed: [],
+    untrusted: [],
+    adaptations: entries.map((entry) => ({
+      entry: entry.runtime.entry,
+      status: "ready",
+      reason: "none",
+      supportedProfiles: entry.profiles,
+      profileBindings: [],
+      catalogAvailable: true,
+      catalogSource: "fixture_catalog",
+    })),
+    spellings: entries.map((entry) => ({ spelling: entry.runtime.entry, entry: entry.runtime.entry })),
+  };
+}
+
+class WindowFakeRaw implements RawSession {
+  requests: TurnRequestView[] = [];
+  closes = 0;
+  cancels = 0;
+
+  async turn(
+    request: TurnRequestView,
+    onFrame?: ((frame: FrameView) => void) | null,
+  ): Promise<TurnOutcomeView> {
+    this.requests.push(request);
+    onFrame?.({ kind: "text", seq: 1, delta: '{"ok":true}' });
+    return { stop: { reason: "end_turn" } };
+  }
+
+  async cancel(): Promise<void> {
+    this.cancels += 1;
+  }
+
+  async close(): Promise<ReclaimProofView> {
+    this.closes += 1;
+    return {
+      reason: "shutdown", leaderExit: "gone", treeExit: "gone", survivors: 0,
+      abort: "not_requested", cleanup: "done", escalatedToKill: false, class: "reclaimed",
+    };
+  }
+}
+
+class WindowFakeHub implements HubLike {
+  closed = 0;
+  contracts: { runtime: RuntimeView; contract: ContractView }[] = [];
+
+  constructor(
+    private readonly catalogs: Record<string, ModelCatalogView>,
+    private readonly raw: RawSession,
+    private readonly view: DiscoveryView,
+  ) {}
+
+  async discover(): Promise<DiscoveryView> {
+    return this.view;
+  }
+
+  inspectProfile(_runtime: RuntimeView, profile: SessionProfileView): ProfileBindingView {
+    return windowBinding(profile);
+  }
+
+  async listModels(runtime: RuntimeView): Promise<ModelCatalogView> {
+    const catalog = this.catalogs[runtime.entry];
+    if (catalog === undefined) throw new Error("missing fixture catalog");
+    return catalog;
+  }
+
+  async openSession(runtime: RuntimeView, contract: ContractView): Promise<RawSession> {
+    this.contracts.push({ runtime, contract });
+    return this.raw;
+  }
+
+  async close(): Promise<void> {
+    this.closed += 1;
+  }
+}
 
 function database() {
   return `.nsh/mind-viewer-test-${Date.now()}-${crypto.randomUUID()}`;
@@ -31,6 +172,7 @@ async function select(app: App, source = "folder") {
   await app.waitFor(`id:pick-${source}`);
   await app.press(`id:pick-${source}`);
   await app.waitFor("id:consent-sentence");
+  await app.waitUntil(() => !app.texts().includes(DISCOVERING_SENTENCE));
 }
 
 function disclosure(app: App, count: number, note: "fresh" | "resume" | null, host = "first.invalid") {
@@ -511,9 +653,11 @@ test("a pending role shares its owner, blocks another start and cannot overwrite
   flow.select({ ...station, definition: station.definition });
   flow.openImport();
   const preview = await flow.pickSource("folder");
-  const destination = flow.destination();
-  if (!preview || !destination) throw new Error("No station batch");
-  const batch = { documents: preview.documents, destination, note: "十月" };
+  await flow.settled();
+  const offer = flow.destination();
+  const choice = offer?.choices[0];
+  if (!preview || !choice) throw new Error("No station batch");
+  const batch = { documents: preview.documents, note: "十月", choice };
   const driving = flow.confirm(batch);
   await started.promise;
   try {
@@ -535,6 +679,144 @@ test("a pending role shares its owner, blocks another start and cannot overwrite
   expect(updates).toEqual([station.id]);
   expect(flow.page()?.id).toBe(group.id);
   expect(flow.page()?.bar).toBeNull();
+}, 30_000);
+
+test("a multi-target discovery defaults to Tier 1 and launches a chosen Tier 2 harness by exact target", async () => {
+  const session = createSession(database());
+  const [station] = await session(async (client) => {
+    const info = await client.createMind({ displayName: NAME });
+    await client.saveProfile(info.id, { name: NAME, tags: [], aliases: [], description: null });
+    return readMinds(client);
+  });
+  if (!station.definition) throw new Error("Expected a definition");
+  const structuredTarget: StructuredShotTarget = {
+    tier: "structured_shot",
+    harness: "claude",
+    model: { provider: "anthropic", modelId: "sonnet" },
+    permissionMode: "denyAll",
+  };
+  const pureTarget = {
+    tier: "pure_reasoning" as const,
+    harness: "omp",
+    host: "first.invalid",
+    provider: "loopback",
+    id: "synthetic-model",
+    api: "openai-completions",
+  };
+  let targetCalls = 0;
+  const flow = windowFlow(session, {
+    async discover() {
+      return {
+        choices: [
+          { entry: "omp", tier: "pure_reasoning" as const, target: pureTarget, destination: DESTINATION },
+          { entry: "claude", tier: "structured_shot" as const, target: structuredTarget },
+        ],
+      };
+    },
+    async pick(_source, identify) {
+      const [identity] = await identify({ documents: [A] });
+      return {
+        truncated: false, excluded: [],
+        documents: [{
+          ...identity, path: A.path, text: A.bytes,
+          bytes: new TextEncoder().encode(A.bytes).length, eligible: true, aliases: [],
+        }],
+      };
+    },
+    async start() {
+      throw new Error("Tier 2 must use its exact target entry");
+    },
+    async startTarget(target) {
+      targetCalls += 1;
+      expect(target).toEqual(structuredTarget);
+      const worker = scriptedHost({
+        prepared: () => DESTINATION,
+        answer(frame) {
+          const shape = shapeOf(frame);
+          const payload = JSON.parse(frame.payload);
+          const role = shape === "access" ? "access" : shape === "claims" ? "extractor" :
+            shape === "judgments" ? "synthesis" : "reviewer";
+          const reply = answer({
+            role, payload: frame.payload, documentId: payload.claims ? "document" : null,
+          }, true);
+          return JSON.stringify(reply.value);
+        },
+      });
+      return {
+        harness: "claude",
+        structured: structuredTarget,
+        prepare: () => worker.prepare(),
+        prompt: (frame, id, onWritten) => worker.prompt(frame, id, onWritten),
+        close: () => worker.close(),
+      };
+    },
+  }, () => {});
+  flow.select({ ...station, definition: station.definition });
+  flow.openImport();
+  const preview = await flow.pickSource("folder");
+  await flow.settled();
+  const offer = flow.destination();
+  if (!preview || !offer) throw new Error("Missing multi-target offer");
+  expect(selectorOf(offer.choices).selectedHarness).toBe("omp");
+  expect(selectorOf(offer.choices).visible).toBe(true);
+  const claude = offer.choices.find((choice) => choice.entry === "claude");
+  if (!claude) throw new Error("Missing Tier 2 choice");
+  await flow.confirm({ documents: preview.documents, note: null, choice: claude });
+  expect(targetCalls).toBe(1);
+  expect(flow.page()?.bar?.kind).toBe("completed");
+  expect(flow.page()?.bar?.title).toContain("分析完成");
+}, 30_000);
+
+test("discovery refusal codes stay fixed and never carry host paths into sheet state", async () => {
+  const session = createSession(database());
+  const [station] = await session(async (client) => {
+    const info = await client.createMind({ displayName: NAME });
+    await client.saveProfile(info.id, { name: NAME, tags: [], aliases: [], description: null });
+    return readMinds(client);
+  });
+  if (!station.definition) throw new Error("Expected a definition");
+  let reported = "HOST_AUTH_UNAVAILABLE";
+  const flow = windowFlow(session, {
+    async discover() {
+      return { choices: [], failure: reported };
+    },
+    async pick(_source, identify) {
+      const [identity] = await identify({ documents: [A] });
+      return {
+        truncated: false, excluded: [],
+        documents: [{
+          ...identity, path: A.path, text: A.bytes,
+          bytes: new TextEncoder().encode(A.bytes).length, eligible: true, aliases: [],
+        }],
+      };
+    },
+    async start() {
+      throw new Error("A refused discovery must never start a host");
+    },
+  }, () => {});
+  flow.select({ ...station, definition: station.definition });
+  for (const [raw, expected] of [
+    ["HOST_AUTH_UNAVAILABLE", "HOST_AUTH_UNAVAILABLE"],
+    ["UNTRUSTED_FILE", "UNTRUSTED_FILE"],
+    ["DESTINATION_CHANGED", "DESTINATION_CHANGED"],
+    ["UPSTREAM_CHANGED", "UPSTREAM_CHANGED"],
+    ["HOST_AUTH_UNAVAILABLE /private/host?token=secret", "REFUSED"],
+  ] as const) {
+    reported = raw;
+    flow.openImport();
+    const preview = await flow.pickSource("folder");
+    await flow.settled();
+    const offer = flow.destination();
+    if (!preview || !offer) throw new Error("Missing refused offer");
+    expect(offer.failure).toBe(expected);
+    expect(JSON.stringify(offer)).not.toContain("/private");
+    expect(JSON.stringify(offer)).not.toContain("token=");
+    expect(flow.confirm({ documents: preview.documents, note: null, choice: {
+      entry: "omp", tier: "pure_reasoning",
+      target: { tier: "pure_reasoning", harness: "omp", host: "first.invalid", provider: "loopback",
+        id: "synthetic-model", api: "openai-completions" },
+    } })).toBe(undefined);
+  }
 }, 30_000);
 
 test("a path change on rediscovery asks once for the latest destination and narrow keyboard approval can decline", async () => {
@@ -644,3 +926,495 @@ test("unknown destinations before and after approval remain close-only", async (
     }
   }
 }, 30_000);
+
+test("a single-destination consent approves a run whose started host reports its harness", async () => {
+  const session = createSession(database());
+  const [station] = await session(async (client) => {
+    const info = await client.createMind({ displayName: NAME });
+    await client.saveProfile(info.id, { name: NAME, tags: [], aliases: [], description: null });
+    return readMinds(client);
+  });
+  if (!station.definition) throw new Error("Expected a definition");
+  const worker = scriptedHost({
+    prepared: () => DESTINATION,
+    answer(frame) {
+      const shape = shapeOf(frame);
+      const payload = JSON.parse(frame.payload);
+      const role = shape === "access" ? "access" : shape === "claims" ? "extractor" :
+        shape === "judgments" ? "synthesis" : "reviewer";
+      const reply = answer({ role, payload: frame.payload, documentId: payload.claims ? "document" : null }, true);
+      return JSON.stringify(reply.value);
+    },
+  });
+  const flow = windowFlow(session, {
+    async discover() { return DESTINATION; },
+    async pick(_source, identify) {
+      const [identity] = await identify({ documents: [A] });
+      return {
+        truncated: false, excluded: [],
+        documents: [{
+          ...identity, path: A.path, text: A.bytes,
+          bytes: new TextEncoder().encode(A.bytes).length, eligible: true, aliases: [],
+        }],
+      };
+    },
+    async start() {
+      return {
+        harness: "omp",
+        prepare: () => worker.prepare(),
+        prompt: (frame, id, onWritten) => worker.prompt(frame, id, onWritten),
+        close: () => worker.close(),
+      };
+    },
+  }, () => {});
+  flow.select({ ...station, definition: station.definition });
+  flow.openImport();
+  const preview = await flow.pickSource("folder");
+  await flow.settled();
+  const offer = flow.destination();
+  const choice = offer?.choices[0];
+  if (!preview || !choice) throw new Error("No station batch");
+  await flow.confirm({ documents: preview.documents, note: null, choice });
+  expect(flow.notice()).toBeNull();
+  expect(worker.frames.length).toBeGreaterThan(0);
+  expect(flow.page()?.bar?.kind).toBe("completed");
+  expect(flow.page()?.bar?.title).toContain("分析完成");
+}, 30_000);
+
+test("the production window host discovers every harness and tier, shows the selector and opens both tiers", async () => {
+  const view = windowDiscovery([
+    { runtime: OMP_RUNTIME, profiles: ["pure_reasoning"] },
+    { runtime: CODEX_RUNTIME, profiles: ["structured_shot"] },
+  ]);
+  const hubs: WindowFakeHub[] = [];
+  const raw = new WindowFakeRaw();
+  const host = createWindowHost({
+    cwd: "",
+    pick: async () => null,
+    connect: async () => {
+      const hub = new WindowFakeHub({ omp: WINDOW_EXACT, codex: WINDOW_STRUCTURED }, raw, view);
+      hubs.push(hub);
+      return hub;
+    },
+  });
+  const discovery = await host.discover();
+  if (!discovery || !("choices" in discovery)) throw new Error("Expected a multi-choice discovery");
+  const choices = discovery.choices;
+  expect(choices.map((choice) => [choice.entry, choice.tier])).toEqual([
+    ["omp", "pure_reasoning"],
+    ["omp", "pure_reasoning"],
+    ["codex", "structured_shot"],
+    ["codex", "structured_shot"],
+    ["codex", "structured_shot"],
+  ]);
+  expect(choices[0].destination).toEqual(DESTINATION);
+  expect(choices[1].destination).toEqual({
+    ...DESTINATION,
+    modelId: "other-model",
+    baseUrl: "https://second.invalid/v1",
+  });
+  expect(choices.slice(2).every((choice) => choice.destination === undefined)).toBe(true);
+  expect(hubs[0].closed).toBe(1);
+  const selector = selectorOf(choices);
+  expect(selector.visible).toBe(true);
+  expect(selector.harnesses.map((harness) => harness.entry)).toEqual(["omp", "codex"]);
+  const codex = choices.find((choice) => choice.entry === "codex");
+  if (!codex || !codex.target || codex.target.tier !== "structured_shot") throw new Error("Missing codex choice");
+  expect(codex.target.model).toBeNull();
+  const codexSelector = selectorOf(choices, choiceKey(codex));
+  expect(codexSelector.models[0].label).toBe("默认模型");
+  expect(codexSelector.models.length).toBeGreaterThan(1);
+
+  const structuredHost = await host.startTarget!(codex.target, "run_codex");
+  expect(hubs[1].closed).toBe(0);
+  expect(hubs[1].contracts[0].contract).toEqual({
+    profile: "structured_shot",
+    permissionMode: "denyAll",
+    timeoutMs: 600_000,
+  });
+  expect(structuredHost.harness).toBe("codex");
+  expect(structuredHost.structured?.harness).toBe("codex");
+  await structuredHost.prompt({ systemPrompt: "fixed", outputSchema: { type: "object" }, payload: "{}" });
+  expect(raw.requests[0]).toEqual({
+    profile: "structured_shot",
+    prompt: "fixed\n\n{}",
+    outputSchema: { type: "object" },
+  });
+  await structuredHost.cancel?.();
+  expect(raw.cancels).toBe(1);
+  await structuredHost.close();
+  expect(hubs[1].closed).toBe(1);
+  expect(raw.closes).toBe(1);
+
+  const pure = choices[0];
+  const pureHost = await host.startTarget!(pure.target, "run_omp");
+  expect(hubs[2].contracts[0].contract.profile).toBe("pure_reasoning");
+  expect(hubs[2].contracts[0].contract.permissionMode).toBe("denyAll");
+  expect(pureHost.harness).toBe("omp");
+  expect(pureHost.structured).toBeUndefined();
+  await pureHost.prompt({ systemPrompt: "fixed", outputSchema: { type: "object" }, payload: '{"leg":"access"}' });
+  expect(raw.requests[1]).toEqual({
+    profile: "pure_reasoning",
+    consent: DESTINATION,
+    prompt: '{"leg":"access"}',
+    outputSchema: { type: "object" },
+    instructions: "fixed",
+  });
+  await pureHost.close();
+  expect(hubs[2].closed).toBe(1);
+  expect(raw.closes).toBe(2);
+}, 30_000);
+
+test("consent hides pickers until 更改分析工具, then keyboard-orders them unclipped at 360x680", async () => {
+  const app = await launch(database(), "production-host");
+  try {
+    await create(app, NAME);
+    await app.setViewport(360, 680);
+    await select(app);
+    // Normal flow is note → honest sentence → 更改分析工具 → confirm, with pickers collapsed.
+    expect(app.shows("id:consent-selector")).toBe(false);
+    expect(app.shows("id:harness-select")).toBe(false);
+    expect(app.shows("id:model-select")).toBe(false);
+    expect(app.shows("id:consent-change-harness")).toBe(true);
+    expect(app.shows("id:harness-dialog")).toBe(false);
+    const tier1 = app.texts().filter((text) => text.includes("同意后，这"));
+    expect(tier1.length).toBe(1);
+    expect(tier1[0]).toContain("first.invalid 上的 loopback / synthetic-model / openai-completions");
+    expect(tier1[0]).toContain("纯推理，8 步密封，omp");
+    expect(tier1[0]).not.toContain("默认模型");
+    expect(app.texts()).toContain("omp · 纯推理");
+    expect(app.texts()).toContain("loopback / synthetic-model");
+
+    const note = app.layout("id:batch-note");
+    const link = app.layout("id:consent-change-harness");
+    const sentence = app.layout("id:consent-sentence");
+    const confirm = app.layout("id:consent-confirm");
+    if (!note || !link || !sentence || !confirm) throw new Error("missing consent layout");
+    for (const box of [note, link, sentence, confirm]) {
+      expect(box.clipped).toBe(false);
+      expect(box.x >= 0 && box.x + box.width <= 360).toBe(true);
+    }
+    expect(sentence.y).toBeGreaterThanOrEqual(note.y + note.height);
+    expect(link.y).toBeGreaterThanOrEqual(sentence.y + sentence.height);
+    expect(confirm.y).toBeGreaterThanOrEqual(link.y + link.height);
+
+    // From the note, one Tab reaches 更改分析工具 and Enter expands inline pickers without a Dialog.
+    await app.type("id:batch-note", "十月");
+    await app.keyboard.press("tab");
+    await app.keyboard.press("enter");
+    await app.waitFor("id:consent-selector");
+    expect(app.accessibility("id:consent-change-harness")?.expanded).toBe(true);
+    expect(app.shows("id:harness-select")).toBe(true);
+    expect(app.shows("id:model-select")).toBe(true);
+    expect(app.shows("id:harness-dialog")).toBe(false);
+    expect(app.shows("id:import-sheet")).toBe(true);
+    for (const id of ["consent-change-harness", "harness-select", "model-select"]) {
+      const box = app.layout(`id:${id}`);
+      expect(box?.clipped).toBe(false);
+      expect(box !== null && box.x >= 0 && box.x + box.width <= 360).toBe(true);
+    }
+
+    // Tab order with expanded pickers: harness-select, model-select, sheet-close, consent-confirm.
+    await app.keyboard.press("tab");
+    await app.keyboard.press("enter");
+    expect(app.texts()).toContain("claude · 零工具结构化");
+    await app.keyboard.press("escape");
+    await app.keyboard.press("tab");
+    await app.keyboard.press("enter");
+    expect(app.texts()).toContain("loopback / other-model");
+    await app.keyboard.press("escape");
+    await app.keyboard.press("tab");
+    await app.keyboard.press("tab");
+    await app.keyboard.press("enter");
+    await app.waitFor("id:run-close");
+    await app.waitFor("text:分析完成：1 份文档，新增 2 条。");
+    expect((await readStation(app)).sent.length).toBeGreaterThan(0);
+  } finally {
+    app.dispose();
+  }
+}, 60_000);
+
+test("the production host launches a selected Tier 2 harness with its honest consent", async () => {
+  const app = await launch(database(), "production-host");
+  try {
+    await create(app, NAME);
+    await select(app);
+    expect(app.shows("id:harness-select")).toBe(false);
+    await app.press("id:consent-change-harness");
+    await app.waitFor("id:harness-select");
+    await app.press("id:harness-select");
+    await app.press("text:claude · 零工具结构化");
+    const tier2 = app.texts().filter((text) => text.includes("同意后，这"));
+    expect(tier2.length).toBe(1);
+    expect(tier2[0]).toContain("将通过 claude 以零工具权限模式（denyAll）和模型 claude 的默认模型 读取");
+    expect(tier2[0]).toContain("由 claude 自身配置管理的上游端点");
+    expect(tier2[0]).not.toContain("第一台");
+    expect(tier2[0]).not.toContain("first.invalid");
+    expect(tier2[0]).not.toContain("8 步密封");
+    expect(tier2[0]).not.toContain("omp");
+    // A read-only claude catalog still exposes its models because selection is supported.
+    expect(app.shows("id:model-select")).toBe(true);
+    await app.press("id:consent-confirm");
+    await app.waitFor("id:run-close");
+    await app.waitFor("text:分析完成：1 份文档，新增 2 条。");
+    expect((await readStation(app)).sent.length).toBeGreaterThan(0);
+  } finally {
+    app.dispose();
+  }
+}, 60_000);
+
+test("startup discovery persists the highest-trust default, falls back from stale keys and keeps selection a preference", async () => {
+  const pureChoice = {
+    entry: "omp",
+    tier: "pure_reasoning" as const,
+    target: {
+      tier: "pure_reasoning" as const,
+      harness: "omp",
+      host: "first.invalid",
+      provider: "loopback",
+      id: "synthetic-model",
+      api: "openai-completions",
+    },
+    destination: DESTINATION,
+  };
+  const defaultShot = {
+    entry: "codex",
+    tier: "structured_shot" as const,
+    target: { tier: "structured_shot" as const, harness: "codex", model: null, permissionMode: "denyAll" as const },
+  };
+  const lunaShot = {
+    entry: "codex",
+    tier: "structured_shot" as const,
+    target: {
+      tier: "structured_shot" as const,
+      harness: "codex",
+      model: { provider: "openai", modelId: "gpt-6-luna" },
+      permissionMode: "denyAll" as const,
+    },
+  };
+  const lunaKey = choiceKey(lunaShot);
+  const pureKey = choiceKey(pureChoice);
+  const staleKey = JSON.stringify(["structured_shot", "gone", "gone", null, null, "denyAll"]);
+  const store = memoryPreferences(staleKey);
+  let offer: { choices: unknown[] } = { choices: [defaultShot, lunaShot, pureChoice] };
+  let starts = 0;
+  const session = createSession(database());
+  const flow = windowFlow(session, {
+    async discover() { return offer as never; },
+    async pick() { return null; },
+    async startTarget() {
+      starts += 1;
+      throw new Error("a selection must never start a run");
+    },
+  }, () => {}, { preference: store });
+
+  await flow.startHarnessDiscovery();
+  expect(flow.discovering()).toBe(false);
+  expect(flow.selectedKey()).toBe(pureKey);
+  expect(store.value).toBe(pureKey);
+
+  expect(flow.choose(lunaKey)).toBe(true);
+  expect(flow.selectedKey()).toBe(lunaKey);
+  expect(store.value).toBe(lunaKey);
+  expect(flow.choose("not-a-target")).toBe(false);
+  expect(flow.selectedKey()).toBe(lunaKey);
+  expect(starts).toBe(0);
+
+  // A refresh that no longer offers the persisted key falls back to the highest-trust default.
+  offer = { choices: [defaultShot, { ...lunaShot, target: { ...lunaShot.target, model: { provider: "openai", modelId: "retired" } } }] };
+  await flow.refreshHarnessDiscovery();
+  expect(flow.selectedKey()).toBe(choiceKey(defaultShot));
+  expect(store.value).toBe(choiceKey(defaultShot));
+  expect(starts).toBe(0);
+}, 30_000);
+
+test("pickSource returns the local preview immediately while harness discovery settles asynchronously", async () => {
+  const session = createSession(database());
+  const [station] = await session(async (client) => {
+    const info = await client.createMind({ displayName: NAME });
+    await client.saveProfile(info.id, { name: NAME, tags: [], aliases: [], description: null });
+    return readMinds(client);
+  });
+  if (!station.definition) throw new Error("Expected a definition");
+  const pureChoice = {
+    entry: "omp",
+    tier: "pure_reasoning" as const,
+    target: {
+      tier: "pure_reasoning" as const,
+      harness: "omp",
+      host: "first.invalid",
+      provider: "loopback",
+      id: "synthetic-model",
+      api: "openai-completions",
+    },
+    destination: DESTINATION,
+  };
+  let gate = Promise.withResolvers<WindowDiscovery>();
+  let calls = 0;
+  const flow = windowFlow(session, {
+    discover() {
+      calls += 1;
+      return gate.promise;
+    },
+    async pick(_source, identify) {
+      const [identity] = await identify({ documents: [A] });
+      return {
+        truncated: false, excluded: [],
+        documents: [{
+          ...identity, path: A.path, text: A.bytes,
+          bytes: new TextEncoder().encode(A.bytes).length, eligible: true, aliases: [],
+        }],
+      };
+    },
+    async startTarget() { throw new Error("no run in this test"); },
+  }, () => {});
+  flow.select({ ...station, definition: station.definition });
+  flow.openImport();
+
+  const preview = await flow.pickSource("folder");
+  expect(preview?.documents.length).toBe(1);
+  expect(calls).toBe(1);
+  expect(flow.discovering()).toBe(true);
+  expect(flow.destination()).toBe(null);
+  gate.resolve({ choices: [pureChoice] });
+  await flow.settled();
+  expect(flow.discovering()).toBe(false);
+  expect(flow.destination()?.choices.length).toBe(1);
+
+  gate = Promise.withResolvers<WindowDiscovery>();
+  const second = await flow.pickSource("zip");
+  expect(second?.documents.length).toBe(1);
+  expect(calls).toBe(2);
+  expect(flow.discovering()).toBe(true);
+  expect(flow.destination()).toBe(null);
+  gate.resolve({ choices: [], failure: "HOST_AUTH_UNAVAILABLE" });
+  await flow.settled();
+  expect(flow.discovering()).toBe(false);
+  expect(flow.destination()).toEqual({ choices: [], failure: "HOST_AUTH_UNAVAILABLE" });
+}, 30_000);
+
+test("empty and analyzed previews keep the last offered harness destination and selection on the rail", async () => {
+  const pureChoice = {
+    entry: "omp",
+    tier: "pure_reasoning" as const,
+    target: {
+      tier: "pure_reasoning" as const,
+      harness: "omp",
+      host: "first.invalid",
+      provider: "loopback",
+      id: "synthetic-model",
+      api: "openai-completions",
+    },
+    destination: DESTINATION,
+  };
+  const lunaChoice = {
+    entry: "codex",
+    tier: "structured_shot" as const,
+    target: {
+      tier: "structured_shot" as const,
+      harness: "codex",
+      model: { provider: "openai", modelId: "gpt-6-luna" },
+      permissionMode: "denyAll" as const,
+    },
+  };
+  const lunaKey = choiceKey(lunaChoice);
+  const session = createSession(database());
+  const [station] = await session(async (client) => {
+    const info = await client.createMind({ displayName: NAME });
+    await client.saveProfile(info.id, { name: NAME, tags: [], aliases: [], description: null });
+    return readMinds(client);
+  });
+  if (!station.definition) throw new Error("Expected a definition");
+  let mode: "empty" | "analyzed" = "empty";
+  let discoverCalls = 0;
+  const flow = windowFlow(session, {
+    async discover() {
+      discoverCalls += 1;
+      return { choices: [pureChoice, lunaChoice] };
+    },
+    async pick(_source, identify) {
+      if (mode === "empty") return { truncated: false, excluded: [], documents: [] };
+      const [identity] = await identify({ documents: [A] });
+      return {
+        truncated: false, excluded: [],
+        documents: [{
+          ...identity, path: A.path, text: A.bytes,
+          bytes: new TextEncoder().encode(A.bytes).length,
+          present: true, analyzed: true, eligible: false, aliases: [],
+        }],
+      };
+    },
+    async startTarget() { throw new Error("a pick must not start a worker"); },
+  }, () => {});
+  await flow.startHarnessDiscovery();
+  expect(flow.choose(lunaKey)).toBe(true);
+  const before = flow.destination();
+  expect(before).not.toBeNull();
+  expect(discoverCalls).toBe(1);
+
+  flow.select({ ...station, definition: station.definition });
+  flow.openImport();
+  for (const nextMode of ["empty", "analyzed"] as const) {
+    mode = nextMode;
+    const preview = await flow.pickSource("folder");
+    expect(preview).not.toBeNull();
+    expect(preview?.documents.every((doc) => !doc.eligible) ?? false).toBe(true);
+    expect(flow.destination()).toBe(before);
+    expect(flow.discovering()).toBe(false);
+    expect(flow.selectedKey()).toBe(lunaKey);
+    expect(discoverCalls).toBe(1);
+    const rail = harnessViewOf(flow.discovering(), flow.destination(), flow.selectedKey());
+    expect(rail.status).toBe("ready");
+    expect(rail.activeHarness).toBe("codex · 零工具结构化");
+    expect(rail.activeModel).toBe("openai / gpt-6-luna");
+    expect(rail.selector.selectedKey).toBe(lunaKey);
+  }
+}, 30_000);
+
+test("continuation approval prefers the shared selectedKey over the highest-trust default", async () => {
+  const root = database();
+  const interrupted = await startInterrupted(root, "interrupt");
+  const before = await readStation(interrupted);
+  interrupted.dispose();
+  const lunaKey = choiceKey({
+    entry: "codex",
+    tier: "structured_shot",
+    target: {
+      tier: "structured_shot",
+      harness: "codex",
+      model: { provider: "openai", modelId: "gpt-6-luna" },
+      permissionMode: "denyAll",
+    },
+  });
+  const app = await open("./test-app.tsx", {
+    platform: "macos",
+    width: 860,
+    height: 760,
+    storage: { authorityRoot: root, scenario: "harness-multi", selectedKey: lunaKey },
+  });
+  try {
+    await app.waitFor("id:run-continue");
+    await app.waitFor("id:rail-harness-trigger");
+    expect(app.accessibility("id:rail-harness-trigger")?.label).toContain("openai / gpt-6-luna");
+    await app.waitUntil(() => app.storage().selectedKey === lunaKey);
+    expect(app.texts()).toContain("codex · 零工具结构化");
+    expect(app.texts()).toContain("openai / gpt-6-luna");
+
+    await app.press("id:run-continue");
+    await app.waitFor("id:resume-confirm");
+    const sentences = app.texts().filter((text) => text.includes("同意后，这"));
+    expect(sentences.length).toBe(1);
+    expect(sentences[0]).toContain("将通过 codex 以零工具权限模式（denyAll）和模型 openai / gpt-6-luna 读取");
+    expect(sentences[0]).toContain("本批原有备注（如有）");
+    expect(sentences[0]).not.toContain("first.invalid");
+
+    // Opening continuation approval with a preference still sends nothing by itself.
+    const during = await readStation(app);
+    expect(during.runs.length).toBe(before.runs.length);
+    expect(during.sent).toEqual([]);
+    await app.press("id:notice-close");
+    await app.waitFor("id:analysis-notice", { state: "gone" });
+  } finally {
+    app.dispose();
+  }
+}, 60_000);

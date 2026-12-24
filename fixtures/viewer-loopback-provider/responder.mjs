@@ -446,7 +446,7 @@ function documentsAnswer(corpus, frame, view, uncertain) {
     if (!(corpus.itemsByView.get(view.id) ?? []).some((item) => item.text === claim.text)) {
       return refused(`claim ${index} is not an annotated item of ${view.id}`);
     }
-    decisions.push({ index, action: "accept", reason: "supported" });
+    decisions.push({ index, action: "accept", reason: "supported", kind: null, content: null });
   }
   return answered({ decisions });
 }
@@ -595,7 +595,7 @@ function judgmentsAnswer(corpus, frame, view) {
     ) {
       return refused(`judgment ${index} differs from its annotated identity`);
     }
-    decisions.push({ index, action: "accept", reason: "supported" });
+    decisions.push({ index, action: "accept", reason: "supported", content: null });
   }
   return answered({ decisions });
 }

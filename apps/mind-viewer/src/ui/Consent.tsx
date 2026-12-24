@@ -1,15 +1,17 @@
-// The import sheet's tail: the optional batch note, the destination this host observed, and the
-// one action the state allows. It sends nothing itself; only a ready plan hands the shell the
-// batch, and an unknown destination or a running analysis leaves 关闭 as the only action.
-import { Text, View } from "nsh";
+// The import sheet's tail: the optional batch note, the honest destination sentence and the
+// one action the state allows. Switchers stay collapsed behind 更改分析工具 until asked for.
+// It sends nothing itself; only a ready plan hands the shell the batch.
+import { signal, Text, View } from "nsh";
 import { Input } from "nsh/base";
 import {
   ANALYZED_LABEL,
   NOTE_LABEL,
   NOTE_LIMIT,
   type ConsentPlan,
+  type SelectorView,
 } from "../state/consent";
-import { focusRing, tokens, useStackedLayout } from "./Window";
+import { ChoicePicker } from "./ChoicePicker";
+import { focusRing, hoverWash, tokens, useStackedLayout } from "./Window";
 
 const noteLabel = {
   fontFamily: tokens.sans,
@@ -45,12 +47,15 @@ const sentenceStyle = {
 /** The row of actions a state offers: 关闭 always, and 同意并开始分析 only for a ready batch. */
 export function Consent(props: {
   plan: ConsentPlan;
+  selector: SelectorView;
   note: string;
   onNote: (value: string) => void;
+  onChoose: (key: string) => void;
   onClose: () => void;
   onConfirm: () => void;
 }) {
   const stacked = useStackedLayout();
+  const pickerOpen = signal(false);
   return (
     <View style={{ gap: 12, marginTop: 4 }}>
       <If when={props.plan.kind === "ready" || props.plan.kind === "running" || props.plan.kind === "refreshing"}>
@@ -85,6 +90,67 @@ export function Consent(props: {
       <Text testID="consent-sentence" style={sentenceStyle}>
         {props.plan.sentence}
       </Text>
+      <If when={props.selector.visible}>
+        <View
+          testID="consent-change-harness"
+          role="button"
+          accessibilityLabel="更改分析工具"
+          accessibilityState={{ expanded: pickerOpen() }}
+          onPress={() => pickerOpen.set(!pickerOpen())}
+          hoverStyle={hoverWash}
+          focusVisibleStyle={focusRing}
+          style={{
+            alignSelf: "flex-start", minHeight: 28, paddingHorizontal: 4, borderRadius: 6,
+            justifyContent: "center",
+          }}
+        >
+          <Text style={{
+            fontFamily: tokens.sans, fontSize: 12.5, lineHeight: 18.75, color: tokens.inkSecondary,
+          }}>
+            更改分析工具
+          </Text>
+        </View>
+      </If>
+      <If when={pickerOpen()}>
+        <View
+          testID="consent-selector"
+          style={{
+            flexDirection: stacked() ? "column" : "row",
+            alignItems: stacked() ? "stretch" : "flex-start",
+            gap: 10,
+          }}
+        >
+          <If when={props.selector.harnesses.length > 1}>
+            <ChoicePicker
+              testID="harness-select"
+              label="分析工具"
+              stacked={stacked()}
+              value={props.selector.selectedHarness}
+              items={props.selector.harnesses.map((harness) => ({
+                value: harness.entry,
+                title: harness.label,
+              }))}
+              onChange={(value) => {
+                const next = props.selector.harnesses.find((harness) => harness.entry === value);
+                if (next) props.onChoose(next.defaultKey);
+              }}
+            />
+          </If>
+          <If when={props.selector.models.length > 1}>
+            <ChoicePicker
+              testID="model-select"
+              label="模型"
+              stacked={stacked()}
+              value={props.selector.selectedModel}
+              items={props.selector.models.map((model) => ({
+                value: model.key,
+                title: model.label,
+              }))}
+              onChange={props.onChoose}
+            />
+          </If>
+        </View>
+      </If>
       <View
         style={{
           flexDirection: stacked() ? "column" : "row",

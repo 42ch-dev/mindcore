@@ -1,7 +1,6 @@
 import { computed, effect, Scroll, signal, Text, untracked, View, windowSize } from "nsh";
 import { Dialog } from "nsh/base";
 import type { InputRef, ViewRef } from "nsh";
-import process from "process";
 import type { ProfileView } from "mindcore";
 import {
   CREATE_FAILED, LOAD_FAILED, SAVE_FAILED, UNFINISHED_SENTENCE,
@@ -11,7 +10,8 @@ import type { DefinitionDraft, MindEntry, UseClient } from "./state/minds";
 import { Creation } from "./ui/Creation";
 import { Definition } from "./ui/Definition";
 import { Rail } from "./ui/Rail";
-import { focusRing, StateSentence, tokens, Window } from "./ui/Window";
+import { focusRing, hoverWash, StateSentence, tokens, Window } from "./ui/Window";
+import { harnessViewOf, storagePreferences } from "./state/harness";
 import { attachReader, type FamilyKind } from "./state/reading";
 import { windowFlow, type WindowHost } from "./state/windowFlow";
 import { Families } from "./ui/Families";
@@ -57,7 +57,7 @@ export function createViewer(useClient: UseClient) {
   }
 
   function focusName() {
-    process.nextTick(() => nameInput?.focus());
+    queueMicrotask(() => nameInput?.focus());
   }
 
   function selectMind(id: string) {
@@ -191,7 +191,7 @@ export function createViewer(useClient: UseClient) {
   }
 
   function focusImport() {
-    process.nextTick(() => importButton?.focus());
+    queueMicrotask(() => importButton?.focus());
   }
 
   return { view, current, finishing, finished, load, selectMind, newMind, cancelForm, editDraft, submit,
@@ -203,12 +203,14 @@ export function MindWindow(props: { useClient: UseClient; host: WindowHost }) {
   const { view, current, finishing, finished } = viewer;
   attachReader(props.useClient);
   const family = signal<FamilyKind>("memory");
+  const harnessDialogOpen = signal(false);
   const flow = windowFlow(props.useClient, props.host, (info) => {
     view.update((state) => ({
       ...state,
       minds: state.minds.map((entry) => entry.id === info.id ? { ...entry, production: info.production } : entry),
     }));
-  });
+  }, { preference: storagePreferences });
+  const harness = computed(() => harnessViewOf(flow.discovering(), flow.destination(), flow.selectedKey()));
   const selection = computed(() => finished()?.id);
   effect(() => {
     selection();
@@ -236,6 +238,7 @@ export function MindWindow(props: { useClient: UseClient; host: WindowHost }) {
   const selectedPage = computed(() => flow.page()?.id === selection() ? flow.page() : null);
   const bar = computed(() => selectedPage()?.bar ?? null);
   void viewer.load();
+  void flow.startHarnessDiscovery();
   return (
     <Window rail={
       <Rail
@@ -244,28 +247,63 @@ export function MindWindow(props: { useClient: UseClient; host: WindowHost }) {
         currentId={view().creating ? null : view().selectedId}
         busy={view().phase === "loading" || view().phase === "saving"}
         loadFailed={view().phase === "failed"}
+        harness={harness()}
+        harnessDialogOpen={harnessDialogOpen()}
         onNew={viewer.newMind}
         onSelect={viewer.selectMind}
+        onChoose={flow.choose}
+        onRefresh={() => void flow.refreshHarnessDiscovery()}
+        onHarnessDialogOpenChange={(open) => harnessDialogOpen.set(open)}
       />
     }>
       <If when={view().phase === "failed"}>
         <StateSentence>{LOAD_FAILED}</StateSentence>
       </If>
       <If when={view().creating || finishing() !== null}>
-        <Creation
-          title={view().creating ? "新建 Mind" : (finishing()?.name ?? "")}
-          lead={view().creating ? "先写明这个 Mind 代表谁或什么。创建后再导入资料。" : undefined}
-          notice={view().creating ? undefined : UNFINISHED_SENTENCE}
-          draft={view().draft}
-          nameMissing={view().nameMissing}
-          failure={view().failure}
-          submitting={view().phase === "saving"}
-          submitLabel={view().creating ? "创建 Mind" : "完成创建"}
-          onDraft={viewer.editDraft}
-          onSubmit={viewer.submit}
-          onCancel={view().selectedId ? viewer.cancelForm : undefined}
-          nameRef={viewer.nameRef}
-        />
+        <View style={{ width: "100%", maxWidth: 560, gap: 20 }}>
+          <If when={harness().status === "unavailable"}>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 8, minWidth: 0 }}>
+              <Text
+                testID="onboarding-harness-unavailable"
+                accessibilityLiveRegion="polite"
+                style={{
+                  flex: 1, minWidth: 0, fontFamily: tokens.sans, fontSize: 12.5,
+                  lineHeight: 18.75, color: tokens.inkSecondary,
+                }}
+              >
+                {harness().sentence}
+              </Text>
+              <View
+                testID="onboarding-harness-open"
+                role="button"
+                accessibilityLabel="打开分析工具与模型设置"
+                onPress={() => harnessDialogOpen.set(true)}
+                hoverStyle={hoverWash}
+                focusVisibleStyle={focusRing}
+                style={{
+                  flexShrink: 0, minHeight: 28, paddingHorizontal: 8, borderRadius: 6,
+                  justifyContent: "center", alignItems: "center",
+                }}
+              >
+                <Text style={{ fontFamily: tokens.sans, fontSize: 12.5, color: tokens.ink }}>设置</Text>
+              </View>
+            </View>
+          </If>
+          <Creation
+            title={view().creating ? "新建 Mind" : (finishing()?.name ?? "")}
+            lead={view().creating ? "先写明这个 Mind 代表谁或什么。创建后再导入资料。" : undefined}
+            notice={view().creating ? undefined : UNFINISHED_SENTENCE}
+            draft={view().draft}
+            nameMissing={view().nameMissing}
+            failure={view().failure}
+            submitting={view().phase === "saving"}
+            submitLabel={view().creating ? "创建 Mind" : "完成创建"}
+            onDraft={viewer.editDraft}
+            onSubmit={viewer.submit}
+            onCancel={view().selectedId ? viewer.cancelForm : undefined}
+            nameRef={viewer.nameRef}
+          />
+        </View>
       </If>
       <If when={finished()}>
         {(mind) => (
@@ -295,7 +333,7 @@ export function MindWindow(props: { useClient: UseClient; host: WindowHost }) {
             </If>
             <Families
               mindId={page().id} name={finished()?.name ?? ""}
-              latestRunId={page().run?.state === "completed" ? page().run.runId : null}
+              latestRunId={page().run?.state === "completed" ? (page().run?.runId ?? null) : null}
               runs={page().runs} revision={page().revision} family={family}
             />
           </View>
@@ -305,6 +343,7 @@ export function MindWindow(props: { useClient: UseClient; host: WindowHost }) {
         open={flow.importing()} mindName={finished()?.name ?? ""} identify={flow.identify}
         previousBatch={flow.previousBatch()}
         pickSource={flow.pickSource} destination={flow.destination()} running={flow.blocked()}
+        discovering={flow.discovering()} choiceKey={flow.selectedKey()} onChoose={flow.choose}
         onClose={closeSheet} onConfirm={flow.confirm}
       />
       <Dialog

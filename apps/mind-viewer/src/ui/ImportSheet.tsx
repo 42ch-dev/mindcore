@@ -67,8 +67,9 @@ export function ImportSheet(props: SheetProps & {
   previousBatch: string | null;
 }) {
   const stacked = useStackedLayout();
-  const { view, picking, preview, selection, excludedOpen, plan, reset, close, pick, confirm } =
-    importSession(props);
+  const {
+    view, picking, preview, selection, excludedOpen, selector, plan, reset, close, pick, choose, confirm,
+  } = importSession(props);
 
   const summary = computed(() => {
     const current = preview();
@@ -228,8 +229,10 @@ export function ImportSheet(props: SheetProps & {
             </If>
             <Consent
               plan={plan()}
+              selector={selector()}
               note={selection().note}
               onNote={(note) => selection.update((current) => ({ ...current, note }))}
+              onChoose={choose}
               onClose={close}
               onConfirm={confirm}
             />

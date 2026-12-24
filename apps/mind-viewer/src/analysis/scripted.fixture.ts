@@ -1,9 +1,12 @@
-import type { RoleFrameRequest } from "../reasoning/frame";
-import { HostRefusal, type PreparedDestination } from "../reasoning/prelude";
-import type { HostTurn } from "../reasoning/process";
+import {
+  HubRefusal,
+  type HostTurn,
+  type ResolvedDestination,
+  type RoleFrameRequest,
+} from "../reasoning/hub";
 import type { TurnHost } from "./turn";
 
-export const DESTINATION = {
+export const DESTINATION: ResolvedDestination = {
   provider: "loopback",
   modelId: "synthetic-model",
   api: "openai-completions",
@@ -27,7 +30,7 @@ export function shapeOf(request: RoleFrameRequest): string {
 
 interface HostScript {
   /** The destination `prepare` reports for its n-th check, or the reason it cannot. */
-  prepared: (attempt: number) => typeof DESTINATION | Error;
+  prepared: (attempt: number) => ResolvedDestination | Error;
   /** The completed reply text, the error the turn throws, or a turn that never answers. */
   answer: (request: RoleFrameRequest) => string | Error | "hang";
 }
@@ -43,7 +46,7 @@ export function scriptedHost(script: HostScript): ScriptedHost {
   const frames: RoleFrameRequest[] = [];
   let prepares = 0;
   let closed = false;
-  let target = DESTINATION;
+  let target: ResolvedDestination = DESTINATION;
   return {
     frames,
     get prepares() {
@@ -52,24 +55,18 @@ export function scriptedHost(script: HostScript): ScriptedHost {
     get closed() {
       return closed;
     },
-    async prepare(): Promise<PreparedDestination> {
+    async prepare(): Promise<ResolvedDestination> {
       const value = script.prepared(prepares);
       prepares += 1;
       if (value instanceof Error) {
         throw value;
       }
       target = value;
-      return {
-        ...value,
-        systemPrompt: [],
-        tools: [],
-        messageCount: 0,
-        available: [`${value.provider}/${value.modelId}`],
-      };
+      return { ...value };
     },
     async prompt(request: RoleFrameRequest): Promise<HostTurn> {
       const reply = script.answer(request);
-      if (reply instanceof HostRefusal) throw reply;
+      if (reply instanceof HubRefusal) throw reply;
       frames.push(request);
       if (reply instanceof Error) {
         throw reply;
@@ -78,19 +75,10 @@ export function scriptedHost(script: HostScript): ScriptedHost {
         return new Promise<HostTurn>(() => {});
       }
       return {
-        status: "completed",
         text: reply,
-        provider: target.provider,
-        modelId: target.modelId,
-        settled: true,
-        prepared: {
-          ...target,
-          systemPrompt: [],
-          tools: [],
-          messageCount: 0,
-          available: [`${target.provider}/${target.modelId}`],
-        },
-        wireId: `wire-${frames.length}`,
+        delivery: "sent",
+        stopReason: "end_turn",
+        frames: [],
       };
     },
     close() {

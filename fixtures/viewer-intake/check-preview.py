@@ -86,8 +86,10 @@ def check(root):
     config = json.loads((APP / "nsh.json").read_text())
     config["entry"] = TEST
     for dependency in config["dependencies"].values():
-        dependency["path"] = str((APP / dependency["path"]).resolve())
-    config["capabilities"]["process"]["env"].append(INPUT)
+        if "path" in dependency:
+            dependency["path"] = str((APP / dependency["path"]).resolve())
+    process = config["capabilities"].setdefault("process", {"env": []})
+    process["env"].append(INPUT)
     (app / "nsh.json").write_text(json.dumps(config))
     # The generated workspace optimizes dependencies for interactive development.
     # A cold headless check only needs a single unoptimized build.

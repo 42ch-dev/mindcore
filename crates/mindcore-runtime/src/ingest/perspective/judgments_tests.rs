@@ -1935,6 +1935,17 @@ fn the_judgments_role_declares_closed_schemas_without_kind() {
     }
     assert!(members.contains("content"));
     assert!(members.contains("text"));
+    let decision = &reviewer["properties"]["decisions"]["items"];
+    assert!(decision.get("oneOf").is_none());
+    assert_eq!(decision["additionalProperties"], json!(false));
+    assert_eq!(
+        decision["required"],
+        json!(["index", "action", "reason", "content"])
+    );
+    assert_eq!(
+        decision["properties"]["content"]["type"],
+        json!(["object", "null"])
+    );
     assert!(SYNTHESIS_PROMPT.contains("current_judgments"));
     assert!(JUDGMENT_REVIEW_PROMPT.contains("no kind"));
 }

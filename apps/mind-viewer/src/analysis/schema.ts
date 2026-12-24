@@ -208,11 +208,16 @@ export function schemaSatisfied(value: unknown, schema: unknown): string | null 
       return "the reply schema's required members are unreadable";
     }
     if (members === null) {
-      return "the reply is not an object";
-    }
-    for (const key of required) {
-      if (!Object.hasOwn(members, key)) {
-        return "the reply is missing a member the schema requires";
+      // A nullable schema's object members apply only to an object value.
+      const types = Array.isArray(type) ? type : [type];
+      if (!types.includes("null")) {
+        return "the reply is not an object";
+      }
+    } else {
+      for (const key of required) {
+        if (!Object.hasOwn(members, key)) {
+          return "the reply is missing a member the schema requires";
+        }
       }
     }
   }

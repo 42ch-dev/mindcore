@@ -1,14 +1,160 @@
 // Only this headless entry can choose a temporary authority, local input or scripted turn.
 import { host as events, mount, Storage, Text } from "nsh";
+import type {
+  ContractView,
+  DiscoveryView,
+  FrameView,
+  ModelCatalogView,
+  ProfileBindingView,
+  ReclaimProofView,
+  RuntimeView,
+  SessionProfileView,
+  TurnOutcomeView,
+  TurnRequestView,
+} from "agents-hub";
 import { MindWindow } from "../MindWindow";
-import type { ChildProcess } from "process";
-import { Session } from "../reasoning/process";
 import { DESTINATION, scriptedHost, shapeOf } from "../analysis/scripted.fixture";
 import { previewFolder } from "../intake/preview";
-import { DestinationChanged, HostRefusal } from "../reasoning/prelude";
+import {
+  DestinationChanged,
+  HubRefusal,
+  HubSession,
+  type HubLike,
+  type RawSession,
+} from "../reasoning/hub";
 import { createSession, type UseClient } from "./minds";
 import { A, B, answer } from "./station.fixture";
-import type { WindowHost } from "./windowFlow";
+import { createWindowHost, type WindowHost } from "./windowFlow";
+
+const OMP_RUNTIME: RuntimeView = { handle: `rt_${"a".repeat(32)}`, entry: "omp" };
+const CLAUDE_RUNTIME: RuntimeView = { handle: `rt_${"b".repeat(32)}`, entry: "claude" };
+
+function productionBinding(profile: SessionProfileView): ProfileBindingView {
+  return {
+    binding: `${profile}:binding`,
+    profile,
+    status: "ready",
+    reason: "none",
+    driver: "fake_driver",
+    capabilities: { streaming: true, cancel: true, permissionPolicy: true, mcpInjection: false, resume: false },
+    supportsModelSelection: true,
+    supportsModelProvider: true,
+    support: {
+      streaming: "supported",
+      cancel: "supported",
+      permissionPolicy: "supported",
+      mcpInjection: "not_implemented",
+      resume: "not_implemented",
+    },
+    pureReasoningSupport: { zeroToolSeal: "supported", destinationAttestation: "supported" },
+    structuredShotSupport: { outputSchema: "supported" },
+    hostAuth: "ready",
+  };
+}
+
+class ProductionRaw implements RawSession {
+  constructor(private readonly sent: { head: string; note: string | null }[]) {}
+
+  async turn(
+    request: TurnRequestView,
+    onFrame?: ((frame: FrameView) => void) | null,
+  ): Promise<TurnOutcomeView> {
+    const payloadText = request.profile === "structured_shot"
+      ? request.prompt.slice(request.prompt.lastIndexOf("\n\n") + 2)
+      : request.prompt;
+    const payload = JSON.parse(payloadText);
+    const shape = shapeOf({ systemPrompt: "", outputSchema: request.outputSchema, payload });
+    if (shape === "access") {
+      this.sent.push({ head: payload.document_head, note: payload.source_note ?? null });
+    }
+    const role = shape === "access" ? "access" : shape === "claims" ? "extractor" :
+      shape === "judgments" ? "synthesis" : "reviewer";
+    const reply = answer({ role, payload: payloadText, documentId: payload.claims ? "document" : null }, true);
+    const text = JSON.stringify(reply.value);
+    onFrame?.({ kind: "text", seq: 1, delta: text });
+    return { stop: { reason: "end_turn" } };
+  }
+
+  async cancel(): Promise<void> {}
+
+  async close(): Promise<ReclaimProofView> {
+    return {
+      reason: "shutdown", leaderExit: "gone", treeExit: "gone", survivors: 0,
+      abort: "not_requested", cleanup: "done", escalatedToKill: false, class: "reclaimed",
+    };
+  }
+}
+
+class ProductionHub implements HubLike {
+  closed = 0;
+
+  constructor(private readonly sent: { head: string; note: string | null }[]) {}
+
+  async discover(): Promise<DiscoveryView> {
+    return {
+      runtimes: [OMP_RUNTIME, CLAUDE_RUNTIME],
+      notInstalled: [],
+      probeFailed: [],
+      untrusted: [],
+      adaptations: [
+        {
+          entry: "omp",
+          status: "ready",
+          reason: "none",
+          supportedProfiles: ["pure_reasoning"],
+          profileBindings: [],
+          catalogAvailable: true,
+          catalogSource: "fixture_catalog",
+        },
+        {
+          entry: "claude",
+          status: "ready",
+          reason: "none",
+          supportedProfiles: ["structured_shot"],
+          profileBindings: [],
+          catalogAvailable: true,
+          catalogSource: "claude_catalog",
+        },
+      ],
+      spellings: [{ spelling: "omp", entry: "omp" }, { spelling: "claude", entry: "claude" }],
+    };
+  }
+
+  inspectProfile(_runtime: RuntimeView, profile: SessionProfileView): ProfileBindingView {
+    return productionBinding(profile);
+  }
+
+  async listModels(runtime: RuntimeView): Promise<ModelCatalogView> {
+    if (runtime.entry === "omp") {
+      return {
+        providers: [{
+          id: "loopback",
+          models: [
+            { modelId: "synthetic-model", api: "openai-completions", baseUrl: DESTINATION.baseUrl },
+            { modelId: "other-model", api: "openai-completions", baseUrl: "https://second.invalid/v1" },
+          ],
+        }],
+        source: "fixture_catalog",
+        customizable: true,
+        readonlyReason: null,
+      };
+    }
+    return {
+      providers: [{ id: "anthropic", models: [{ modelId: "sonnet" }, { modelId: "haiku" }] }],
+      source: "claude_catalog",
+      customizable: false,
+      readonlyReason: "runtime_managed_destination",
+    };
+  }
+
+  async openSession(_runtime: RuntimeView, _contract: ContractView): Promise<RawSession> {
+    return new ProductionRaw(this.sent);
+  }
+
+  async close(): Promise<void> {
+    this.closed += 1;
+  }
+}
 
 async function start() {
   const root = await Storage.getItem("authorityRoot");
@@ -46,6 +192,8 @@ async function start() {
   const latest = { ...DESTINATION, baseUrl: "https://second.invalid/latest-private-path?token=synthetic" };
   const release = Promise.withResolvers<void>();
   events.on("release-start", () => release.resolve());
+  const releaseDiscovery = Promise.withResolvers<void>();
+  events.on("release-discovery", () => releaseDiscovery.resolve());
   const useClient: UseClient = (work) => session(async (client) => {
     if (refuseNextRead) {
       refuseNextRead = false;
@@ -58,38 +206,104 @@ async function start() {
     }
     return result;
   });
-  const host: WindowHost = {
-    async pick(source, identify) {
-      // The native picker is exercised separately. Both inputs here use the real local preview.
-      const docs = midRun || finalCheck || scenario === "interrupt" || scenario === "final-refusal" || scenario === "close-refusal"
-        ? [A, B] : [source === "folder" ? A : B];
-      if (scenario === "delayed-fresh" && starts >= 2) {
-        docs[0] = { path: "雪线记录.md", bytes: "十一月，北坡雪线降至营地。" };
-      }
-      const entries = docs.map(({ bytes, path }) => ({ path, data: new TextEncoder().encode(bytes) }));
-      return previewFolder({
-        async list() {
-          return { truncated: false, entries: entries.map(({ path, data }) => ({
-            name: path, path, kind: "file", bytes: data.length, reason: null,
-          })) };
-        },
-        async read(name) {
-          const entry = entries.find((entry) => entry.path === name);
-          if (!entry) throw new Error("Unknown fixture file");
-          return { name, bytes: entry.data };
-        },
-        close() { entries.length = 0; },
-      }, identify);
+  const pick: WindowHost["pick"] = async (source, identify) => {
+    if (scenario === "harness-empty-pick") return { truncated: false, excluded: [], documents: [] };
+    // The native picker is exercised separately. Both inputs here use the real local preview.
+    const docs = midRun || finalCheck || scenario === "interrupt" || scenario === "final-refusal" || scenario === "close-refusal"
+      ? [A, B] : [source === "folder" ? A : B];
+    if (scenario === "delayed-fresh" && starts >= 2) {
+      docs[0] = { path: "雪线记录.md", bytes: "十一月，北坡雪线降至营地。" };
+    }
+    const entries = docs.map(({ bytes, path }) => ({ path, data: new TextEncoder().encode(bytes) }));
+    const preview = await previewFolder({
+      async list() {
+        return { truncated: false, entries: entries.map(({ path, data }) => ({
+          name: path, path, kind: "file", bytes: data.length, reason: null,
+        })) };
+      },
+      async read(name) {
+        const entry = entries.find((entry) => entry.path === name);
+        if (!entry) throw new Error("Unknown fixture file");
+        return { name, bytes: entry.data };
+      },
+      close() { entries.length = 0; },
+    }, identify);
+    if (scenario === "harness-analyzed-pick") {
+      return {
+        ...preview,
+        documents: preview.documents.map((doc) => ({ ...doc, present: true, analyzed: true, eligible: false })),
+      };
+    }
+    return preview;
+  };
+  const HARNESS_PURE = {
+    entry: "omp",
+    tier: "pure_reasoning" as const,
+    target: {
+      tier: "pure_reasoning" as const,
+      harness: "omp",
+      host: "first.invalid",
+      provider: DESTINATION.provider,
+      id: DESTINATION.modelId,
+      api: DESTINATION.api,
     },
+    destination: DESTINATION,
+  };
+  const HARNESS_DEFAULT = {
+    entry: "codex",
+    tier: "structured_shot" as const,
+    target: {
+      tier: "structured_shot" as const,
+      harness: "codex",
+      model: null,
+      permissionMode: "denyAll" as const,
+    },
+  };
+  const HARNESS_LUNA = {
+    entry: "codex",
+    tier: "structured_shot" as const,
+    target: {
+      tier: "structured_shot" as const,
+      harness: "codex",
+      model: { provider: "openai", modelId: "gpt-6-luna" },
+      permissionMode: "denyAll" as const,
+    },
+  };
+  const HARNESS_MULTI = { choices: [HARNESS_PURE, HARNESS_DEFAULT, HARNESS_LUNA] };
+  const host: WindowHost = scenario === "production-host"
+    ? createWindowHost({ cwd: "", pick, connect: async () => new ProductionHub(sent) })
+    : {
+    pick,
     async discover() {
       discoveries++;
-      if (scenario === "unknown" || (scenario === "lost" && discoveries > 1)) return null;
-      if (scenario === "discovery-drift" && discoveries > 1) return discoveries === 2 ? moved : latest;
-      if (scenario === "drift" && discoveries > 2) return moved;
-      if (scenario === "blocked-change" && discoveries > 2) return latest;
-      if (scenario === "overlap-change" && discoveries > 2) return moved;
+      if (scenario === "harness-single") return { choices: [HARNESS_PURE] };
+      if (scenario === "harness-multi" || scenario === "harness-empty-pick" || scenario === "harness-analyzed-pick") {
+        return HARNESS_MULTI;
+      }
+      if (scenario === "harness-slow") {
+        await releaseDiscovery.promise;
+        return HARNESS_MULTI;
+      }
+      if (scenario === "harness-auth") return { choices: [], failure: "HOST_AUTH_UNAVAILABLE" };
+      if (scenario === "harness-unavailable") return { choices: [], failure: "REFUSED /private/host?token=secret" };
+      if (scenario === "harness-refresh") {
+        return discoveries <= 1 ? { choices: [HARNESS_PURE] } : HARNESS_MULTI;
+      }
+      if (scenario === "harness-recover") {
+        return discoveries <= 1 ? { choices: [], failure: "HOST_AUTH_UNAVAILABLE" } : HARNESS_MULTI;
+      }
+      if (scenario === "unknown" || (scenario === "lost" && discoveries > 2)) return null;
+      if (scenario === "discovery-drift" && discoveries > 2) return discoveries === 3 ? moved : latest;
+      if (scenario === "drift" && discoveries > 3) return moved;
+      if (scenario === "blocked-change" && discoveries > 3) return latest;
+      if (scenario === "overlap-change" && discoveries > 3) return moved;
       return DESTINATION;
     },
+    ...(scenario?.startsWith("harness-") ? {
+      async startTarget() {
+        throw new Error("Selecting a harness is a preference and never starts a run");
+      },
+    } : {}),
     async start(target) {
       if (scenario === "discovery-drift" && target.baseUrl !== latest.baseUrl) {
         throw new Error("The latest discovery must win");
@@ -99,7 +313,7 @@ async function start() {
       if (scenario === "delayed" || (scenario === "delayed-fresh" && starts === 3)) await release.promise;
       if (first && (scenario === "overlap-failure" || scenario === "overlap-change")) {
         await release.promise;
-        if (scenario === "overlap-change") throw new DestinationChanged("A moved");
+        if (scenario === "overlap-change") throw new DestinationChanged("DESTINATION_CHANGED", "A moved");
         throw new Error("A did not start");
       }
       if ((scenario === "start-refusal" && first) || (scenario === "delayed-fresh" && starts === 3)) {
@@ -112,8 +326,9 @@ async function start() {
           const payload = JSON.parse(frame.payload);
           if (shape === "access") {
             if (midRun && first && payload.document_head.includes("备忘")) {
-              return scenario === "blocked-change" ? new DestinationChanged("Changed before write")
-                : new HostRefusal("The replacement is ambiguous");
+              return scenario === "blocked-change"
+                ? new DestinationChanged("DESTINATION_CHANGED", "Changed before write")
+                : new HubRefusal("PRELUDE_MODEL_LIST_NOT_PINNED", "The replacement is ambiguous");
             }
             sent.push({ head: payload.document_head, note: payload.source_note ?? null });
             if (midRun) return '{"access":"none","anchors":[],"date_quote":null}';
@@ -126,48 +341,59 @@ async function start() {
           return JSON.stringify(reply.value);
         },
       });
-      // Exercise the real prompt preflight and write boundary on the second document only.
-      let rpc: Session | undefined;
+      // Exercise hub refusal, streaming and reclaim handling on the second document only.
+      let rpc: HubSession | undefined;
       return {
         prepare: () => worker.prepare(),
         prompt(frame, id, onWritten) {
           if (!first || !(finalCheck || scenario === "interrupt" || scenario === "final-refusal" ||
               scenario === "close-refusal") || shapeOf(frame) !== "access" ||
               !JSON.parse(frame.payload).document_head.includes("备忘")) return worker.prompt(frame, id);
-          const model = { ...target, id: target.modelId };
-          let stdout: (line: string) => void;
-          const child = {
-            pid: 1,
-            on(event: string, listener: (line: string) => void) {
-              if (event === "stdout") {
-                stdout = listener;
-                stdout(JSON.stringify({ type: "ready", supportedProtocolVersions: [2] }));
+          const payload = JSON.parse(frame.payload);
+          let onFrame: ((frame: FrameView) => void) | null | undefined;
+          const raw: RawSession = {
+            async turn(_request: TurnRequestView) {
+              if (scenario === "state-error" || scenario === "state-timeout") {
+                commands.push("get_state");
+                throw new Error(scenario === "state-error" ? "get_state failed" : "the frame timed out");
               }
+              commands.push("get_state");
+              commands.push("prompt");
+              if (scenario === "write-error") throw new Error("private-write-error");
+              sent.push({ head: payload.document_head, note: payload.source_note ?? null });
+              onFrame?.({ kind: "status", seq: 1, message: "running" });
+              throw new Error("the prompt did not answer");
             },
-            write(line: string) {
-              const command = JSON.parse(line);
-              commands.push(command.type);
-              if (command.type === "get_state" && scenario === "state-timeout") return;
-              if (command.type === "prompt") {
-                if (scenario === "write-error") throw new Error("private-write-error");
-                const payload = JSON.parse(command.message);
-                sent.push({ head: payload.document_head, note: payload.source_note ?? null });
-                return;
-              }
-              const data = command.type === "get_state"
-                ? { model, systemPrompt: [], dumpTools: [], messageCount: 0 }
-                : command.type === "get_available_models" ? { models: [model] } : {};
-              const success = !(command.type === "get_state" && scenario === "state-error");
-              stdout(JSON.stringify({ type: "response", id: command.id, success, data }));
+            async cancel() {},
+            async close() {
+              return {
+                reason: "shutdown", leaderExit: "gone", treeExit: "gone", survivors: 0,
+                abort: "not_requested", cleanup: "done", escalatedToKill: false, class: "reclaimed",
+              };
             },
-            end() { commands.push("end"); },
-            kill() { commands.push("kill"); },
-          } as ChildProcess;
-          rpc = new Session(child, target, 50);
-          return rpc.prompt(frame, id, onWritten);
+          };
+          const streaming: RawSession = {
+            turn: (request, frameListener) => {
+              onFrame = frameListener;
+              return raw.turn(request);
+            },
+            cancel: () => raw.cancel(),
+            close: () => raw.close(),
+          };
+          rpc = new HubSession(streaming, "pure_reasoning");
+          return rpc.turn(
+            { prompt: frame.payload, outputSchema: frame.outputSchema, consent: target },
+            undefined,
+            onWritten,
+          ).then((result) => ({
+            text: result.text,
+            delivery: result.delivery,
+            stopReason: result.stopReason,
+            frames: result.frames,
+          }));
         },
-        close() {
-          rpc?.close();
+        async close() {
+          await rpc?.close();
           worker.close();
           if (first && scenario === "final-refusal") refuseNextRead = true;
           if (first && scenario === "close-refusal") throw new Error("The host failed after dispatch");

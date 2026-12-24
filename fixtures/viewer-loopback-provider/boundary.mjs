@@ -51,7 +51,7 @@ export function stageBoundary(stagedApp, stage, scenario) {
 export function assertBoundary(stage, scenario, requests, output) {
   const evidence = path.join(stage, "data", `boundary-${scenario}.json`);
   try {
-    check(output.includes("✓ src/boundary.test.ts › drive the annotated October batch through the isolated omp host") &&
+    check(output.includes("✓ Src/boundary.test.ts › drive the annotated October batch through the isolated omp host") &&
       /0 failed/.test(output), "the staged app did not report a pass");
     const hashes = JSON.parse(fs.readFileSync(evidence, "utf8"));
     const posts = requests.filter((request) => request.method === "POST");
