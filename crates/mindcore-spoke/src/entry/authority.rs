@@ -1040,7 +1040,7 @@ mod tests {
         let second = Arc::new(CountingWaker(AtomicUsize::new(0)));
         let first_waker = Waker::from(Arc::clone(&first));
         let second_waker = Waker::from(Arc::clone(&second));
-        let mut wait = Box::pin(finished.wait());
+        let mut wait = std::pin::pin!(finished.wait());
 
         assert!(wait
             .as_mut()

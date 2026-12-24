@@ -1064,7 +1064,7 @@ pub(crate) async fn assemble_session_releasing(
             },
             &m2,
         );
-        let mut remaining = m2.as_slice().iter().collect::<Vec<_>>();
+        let mut remaining = m2.iter().collect::<Vec<_>>();
         for item in &modified {
             let Some(index) = remaining.iter().position(|candidate| *candidate == item) else {
                 return Err(SpiError::InvalidInput(
