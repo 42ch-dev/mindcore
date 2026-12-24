@@ -439,7 +439,7 @@ fn a_submitted_job_starts_inside_the_awaiting_future_s_first_poll() {
     );
     let waker = Waker::noop();
     let mut context = Context::from_waker(waker);
-    let mut future = Box::pin(off_caller_owned(&services, |_cancelled: Cancelled| ()));
+    let mut future = std::pin::pin!(off_caller_owned(&services, |_cancelled: Cancelled| ()));
     let _ = future.as_mut().poll(&mut context);
     assert_eq!(
         started.load(Ordering::SeqCst),
