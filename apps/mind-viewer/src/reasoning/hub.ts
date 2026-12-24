@@ -469,6 +469,8 @@ function safeFrame(frame: FrameView): SafeFrame {
 export interface HubTurnInput {
   prompt: string;
   outputSchema?: unknown;
+  /** Caller-supplied instructions; meaningful for pure_reasoning only. */
+  instructions?: string;
   /** Required for a pure-reasoning turn; the kernel checks the seal against it. */
   consent?: ResolvedDestination;
 }
@@ -513,6 +515,7 @@ function turnRequestFor(profile: SessionProfile, input: HubTurnInput): TurnReque
       },
       prompt: input.prompt,
       outputSchema: input.outputSchema ?? null,
+      ...(input.instructions === undefined ? {} : { instructions: input.instructions }),
     };
   }
   if (profile === "structured_shot") {
@@ -731,9 +734,13 @@ class HubHarnessHost implements HarnessHost {
     if (!objectPayload(request.payload)) {
       throw new Error("the role payload is not a JSON object");
     }
-    // shortcut: agents-hub 0.2.0 has no instructions field; Task 6 wires request.systemPrompt once 0.2.1 publishes.
     const result = await this.session.turn(
-      { prompt: request.payload, outputSchema: request.outputSchema, consent: this.destination },
+      {
+        instructions: request.systemPrompt,
+        prompt: request.payload,
+        outputSchema: request.outputSchema,
+        consent: this.destination,
+      },
       undefined,
       onWritten,
     );

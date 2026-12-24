@@ -11,16 +11,7 @@ import { readDestination } from "./analysis/destination";
 import { driveRun, type RunMind } from "./analysis/driver";
 import { input } from "./boundary.input";
 import { previewZip } from "./intake/preview";
-import { startHubHost } from "./reasoning/hub";
-
-function canonical(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(canonical);
-  if (value !== null && typeof value === "object") {
-    const record = value as Record<string, unknown>;
-    return Object.fromEntries(Object.keys(record).sort().map((key) => [key, canonical(record[key])]));
-  }
-  return value;
-}
+import { startHubHost, type HarnessHost } from "./reasoning/hub";
 
 function escapeAt(json: string): string {
   let inString = false;
@@ -52,8 +43,11 @@ function escapeAt(json: string): string {
 
 function roleFrame(request: { systemPrompt: string; outputSchema: unknown; payload: string }): string {
   const payload = JSON.parse(request.payload) as Record<string, unknown>;
-  const frame = { instructions: request.systemPrompt, output_schema: request.outputSchema, ...payload };
-  return escapeAt(JSON.stringify(canonical(frame)));
+  return escapeAt(JSON.stringify({
+    ...payload,
+    instructions: request.systemPrompt,
+    output_schema: request.outputSchema,
+  }));
 }
 
 class BoundaryFailure extends Error {}
@@ -93,7 +87,7 @@ async function drive(mind: MindHandle, dataDir: string, profileDigest: string) {
   phase = "discover the configured destination";
   const consent = await readDestination({ cwd: dataDir });
   check(consent && consent.provider === "loopback" && consent.modelId === "synthetic-model" &&
-    consent.api === "openai-completions" && consent.baseUrl === "http://127.0.0.1:43117/v1",
+    consent.api === "openai-completions" && consent.baseUrl === "http://127.0.0.1:43119/v1",
     "the isolated process did not resolve the annotated loopback model");
 
   // Observe the generated requests before the driver transforms them. Never
@@ -133,10 +127,49 @@ async function drive(mind: MindHandle, dataDir: string, profileDigest: string) {
     profile: () => mind.profile(),
   };
   phase = "start the pinned process";
-  const host = await startHubHost({ cwd: dataDir, destination: consent });
-  const closedDuringTurn = false;
+  const started = await startHubHost({ cwd: dataDir, destination: consent });
+  let host: HarnessHost = started;
+  let closedDuringTurn = false;
+  let canceling: Promise<void> = Promise.resolve();
   if (scenario === "interrupt") {
-    // shortcut: Task 6 wires the mid-turn interrupt through the hub session; keep the assertion until then.
+    // Cancel the first turn as soon as one frame proves the POST landed; the
+    // timer is only a safety net. The provider stalls mid-stream, so it can
+    // never complete before cancellation lands.
+    let interrupted = false;
+    let timer: number | undefined;
+    const interrupt = () => {
+      if (interrupted) return;
+      interrupted = true;
+      closedDuringTurn = true;
+      clearTimeout(timer);
+      timer = undefined;
+      canceling = started.cancel().catch(() => undefined);
+    };
+    host = {
+      harness: started.harness,
+      runtime: started.runtime,
+      destination: started.destination,
+      get delivery() {
+        return started.delivery;
+      },
+      prepare: () => started.prepare(),
+      prompt: (request, callId, onWritten) => {
+        if (interrupted) return started.prompt(request, callId, onWritten);
+        timer = setTimeout(interrupt, 15_000);
+        return started.prompt(request, callId, () => {
+          onWritten?.();
+          interrupt();
+        }).finally(() => {
+          clearTimeout(timer);
+          timer = undefined;
+        });
+      },
+      cancel: () => started.cancel(),
+      close: async () => {
+        await canceling;
+        await started.close();
+      },
+    };
   }
   const runId = `october_${scenario}`;
   phase = "prepare consent";
@@ -145,7 +178,7 @@ async function drive(mind: MindHandle, dataDir: string, profileDigest: string) {
     approve({ binding, sentence, documents: count }) {
       const dest = binding.destination;
       check(!asked && count === documents.length && binding.batchDigest === batchDigest(documents, null) &&
-        binding.profileDigest === profileDigest && dest.host === "127.0.0.1:43117" &&
+        binding.profileDigest === profileDigest && dest.host === "127.0.0.1:43119" &&
         dest.provider === consent.provider && dest.id === consent.modelId && dest.api === consent.api &&
         [dest.host, dest.id, dest.provider, input.profile.name].every((part) => sentence.includes(part)),
         "consent did not cover the preview, definition and resolved destination");

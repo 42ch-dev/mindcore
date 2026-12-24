@@ -24,7 +24,7 @@ const consent = {
   provider: "loopback",
   modelId: "synthetic-model",
   api: "openai-completions",
-  baseUrl: "http://127.0.0.1:43117/v1",
+  baseUrl: "http://127.0.0.1:43119/v1",
 };
 const roleRequest = {
   systemPrompt: 'return the loopback fixture JSON with @mention, \\@ literal, "quote" and 记忆',
@@ -32,10 +32,41 @@ const roleRequest = {
   payload: JSON.stringify({ source: "/help\n@sentinel.txt" }),
 };
 
-// shortcut: Task 6 records the kernel's exact wire frame once the instructions contract lands.
+function escapeAt(json: string): string {
+  let inString = false;
+  let escaped = false;
+  let out = "";
+  for (const char of json) {
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+        out += char;
+      } else if (char === "\\") {
+        escaped = true;
+        out += char;
+      } else if (char === '"') {
+        inString = false;
+        out += char;
+      } else if (char === "@") {
+        out += "\\u0040";
+      } else {
+        out += char;
+      }
+    } else {
+      if (char === '"') inString = true;
+      out += char;
+    }
+  }
+  return out;
+}
+
 function roleFrame(): string {
-  const payload = JSON.parse(roleRequest.payload);
-  return JSON.stringify({ instructions: "", output_schema: roleRequest.outputSchema, ...payload });
+  const payload = JSON.parse(roleRequest.payload) as Record<string, unknown>;
+  return escapeAt(JSON.stringify({
+    ...payload,
+    instructions: roleRequest.systemPrompt,
+    output_schema: roleRequest.outputSchema,
+  }));
 }
 
 (async () => {
@@ -64,7 +95,10 @@ function roleFrame(): string {
       } catch (error) {
         if (!(error instanceof HubRefusal)) throw error;
         phase = "record the destination refusal";
-        await Storage.setItem("boundary", JSON.stringify({ refusal: error.message }));
+        await Storage.setItem(
+          "boundary",
+          JSON.stringify({ refusal: error.message, code: error.code }),
+        );
         return;
       }
       throw new Error("the host sent a prompt to an unapproved destination");

@@ -445,10 +445,9 @@ export function structuredShotPrompt(
 }
 
 /**
- * The 0.2.0 turn input for one tier. Tier 2 embeds the system prompt in `prompt`
- * and never sets `instructions`; Tier 1 sends the payload verbatim. This is the
- * single hook for Task 6 to add `instructions: request.systemPrompt` to the
- * pure-reasoning branch once the 0.2.1 turn contract lands.
+ * The 0.2.1 turn input for one tier. Tier 2 embeds the system prompt in `prompt`
+ * and never sets `instructions` (the kernel refuses it); Tier 1 sends the
+ * payload as `prompt` and the system prompt as `instructions`.
  */
 export function turnInputForTier(
   tier: Tier,
@@ -461,8 +460,12 @@ export function turnInputForTier(
   if (!completeDestination(consent)) {
     throw new HubRefusal("CONSENT_MISSING", "the consent destination is incomplete");
   }
-  // shortcut: agents-hub 0.2.0 TurnRequestView has no `instructions`; Task 6 adds it here for pure_reasoning only.
-  return { prompt: request.payload, outputSchema: request.outputSchema, consent };
+  return {
+    instructions: request.systemPrompt,
+    prompt: request.payload,
+    outputSchema: request.outputSchema,
+    consent,
+  };
 }
 
 export interface TierHostOptions {

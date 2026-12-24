@@ -391,6 +391,27 @@ test("HubSession streams text, reduces non-text frames and records accepted deli
   expect("instructions" in request).toBe(false);
 });
 
+test("HubSession forwards caller instructions for pure_reasoning and never for structured_shot", async () => {
+  const pureRaw = new FakeRaw();
+  const pure = new HubSession(pureRaw, "pure_reasoning");
+  await pure.turn({
+    prompt: '{"leg":"access"}',
+    outputSchema: { type: "object" },
+    consent: DESTINATION,
+    instructions: "caller instructions",
+  });
+  expect(pureRaw.requests[0].instructions).toBe("caller instructions");
+
+  const structuredRaw = new FakeRaw();
+  const structured = new HubSession(structuredRaw, "structured_shot");
+  await structured.turn({
+    prompt: "fixed system prompt\n\n{}",
+    outputSchema: { type: "object" },
+    instructions: "must not be forwarded",
+  });
+  expect("instructions" in structuredRaw.requests[0]).toBe(false);
+});
+
 test("pre-write refusals are blocked and mapped by stable code", async () => {
   for (const [code, expected] of [
     ["DESTINATION_CHANGED", DestinationChanged],
@@ -566,7 +587,7 @@ test("the harness host prepares, streams a role turn and closes with reclaim pro
   expect(hub.contracts[0].contract.timeoutMs).toBe(4321);
   expect(await host.prepare()).toEqual(DESTINATION);
   const turn = await host.prompt({
-    systemPrompt: "ignored in 0.2.0",
+    systemPrompt: "the library's fixed prompt",
     outputSchema: { type: "object" },
     payload: '{"leg":"access"}',
   });
@@ -574,6 +595,7 @@ test("the harness host prepares, streams a role turn and closes with reclaim pro
   expect(turn.delivery).toBe("sent");
   expect(raw.requests[0].prompt).toBe('{"leg":"access"}');
   expect(raw.requests[0].consent).toEqual(DESTINATION);
+  expect(raw.requests[0].instructions).toBe("the library's fixed prompt");
   await host.close();
   expect(raw.closes).toBe(1);
   expect(hub.closed).toBe(1);

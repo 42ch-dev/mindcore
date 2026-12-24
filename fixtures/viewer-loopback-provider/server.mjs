@@ -5,22 +5,26 @@
 // entry answers the real role frames from the author-reviewed corpus instead,
 // for the host integration and the native capture; it is test-only, and no
 // product code can select it or map a name to a result. Keep LOOPBACK_PORT in
-// step with agent-dir/models.yml, runner.ts and process-boundary.test.ts.
+// step with agent-dir/models.yml, runner.ts and boundary.runner.ts.
 import process from "node:process";
 import { ANNOTATION_ROOT, answerCompletion, loadCorpus, resolveDocuments } from "./responder.mjs";
 
-export const LOOPBACK_PORT = 43117;
+export const LOOPBACK_PORT = 43119;
 export const FIXED_RESPONSE = Object.freeze({ answer: "loopback-ok", echo: true });
+
+function contentChunk(text) {
+  return {
+    id: "chatcmpl-synthetic",
+    object: "chat.completion.chunk",
+    created: 1,
+    model: "synthetic-model",
+    choices: [{ index: 0, delta: { role: "assistant", content: text }, finish_reason: null }],
+  };
+}
 
 function streamAnswer(text) {
   const chunks = [
-    {
-      id: "chatcmpl-synthetic",
-      object: "chat.completion.chunk",
-      created: 1,
-      model: "synthetic-model",
-      choices: [{ index: 0, delta: { role: "assistant", content: text }, finish_reason: null }],
-    },
+    contentChunk(text),
     {
       id: "chatcmpl-synthetic",
       object: "chat.completion.chunk",
@@ -48,6 +52,7 @@ export function startLoopbackProvider(options = {}) {
     corpusRoot = ANNOTATION_ROOT,
     uncertainDocuments = [],
     failAfter = Number.POSITIVE_INFINITY,
+    stall = false,
   } = options;
   if (!Number.isInteger(port) || port < 0 || port > 65535) {
     throw new Error("port must be an integer between 0 and 65535");
@@ -58,7 +63,25 @@ export function startLoopbackProvider(options = {}) {
   const corpus = annotated ? loadCorpus(corpusRoot) : null;
   const uncertain = annotated ? resolveDocuments(corpus, uncertainDocuments) : new Set();
   const requests = [];
+  const stalled = new Set();
   let calls = 0;
+  // Streams the first content chunk and holds the response open so a turn can
+  // be cancelled mid-stream without ever completing.
+  function stallAnswer(text) {
+    const encoder = new TextEncoder();
+    let open;
+    const body = new ReadableStream({
+      start(controller) {
+        open = controller;
+        stalled.add(controller);
+        controller.enqueue(encoder.encode(`data: ${JSON.stringify(contentChunk(text))}\n\n`));
+      },
+      cancel() {
+        if (open) stalled.delete(open);
+      },
+    });
+    return new Response(body, { headers: { "content-type": "text/event-stream" } });
+  }
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port,
@@ -87,13 +110,13 @@ export function startLoopbackProvider(options = {}) {
         }
         if (!annotated) {
           const text = JSON.stringify({ ...FIXED_RESPONSE, call: calls });
-          return streamAnswer(text);
+          return stall ? stallAnswer(text) : streamAnswer(text);
         }
         const outcome = answerCompletion(corpus, entry.body, { uncertain });
         if (!outcome.ok) {
           return new Response(outcome.reason, { status: 400 });
         }
-        return streamAnswer(outcome.text);
+        return stall ? stallAnswer(outcome.text) : streamAnswer(outcome.text);
       }
       return new Response("not found", { status: 404 });
     },
@@ -102,6 +125,14 @@ export function startLoopbackProvider(options = {}) {
     port: server.port,
     requests,
     stop() {
+      for (const controller of stalled) {
+        try {
+          controller.close();
+        } catch {
+          // already closed by the client
+        }
+      }
+      stalled.clear();
       server.stop(true);
     },
   };

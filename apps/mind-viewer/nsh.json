@@ -14,7 +14,7 @@
       "version": "^0.2.0-alpha.1"
     },
     "agents-hub-nshm": {
-      "version": "0.2.0",
+      "version": "0.2.1",
       "features": ["all-drivers"]
     }
   },

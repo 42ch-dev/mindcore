@@ -489,8 +489,9 @@ test("switching harness or model updates the sentence and confirm sends only the
   expect(picked.sentence).toContain("模型 anthropic / sonnet");
 
   sheet.choose("not-a-target");
-  expect(sheet.plan().kind).toBe("ready");
-  if (sheet.plan().kind === "ready") expect(sheet.plan().batch?.choice).toEqual(sonnet);
+  const unchanged = sheet.plan();
+  expect(unchanged.kind).toBe("ready");
+  if (unchanged.kind === "ready") expect(unchanged.batch.choice).toEqual(sonnet);
   sheet.choose(choiceKey(defaultClaude));
   sheet.confirm();
   expect(sent).toEqual([{ documents: preview.documents, note: null, choice: defaultClaude }]);

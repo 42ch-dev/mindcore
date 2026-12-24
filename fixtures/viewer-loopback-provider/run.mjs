@@ -2,8 +2,10 @@
 // Usage: NSH_BIN=/absolute/path/to/nsh CARGO_HOME=/absolute/isolated/offline/cargo \
 //   MIND_VIEWER_OMP=/absolute/path/to/omp bun fixtures/viewer-loopback-provider/run.mjs
 // Requires Bun, cargo on PATH, and macOS /usr/bin/sandbox-exec. Missing
-// confinement is a failure, not a skip. Omit MIND_VIEWER_OMP to check the
-// plain and staged SKIP paths.
+// confinement is a failure, not a skip. CARGO_HOME must be a private offline
+// cache holding the workspace crates; RUSTUP_HOME may be set when rustup does
+// not live beside the cargo bin. Omit MIND_VIEWER_OMP to check the plain and
+// staged SKIP paths.
 // This headless probe runs the test by path, not the manifest entry.
 //
 // Stages an ephemeral copy outside this checkout, runs the process-boundary
@@ -26,6 +28,7 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, "../..");
 const appDir = path.join(root, "apps/mind-viewer");
 const testFile = "src/boundary.test.ts";
+const processTestFile = "src/reasoning/process-boundary.test.ts";
 const testOnlyEnv = "MIND_VIEWER_OMP";
 const expectedCapabilities = {
   picker: true,
@@ -33,10 +36,11 @@ const expectedCapabilities = {
 const stagedEnvNames = ["PI_CODING_AGENT_DIR", testOnlyEnv];
 const skipReason = "MIND_VIEWER_OMP is not configured or granted to this app";
 const appTestName = "drive the annotated October batch through the isolated omp host";
+const frameTestName = "run two exact role frames through the isolated omp host";
 const expectedDependencies = {
   "mindcore-nshm": { path: "../../crates/mindcore-nshm", version: "^0.2.0-alpha.1" },
   "mind-viewer-folder-source": { path: "ext/folder-source", version: "^0.2.0-alpha.1" },
-  "agents-hub-nshm": { version: "0.2.0", features: ["all-drivers"] },
+  "agents-hub-nshm": { version: "0.2.1", features: ["all-drivers"] },
 };
 const expectedModules = {
   "agents-hub-nshm": "agents-hub",
@@ -105,14 +109,15 @@ function escapeAt(json) {
   return out;
 }
 
-// shortcut: Task 6 records the kernel's exact wire frame once the instructions contract lands.
+// The kernel's serde_json build preserves object insertion order: payload
+// keys first, then instructions and output_schema.
 function promptFrame(request) {
   const payload = JSON.parse(request.payload);
-  return escapeAt(JSON.stringify(canonical({
-    instructions: "",
-    output_schema: request.outputSchema,
+  return escapeAt(JSON.stringify({
     ...payload,
-  })));
+    instructions: request.systemPrompt,
+    output_schema: request.outputSchema,
+  }));
 }
 
 function readJson(file) {
@@ -126,6 +131,11 @@ function copyFile(from, to) {
 
 function shellQuote(value) {
   return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+// nsh title-cases the path displayed on a passing test line.
+function displayPath(file) {
+  return file.charAt(0).toUpperCase() + file.slice(1);
 }
 
 function tail(value, limit = 4000) {
@@ -335,6 +345,9 @@ function assertSkip(result, label) {
 }
 
 const stage = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "mind-viewer-process-boundary.")));
+// NSH installs registry nshms under $HOME; keep that home outside the stage
+// workspace so cargo does not treat an installed nshm as a workspace member.
+const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "mind-viewer-process-boundary-home.")));
 const stagedApp = path.join(stage, "apps/mind-viewer");
 const nsh = process.env.NSH_BIN;
 let provider;
@@ -397,7 +410,7 @@ try {
   const rustupHome = explicitRustupHome || path.join(path.dirname(path.dirname(cargoBin)), ".rustup");
   const baseEnv = {
     PATH: `${cargoBin}:/usr/bin:/bin`,
-    HOME: path.join(stage, "home"),
+    HOME: home,
     TMPDIR: path.join(stage, "tmp"),
     LANG: "en_US.UTF-8",
     CARGO_HOME: cargoHome,
@@ -406,24 +419,8 @@ try {
     CARGO_TARGET_DIR: path.join(stage, "target"),
     SQLX_OFFLINE: "true",
   };
-  fs.mkdirSync(baseEnv.HOME);
+  fs.mkdirSync(path.join(stage, "home"));
   fs.mkdirSync(baseEnv.TMPDIR);
-
-  // The generated app workspace optimizes dependencies for interactive
-  // development. This proof needs a single cold test build, not an optimized UI.
-  fs.mkdirSync(path.join(stage, ".cargo"));
-  fs.writeFileSync(path.join(stage, ".cargo/config.toml"), [
-    '[profile.dev.package."*"]',
-    "opt-level = 0",
-    "debug = false",
-    "[profile.dev]",
-    "debug = false",
-    "incremental = false",
-  ].join("\n"));
-  // All cases share one fresh NSH project, including its generated Rust
-  // workspace. Only the two source directories are links, not build outputs.
-  for (const file of ["Cargo.toml", "Cargo.lock"]) copyFile(path.join(root, file), path.join(stage, file));
-  fs.symlinkSync(path.join(root, "crates"), path.join(stage, "crates"));
 
   // The app, intake entry and explicit test can each have their own declarations.
   const generated = [
@@ -442,6 +439,24 @@ try {
       }
     }
   }
+
+  // The generated app workspace optimizes dependencies for interactive
+  // development. This proof needs a single cold test build, not an optimized UI.
+  fs.mkdirSync(path.join(stage, ".cargo"));
+  fs.writeFileSync(path.join(stage, ".cargo/config.toml"), [
+    '[profile.dev.package."*"]',
+    "opt-level = 0",
+    "debug = false",
+    "[profile.dev]",
+    "debug = false",
+    "incremental = false",
+  ].join("\n"));
+  // All cases share one fresh NSH project, including its generated Rust
+  // workspace. Only the two source directories are links, not build outputs.
+  // NSH builds under TMPDIR, which is inside this stage, so the workspace root
+  // must not exist until the app copy is in place.
+  for (const file of ["Cargo.toml", "Cargo.lock"]) copyFile(path.join(root, file), path.join(stage, file));
+  fs.symlinkSync(path.join(root, "crates"), path.join(stage, "crates"));
 
   const stagedApp = path.join(stage, "apps/mind-viewer");
   fs.cpSync(appDir, stagedApp, {
@@ -465,6 +480,7 @@ try {
   manifest.capabilities.fs = { write: [dataDir] };
   fs.writeFileSync(path.join(stagedApp, "nsh.json"), JSON.stringify(manifest));
   copyFile(path.join(here, "runner.ts"), path.join(stagedApp, "src/reasoning/process-boundary.runner.ts"));
+  copyFile(path.join(here, "process-boundary.test.ts"), path.join(stagedApp, processTestFile));
   const noBinary = await run("staged", nsh, testArgs, negativeEnv, forbidden);
   assertSkip(noBinary, "staged nsh test without MIND_VIEWER_OMP");
   const stagedModules = Object.fromEntries(
@@ -514,7 +530,7 @@ try {
     if (label === "foreign") env.PI_CODING_AGENT_DIR = path.join(stage, "foreign/agent");
     const result = await run(label, nsh, testArgs, env, forbidden);
     const failures = result.output.split("\n").filter((line) => line.startsWith("✗ "));
-    const reason = "synthetic staging is not configured (PI_CODING_AGENT_DIR is not the fixture stage)";
+    const reason = "synthetic staging is not configured; refusing to launch omp; run fixtures/viewer-loopback-provider/run.mjs";
     if (result.status === 0 || failures.length !== 1 ||
         !failures[0].startsWith(`✗ ${testFile} › ${appTestName} (`) ||
         !result.output.split(`${failures[0]}\n`)[1]?.split("\n")[0].includes(reason) ||
@@ -536,25 +552,25 @@ try {
     const wrapper = path.join(dir, "bin/omp");
     fs.mkdirSync(path.dirname(wrapper), { recursive: true });
     fs.mkdirSync(path.join(dir, "home"));
-    fs.mkdirSync(path.join(dataDir, "run"), { recursive: true });
+    fs.mkdirSync(dataDir, { recursive: true });
     if (label === "unconfigured") {
       fs.mkdirSync(agent);
     } else {
       fs.cpSync(path.join(here, "agent-dir"), agent, { recursive: true });
     }
-    if (frameProbe) fs.writeFileSync(path.join(dataDir, "run/sentinel.txt"), decoy);
+    if (frameProbe) fs.writeFileSync(path.join(dataDir, "sentinel.txt"), decoy);
     if (annotated) stageBoundary(stagedApp, stage, label);
-    provider = startLoopbackProvider({ annotated });
-    // Verify NSH filtered the parent's value before sanitizing the wrapper
-    // environment. Injecting it after this boundary would override the app's .env.
+    provider = startLoopbackProvider({ annotated, stall: label === "interrupt" });
+    // The kernel spawns the harness directly, so the wrapper only checks the
+    // agent directory it received and, for the frame probes, that the harness
+    // never ran inside the app data directory holding the decoy.
     fs.writeFileSync(wrapper, [
       "#!/bin/sh",
       "set -eu",
       `test "$PI_CODING_AGENT_DIR" = ${shellQuote(agent)}`,
-      'test -z "${NULL_PROMPT+x}"',
       ...(frameProbe ? [
-        `test "$(/bin/pwd -P)" = ${shellQuote(path.join(dataDir, "run"))}`,
-        `test "$(/bin/cat sentinel.txt)" = ${shellQuote(decoy)}`,
+        `test "$(/bin/pwd -P)" != ${shellQuote(dataDir)}`,
+        "test ! -e sentinel.txt",
       ] : []),
       `printf '%s\\n' "$$" >> ${shellQuote(marker)}`,
       `exec /usr/bin/env -i PATH=/usr/bin:/bin HOME=${shellQuote(path.join(dir, "home"))} ` +
@@ -564,34 +580,46 @@ try {
     ].join("\n"), { mode: 0o700 });
     const env = {
       ...baseEnv,
-      PATH: `${path.dirname(wrapper)}:${baseEnv.PATH}`,
+      // agents-hub prepends known login dirs that are missing from PATH, so
+      // keep the real omp directory after the wrapper to keep it first.
+      PATH: `${path.dirname(wrapper)}:${baseEnv.PATH}:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/local/sbin`,
       [testOnlyEnv]: wrapper,
       PI_CODING_AGENT_DIR: agent,
     };
     if (label === "false") env.NULL_PROMPT = "false";
-    const args = annotated ? ["test", "src/boundary.test.ts", "--verbose"] : testArgs;
+    const file = annotated ? testFile : processTestFile;
+    const args = ["test", file, "--verbose"];
     const probe = await run(label, nsh, args, env, marker);
     const launches = fs.existsSync(marker) ? fs.readFileSync(marker, "utf8").trim().split("\n").length : 0;
     const posts = provider.requests.filter((request) => request.method === "POST").length;
     console.log(`${label}: ${launches} isolated launches; ${posts} provider POSTs`);
     if (provider.requests.length >= 65) fail(`${label}: request history may have been truncated`);
     if (!frameProbe && !annotated && posts !== 0) fail("unexpected POST");
+    const expectedLaunches = {
+      wrong: 1,
+      false: 2,
+      unset: 2,
+      unconfigured: 1,
+      decline: 2,
+      interrupt: 4,
+      settle: 18,
+    };
     if (probe.status !== 0 || !/\b1 passed, 0 failed\b/.test(probe.output)) {
       // A cleanly reaped assertion failure still fails this invocation. Collect
       // the other independent scenarios with fresh homes and listeners.
       console.error(`FAIL: ${label}: the app test did not pass`);
       exitCode = 1;
-    } else if (launches !== (frameProbe || annotated ? 2 : 1)) {
-      fail(`${label}: unexpected wrapper count ${launches}`);
+    } else if (launches !== expectedLaunches[label]) {
+      fail(`${label}: unexpected wrapper count ${launches}, expected ${expectedLaunches[label]}`);
     } else if (annotated) {
       assertBoundary(stage, label, provider.requests, probe.output);
     } else {
       const name = label === "wrong" ? "refuse a mismatched destination"
-        : label === "unconfigured" ? "close without a configured provider" : appTestName;
-      if (!probe.output.includes(`✓ ${testFile} › ${name} (`)) fail(`${label}: missing named test`);
+        : label === "unconfigured" ? "close without a configured provider" : frameTestName;
+      if (!probe.output.includes(`✓ ${displayPath(file)} › ${name} (`)) fail(`${label}: missing named test`);
       if (frameProbe) {
         assertProviderCalls(provider, expectedFrame, decoy);
-        console.log(`NULL_PROMPT=${label}: two exact ${Buffer.byteLength(expectedFrame)}-byte frames, literal /help and @sentinel.txt, no decoy, system message or tools`);
+        console.log(`frame probe ${label}: two exact ${Buffer.byteLength(expectedFrame)}-byte frames, literal /help and @sentinel.txt, no decoy, system message or tools`);
       } else {
         console.log(`${label}: refused; zero POSTs`);
       }
@@ -624,10 +652,11 @@ try {
   }
   if (quiescent) {
     fs.rmSync(stage, { recursive: true, force: true });
-    if (fs.existsSync(stage)) fail("staging removal failed");
+    fs.rmSync(home, { recursive: true, force: true });
+    if (fs.existsSync(stage) || fs.existsSync(home)) fail("staging removal failed");
     console.log("private stage removed");
   } else {
-    console.error(`owned processes not confirmed stopped; preserving ${stage}`);
+    console.error(`owned processes not confirmed stopped; preserving ${stage} and ${home}`);
     exitCode = 1;
   }
 }

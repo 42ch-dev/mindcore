@@ -1,4 +1,4 @@
-// Tier selection, honest Tier 2 targets, strict schemas and the 0.2.0 turn
+// Tier selection, honest Tier 2 targets, strict schemas and the 0.2.1 turn
 // frame: Tier 1 is preferred only with seal and attestation; Tier 2 discloses
 // the harness model honestly and never sets instructions or fabricates a host.
 import { expect, test } from "nsh/test";
@@ -502,7 +502,7 @@ test("strict output schemas are closed, fully required and free of oneOf/const",
   for (const schema of loosers) expect(strictOutputSchema(schema)).toBe(false);
 });
 
-test("turn input keeps 0.2.0 compatibility and never sets instructions on structured_shot", () => {
+test("turn input passes instructions only for pure_reasoning and never for structured_shot", () => {
   const frame = {
     systemPrompt: "the library's fixed prompt",
     outputSchema: { type: "object" },
@@ -519,11 +519,11 @@ test("turn input keeps 0.2.0 compatibility and never sets instructions on struct
 
   const pure = turnInputForTier("pure_reasoning", frame, DESTINATION);
   expect(pure).toEqual({
+    instructions: frame.systemPrompt,
     prompt: frame.payload,
     outputSchema: frame.outputSchema,
     consent: DESTINATION,
   });
-  expect("instructions" in pure).toBe(false);
   expect(() => turnInputForTier("pure_reasoning", frame)).toThrow(HubRefusal);
 });
 
@@ -585,8 +585,8 @@ test("openTierSessionHost opens denyAll sessions, frames both tiers and never se
     consent: DESTINATION,
     prompt: '{"leg":"access"}',
     outputSchema: { type: "object" },
+    instructions: "fixed system prompt",
   });
-  expect("instructions" in pureRaw.requests[0]).toBe(false);
   await pureHost.close();
   expect(pureRaw.closes).toBe(1);
 });

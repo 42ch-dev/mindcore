@@ -1,8 +1,8 @@
 # A synthetic provider at the fixture's loopback endpoint. Keep the port in
-# step with server.mjs, run.mjs and process-boundary.test.ts.
+# step with server.mjs, runner.ts and boundary.runner.ts.
 providers:
   loopback:
-    baseUrl: http://127.0.0.1:43117/v1
+    baseUrl: http://127.0.0.1:43119/v1
     api: openai-completions
     auth: none
     models:
