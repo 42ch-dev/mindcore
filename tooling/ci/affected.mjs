@@ -8,7 +8,7 @@
 // may narrow the run; every other event prints `--workspace`. The same happens
 // for any uncertainty: an empty or unreadable change, a path outside every
 // member, a path that can change every package (Cargo.toml, Cargo.lock,
-// .cargo/, .sqlx/, .config/, tooling/, .github/, bindings/, docs/, .agents/,
+// .cargo/, .sqlx/, .config/, tooling/, .github/, docs/, .agents/,
 // toolchain and linter configs), unavailable metadata, a feature mismatch that
 // no workspace activator explains, an unmet `required-features` target, or a
 // selection that fails validation.
@@ -37,7 +37,6 @@ const GLOBAL_PREFIXES = [
   '.github/',
   '.sqlx/',
   '.agents/',
-  'bindings/',
   'docs/',
   'tooling/',
 ];

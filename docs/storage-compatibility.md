@@ -67,7 +67,8 @@ in the order dirty, unknown/newer, checksum mismatch, gap. `MindStore::open` ret
 migration table is absent or empty; every other kind carries the observed applied versions and the
 first offending one. `SchemaRefusalKind::as_str` is the stable
 name: `schema_newer`, `schema_divergent`, `schema_unrecognized`, `schema_dirty`. A host that
-surfaces the addon's refusal envelope uses `SchemaRefusal::into_spoke_reject`: code
+surfaces schema refusals in wire form uses `SchemaRefusal::into_spoke_reject` (the daemon, the SPOKE
+write path and `mindcore-nshm` all do): code
 `INVALID_STATUS`, message `"the database schema is not compatible with this build"`, and details
 `{"kind": …, "applied": [...], "embedded": [...], "version": …}`.
 
@@ -106,12 +107,14 @@ one that wrote it, and retrying does not clear it. Keep the store and recover it
 copy or a diagnosed repair of that row; `open` never rewrites it.
 
 At the [initial release](https://github.com/42ch-dev/mindcore/releases) the embedded
-set was the single `0001_init.sql`, so `open` ran
+set was the single `0001_init.sql`, so that release's `open` ran
 the migrator directly and created a database that already had that schema and recorded `{1}` in
 `_sqlx_migrations`. That release accepted a database recorded as exactly `{1}` and answered any
 other recorded row set with SQLx's own migration error; there was no `SchemaRefusal` then, and with
-no later file there was nothing to append either. Under this build the same states classify as the
-matching `SchemaRefusalKind`.
+no later file there was nothing to append either. That single-file set is a historical baseline,
+not this build's state: this build embeds the full sequence of `NNNN_*.sql` files in
+`crates/mindcore-sqlite/migrations/` (tracked in `tooling/migrations/migrations.lock.json`) and
+classifies the same states as the matching `SchemaRefusalKind`.
 
 Later releases only append, so a database recorded at the set of release *N* opens under release
 *N* and under every later release — the appended files are pending there and the migrator applies

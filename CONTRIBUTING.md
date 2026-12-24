@@ -85,7 +85,7 @@ It runs from the copy the *base* commit carries, never the head's own, and fails
 `--workspace`: CI first creates a local two-parent synthetic merge commit with `git merge-tree`
 and `git commit-tree`, then checks out and classifies that same commit. An empty change, a path
 outside the member roots, a global path (`Cargo.toml`, `Cargo.lock`, `.cargo/`, `.sqlx/`,
-`.config/`, `tooling/`, `.github/`, `bindings/`, `docs/`, `.agents/`, toolchain and linter
+`.config/`, `tooling/`, `.github/`, `docs/`, `.agents/`, toolchain and linter
 configs), unavailable metadata, or a feature mismatch no workspace member can explain also
 selects the full workspace. Main, the nightly schedule and every other event always run the full
 workspace. `lint` still type-checks every target of every package, so a compile error cannot hide

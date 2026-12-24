@@ -3,7 +3,7 @@
 A release is one flow, driven by two workflows:
 
 1. Dispatch `new-release.yml` (`workflow_dispatch`): it bumps the workspace
-   version, sets `bindings/node/package.json`, renders the changelog section and
+   version, updates internal dependency pins, renders the changelog section and
    opens the `release`-labelled bump pull request. It is the only release path,
    including the same-core prerelease an agent prepares — see
    [Anticipated versions and agent prereleases](#anticipated-versions-and-agent-prereleases).
@@ -17,7 +17,7 @@ A release is one flow, driven by two workflows:
    reconciliation). The verify/publish chain defined by `.github/workflows/release.yml` uploads
    the publishable cohort in dependency order (`tag-sqlite` marks the published migration set
    right after the SQLite upload), and only after the whole cohort published does `finalize`
-   verify the binding, create the annotated
+   verify the source binding, create the annotated
    `v<version>` tag on the merge commit and the GitHub Release from that version's
    changelog section.
 
@@ -124,8 +124,8 @@ prerelease, the workspace must be stable, the target must keep the same major.mi
 (`X.Y.Z` -> `X.Y.Z-<identifier>`) and the core must not be tagged (`vX.Y.Z`) — it refuses a stable
 target, a different core, an already-prerelease workspace, a released core and a shallow or
 unreadable clone, and never reads a missing answer as "untagged". The dispatch then bumps
-`[workspace.package]`, every member lock entry and every internal `version` pin, sets
-`bindings/node/package.json` to the same version, renders the `## [<version>]` changelog section —
+`[workspace.package]`, every member lock entry and every internal `version` pin, renders the
+`## [<version>]` changelog section —
 copying the prepared stable core's `## [<core>]` notes into it while that section stays in place —
 and opens the `release`-labelled pull request. A section already committed for the target version is
 preserved as reviewed: only generated entries it does not already carry are added. Review that
@@ -146,7 +146,7 @@ not dispatch it without the owner's authorization.
 ## Publish order
 
 ```
-mindcore-base → mindcore-spi → mindcore-sqlite → mindcore-knowledge → mindcore-spoke → mindcore-runtime
+mindcore-base → mindcore-spi → mindcore-sqlite → mindcore-knowledge → mindcore-spoke → mindcore-runtime → mindcore-nshm
 ```
 
 crates.io resolves a dependency only after it is already published, and each public crate pins the
@@ -160,9 +160,11 @@ those edges — not a claim that every crate depends on every earlier one:
 - `mindcore-spoke` depends on `mindcore-base`, `mindcore-spi`, `mindcore-sqlite` and
   `mindcore-knowledge`.
 - `mindcore-runtime` depends on every earlier package in that list.
+- `mindcore-nshm` is the seventh public crate and depends on `mindcore-base` and
+  `mindcore-runtime`; `PUBLISHABLE` in `tooling/semver/check.mjs` lists it last.
 
-The `verify-*`/`publish-*` chain publishes in that order, and stops on the first
-failure: a crate that cannot be published leaves the later crates unpublished rather than half
+The workflow's `verify-*`/`publish-*` chain publishes in the chain order above, and stops on the
+first failure: a crate that cannot be published leaves the later crates unpublished rather than half
 released.
 
 Each pair is idempotent. `tooling/release/verify-crate.sh` runs `cargo publish --locked --dry-run`;
@@ -293,9 +295,9 @@ never uploaded does not exist to yank. To ship a fix, publish a new version.
 
 ## Not published
 
-`mindcore-daemon`, `mindcore-binding`, `mindcore-reference` and `mindcore-consumer-tests` are
-`publish = false`: they are the delivery surfaces of this repository — the peer host, the Node
-addon, the rendering reference — plus the external consumer test crate, not a supported public API,
+`mindcore-daemon`, `mindcore-reference` and `mindcore-consumer-tests` are
+`publish = false`: they are the delivery surfaces of this repository — the peer host and the
+rendering reference — plus the external consumer test crate, not a supported public API,
 and the workflow has no job for them.
 
 ## Documentation

@@ -387,7 +387,7 @@ describe("bump-version", () => {
     );
   });
 
-  it("cuts 0.2.0 -> 0.2.0-alpha.1 and pins the Node package", () => {
+  it("cuts 0.2.0 -> 0.2.0-alpha.1", () => {
     const root = createPathDependencyFixture();
     writeFileSync(
       join(root, "Cargo.toml"),
@@ -396,9 +396,6 @@ describe("bump-version", () => {
         'version = "0.2.0"',
       ),
     );
-    mkdirSync(join(root, "bindings/node"), { recursive: true });
-    const pkg = `{\n  "name": "mindcore",\n  "version": "0.2.0",\n  "private": true\n}\n`;
-    writeFileSync(join(root, "bindings/node/package.json"), pkg);
     initRepo(root);
 
     const result = run(root, "bump-version.mjs", ["0.2.0-alpha.1", "--prerelease"]);
@@ -407,69 +404,45 @@ describe("bump-version", () => {
       readFileSync(join(root, "Cargo.toml"), "utf8"),
       /^version = "0\.2\.0-alpha\.1"$/m,
     );
-    assert.equal(
-      readFileSync(join(root, "bindings/node/package.json"), "utf8"),
-      pkg.replace('"version": "0.2.0"', '"version": "0.2.0-alpha.1"'),
+    const lock = readFileSync(join(root, "Cargo.lock"), "utf8");
+    assert.match(lock, /name = "a"\nversion = "0\.2\.0-alpha\.1"/);
+    assert.match(lock, /name = "b"\nversion = "0\.2\.0-alpha\.1"/);
+    assert.deepEqual(
+      readdirSync(root)
+        .filter((name) => name !== ".git")
+        .sort(),
+      ["Cargo.lock", "Cargo.toml", "crates"],
     );
   });
 
-  it("keeps the Node lockfile root versions in lockstep with package.json", () => {
+  it("leaves files outside the Cargo manifests and lock untouched", () => {
     const root = createPathDependencyFixture();
-    mkdirSync(join(root, "bindings/node"), { recursive: true });
-    writeFileSync(
-      join(root, "bindings/node/package.json"),
-      `{\n  "name": "mindcore",\n  "version": "0.1.0",\n  "private": true\n}\n`,
-    );
-    const lock = {
-      name: "mindcore",
-      version: "0.1.0",
-      lockfileVersion: 3,
-      requires: true,
-      packages: {
-        "": { name: "mindcore", version: "0.1.0" },
-        "node_modules/typescript": { version: "5.9.3" },
-      },
-    };
-    writeFileSync(
-      join(root, "bindings/node/package-lock.json"),
-      `${JSON.stringify(lock, null, 2)}\n`,
-    );
+    mkdirSync(join(root, "notes"), { recursive: true });
+    const pkg = `{\n  "name": "mindcore",\n  "version": "0.1.0",\n  "private": true\n}\n`;
+    writeFileSync(join(root, "package.json"), pkg);
+    writeFileSync(join(root, "notes/keep.json"), `{\n  "version": "0.1.0"\n}\n`);
+    const entries = readdirSync(root).sort();
 
     const result = run(root, "bump-version.mjs", ["0.2.0"]);
     assert.equal(result.status, 0, result.stderr);
-    assert.match(
-      readFileSync(join(root, "bindings/node/package.json"), "utf8"),
-      /"version": "0\.2\.0"/,
+    assert.match(readFileSync(join(root, "Cargo.toml"), "utf8"), /^version = "0\.2\.0"$/m);
+    assert.equal(readFileSync(join(root, "package.json"), "utf8"), pkg);
+    assert.equal(
+      readFileSync(join(root, "notes/keep.json"), "utf8"),
+      `{\n  "version": "0.1.0"\n}\n`,
     );
-    const updated = JSON.parse(
-      readFileSync(join(root, "bindings/node/package-lock.json"), "utf8"),
-    );
-    assert.equal(updated.version, "0.2.0");
-    assert.equal(updated.packages[""].version, "0.2.0");
-    assert.equal(updated.packages["node_modules/typescript"].version, "5.9.3");
+    assert.deepEqual(readdirSync(root).sort(), entries);
   });
 
-  it("leaves the tree untouched when the Node package has no version", () => {
+  it("does not require a version in an unrelated package.json", () => {
     const root = createPathDependencyFixture();
-    mkdirSync(join(root, "bindings/node"), { recursive: true });
-    writeFileSync(
-      join(root, "bindings/node/package.json"),
-      `{\n  "name": "mindcore",\n  "private": true\n}\n`,
-    );
-    const before = {
-      cargo: readFileSync(join(root, "Cargo.toml"), "utf8"),
-      lock: readFileSync(join(root, "Cargo.lock"), "utf8"),
-      member: readFileSync(join(root, "crates/b/Cargo.toml"), "utf8"),
-      node: readFileSync(join(root, "bindings/node/package.json"), "utf8"),
-    };
+    const pkg = `{\n  "name": "mindcore",\n  "private": true\n}\n`;
+    writeFileSync(join(root, "package.json"), pkg);
 
     const result = run(root, "bump-version.mjs", ["0.2.0"]);
-    assert.notEqual(result.status, 0);
-    assert.match(result.stderr, /missing "version"/);
-    assert.equal(readFileSync(join(root, "Cargo.toml"), "utf8"), before.cargo);
-    assert.equal(readFileSync(join(root, "Cargo.lock"), "utf8"), before.lock);
-    assert.equal(readFileSync(join(root, "crates/b/Cargo.toml"), "utf8"), before.member);
-    assert.equal(readFileSync(join(root, "bindings/node/package.json"), "utf8"), before.node);
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(readFileSync(join(root, "Cargo.toml"), "utf8"), /^version = "0\.2\.0"$/m);
+    assert.equal(readFileSync(join(root, "package.json"), "utf8"), pkg);
   });
 
   it("refuses --prerelease in a shallow clone, where tags may be hidden", () => {
