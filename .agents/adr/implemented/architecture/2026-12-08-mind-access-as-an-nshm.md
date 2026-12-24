@@ -1,7 +1,8 @@
 # ADR: The Mind access surface is delivered as an nshm, and the Node addon is retired
-Status: implemented — the delivered subset is the standing decision; unfinished acceptance remains in the same-name proposed record
+Status: implemented — the nshm is the standing TypeScript-host access surface and the Node addon is retired
 Date: 2026-12-08
 Related: `2026-12-08-base-runs-on-the-host-executor.md`, `2026-11-25-three-delivery-forms.md`, `2026-12-05-public-crate-release-boundary.md`, `2026-11-24-release-pipeline.md`, `2026-11-20-embedded-sqlite-storage.md`, `2026-11-21-principal-routing.md`, `2026-11-25-mind-is-one-memory-space.md`, `2026-11-25-one-surface-serves-many-minds.md`, `2026-11-27-machine-owned-knowledge-writes.md`, `2026-11-28-grants-list-admin-scope-and-cursor.md`, `2026-11-25-create-default-grant-set.md`, `2026-12-02-generic-core-and-consumer-boundary.md`, `https://github.com/42ch-dev/mindcore/issues/87`
+Supersedes: `2026-11-25-three-delivery-forms.md` (the TypeScript-host delivery form's carrier: `mindcore-nshm` replaces the native binding; the Rust-embedding form, the SPOKE-peer form, the daemon position and the no-HTTP decision still stand), `2026-12-05-public-crate-release-boundary.md` (the six-crate public boundary and `mindcore-binding` privacy clause: seven public crates including `mindcore-nshm` and removal of `mindcore-binding`; the remaining public/private rationale and release policy still stand)
 
 ## Problem
 
@@ -22,22 +23,25 @@ authoritative. An nshm that opens no socket links none of it.
 
 ## Decision
 
-The substrate for the nshm now supports independent store handles, bounded knowledge_list_page reads beyond the former collection cap, forward migration that preserves rows, and named refusal of a newer schema. Runtime serving transport is optional rather than part of the default dependency closure.
+The TypeScript-host access surface is `crates/mindcore-nshm`: one public nshm crate that registers a single module specifier, `"mindcore"`, and exports the typed Native Shell module (`MindcoreClient`, `MindHandle`, `MindcoreRefusal`). A consumer module imports only `"mindcore"` from Mindcore (alongside Native Shell's own `"nsh"` / `"nsh/test"` imports), and a repository static check in `crates/mindcore-nshm/tests/consumer_boundaries.rs` enforces that single-import boundary. The Node addon is retired: `crates/mindcore-binding` and `bindings/node` are removed from the workspace, no `napi` or `process.dlopen` addon path remains in the repository, and no `.node` library is loaded into the host.
 
-These are substrate capabilities, joined by the delivered `mindcore-nshm` crate, the headless Native Shell consumer fixture and the persistence-only nshm feature split. Node addon retirement does not exist. The delivered crate satisfies the persistence-only dependency
-and host-manifest/fixture acceptance criteria. The same-name proposed record retains every
-criterion not met by that delivered subset: the consumer application's own dependency and
-create/persist/recall/settle journey, deliberate `Reasoner` execution under a deadline with
-injection and cancellation, replay provenance reconciled with the caller's intent log, darwin
-arm64 evidence, Node addon retirement and documentation naming. This implemented record does
-not mark those criteria complete.
+The substrate beneath the nshm supports independent store handles, bounded `knowledge_list_page` / `knowledgeListPage` reads beyond the former collection cap with opaque authority-owned cursors, forward migration on `MindStore::open` that preserves existing rows, and named refusal of a newer or divergent schema (`SchemaRefusal` and its stable wire detail kinds; `docs/storage-compatibility.md`). Runtime serving transport is optional behind the `serving` Cargo feature on `mindcore-runtime` rather than part of the default dependency closure, so an nshm that opens no socket links none of `spoke-connect` or `libp2p`.
+
+A consumer opens its own `authority.sqlite3` through `MindcoreClient.open` by naming its authority root, tenant and principal (and, for staged writes, its `journalDir`): `<authorityRoot>/tenants/<tenant>/` is created beneath the host-supplied root, an authority root or tenant outside that root is refused, and the nshm never creates `journalDir`. The consumer creates and opens its Mind through `createMind`, `openMind` and `getMind`, and persists, recalls and settles through it. Principal and grant operations are per-Mind operations rather than one fixed caller per client: `openMindAs` opens a handle as another admitted principal (including a cell principal), and `issue_grant` issues cell-principal grants through the facade's grant checks. Typed reads (`knowledgeGet`, `knowledgeListPage`, `cognitionRead`, `recall`, `recallContext`, `recordsList`) answer stored records with authority-owned page bounds and never generate text. Every fallible call rejects with a structured refusal carrying `code`, `message` and lossless `details`, recovered by `MindcoreClient.parseRefusal`.
+
+Writes (`capture`, `review`, `absorb`, `adopt`, `knowledgePut`, `knowledgePutCarrier` and `writeDocument`) each require a caller `idempotencyKey` and return a receipt with `state`, `replayed`, `requestDigest`, per-target outcomes and `provenance` naming the principal, Mind, operation, artifact ids and committed revision. Replaying the same key with the same request replays the receipt and creates one record; a changed payload under the same key conflicts, and the returned provenance reconciles with the caller's intent log. Knowledge documents are written through the validated Knowledge gate (`2026-11-27-machine-owned-knowledge-writes.md`), and the Knowledge receipt lookup stays keyed by the caller's request id and digest so another principal's request id answers as unknown. The module writes nothing outside the host's store root, opens no socket and reads no ambient credential.
+
+`mindcore-nshm` is persistence-only by default (`default = []` in `crates/mindcore-nshm/Cargo.toml`): an application that enables only persistence and recall links no deliberation code, and feature-off builds do not export `deliberate` (checked by the feature-off declaration tests). Enabling the `deliberation` Cargo feature exports `deliberate` and lets the host's Rust inject `Reasoner`, `PolicyHook` and `DomainLens` through the Rust-only `MindcoreClient::set_providers` seam, snapshotted by handles opened afterwards (`openMind` and `openMindAs`); without an injected reasoner, `deliberate` rejects with `details.kind = "reasoner_unavailable"`. `handle.deliberate` bounds the workflow by the caller's positive timeout budget through the host timer; on deadline expiry or caller cancellation the in-flight provider future is dropped, no partial cognition record is committed, and deadline expiry rejects with `details.kind = "deadline_exceeded"`.
+
+The nshm's normal dependency closure contains neither `spoke-connect` nor `libp2p` (`crates/mindcore-nshm/Cargo.toml`, `crates/mindcore-runtime/Cargo.toml`); an application that wants the served form enables that feature explicitly, and its absence changes no operation the nshm exports. The nshm declares its `nsh-core` host dependency only in its own manifest (`crates/mindcore-nshm/Cargo.toml`, which owns its edition and toolchain requirements), and the consumer fixture (`fixtures/native-shell-consumer/nsh.json` and `nsh.lock`) builds against the Native Shell CLI configured in CI's `nshm` lane. The publishable cohort is owned by `PUBLISHABLE` in `tooling/semver/check.mjs`, which lists seven public crates with `mindcore-nshm` last; `.github/workflows/release.yml` publishes it through the `verify-nshm`/`publish-nshm` pair after `publish-runtime`. `README.md`, `README.zh-CN.md`, `docs/quickstart.md`, `docs/semver.md`, `docs/releasing.md` and `docs/serving.md` name the nshm as the TypeScript-host form. The whole surface is exercised on darwin arm64: `cargo test -p mindcore-nshm --test consumer_boundaries`, `nsh check` and `nsh test` on `fixtures/native-shell-consumer`, and read-only `nsh check` and `nsh test` on `apps/mind-viewer` all pass on Darwin arm64.
 
 ### Implementation evidence
 
+- `crates/mindcore-nshm/Cargo.toml`, `crates/mindcore-nshm/src/services.rs` (host timer and worker backed by Native Shell `timer` and `blocking`)
+- `crates/mindcore-nshm/tests/{client_surface.rs,declarations.rs,paged_reads.rs,write_contract.rs,parity.rs,consumer_boundaries.rs,deliberation.rs}`
 - `crates/mindcore-sqlite/tests/{owned_connection.rs,store_migrations.rs,schema_refusal.rs}`
-- `crates/mindcore-runtime/src/mind.rs::knowledge_list_page`
-- `crates/mindcore-runtime/tests/mind.rs`
-- `crates/mindcore-runtime/Cargo.toml`
+- `crates/mindcore-runtime/src/mind.rs::knowledge_list_page`, `crates/mindcore-runtime/tests/mind.rs`, `crates/mindcore-runtime/Cargo.toml`
+- `fixtures/native-shell-consumer/` (`nsh.json`, `mindcore.test.tsx`) and `tooling/semver/check.mjs` (`PUBLISHABLE`)
 
 ## Alternatives considered
 
@@ -59,5 +63,5 @@ not mark those criteria complete.
 - **`knowledge_list`'s cap changes meaning.** A caller that relied on the `COLLECTION_OVER_CAPACITY` refusal now paginates; the refusal stops being the answer to a large collection.
 - **The served form keeps its weight.** The feature removes `spoke-connect` and `libp2p` from the nshm's closure, not from an application that serves peers: that application still links the `libp2p` closure, and the split makes the boundary explicit rather than cheaper for everyone.
 - **Closure size is not build time.** Dependency counts omit compilation costs: `libsqlite3-sys` compiles bundled C, `sqlx-macros` is a procedural macro, and neither cost is visible in a count. Measure a consumer build instead of inferring build time from closure size.
-
-The same-name proposed record owns every unfinished acceptance criterion. This implemented record does not mark those criteria complete.
+- **Addon callers must move to the nshm.** A caller that loaded the retired addon has no `process.dlopen` entry point left and links `mindcore-nshm` (or the Rust facade) instead; per-client and per-handle principals replace the addon's single fixed `caller_id`.
+- **Registry upload is a release-dispatch event.** The cohort manifest, `verify-nshm`/`publish-nshm` chain and static and dry-run gates are verified in development; an actual crates.io upload of `mindcore-nshm` happens only on an owner-dispatched stable release.

@@ -1,6 +1,6 @@
 # ADR: Publish the runtime closure, keep the delivery surfaces private
 
-Status: implemented — the release surface names six public crates where the registry still carries three, and daemon/binding/reference stay private while the consumer-test crate stays test-only
+Status: implemented — the release surface names seven public crates including mindcore-nshm after retirement of the native binding, while daemon/reference/consumer-tests stay private and consumer-tests stays test-only
 Date: 2026-12-05
 
 ## Problem
@@ -23,10 +23,10 @@ under a SemVer promise nothing needs.
 
 ## Decision
 
-The public cohort is the runtime closure, published in dependency order:
+The public cohort is the runtime closure plus the nshm, published in dependency order:
 
 ```
-mindcore-base -> mindcore-spi -> mindcore-sqlite -> mindcore-knowledge -> mindcore-spoke -> mindcore-runtime
+mindcore-base -> mindcore-spi -> mindcore-sqlite -> mindcore-knowledge -> mindcore-spoke -> mindcore-runtime -> mindcore-nshm
 ```
 
 - `mindcore-base` — records and invariants, no I/O. No internal dependency.
@@ -35,23 +35,23 @@ mindcore-base -> mindcore-spi -> mindcore-sqlite -> mindcore-knowledge -> mindco
 - `mindcore-knowledge` — the canonical document grammar, deterministic compilation and lineage; depends on spi.
 - `mindcore-spoke` — the SPOKE memory adapter and the write entry; depends on base, spi, sqlite and knowledge.
 - `mindcore-runtime` — the `Mind` facade and the serving surface; depends on all five.
+- `mindcore-nshm` — the typed Native Shell module over the Mind facade; depends on base and runtime (with runtime's default features off) and links no serving transport by default.
 
 Each manifest pins the registry version of the crates it actually depends on, and the release
 workflow publishes in the topological order of those edges — one `verify-*`/`publish-*` pair per
-crate.
+crate. `PUBLISHABLE` in `tooling/semver/check.mjs` owns the cohort list and places `mindcore-nshm`
+last. The six-crate boundary originally recorded here is partially superseded by
+`2026-12-08-mind-access-as-an-nshm.md` for the addition of `mindcore-nshm` and the removal of
+`mindcore-binding`; the remaining public/private rationale and release policy still stand.
 
-`mindcore-daemon`, `mindcore-binding`, `mindcore-reference` and `mindcore-consumer-tests` declare
-`publish = false`:
+`mindcore-daemon`, `mindcore-reference` and `mindcore-consumer-tests` declare `publish = false`:
 
 - **`mindcore-daemon`** is a process — one store file, one Unix socket, one config schema and one
   journal directory. A host that wants that shape runs the binary from a checkout; a host that wants
   a different transport, identity or admission supplies those to `MindcoreServe` itself. Publishing
   a library would freeze a deployment shape nothing links as a library.
-- **`mindcore-binding`** is a napi `cdylib` built per platform and loaded by `bindings/node`, a
-  package that is itself `private` and not on npm. A native addon is not distributed as a crate, and
-  its ABI is decided by the Node host, not by a crates.io version.
 - **`mindcore-reference`** is an optional host-side rendering and probe reference a host may call or
-  replace, and nothing in the six public crates depends on it. Publishing it would promise an API no
+  replace, and nothing in the public cohort depends on it. Publishing it would promise an API no
   public crate needs.
 - **`mindcore-consumer-tests`** is a test-only crate: it holds the external consumer journeys over the
   published `mindcore-runtime` API, so a host's view of the facade is compiled from outside the crate.
@@ -95,13 +95,15 @@ published spoke needs published knowledge.
 
 The boundary holds, and is observable, as follows:
 
-- `node tooling/semver/check.mjs` enumerates exactly the six public crates and exits 0.
-- `cargo publish -p <crate> --dry-run` succeeds for each of the six, and refuses each of the four
-  private crates with `publish = false`.
-- `.github/workflows/release.yml` publishes in the order above, one `verify-*`/`publish-*` pair per
-  crate, `id-token: write` only on the `publish-*` jobs, and no job names a private crate.
+- `node tooling/semver/check.mjs` enumerates the seven public crates (`PUBLISHABLE`, ending with
+  `mindcore-nshm`) and exits 0.
+- `cargo publish -p <crate> --dry-run` succeeds for each public crate in `PUBLISHABLE`, and refuses
+  each of the three `publish = false` crates.
+- `.github/workflows/release.yml` publishes in the order above (including the `verify-nshm`/
+  `publish-nshm` pair after `publish-runtime`), one `verify-*`/`publish-*` pair per crate,
+  `id-token: write` only on the `publish-*` jobs, and no job names a private crate.
 - `README.md`, `README.zh-CN.md`, `docs/semver.md`, `docs/releasing.md` and `docs/quickstart.md`
-  list ten crates and state the same public/private boundary and publish order.
+  state the same public/private boundary and publish order.
 
 **The release policy is the owner's.** Releases are cut only by dispatching
 `.github/workflows/new-release.yml`; no manual release branch, release pull request, tag or GitHub
@@ -109,24 +111,25 @@ Release is a release path. crates.io is the released-version authority — `0.1.
 workspace's `0.2.0` is prepared-but-unreleased metadata that grants no authority. An agent-prepared
 release is the same-core prerelease `0.2.0-alpha.1`, cut with
 `-f version=0.2.0-alpha.1 -f prerelease=true`: the dispatch validates the move against the `v0.2.0`
-tag, bumps the manifests, sets `bindings/node/package.json`, renders the changelog and opens the
+tag, bumps the manifests, renders the changelog and opens the
 `release`-labelled pull request, which is tagged from Git and never uploaded. The stable cut of
 `0.2.0` remains owner-manual through the same dispatch.
 
 ## Risks
 
-- **A wider SemVer promise.** Spoke and the runtime become public API: an exported item can leave
-  only on a minor bump while pre-1.0. Mitigation: that is the same pre-1.0 rule the three published
-  crates already follow, and the API diff now covers all six.
-- **A proposed record would add a seventh public crate.** `2026-12-08-mind-access-as-an-nshm.md` proposes `mindcore-nshm` as the TypeScript-host form and the removal of `mindcore-binding`; this record's six-crate boundary stands until that one is implemented.
+- **A wider SemVer promise.** Spoke, the runtime and the nshm are public API: an exported item can leave
+  only on a minor bump while pre-1.0. Mitigation: that is the same pre-1.0 rule the published
+  crates already follow, and the API diff covers every crate in `PUBLISHABLE`.
+- **The nshm promotion superseded the six-crate boundary.** `2026-12-08-mind-access-as-an-nshm.md` (implemented) adds `mindcore-nshm` as a public crate and removes `mindcore-binding`; that record owns the TypeScript-host surface and this record's other public/private rules continue to apply.
 - **Three placeholder claims.** `mindcore-knowledge`, `mindcore-spoke` and `mindcore-runtime` are
   already claimed on crates.io by minimal `0.0.0` placeholder packages. A placeholder reserves a
   name; it is not a supported implementation, and nothing should depend on it. The first supported
-  version of all six is `0.2.0`, published by the workflow; until then Git remains the recommended
+  version of the public cohort is `0.2.0`, published by the workflow; until then Git remains the recommended
   source. Republishing a placeholder is a separate authorization, and this change publishes nothing.
 - **First packaging.** These three have never been packaged, so a missing `include` entry or an
   unpackageable path can only show up in the `verify-*` job. Mitigation: verification runs before
   every upload and a failed verify leaves the later crates unpublished rather than half released.
 - **The pin becomes bump-sensitive.** Every internal edge now carries a workspace version, so a
-  version bump must rewrite six manifests' pins. `tooling/release/bump-version.mjs` already rewrites
-  the inline pin of every workspace member from `[workspace].members`, so the bump stays one step.
+  version bump must rewrite the member manifests' internal pins. `tooling/release/bump-version.mjs`
+  rewrites the inline version of every internal path dependency between workspace members, so the
+  bump stays one step.
