@@ -14,10 +14,12 @@ export function Rail(props: {
   busy: boolean;
   loadFailed: boolean;
   harness: HarnessView;
+  harnessDialogOpen: boolean;
   onNew: () => void;
   onSelect: (id: string) => void;
   onChoose: (key: string) => void;
   onRefresh: () => void;
+  onHarnessDialogOpenChange: (open: boolean) => void;
 }) {
   const narrow = useNarrowWindow();
   return (
@@ -72,7 +74,7 @@ export function Rail(props: {
         testID="rail-list"
         role="list"
         accessibilityLabel="Mind 列表"
-        style={{ flex: narrow() ? 1 : undefined, minWidth: 0 }}
+        style={{ flex: 1, minWidth: 0, minHeight: 0 }}
         contentStyle={{ flexDirection: narrow() ? "row" : "column", gap: narrow() ? 4 : 2 }}
       >
         <Each of={props.minds} key={(mind) => mind.id}>
@@ -124,7 +126,13 @@ export function Rail(props: {
           )}
         </Each>
       </Scroll>
-      <RailHarness view={props.harness} onChoose={props.onChoose} onRefresh={props.onRefresh} />
+      <RailHarness
+        view={props.harness}
+        open={props.harnessDialogOpen}
+        onOpenChange={props.onHarnessDialogOpenChange}
+        onChoose={props.onChoose}
+        onRefresh={props.onRefresh}
+      />
     </View>
   );
 }

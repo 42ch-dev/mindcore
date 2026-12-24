@@ -737,3 +737,40 @@ test("a truncated listing warns that the document count is incomplete", async ()
   );
   expect(previewSentence(preview)).toBe("解析为 1 份 Markdown 文档 · 0 项未纳入 · 仅列出部分条目");
 });
+
+test("a single-model harness exposes one model and Consent choice updates the shared key without stale offers", async () => {
+  const codexDefault = structured("codex", null);
+  const luna = structured("codex", { provider: "openai", modelId: "gpt-6-luna" });
+  const singleClaude = structured("claude", { provider: "anthropic", modelId: "sonnet" });
+  const offer: ConsentOffer = { choices: [codexDefault, luna, singleClaude] };
+  const claudeKey = choiceKey(singleClaude);
+  // Selecting codex (two models) vs claude (one model) sizes the 模型 dropdown list per bucket.
+  expect(selectorOf(offer.choices, choiceKey(codexDefault)).models.length).toBe(2);
+  const claudeSelector = selectorOf(offer.choices, claudeKey);
+  expect(claudeSelector.harnesses.length).toBe(2);
+  expect(claudeSelector.models.length).toBe(1);
+
+  const preview = await previewFolder(folderOf([{ path: "a.md", text: "一份观察" }]), freshIdentity);
+  const shared = signal<string | null>(choiceKey(codexDefault));
+  const persisted: string[] = [];
+  const sheet = importSession({
+    open: true,
+    mindName: "白湖科考站",
+    identify: freshIdentity,
+    destination: offer,
+    running: false,
+    get choiceKey() { return shared(); },
+    onChoose(key: string) { persisted.push(key); shared.set(key); },
+    onClose() {},
+    onConfirm() {},
+  });
+  await sheet.pick(async () => preview);
+  sheet.choose(claudeKey);
+  expect(persisted).toEqual([claudeKey]);
+  expect(shared()).toBe(claudeKey);
+  // A preference change alone does not trip the changed-offer guard.
+  expect(sheet.plan().kind).toBe("ready");
+  expect(sheet.plan().sentence).toContain("claude");
+  expect(sheet.plan().sentence).toContain("anthropic / sonnet");
+  expect(sheet.selector().models.length).toBe(1);
+});

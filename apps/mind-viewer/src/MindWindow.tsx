@@ -9,9 +9,8 @@ import {
 import type { DefinitionDraft, MindEntry, UseClient } from "./state/minds";
 import { Creation } from "./ui/Creation";
 import { Definition } from "./ui/Definition";
-import { HarnessPanel } from "./ui/HarnessStatus";
 import { Rail } from "./ui/Rail";
-import { focusRing, StateSentence, tokens, useStackedLayout, Window } from "./ui/Window";
+import { focusRing, hoverWash, StateSentence, tokens, Window } from "./ui/Window";
 import { harnessViewOf, storagePreferences } from "./state/harness";
 import { attachReader, type FamilyKind } from "./state/reading";
 import { windowFlow, type WindowHost } from "./state/windowFlow";
@@ -204,7 +203,7 @@ export function MindWindow(props: { useClient: UseClient; host: WindowHost }) {
   const { view, current, finishing, finished } = viewer;
   attachReader(props.useClient);
   const family = signal<FamilyKind>("memory");
-  const stacked = useStackedLayout();
+  const harnessDialogOpen = signal(false);
   const flow = windowFlow(props.useClient, props.host, (info) => {
     view.update((state) => ({
       ...state,
@@ -249,10 +248,12 @@ export function MindWindow(props: { useClient: UseClient; host: WindowHost }) {
         busy={view().phase === "loading" || view().phase === "saving"}
         loadFailed={view().phase === "failed"}
         harness={harness()}
+        harnessDialogOpen={harnessDialogOpen()}
         onNew={viewer.newMind}
         onSelect={viewer.selectMind}
         onChoose={flow.choose}
         onRefresh={() => void flow.refreshHarnessDiscovery()}
+        onHarnessDialogOpenChange={(open) => harnessDialogOpen.set(open)}
       />
     }>
       <If when={view().phase === "failed"}>
@@ -260,15 +261,34 @@ export function MindWindow(props: { useClient: UseClient; host: WindowHost }) {
       </If>
       <If when={view().creating || finishing() !== null}>
         <View style={{ width: "100%", maxWidth: 560, gap: 20 }}>
-          <View style={{ paddingBottom: 16, borderBottomWidth: 1, borderBottomColor: tokens.separator }}>
-            <HarnessPanel
-              view={harness()}
-              base="onboarding"
-              stacked={stacked()}
-              onChoose={flow.choose}
-              onRefresh={() => void flow.refreshHarnessDiscovery()}
-            />
-          </View>
+          <If when={harness().status === "unavailable"}>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 8, minWidth: 0 }}>
+              <Text
+                testID="onboarding-harness-unavailable"
+                accessibilityLiveRegion="polite"
+                style={{
+                  flex: 1, minWidth: 0, fontFamily: tokens.sans, fontSize: 12.5,
+                  lineHeight: 18.75, color: tokens.inkSecondary,
+                }}
+              >
+                {harness().sentence}
+              </Text>
+              <View
+                testID="onboarding-harness-open"
+                role="button"
+                accessibilityLabel="打开分析工具与模型设置"
+                onPress={() => harnessDialogOpen.set(true)}
+                hoverStyle={hoverWash}
+                focusVisibleStyle={focusRing}
+                style={{
+                  flexShrink: 0, minHeight: 28, paddingHorizontal: 8, borderRadius: 6,
+                  justifyContent: "center", alignItems: "center",
+                }}
+              >
+                <Text style={{ fontFamily: tokens.sans, fontSize: 12.5, color: tokens.ink }}>设置</Text>
+              </View>
+            </View>
+          </If>
           <Creation
             title={view().creating ? "新建 Mind" : (finishing()?.name ?? "")}
             lead={view().creating ? "先写明这个 Mind 代表谁或什么。创建后再导入资料。" : undefined}

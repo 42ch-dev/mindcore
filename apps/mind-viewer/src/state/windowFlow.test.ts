@@ -1065,36 +1065,55 @@ test("the production window host discovers every harness and tier, shows the sel
   expect(raw.closes).toBe(2);
 }, 30_000);
 
-test("the production host selector is keyboard ordered and stacked at 360x680, and Tier 1 consent stays exact", async () => {
+test("consent hides pickers until 更改分析工具, then keyboard-orders them unclipped at 360x680", async () => {
   const app = await launch(database(), "production-host");
   try {
     await create(app, NAME);
     await app.setViewport(360, 680);
     await select(app);
-    expect(app.shows("id:consent-selector")).toBe(true);
-    expect(app.shows("id:harness-select")).toBe(true);
-    expect(app.shows("id:model-select")).toBe(true);
+    // Normal flow is note → honest sentence → 更改分析工具 → confirm, with pickers collapsed.
+    expect(app.shows("id:consent-selector")).toBe(false);
+    expect(app.shows("id:harness-select")).toBe(false);
+    expect(app.shows("id:model-select")).toBe(false);
+    expect(app.shows("id:consent-change-harness")).toBe(true);
+    expect(app.shows("id:harness-dialog")).toBe(false);
     const tier1 = app.texts().filter((text) => text.includes("同意后，这"));
     expect(tier1.length).toBe(1);
     expect(tier1[0]).toContain("first.invalid 上的 loopback / synthetic-model / openai-completions");
     expect(tier1[0]).toContain("纯推理，8 步密封，omp");
     expect(tier1[0]).not.toContain("默认模型");
-    expect(app.texts()).toContain("omp · 纯推理");
-    expect(app.texts()).toContain("loopback / synthetic-model");
+    expect(app.texts()).toContain("omp · 纯推理 · loopback / synthetic-model");
 
-    const harness = app.layout("id:harness-select");
-    const model = app.layout("id:model-select");
+    const note = app.layout("id:batch-note");
+    const link = app.layout("id:consent-change-harness");
     const sentence = app.layout("id:consent-sentence");
     const confirm = app.layout("id:consent-confirm");
-    if (!harness || !model || !sentence || !confirm) throw new Error("missing selector layout");
-    for (const box of [harness, model, sentence, confirm]) expect(box.clipped).toBe(false);
-    expect(model.y).toBeGreaterThanOrEqual(harness.y + harness.height);
-    expect(sentence.y).toBeGreaterThanOrEqual(model.y + model.height);
-    expect(confirm.y).toBeGreaterThanOrEqual(sentence.y + sentence.height);
-    expect(confirm.x + confirm.width).toBeLessThanOrEqual(360);
+    if (!note || !link || !sentence || !confirm) throw new Error("missing consent layout");
+    for (const box of [note, link, sentence, confirm]) {
+      expect(box.clipped).toBe(false);
+      expect(box.x >= 0 && box.x + box.width <= 360).toBe(true);
+    }
+    expect(sentence.y).toBeGreaterThanOrEqual(note.y + note.height);
+    expect(link.y).toBeGreaterThanOrEqual(sentence.y + sentence.height);
+    expect(confirm.y).toBeGreaterThanOrEqual(link.y + link.height);
 
-    // Tab order from the note: harness-select, model-select, sheet-close, consent-confirm.
+    // From the note, one Tab reaches 更改分析工具 and Enter expands inline pickers without a Dialog.
     await app.type("id:batch-note", "十月");
+    await app.keyboard.press("tab");
+    await app.keyboard.press("enter");
+    await app.waitFor("id:consent-selector");
+    expect(app.accessibility("id:consent-change-harness")?.expanded).toBe(true);
+    expect(app.shows("id:harness-select")).toBe(true);
+    expect(app.shows("id:model-select")).toBe(true);
+    expect(app.shows("id:harness-dialog")).toBe(false);
+    expect(app.shows("id:import-sheet")).toBe(true);
+    for (const id of ["consent-change-harness", "harness-select", "model-select"]) {
+      const box = app.layout(`id:${id}`);
+      expect(box?.clipped).toBe(false);
+      expect(box !== null && box.x >= 0 && box.x + box.width <= 360).toBe(true);
+    }
+
+    // Tab order with expanded pickers: harness-select, model-select, sheet-close, consent-confirm.
     await app.keyboard.press("tab");
     await app.keyboard.press("enter");
     expect(app.texts()).toContain("claude · 零工具结构化");
@@ -1119,6 +1138,9 @@ test("the production host launches a selected Tier 2 harness with its honest con
   try {
     await create(app, NAME);
     await select(app);
+    expect(app.shows("id:harness-select")).toBe(false);
+    await app.press("id:consent-change-harness");
+    await app.waitFor("id:harness-select");
     await app.press("id:harness-select");
     await app.press("text:claude · 零工具结构化");
     const tier2 = app.texts().filter((text) => text.includes("同意后，这"));
@@ -1371,9 +1393,10 @@ test("continuation approval prefers the shared selectedKey over the highest-trus
   });
   try {
     await app.waitFor("id:run-continue");
-    await app.waitFor("id:rail-harness-active");
+    await app.waitFor("id:rail-harness-trigger");
+    expect(app.accessibility("id:rail-harness-trigger")?.label).toContain("openai / gpt-6-luna");
     await app.waitUntil(() => app.storage().selectedKey === lunaKey);
-    expect(app.texts()).toContain("openai / gpt-6-luna");
+    expect(app.texts()).toContain("codex · 零工具结构化 · openai / gpt-6-luna");
 
     await app.press("id:run-continue");
     await app.waitFor("id:resume-confirm");

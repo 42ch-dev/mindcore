@@ -1,8 +1,7 @@
-// The import sheet's tail: the optional batch note, the restrained harness/model selector when
-// more than one target exists, the destination this host observed, and the one action the state
-// allows. It sends nothing itself; only a ready plan hands the shell the batch, and an unknown or
-// refused destination or a running analysis leaves 关闭 as the only action.
-import { Text, View } from "nsh";
+// The import sheet's tail: the optional batch note, the honest destination sentence and the
+// one action the state allows. Switchers stay collapsed behind 更改分析工具 until asked for.
+// It sends nothing itself; only a ready plan hands the shell the batch.
+import { signal, Text, View } from "nsh";
 import { Input } from "nsh/base";
 import {
   ANALYZED_LABEL,
@@ -12,7 +11,7 @@ import {
   type SelectorView,
 } from "../state/consent";
 import { ChoicePicker } from "./ChoicePicker";
-import { focusRing, tokens, useStackedLayout } from "./Window";
+import { focusRing, hoverWash, tokens, useStackedLayout } from "./Window";
 
 const noteLabel = {
   fontFamily: tokens.sans,
@@ -56,6 +55,7 @@ export function Consent(props: {
   onConfirm: () => void;
 }) {
   const stacked = useStackedLayout();
+  const pickerOpen = signal(false);
   return (
     <View style={{ gap: 12, marginTop: 4 }}>
       <If when={props.plan.kind === "ready" || props.plan.kind === "running" || props.plan.kind === "refreshing"}>
@@ -74,7 +74,44 @@ export function Consent(props: {
           />
         </View>
       </If>
+      <If when={props.plan.kind === "analyzed"}>
+        <Text
+          style={{
+            fontFamily: tokens.sans,
+            fontSize: 13.5,
+            fontWeight: 600,
+            lineHeight: 18.9,
+            color: tokens.ink,
+          }}
+        >
+          {ANALYZED_LABEL}
+        </Text>
+      </If>
+      <Text testID="consent-sentence" style={sentenceStyle}>
+        {props.plan.sentence}
+      </Text>
       <If when={props.selector.visible}>
+        <View
+          testID="consent-change-harness"
+          role="button"
+          accessibilityLabel="更改分析工具"
+          accessibilityState={{ expanded: pickerOpen() }}
+          onPress={() => pickerOpen.set(!pickerOpen())}
+          hoverStyle={hoverWash}
+          focusVisibleStyle={focusRing}
+          style={{
+            alignSelf: "flex-start", minHeight: 28, paddingHorizontal: 4, borderRadius: 6,
+            justifyContent: "center",
+          }}
+        >
+          <Text style={{
+            fontFamily: tokens.sans, fontSize: 12.5, lineHeight: 18.75, color: tokens.inkSecondary,
+          }}>
+            更改分析工具
+          </Text>
+        </View>
+      </If>
+      <If when={pickerOpen()}>
         <View
           testID="consent-selector"
           style={{
@@ -114,22 +151,6 @@ export function Consent(props: {
           </If>
         </View>
       </If>
-      <If when={props.plan.kind === "analyzed"}>
-        <Text
-          style={{
-            fontFamily: tokens.sans,
-            fontSize: 13.5,
-            fontWeight: 600,
-            lineHeight: 18.9,
-            color: tokens.ink,
-          }}
-        >
-          {ANALYZED_LABEL}
-        </Text>
-      </If>
-      <Text testID="consent-sentence" style={sentenceStyle}>
-        {props.plan.sentence}
-      </Text>
       <View
         style={{
           flexDirection: stacked() ? "column" : "row",

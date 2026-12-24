@@ -1,7 +1,6 @@
-// Always-visible active harness + trust tier + model, with switchers when more than one
-// target exists and a read-only 重新检测 check. Onboarding uses the panel; the rail keeps
-// it as a restrained footer on wide windows and a compact trigger/dialog on narrow ones.
-import { Scroll, Text, View, signal, windowSize } from "nsh";
+// One quiet rail status trigger opens the one 分析工具与模型 settings dialog, which holds
+// the optional switchers and 重新检测. Creation and Consent never mount a duplicate panel.
+import { Scroll, Text, View, windowSize } from "nsh";
 import { Dialog } from "nsh/base";
 import type { HarnessView } from "../state/harness";
 import { ChoicePicker } from "./ChoicePicker";
@@ -63,8 +62,8 @@ const smallButtonLabel = {
   color: tokens.ink,
 } as const;
 
-/** The active harness + trust tier + model, optional switchers and the refresh control. */
-export function HarnessPanel(props: {
+/** The settings dialog body: active summary, optional switchers and the refresh control. */
+function HarnessPanel(props: {
   view: HarnessView;
   base: string;
   stacked: boolean;
@@ -150,44 +149,59 @@ export function HarnessPanel(props: {
   );
 }
 
-/** The rail's persistent harness entry: a footer on wide windows, a compact trigger on narrow ones. */
+/** The rail's single compact status row (wide footer or narrow bar) and its settings dialog. */
 export function RailHarness(props: {
   view: HarnessView;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
   onChoose: (key: string) => void;
   onRefresh: () => void;
 }) {
   const narrow = useNarrowWindow();
   const stacked = useStackedLayout();
-  const open = signal(false);
-  const close = () => open.set(false);
   const triggerText = () => props.view.status === "ready"
     ? `${props.view.activeHarness ?? ""} · ${props.view.activeModel ?? ""}`
-    : props.view.status === "discovering" ? "正在检测…" : "分析工具不可用";
-  if (narrow()) {
-    return (
-      <View style={{ flexShrink: 0, minWidth: 0 }}>
-        <View
-          testID="rail-harness-trigger"
-          role="button"
-          accessibilityLabel={`分析工具与模型：${triggerText()}`}
-          onPress={() => open.set(true)}
-          hoverStyle={hoverWash}
-          focusVisibleStyle={focusRing}
-          // 123px fits beside the brand and new-Mind button at 360px without ellipsizing the model.
-          style={{ ...smallButton, flexShrink: 0, maxWidth: 123, minWidth: 0, alignSelf: "center" }}
-        >
-          <Text testID="rail-harness-trigger-text" style={[smallButtonLabel, {
-            textAlign: "center",
-          }]}>
-            {triggerText()}
-          </Text>
-        </View>
-        <If when={open()}>
+    : props.view.sentence;
+  return (
+    <View style={narrow()
+      ? { flexShrink: 0, minWidth: 0 }
+      : { borderTopWidth: 1, borderTopColor: tokens.separator, paddingTop: 10, marginTop: 8 }}>
+      <View
+        testID="rail-harness-trigger"
+        role="button"
+        accessibilityLabel={`分析工具与模型：${triggerText()}`}
+        accessibilityState={{ expanded: props.open }}
+        onPress={() => props.onOpenChange(true)}
+        hoverStyle={hoverWash}
+        focusVisibleStyle={focusRing}
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 6,
+          minHeight: 34,
+          maxWidth: narrow() ? 123 : undefined,
+          paddingHorizontal: 10,
+          paddingVertical: 5,
+          borderRadius: 8,
+          flexShrink: 0,
+          minWidth: 0,
+        }}
+      >
+        <Text testID="rail-harness-trigger-text" style={[modelStyle, { flex: 1, minWidth: 0, color: tokens.ink }]}>
+          {triggerText()}
+        </Text>
+        <Text style={{
+          fontFamily: tokens.sans, fontSize: 14, lineHeight: 18, color: tokens.inkLabel, flexShrink: 0,
+        }}>
+          ›
+        </Text>
+      </View>
+      <If when={props.open}>
         <Dialog
           testID="harness-dialog"
           open={true}
           animation="none"
-          onCancel={close}
+          onCancel={() => props.onOpenChange(false)}
           accessibilityLabel="分析工具与模型"
           backdropStyle={{ backgroundColor: "#1f1d1947" }}
           style={{ width: "100%", maxWidth: 520, borderRadius: 12, backgroundColor: tokens.paper }}
@@ -196,7 +210,7 @@ export function RailHarness(props: {
             style={{ maxHeight: Math.max(240, windowSize().height - 48) }}
             contentStyle={{ gap: 16, padding: 20 }}
           >
-            <Text style={{
+            <Text testID="harness-dialog-title" style={{
               fontFamily: tokens.sans, fontSize: 17, fontWeight: 600, lineHeight: 22.1, color: tokens.ink,
             }}>
               分析工具与模型
@@ -212,7 +226,7 @@ export function RailHarness(props: {
               <View
                 testID="harness-dialog-close"
                 role="button"
-                onPress={close}
+                onPress={() => props.onOpenChange(false)}
                 hoverStyle={{ backgroundColor: tokens.panel }}
                 focusVisibleStyle={focusRing}
                 style={{
@@ -230,19 +244,7 @@ export function RailHarness(props: {
             </View>
           </Scroll>
         </Dialog>
-        </If>
-      </View>
-    );
-  }
-  return (
-    <View style={{ borderTopWidth: 1, borderTopColor: tokens.separator, paddingTop: 12, marginTop: 12 }}>
-      <HarnessPanel
-        view={props.view}
-        base="rail"
-        stacked={true}
-        onChoose={props.onChoose}
-        onRefresh={props.onRefresh}
-      />
+      </If>
     </View>
   );
 }
