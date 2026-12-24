@@ -202,6 +202,12 @@ test("an uncertain document is named but not credited until the same call settle
     ]);
     expect(model.documents).toEqual([{ path: A.path, settled: false }]);
     expect(read.contributions).toBe(null);
+    const blocked = runBarOf(read, NAME, { live: false, cause: "timeout", delivery: "blocked" });
+    expect(blocked.title).toBe("分析在 0/1 份文档后中断（请求超时）");
+    expect(blocked.uncertain).toEqual([
+      `「${A.path}」的这次请求没有发出。这份文档没有计入，也没有显示。`,
+    ]);
+    expect(blocked.uncertain[0]).not.toContain("已经发出");
     const bar = await open("./RunBarHarness.tsx", {
       platform: "macos", width: 320, host: {}, storage: { model: JSON.stringify(model) },
     });

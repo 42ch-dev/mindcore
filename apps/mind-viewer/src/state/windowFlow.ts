@@ -4,18 +4,47 @@ import { batchDigest, bindConsent, consentSentence, pinnedDigest, sameBinding } 
 import type { ConsentBinding } from "../analysis/consent";
 import { sanitizeDestination } from "../analysis/destination";
 import { driveRun, type DrivePlan, type RunOutcome } from "../analysis/driver";
+import type { ConsentTarget, PureReasoningTarget } from "../analysis/tiers";
 import type { TurnHost } from "../analysis/turn";
-import { DestinationChanged, type ResolvedDestination } from "../reasoning/hub";
+import {
+  completeDestination,
+  DestinationChanged,
+  type ResolvedDestination,
+} from "../reasoning/hub";
 import type { Identify, Preview } from "../intake/preview";
-import { UNKNOWN_DESTINATION, type ConsentBatch, type Destination } from "./consent";
+import {
+  choiceKey,
+  failureSentence,
+  normalizeChoice,
+  selectorOf,
+  UNKNOWN_DESTINATION,
+  type ConsentBatch,
+  type ConsentChoice,
+  type ConsentOffer,
+} from "./consent";
 import type { MindEntry, UseClient } from "./minds";
 import { alreadyAnalyzedBar, readRun, runBarOf, unreadableBar } from "./run";
 import type { RunBarInput, RunBarModel } from "./run";
 
+/** One selectable target returned by a host, with the exact launch destination for Tier 1. */
+export interface HostChoice extends ConsentChoice {
+  destination?: ResolvedDestination;
+}
+
+/** A richer discovery result: offered targets or a refusal code for the UI to sanitize. */
+export interface HostDiscovery {
+  choices: readonly HostChoice[];
+  failure?: string | null;
+}
+
+export type WindowDiscovery = ResolvedDestination | HostDiscovery | null;
+
 export interface WindowHost {
   pick(source: "folder" | "zip", identify: Identify): Promise<Preview | null>;
-  discover(): Promise<ResolvedDestination | null>;
-  start(destination: ResolvedDestination, runId: string): Promise<TurnHost>;
+  discover(): Promise<WindowDiscovery>;
+  start(destination: ResolvedDestination, runId: string, target?: ConsentTarget): Promise<TurnHost>;
+  /** Optional entry for exact non-Tier-1 targets, such as a structured-shot harness. */
+  startTarget?(target: ConsentTarget, runId: string): Promise<TurnHost>;
 }
 
 type Defined = MindEntry & { definition: ProfileView };
@@ -27,12 +56,20 @@ interface Page {
   revision: number;
   trusted: boolean;
 }
+interface LaunchOption {
+  choice: ConsentChoice;
+  destination: ResolvedDestination | null;
+}
+interface NormalizedDiscovery {
+  offer: ConsentOffer | null;
+  launch: Map<string, LaunchOption>;
+}
 interface Confirmation {
   mind: Defined;
   runId: string;
   plan: DrivePlan;
   count: number;
-  destination: ResolvedDestination;
+  launch: LaunchOption;
   binding: ConsentBinding;
 }
 interface Notice {
@@ -49,6 +86,80 @@ function matches(a: ResolvedDestination, b: ResolvedDestination) {
   return a.provider === b.provider && a.modelId === b.modelId && a.api === b.api && a.baseUrl === b.baseUrl;
 }
 
+function sameLaunch(left: LaunchOption, right: LaunchOption): boolean {
+  if (choiceKey(left.choice) !== choiceKey(right.choice)) return false;
+  if (left.destination === null || right.destination === null) {
+    return left.destination === null && right.destination === null;
+  }
+  return matches(left.destination, right.destination);
+}
+
+/**
+ * Maps either the legacy single destination or a multi-target discovery report
+ * into sanitized UI choices and launchable targets. Invalid targets are frozen
+ * out; any refusal code is kept only for mapping to a fixed sentence.
+ */
+function normalizeDiscovery(discovery: WindowDiscovery, host: WindowHost): NormalizedDiscovery {
+  const launch = new Map<string, LaunchOption>();
+  if (discovery === null) return { offer: null, launch };
+  if ("choices" in discovery) {
+    const choices: ConsentChoice[] = [];
+    const rawFailure = discovery.failure ?? null;
+    const failure = rawFailure === "HOST_AUTH_UNAVAILABLE" || rawFailure === "UNTRUSTED_FILE" ||
+        rawFailure === "DESTINATION_CHANGED" || rawFailure === "UPSTREAM_CHANGED"
+      ? rawFailure
+      : rawFailure === null ? null : "REFUSED";
+    for (const raw of discovery.choices ?? []) {
+      const choice = normalizeChoice(raw);
+      if (choice === null) continue;
+      let destination: ResolvedDestination | null = null;
+      if (choice.tier === "pure_reasoning") {
+        if (raw.destination !== undefined) {
+          if (!completeDestination(raw.destination) || sanitizeDestination(raw.destination) === null) continue;
+          const target = choice.target as PureReasoningTarget;
+          const safe = sanitizeDestination(raw.destination)!;
+          if (
+            safe.host !== target.host || safe.provider !== target.provider ||
+            safe.id !== target.id || safe.api !== target.api
+          ) {
+            continue;
+          }
+          destination = raw.destination;
+        } else if (host.startTarget === undefined) {
+          continue;
+        }
+      } else if (host.startTarget === undefined) {
+        continue;
+      }
+      const key = choiceKey(choice);
+      if (key === "" || launch.has(key)) continue;
+      launch.set(key, { choice, destination });
+      choices.push(choice);
+    }
+    if (choices.length === 0) {
+      return { offer: { choices: [], failure: failure ?? "UNSUPPORTED" }, launch };
+    }
+    return { offer: { choices, failure: null }, launch };
+  }
+  if (!completeDestination(discovery)) return { offer: null, launch };
+  const safe = sanitizeDestination(discovery);
+  if (safe === null) return { offer: null, launch };
+  const target: PureReasoningTarget = { tier: "pure_reasoning", ...safe };
+  const choice = normalizeChoice({ entry: "local", tier: "pure_reasoning", target });
+  if (choice === null) return { offer: null, launch };
+  const key = choiceKey(choice);
+  launch.set(key, { choice, destination: { ...discovery } });
+  return { offer: { choices: [choice], failure: null }, launch };
+}
+
+async function startWorker(host: WindowHost, option: LaunchOption, runId: string): Promise<TurnHost> {
+  if (option.choice.tier === "structured_shot" || option.destination === null) {
+    if (host.startTarget === undefined) throw new Error("No host entry for this target");
+    return host.startTarget(option.choice.target, runId);
+  }
+  return host.start(option.destination, runId, option.choice.target);
+}
+
 export function windowFlow(
   useClient: UseClient,
   host: WindowHost,
@@ -57,7 +168,7 @@ export function windowFlow(
   const active = signal<ReadonlySet<string>>(new Set());
   const page = signal<Page | null>(null);
   const notice = signal<Notice | null>(null);
-  const destination = signal<Destination | null>(null);
+  const destination = signal<ConsentOffer | null>(null);
   const importing = signal(false);
   // The persisted 'uncertain' state alone says nothing about the transport.
   const interruptions = new Map<string, Pick<RunBarInput, "cause" | "delivery">>();
@@ -65,7 +176,7 @@ export function windowFlow(
   const starting = new Set<string>();
   const awaitingRead = new Set<string>();
   let selected: Defined | null = null;
-  let target: ResolvedDestination | null = null;
+  let launchOptions = new Map<string, LaunchOption>();
   let visit = 0;
   // Browsing another local preview invalidates pickers, not the outcome of an approved launch.
   let intent = 0;
@@ -88,7 +199,7 @@ export function windowFlow(
     importing.set(false);
     notice.set(null);
     destination.set(null);
-    target = null;
+    launchOptions = new Map();
   }
 
   function select(mind: Defined | null) {
@@ -189,11 +300,14 @@ export function windowFlow(
       return identify(input);
     });
     if (!preview || turn !== visit) return null;
-    const resolved = preview.documents.some((doc) => doc.eligible) ? await host.discover() : null;
-    if (turn !== visit) return null;
-    const safe = resolved && sanitizeDestination(resolved);
-    target = resolved;
-    destination.set(safe && { host: safe.host, provider: safe.provider, model: safe.id });
+    let normalized: NormalizedDiscovery = { offer: null, launch: new Map() };
+    if (preview.documents.some((doc) => doc.eligible)) {
+      const discovered = await host.discover();
+      if (turn !== visit) return null;
+      normalized = normalizeDiscovery(discovered, host);
+    }
+    launchOptions = normalized.launch;
+    destination.set(normalized.offer);
     return preview;
   }
 
@@ -205,19 +319,29 @@ export function windowFlow(
 
   function confirm(batch: ConsentBatch) {
     const mind = selected;
-    const resolved = target;
-    const safe = resolved && sanitizeDestination(resolved);
-    if (!mind || !importing() || blocked() || !safe || !resolved || !batch.documents.length ||
-        batch.destination.provider !== safe.provider || batch.destination.host !== safe.host ||
-        batch.destination.model !== safe.id) return;
-    const binding = bindConsent(safe, batchDigest(batch.documents, batch.note), mind.definition.profileDigest);
+    const offer = destination();
+    if (!mind || !importing() || blocked() || batch.documents.length === 0) return;
+    const choice = normalizeChoice(batch.choice);
+    if (choice === null) return;
+    const key = choiceKey(choice);
+    if (offer === null || selectorOf(offer.choices, key).selectedKey !== key) return;
+    const option = launchOptions.get(key);
+    if (option === undefined) return;
+    const binding = bindConsent(choice.target, batchDigest(batch.documents, batch.note), mind.definition.profileDigest);
     return launch({
-      mind, binding, runId: crypto.randomUUID(), count: batch.documents.length, destination: resolved,
+      mind, binding, runId: crypto.randomUUID(), count: batch.documents.length,
+      launch: option,
       plan: { kind: "fresh", documents: batch.documents, sourceNote: batch.note },
     });
   }
 
-  async function requestApproval(mind: Defined, runId: string, plan: DrivePlan, changed: boolean) {
+  async function requestApproval(
+    mind: Defined,
+    runId: string,
+    plan: DrivePlan,
+    changed: boolean,
+    code: "DESTINATION_CHANGED" | "UPSTREAM_CHANGED" | null = null,
+  ) {
     let count: number;
     let digest: string;
     if (plan.kind === "resume") {
@@ -231,20 +355,27 @@ export function windowFlow(
     }
     const turn = ++intent;
     present({ sentence: "正在确认分析去向…" });
-    const resolved = await host.discover();
+    const discovered = await host.discover();
     if (turn !== intent) return;
-    const safe = resolved && sanitizeDestination(resolved);
-    if (!safe || !resolved) {
+    const normalized = normalizeDiscovery(discovered, host);
+    if (normalized.offer?.failure) {
+      present({ sentence: failureSentence(normalized.offer.failure) });
+      return;
+    }
+    const selector = selectorOf(normalized.offer?.choices ?? [], null);
+    const option = selector.selectedKey === null ? undefined : normalized.launch.get(selector.selectedKey);
+    if (selector.choice === null || option === undefined) {
       present({ sentence: plan.kind === "resume" ? REFUSED : UNKNOWN_DESTINATION });
       return;
     }
-    const binding = bindConsent(safe, digest, mind.definition.profileDigest);
-    const sentence = consentSentence(safe, {
+    const binding = bindConsent(selector.choice.target, digest, mind.definition.profileDigest);
+    const sentence = consentSentence(selector.choice.target, {
       documents: count, name: mind.name, sourceNote: plan.kind === "fresh" ? plan.sourceNote : undefined,
     });
+    const prefix = changed ? failureSentence(code ?? "DESTINATION_CHANGED") : "";
     present({
-      sentence: changed ? `分析去向已变更，这次请求没有发出。请重新确认。${sentence}` : sentence,
-      approval: { mind, binding, count, runId, destination: resolved, plan },
+      sentence: prefix === "" ? sentence : `${prefix}${sentence}`,
+      approval: { mind, binding, count, runId, launch: option, plan },
     });
   }
 
@@ -262,17 +393,38 @@ export function windowFlow(
   }
 
   async function drive(approved: Confirmation, handle: MindHandle): Promise<RunOutcome> {
-    const { mind, destination, runId, plan, count, binding } = approved;
-    const now = await host.discover();
-    if (!now || !sanitizeDestination(now)) return { kind: "unknown_destination" };
-    if (!matches(now, destination)) throw new DestinationChanged("DESTINATION_CHANGED", "The discovered destination changed");
-    const worker = await host.start(now, runId);
+    const { mind, runId, plan, count, binding, launch: selectedLaunch } = approved;
+    const discovered = await host.discover();
+    if (discovered === null) return { kind: "unknown_destination", delivery: "blocked" };
+    const fresh = normalizeDiscovery(discovered, host);
+    const failure = fresh.offer?.failure ?? null;
+    if (failure === "DESTINATION_CHANGED" || failure === "UPSTREAM_CHANGED") {
+      throw new DestinationChanged(failure, "The discovered destination changed");
+    }
+    if (failure === "HOST_AUTH_UNAVAILABLE" || failure === "UNTRUSTED_FILE") {
+      return { kind: "refused", code: failure, delivery: "blocked" };
+    }
+    if (failure !== null) return { kind: "unknown_destination", delivery: "blocked" };
+    const key = choiceKey(selectedLaunch.choice);
+    const next = key === "" ? undefined : fresh.launch.get(key);
+    if (next === undefined) {
+      if (fresh.offer !== null && fresh.offer.choices.length > 0) {
+        throw new DestinationChanged("DESTINATION_CHANGED", "The discovered destination changed");
+      }
+      return { kind: "unknown_destination", delivery: "blocked" };
+    }
+    if (!sameLaunch(selectedLaunch, next)) {
+      throw new DestinationChanged("DESTINATION_CHANGED", "The discovered destination changed");
+    }
+    const worker = await startWorker(host, next, runId);
     return driveRun({
       mind: handle, runId, plan,
       host: {
+        ...(worker.harness === undefined ? {} : { harness: worker.harness }),
+        ...(worker.structured === undefined ? {} : { structured: worker.structured }),
         async prepare() {
           const resolved = await worker.prepare();
-          if (!matches(resolved, now) && sanitizeDestination(resolved)) {
+          if (next.destination !== null && !matches(resolved, next.destination) && sanitizeDestination(resolved)) {
             throw new DestinationChanged("DESTINATION_CHANGED", "The prepared destination changed");
           }
           return resolved;
@@ -318,7 +470,13 @@ export function windowFlow(
     } catch (error) {
       // A refused start can still have committed a run. Reconcile from the authority below.
       if (error instanceof DestinationChanged) {
-        outcome = { kind: "needs_consent", reason: "the destination changed", status: null };
+        const code = error.code === "UPSTREAM_CHANGED" ? "UPSTREAM_CHANGED" : "DESTINATION_CHANGED";
+        outcome = {
+          kind: "needs_consent",
+          reason: code === "UPSTREAM_CHANGED" ? "the upstream changed" : "the destination changed",
+          code,
+          status: null,
+        };
       } else if (approved.plan.kind === "resume") {
         startFailed = true;
       }
@@ -332,7 +490,8 @@ export function windowFlow(
         cause: timedOut ? "timeout" : "request",
         delivery: beforeFirstStep ? interruptions.get(runId)?.delivery
           : outcome?.kind === "interrupted" && outcome.written ? "sent"
-          : outcome?.kind === "unknown_destination" || outcome?.kind === "needs_consent" ? "blocked"
+          : outcome?.kind === "unknown_destination" || outcome?.kind === "needs_consent" || outcome?.kind === "refused"
+            ? "blocked"
           : undefined,
       });
     }
@@ -353,9 +512,17 @@ export function windowFlow(
     const admitted = page()?.run?.runId === runId;
     if (!admitted && outcome?.kind !== "already_analyzed") dismiss();
     if (outcome?.kind === "unknown_destination") present({ sentence: admitted ? REFUSED : UNKNOWN_DESTINATION });
-    else if (outcome?.kind === "needs_consent" && outcome.reason === "the destination changed") {
-      await requestApproval(mind, runId, admitted ? { kind: "resume" } : approved.plan, true);
-    } else if (outcome?.kind === "declined" || outcome?.kind === "needs_consent") present({ sentence: CHANGED });
+    else if (outcome?.kind === "refused") present({ sentence: failureSentence(outcome.code) });
+    else if (outcome?.kind === "needs_consent") {
+      const code = outcome.code ??
+        (outcome.reason === "the destination changed" ? "DESTINATION_CHANGED"
+          : outcome.reason === "the upstream changed" ? "UPSTREAM_CHANGED" : null);
+      if (code === "DESTINATION_CHANGED" || code === "UPSTREAM_CHANGED") {
+        await requestApproval(mind, runId, admitted ? { kind: "resume" } : approved.plan, true, code);
+      } else {
+        present({ sentence: CHANGED });
+      }
+    } else if (outcome?.kind === "declined") present({ sentence: CHANGED });
     else if (!outcome || outcome.kind === "no_profile") {
       if (!blocked() && !admitted) present({ sentence: FAILED });
       else if (startFailed) present({ sentence: RESUME_FAILED });

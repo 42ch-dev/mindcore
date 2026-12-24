@@ -1,10 +1,11 @@
 import { expect, open, test, type App } from "nsh/test";
 import type { DocumentProgress, IngestRunSummary, ProductionStateView } from "mindcore";
-import { ANALYZED_SENTENCE, UNKNOWN_DESTINATION } from "./consent";
+import { ANALYZED_SENTENCE, UNKNOWN_DESTINATION, selectorOf } from "./consent";
 import { createSession, readMinds } from "./minds";
-import { DESTINATION, scriptedHost } from "../analysis/scripted.fixture";
+import { DESTINATION, scriptedHost, shapeOf } from "../analysis/scripted.fixture";
+import type { StructuredShotTarget } from "../analysis/tiers";
 import { windowFlow } from "./windowFlow";
-import { A, B } from "./station.fixture";
+import { A, B, answer } from "./station.fixture";
 
 const NAME = "白湖科考站";
 const MEMORY = "华山松结实良好。";
@@ -511,9 +512,10 @@ test("a pending role shares its owner, blocks another start and cannot overwrite
   flow.select({ ...station, definition: station.definition });
   flow.openImport();
   const preview = await flow.pickSource("folder");
-  const destination = flow.destination();
-  if (!preview || !destination) throw new Error("No station batch");
-  const batch = { documents: preview.documents, destination, note: "十月" };
+  const offer = flow.destination();
+  const choice = offer?.choices[0];
+  if (!preview || !choice) throw new Error("No station batch");
+  const batch = { documents: preview.documents, note: "十月", choice };
   const driving = flow.confirm(batch);
   await started.promise;
   try {
@@ -535,6 +537,142 @@ test("a pending role shares its owner, blocks another start and cannot overwrite
   expect(updates).toEqual([station.id]);
   expect(flow.page()?.id).toBe(group.id);
   expect(flow.page()?.bar).toBeNull();
+}, 30_000);
+
+test("a multi-target discovery defaults to Tier 1 and launches a chosen Tier 2 harness by exact target", async () => {
+  const session = createSession(database());
+  const [station] = await session(async (client) => {
+    const info = await client.createMind({ displayName: NAME });
+    await client.saveProfile(info.id, { name: NAME, tags: [], aliases: [], description: null });
+    return readMinds(client);
+  });
+  if (!station.definition) throw new Error("Expected a definition");
+  const structuredTarget: StructuredShotTarget = {
+    tier: "structured_shot",
+    harness: "claude",
+    model: { provider: "anthropic", modelId: "sonnet" },
+    permissionMode: "denyAll",
+  };
+  const pureTarget = {
+    tier: "pure_reasoning" as const,
+    harness: "omp",
+    host: "first.invalid",
+    provider: "loopback",
+    id: "synthetic-model",
+    api: "openai-completions",
+  };
+  let targetCalls = 0;
+  const flow = windowFlow(session, {
+    async discover() {
+      return {
+        choices: [
+          { entry: "omp", tier: "pure_reasoning" as const, target: pureTarget, destination: DESTINATION },
+          { entry: "claude", tier: "structured_shot" as const, target: structuredTarget },
+        ],
+      };
+    },
+    async pick(_source, identify) {
+      const [identity] = await identify({ documents: [A] });
+      return {
+        truncated: false, excluded: [],
+        documents: [{
+          ...identity, path: A.path, text: A.bytes,
+          bytes: new TextEncoder().encode(A.bytes).length, eligible: true, aliases: [],
+        }],
+      };
+    },
+    async start() {
+      throw new Error("Tier 2 must use its exact target entry");
+    },
+    async startTarget(target) {
+      targetCalls += 1;
+      expect(target).toEqual(structuredTarget);
+      const worker = scriptedHost({
+        prepared: () => DESTINATION,
+        answer(frame) {
+          const shape = shapeOf(frame);
+          const payload = JSON.parse(frame.payload);
+          const role = shape === "access" ? "access" : shape === "claims" ? "extractor" :
+            shape === "judgments" ? "synthesis" : "reviewer";
+          const reply = answer({
+            role, payload: frame.payload, documentId: payload.claims ? "document" : null,
+          }, true);
+          return JSON.stringify(reply.value);
+        },
+      });
+      return {
+        harness: "claude",
+        structured: structuredTarget,
+        prepare: () => worker.prepare(),
+        prompt: (frame, id, onWritten) => worker.prompt(frame, id, onWritten),
+        close: () => worker.close(),
+      };
+    },
+  }, () => {});
+  flow.select({ ...station, definition: station.definition });
+  flow.openImport();
+  const preview = await flow.pickSource("folder");
+  const offer = flow.destination();
+  if (!preview || !offer) throw new Error("Missing multi-target offer");
+  expect(selectorOf(offer.choices).selectedHarness).toBe("omp");
+  expect(selectorOf(offer.choices).visible).toBe(true);
+  const claude = offer.choices.find((choice) => choice.entry === "claude");
+  if (!claude) throw new Error("Missing Tier 2 choice");
+  await flow.confirm({ documents: preview.documents, note: null, choice: claude });
+  expect(targetCalls).toBe(1);
+  expect(flow.page()?.bar?.kind).toBe("completed");
+  expect(flow.page()?.bar?.title).toContain("分析完成");
+}, 30_000);
+
+test("discovery refusal codes stay fixed and never carry host paths into sheet state", async () => {
+  const session = createSession(database());
+  const [station] = await session(async (client) => {
+    const info = await client.createMind({ displayName: NAME });
+    await client.saveProfile(info.id, { name: NAME, tags: [], aliases: [], description: null });
+    return readMinds(client);
+  });
+  if (!station.definition) throw new Error("Expected a definition");
+  let reported = "HOST_AUTH_UNAVAILABLE";
+  const flow = windowFlow(session, {
+    async discover() {
+      return { choices: [], failure: reported };
+    },
+    async pick(_source, identify) {
+      const [identity] = await identify({ documents: [A] });
+      return {
+        truncated: false, excluded: [],
+        documents: [{
+          ...identity, path: A.path, text: A.bytes,
+          bytes: new TextEncoder().encode(A.bytes).length, eligible: true, aliases: [],
+        }],
+      };
+    },
+    async start() {
+      throw new Error("A refused discovery must never start a host");
+    },
+  }, () => {});
+  flow.select({ ...station, definition: station.definition });
+  for (const [raw, expected] of [
+    ["HOST_AUTH_UNAVAILABLE", "HOST_AUTH_UNAVAILABLE"],
+    ["UNTRUSTED_FILE", "UNTRUSTED_FILE"],
+    ["DESTINATION_CHANGED", "DESTINATION_CHANGED"],
+    ["UPSTREAM_CHANGED", "UPSTREAM_CHANGED"],
+    ["HOST_AUTH_UNAVAILABLE /private/host?token=secret", "REFUSED"],
+  ] as const) {
+    reported = raw;
+    flow.openImport();
+    const preview = await flow.pickSource("folder");
+    const offer = flow.destination();
+    if (!preview || !offer) throw new Error("Missing refused offer");
+    expect(offer.failure).toBe(expected);
+    expect(JSON.stringify(offer)).not.toContain("/private");
+    expect(JSON.stringify(offer)).not.toContain("token=");
+    expect(flow.confirm({ documents: preview.documents, note: null, choice: {
+      entry: "omp", tier: "pure_reasoning",
+      target: { tier: "pure_reasoning", harness: "omp", host: "first.invalid", provider: "loopback",
+        id: "synthetic-model", api: "openai-completions" },
+    } })).toBe(undefined);
+  }
 }, 30_000);
 
 test("a path change on rediscovery asks once for the latest destination and narrow keyboard approval can decline", async () => {

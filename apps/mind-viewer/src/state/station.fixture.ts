@@ -28,7 +28,10 @@ export function answer(request: Pick<RoleRequest, "role" | "payload" | "document
     }
     case "reviewer": {
       const claims: unknown[] = request.documentId ? data.claims : data.judgments;
-      const decisions = claims.map((_, index) => ({ index, action: "accept", reason: "supported" }));
+      const decisions = claims.map((_, index) => ({
+        index, action: "accept", reason: "supported",
+        ...(request.documentId ? { kind: null } : {}), content: null,
+      }));
       return { kind: "output", value: { decisions } };
     }
     case "synthesis": {

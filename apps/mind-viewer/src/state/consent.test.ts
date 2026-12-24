@@ -1,37 +1,36 @@
 // The import tail against real previews: equal content counts once, a batch sends only the
 // documents this Mind has not settled, and only a resolved destination outside a running
-// analysis offers a confirm. Nothing here picks a folder, writes, sends or starts a run.
+// analysis offers a confirm. The selector hides itself for one ready target and defaults to
+// the highest-trust ready choice. Nothing here picks a folder, writes, sends or starts a run.
 import { signal } from "nsh";
 import { expect, test } from "nsh/test";
 import type { FolderListing } from "folder-source";
 
 import { previewFolder, type FolderIntake, type Identify, type Identity } from "../intake/preview";
+import type { StructuredModel } from "../analysis/tiers";
 import {
   ANALYZED_SENTENCE,
+  DEFAULT_REFUSAL,
   EMPTY_SENTENCE,
+  FAILURE_SENTENCES,
   RUNNING_SENTENCE,
   UNKNOWN_DESTINATION,
+  choiceKey,
   confirmBatch,
   consentPlan,
+  failureSentence,
   importSession,
   initialSelection,
+  normalizeChoice,
   noteOf,
+  offerSignature,
   previewSentence,
+  selectorOf,
   toggleDocument,
   type ConsentBatch,
-  type Destination,
+  type ConsentChoice,
+  type ConsentOffer,
 } from "./consent";
-
-const DESTINATION: Destination = {
-  host: "白湖工作站",
-  provider: "loopback",
-  model: "synthetic-model",
-};
-const OTHER: Destination = {
-  host: "另一台工作站",
-  provider: "another",
-  model: "another-model",
-};
 
 const bytes = (text: string) => new TextEncoder().encode(text);
 
@@ -86,6 +85,100 @@ const settledIdentity: Identify = async ({ documents }) =>
     analyzed: true,
   }));
 
+function pure(
+  entry = "omp",
+  host = "白湖工作站",
+  provider = "loopback",
+  modelId = "synthetic-model",
+): ConsentChoice {
+  return {
+    entry,
+    tier: "pure_reasoning",
+    target: {
+      tier: "pure_reasoning",
+      harness: entry,
+      host,
+      provider,
+      id: modelId,
+      api: "openai-completions",
+    },
+  };
+}
+
+function structured(entry: string, model: StructuredModel | null = null): ConsentChoice {
+  return {
+    entry,
+    tier: "structured_shot",
+    target: { tier: "structured_shot", harness: entry, model, permissionMode: "denyAll" },
+  };
+}
+
+const DESTINATION = pure("omp", "白湖工作站", "loopback", "synthetic-model");
+const OTHER = pure("omp", "另一台工作站", "another", "another-model");
+const OTHER_ENTRY = pure("codex", "第三台工作站", "loopback", "synthetic-model");
+const OFFER: ConsentOffer = { choices: [DESTINATION] };
+const OTHER_OFFER: ConsentOffer = { choices: [OTHER] };
+
+test("selector hides for one ready target and shows for more than one runtime or model", () => {
+  const single = selectorOf([DESTINATION]);
+  expect(single.visible).toBe(false);
+  expect(single.harnesses).toHaveLength(1);
+  expect(single.models).toHaveLength(1);
+  expect(single.selectedHarness).toBe("omp");
+  expect(single.selectedKey).toBe(choiceKey(DESTINATION));
+  expect(single.choice?.tier).toBe("pure_reasoning");
+
+  const defaultClaude = structured("claude", null);
+  const sonnet = structured("claude", { provider: "anthropic", modelId: "sonnet" });
+  const opus = structured("claude", { provider: "anthropic", modelId: "opus" });
+  const models = selectorOf([sonnet, defaultClaude, opus]);
+  expect(models.visible).toBe(true);
+  expect(models.harnesses).toHaveLength(1);
+  expect(models.models.map((model) => model.label)).toEqual([
+    "anthropic / sonnet",
+    "默认模型",
+    "anthropic / opus",
+  ]);
+  // A single model is auto-selected; with several, the harness default is the honest default.
+  expect(models.selectedKey).toBe(choiceKey(defaultClaude));
+  expect(models.selectedModel).toBe(models.selectedKey);
+  const pickedOpus = selectorOf([sonnet, defaultClaude, opus], choiceKey(opus));
+  expect(pickedOpus.selectedKey).toBe(choiceKey(opus));
+  expect(pickedOpus.selectedModel).toBe(choiceKey(opus));
+
+  // Tier 1 is the highest-trust ready option even when Tier 2 is listed first.
+  const tier2 = structured("claude", null);
+  const tier1 = pure("omp");
+  const mixed = selectorOf([tier2, tier1]);
+  expect(mixed.visible).toBe(true);
+  expect(mixed.harnesses.map((harness) => harness.entry)).toEqual(["claude", "omp"]);
+  expect(mixed.selectedHarness).toBe("omp");
+  expect(mixed.selectedKey).toBe(choiceKey(tier1));
+  // Picking a harness selects its default model, not the previous harness's key.
+  expect(mixed.harnesses.find((harness) => harness.entry === "claude")?.defaultKey)
+    .toBe(choiceKey(tier2));
+});
+
+test("selector rejects incomplete or fabricated targets and keeps current choice when preferred is gone", () => {
+  expect(normalizeChoice({ entry: "omp", tier: "pure_reasoning", target: {
+    tier: "pure_reasoning", host: "h", provider: "p", id: "m",
+  } })).toBe(null);
+  expect(normalizeChoice({ entry: "claude", tier: "structured_shot", target: {
+    tier: "structured_shot", harness: "claude", model: null, permissionMode: "denyAll", host: "leak",
+  } })).toBe(null);
+  expect(normalizeChoice({ ...DESTINATION, entry: "other" })).toBe(null);
+  expect(normalizeChoice({ entry: "claude", tier: "structured_shot", target: {
+    tier: "structured_shot", harness: "claude", model: { provider: null, modelId: "m" }, permissionMode: "denyDeny",
+  } })).toBe(null);
+
+  const claude = structured("claude", null);
+  const kept = selectorOf([claude, DESTINATION], choiceKey(claude));
+  expect(kept.selectedKey).toBe(choiceKey(claude));
+  const fallen = selectorOf([claude, DESTINATION], choiceKey(structured("missing", null)));
+  expect(fallen.selectedKey).toBe(choiceKey(DESTINATION));
+  expect(choiceKey({ entry: "", tier: "structured_shot", target: claude.target })).toBe("");
+});
+
 test("equal content counts once and only the unread documents enter the batch", async () => {
   const preview = await previewFolder(
     folderOf([
@@ -110,7 +203,7 @@ test("equal content counts once and only the unread documents enter the batch", 
   const plan = consentPlan({
     name: "白湖科考站",
     preview,
-    destination: DESTINATION,
+    offer: OFFER,
     running: false,
     note: "  十月记录  ",
   });
@@ -121,15 +214,41 @@ test("equal content counts once and only the unread documents enter the batch", 
   expect(plan.count).toBe(2);
   expect(plan.sentence).toContain("这 2 份文档、「白湖科考站」的定义、本批备注");
   expect(plan.sentence).toContain("相关的过往事实、判断及其证据（如有）");
-  expect(plan.sentence).toContain("白湖工作站 上的 loopback / synthetic-model");
+  expect(plan.sentence).toContain("白湖工作站 上的 loopback / synthetic-model / openai-completions");
+  expect(plan.sentence).toContain("纯推理，8 步密封，omp");
   expect(plan.sentence).not.toContain("十月记录");
   expect(plan.batch.documents.map((document) => document.path)).toEqual(["a.md", "c.md"]);
   expect(plan.batch.note).toBe("十月记录");
-  expect(plan.batch.destination).toEqual(DESTINATION);
+  expect(plan.batch.choice).toEqual(DESTINATION);
+  expect(plan.selector.visible).toBe(false);
   expect(confirmBatch(plan)?.documents.length).toBe(2);
   // Nothing was removed from the preview by asking for a batch.
   expect(preview.documents.length).toBe(2);
   expect(preview.documents.every((document) => document.eligible)).toBe(true);
+});
+
+test("Tier 2 consent names the harness, chosen/default model and zero-tool mode without fabricating a host", async () => {
+  const preview = await previewFolder(folderOf([{ path: "a.md", text: "一份观察" }]), freshIdentity);
+  const defaultClaude = structured("claude", null);
+  const sonnet = structured("claude", { provider: "anthropic", modelId: "sonnet" });
+  const offer: ConsentOffer = { choices: [defaultClaude, sonnet] };
+
+  const fallback = consentPlan({ name: "白湖科考站", preview, offer, running: false, note: "" });
+  expect(fallback.kind).toBe("ready");
+  if (fallback.kind !== "ready") throw new Error("Tier 2 was not ready");
+  expect(fallback.selector.visible).toBe(true);
+  expect(fallback.sentence).toContain("将通过 claude 以零工具权限模式（denyAll）和模型 claude 的默认模型 读取");
+  expect(fallback.sentence).toContain("由 claude 自身配置管理的上游端点");
+  expect(fallback.sentence).not.toContain("白湖工作站");
+
+  const chosen = consentPlan({
+    name: "白湖科考站", preview, offer, running: false, note: "", choiceKey: choiceKey(sonnet),
+  });
+  expect(chosen.kind).toBe("ready");
+  if (chosen.kind !== "ready") throw new Error("Tier 2 model choice was not ready");
+  expect(chosen.batch.choice).toEqual(sonnet);
+  expect(chosen.sentence).toContain("模型 anthropic / sonnet");
+  expect(chosen.sentence).toContain("零工具权限模式（denyAll）");
 });
 
 test("an overlapping batch sends only its unread documents and a settled batch sends nothing", async () => {
@@ -159,7 +278,7 @@ test("an overlapping batch sends only its unread documents and a settled batch s
   const plan = consentPlan({
     name: "白湖科考站",
     preview,
-    destination: DESTINATION,
+    offer: OFFER,
     running: false,
     note: "",
   });
@@ -185,7 +304,7 @@ test("an overlapping batch sends only its unread documents and a settled batch s
   const analyzed = consentPlan({
     name: "白湖科考站",
     preview: settled,
-    destination: DESTINATION,
+    offer: OFFER,
     running: false,
     note: "",
   });
@@ -206,7 +325,7 @@ test("an unknown destination, a running analysis and an empty selection send not
   const unknown = consentPlan({
     name: "白湖科考站",
     preview,
-    destination: null,
+    offer: null,
     running: false,
     note: "",
   });
@@ -214,20 +333,10 @@ test("an unknown destination, a running analysis and an empty selection send not
   expect(unknown.sentence).toBe(UNKNOWN_DESTINATION);
   expect(confirmBatch(unknown)).toBe(null);
 
-  const partial = consentPlan({
-    name: "白湖科考站",
-    preview,
-    destination: { host: "白湖工作站", provider: "  ", model: "m" },
-    running: false,
-    note: "",
-  });
-  expect(partial.kind).toBe("unknown");
-  expect(confirmBatch(partial)).toBe(null);
-
   const running = consentPlan({
     name: "白湖科考站",
     preview,
-    destination: DESTINATION,
+    offer: OFFER,
     running: true,
     note: "十月记录",
   });
@@ -242,7 +351,7 @@ test("an unknown destination, a running analysis and an empty selection send not
   const nothing = consentPlan({
     name: "白湖科考站",
     preview: empty,
-    destination: DESTINATION,
+    offer: OFFER,
     running: false,
     note: "",
   });
@@ -252,22 +361,59 @@ test("an unknown destination, a running analysis and an empty selection send not
   expect(consentPlan({
     name: "白湖科考站",
     preview: empty,
-    destination: null,
+    offer: null,
     running: false,
     note: "",
   }).kind).toBe("unknown");
 });
 
-test("close discards late reads and notes; changed destinations require a fresh selection", async () => {
+test("sanitized refusal codes become fixed sentences and never leak host paths or codes", async () => {
+  const preview = await previewFolder(folderOf([{ path: "a.md", text: "一份观察" }]), freshIdentity);
+  for (const code of ["HOST_AUTH_UNAVAILABLE", "UNTRUSTED_FILE", "DESTINATION_CHANGED", "UPSTREAM_CHANGED"] as const) {
+    const plan = consentPlan({
+      name: "白湖科考站", preview, offer: { choices: [], failure: code }, running: false, note: "",
+    });
+    expect(plan).toEqual({ kind: "refused", sentence: FAILURE_SENTENCES[code] });
+    expect(plan.sentence).not.toContain("/Users/");
+    expect(plan.sentence).not.toContain("token=");
+    expect(plan.sentence).not.toContain(code);
+    expect(confirmBatch(plan)).toBe(null);
+  }
+  expect(failureSentence("/private/host token=secret")).toBe(DEFAULT_REFUSAL);
+  const raw = consentPlan({
+    name: "白湖科考站", preview,
+    offer: { choices: [], failure: "token=secret /private/path" },
+    running: false, note: "",
+  });
+  expect(raw).toEqual({ kind: "refused", sentence: DEFAULT_REFUSAL });
+  expect(raw.sentence).not.toContain("token=");
+  expect(raw.sentence).not.toContain("/private/path");
+  const noChoices = consentPlan({
+    name: "白湖科考站", preview, offer: { choices: [] }, running: false, note: "",
+  });
+  expect(noChoices).toEqual({ kind: "refused", sentence: DEFAULT_REFUSAL });
+  expect(offerSignature(null)).toBe("");
+  expect(offerSignature({ choices: [DESTINATION] })).not.toBe(offerSignature(OTHER_OFFER));
+});
+
+test("close discards late reads and notes; changed destinations or choices require a fresh selection", async () => {
   const preview = await previewFolder(
     folderOf([{ path: "a.md", text: "一份观察" }, { path: "照片.jpg", text: "不是文本" }]),
     freshIdentity,
   );
   const sent: ConsentBatch[] = [];
-  const props = {
+  const props: {
+    open: boolean;
+    mindName: string;
+    identify: Identify;
+    destination: ConsentOffer | null;
+    running: boolean;
+    onClose(duplicate: boolean): void;
+    onConfirm(batch: ConsentBatch): void;
+  } = {
     open: true,
     mindName: "白湖科考站",
-    destination: { ...DESTINATION },
+    destination: { choices: [DESTINATION] },
     running: false,
     identify: freshIdentity,
     onClose() { props.open = false; },
@@ -282,31 +428,72 @@ test("close discards late reads and notes; changed destinations require a fresh 
   expect(sheet.preview()).toBe(null);
 
   await sheet.pick(async () => preview);
-  sheet.selection.set({ open: [], note: "十月" });
+  sheet.selection.set({ open: [], note: "十月", choiceKey: null });
   sheet.excludedOpen.set(true);
   sheet.close();
   sheet.confirm();
   expect(sent).toEqual([]);
   props.open = true;
   await sheet.pick(async () => preview);
-  expect(sheet.selection()).toEqual({ open: ["a.md"], note: "" });
+  expect(sheet.selection()).toEqual({ open: ["a.md"], note: "", choiceKey: null });
   expect(sheet.excludedOpen()).toBe(false);
 
-  props.destination.model = OTHER.model;
+  props.destination = OTHER_OFFER;
   sheet.confirm();
   expect(sent).toEqual([]);
   sheet.reset();
-  props.destination = OTHER;
   await sheet.pick(async () => preview);
   expect(sheet.plan().sentence).toContain("另一台工作站 上的 another / another-model");
   props.running = true;
   sheet.confirm();
   expect(sent).toEqual([]);
   props.running = false;
-  sheet.selection.set({ open: ["a.md"], note: " 十一月 " });
+  sheet.selection.set({ open: ["a.md"], note: " 十一月 ", choiceKey: null });
   sheet.confirm();
   sheet.confirm();
-  expect(sent).toEqual([{ destination: OTHER, documents: preview.documents, note: "十一月" }]);
+  expect(sent).toEqual([{ documents: preview.documents, note: "十一月", choice: OTHER }]);
+});
+
+test("switching harness or model updates the sentence and confirm sends only the chosen target", async () => {
+  const preview = await previewFolder(folderOf([{ path: "a.md", text: "一份观察" }]), freshIdentity);
+  const defaultClaude = structured("claude", null);
+  const sonnet = structured("claude", { provider: "anthropic", modelId: "sonnet" });
+  const offer: ConsentOffer = { choices: [OTHER_ENTRY, defaultClaude, sonnet] };
+  const sent: ConsentBatch[] = [];
+  const props = {
+    open: true,
+    mindName: "白湖科考站",
+    identify: freshIdentity,
+    destination: offer,
+    running: false,
+    onClose() {},
+    onConfirm(batch: ConsentBatch) { sent.push(batch); },
+  };
+  const sheet = importSession(props);
+  await sheet.pick(async () => preview);
+  const initial = sheet.plan();
+  expect(initial.kind).toBe("ready");
+  if (initial.kind !== "ready") throw new Error("the multi-target offer was not ready");
+  expect(initial.selector.visible).toBe(true);
+  // Tier 1 codex is ready, so it wins over Tier 2 claude despite the offer order.
+  expect(initial.batch.choice).toEqual(OTHER_ENTRY);
+  expect(initial.sentence).toContain("第三台工作站 上的 loopback / synthetic-model");
+
+  sheet.choose(choiceKey(sonnet));
+  const picked = sheet.plan();
+  expect(picked.kind).toBe("ready");
+  if (picked.kind !== "ready") throw new Error("the chosen model was not ready");
+  expect(picked.batch.choice).toEqual(sonnet);
+  expect(picked.selector.selectedHarness).toBe("claude");
+  expect(picked.selector.models).toHaveLength(2);
+  expect(picked.sentence).toContain("模型 anthropic / sonnet");
+
+  sheet.choose("not-a-target");
+  expect(sheet.plan().kind).toBe("ready");
+  if (sheet.plan().kind === "ready") expect(sheet.plan().batch?.choice).toEqual(sonnet);
+  sheet.choose(choiceKey(defaultClaude));
+  sheet.confirm();
+  expect(sent).toEqual([{ documents: preview.documents, note: null, choice: defaultClaude }]);
 });
 
 test("finishing a run refreshes the open preview before offering only the unread documents", async () => {
@@ -317,7 +504,7 @@ test("finishing a run refreshes the open preview before offering only the unread
     const sheet = importSession({
       open: true,
       mindName: "白湖科考站",
-      destination: DESTINATION,
+      destination: OFFER,
       get running() { return running(); },
       identify: ({ documents }) => {
         expect(documents).toEqual(preview.documents.map(({ path, text }) => ({ path, bytes: text })));
@@ -332,7 +519,7 @@ test("finishing a run refreshes the open preview before offering only the unread
       (await freshIdentity(batch)).map((identity, i) => ({ ...identity, present: i === 0 })));
     await sheet.pick(async () => preview);
     expect(sheet.plan().kind).toBe("running");
-    sheet.selection.set({ open: ["A.md"], note: " 秋季 " });
+    sheet.selection.set({ open: ["A.md"], note: " 秋季 ", choiceKey: null });
     running.set(false);
     sheet.confirm();
     expect(sent).toEqual([]);
@@ -345,7 +532,7 @@ test("finishing a run refreshes the open preview before offering only the unread
     expect(sheet.plan().kind).toBe(mixed ? "ready" : "analyzed");
     if (mixed) expect(sheet.plan().sentence).toContain("这 1 份文档");
     sheet.confirm();
-    expect(sent).toEqual(mixed ? [{ destination: DESTINATION, documents: [preview.documents[1]], note: "秋季" }] : []);
+    expect(sent).toEqual(mixed ? [{ documents: [preview.documents[1]], note: "秋季", choice: DESTINATION }] : []);
   }
 });
 
@@ -361,7 +548,7 @@ test("late identity reads cannot revive a closed or reselected batch or cross Mi
       open: true,
       get mindName() { return name(); },
       get running() { return running(); },
-      destination: DESTINATION,
+      destination: OFFER,
       identify: () => reply.promise,
       onClose() { props.open = false; },
       onConfirm(batch: ConsentBatch) { sent.push(batch); },
@@ -382,7 +569,7 @@ test("late identity reads cannot revive a closed or reselected batch or cross Mi
     if (action === "failure" || action === "mismatch") expect(sheet.plan().kind).toBe("stale");
     if (action === "close" || action === "switch") expect(sheet.preview()).toBe(null);
     sheet.confirm();
-    expect(sent).toEqual(action === "reselect" ? [{ destination: DESTINATION, documents: second.documents, note: null }] : []);
+    expect(sent).toEqual(action === "reselect" ? [{ documents: second.documents, note: null, choice: DESTINATION }] : []);
   }
 });
 
@@ -404,6 +591,7 @@ test("a reopened or reselected batch opens the first document only, with its ful
   const initial = initialSelection(preview);
   expect(initial.open).toEqual(["a.md"]);
   expect(initial.note).toBe("");
+  expect(initial.choiceKey).toBe(null);
 
   const second = toggleDocument(initial, "b.md");
   expect(second.open).toEqual(["a.md", "b.md"]);
