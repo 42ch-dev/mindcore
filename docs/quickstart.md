@@ -3,9 +3,11 @@
 This tutorial takes you from an empty directory to a Mind that has heard something, settled it
 into a record, recalled it, written one judgment and read the `MindState` derived from it. You
 operate the Mind through `mindcore_runtime::Mind`, the facade in `mindcore-runtime` — one of the
-four ways to reach a Mind, and the one a Rust host links into its own process. The
-[README](../README.md#four-ways-to-reach-one) names the other three; [Serving a peer](serving.md)
-covers the SPOKE-peer form.
+three ways to reach a Mind: the In-process Rust form, the one a Rust host links into its own
+process. The [README](../README.md#three-ways-to-reach-one) names the other two — the SPOKE peer
+and the In-process TSX via `mindcore-nshm`; [Serving a peer](serving.md) covers the SPOKE-peer
+form and its [Native Shell form](serving.md#the-native-shell-form) section covers the in-process
+TypeScript-host form.
 
 It is a guided path, not a complete API reference. The record model is in
 [Concepts](concepts.md), and the facade's full contract is
@@ -820,8 +822,8 @@ bounded `knowledge_list` keeps its own 512-row refusal.
 
 ## The Native Shell form
 
-A Native Shell app reaches the same store in-process through `crates/mindcore-nshm`, which
-registers one nshm specifier, `"mindcore"`. TSX imports only that specifier and compiles against
+A Native Shell or TypeScript host reaches the same store in-process through `crates/mindcore-nshm`
+— the only in-process TypeScript-host form — which registers one nshm specifier, `"mindcore"`. TSX imports only that specifier and compiles against
 the declarations `nsh check` generates; the host chooses and owns both roots it names — the
 authority database directory and, when staged writes need one, the durable journal directory.
 `MindcoreClient.open` creates `<authorityRoot>/tenants/<tenant>/` (with any missing parents)
@@ -941,6 +943,4 @@ stale writes leave both scopes unchanged.
 
 - [Concepts](concepts.md) — the record model behind these calls.
 - [Serving a peer](serving.md) — reach the same store over SPOKE Connect with `mindcore-daemon`.
-- [`bindings/node`](../bindings/node/index.d.ts) — the in-process TypeScript form; its exported
-  surface is documented in `index.d.ts`.
 - [For agents](for-agents.md) — checks and repository conventions.

@@ -85,11 +85,22 @@ It runs from the copy the *base* commit carries, never the head's own, and fails
 `--workspace`: CI first creates a local two-parent synthetic merge commit with `git merge-tree`
 and `git commit-tree`, then checks out and classifies that same commit. An empty change, a path
 outside the member roots, a global path (`Cargo.toml`, `Cargo.lock`, `.cargo/`, `.sqlx/`,
-`.config/`, `tooling/`, `.github/`, `bindings/`, `docs/`, `.agents/`, toolchain and linter
+`.config/`, `tooling/`, `.github/`, `docs/`, `.agents/`, toolchain and linter
 configs), unavailable metadata, or a feature mismatch no workspace member can explain also
 selects the full workspace. Main, the nightly schedule and every other event always run the full
 workspace. `lint` still type-checks every target of every package, so a compile error cannot hide
 behind a narrow selection.
+
+## Crates and delivery forms
+
+The public crates and their publish order are owned by `tooling/semver/check.mjs`, and
+`.github/workflows/release.yml` publishes in that order; crates not in that cohort declare
+`publish = false`.
+
+The TypeScript-host delivery form is the single typed `"mindcore"` Native Shell module in
+`crates/mindcore-nshm`; the retired Node addon and its separate bindings package are no longer
+part of the workspace. See `README.md`, `docs/semver.md` and `docs/releasing.md` for the delivery
+forms and release contract.
 
 ## Decisions
 

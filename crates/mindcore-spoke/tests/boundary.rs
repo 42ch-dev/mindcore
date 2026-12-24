@@ -8,7 +8,6 @@ const CRATES: &[&str] = &[
     "mindcore-sqlite",
     "mindcore-knowledge",
     "mindcore-spoke",
-    "mindcore-binding",
     "mindcore-daemon",
 ];
 
@@ -464,7 +463,6 @@ fn unexpected_write_declarations(root: &Path) -> Vec<String> {
         // The document's metadata row: the one row a published document may gain, written through
         // the shared row writer and touching neither the claim nor the head.
         ("mindcore-spoke/src/entry/review.rs", "write_document_metadata"),
-        ("mindcore-binding/src/lib.rs", "mind_knowledge_put mind_knowledge_put_carrier mind_knowledge_delete_document mind_knowledge_write_receipt"),
     ];
     let verbs = [
         "write",
@@ -733,7 +731,7 @@ fn kernel_identifiers_and_phase_1a_exclusions() {
                     path.display()
                 );
             }
-            if ["mindcore-spoke", "mindcore-binding", "mindcore-daemon"].contains(name) {
+            if ["mindcore-spoke", "mindcore-daemon"].contains(name) {
                 // Wire feature names ride in string literals; the guard bans code identifiers, not
                 // the manifest's declared capability spelling.
                 let without_strings: String = {

@@ -41,14 +41,13 @@ fn visit_sources(dir: &Path, f: &mut impl FnMut(&Path, &str)) {
     }
 }
 
-const KERNEL_CRATES: [&str; 8] = [
+const KERNEL_CRATES: [&str; 7] = [
     "mindcore-base",
     "mindcore-spi",
     "mindcore-runtime",
     "mindcore-sqlite",
     "mindcore-knowledge",
     "mindcore-spoke",
-    "mindcore-binding",
     "mindcore-daemon",
 ];
 

@@ -4,7 +4,7 @@
 //! vectors (V1–V4, V21).
 //!
 //! The fixture set is `tests/fixtures/m25/parity/vectors.json`; its README is the format
-//! contract the Node slice will read. This harness seeds the described tenant, drives both
+//! contract any harness reads. This harness seeds the described tenant, drives both
 //! forms over one fixture database and asserts, per step, that the answers agree after
 //! canonical encoding and that the vector's own expectation holds. Frame vectors also run
 //! under `reflections = true`, with `frame_tool::assemble(…, true, …)` as the third form, so
@@ -493,8 +493,8 @@ impl Fixture {
         Self::open_at(spec, reflections, root, Some(dir)).await
     }
 
-    /// Build the declared fixture under a caller-named root and keep it. The binding-form seed
-    /// entrypoint uses this: the tenant stays on disk for the Node harness to open.
+    /// Build the declared fixture under a caller-named root and keep it. The retained Rust
+    /// reference seed entrypoint uses this: the tenant stays on disk for the caller to open.
     async fn open_kept(spec: Spec, reflections: bool, root: PathBuf) -> Self {
         Self::open_at(spec, reflections, root, None).await
     }
@@ -2652,8 +2652,9 @@ async fn the_seed_entrypoint_builds_the_declared_state_in_both_settings() {
     );
 }
 
-/// The binding-form seed entrypoint. The Node harness (fix B) invokes this test by name with
-/// `MINDCORE_PARITY_SEED_ROOT` set; the fixture stays on disk and its report names every path.
+/// The retained Rust reference seed entrypoint (no external binding consumer, no addon shim).
+/// Invoked by name with `MINDCORE_PARITY_SEED_ROOT` set; the fixture stays on disk and its
+/// report names every path.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn seed_parity_fixture_for_the_binding_form() {
     let spec: Spec = serde_json::from_str(SPEC).expect("the parity fixture decodes");
@@ -2773,8 +2774,9 @@ async fn a_reused_seed_root_is_refused() {
     let _second = Fixture::open_kept(spec, false, root).await;
 }
 
-/// The binding form's prelude entrypoint: after its required vectors, it advances the declared
-/// document through the production store and refreshes the seed report.
+/// The retained Rust reference prelude entrypoint (no external binding consumer, no addon
+/// shim): after its required vectors, it advances the declared document through the production
+/// store and refreshes the seed report.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn apply_parity_prelude_to_the_seeded_fixture() {
     let vector = std::env::var("MINDCORE_PARITY_PRELUDE").unwrap_or_else(|_| "P3".to_owned());
