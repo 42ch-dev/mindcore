@@ -9,8 +9,8 @@ socket framing the daemon owns, the lifecycle order, the rules for which socket 
 removes, and the accept loop.
 
 It leaves out what the served surface serves, advertises and refuses — `serving-seam.md` owns that
-— the in-process facade of the embedding form (`facade.md`), the TypeScript native binding
-(`native-binding.md`) and the product documentation.
+— the in-process facade of the embedding form (`facade.md`), the in-process Native Shell module
+(`native-shell-module.md`) and the product documentation.
 
 ### Non-goals
 
