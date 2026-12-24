@@ -10,12 +10,12 @@
 //
 // Stages an ephemeral copy outside this checkout, runs the process-boundary
 // test under `nsh test`, and removes the copy. The shipping manifest is
-// asserted before its single ${dataDir} write root is
-// substituted with the staging data directory and one test-only environment
-// read name is added; nothing else in the manifest changes. The real omp
-// child is confined to the loopback provider and a synthetic home/agent
-// directory. The test-only environment name is never part of the shipping
-// grants; the staging wrapper bakes the absolute omp path instead.
+// asserted before the staged copy adds one test-only environment read name
+// and the staging data directory as its single write root; nothing else in
+// the manifest changes. The real omp child is confined to the loopback
+// provider and a synthetic home/agent directory. The test-only environment
+// name is never part of the shipping grants; the staging wrapper bakes the
+// absolute omp path instead.
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -23,12 +23,13 @@ import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { LOOPBACK_PORT, startLoopbackProvider } from "./server.mjs";
 import { assertBoundary, boundaryCases, stageBoundary } from "./boundary.mjs";
+import { roleFrame } from "./frame.ts";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, "../..");
 const appDir = path.join(root, "apps/mind-viewer");
 const testFile = "src/boundary.test.ts";
-const processTestFile = "src/reasoning/process-boundary.test.ts";
+const processTestFile = "src/process-boundary.test.ts";
 const testOnlyEnv = "MIND_VIEWER_OMP";
 const expectedCapabilities = {
   picker: true,
@@ -37,16 +38,55 @@ const stagedEnvNames = ["PI_CODING_AGENT_DIR", testOnlyEnv];
 const skipReason = "MIND_VIEWER_OMP is not configured or granted to this app";
 const appTestName = "drive the annotated October batch through the isolated omp host";
 const frameTestName = "run two exact role frames through the isolated omp host";
-const expectedDependencies = {
-  "mindcore-nshm": { path: "../../crates/mindcore-nshm", version: "^0.2.0-alpha.1" },
-  "mind-viewer-folder-source": { path: "ext/folder-source", version: "^0.2.0-alpha.1" },
-  "agents-hub-nshm": { version: "0.2.1", features: ["all-drivers"] },
-};
 const expectedModules = {
   "agents-hub-nshm": "agents-hub",
   "mind-viewer-folder-source": "folder-source",
   "mindcore-nshm": "mindcore",
 };
+
+function assertModules(lock, label) {
+  const modules = Object.fromEntries(lock.packages.map((entry) => [entry.name, entry.module]));
+  if (!sameJson(modules, expectedModules)) {
+    fail(`${label} does not pin the expected modules: ${JSON.stringify(modules)}`);
+  }
+  return new Map(lock.packages.map((entry) => [entry.name, entry]));
+}
+
+// Derive the manifest expectations from the locked module set and paths
+// instead of pinning version strings, so a dependency bump that nsh records
+// in the lock keeps the loopback proof valid.
+function assertDependencies(dependencies, packages) {
+  const names = dependencies !== null && typeof dependencies === "object" && !Array.isArray(dependencies)
+    ? Object.keys(dependencies).sort()
+    : [];
+  const expected = Object.keys(expectedModules).sort();
+  if (!sameJson(names, expected)) {
+    fail(`apps/mind-viewer/nsh.json dependencies are ${JSON.stringify(names)}, expected ${JSON.stringify(expected)}`);
+  }
+  for (const name of names) {
+    const dependency = dependencies[name];
+    const entry = packages.get(name);
+    if (dependency === null || typeof dependency !== "object" || Array.isArray(dependency)) {
+      fail(`apps/mind-viewer/nsh.json dependency ${name} must be an object`);
+    }
+    if (typeof dependency.version !== "string" || dependency.version.length === 0) {
+      fail(`apps/mind-viewer/nsh.json dependency ${name} must declare a version`);
+    }
+    const keys = Object.keys(dependency).sort();
+    if (entry.path === undefined) {
+      if ("path" in dependency || !sameJson(keys, ["features", "version"]) ||
+          dependency.version !== entry.version || !sameJson(dependency.features, ["all-drivers"])) {
+        fail(
+          `apps/mind-viewer/nsh.json registry dependency ${name} must match nsh.lock ${entry.version} with the all-drivers feature: ${JSON.stringify(dependency)}`,
+        );
+      }
+    } else if (dependency.path !== entry.path || !sameJson(keys, ["path", "version"])) {
+      fail(
+        `apps/mind-viewer/nsh.json path dependency ${name} must match nsh.lock ${entry.path}: ${JSON.stringify(dependency)}`,
+      );
+    }
+  }
+}
 
 const roleRequest = {
   systemPrompt: 'return the loopback fixture JSON with @mention, \\@ literal, "quote" and 记忆',
@@ -79,45 +119,6 @@ function canonical(value) {
 
 function sameJson(left, right) {
   return JSON.stringify(canonical(left)) === JSON.stringify(canonical(right));
-}
-
-function escapeAt(json) {
-  let inString = false;
-  let escaped = false;
-  let out = "";
-  for (const char of json) {
-    if (inString) {
-      if (escaped) {
-        escaped = false;
-        out += char;
-      } else if (char === "\\") {
-        escaped = true;
-        out += char;
-      } else if (char === '"') {
-        inString = false;
-        out += char;
-      } else if (char === "@") {
-        out += "\\u0040";
-      } else {
-        out += char;
-      }
-    } else {
-      if (char === '"') inString = true;
-      out += char;
-    }
-  }
-  return out;
-}
-
-// The kernel's serde_json build preserves object insertion order: payload
-// keys first, then instructions and output_schema.
-function promptFrame(request) {
-  const payload = JSON.parse(request.payload);
-  return escapeAt(JSON.stringify({
-    ...payload,
-    instructions: request.systemPrompt,
-    output_schema: request.outputSchema,
-  }));
 }
 
 function readJson(file) {
@@ -381,17 +382,10 @@ try {
       `apps/mind-viewer/nsh.json capabilities changed:\nactual:   ${JSON.stringify(manifest.capabilities)}\nexpected: ${JSON.stringify(expectedCapabilities)}`,
     );
   }
-  if (!sameJson(manifest.dependencies, expectedDependencies)) {
-    fail(
-      `apps/mind-viewer/nsh.json dependencies changed:\nactual:   ${JSON.stringify(manifest.dependencies)}\nexpected: ${JSON.stringify(expectedDependencies)}`,
-    );
-  }
-  const shippingModules = Object.fromEntries(
-    readJson(path.join(appDir, "nsh.lock")).packages.map((entry) => [entry.name, entry.module]),
+  assertDependencies(
+    manifest.dependencies,
+    assertModules(readJson(path.join(appDir, "nsh.lock")), "apps/mind-viewer/nsh.lock"),
   );
-  if (!sameJson(shippingModules, expectedModules)) {
-    fail(`apps/mind-viewer/nsh.lock does not pin the two modules: ${JSON.stringify(shippingModules)}`);
-  }
   const modelsConfig = fs.readFileSync(path.join(here, "agent-dir", "models.yml"), "utf8");
   if (!modelsConfig.includes(`http://127.0.0.1:${LOOPBACK_PORT}/v1`)) {
     fail(`agent-dir/models.yml does not name the loopback provider at 127.0.0.1:${LOOPBACK_PORT}`);
@@ -479,14 +473,12 @@ try {
   manifest.capabilities.process = { env: stagedEnvNames };
   manifest.capabilities.fs = { write: [dataDir] };
   fs.writeFileSync(path.join(stagedApp, "nsh.json"), JSON.stringify(manifest));
-  copyFile(path.join(here, "runner.ts"), path.join(stagedApp, "src/reasoning/process-boundary.runner.ts"));
+  copyFile(path.join(here, "runner.ts"), path.join(stagedApp, "src/process-boundary.runner.ts"));
   copyFile(path.join(here, "process-boundary.test.ts"), path.join(stagedApp, processTestFile));
+  copyFile(path.join(here, "frame.ts"), path.join(stagedApp, "src/frame.ts"));
   const noBinary = await run("staged", nsh, testArgs, negativeEnv, forbidden);
   assertSkip(noBinary, "staged nsh test without MIND_VIEWER_OMP");
-  const stagedModules = Object.fromEntries(
-    readJson(path.join(stagedApp, "nsh.lock")).packages.map((entry) => [entry.name, entry.module]),
-  );
-  if (!sameJson(stagedModules, expectedModules)) fail("the staged lock does not pin the two modules");
+  assertModules(readJson(path.join(stagedApp, "nsh.lock")), "the staged lock");
   if (fs.existsSync(forbidden)) fail("a skipped test invoked omp");
   if (!ompPath) throw new Skip(`${skipReason}; both checks skipped`);
   fs.accessSync(ompPath, fs.constants.X_OK);
@@ -541,7 +533,7 @@ try {
     console.log(`${label}: staging refused; sentinel not invoked`);
   }
 
-  const expectedFrame = promptFrame(roleRequest);
+  const expectedFrame = roleFrame(roleRequest);
   const decoy = "fixture file contents must not enter the prompt";
   for (const label of ["wrong", "false", "unset", "unconfigured", ...boundaryCases]) {
     const annotated = boundaryCases.includes(label);

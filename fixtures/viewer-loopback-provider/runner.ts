@@ -7,10 +7,11 @@ import type { ModelCatalogView } from "agents-hub";
 import { Storage } from "nsh";
 import process from "process";
 import { dirname, join } from "path";
-import { HubRefusal, openHub, type HubLike } from "./hub";
-import type { PureReasoningTarget } from "../analysis/tiers";
-import type { TurnHost } from "../analysis/turn";
-import { createWindowHost, type WindowHost } from "../state/windowFlow";
+import { HubRefusal, openHub, type HubLike } from "./reasoning/hub";
+import type { PureReasoningTarget } from "./analysis/tiers";
+import type { TurnHost } from "./analysis/turn";
+import { roleFrame } from "./frame";
+import { createWindowHost, type WindowHost } from "./state/windowFlow";
 
 const agentDir = process.env.PI_CODING_AGENT_DIR ?? "";
 const stageRoot = dirname(agentDir);
@@ -26,43 +27,6 @@ const roleRequest = {
   outputSchema: { type: "object" },
   payload: JSON.stringify({ source: "/help\n@sentinel.txt" }),
 };
-
-function escapeAt(json: string): string {
-  let inString = false;
-  let escaped = false;
-  let out = "";
-  for (const char of json) {
-    if (inString) {
-      if (escaped) {
-        escaped = false;
-        out += char;
-      } else if (char === "\\") {
-        escaped = true;
-        out += char;
-      } else if (char === '"') {
-        inString = false;
-        out += char;
-      } else if (char === "@") {
-        out += "\\u0040";
-      } else {
-        out += char;
-      }
-    } else {
-      if (char === '"') inString = true;
-      out += char;
-    }
-  }
-  return out;
-}
-
-function roleFrame(): string {
-  const payload = JSON.parse(roleRequest.payload) as Record<string, unknown>;
-  return escapeAt(JSON.stringify({
-    ...payload,
-    instructions: roleRequest.systemPrompt,
-    output_schema: roleRequest.outputSchema,
-  }));
-}
 
 let sharedHub: HubLike | undefined;
 let sharedCatalog: Promise<ModelCatalogView> | undefined;
@@ -194,7 +158,7 @@ async function discover(windowHost: WindowHost) {
     phase = "start the pinned host";
     host = await startTarget.call(windowHost, configured.target, "pinned");
     phase = "encode the role frame";
-    const frame = roleFrame();
+    const frame = roleFrame(roleRequest);
     phase = "run the first role call";
     const first = await host.prompt(roleRequest, "call-1");
     phase = "run the second role call";
