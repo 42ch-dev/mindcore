@@ -1,3 +1,23 @@
+---
+module: mindcore-runtime
+date: 2026-11-27
+problem_type: architecture_pattern
+category: architecture-patterns
+severity: high
+applies_when:
+  - A host configures a shared collection or source resource at assembly time.
+  - A resource with the same name can be created after assembly.
+  - A caller authorized for one resource must not reach another resource's contents.
+tags:
+  - authorization
+  - shared-resource
+  - adoption
+  - call-time
+  - registry
+related_components:
+  - mindcore-spoke
+---
+
 # Recheck a shared resource against the whole registry at call time
 
 **Kind**: architecture pattern · **Date**: 2026-11-27 · **Origin**: iteration

@@ -327,17 +327,17 @@ test("a depth cutoff represents the whole subtree before reads, limits and ident
   expect(preview.truncated).toBe(false);
   expect(preview.documents.map(({ path, aliases }) => [path, aliases])).toEqual([[allowed, ["z.md"]]]);
   expect(preview.excluded.map(({ path, reason, bytes }) => [path, reason, bytes])).toEqual([
-    [cutoff, "depth", 2],
+    [cutoff, "depth", 0],
     ["z.md", "alias", 2],
   ]);
 });
 
-test("a real member past the depth bound keeps its declared size", () => {
+test("a file past the depth bound answers zero size", () => {
   const listing = readZip(buildZip([
     { name: "a/b/deep.md", data: bytes("x"), declaredSize: 9 * 1024 * 1024, localOffset: 999_999 },
   ]), { maxDepth: 2 });
   expect(entryOf(listing, "a/b").reason).toBe("depth");
-  expect(entryOf(listing, "a/b").size).toBe(9 * 1024 * 1024);
+  expect(entryOf(listing, "a/b").size).toBe(0);
   expect(entryOf(listing, "a/b").bytes).toBe(null);
 });
 
@@ -540,6 +540,16 @@ test("a caller's path policy narrows admission after duplicate identity", () => 
     "not_selected",
     "duplicate",
   ]);
+});
+
+test("an excluded variant does not reserve the folded identity an admitted member needs", () => {
+  const listing = readZip(buildZip([
+    { name: "Case.md", data: bytes("upper"), mode: 0o120777 },
+    { name: "case.md", data: bytes("lower") },
+  ]));
+  expect(reasonOf(listing, "Case.md")).toBe("link");
+  expect(entryOf(listing, "case.md").kind).toBe("file");
+  expect(sameBytes(entryOf(listing, "case.md").bytes, bytes("lower"))).toBe(true);
 });
 
 test("a refused variant does not reserve the folded identity a later accepted variant needs", () => {

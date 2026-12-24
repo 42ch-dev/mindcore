@@ -139,5 +139,6 @@ identity and verdict: equal attempt content yields an equal id, and another bran
 
 ## What Mindcore does not do
 
-It opens no listener, transport or identity; it ships no UI; it does not move existing data
-between stores or providers. Those belong to the host, and the runtime refuses to invent them.
+It opens no listener, transport or identity; Mind Viewer is the application UI; it does not move
+existing data between stores or providers. Listeners, transports, identity and data movement belong
+to the host, and the runtime refuses to invent them.
