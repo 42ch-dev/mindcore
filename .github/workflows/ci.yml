@@ -233,6 +233,12 @@ jobs:
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
         env:
           SQLX_OFFLINE: "true"
+      # `deliberation` is opt-in, so the workspace clippy above never compiles
+      # the feature-gated exports or the `mindcore-nshm` deliberation tests.
+      - name: Clippy mindcore-nshm with deliberation
+        run: cargo clippy --locked -p mindcore-nshm --features deliberation --all-targets -- -D warnings
+        env:
+          SQLX_OFFLINE: "true"
 
   tooling:
     needs: docs-only
@@ -438,6 +444,19 @@ jobs:
           esac
           run_args=(--profile ci --no-fail-fast "$empty" --partition "slice:$partition")
           bash tooling/ci/test-supervisor.sh cargo nextest run --locked "${cargo_args[@]}" "${run_args[@]}"
+      # `deliberation` is opt-in, so the default-feature workspace legs above
+      # never compile `tests/deliberation.rs` or the feature-on declarations.
+      # Run the package with the feature on in its own invocation and keep its
+      # JUnit report apart from shard-1's.
+      - name: mindcore-nshm deliberation tests
+        if: always() && !cancelled() && matrix.leg == 'shard-1'
+        env:
+          CI_TEST_DIAGNOSTICS_DIR: ${{ runner.temp }}/mindcore-test-diagnostics-deliberation
+          CI_TEST_TIMEOUT_SECONDS: "600"
+          SQLX_OFFLINE: "true"
+        run: |
+          set -euo pipefail
+          bash tooling/ci/test-supervisor.sh cargo nextest run --locked -p mindcore-nshm --features deliberation --profile ci --config 'profile.ci.junit.path="junit-deliberation.xml"'
       # nextest cannot run doctests; this keeps the selected packages' doctests,
       # including the compile_fail blocks in mindcore-spi, in the lane. It runs
       # after a nextest failure (a red test must still show doctest results). The
@@ -468,6 +487,7 @@ jobs:
           path: |
             ${{ runner.temp }}/mindcore-test-diagnostics
             ${{ runner.temp }}/mindcore-test-diagnostics-doctests
+            ${{ runner.temp }}/mindcore-test-diagnostics-deliberation
           retention-days: 7
       # Per-test timings, also from a red run.
       - name: Upload nextest report
@@ -477,7 +497,9 @@ jobs:
           # Each leg writes the same path; the leg name keeps the two reports
           # apart, and the run attempt apart from a re-run.
           name: nextest-junit-${{ github.run_attempt }}-${{ matrix.leg }}
-          path: target/nextest/ci/junit.xml
+          path: |
+            target/nextest/ci/junit.xml
+            target/nextest/ci/junit-deliberation.xml
           if-no-files-found: warn
           retention-days: 7
 
