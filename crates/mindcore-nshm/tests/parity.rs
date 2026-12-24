@@ -13,13 +13,13 @@ use mindcore_nshm::{
 };
 use mindcore_runtime::ingest::SourceDocument;
 use mindcore_runtime::{
-    activation, authority_database, journal_dir, Capture, KnowledgeAdoptRequest, KnowledgeEntry,
-    MemoryCandidatesReviewDecision, MemoryRecordsListRequest, MemoryWriteReceipt,
-    MemoryWriteReceiptState, Mind, MindStore, Principal, SpokeResult, TenantAuthorities,
-    TenantRepos,
+    Capture, KnowledgeAdoptRequest, KnowledgeEntry, MemoryCandidatesReviewDecision,
+    MemoryRecordsListRequest, MemoryWriteReceipt, MemoryWriteReceiptState, Mind, MindStore,
+    Principal, SpokeResult, TenantAuthorities, TenantRepos, activation, authority_database,
+    journal_dir,
 };
 use nsh_core::element::{Instance, JsError};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tempfile::TempDir;
 
 const TENANT: &str = "tenant_one";
@@ -143,10 +143,7 @@ fn assert_entry_parity(view: &KnowledgeEntryView, entry: &KnowledgeEntry) {
         Some(view.canonical_name.as_str())
     );
     assert_eq!(wire["status"].as_str(), Some(view.status.as_str()));
-    assert_eq!(
-        wire.get("revision").and_then(Value::as_u64),
-        view.revision
-    );
+    assert_eq!(wire.get("revision").and_then(Value::as_u64), view.revision);
     assert_eq!(
         wire.get("owner").and_then(Value::as_str),
         view.owner.as_deref()
@@ -165,15 +162,13 @@ fn assert_entry_parity(view: &KnowledgeEntryView, entry: &KnowledgeEntry) {
         view.extensions
     );
     assert_eq!(
-        wire
-            .get("source_anchor")
+        wire.get("source_anchor")
             .filter(|value| !value.is_null())
             .cloned(),
         view.source_anchor
     );
     assert_eq!(
-        wire
-            .get("adoption_anchor")
+        wire.get("adoption_anchor")
             .filter(|value| !value.is_null())
             .cloned(),
         view.adoption_anchor
@@ -244,9 +239,12 @@ async fn nshm_answers_match_the_facade_reference_for_success_replay_and_refusal(
     .expect("the subject registers");
 
     // Knowledge put: success, replay, conflict and reserved-label refusal.
-    let first_put = MindHandle::knowledge_put(handle.clone(), knowledge_input("kp-parity", "the parity note"))
-        .await
-        .expect("the entry is written");
+    let first_put = MindHandle::knowledge_put(
+        handle.clone(),
+        knowledge_input("kp-parity", "the parity note"),
+    )
+    .await
+    .expect("the entry is written");
     assert_eq!(first_put.entry.entry_id, ENTRY);
     assert_eq!(first_put.entry.revision, Some(1));
     assert_eq!(first_put.receipt.state, WriteReceiptState::Committed);
@@ -257,7 +255,10 @@ async fn nshm_answers_match_the_facade_reference_for_success_replay_and_refusal(
     );
     assert_eq!(first_put.receipt.provenance.principal_id, OWNER);
     assert_eq!(first_put.receipt.provenance.mind_id, MIND);
-    assert_eq!(first_put.receipt.provenance.artifact_ids, vec![ENTRY.to_owned()]);
+    assert_eq!(
+        first_put.receipt.provenance.artifact_ids,
+        vec![ENTRY.to_owned()]
+    );
     assert_eq!(first_put.receipt.provenance.committed_revision, Some(1));
     let put_receipt_id = first_put.receipt.receipt_id.clone();
     let put_digest = first_put
@@ -267,10 +268,12 @@ async fn nshm_answers_match_the_facade_reference_for_success_replay_and_refusal(
         .expect("a committed receipt names its request digest");
     assert_eq!(put_digest.len(), 64);
 
-    let replay_put =
-        MindHandle::knowledge_put(handle.clone(), knowledge_input("kp-parity", "the parity note"))
-            .await
-            .expect("the repeated key replays");
+    let replay_put = MindHandle::knowledge_put(
+        handle.clone(),
+        knowledge_input("kp-parity", "the parity note"),
+    )
+    .await
+    .expect("the repeated key replays");
     assert!(replay_put.receipt.replayed);
     assert_eq!(replay_put.receipt.receipt_id, put_receipt_id);
     assert_eq!(
@@ -280,9 +283,12 @@ async fn nshm_answers_match_the_facade_reference_for_success_replay_and_refusal(
     assert_eq!(replay_put.entry.revision, Some(1));
 
     let put_conflict = refusal(
-        MindHandle::knowledge_put(handle.clone(), knowledge_input("kp-parity", "the changed note"))
-            .await
-            .expect_err("one key carrying another entry conflicts"),
+        MindHandle::knowledge_put(
+            handle.clone(),
+            knowledge_input("kp-parity", "the changed note"),
+        )
+        .await
+        .expect_err("one key carrying another entry conflicts"),
     );
     assert_eq!(put_conflict.0, "IDEMPOTENCY_CONFLICT");
     assert_eq!(
@@ -520,8 +526,8 @@ async fn nshm_answers_match_the_facade_reference_for_success_replay_and_refusal(
     let text = "silver birch bark";
     let content = json!({ "text": text });
     let extensions = capture_extensions("cap-parity", text);
-    let facade_capture = ok(
-        mind.capture_with_receipt(&Capture {
+    let facade_capture = ok(mind
+        .capture_with_receipt(&Capture {
             subject: SUBJECT,
             context: None,
             content: &content,
@@ -530,8 +536,7 @@ async fn nshm_answers_match_the_facade_reference_for_success_replay_and_refusal(
             idempotency_key: "cap-parity",
             extensions: Some(&extensions),
         })
-        .await,
-    );
+        .await);
     assert!(facade_capture.replayed, "the facade replays the capture");
     assert_persisted_receipt(
         &first_capture.receipt,
@@ -568,7 +573,9 @@ async fn nshm_answers_match_the_facade_reference_for_success_replay_and_refusal(
 
     let decision: MemoryCandidatesReviewDecision =
         serde_json::from_value(json!({ "action": "promote" })).expect("the promote decision");
-    let facade_review = ok(mind.review_with_receipt(&candidate, &decision, "rev-parity").await);
+    let facade_review = ok(mind
+        .review_with_receipt(&candidate, &decision, "rev-parity")
+        .await);
     assert!(facade_review.replayed, "the facade replays the review");
     assert_persisted_receipt(
         &first_review.receipt,
@@ -600,24 +607,29 @@ async fn nshm_answers_match_the_facade_reference_for_success_replay_and_refusal(
         1,
         "the replay created no second record"
     );
-    let facade_review_conflict =
-        rejected(mind.review_with_receipt(&other_candidate, &decision, "rev-parity").await);
+    let facade_review_conflict = rejected(
+        mind.review_with_receipt(&other_candidate, &decision, "rev-parity")
+            .await,
+    );
     assert_eq!(facade_review_conflict, review_conflict);
 
     let source = SourceDocument {
         entry_id: DOCUMENT.to_owned(),
         bytes: "the parity document\n".to_owned(),
     };
-    let (doc_entry, doc_replayed) =
-        ok(mind.write_document_with_receipt(&source, None, "doc-parity").await);
+    let (doc_entry, doc_replayed) = ok(mind
+        .write_document_with_receipt(&source, None, "doc-parity")
+        .await);
     assert!(doc_replayed, "the facade replays the document write");
     assert_entry_parity(&first_doc.entry, &doc_entry);
     let changed_source = SourceDocument {
         entry_id: DOCUMENT.to_owned(),
         bytes: "changed bytes\n".to_owned(),
     };
-    let facade_doc_conflict =
-        rejected(mind.write_document_with_receipt(&changed_source, None, "doc-parity").await);
+    let facade_doc_conflict = rejected(
+        mind.write_document_with_receipt(&changed_source, None, "doc-parity")
+            .await,
+    );
     assert_eq!(facade_doc_conflict, doc_conflict);
 
     let adopt_request: KnowledgeAdoptRequest = serde_json::from_value(json!({
