@@ -481,6 +481,15 @@ export function importSession(props: SheetProps) {
     }
   });
 
+  // An async discovery fills the offer after pick(); bind the baseline once it
+  // first arrives so a later change to that offer still trips `changed`.
+  effect(() => {
+    const offer = props.destination;
+    if (preview() !== null && shown === null && offer !== null) {
+      shown = offerSignature(offer);
+    }
+  });
+
   function currentPlan(): ConsentPlan {
     const offer = props.destination;
     const local = preview();

@@ -522,6 +522,46 @@ test("the sheet shows discovering until the shared check settles and follows the
   expect(sent).toEqual([{ documents: preview.documents, note: null, choice: luna }]);
 });
 
+test("an offer arriving after the pick binds its baseline and a later change sends nothing", async () => {
+  const preview = await previewFolder(folderOf([{ path: "a.md", text: "一份观察" }]), freshIdentity);
+  const destination = signal<ConsentOffer | null>(null);
+  const discovering = signal(true);
+  const sent: ConsentBatch[] = [];
+  const sheet = importSession({
+    open: true,
+    mindName: "白湖科考站",
+    identify: freshIdentity,
+    get destination() { return destination(); },
+    get discovering() { return discovering(); },
+    running: false,
+    onClose() {},
+    onConfirm(batch: ConsentBatch) { sent.push(batch); },
+  });
+  // pickSource clears destination before the local preview resolves.
+  await sheet.pick(async () => preview);
+  expect(sheet.plan()).toEqual({ kind: "discovering", sentence: DISCOVERING_SENTENCE });
+  sheet.confirm();
+  expect(sent).toEqual([]);
+
+  destination.set(OFFER);
+  discovering.set(false);
+  expect(sheet.plan().kind).toBe("ready");
+
+  destination.set(OTHER_OFFER);
+  const changed = sheet.plan();
+  expect(changed.kind).toBe("changed");
+  expect(confirmBatch(changed)).toBe(null);
+  sheet.confirm();
+  expect(sent).toEqual([]);
+
+  // Re-picking binds a fresh baseline against the current offer.
+  sheet.reset();
+  await sheet.pick(async () => preview);
+  expect(sheet.plan().kind).toBe("ready");
+  sheet.confirm();
+  expect(sent).toEqual([{ documents: preview.documents, note: null, choice: OTHER }]);
+});
+
 test("switching harness or model updates the sentence and confirm sends only the chosen target", async () => {
   const preview = await previewFolder(folderOf([{ path: "a.md", text: "一份观察" }]), freshIdentity);
   const defaultClaude = structured("claude", null);
