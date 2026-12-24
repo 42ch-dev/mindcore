@@ -104,7 +104,7 @@ export interface ZipEntry {
   kind: ZipEntryKind;
   /** The member's path below the archive root, `/`-separated and sorted by it. */
   path: string;
-  /** The uncompressed size the central directory declared, in bytes. */
+  /** The declared uncompressed size in bytes, or zero for a depth-cutoff subtree. */
   size: number;
   /** The member's exact original bytes, for a `"file"`; `null` otherwise. */
   bytes: Uint8Array | null;

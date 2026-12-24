@@ -155,6 +155,16 @@ async function discover(windowHost: WindowHost) {
     }
     phase = "discover models without an overlay";
     const { configured, control } = await discover(windowHost);
+    const destination = configured.destination;
+    if (
+      destination === undefined ||
+      destination.provider !== consent.provider ||
+      destination.modelId !== consent.modelId ||
+      destination.api !== consent.api ||
+      destination.baseUrl !== consent.baseUrl
+    ) {
+      throw new Error("the discovered destination differs from the pinned consent");
+    }
     phase = "start the pinned host";
     host = await startTarget.call(windowHost, configured.target, "pinned");
     phase = "encode the role frame";
