@@ -11,6 +11,7 @@ import type { StructuredModel } from "../analysis/tiers";
 import {
   ANALYZED_SENTENCE,
   DEFAULT_REFUSAL,
+  DISCOVERING_SENTENCE,
   EMPTY_SENTENCE,
   FAILURE_SENTENCES,
   RUNNING_SENTENCE,
@@ -159,6 +160,31 @@ test("selector hides for one ready target and shows for more than one runtime or
   // Picking a harness selects its default model, not the previous harness's key.
   expect(mixed.harnesses.find((harness) => harness.entry === "claude")?.defaultKey)
     .toBe(choiceKey(tier2));
+});
+
+test("selector keeps Tier 1 exact models for a harness that also exposes a Tier 2 default", () => {
+  const luna = pure("omp", "第一台", "openai", "gpt-6-luna");
+  const defaultShot = structured("omp", null);
+  for (const choices of [[luna, defaultShot], [defaultShot, luna]]) {
+    const selector = selectorOf(choices);
+    expect(selector.harnesses.map((harness) => harness.entry)).toEqual(["omp"]);
+    expect(selector.selectedHarness).toBe("omp");
+    expect(selector.models.map((model) => model.label)).toEqual(["openai / gpt-6-luna"]);
+    expect(selector.models.some((model) => model.label === "默认模型")).toBe(false);
+    expect(selector.selectedKey).toBe(choiceKey(luna));
+    expect(selector.choice?.tier).toBe("pure_reasoning");
+  }
+  // Another harness keeps its own Tier 2 default without colliding with omp's exact models.
+  const mixed = selectorOf([
+    structured("codex", null),
+    luna,
+    defaultShot,
+  ]);
+  expect(mixed.harnesses.map((harness) => harness.entry)).toEqual(["codex", "omp"]);
+  expect(mixed.selectedHarness).toBe("omp");
+  expect(mixed.models.map((model) => model.label)).toEqual(["openai / gpt-6-luna"]);
+  expect(mixed.harnesses.find((harness) => harness.entry === "codex")?.defaultKey)
+    .toBe(choiceKey(structured("codex", null)));
 });
 
 test("selector rejects incomplete or fabricated targets and keeps current choice when preferred is gone", () => {
@@ -457,6 +483,43 @@ test("close discards late reads and notes; changed destinations or choices requi
   sheet.confirm();
   sheet.confirm();
   expect(sent).toEqual([{ documents: preview.documents, note: "十一月", choice: OTHER }]);
+});
+
+test("the sheet shows discovering until the shared check settles and follows the shared choice key", async () => {
+  const preview = await previewFolder(folderOf([{ path: "a.md", text: "一份观察" }]), freshIdentity);
+  const defaultShot = structured("codex", null);
+  const luna = structured("codex", { provider: "openai", modelId: "gpt-6-luna" });
+  const offer: ConsentOffer = { choices: [DESTINATION, defaultShot, luna] };
+  const sent: ConsentBatch[] = [];
+  const discovering = signal(true);
+  const shared = signal<string | null>(null);
+  const props = {
+    open: true,
+    mindName: "白湖科考站",
+    identify: freshIdentity,
+    destination: offer,
+    get discovering() { return discovering(); },
+    get choiceKey() { return shared(); },
+    onChoose(key: string) { shared.set(key); },
+    running: false,
+    onClose() {},
+    onConfirm(batch: ConsentBatch) { sent.push(batch); },
+  };
+  const sheet = importSession(props);
+  await sheet.pick(async () => preview);
+  expect(sheet.plan()).toEqual({ kind: "discovering", sentence: DISCOVERING_SENTENCE });
+  sheet.confirm();
+  expect(sent).toEqual([]);
+  discovering.set(false);
+  expect(sheet.plan().kind).toBe("ready");
+  sheet.choose(choiceKey(luna));
+  expect(shared()).toBe(choiceKey(luna));
+  const picked = sheet.plan();
+  if (picked.kind !== "ready") throw new Error("shared selection was not ready");
+  expect(picked.batch.choice).toEqual(luna);
+  expect(picked.sentence).toContain("openai / gpt-6-luna");
+  sheet.confirm();
+  expect(sent).toEqual([{ documents: preview.documents, note: null, choice: luna }]);
 });
 
 test("switching harness or model updates the sentence and confirm sends only the chosen target", async () => {

@@ -12,12 +12,13 @@ import type {
   TurnOutcomeView,
   TurnRequestView,
 } from "agents-hub";
-import { ANALYZED_SENTENCE, UNKNOWN_DESTINATION, selectorOf } from "./consent";
+import { ANALYZED_SENTENCE, DISCOVERING_SENTENCE, UNKNOWN_DESTINATION, choiceKey, selectorOf } from "./consent";
 import { createSession, readMinds } from "./minds";
 import { DESTINATION, scriptedHost, shapeOf } from "../analysis/scripted.fixture";
 import type { StructuredShotTarget } from "../analysis/tiers";
 import type { HubLike, RawSession } from "../reasoning/hub";
-import { createWindowHost, windowFlow } from "./windowFlow";
+import { memoryPreferences } from "./harness";
+import { createWindowHost, windowFlow, type WindowDiscovery } from "./windowFlow";
 import { A, B, answer } from "./station.fixture";
 
 const NAME = "白湖科考站";
@@ -171,6 +172,7 @@ async function select(app: App, source = "folder") {
   await app.waitFor(`id:pick-${source}`);
   await app.press(`id:pick-${source}`);
   await app.waitFor("id:consent-sentence");
+  await app.waitUntil(() => !app.texts().includes(DISCOVERING_SENTENCE));
 }
 
 function disclosure(app: App, count: number, note: "fresh" | "resume" | null, host = "first.invalid") {
@@ -651,6 +653,7 @@ test("a pending role shares its owner, blocks another start and cannot overwrite
   flow.select({ ...station, definition: station.definition });
   flow.openImport();
   const preview = await flow.pickSource("folder");
+  await flow.settled();
   const offer = flow.destination();
   const choice = offer?.choices[0];
   if (!preview || !choice) throw new Error("No station batch");
@@ -751,6 +754,7 @@ test("a multi-target discovery defaults to Tier 1 and launches a chosen Tier 2 h
   flow.select({ ...station, definition: station.definition });
   flow.openImport();
   const preview = await flow.pickSource("folder");
+  await flow.settled();
   const offer = flow.destination();
   if (!preview || !offer) throw new Error("Missing multi-target offer");
   expect(selectorOf(offer.choices).selectedHarness).toBe("omp");
@@ -801,6 +805,7 @@ test("discovery refusal codes stay fixed and never carry host paths into sheet s
     reported = raw;
     flow.openImport();
     const preview = await flow.pickSource("folder");
+    await flow.settled();
     const offer = flow.destination();
     if (!preview || !offer) throw new Error("Missing refused offer");
     expect(offer.failure).toBe(expected);
@@ -965,6 +970,7 @@ test("a single-destination consent approves a run whose started host reports its
   flow.select({ ...station, definition: station.definition });
   flow.openImport();
   const preview = await flow.pickSource("folder");
+  await flow.settled();
   const offer = flow.destination();
   const choice = offer?.choices[0];
   if (!preview || !choice) throw new Error("No station batch");
@@ -998,6 +1004,8 @@ test("the production window host discovers every harness and tier, shows the sel
     ["omp", "pure_reasoning"],
     ["omp", "pure_reasoning"],
     ["codex", "structured_shot"],
+    ["codex", "structured_shot"],
+    ["codex", "structured_shot"],
   ]);
   expect(choices[0].destination).toEqual(DESTINATION);
   expect(choices[1].destination).toEqual({
@@ -1005,14 +1013,17 @@ test("the production window host discovers every harness and tier, shows the sel
     modelId: "other-model",
     baseUrl: "https://second.invalid/v1",
   });
-  expect(choices[2].destination).toBeUndefined();
+  expect(choices.slice(2).every((choice) => choice.destination === undefined)).toBe(true);
   expect(hubs[0].closed).toBe(1);
   const selector = selectorOf(choices);
   expect(selector.visible).toBe(true);
   expect(selector.harnesses.map((harness) => harness.entry)).toEqual(["omp", "codex"]);
   const codex = choices.find((choice) => choice.entry === "codex");
-  if (!codex) throw new Error("Missing codex choice");
-  expect(selectorOf([codex]).models.map((model) => model.label)).toEqual(["默认模型"]);
+  if (!codex || !codex.target || codex.target.tier !== "structured_shot") throw new Error("Missing codex choice");
+  expect(codex.target.model).toBeNull();
+  const codexSelector = selectorOf(choices, choiceKey(codex));
+  expect(codexSelector.models[0].label).toBe("默认模型");
+  expect(codexSelector.models.length).toBeGreaterThan(1);
 
   const structuredHost = await host.startTarget!(codex.target, "run_codex");
   expect(hubs[1].closed).toBe(0);
@@ -1118,7 +1129,8 @@ test("the production host launches a selected Tier 2 harness with its honest con
     expect(tier2[0]).not.toContain("first.invalid");
     expect(tier2[0]).not.toContain("8 步密封");
     expect(tier2[0]).not.toContain("omp");
-    expect(app.shows("id:model-select")).toBe(false);
+    // A read-only claude catalog still exposes its models because selection is supported.
+    expect(app.shows("id:model-select")).toBe(true);
     await app.press("id:consent-confirm");
     await app.waitFor("id:run-close");
     await app.waitFor("text:分析完成：1 份文档，新增 2 条。");
@@ -1127,3 +1139,133 @@ test("the production host launches a selected Tier 2 harness with its honest con
     app.dispose();
   }
 }, 60_000);
+
+test("startup discovery persists the highest-trust default, falls back from stale keys and keeps selection a preference", async () => {
+  const pureChoice = {
+    entry: "omp",
+    tier: "pure_reasoning" as const,
+    target: {
+      tier: "pure_reasoning" as const,
+      harness: "omp",
+      host: "first.invalid",
+      provider: "loopback",
+      id: "synthetic-model",
+      api: "openai-completions",
+    },
+    destination: DESTINATION,
+  };
+  const defaultShot = {
+    entry: "codex",
+    tier: "structured_shot" as const,
+    target: { tier: "structured_shot" as const, harness: "codex", model: null, permissionMode: "denyAll" as const },
+  };
+  const lunaShot = {
+    entry: "codex",
+    tier: "structured_shot" as const,
+    target: {
+      tier: "structured_shot" as const,
+      harness: "codex",
+      model: { provider: "openai", modelId: "gpt-6-luna" },
+      permissionMode: "denyAll" as const,
+    },
+  };
+  const lunaKey = choiceKey(lunaShot);
+  const pureKey = choiceKey(pureChoice);
+  const staleKey = JSON.stringify(["structured_shot", "gone", "gone", null, null, "denyAll"]);
+  const store = memoryPreferences(staleKey);
+  let offer: { choices: unknown[] } = { choices: [defaultShot, lunaShot, pureChoice] };
+  let starts = 0;
+  const session = createSession(database());
+  const flow = windowFlow(session, {
+    async discover() { return offer as never; },
+    async pick() { return null; },
+    async startTarget() {
+      starts += 1;
+      throw new Error("a selection must never start a run");
+    },
+  }, () => {}, { preference: store });
+
+  await flow.startHarnessDiscovery();
+  expect(flow.discovering()).toBe(false);
+  expect(flow.selectedKey()).toBe(pureKey);
+  expect(store.value).toBe(pureKey);
+
+  expect(flow.choose(lunaKey)).toBe(true);
+  expect(flow.selectedKey()).toBe(lunaKey);
+  expect(store.value).toBe(lunaKey);
+  expect(flow.choose("not-a-target")).toBe(false);
+  expect(flow.selectedKey()).toBe(lunaKey);
+  expect(starts).toBe(0);
+
+  // A refresh that no longer offers the persisted key falls back to the highest-trust default.
+  offer = { choices: [defaultShot, { ...lunaShot, target: { ...lunaShot.target, model: { provider: "openai", modelId: "retired" } } }] };
+  await flow.refreshHarnessDiscovery();
+  expect(flow.selectedKey()).toBe(choiceKey(defaultShot));
+  expect(store.value).toBe(choiceKey(defaultShot));
+  expect(starts).toBe(0);
+}, 30_000);
+
+test("pickSource returns the local preview immediately while harness discovery settles asynchronously", async () => {
+  const session = createSession(database());
+  const [station] = await session(async (client) => {
+    const info = await client.createMind({ displayName: NAME });
+    await client.saveProfile(info.id, { name: NAME, tags: [], aliases: [], description: null });
+    return readMinds(client);
+  });
+  if (!station.definition) throw new Error("Expected a definition");
+  const pureChoice = {
+    entry: "omp",
+    tier: "pure_reasoning" as const,
+    target: {
+      tier: "pure_reasoning" as const,
+      harness: "omp",
+      host: "first.invalid",
+      provider: "loopback",
+      id: "synthetic-model",
+      api: "openai-completions",
+    },
+    destination: DESTINATION,
+  };
+  let gate = Promise.withResolvers<WindowDiscovery>();
+  let calls = 0;
+  const flow = windowFlow(session, {
+    discover() {
+      calls += 1;
+      return gate.promise;
+    },
+    async pick(_source, identify) {
+      const [identity] = await identify({ documents: [A] });
+      return {
+        truncated: false, excluded: [],
+        documents: [{
+          ...identity, path: A.path, text: A.bytes,
+          bytes: new TextEncoder().encode(A.bytes).length, eligible: true, aliases: [],
+        }],
+      };
+    },
+    async startTarget() { throw new Error("no run in this test"); },
+  }, () => {});
+  flow.select({ ...station, definition: station.definition });
+  flow.openImport();
+
+  const preview = await flow.pickSource("folder");
+  expect(preview?.documents.length).toBe(1);
+  expect(calls).toBe(1);
+  expect(flow.discovering()).toBe(true);
+  expect(flow.destination()).toBe(null);
+  gate.resolve({ choices: [pureChoice] });
+  await flow.settled();
+  expect(flow.discovering()).toBe(false);
+  expect(flow.destination()?.choices.length).toBe(1);
+
+  gate = Promise.withResolvers<WindowDiscovery>();
+  const second = await flow.pickSource("zip");
+  expect(second?.documents.length).toBe(1);
+  expect(calls).toBe(2);
+  expect(flow.discovering()).toBe(true);
+  expect(flow.destination()).toBe(null);
+  gate.resolve({ choices: [], failure: "HOST_AUTH_UNAVAILABLE" });
+  await flow.settled();
+  expect(flow.discovering()).toBe(false);
+  expect(flow.destination()).toEqual({ choices: [], failure: "HOST_AUTH_UNAVAILABLE" });
+}, 30_000);

@@ -282,12 +282,18 @@ export type ConsentPlan =
     batch: ConsentBatch;
     selector: SelectorView;
   }
+  | { kind: "discovering"; sentence: string }
   | { kind: "refused"; sentence: string }
   | { kind: "running" | "analyzed" | "empty" | "unknown" | "changed" | "refreshing" | "stale"; sentence: string };
 
-/** An unresolved destination: the host has no usable model destination to name. */
+/**
+ * An unresolved destination: the host has no usable model destination to name.
+ */
 export const UNKNOWN_DESTINATION =
   "还不知道分析会发送到哪里：本机 harness 没有给出可用的模型去向。没有发送任何内容。";
+
+/** The read-only harness check runs asynchronously while the local preview is already shown. */
+export const DISCOVERING_SENTENCE = "正在检测本机 harness…";
 
 /** A run is in progress on this Mind: the sheet previews, but offers no start. */
 export const RUNNING_SENTENCE = "等当前分析完成后再开始。";
@@ -403,6 +409,12 @@ export interface SheetProps {
   identify: Identify;
   /** The harness/model choices the host offered, or null when none was resolved. */
   destination: ConsentOffer | null;
+  /** The shared read-only harness check is still running. */
+  discovering?: boolean;
+  /** The one selection shared with onboarding and the rail; omitted in isolated tests. */
+  choiceKey?: string | null;
+  /** Persists a valid selection through the shell; omitted in isolated tests. */
+  onChoose?: (key: string) => void;
   running: boolean;
   onClose: (duplicate: boolean) => void;
   onConfirm: (batch: ConsentBatch) => void;
@@ -415,7 +427,9 @@ export function importSession(props: SheetProps) {
   const selection = signal<SheetSelection>({ open: [], note: "", choiceKey: null });
   const excludedOpen = signal(false);
   const freshness = signal<"current" | "refreshing" | "stale">("current");
-  const selector = computed(() => selectorOf(props.destination?.choices ?? [], selection().choiceKey));
+  const preferredKey = computed(() =>
+    props.choiceKey !== undefined ? props.choiceKey : selection().choiceKey);
+  const selector = computed(() => selectorOf(props.destination?.choices ?? [], preferredKey()));
   let owner: { name: string; identify: Identify } | null = null;
   // Keep the offered targets shown for this preview, never an authorization.
   let shown: string | null = null;
@@ -476,6 +490,9 @@ export function importSession(props: SheetProps) {
       return { kind: "analyzed", sentence: ANALYZED_SENTENCE };
     }
     if (local && props.running) return { kind: "running", sentence: RUNNING_SENTENCE };
+    if (preview() && props.discovering === true) {
+      return { kind: "discovering", sentence: DISCOVERING_SENTENCE };
+    }
     if (preview() && offer !== null && shown !== null && shown !== offerSignature(offer)) {
       return { kind: "changed", sentence: "分析去向或可选模型已变更，请重新选择材料并确认。没有发送任何内容。" };
     }
@@ -493,7 +510,7 @@ export function importSession(props: SheetProps) {
       offer,
       running: props.running,
       note: selection().note,
-      choiceKey: selection().choiceKey,
+      choiceKey: preferredKey(),
     });
   }
 
@@ -539,7 +556,8 @@ export function importSession(props: SheetProps) {
   function choose(key: string) {
     if (!props.open || view() !== "preview") return;
     if (selectorOf(props.destination?.choices ?? [], key).selectedKey !== key) return;
-    selection.update((current) => ({ ...current, choiceKey: key }));
+    if (props.onChoose !== undefined) props.onChoose(key);
+    else selection.update((current) => ({ ...current, choiceKey: key }));
   }
 
   function confirm() {

@@ -1,8 +1,10 @@
 // The rail: the brand, 「新建 Mind」, and the Minds this caller may see with their status line.
 // One row is one pressable stop; the current Mind sits on the page surface.
 import { Scroll, Text, View } from "nsh";
+import type { HarnessView } from "../state/harness";
 import type { MindEntry } from "../state/minds";
 import { statusLine } from "../state/minds";
+import { RailHarness } from "./HarnessStatus";
 import { focusRing, hoverWash, tokens, useNarrowWindow } from "./Window";
 
 export function Rail(props: {
@@ -11,8 +13,11 @@ export function Rail(props: {
   active: ReadonlySet<string>;
   busy: boolean;
   loadFailed: boolean;
+  harness: HarnessView;
   onNew: () => void;
   onSelect: (id: string) => void;
+  onChoose: (key: string) => void;
+  onRefresh: () => void;
 }) {
   const narrow = useNarrowWindow();
   return (
@@ -119,6 +124,7 @@ export function Rail(props: {
           )}
         </Each>
       </Scroll>
+      <RailHarness view={props.harness} onChoose={props.onChoose} onRefresh={props.onRefresh} />
     </View>
   );
 }

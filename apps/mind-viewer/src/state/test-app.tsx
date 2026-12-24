@@ -192,6 +192,8 @@ async function start() {
   const latest = { ...DESTINATION, baseUrl: "https://second.invalid/latest-private-path?token=synthetic" };
   const release = Promise.withResolvers<void>();
   events.on("release-start", () => release.resolve());
+  const releaseDiscovery = Promise.withResolvers<void>();
+  events.on("release-discovery", () => releaseDiscovery.resolve());
   const useClient: UseClient = (work) => session(async (client) => {
     if (refuseNextRead) {
       refuseNextRead = false;
@@ -226,19 +228,72 @@ async function start() {
       close() { entries.length = 0; },
     }, identify);
   };
+  const HARNESS_PURE = {
+    entry: "omp",
+    tier: "pure_reasoning" as const,
+    target: {
+      tier: "pure_reasoning" as const,
+      harness: "omp",
+      host: "first.invalid",
+      provider: DESTINATION.provider,
+      id: DESTINATION.modelId,
+      api: DESTINATION.api,
+    },
+    destination: DESTINATION,
+  };
+  const HARNESS_DEFAULT = {
+    entry: "codex",
+    tier: "structured_shot" as const,
+    target: {
+      tier: "structured_shot" as const,
+      harness: "codex",
+      model: null,
+      permissionMode: "denyAll" as const,
+    },
+  };
+  const HARNESS_LUNA = {
+    entry: "codex",
+    tier: "structured_shot" as const,
+    target: {
+      tier: "structured_shot" as const,
+      harness: "codex",
+      model: { provider: "openai", modelId: "gpt-6-luna" },
+      permissionMode: "denyAll" as const,
+    },
+  };
+  const HARNESS_MULTI = { choices: [HARNESS_PURE, HARNESS_DEFAULT, HARNESS_LUNA] };
   const host: WindowHost = scenario === "production-host"
     ? createWindowHost({ cwd: "", pick, connect: async () => new ProductionHub(sent) })
     : {
     pick,
     async discover() {
       discoveries++;
-      if (scenario === "unknown" || (scenario === "lost" && discoveries > 1)) return null;
-      if (scenario === "discovery-drift" && discoveries > 1) return discoveries === 2 ? moved : latest;
-      if (scenario === "drift" && discoveries > 2) return moved;
-      if (scenario === "blocked-change" && discoveries > 2) return latest;
-      if (scenario === "overlap-change" && discoveries > 2) return moved;
+      if (scenario === "harness-single") return { choices: [HARNESS_PURE] };
+      if (scenario === "harness-multi") return HARNESS_MULTI;
+      if (scenario === "harness-slow") {
+        await releaseDiscovery.promise;
+        return HARNESS_MULTI;
+      }
+      if (scenario === "harness-auth") return { choices: [], failure: "HOST_AUTH_UNAVAILABLE" };
+      if (scenario === "harness-unavailable") return { choices: [], failure: "REFUSED /private/host?token=secret" };
+      if (scenario === "harness-refresh") {
+        return discoveries <= 1 ? { choices: [HARNESS_PURE] } : HARNESS_MULTI;
+      }
+      if (scenario === "harness-recover") {
+        return discoveries <= 1 ? { choices: [], failure: "HOST_AUTH_UNAVAILABLE" } : HARNESS_MULTI;
+      }
+      if (scenario === "unknown" || (scenario === "lost" && discoveries > 2)) return null;
+      if (scenario === "discovery-drift" && discoveries > 2) return discoveries === 3 ? moved : latest;
+      if (scenario === "drift" && discoveries > 3) return moved;
+      if (scenario === "blocked-change" && discoveries > 3) return latest;
+      if (scenario === "overlap-change" && discoveries > 3) return moved;
       return DESTINATION;
     },
+    ...(scenario?.startsWith("harness-") ? {
+      async startTarget() {
+        throw new Error("Selecting a harness is a preference and never starts a run");
+      },
+    } : {}),
     async start(target) {
       if (scenario === "discovery-drift" && target.baseUrl !== latest.baseUrl) {
         throw new Error("The latest discovery must win");

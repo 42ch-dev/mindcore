@@ -32,6 +32,7 @@ import {
   type ConsentChoice,
   type ConsentOffer,
 } from "./consent";
+import type { PreferenceStore } from "./harness";
 import type { MindEntry, UseClient } from "./minds";
 import { alreadyAnalyzedBar, readRun, runBarOf, unreadableBar } from "./run";
 import type { RunBarInput, RunBarModel } from "./run";
@@ -292,16 +293,29 @@ async function startWorker(host: WindowHost, option: LaunchOption, runId: string
   return host.start(option.destination, runId, option.choice.target);
 }
 
+export interface WindowFlowOptions {
+  /** Persists the one selected harness/model key across launches. */
+  preference?: PreferenceStore;
+}
+
 export function windowFlow(
   useClient: UseClient,
   host: WindowHost,
   updateProduction: (info: MindInfo) => void,
+  options: WindowFlowOptions = {},
 ) {
   const active = signal<ReadonlySet<string>>(new Set());
   const page = signal<Page | null>(null);
   const notice = signal<Notice | null>(null);
+  // Shared by onboarding, the rail and the import sheet; also the sheet's offer.
   const destination = signal<ConsentOffer | null>(null);
+  const discovering = signal(true);
+  const selectedKey = signal<string | null>(null);
   const importing = signal(false);
+  const preference = options.preference ?? null;
+  let discoveryToken = 0;
+  let discoveryTask: Promise<void> = Promise.resolve();
+  let chosen = false;
   // The persisted 'uncertain' state alone says nothing about the transport.
   const interruptions = new Map<string, Pick<RunBarInput, "cause" | "delivery">>();
   const dismissed = new Map<string, string>();
@@ -330,8 +344,66 @@ export function windowFlow(
     visit++;
     importing.set(false);
     notice.set(null);
-    destination.set(null);
-    launchOptions = new Map();
+  }
+
+  function persist(key: string) {
+    if (preference === null) return;
+    void preference.set(key).catch(() => {
+      // A storage refusal keeps the in-memory selection; nothing is disclosed.
+    });
+  }
+
+  async function runDiscovery(): Promise<void> {
+    const token = ++discoveryToken;
+    discovering.set(true);
+    let discovered: WindowDiscovery = null;
+    try {
+      discovered = await host.discover();
+    } catch {
+      discovered = { choices: [], failure: "REFUSED" };
+    }
+    if (token !== discoveryToken) return;
+    const normalized = normalizeDiscovery(discovered, host);
+    destination.set(normalized.offer);
+    launchOptions = normalized.launch;
+    const selector = selectorOf(normalized.offer?.choices ?? [], selectedKey());
+    if (selector.selectedKey !== null && selector.selectedKey !== selectedKey()) {
+      selectedKey.set(selector.selectedKey);
+      persist(selector.selectedKey);
+    }
+    discovering.set(false);
+  }
+
+  function refreshHarnessDiscovery(): Promise<void> {
+    const task = runDiscovery();
+    discoveryTask = task;
+    return task;
+  }
+
+  /** Reads the persisted preference, then runs the mount-time read-only discovery. */
+  async function startHarnessDiscovery(): Promise<void> {
+    if (preference !== null) {
+      let stored: string | null = null;
+      try {
+        stored = await preference.get();
+      } catch {
+        stored = null;
+      }
+      if (!chosen && stored !== null && stored !== "") selectedKey.set(stored);
+    }
+    await refreshHarnessDiscovery();
+  }
+
+  /** Preference only: validates against the offered choices, persists it, and sends nothing. */
+  function choose(key: string): boolean {
+    const offer = destination();
+    if (offer === null || selectorOf(offer.choices, key).selectedKey !== key) return false;
+    chosen = true;
+    if (selectedKey() !== key) {
+      selectedKey.set(key);
+      persist(key);
+    }
+    return true;
   }
 
   function select(mind: Defined | null) {
@@ -432,14 +504,15 @@ export function windowFlow(
       return identify(input);
     });
     if (!preview || turn !== visit) return null;
-    let normalized: NormalizedDiscovery = { offer: null, launch: new Map() };
+    // Return the local preview at once; the read-only harness check finishes
+    // asynchronously in the consent tail and the launch path re-verifies live.
+    destination.set(null);
+    launchOptions = new Map();
     if (preview.documents.some((doc) => doc.eligible)) {
-      const discovered = await host.discover();
-      if (turn !== visit) return null;
-      normalized = normalizeDiscovery(discovered, host);
+      void refreshHarnessDiscovery();
+    } else {
+      discovering.set(false);
     }
-    launchOptions = normalized.launch;
-    destination.set(normalized.offer);
     return preview;
   }
 
@@ -670,6 +743,6 @@ export function windowFlow(
     page.set({ ...current, bar: null });
   }
 
-  return { active, page, notice, previousBatch, importing, destination, select, openImport, closePreview, identify, pickSource,
-    confirm, resume, approve, blocked, retry, dismiss };
+  return { active, page, notice, previousBatch, importing, destination, discovering, selectedKey, select, openImport, closePreview, identify, pickSource,
+    confirm, resume, approve, blocked, retry, dismiss, choose, refreshHarnessDiscovery, startHarnessDiscovery, settled: () => discoveryTask };
 }

@@ -307,7 +307,9 @@ async function attemptStructuredShot(
   const choices = catalog === null
     ? []
     : catalog.choices.filter((choice) => choice.provider.length > 0 && choice.modelId.length > 0);
-  const selectable = catalog !== null && catalog.customizable && binding.supportsModelSelection;
+  // A read-only catalog only means the consumer cannot edit the endpoint; a
+  // binding that accepts a model override still exposes every listed model.
+  const selectable = catalog !== null && binding.supportsModelSelection;
   let chosen: ModelChoice | null = null;
   if (preferred !== undefined) {
     if (!selectable) {
@@ -331,7 +333,7 @@ async function attemptStructuredShot(
   }
   // More than one selectable model: the picker exposes the catalog and the harness
   // default remains the honest, disclosed choice until the user picks an exact
-  // model. A read-only catalog never names an override the harness would ignore.
+  // model. A binding without model selection never names an override.
   const target = structuredShotTarget({
     tier: "structured_shot",
     harness: candidate.harness,
@@ -515,16 +517,18 @@ export async function discoverTargets(
     openSession: (runtime, contract) => hub.openSession(runtime, contract),
     close: () => hub.close(),
   };
-  const targets: TierTargetPlan[] = [];
-  let refusal: TierRefusal | null = null;
-  const collect = (choice: TierChoice) => {
-    if (choice.kind === "selected") {
-      targets.push(targetPlanOf(choice.plan));
-      return;
-    }
-    if (choice.kind === "refused") refusal = bestRefusal(refusal, choice);
-  };
-  for (const candidate of candidates) {
+  // Each candidate's catalog is read concurrently so an unconfigured runtime
+  // that waits on its own timeout never stalls the ready harnesses behind it.
+  const perCandidate = await Promise.all(candidates.map(async (candidate) => {
+    const found: TierTargetPlan[] = [];
+    let best: TierRefusal | null = null;
+    const collect = (choice: TierChoice) => {
+      if (choice.kind === "selected") {
+        found.push(targetPlanOf(choice.plan));
+        return;
+      }
+      if (choice.kind === "refused") best = bestRefusal(best, choice);
+    };
     for (const tier of tiers) {
       const first = await selectTier(cachedHub, discovery, { tier, harness: candidate.harness });
       if (first.kind === "needs_model") {
@@ -543,7 +547,6 @@ export async function discoverTargets(
         first.plan.tier === "structured_shot" &&
         first.plan.model === null &&
         first.plan.catalog !== null &&
-        first.plan.catalog.customizable &&
         first.plan.binding.supportsModelSelection
       ) {
         const models = first.plan.catalog.choices.filter(
@@ -560,6 +563,13 @@ export async function discoverTargets(
         }
       }
     }
+    return { found, best };
+  }));
+  const targets: TierTargetPlan[] = [];
+  let refusal: TierRefusal | null = null;
+  for (const row of perCandidate) {
+    targets.push(...row.found);
+    if (row.best !== null) refusal = bestRefusal(refusal, row.best);
   }
   return {
     targets,
@@ -672,7 +682,10 @@ export async function openTierSessionHost(
     throw new HubRefusal("CONSENT_MISSING", "the consent destination is incomplete");
   }
   const model = plan.tier === "structured_shot" && plan.model !== null
-    ? { provider: plan.model.provider, modelId: plan.model.modelId }
+    ? {
+        ...(plan.binding.supportsModelProvider ? { provider: plan.model.provider } : {}),
+        modelId: plan.model.modelId,
+      }
     : undefined;
   const session = await openSession(hub, plan.candidate.runtime, {
     profile: plan.tier,

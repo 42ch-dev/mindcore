@@ -427,7 +427,7 @@ test("multi-model catalogs auto-select one exact model and expose ambiguity to t
   expect(partial.kind).toBe("selected");
 });
 
-test("Tier 2 read-only catalogs keep the harness default honest and refuse exact model overrides", async () => {
+test("Tier 2 read-only catalogs expose selectable models and only non-selecting bindings refuse overrides", async () => {
   const report = mapped(CODEX, ["structured_shot"]);
   const hub = new FakeHub({ codex: TWO_STRUCTURED });
   const defaultChoice = await selectTier(hub, report);
@@ -437,28 +437,30 @@ test("Tier 2 read-only catalogs keep the harness default honest and refuse exact
     expect(defaultChoice.plan.target.model).toBeNull();
     expect(defaultChoice.plan.catalog?.choices.length).toBe(3);
   }
-  expect(await selectTier(hub, report, {
+  const picked = await selectTier(hub, report, {
     tier: "structured_shot",
     preferred: { provider: "openai", modelId: "gpt-5-mini" },
-  })).toEqual({
-    kind: "refused",
-    code: "UNSUPPORTED",
-    message: "the harness catalog does not allow model selection",
   });
+  expect(picked.kind).toBe("selected");
+  if (picked.kind === "selected" && picked.plan.tier === "structured_shot") {
+    expect(picked.plan.model).toEqual({ provider: "openai", modelId: "gpt-5-mini", api: null, baseUrl: null });
+    expect(picked.plan.target.model).toEqual({ provider: "openai", modelId: "gpt-5-mini" });
+  }
   expect(await selectTier(hub, report, {
     tier: "structured_shot",
     preferred: { provider: "openai", modelId: "missing" },
   })).toEqual({
     kind: "refused",
-    code: "UNSUPPORTED",
-    message: "the harness catalog does not allow model selection",
+    code: "UNKNOWN_MODEL",
+    message: "the selected model is not in the harness catalog",
   });
 
+  // A one-model catalog still auto-selects that exact model when selection is supported.
   const single = await selectTier(new FakeHub({ codex: ONE_STRUCTURED }), report);
   expect(single.kind).toBe("selected");
   if (single.kind === "selected" && single.plan.tier === "structured_shot") {
-    expect(single.plan.model).toBeNull();
-    expect(single.plan.target.model).toBeNull();
+    expect(single.plan.model).toEqual({ provider: "openai", modelId: "gpt-5-codex", api: null, baseUrl: null });
+    expect(single.plan.target.model).toEqual({ provider: "openai", modelId: "gpt-5-codex" });
   }
   const noSelection = mapped(CODEX, ["structured_shot"], { supportsModelSelection: false });
   expect(await selectTier(new FakeHub({ codex: TWO_STRUCTURED_CUSTOMIZABLE }), noSelection, {
@@ -474,6 +476,64 @@ test("Tier 2 read-only catalogs keep the harness default honest and refuse exact
   if (uncatalogued.kind === "selected" && uncatalogued.plan.tier === "structured_shot") {
     expect(uncatalogued.plan.model).toBeNull();
     expect(uncatalogued.plan.target.model).toBeNull();
+  }
+});
+
+test("a read-only codex catalog exposes gpt-6-luna in the picker and allows selecting it", async () => {
+  const report = mapped(CODEX, ["structured_shot"]);
+  const readOnlyCodex: ModelCatalogView = {
+    providers: [{
+      id: "openai",
+      models: [{ modelId: "gpt-6-luna" }, { modelId: "gpt-5-codex" }],
+    }],
+    source: "codex_model_list",
+    customizable: false,
+    readonlyReason: "runtime_managed_destination",
+  };
+  const hub = withDiscovery(new FakeHub({ codex: readOnlyCodex }), [
+    { runtime: CODEX, profiles: ["structured_shot"] },
+  ]);
+  const picked = await selectTier(hub, report, {
+    tier: "structured_shot",
+    preferred: { provider: "openai", modelId: "gpt-6-luna" },
+  });
+  expect(picked.kind).toBe("selected");
+  if (picked.kind === "selected" && picked.plan.tier === "structured_shot") {
+    expect(picked.plan.model?.modelId).toBe("gpt-6-luna");
+    expect(picked.plan.target.model).toEqual({ provider: "openai", modelId: "gpt-6-luna" });
+  }
+
+  const found = await discoverTargets(hub);
+  expect(found.targets.map((target) => target.target.tier === "structured_shot"
+    ? target.target.model?.modelId ?? "default"
+    : "pure")).toEqual(["default", "gpt-6-luna", "gpt-5-codex"]);
+});
+
+test("a non-provider binding omits provider from ContractView.model while a provider binding includes it", async () => {
+  const readOnlyCodex: ModelCatalogView = {
+    providers: [{ id: "openai", models: [{ modelId: "gpt-6-luna" }, { modelId: "gpt-5-codex" }] }],
+    source: "codex_model_list",
+    customizable: false,
+    readonlyReason: "runtime_managed_destination",
+  };
+  for (const supportsModelProvider of [false, true]) {
+    const hub = new FakeHub({ codex: readOnlyCodex });
+    const report = mapped(CODEX, ["structured_shot"], { supportsModelProvider });
+    const choice = await selectTier(hub, report, {
+      tier: "structured_shot",
+      preferred: { provider: "openai", modelId: "gpt-6-luna" },
+    });
+    if (choice.kind !== "selected" || choice.plan.tier !== "structured_shot") {
+      throw new Error("expected a structured-shot plan");
+    }
+    const host = await openTierSessionHost(hub, choice.plan);
+    expect(hub.contracts[0].contract.model).toEqual(
+      supportsModelProvider
+        ? { provider: "openai", modelId: "gpt-6-luna" }
+        : { modelId: "gpt-6-luna" },
+    );
+    if (!supportsModelProvider) expect("provider" in (hub.contracts[0].contract.model ?? {})).toBe(false);
+    await host.close();
   }
 });
 
@@ -683,7 +743,7 @@ test("openTierSessionHost opens denyAll sessions, frames both tiers and never se
   expect(pureRaw.closes).toBe(1);
 });
 
-test("discoverTargets enumerates every ready harness and model with exact destinations and hides read-only structured models", async () => {
+test("discoverTargets enumerates every ready harness and selectable model, including read-only catalogs", async () => {
   const entries = [
     { runtime: OMP, profiles: ["pure_reasoning" as const] },
     { runtime: CODEX, profiles: ["structured_shot" as const] },
@@ -694,6 +754,9 @@ test("discoverTargets enumerates every ready harness and model with exact destin
   expect(found.targets.map((target) => [target.entry, target.tier, target.target.tier])).toEqual([
     ["omp", "pure_reasoning", "pure_reasoning"],
     ["omp", "pure_reasoning", "pure_reasoning"],
+    ["codex", "structured_shot", "structured_shot"],
+    ["codex", "structured_shot", "structured_shot"],
+    ["codex", "structured_shot", "structured_shot"],
     ["codex", "structured_shot", "structured_shot"],
   ]);
   expect(found.targets[0].destination).toEqual(DESTINATION);
@@ -711,6 +774,9 @@ test("discoverTargets enumerates every ready harness and model with exact destin
     model: null,
     permissionMode: "denyAll",
   });
+  expect(found.targets.slice(2).map((target) => target.target.tier === "structured_shot"
+    ? target.target.model?.modelId ?? "default"
+    : "pure")).toEqual(["default", "gpt-5-codex", "gpt-5-mini", "claude-sonnet"]);
 
   const selectable = await discoverTargets(
     withDiscovery(new FakeHub({ omp: ONE_EXACT, codex: TWO_STRUCTURED_CUSTOMIZABLE }), entries),
@@ -739,6 +805,35 @@ test("discoverTargets enumerates every ready harness and model with exact destin
   const refused = await discoverTargets(withDiscovery(new FakeHub(), [], { untrusted: ["omp"] }));
   expect(refused.targets).toEqual([]);
   expect(refused.refusal?.code).toBe("UNTRUSTED_FILE");
+});
+
+test("discoverTargets reads candidate catalogs concurrently so one slow runtime does not block ready ones", async () => {
+  const started: string[] = [];
+  const bothStarted = Promise.withResolvers<void>();
+  const releaseSlow = Promise.withResolvers<void>();
+  class SlowHub extends FakeHub {
+    override async listModels(runtime: RuntimeView): Promise<ModelCatalogView> {
+      started.push(runtime.entry);
+      if (started.length === 2) bothStarted.resolve();
+      if (runtime.entry === "omp") {
+        await releaseSlow.promise;
+        throw new HubRefusal("HOST_AUTH_UNAVAILABLE", "empty home");
+      }
+      return ONE_STRUCTURED;
+    }
+  }
+  const hub = withDiscovery(new SlowHub(), [
+    { runtime: OMP, profiles: ["pure_reasoning"] },
+    { runtime: CODEX, profiles: ["structured_shot"] },
+  ]);
+  const pending = discoverTargets(hub);
+  await bothStarted.promise;
+  expect(started.sort()).toEqual(["codex", "omp"]);
+  releaseSlow.resolve();
+  const found = await pending;
+  expect(found.refusal).toBeNull();
+  expect(found.targets.map((target) => target.entry)).toEqual(["codex"]);
+  expect(found.targets[0].target).toMatchObject({ tier: "structured_shot", harness: "codex" });
 });
 
 test("resolveTierTarget refuses any target drift before a session opens", async () => {
@@ -787,14 +882,14 @@ test("resolveTierTarget refuses any target drift before a session opens", async 
     await resolveTierTarget(hub, {
       tier: "structured_shot",
       harness: "codex",
-      model: { provider: "openai", modelId: "gpt-5-mini" },
+      model: { provider: "openai", modelId: "missing-model" },
       permissionMode: "denyAll",
     });
   } catch (error) {
     unsupported = error;
   }
   expect(unsupported instanceof HubRefusal).toBe(true);
-  expect((unsupported as HubRefusal).code).toBe("UNSUPPORTED");
+  expect((unsupported as HubRefusal).code).toBe("UNKNOWN_MODEL");
 });
 
 test("resolveTier reads discovery once and selects without sending", async () => {
