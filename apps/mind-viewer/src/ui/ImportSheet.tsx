@@ -65,6 +65,7 @@ const ghostSmallLabel = {
 export function ImportSheet(props: SheetProps & {
   pickSource: (source: "folder" | "zip") => Promise<Preview | null>;
   previousBatch: string | null;
+  onOpenHarnessDialog: () => void;
 }) {
   const stacked = useStackedLayout();
   const {
@@ -232,7 +233,7 @@ export function ImportSheet(props: SheetProps & {
               selector={selector()}
               note={selection().note}
               onNote={(note) => selection.update((current) => ({ ...current, note }))}
-              onChoose={choose}
+              onOpenHarnessDialog={props.onOpenHarnessDialog}
               onClose={close}
               onConfirm={confirm}
             />

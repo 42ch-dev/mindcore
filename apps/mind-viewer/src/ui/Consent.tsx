@@ -1,7 +1,7 @@
-// The import sheet's tail: the optional batch note, the honest destination sentence and the
-// one action the state allows. Switchers stay collapsed behind 更改分析工具 until asked for.
-// It sends nothing itself; only a ready plan hands the shell the batch.
-import { signal, Text, View } from "nsh";
+// The import sheet's tail: the optional batch note, the current target row, the honest
+// destination sentence and the one action the state allows. 更改分析工具 opens the shared
+// HarnessDialog; Consent itself never mounts a nested picker. It sends nothing itself.
+import { Text, View } from "nsh";
 import { Input } from "nsh/base";
 import {
   ANALYZED_LABEL,
@@ -10,7 +10,6 @@ import {
   type ConsentPlan,
   type SelectorView,
 } from "../state/consent";
-import { ChoicePicker } from "./ChoicePicker";
 import { focusRing, hoverWash, tokens, useStackedLayout } from "./Window";
 
 const noteLabel = {
@@ -50,12 +49,17 @@ export function Consent(props: {
   selector: SelectorView;
   note: string;
   onNote: (value: string) => void;
-  onChoose: (key: string) => void;
+  onOpenHarnessDialog: () => void;
   onClose: () => void;
   onConfirm: () => void;
 }) {
   const stacked = useStackedLayout();
-  const pickerOpen = signal(false);
+  const activeHarness = () =>
+    props.selector.harnesses.find((h) => h.entry === props.selector.selectedHarness)?.label
+      ?? props.selector.selectedHarness
+      ?? "";
+  const activeModel = () =>
+    props.selector.models.find((m) => m.key === props.selector.selectedModel)?.label ?? "";
   return (
     <View style={{ gap: 12, marginTop: 4 }}>
       <If when={props.plan.kind === "ready" || props.plan.kind === "running" || props.plan.kind === "refreshing"}>
@@ -90,67 +94,55 @@ export function Consent(props: {
       <Text testID="consent-sentence" style={sentenceStyle}>
         {props.plan.sentence}
       </Text>
-      <If when={props.selector.visible}>
+      <View
+        testID="consent-target-row"
+        style={{
+          flexDirection: "row",
+          flexWrap: "wrap",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 10,
+          paddingHorizontal: 12,
+          paddingVertical: 10,
+          backgroundColor: tokens.panel,
+          borderWidth: 1,
+          borderColor: tokens.separator,
+          borderRadius: 8,
+        }}
+      >
+        <View style={{ flexShrink: 1, minWidth: 0, gap: 2 }}>
+          <Text style={noteLabel}>当前分析去向</Text>
+          <Text testID="consent-active-harness" style={{
+            fontFamily: tokens.sans, fontSize: 13, fontWeight: 600, lineHeight: 19, color: tokens.ink,
+          }}>
+            {activeHarness()}
+          </Text>
+          <Text testID="consent-active-model" style={{
+            fontFamily: tokens.sans, fontSize: 12.5, lineHeight: 18.75, color: tokens.inkSecondary,
+          }}>
+            {activeModel()}
+          </Text>
+        </View>
         <View
           testID="consent-change-harness"
           role="button"
           accessibilityLabel="更改分析工具"
-          accessibilityState={{ expanded: pickerOpen() }}
-          onPress={() => pickerOpen.set(!pickerOpen())}
-          hoverStyle={hoverWash}
+          onPress={props.onOpenHarnessDialog}
+          hoverStyle={{ backgroundColor: tokens.paper }}
           focusVisibleStyle={focusRing}
           style={{
-            alignSelf: "flex-start", minHeight: 28, paddingHorizontal: 4, borderRadius: 6,
-            justifyContent: "center",
+            flexShrink: 0, minHeight: 32, paddingHorizontal: 12, borderRadius: 8,
+            borderWidth: 1, borderColor: tokens.control, backgroundColor: tokens.paper,
+            justifyContent: "center", alignItems: "center",
           }}
         >
           <Text style={{
-            fontFamily: tokens.sans, fontSize: 12.5, lineHeight: 18.75, color: tokens.inkSecondary,
+            fontFamily: tokens.sans, fontSize: 12.5, lineHeight: 18.75, color: tokens.ink,
           }}>
             更改分析工具
           </Text>
         </View>
-      </If>
-      <If when={pickerOpen()}>
-        <View
-          testID="consent-selector"
-          style={{
-            flexDirection: stacked() ? "column" : "row",
-            alignItems: stacked() ? "stretch" : "flex-start",
-            gap: 10,
-          }}
-        >
-          <If when={props.selector.harnesses.length > 1}>
-            <ChoicePicker
-              testID="harness-select"
-              label="分析工具"
-              stacked={stacked()}
-              value={props.selector.selectedHarness}
-              items={props.selector.harnesses.map((harness) => ({
-                value: harness.entry,
-                title: harness.label,
-              }))}
-              onChange={(value) => {
-                const next = props.selector.harnesses.find((harness) => harness.entry === value);
-                if (next) props.onChoose(next.defaultKey);
-              }}
-            />
-          </If>
-          <If when={props.selector.models.length > 1}>
-            <ChoicePicker
-              testID="model-select"
-              label="模型"
-              stacked={stacked()}
-              value={props.selector.selectedModel}
-              items={props.selector.models.map((model) => ({
-                value: model.key,
-                title: model.label,
-              }))}
-              onChange={props.onChoose}
-            />
-          </If>
-        </View>
-      </If>
+      </View>
       <View
         style={{
           flexDirection: stacked() ? "column" : "row",

@@ -831,6 +831,8 @@ test("a path change on rediscovery asks once for the latest destination and narr
       disclosure(app, 1, null);
       await app.type("id:batch-note", "联合巡查");
       disclosure(app, 1, "fresh");
+      // Tab order from 本批备注: 更改分析工具 (always in the target row) → 关闭 → 同意并开始分析.
+      await app.keyboard.press("tab");
       await app.keyboard.press("tab");
       await app.keyboard.press("tab");
       expect(app.layout("id:consent-confirm")?.clipped).toBe(false);
@@ -1066,17 +1068,19 @@ test("the production window host discovers every harness and tier, shows the sel
   expect(raw.closes).toBe(2);
 }, 30_000);
 
-test("consent hides pickers until 更改分析工具, then keyboard-orders them unclipped at 360x680", async () => {
+test("consent opens the shared dialog from 更改分析工具 with keyboard and Esc layering at 360x680", async () => {
   const app = await launch(database(), "production-host");
   try {
     await create(app, NAME);
     await app.setViewport(360, 680);
     await select(app);
-    // Normal flow is note → honest sentence → 更改分析工具 → confirm, with pickers collapsed.
+    // Normal flow is note → honest sentence → current target row + 更改分析工具 → confirm, never inline pickers.
     expect(app.shows("id:consent-selector")).toBe(false);
     expect(app.shows("id:harness-select")).toBe(false);
     expect(app.shows("id:model-select")).toBe(false);
+    expect(app.shows("id:model-picker-input")).toBe(false);
     expect(app.shows("id:consent-change-harness")).toBe(true);
+    expect(app.shows("id:consent-target-row")).toBe(true);
     expect(app.shows("id:harness-dialog")).toBe(false);
     const tier1 = app.texts().filter((text) => text.includes("同意后，这"));
     expect(tier1.length).toBe(1);
@@ -1099,34 +1103,50 @@ test("consent hides pickers until 更改分析工具, then keyboard-orders them 
     expect(link.y).toBeGreaterThanOrEqual(sentence.y + sentence.height);
     expect(confirm.y).toBeGreaterThanOrEqual(link.y + link.height);
 
-    // From the note, one Tab reaches 更改分析工具 and Enter expands inline pickers without a Dialog.
+    // From the note, one Tab reaches 更改分析工具 and Enter opens the shared Dialog above ImportSheet.
     await app.type("id:batch-note", "十月");
     await app.keyboard.press("tab");
     await app.keyboard.press("enter");
-    await app.waitFor("id:consent-selector");
-    expect(app.accessibility("id:consent-change-harness")?.expanded).toBe(true);
-    expect(app.shows("id:harness-select")).toBe(true);
-    expect(app.shows("id:model-select")).toBe(true);
-    expect(app.shows("id:harness-dialog")).toBe(false);
+    await app.waitFor("id:harness-dialog");
+    expect(app.shows("id:consent-selector")).toBe(false);
+    expect(app.shows("id:rail-harness-select")).toBe(true);
+    expect(app.shows("id:model-picker-input")).toBe(true);
     expect(app.shows("id:import-sheet")).toBe(true);
-    for (const id of ["consent-change-harness", "harness-select", "model-select"]) {
+    for (const id of ["rail-harness-active", "rail-model-active", "rail-harness-select", "model-picker-input", "rail-harness-refresh", "harness-dialog-close"]) {
       const box = app.layout(`id:${id}`);
       expect(box?.clipped).toBe(false);
       expect(box !== null && box.x >= 0 && box.x + box.width <= 360).toBe(true);
     }
 
-    // Tab order with expanded pickers: harness-select, model-select, sheet-close, consent-confirm.
-    await app.keyboard.press("tab");
-    await app.keyboard.press("enter");
-    expect(app.texts()).toContain("claude · 零工具结构化");
+    // Esc layering: first Esc closes only the model list, second closes only the dialog.
+    await app.press("id:model-picker-input");
+    await app.waitFor("id:model-picker-chips");
     await app.keyboard.press("escape");
-    await app.keyboard.press("tab");
-    await app.keyboard.press("enter");
+    await app.waitFor("id:model-picker-chips", { state: "gone" });
+    expect(app.shows("id:harness-dialog")).toBe(true);
+    expect(app.shows("id:import-sheet")).toBe(true);
+    await app.keyboard.press("escape");
+    await app.waitFor("id:harness-dialog", { state: "gone" });
+    expect(app.shows("id:import-sheet")).toBe(true);
+    expect(app.shows("id:consent-selector")).toBe(false);
+
+    // Reopen from Consent and switch model; selection stays a preference until 同意并开始分析.
+    await app.press("id:consent-change-harness");
+    await app.waitFor("id:harness-dialog");
+    await app.press("id:model-picker-input");
+    await app.waitFor("text:other-model");
+    await app.press("text:other-model");
+    await app.waitUntil(() => app.value("id:model-picker-input") === "loopback / other-model");
+    expect(app.shows("id:harness-dialog")).toBe(true);
+    await app.press("id:harness-dialog-close");
+    await app.waitFor("id:harness-dialog", { state: "gone" });
+    expect(app.shows("id:import-sheet")).toBe(true);
     expect(app.texts()).toContain("loopback / other-model");
-    await app.keyboard.press("escape");
-    await app.keyboard.press("tab");
-    await app.keyboard.press("tab");
-    await app.keyboard.press("enter");
+    expect(app.accessibility("id:rail-harness-trigger")?.label).toContain("loopback / other-model");
+    expect(app.shows("id:consent-selector")).toBe(false);
+    expect((await readStation(app)).sent).toEqual([]);
+
+    await app.press("id:consent-confirm");
     await app.waitFor("id:run-close");
     await app.waitFor("text:分析完成：1 份文档，新增 2 条。");
     expect((await readStation(app)).sent.length).toBeGreaterThan(0);
@@ -1135,16 +1155,23 @@ test("consent hides pickers until 更改分析工具, then keyboard-orders them 
   }
 }, 60_000);
 
-test("the production host launches a selected Tier 2 harness with its honest consent", async () => {
+test("the production host launches a selected Tier 2 harness from the shared dialog with its honest consent", async () => {
   const app = await launch(database(), "production-host");
   try {
     await create(app, NAME);
     await select(app);
     expect(app.shows("id:harness-select")).toBe(false);
+    expect(app.shows("id:model-select")).toBe(false);
     await app.press("id:consent-change-harness");
-    await app.waitFor("id:harness-select");
-    await app.press("id:harness-select");
+    await app.waitFor("id:harness-dialog");
+    await app.press("id:rail-harness-select");
     await app.press("text:claude · 零工具结构化");
+    await app.waitFor("id:model-picker-input");
+    expect(app.texts()).toContain("权限 denyAll · 上游由 claude 配置管理");
+    await app.press("id:harness-dialog-close");
+    await app.waitFor("id:harness-dialog", { state: "gone" });
+    // Closing the dialog returns to ImportSheet with its sentence and the Rail trigger synced.
+    expect(app.shows("id:import-sheet")).toBe(true);
     const tier2 = app.texts().filter((text) => text.includes("同意后，这"));
     expect(tier2.length).toBe(1);
     expect(tier2[0]).toContain("将通过 claude 以零工具权限模式（denyAll）和模型 claude 的默认模型 读取");
@@ -1153,8 +1180,13 @@ test("the production host launches a selected Tier 2 harness with its honest con
     expect(tier2[0]).not.toContain("first.invalid");
     expect(tier2[0]).not.toContain("8 步密封");
     expect(tier2[0]).not.toContain("omp");
-    // A read-only claude catalog still exposes its models because selection is supported.
-    expect(app.shows("id:model-select")).toBe(true);
+    expect(app.accessibility("id:rail-harness-trigger")?.label).toContain("claude · 零工具结构化");
+    // A read-only claude catalog still exposes ModelPicker inside the dialog.
+    await app.press("id:consent-change-harness");
+    await app.waitFor("id:model-picker-input");
+    await app.keyboard.press("escape");
+    await app.waitFor("id:harness-dialog", { state: "gone" });
+    expect(app.shows("id:import-sheet")).toBe(true);
     await app.press("id:consent-confirm");
     await app.waitFor("id:run-close");
     await app.waitFor("text:分析完成：1 份文档，新增 2 条。");

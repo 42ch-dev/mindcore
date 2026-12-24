@@ -17,6 +17,7 @@ import { windowFlow, type WindowHost } from "./state/windowFlow";
 import { Families } from "./ui/Families";
 import { RunBar } from "./ui/RunBar";
 import { ImportSheet } from "./ui/ImportSheet";
+import { HarnessDialog } from "./ui/HarnessDialog";
 
 type FinishedMind = MindEntry & { definition: ProfileView };
 
@@ -261,8 +262,6 @@ export function MindWindow(props: { useClient: UseClient; host: WindowHost }) {
         harnessDialogOpen={harnessDialogOpen()}
         onNew={viewer.newMind}
         onSelect={viewer.selectMind}
-        onChoose={flow.choose}
-        onRefresh={() => void flow.refreshHarnessDiscovery()}
         onHarnessDialogOpenChange={(open) => harnessDialogOpen.set(open)}
       />
     }>
@@ -355,6 +354,14 @@ export function MindWindow(props: { useClient: UseClient; host: WindowHost }) {
         pickSource={flow.pickSource} destination={flow.destination()} running={flow.blocked()}
         discovering={flow.discovering()} choiceKey={flow.selectedKey()} onChoose={flow.choose}
         onClose={closeSheet} onConfirm={flow.confirm}
+        onOpenHarnessDialog={() => harnessDialogOpen.set(true)}
+      />
+      <HarnessDialog
+        view={harness()}
+        open={harnessDialogOpen()}
+        onOpenChange={(open) => harnessDialogOpen.set(open)}
+        onChoose={flow.choose}
+        onRefresh={() => void flow.refreshHarnessDiscovery()}
       />
       <Dialog
         open={flow.notice() !== null} onCancel={closeSheet} animation="none" accessibilityLabel="分析去向"

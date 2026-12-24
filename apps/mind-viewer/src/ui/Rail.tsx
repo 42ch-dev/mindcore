@@ -17,8 +17,6 @@ export function Rail(props: {
   harnessDialogOpen: boolean;
   onNew: () => void;
   onSelect: (id: string) => void;
-  onChoose: (key: string) => void;
-  onRefresh: () => void;
   onHarnessDialogOpenChange: (open: boolean) => void;
 }) {
   const narrow = useNarrowWindow();
@@ -131,8 +129,6 @@ export function Rail(props: {
         view={props.harness}
         open={props.harnessDialogOpen}
         onOpenChange={props.onHarnessDialogOpenChange}
-        onChoose={props.onChoose}
-        onRefresh={props.onRefresh}
       />
     </View>
   );
