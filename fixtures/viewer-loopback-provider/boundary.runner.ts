@@ -12,44 +12,8 @@ import type { TurnHost } from "./analysis/turn";
 import { input } from "./boundary.input";
 import { previewZip } from "./intake/preview";
 import { choiceKey, selectorOf } from "./state/consent";
+import { roleFrame } from "./frame";
 import { createWindowHost } from "./state/windowFlow";
-
-function escapeAt(json: string): string {
-  let inString = false;
-  let escaped = false;
-  let out = "";
-  for (const char of json) {
-    if (inString) {
-      if (escaped) {
-        escaped = false;
-        out += char;
-      } else if (char === "\\") {
-        escaped = true;
-        out += char;
-      } else if (char === '"') {
-        inString = false;
-        out += char;
-      } else if (char === "@") {
-        out += "\\u0040";
-      } else {
-        out += char;
-      }
-    } else {
-      if (char === '"') inString = true;
-      out += char;
-    }
-  }
-  return out;
-}
-
-function roleFrame(request: { systemPrompt: string; outputSchema: unknown; payload: string }): string {
-  const payload = JSON.parse(request.payload) as Record<string, unknown>;
-  return escapeAt(JSON.stringify({
-    ...payload,
-    instructions: request.systemPrompt,
-    output_schema: request.outputSchema,
-  }));
-}
 
 class BoundaryFailure extends Error {}
 

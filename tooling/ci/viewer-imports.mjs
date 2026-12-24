@@ -7,8 +7,9 @@
 // import the additional host built-ins for consent hashing, the app's data
 // directory and staged test environment reads. No second Mind or harness
 // dependency, no private Mindcore path, no fs/path capability in the app, no
-// MindCore edge in the app's own crate, and no lock entry that renames the
-// registered modules.
+// MindCore edge in the app's own crate, no capability beyond the picker, and
+// no lock entry that renames the registered modules or drops a registry
+// source or checksum.
 //
 //   bun tooling/ci/viewer-imports.mjs [appDir]
 //
@@ -262,13 +263,28 @@ function checkViewer(appDir) {
   const cargoPackages = new Map();
   const fail = (where, message) => violations.push(`${where}: ${message}`);
 
-  // 1. The manifest registers exactly the two modules and nothing else.
+  // 1. The manifest registers exactly the three modules, grants only the
+  // picker capability, and nothing else.
   const manifest = readJson(root, 'nsh.json', fail);
   const declared = plainObject(manifest) && plainObject(manifest.dependencies)
     ? manifest.dependencies
     : null;
   if (manifest !== null && declared === null) {
     fail('nsh.json', 'no dependencies object');
+  }
+  if (plainObject(manifest)) {
+    const capabilities = manifest.capabilities;
+    if (!plainObject(capabilities)) {
+      fail('nsh.json', 'capabilities must be an object granting only picker: true');
+    } else {
+      const keys = Object.keys(capabilities).sort();
+      if (keys.join(',') !== 'picker') {
+        fail('nsh.json', `capabilities are [${keys.join(', ')}]; only picker is allowed`);
+      }
+      if ('picker' in capabilities && capabilities.picker !== true) {
+        fail('nsh.json', 'capabilities.picker must be true');
+      }
+    }
   }
   if (declared !== null) {
     const names = Object.keys(declared).sort();
@@ -325,7 +341,8 @@ function checkViewer(appDir) {
     }
   }
 
-  // 2. The lock keeps that one Mind module and one picker, by name.
+  // 2. The lock keeps every registered module by name, and registry entries
+  // carry a crates.io source and a checksum with no path.
   const lock = readJson(root, 'nsh.lock', fail);
   const packages = plainObject(lock) && Array.isArray(lock.packages) ? lock.packages : null;
   if (lock !== null && packages === null) {
@@ -339,6 +356,17 @@ function checkViewer(appDir) {
         continue;
       }
       locked.set(entry.name, entry.module);
+      if (REGISTRY_MODULES[entry.name] === true) {
+        if (entry.source !== 'crates.io') {
+          fail('nsh.lock', `${entry.name} must come from crates.io, not ${entry.source ?? 'nothing'}`);
+        }
+        if (typeof entry.checksum !== 'string' || entry.checksum.length === 0) {
+          fail('nsh.lock', `${entry.name} must carry a non-empty checksum`);
+        }
+        if ('path' in entry) {
+          fail('nsh.lock', `${entry.name} must be a registry entry without a path`);
+        }
+      }
     }
     for (const [name, module] of MODULES) {
       if (!locked.has(name)) {

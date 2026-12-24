@@ -1,3 +1,22 @@
+---
+module: mindcore-binding
+date: 2026-11-27
+problem_type: architecture_pattern
+category: architecture-patterns
+severity: medium
+applies_when:
+  - A Rust addon exposes asynchronous exports to JavaScript through napi-rs.
+  - TypeScript declarations describe wire objects that cross the native boundary.
+  - A JS wrapper turns native results into resolved values or typed errors.
+tags:
+  - binding
+  - napi-rs
+  - typescript-declarations
+  - error-handling
+related_components:
+  - bindings-node
+---
+
 # A native addon needs one failure channel and declarations written against the wire
 
 **Proposed.** `2026-12-08-mind-access-as-an-nshm.md` would retire the addon this pattern describes; the pattern stands while the addon does.
