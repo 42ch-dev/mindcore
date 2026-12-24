@@ -16,7 +16,31 @@ use mindcore_nshm::{
 use nsh_core::JsonValue;
 use nsh_core::element::{Instance, JsError};
 use serde_json::json;
+use sqlx::sqlite::SqliteConnectOptions;
+use sqlx::{ConnectOptions as _, Connection as _, SqliteConnection};
 use tempfile::TempDir;
+
+/// A test-owned connection on the same file without the migrator, so a test can stage an older
+/// schema or doctor the applied set before the client opens the authority.
+async fn raw_connection(path: &Path) -> SqliteConnection {
+    SqliteConnectOptions::new()
+        .filename(path)
+        .create_if_missing(true)
+        .connect()
+        .await
+        .expect("open a raw connection on the authority file")
+}
+
+/// The tenant authority database path `MindcoreClient::open` resolves under `root`.
+fn authority_database(root: &Path) -> std::path::PathBuf {
+    root.join("tenants").join("tenant_one").join("authority.sqlite3")
+}
+
+/// The embedded migration set as `mindcore-sqlite` applies it, so a staged database carries the
+/// same checksums the client compares against.
+fn embedded_migrations() -> sqlx::migrate::Migrator {
+    sqlx::migrate!("../mindcore-sqlite/migrations")
+}
 
 fn options(root: &Path, principal_id: &str) -> OpenClientOptions {
     OpenClientOptions {
@@ -641,4 +665,282 @@ async fn an_answered_call_replays_and_a_divergent_reply_conflicts() {
     MindcoreClient::close(client)
         .await
         .expect("the client closes");
+}
+
+#[tokio::test]
+async fn opening_an_older_authority_migrates_forward_and_keeps_its_rows() {
+    let dir = TempDir::new().expect("a temporary root");
+    let root = dir.path().join("authority");
+    let database = authority_database(&root);
+    std::fs::create_dir_all(database.parent().expect("the tenant directory"))
+        .expect("the tenant directory");
+
+    let embedded = embedded_migrations();
+    let pending = embedded
+        .migrations
+        .iter()
+        .map(|migration| migration.version)
+        .max()
+        .expect("the embedded set is not empty");
+    let older = sqlx::migrate::Migrator {
+        migrations: std::borrow::Cow::Owned(
+            embedded
+                .migrations
+                .iter()
+                .filter(|migration| migration.version < pending)
+                .cloned()
+                .collect(),
+        ),
+        ..embedded
+    };
+    let mut connection = raw_connection(&database).await;
+    older
+        .run(&mut connection)
+        .await
+        .expect("write the older schema");
+    sqlx::query(
+        "INSERT INTO memory_spaces \
+         (space_id, display_name, authority_host_id, authority_generation, status, revision, \
+          created_at) \
+         VALUES ('spc_legacy', 'Legacy', 'host-1', 1, 'active', 1, '2026-11-20T09:20:01.123Z')",
+    )
+    .execute(&mut connection)
+    .await
+    .expect("seed the older row");
+    connection.close().await.expect("close the raw connection");
+
+    // The consumer path opens the older authority and applies the pending migration forward.
+    let client = open(&root, "caller_one").await;
+    create(&client, "mind_migrated").await;
+    MindcoreClient::close(client)
+        .await
+        .expect("the client closes");
+
+    let mut connection = raw_connection(&database).await;
+    let mut expected: Vec<i64> = embedded
+        .migrations
+        .iter()
+        .map(|migration| migration.version)
+        .collect();
+    expected.sort_unstable();
+    let applied: Vec<i64> =
+        sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(&mut connection)
+            .await
+            .expect("read the applied set");
+    assert_eq!(applied, expected, "the pending migration ran forward");
+    let legacy: (Option<String>, String, i64) = sqlx::query_as(
+        "SELECT display_name, status, revision FROM memory_spaces WHERE space_id = 'spc_legacy'",
+    )
+    .fetch_one(&mut connection)
+    .await
+    .expect("read the seeded row");
+    assert_eq!(
+        legacy,
+        (
+            Some("Legacy".to_owned()),
+            "active".to_owned(),
+            1,
+        ),
+        "the older row is preserved across open"
+    );
+    connection.close().await.expect("close the raw connection");
+}
+
+#[tokio::test]
+async fn opening_a_newer_authority_schema_is_refused_and_keeps_its_data() {
+    const NEWER: i64 = 9_999;
+    let dir = TempDir::new().expect("a temporary root");
+    let root = dir.path().join("authority");
+    let database = authority_database(&root);
+    std::fs::create_dir_all(database.parent().expect("the tenant directory"))
+        .expect("the tenant directory");
+
+    let embedded = embedded_migrations();
+    let mut connection = raw_connection(&database).await;
+    embedded
+        .run(&mut connection)
+        .await
+        .expect("write the embedded set");
+    sqlx::query(
+        "INSERT INTO memory_spaces \
+         (space_id, display_name, authority_host_id, authority_generation, status, revision, \
+          created_at) \
+         VALUES ('spc_newer', 'Newer', 'host-1', 1, 'active', 1, '2026-11-20T09:20:01.123Z')",
+    )
+    .execute(&mut connection)
+    .await
+    .expect("seed a row");
+    sqlx::query(
+        "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) \
+         VALUES (?1, 'written by a newer build', TRUE, X'00', -1)",
+    )
+    .bind(NEWER)
+    .execute(&mut connection)
+    .await
+    .expect("record the newer migration");
+    connection.close().await.expect("close the raw connection");
+
+    let before = std::fs::read(&database).expect("read the authority file");
+    let (code, details) = refusal(
+        MindcoreClient::open(options(&root, "caller_one"))
+            .await
+            .expect_err("a newer schema is refused"),
+    );
+    assert_eq!(code, "INVALID_STATUS");
+    assert_eq!(details["kind"], json!("schema_newer"));
+    assert_eq!(details["version"], json!(NEWER));
+    let applied = details["applied"]
+        .as_array()
+        .expect("the refusal names the applied set");
+    assert!(
+        applied.iter().any(|version| version.as_i64() == Some(NEWER)),
+        "the refusal names the newer version: {details}"
+    );
+    assert_eq!(
+        std::fs::read(&database).expect("read the refused file"),
+        before,
+        "the refused authority file is byte-identical"
+    );
+
+    let mut connection = raw_connection(&database).await;
+    let kept: Option<String> =
+        sqlx::query_scalar("SELECT display_name FROM memory_spaces WHERE space_id = 'spc_newer'")
+            .fetch_optional(&mut connection)
+            .await
+            .expect("read the seeded row after refusal");
+    assert_eq!(kept.as_deref(), Some("Newer"), "the refused open kept the data");
+    let versions: Vec<i64> =
+        sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(&mut connection)
+            .await
+            .expect("read the applied set after refusal");
+    assert!(versions.contains(&NEWER), "the newer version row is intact");
+    connection.close().await.expect("close the raw connection");
+}
+
+/// Every static `from "..."` specifier in a TypeScript source file.
+fn import_specifiers(source: &str) -> Vec<String> {
+    let mut specifiers = Vec::new();
+    let mut rest = source;
+    while let Some(index) = rest.find(" from \"") {
+        let after = &rest[index + " from \"".len()..];
+        let Some(end) = after.find('"') else { break };
+        specifiers.push(after[..end].to_owned());
+        rest = &after[end + 1..];
+    }
+    rest = source;
+    while let Some(index) = rest.find("import \"") {
+        let after = &rest[index + "import \"".len()..];
+        let Some(end) = after.find('"') else { break };
+        specifiers.push(after[..end].to_owned());
+        rest = &after[end + 1..];
+    }
+    specifiers
+}
+
+#[test]
+fn the_consumer_fixture_imports_only_mindcore_and_the_nsh_harness() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/native-shell-consumer");
+    for file in ["mindcore.test.tsx", "App.tsx", "baseline.ts"] {
+        let source = std::fs::read_to_string(fixture.join(file)).expect("read fixture source");
+        let specifiers = import_specifiers(&source);
+        for specifier in &specifiers {
+            assert!(
+                specifier == "mindcore"
+                    || specifier == "nsh"
+                    || specifier == "nsh/test"
+                    || specifier.starts_with("./"),
+                "{file} imports {specifier:?}, outside the allowed mindcore/nsh surface"
+            );
+        }
+        assert!(
+            specifiers.iter().any(|specifier| specifier == "mindcore"),
+            "{file} imports the public mindcore module"
+        );
+        let lowered = source.to_ascii_lowercase();
+        for forbidden in [
+            "credential",
+            "keychain",
+            "socket",
+            "websocket",
+            "process.env",
+            "node:",
+            "std::net",
+            "tcpstream",
+            "unixstream",
+        ] {
+            assert!(
+                !lowered.contains(forbidden),
+                "{file} mentions forbidden {forbidden:?}"
+            );
+        }
+    }
+    let manifest: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(fixture.join("nsh.json")).expect("read nsh.json"),
+    )
+    .expect("parse nsh.json");
+    let dependencies = manifest["dependencies"]
+        .as_object()
+        .expect("the fixture declares its nshm dependencies");
+    assert_eq!(
+        dependencies.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["mindcore-nshm"],
+        "the fixture depends on no other crate"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_escaping_authority_leaf_is_refused_and_the_journal_root_is_not_created() {
+    let dir = TempDir::new().expect("a temporary root");
+    let root = dir.path().join("authority");
+    let tenant = root.join("tenants").join("tenant_one");
+    std::fs::create_dir_all(&tenant).expect("the tenant directory");
+    let outside = dir.path().join("outside");
+    std::fs::create_dir_all(&outside).expect("the outside directory");
+    let target = outside.join("authority.sqlite3");
+    std::fs::write(&target, b"another tenant's authority").expect("the outside file");
+    std::os::unix::fs::symlink(&target, tenant.join("authority.sqlite3"))
+        .expect("the escaping leaf");
+    let journal = dir.path().join("host-journal");
+
+    let mut with_journal = options(&root, "caller_one");
+    with_journal.journal_dir = Some(journal.display().to_string());
+    let (code, details) = refusal(
+        MindcoreClient::open(with_journal)
+            .await
+            .expect_err("an escaping leaf is refused"),
+    );
+    assert_eq!(code, "INTERNAL_ERROR", "{details}");
+    assert_eq!(
+        std::fs::read(&target).expect("the target is still readable"),
+        b"another tenant's authority",
+        "a refused leaf was written through"
+    );
+    assert!(
+        !journal.exists(),
+        "a refused open never creates the journal root"
+    );
+
+    // A valid root with a configured journal root still opens without creating the journal root.
+    let clean = dir.path().join("clean");
+    let mut clean_options = options(&clean, "caller_one");
+    clean_options.journal_dir = Some(journal.display().to_string());
+    let client = Instance::new(
+        MindcoreClient::open(clean_options)
+            .await
+            .expect("a valid authority opens"),
+    );
+    create(&client, "mind_no_journal").await;
+    let handle = handle(&client, "mind_no_journal").await;
+    handle.with_mut(|handle| handle.close());
+    MindcoreClient::close(client)
+        .await
+        .expect("the client closes");
+    assert!(
+        !journal.exists(),
+        "the module never creates the host-owned journal root"
+    );
 }
