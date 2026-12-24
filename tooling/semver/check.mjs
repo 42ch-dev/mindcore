@@ -23,9 +23,8 @@ import { baselineTag, git, isShallow, SHALLOW_HINT } from '../git/baseline.mjs';
 // each manifest pins the registry version of the crates it actually depends on,
 // so publishing in this order lets crates.io resolve every upload. The order is
 // not a claim that each crate depends on every earlier one. `mindcore-daemon`,
-// `mindcore-binding`, `mindcore-reference` and the test-only
-// `mindcore-consumer-tests` are private (`publish = false`) and are not checked
-// here.
+// `mindcore-reference` and the test-only `mindcore-consumer-tests` are private
+// (`publish = false`) and are not checked here.
 export const PUBLISHABLE = [
   'mindcore-base',
   'mindcore-spi',
@@ -33,6 +32,7 @@ export const PUBLISHABLE = [
   'mindcore-knowledge',
   'mindcore-spoke',
   'mindcore-runtime',
+  'mindcore-nshm',
 ];
 
 // Tables cargo rejects at package time when a path dep has no `version`.

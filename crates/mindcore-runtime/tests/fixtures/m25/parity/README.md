@@ -6,8 +6,9 @@ plain JSON with no Rust, JavaScript or SQL in it: a harness seeds the described
 fixture state, drives its own form and compares canonical answers.
 
 `vectors.json` is the whole contract. `crates/mindcore-runtime/tests/scoped_parity.rs`
-is the Rust reference harness and `bindings/node/parity.mjs` consumes the same file
-for the binding form.
+is the Rust reference harness. The current forms are the facade, SPOKE and
+`mindcore-nshm`; the original binding-only `assemble_frame`/`knowledge_view*` vectors
+are covered by the facade and SPOKE only (no addon shim).
 
 ## Top level
 
@@ -120,7 +121,7 @@ and compares them. `requires` exists only to make same-fixture data available (P
 watermark for P2/P3, P6's handles for P7); file order is declaration order and carries
 no hidden state.
 
-Consequences a Node consumer must reproduce:
+Consequences an external harness must reproduce:
 
 - P3's `advance_document` prelude moves a document only in P3's fixture. P4 and every
   later vector start from a fresh seed, so P4 still compares its frame to a fresh P1.
@@ -133,7 +134,8 @@ Consequences a Node consumer must reproduce:
 ## Operations
 
 Each operation names a value the form can produce; a harness maps it to its own
-surface (the facade method, the SPOKE tool or the binding function).
+surface (the facade method or the SPOKE tool). The nshm surface's write/read parity
+coverage lives in `crates/mindcore-nshm/tests/parity.rs`.
 
 | `op` | `args` | Answer |
 |------|--------|--------|
@@ -290,9 +292,9 @@ The `scoped_parity` target declares `required-features = ["serving"]`: it constr
 composed responder as well as the in-process facade, so every command below enables
 `--features serving` instead of selecting zero tests.
 
-## Binding-form seed entrypoint
+## Seeded fixture entrypoint
 
-The binding form does not construct the declared state itself. The test
+An external harness does not construct the declared state itself. The test
 `seed_parity_fixture_for_the_binding_form` builds it through the production paths in the
 declared order — Minds and subject, direct documents with their disclosure rows, shared
 admission, claim activation, the gate write, then reflection generation and capture —
@@ -323,33 +325,17 @@ MINDCORE_PARITY_SEED_REFLECTIONS=false \
   attribution and settled request intent while a direct document carries neither, and
   that the captured record holds the rendered body.
 - The report's `documents[].commit`, `reflection.record_id` and `grant_snapshot` are
-  the identities to substitute when comparing a binding answer against
+  the identities to substitute when comparing an external answer against
   `rust-results.json`. A value that is not one of those identities stays literal.
 
-## Binding-form consumption (Node)
+## nshm parity coverage
 
-`bindings/node/parity.mjs` constructs no fixture state itself. For each vector it:
-
-1. builds the runtime test binary once
-   (`cargo test -p mindcore-runtime --features serving --test scoped_parity --no-run --message-format=json`)
-   and keeps the executable cargo reports;
-2. creates a fresh root inside a throwaway parent and invokes
-   `seed_parity_fixture_for_the_binding_form` on it, then verifies `parity-seed.json`
-   against the fixture (carrier, grants, admission, activation, document heads and the
-   generated/captured reflection);
-3. opens `MindcoreClient.openAuthenticated` on the report's `authority_root` and reads
-   the three Minds;
-4. runs the vector's own transitive `requires`, then applies a declared prelude by
-   invoking `apply_parity_prelude_to_the_seeded_fixture`, which advances the document
-   through the production store and refreshes the advanced document's head and version in
-   `parity-seed.json`;
-5. compares every answer with `rust-results.json`: the full canonical success value, or
-   the refusal `code` and canonical `details`. The only substitutions are the seed
-   report's `documents[].commit`, `reflection.record_id` and `grant_snapshot`; any other
-   value stays literal and fails. The fixture's own expectations remain additional
-   assertions.
+`crates/mindcore-nshm/tests/parity.rs` covers the nshm-exported write/read surface
+deterministically against the facade reference: success values, idempotent replay
+(`replayed: true`, one record) and refusal `code`+`details` (including
+`IDEMPOTENCY_CONFLICT`, `NOT_AUTHORIZED` and `INVALID_INPUT`). The original
+binding-only `assemble_frame`/`knowledge_view*` vectors are covered by the facade and
+SPOKE only; there is no addon shim.
 
 The prelude entrypoint accepts only a root carrying the seed lock and a valid
-`parity-seed.json`; an unrelated directory is refused. The generated-TypeScript
-conformance stays type-level (mutual assignability with `@42ch/spoke-schemas` 0.20.0);
-the package has no runtime decoder and none is invented.
+`parity-seed.json`; an unrelated directory is refused.

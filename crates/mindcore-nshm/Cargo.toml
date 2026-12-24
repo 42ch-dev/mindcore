@@ -8,8 +8,6 @@ authors.workspace = true
 repository.workspace = true
 description = "The typed `mindcore` Native Shell module: one authenticated client and its Mind handles"
 include = ["src/**/*.rs", "Cargo.toml", "LICENSE"]
-# Native Shell links the module into an app; nothing here goes to crates.io.
-publish = false
 keywords = ["nshm"]
 
 [features]
