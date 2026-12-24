@@ -284,7 +284,7 @@ Component tokens are in the frontmatter `components:` map. Controls take `rounde
 - **Disabled** keeps a button at reduced opacity and takes no pointer. No state of this product disables a start: while a run is in progress the sheet previews locally, offers no start and reads 「等当前分析完成后再开始。」, and 「导入」 stays available because reading continues.
 - **Focus** is a two-layer ring shown for keyboard focus only: a gap in the surface color, then an accent ring two pixels wide set two pixels outside the control. A pointer click shows no ring. The ring stays whole on a rail row, a list row and the sheet's edge row.
 - **Invalid** marks the field, shows 「请先填写名称。」 in secondary ink under it and moves focus to the field. The sentence is not red and no other color is introduced.
-- **Unknown destination.** Before the first send, an empty destination reads 「还不知道分析会发送到哪里：本机的 omp 没有给出可用的模型去向。没有发送任何内容。」 Later, a failed destination check says only that this request did not go out. Both offer 关闭 only.
+- **Unknown destination.** Before the first send, an empty destination reads 「还不知道分析会发送到哪里：本机 harness 没有给出可用的模型去向。没有发送任何内容。」 Later, a failed destination check says only that this request did not go out. Both offer 关闭 only.
 - **Uncertain delivery.** Name the document and say it is not counted or shown. Say 「已经发出」 only after a confirmed write without a usable answer. If the write is unknown, including after reopening, make no claim about delivery.
 
 ## Interaction

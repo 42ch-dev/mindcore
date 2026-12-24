@@ -124,6 +124,8 @@ test("selector hides for one ready target and shows for more than one runtime or
   expect(single.visible).toBe(false);
   expect(single.harnesses).toHaveLength(1);
   expect(single.models).toHaveLength(1);
+  expect(single.models.map((model) => model.label)).toEqual(["loopback / synthetic-model"]);
+  expect(single.models.some((model) => model.label === "默认模型")).toBe(false);
   expect(single.selectedHarness).toBe("omp");
   expect(single.selectedKey).toBe(choiceKey(DESTINATION));
   expect(single.choice?.tier).toBe("pure_reasoning");
@@ -216,6 +218,7 @@ test("equal content counts once and only the unread documents enter the batch", 
   expect(plan.sentence).toContain("相关的过往事实、判断及其证据（如有）");
   expect(plan.sentence).toContain("白湖工作站 上的 loopback / synthetic-model / openai-completions");
   expect(plan.sentence).toContain("纯推理，8 步密封，omp");
+  expect(plan.sentence).not.toContain("默认模型");
   expect(plan.sentence).not.toContain("十月记录");
   expect(plan.batch.documents.map((document) => document.path)).toEqual(["a.md", "c.md"]);
   expect(plan.batch.note).toBe("十月记录");
@@ -331,6 +334,8 @@ test("an unknown destination, a running analysis and an empty selection send not
   });
   expect(unknown.kind).toBe("unknown");
   expect(unknown.sentence).toBe(UNKNOWN_DESTINATION);
+  expect(UNKNOWN_DESTINATION).toContain("本机 harness");
+  expect(UNKNOWN_DESTINATION).not.toContain("omp");
   expect(confirmBatch(unknown)).toBe(null);
 
   const running = consentPlan({

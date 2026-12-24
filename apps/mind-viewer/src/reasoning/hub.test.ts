@@ -335,12 +335,17 @@ test("model catalogs map exact destinations and never guess a missing field", ()
     readonlyReason: null,
   });
   expect(result.choices.length).toBe(4);
-  expect(selectDestination(result.choices)).toEqual(DESTINATION);
+  // Two exact destinations are ambiguous: never silently take the first one.
+  expect(selectDestination(result.choices)).toBeNull();
+  expect(selectDestination([{ ...result.choices[0] }])).toEqual(DESTINATION);
   expect(
     selectDestination(result.choices, { provider: "loopback", modelId: "other-model" }),
   ).toEqual({ ...DESTINATION, modelId: "other-model" });
   expect(
     selectDestination(result.choices, { provider: "loopback", modelId: "missing-model" }),
+  ).toBeNull();
+  expect(
+    selectDestination([{ ...result.choices[0] }], { provider: "loopback", modelId: "other-model" }),
   ).toBeNull();
   expect(selectDestination([{ ...result.choices[2] }])).toBeNull();
   expect(selectDestination([])).toBeNull();

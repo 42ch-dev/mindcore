@@ -463,20 +463,22 @@ test('refuses a second dependency in the manifest', () => {
   }
 });
 
-test('accepts a repository path dependency for the harness boundary', () => {
-  const fixture = app();
-  try {
-    const manifest = structuredClone(MANIFEST);
-    manifest.dependencies['agents-hub-nshm'] = {
-      path: '../../crates/agents-hub-nshm',
-      version: '0.2.0',
-      features: ['all-drivers'],
-    };
-    write(join(fixture.appDir, 'nsh.json'), `${JSON.stringify(manifest, null, 2)}\n`);
-    const result = fixture.run();
-    assert.equal(result.status, 0, `stdout: ${result.stdout} stderr: ${result.stderr}`);
-  } finally {
-    rmSync(fixture.root, { recursive: true, force: true });
+test('refuses any path dependency for the harness boundary, including one leaving the repository', () => {
+  for (const dependency of [
+    { path: '../../crates/agents-hub-nshm', version: '0.2.0', features: ['all-drivers'] },
+    { path: '../../../agents-hub' },
+    { path: '', version: '0.2.0' },
+    { path: 'ext/agents-hub', version: '0.2.0' },
+  ]) {
+    const fixture = app();
+    try {
+      const manifest = structuredClone(MANIFEST);
+      manifest.dependencies['agents-hub-nshm'] = dependency;
+      write(join(fixture.appDir, 'nsh.json'), `${JSON.stringify(manifest, null, 2)}\n`);
+      assertRefused(fixture.run(), 'nsh.json', 'agents-hub-nshm', 'crates.io registry dependency without a path');
+    } finally {
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
   }
 });
 
@@ -486,6 +488,7 @@ test('refuses a malformed registry dependency for the harness boundary', () => {
     { version: '' },
     { version: '0.2.0', features: [''] },
     { version: '0.2.0', features: 'all-drivers' },
+    { version: '0.2.0', git: 'https://example.invalid/agents-hub' },
   ]) {
     const fixture = app();
     try {

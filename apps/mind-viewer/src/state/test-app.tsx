@@ -1,6 +1,17 @@
 // Only this headless entry can choose a temporary authority, local input or scripted turn.
 import { host as events, mount, Storage, Text } from "nsh";
-import type { FrameView, TurnRequestView } from "agents-hub";
+import type {
+  ContractView,
+  DiscoveryView,
+  FrameView,
+  ModelCatalogView,
+  ProfileBindingView,
+  ReclaimProofView,
+  RuntimeView,
+  SessionProfileView,
+  TurnOutcomeView,
+  TurnRequestView,
+} from "agents-hub";
 import { MindWindow } from "../MindWindow";
 import { DESTINATION, scriptedHost, shapeOf } from "../analysis/scripted.fixture";
 import { previewFolder } from "../intake/preview";
@@ -8,11 +19,142 @@ import {
   DestinationChanged,
   HubRefusal,
   HubSession,
+  type HubLike,
   type RawSession,
 } from "../reasoning/hub";
 import { createSession, type UseClient } from "./minds";
 import { A, B, answer } from "./station.fixture";
-import type { WindowHost } from "./windowFlow";
+import { createWindowHost, type WindowHost } from "./windowFlow";
+
+const OMP_RUNTIME: RuntimeView = { handle: `rt_${"a".repeat(32)}`, entry: "omp" };
+const CLAUDE_RUNTIME: RuntimeView = { handle: `rt_${"b".repeat(32)}`, entry: "claude" };
+
+function productionBinding(profile: SessionProfileView): ProfileBindingView {
+  return {
+    binding: `${profile}:binding`,
+    profile,
+    status: "ready",
+    reason: "none",
+    driver: "fake_driver",
+    capabilities: { streaming: true, cancel: true, permissionPolicy: true, mcpInjection: false, resume: false },
+    supportsModelSelection: true,
+    supportsModelProvider: true,
+    support: {
+      streaming: "supported",
+      cancel: "supported",
+      permissionPolicy: "supported",
+      mcpInjection: "not_implemented",
+      resume: "not_implemented",
+    },
+    pureReasoningSupport: { zeroToolSeal: "supported", destinationAttestation: "supported" },
+    structuredShotSupport: { outputSchema: "supported" },
+    hostAuth: "ready",
+  };
+}
+
+class ProductionRaw implements RawSession {
+  constructor(private readonly sent: { head: string; note: string | null }[]) {}
+
+  async turn(
+    request: TurnRequestView,
+    onFrame?: ((frame: FrameView) => void) | null,
+  ): Promise<TurnOutcomeView> {
+    const payloadText = request.profile === "structured_shot"
+      ? request.prompt.slice(request.prompt.lastIndexOf("\n\n") + 2)
+      : request.prompt;
+    const payload = JSON.parse(payloadText);
+    const shape = shapeOf({ systemPrompt: "", outputSchema: request.outputSchema, payload });
+    if (shape === "access") {
+      this.sent.push({ head: payload.document_head, note: payload.source_note ?? null });
+    }
+    const role = shape === "access" ? "access" : shape === "claims" ? "extractor" :
+      shape === "judgments" ? "synthesis" : "reviewer";
+    const reply = answer({ role, payload: payloadText, documentId: payload.claims ? "document" : null }, true);
+    const text = JSON.stringify(reply.value);
+    onFrame?.({ kind: "text", seq: 1, delta: text });
+    return { stop: { reason: "end_turn" } };
+  }
+
+  async cancel(): Promise<void> {}
+
+  async close(): Promise<ReclaimProofView> {
+    return {
+      reason: "shutdown", leaderExit: "gone", treeExit: "gone", survivors: 0,
+      abort: "not_requested", cleanup: "done", escalatedToKill: false, class: "reclaimed",
+    };
+  }
+}
+
+class ProductionHub implements HubLike {
+  closed = 0;
+
+  constructor(private readonly sent: { head: string; note: string | null }[]) {}
+
+  async discover(): Promise<DiscoveryView> {
+    return {
+      runtimes: [OMP_RUNTIME, CLAUDE_RUNTIME],
+      notInstalled: [],
+      probeFailed: [],
+      untrusted: [],
+      adaptations: [
+        {
+          entry: "omp",
+          status: "ready",
+          reason: "none",
+          supportedProfiles: ["pure_reasoning"],
+          profileBindings: [],
+          catalogAvailable: true,
+          catalogSource: "fixture_catalog",
+        },
+        {
+          entry: "claude",
+          status: "ready",
+          reason: "none",
+          supportedProfiles: ["structured_shot"],
+          profileBindings: [],
+          catalogAvailable: true,
+          catalogSource: "claude_catalog",
+        },
+      ],
+      spellings: [{ spelling: "omp", entry: "omp" }, { spelling: "claude", entry: "claude" }],
+    };
+  }
+
+  inspectProfile(_runtime: RuntimeView, profile: SessionProfileView): ProfileBindingView {
+    return productionBinding(profile);
+  }
+
+  async listModels(runtime: RuntimeView): Promise<ModelCatalogView> {
+    if (runtime.entry === "omp") {
+      return {
+        providers: [{
+          id: "loopback",
+          models: [
+            { modelId: "synthetic-model", api: "openai-completions", baseUrl: DESTINATION.baseUrl },
+            { modelId: "other-model", api: "openai-completions", baseUrl: "https://second.invalid/v1" },
+          ],
+        }],
+        source: "fixture_catalog",
+        customizable: true,
+        readonlyReason: null,
+      };
+    }
+    return {
+      providers: [{ id: "anthropic", models: [{ modelId: "sonnet" }, { modelId: "haiku" }] }],
+      source: "claude_catalog",
+      customizable: false,
+      readonlyReason: "runtime_managed_destination",
+    };
+  }
+
+  async openSession(_runtime: RuntimeView, _contract: ContractView): Promise<RawSession> {
+    return new ProductionRaw(this.sent);
+  }
+
+  async close(): Promise<void> {
+    this.closed += 1;
+  }
+}
 
 async function start() {
   const root = await Storage.getItem("authorityRoot");
@@ -62,29 +204,32 @@ async function start() {
     }
     return result;
   });
-  const host: WindowHost = {
-    async pick(source, identify) {
-      // The native picker is exercised separately. Both inputs here use the real local preview.
-      const docs = midRun || finalCheck || scenario === "interrupt" || scenario === "final-refusal" || scenario === "close-refusal"
-        ? [A, B] : [source === "folder" ? A : B];
-      if (scenario === "delayed-fresh" && starts >= 2) {
-        docs[0] = { path: "雪线记录.md", bytes: "十一月，北坡雪线降至营地。" };
-      }
-      const entries = docs.map(({ bytes, path }) => ({ path, data: new TextEncoder().encode(bytes) }));
-      return previewFolder({
-        async list() {
-          return { truncated: false, entries: entries.map(({ path, data }) => ({
-            name: path, path, kind: "file", bytes: data.length, reason: null,
-          })) };
-        },
-        async read(name) {
-          const entry = entries.find((entry) => entry.path === name);
-          if (!entry) throw new Error("Unknown fixture file");
-          return { name, bytes: entry.data };
-        },
-        close() { entries.length = 0; },
-      }, identify);
-    },
+  const pick: WindowHost["pick"] = async (source, identify) => {
+    // The native picker is exercised separately. Both inputs here use the real local preview.
+    const docs = midRun || finalCheck || scenario === "interrupt" || scenario === "final-refusal" || scenario === "close-refusal"
+      ? [A, B] : [source === "folder" ? A : B];
+    if (scenario === "delayed-fresh" && starts >= 2) {
+      docs[0] = { path: "雪线记录.md", bytes: "十一月，北坡雪线降至营地。" };
+    }
+    const entries = docs.map(({ bytes, path }) => ({ path, data: new TextEncoder().encode(bytes) }));
+    return previewFolder({
+      async list() {
+        return { truncated: false, entries: entries.map(({ path, data }) => ({
+          name: path, path, kind: "file", bytes: data.length, reason: null,
+        })) };
+      },
+      async read(name) {
+        const entry = entries.find((entry) => entry.path === name);
+        if (!entry) throw new Error("Unknown fixture file");
+        return { name, bytes: entry.data };
+      },
+      close() { entries.length = 0; },
+    }, identify);
+  };
+  const host: WindowHost = scenario === "production-host"
+    ? createWindowHost({ cwd: "", pick, connect: async () => new ProductionHub(sent) })
+    : {
+    pick,
     async discover() {
       discoveries++;
       if (scenario === "unknown" || (scenario === "lost" && discoveries > 1)) return null;

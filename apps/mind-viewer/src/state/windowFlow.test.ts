@@ -1,15 +1,151 @@
 import { expect, open, test, type App } from "nsh/test";
 import type { DocumentProgress, IngestRunSummary, ProductionStateView } from "mindcore";
+import type {
+  ContractView,
+  DiscoveryView,
+  FrameView,
+  ModelCatalogView,
+  ProfileBindingView,
+  ReclaimProofView,
+  RuntimeView,
+  SessionProfileView,
+  TurnOutcomeView,
+  TurnRequestView,
+} from "agents-hub";
 import { ANALYZED_SENTENCE, UNKNOWN_DESTINATION, selectorOf } from "./consent";
 import { createSession, readMinds } from "./minds";
 import { DESTINATION, scriptedHost, shapeOf } from "../analysis/scripted.fixture";
 import type { StructuredShotTarget } from "../analysis/tiers";
-import { windowFlow } from "./windowFlow";
+import type { HubLike, RawSession } from "../reasoning/hub";
+import { createWindowHost, windowFlow } from "./windowFlow";
 import { A, B, answer } from "./station.fixture";
 
 const NAME = "白湖科考站";
 const MEMORY = "华山松结实良好。";
 const KNOWLEDGE = "补给船 11 月 28 日到站。";
+
+const OMP_RUNTIME: RuntimeView = { handle: `rt_${"a".repeat(32)}`, entry: "omp" };
+const CODEX_RUNTIME: RuntimeView = { handle: `rt_${"b".repeat(32)}`, entry: "codex" };
+const WINDOW_EXACT: ModelCatalogView = {
+  providers: [{
+    id: "loopback",
+    models: [
+      { modelId: "synthetic-model", api: "openai-completions", baseUrl: DESTINATION.baseUrl },
+      { modelId: "other-model", api: "openai-completions", baseUrl: "https://second.invalid/v1" },
+    ],
+  }],
+  source: "fixture_catalog",
+  customizable: true,
+  readonlyReason: null,
+};
+const WINDOW_STRUCTURED: ModelCatalogView = {
+  providers: [{ id: "openai", models: [{ modelId: "gpt-5-codex" }, { modelId: "gpt-5-mini" }] }],
+  source: "codex_model_list",
+  customizable: false,
+  readonlyReason: "runtime_managed_destination",
+};
+
+function windowBinding(profile: SessionProfileView): ProfileBindingView {
+  return {
+    binding: `${profile}:binding`,
+    profile,
+    status: "ready",
+    reason: "none",
+    driver: "fake_driver",
+    capabilities: { streaming: true, cancel: true, permissionPolicy: true, mcpInjection: false, resume: false },
+    supportsModelSelection: true,
+    supportsModelProvider: true,
+    support: {
+      streaming: "supported",
+      cancel: "supported",
+      permissionPolicy: "supported",
+      mcpInjection: "not_implemented",
+      resume: "not_implemented",
+    },
+    pureReasoningSupport: { zeroToolSeal: "supported", destinationAttestation: "supported" },
+    structuredShotSupport: { outputSchema: "supported" },
+    hostAuth: "ready",
+  };
+}
+
+function windowDiscovery(
+  entries: { runtime: RuntimeView; profiles: SessionProfileView[] }[],
+): DiscoveryView {
+  return {
+    runtimes: entries.map((entry) => entry.runtime),
+    notInstalled: [],
+    probeFailed: [],
+    untrusted: [],
+    adaptations: entries.map((entry) => ({
+      entry: entry.runtime.entry,
+      status: "ready",
+      reason: "none",
+      supportedProfiles: entry.profiles,
+      profileBindings: [],
+      catalogAvailable: true,
+      catalogSource: "fixture_catalog",
+    })),
+    spellings: entries.map((entry) => ({ spelling: entry.runtime.entry, entry: entry.runtime.entry })),
+  };
+}
+
+class WindowFakeRaw implements RawSession {
+  requests: TurnRequestView[] = [];
+  closes = 0;
+
+  async turn(
+    request: TurnRequestView,
+    onFrame?: ((frame: FrameView) => void) | null,
+  ): Promise<TurnOutcomeView> {
+    this.requests.push(request);
+    onFrame?.({ kind: "text", seq: 1, delta: '{"ok":true}' });
+    return { stop: { reason: "end_turn" } };
+  }
+
+  async cancel(): Promise<void> {}
+
+  async close(): Promise<ReclaimProofView> {
+    this.closes += 1;
+    return {
+      reason: "shutdown", leaderExit: "gone", treeExit: "gone", survivors: 0,
+      abort: "not_requested", cleanup: "done", escalatedToKill: false, class: "reclaimed",
+    };
+  }
+}
+
+class WindowFakeHub implements HubLike {
+  closed = 0;
+  contracts: { runtime: RuntimeView; contract: ContractView }[] = [];
+
+  constructor(
+    private readonly catalogs: Record<string, ModelCatalogView>,
+    private readonly raw: RawSession,
+    private readonly view: DiscoveryView,
+  ) {}
+
+  async discover(): Promise<DiscoveryView> {
+    return this.view;
+  }
+
+  inspectProfile(_runtime: RuntimeView, profile: SessionProfileView): ProfileBindingView {
+    return windowBinding(profile);
+  }
+
+  async listModels(runtime: RuntimeView): Promise<ModelCatalogView> {
+    const catalog = this.catalogs[runtime.entry];
+    if (catalog === undefined) throw new Error("missing fixture catalog");
+    return catalog;
+  }
+
+  async openSession(runtime: RuntimeView, contract: ContractView): Promise<RawSession> {
+    this.contracts.push({ runtime, contract });
+    return this.raw;
+  }
+
+  async close(): Promise<void> {
+    this.closed += 1;
+  }
+}
 
 function database() {
   return `.nsh/mind-viewer-test-${Date.now()}-${crypto.randomUUID()}`;
@@ -782,3 +918,207 @@ test("unknown destinations before and after approval remain close-only", async (
     }
   }
 }, 30_000);
+
+test("a single-destination consent approves a run whose started host reports its harness", async () => {
+  const session = createSession(database());
+  const [station] = await session(async (client) => {
+    const info = await client.createMind({ displayName: NAME });
+    await client.saveProfile(info.id, { name: NAME, tags: [], aliases: [], description: null });
+    return readMinds(client);
+  });
+  if (!station.definition) throw new Error("Expected a definition");
+  const worker = scriptedHost({
+    prepared: () => DESTINATION,
+    answer(frame) {
+      const shape = shapeOf(frame);
+      const payload = JSON.parse(frame.payload);
+      const role = shape === "access" ? "access" : shape === "claims" ? "extractor" :
+        shape === "judgments" ? "synthesis" : "reviewer";
+      const reply = answer({ role, payload: frame.payload, documentId: payload.claims ? "document" : null }, true);
+      return JSON.stringify(reply.value);
+    },
+  });
+  const flow = windowFlow(session, {
+    async discover() { return DESTINATION; },
+    async pick(_source, identify) {
+      const [identity] = await identify({ documents: [A] });
+      return {
+        truncated: false, excluded: [],
+        documents: [{
+          ...identity, path: A.path, text: A.bytes,
+          bytes: new TextEncoder().encode(A.bytes).length, eligible: true, aliases: [],
+        }],
+      };
+    },
+    async start() {
+      return {
+        harness: "omp",
+        prepare: () => worker.prepare(),
+        prompt: (frame, id, onWritten) => worker.prompt(frame, id, onWritten),
+        close: () => worker.close(),
+      };
+    },
+  }, () => {});
+  flow.select({ ...station, definition: station.definition });
+  flow.openImport();
+  const preview = await flow.pickSource("folder");
+  const offer = flow.destination();
+  const choice = offer?.choices[0];
+  if (!preview || !choice) throw new Error("No station batch");
+  await flow.confirm({ documents: preview.documents, note: null, choice });
+  expect(flow.notice()).toBeNull();
+  expect(worker.frames.length).toBeGreaterThan(0);
+  expect(flow.page()?.bar?.kind).toBe("completed");
+  expect(flow.page()?.bar?.title).toContain("分析完成");
+}, 30_000);
+
+test("the production window host discovers every harness and tier, shows the selector and opens both tiers", async () => {
+  const view = windowDiscovery([
+    { runtime: OMP_RUNTIME, profiles: ["pure_reasoning"] },
+    { runtime: CODEX_RUNTIME, profiles: ["structured_shot"] },
+  ]);
+  const hubs: WindowFakeHub[] = [];
+  const raw = new WindowFakeRaw();
+  const host = createWindowHost({
+    cwd: "",
+    pick: async () => null,
+    connect: async () => {
+      const hub = new WindowFakeHub({ omp: WINDOW_EXACT, codex: WINDOW_STRUCTURED }, raw, view);
+      hubs.push(hub);
+      return hub;
+    },
+  });
+  const discovery = await host.discover();
+  if (!discovery || !("choices" in discovery)) throw new Error("Expected a multi-choice discovery");
+  const choices = discovery.choices;
+  expect(choices.map((choice) => [choice.entry, choice.tier])).toEqual([
+    ["omp", "pure_reasoning"],
+    ["omp", "pure_reasoning"],
+    ["codex", "structured_shot"],
+  ]);
+  expect(choices[0].destination).toEqual(DESTINATION);
+  expect(choices[1].destination).toEqual({
+    ...DESTINATION,
+    modelId: "other-model",
+    baseUrl: "https://second.invalid/v1",
+  });
+  expect(choices[2].destination).toBeUndefined();
+  expect(hubs[0].closed).toBe(1);
+  const selector = selectorOf(choices);
+  expect(selector.visible).toBe(true);
+  expect(selector.harnesses.map((harness) => harness.entry)).toEqual(["omp", "codex"]);
+  const codex = choices.find((choice) => choice.entry === "codex");
+  if (!codex) throw new Error("Missing codex choice");
+  expect(selectorOf([codex]).models.map((model) => model.label)).toEqual(["默认模型"]);
+
+  const structuredHost = await host.startTarget!(codex.target, "run_codex");
+  expect(hubs[1].closed).toBe(0);
+  expect(hubs[1].contracts[0].contract).toEqual({
+    profile: "structured_shot",
+    permissionMode: "denyAll",
+    timeoutMs: 600_000,
+  });
+  expect(structuredHost.harness).toBe("codex");
+  expect(structuredHost.structured?.harness).toBe("codex");
+  await structuredHost.prompt({ systemPrompt: "fixed", outputSchema: { type: "object" }, payload: "{}" });
+  expect(raw.requests[0]).toEqual({
+    profile: "structured_shot",
+    prompt: "fixed\n\n{}",
+    outputSchema: { type: "object" },
+  });
+  await structuredHost.close();
+  expect(hubs[1].closed).toBe(1);
+  expect(raw.closes).toBe(1);
+
+  const pure = choices[0];
+  const pureHost = await host.startTarget!(pure.target, "run_omp");
+  expect(hubs[2].contracts[0].contract.profile).toBe("pure_reasoning");
+  expect(hubs[2].contracts[0].contract.permissionMode).toBe("denyAll");
+  expect(pureHost.harness).toBe("omp");
+  expect(pureHost.structured).toBeUndefined();
+  await pureHost.prompt({ systemPrompt: "fixed", outputSchema: { type: "object" }, payload: '{"leg":"access"}' });
+  expect(raw.requests[1]).toEqual({
+    profile: "pure_reasoning",
+    consent: DESTINATION,
+    prompt: '{"leg":"access"}',
+    outputSchema: { type: "object" },
+    instructions: "fixed",
+  });
+  await pureHost.close();
+  expect(hubs[2].closed).toBe(1);
+  expect(raw.closes).toBe(2);
+}, 30_000);
+
+test("the production host selector is keyboard ordered and stacked at 360x680, and Tier 1 consent stays exact", async () => {
+  const app = await launch(database(), "production-host");
+  try {
+    await create(app, NAME);
+    await app.setViewport(360, 680);
+    await select(app);
+    expect(app.shows("id:consent-selector")).toBe(true);
+    expect(app.shows("id:harness-select")).toBe(true);
+    expect(app.shows("id:model-select")).toBe(true);
+    const tier1 = app.texts().filter((text) => text.includes("同意后，这"));
+    expect(tier1.length).toBe(1);
+    expect(tier1[0]).toContain("first.invalid 上的 loopback / synthetic-model / openai-completions");
+    expect(tier1[0]).toContain("纯推理，8 步密封，omp");
+    expect(tier1[0]).not.toContain("默认模型");
+    expect(app.texts()).toContain("omp · 纯推理");
+    expect(app.texts()).toContain("loopback / synthetic-model");
+
+    const harness = app.layout("id:harness-select");
+    const model = app.layout("id:model-select");
+    const sentence = app.layout("id:consent-sentence");
+    const confirm = app.layout("id:consent-confirm");
+    if (!harness || !model || !sentence || !confirm) throw new Error("missing selector layout");
+    for (const box of [harness, model, sentence, confirm]) expect(box.clipped).toBe(false);
+    expect(model.y).toBeGreaterThanOrEqual(harness.y + harness.height);
+    expect(sentence.y).toBeGreaterThanOrEqual(model.y + model.height);
+    expect(confirm.y).toBeGreaterThanOrEqual(sentence.y + sentence.height);
+    expect(confirm.x + confirm.width).toBeLessThanOrEqual(360);
+
+    // Tab order from the note: harness-select, model-select, sheet-close, consent-confirm.
+    await app.type("id:batch-note", "十月");
+    await app.keyboard.press("tab");
+    await app.keyboard.press("enter");
+    expect(app.texts()).toContain("claude · 零工具结构化");
+    await app.keyboard.press("escape");
+    await app.keyboard.press("tab");
+    await app.keyboard.press("enter");
+    expect(app.texts()).toContain("loopback / other-model");
+    await app.keyboard.press("escape");
+    await app.keyboard.press("tab");
+    await app.keyboard.press("tab");
+    await app.keyboard.press("enter");
+    await app.waitFor("id:run-close");
+    await app.waitFor("text:分析完成：1 份文档，新增 2 条。");
+    expect((await readStation(app)).sent.length).toBeGreaterThan(0);
+  } finally {
+    app.dispose();
+  }
+}, 60_000);
+
+test("the production host launches a selected Tier 2 harness with its honest consent", async () => {
+  const app = await launch(database(), "production-host");
+  try {
+    await create(app, NAME);
+    await select(app);
+    await app.press("id:harness-select");
+    await app.press("text:claude · 零工具结构化");
+    const tier2 = app.texts().filter((text) => text.includes("同意后，这"));
+    expect(tier2.length).toBe(1);
+    expect(tier2[0]).toContain("将通过 claude 以零工具权限模式（denyAll）和模型 claude 的默认模型 读取");
+    expect(tier2[0]).toContain("由 claude 自身配置管理的上游端点");
+    expect(tier2[0]).not.toContain("第一台");
+    expect(tier2[0]).not.toContain("first.invalid");
+    expect(tier2[0]).not.toContain("8 步密封");
+    expect(tier2[0]).not.toContain("omp");
+    expect(app.shows("id:model-select")).toBe(false);
+    await app.press("id:consent-confirm");
+    await app.waitFor("id:run-close");
+    await app.waitFor("text:分析完成：1 份文档，新增 2 条。");
+    expect((await readStation(app)).sent.length).toBeGreaterThan(0);
+  } finally {
+    app.dispose();
+  }
+}, 60_000);

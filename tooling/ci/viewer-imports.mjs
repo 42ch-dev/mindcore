@@ -287,9 +287,18 @@ function checkViewer(appDir) {
         continue;
       }
       const hasPath = typeof dependency.path === 'string' && dependency.path.length > 0;
-      if (!hasPath && REGISTRY_MODULES[name] === true) {
+      if (REGISTRY_MODULES[name] === true) {
+        if ('path' in dependency || hasPath) {
+          fail('nsh.json', `${name} must be a crates.io registry dependency without a path`);
+          continue;
+        }
+        const extra = Object.keys(dependency).filter((key) => key !== 'version' && key !== 'features');
+        if (extra.length > 0) {
+          fail('nsh.json', `${name} only accepts version and features, not ${extra.join(', ')}`);
+          continue;
+        }
         if (typeof dependency.version !== 'string' || dependency.version.length === 0) {
-          fail('nsh.json', `${name} must pin a registry version or a repository path`);
+          fail('nsh.json', `${name} must pin a registry version`);
           continue;
         }
         if (dependency.features !== undefined && (

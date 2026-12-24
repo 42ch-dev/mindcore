@@ -80,6 +80,8 @@ test("preview discloses prior context and the exact Tier 1 destination", () => {
     for (const part of ["7 份文档", "「白湖科考站」的定义", "过往事实", "判断", "证据", host, provider, id, api, "纯推理", "8 步密封"]) {
       expect(sentence.includes(part)).toBe(true);
     }
+    // Tier 1 always names the exact model; the harness-default fallback is Tier 2 only.
+    expect(sentence.includes("默认模型")).toBe(false);
     expect(sentence.includes("备注")).toBe(sourceNote !== null);
     expect(sentence.includes("十月记录")).toBe(false);
     expect(sentence.split("。").length).toBe(2);
@@ -88,6 +90,7 @@ test("preview discloses prior context and the exact Tier 1 destination", () => {
   const legacy = consentSentence({ host, provider, id }, { documents: 1, name: "白湖科考站", sourceNote: null });
   for (const part of [host, provider, id]) expect(legacy.includes(part)).toBe(true);
   expect(legacy.includes("undefined")).toBe(false);
+  expect(legacy.includes("默认模型")).toBe(false);
 });
 
 test("Tier 2 consent names harness, chosen or default model, zero-tool mode and managed endpoint", () => {
@@ -130,6 +133,12 @@ test("a changed destination, harness, model, mode, batch or definition no longer
 
   const pure = bindConsent({ tier: "pure_reasoning", harness: "omp", ...DESTINATION }, "batch", "profile");
   expect(sameBinding(pure, bindConsent({ tier: "pure_reasoning", harness: "omp", ...DESTINATION }, "batch", "profile"))).toBe(true);
+  expect(sameBinding(pure, bindConsent({ tier: "pure_reasoning", harness: "other", ...DESTINATION }, "batch", "profile"))).toBe(false);
+  // A legacy single-destination consent names no harness; the host's own entry accepts it
+  // in either comparison direction, while two named harnesses must agree.
+  const legacy = bindConsent(DESTINATION, "batch", "profile");
+  expect(sameBinding(legacy, pure)).toBe(true);
+  expect(sameBinding(pure, legacy)).toBe(true);
   expect(sameBinding(pure, bindConsent({ tier: "pure_reasoning", harness: "other", ...DESTINATION }, "batch", "profile"))).toBe(false);
   expect(sameBinding(pure, bindConsent({ tier: "pure_reasoning", ...DESTINATION, id: "other-model" }, "batch", "profile"))).toBe(false);
   expect(sameBinding(pure, bindConsent(DESTINATION, "other batch", "profile"))).toBe(false);

@@ -418,14 +418,12 @@ export function selectDestination(
   }
   if (exact.length === 0) return null;
   if (preferred !== undefined) {
-    const match = exact.find(
+    return exact.find(
       (row) => row.provider === preferred.provider && row.modelId === preferred.modelId,
-    );
-    if (match !== undefined) return match;
-    return exact.length === 1 ? exact[0] : null;
+    ) ?? null;
   }
-  // shortcut: Task 3/4 adds explicit model selection; one model auto-selects and a multi-model catalog uses its first entry until then.
-  return exact[0];
+  // A single exact model auto-selects; an ambiguous catalog is exposed to the picker or refused.
+  return exact.length === 1 ? exact[0] : null;
 }
 
 export interface Tier1Resolution {
@@ -497,7 +495,7 @@ export function validateReclaimProof(proof: unknown): ReclaimProofView {
   return proof as ReclaimProofView;
 }
 
-function turnRequestFor(profile: SessionProfile, input: HubTurnInput): TurnRequestView {
+function turnRequestFor(profile: OpenSessionProfile, input: HubTurnInput): TurnRequestView {
   if (typeof input.prompt !== "string" || input.prompt.trim().length === 0) {
     throw new HubRefusal("INVALID_INPUT", "the turn prompt is empty");
   }
@@ -518,13 +516,10 @@ function turnRequestFor(profile: SessionProfile, input: HubTurnInput): TurnReque
       ...(input.instructions === undefined ? {} : { instructions: input.instructions }),
     };
   }
-  if (profile === "structured_shot") {
-    if (input.outputSchema === undefined || input.outputSchema === null) {
-      throw new HubRefusal("INVALID_INPUT", "a structured shot needs an output schema");
-    }
-    return { profile: "structured_shot", prompt: input.prompt, outputSchema: input.outputSchema };
+  if (input.outputSchema === undefined || input.outputSchema === null) {
+    throw new HubRefusal("INVALID_INPUT", "a structured shot needs an output schema");
   }
-  return { profile: "agentic", prompt: input.prompt };
+  return { profile: "structured_shot", prompt: input.prompt, outputSchema: input.outputSchema };
 }
 
 /** One live session with honest delivery tracking and validated reclaim. */
@@ -534,7 +529,7 @@ export class HubSession {
 
   constructor(
     private readonly raw: RawSession,
-    private readonly profile: SessionProfile,
+    private readonly profile: OpenSessionProfile,
   ) {}
 
   /** Whether the latest turn's prompt write was observed accepted. */
@@ -624,8 +619,11 @@ export class HubSession {
   }
 }
 
+/** The two reasoning profiles this application may open; no agentic session exists. */
+export type OpenSessionProfile = "pure_reasoning" | "structured_shot";
+
 export interface OpenSessionOptions {
-  profile: SessionProfile;
+  profile: OpenSessionProfile;
   timeoutMs?: number;
   /** Always `denyAll`; any other mode is refused before reaching the hub. */
   permissionMode?: "denyAll";

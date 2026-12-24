@@ -5,6 +5,7 @@
 // ambiguous multi-model catalog never falls back to a guessed destination.
 import {
   DEFAULT_TURN_TIMEOUT_MS,
+  DestinationChanged,
   HubRefusal,
   completeDestination,
   discoverHarnesses,
@@ -99,7 +100,10 @@ function strictSchema(value: unknown, root: boolean): boolean {
   const rule = recordOf(value);
   if (rule === null) return false;
   if (root && rule.type !== "object") return false;
-  if ("oneOf" in rule || "const" in rule) return false;
+  // Closed vocabulary only: unions, references and constants are refused at every depth.
+  if ("oneOf" in rule || "anyOf" in rule || "allOf" in rule || "$ref" in rule || "const" in rule) {
+    return false;
+  }
   const rawType = rule.type;
   const types = typeof rawType === "string" ? [rawType] : Array.isArray(rawType) ? rawType : [];
   if (types.length === 0 || types.some((entry) => typeof entry !== "string")) return false;
@@ -302,8 +306,12 @@ async function attemptStructuredShot(
   const choices = catalog === null
     ? []
     : catalog.choices.filter((choice) => choice.provider.length > 0 && choice.modelId.length > 0);
+  const selectable = catalog !== null && catalog.customizable && binding.supportsModelSelection;
   let chosen: ModelChoice | null = null;
   if (preferred !== undefined) {
+    if (!selectable) {
+      return refused("UNSUPPORTED", "the harness catalog does not allow model selection");
+    }
     const matches = choices.filter((choice) => matchesPreferred(choice, preferred));
     if (matches.length === 0) {
       return refused("UNKNOWN_MODEL", "the selected model is not in the harness catalog");
@@ -317,11 +325,12 @@ async function attemptStructuredShot(
       };
     }
     chosen = matches[0];
-  } else if (choices.length === 1) {
+  } else if (selectable && choices.length === 1) {
     chosen = choices[0];
   }
-  // More than one model: the picker exposes the catalog and the harness default
-  // remains the honest, disclosed choice until the user picks an exact model.
+  // More than one selectable model: the picker exposes the catalog and the harness
+  // default remains the honest, disclosed choice until the user picks an exact
+  // model. A read-only catalog never names an override the harness would ignore.
   const target = structuredShotTarget({
     tier: "structured_shot",
     harness: candidate.harness,
@@ -435,6 +444,161 @@ export async function resolveTier(
   request: TierRequest = {},
 ): Promise<TierChoice> {
   return selectTier(hub, await discoverHarnesses(hub), request);
+}
+
+/** One ready harness/tier/model choice with the exact launch plan behind it. */
+export interface TierTargetPlan {
+  entry: string;
+  tier: Tier;
+  target: ConsentTarget;
+  /** The exact launch destination for Tier 1 choices. */
+  destination?: ResolvedDestination;
+  plan: TierPlan;
+}
+
+export interface TargetDiscovery {
+  targets: TierTargetPlan[];
+  refusal: TierRefusal | null;
+}
+
+function targetPlanOf(plan: TierPlan): TierTargetPlan {
+  return {
+    entry: plan.candidate.harness,
+    tier: plan.tier,
+    target: plan.target,
+    ...(plan.tier === "pure_reasoning" ? { destination: plan.destination } : {}),
+    plan,
+  };
+}
+
+/**
+ * Enumerates every ready harness/tier/model choice from one discovery pass.
+ * Tier 1 choices carry their exact destination; Tier 2 choices carry their
+ * honest structured target. A read-only catalog keeps only the harness default.
+ */
+export async function discoverTargets(
+  hub: HubLike,
+  request: Pick<TierRequest, "harness" | "tier"> = {},
+): Promise<TargetDiscovery> {
+  const discovery = await discoverHarnesses(hub);
+  const wantedHarness = request.harness;
+  const candidates = wantedHarness === undefined
+    ? discovery.candidates
+    : discovery.candidates.filter((candidate) => candidate.harness === wantedHarness);
+  if (candidates.length === 0) {
+    const choice = await selectTier(hub, discovery, request);
+    return {
+      targets: [],
+      refusal: choice.kind === "refused"
+        ? choice
+        : refused("UNSUPPORTED", "no ready harness supports the requested tier"),
+    };
+  }
+  const tiers: Tier[] = request.tier === undefined
+    ? ["pure_reasoning", "structured_shot"]
+    : [request.tier];
+  const targets: TierTargetPlan[] = [];
+  let refusal: TierRefusal | null = null;
+  const collect = (choice: TierChoice) => {
+    if (choice.kind === "selected") {
+      targets.push(targetPlanOf(choice.plan));
+      return;
+    }
+    if (choice.kind === "refused") refusal = bestRefusal(refusal, choice);
+  };
+  for (const candidate of candidates) {
+    for (const tier of tiers) {
+      const first = await selectTier(hub, discovery, { tier, harness: candidate.harness });
+      if (first.kind === "needs_model") {
+        for (const model of first.choices) {
+          collect(await selectTier(hub, discovery, {
+            tier,
+            harness: candidate.harness,
+            preferred: { provider: model.provider, modelId: model.modelId },
+          }));
+        }
+        continue;
+      }
+      collect(first);
+      if (
+        first.kind === "selected" &&
+        first.plan.tier === "structured_shot" &&
+        first.plan.model === null &&
+        first.plan.catalog !== null &&
+        first.plan.catalog.customizable &&
+        first.plan.binding.supportsModelSelection
+      ) {
+        const models = first.plan.catalog.choices.filter(
+          (choice) => choice.provider.length > 0 && choice.modelId.length > 0,
+        );
+        if (models.length > 1) {
+          for (const model of models) {
+            collect(await selectTier(hub, discovery, {
+              tier,
+              harness: candidate.harness,
+              preferred: { provider: model.provider, modelId: model.modelId },
+            }));
+          }
+        }
+      }
+    }
+  }
+  return {
+    targets,
+    refusal: targets.length > 0
+      ? null
+      : refusal ?? refused("UNSUPPORTED", "no ready harness supports the requested tier"),
+  };
+}
+
+/** Resolves one previously discovered target back to its exact plan, refusing any drift. */
+export async function resolveTierTarget(hub: HubLike, target: ConsentTarget): Promise<TierPlan> {
+  const request: TierRequest = target.tier === "structured_shot"
+    ? {
+        tier: "structured_shot",
+        harness: target.harness,
+        ...(target.model === null
+          ? {}
+          : { preferred: { provider: target.model.provider, modelId: target.model.modelId } }),
+      }
+    : {
+        tier: "pure_reasoning",
+        ...(target.harness === undefined ? {} : { harness: target.harness }),
+        preferred: { provider: target.provider, modelId: target.id },
+      };
+  const choice = await resolveTier(hub, request);
+  if (choice.kind === "refused") throw new HubRefusal(choice.code, choice.message);
+  if (choice.kind !== "selected") {
+    throw new HubRefusal("UNSUPPORTED", "the selected target is ambiguous");
+  }
+  const plan = choice.plan;
+  if (target.tier === "pure_reasoning") {
+    if (plan.tier !== "pure_reasoning") {
+      throw new DestinationChanged("DESTINATION_CHANGED", "the selected tier changed");
+    }
+    const current = plan.target;
+    if (
+      current.host !== target.host || current.provider !== target.provider ||
+      current.id !== target.id || current.api !== target.api ||
+      (target.harness !== undefined && current.harness !== target.harness)
+    ) {
+      throw new DestinationChanged("DESTINATION_CHANGED", "the selected destination changed");
+    }
+    return plan;
+  }
+  const expected = structuredShotTarget(target);
+  const current = plan.tier === "structured_shot" ? structuredShotTarget(plan.target) : null;
+  if (
+    expected === null || current === null ||
+    current.harness !== expected.harness || current.permissionMode !== expected.permissionMode ||
+    (current.model === null || expected.model === null
+      ? current.model !== expected.model
+      : current.model.provider !== expected.model.provider ||
+        current.model.modelId !== expected.model.modelId)
+  ) {
+    throw new DestinationChanged("DESTINATION_CHANGED", "the selected target changed");
+  }
+  return plan;
 }
 
 /** The Tier 2 prompt: the fixed system prompt is embedded, never sent as instructions. */

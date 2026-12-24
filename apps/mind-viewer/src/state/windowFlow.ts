@@ -4,11 +4,21 @@ import { batchDigest, bindConsent, consentSentence, pinnedDigest, sameBinding } 
 import type { ConsentBinding } from "../analysis/consent";
 import { sanitizeDestination } from "../analysis/destination";
 import { driveRun, type DrivePlan, type RunOutcome } from "../analysis/driver";
-import type { ConsentTarget, PureReasoningTarget } from "../analysis/tiers";
+import {
+  discoverTargets,
+  openTierSessionHost,
+  resolveTierTarget,
+  type ConsentTarget,
+  type PureReasoningTarget,
+} from "../analysis/tiers";
 import type { TurnHost } from "../analysis/turn";
 import {
+  closeHub,
   completeDestination,
   DestinationChanged,
+  HubRefusal,
+  openHub,
+  type HubLike,
   type ResolvedDestination,
 } from "../reasoning/hub";
 import type { Identify, Preview } from "../intake/preview";
@@ -42,10 +52,115 @@ export type WindowDiscovery = ResolvedDestination | HostDiscovery | null;
 export interface WindowHost {
   pick(source: "folder" | "zip", identify: Identify): Promise<Preview | null>;
   discover(): Promise<WindowDiscovery>;
-  start(destination: ResolvedDestination, runId: string, target?: ConsentTarget): Promise<TurnHost>;
-  /** Optional entry for exact non-Tier-1 targets, such as a structured-shot harness. */
+  /** Legacy single-destination entry; production uses `startTarget` for every tier. */
+  start?(destination: ResolvedDestination, runId: string, target?: ConsentTarget): Promise<TurnHost>;
+  /** Entry for every discovered Tier 1 or Tier 2 target. */
   startTarget?(target: ConsentTarget, runId: string): Promise<TurnHost>;
 }
+
+export interface WindowHostOptions {
+  /** Working directory for the hub boundary; empty uses the host's temporary directory. */
+  cwd: string;
+  pick: WindowHost["pick"];
+  /** Opens one hub boundary; tests may supply a fake. */
+  connect?: (cwd: string) => Promise<HubLike>;
+}
+
+function discoveryFailure(error: unknown): string {
+  if (error instanceof HubRefusal) {
+    if (
+      error.code === "HOST_AUTH_UNAVAILABLE" || error.code === "UNTRUSTED_FILE" ||
+      error.code === "DESTINATION_CHANGED" || error.code === "UPSTREAM_CHANGED"
+    ) {
+      return error.code;
+    }
+  }
+  return "REFUSED";
+}
+
+/**
+ * The production window host: discovery enumerates every ready harness, tier
+ * and selectable model through the tier layer, and start opens one tier session
+ * host for the exact target the user approved. The hub boundary lives for the
+ * session and closes with it.
+ */
+export function createWindowHost(options: WindowHostOptions): WindowHost {
+  const connect = options.connect ?? ((cwd: string) => openHub({ cwd }));
+  async function discover(): Promise<HostDiscovery> {
+    let hub: HubLike | null = null;
+    try {
+      hub = await connect(options.cwd);
+      const found = await discoverTargets(hub);
+      if (found.targets.length === 0) {
+        return { choices: [], failure: found.refusal?.code ?? "REFUSED" };
+      }
+      return {
+        choices: found.targets.map(({ entry, tier, target, destination }) => ({
+          entry,
+          tier,
+          target,
+          ...(destination === undefined ? {} : { destination }),
+        })),
+      };
+    } catch (error) {
+      return { choices: [], failure: discoveryFailure(error) };
+    } finally {
+      if (hub !== null) {
+        try {
+          await closeHub(hub);
+        } catch {
+          // Reading discovery never leaks a disposal failure.
+        }
+      }
+    }
+  }
+  async function startTarget(target: ConsentTarget): Promise<TurnHost> {
+    const hub = await connect(options.cwd);
+    let opened: TurnHost | null = null;
+    try {
+      const plan = await resolveTierTarget(hub, target);
+      opened = await openTierSessionHost(hub, plan, { cwd: options.cwd });
+      const worker = opened;
+      return {
+        ...(worker.harness === undefined ? {} : { harness: worker.harness }),
+        ...(worker.structured === undefined ? {} : { structured: worker.structured }),
+        prepare: () => worker.prepare(),
+        prompt: (frame, id, onWritten) => worker.prompt(frame, id, onWritten),
+        async close() {
+          let failure: unknown = NO_FAILURE;
+          try {
+            await worker.close();
+          } catch (error) {
+            failure = error;
+          }
+          try {
+            await closeHub(hub);
+          } catch (error) {
+            if (failure === NO_FAILURE) failure = error;
+          }
+          if (failure !== NO_FAILURE) throw failure;
+        },
+      };
+    } catch (error) {
+      if (opened !== null) {
+        try {
+          await opened.close();
+        } catch {
+          // Keep the original failure; the hub boundary is released below.
+        }
+      }
+      try {
+        await closeHub(hub);
+      } catch {
+        // Keep the original failure.
+      }
+      throw error;
+    }
+  }
+  return { pick: options.pick, discover, startTarget };
+}
+
+const NO_FAILURE = Symbol("no-failure");
 
 type Defined = MindEntry & { definition: ProfileView };
 interface Page {
@@ -124,6 +239,7 @@ function normalizeDiscovery(discovery: WindowDiscovery, host: WindowHost): Norma
           ) {
             continue;
           }
+          if (host.startTarget === undefined && host.start === undefined) continue;
           destination = raw.destination;
         } else if (host.startTarget === undefined) {
           continue;
@@ -141,6 +257,7 @@ function normalizeDiscovery(discovery: WindowDiscovery, host: WindowHost): Norma
     }
     return { offer: { choices, failure: null }, launch };
   }
+  if (host.start === undefined && host.startTarget === undefined) return { offer: null, launch };
   if (!completeDestination(discovery)) return { offer: null, launch };
   const safe = sanitizeDestination(discovery);
   if (safe === null) return { offer: null, launch };
@@ -153,9 +270,11 @@ function normalizeDiscovery(discovery: WindowDiscovery, host: WindowHost): Norma
 }
 
 async function startWorker(host: WindowHost, option: LaunchOption, runId: string): Promise<TurnHost> {
-  if (option.choice.tier === "structured_shot" || option.destination === null) {
-    if (host.startTarget === undefined) throw new Error("No host entry for this target");
+  if (host.startTarget !== undefined) {
     return host.startTarget(option.choice.target, runId);
+  }
+  if (option.choice.tier === "structured_shot" || option.destination === null || host.start === undefined) {
+    throw new Error("No host entry for this target");
   }
   return host.start(option.destination, runId, option.choice.target);
 }

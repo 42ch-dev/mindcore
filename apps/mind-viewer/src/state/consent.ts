@@ -287,7 +287,7 @@ export type ConsentPlan =
 
 /** An unresolved destination: the host has no usable model destination to name. */
 export const UNKNOWN_DESTINATION =
-  "还不知道分析会发送到哪里：本机的 omp 没有给出可用的模型去向。没有发送任何内容。";
+  "还不知道分析会发送到哪里：本机 harness 没有给出可用的模型去向。没有发送任何内容。";
 
 /** A run is in progress on this Mind: the sheet previews, but offers no start. */
 export const RUNNING_SENTENCE = "等当前分析完成后再开始。";

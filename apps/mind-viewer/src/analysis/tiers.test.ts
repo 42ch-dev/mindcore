@@ -16,6 +16,7 @@ import type {
 } from "agents-hub";
 
 import {
+  DestinationChanged,
   HubRefusal,
   mapDiscovery,
   type HarnessDiscovery,
@@ -24,8 +25,10 @@ import {
   type ResolvedDestination,
 } from "../reasoning/hub";
 import {
+  discoverTargets,
   openTierSessionHost,
   resolveTier,
+  resolveTierTarget,
   selectTier,
   strictOutputSchema,
   structuredShotPrompt,
@@ -84,6 +87,18 @@ const TWO_STRUCTURED: ModelCatalogView = {
   source: "codex_model_list",
   customizable: false,
   readonlyReason: "runtime_managed_destination",
+};
+
+const TWO_STRUCTURED_CUSTOMIZABLE: ModelCatalogView = {
+  ...TWO_STRUCTURED,
+  customizable: true,
+  readonlyReason: null,
+};
+
+const ONE_STRUCTURED_CUSTOMIZABLE: ModelCatalogView = {
+  ...ONE_STRUCTURED,
+  customizable: true,
+  readonlyReason: null,
 };
 
 const EMPTY_CATALOG: ModelCatalogView = {
@@ -233,6 +248,32 @@ class FakeHub implements HubLike {
   }
 }
 
+function withDiscovery(
+  hub: FakeHub,
+  entries: { runtime: RuntimeView; profiles: SessionProfileView[] }[],
+  extras: Partial<DiscoveryView> = {},
+): FakeHub {
+  const view: DiscoveryView = {
+    runtimes: entries.map((entry) => entry.runtime),
+    notInstalled: [],
+    probeFailed: [],
+    untrusted: [],
+    adaptations: entries.map((entry) => ({
+      entry: entry.runtime.entry,
+      status: "ready",
+      reason: "none",
+      supportedProfiles: entry.profiles,
+      profileBindings: [],
+      catalogAvailable: true,
+      catalogSource: "fixture_catalog",
+    })),
+    spellings: entries.map((entry) => ({ spelling: entry.runtime.entry, entry: entry.runtime.entry })),
+    ...extras,
+  };
+  hub.discover = async () => view;
+  return hub;
+}
+
 test("selectTier prefers Tier 1 with seal, destination attestation and one exact model", async () => {
   const report = mapped(OMP, ["pure_reasoning"]);
   const choice = await selectTier(new FakeHub({ omp: ONE_EXACT }), report);
@@ -258,7 +299,7 @@ test("Tier 2 is selected only when Tier 1 is unproven or explicitly chosen", asy
       destinationAttestation: "protocol_unsupported",
     },
   });
-  const hub = new FakeHub({ claude: ONE_STRUCTURED });
+  const hub = new FakeHub({ claude: ONE_STRUCTURED_CUSTOMIZABLE });
   const fallback = await selectTier(hub, both);
   expect(fallback.kind).toBe("selected");
   if (fallback.kind === "selected" && fallback.plan.tier === "structured_shot") {
@@ -386,7 +427,7 @@ test("multi-model catalogs auto-select one exact model and expose ambiguity to t
   expect(partial.kind).toBe("selected");
 });
 
-test("Tier 2 multi-model catalogs expose choices and keep the harness default honest", async () => {
+test("Tier 2 read-only catalogs keep the harness default honest and refuse exact model overrides", async () => {
   const report = mapped(CODEX, ["structured_shot"]);
   const hub = new FakeHub({ codex: TWO_STRUCTURED });
   const defaultChoice = await selectTier(hub, report);
@@ -395,6 +436,55 @@ test("Tier 2 multi-model catalogs expose choices and keep the harness default ho
     expect(defaultChoice.plan.model).toBeNull();
     expect(defaultChoice.plan.target.model).toBeNull();
     expect(defaultChoice.plan.catalog?.choices.length).toBe(3);
+  }
+  expect(await selectTier(hub, report, {
+    tier: "structured_shot",
+    preferred: { provider: "openai", modelId: "gpt-5-mini" },
+  })).toEqual({
+    kind: "refused",
+    code: "UNSUPPORTED",
+    message: "the harness catalog does not allow model selection",
+  });
+  expect(await selectTier(hub, report, {
+    tier: "structured_shot",
+    preferred: { provider: "openai", modelId: "missing" },
+  })).toEqual({
+    kind: "refused",
+    code: "UNSUPPORTED",
+    message: "the harness catalog does not allow model selection",
+  });
+
+  const single = await selectTier(new FakeHub({ codex: ONE_STRUCTURED }), report);
+  expect(single.kind).toBe("selected");
+  if (single.kind === "selected" && single.plan.tier === "structured_shot") {
+    expect(single.plan.model).toBeNull();
+    expect(single.plan.target.model).toBeNull();
+  }
+  const noSelection = mapped(CODEX, ["structured_shot"], { supportsModelSelection: false });
+  expect(await selectTier(new FakeHub({ codex: TWO_STRUCTURED_CUSTOMIZABLE }), noSelection, {
+    tier: "structured_shot",
+    preferred: { provider: "openai", modelId: "gpt-5-mini" },
+  })).toEqual({
+    kind: "refused",
+    code: "UNSUPPORTED",
+    message: "the harness catalog does not allow model selection",
+  });
+  const uncatalogued = await selectTier(new FakeHub({ codex: EMPTY_CATALOG }), report);
+  expect(uncatalogued.kind).toBe("selected");
+  if (uncatalogued.kind === "selected" && uncatalogued.plan.tier === "structured_shot") {
+    expect(uncatalogued.plan.model).toBeNull();
+    expect(uncatalogued.plan.target.model).toBeNull();
+  }
+});
+
+test("Tier 2 selectable catalogs auto-select one model and expose exact overrides only when allowed", async () => {
+  const report = mapped(CODEX, ["structured_shot"]);
+  const hub = new FakeHub({ codex: TWO_STRUCTURED_CUSTOMIZABLE });
+  const defaultChoice = await selectTier(hub, report);
+  expect(defaultChoice.kind).toBe("selected");
+  if (defaultChoice.kind === "selected" && defaultChoice.plan.tier === "structured_shot") {
+    expect(defaultChoice.plan.model).toBeNull();
+    expect(defaultChoice.plan.target.model).toBeNull();
   }
   const picked = await selectTier(hub, report, { preferred: { provider: "openai", modelId: "gpt-5-mini" } });
   expect(picked.kind).toBe("selected");
@@ -409,17 +499,11 @@ test("Tier 2 multi-model catalogs expose choices and keep the harness default ho
     message: "the selected model is not in the harness catalog",
   });
 
-  const single = await selectTier(new FakeHub({ codex: ONE_STRUCTURED }), report);
+  const single = await selectTier(new FakeHub({ codex: ONE_STRUCTURED_CUSTOMIZABLE }), report);
   expect(single.kind).toBe("selected");
   if (single.kind === "selected" && single.plan.tier === "structured_shot") {
     expect(single.plan.model?.modelId).toBe("gpt-5-codex");
     expect(single.plan.target.model).toEqual({ provider: "openai", modelId: "gpt-5-codex" });
-  }
-  const uncatalogued = await selectTier(new FakeHub({ codex: EMPTY_CATALOG }), report);
-  expect(uncatalogued.kind).toBe("selected");
-  if (uncatalogued.kind === "selected" && uncatalogued.plan.tier === "structured_shot") {
-    expect(uncatalogued.plan.model).toBeNull();
-    expect(uncatalogued.plan.target.model).toBeNull();
   }
 });
 
@@ -463,7 +547,7 @@ test("structured-shot targets reject fabricated endpoints and non-denyAll modes"
   }
 });
 
-test("strict output schemas are closed, fully required and free of oneOf/const", () => {
+test("strict output schemas are closed, fully required and free of unions, refs and const", () => {
   const strict = {
     type: "object",
     properties: {
@@ -494,6 +578,10 @@ test("strict output schemas are closed, fully required and free of oneOf/const",
     { type: "object", properties: { answer: { type: "string" } }, required: [], additionalProperties: false },
     { type: "object", properties: { answer: { type: "string" } }, additionalProperties: false },
     { type: "object", properties: { answer: { oneOf: [{ type: "string" }] } }, required: ["answer"], additionalProperties: false },
+    { type: "object", properties: { answer: { anyOf: [{ type: "string" }, { type: "null" }] } }, required: ["answer"], additionalProperties: false },
+    { type: "object", properties: { answer: { anyOf: [{ oneOf: [{ type: "string" }] }] } }, required: ["answer"], additionalProperties: false },
+    { type: "object", properties: { answer: { allOf: [{ type: "object" }] } }, required: ["answer"], additionalProperties: false },
+    { type: "object", properties: { answer: { $ref: "#/definitions/answer" } }, required: ["answer"], additionalProperties: false },
     { type: "object", properties: { answer: { const: "x" } }, required: ["answer"], additionalProperties: false },
     { type: "array", items: { type: "string" } },
     { type: "string" },
@@ -529,14 +617,14 @@ test("turn input passes instructions only for pure_reasoning and never for struc
 
 test("openTierSessionHost opens denyAll sessions, frames both tiers and never sets instructions", async () => {
   const structuredPlan = await selectTier(
-    new FakeHub({ codex: ONE_STRUCTURED }),
+    new FakeHub({ codex: ONE_STRUCTURED_CUSTOMIZABLE }),
     mapped(CODEX, ["structured_shot"]),
   );
   if (structuredPlan.kind !== "selected" || structuredPlan.plan.tier !== "structured_shot") {
     throw new Error("expected a structured-shot plan");
   }
   const raw = new FakeRaw();
-  const hub = new FakeHub({ codex: ONE_STRUCTURED }, raw);
+  const hub = new FakeHub({ codex: ONE_STRUCTURED_CUSTOMIZABLE }, raw);
   const structuredHost = await openTierSessionHost(hub, structuredPlan.plan, { timeoutMs: 4321 });
   expect(hub.contracts[0].contract).toEqual({
     profile: "structured_shot",
@@ -589,6 +677,120 @@ test("openTierSessionHost opens denyAll sessions, frames both tiers and never se
   });
   await pureHost.close();
   expect(pureRaw.closes).toBe(1);
+});
+
+test("discoverTargets enumerates every ready harness and model with exact destinations and hides read-only structured models", async () => {
+  const entries = [
+    { runtime: OMP, profiles: ["pure_reasoning" as const] },
+    { runtime: CODEX, profiles: ["structured_shot" as const] },
+  ];
+  const hub = withDiscovery(new FakeHub({ omp: TWO_EXACT, codex: TWO_STRUCTURED }), entries);
+  const found = await discoverTargets(hub);
+  expect(found.refusal).toBeNull();
+  expect(found.targets.map((target) => [target.entry, target.tier, target.target.tier])).toEqual([
+    ["omp", "pure_reasoning", "pure_reasoning"],
+    ["omp", "pure_reasoning", "pure_reasoning"],
+    ["codex", "structured_shot", "structured_shot"],
+  ]);
+  expect(found.targets[0].destination).toEqual(DESTINATION);
+  expect(found.targets[1].destination).toEqual({
+    provider: "loopback",
+    modelId: "other-model",
+    api: "openai-completions",
+    baseUrl: "https://second.invalid/v1",
+  });
+  expect(found.targets[0].target).toMatchObject({ tier: "pure_reasoning", harness: "omp" });
+  expect(found.targets[2].destination).toBeUndefined();
+  expect(found.targets[2].target).toEqual({
+    tier: "structured_shot",
+    harness: "codex",
+    model: null,
+    permissionMode: "denyAll",
+  });
+
+  const selectable = await discoverTargets(
+    withDiscovery(new FakeHub({ omp: ONE_EXACT, codex: TWO_STRUCTURED_CUSTOMIZABLE }), entries),
+  );
+  expect(selectable.targets.filter((target) => target.tier === "structured_shot").map((target) => target.target)).toEqual([
+    { tier: "structured_shot", harness: "codex", model: null, permissionMode: "denyAll" },
+    {
+      tier: "structured_shot",
+      harness: "codex",
+      model: { provider: "openai", modelId: "gpt-5-codex" },
+      permissionMode: "denyAll",
+    },
+    {
+      tier: "structured_shot",
+      harness: "codex",
+      model: { provider: "openai", modelId: "gpt-5-mini" },
+      permissionMode: "denyAll",
+    },
+    {
+      tier: "structured_shot",
+      harness: "codex",
+      model: { provider: "anthropic", modelId: "claude-sonnet" },
+      permissionMode: "denyAll",
+    },
+  ]);
+  const refused = await discoverTargets(withDiscovery(new FakeHub(), [], { untrusted: ["omp"] }));
+  expect(refused.targets).toEqual([]);
+  expect(refused.refusal?.code).toBe("UNTRUSTED_FILE");
+});
+
+test("resolveTierTarget refuses any target drift before a session opens", async () => {
+  const hub = withDiscovery(
+    new FakeHub({ omp: ONE_EXACT, codex: TWO_STRUCTURED }),
+    [
+      { runtime: OMP, profiles: ["pure_reasoning"] },
+      { runtime: CODEX, profiles: ["structured_shot"] },
+    ],
+  );
+  const pure = await resolveTierTarget(hub, {
+    tier: "pure_reasoning",
+    harness: "omp",
+    host: "first.invalid",
+    provider: "loopback",
+    id: "synthetic-model",
+    api: "openai-completions",
+  });
+  expect(pure.tier).toBe("pure_reasoning");
+
+  let drift: unknown;
+  try {
+    await resolveTierTarget(hub, {
+      tier: "pure_reasoning",
+      harness: "omp",
+      host: "second.invalid",
+      provider: "loopback",
+      id: "synthetic-model",
+      api: "openai-completions",
+    });
+  } catch (error) {
+    drift = error;
+  }
+  expect(drift instanceof DestinationChanged).toBe(true);
+
+  const structured = await resolveTierTarget(hub, {
+    tier: "structured_shot",
+    harness: "codex",
+    model: null,
+    permissionMode: "denyAll",
+  });
+  expect(structured.tier).toBe("structured_shot");
+
+  let unsupported: unknown;
+  try {
+    await resolveTierTarget(hub, {
+      tier: "structured_shot",
+      harness: "codex",
+      model: { provider: "openai", modelId: "gpt-5-mini" },
+      permissionMode: "denyAll",
+    });
+  } catch (error) {
+    unsupported = error;
+  }
+  expect(unsupported instanceof HubRefusal).toBe(true);
+  expect((unsupported as HubRefusal).code).toBe("UNSUPPORTED");
 });
 
 test("resolveTier reads discovery once and selects without sending", async () => {

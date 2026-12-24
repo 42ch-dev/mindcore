@@ -153,10 +153,10 @@ export function sameBinding(left: ConsentBinding, right: ConsentBinding): boolea
     return false;
   }
   if (left.tier === "pure_reasoning" && right.tier === "pure_reasoning") {
-    return (
-      sameDestination(left.destination, right.destination) &&
-      (left.harness ?? null) === (right.harness ?? null)
-    );
+    // A legacy single-destination consent names no harness; two named harnesses must agree.
+    const sameHarness = left.harness === undefined || right.harness === undefined ||
+      left.harness === right.harness;
+    return sameDestination(left.destination, right.destination) && sameHarness;
   }
   if (left.tier === "structured_shot" && right.tier === "structured_shot") {
     const sameModel = left.model === null || right.model === null
