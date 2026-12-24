@@ -1,6 +1,8 @@
 # ADR: Executor-independent deadline timer for the workflow engine
 
 Status: implemented — the deadline bounds provider futures without making the contract crate depend on a runtime
+Archived: 2026-12-24 — superseded by 2026-12-08-base-runs-on-the-host-executor.md: host-injected deadline timer replaces the futures-timer helper thread
+Superseded-by: 2026-12-08-base-runs-on-the-host-executor.md
 Date: 2026-11-20
 
 ## Problem

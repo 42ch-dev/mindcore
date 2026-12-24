@@ -7,7 +7,7 @@ Related: `2026-11-21-principal-routing.md`
 
 ## Problem
 
-On 0.16.1 a Memory-only Connect responder was unrepresentable: `RemoteServePorts` required `BaselinePorts`, so any composition needed a baseline declaration or a fake baseline port, and knowledge listing still rode the baseline `ScopeQueryPort`. Independent Knowledge serving was therefore impossible to advertise honestly. Mindcore had no serving surface at all, so remote consumers could not reach its workflows, and the two planning issues (`I-000019`, `I-000008`, later `I-000034`) were blocked on an upstream release rather than on product work.
+On the pre-upgrade SPOKE cohort a Memory-only Connect responder was unrepresentable: `RemoteServePorts` required `BaselinePorts`, so any composition needed a baseline declaration or a fake baseline port, and knowledge listing still rode the baseline `ScopeQueryPort`. Independent Knowledge serving was therefore impossible to advertise honestly. Mindcore had no serving surface at all, so remote consumers could not reach its workflows, and the two planning issues (`I-000019`, `I-000008`, later `I-000034`) were blocked on an upstream release rather than on product work.
 
 ## Decision
 
@@ -21,7 +21,7 @@ The runtime serves a **protocol-shaped** store, and a freshly opened `MindStore`
 
 ## Alternatives considered
 
-- **Stay on 0.16.1 with a declared or fake baseline provider.** Rejected: it advertises a capability the host does not serve and forces a stub into a path whose whole point is absence honesty.
+- **Stay on the pre-upgrade SPOKE cohort with a declared or fake baseline provider.** Rejected: it advertises a capability the host does not serve and forces a stub into a path whose whole point is absence honesty.
 - **Ship a standalone serving binary with its own accept loop.** Rejected: the acceptance for `I-000034` forbids a second accept loop, and a transport-owning binary would duplicate the host's connection lifecycle.
 - **Serve knowledge through an ANN extension (`sqlite-vec`).** Rejected: `vec0` is a flat exact index with no approximate index, it would require distributing a C extension per platform, and it conflicts with the embeddable-library promise.
 - **Implement serving in TypeScript or in the Nexus repository.** Rejected: the contracts, storage and tests live in this Rust workspace; a cross-repository change cannot be verified here.

@@ -1,6 +1,6 @@
 # ADR: Forgetting is written to a list the backup cannot carry, and a restore stays quarantined until the list is replayed and the owner unseals it
 
-Status: proposed — forgetting today is a marker inside the store, no external list exists, no restore is quarantined, and the mechanism is recovered from earlier design input that 2.1.1 places in Phase 1B; it is Branch B work and never a Stage 1 prerequisite
+Status: proposed — forgetting today is a marker inside the store, no external list exists, no restore is quarantined, and the mechanism is recovered from earlier design input that the revised draft places in Phase 1B; it is Branch B work and never a Stage 1 prerequisite
 Date: 2026-12-02
 Scope: The two records of every forget — the in-store marker and the external forgetting list; what the list holds and what fresh means; tombstone replay against a restored store; the fail-closed `QUARANTINED_RESTORE` state and its explicit unseal; the relationship to backup, the S12 restore drill and cloud copies; and why Stage 1 needs none of it
 Related: `2026-12-02-generic-core-and-consumer-boundary.md`, `2026-12-02-zero-mod-core-kernel-boundary.md`, `2026-12-02-production-hardening-and-data-control.md`, `2026-12-02-egress-policy-and-late-result-revocation.md`, `2026-12-02-read-path-supersession-and-revocation.md`, `2026-12-02-stage-1-paired-benchmark-and-stop-or-go-gate.md`, `2026-12-02-gated-knowledge-lifecycle-after-s5.md`, `2026-12-02-mind-frame-deterministic-assembly.md`, `2026-12-02-mindframe-consumption-and-delivery-contract.md`, `2026-12-02-batch-production-and-capability-degrade.md`, `2026-12-02-end-to-end-knowledge-lifecycle.md`, `2026-12-02-consumption-acceptance-and-evaluation.md`, `2026-11-21-knowledge-lifecycle.md`, `2026-11-27-per-document-versioning.md`, `2026-11-27-machine-owned-knowledge-writes.md`, `2026-11-27-bare-git-knowledge-store.md`
@@ -13,7 +13,7 @@ The lifecycle spec's shared-scope rehearsal proves that a closed-store copy reop
 
 S12's restore drill is a plain backup restore (`2026-12-02-gated-knowledge-lifecycle-after-s5.md`). It proves the restore works; it does not prove that a restore is safe.
 
-The earlier design names the answer — forgetting is also written to a host-level external list the backup does not carry, and a restore is quarantined until the list is verified and replayed — and 2.1.1 places both in Phase 1B. Nothing tracked says what the list holds, what fresh means, or who unseals.
+The earlier design names the answer — forgetting is also written to a host-level external list the backup does not carry, and a restore is quarantined until the list is verified and replayed — and the revised draft places both in Phase 1B. Nothing tracked says what the list holds, what fresh means, or who unseals.
 
 ## Proposal
 

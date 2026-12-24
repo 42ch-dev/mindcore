@@ -5,9 +5,9 @@ Date: 2026-12-08
 
 ## Problem
 
-`tooling/semver/check.mjs` carries two unrelated costs. Its static manifest rules read five manifests and finish in milliseconds. Its API diff runs `cargo semver-checks check-release` per crate the baseline tag published, and each run builds rustdoc JSON for the current tree and for the baseline tree — minutes per crate on a cold cache, measured at 8m03s to 12m45s for the three crates `v0.1.0` shipped, against a `rust` job of about thirty minutes.
+`tooling/semver/check.mjs` carries two unrelated costs. Its static manifest rules read five manifests and finish in milliseconds. Its API diff runs `cargo semver-checks check-release` per crate the baseline tag published, and each run builds rustdoc JSON for the current tree and for the baseline tree — minutes per crate on a cold cache, measured at 8m03s to 12m45s for the three crates that baseline tag shipped, against a `rust` job of about thirty minutes.
 
-Nothing on the CI path could act on that verdict. Off a release tag commit the diff is a warning by design, so a breaking change lands on `main` and ships with the release pull request's version bump. Worse, on a version line that has already moved past the baseline's minor position the verdict is empty by construction: `0.2.0-alpha.1` against `v0.1.0` classifies as a major change, so every lint is skipped and the run reports `0 checks: 0 pass, 260 skip` after paying for both builds. A future contributor reading `docs/semver.md` and the workflow would reasonably restore the step, because a compatibility check that runs everywhere looks like a safety net rather than a cost.
+Nothing on the CI path could act on that verdict. Off a release tag commit the diff is a warning by design, so a breaking change lands on `main` and ships with the release pull request's version bump. Worse, on a version line that has already moved past the baseline's minor position the verdict is empty by construction: a prerelease on the next minor line against the prior stable release tag classifies as a major change, so every lint is skipped and the run reports `0 checks: 0 pass, 260 skip` after paying for both builds. A future contributor reading `docs/semver.md` and the workflow would reasonably restore the step, because a compatibility check that runs everywhere looks like a safety net rather than a cost.
 
 ## Decision
 

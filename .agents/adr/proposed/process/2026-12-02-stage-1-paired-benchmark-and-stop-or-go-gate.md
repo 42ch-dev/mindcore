@@ -83,7 +83,7 @@ The branch taken is recorded as a corpus action — a dated revision or re-scope
 - **Track U as the gate.** Already defined. Rejected: correctness is not utility — this was the first recorded failure.
 - **Mechanism fix on a miss.** The rejected record's rule. Rejected for the shaping layer: the hypothesis under test is whether the invariants matter at all, and a fix presupposes that they do.
 - **A single-arm before/after on the factory.** Cheap. Rejected: unpaired, so asset quality and the state machine confound the delta.
-- **Three arms without Arm 0.** One less run. Rejected: it loses the pure-spec ceiling that bounds the achievable gain.
+- **Three arms without Arm 0**. One less run. Rejected: it loses the pure-spec ceiling that bounds the achievable gain.
 - **Run Stage 1 on the served SPOKE surface.** The production path. Rejected: channel variance and `host_ext` leakage; the in-process embed is the factory's zero-tax form and the only one the experiment needs.
 - **Arm 1's configuration as a shipped feature flag.** Lets anyone reproduce the control. Rejected: it ignores retirement and revocation and drops the reserve; it must not exist outside the harness.
 - **Freeze thresholds after a pilot run.** Better-powered numbers. Rejected: a threshold chosen after seeing results is tunable to the result; the freeze precedes code.
@@ -110,7 +110,7 @@ The branch taken is recorded as a corpus action — a dated revision or re-scope
 - **Post-hoc threshold tuning.** Mitigation: freeze-before-code, enforced by the digest.
 - **The work-order history may not retain what the experiment needs.** The first task of Step 1 is the inventory; a failure there is a blocker, stated as such.
 - **Arm 1 runs without revocation on historical data.** Acceptable: no live principal is admitted in a benchmark run; stated in the report.
-- **Arm 3 depends on one deterministic RetrievalMod existing before Step 2.** Step 1 is blocked until the candidate is frozen; building it is Phase 1A harness work, not a reason to skip the arm.
+- **Arm 3 depends on one deterministic RetrievalMod existing before Step 2**. Step 1 is blocked until the candidate is frozen; building it is Phase 1A harness work, not a reason to skip the arm.
 - **The verdict model is not deterministic.** The frame is; the verdict comes from the pinned reasoning model recorded in the pre-registration, and a model change is a new digest.
 - **The result is contested.** Mitigation: every input is hashed, every arm reads the same digests, and the attribution report is per arm.
 - **Undefined plan terms.** The plan names a "17-item" pilot and a shadow bus without defining either; this record says "the controlled human-assist pilot" and names no size, and leaves the shadow bus out of Phase 1B's funded list until it is defined.

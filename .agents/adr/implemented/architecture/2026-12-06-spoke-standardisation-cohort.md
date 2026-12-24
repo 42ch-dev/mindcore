@@ -15,7 +15,7 @@ has no contract to move against.
 
 ## Decision
 
-The cohort is SPOKE `0.20.x`, locked at 0.20.0 in the workspace dependency line,
+The cohort is the SPOKE minor range declared in `Cargo.toml` and locked in `Cargo.lock`,
 plus the frozen retained-extension contract. The Mindcore package version is
 selected by the owner's release action; the cohort does not select a release.
 
@@ -52,7 +52,7 @@ selected by the owner's release action; the cohort does not select a release.
   request mixing `knowledge_view` with a `document_ref` selector receives
   `MEMBER_UNSUPPORTED`. A non-negotiating peer keeps the frozen bytes.
 - **Pinned seam narrowing.** The responder admits the Mind before v1 decode and
-  0.20.0 exposes no pre-admission host identity/scope hook. An unadmitted Mind
+  this SPOKE cohort exposes no pre-admission host identity/scope hook. An unadmitted Mind
   keeps the generic `NOT_AUTHORIZED` priority; the pinned capability denial is
   `capability_missing` with no `details`.
 - **Per-session serialization.** A daemon `SessionInvokeGate` covers admission,
@@ -104,7 +104,7 @@ selected by the owner's release action; the cohort does not select a release.
 - **Pin retained rows as a second long-lived wire contract.** Rejected: the
   extension is an interim carrier with a named owner and re-point rule.
 - **Wait for an upstream request-context or pre-admission identity hook.**
-  Rejected for this cohort: 0.20.0 has neither; the fail-closed narrowing and
+  Rejected for this cohort: the pinned SPOKE release has neither; the fail-closed narrowing and
   per-session serialization preserve correctness until a documented upstream
   seam ships.
 - **Keep full catalogs for the session or evict old pins at a bound.** Rejected:
