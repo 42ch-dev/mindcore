@@ -42,4 +42,3 @@ test("no origin to name is no destination: absent URL, no scheme, empty member",
   expect(sanitizeDestination({ ...LOOPBACK, modelId: "" })).toBeNull();
   expect(sanitizeDestination({ ...LOOPBACK, api: "" })).toBeNull();
 });
-

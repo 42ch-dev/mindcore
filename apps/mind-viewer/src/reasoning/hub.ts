@@ -625,4 +625,3 @@ export async function openSession(
   }
   return new HubSession(raw, options.profile);
 }
-

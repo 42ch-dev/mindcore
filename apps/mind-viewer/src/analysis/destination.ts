@@ -26,4 +26,3 @@ export function sanitizeDestination(resolved: ResolvedDestination): HostDestinat
   }
   return { host: url.host, provider: resolved.provider, id: resolved.modelId, api: resolved.api };
 }
-
