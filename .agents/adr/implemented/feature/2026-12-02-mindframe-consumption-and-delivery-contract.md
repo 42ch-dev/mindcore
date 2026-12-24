@@ -39,7 +39,7 @@ Validity-row expiry, lexical/vector readiness and full routed-pack trimming rema
 - **Render the frame into prompt text in the kernel.** One less consumer duty. Rejected: rendering is a consumer decision about format and model, and the determinism guarantee would then have to cover rendering, which no requirement asks.
 - **A kernel renderer as a contract, or a dropped route that falls back to the deterministic pack silently.** One renderer for all; invisible to the caller. Rejected: rendering is the consumer's and the reference renderer is an optional pure convention (`2026-12-02-action-oriented-evidence-rendering.md`); a dropped route is the deterministic authorized pack plus a named flag, never the flag omitted (`2026-12-02-active-recall-router-capability.md`).
 - **A graph-retrieval fallback when the `Embedder` is absent.** The earlier design's degrade. Rejected: the retrieval channel is lexical and vector only; a third channel is a new decision, not a degrade.
-- **A KV-cache hit-rate gate on `M0`.** The earlier design's U5 figure. Rejected: 2.1.1's U5 is reproducibility and latency; the stable-first order is kept as a hint and a hit rate is not a gate.
+- **A KV-cache hit-rate gate on `M0`.** The earlier design's U5 figure. Rejected: the revised draft's U5 is reproducibility and latency; the stable-first order is kept as a hint and a hit rate is not a gate.
 - **A silent capability degrade.** Transparent. Rejected: the direction's rule is an explicit degrade; a consumer that cannot tell lexical from vector ranking cannot tell what it is relying on.
 
 ## Consequences

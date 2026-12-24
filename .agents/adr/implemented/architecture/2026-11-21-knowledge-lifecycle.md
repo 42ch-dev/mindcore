@@ -33,7 +33,7 @@ The alternative, a second anchor codec inside `mindcore-spi`, was rejected durin
 
 ### The anchor is the protocol field, not a private extension (amended 2026-11-23)
 
-SPOKE 0.18.0 gave `KnowledgeEntry` a first-class optional `adoption_anchor`, so the anchor the decisions above describe is now that field:
+SPOKE added a first-class optional `adoption_anchor` to `KnowledgeEntry` (declared in `Cargo.toml`, resolved in `Cargo.lock`), so the anchor the decisions above describe is now that field:
 `{ schema_version, source_scope_id, source_entry_id, source_revision, extensions }`. Using the protocol field, rather than another product-private extension, keeps one wire shape and one reader: `mindcore_base::knowledge::adoption_anchor` builds it and `adoption_anchor_parts` reads it back, and the SQLite resolver consumes that reader instead of owning a copy. `AdoptionRoute` (`crates/mindcore-runtime/src/lib.rs`) gained `scope_id: String` because a source's wire identity is what every copy of it records, and the route already had to name the collection it serves.
 
 The product-private extension encoding, its constants and its two builders are deleted, with no dual read: no code reads or writes that encoding, and the pre-release store is recreated rather than upgraded. No runtime inspection of existing database contents was performed.

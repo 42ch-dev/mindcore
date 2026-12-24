@@ -24,7 +24,7 @@ The remaining production guard, cache, freshness, settlement and pilot obligatio
 
 ## Alternatives considered
 
-- **Build the hardening before Stage 1.** Production-ready at the gate. Rejected: the direction's own revision — do not thicken a layer whose premise is unproven; it delays the experiment that decides whether the layer survives.
+- **Build the hardening before Stage 1**. Production-ready at the gate. Rejected: the direction's own revision — do not thicken a layer whose premise is unproven; it delays the experiment that decides whether the layer survives.
 - **Let the guard into Arm 2 as a shared component.** Every arm gets it. Rejected: it is the state-machine advantage the benchmark exists to deny the treatment arm, and the `host_ext` red line records why.
 - **The composite cache in Phase 1A, for latency.** Meet the 15 ms bound with headroom. Rejected: a revoked rule survives at a cache unless the tuple exists, and the tuple needs the Phase 1B revisions; U5 measures without it and the bound is stated without it.
 - **Pin everything for a work order.** Perfect reproducibility. Rejected: authorization, tombstones, hard rules and egress are always live; a frozen grant would outlive its revocation, which invariant 3 forbids.

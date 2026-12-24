@@ -20,7 +20,7 @@ The standing decision and implementation evidence for the delivered subset are i
 
 ## Alternatives considered
 
-- **Keep the learning rule in a `LearningRuleMod`.** The earlier design's fourth slot. Rejected: the rules are consumer-specific, and a Mod-layer learning rule hands the treatment arm the state-machine advantage Stage 1 must deny it — the leak 2.1.1's own revision list records and the kernel boundary record closes.
+- **Keep the learning rule in a `LearningRuleMod`.** The earlier design's fourth slot. Rejected: the rules are consumer-specific, and a Mod-layer learning rule hands the treatment arm the state-machine advantage Stage 1 must deny it — the leak the revised draft's own revision list records and the kernel boundary record closes.
 - **A kernel `profile: Factory | Game | Narrative` parameter.** One switch. Rejected: a kernel branch per consumer is the hard-coding the product note forbids, the kernel's output would depend on a flag the benchmark cannot audit, and it is the first thing the anti-corruption rule bans.
 - **Build the first consumer's guard in Phase 1A because it needs it.** Production-ready sooner. Rejected: it is the state machine Stage 1 must deny Arm 2; building it first re-creates the recorded leak and thickens the layer under test.
 - **One profile with per-consumer configuration.** Less to write. Rejected: the three differ in kind — a single-shot first verdict, a streaming interaction, an author's pacing — not in parameter values; a configuration surface would hide the differences behind keys.
@@ -30,7 +30,7 @@ The standing decision and implementation evidence for the delivered subset are i
 - **Treat Narrative's "disclosure pacing" as a frame budget concern.** Fits the token model. Rejected: it is an author-process constraint; the kernel's hard-constraint notion does not cover it, and forcing it into a budget would invent a requirement.
 - **No Profile record until Branch B.** Wait for the contents. Rejected: the kernel-to-Profile contract — four items — is needed now so the Stage 1 harness and the Phase 1B plan share one shape; the contents can wait, the contract cannot.
 - **Put the first consumer's governance detail in this record's table.** One place for everything. Rejected: the table would carry Phase 1B mechanisms beside Phase 1A facts, and a reader could not tell which side of the gate a row sits on; the hardening record owns every Phase 1B mechanism.
-- **Adopt the earlier design's recommended starting Mods per consumer.** A ready default pack. Rejected: 2.1.1 requires Arm 3 before any default pack; a starting pack is the claim the ablation has not yet supported.
+- **Adopt the earlier design's recommended starting Mods per consumer.** A ready default pack. Rejected: the revised draft requires Arm 3 before any default pack; a starting pack is the claim the ablation has not yet supported.
 - **Let the first consumer's verbs stand in core records because it is the only consumer today.** Rejected (generic-core record): the product is a generic core; the verbs live here, and the core says "the first consumer".
 
 ## Acceptance criteria

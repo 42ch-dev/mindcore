@@ -17,7 +17,7 @@ Two things, landing together:
 2. **A classifiable refusal.** `KnowledgeEntryNotFound` with `details.reason: "HISTORY_TRUNCATED"` and the message `knowledge entry revision was pruned`. Ordinary absence keeps `details: None`, so a caller can `match` "never existed" apart from "we removed it".
 3. **Explicit pruning only.** `ScopedKnowledgeStore::prune_history(entry_id, keep)` — an inherent method, because `KnowledgeEntryPort` belongs to the external `spoke_operations` crate and must not grow. `keep` is a call argument with no global default; nothing prunes on a write, on `MindStore::open`, or in a background task. The delete and the floor update share one `BEGIN IMMEDIATE`; the boundary is probed with two rows rather than loading every checkpoint; the floor-only update does not fire the revision-capture trigger.
 
-`spoke-operations` 0.17.0 defines no dedicated code for pruned history, which is why the refusal reuses `KnowledgeEntryNotFound` with a structured detail rather than inventing a code the dependency cannot carry.
+The pinned `spoke-operations` release (declared in `Cargo.toml`, resolved in `Cargo.lock`) defines no dedicated code for pruned history, which is why the refusal reuses `KnowledgeEntryNotFound` with a structured detail rather than inventing a code the dependency cannot carry.
 
 ## Alternatives considered
 

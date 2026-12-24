@@ -1,6 +1,6 @@
 # ADR: Model egress is a separate grant from read, guarded by egress_rev, and a late result is discarded before it settles
 
-Status: proposed — the delivered grant set has no egress grant, no egress revision exists, and the mechanism is recovered from earlier design input that 2.1.1 places in Phase 1B; it is Branch B work and never a Stage 1 prerequisite
+Status: proposed — the delivered grant set has no egress grant, no egress revision exists, and the mechanism is recovered from earlier design input that the revised draft places in Phase 1B; it is Branch B work and never a Stage 1 prerequisite
 Date: 2026-12-02
 Scope: The right to send a datum to an external model as a grant distinct from the right to read it; the model classes, the sink destination class and the datum classes the policy maps; the per-Mind `egress_rev` and the discard of any result issued under an older one, at settlement, at frame release and before a routed result reaches a pack; audience filtering of everything that leaves the kernel; coverage of Map, the shared rich prefix, Reduce, the Embedder, online verdicts, the post-gate recall router and any routing-trajectory export; and why Stage 1 needs none of it
 Related: `2026-12-02-zero-mod-core-kernel-boundary.md`, `2026-12-02-host-profile-contract.md`, `2026-12-02-production-hardening-and-data-control.md`, `2026-12-02-quarantined-restore-and-external-forgetting.md`, `2026-12-02-batch-production-and-capability-degrade.md`, `2026-12-02-stage-1-paired-benchmark-and-stop-or-go-gate.md`, `2026-12-02-mind-frame-deterministic-assembly.md`, `2026-12-02-mindframe-consumption-and-delivery-contract.md`, `2026-12-02-end-to-end-knowledge-lifecycle.md`, `2026-12-02-consumption-acceptance-and-evaluation.md`, `2026-12-02-gated-knowledge-lifecycle-after-s5.md`, `2026-11-25-create-default-grant-set.md`, `2026-11-25-three-delivery-forms.md`, `2026-11-27-hybrid-knowledge-index-strategy.md`, `2026-12-02-active-recall-router-capability.md`, `2026-12-02-routing-trajectory-data-sovereignty.md`
@@ -11,7 +11,7 @@ Reading a datum and sending it to an external model are two disclosures. The del
 
 Stage 1 needs none of this on purpose: one pinned model, one asset set by digest, no live principal, in-process. Production needs all of it. A first-consumer Mind holds private pull-request content; a game session's NPC memory must not enter a cloud shared prefix; a long-context Map job runs for minutes while a permission is tightened underneath it.
 
-The earlier design names the mechanism — an egress policy that separates the two rights, a revision that moves on tightening, and a deterministic discard of late results — and 2.1.1 places it in Phase 1B. Nothing tracked says what the grant is, what the revision is keyed on, or where the check runs.
+The earlier design names the mechanism — an egress policy that separates the two rights, a revision that moves on tightening, and a deterministic discard of late results — and the revised draft places it in Phase 1B. Nothing tracked says what the grant is, what the revision is keyed on, or where the check runs.
 
 One hazard is specific. The release transaction re-reads grants and the snapshot in the `settle_recall` shape, which protects a frame. It does not protect a model *result*: a result that arrives after a tightening is a disclosure already made, and the only deterministic rule is to discard it before anything records it.
 
@@ -46,7 +46,7 @@ One hazard is specific. The release transaction re-reads grants and the snapshot
 - **A tenant-wide egress revision.** One counter. Rejected: a tightening in one Mind would discard every Mind's in-flight results in the tenant; the unit is the Mind, as the authority is per tenant and the grants are per Mind's space.
 - **Rely on provider-side deletion.** The provider forgets. Rejected: the late result has already been computed and returned; the only deterministic point is before settlement.
 - **Trust the host to not send private bytes.** The host knows its data. Rejected: the kernel hands bytes to providers itself — `embed_batch`, the `Reasoner` — and the host cannot intercept what it does not see.
-- **Make egress a Stage 1 gate.** Safe from day one. Rejected: 2.1.1 places it in Phase 1B, and Stage 1 fixes its model by digest; a policy gate would add a Phase 1B mechanism to the layer under test.
+- **Make egress a Stage 1 gate.** Safe from day one. Rejected: the revised draft places it in Phase 1B, and Stage 1 fixes its model by digest; a policy gate would add a Phase 1B mechanism to the layer under test.
 - **Record every discarded result with its content.** Full audit. Rejected: recording the content is the disclosure the discard exists to prevent; a count and a reason are the audit.
 - **Trim explanations at export only.** One boundary. Rejected: logs, derived views and Mod projections leave the kernel too; every egress surface is trimmed at its boundary.
 - **Let the Reasoner and the Embedder through as "infrastructure".** They are not the verdict model. Rejected: both receive content; an embedding of a private datum is a disclosure to the embedding provider.

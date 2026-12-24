@@ -13,7 +13,7 @@ Two candidate fixes existed. Add a third migration that creates the protocol tab
 
 Rebuild. `0001_init.sql` becomes the only migration and carries the protocol memory tables, `cognition_records`, `knowledge_entries` and `memory_embedding_vectors`; `0002_memory_embedding_vectors.sql` is deleted. The legacy `impl MemoryStore for MindStore`, `crates/mindcore-sqlite/src/memory.rs`, the `MemoryStore` trait and the legacy DTOs are removed; `RecallQuery` stays because the protocol repository uses it. Tests obtain the schema only from `open` and seed rows.
 
-This is legal because the workspace is unreleased: all five crates are `publish = false` at `0.1.0`, so no migration history is owed. An existing database is refused by its migration checksum (`VersionMissing(n)` for a removed applied version, a checksum mismatch for a changed one) and recreated.
+This was legal when the workspace was unreleased: every crate then declared `publish = false` at the workspace version in `Cargo.toml`, so no migration history was owed. An existing database is refused by its migration checksum (`VersionMissing(n)` for a removed applied version, a checksum mismatch for a changed one) and recreated.
 
 ## Alternatives considered
 
