@@ -449,7 +449,7 @@ jobs:
       # Run the package with the feature on in its own invocation and keep its
       # JUnit report apart from shard-1's.
       - name: mindcore-nshm deliberation tests
-        if: always() && !cancelled() && matrix.leg == 'shard-1'
+        if: always() && !cancelled() && matrix.leg != 'shard-2'
         env:
           CI_TEST_DIAGNOSTICS_DIR: ${{ runner.temp }}/mindcore-test-diagnostics-deliberation
           CI_TEST_TIMEOUT_SECONDS: "600"
