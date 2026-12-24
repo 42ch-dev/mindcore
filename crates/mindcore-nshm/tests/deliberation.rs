@@ -1,3 +1,4 @@
+#![cfg(feature = "deliberation")]
 //! The feature-gated `deliberate` export: Rust provider injection through `set_providers` and
 //! the settled, needs_review and lens-refused branches, all over one temporary authority root.
 
@@ -380,10 +381,11 @@ async fn an_injected_lens_is_consulted_and_its_rejection_surfaces() {
 #[tokio::test]
 async fn a_pending_reasoner_hits_the_deadline_without_writing() {
     let (host, carrier) = host().await;
+    let started = Arc::new(AtomicBool::new(false));
     host.client.with_mut(|client| {
         client.set_providers(
             Some(Arc::new(PendingReasoner {
-                started: Arc::new(AtomicBool::new(false)),
+                started: Arc::clone(&started),
             })),
             Some(Arc::new(AutoPolicy)),
             None,
@@ -400,6 +402,10 @@ async fn a_pending_reasoner_hits_the_deadline_without_writing() {
     .await
     .expect("the deadline fires within the guard")
     .expect_err("the pending reasoner exceeds the deadline");
+    assert!(
+        started.load(Ordering::SeqCst),
+        "the deadline cut off a reasoner that was actually polled"
+    );
     let (code, _, details) = refusal(error);
     assert_eq!(code, "INTERNAL_ERROR");
     assert_eq!(details["kind"], json!("deadline_exceeded"));

@@ -252,12 +252,11 @@ refuses the already-open cell handle, and a `cognitionRead` that is `null`.
 to `mindcore-runtime/deliberation` and turns on the `deliberate` export, its DTOs and the Rust-only
 `set_providers` method. Its default normal dependency closure contains neither `spoke-connect` nor
 `libp2p` nor `futures-timer`; deadlines run on `HostServices.timer()`. The crate depends on
-`mindcore-runtime` with `default-features = false` and on `nsh-core` and `serde_json`. It defines no
-`serving` feature and adds no `.sqlx` entries. The crate is a workspace member, not a default
-member, and `publish = false`, matching the addon. It
-carries a per-crate `edition` override because `nsh-core` moves faster than the workspace, while
-`version`, `license`, `authors` and `repository` inherit from `[workspace.package]`; both manifests
-own the versions, not this page.
+`mindcore-runtime` with `default-features = false`, `mindcore-base`, `nsh-core` and `serde_json`.
+It defines no `serving` feature and adds no `.sqlx` entries. The crate is a workspace member, not a
+default member, and `publish = false`, matching the addon. It carries a per-crate `edition` override
+because `nsh-core` moves faster than the workspace, while `version`, `license`, `authors` and
+`repository` inherit from `[workspace.package]`; both manifests own the versions, not this page.
 
 ## Invariants
 

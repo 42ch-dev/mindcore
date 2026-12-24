@@ -388,19 +388,22 @@ fn the_deliberation_surface_is_declared() {
         "export interface DeliberateOutcomeView",
         "export type DeliberateOutcomeKind = \"settled\" | \"needs_review\" | \"no_change\";",
         "deliberate(input: DeliberateInput): Promise<DeliberateOutcomeView>;",
-        "target: unknown;",
-        "evidence: (DeliberateEvidenceInput)[];",
-        "timeoutMs: number;",
-        "id: string;",
-        "text: string;",
-        "outcome: DeliberateOutcomeKind;",
-        "verdict: unknown;",
-        "record?: unknown | null;",
-        "draft?: unknown | null;",
-        "mindStateVersion?: number | null;",
-        "judgment: unknown;",
     ] {
         assert!(dts.contains(expected), "missing `{expected}` in:\n{dts}");
+    }
+    for (name, fields) in [
+        ("DeliberateEvidenceInput", "id: string; text: string;"),
+        (
+            "DeliberateInput",
+            "target: unknown; evidence: (DeliberateEvidenceInput)[]; timeoutMs: number;",
+        ),
+        (
+            "DeliberateOutcomeView",
+            "outcome: DeliberateOutcomeKind; verdict: unknown; record?: unknown | null; \
+             draft?: unknown | null; mindStateVersion?: number | null; judgment: unknown;",
+        ),
+    ] {
+        assert_interface_fields(dts, name, fields);
     }
     // `setProviders` is a Rust-only seam and never crosses into the TS surface.
     assert!(
@@ -417,6 +420,7 @@ fn the_default_surface_omits_deliberation() {
     let dts = &set.declarations;
     for absent in [
         "deliberate",
+        "DeliberateEvidenceInput",
         "DeliberateInput",
         "DeliberateOutcomeView",
         "DeliberateOutcomeKind",
