@@ -32,7 +32,7 @@ The three spoke crates move together to the new SPOKE minor line (declared as a 
 
 ## Consequences
 
-- **Breaking release.** Under the pre-1.0 rule the SPOKE minor bump makes the Mindcore workspace release a minor: `HistoryPort` implementors outside this workspace must add the two methods, and every workspace crate, the Node binding and the published crates move together.
+- **Breaking release.** Under the pre-1.0 rule the SPOKE minor bump makes the Mindcore workspace release a minor: `HistoryPort` implementors outside this workspace must add the two methods, and every workspace crate and the published crates move together (the Node binding is retired).
 - **One new published migration.** `0020` joins the shipped set and is immutable from the first release that carries it. A database from the upgraded release that applied it is refused by the prior published release (`open` declines an unknown applied set), so a rollback to that prior release means restoring a pre-upgrade copy, not downgrading in place.
 - **Replay stays byte-identical for rows written before the upgrade**, and for rows written after a dedicated append, at the cost of raw-JSON payload handling on the append path and a shape column that future append kinds must extend deliberately.
 - **The wired policy is currently unreachable.** The host composes no baseline face and advertises neither `spoke-baseline` nor `spoke-cognition`, so served `assemble` is refused at the dispatch capability gate before any policy runs. The wiring is proven by compilation only; it takes effect when a baseline face is composed, and serving that face remains an open product decision.
