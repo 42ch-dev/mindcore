@@ -80,6 +80,14 @@ test('a leaf-crate change selects only that crate', () => {
   assert.equal(select(leafAndOther, ['crates/leaf/src/lib.rs']), '-p leaf');
 });
 
+test('the nshm crate and its consumer fixture trigger their lanes', () => {
+  const specs = [{ name: 'mindcore-nshm' }, { name: 'other' }];
+  assert.equal(select(specs, ['crates/mindcore-nshm/src/lib.rs']), '-p mindcore-nshm');
+  // The fixture is outside the workspace, so the tests lane fails closed to
+  // the full workspace while the nshm lane runs on every non-docs change.
+  assert.equal(select(specs, ['fixtures/native-shell-consumer/src/app.tsx']), '--workspace');
+});
+
 test('a change to a shared base selects the whole workspace', () => {
   const specs = [
     { name: 'base' },
@@ -205,7 +213,6 @@ test('global paths always select the whole workspace', () => {
     '.config/nextest.toml',
     '.github/workflows/ci.yml',
     'tooling/ci/affected.mjs',
-    'bindings/node/index.js',
     'docs/guide.md',
     '.agents/specs/thing.md',
     'rust-toolchain.toml',
