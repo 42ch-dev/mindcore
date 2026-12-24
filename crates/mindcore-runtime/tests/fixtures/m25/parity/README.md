@@ -134,8 +134,10 @@ Consequences an external harness must reproduce:
 ## Operations
 
 Each operation names a value the form can produce; a harness maps it to its own
-surface (the facade method or the SPOKE tool). The nshm surface's write/read parity
-coverage lives in `crates/mindcore-nshm/tests/parity.rs`.
+surface (the facade method or the SPOKE tool). The nshm write surface
+(success/replay/refusal) is checked against the facade reference in
+`crates/mindcore-nshm/tests/parity.rs`; the nshm read projections are covered by
+`crates/mindcore-nshm/tests/paged_reads.rs`.
 
 | `op` | `args` | Answer |
 |------|--------|--------|

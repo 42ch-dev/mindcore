@@ -488,7 +488,7 @@ async fn nshm_answers_match_the_facade_reference_for_success_replay_and_refusal(
     }))
     .expect("the host principal");
     let mind = ok(Mind::open_authenticated(&store, principal, MIND, &repos).await)
-        .with_journal_publisher(journal_dir(root.join("journal")));
+        .with_journal_publisher(journal_dir(journal.clone()));
 
     let stored = ok(mind.knowledge_get(ENTRY, None).await);
     assert_entry_parity(&first_put.entry, &stored);
