@@ -7,11 +7,12 @@ import { Storage } from "nsh";
 import { dirname, join } from "path";
 import process from "process";
 import { batchDigest } from "./analysis/consent";
-import { readDestination } from "./analysis/destination";
 import { driveRun, type RunMind } from "./analysis/driver";
+import type { TurnHost } from "./analysis/turn";
 import { input } from "./boundary.input";
 import { previewZip } from "./intake/preview";
-import { startHubHost, type HarnessHost } from "./reasoning/hub";
+import { choiceKey, selectorOf } from "./state/consent";
+import { createWindowHost } from "./state/windowFlow";
 
 function escapeAt(json: string): string {
   let inString = false;
@@ -85,10 +86,41 @@ async function drive(mind: MindHandle, dataDir: string, profileDigest: string) {
     documents.every((doc) => doc.eligible && !doc.present && !doc.analyzed &&
       input.documents.some((expected) => expected.path === doc.path)), "unexpected October preview");
   phase = "discover the configured destination";
-  const consent = await readDestination({ cwd: dataDir });
-  check(consent && consent.provider === "loopback" && consent.modelId === "synthetic-model" &&
-    consent.api === "openai-completions" && consent.baseUrl === "http://127.0.0.1:43119/v1",
+  const windowHost = createWindowHost({ cwd: dataDir, pick: async () => null });
+  const discovery = await windowHost.discover();
+  check(
+    discovery !== null && typeof discovery === "object" && "choices" in discovery,
+    "the isolated process did not discover the annotated harness choices",
+  );
+  const offered = discovery.choices;
+  check(
+    offered.some((choice) =>
+      choice.tier === "pure_reasoning" && choice.target.tier === "pure_reasoning" &&
+      choice.target.provider === "loopback" && choice.target.id === "other-model" &&
+      choice.destination?.provider === "loopback" && choice.destination.modelId === "other-model"),
+    "the isolated process did not expose the ambiguous multi-model catalog to the picker",
+  );
+  const configured = offered.find((choice) =>
+    choice.tier === "pure_reasoning" && choice.target.tier === "pure_reasoning" &&
+    choice.target.provider === "loopback" && choice.target.id === "synthetic-model",
+  );
+  if (configured === undefined || configured.destination === undefined) {
+    throw new BoundaryFailure("the isolated process did not resolve the annotated loopback model");
+  }
+  const destination = configured.destination;
+  check(destination.provider === "loopback" && destination.modelId === "synthetic-model" &&
+    destination.api === "openai-completions" && destination.baseUrl === "http://127.0.0.1:43119/v1",
     "the isolated process did not resolve the annotated loopback model");
+  const selected = selectorOf(offered, choiceKey(configured));
+  const choice = selected.choice;
+  if (choice === null || choice.tier !== "pure_reasoning" || choice.target.tier !== "pure_reasoning") {
+    throw new BoundaryFailure("the production selector did not keep the configured exact model");
+  }
+  check(selected.visible && selected.selectedKey === choiceKey(configured) &&
+    choice.target.host === "127.0.0.1:43119" && choice.target.provider === destination.provider &&
+    choice.target.id === destination.modelId && choice.target.api === destination.api,
+    "the isolated process did not resolve the annotated loopback destination");
+  const target = choice.target;
 
   // Observe the generated requests before the driver transforms them. Never
   // substitute the host or keep the prompt, source or assistant text in logs.
@@ -127,8 +159,13 @@ async function drive(mind: MindHandle, dataDir: string, profileDigest: string) {
     profile: () => mind.profile(),
   };
   phase = "start the pinned process";
-  const started = await startHubHost({ cwd: dataDir, destination: consent });
-  let host: HarnessHost = started;
+  const runId = `october_${scenario}`;
+  const startTarget = windowHost.startTarget;
+  if (startTarget === undefined) {
+    throw new BoundaryFailure("the production host has no target entry");
+  }
+  const started = await startTarget(target, runId);
+  let host: TurnHost = started;
   let closedDuringTurn = false;
   let canceling: Promise<void> = Promise.resolve();
   if (scenario === "interrupt") {
@@ -137,21 +174,20 @@ async function drive(mind: MindHandle, dataDir: string, profileDigest: string) {
     // never complete before cancellation lands.
     let interrupted = false;
     let timer: number | undefined;
+    const cancel = started.cancel;
     const interrupt = () => {
       if (interrupted) return;
       interrupted = true;
       closedDuringTurn = true;
       clearTimeout(timer);
       timer = undefined;
-      canceling = started.cancel().catch(() => undefined);
+      canceling = cancel === undefined
+        ? Promise.resolve()
+        : cancel.call(started).catch(() => undefined);
     };
     host = {
-      harness: started.harness,
-      runtime: started.runtime,
-      destination: started.destination,
-      get delivery() {
-        return started.delivery;
-      },
+      ...(started.harness === undefined ? {} : { harness: started.harness }),
+      ...(started.structured === undefined ? {} : { structured: started.structured }),
       prepare: () => started.prepare(),
       prompt: (request, callId, onWritten) => {
         if (interrupted) return started.prompt(request, callId, onWritten);
@@ -164,14 +200,15 @@ async function drive(mind: MindHandle, dataDir: string, profileDigest: string) {
           timer = undefined;
         });
       },
-      cancel: () => started.cancel(),
+      cancel: async () => {
+        if (cancel !== undefined) await cancel.call(started);
+      },
       close: async () => {
         await canceling;
         await started.close();
       },
     };
   }
-  const runId = `october_${scenario}`;
   phase = "prepare consent";
   const result = await driveRun({
     mind: observed, host, runId, plan: { kind: "fresh", documents, sourceNote: null },
@@ -179,7 +216,7 @@ async function drive(mind: MindHandle, dataDir: string, profileDigest: string) {
       const dest = binding.destination;
       check(!asked && count === documents.length && binding.batchDigest === batchDigest(documents, null) &&
         binding.profileDigest === profileDigest && dest.host === "127.0.0.1:43119" &&
-        dest.provider === consent.provider && dest.id === consent.modelId && dest.api === consent.api &&
+        dest.provider === destination.provider && dest.id === destination.modelId && dest.api === destination.api &&
         [dest.host, dest.id, dest.provider, input.profile.name].every((part) => sentence.includes(part)),
         "consent did not cover the preview, definition and resolved destination");
       asked = true;

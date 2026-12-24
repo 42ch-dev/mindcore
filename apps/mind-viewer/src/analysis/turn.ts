@@ -31,6 +31,8 @@ export type TurnHost = {
     callId?: string,
     onWritten?: () => void,
   ): Promise<HostTurn>;
+  /** Aborts an in-flight turn; the unanswered call is reported as interrupted. */
+  cancel?(): Promise<void>;
   close(): void | Promise<void>;
 };
 

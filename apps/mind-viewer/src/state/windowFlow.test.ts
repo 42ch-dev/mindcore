@@ -92,6 +92,7 @@ function windowDiscovery(
 class WindowFakeRaw implements RawSession {
   requests: TurnRequestView[] = [];
   closes = 0;
+  cancels = 0;
 
   async turn(
     request: TurnRequestView,
@@ -102,7 +103,9 @@ class WindowFakeRaw implements RawSession {
     return { stop: { reason: "end_turn" } };
   }
 
-  async cancel(): Promise<void> {}
+  async cancel(): Promise<void> {
+    this.cancels += 1;
+  }
 
   async close(): Promise<ReclaimProofView> {
     this.closes += 1;
@@ -1026,6 +1029,8 @@ test("the production window host discovers every harness and tier, shows the sel
     prompt: "fixed\n\n{}",
     outputSchema: { type: "object" },
   });
+  await structuredHost.cancel?.();
+  expect(raw.cancels).toBe(1);
   await structuredHost.close();
   expect(hubs[1].closed).toBe(1);
   expect(raw.closes).toBe(1);

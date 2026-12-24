@@ -646,6 +646,8 @@ test("openTierSessionHost opens denyAll sessions, frames both tiers and never se
     outputSchema: { type: "object" },
   });
   expect("instructions" in raw.requests[0]).toBe(false);
+  await structuredHost.cancel?.();
+  expect(raw.cancels).toBe(1);
   await structuredHost.close();
   expect(raw.closes).toBe(1);
 
@@ -675,6 +677,8 @@ test("openTierSessionHost opens denyAll sessions, frames both tiers and never se
     outputSchema: { type: "object" },
     instructions: "fixed system prompt",
   });
+  await pureHost.cancel?.();
+  expect(pureRaw.cancels).toBe(1);
   await pureHost.close();
   expect(pureRaw.closes).toBe(1);
 });

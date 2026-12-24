@@ -3,6 +3,7 @@
 // session whose endpoint and default model belong to the harness itself.
 // Selection is fail-closed: an unproven seal, attestation, output schema or
 // ambiguous multi-model catalog never falls back to a guessed destination.
+import type { ModelCatalogView } from "agents-hub";
 import {
   DEFAULT_TURN_TIMEOUT_MS,
   DestinationChanged,
@@ -497,6 +498,23 @@ export async function discoverTargets(
   const tiers: Tier[] = request.tier === undefined
     ? ["pure_reasoning", "structured_shot"]
     : [request.tier];
+  // One listed catalog serves every tier and model offered for that runtime.
+  const catalogs = new Map<string, Promise<ModelCatalogView>>();
+  const cachedHub: HubLike = {
+    discover: () => hub.discover(),
+    inspectProfile: (runtime, profile) => hub.inspectProfile(runtime, profile),
+    listModels(runtime) {
+      const key = runtime.handle;
+      let pending = catalogs.get(key);
+      if (pending === undefined) {
+        pending = hub.listModels(runtime);
+        catalogs.set(key, pending);
+      }
+      return pending;
+    },
+    openSession: (runtime, contract) => hub.openSession(runtime, contract),
+    close: () => hub.close(),
+  };
   const targets: TierTargetPlan[] = [];
   let refusal: TierRefusal | null = null;
   const collect = (choice: TierChoice) => {
@@ -508,10 +526,10 @@ export async function discoverTargets(
   };
   for (const candidate of candidates) {
     for (const tier of tiers) {
-      const first = await selectTier(hub, discovery, { tier, harness: candidate.harness });
+      const first = await selectTier(cachedHub, discovery, { tier, harness: candidate.harness });
       if (first.kind === "needs_model") {
         for (const model of first.choices) {
-          collect(await selectTier(hub, discovery, {
+          collect(await selectTier(cachedHub, discovery, {
             tier,
             harness: candidate.harness,
             preferred: { provider: model.provider, modelId: model.modelId },
@@ -533,7 +551,7 @@ export async function discoverTargets(
         );
         if (models.length > 1) {
           for (const model of models) {
-            collect(await selectTier(hub, discovery, {
+            collect(await selectTier(cachedHub, discovery, {
               tier,
               harness: candidate.harness,
               preferred: { provider: model.provider, modelId: model.modelId },
@@ -706,6 +724,7 @@ export async function openTierSessionHost(
         frames: result.frames,
       };
     },
+    cancel: () => session.cancel(),
     close: () => session.close().then(() => undefined),
   };
 }

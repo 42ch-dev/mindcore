@@ -121,11 +121,24 @@ export function createWindowHost(options: WindowHostOptions): WindowHost {
       const plan = await resolveTierTarget(hub, target);
       opened = await openTierSessionHost(hub, plan, { cwd: options.cwd });
       const worker = opened;
+      // The initial preflight reuses the destination just resolved for this
+      // target; every later preflight asks the hub again before a send.
+      let initial = plan.tier === "pure_reasoning" ? { ...plan.destination } : null;
       return {
         ...(worker.harness === undefined ? {} : { harness: worker.harness }),
         ...(worker.structured === undefined ? {} : { structured: worker.structured }),
-        prepare: () => worker.prepare(),
+        async prepare() {
+          if (initial !== null) {
+            const destination = initial;
+            initial = null;
+            return destination;
+          }
+          return worker.prepare();
+        },
         prompt: (frame, id, onWritten) => worker.prompt(frame, id, onWritten),
+        cancel: async () => {
+          await worker.cancel?.();
+        },
         async close() {
           let failure: unknown = NO_FAILURE;
           try {
