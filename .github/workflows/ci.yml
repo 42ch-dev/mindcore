@@ -451,11 +451,19 @@ jobs:
       - name: mindcore-nshm deliberation tests
         if: always() && !cancelled() && matrix.leg != 'shard-2'
         env:
+          AFFECTED_ARGS: ${{ steps.affected.outputs.args }}
           CI_TEST_DIAGNOSTICS_DIR: ${{ runner.temp }}/mindcore-test-diagnostics-deliberation
           CI_TEST_TIMEOUT_SECONDS: "600"
           SQLX_OFFLINE: "true"
         run: |
           set -euo pipefail
+          # Step output is data, never interpolated into this script.
+          args=--workspace
+          if [ -n "${AFFECTED_ARGS:-}" ]; then args=$AFFECTED_ARGS; fi
+          case " $args " in
+            *" --workspace "*|*" -p mindcore-nshm "*|*" --package mindcore-nshm "*) ;;
+            *) echo "skipping: selection does not cover mindcore-nshm"; exit 0 ;;
+          esac
           bash tooling/ci/test-supervisor.sh cargo nextest run --locked -p mindcore-nshm --features deliberation --profile ci --config 'profile.ci.junit.path="junit-deliberation.xml"'
       # nextest cannot run doctests; this keeps the selected packages' doctests,
       # including the compile_fail blocks in mindcore-spi, in the lane. It runs

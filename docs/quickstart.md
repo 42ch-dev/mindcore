@@ -863,7 +863,8 @@ method is never exported to TypeScript and only affects handles opened afterward
 Without an injected reasoner, `deliberate` rejects with `INTERNAL_ERROR` and
 `details.kind = "reasoner_unavailable"`.
 
-`timeoutMs` (a positive millisecond budget; `0` rejects `INVALID_INPUT`) bounds the whole call.
+`timeoutMs` (a positive millisecond budget; `0` rejects `INVALID_INPUT`) bounds the whole call; a
+value above 60,000 ms is clamped to the engine's 60-second maximum rather than left unbounded.
 On expiry the in-flight provider work is dropped, no partial cognition record is written, and the
 call rejects with `code = "INTERNAL_ERROR"`, `details.kind = "deadline_exceeded"` and
 `details.retry_class = "retryable"`. A successful call resolves to `outcome` `"settled"` (with

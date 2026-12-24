@@ -198,8 +198,10 @@ deliberate(input: DeliberateInput): Promise<DeliberateOutcomeView>
   writing. `no_change` writes nothing. A `PolicyHook` rejection (`INVALID_INPUT` with
   `details.kind: "policy_rejected"`) or a `DomainLens` rejection also writes nothing.
 - `timeoutMs` bounds the whole call through `HostServices.timer()` (the Native Shell timer, not an
-  auxiliary timer thread). Expiry drops the in-flight provider future and rejects
-  `INTERNAL_ERROR` with `details.kind: "deadline_exceeded"` and `details.retry_class: "retryable"`.
+  auxiliary timer thread). A value above 60,000 ms is clamped to the engine's 60-second maximum
+  (`MAX_DELIBERATE_BUDGET_MS`) rather than left unbounded. Expiry drops the in-flight provider
+  future and rejects `INTERNAL_ERROR` with `details.kind: "deadline_exceeded"` and
+  `details.retry_class: "retryable"`.
   Dropping an in-flight `deliberate` future likewise cancels the attempt. Neither expiry nor
   cancellation leaves a half-written cognition record (`cognitionRead()` still answers `null`
   when nothing was previously committed).
