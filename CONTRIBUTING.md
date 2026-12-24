@@ -91,6 +91,18 @@ selects the full workspace. Main, the nightly schedule and every other event alw
 workspace. `lint` still type-checks every target of every package, so a compile error cannot hide
 behind a narrow selection.
 
+## Crates and delivery forms
+
+The public cohort is seven crates published to crates.io in dependency order, with `mindcore-nshm`
+last: `mindcore-base`, `mindcore-spi`, `mindcore-sqlite`, `mindcore-knowledge`, `mindcore-spoke`,
+`mindcore-runtime`, `mindcore-nshm`. `mindcore-daemon`, `mindcore-reference` and
+`mindcore-consumer-tests` are private (`publish = false`). `tooling/semver/check.mjs` owns the
+publishable cohort, and `.github/workflows/release.yml` publishes in that order.
+
+The TypeScript-host delivery form is the single typed `"mindcore"` Native Shell module in
+`crates/mindcore-nshm`; the Node addon and its separate Node bindings package are retired. See
+`README.md`, `docs/semver.md` and `docs/releasing.md` for the delivery forms and release contract.
+
 ## Decisions
 
 One decision, one ADR. When a change picks one option among real alternatives — a type boundary, a
