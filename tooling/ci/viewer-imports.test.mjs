@@ -37,8 +37,9 @@ const MANIFEST = {
   dependencies: {
     'mindcore-nshm': { path: '../../crates/mindcore-nshm', version: '^0.2.0-alpha.1' },
     'mind-viewer-folder-source': { path: 'ext/folder-source', version: '^0.2.0-alpha.1' },
-    'agents-hub-nshm': { version: '0.2.0', features: ['all-drivers'] },
+    'agents-hub-nshm': { version: '0.2.1', features: ['all-drivers'] },
   },
+  capabilities: { picker: true },
 };
 
 const LOCK = {
@@ -46,8 +47,10 @@ const LOCK = {
   packages: [
     {
       name: 'agents-hub-nshm',
-      version: '0.2.0',
+      version: '0.2.1',
       source: 'crates.io',
+      checksum: 'sha256-0000000000000000000000000000000000000000000000000000000000000000',
+      dir: 'agents-hub-nshm/0.2.1',
       module: 'agents-hub',
     },
     {
@@ -448,6 +451,65 @@ test('refuses a relative import that reaches the MindCore crates', () => {
   }
 });
 
+test('refuses capabilities beyond the picker allowlist', () => {
+  const cases = [
+    [{ picker: true, fs: true }, 'fs'],
+    [{ picker: true, process: true }, 'process'],
+    [{ picker: true, net: true }, 'net'],
+    [{ picker: true, unknown: true }, 'unknown'],
+    [{ picker: true, extra: false }, 'extra'],
+    [{}, 'only picker is allowed'],
+    [null, 'capabilities must be an object'],
+    [[], 'capabilities must be an object'],
+    ['picker', 'capabilities must be an object'],
+    [{ picker: false }, 'capabilities.picker must be true'],
+    [{ picker: 'true' }, 'capabilities.picker must be true'],
+  ];
+  for (const [capabilities, expected] of cases) {
+    const fixture = app();
+    try {
+      const manifest = structuredClone(MANIFEST);
+      manifest.capabilities = capabilities;
+      write(join(fixture.appDir, 'nsh.json'), `${JSON.stringify(manifest, null, 2)}\n`);
+      assertRefused(fixture.run(), 'nsh.json', 'capabilities', expected);
+    } finally {
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  }
+  const missing = app();
+  try {
+    const manifest = structuredClone(MANIFEST);
+    delete manifest.capabilities;
+    write(join(missing.appDir, 'nsh.json'), `${JSON.stringify(manifest, null, 2)}\n`);
+    assertRefused(missing.run(), 'nsh.json', 'capabilities must be an object');
+  } finally {
+    rmSync(missing.root, { recursive: true, force: true });
+  }
+});
+
+test('refuses malformed registry lock entries for the harness boundary', () => {
+  const cases = [
+    [(entry) => { entry.source = 'git'; }, 'must come from crates.io, not git'],
+    [(entry) => { delete entry.source; }, 'must come from crates.io, not nothing'],
+    [(entry) => { delete entry.checksum; }, 'must carry a non-empty checksum'],
+    [(entry) => { entry.checksum = ''; }, 'must carry a non-empty checksum'],
+    [(entry) => { entry.checksum = 42; }, 'must carry a non-empty checksum'],
+    [(entry) => { entry.path = '../../crates/agents-hub-nshm'; }, 'must be a registry entry without a path'],
+    [(entry) => { entry.path = ''; }, 'must be a registry entry without a path'],
+  ];
+  for (const [mutate, expected] of cases) {
+    const fixture = app();
+    try {
+      const lock = structuredClone(LOCK);
+      mutate(lock.packages.find((entry) => entry.name === 'agents-hub-nshm'));
+      write(join(fixture.appDir, 'nsh.lock'), `${JSON.stringify(lock, null, 2)}\n`);
+      assertRefused(fixture.run(), 'nsh.lock', 'agents-hub-nshm', expected);
+    } finally {
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  }
+});
+
 test('refuses a second dependency in the manifest', () => {
   const fixture = app();
   try {
@@ -465,10 +527,10 @@ test('refuses a second dependency in the manifest', () => {
 
 test('refuses any path dependency for the harness boundary, including one leaving the repository', () => {
   for (const dependency of [
-    { path: '../../crates/agents-hub-nshm', version: '0.2.0', features: ['all-drivers'] },
+    { path: '../../crates/agents-hub-nshm', version: '0.2.1', features: ['all-drivers'] },
     { path: '../../../agents-hub' },
-    { path: '', version: '0.2.0' },
-    { path: 'ext/agents-hub', version: '0.2.0' },
+    { path: '', version: '0.2.1' },
+    { path: 'ext/agents-hub', version: '0.2.1' },
   ]) {
     const fixture = app();
     try {
@@ -486,9 +548,9 @@ test('refuses a malformed registry dependency for the harness boundary', () => {
   for (const dependency of [
     {},
     { version: '' },
-    { version: '0.2.0', features: [''] },
-    { version: '0.2.0', features: 'all-drivers' },
-    { version: '0.2.0', git: 'https://example.invalid/agents-hub' },
+    { version: '0.2.1', features: [''] },
+    { version: '0.2.1', features: 'all-drivers' },
+    { version: '0.2.1', git: 'https://example.invalid/agents-hub' },
   ]) {
     const fixture = app();
     try {
@@ -573,6 +635,31 @@ test('fails closed when Cargo is unavailable', () => {
       env: { ...process.env, PATH: fixture.root },
     });
     assertRefused(result, 'cargo metadata failed');
+  } finally {
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('refuses compact side-effect imports and literal template dynamic imports in every spelling', () => {
+  const fixture = app();
+  try {
+    const file = join(fixture.appDir, 'src', 'intake', 'preview.ts');
+    write(file, [
+      'import"fs/promises";',
+      "import 'path';",
+      'import"mindcore/private";',
+      'const fs = import(`fs/promises`);',
+      'const privateStore = import(`mindcore/store`);',
+      'const crypto = import("crypto");',
+    ].join('\n'));
+    const location = relative(process.cwd(), file);
+    assertRefused(fixture.run(),
+      `${location}:1: "fs/promises" is not an allowed module`,
+      `${location}:2: "path" is not an allowed module`,
+      `${location}:3: "mindcore/private" is not an allowed module`,
+      `${location}:4: "fs/promises" is not an allowed module`,
+      `${location}:5: "mindcore/store" is not an allowed module`,
+      `${location}:6: "crypto" is restricted to`);
   } finally {
     rmSync(fixture.root, { recursive: true, force: true });
   }
