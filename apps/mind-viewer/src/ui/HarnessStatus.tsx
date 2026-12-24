@@ -164,7 +164,7 @@ export function RailHarness(props: {
     : props.view.sentence;
   return (
     <View style={narrow()
-      ? { flexShrink: 0, minWidth: 0 }
+      ? { flexShrink: 1, minWidth: 0 }
       : { borderTopWidth: 1, borderTopColor: tokens.separator, paddingTop: 10, marginTop: 8 }}>
       <View
         testID="rail-harness-trigger"
@@ -179,17 +179,41 @@ export function RailHarness(props: {
           alignItems: "center",
           gap: 6,
           minHeight: 34,
-          maxWidth: narrow() ? 123 : undefined,
           paddingHorizontal: 10,
           paddingVertical: 5,
           borderRadius: 8,
-          flexShrink: 0,
+          flexShrink: narrow() ? 1 : 0,
           minWidth: 0,
         }}
       >
-        <Text testID="rail-harness-trigger-text" style={[modelStyle, { flex: 1, minWidth: 0, color: tokens.ink }]}>
-          {triggerText()}
-        </Text>
+        <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
+          <Text
+            testID="rail-harness-trigger-text"
+            style={{
+              fontFamily: tokens.sans,
+              fontSize: 12.5,
+              fontWeight: 600,
+              lineHeight: 18.75,
+              color: tokens.ink,
+            }}
+          >
+            {props.view.status === "ready" ? props.view.activeHarness ?? "" : props.view.sentence}
+          </Text>
+          <If when={props.view.status === "ready"}>
+            <Text
+              testID="rail-harness-trigger-model"
+              style={{
+                fontFamily: tokens.sans,
+                fontSize: 12.5,
+                fontWeight: 400,
+                lineHeight: 18.75,
+                color: tokens.inkSecondary,
+              }}
+            >
+              {props.view.activeModel ?? ""}
+            </Text>
+          </If>
+        </View>
         <Text style={{
           fontFamily: tokens.sans, fontSize: 14, lineHeight: 18, color: tokens.inkLabel, flexShrink: 0,
         }}>

@@ -95,7 +95,14 @@ test("startup discovery shows one bottom rail trigger and no Creation panel for 
     expect(app.accessibility("id:rail-harness-trigger")?.label).toBe(
       "分析工具与模型：omp · 纯推理 · loopback / synthetic-model",
     );
-    expect(app.texts()).toContain("omp · 纯推理 · loopback / synthetic-model");
+    expect(app.texts()).toContain("omp · 纯推理");
+    expect(app.texts()).toContain("loopback / synthetic-model");
+    const triggerHarness = app.layout("id:rail-harness-trigger-text");
+    const triggerModel = app.layout("id:rail-harness-trigger-model");
+    if (!triggerHarness || !triggerModel) throw new Error("missing two-line trigger layout");
+    expect(triggerHarness.clipped).toBe(false);
+    expect(triggerModel.clipped).toBe(false);
+    expect(triggerModel.y).toBeGreaterThanOrEqual(triggerHarness.y + triggerHarness.height - 1);
     // No permanent dropdowns, no permanent 重新检测 and no duplicate onboarding panel.
     expect(app.shows("id:onboarding-harness")).toBe(false);
     expect(app.shows("id:onboarding-harness-select")).toBe(false);
@@ -228,7 +235,8 @@ test("a persisted key is restored and a stale key falls back to the highest-trus
   const restored = await launch("harness-multi", { selectedKey: LUNA_KEY });
   try {
     await restored.waitFor("id:rail-harness-trigger");
-    expect(restored.texts()).toContain("codex · 零工具结构化 · openai / gpt-6-luna");
+    expect(restored.texts()).toContain("codex · 零工具结构化");
+    expect(restored.texts()).toContain("openai / gpt-6-luna");
     expect(restored.storage().selectedKey).toBe(LUNA_KEY);
   } finally {
     restored.dispose();
@@ -238,7 +246,8 @@ test("a persisted key is restored and a stale key falls back to the highest-trus
   });
   try {
     await stale.waitFor("id:rail-harness-trigger");
-    expect(stale.texts()).toContain("omp · 纯推理 · loopback / synthetic-model");
+    expect(stale.texts()).toContain("omp · 纯推理");
+    expect(stale.texts()).toContain("loopback / synthetic-model");
     await stale.waitUntil(() => stale.storage().selectedKey === PURE_KEY);
   } finally {
     stale.dispose();
@@ -335,13 +344,14 @@ test("360x680 keeps the compact trigger and dialog controls unclipped and keyboa
   const app = await launch("harness-multi", { width: 360, height: 680 });
   try {
     await app.waitFor("id:rail-harness-trigger");
-    expect(app.texts()).toContain("omp · 纯推理 · loopback / synthetic-model");
+    expect(app.texts()).toContain("omp · 纯推理");
+    expect(app.texts()).toContain("loopback / synthetic-model");
     expect(app.accessibility("id:rail-harness-trigger")?.label).toBe(
       "分析工具与模型：omp · 纯推理 · loopback / synthetic-model",
     );
     expect(app.shows("id:onboarding-harness-select")).toBe(false);
     expect(app.shows("id:rail-harness-select")).toBe(false);
-    for (const id of ["rail-harness-trigger", "rail-harness-trigger-text"]) {
+    for (const id of ["rail-harness-trigger", "rail-harness-trigger-text", "rail-harness-trigger-model"]) {
       const frame = app.layout(`id:${id}`);
       expect(frame?.clipped).toBe(false);
       expect(frame !== null && frame.x >= 0 && frame.x + frame.width <= 360).toBe(true);
@@ -366,11 +376,13 @@ test("360x680 keeps the compact trigger and dialog controls unclipped and keyboa
     await app.press("id:harness-dialog-close");
     await app.waitFor("id:harness-dialog", { state: "gone" });
     await app.waitFor("id:rail-harness-trigger");
-    for (const id of ["rail-harness-trigger", "rail-harness-trigger-text"]) {
+    for (const id of ["rail-harness-trigger", "rail-harness-trigger-text", "rail-harness-trigger-model"]) {
       const frame = app.layout(`id:${id}`);
       expect(frame?.clipped).toBe(false);
       expect(frame !== null && frame.x >= 0 && frame.x + frame.width <= 360).toBe(true);
     }
+    expect(app.texts()).toContain("codex · 零工具结构化");
+    expect(app.texts()).toContain("openai / gpt-6-luna");
     expect(app.accessibility("id:rail-harness-trigger")?.label).toBe(
       "分析工具与模型：codex · 零工具结构化 · openai / gpt-6-luna",
     );

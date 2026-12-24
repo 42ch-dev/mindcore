@@ -1082,7 +1082,8 @@ test("consent hides pickers until 更改分析工具, then keyboard-orders them 
     expect(tier1[0]).toContain("first.invalid 上的 loopback / synthetic-model / openai-completions");
     expect(tier1[0]).toContain("纯推理，8 步密封，omp");
     expect(tier1[0]).not.toContain("默认模型");
-    expect(app.texts()).toContain("omp · 纯推理 · loopback / synthetic-model");
+    expect(app.texts()).toContain("omp · 纯推理");
+    expect(app.texts()).toContain("loopback / synthetic-model");
 
     const note = app.layout("id:batch-note");
     const link = app.layout("id:consent-change-harness");
@@ -1396,7 +1397,8 @@ test("continuation approval prefers the shared selectedKey over the highest-trus
     await app.waitFor("id:rail-harness-trigger");
     expect(app.accessibility("id:rail-harness-trigger")?.label).toContain("openai / gpt-6-luna");
     await app.waitUntil(() => app.storage().selectedKey === lunaKey);
-    expect(app.texts()).toContain("codex · 零工具结构化 · openai / gpt-6-luna");
+    expect(app.texts()).toContain("codex · 零工具结构化");
+    expect(app.texts()).toContain("openai / gpt-6-luna");
 
     await app.press("id:run-continue");
     await app.waitFor("id:resume-confirm");
