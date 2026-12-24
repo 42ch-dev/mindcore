@@ -5,8 +5,8 @@ Date: 2026-12-05
 
 ## Problem
 
-The registry carries `mindcore-base`, `mindcore-spi` and `mindcore-sqlite` at `0.1.0`, while the
-library a host actually embeds is `mindcore-runtime` over `mindcore-spoke` and
+The registry carries `mindcore-base`, `mindcore-spi` and `mindcore-sqlite` at their published crates.io
+release, while the library a host actually embeds is `mindcore-runtime` over `mindcore-spoke` and
 `mindcore-knowledge`. Those three are `publish = false`, so a host that wants the Mind facade cannot
 take it from crates.io at all: it takes the whole family from one Git revision, and
 `cargo publish` refuses the crate the documentation tells it to depend on.
@@ -107,13 +107,14 @@ The boundary holds, and is observable, as follows:
 
 **The release policy is the owner's.** Releases are cut only by dispatching
 `.github/workflows/new-release.yml`; no manual release branch, release pull request, tag or GitHub
-Release is a release path. crates.io is the released-version authority — `0.1.0` is released and the
-workspace's `0.2.0` is prepared-but-unreleased metadata that grants no authority. An agent-prepared
-release is the same-core prerelease `0.2.0-alpha.1`, cut with
-`-f version=0.2.0-alpha.1 -f prerelease=true`: the dispatch validates the move against the `v0.2.0`
-tag, bumps the manifests, renders the changelog and opens the
-`release`-labelled pull request, which is tagged from Git and never uploaded. The stable cut of
-`0.2.0` remains owner-manual through the same dispatch.
+Release is a release path. crates.io is the released-version authority — the version published on
+crates.io is released and the workspace's `[workspace.package] version` in `Cargo.toml` is
+prepared-but-unreleased metadata that grants no authority. An agent-prepared release is a same-core
+prerelease of that workspace version, cut by passing that prerelease as `version` together with
+`-f prerelease=true` to `.github/workflows/new-release.yml`: the dispatch validates the move against
+the matching `v<version>` tag, bumps the manifests, renders the changelog and opens the
+`release`-labelled pull request, which is tagged from Git and never uploaded. The stable cut of the
+workspace version remains owner-manual through the same dispatch.
 
 ## Risks
 
@@ -122,10 +123,10 @@ tag, bumps the manifests, renders the changelog and opens the
   crates already follow, and the API diff covers every crate in `PUBLISHABLE`.
 - **The nshm promotion superseded the six-crate boundary.** `2026-12-08-mind-access-as-an-nshm.md` (implemented) adds `mindcore-nshm` as a public crate and removes `mindcore-binding`; that record owns the TypeScript-host surface and this record's other public/private rules continue to apply.
 - **Three placeholder claims.** `mindcore-knowledge`, `mindcore-spoke` and `mindcore-runtime` are
-  already claimed on crates.io by minimal `0.0.0` placeholder packages. A placeholder reserves a
+  already claimed on crates.io by minimal placeholder packages. A placeholder reserves a
   name; it is not a supported implementation, and nothing should depend on it. The first supported
-  version of the public cohort is `0.2.0`, published by the workflow; until then Git remains the recommended
-  source. Republishing a placeholder is a separate authorization, and this change publishes nothing.
+  version of the public cohort is the stable release cut by the workflow from `Cargo.toml`; until then
+  Git remains the recommended source. Republishing a placeholder is a separate authorization, and this change publishes nothing.
 - **First packaging.** These three have never been packaged, so a missing `include` entry or an
   unpackageable path can only show up in the `verify-*` job. Mitigation: verification runs before
   every upload and a failed verify leaves the later crates unpublished rather than half released.

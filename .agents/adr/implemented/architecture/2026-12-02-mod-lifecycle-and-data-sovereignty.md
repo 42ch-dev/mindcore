@@ -27,15 +27,15 @@ Manifest load/unload/replace, persistent mod_state, lifecycle byte comparisons a
 
 ## Alternatives considered
 
-- **A `LearningRuleMod` as a fourth slot.** The earlier design's table. Rejected: 2.1.1 moves the learning rules to the consumer's Profile; the kernel boundary record already refuses the placement, and the production record shows feedback entering as a write.
-- **A fourth ledger for behavioural evidence with its own settlement.** The earlier design's second track. Rejected: 2.1.1 fixes three ledgers; behavioural state a Mod derives lives in that Mod's `mod_state`, and its settlement operators are Mod internals, not kernel rows.
+- **A `LearningRuleMod` as a fourth slot.** The earlier design's table. Rejected: the revised draft moves the learning rules to the consumer's Profile; the kernel boundary record already refuses the placement, and the production record shows feedback entering as a write.
+- **A fourth ledger for behavioural evidence with its own settlement.** The earlier design's second track. Rejected: the revised draft fixes three ledgers; behavioural state a Mod derives lives in that Mod's `mod_state`, and its settlement operators are Mod internals, not kernel rows.
 - **Let a Mod write a Fact or a document directly.** Fewer host steps. Rejected: a Mod writing Knowledge is an unattributed author; the dual-store record forbids pipeline-authored documents; a DistillationMod proposes and the host submits under its principal.
 - **Store a `CognitiveMod`'s vector on the Cognition carrier.** One store fewer. Rejected: the carrier is the Mind's current judgment (`2026-11-19-cognition-carrier.md`); a Mod's state is not a judgment, and putting it there makes every unload a carrier write.
 - **Delete `mod_state` on unload.** No residue. Rejected: a reload would lose state the Mod paid to compute; a purge is a separate, explicit decision with its own record in the receipt.
 - **Auto-migrate state on replace.** Seamless upgrades. Rejected: a migration written by the old Mod is the old Mod's code running under the new one's name; a new version declares its schema and migrates its own state.
 - **A general Mod bus with a loader and a `mod_state` store in Phase 1A.** Everything injectable. Rejected (kernel boundary record): Stage 1 needs one deterministic RetrievalMod; a loader and a state store thicken the layer under test.
-- **A `SHADOW` manifest mode.** The earlier design's A/B run. Rejected: 2.1.1 replaces it with the Arm 3 ablation; a parallel-shadow run that does not affect output is a harness configuration of Arm 3 at most, never a kernel Mod mode.
-- **Mod policy hints clamped to a host ceiling.** The earlier design's third product. Rejected: 2.1.1 lists only slot writes and `M2` order as Mod products; a Mod that proposes a policy is outside the soft-modulation boundary.
+- **A `SHADOW` manifest mode.** The earlier design's A/B run. Rejected: the revised draft replaces it with the Arm 3 ablation; a parallel-shadow run that does not affect output is a harness configuration of Arm 3 at most, never a kernel Mod mode.
+- **Mod policy hints clamped to a host ceiling.** The earlier design's third product. Rejected: the revised draft lists only slot writes and `M2` order as Mod products; a Mod that proposes a policy is outside the soft-modulation boundary.
 - **Ablate once, globally.** One result per Mod. Rejected: Track M's result is per surface; a Mod that lifts one surface may drift another, and the state is kept per surface.
 - **Unablated Mods allowed in a non-default pack.** A sandbox for experiments. Rejected: a pack is default or it is not; an unablated Mod in any pack is unaudited drift, and the direction's rule is Arm 3 before any default pack.
 - **Mod state in a kernel-readable table so the ranker can use it.** Smarter ranking. Rejected: that is a kernel learning rule reading Mod state — the leak the kernel boundary record closes; the kernel stores `mod_state` opaquely.
