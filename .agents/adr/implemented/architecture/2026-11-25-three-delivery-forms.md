@@ -11,6 +11,8 @@ The owner's target is that every application which uses this repository can take
 
 Without a decision each downstream picks its own way in. The peer form has no process to carry it, so the planned sidecar daemon grows into whatever its first caller asks for, an HTTP API included. A TypeScript caller, having no binding, is answered with that API. And the documents keep describing the parts: `README.md` opens with "No server, no UI, no transport ships here".
 
+> **Superseded-by:** `2026-12-08-mind-access-as-an-nshm.md` — the TypeScript-host carrier for the second delivery form no longer holds: the native binding is retired and a TypeScript host links the `crates/mindcore-nshm` Native Shell module in-process instead. The Rust embedding and SPOKE-peer delivery forms stand.
+
 ## Decision
 
 The first release serves three delivery forms.

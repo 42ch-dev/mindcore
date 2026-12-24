@@ -33,7 +33,7 @@ Two restrictions keep one version meaning one release:
 The spoke channel is adapted in three places, each where a spoke mechanism has nothing to act on:
 
 - **Version.** Spoke asserts lockstep across sixteen version-bearing surfaces because five registries carry its artifacts. This workspace has one release version, so there is no multi-registry lockstep assertion and no canonical root-level `package.json`.
-- **Node scripts.** Spoke's tooling runs under pnpm with git-cliff as an npm devDependency, and its release scripts also rewrite inter-crate path pins, preview breaking markers, push a GitHub-signed commit and probe registries. Here the release scripts use only Node builtins and the private `bindings/node` package is not published; nothing is ported for lockstep, signing or multi-registry probing: one registry, reached by plain `cargo publish`, needs no probe layer beyond the sparse-index wait.
+- **Node scripts.** Spoke's tooling runs under pnpm with git-cliff as an npm devDependency, and its release scripts also rewrite inter-crate path pins, preview breaking markers, push a GitHub-signed commit and probe registries. Here the release scripts use only Node builtins, `bindings/node` is retired, and the version bump rewrites only Cargo manifests and `Cargo.lock`; nothing is ported for lockstep, signing or multi-registry probing: one registry, reached by plain `cargo publish`, needs no probe layer beyond the sparse-index wait.
 - **Inputs.** `version` is optional and defaults to a patch bump where spoke requires it. The free-text `summary` input is dropped: the Release body is the changelog's version section, and hand-written notes already have their place under `## [Unreleased]`.
 
 ## Alternatives considered

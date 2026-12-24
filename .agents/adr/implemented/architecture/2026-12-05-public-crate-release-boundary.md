@@ -44,6 +44,8 @@ last. The six-crate boundary originally recorded here is partially superseded by
 `2026-12-08-mind-access-as-an-nshm.md` for the addition of `mindcore-nshm` and the removal of
 `mindcore-binding`; the remaining public/private rationale and release policy still stand.
 
+> **Superseded-by:** `2026-12-08-mind-access-as-an-nshm.md` — the six-crate public boundary and the `mindcore-binding` private clause no longer hold: `mindcore-binding` is retired and `mindcore-nshm` joins the public cohort as a seventh crate. The remaining public/private rationale and release policy stand.
+
 `mindcore-daemon`, `mindcore-reference` and `mindcore-consumer-tests` declare `publish = false`:
 
 - **`mindcore-daemon`** is a process — one store file, one Unix socket, one config schema and one
