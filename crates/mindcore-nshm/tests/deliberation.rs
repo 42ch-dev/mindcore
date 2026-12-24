@@ -5,6 +5,8 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::Poll;
+use std::time::Duration;
 
 use mindcore_nshm::{
     CreateMindOptions, DeliberateEvidenceInput, DeliberateInput, DeliberateOutcomeKind, MindHandle,
@@ -134,6 +136,29 @@ impl Reasoner for FixedReasoner {
     }
 }
 
+/// A reasoner whose call never answers, flagging the first poll of its future.
+struct PendingReasoner {
+    started: Arc<AtomicBool>,
+}
+
+impl Reasoner for PendingReasoner {
+    fn reason_structured<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        _request: StructuredReasonRequest<'life1>,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, SpiError>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        let started = Arc::clone(&self.started);
+        Box::pin(async move {
+            started.store(true, Ordering::SeqCst);
+            std::future::pending().await
+        })
+    }
+}
+
 struct AutoPolicy;
 
 impl PolicyHook for AutoPolicy {
@@ -165,6 +190,26 @@ impl PolicyHook for HoldingPolicy {
         Box::pin(async move {
             Ok(PolicyDecision::RequireHumanReview {
                 reason: "a human must read this one".to_owned(),
+            })
+        })
+    }
+}
+
+struct RejectingPolicy;
+
+impl PolicyHook for RejectingPolicy {
+    fn evaluate_settlement<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        _draft: SettlementDraft<'life1>,
+    ) -> Pin<Box<dyn Future<Output = Result<PolicyDecision, SpiError>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            Ok(PolicyDecision::Reject {
+                reason: "the policy refuses this settlement".to_owned(),
             })
         })
     }
@@ -329,5 +374,131 @@ async fn an_injected_lens_is_consulted_and_its_rejection_surfaces() {
         .await
         .expect("the cognition read succeeds");
     assert!(cognition.is_none(), "a lens refusal writes nothing");
+    host.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_pending_reasoner_hits_the_deadline_without_writing() {
+    let (host, carrier) = host().await;
+    host.client.with_mut(|client| {
+        client.set_providers(
+            Some(Arc::new(PendingReasoner {
+                started: Arc::new(AtomicBool::new(false)),
+            })),
+            Some(Arc::new(AutoPolicy)),
+            None,
+        )
+    });
+    let handle = open_handle(&host.client).await;
+    let mut input = deliberate_input(&carrier);
+    input.timeout_ms = 50;
+
+    let error = tokio::time::timeout(
+        Duration::from_secs(2),
+        MindHandle::deliberate(handle.clone(), input),
+    )
+    .await
+    .expect("the deadline fires within the guard")
+    .expect_err("the pending reasoner exceeds the deadline");
+    let (code, _, details) = refusal(error);
+    assert_eq!(code, "INTERNAL_ERROR");
+    assert_eq!(details["kind"], json!("deadline_exceeded"));
+    assert_eq!(details["retry_class"], json!("retryable"));
+    let cognition = MindHandle::cognition_read(handle.clone())
+        .await
+        .expect("the cognition read succeeds");
+    assert!(cognition.is_none(), "a deadline writes no record");
+    host.shutdown().await;
+}
+
+#[tokio::test]
+async fn dropping_an_in_flight_deliberation_leaves_no_record() {
+    let (host, carrier) = host().await;
+    let started = Arc::new(AtomicBool::new(false));
+    host.client.with_mut(|client| {
+        client.set_providers(
+            Some(Arc::new(PendingReasoner {
+                started: Arc::clone(&started),
+            })),
+            Some(Arc::new(AutoPolicy)),
+            None,
+        )
+    });
+    let handle = open_handle(&host.client).await;
+    let mut attempt = Box::pin(MindHandle::deliberate(
+        handle.clone(),
+        deliberate_input(&carrier),
+    ));
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !started.load(Ordering::SeqCst) {
+            let done = std::future::poll_fn(|cx| match attempt.as_mut().poll(cx) {
+                Poll::Pending => Poll::Ready(false),
+                Poll::Ready(_) => Poll::Ready(true),
+            })
+            .await;
+            assert!(!done, "the pending reasoner never resolves");
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the reasoner call starts within the guard");
+    drop(attempt);
+
+    let cognition = MindHandle::cognition_read(handle.clone())
+        .await
+        .expect("the cognition read succeeds");
+    assert!(
+        cognition.is_none(),
+        "a cancelled deliberation writes no record"
+    );
+    host.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_missing_reasoner_is_refused_as_unavailable() {
+    let (host, carrier) = host().await;
+    let handle = open_handle(&host.client).await;
+
+    let error = MindHandle::deliberate(handle.clone(), deliberate_input(&carrier))
+        .await
+        .expect_err("no reasoner was injected");
+    let (code, _, details) = refusal(error);
+    assert_eq!(code, "INTERNAL_ERROR");
+    assert_eq!(details["kind"], json!("reasoner_unavailable"));
+    let cognition = MindHandle::cognition_read(handle.clone())
+        .await
+        .expect("the cognition read succeeds");
+    assert!(
+        cognition.is_none(),
+        "an unavailable reasoner writes nothing"
+    );
+    host.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_rejecting_policy_refuses_without_writing() {
+    let (host, carrier) = host().await;
+    host.client.with_mut(|client| {
+        client.set_providers(
+            Some(Arc::new(FixedReasoner {
+                verdict: promote_verdict(),
+            })),
+            Some(Arc::new(RejectingPolicy)),
+            None,
+        )
+    });
+    let handle = open_handle(&host.client).await;
+
+    let error = MindHandle::deliberate(handle.clone(), deliberate_input(&carrier))
+        .await
+        .expect_err("the policy rejects the settlement");
+    let (code, _, details) = refusal(error);
+    assert_eq!(code, "INVALID_INPUT");
+    assert_eq!(details["kind"], json!("policy_rejected"));
+    let cognition = MindHandle::cognition_read(handle.clone())
+        .await
+        .expect("the cognition read succeeds");
+    assert!(cognition.is_none(), "a policy rejection writes nothing");
     host.shutdown().await;
 }
