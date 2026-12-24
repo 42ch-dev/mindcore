@@ -484,6 +484,185 @@ test("two Minds live independently and the client reopens after close", async ()
   await reopened.close();
 });
 
+test("two Minds in one process keep their writes and reads isolated", async () => {
+  const client = await MindcoreClient.open(ownerOptions());
+  await client.createMind({ mindId: "mind_iso_one", displayName: "Iso One" });
+  await client.createMind({ mindId: "mind_iso_two", displayName: "Iso Two" });
+  const one = await client.openMind("mind_iso_one");
+  const two = await client.openMind("mind_iso_two");
+
+  // A Knowledge write in one Mind is readable only there.
+  const written = await one.knowledgePut({
+    idempotencyKey: "iso-kp-1",
+    entry: knowledgeEntry("ke_iso_one", "one mind's note"),
+  });
+  expect(written.entry.entryId).toBe("ke_iso_one");
+  expect((await one.knowledgeGet("ke_iso_one")).canonicalName).toBe("one mind's note");
+  let missing: unknown;
+  try {
+    await two.knowledgeGet("ke_iso_one");
+  } catch (error) {
+    missing = error;
+  }
+  expect(refusalOf(missing).code).toBe("KNOWLEDGE_ENTRY_NOT_FOUND");
+  const twoPage = await two.knowledgeListPage({ limit: 512 });
+  expect(twoPage.entries.map((entry) => entry.entryId)).toEqual([two.carrierEntryId]);
+
+  // A captured and promoted Memory record in one Mind is absent from its sibling.
+  await one.ensureSubject({ subjectId: "subject_one" });
+  await two.ensureSubject({ subjectId: "subject_one" });
+  const captured = await one.capture(captureBody("iso-cap-1", "silver birch bark"));
+  const reviewed = await one.review({
+    idempotencyKey: "iso-rev-1",
+    candidateId: captured.candidateIds[0],
+    decision: { action: "promote" },
+  });
+  const recallInput = {
+    subject: "subject_one",
+    selection: { mode: "subject_all" },
+    maxItems: 10,
+  };
+  const recalledOne = await one.recall(recallInput);
+  expect(recalledOne.records.map((record) => record.recordId)).toEqual(reviewed.recordIds);
+  const recalledTwo = await two.recall(recallInput);
+  expect(recalledTwo.records).toEqual([]);
+
+  one.close();
+  two.close();
+  await client.close();
+});
+
+test("an idempotent write replays one record and a changed payload conflicts", async () => {
+  const client = await MindcoreClient.open(ownerOptions());
+  await client.createMind({ mindId: "mind_idem", displayName: "Idem" });
+  const handle = await client.openMind("mind_idem");
+  await handle.ensureSubject({ subjectId: "subject_one" });
+
+  const captured = await handle.capture(captureBody("idem-cap", "silver birch bark"));
+  const replayedCapture = await handle.capture(captureBody("idem-cap", "silver birch bark"));
+  expect(replayedCapture.receipt.replayed).toBe(true);
+  expect(replayedCapture.receipt.receiptId).toBe(captured.receipt.receiptId);
+  expect(replayedCapture.candidateIds).toEqual(captured.candidateIds);
+
+  // The promoted record replays under its key without appending a second record.
+  const second = await handle.capture(captureBody("idem-cap-2", "alpine fir"));
+  const review = {
+    idempotencyKey: "idem-rev",
+    candidateId: captured.candidateIds[0],
+    decision: { action: "promote" },
+  };
+  const settled = await handle.review(review);
+  expect(settled.receipt.replayed).toBe(false);
+  expect(settled.recordIds.length).toBe(1);
+  const replayed = await handle.review(review);
+  expect(replayed.receipt.replayed).toBe(true);
+  expect(replayed.receipt.receiptId).toBe(settled.receipt.receiptId);
+  expect(replayed.recordIds).toEqual(settled.recordIds);
+
+  const recalled = await handle.recall({
+    subject: "subject_one",
+    selection: { mode: "subject_all" },
+    maxItems: 10,
+  });
+  expect(recalled.records.map((record) => record.recordId)).toEqual(settled.recordIds);
+  expect(recalled.records.length).toBe(1);
+
+  let conflict: unknown;
+  try {
+    await handle.review({
+      idempotencyKey: "idem-rev",
+      candidateId: second.candidateIds[0],
+      decision: { action: "promote" },
+    });
+  } catch (error) {
+    conflict = error;
+  }
+  expect(refusalOf(conflict).code).toBe("IDEMPOTENCY_CONFLICT");
+
+  // knowledgePut: the same key and payload replays one entry; another payload conflicts.
+  const first = await handle.knowledgePut({
+    idempotencyKey: "idem-kp",
+    entry: knowledgeEntry("ke_idem", "first payload"),
+  });
+  const putReplay = await handle.knowledgePut({
+    idempotencyKey: "idem-kp",
+    entry: knowledgeEntry("ke_idem", "first payload"),
+  });
+  expect(putReplay.receipt.replayed).toBe(true);
+  expect(putReplay.receipt.receiptId).toBe(first.receipt.receiptId);
+  let putConflict: unknown;
+  try {
+    await handle.knowledgePut({
+      idempotencyKey: "idem-kp",
+      entry: knowledgeEntry("ke_idem", "different payload"),
+    });
+  } catch (error) {
+    putConflict = error;
+  }
+  const refusal = refusalOf(putConflict);
+  expect(refusal.code).toBe("IDEMPOTENCY_CONFLICT");
+  expect(refusal.details).toEqual({
+    reason: "REQUEST_DIGEST_MISMATCH",
+    retry_class: "terminal",
+  });
+  const stored = await handle.knowledgeGet("ke_idem");
+  expect(stored.canonicalName).toBe("first payload");
+  expect(stored.revision).toBe(1);
+
+  handle.close();
+  await client.close();
+});
+
+test("an authority root or tenant outside the store root is refused and the journal root is never created", async () => {
+  // A tenant token cannot escape <authorityRoot>/tenants: it is refused before any path is touched.
+  const untouched = freshRoot();
+  let escaped: unknown;
+  try {
+    await MindcoreClient.open({
+      authorityRoot: untouched,
+      tenant: "../escape",
+      principalId: "caller_one",
+    });
+  } catch (error) {
+    escaped = error;
+  }
+  const tenantRefusal = refusalOf(escaped);
+  expect(tenantRefusal.code).toBe("INVALID_INPUT");
+  expect(tenantRefusal.details).toEqual({
+    reason: "TENANT_INVALID",
+    retry_class: "terminal",
+  });
+
+  // A regular file is not a store root: the storage boundary refuses it without opening anything.
+  let fileRoot: unknown;
+  try {
+    await MindcoreClient.open({
+      authorityRoot: "nsh.json",
+      tenant: TENANT,
+      principalId: "caller_one",
+    });
+  } catch (error) {
+    fileRoot = error;
+  }
+  const rootRefusal = refusalOf(fileRoot);
+  expect(rootRefusal.code).toBe("INTERNAL_ERROR");
+  expect(rootRefusal.message).toContain("could not be opened");
+
+  // The module never creates the host-owned journal root: a path under the regular file cannot
+  // exist, yet a client configured with it opens and serves a Mind.
+  const client = await MindcoreClient.open({
+    authorityRoot: freshRoot(),
+    tenant: TENANT,
+    principalId: "caller_one",
+    journalDir: "nsh.json/journal",
+  });
+  await client.createMind({ mindId: "mind_journal_absent", displayName: "Journal Absent" });
+  const handle = await client.openMind("mind_journal_absent");
+  expect(handle.mindId).toBe("mind_journal_absent");
+  handle.close();
+  await client.close();
+});
+
 // ---------------------------------------------------------------------------------------------
 // The accepted viewer baseline through the generated declarations: P1–P5, N1–N8, B1–B9 and the
 // consumer column of integration contract §8. Every answer is scripted from the annotation; no
