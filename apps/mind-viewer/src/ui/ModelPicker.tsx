@@ -1,8 +1,8 @@
 // Searchable Provider/model combobox on `nsh/base`'s Combobox (`filterable={false}`):
 // the app filters, counts, chip-filters and groups SelectorModels itself, and renders
 // provider chips above the scrolling list inside the popup.
-import { computed, host, mount, signal, Text, View, windowSize } from "nsh";
-import { Combobox, Dialog } from "nsh/base";
+import { computed, signal, Text, View, windowSize } from "nsh";
+import { Combobox } from "nsh/base";
 import type { SelectEntry, SelectItem } from "nsh/base";
 import {
   filterModelsByProvider,
@@ -298,47 +298,3 @@ export function ModelPicker(props: ModelPickerProps) {
 }
 
 export default ModelPicker;
-
-// Test entry hook: `nsh/test`'s `open()` mounts a standalone entry module and Task 3's
-// owned scope permits no extra fixture file. Mounts only when `host.params` carries the
-// test flag; ordinary imports and `App.tsx` (params `{}`) never mount it.
-function ModelPickerTestEntry() {
-  const models = (host.params.models ?? []) as unknown as SelectorModel[];
-  const selected = signal<string | null>(
-    typeof host.params.initialKey === "string" ? host.params.initialKey : null,
-  );
-  const dialogOpen = signal(true);
-  const activeLabel = computed(() => models.find((m) => m.key === selected())?.label ?? "");
-  return (
-    <View style={{ flex: 1, justifyContent: "center", padding: 12, backgroundColor: tokens.paper }}>
-      <Text testID="fixture-active-label" style={{ fontFamily: tokens.sans, fontSize: 12, color: tokens.inkLabel }}>
-        {activeLabel()}
-      </Text>
-      <If when={dialogOpen()}>
-        <Dialog
-          testID="fixture-dialog"
-          open={true}
-          animation="none"
-          onCancel={() => dialogOpen.set(false)}
-          accessibilityLabel="测试弹窗"
-          style={{ width: "100%", maxWidth: 480, padding: 16, backgroundColor: tokens.paper }}
-        >
-          <View style={{ width: "100%", gap: 12 }}>
-            <ModelPicker
-              testID="mp"
-              models={models}
-              value={selected()}
-              onChange={(key) => selected.set(key)}
-              narrow={typeof host.params.narrow === "boolean" ? host.params.narrow : undefined}
-              stacked={typeof host.params.stacked === "boolean" ? host.params.stacked : undefined}
-            />
-          </View>
-        </Dialog>
-      </If>
-    </View>
-  );
-}
-
-if (host.params.modelPickerFixture === true) {
-  mount(ModelPickerTestEntry);
-}

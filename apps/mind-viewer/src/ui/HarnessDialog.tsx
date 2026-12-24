@@ -1,13 +1,11 @@
 // The one reusable 分析工具与模型 settings dialog: mounted once by MindWindow and
 // opened by the Rail trigger, ImportSheet/Consent 更改分析工具, or onboarding 设置.
 // Selection delegates to the shared onChoose so the dialog, Rail and consent sentence sync live.
-import { computed, host, mount, Scroll, signal, Text, View, windowSize } from "nsh";
+import { Scroll, Text, View, windowSize } from "nsh";
 import { Dialog } from "nsh/base";
-import type { ConsentChoice } from "../state/consent";
-import { HARNESS_AUTH_MISSING, harnessViewOf, type HarnessView } from "../state/harness";
+import { HARNESS_AUTH_MISSING, type HarnessView } from "../state/harness";
 import { ChoicePicker } from "./ChoicePicker";
 import { ModelPicker } from "./ModelPicker";
-import { RailHarness } from "./HarnessStatus";
 import { focusRing, hoverWash, tokens, useStackedLayout } from "./Window";
 
 const titleStyle = {
@@ -236,68 +234,3 @@ export function HarnessDialog(props: HarnessDialogProps) {
 }
 
 export default HarnessDialog;
-
-// Test entry hook (same pattern as ModelPicker): mounts the real HarnessDialog above a
-// sheet Dialog and the real RailHarness trigger, all sharing one selection signal.
-function HarnessDialogFixture() {
-  const choices = (host.params.choices ?? []) as unknown as ConsentChoice[];
-  const failure = typeof host.params.failure === "string" ? host.params.failure : null;
-  const initialKey = typeof host.params.initialKey === "string" ? host.params.initialKey : null;
-  const selectedKey = signal<string | null>(initialKey);
-  const dialogOpen = signal(false);
-  const sheetOpen = signal(true);
-  const view = computed(() =>
-    harnessViewOf(false, { choices, failure }, selectedKey()),
-  );
-  const activeLabel = computed(() =>
-    [view().activeHarness, view().activeModel].filter(Boolean).join(" · ") || "none",
-  );
-  return (
-    <View style={{ flex: 1, padding: 12, backgroundColor: tokens.paper }}>
-      <Text testID="fixture-active-target" style={labelStyle}>{activeLabel()}</Text>
-      <View style={{ width: 200 }}>
-        <RailHarness
-          view={view()}
-          open={dialogOpen()}
-          onOpenChange={(open) => dialogOpen.set(open)}
-        />
-      </View>
-      <If when={sheetOpen()}>
-        <Dialog
-          testID="fixture-import-sheet"
-          open={true}
-          animation="none"
-          onCancel={() => sheetOpen.set(false)}
-          accessibilityLabel="测试 ImportSheet"
-          backdropStyle={{ backgroundColor: tokens.inkOverlay }}
-          style={{ width: "100%", maxWidth: 560, padding: 20, borderRadius: 12, backgroundColor: tokens.paper }}
-        >
-          <View style={{ gap: 12 }}>
-            <Text testID="fixture-sheet-marker" style={activeStyle}>ImportSheet</Text>
-            <View
-              testID="fixture-sheet-open-harness"
-              role="button"
-              onPress={() => dialogOpen.set(true)}
-              hoverStyle={hoverWash}
-              focusVisibleStyle={focusRing}
-              style={smallButton}
-            >
-              <Text style={smallButtonLabel}>更改分析工具</Text>
-            </View>
-          </View>
-        </Dialog>
-      </If>
-      <HarnessDialog
-        view={view()}
-        open={dialogOpen()}
-        onOpenChange={(open) => dialogOpen.set(open)}
-        onChoose={(key) => selectedKey.set(key)}
-        onRefresh={() => {}}
-      />
-    </View>
-  );
-}
-
-if (host.params.harnessDialogFixture === true) {
-  mount(HarnessDialogFixture);
-}

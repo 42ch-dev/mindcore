@@ -521,7 +521,7 @@ function launchModelPicker(
   models: SelectorModel[],
   options: { initialKey?: string | null; width?: number; height?: number; narrow?: boolean } = {},
 ) {
-  return open("../ui/ModelPicker.tsx", {
+  return open("./model-picker.fixture.tsx", {
     platform: "macos",
     width: options.width ?? 860,
     height: options.height ?? 760,
@@ -785,7 +785,7 @@ function manyDialogChoices(): ConsentChoice[] {
 }
 
 function launchHarnessDialogFixture(choices: ConsentChoice[], initialKey: string | null, width: number, height: number) {
-  return open("../ui/HarnessDialog.tsx", {
+  return open("./harness-dialog.fixture.tsx", {
     platform: "macos",
     width,
     height,
