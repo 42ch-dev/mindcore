@@ -1,0 +1,333 @@
+//! The feature-gated `deliberate` export: Rust provider injection through `set_providers` and
+//! the settled, needs_review and lens-refused branches, all over one temporary authority root.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use mindcore_nshm::{
+    CreateMindOptions, DeliberateEvidenceInput, DeliberateInput, DeliberateOutcomeKind, MindHandle,
+    MindcoreClient, OpenClientOptions,
+};
+use mindcore_runtime::{
+    CognitiveTaskKind, DomainLens, LensOutput, PolicyDecision, PolicyHook, ProposalDraft, Reasoner,
+    Recommendation, SettlementDraft, SpiError, StructuredReasonRequest,
+};
+use nsh_core::JsonValue;
+use nsh_core::element::{Instance, JsError};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+const TENANT: &str = "tenant_one";
+const OWNER: &str = "caller_one";
+const MIND: &str = "mn_q09";
+
+/// One open client and the Mind id its fixture created.
+struct Host {
+    _dir: TempDir,
+    client: Instance<MindcoreClient>,
+}
+
+impl Host {
+    /// Awaits the client's worker exit before the temporary root drops, so the process claim is
+    /// released while the fixture is still alive.
+    async fn shutdown(self) {
+        MindcoreClient::close(self.client.clone())
+            .await
+            .expect("fixture close releases its process claim");
+    }
+}
+
+async fn host() -> (Host, String) {
+    let dir = TempDir::new().expect("a temporary root");
+    let root = dir.path().join("authority");
+    let client = Instance::new(
+        MindcoreClient::open(OpenClientOptions {
+            authority_root: root.display().to_string(),
+            tenant: TENANT.to_owned(),
+            principal_id: OWNER.to_owned(),
+            journal_dir: None,
+            adoption_route: None,
+        })
+        .await
+        .expect("the client opens"),
+    );
+    let carrier = MindcoreClient::create_mind(
+        client.clone(),
+        Some(CreateMindOptions {
+            mind_id: Some(MIND.to_owned()),
+            display_name: None,
+        }),
+    )
+    .await
+    .expect("the Mind is created")
+    .carrier_entry_id;
+    (Host { _dir: dir, client }, carrier)
+}
+
+async fn open_handle(client: &Instance<MindcoreClient>) -> Instance<MindHandle> {
+    Instance::new(
+        MindcoreClient::open_mind(client.clone(), MIND.to_owned())
+            .await
+            .expect("the handle opens"),
+    )
+}
+
+fn deliberate_input(carrier: &str) -> DeliberateInput {
+    DeliberateInput {
+        target: json!({
+            "carrier": { "kind": "knowledge_entry", "namespace": "mindcore", "id": carrier },
+            "target_id": "prop_gate_closed",
+            "kind": "proposition",
+        }),
+        evidence: vec![DeliberateEvidenceInput {
+            id: "ev_test".to_owned(),
+            text: "the gate test passed on this commit".to_owned(),
+        }],
+        timeout_ms: 5_000,
+    }
+}
+
+fn promote_verdict() -> Value {
+    json!({
+        "recommendation": { "kind": "promote", "target_kind": "belief" },
+        "rationale": "the supplied evidence supports this belief",
+        "evidence_ids": ["ev_test"],
+        "record_ids": [],
+        "record": {
+            "kind": "belief",
+            "order": 1,
+            "q": {
+                "value": 0.8,
+                "assertion": "belief_attribution",
+                "method": "two_witness_reports",
+                "calibration": "uncalibrated"
+            },
+            "assessor_role": "holder_self_report",
+            "basis": {
+                "kind": "prior",
+                "description": "the supplied evidence supports this belief"
+            }
+        }
+    })
+}
+
+struct FixedReasoner {
+    verdict: Value,
+}
+
+impl Reasoner for FixedReasoner {
+    fn reason_structured<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        request: StructuredReasonRequest<'life1>,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, SpiError>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            assert_eq!(request.task_kind, CognitiveTaskKind::Deliberate);
+            Ok(self.verdict.clone())
+        })
+    }
+}
+
+struct AutoPolicy;
+
+impl PolicyHook for AutoPolicy {
+    fn evaluate_settlement<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        _draft: SettlementDraft<'life1>,
+    ) -> Pin<Box<dyn Future<Output = Result<PolicyDecision, SpiError>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move { Ok(PolicyDecision::AutoSettle) })
+    }
+}
+
+struct HoldingPolicy;
+
+impl PolicyHook for HoldingPolicy {
+    fn evaluate_settlement<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        _draft: SettlementDraft<'life1>,
+    ) -> Pin<Box<dyn Future<Output = Result<PolicyDecision, SpiError>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            Ok(PolicyDecision::RequireHumanReview {
+                reason: "a human must read this one".to_owned(),
+            })
+        })
+    }
+}
+
+struct RefusingLens {
+    consulted: Arc<AtomicBool>,
+}
+
+impl DomainLens for RefusingLens {
+    fn describe(&self, _task_kind: CognitiveTaskKind) -> LensOutput<'_> {
+        LensOutput {
+            persona_and_stance: "an engineering evaluator",
+            salience_criteria: "test and CI evidence",
+            evidence_bar: "reproducible on the head commit",
+            redlines: &["never promote an unverified observation to a belief"],
+        }
+    }
+
+    fn validate_proposal(
+        &self,
+        draft: &ProposalDraft<'_>,
+        _admitted: &[&str],
+    ) -> Result<(), String> {
+        self.consulted.store(true, Ordering::SeqCst);
+        let ProposalDraft::Cognition { recommendation, .. } = draft else {
+            panic!("a deliberate proposal is a cognition draft");
+        };
+        let Recommendation::Promote { target_kind } = recommendation else {
+            panic!("expected a promotion");
+        };
+        assert_eq!(*target_kind, "belief");
+        Err("the lens refuses this promotion".to_owned())
+    }
+}
+
+/// The code, message and details of one structured refusal.
+fn refusal(error: JsError) -> (String, String, JsonValue) {
+    let JsError::Fields(fields) = error else {
+        panic!("expected a structured refusal, got {error:?}");
+    };
+    let mut code = None;
+    let mut details = JsonValue::Null;
+    for (name, value) in &fields.fields {
+        match *name {
+            "code" => code = value.as_str().map(str::to_owned),
+            "details" => details = value.clone(),
+            _ => {}
+        }
+    }
+    (code.expect("a refusal code"), fields.message, details)
+}
+
+#[tokio::test]
+async fn providers_settle_a_deliberation_and_commit_the_record() {
+    let (host, carrier) = host().await;
+    host.client.with_mut(|client| {
+        client.set_providers(
+            Some(Arc::new(FixedReasoner {
+                verdict: promote_verdict(),
+            })),
+            Some(Arc::new(AutoPolicy)),
+            None,
+        )
+    });
+    let handle = open_handle(&host.client).await;
+
+    let outcome = MindHandle::deliberate(handle.clone(), deliberate_input(&carrier))
+        .await
+        .expect("the verdict settles");
+
+    assert_eq!(outcome.outcome, DeliberateOutcomeKind::Settled);
+    assert!(
+        outcome.record.is_some(),
+        "a settled verdict carries its record"
+    );
+    assert!(outcome.draft.is_none());
+    assert!(
+        outcome
+            .mind_state_version
+            .is_some_and(|version| version >= 1)
+    );
+    assert_eq!(
+        outcome.judgment["judgment_kind"],
+        json!("mindcore:deliberate")
+    );
+    assert_eq!(
+        outcome.judgment["verdict"]["outcome"],
+        json!("mindcore:settled")
+    );
+
+    let cognition = MindHandle::cognition_read(handle.clone())
+        .await
+        .expect("the cognition read succeeds")
+        .expect("a settled record exists");
+    assert_eq!(
+        cognition.records.len(),
+        1,
+        "the one settled cognition record"
+    );
+    host.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_holding_policy_returns_needs_review_without_writing() {
+    let (host, carrier) = host().await;
+    host.client.with_mut(|client| {
+        client.set_providers(
+            Some(Arc::new(FixedReasoner {
+                verdict: promote_verdict(),
+            })),
+            Some(Arc::new(HoldingPolicy)),
+            None,
+        )
+    });
+    let handle = open_handle(&host.client).await;
+
+    let outcome = MindHandle::deliberate(handle.clone(), deliberate_input(&carrier))
+        .await
+        .expect("the verdict is held for review");
+
+    assert_eq!(outcome.outcome, DeliberateOutcomeKind::NeedsReview);
+    assert!(outcome.draft.is_some(), "a held verdict carries its draft");
+    assert!(outcome.record.is_none());
+    assert_eq!(outcome.mind_state_version, None);
+    assert_eq!(
+        outcome.judgment["verdict"]["outcome"],
+        json!("mindcore:needs_review")
+    );
+    let cognition = MindHandle::cognition_read(handle.clone())
+        .await
+        .expect("the cognition read succeeds");
+    assert!(cognition.is_none(), "needs_review writes nothing");
+    host.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_injected_lens_is_consulted_and_its_rejection_surfaces() {
+    let (host, carrier) = host().await;
+    let consulted = Arc::new(AtomicBool::new(false));
+    host.client.with_mut(|client| {
+        client.set_providers(
+            Some(Arc::new(FixedReasoner {
+                verdict: promote_verdict(),
+            })),
+            Some(Arc::new(AutoPolicy)),
+            Some(Arc::new(RefusingLens {
+                consulted: Arc::clone(&consulted),
+            })),
+        )
+    });
+    let handle = open_handle(&host.client).await;
+
+    let error = MindHandle::deliberate(handle.clone(), deliberate_input(&carrier))
+        .await
+        .expect_err("the lens refuses the promotion");
+    assert!(consulted.load(Ordering::SeqCst), "the lens was consulted");
+    let (code, _, details) = refusal(error);
+    assert_eq!(code, "INVALID_INPUT");
+    assert_eq!(details["kind"], json!("policy_rejected"));
+    let cognition = MindHandle::cognition_read(handle.clone())
+        .await
+        .expect("the cognition read succeeds");
+    assert!(cognition.is_none(), "a lens refusal writes nothing");
+    host.shutdown().await;
+}

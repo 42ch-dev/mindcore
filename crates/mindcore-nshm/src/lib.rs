@@ -7,6 +7,8 @@
 
 use nsh_core::element::{Registry, native_module};
 
+#[cfg(feature = "deliberation")]
+mod deliberate;
 mod error;
 mod production;
 mod reads;
@@ -14,6 +16,10 @@ mod services;
 mod types;
 mod write;
 
+#[cfg(feature = "deliberation")]
+pub use deliberate::{
+    DeliberateEvidenceInput, DeliberateInput, DeliberateOutcomeKind, DeliberateOutcomeView,
+};
 pub use error::{MindcoreRefusal, RefusalProbe, SpokeRejectCode};
 pub use production::{
     AdmittedDocument, DocumentImportRequest, DocumentImportResult, DocumentProgress,

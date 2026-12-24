@@ -376,6 +376,59 @@ fn the_production_surface_is_declared() {
     }
 }
 
+#[cfg(feature = "deliberation")]
+#[test]
+fn the_deliberation_surface_is_declared() {
+    let set = declarations();
+    assert_eq!(set.undocumented, Vec::<String>::new());
+    let dts = &set.declarations;
+    for expected in [
+        "export interface DeliberateEvidenceInput",
+        "export interface DeliberateInput",
+        "export interface DeliberateOutcomeView",
+        "export type DeliberateOutcomeKind = \"settled\" | \"needs_review\" | \"no_change\";",
+        "deliberate(input: DeliberateInput): Promise<DeliberateOutcomeView>;",
+        "target: unknown;",
+        "evidence: (DeliberateEvidenceInput)[];",
+        "timeoutMs: number;",
+        "id: string;",
+        "text: string;",
+        "outcome: DeliberateOutcomeKind;",
+        "verdict: unknown;",
+        "record?: unknown | null;",
+        "draft?: unknown | null;",
+        "mindStateVersion?: number | null;",
+        "judgment: unknown;",
+    ] {
+        assert!(dts.contains(expected), "missing `{expected}` in:\n{dts}");
+    }
+    // `setProviders` is a Rust-only seam and never crosses into the TS surface.
+    assert!(
+        !dts.contains("setProviders"),
+        "the Rust-only provider seam must stay out of declarations:\n{dts}"
+    );
+}
+
+#[cfg(not(feature = "deliberation"))]
+#[test]
+fn the_default_surface_omits_deliberation() {
+    let set = declarations();
+    assert_eq!(set.undocumented, Vec::<String>::new());
+    let dts = &set.declarations;
+    for absent in [
+        "deliberate",
+        "DeliberateInput",
+        "DeliberateOutcomeView",
+        "DeliberateOutcomeKind",
+        "setProviders",
+    ] {
+        assert!(
+            !dts.contains(absent),
+            "default declarations must omit `{absent}`:\n{dts}"
+        );
+    }
+}
+
 #[test]
 fn every_rejection_code_is_a_wire_string() {
     let dts = declarations().declarations;
