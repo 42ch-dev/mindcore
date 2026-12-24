@@ -319,6 +319,7 @@ export function windowFlow(
   // The persisted 'uncertain' state alone says nothing about the transport.
   const interruptions = new Map<string, Pick<RunBarInput, "cause" | "delivery">>();
   const dismissed = new Map<string, string>();
+  const launchFailures = new Map<string, string>();
   const starting = new Set<string>();
   const awaitingRead = new Set<string>();
   let selected: Defined | null = null;
@@ -326,6 +327,7 @@ export function windowFlow(
   let visit = 0;
   // Browsing another local preview invalidates pickers, not the outcome of an approved launch.
   let intent = 0;
+  let approvalToken = 0;
   const previousBatch = signal<string | null>(null);
   let reading = 0;
 
@@ -342,6 +344,7 @@ export function windowFlow(
 
   function close() {
     visit++;
+    approvalToken++;
     importing.set(false);
     notice.set(null);
   }
@@ -464,6 +467,9 @@ export function windowFlow(
   }
 
   function present(result: Notice) {
+    if (!result.approval && (result.sentence === FAILED || result.sentence === RESUME_FAILED) && selected) {
+      launchFailures.set(selected.id, result.sentence);
+    }
     if (!importing()) {
       notice.set(result);
       return;
@@ -475,12 +481,20 @@ export function windowFlow(
   }
 
   function closePreview(duplicate: boolean) {
+    const closingSheet = importing();
+    const dismissedNotice = closingSheet ? null : notice();
     if (notice() || previousBatch()) intent++;
     if (duplicate && importing() && !blocked() && !previousBatch()) {
       page.update((value) => value && { ...value, bar: alreadyAnalyzedBar() });
     }
     close();
     previousBatch.set(null);
+    if (closingSheet) {
+      const failure = selected && launchFailures.get(selected.id);
+      if (failure && !notice()) notice.set({ sentence: failure });
+    } else if (dismissedNotice && !dismissedNotice.approval && selected) {
+      launchFailures.delete(selected.id);
+    }
   }
 
   function openImport() {
@@ -560,9 +574,10 @@ export function windowFlow(
       digest = batchDigest(plan.documents, plan.sourceNote);
     }
     const turn = ++intent;
+    const approvalTurn = ++approvalToken;
     present({ sentence: "正在确认分析去向…" });
     const discovered = await host.discover();
-    if (turn !== intent) return;
+    if (turn !== intent || approvalTurn !== approvalToken) return;
     const normalized = normalizeDiscovery(discovered, host);
     if (normalized.offer?.failure) {
       present({ sentence: failureSentence(normalized.offer.failure) });
@@ -661,6 +676,7 @@ export function windowFlow(
   async function launch(approved: Confirmation) {
     const { mind, runId } = approved;
     if (active().has(mind.id)) return;
+    launchFailures.delete(mind.id);
     previousBatch.set(null);
     close();
     const turn = ++intent;
@@ -694,11 +710,11 @@ export function windowFlow(
       const timedOut = outcome?.kind === "interrupted" && outcome.timedOut;
       interruptions.set(runId, {
         cause: timedOut ? "timeout" : "request",
-        delivery: beforeFirstStep ? interruptions.get(runId)?.delivery
-          : outcome?.kind === "interrupted" && outcome.written ? "sent"
+        delivery: outcome?.kind === "interrupted"
+          ? (outcome.written || outcome.delivery === "sent" ? "sent" : undefined)
           : outcome?.kind === "unknown_destination" || outcome?.kind === "needs_consent" || outcome?.kind === "refused"
             ? "blocked"
-          : undefined,
+            : undefined,
       });
     }
     const remaining = new Set(active());
@@ -731,7 +747,7 @@ export function windowFlow(
     } else if (outcome?.kind === "declined") present({ sentence: CHANGED });
     else if (!outcome || outcome.kind === "no_profile") {
       if (!blocked() && !admitted) present({ sentence: FAILED });
-      else if (startFailed) present({ sentence: RESUME_FAILED });
+      else if (startFailed && page()?.bar?.kind === "interrupted") present({ sentence: RESUME_FAILED });
     } else if (outcome.kind === "already_analyzed") {
       page.update((value) => value && { ...value, bar: alreadyAnalyzedBar() });
     }
