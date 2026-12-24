@@ -2,7 +2,7 @@
 
 ## Scope
 
-Mind Viewer is the Native Shell application at `apps/mind-viewer`. It creates one Mind for one cognitive entity, previews a local folder or ZIP, obtains explicit destination consent, runs incremental analysis through the public `mindcore` module, and reads memories, knowledge and current judgments. It does not open SQLite or a second MindCore facade, configure accounts, or provide editing, sharing, a dashboard or a model switcher.
+Mind Viewer is the Native Shell application at `apps/mind-viewer`. It creates one Mind for one cognitive entity, previews a local folder or ZIP, obtains explicit destination consent, runs incremental analysis through the public `mindcore` module and the generated `agents-hub` module, and reads memories, knowledge and current judgments. It does not open SQLite or a second MindCore facade, configure accounts, or provide editing, sharing or a dashboard. A restrained harness/model selector appears only inside the import consent drawer and only when more than one ready target or model is offered.
 
 ## Current state
 
@@ -22,9 +22,19 @@ Folder and ZIP previews report the same documents and excluded items for equival
 
 ### Consent and host reasoning
 
-Parsing and preview are local. Before start or continuation, the consent sentence names the material, definition, optional note, relevant current judgments and evidence, and the resolved host, provider and model. Approval binds that destination and batch. Closing the current preview sends nothing.
+Parsing and preview are local. Before start or continuation, the consent sentence names the material, definition, optional note, relevant current judgments and evidence, and the resolved target. Approval binds that target, the batch and the Mind definition. Closing the current preview sends nothing.
 
-The host runs the real `omp` under an application-owned configuration overlay. It clears context, verifies the pinned destination and enabled model list, requires no tools or prior messages, then sends one JSON document as the prompt. Literal `@` is escaped inside JSON strings and a leading `/` cannot become a command. A missing or changed destination refuses the request before sending. No header, credential or raw state is logged.
+Harness discovery and execution belong to the generated `agents-hub` module declared in `apps/mind-viewer/nsh.json`. The application owns no harness process, RPC framing, configuration overlay or prompt prelude; `src/reasoning/hub.ts` adapts discovery, capability rows, model catalogs, sessions, streamed turns, refusal parsing and reclaim validation. Discovery reports ready candidates and untrusted, not-installed or probe-failed entries; the application maps each ready binding to an app candidate and never guesses a missing runtime, model or endpoint.
+
+Execution has two tiers. Tier 1 (`pure_reasoning`) is preferred whenever a ready candidate advertises the zero-tool seal and destination attestation. Its consent sentence names the exact host, provider, model and API read from the catalog. The turn carries that exact destination as consent, the system prompt as `instructions` and the role payload as the prompt under the eight-step prelude seal. A single-model catalog auto-selects; an ambiguous catalog requires an explicit exact model and otherwise refuses rather than guessing.
+
+Tier 2 (`structured_shot`) is the fallback and an explicit user choice for harnesses whose structured-shot output schema support is proven. Every Tier 2 session runs with permission mode `denyAll`, a strict closed output schema (no `oneOf`, `const` or open objects; every declared property required), a prompt that embeds the fixed system prompt because the kernel refuses `instructions` for this profile, closed-set `schemaSatisfied` validation and MindCore settlement from pinned source bytes. Its consent sentence discloses the harness, the chosen model or the harness's default model, zero-tool mode and that the upstream endpoint is managed by the harness's own configuration. It never fabricates a `host` or `baseUrl` and never claims the Tier 1 eight-step seal.
+
+The selector stays hidden with one ready target or model. Otherwise it defaults to the highest-trust ready tier, preserves the current selection while it is still offered, and re-renders the consent sentence on every switch; the choice is per import and is not persisted. A target or model that is no longer offered fails closed.
+
+Refusals are sanitized before display: `HOST_AUTH_UNAVAILABLE` (harness host authentication is unavailable), `UNTRUSTED_FILE` (a discovered harness file failed the trust check), `DESTINATION_CHANGED` (the resolved destination differs from the consented one) and `UPSTREAM_CHANGED` (the upstream endpoint differs) send nothing and return the run to refusal or renewed consent. Unknown details collapse to a generic refusal, and host paths or credentials never reach the UI. Delivery is tracked honestly: `blocked` means no prompt byte was observed accepted, and an interruption or timeout is not described as sent until a frame or turn resolution proves delivery. Every session close validates the reclaim proof and refuses surviving descendants.
+
+The application reads, stores, injects and logs no API key, credential or raw harness state. Native Rust harness drivers spawn the harness child directly and inherit the host process environment unfiltered by the `nsh.json` JavaScript `process.env` whitelist, so a harness may read its own ambient credentials from that inherited environment. `nsh.json` declares only the picker capability and grants no process, environment or write permission.
 
 ### Analysis and reading
 
@@ -38,8 +48,9 @@ The application has one readable column and one scroll surface. At the narrow br
 
 ## Invariants
 
-- The only MindCore dependency is the generated `mindcore` Native Shell specifier; no runtime, SQLite, SPOKE or second native module is imported by the application.
-- Consent precedes every disclosure, including continuation. An unresolved destination sends nothing.
+- The only MindCore dependency is the generated `mindcore` Native Shell specifier, and harness access uses only the generated `agents-hub` specifier; no runtime, SQLite, SPOKE or hand-written harness process/RPC code is imported by the application.
+- Consent precedes every disclosure, including continuation. An unresolved, untrusted, unauthenticated or changed destination sends nothing.
+- Tier 1 consent names an exact host, provider, model and API under the eight-step seal; Tier 2 consent names the harness, chosen or default model and zero-tool mode, and never claims a host, `baseUrl` or eight-step seal.
 - A result is visible only after MindCore settles it. An uncertain or failed document is not counted or shown.
 - Evidence comes from the pinned source bytes of the same Mind; a mention or another Mind's private record is not access.
 - Settled work is never duplicated on replay, resume or unchanged re-import.
@@ -51,15 +62,18 @@ The application has one readable column and one scroll surface. At the narrow br
 
 - Application: `apps/mind-viewer/`
 - Folder capability: `apps/mind-viewer/ext/folder-source/`
-- Generated module contract: `crates/mindcore-nshm/`
+- Harness boundary: `apps/mind-viewer/src/reasoning/hub.ts` (`"agents-hub"` module), `apps/mind-viewer/src/analysis/tiers.ts`, `apps/mind-viewer/src/analysis/consent.ts`
+- Application manifest: `apps/mind-viewer/nsh.json`
+- Generated MindCore module contract: `crates/mindcore-nshm/`
 - Production and evidence semantics: `crates/mindcore-runtime/`
 - Independent consumer: `fixtures/native-shell-consumer/`
 - Isolated provider fixture: `fixtures/viewer-loopback-provider/`
 - Intake fixture: `fixtures/viewer-intake/`
 - Import and boundary checks: `tooling/ci/viewer-imports.mjs`, `tooling/ci/viewer-oracle.test.mjs`
+- Decision record: `.agents/adr/implemented/feature/2026-12-24-mind-viewer-agents-hub.md`
 - Design tokens: `apps/mind-viewer/DESIGN.md`
 - Public usage: `docs/`
 
 ## Change obligations
 
-Update this page in the same change as any user-visible state, sentence, consent scope, input rule, responsive breakpoint, keyboard path or application boundary. Keep the generated declarations, folder capability and independent consumer aligned. Native Shell dependency versions belong in machine manifests, not this page.
+Update this page in the same change as any user-visible state, sentence, consent scope, input rule, responsive breakpoint, keyboard path or application boundary, including harness tiers, selector visibility, refusal states, delivery wording or environment inheritance. Keep the generated declarations, folder capability, harness manifest and independent consumer aligned. Native Shell dependency versions belong in machine manifests, not this page.
