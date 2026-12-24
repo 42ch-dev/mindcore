@@ -3,8 +3,8 @@
 ## Scope
 
 This page covers the shared in-process scoped Knowledge entry, its `Mind` facade,
-the native binding and Node typings, and the parity harness that compares the
-in-process, SPOKE and binding forms.
+the SPOKE surface, the `mindcore-nshm` Native Shell module, and the parity coverage
+that compares the facade, SPOKE and nshm forms.
 
 It leaves out new retrieval semantics, a Mindcore SDK generator, baseline serving,
 release policy and cross-runtime federation of v1 ids.
@@ -16,9 +16,10 @@ release policy and cross-runtime federation of v1 ids.
 `ScopedKnowledge` wraps `MindKnowledgePort` and owns the standard view/list/span
 reads plus the retained container, history, delete and write-receipt operations.
 The SPOKE tool handlers and `Mind` facade delegate to this implementation; the
-binding does not construct a second admission path.
+nshm module delegates to `Mind` facade methods and constructs no second admission
+path.
 
-`Mind` exposes eight facade methods:
+`Mind` exposes eight scoped facade methods:
 
 - `knowledge_view`, `knowledge_view_list`, `knowledge_hydrate`
 - `knowledge_container_view`, `knowledge_history_get`,
@@ -29,43 +30,57 @@ Each method resolves the opened Mind's own scope. `knowledge_container_view_wire
 is a wire-facing adapter over `ScopedKnowledge::container_wire`; it preserves
 path-first validation and one layer-selection pass without adding a semantic face.
 `assemble_frame` uses the authenticated `FrameComposition` the handle opened,
-including its trusted clock. The existing direct-store `knowledge_get`,
+including its trusted clock. The direct-store `knowledge_get`,
 `knowledge_put`, `knowledge_put_carrier` and `knowledge_list` methods remain
-unchanged and outside the parity surface.
+unchanged and outside the P1–P20 parity surface.
 
-### Native binding and Node typings
+### Form surfaces
 
-The binding exports the eight corresponding napi functions. Each decodes its
-request, calls the `Mind` facade and settles through the existing result object:
-`{ ok: true, value }` or `{ ok: false, code, message, details? }`. A refusal carries
-no `value` member before JavaScript projection.
+The three current delivery forms over one kernel are:
 
-`MindcoreClient.openAuthenticated` is the host-trusted composition path. It opens
-the selected tenant's authority and repositories, performs the served activation
-duty, creates a trusted principal from the host-supplied caller and tenant, and
-opens each Mind through `Mind::open_authenticated` with its own
-`ScopedKnowledge`. The unauthenticated `open` path keeps its existing behavior.
-
-`bindings/node/index.d.ts` declares the eight methods and mirrored wire types.
-Every standard `entry_id` is one opaque `string`; neither the binding nor the
-typings parse it. `@42ch/spoke-schemas` (version owned by `bindings/node/package.json`) and
-TypeScript are devDependencies of `bindings/node` only and are used only for conformance.
+- **Facade:** the in-process Rust `Mind` handle, which exposes the eight scoped
+  methods above alongside the direct-store and keyed write methods.
+- **SPOKE:** the composed responder (`mindcore-runtime` serving surface, served by
+  `mindcore-daemon` or an embedding host), which exposes the standard Knowledge
+  view, hydration and scoped tools to remote peers.
+- **nshm:** `crates/mindcore-nshm`, the single typed `"mindcore"` Native Shell module
+  and the only in-process TypeScript-host form. `MindcoreClient.open` opens an
+  authority-owned client for a host-supplied tenant and principal; `openMind` and
+  `openMindAs` open `MindHandle`s. Its exported scoped-adjacent reads are
+  `knowledgeGet`, `knowledgeListPage` and `cognitionRead` (plus Memory `recall`,
+  `recordsList` and `recallContext`), and its writes are the keyed write methods.
+  It does not export `assemble_frame` or the `knowledge_view*` methods; those stay
+  on the facade and SPOKE forms. Refusals cross the nshm boundary as structured
+  errors carrying `code`, `message` and optional `details`, read back by
+  `MindcoreClient.parseRefusal` (`native-shell-module.md`).
 
 ### Parity oracle and fixtures
 
-The Rust harness emits and verifies the complete canonical reference for every
-P1–P20 step. The Node harness compares each binding answer with that reference:
-full canonical success values, or refusal `code` and canonical `details`. Local
-fixture expectations are additional checks, not the oracle.
+`crates/mindcore-runtime/tests/scoped_parity.rs` verifies the P1–P20 canonical
+reference (`rust-results.json`) over `vectors.json` for the facade and the composed
+SPOKE responder (with `frame_tool::assemble` under `reflections = true` compared
+alongside them). Full canonical success values, or refusal `code` and canonical
+`details`, are compared; local fixture expectations are additional checks, not
+the oracle. These `assemble_frame` / `knowledge_view*` vectors are covered by the
+facade and SPOKE forms only; nshm exports none of those methods and there is no
+compatibility shim.
 
-A test-only Rust entrypoint seeds the binding form through production paths,
+nshm write/read parity lives in `crates/mindcore-nshm/tests/parity.rs`. It drives
+the nshm surface against a facade reference on the same authority state and asserts
+matching canonical answers for:
+
+- success values (Knowledge entries, Memory candidate/record outcomes and receipt provenance
+  matched against the facade reference);
+- idempotent replay (`replayed: true`, one persisted record, original receipt);
+- refusal `code` and `details` (`IDEMPOTENCY_CONFLICT`, `NOT_AUTHORIZED`,
+  `INVALID_INPUT`).
+
+Fixture state is seeded through test-only Rust entrypoints using production paths,
 preserving direct-document, admission, activation, gate-write and reflection
 order. Each vector starts from a fresh fixture; transitive prerequisites run
-first, and a prelude runs once before the forms. Destructive P14 uses an
-independent fixture per form. Node normalizes only the exact per-fixture commit,
-reflection record id and grant snapshot strings; unknown identities fail.
+first, and a prelude runs once before the forms.
 
-The vectors cover:
+The P1–P20 vectors cover:
 
 - P1–P5: fresh frame, complete replay, replay conflict and `host_ext`
   admission/refusal.
@@ -76,19 +91,14 @@ The vectors cover:
 - P18–P20: two Minds with the same local id/revision, identity refusals and
   old-cohort bare reads.
 
-Every refusal has no value on every form. P18–P20 are ordinary three-form
-vectors; no parity exception remains.
-
-### Generated-type conformance
-
-Generated Rust types decode and re-encode the committed V1–V4 and V21 wire
-vectors at runtime. TypeScript evidence is type-level mutual assignability with
-the types-only `@42ch/spoke-schemas` package whose version is owned by
-`bindings/node/package.json`. Mindcore adds no generator and no second TypeScript runtime parser.
+Every refusal carries no value. Generated Rust types decode and re-encode the
+committed V1–V4 and V21 wire vectors at runtime; Native Shell generates the nshm
+TypeScript declarations from its Rust exports, and Mindcore adds no second
+TypeScript runtime parser.
 
 ### Frame reflection settings
 
-Current frame bytes are independent of the reflections setting. The parity
+Current frame bytes are independent of the reflections setting. The Rust parity
 harness seeds equivalent reflection-bearing state, compares canonical frame
 answers under both settings, and proves the setting active on the same pool: the
 enabled adapter lists the generated reflection and the disabled adapter refuses
@@ -99,12 +109,11 @@ the same operation.
 - One `ScopedKnowledge` implementation and one admission path serve all forms.
 - The opened Mind is the only facade identity; a request cannot select another
   Mind through an argument.
-- Standard ids stay opaque across the binding and Node boundary.
-- Every binding refusal preserves the facade's `code` and `details` and carries
-  no value.
-- The parity oracle is complete; partial field checks cannot replace it.
+- Standard ids stay opaque strings across every boundary.
+- Every nshm refusal preserves the facade's `code` and `details`.
+- The parity oracle for a compared surface is complete; partial field checks
+  cannot replace it.
 - Fixture state is production-seeded and isolated per vector.
-- TypeScript conformance is type-level; Rust owns runtime wire round trips.
 - Old direct-store `Mind` methods keep their existing behavior.
 
 ## Where it lives
@@ -112,29 +121,30 @@ the same operation.
 - `crates/mindcore-runtime/src/scoped_read.rs`,
   `crates/mindcore-runtime/src/mind.rs`, `crates/mindcore-runtime/src/frame_tool.rs`
   — shared scoped implementation, facade and frame entry.
-- `crates/mindcore-binding/src/lib.rs` — napi exports and authenticated client
-  composition.
-- `bindings/node/index.js`, `bindings/node/index.d.ts`,
-  `bindings/node/conformance.ts` — JavaScript wrappers, declarations and type
-  conformance.
-- `crates/mindcore-runtime/tests/scoped_parity.rs` — Rust forms, production
-  seeder, reference generation and verification.
+- `crates/mindcore-nshm/src/types.rs`, `crates/mindcore-nshm/src/reads.rs`,
+  `crates/mindcore-nshm/src/write.rs`, `crates/mindcore-nshm/src/error.rs` — nshm
+  client/handles, typed reads, keyed writes and refusal mapping.
+- `crates/mindcore-nshm/tests/parity.rs` — nshm vs facade success, replay and
+  refusal `code`+`details` parity test.
+- `crates/mindcore-runtime/tests/scoped_parity.rs` — Rust facade and SPOKE parity,
+  production seeder, reference generation and verification.
 - `crates/mindcore-runtime/tests/fixtures/m25/parity/` — shared vectors and
   canonical reference.
-- `bindings/node/parity.mjs`, `bindings/node/test.mjs` — binding-form fixture
-  lifecycle and full-reference comparison.
+- `.agents/specs/architecture/native-shell-module.md` — nshm surface contract.
 - `.agents/specs/architecture/spoke-standardisation-cohort.md` — standard cohort,
   identity and retained-extension contract.
 
 ## Change obligations
 
-- A changed facade or napi signature updates the binding, declarations, facade
-  mapping and parity vectors in the same change.
-- A changed wire type updates the generated Rust round trips, TypeScript mutual
-  assignability and the mirrored declaration together.
-- A changed refusal shape updates the raw-envelope no-value assertion and the
-  reference comparator.
-- A changed fixture construction updates the production seeder and every form's
-  seed verification; direct host-language seeding is not a substitute.
+- A changed facade scoped signature updates the SPOKE mapping, the facade mapping
+  and the parity vectors in the same change.
+- A changed nshm write/read signature or refusal mapping updates the nshm parity
+  test and `native-shell-module.md` in the same change.
+- A changed wire type updates the generated Rust round trips and any affected
+  parity vectors together.
+- A changed refusal shape updates the reference comparator and the nshm refusal
+  assertions together.
+- A changed fixture construction updates the production seeder and every compared
+  form's seed verification; direct host-language seeding is not a substitute.
 - A changed frame-setting behavior updates the equivalent-state experiment and
   this page together.

@@ -2,8 +2,9 @@
 
 ## Scope
 
-`crates/mindcore-nshm` and `fixtures/native-shell-consumer`: the in-process Native Shell module
-through which a TypeScript application links `mindcore-runtime` and operates a Mind, and the
+`crates/mindcore-nshm` and `fixtures/native-shell-consumer`: the public, in-process Native Shell
+module — the only in-process TypeScript-host form — through which a TypeScript application links
+`mindcore-runtime` and operates a Mind, and the
 headless fixture that compiles and drives it. The module registers one `"mindcore"` specifier and
 exports one owning client and the independent Mind handles it opens — the client and handle
 lifetimes, structured refusals, opaque paged reads, the context pack, the keyed write methods with
@@ -12,8 +13,8 @@ against.
 
 It leaves out everything the module merely projects: the Rust facade's semantics
 (`facade.md`), the validated document write entry and its receipt decider
-(`knowledge-write-entry.md`), the Node addon it does not replace yet (`native-binding.md`), the
-served Connect surface (`serving-seam.md`) and the sidecar daemon (`daemon-kernel.md`).
+(`knowledge-write-entry.md`), the served Connect surface (`serving-seam.md`) and the sidecar daemon
+(`daemon-kernel.md`).
 
 ### Non-goals
 
@@ -28,7 +29,8 @@ served Connect surface (`serving-seam.md`) and the sidecar daemon (`daemon-kerne
 - **No global registry and no ambient state.** No process-wide client table, no ambient
   `data_dir()`, no credential read, and no creation of the host's journal root.
 - **No application.** No `apps/` tree exists; the fixture is a headless consumer proof, not a UI.
-- **No addon retirement.** `crates/mindcore-binding` and `bindings/node` remain as they are.
+- **No parallel scoped frame/view export.** `assemble_frame` and the `knowledge_view*` surface stay
+  on the facade and SPOKE forms; this module adds no compatibility methods for them.
 
 ## Current state
 
@@ -254,7 +256,8 @@ to `mindcore-runtime/deliberation` and turns on the `deliberate` export, its DTO
 `libp2p` nor `futures-timer`; deadlines run on `HostServices.timer()`. The crate depends on
 `mindcore-runtime` with `default-features = false`, `mindcore-base`, `nsh-core` and `serde_json`.
 It defines no `serving` feature and adds no `.sqlx` entries. The crate is a workspace member, not a
-default member, and `publish = false`, matching the addon. It carries a per-crate `edition` override
+default member, and is publishable — it is listed last in `PUBLISHABLE` in
+`tooling/semver/check.mjs`. It carries a per-crate `edition` override
 because `nsh-core` moves faster than the workspace, while `version`, `license`, `authors` and
 `repository` inherit from `[workspace.package]`; both manifests own the versions, not this page.
 
@@ -338,5 +341,5 @@ because `nsh-core` moves faster than the workspace, while `version`, `license`, 
 - Moving or adding a listed path updates Where it lives in the same change.
 - A change to the fixture's dependency, module pin or generated output updates its `nsh.json`,
   `nsh.lock` and suite in the same change.
-- `native-binding.md` stays the page of the addon: a change to the addon is not made here, and a
-  retirement of it is that page's and its decision record's change.
+- A change to the nshm write/read surface covered against the facade updates
+  `crates/mindcore-nshm/tests/parity.rs` and `scoped-knowledge-parity.md` in the same change.

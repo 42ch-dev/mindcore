@@ -820,8 +820,8 @@ bounded `knowledge_list` keeps its own 512-row refusal.
 
 ## The Native Shell form
 
-A Native Shell app reaches the same store in-process through `crates/mindcore-nshm`, which
-registers one nshm specifier, `"mindcore"`. TSX imports only that specifier and compiles against
+A Native Shell or TypeScript host reaches the same store in-process through `crates/mindcore-nshm`
+— the only in-process TypeScript-host form — which registers one nshm specifier, `"mindcore"`. TSX imports only that specifier and compiles against
 the declarations `nsh check` generates; the host chooses and owns both roots it names — the
 authority database directory and, when staged writes need one, the durable journal directory.
 `MindcoreClient.open` creates `<authorityRoot>/tenants/<tenant>/` (with any missing parents)
@@ -940,6 +940,4 @@ stale writes leave both scopes unchanged.
 
 - [Concepts](concepts.md) — the record model behind these calls.
 - [Serving a peer](serving.md) — reach the same store over SPOKE Connect with `mindcore-daemon`.
-- [`bindings/node`](../bindings/node/index.d.ts) — the in-process TypeScript form; its exported
-  surface is documented in `index.d.ts`.
 - [For agents](for-agents.md) — checks and repository conventions.

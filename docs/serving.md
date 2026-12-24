@@ -30,9 +30,9 @@ contract is SPOKE Connect. No HTTP surface exists.
 
 ## The Native Shell form
 
-`crates/mindcore-nshm` is not a served surface and carries no transport of its own: it is the
-in-process module a Native Shell engine links, exporting the typed `"mindcore"` specifier that TSX
-imports and nothing beneath it. The host owns the authority root (and the durable journal root
+`crates/mindcore-nshm` is not a served surface and carries no transport of its own: it is the only
+in-process TypeScript-host form, the in-process module a Native Shell engine links, exporting the
+typed `"mindcore"` specifier that TSX imports and nothing beneath it. The host owns the authority root (and the durable journal root
 when a staged write needs one), supplies the tenant and the authenticated principal, and decides
 when to `await client.close()`; the nshm opens no socket, reads no ambient credential and keeps no
 global registry. Its current contract is

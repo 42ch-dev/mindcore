@@ -99,9 +99,9 @@ baseline port; it is not a served baseline face. V17 asserts the composed
 capability set contains `spoke-knowledge-view` and never `spoke-baseline`.
 
 Signed responder tests compare raw answer bytes. Generated Rust types decode and
-re-encode the committed vectors; TypeScript mirrored types are mutually
-assignable with the types-only `@42ch/spoke-schemas` declarations whose version is owned by
-`bindings/node/package.json`.
+re-encode the committed vectors. TypeScript consumers reach the store through the Native Shell
+module's generated declarations (`native-shell-module.md`) or a SPOKE client, not through a
+repository-owned TypeScript mirror of `spoke-schemas`.
 
 ### Phase 1B placeholders
 
