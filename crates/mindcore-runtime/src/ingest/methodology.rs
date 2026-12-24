@@ -148,12 +148,18 @@ pub(crate) fn reviewer_schema_for(kind_allowed: bool) -> &'static Value {
 
 fn reviewer_schema_value(kind_allowed: bool) -> Value {
     let mut properties = serde_json::Map::new();
-    properties.insert("index".to_owned(), json!({ "type": "integer", "minimum": 0 }));
+    properties.insert(
+        "index".to_owned(),
+        json!({ "type": "integer", "minimum": 0 }),
+    );
     properties.insert(
         "action".to_owned(),
         json!({ "type": "string", "enum": ["accept", "reject", "revise"] }),
     );
-    properties.insert("reason".to_owned(), json!({ "type": "string", "minLength": 1 }));
+    properties.insert(
+        "reason".to_owned(),
+        json!({ "type": "string", "minLength": 1 }),
+    );
     let mut required = vec!["index", "action", "reason"];
     if kind_allowed {
         properties.insert(
