@@ -308,8 +308,22 @@ test("a new destination receives prior facts, judgments and evidence only after 
                 evidence: [JSON.parse(request.payload).batch_items[0].id],
               }],
             });
-          default:
-            return '{"decisions":[{"index":0,"action":"accept","reason":"supported"}]}';
+          default: {
+            const schema = request.outputSchema as {
+              properties?: {
+                decisions?: { items?: { properties?: Record<string, unknown> } };
+              };
+            };
+            const members = schema.properties?.decisions?.items?.properties ?? {};
+            const decision = {
+              index: 0,
+              action: "accept",
+              reason: "supported",
+              ...(Object.hasOwn(members, "kind") ? { kind: null } : {}),
+              content: null,
+            };
+            return JSON.stringify({ decisions: [decision] });
+          }
         }
       },
     });

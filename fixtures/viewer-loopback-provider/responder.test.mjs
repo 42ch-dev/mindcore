@@ -425,6 +425,8 @@ describe("extraction", () => {
         index,
         action: "accept",
         reason: "supported",
+        kind: null,
+        content: null,
       })),
     });
     const empty = documentsFrame("B", "D1", { claims: [] });
@@ -566,6 +568,7 @@ describe("judgments", () => {
         index,
         action: "accept",
         reason: "supported",
+        content: null,
       })),
     });
     expect(answer(completion(judgmentFrame("A", batch, [], [])))).toEqual({ decisions: [] });

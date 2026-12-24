@@ -126,6 +126,10 @@ pub fn extractor_schema() -> &'static Value {
 
 /// Output schema handed to the reviewer reasoner: one decision per claim, and no anchor member
 /// anywhere, so the reviewer cannot supply or move the source of a claim.
+///
+/// Strict structured-output providers require every declared object property in `required` and
+/// reject `oneOf`/`const`; the one closed decision object therefore uses an `enum` action and
+/// nullable `kind`/`content` members. `match_reviewer` still enforces the per-action rules.
 pub fn reviewer_schema() -> &'static Value {
     reviewer_schema_for(true)
 }
@@ -143,49 +147,41 @@ pub(crate) fn reviewer_schema_for(kind_allowed: bool) -> &'static Value {
 }
 
 fn reviewer_schema_value(kind_allowed: bool) -> Value {
-    let index = json!({ "type": "integer", "minimum": 0 });
-    let reason = json!({ "type": "string", "minLength": 1 });
-    let replacement = json!({
-        "type": "object",
-        "properties": { "text": { "type": "string", "minLength": 1 } },
-        "required": ["text"],
-        "additionalProperties": false,
-    });
-    let decide = |action: &str, extra: Value, required: Value| {
-        let mut properties = serde_json::Map::new();
-        properties.insert("index".to_owned(), index.clone());
-        properties.insert("action".to_owned(), json!({ "const": action }));
-        properties.insert("reason".to_owned(), reason.clone());
-        if let Value::Object(members) = extra {
-            properties.extend(members);
-        }
+    let mut properties = serde_json::Map::new();
+    properties.insert("index".to_owned(), json!({ "type": "integer", "minimum": 0 }));
+    properties.insert(
+        "action".to_owned(),
+        json!({ "type": "string", "enum": ["accept", "reject", "revise"] }),
+    );
+    properties.insert("reason".to_owned(), json!({ "type": "string", "minLength": 1 }));
+    let mut required = vec!["index", "action", "reason"];
+    if kind_allowed {
+        properties.insert(
+            "kind".to_owned(),
+            json!({ "type": ["string", "null"], "minLength": 1 }),
+        );
+        required.push("kind");
+    }
+    properties.insert(
+        "content".to_owned(),
         json!({
-            "type": "object",
-            "properties": properties,
-            "required": required,
+            "type": ["object", "null"],
+            "properties": { "text": { "type": "string", "minLength": 1 } },
+            "required": ["text"],
             "additionalProperties": false,
-        })
-    };
-    let revise = if kind_allowed {
-        json!({ "kind": { "type": "string", "minLength": 1 }, "content": replacement })
-    } else {
-        json!({ "content": replacement })
-    };
+        }),
+    );
+    required.push("content");
     json!({
         "type": "object",
         "properties": {
             "decisions": {
                 "type": "array",
                 "items": {
-                    "oneOf": [
-                        decide("accept", json!({}), json!(["index", "action", "reason"])),
-                        decide("reject", json!({}), json!(["index", "action", "reason"])),
-                        decide(
-                            "revise",
-                            revise,
-                            json!(["index", "action", "reason", "content"]),
-                        ),
-                    ],
+                    "type": "object",
+                    "properties": properties,
+                    "required": required,
+                    "additionalProperties": false,
                 },
             },
         },
@@ -299,9 +295,11 @@ struct ReviewerOutput {
 struct ReviewDecision {
     index: u32,
     action: ReviewAction,
-    #[serde(default, deserialize_with = "omitted_not_null")]
+    /// Omitted or explicit `null` both mean no replacement; `match_reviewer` refuses a non-null
+    /// replacement on an accept or reject.
+    #[serde(default)]
     kind: Option<String>,
-    #[serde(default, deserialize_with = "omitted_not_null")]
+    #[serde(default)]
     content: Option<ClaimContent>,
     reason: String,
 }
@@ -319,7 +317,9 @@ struct ReviewerOutputWithoutKind {
 struct ReviewDecisionWithoutKind {
     index: u32,
     action: ReviewAction,
-    #[serde(default, deserialize_with = "omitted_not_null")]
+    /// Omitted or explicit `null` both mean no replacement; `match_reviewer` refuses a non-null
+    /// replacement on an accept or reject.
+    #[serde(default)]
     content: Option<ClaimContent>,
     reason: String,
 }
@@ -332,18 +332,6 @@ struct MatchedDecision {
     kind: Option<String>,
     content: Option<ClaimContent>,
     reason: String,
-}
-
-/// Decode a member the closed schema may omit but never declare `null`.
-///
-/// Omission still yields `None` through `#[serde(default)]`; an explicit `null` reaches the value's
-/// own decoder and refuses, so a reply cannot smuggle a schema-invalid member past validation.
-pub(crate) fn omitted_not_null<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    T::deserialize(deserializer).map(Some)
 }
 
 /// Validate one extractor reply against the exact admitted chunk it was prompted with.
@@ -648,5 +636,52 @@ fn finish<T>(outcome: Result<T, SpokeReject>) -> SpokeResult<T> {
     match outcome {
         Ok(value) => SpokeResult::Ok(value),
         Err(reject) => SpokeResult::Reject(reject),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn without_kind(decisions: Value) -> Result<Vec<ReviewOutcome>, SpokeReject> {
+        match_reviewer(
+            &json!({ "decisions": decisions }),
+            1,
+            false,
+            |_| "judgment",
+            |_| "statement",
+        )
+    }
+
+    #[test]
+    fn the_without_kind_decoder_accepts_null_content_and_refuses_a_kind_member() {
+        let accepted = without_kind(json!([
+            { "index": 0, "action": "accept", "reason": "ok", "content": null }
+        ]))
+        .expect("an explicit null content is the same as an omitted one");
+        assert_eq!(accepted[0].text, "statement");
+
+        let revise_without_content = without_kind(json!([
+            { "index": 0, "action": "revise", "reason": "truer", "content": null }
+        ]))
+        .expect_err("a revise still needs replacement text");
+        assert!(
+            revise_without_content
+                .message
+                .contains("no replacement text"),
+            "{}",
+            revise_without_content.message
+        );
+
+        let with_null_kind = without_kind(json!([
+            { "index": 0, "action": "accept", "reason": "ok", "kind": null, "content": null }
+        ]))
+        .expect_err("the judgments role declares no kind member");
+        assert!(
+            with_null_kind.message.contains("closed schema"),
+            "{}",
+            with_null_kind.message
+        );
     }
 }

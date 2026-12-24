@@ -2159,11 +2159,9 @@ fn public_reply(
 
 /// Whether a reviewer schema's decisions declare the `kind` member a revise may replace.
 fn schema_has_kind(schema: &Value) -> bool {
-    schema["properties"]["decisions"]["items"]["oneOf"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .any(|variant| variant["properties"].get("kind").is_some())
+    schema["properties"]["decisions"]["items"]["properties"]
+        .get("kind")
+        .is_some()
 }
 
 #[tokio::test]

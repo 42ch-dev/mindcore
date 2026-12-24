@@ -43,13 +43,15 @@ Every evidence anchor references one pinned document version of the same Mind. F
 
 The library validates receipt quotes, fact locations, date locations, admitted citations, judgment supersession and closed schemas before a proposal exists. A `prior` or judgment evidence id must be visible and settled. A judgment citing only earlier visible evidence and repeating the current statement appends nothing. A changed statement appends cognition and retains the earlier record byte for byte.
 
+The reviewer decision schema declares one closed object per decision instead of action-specific alternatives: `index`, `action` (`accept`, `reject` or `revise`), `reason`, nullable `content`, and nullable `kind` for the claim-review role (the judgment reviewer declares no `kind`). Every declared property is required and an absent replacement is explicit `null`, so strict structured-output providers accept the schema; no anchor, evidence or other source member is declared anywhere. The library decoder enforces the per-action rules: `accept` and `reject` refuse a non-null `kind` or `content`, `revise` requires a non-null `content` with non-empty `text`, and unknown members are refused.
+
 Access input is bounded to a whole small document or bounded head and tail windows. Extraction uses bounded UTF-8 chunks. The module bounds facts, citations, claims, judgment batch input and outputs as declared by the generated contract and runtime validation. Date quotes are refused rather than truncated.
 
 ### Settlement and compatibility
 
 A document is `settled` only when every chunk is committed or rejected and no proposal is retryable. `nothing_to_infer` is a valid receipt/settlement outcome. `uncertain` covers a failed role without checkpoint or uncertain settlement; `failed` covers other terminal failures. Only a settled document contributes to counts.
 
-`ingestStep` returns the next role request or finishes settlement. `ingestAnswer` validates and checkpoints a reply. Repeating a call id with the same reply replays; another reply returns `IDEMPOTENCY_CONFLICT`. A failed reply creates no checkpoint. Revision conflicts re-read the carrier and retry under the same key.
+`ingestStep` returns the next role request or finishes settlement. `ingestAnswer` validates and checkpoints a reply. Repeating a call id with the same reply replays; another reply returns `IDEMPOTENCY_CONFLICT`. A failed reply creates no checkpoint. Revision conflicts re-read the carrier and retry under the same key. Omitted replacement members and explicit `null` both decode as absent, so replies checkpointed by earlier runs replay unchanged while unknown members and invalid types remain refused.
 
 The v1 methodology, imports without a profile, Rust constructors, multi-subject Minds and v1 driver order keep their behavior. `PROFILE_ABSENT` and `RUN_IN_PROGRESS` apply only to the new entry points. Migrations are additive. Deliberation remains disabled; production does not call `Mind::deliberate` or inject a provider into the module.
 

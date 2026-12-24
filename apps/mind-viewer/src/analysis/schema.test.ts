@@ -26,44 +26,21 @@ const REVIEWER_SCHEMA = {
     decisions: {
       type: "array",
       items: {
-        oneOf: [
-          {
-            type: "object",
-            properties: {
-              index: { type: "integer", minimum: 0 },
-              action: { const: "accept" },
-              reason: { type: "string", minLength: 1 },
-            },
-            required: ["index", "action", "reason"],
+        type: "object",
+        properties: {
+          index: { type: "integer", minimum: 0 },
+          action: { type: "string", enum: ["accept", "reject", "revise"] },
+          reason: { type: "string", minLength: 1 },
+          kind: { type: ["string", "null"], minLength: 1 },
+          content: {
+            type: ["object", "null"],
+            properties: { text: { type: "string", minLength: 1 } },
+            required: ["text"],
             additionalProperties: false,
           },
-          {
-            type: "object",
-            properties: {
-              index: { type: "integer", minimum: 0 },
-              action: { const: "reject" },
-              reason: { type: "string", minLength: 1 },
-            },
-            required: ["index", "action", "reason"],
-            additionalProperties: false,
-          },
-          {
-            type: "object",
-            properties: {
-              index: { type: "integer", minimum: 0 },
-              action: { const: "revise" },
-              reason: { type: "string", minLength: 1 },
-              content: {
-                type: "object",
-                properties: { text: { type: "string", minLength: 1 } },
-                required: ["text"],
-                additionalProperties: false,
-              },
-            },
-            required: ["index", "action", "reason", "content"],
-            additionalProperties: false,
-          },
-        ],
+        },
+        required: ["index", "action", "reason", "kind", "content"],
+        additionalProperties: false,
       },
     },
   },
@@ -131,40 +108,91 @@ test("an unreadable minimum is refused even for a null reply", () => {
   expect(schemaSatisfied(0, schema)).not.toBeNull();
 });
 
-test("a reviewer decision is one of the three closed alternatives", () => {
+test("a reviewer decision matches the closed nullable enum shape", () => {
   expect(
     schemaSatisfied(
       {
         decisions: [
-          { index: 0, action: "accept", reason: "quote holds" },
-          { index: 1, action: "reject", reason: "no receipt" },
-          { index: 2, action: "revise", reason: "shorter", content: { text: "rewritten" } },
+          { index: 0, action: "accept", reason: "quote holds", kind: null, content: null },
+          { index: 1, action: "reject", reason: "no receipt", kind: null, content: null },
+          {
+            index: 2,
+            action: "revise",
+            reason: "shorter",
+            kind: "fact",
+            content: { text: "rewritten" },
+          },
+          {
+            index: 3,
+            action: "revise",
+            reason: "shorter",
+            kind: null,
+            content: { text: "rewritten" },
+          },
         ],
       },
       REVIEWER_SCHEMA,
     ),
   ).toBeNull();
-  // A revise without its replacement matches no alternative.
+  // Omitted required members and wrong content shapes are refused.
   expect(
     schemaSatisfied(
-      { decisions: [{ index: 0, action: "revise", reason: "shorter" }] },
+      { decisions: [{ index: 0, action: "accept", reason: "quote holds" }] },
+      REVIEWER_SCHEMA,
+    ),
+  ).not.toBeNull();
+  expect(
+    schemaSatisfied(
+      { decisions: [{ index: 0, action: "revise", reason: "shorter", kind: null, content: null }] },
+      REVIEWER_SCHEMA,
+    ),
+  ).toBeNull();
+  expect(
+    schemaSatisfied(
+      { decisions: [{ index: 0, action: "accept", reason: "x", kind: null, content: "x" }] },
       REVIEWER_SCHEMA,
     ),
   ).not.toBeNull();
   // An action outside the vocabulary, a negative index and an extra member are all refused.
   expect(
-    schemaSatisfied({ decisions: [{ index: 0, action: "ignore", reason: "x" }] }, REVIEWER_SCHEMA),
-  ).not.toBeNull();
-  expect(
-    schemaSatisfied({ decisions: [{ index: -1, action: "accept", reason: "x" }] }, REVIEWER_SCHEMA),
+    schemaSatisfied(
+      { decisions: [{ index: 0, action: "ignore", reason: "x", kind: null, content: null }] },
+      REVIEWER_SCHEMA,
+    ),
   ).not.toBeNull();
   expect(
     schemaSatisfied(
-      { decisions: [{ index: 0, action: "accept", reason: "x", quote: "D1" }] },
+      { decisions: [{ index: -1, action: "accept", reason: "x", kind: null, content: null }] },
+      REVIEWER_SCHEMA,
+    ),
+  ).not.toBeNull();
+  expect(
+    schemaSatisfied(
+      {
+        decisions: [
+          { index: 0, action: "accept", reason: "x", kind: null, content: null, quote: "D1" },
+        ],
+      },
       REVIEWER_SCHEMA,
     ),
   ).not.toBeNull();
   expect(schemaSatisfied({ decisions: "none" }, REVIEWER_SCHEMA)).not.toBeNull();
+});
+
+test("a nullable object member applies its required list only to an object", () => {
+  const content = {
+    type: ["object", "null"],
+    properties: { text: { type: "string", minLength: 1 } },
+    required: ["text"],
+    additionalProperties: false,
+  };
+  expect(schemaSatisfied(null, content)).toBeNull();
+  expect(schemaSatisfied({ text: "x" }, content)).toBeNull();
+  expect(schemaSatisfied({}, content)).not.toBeNull();
+  expect(schemaSatisfied({ text: "" }, content)).not.toBeNull();
+  expect(schemaSatisfied("x", content)).not.toBeNull();
+  // A non-nullable object schema still refuses null.
+  expect(schemaSatisfied(null, { ...content, type: "object" })).not.toBeNull();
 });
 
 test("omitted additionalProperties allows extras while explicit constraints still apply", () => {
