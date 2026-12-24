@@ -10,14 +10,21 @@ import {
   DestinationChanged,
   HubRefusal,
   isPreflightRefusalCode,
+  type Delivery,
   type HostTurn,
   type ResolvedDestination,
   type RoleFrameRequest,
 } from "../reasoning/hub";
 import { schemaSatisfied } from "./schema";
+import { strictOutputSchema, structuredShotTarget, type StructuredShotTarget } from "./tiers";
 
 /** What one turn needs of the host; the real hub adapter satisfies it. */
 export type TurnHost = {
+  /** Canonical harness entry when known; Tier 1 consent may name it. */
+  readonly harness?: string;
+  /** Set only by a Tier 2 host: its honest target, with no host or base URL. */
+  readonly structured?: StructuredShotTarget;
+  /** Destination preflight; a Tier 2 host refuses here because it attests no host. */
   prepare(): Promise<ResolvedDestination>;
   prompt(
     request: RoleFrameRequest,
@@ -30,11 +37,15 @@ export type TurnHost = {
 /** What one role call answered. */
 export type TurnResult =
   /** The library's reply: an output the schema admits, or a failure it retries. */
-  | { kind: "reply"; reply: RoleReply; written?: boolean; timedOut?: boolean }
+  | { kind: "reply"; reply: RoleReply; written?: boolean; timedOut?: boolean; delivery: Delivery }
   /** The final preflight verified a different destination before writing. */
-  | { kind: "destination_changed" }
-  /** No replacement could be verified. */
-  | { kind: "unknown_destination" };
+  | { kind: "destination_changed"; code: "DESTINATION_CHANGED"; delivery: "blocked" }
+  /** The upstream endpoint changed before writing. */
+  | { kind: "upstream_changed"; code: "UPSTREAM_CHANGED"; delivery: "blocked" }
+  /** No exact destination could be verified. */
+  | { kind: "unknown_destination"; code: string; delivery: "blocked" }
+  /** A stable refusal stopped the call before any prompt byte was written. */
+  | { kind: "refused"; code: "HOST_AUTH_UNAVAILABLE" | "UNTRUSTED_FILE" | "INVALID_INPUT"; delivery: "blocked" };
 
 /** The longest one role call may take before the run is interrupted; 10 minutes. */
 export const DEFAULT_DEADLINE_MS = 600_000;
@@ -71,6 +82,19 @@ export async function answerRequest(
   request: RoleRequest,
   deadlineMs = DEFAULT_DEADLINE_MS,
 ): Promise<TurnResult> {
+  if (host.structured !== undefined) {
+    if (structuredShotTarget(host.structured) === null) {
+      return { kind: "refused", code: "INVALID_INPUT", delivery: "blocked" };
+    }
+    if (!strictOutputSchema(request.outputSchema)) {
+      return {
+        kind: "reply",
+        reply: roleFailure("the reply schema is not strict"),
+        written: false,
+        delivery: "blocked",
+      };
+    }
+  }
   let turn: HostTurn;
   let written = false;
   try {
@@ -88,32 +112,77 @@ export async function answerRequest(
     );
   } catch (error) {
     if (error instanceof DestinationChanged) {
-      return { kind: "destination_changed" };
+      return error.code === "UPSTREAM_CHANGED"
+        ? { kind: "upstream_changed", code: "UPSTREAM_CHANGED", delivery: "blocked" }
+        : { kind: "destination_changed", code: "DESTINATION_CHANGED", delivery: "blocked" };
     }
     if (error instanceof HubRefusal) {
-      if (isPreflightRefusalCode(error.code)) {
-        return { kind: "unknown_destination" };
+      if (error.code === "HOST_AUTH_UNAVAILABLE" || error.code === "UNTRUSTED_FILE") {
+        if (error.delivery !== "sent") {
+          return { kind: "refused", code: error.code, delivery: "blocked" };
+        }
+      } else if (error.code === "DESTINATION_CHANGED" || error.code === "UPSTREAM_CHANGED") {
+        return error.code === "UPSTREAM_CHANGED"
+          ? { kind: "upstream_changed", code: "UPSTREAM_CHANGED", delivery: "blocked" }
+          : { kind: "destination_changed", code: "DESTINATION_CHANGED", delivery: "blocked" };
+      } else if (isPreflightRefusalCode(error.code)) {
+        return { kind: "unknown_destination", code: error.code, delivery: "blocked" };
       }
       if (error.delivery === "sent") written = true;
       const timedOut = error.code === "TIMEOUT";
       const detail = timedOut ? "the role call timed out" : "the role call failed";
-      return { kind: "reply", reply: roleFailure(detail), written, timedOut };
+      return {
+        kind: "reply",
+        reply: roleFailure(detail),
+        written,
+        timedOut,
+        delivery: written ? "sent" : "blocked",
+      };
     }
     // Process errors may contain credentials or excerpts from the prompt.
     const timedOut = error instanceof Deadline;
     const detail = timedOut ? "the role call timed out" : "the role call failed";
-    return { kind: "reply", reply: roleFailure(detail), written, timedOut };
+    return {
+      kind: "reply",
+      reply: roleFailure(detail),
+      written,
+      timedOut,
+      delivery: written ? "sent" : "blocked",
+    };
   }
 
+  // A completed turn that did not observe acceptance is retried, never trusted.
+  if (turn.delivery !== "sent") {
+    return {
+      kind: "reply",
+      reply: roleFailure("the reply was not delivered"),
+      written: false,
+      delivery: "blocked",
+    };
+  }
   let value: unknown;
   try {
     value = JSON.parse(turn.text);
   } catch {
-    return { kind: "reply", reply: roleFailure("the reply is not one JSON document"), written: true };
+    return {
+      kind: "reply",
+      reply: roleFailure("the reply is not one JSON document"),
+      written: true,
+      delivery: "sent",
+    };
   }
   const problem = schemaSatisfied(value, request.outputSchema);
   if (problem !== null) {
-    return { kind: "reply", reply: roleFailure("the reply does not match the schema"), written: true };
+    return {
+      kind: "reply",
+      reply: roleFailure("the reply does not match the schema"),
+      written: true,
+      delivery: "sent",
+    };
   }
-  return { kind: "reply", reply: { kind: "output", value, detail: null } };
+  return {
+    kind: "reply",
+    reply: { kind: "output", value, detail: null },
+    delivery: "sent",
+  };
 }

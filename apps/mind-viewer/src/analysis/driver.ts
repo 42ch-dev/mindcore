@@ -23,17 +23,22 @@ import type {
   StartIngestRequest,
 } from "mindcore";
 
-import { DestinationChanged } from "../reasoning/hub";
+import { DestinationChanged, HubRefusal, type Delivery } from "../reasoning/hub";
 import {
   batchDigest,
   bindConsent,
   consentSentence,
   pinnedDigest,
-  sameDestination,
+  sameBinding,
   type AgreedDocument,
   type ConsentBinding,
 } from "./consent";
-import { sanitizeDestination, type HostDestination } from "./destination";
+import { sanitizeDestination } from "./destination";
+import {
+  structuredShotTarget,
+  type PureReasoningTarget,
+  type StructuredShotTarget,
+} from "./tiers";
 import {
   answerRequest,
   roleFailure,
@@ -112,15 +117,17 @@ export type RunOutcome =
   /** 关闭: nothing was imported, nothing was sent, the Mind is as it was. */
   | { kind: "declined" }
   /** Close only. A run already in progress retains its checkpoint. */
-  | { kind: "unknown_destination"; status?: IngestStatusView }
+  | { kind: "unknown_destination"; status?: IngestStatusView; delivery?: Delivery }
+  /** A stable refusal stopped the drive before any prompt byte was written. */
+  | { kind: "refused"; code: "HOST_AUTH_UNAVAILABLE" | "UNTRUSTED_FILE" | "INVALID_INPUT"; delivery: "blocked"; status?: IngestStatusView }
   /** 创建未完成: the Mind has no saved definition, so it cannot import. */
   | { kind: "no_profile" }
   /** 已分析过: every agreed document already settled, so nothing is imported. */
   | { kind: "already_analyzed" }
   /** The destination, definition or batch changed: ask again before sending. */
-  | { kind: "needs_consent"; reason: string; status: IngestStatusView | null }
+  | { kind: "needs_consent"; reason: string; code?: "DESTINATION_CHANGED" | "UPSTREAM_CHANGED"; status: IngestStatusView | null; delivery?: Delivery }
   /** 分析中断: settled documents stay, 继续分析 asks only for the rest. */
-  | { kind: "interrupted"; reason: string; status: IngestStatusView; written: boolean; timedOut: boolean };
+  | { kind: "interrupted"; reason: string; status: IngestStatusView; written: boolean; timedOut: boolean; delivery: Delivery };
 
 /**
  * Drives one run from the agreed documents to its terminal state.
@@ -140,12 +147,44 @@ export async function driveRun(options: DriveOptions): Promise<RunOutcome> {
   }
 }
 
-/** A verified change can be invisible after sanitizing the base URL to a host. */
-async function processDestination(host: TurnHost): Promise<HostDestination | "destination_changed" | null> {
+/** The tier target a host currently proves, or why it cannot send under the consent. */
+type HostTarget =
+  | { kind: "pure"; target: PureReasoningTarget }
+  | { kind: "structured"; target: StructuredShotTarget }
+  | { kind: "destination_changed"; code: "DESTINATION_CHANGED" | "UPSTREAM_CHANGED" }
+  | { kind: "refused"; code: "HOST_AUTH_UNAVAILABLE" | "UNTRUSTED_FILE" | "INVALID_INPUT" }
+  | { kind: "unknown" };
+
+async function readHostTarget(host: TurnHost): Promise<HostTarget> {
+  if (host.structured !== undefined) {
+    const target = structuredShotTarget(host.structured);
+    return target === null ? { kind: "refused", code: "INVALID_INPUT" } : { kind: "structured", target };
+  }
   try {
-    return sanitizeDestination(await host.prepare());
+    const safe = sanitizeDestination(await host.prepare());
+    if (safe === null) return { kind: "unknown" };
+    const target: PureReasoningTarget = {
+      tier: "pure_reasoning",
+      ...(host.harness === undefined || host.harness.length === 0 ? {} : { harness: host.harness }),
+      ...safe,
+    };
+    return { kind: "pure", target };
   } catch (error) {
-    return error instanceof DestinationChanged ? "destination_changed" : null;
+    if (error instanceof DestinationChanged) {
+      return {
+        kind: "destination_changed",
+        code: error.code === "UPSTREAM_CHANGED" ? "UPSTREAM_CHANGED" : "DESTINATION_CHANGED",
+      };
+    }
+    if (error instanceof HubRefusal) {
+      if (error.code === "HOST_AUTH_UNAVAILABLE" || error.code === "UNTRUSTED_FILE") {
+        return { kind: "refused", code: error.code };
+      }
+      if (error.code === "DESTINATION_CHANGED" || error.code === "UPSTREAM_CHANGED") {
+        return { kind: "destination_changed", code: error.code };
+      }
+    }
+    return { kind: "unknown" };
   }
 }
 
@@ -186,19 +225,35 @@ async function drive(options: DriveOptions): Promise<RunOutcome> {
       return { kind: "needs_consent", reason: "the definition changed", status };
     }
   }
-  const destination = await processDestination(host);
-  if (destination === "destination_changed") {
-    return { kind: "needs_consent", reason: "the destination changed", status };
+  const read = await readHostTarget(host);
+  if (read.kind === "destination_changed") {
+    return {
+      kind: "needs_consent",
+      reason: read.code === "UPSTREAM_CHANGED" ? "the upstream changed" : "the destination changed",
+      code: read.code,
+      status,
+      delivery: "blocked",
+    };
   }
-  if (!destination) {
-    return status ? { kind: "unknown_destination", status } : { kind: "unknown_destination" };
+  if (read.kind === "refused") {
+    return {
+      kind: "refused",
+      code: read.code,
+      delivery: "blocked",
+      ...(status === null ? {} : { status }),
+    };
+  }
+  if (read.kind === "unknown") {
+    return status === null
+      ? { kind: "unknown_destination", delivery: "blocked" }
+      : { kind: "unknown_destination", status, delivery: "blocked" };
   }
   const batch = status ? pinnedDigest(status.documents) : batchDigest(eligible, sourceNote ?? null);
-  const binding = bindConsent(destination, batch, profile.profileDigest);
+  const binding = bindConsent(read.target, batch, profile.profileDigest);
   const documents = status?.documents.length ?? eligible.length;
   const accepted = await options.approve({
-    binding: { ...binding, destination: { ...destination } },
-    sentence: consentSentence(destination, { documents, name: profile.name, sourceNote }),
+    binding,
+    sentence: consentSentence(read.target, { documents, name: profile.name, sourceNote }),
     documents,
   });
   if (!accepted) return { kind: "declined" };
@@ -321,20 +376,50 @@ async function advance(
       };
     }
 
-    // The destination must still be the one the consent named, read from the
-    // process itself before this send.
-    const destination = await processDestination(host);
-    const changedBeforePrompt = destination === "destination_changed" ||
-      (destination !== null && !sameDestination(destination, binding.destination));
-    const answered = destination && !changedBeforePrompt
+    // The tier target must still be the one the consent named, read from the
+    // host itself before this send.
+    const read = await readHostTarget(host);
+    let preflight: HostTarget | null = read;
+    if (read.kind === "pure" || read.kind === "structured") {
+      const current = bindConsent(read.target, binding.batchDigest, binding.profileDigest);
+      preflight = sameBinding(binding, current)
+        ? null
+        : { kind: "destination_changed", code: "DESTINATION_CHANGED" };
+    }
+    const answered = preflight === null
       ? await answerRequest(host, request, options.deadlineMs)
       : null;
     if (answered?.kind !== "reply") {
-      const changed = changedBeforePrompt || answered?.kind === "destination_changed";
-      const reason = changed ? "the destination changed" : "the destination could not be verified";
+      let code: "DESTINATION_CHANGED" | "UPSTREAM_CHANGED" | "HOST_AUTH_UNAVAILABLE" |
+        "UNTRUSTED_FILE" | "INVALID_INPUT" | "UNKNOWN" = "UNKNOWN";
+      let reason = "the destination could not be verified";
+      if (preflight !== null) {
+        if (preflight.kind === "destination_changed") {
+          code = preflight.code;
+          reason = code === "UPSTREAM_CHANGED" ? "the upstream changed" : "the destination changed";
+        } else if (preflight.kind === "refused") {
+          code = preflight.code;
+          reason = "the role call was refused";
+        }
+      } else if (answered?.kind === "destination_changed") {
+        code = "DESTINATION_CHANGED";
+        reason = "the destination changed";
+      } else if (answered?.kind === "upstream_changed") {
+        code = "UPSTREAM_CHANGED";
+        reason = "the upstream changed";
+      } else if (answered?.kind === "refused") {
+        code = answered.code;
+        reason = "the role call was refused";
+      }
       await mind.ingestAnswer({ runId, callId: request.callId, reply: roleFailure(reason) });
       const status = await mind.ingestStatus(runId);
-      return changed ? { kind: "needs_consent", reason, status } : { kind: "unknown_destination", status };
+      if (code === "DESTINATION_CHANGED" || code === "UPSTREAM_CHANGED") {
+        return { kind: "needs_consent", reason, code, status, delivery: "blocked" };
+      }
+      if (code === "HOST_AUTH_UNAVAILABLE" || code === "UNTRUSTED_FILE" || code === "INVALID_INPUT") {
+        return { kind: "refused", code, delivery: "blocked", status };
+      }
+      return { kind: "unknown_destination", status, delivery: "blocked" };
     }
 
     current = await mind.ingestAnswer({
@@ -349,6 +434,7 @@ async function advance(
         kind: "interrupted",
         written: answered.written === true,
         timedOut: answered.timedOut === true,
+        delivery: answered.delivery,
         reason: answered.reply.detail ?? "the role call failed",
         status: await mind.ingestStatus(runId),
       };

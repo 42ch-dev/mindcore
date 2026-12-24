@@ -8,6 +8,7 @@ import type { DocumentImportRequest, IngestAnswerInput, IngestStatusView, MindHa
 
 import type { AgreedDocument } from "./consent";
 import { driveRun, type RunMind } from "./driver";
+import type { StructuredShotTarget } from "./tiers";
 import {
   DestinationChanged,
   HubRefusal,
@@ -122,7 +123,9 @@ function scriptedReply(request: RoleFrameRequest): string {
 
 interface HostScript {
   /** The destination `prepare` reports for its n-th check, or the reason it cannot. */
-  prepared: (attempt: number) => ResolvedDestination | Error;
+  prepared?: (attempt: number) => ResolvedDestination | Error;
+  /** Set only for a Tier 2 host: its honest target. */
+  structured?: StructuredShotTarget;
   /** The completed reply text, the error the turn throws, or a turn that never answers. */
   answer: (request: RoleFrameRequest) => string | Error | "hang";
 }
@@ -131,6 +134,7 @@ interface ScriptedHost extends TurnHost {
   readonly frames: RoleFrameRequest[];
   readonly prepares: number;
   readonly closed: boolean;
+  readonly structured?: StructuredShotTarget;
 }
 
 /** A host that never spawns anything: it answers exactly the script it was given. */
@@ -140,6 +144,7 @@ function scriptedHost(script: HostScript): ScriptedHost {
   let closed = false;
   return {
     frames,
+    ...(script.structured === undefined ? {} : { structured: script.structured }),
     get prepares() {
       return prepares;
     },
@@ -147,7 +152,7 @@ function scriptedHost(script: HostScript): ScriptedHost {
       return closed;
     },
     async prepare(): Promise<ResolvedDestination> {
-      const value = script.prepared(prepares);
+      const value = script.prepared?.(prepares) ?? DESTINATION;
       prepares += 1;
       if (value instanceof Error) {
         throw value;
@@ -224,7 +229,7 @@ test("no destination: nothing is imported, nothing is sent and no consent is ask
         throw new Error("consent must not be asked without a destination");
       },
     });
-    expect(outcome).toEqual({ kind: "unknown_destination" });
+    expect(outcome).toEqual({ kind: "unknown_destination", delivery: "blocked" });
     expect(host.frames.length).toBe(0);
     expect(host.closed).toBe(true);
     expect((await mind.listIngestRuns()).length).toBe(0);
@@ -266,9 +271,10 @@ test("关闭: the consent names the destination, and nothing is imported or sent
     expect(asked.length).toBe(1);
     expect(asked[0].documents).toBe(1);
     expectPriorDisclosure(asked[0].sentence);
-    for (const material of ["白湖科考站", "本批备注", "first.invalid", "loopback", "synthetic-model"]) {
+    for (const material of ["白湖科考站", "本批备注", "first.invalid", "loopback", "synthetic-model", "openai-completions", "8 步密封"]) {
       expect(asked[0].sentence.includes(material)).toBe(true);
     }
+    expect(asked[0].sentence.includes("零工具权限模式")).toBe(false);
     expect(imports.length).toBe(0);
     expect(host.frames.length).toBe(0);
     expect(host.closed).toBe(true);
@@ -1100,6 +1106,245 @@ test("a fresh note accepts 500 Unicode characters and refuses 501 before consent
     });
     expect(outcome.kind).toBe("finished");
     expect(JSON.parse(accepted.frames[0].payload).source_note).toBe(limit);
+  } finally {
+    mind.close();
+    await client.close();
+  }
+}, 120_000);
+
+test("Tier 2 structured_shot discloses honestly and settles only through MindCore ingest", async () => {
+  const { client, mind } = await opened();
+  try {
+    const documents = await agreed(mind, [{ path: "10-21 观测.md", text: "# 观测\n" }]);
+    const { mind: spy, imports, answers } = spied(mind);
+    const host = scriptedHost({
+      structured: { tier: "structured_shot", harness: "codex", model: null, permissionMode: "denyAll" },
+      answer: scriptedReply,
+    });
+    const asked: string[] = [];
+    const outcome = await driveRun({
+      mind: spy,
+      host,
+      runId: "run_structured_shot",
+      plan: { kind: "fresh", documents, sourceNote: "十月记录" },
+      approve: (request) => {
+        asked.push(request.sentence);
+        expect(request.binding.tier).toBe("structured_shot");
+        if (request.binding.tier === "structured_shot") {
+          expect(request.binding.harness).toBe("codex");
+          expect(request.binding.model).toBeNull();
+          expect(request.binding.permissionMode).toBe("denyAll");
+        }
+        expect(host.frames.length).toBe(0);
+        expect(host.prepares).toBe(0);
+        expect(imports.length).toBe(0);
+        return true;
+      },
+    });
+    expect(asked.length).toBe(1);
+    const sentence = asked[0];
+    for (const part of [
+      "「白湖科考站」的定义",
+      "本批备注",
+      "codex",
+      "默认模型",
+      "零工具权限模式",
+      "denyAll",
+      "自身配置管理",
+    ]) {
+      expect(sentence.includes(part)).toBe(true);
+    }
+    for (const absent of ["first.invalid", "127.0.0.1", "http", "baseUrl", "host", "8 步", "密封"]) {
+      expect(sentence.includes(absent)).toBe(false);
+    }
+    expect(outcome.kind).toBe("finished");
+    if (outcome.kind === "finished") {
+      expect(outcome.status.state).toBe("completed");
+      expect(outcome.status.documents.map((document) => document.state)).toEqual(["nothing_to_infer"]);
+    }
+    expect(answers.length).toBeGreaterThan(0);
+    expect(imports.length).toBe(1);
+    expect(host.frames.map(shapeOf)).toEqual(["access", "judgments", "decisions"]);
+    expect(host.closed).toBe(true);
+  } finally {
+    mind.close();
+    await client.close();
+  }
+}, 120_000);
+
+test("Tier 2 decline imports nothing and sends no prompt", async () => {
+  const { client, mind } = await opened();
+  try {
+    const documents = await agreed(mind, [{ path: "10-21 观测.md", text: "# 观测\n" }]);
+    const { mind: spy, imports } = spied(mind);
+    const host = scriptedHost({
+      structured: { tier: "structured_shot", harness: "codex", model: { provider: "openai", modelId: "gpt-5-codex" }, permissionMode: "denyAll" },
+      answer: scriptedReply,
+    });
+    let approvals = 0;
+    const outcome = await driveRun({
+      mind: spy,
+      host,
+      runId: "run_structured_declined",
+      plan: { kind: "fresh", documents, sourceNote: null },
+      approve: ({ sentence }) => {
+        approvals += 1;
+        expect(sentence.includes("openai / gpt-5-codex")).toBe(true);
+        expect(sentence.includes("codex")).toBe(true);
+        expect(sentence.includes("零工具权限模式")).toBe(true);
+        expect(sentence.includes("first.invalid")).toBe(false);
+        expect(host.frames.length).toBe(0);
+        expect(host.prepares).toBe(0);
+        return false;
+      },
+    });
+    expect(outcome).toEqual({ kind: "declined" });
+    expect(approvals).toBe(1);
+    expect(imports.length).toBe(0);
+    expect(host.frames.length).toBe(0);
+    expect(host.closed).toBe(true);
+    expect((await mind.listIngestRuns()).length).toBe(0);
+  } finally {
+    mind.close();
+    await client.close();
+  }
+}, 120_000);
+
+for (const code of ["HOST_AUTH_UNAVAILABLE", "UNTRUSTED_FILE"] as const) {
+  test(`${code} is a blocked refusal before consent or import`, async () => {
+    const { client, mind } = await opened();
+    try {
+      const documents = await agreed(mind, [{ path: "10-21 观测.md", text: "# 观测\n" }]);
+      const { mind: spy, imports } = spied(mind);
+      const host = scriptedHost({
+        prepared: () => new HubRefusal(code, "private /Users/someone/agent"),
+        answer: scriptedReply,
+      });
+      const outcome = await driveRun({
+        mind: spy,
+        host,
+        runId: `run_${code}`,
+        plan: { kind: "fresh", documents, sourceNote: null },
+        approve: () => {
+          throw new Error("a refusal must not ask for consent");
+        },
+      });
+      expect(outcome).toEqual({ kind: "refused", code, delivery: "blocked" });
+      expect(JSON.stringify(outcome).includes("private")).toBe(false);
+      expect(imports.length).toBe(0);
+      expect(host.frames.length).toBe(0);
+      expect(host.closed).toBe(true);
+      expect((await mind.listIngestRuns()).length).toBe(0);
+    } finally {
+      mind.close();
+      await client.close();
+    }
+  }, 120_000);
+}
+
+test("destination and upstream changes map to distinct needs-consent outcomes", async () => {
+  for (const [code, reason] of [
+    ["DESTINATION_CHANGED", "the destination changed"],
+    ["UPSTREAM_CHANGED", "the upstream changed"],
+  ] as const) {
+    const { client, mind } = await opened();
+    try {
+      const documents = await agreed(mind, [{ path: "10-21 观测.md", text: "# 观测\n" }]);
+      const { mind: spy, imports } = spied(mind);
+      const host = scriptedHost({
+        prepared: () => new DestinationChanged(code, "moved before write"),
+        answer: scriptedReply,
+      });
+      const outcome = await driveRun({
+        mind: spy,
+        host,
+        runId: `run_${code}`,
+        plan: { kind: "fresh", documents, sourceNote: null },
+        approve: () => {
+          throw new Error("a changed target must ask again before consent");
+        },
+      });
+      expect(outcome).toEqual({
+        kind: "needs_consent",
+        reason,
+        code,
+        status: null,
+        delivery: "blocked",
+      });
+      expect(imports.length).toBe(0);
+      expect(host.frames.length).toBe(0);
+      expect(host.closed).toBe(true);
+    } finally {
+      mind.close();
+      await client.close();
+    }
+  }
+}, 120_000);
+
+test("a prompt-time auth refusal records one failure and sends zero prompt bytes", async () => {
+  const { client, mind } = await opened();
+  try {
+    const documents = await agreed(mind, [{ path: "10-21 观测.md", text: "# 观测\n" }]);
+    const { mind: spy, imports, answers } = spied(mind);
+    const host = scriptedHost({
+      prepared: () => DESTINATION,
+      answer: (request) => shapeOf(request) === "access"
+        ? new HubRefusal("HOST_AUTH_UNAVAILABLE", "private /Users/someone/agent")
+        : scriptedReply(request),
+    });
+    const outcome = await driveRun({
+      mind: spy,
+      host,
+      runId: "run_prompt_auth_refused",
+      plan: { kind: "fresh", documents, sourceNote: null },
+      approve: () => true,
+    });
+    expect(outcome.kind).toBe("refused");
+    if (outcome.kind === "refused") {
+      expect(outcome.code).toBe("HOST_AUTH_UNAVAILABLE");
+      expect(outcome.delivery).toBe("blocked");
+      expect(outcome.status?.documents.map((document) => document.state)).toEqual(["uncertain"]);
+    }
+    expect(imports.length).toBe(1);
+    expect(host.frames.length).toBe(0);
+    expect(answers.map(({ reply }) => reply.kind)).toEqual(["failed"]);
+    expect(JSON.stringify([outcome, answers]).includes("private")).toBe(false);
+    expect(host.closed).toBe(true);
+  } finally {
+    mind.close();
+    await client.close();
+  }
+}, 120_000);
+
+test("an invalid structured-shot target is refused before consent or import", async () => {
+  const { client, mind } = await opened();
+  try {
+    const documents = await agreed(mind, [{ path: "10-21 观测.md", text: "# 观测\n" }]);
+    const { mind: spy, imports } = spied(mind);
+    const invalid = {
+      tier: "structured_shot",
+      harness: "codex",
+      model: null,
+      permissionMode: "allowAll",
+    } as unknown as StructuredShotTarget;
+    const host = scriptedHost({
+      structured: invalid,
+      answer: scriptedReply,
+    });
+    const outcome = await driveRun({
+      mind: spy,
+      host,
+      runId: "run_invalid_structured",
+      plan: { kind: "fresh", documents, sourceNote: null },
+      approve: () => {
+        throw new Error("an invalid target must not ask for consent");
+      },
+    });
+    expect(outcome).toEqual({ kind: "refused", code: "INVALID_INPUT", delivery: "blocked" });
+    expect(imports.length).toBe(0);
+    expect(host.frames.length).toBe(0);
+    expect(host.prepares).toBe(0);
+    expect(host.closed).toBe(true);
   } finally {
     mind.close();
     await client.close();

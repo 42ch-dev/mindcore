@@ -11,6 +11,7 @@ import {
   type ResolvedDestination,
   type RoleFrameRequest,
 } from "../reasoning/hub";
+import type { StructuredShotTarget } from "./tiers";
 import { answerRequest, type TurnHost } from "./turn";
 
 const SCHEMA = {
@@ -29,13 +30,23 @@ const REQUEST: RoleRequest = {
   payload: '{"leg":"access","document_head":"# 观测\\n"}',
 };
 
+const STRUCTURED: StructuredShotTarget = {
+  tier: "structured_shot",
+  harness: "codex",
+  model: { provider: "loopback", modelId: "synthetic-model" },
+  permissionMode: "denyAll",
+};
+
 interface FakeHost extends TurnHost {
   readonly frames: { callId: string | undefined; request: RoleFrameRequest }[];
   readonly closed: boolean;
 }
 
 /** A host whose one turn is answered by `turn`, or throws what `turn` throws. */
-function hostOf(turn: (callId: string | undefined) => Promise<HostTurn>): FakeHost {
+function hostOf(
+  turn: (callId: string | undefined) => Promise<HostTurn>,
+  structured?: StructuredShotTarget,
+): FakeHost {
   const frames: { callId: string | undefined; request: RoleFrameRequest }[] = [];
   const prepared: ResolvedDestination = {
     provider: "loopback",
@@ -46,6 +57,7 @@ function hostOf(turn: (callId: string | undefined) => Promise<HostTurn>): FakeHo
   let closed = false;
   return {
     frames,
+    ...(structured === undefined ? {} : { structured }),
     get closed() {
       return closed;
     },
@@ -62,10 +74,10 @@ function hostOf(turn: (callId: string | undefined) => Promise<HostTurn>): FakeHo
   };
 }
 
-function completed(text: string): HostTurn {
+function completed(text: string, delivery: "blocked" | "sent" = "sent"): HostTurn {
   return {
     text,
-    delivery: "sent",
+    delivery,
     stopReason: "end_turn",
     frames: [],
   };
@@ -74,7 +86,11 @@ function completed(text: string): HostTurn {
 test("the turn forwards the request's own frame and call, and keeps a valid output", async () => {
   const host = hostOf(async () => completed('{"answer":"experienced"}'));
   const result = await answerRequest(host, REQUEST);
-  expect(result).toEqual({ kind: "reply", reply: { kind: "output", value: { answer: "experienced" }, detail: null } });
+  expect(result).toEqual({
+    kind: "reply",
+    reply: { kind: "output", value: { answer: "experienced" }, detail: null },
+    delivery: "sent",
+  });
   // The payload, prompt and schema are the library's; the driver authored none of them.
   expect(host.frames.length).toBe(1);
   expect(host.frames[0].callId).toBe("call-access-1");
@@ -92,6 +108,8 @@ test("a reply that is not one JSON document is a failed call, never a repair", a
   if (result.kind === "reply") {
     expect(result.reply.kind).toBe("failed");
     expect(result.reply.value).toBeNull();
+    expect(result.written).toBe(true);
+    expect(result.delivery).toBe("sent");
   }
 }, 30_000);
 
@@ -114,7 +132,7 @@ test("an abort, a stream end or a foreign identity is a failed call the library 
       throw new Error(message);
     });
     const result = await answerRequest(host, REQUEST);
-    expect(result.kind === "reply" && result.reply.kind).toBe("failed");
+    expect(result.kind === "reply" && result.reply.kind === "failed" && result.delivery === "blocked").toBe(true);
     expect(JSON.stringify(result).includes(message)).toBe(false);
     expect(JSON.stringify(result).includes("private-")).toBe(false);
   }
@@ -125,17 +143,91 @@ test("a destination the host refuses sends nothing and is no failed call", async
     throw new HubRefusal("PRELUDE_MODEL_UNREADABLE", "the session model is missing: private-token");
   });
   const result = await answerRequest(host, REQUEST);
-  expect(result).toEqual({ kind: "unknown_destination" });
+  expect(result).toEqual({
+    kind: "unknown_destination",
+    code: "PRELUDE_MODEL_UNREADABLE",
+    delivery: "blocked",
+  });
+}, 30_000);
+
+test("host authentication and untrusted-file refusals map to blocked refusals without leaking detail", async () => {
+  for (const code of ["HOST_AUTH_UNAVAILABLE", "UNTRUSTED_FILE"]) {
+    const host = hostOf(async () => {
+      throw new HubRefusal(code, "private path /Users/someone/secret");
+    });
+    const result = await answerRequest(host, REQUEST);
+    expect(result).toEqual({ kind: "refused", code, delivery: "blocked" });
+    expect(JSON.stringify(result).includes("private")).toBe(false);
+  }
 }, 30_000);
 
 test("a changed destination asks again instead of failing the call", async () => {
-  for (const code of ["DESTINATION_CHANGED", "UPSTREAM_CHANGED"]) {
+  for (const [code, expected] of [
+    ["DESTINATION_CHANGED", "destination_changed"],
+    ["UPSTREAM_CHANGED", "upstream_changed"],
+  ] as const) {
     const host = hostOf(async () => {
       throw new DestinationChanged(code, "the session destination differs from the consent");
     });
     const result = await answerRequest(host, REQUEST);
-    expect(result).toEqual({ kind: "destination_changed" });
+    expect(result).toEqual({ kind: expected, code, delivery: "blocked" });
   }
+}, 30_000);
+
+test("a structured shot validates the strict schema before any prompt byte is sent", async () => {
+  const loose: RoleRequest = {
+    ...REQUEST,
+    outputSchema: {
+      type: "object",
+      properties: { answer: { type: "string" } },
+      required: ["answer"],
+    },
+  };
+  for (const schema of [
+    loose.outputSchema,
+    { type: "object", properties: { answer: { oneOf: [{ type: "string" }] } }, required: ["answer"], additionalProperties: false },
+    { type: "object", properties: { answer: { const: "x" } }, required: ["answer"], additionalProperties: false },
+  ]) {
+    const host = hostOf(async () => completed('{"answer":"x"}'), STRUCTURED);
+    const result = await answerRequest(host, { ...REQUEST, outputSchema: schema });
+    expect(result.kind).toBe("reply");
+    if (result.kind === "reply") {
+      expect(result.reply.kind).toBe("failed");
+      expect(result.written).toBe(false);
+      expect(result.delivery).toBe("blocked");
+    }
+    expect(host.frames.length).toBe(0);
+  }
+}, 30_000);
+
+test("a structured shot with a strict schema and a closed reply succeeds", async () => {
+  const host = hostOf(async () => completed('{"answer":"x"}'), STRUCTURED);
+  const result = await answerRequest(host, REQUEST);
+  expect(result).toEqual({
+    kind: "reply",
+    reply: { kind: "output", value: { answer: "x" }, detail: null },
+    delivery: "sent",
+  });
+  expect(host.frames.length).toBe(1);
+}, 30_000);
+
+test("a completed turn whose delivery stayed blocked is retried, never trusted", async () => {
+  const host = hostOf(async () => completed('{"answer":"x"}', "blocked"));
+  const result = await answerRequest(host, REQUEST);
+  expect(result.kind).toBe("reply");
+  if (result.kind === "reply") {
+    expect(result.reply.kind).toBe("failed");
+    expect(result.written).toBe(false);
+    expect(result.delivery).toBe("blocked");
+  }
+}, 30_000);
+
+test("a malformed structured target is refused before any prompt byte is sent", async () => {
+  const invalid = { ...STRUCTURED, permissionMode: "allowAll" } as unknown as StructuredShotTarget;
+  const host = hostOf(async () => completed('{"answer":"x"}'), invalid);
+  const result = await answerRequest(host, REQUEST);
+  expect(result).toEqual({ kind: "refused", code: "INVALID_INPUT", delivery: "blocked" });
+  expect(host.frames.length).toBe(0);
 }, 30_000);
 
 test("a turn that times out after acceptance stays retryable and writes nothing new", async () => {
@@ -150,7 +242,23 @@ test("a turn that times out after acceptance stays retryable and writes nothing 
     reply: { kind: "failed", value: null, detail: "the role call timed out" },
     written: true,
     timedOut: true,
+    delivery: "sent",
   });
+}, 30_000);
+
+test("a non-preflight refusal before acceptance is blocked and retryable", async () => {
+  const host = hostOf(async () => {
+    throw new HubRefusal("PROTOCOL_ERROR", "private detail");
+  });
+  const result = await answerRequest(host, REQUEST);
+  expect(result).toEqual({
+    kind: "reply",
+    reply: { kind: "failed", value: null, detail: "the role call failed" },
+    written: false,
+    timedOut: false,
+    delivery: "blocked",
+  });
+  expect(JSON.stringify(result).includes("private")).toBe(false);
 }, 30_000);
 
 test("a call that never answers hits the deadline and is retryable", async () => {
@@ -158,5 +266,10 @@ test("a call that never answers hits the deadline and is retryable", async () =>
   const started = Date.now();
   const result = await answerRequest(host, REQUEST, 40);
   expect(Date.now() - started).toBeLessThan(5_000);
-  expect(result.kind === "reply" && result.reply.kind).toBe("failed");
+  expect(result.kind).toBe("reply");
+  if (result.kind === "reply") {
+    expect(result.reply.kind).toBe("failed");
+    expect(result.timedOut).toBe(true);
+    expect(result.delivery).toBe("blocked");
+  }
 }, 30_000);

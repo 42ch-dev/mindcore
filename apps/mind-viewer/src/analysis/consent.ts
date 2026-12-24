@@ -4,7 +4,13 @@
 // sending under the old agreement.
 import { createHash } from "crypto";
 
-import type { HostDestination } from "../reasoning/hub";
+import type { HostDestination } from "./destination";
+import {
+  structuredShotTarget,
+  type PureReasoningTarget,
+  type StructuredModel,
+  type StructuredShotTarget,
+} from "./tiers";
 
 /**
  * One document the consent covers, as the preview answered it: the display
@@ -26,15 +32,31 @@ export interface AgreedDocument {
   eligible: boolean;
 }
 
-/** What one consent covers, and nothing beyond it. */
-export interface ConsentBinding {
+/** A Tier 1 consent binding: the exact sealed host, provider, model and API. */
+export interface PureReasoningBinding {
+  tier: "pure_reasoning";
   /** The host, provider, model and API the material may reach. */
   destination: HostDestination;
+  /** The canonical harness entry when it is known. */
+  harness?: string;
   /** This batch's identity, so another batch never falls under this consent. */
   batchDigest: string;
   /** The saved definition the run pins, so a changed definition asks again. */
   profileDigest: string;
 }
+
+/** A Tier 2 consent binding: the harness, chosen/default model and closed permission mode. */
+export interface StructuredShotBinding {
+  tier: "structured_shot";
+  harness: string;
+  model: StructuredModel | null;
+  permissionMode: "denyAll";
+  batchDigest: string;
+  profileDigest: string;
+}
+
+/** What one consent covers, and nothing beyond it. */
+export type ConsentBinding = PureReasoningBinding | StructuredShotBinding;
 
 /** The digest of one ordered identity list. */
 export function digestOf(entries: readonly string[]): string {
@@ -73,22 +95,42 @@ export function pinnedDigest(
 
 /** Binds one consent, refusing a binding that could not cover anything. */
 export function bindConsent(
-  destination: HostDestination,
+  target: HostDestination | PureReasoningTarget | StructuredShotTarget,
   batch: string,
   profileDigest: string,
 ): ConsentBinding {
-  if (
-    destination.host.length === 0 ||
-    destination.provider.length === 0 ||
-    destination.id.length === 0 ||
-    destination.api.length === 0
-  ) {
-    throw new Error("the consent destination is incomplete");
-  }
   if (batch.length === 0 || profileDigest.length === 0) {
     throw new Error("the consent batch is incomplete");
   }
-  return { destination, batchDigest: batch, profileDigest };
+  if ("tier" in target && target.tier === "structured_shot") {
+    const structured = structuredShotTarget(target);
+    if (structured === null) throw new Error("the structured-shot target is incomplete");
+    return { ...structured, batchDigest: batch, profileDigest };
+  }
+  if (
+    typeof target.host !== "string" || target.host.length === 0 ||
+    typeof target.provider !== "string" || target.provider.length === 0 ||
+    typeof target.id !== "string" || target.id.length === 0 ||
+    typeof target.api !== "string" || target.api.length === 0
+  ) {
+    throw new Error("the consent destination is incomplete");
+  }
+  const harness = "harness" in target && typeof target.harness === "string" &&
+      target.harness.trim().length > 0
+    ? target.harness
+    : undefined;
+  return {
+    tier: "pure_reasoning",
+    ...(harness === undefined ? {} : { harness }),
+    destination: {
+      host: target.host,
+      provider: target.provider,
+      id: target.id,
+      api: target.api,
+    },
+    batchDigest: batch,
+    profileDigest,
+  };
 }
 
 /** Whether two sanitized destinations name the same place. */
@@ -103,11 +145,30 @@ export function sameDestination(left: HostDestination, right: HostDestination): 
 
 /** Whether a binding still covers exactly what it was taken for. */
 export function sameBinding(left: ConsentBinding, right: ConsentBinding): boolean {
-  return (
-    sameDestination(left.destination, right.destination) &&
-    left.batchDigest === right.batchDigest &&
-    left.profileDigest === right.profileDigest
-  );
+  if (
+    left.batchDigest !== right.batchDigest ||
+    left.profileDigest !== right.profileDigest ||
+    left.tier !== right.tier
+  ) {
+    return false;
+  }
+  if (left.tier === "pure_reasoning" && right.tier === "pure_reasoning") {
+    return (
+      sameDestination(left.destination, right.destination) &&
+      (left.harness ?? null) === (right.harness ?? null)
+    );
+  }
+  if (left.tier === "structured_shot" && right.tier === "structured_shot") {
+    const sameModel = left.model === null || right.model === null
+      ? left.model === right.model
+      : left.model.provider === right.model.provider && left.model.modelId === right.model.modelId;
+    return (
+      left.harness === right.harness &&
+      left.permissionMode === right.permissionMode &&
+      sameModel
+    );
+  }
+  return false;
 }
 
 /** The count and definition the consent sentence names. */
@@ -120,15 +181,38 @@ export interface ConsentSubject {
   sourceNote: string | null | undefined;
 }
 
+/** What a pure-reasoning sentence needs: exact destination fields, API optional for legacy callers. */
+export type PureReasoningInput = Pick<HostDestination, "host" | "provider" | "id"> & {
+  api?: string;
+  tier?: "pure_reasoning";
+  harness?: string;
+};
+
+export type ConsentTargetInput = PureReasoningInput | StructuredShotTarget;
+
 /**
- * The sentence the user agrees to, naming the destination by host, provider and
- * model together: the host is where the material goes and the provider and
- * model are who reads it.
+ * The sentence the user agrees to. Tier 1 names the exact host, provider,
+ * model and API; Tier 2 discloses the harness, chosen or default model and
+ * zero-tool mode, and never fabricates a host or base URL.
  */
 export function consentSentence(
-  { host, provider, id }: Pick<HostDestination, "host" | "provider" | "id">,
+  target: ConsentTargetInput,
   { documents, name, sourceNote }: ConsentSubject,
 ): string {
   const note = sourceNote === undefined ? "、本批原有备注（如有）" : sourceNote === null ? "" : "、本批备注";
-  return `同意后，这 ${documents} 份文档、「${name}」的定义${note}和相关的过往事实、判断及其证据（如有）将发送到 ${host} 上的 ${provider} / ${id}。`;
+  const structured = structuredShotTarget(target);
+  if (structured !== null) {
+    const model = structured.model === null
+      ? `${structured.harness} 的默认模型`
+      : `${structured.model.provider === null ? "" : `${structured.model.provider} / `}${structured.model.modelId}`;
+    return `同意后，这 ${documents} 份文档、「${name}」的定义${note}和相关的过往事实、判断及其证据（如有）将通过 ${structured.harness} 以零工具权限模式（denyAll）和模型 ${model} 读取，并发送到由 ${structured.harness} 自身配置管理的上游端点。`;
+  }
+  if (target.tier === "structured_shot") {
+    throw new Error("the structured-shot target is incomplete");
+  }
+  const api = typeof target.api === "string" && target.api.length > 0 ? ` / ${target.api}` : "";
+  const harness = typeof target.harness === "string" && target.harness.trim().length > 0
+    ? `，${target.harness}`
+    : "";
+  return `同意后，这 ${documents} 份文档、「${name}」的定义${note}和相关的过往事实、判断及其证据（如有）将发送到 ${target.host} 上的 ${target.provider} / ${target.id}${api}（纯推理，8 步密封${harness}）。`;
 }
