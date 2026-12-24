@@ -1,4 +1,4 @@
-import { computed, effect, Scroll, signal, Text, untracked, View, windowSize } from "nsh";
+import { computed, Scroll, signal, Text, View, windowSize } from "nsh";
 import { Dialog } from "nsh/base";
 import type { InputRef, ViewRef } from "nsh";
 import type { ProfileView } from "mindcore";
@@ -31,7 +31,7 @@ interface State {
   failure: string | null;
 }
 
-export function createViewer(useClient: UseClient) {
+export function createViewer(useClient: UseClient, onFinishedChange?: (mind: FinishedMind | null) => void) {
   const view = signal<State>({
     minds: [], phase: "loading", selectedId: null, definitionOpen: false,
     creating: false, draft: emptyDraft(), nameMissing: false, failure: null,
@@ -56,6 +56,14 @@ export function createViewer(useClient: UseClient) {
     return mind?.definition ? mind as FinishedMind : null;
   }
 
+  let lastFinishedId: string | undefined;
+  function syncFinished() {
+    const mind = finished();
+    if (mind?.id === lastFinishedId) return;
+    lastFinishedId = mind?.id;
+    onFinishedChange?.(mind);
+  }
+
   function focusName() {
     queueMicrotask(() => nameInput?.focus());
   }
@@ -66,6 +74,7 @@ export function createViewer(useClient: UseClient) {
       ...state, creating: false, selectedId: id, definitionOpen: false,
       draft: drafts.get(id) ?? emptyDraft(), nameMissing: false, failure: null,
     }));
+    syncFinished();
     if (finishing()) focusName();
   }
 
@@ -81,6 +90,7 @@ export function createViewer(useClient: UseClient) {
         draft: emptyDraft(), nameMissing: false, failure: null,
       }));
     }
+    syncFinished();
     focusName();
   }
 
@@ -113,6 +123,7 @@ export function createViewer(useClient: UseClient) {
       creating: !selected, definitionOpen: showDefinition,
       draft: selected && !selected.definition ? drafts.get(selected.id) ?? emptyDraft() : emptyDraft(),
     }));
+    syncFinished();
     if (showDefinition) focusImport();
     else if (!selected || finishing()) focusName();
   }
@@ -121,11 +132,13 @@ export function createViewer(useClient: UseClient) {
     view.update((state) => ({
       ...state, phase: "failed", creating: false, selectedId: savedId, minds: [], definitionOpen: false,
     }));
+    syncFinished();
   }
 
   async function load() {
     const savedId = view().selectedId;
     view.update((state) => ({ ...state, phase: "loading" }));
+    syncFinished();
     let minds: MindEntry[];
     try {
       minds = await useClient(readMinds);
@@ -199,7 +212,10 @@ export function createViewer(useClient: UseClient) {
 }
 
 export function MindWindow(props: { useClient: UseClient; host: WindowHost }) {
-  const viewer = createViewer(props.useClient);
+  const viewer = createViewer(props.useClient, (mind) => {
+    family.set("memory");
+    flow.select(mind);
+  });
   const { view, current, finishing, finished } = viewer;
   attachReader(props.useClient);
   const family = signal<FamilyKind>("memory");
@@ -212,13 +228,7 @@ export function MindWindow(props: { useClient: UseClient; host: WindowHost }) {
   }, { preference: storagePreferences });
   const harness = computed(() => harnessViewOf(flow.discovering(), flow.destination(), flow.selectedKey()));
   const selection = computed(() => finished()?.id);
-  effect(() => {
-    selection();
-    untracked(() => {
-      family.set("memory");
-      flow.select(finished());
-    });
-  });
+  flow.select(finished());
 
   function closeSheet(duplicate = false) {
     flow.closePreview(duplicate);
@@ -348,7 +358,7 @@ export function MindWindow(props: { useClient: UseClient; host: WindowHost }) {
       />
       <Dialog
         open={flow.notice() !== null} onCancel={closeSheet} animation="none" accessibilityLabel="分析去向"
-        backdropStyle={{ backgroundColor: "#1f1d1947" }}
+        backdropStyle={{ backgroundColor: tokens.inkOverlay }}
         style={{ width: "100%", maxWidth: 520, borderRadius: 12, backgroundColor: tokens.paper }}
       >
         <Scroll style={{ maxHeight: Math.max(240, windowSize().height - 48) }} contentStyle={{ gap: 16, padding: 20 }}>

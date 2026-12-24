@@ -9,7 +9,7 @@ import { Consent } from "./Consent";
 import { focusRing, hoverWash, tokens, useStackedLayout } from "./Window";
 
 /** The 28% ink the window dims to where the platform draws the dim inside the app. */
-const inkOverlay = "#1f1d1947";
+const inkOverlay = tokens.inkOverlay;
 
 const heading17 = {
   fontFamily: tokens.sans,

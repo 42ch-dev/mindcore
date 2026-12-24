@@ -1,7 +1,7 @@
 // The reading column of one Mind: 记忆 / 知识 / 认知 over one list, the scope of a later run, and
 // a scroll of items whose passages open in place. Every load reads this Mind again; a result that
 // arrives after another Mind or family was chosen is dropped.
-import { computed, effect, Scroll, signal, Text, untracked, View } from "nsh";
+import { computed, effect, linkedSignal, Scroll, signal, Text, untracked, View } from "nsh";
 import type { Signal } from "nsh";
 import { Tab, Tabs } from "nsh/base";
 import type { MindcoreClient } from "mindcore";
@@ -45,18 +45,26 @@ export function Families(props: {
   revision?: number;
 }) {
   const kind = props.family ?? signal<FamilyKind>("memory");
-  const scope = signal<ReadingScope>("current");
-  const loaded = signal<LoadState>({ status: "loading" });
+  const scope = linkedSignal<ReadingScope>(() => {
+    props.mindId;
+    props.latestRunId;
+    return "current";
+  });
+  const viewEpoch = computed(() => ({ mindId: props.mindId, family: kind(), runId: props.latestRunId }));
+  const settled = signal<{ epoch: object; state: LoadState } | null>(null);
+  const loaded = computed<LoadState>(() => {
+    const current = settled();
+    return current !== null && current.epoch === viewEpoch() ? current.state : { status: "loading" };
+  });
   const latestCompleted = computed(() => {
     const state = loaded();
     if (state.status !== "ready" || props.runs < 2 || props.latestRunId === null) return false;
     const run = state.view.production.run;
     return run?.state === "completed" && run.runId === props.latestRunId;
   });
-  let previousMind: string | undefined;
-  let previousFamily: FamilyKind | undefined;
-  let previousRun: string | null | undefined;
 
+  // A same-view refresh keeps the column and its open evidence mounted until the new read lands;
+  // signal writes happen only when the async read settles, outside the effect run.
   effect(() => {
     const mindId = props.mindId;
     const family = kind();
@@ -64,23 +72,14 @@ export function Families(props: {
     const scoped = props.runs >= 2;
     const client = untracked(() => props.client);
     void props.revision;
-    if (previousMind !== mindId || previousRun !== runId) {
-      scope.set("current");
-    }
-    // A same-view refresh keeps the column and its open evidence mounted until the new read lands.
-    if (previousMind !== mindId || previousFamily !== family || previousRun !== runId) {
-      loaded.set({ status: "loading" });
-    }
-    previousMind = mindId;
-    previousFamily = family;
-    previousRun = runId;
+    const epoch = viewEpoch();
     let active = true;
     void loadFamily(mindId, family, scoped ? runId : null, { client }).then(
       (view) => {
-        if (active) loaded.set({ status: "ready", view });
+        if (active) settled.set({ epoch, state: { status: "ready", view } });
       },
       () => {
-        if (active) loaded.set({ status: "failed" });
+        if (active) settled.set({ epoch, state: { status: "failed" } });
       },
     );
     return () => { active = false; };

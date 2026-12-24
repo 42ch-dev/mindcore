@@ -1,4 +1,4 @@
-import { batch, computed, effect, signal, untracked } from "nsh";
+import { batch, computed, effect, signal } from "nsh";
 import { consentSentence } from "../analysis/consent";
 import {
   structuredShotTarget,
@@ -421,12 +421,12 @@ export interface SheetProps {
 }
 
 export function importSession(props: SheetProps) {
-  const view = signal<"choose" | "preview" | "failed">("choose");
+  const viewState = signal<"choose" | "preview" | "failed">("choose");
   const picking = signal(false);
-  const preview = signal<Preview | null>(null);
+  const previewState = signal<Preview | null>(null);
   const selection = signal<SheetSelection>({ open: [], note: "", choiceKey: null });
   const excludedOpen = signal(false);
-  const freshness = signal<"current" | "refreshing" | "stale">("current");
+  const refreshDone = signal<{ turn: number; run: number; status: "current" | "stale" } | null>(null);
   const preferredKey = computed(() =>
     props.choiceKey !== undefined ? props.choiceKey : selection().choiceKey);
   const selector = computed(() => selectorOf(props.destination?.choices ?? [], preferredKey()));
@@ -439,46 +439,77 @@ export function importSession(props: SheetProps) {
     return owner?.name === props.mindName && owner.identify === props.identify;
   }
 
+  function currentOwner() {
+    return props.open && (owner === null || sameMind());
+  }
+
+  const view = computed<"choose" | "preview" | "failed">(() =>
+    currentOwner() ? viewState() : "choose");
+  const preview = computed<Preview | null>(() =>
+    currentOwner() ? previewState() : null);
+
+  // Counts runs that finished for the current batch without writing signals inside an effect.
+  type RunWatch = { active: boolean; finished: number; startFinished: number; turn: number };
+  let runWatch: RunWatch = { active: props.running, finished: 0, startFinished: 0, turn: visit };
+  function trackRun(): RunWatch {
+    const active = props.running && currentOwner();
+    if (runWatch.turn !== visit) {
+      runWatch = { active, finished: runWatch.finished, startFinished: runWatch.finished, turn: visit };
+    } else if (runWatch.active && !active) {
+      runWatch = { active, finished: runWatch.finished + 1, startFinished: runWatch.startFinished, turn: visit };
+    } else {
+      runWatch = { active, finished: runWatch.finished, startFinished: runWatch.startFinished, turn: visit };
+    }
+    return runWatch;
+  }
+
+  const freshness = computed<"current" | "refreshing" | "stale">(() => {
+    const running = props.running;
+    if (!currentOwner()) return "current";
+    if (running) return "refreshing";
+    const current = previewState();
+    if (!current || !current.documents.length) return "current";
+    const w = trackRun();
+    if (w.finished === w.startFinished) return "current";
+    const done = refreshDone();
+    return done !== null && done.turn === visit && done.run === w.finished ? done.status : "refreshing";
+  });
+
   // A run may finish during either the picker or the preview. Never expose the
   // old eligibility between unlocking the sheet and receiving the new answer.
+  // The effect only starts async work; every signal write happens after `await`.
   effect(() => {
-    const running = props.running;
     const current = preview();
-    if (!props.open || (owner && !sameMind())) {
-      reset();
-    } else if (running) {
-      freshness.set("refreshing");
-    } else if (current && untracked(freshness) === "refreshing") {
-      let cancelled = false;
-      const turn = visit;
-      const valid = () => !cancelled && turn === visit && props.open && !props.running && sameMind();
-      async function refresh(snapshot: Preview) {
-        try {
-          const identities = await props.identify({
-            documents: snapshot.documents.map(({ path, text }) => ({ path, bytes: text })),
-          });
-          if (!valid()) return;
-          if (identities.length !== snapshot.documents.length ||
-              snapshot.documents.some((document, index) => identities[index].digest !== document.digest)) {
-            freshness.set("stale");
-            return;
-          }
-          const documents = snapshot.documents.map((document, index) => {
-            const { present, analyzed } = identities[index];
-            return { ...document, present, analyzed, eligible: !(present && analyzed) };
-          });
-          batch(() => {
-            preview.set({ ...snapshot, documents });
-            freshness.set("current");
-          });
-        } catch {
-          if (valid()) freshness.set("stale");
+    if (freshness() !== "refreshing" || props.running || !current || !current.documents.length) return;
+    let cancelled = false;
+    const turn = visit;
+    const finishedRun = runWatch.finished;
+    const valid = () => !cancelled && turn === visit && props.open && !props.running && sameMind() && previewState() === current;
+    async function refresh(snapshot: Preview) {
+      try {
+        const identities = await props.identify({
+          documents: snapshot.documents.map(({ path, text }) => ({ path, bytes: text })),
+        });
+        if (!valid()) return;
+        if (identities.length !== snapshot.documents.length ||
+            snapshot.documents.some((document, index) => identities[index].digest !== document.digest)) {
+          refreshDone.set({ turn, run: finishedRun, status: "stale" });
+          return;
         }
+        const documents = snapshot.documents.map((document, index) => {
+          const { present, analyzed } = identities[index];
+          return { ...document, present, analyzed, eligible: !(present && analyzed) };
+        });
+        batch(() => {
+          previewState.set({ ...snapshot, documents });
+          refreshDone.set({ turn, run: finishedRun, status: "current" });
+        });
+      } catch {
+        if (valid()) refreshDone.set({ turn, run: finishedRun, status: "stale" });
       }
-      if (current.documents.length) void refresh(current);
-      else freshness.set("current");
-      return () => { cancelled = true; };
     }
+    void refresh(current);
+    return () => { cancelled = true; };
   });
 
   // An async discovery fills the offer after pick(); bind the baseline once it
@@ -527,12 +558,13 @@ export function importSession(props: SheetProps) {
     visit += 1;
     shown = null;
     owner = null;
-    freshness.set("current");
-    view.set("choose");
+    viewState.set("choose");
     picking.set(false);
-    preview.set(null);
+    previewState.set(null);
     selection.set({ open: [], note: "", choiceKey: null });
     excludedOpen.set(false);
+    refreshDone.set(null);
+    trackRun();
   }
 
   function close() {
@@ -545,18 +577,18 @@ export function importSession(props: SheetProps) {
     if (!props.open || picking()) return;
     const turn = ++visit;
     owner = { name: props.mindName, identify: props.identify };
-    freshness.set(props.running ? "refreshing" : "current");
+    trackRun();
     picking.set(true);
     try {
       const next = await read();
       if (!props.open || turn !== visit || !sameMind() || next === null) return;
       shown = props.destination ? offerSignature(props.destination) : null;
-      preview.set(next);
+      previewState.set(next);
       selection.set(initialSelection(next));
       excludedOpen.set(false);
-      view.set("preview");
+      viewState.set("preview");
     } catch {
-      if (turn === visit && props.open) view.set("failed");
+      if (turn === visit && props.open) viewState.set("failed");
     } finally {
       if (turn === visit) picking.set(false);
     }

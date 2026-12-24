@@ -43,6 +43,7 @@ export function Rail(props: {
           fontSize: 14,
           fontWeight: 600,
           letterSpacing: 0.5,
+          flexShrink: 0,
           color: tokens.inkSecondary,
           paddingHorizontal: 10,
           paddingBottom: narrow() ? 0 : 16,

@@ -28,8 +28,6 @@ const activeStyle = {
   fontWeight: 600,
   lineHeight: 18.9,
   color: tokens.ink,
-  numberOfLines: 1,
-  textOverflow: "ellipsis",
 } as const;
 
 const modelStyle = {
@@ -227,7 +225,7 @@ export function RailHarness(props: {
           animation="none"
           onCancel={() => props.onOpenChange(false)}
           accessibilityLabel="分析工具与模型"
-          backdropStyle={{ backgroundColor: "#1f1d1947" }}
+          backdropStyle={{ backgroundColor: tokens.inkOverlay }}
           style={{ width: "100%", maxWidth: 520, borderRadius: 12, backgroundColor: tokens.paper }}
         >
           <Scroll
