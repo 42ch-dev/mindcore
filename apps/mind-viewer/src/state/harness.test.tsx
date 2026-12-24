@@ -3,7 +3,13 @@
 // switchers and 重新检测, shared selection and Storage persistence, keyboard and unclipped
 // layout, import-sheet consent collapsed by default, and fail-closed sanitized states.
 import { expect, open, test, type App } from "nsh/test";
-import { ANALYZED_SENTENCE, DISCOVERING_SENTENCE, EMPTY_SENTENCE, choiceKey } from "./consent";
+import {
+  ANALYZED_SENTENCE,
+  DISCOVERING_SENTENCE,
+  EMPTY_SENTENCE,
+  choiceKey,
+  type SelectorModel,
+} from "./consent";
 import { HARNESS_AUTH_MISSING, HARNESS_UNAVAILABLE } from "./harness";
 import { A } from "./station.fixture";
 
@@ -465,3 +471,239 @@ test("empty and analyzed picks report locally in the sheet while the Rail keeps 
     }
   }
 }, 60_000);
+
+function pickerModels(): SelectorModel[] {
+  const pureModel = (
+    key: string, provider: string, modelId: string, host: string, api = "openai-completions",
+  ): SelectorModel => ({
+    key, label: `${provider} / ${modelId}`, provider, modelId,
+    tier: "pure_reasoning", harness: "omp", sub: `${host} · ${api}`,
+  });
+  return [
+    pureModel("k-haiku", "amazon-bedrock", "anthropic.claude-haiku-4-5", "白湖工作站", "bedrock-converse"),
+    pureModel("k-sonnet", "amazon-bedrock", "anthropic.claude-sonnet-4-6", "白湖工作站", "bedrock-converse"),
+    pureModel("k-luna", "openai", "gpt-6-luna", "另一台工作站"),
+    pureModel("k-pro", "openai", "gpt-6-pro", "另一台工作站"),
+    pureModel("k-deepseek", "deepseek", "deepseek-v4-flash", "本地推理机"),
+    {
+      key: "k-default", label: "默认模型", provider: null, modelId: "默认模型",
+      tier: "structured_shot", harness: "codex", sub: "由 codex 本地配置决定",
+    },
+  ];
+}
+
+function launchModelPicker(
+  models: SelectorModel[],
+  options: { initialKey?: string | null; width?: number; height?: number; narrow?: boolean } = {},
+) {
+  return open("../ui/ModelPicker.tsx", {
+    platform: "macos",
+    width: options.width ?? 860,
+    height: options.height ?? 760,
+    host: {
+      params: {
+        modelPickerFixture: true,
+        models: models.map((model) => ({ ...model })),
+        initialKey: options.initialKey ?? models[0]?.key ?? null,
+        ...(options.narrow === undefined ? {} : { narrow: options.narrow }),
+      },
+    },
+  });
+}
+
+test("ModelPicker opens with group headers under filterable=false and top chips, filters by query and chip, and clears", async () => {
+  const app = await launchModelPicker(pickerModels(), { initialKey: "k-luna" });
+  try {
+    await app.waitFor("id:mp-input");
+    expect(app.value("id:mp-input")).toBe("openai / gpt-6-luna");
+    expect(app.shows("id:mp-chips")).toBe(false);
+    expect(app.texts().some((t) => t.includes("（如") || t.includes("（例如"))).toBe(false);
+
+    await app.press("id:mp-input");
+    await app.waitFor("id:mp-chips");
+    const texts = app.texts();
+    // Exact provider titles are SelectItem group headers (chips read "<provider> <count>").
+    for (const header of ["amazon-bedrock", "openai", "deepseek", "其他"]) {
+      expect(texts).toContain(header);
+    }
+    expect(texts).toContain("白湖工作站 · bedrock-converse");
+    expect(texts).toContain("由 codex 本地配置决定");
+    const chipsLayout = app.layout("id:mp-chips");
+    const firstGroup = app.layout("text:amazon-bedrock");
+    if (!chipsLayout || !firstGroup) throw new Error("missing chips/group layout");
+    expect(chipsLayout.y + chipsLayout.height).toBeLessThanOrEqual(firstGroup.y + 1);
+
+    // Multi-token query filters across provider and modelId and updates chip counts.
+    await app.type("id:mp-input", "bedrock haiku");
+    await app.waitUntil(() => !app.shows("text:anthropic.claude-sonnet-4-6"));
+    expect(app.shows("text:anthropic.claude-haiku-4-5")).toBe(true);
+    expect(app.texts()).toContain("全部 1");
+    expect(app.texts()).toContain("amazon-bedrock 1");
+
+    // Suffix clear button resets query; full list comes back.
+    await app.press("id:mp-clear");
+    await app.waitUntil(() => app.shows("text:anthropic.claude-sonnet-4-6") && app.shows("text:gpt-6-luna"));
+    expect(app.shows("id:mp-clear")).toBe(false);
+
+    // Provider chip restricts to one provider and sets aria-pressed.
+    await app.press("id:mp-chip-amazon-bedrock");
+    await app.waitUntil(() => !app.shows("text:gpt-6-luna"));
+    expect(app.accessibility("id:mp-chip-amazon-bedrock")?.pressed).toBe("true");
+    expect(app.accessibility("id:mp-chip-all")?.pressed).toBe("false");
+    expect(app.shows("text:anthropic.claude-haiku-4-5")).toBe(true);
+    expect(app.shows("text:deepseek-v4-flash")).toBe(false);
+
+    await app.press("id:mp-chip-all");
+    await app.waitUntil(() => app.shows("text:gpt-6-luna") && app.shows("text:deepseek-v4-flash"));
+    expect(app.accessibility("id:mp-chip-all")?.pressed).toBe("true");
+  } finally {
+    app.dispose();
+  }
+}, 30_000);
+
+test("ModelPicker selects via Down/Up/Enter and option press, shows full model and one check mark", async () => {
+  const app = await launchModelPicker(pickerModels(), { initialKey: "k-haiku" });
+  try {
+    await app.waitFor("id:mp-input");
+    await app.press("id:mp-input");
+    await app.waitFor("text:gpt-6-luna");
+    await app.keyboard.press("down");
+    await app.keyboard.press("down");
+    await app.keyboard.press("down");
+    await app.keyboard.press("up");
+    await app.keyboard.press("enter");
+
+    await app.waitUntil(() => app.value("id:mp-input") === "openai / gpt-6-luna" && !app.shows("id:mp-chips"));
+    expect(app.shows("id:mp-chips")).toBe(false);
+    expect(app.shows("id:fixture-dialog")).toBe(true);
+    expect(app.shows("text:openai / gpt-6-luna")).toBe(true);
+
+    await app.press("id:mp-input");
+    await app.waitFor("text:gpt-6-pro");
+    expect(app.texts().filter((t) => t === "✓")).toHaveLength(1);
+
+    await app.press("id:mp-option-3");
+    await app.waitUntil(() => app.value("id:mp-input") === "openai / gpt-6-pro");
+    expect(app.shows("id:mp-chips")).toBe(false);
+  } finally {
+    app.dispose();
+  }
+}, 30_000);
+
+test("ModelPicker Esc closes only the open list, resets query, and a second Esc closes the outer Dialog", async () => {
+  const app = await launchModelPicker(pickerModels(), { initialKey: "k-luna" });
+  try {
+    await app.waitFor("id:mp-input");
+    expect(app.shows("id:fixture-dialog")).toBe(true);
+    await app.press("id:mp-input");
+    await app.waitFor("text:gpt-6-pro");
+    await app.type("id:mp-input", "deepseek");
+    await app.waitUntil(() => !app.shows("text:gpt-6-pro"));
+
+    await app.keyboard.press("escape");
+    await app.waitFor("id:mp-chips", { state: "gone" });
+    expect(app.shows("id:fixture-dialog")).toBe(true);
+
+    // Reopening after Esc shows the full unfiltered list (query was reset on close).
+    await app.press("id:mp-input");
+    await app.waitFor("text:gpt-6-pro");
+    await app.keyboard.press("escape");
+    await app.waitFor("id:mp-chips", { state: "gone" });
+    expect(app.shows("id:fixture-dialog")).toBe(true);
+
+    await app.keyboard.press("escape");
+    await app.waitFor("id:fixture-dialog", { state: "gone" });
+  } finally {
+    app.dispose();
+  }
+}, 30_000);
+
+test("ModelPicker empty state includes trimmed query and active chip, and 清空搜索条件 restores all models", async () => {
+  const app = await launchModelPicker(pickerModels(), { initialKey: "k-luna" });
+  try {
+    await app.waitFor("id:mp-input");
+    await app.press("id:mp-input");
+    await app.waitFor("id:mp-chips");
+    await app.press("id:mp-chip-openai");
+    await app.waitUntil(() => !app.shows("text:deepseek-v4-flash"));
+    await app.type("id:mp-input", "  zzz-nonexistent  ");
+    await app.waitFor("id:mp-empty");
+    expect(app.texts()).toContain("没有匹配「zzz-nonexistent」的模型（openai）");
+    expect(app.texts()).not.toContain("gpt-6-luna");
+
+    await app.press("id:mp-empty-clear");
+    await app.waitUntil(() => app.shows("text:anthropic.claude-haiku-4-5") && app.shows("text:deepseek-v4-flash"));
+    for (const id of ["anthropic.claude-haiku-4-5", "anthropic.claude-sonnet-4-6", "gpt-6-luna", "gpt-6-pro", "deepseek-v4-flash", "默认模型"]) {
+      expect(app.shows(`text:${id}`)).toBe(true);
+    }
+    expect(app.accessibility("id:mp-chip-all")?.pressed).toBe("true");
+    expect(app.shows("id:mp-empty")).toBe(false);
+  } finally {
+    app.dispose();
+  }
+}, 30_000);
+
+test("ModelPicker 360x680 narrow popup and scrolling list render 42+ models unclipped with full trigger modelId", async () => {
+  const providers = ["amazon-bedrock", "openai", "deepseek", "google-vertex-ai"];
+  const many: SelectorModel[] = Array.from({ length: 48 }, (_, i) => {
+    const provider = providers[i % providers.length];
+    const modelId = `${provider}-claude-haiku-extended-model-id-${String(i).padStart(3, "0")}`;
+    return {
+      key: `m-${i}`, label: `${provider} / ${modelId}`, provider, modelId,
+      tier: "pure_reasoning", harness: "omp", sub: `工作站 ${i} · openai-completions`,
+    };
+  });
+  const app = await launchModelPicker(many, {
+    initialKey: "m-0", width: 360, height: 680, narrow: true,
+  });
+  try {
+    await app.waitFor("id:mp-input");
+    expect(app.value("id:mp-input")).toBe(many[0].label);
+    await app.press("id:mp-input");
+    await app.waitFor("id:mp-chips");
+    expect(app.shows("id:mp-chip-google-vertex-ai")).toBe(true);
+
+    for (const id of ["mp", "mp-input", "mp-chips", "mp-chip-all", "mp-chip-google-vertex-ai"]) {
+      const frame = app.layout(`id:${id}`);
+      if (!frame) throw new Error(`missing layout for ${id}`);
+      expect(frame.clipped).toBe(false);
+      expect(frame.x).toBeGreaterThanOrEqual(0);
+      expect(frame.x + frame.width).toBeLessThanOrEqual(360);
+      expect(frame.y).toBeGreaterThanOrEqual(0);
+      expect(frame.y + frame.height).toBeLessThanOrEqual(680);
+    }
+
+    // The popup's scrolling list viewport itself stays inside the 360x680 window.
+    const findScroll = (nodes: { type: string; frame: { x: number; y: number; width: number; height: number }; children: unknown[] }[]): { x: number; y: number; width: number; height: number } | null => {
+      for (const node of nodes) {
+        if (node.type === "scroll") return node.frame;
+        const nested = findScroll(node.children as typeof nodes);
+        if (nested) return nested;
+      }
+      return null;
+    };
+    const scroll = findScroll(app.layoutTree() as unknown as { type: string; frame: { x: number; y: number; width: number; height: number }; children: unknown[] }[]);
+    if (!scroll) throw new Error("missing popup list scroll viewport");
+    expect(scroll.x).toBeGreaterThanOrEqual(0);
+    expect(scroll.x + scroll.width).toBeLessThanOrEqual(360);
+    expect(scroll.y).toBeGreaterThanOrEqual(0);
+    expect(scroll.y + scroll.height).toBeLessThanOrEqual(680);
+
+    // First row sits fully inside the unclipped viewport; its 14px-separated group header is visible above it.
+    const firstOption = app.layout("id:mp-option-0");
+    if (!firstOption) throw new Error("missing first option layout");
+    expect(firstOption.clipped).toBe(false);
+    expect(firstOption.y).toBeGreaterThanOrEqual(scroll.y);
+    expect(firstOption.y + firstOption.height).toBeLessThanOrEqual(scroll.y + scroll.height + 1);
+
+    // Search narrows to a single match (group header for that provider renders) and selects cleanly.
+    await app.type("id:mp-input", "deepseek 006");
+    await app.waitUntil(() => app.shows("text:deepseek-claude-haiku-extended-model-id-006") && !app.shows("text:deepseek-claude-haiku-extended-model-id-002"));
+    expect(app.texts()).toContain("deepseek");
+    await app.keyboard.press("enter");
+    await app.waitUntil(() => app.value("id:mp-input") === many[6].label);
+    expect(app.shows("id:fixture-dialog")).toBe(true);
+  } finally {
+    app.dispose();
+  }
+}, 30_000);

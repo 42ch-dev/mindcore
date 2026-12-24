@@ -1,5 +1,5 @@
-// One restrained select over a labelled set of targets: shared by the onboarding/rail
-// harness switcher and the import sheet's destination selector.
+// Restrained Select over a small labelled target set: currently the analysis-tool
+// harness switcher and the import sheet's destination selector (models use ModelPicker).
 import { Text, View } from "nsh";
 import { Select } from "nsh/base";
 import { focusRing, tokens } from "./Window";
