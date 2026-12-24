@@ -5249,7 +5249,7 @@ mod role_call_tests {
     fn a_replaced_waker_wakes_only_the_latest_on_cancellation() {
         let cancellation = Arc::new(RoleCancellation::default());
         let polls = Arc::new(AtomicUsize::new(0));
-        let mut wait = Box::pin(poll_cancellable(
+        let mut wait = std::pin::pin!(poll_cancellable(
             ThirdPoll {
                 polls: Arc::clone(&polls),
             },

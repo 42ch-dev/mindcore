@@ -4417,7 +4417,7 @@ mod tests {
                 exclusion: fixture.store.acquire_writer_exclusion().await,
             },
         };
-        let mut future = Box::pin(crate::entry::fenced_job(
+        let mut future = std::pin::pin!(crate::entry::fenced_job(
             &services,
             guard,
             || Ok::<(), mindcore_spi::knowledge::KnowledgeError>(()),
@@ -8898,7 +8898,7 @@ mod tests {
         // The original close future is polled by hand and awaited once: no task of its own can run
         // between its readiness and the registration read below.
         let closer = fixture.db.connection.clone();
-        let mut closing = Box::pin(async move { closer.close().await });
+        let mut closing = std::pin::pin!(async move { closer.close().await });
         assert!(
             poll_close_once(&mut closing.as_mut()).await,
             "close answered while the worker still held its lease"
@@ -9025,7 +9025,7 @@ mod tests {
             "the receipt is not written before I2"
         );
         let closer = fixture.db.connection.clone();
-        let mut closing = Box::pin(async move { closer.close().await });
+        let mut closing = std::pin::pin!(async move { closer.close().await });
         assert!(
             poll_close_once(&mut closing.as_mut()).await,
             "close answered while the worker still held its lease"
@@ -9129,7 +9129,7 @@ mod tests {
             "the receipt is not written before I2"
         );
         let closer = fixture.db.connection.clone();
-        let mut closing = Box::pin(async move { closer.close().await });
+        let mut closing = std::pin::pin!(async move { closer.close().await });
         assert!(
             poll_close_once(&mut closing.as_mut()).await,
             "close answered while the worker still held its lease"
@@ -9258,7 +9258,7 @@ mod tests {
         );
 
         let closer = fixture.db.connection.clone();
-        let mut closing = Box::pin(async move { closer.close().await });
+        let mut closing = std::pin::pin!(async move { closer.close().await });
         assert!(
             poll_close_once(&mut closing.as_mut()).await,
             "close answered while the release still held its lease"
