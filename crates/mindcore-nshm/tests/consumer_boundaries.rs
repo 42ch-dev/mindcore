@@ -33,7 +33,9 @@ async fn raw_connection(path: &Path) -> SqliteConnection {
 
 /// The tenant authority database path `MindcoreClient::open` resolves under `root`.
 fn authority_database(root: &Path) -> std::path::PathBuf {
-    root.join("tenants").join("tenant_one").join("authority.sqlite3")
+    root.join("tenants")
+        .join("tenant_one")
+        .join("authority.sqlite3")
 }
 
 /// The embedded migration set as `mindcore-sqlite` applies it, so a staged database carries the
@@ -737,11 +739,7 @@ async fn opening_an_older_authority_migrates_forward_and_keeps_its_rows() {
     .expect("read the seeded row");
     assert_eq!(
         legacy,
-        (
-            Some("Legacy".to_owned()),
-            "active".to_owned(),
-            1,
-        ),
+        (Some("Legacy".to_owned()), "active".to_owned(), 1,),
         "the older row is preserved across open"
     );
     connection.close().await.expect("close the raw connection");
@@ -794,7 +792,9 @@ async fn opening_a_newer_authority_schema_is_refused_and_keeps_its_data() {
         .as_array()
         .expect("the refusal names the applied set");
     assert!(
-        applied.iter().any(|version| version.as_i64() == Some(NEWER)),
+        applied
+            .iter()
+            .any(|version| version.as_i64() == Some(NEWER)),
         "the refusal names the newer version: {details}"
     );
     assert_eq!(
@@ -809,7 +809,11 @@ async fn opening_a_newer_authority_schema_is_refused_and_keeps_its_data() {
             .fetch_optional(&mut connection)
             .await
             .expect("read the seeded row after refusal");
-    assert_eq!(kept.as_deref(), Some("Newer"), "the refused open kept the data");
+    assert_eq!(
+        kept.as_deref(),
+        Some("Newer"),
+        "the refused open kept the data"
+    );
     let versions: Vec<i64> =
         sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
             .fetch_all(&mut connection)
@@ -841,8 +845,8 @@ fn import_specifiers(source: &str) -> Vec<String> {
 
 #[test]
 fn the_consumer_fixture_imports_only_mindcore_and_the_nsh_harness() {
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../fixtures/native-shell-consumer");
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/native-shell-consumer");
     for file in ["mindcore.test.tsx", "App.tsx", "baseline.ts"] {
         let source = std::fs::read_to_string(fixture.join(file)).expect("read fixture source");
         let specifiers = import_specifiers(&source);
