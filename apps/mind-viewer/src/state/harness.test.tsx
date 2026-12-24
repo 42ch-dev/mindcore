@@ -280,6 +280,16 @@ test("narrow layout keeps a compact rail trigger, dialog controls unclipped and 
   try {
     await app.waitFor("id:onboarding-harness-active");
     await app.waitFor("id:rail-harness-trigger");
+    expect(app.texts()).toContain("omp · 纯推理 · loopback / synthetic-model");
+    expect(app.accessibility("id:rail-harness-trigger")?.label).toBe(
+      "分析工具与模型：omp · 纯推理 · loopback / synthetic-model",
+    );
+    expect(app.shows("label:分析工具与模型：omp · 纯推理 · loopback / synthetic-model")).toBe(true);
+    for (const id of ["rail-harness-trigger", "rail-harness-trigger-text"]) {
+      const frame = app.layout(`id:${id}`);
+      expect(frame?.clipped).toBe(false);
+      expect(frame !== null && frame.x >= 0 && frame.x + frame.width <= 360).toBe(true);
+    }
     expect(app.layout("id:rail-harness-trigger")?.clipped).toBe(false);
     expect(app.layout("id:onboarding-harness-active")?.clipped).toBe(false);
     expect(app.layout("id:onboarding-harness-select")?.clipped).toBe(false);
@@ -309,6 +319,15 @@ test("narrow layout keeps a compact rail trigger, dialog controls unclipped and 
     await app.waitFor("id:rail-harness-trigger");
     expect(app.layout("id:rail-harness-trigger")?.clipped).toBe(false);
     expect(app.texts()).toContain("codex · 零工具结构化");
+    expect(app.texts()).toContain("codex · 零工具结构化 · openai / gpt-6-luna");
+    expect(app.accessibility("id:rail-harness-trigger")?.label).toBe(
+      "分析工具与模型：codex · 零工具结构化 · openai / gpt-6-luna",
+    );
+    for (const id of ["rail-harness-trigger", "rail-harness-trigger-text"]) {
+      const frame = app.layout(`id:${id}`);
+      expect(frame?.clipped).toBe(false);
+      expect(frame !== null && frame.x >= 0 && frame.x + frame.width <= 360).toBe(true);
+    }
 
     await app.press("id:rail-harness-trigger");
     await app.waitFor("id:harness-dialog");

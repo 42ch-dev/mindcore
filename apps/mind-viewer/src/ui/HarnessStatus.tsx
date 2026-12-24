@@ -169,14 +169,15 @@ export function RailHarness(props: {
         <View
           testID="rail-harness-trigger"
           role="button"
-          accessibilityLabel="分析工具与模型"
+          accessibilityLabel={`分析工具与模型：${triggerText()}`}
           onPress={() => open.set(true)}
           hoverStyle={hoverWash}
           focusVisibleStyle={focusRing}
-          style={{ ...smallButton, flexShrink: 0, maxWidth: 120, minWidth: 0, alignSelf: "center" }}
+          // 123px fits beside the brand and new-Mind button at 360px without ellipsizing the model.
+          style={{ ...smallButton, flexShrink: 0, maxWidth: 123, minWidth: 0, alignSelf: "center" }}
         >
           <Text testID="rail-harness-trigger-text" style={[smallButtonLabel, {
-            numberOfLines: 1, textOverflow: "ellipsis",
+            textAlign: "center",
           }]}>
             {triggerText()}
           </Text>
