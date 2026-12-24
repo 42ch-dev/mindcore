@@ -22,9 +22,9 @@ served Connect surface (`serving-seam.md`) and the sidecar daemon (`daemon-kerne
   own beyond the runtime calls it composes.
 - **No transport and no serving surface.** The module opens no listener, links neither
   `spoke-connect` nor `libp2p`, and its manifest defines no `serving` feature.
-- **No deliberation exports.** The default build carries no reasoner-driven settlement leg. The
-  manifest's `deliberation` feature exists to forward the runtime feature and is unused by the
-  exported surface.
+- **No default deliberation or TypeScript provider injection.** The `deliberation` Cargo feature
+  is opt-in (`default = []`). Provider injection is a Rust-only `MindcoreClient` method and is
+  never exported to TypeScript.
 - **No global registry and no ambient state.** No process-wide client table, no ambient
   `data_dir()`, no credential read, and no creation of the host's journal root.
 - **No application.** No `apps/` tree exists; the fixture is a headless consumer proof, not a UI.
@@ -170,6 +170,50 @@ go through `writeDocument`, which reaches the document write entry. `issueGrant`
 are keyed grant operations but answer no `WriteReceipt`; `listGrants` is a read. All three wrap the
 facade's issue/list/revoke with no grant cache of their own.
 
+### The feature-gated deliberation surface
+
+`MindHandle.deliberate(input)` is exported only when `mindcore-nshm` is built with its
+`deliberation` Cargo feature enabled. The default build (`default = []`) is persistence-only: it
+compiles neither the method nor its boundary DTOs, and its generated TypeScript declarations omit
+`deliberate`, `DeliberateInput`, `DeliberateEvidenceInput`, `DeliberateOutcomeKind`,
+`DeliberateOutcomeView` and `setProviders`.
+
+With the feature enabled, the method signature is:
+
+```ts
+deliberate(input: DeliberateInput): Promise<DeliberateOutcomeView>
+```
+
+- `DeliberateInput` is
+  `{ target: unknown; evidence: DeliberateEvidenceInput[]; timeoutMs: number }`, and
+  `DeliberateEvidenceInput` is `{ id: string; text: string }`. `target` decodes as the runtime's
+  `CognitionTarget` wire value; an undecodable target refuses `INVALID_INPUT` (`TARGET_INVALID`).
+  `timeoutMs` is a non-zero millisecond budget; `0` refuses `INVALID_INPUT` (`TIMEOUT_INVALID`).
+  An invalid evidence id or empty evidence text refuses `INVALID_INPUT` (`EVIDENCE_INVALID`).
+- `DeliberateOutcomeKind` is `"settled" | "needs_review" | "no_change"`. `DeliberateOutcomeView`
+  carries `outcome`, `verdict` (`unknown`), `judgment` (`unknown`), `record?: unknown | null`,
+  `draft?: unknown | null` and `mindStateVersion?: number | null`. `record` and
+  `mindStateVersion` are populated only for `settled`; `draft` is populated only for
+  `needs_review`, which an injected `PolicyHook` returning `RequireHumanReview` produces without
+  writing. `no_change` writes nothing. A `PolicyHook` rejection (`INVALID_INPUT` with
+  `details.kind: "policy_rejected"`) or a `DomainLens` rejection also writes nothing.
+- `timeoutMs` bounds the whole call through `HostServices.timer()` (the Native Shell timer, not an
+  auxiliary timer thread). Expiry drops the in-flight provider future and rejects
+  `INTERNAL_ERROR` with `details.kind: "deadline_exceeded"` and `details.retry_class: "retryable"`.
+  Dropping an in-flight `deliberate` future likewise cancels the attempt. Neither expiry nor
+  cancellation leaves a half-written cognition record (`cognitionRead()` still answers `null`
+  when nothing was previously committed).
+- Without an injected reasoner, `deliberate` refuses `INTERNAL_ERROR` with `details.kind` set to
+  `"reasoner_unavailable"` and writes nothing.
+
+**Rust-only provider injection.** Under `deliberation`, `MindcoreClient::set_providers(reasoner,
+policy, lens)` sits in a plain Rust `impl` block rather than `#[class] impl`, so it never enters the
+TypeScript declarations. It takes `Option<Arc<dyn Reasoner>>`, `Option<Arc<dyn PolicyHook>>` and
+`Option<Arc<dyn DomainLens>>` and replaces the client's `MindProviders` snapshot (`embedder` stays
+`None`; `None` leaves that capability absent). Both `open_mind` and `open_mind_as` apply the current
+snapshot with `mind.with_providers(...)` before returning the handle. Handles opened after
+`set_providers` use that snapshot; handles already open keep the providers they were opened with.
+
 ### Errors
 
 Every fallible export answers `Result<T, JsError>`, so a consumer awaits typed values directly. One
@@ -205,12 +249,14 @@ refuses the already-open cell handle, and a `cognitionRead` that is `null`.
 ### Manifest and dependency closure
 
 `crates/mindcore-nshm/Cargo.toml` declares `default = []` and a `deliberation` feature that forwards
-to `mindcore-runtime/deliberation`; it depends on `mindcore-runtime` with `default-features = false`
-and on `nsh-core` and `serde_json`. It defines no `serving` feature and adds no `.sqlx` entries. The
-crate is a workspace member, not a default member, and `publish = false`, matching the addon. It
-carries a per-crate `edition` override because `nsh-core` moves faster than the workspace, while
-`version`, `license`, `authors` and `repository` inherit from `[workspace.package]`; both manifests
-own the versions, not this page.
+to `mindcore-runtime/deliberation` and turns on the `deliberate` export, its DTOs and the Rust-only
+`set_providers` method. Its default normal dependency closure contains neither `spoke-connect` nor
+`libp2p` nor `futures-timer`; deadlines run on `HostServices.timer()`. The crate depends on
+`mindcore-runtime` with `default-features = false`, `mindcore-base`, `nsh-core` and `serde_json`.
+It defines no `serving` feature and adds no `.sqlx` entries. The crate is a workspace member, not a
+default member, and `publish = false`, matching the addon. It carries a per-crate `edition` override
+because `nsh-core` moves faster than the workspace, while `version`, `license`, `authors` and
+`repository` inherit from `[workspace.package]`; both manifests own the versions, not this page.
 
 ## Invariants
 
@@ -237,9 +283,10 @@ own the versions, not this page.
   take keys without `WriteReceipt`, and `ensureSubject` is unkeyed. An unsettled outcome stays
   uncertain and is never reported as committed.
 - Receipt lookup is principal- and Mind-scoped; another principal reads `unknown`.
-- The default dependency closure is persistence-only: neither `spoke-connect` nor `libp2p`, and no
-  deliberation leg. Blocking store, Git and journal work is offloaded through the shared
-  `HostServices`, never through a process-global runtime or an extra timer thread.
+- The default dependency closure is persistence-only: neither `spoke-connect`, `libp2p` nor
+  `futures-timer`, and no deliberation leg. Blocking store, Git and journal work is offloaded through
+  the shared `HostServices`, and deadlines run on its timer, never through a process-global runtime
+  or an extra timer thread.
 - The fixture's only Mindcore import is `"mindcore"`, its `nsh.json` declares that one path
   dependency, and its lockfile pins module `mindcore`.
 
@@ -251,14 +298,17 @@ own the versions, not this page.
 - `crates/mindcore-nshm/src/reads.rs` — the read projections and the page and plan bounds.
 - `crates/mindcore-nshm/src/write.rs` — the keyed write methods, receipt and provenance projection
   and the principal-scoped receipt lookup.
+- `crates/mindcore-nshm/src/deliberate.rs` — the feature-gated deliberation boundary DTOs and
+  outcome mapping.
 - `crates/mindcore-nshm/src/error.rs` — the refusal probe, the wire code enum and the shared
   refusal mapping.
 - `crates/mindcore-nshm/src/services.rs` — the `HostServices` wiring.
 - `crates/mindcore-nshm/Cargo.toml` — the features, the runtime dependency and the edition
   override.
-- `crates/mindcore-nshm/tests/{client_surface,declarations,paged_reads,write_contract}.rs` — the
-  lifecycle, declaration, paging and write-contract suites; the declaration test enables
-  `nsh-core`'s `declarations` feature and asserts an empty undocumented set.
+- `crates/mindcore-nshm/tests/{client_surface,declarations,deliberation,paged_reads,write_contract}.rs`
+  — the lifecycle, declaration, feature-gated deliberation, paging and write-contract suites; the
+  declaration test enables `nsh-core`'s `declarations` feature and asserts an empty undocumented
+  set, checking both feature-on and default declaration sets.
 - `fixtures/native-shell-consumer/{nsh.json,nsh.lock,App.tsx,mindcore.test.tsx}` — the consumer
   proof.
 - `.github/workflows/ci.yml` — the `nshm` job that runs `nsh check` and `nsh test` in the fixture.

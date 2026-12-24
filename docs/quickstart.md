@@ -853,6 +853,23 @@ captured when the handle opened; `await client.getMind(mindId)` reads the curren
 default closure is persistence-only: it links neither the reasoner-driven `deliberation` feature
 nor the serving transport.
 
+The default build is persistence-only and does not export `deliberate`. An application enables
+`deliberate` by building `mindcore-nshm` with its `deliberation` Cargo feature and injecting Rust
+providers through the Rust-only `MindcoreClient::set_providers(reasoner, policy, lens)` seam. That
+method is never exported to TypeScript and only affects handles opened afterwards (`openMind` and
+`openMindAs` snapshot the providers at open). With the feature on, TypeScript gets
+`handle.deliberate({ target, evidence, timeoutMs })` and its `DeliberateInput`,
+`DeliberateEvidenceInput`, `DeliberateOutcomeKind` and `DeliberateOutcomeView` declarations.
+Without an injected reasoner, `deliberate` rejects with `INTERNAL_ERROR` and
+`details.kind = "reasoner_unavailable"`.
+
+`timeoutMs` (a positive millisecond budget; `0` rejects `INVALID_INPUT`) bounds the whole call.
+On expiry the in-flight provider work is dropped, no partial cognition record is written, and the
+call rejects with `code = "INTERNAL_ERROR"`, `details.kind = "deadline_exceeded"` and
+`details.retry_class = "retryable"`. A successful call resolves to `outcome` `"settled"` (with
+`record` and `mindStateVersion`), `"needs_review"` (with an uncommitted `draft` when policy holds it)
+or `"no_change"`; the last two write nothing.
+
 A handle also answers typed reads: `knowledgeGet`, `knowledgeListPage`, `cognitionRead`, `recall`,
 `recallContext` and `recordsList`. Their cursors are opaque `string | null` values whose grammar
 and bindings stay the authority's, so a malformed, foreign or moved cursor rejects `CURSOR_INVALID`;

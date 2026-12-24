@@ -12,9 +12,13 @@ use mindcore_runtime::{
     TenantAuthorities, TenantDb, TenantRepos, activation, is_tenant_token, journal_dir, minds,
     tenant_database,
 };
+#[cfg(feature = "deliberation")]
+use mindcore_runtime::{DomainLens, MindProviders, PolicyHook, Reasoner};
 use nsh_core::JsonValue;
 use nsh_core::element::{Instance, JsError, JsObject, PropEnum, class};
 
+#[cfg(feature = "deliberation")]
+use crate::deliberate::{DeliberateInput, DeliberateOutcomeView};
 use crate::error::{
     MindcoreRefusal, RefusalProbe, SpokeRejectCode, disposed, handle_closed, invalid_input,
     reject_to_js_error, resolve, store_refusal,
@@ -175,6 +179,9 @@ pub struct MindcoreClient {
     /// Cleared by `close` only after both workers acknowledged; a failed close keeps it, so a
     /// retry can await the release that never arrived.
     state: Option<Arc<ClientState>>,
+    /// The providers every handle this client opens from now on deliberates with.
+    #[cfg(feature = "deliberation")]
+    providers: MindProviders,
 }
 
 impl std::fmt::Debug for MindcoreClient {
@@ -307,6 +314,8 @@ impl MindcoreClient {
                 journal,
                 adoption,
             })),
+            #[cfg(feature = "deliberation")]
+            providers: MindProviders::default(),
         })
     }
 
@@ -439,6 +448,10 @@ impl MindcoreClient {
         if let Some(route) = &state.adoption {
             mind = mind.with_adoption_route(route.clone());
         }
+        #[cfg(feature = "deliberation")]
+        {
+            mind = mind.with_providers(this.with(|client| client.providers.clone()));
+        }
         let production =
             crate::production::production_state(&state.store, &state.caller, &mind_id, &mind)
                 .await?;
@@ -507,6 +520,10 @@ impl MindcoreClient {
         if let Some(route) = &state.adoption {
             mind = mind.with_adoption_route(route.clone());
         }
+        #[cfg(feature = "deliberation")]
+        {
+            mind = mind.with_providers(this.with(|client| client.providers.clone()));
+        }
         // The cell's own operations and its summary are both read as the cell principal, so a
         // capture-only cell never loses the open and never sees the owning client's count or run.
         let production =
@@ -569,6 +586,27 @@ impl MindcoreClient {
             Some(state) if !closed => Ok((state, flag)),
             _ => Err(handle_closed("the mindcore client")),
         }
+    }
+}
+
+#[cfg(feature = "deliberation")]
+impl MindcoreClient {
+    /// Installs the Rust providers that handles opened from now on deliberate with.
+    ///
+    /// Handles already open keep the providers snapshot they were opened with; `None` leaves a
+    /// capability absent and never invents one.
+    pub fn set_providers(
+        &mut self,
+        reasoner: Option<Arc<dyn Reasoner>>,
+        policy: Option<Arc<dyn PolicyHook>>,
+        lens: Option<Arc<dyn DomainLens>>,
+    ) {
+        self.providers = MindProviders {
+            embedder: None,
+            reasoner,
+            policy_hook: policy,
+            lens,
+        };
     }
 }
 
@@ -788,6 +826,19 @@ impl MindHandle {
     ) -> Result<KnowledgeEntryPageView, JsError> {
         let mind = Self::live(&this)?;
         crate::reads::knowledge_list_page(&mind, options).await
+    }
+
+    /// Deliberates one cognition target over the supplied evidence under `timeoutMs`.
+    ///
+    /// The handle's injected Rust providers reason and decide; a refusal reaches JS with the
+    /// workflow's own code and details, and nothing is written unless the verdict settles.
+    #[cfg(feature = "deliberation")]
+    pub async fn deliberate(
+        this: Instance<Self>,
+        input: DeliberateInput,
+    ) -> Result<DeliberateOutcomeView, JsError> {
+        let mind = Self::live(&this)?;
+        crate::deliberate::deliberate(&mind, input).await
     }
 
     /// Reads this Mind's committed cognition, or `null` for a Mind that has judged nothing.
