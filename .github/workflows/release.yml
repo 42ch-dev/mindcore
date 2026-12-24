@@ -140,10 +140,10 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
         run: echo "::notice::${VERSION} is a prerelease and never uploads; the API diff gate is skipped."
 
-  # The six crates publish in the topological order of their internal
-  # dependencies — each manifest pins the registry version of the crates it
-  # actually depends on, so this order is not a claim that every crate depends on
-  # every earlier one — and each pair splits verification from the
+  # The seven-crate public cohort publishes in the topological order of its
+  # internal dependencies — each manifest pins the registry version of the crates
+  # it actually depends on, so this order is not a claim that every crate depends
+  # on every earlier one — and each pair splits verification from the
   # credential-bearing upload.
   #
   # verify-*: `contents: read`, no `id-token`, credentials not persisted — the
@@ -157,9 +157,8 @@ jobs:
   # The `needs` chain keeps that order: base, spi, sqlite, knowledge, spoke,
   # runtime — with `tag-sqlite` between sqlite and knowledge, so the published
   # migration set is tagged before anything that depends on it moves on.
-  # `mindcore-daemon`, `mindcore-binding`,
-  # `mindcore-reference` and the test-only `mindcore-consumer-tests` are
-  # `publish = false` and have no job here.
+  # `mindcore-daemon`, `mindcore-reference` and the test-only
+  # `mindcore-consumer-tests` are `publish = false` and have no job here.
 
   # Binds the version only after the gate passed: a rejected gate therefore leaves no
   # current-version intent behind, while the reconciliation in `prepare` may already
