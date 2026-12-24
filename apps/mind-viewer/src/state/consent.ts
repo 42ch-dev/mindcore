@@ -551,10 +551,10 @@ export function importSession(props: SheetProps) {
   const freshness = computed<"current" | "refreshing" | "stale">(() => {
     const running = props.running;
     if (!currentOwner()) return "current";
+    const w = trackRun();
     if (running) return "refreshing";
     const current = previewState();
     if (!current || !current.documents.length) return "current";
-    const w = trackRun();
     if (w.finished === w.startFinished) return "current";
     const done = refreshDone();
     return done !== null && done.turn === visit && done.run === w.finished ? done.status : "refreshing";

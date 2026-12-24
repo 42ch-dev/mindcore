@@ -128,7 +128,7 @@ export function Consent(props: {
           role="button"
           accessibilityLabel="更改分析工具"
           onPress={props.onOpenHarnessDialog}
-          hoverStyle={{ backgroundColor: tokens.paper }}
+          hoverStyle={hoverWash}
           focusVisibleStyle={focusRing}
           style={{
             flexShrink: 0, minHeight: 32, paddingHorizontal: 12, borderRadius: 8,

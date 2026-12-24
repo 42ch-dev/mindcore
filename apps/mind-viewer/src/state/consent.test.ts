@@ -649,6 +649,40 @@ test("finishing a run refreshes the open preview before offering only the unread
   }
 });
 
+test("a run starting and finishing after an idle preview refreshes stale eligibility", async () => {
+  const running = signal(false);
+  const reply = Promise.withResolvers<readonly Identity[]>();
+  let identifyCalls = 0;
+  const sheet = importSession({
+    open: true,
+    mindName: "白湖科考站",
+    destination: OFFER,
+    get running() { return running(); },
+    identify: ({ documents }) => {
+      identifyCalls += 1;
+      expect(documents).toEqual(preview.documents.map(({ path, text }) => ({ path, bytes: text })));
+      return reply.promise;
+    },
+    onClose() { throw new Error("refresh must not close the preview"); },
+    onConfirm() { throw new Error("an analyzed batch must not confirm"); },
+  });
+  const preview = await previewFolder(folderOf([{ path: "A.md", text: "# 十月\r\n记录" }]), freshIdentity);
+  await sheet.pick(async () => preview);
+  expect(identifyCalls).toBe(0);
+  expect(sheet.plan().kind).toBe("ready");
+
+  running.set(true);
+  expect(sheet.plan().kind).toBe("running");
+  running.set(false);
+  expect(sheet.plan().kind).toBe("refreshing");
+  expect(identifyCalls).toBe(1);
+
+  reply.resolve(preview.documents.map(({ digest }) => ({ digest, present: true, analyzed: true })));
+  await reply.promise;
+  expect(sheet.preview()?.documents[0].eligible).toBe(false);
+  expect(sheet.plan().kind).toBe("analyzed");
+});
+
 test("late identity reads cannot revive a closed or reselected batch or cross Minds", async () => {
   const first = await previewFolder(folderOf([{ path: "A.md", text: "十月" }]), freshIdentity);
   const second = await previewFolder(folderOf([{ path: "B.md", text: "十一月" }]), freshIdentity);
