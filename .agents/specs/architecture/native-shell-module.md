@@ -199,9 +199,11 @@ deliberate(input: DeliberateInput): Promise<DeliberateOutcomeView>
   `needs_review`, which an injected `PolicyHook` returning `RequireHumanReview` produces without
   writing. `no_change` writes nothing. A `PolicyHook` rejection (`INVALID_INPUT` with
   `details.kind: "policy_rejected"`) or a `DomainLens` rejection also writes nothing.
-- `timeoutMs` bounds the whole call through `HostServices.timer()` (the Native Shell timer, not an
-  auxiliary timer thread). Expiry drops the in-flight provider future and rejects
-  `INTERNAL_ERROR` with `details.kind: "deadline_exceeded"` and `details.retry_class: "retryable"`.
+- `timeoutMs` is a positive millisecond budget that bounds the whole call through
+  `HostServices.timer()` (the Native Shell timer, not an auxiliary timer thread) and passes through
+  to the workflow deadline with no fixed budget ceiling beyond the engine's overflow-safety limit
+  (100 years). Expiry drops the in-flight provider future and rejects `INTERNAL_ERROR` with
+  `details.kind: "deadline_exceeded"` and `details.retry_class: "retryable"`.
   Dropping an in-flight `deliberate` future likewise cancels the attempt. Neither expiry nor
   cancellation leaves a half-written cognition record (`cognitionRead()` still answers `null`
   when nothing was previously committed).

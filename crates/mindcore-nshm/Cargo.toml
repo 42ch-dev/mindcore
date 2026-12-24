@@ -16,6 +16,13 @@ default = []
 # Turns on the `deliberate` export, its DTOs and the Rust-only `set_providers` seam.
 deliberation = ["mindcore-runtime/deliberation"]
 
+# The feature-gated deliberation suite: a feature-off invocation must refuse
+# rather than select zero tests.
+[[test]]
+name = "deliberation"
+path = "tests/deliberation.rs"
+required-features = ["deliberation"]
+
 [dependencies]
 mindcore-base = { path = "../mindcore-base", version = "0.2.0-alpha.1" }
 mindcore-runtime = { path = "../mindcore-runtime", version = "0.2.0-alpha.1", default-features = false }

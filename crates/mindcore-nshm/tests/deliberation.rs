@@ -508,3 +508,41 @@ async fn a_rejecting_policy_refuses_without_writing() {
     assert!(cognition.is_none(), "a policy rejection writes nothing");
     host.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_none_recommendation_returns_no_change_without_writing() {
+    let (host, carrier) = host().await;
+    host.client.with_mut(|client| {
+        client.set_providers(
+            Some(Arc::new(FixedReasoner {
+                verdict: json!({
+                    "recommendation": { "kind": "none" },
+                    "rationale": "the evidence says nothing new",
+                    "evidence_ids": ["ev_test"],
+                    "record_ids": []
+                }),
+            })),
+            Some(Arc::new(AutoPolicy)),
+            None,
+        )
+    });
+    let handle = open_handle(&host.client).await;
+
+    let outcome = MindHandle::deliberate(handle.clone(), deliberate_input(&carrier))
+        .await
+        .expect("a none recommendation is not a refusal");
+
+    assert_eq!(outcome.outcome, DeliberateOutcomeKind::NoChange);
+    assert!(outcome.record.is_none());
+    assert!(outcome.draft.is_none());
+    assert_eq!(outcome.mind_state_version, None);
+    assert_eq!(
+        outcome.judgment["verdict"]["outcome"],
+        json!("mindcore:no_change")
+    );
+    let cognition = MindHandle::cognition_read(handle.clone())
+        .await
+        .expect("the cognition read succeeds");
+    assert!(cognition.is_none(), "no_change writes nothing");
+    host.shutdown().await;
+}

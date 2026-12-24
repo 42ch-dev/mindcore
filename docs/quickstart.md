@@ -863,12 +863,13 @@ method is never exported to TypeScript and only affects handles opened afterward
 Without an injected reasoner, `deliberate` rejects with `INTERNAL_ERROR` and
 `details.kind = "reasoner_unavailable"`.
 
-`timeoutMs` (a positive millisecond budget; `0` rejects `INVALID_INPUT`) bounds the whole call.
-On expiry the in-flight provider work is dropped, no partial cognition record is written, and the
-call rejects with `code = "INTERNAL_ERROR"`, `details.kind = "deadline_exceeded"` and
-`details.retry_class = "retryable"`. A successful call resolves to `outcome` `"settled"` (with
-`record` and `mindStateVersion`), `"needs_review"` (with an uncommitted `draft` when policy holds it)
-or `"no_change"`; the last two write nothing.
+`timeoutMs` (a positive millisecond budget; `0` rejects `INVALID_INPUT`) bounds the whole call and
+is passed through to the workflow deadline without a fixed budget ceiling; only the engine's
+overflow-safety limit (100 years) applies. On expiry the in-flight provider work is dropped, no
+partial cognition record is written, and the call rejects with `code = "INTERNAL_ERROR"`,
+`details.kind = "deadline_exceeded"` and `details.retry_class = "retryable"`. A successful call
+resolves to `outcome` `"settled"` (with `record` and `mindStateVersion`), `"needs_review"` (with an
+uncommitted `draft` when policy holds it) or `"no_change"`; the last two write nothing.
 
 A handle also answers typed reads: `knowledgeGet`, `knowledgeListPage`, `cognitionRead`, `recall`,
 `recallContext` and `recordsList`. Their cursors are opaque `string | null` values whose grammar

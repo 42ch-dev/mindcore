@@ -922,7 +922,7 @@ mod tests {
         let counter = Arc::new(CountingWaker(AtomicUsize::new(0)));
         let waker = Waker::from(Arc::clone(&counter));
 
-        let mut first = Box::pin(gate.acquire());
+        let mut first = std::pin::pin!(gate.acquire());
         let guard = match first.as_mut().poll(&mut Context::from_waker(&waker)) {
             Poll::Ready(guard) => guard,
             Poll::Pending => panic!("the free gate admits its first caller"),
