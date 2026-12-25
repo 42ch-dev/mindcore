@@ -71,13 +71,16 @@ Refusals are sanitized before display: `HOST_AUTH_UNAVAILABLE` (harness host aut
 
 The application reads, stores, injects and logs no API key, credential or raw harness state. Native Rust harness drivers spawn the harness child directly and inherit the host process environment unfiltered by the `nsh.json` JavaScript `process.env` whitelist, so a harness may read its own ambient credentials from that inherited environment. `nsh.json` declares only the picker capability and grants no process, environment or write permission.
 
-### Multi-process read-only secondary mode
+### Multi-process secondary modes (`shared_sqlite` and `read_only`)
 
-`openClient` opens `MindcoreClient` with `mode: "auto"` by default (`apps/mind-viewer/src/state/minds.ts`). When another process already holds the companion writer lock, the viewer opens as a read-only secondary instead of failing startup and tracks the live mode from `client.accessMode()`.
+`openClient` opens `MindcoreClient` with `mode: "auto"` by default (`apps/mind-viewer/src/state/minds.ts`). When another process already holds the companion writer lock, the client falls back to `"shared_sqlite"` (or `"read_only"` when SQLite cannot be opened writable) instead of failing startup, and the viewer tracks the live mode from `client.accessMode()` (`"read_write" | "shared_sqlite" | "read_only"`).
 
-- **Quiet neutral status strip.** While `accessMode` is `"read_only"`, `MindWindow` renders a quiet neutral strip with the polite sentence `只读模式：另一个进程正在写入。你可以继续浏览所有内容。` (`READ_ONLY_STATUS`), an optional inline feedback line (`readonly-feedback`, polite live region), and a secondary action button `重试获取写入权限` (`readonly-promote`, busy label `正在尝试获取写入权限…` while in flight). Calling `tryPromoteWriter()` asks the client to promote in place: on success the strip disappears and editing/import controls re-enable; on `STORE_WRITER_LOCKED` it stays read-only with `写入权限仍被另一个进程占用，当前保持只读模式。` (`READ_ONLY_STILL_LOCKED`); on any other error it stays read-only with `暂时无法获取写入权限，请稍后再试。` (`READ_ONLY_PROMOTE_FAILED`).
-- **Full read-only browsing.** Reading remains completely available while read-only: the Mind rail, definitions, `记忆`, `知识`, `认知` tabs, source passages and history browsing all work normally with zero writes.
-- **Honest write gating.** Mutating entry points stay visibly disabled in read-only mode rather than letting the user fill a form that fails silently: `new-mind` (unless the Mind list failed to load), `create-submit`, `open-import`, and `run-continue` carry `disabled` and `accessibilityState.disabled`. If a direct write still races a downgrade and throws `READ_ONLY_SECONDARY`, the viewer transitions to read-only mode and surfaces `当前为只读模式，未能保存更改。请重试获取写入权限后再试。` (`READ_ONLY_WRITE_REFUSED`).
+- **Quiet neutral status strip.** Whenever `accessMode` is not `"read_write"`, `MindWindow` renders a quiet neutral strip with a polite status sentence, an optional inline feedback line (`readonly-feedback`, polite live region), and a secondary action button `重试获取写入权限` (`readonly-promote`, busy label `正在尝试获取写入权限…` while in flight):
+  - In `"read_only"` mode, the strip shows `只读模式：另一个进程正在写入。你可以继续浏览所有内容。` (`READ_ONLY_STATUS`).
+  - In `"shared_sqlite"` mode, the strip shows `共享 SQLite 模式：支持并发 capture/SQLite 写入；资料导入与 bare-Git 写入暂为只读，你可以继续浏览所有内容。` (`SHARED_SQLITE_STATUS`).
+  - Calling `tryPromoteWriter()` asks the client to promote in place: on success the strip disappears and editing/import controls re-enable; on `STORE_WRITER_LOCKED` (or a non-`"read_write"` return) it stays in its secondary mode with `写入权限仍被另一个进程占用，当前保持只读模式。` (`READ_ONLY_STILL_LOCKED`) or `写入权限仍被另一个进程占用，当前保持共享 SQLite 模式。` (`SHARED_SQLITE_STILL_LOCKED`); on any other error it stays secondary with `暂时无法获取写入权限，请稍后再试。` (`READ_ONLY_PROMOTE_FAILED`).
+- **Full read-only browsing.** Reading remains completely available in both `"shared_sqlite"` and `"read_only"`: the Mind rail, definitions, `记忆`, `知识`, `认知` tabs, source passages and history browsing all work normally.
+- **Honest write gating.** Because Mind Viewer's Mind creation, definition saving, document import and analysis continuation require exclusive `read_write` access (bare-Git and multi-step `ingest`), those mutating entry points stay visibly disabled whenever `accessMode !== "read_write"`: `new-mind` (unless the Mind list failed to load), `create-submit`, `open-import`, and `run-continue` carry `disabled` and `accessibilityState.disabled`. If a direct write still races a downgrade and throws `READ_ONLY_SECONDARY`, the viewer preserves its secondary mode (`"shared_sqlite"` or `"read_only"`) and surfaces `当前为共享 SQLite 模式，无法执行此写入。请重试获取写入权限后再试。` (`SHARED_SQLITE_WRITE_REFUSED`) or `当前为只读模式，未能保存更改。请重试获取写入权限后再试。` (`READ_ONLY_WRITE_REFUSED`).
 
 ### Analysis and reading
 
@@ -105,7 +108,7 @@ Accepted upstream platform Exclusion: the Owner-accepted upstream Native Shell (
 - Settled work is never duplicated on replay, resume or unchanged re-import.
 - Reopen reads durable MindCore state, not a window cache. Two Minds never share visible items.
 - Folder and ZIP apply equivalent admission and exclusion rules.
-- The application opens one `mindcore` client with `mode: "auto"`, keeps full read-only browsing available when another process holds the writer lock, gates mutating controls honestly with a quiet status strip and `重试获取写入权限` promotion action, and surfaces structured refusals without recreating or converting a refused store.
+- The application opens one `mindcore` client with `mode: "auto"`, keeps full browsing available in both `"shared_sqlite"` and `"read_only"` secondary modes, gates exclusive mutating controls honestly (`accessMode !== "read_write"`) with a mode-specific quiet status strip and `重试获取写入权限` promotion action, and surfaces structured refusals without recreating or converting a refused store.
 
 ## Where it lives
 
@@ -120,7 +123,7 @@ Accepted upstream platform Exclusion: the Owner-accepted upstream Native Shell (
 - Isolated provider fixture: `fixtures/viewer-loopback-provider/`
 - Intake fixture: `fixtures/viewer-intake/`
 - Import and boundary checks: `tooling/ci/viewer-imports.mjs`, `tooling/ci/viewer-oracle.test.mjs`
-- Decision record: `.agents/adr/implemented/feature/2026-12-24-mind-viewer-agents-hub.md`, `.agents/adr/implemented/architecture/2026-12-25-multiprocess-single-writer-readers.md`
+- Decision record: `.agents/adr/implemented/feature/2026-12-24-mind-viewer-agents-hub.md`, `.agents/adr/implemented/architecture/2026-12-25-multiprocess-single-writer-readers.md`, `.agents/adr/implemented/architecture/2026-12-25-concurrent-sqlite-route-a-lite.md`
 - Read-only secondary tests: `apps/mind-viewer/src/state/readonly.test.tsx`
 - Design tokens: `apps/mind-viewer/DESIGN.md`
 - Public usage: `docs/`

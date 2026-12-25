@@ -13,14 +13,47 @@ The protocol adapter that converts wire types to this model and back is written 
 
 `mindcore-base::ir` defines the record families and the wire codec; `crates/mindcore-base/tests/ir_roundtrip.rs` proves the fidelity invariant. `mindcore-sqlite` ships `SqliteMemoryRepository`: it implements `MemoryRepository`, persists through the IR on the Nexus memory schema, and borrows the caller's transaction — `I-000020` and `I-000021` are resolved. Memory has no other path: `MindStore::open` creates the database file and applies the protocol schema this repository reads. The knowledge side binds one owned connection instead: `ScopedKnowledgeStore` implements `KnowledgeEntryPort` over the store's `ConnectionHandle`, acquiring a lease per operation, and `RoutedKnowledgeStore` adds the connect-served admission face over the `ConnectionHandle` of the tenant its bound scope selects.
 
-### Multi-process ownership, read-only pairing and teardown
+### Multi-process ownership, `SharedSqlite` (Route A-lite) and teardown
 
-The storage boundary follows Route B (single writer, unlimited readers across processes) with zero new SQLite schema migrations required (`docs/storage-compatibility.md`, `.agents/adr/implemented/architecture/2026-12-25-multiprocess-single-writer-readers.md`):
+The storage boundary extends Route B (single exclusive writer, unlimited readers across processes)
+with Route A-lite `AccessMode::SharedSqlite` (`docs/storage-compatibility.md`,
+`.agents/adr/implemented/architecture/2026-12-25-multiprocess-single-writer-readers.md`,
+`.agents/adr/implemented/architecture/2026-12-25-concurrent-sqlite-route-a-lite.md`):
 
-- **Per-database companion writer lock.** Writers acquire a non-blocking exclusive advisory lock on `<store-dir>/.<db-file-name>.writer.lock` (opened with `O_NOFOLLOW | O_NONBLOCK` and owner-only permissions; symlinks, FIFOs, non-regular files and hard links with `nlink() > 1` are refused). `.sqlite3` files are never `flock`-ed directly because macOS shares `flock` with SQLite's lock space. `.mindcore-open.lock` remains responsible only for serializing the initialization/migration window.
-- **Unified in-process `OwnerRegistry` and `MindStore::from_tenant`.** One static `OwnerRegistry` in `crates/mindcore-sqlite/src/open_lock.rs` tracks both `MindStore` and `TenantDb` opens, distinguishing exclusive `ReadWrite` writers from shared `ReadOnly` readers. `MindStore::from_tenant` reuses the already-opened `TenantDb` connection handle so authority and store never open a second connection or double-claim ownership.
-- **Worker-owned five-phase teardown.** Each connection worker's `ExitGuard` runs on every exit path (close, last-handle drop, send/wake failure, unwind): (1) mark closed, disconnect the command channel and wake queued waiters; (2) wait for any outstanding connection lease to return; (3) explicitly close the SQLite connection on the worker thread; (4) drop the owner guard, unlocking the OS companion writer lock before releasing the in-process `OwnerRegistry` claim; and (5) mark exited and notify all close waiters.
-- **Read-only bare-Git knowledge pairing.** A read-only SQLite handle (`PRAGMA query_only = ON`, `create_if_missing(false)`, zero migrations/WAL changes) pairs with `ReadOnlyStore::open_read_only` for the bare-Git knowledge store, performing zero Git writes, locks, recovery or sentinels. `try_promote_writer()` promotes in place with `create_if_missing(false)` once the writer lock is free and drops any cached read-only view for that tenant on success.
+- **Per-database companion writer lock.** Exclusive `ReadWrite` writers acquire a non-blocking
+  exclusive advisory lock on `<store-dir>/.<db-file-name>.writer.lock` (opened with
+  `O_NOFOLLOW | O_NONBLOCK` and owner-only permissions; symlinks, FIFOs, non-regular files and hard
+  links with `nlink() > 1` are refused). `.sqlite3` files are never `flock`-ed directly because
+  macOS shares `flock` with SQLite's lock space. `.mindcore-open.lock` remains responsible only for
+  serializing the initialization/migration window.
+- **`ReadWrite` vs `SharedSqlite` vs `ReadOnly`.**
+  - `ReadWrite` holds the companion writer lock and permits every SQLite, `journal_dir` projection,
+    multi-step `ingest` and bare-Git write.
+  - `SharedSqlite` (the `OpenMode::Auto` fallback when another owner holds exclusive writes)
+    preflights schema compatibility under `PRAGMA query_only = ON` and
+    `OpenLock::acquire_shared_if_exists` with zero file creation or migrations, then switches
+    `PRAGMA query_only = OFF` so single-transaction pure SQLite atomic writes (`capture`,
+    `ensure_subject`, `fence_subject`, `issue_grant`, `revoke_grant`) serialize via
+    `BEGIN IMMEDIATE` + WAL + `busy_timeout`. Bare-Git, 2-phase projection (`review`), unsettled
+    `write_receipt` walks, multi-step `ingest`, `absorb`, `adopt`, `knowledge_put`, `create_mind`,
+    `save_profile` and `freeze`/`unfreeze` stay `ReadWrite`-only (`READ_ONLY_SECONDARY`).
+  - `ReadOnly` keeps `PRAGMA query_only = ON` and rejects every write, including raw SQL.
+- **Unified in-process `OwnerRegistry` and `MindStore::from_tenant`.** One static `OwnerRegistry` in
+  `crates/mindcore-sqlite/src/open_lock.rs` tracks both `MindStore` and `TenantDb` opens,
+  distinguishing exclusive `ReadWrite` writers from shared `SharedSqlite` and `ReadOnly` handles.
+  `MindStore::from_tenant` reuses the already-opened `TenantDb` connection handle so authority and
+  store never open a second connection or double-claim ownership.
+- **Worker-owned five-phase teardown.** Each connection worker's `ExitGuard` runs on every exit path
+  (close, last-handle drop, send/wake failure, unwind): (1) mark closed, disconnect the command
+  channel and wake queued waiters; (2) wait for any outstanding connection lease to return; (3)
+  explicitly close the SQLite connection on the worker thread; (4) drop the owner guard, unlocking
+  the OS companion writer lock before releasing the in-process `OwnerRegistry` claim; and (5) mark
+  exited and notify all close waiters.
+- **Read-only bare-Git knowledge pairing.** Both `ReadOnly` and `SharedSqlite` SQLite handles pair
+  with `ReadOnlyStore::open_read_only` for the bare-Git knowledge store, performing zero Git writes,
+  locks, recovery or sentinels. `try_promote_writer()` promotes either mode to `ReadWrite` in
+  place with `create_if_missing(false)` once the writer lock is free and drops any cached read-only
+  view for that tenant on success.
 
 ## Record and codec boundary
 
@@ -28,9 +61,9 @@ The IR exposes independently usable domain identity, placement, revision, state 
 
 | IR | Wire document and required distinctions |
 |---|---|
-| `MemoryCandidateIr` | `MemoryCandidate`: pending vs consumed, candidate/space/subject identity, capture placement, proposed content, provenance and classification, all timestamps/revision, and consumed disposition/digest when present. |
-| `MemoryRecordIr` | `RetainedRecord`: live vs tombstoned, record/space/subject/kind, scope, content or tombstone, provenance, and all timestamps/revision. The resolved `spoke_schemas::RetainedRecord` permits the optional `import_ref` only on live records; tombstoned records reject it. Do not infer a standalone local candidate id from the retained-record id. |
-| `ReviewReceiptIr` | `MemoryReceipt`: receipt, requester, space and operation identity, optional idempotency key, payload digest and timestamps. Pending carries neither result nor error nor completion time; committed carries its opaque content-free result; failed carries its error, not a result. This is distinct from the three-column local `review_receipts` row. |
+| `MemoryCandidateIr` | `MemoryCandidate`: pending vs consumed, candidate/space/subject identity, capture placement, proposed content, provenance, classification and opaque `extensions` (persisted in `extensions_json` by `0027_memory_extensions.sql`, constrained to a valid JSON object; batch capture strips `extensions.mindcore.batch` before forwarding request-level extensions to staged candidates), all timestamps/revision, and consumed disposition/digest when present. |
+| `MemoryRecordIr` | `RetainedRecord`: live vs tombstoned, record/space/subject/kind, scope, content or tombstone, provenance, opaque `extensions` (persisted in `extensions_json` by `0027_memory_extensions.sql`, constrained to a valid JSON object; pre-existing rows default to `'{}'`), and all timestamps/revision. The resolved `spoke_schemas::RetainedRecord` permits the optional `import_ref` only on live records; tombstoned records reject it. Do not infer a standalone local candidate id from the retained-record id. |
+| `ReviewReceiptIr` | `MemoryReceipt`: receipt, requester, space and operation identity, optional idempotency key, payload digest and timestamps. Pending carries neither result nor error nor completion time; committed carries its opaque content-free result; failed carries its error, not a result. This is distinct from the three-column local `review_receipts` row. The SQLite receipt table has no `extensions_json` column, so receipt `extensions` still reconstructs empty. |
 | `KnowledgeEntryIr` | `KnowledgeEntry`: entry identity/type/name/status, complete body, source anchor, revision, ownership/disclosure, timestamps, extensions and all modules. Cognition records inside `modules.cognition.records` keep their complete assessments, references, provenance/evidence, timestamps and extensions in carrier order; `world_facts` is preserved separately. The derived `MindState` is never persisted. |
 
 **Wire is the original JSON value**, before deserializing a generated struct. Version-specific conversion lives in `mindcore_base::ir::wire`; `schema_version` and schema-generated types stay out of IR records and repository signatures. The original positive `schema_version` is decoded and returned separately as a `WireVersion` codec value and passed back at encode; it is never silently set to `1`. Known fields live in IR fields; JSON values carry opaque/open payloads and fields whose nested representation the IR does not interpret. Reconstruct from the IR fields plus the codec version, never from a saved input object.
@@ -50,6 +83,20 @@ Withheld reads (spec §5.2/D-10): while any of a subject's journal intents in a 
 
 Ablation: the caller's transaction borrow is required to keep admission, persisted effects and receipt atomic without a second pool or a nested commit.
 
+### `recallContext` 50/50 bidirectional water-filling budget
+
+In `SpiMindWorkflows::recall_context_with_plan` (`crates/mindcore-spi/src/workflows.rs`), token
+budgeting treats one token as one UTF-8 byte of the serialized item and avoids extra storage reads:
+
+- When either Knowledge or ranked Memory is absent, the present side receives the full `max_tokens`.
+- When both are present, Knowledge receives a target reserve of `plan.knowledge_reserve` (clamped to
+  `max_tokens`) or `max_tokens / 2` when omitted (50/50 split). Memory packs first against
+  `max_tokens.saturating_sub(target_knowledge_reserve)`, and Knowledge then receives
+  `max_tokens.saturating_sub(record_tokens)` (so unused Memory bytes flow forward to Knowledge).
+- After Knowledge streams within that budget, if `max_tokens.saturating_sub(knowledge.tokens_used)`
+  exceeds Memory's initial budget, Memory re-selects in memory from precomputed serialized lengths so
+  unused Knowledge bytes flow back to ranked Memory records in rank order with zero extra reads.
+
 ## Invariants
 
 - Preserve known values and all permitted unknown namespace/member names and nested values, including JSON type, in `extensions`, `modules` and opaque content and receipt result/error details where the schema allows them: `modules`, when present, is a namespace-keyed object; individual module values may be objects or arrays where permitted. Never filter, stringify, rename or reinterpret them. Unknown members of **closed** objects are not valid wire and must be refused, not discarded or silently passed through. Closed cognition record/module shapes still receive their pinned validators; the open module namespace does not make `cognition` itself open.
@@ -61,7 +108,9 @@ Ablation: the caller's transaction borrow is required to keep admission, persist
 
 - Contract implementation: `crates/mindcore-base/src/ir.rs`, `crates/mindcore-base/src/ir/wire.rs`, `crates/mindcore-base/src/ir/wire/memory.rs`; round-trip proof: `crates/mindcore-base/tests/ir_roundtrip.rs`.
 - `SqliteMemoryRepository` (`crates/mindcore-sqlite/src/repository.rs`) reads and writes through the IR on the Nexus memory schema inside the caller's transaction — both `I-000020` and `I-000021` are resolved. The knowledge ports hold a `ConnectionHandle` clone instead: `ScopedKnowledgeStore` (`crates/mindcore-sqlite/src/knowledge.rs`) implements `KnowledgeEntryPort` over the store's clone, taking a `ConnectionLease` for each operation's transaction, and `RoutedKnowledgeStore` layers the connect-served admission face over the `ConnectionHandle` of the tenant its bound scope selects. `MindStore::open` is what creates the schema both sides read.
-- Ownership, companion writer locking and worker teardown: `crates/mindcore-sqlite/src/open_lock.rs` (`OwnerRegistry`, `.writer.lock`), `crates/mindcore-sqlite/src/connection.rs` (`AccessMode`, `ExitGuard`), `crates/mindcore-sqlite/src/store.rs` (`OpenMode`, `MindStore::from_tenant`, `MindStore::open_read_only`, `try_promote_writer`), and `crates/mindcore-sqlite/src/tenants.rs`.
+- Ownership, companion writer locking and worker teardown: `crates/mindcore-sqlite/src/open_lock.rs` (`OwnerRegistry`, `.writer.lock`), `crates/mindcore-sqlite/src/connection.rs` (`AccessMode`, `ensure_sqlite_writable`, `ensure_exclusive_writer`, `ExitGuard`), `crates/mindcore-sqlite/src/store.rs` (`OpenMode`, `initialize_shared_sqlite`, `MindStore::from_tenant`, `MindStore::open_read_only`, `try_promote_writer`), and `crates/mindcore-sqlite/src/tenants.rs`.
+- Appended memory extensions schema: `crates/mindcore-sqlite/migrations/0027_memory_extensions.sql` (tracked in `tooling/migrations/migrations.lock.json`).
+- `recallContext` budget packing: `crates/mindcore-spi/src/workflows.rs` (`KnowledgeReadPlan::knowledge_reserve`, `recall_context_with_plan`).
 - Read-only bare-Git knowledge pairing: `crates/mindcore-runtime/src/knowledge/store/mod.rs` (`ReadOnlyStore::open_read_only`) and `crates/mindcore-runtime/src/spoke/entry/authority.rs`.
 
 ## Change obligations
