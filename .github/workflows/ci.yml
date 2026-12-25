@@ -741,6 +741,11 @@ jobs:
     env:
       SQLX_OFFLINE: "true"
     steps:
+      # Windows runners default to `core.autocrlf=true`, which rewrites embedded SQL
+      # migration files to CRLF and changes their sqlx checksums.
+      - name: Preserve LF line endings on checkout
+        shell: bash
+        run: git config --global core.autocrlf false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
