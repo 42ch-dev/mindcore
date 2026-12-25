@@ -227,6 +227,9 @@ impl SplitKnowledgePort {
                 bytes,
             });
         }
+        if admitted.authority.access_mode() == mindcore_sqlite::AccessMode::ReadOnly {
+            return crate::spoke::reject::read_only_secondary();
+        }
         let store = match repos.for_tenant(&admitted.tenant).await {
             SpokeResult::Ok(store) => store,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
@@ -573,6 +576,9 @@ impl SplitKnowledgePort {
             SpokeResult::Ok(digest) => digest,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
+        if admitted.authority.access_mode() == mindcore_sqlite::AccessMode::ReadOnly {
+            return crate::spoke::reject::read_only_secondary();
+        }
         let store = match repos.for_tenant(&admitted.tenant).await {
             SpokeResult::Ok(store) => store,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),

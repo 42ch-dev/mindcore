@@ -23,17 +23,24 @@ pub struct Version {
 }
 
 /// The whole chain of `document`, oldest first, or `None` when no head exists.
+#[cfg(test)]
 pub fn chain(repo: &Repo, document: &DocumentRef) -> Result<Option<Vec<Version>>, KnowledgeError> {
-    let Some(head) = repo.read_ref(&refs::document_head(document)?)? else {
+    chain_local(&repo.local(), document)
+}
+
+pub(crate) fn chain_local(
+    local: &gix::Repository,
+    document: &DocumentRef,
+) -> Result<Option<Vec<Version>>, KnowledgeError> {
+    let Some(head) = super::read_ref(local, &refs::document_head(document)?)? else {
         return Ok(None);
     };
     // `changes()` needs every version, so this walks the whole chain — the one caller where that
     // is the output. Bounded reads go through `version_at` / `range_at` below.
-    let local = repo.local();
     let mut versions = Vec::new();
     let mut cursor = Some(head);
     while let Some(commit) = cursor {
-        let (trailers, parent) = objects::version_and_parent(&local, commit)?;
+        let (trailers, parent) = objects::version_and_parent(local, commit)?;
         versions.push(Version { commit, trailers });
         cursor = parent;
     }
@@ -46,8 +53,17 @@ pub fn chain(repo: &Repo, document: &DocumentRef) -> Result<Option<Vec<Version>>
 ///
 /// Versions are contiguous from 1, so the distance to walk is the head's own version minus the
 /// requested one; each step decodes one commit once, for both its trailers and its parent link.
+#[cfg(test)]
 pub fn version_at(
     repo: &Repo,
+    document: &DocumentRef,
+    version: u64,
+) -> Result<Version, KnowledgeError> {
+    version_at_local(&repo.local(), document, version)
+}
+
+pub(crate) fn version_at_local(
+    local: &gix::Repository,
     document: &DocumentRef,
     version: u64,
 ) -> Result<Version, KnowledgeError> {
@@ -60,17 +76,17 @@ pub fn version_at(
     if version == 0 {
         return Err(not_found());
     }
-    let Some(head) = repo.read_ref(&refs::document_head(document)?)? else {
+    let Some(head) = super::read_ref(local, &refs::document_head(document)?)? else {
         return Err(not_found());
     };
-    version_from(repo, head, version)
+    version_from_local(local, head, version)
 }
 
 /// The chain entry for `version`, starting from the caller's own head snapshot.
 ///
 /// Split out so a two-endpoint read can resolve both against one snapshot.
-fn version_from(
-    repo: &Repo,
+fn version_from_local(
+    local: &gix::Repository,
     head: gix::hash::ObjectId,
     version: u64,
 ) -> Result<Version, KnowledgeError> {
@@ -78,10 +94,9 @@ fn version_from(
     if version == 0 {
         return Err(not_found());
     }
-    let local = repo.local();
     let mut cursor = head;
     loop {
-        let (trailers, parent) = objects::version_and_parent(&local, cursor)?;
+        let (trailers, parent) = objects::version_and_parent(local, cursor)?;
         if trailers.version == version {
             return Ok(Version {
                 commit: cursor,
@@ -100,8 +115,17 @@ fn version_from(
 }
 
 /// Versions `from..=to`, walking no further than `to` and stopping once `from` is reached.
+#[cfg(test)]
 pub fn range_at(
     repo: &Repo,
+    from: &DocumentVersion,
+    to: &DocumentVersion,
+) -> Result<Vec<Version>, KnowledgeError> {
+    range_at_local(&repo.local(), from, to)
+}
+
+pub(crate) fn range_at_local(
+    local: &gix::Repository,
     from: &DocumentVersion,
     to: &DocumentVersion,
 ) -> Result<Vec<Version>, KnowledgeError> {
@@ -121,13 +145,12 @@ pub fn range_at(
     if from.version == 0 {
         return Err(KnowledgeError::NotFound(label(from)));
     }
-    let Some(head) = repo.read_ref(&refs::document_head(&to.document)?)? else {
+    let Some(head) = super::read_ref(local, &refs::document_head(&to.document)?)? else {
         return Err(KnowledgeError::NotFound(label(to)));
     };
-    let local = repo.local();
     // Read the head's own version first: an upper endpoint above the chain is `NotFound` without
     // walking to the root.
-    let (head_trailers, head_parent) = objects::version_and_parent(&local, head)?;
+    let (head_trailers, head_parent) = objects::version_and_parent(local, head)?;
     if to.version > head_trailers.version {
         return Err(KnowledgeError::NotFound(label(to)));
     }
@@ -138,7 +161,7 @@ pub fn range_at(
     while let Some(commit) = cursor {
         let (trailers, parent) = match first.take() {
             Some(pair) => pair,
-            None => objects::version_and_parent(&local, commit)?,
+            None => objects::version_and_parent(local, commit)?,
         };
         let observed = trailers.version;
         if observed == to.version {
@@ -243,11 +266,18 @@ pub fn version_of(repo: &Repo, commit: gix::hash::ObjectId) -> Result<u64, Knowl
 /// `head`: the version and deleted flag of the head commit, from one ref read
 /// and one commit read.
 pub fn head(repo: &Repo, document: &DocumentRef) -> Result<Option<DocumentHead>, KnowledgeError> {
+    head_local(&repo.local(), document)
+}
+
+pub(crate) fn head_local(
+    local: &gix::Repository,
+    document: &DocumentRef,
+) -> Result<Option<DocumentHead>, KnowledgeError> {
     let name = refs::document_head(document)?;
-    let Some(commit) = repo.read_ref(&name)? else {
+    let Some(commit) = super::read_ref(local, &name)? else {
         return Ok(None);
     };
-    let trailers = objects::read_trailers(&repo.local(), commit)?;
+    let trailers = objects::read_trailers(local, commit)?;
     Ok(Some(DocumentHead {
         document: document.clone(),
         version: trailers.version,
@@ -261,13 +291,27 @@ pub fn head(repo: &Repo, document: &DocumentRef) -> Result<Option<DocumentHead>,
 /// chain that names a commit whose object is missing is a storage fault, raised by the walk in
 /// [`version_at`] — so a caller may read this answer as "that citation never existed".
 pub fn blob(repo: &Repo, version: &DocumentVersion) -> Result<Vec<u8>, KnowledgeError> {
-    let record = version_at(repo, &version.document, version.version)?;
-    objects::read_document(&repo.local(), record.commit)
+    blob_local(&repo.local(), version)
+}
+
+pub(crate) fn blob_local(
+    local: &gix::Repository,
+    version: &DocumentVersion,
+) -> Result<Vec<u8>, KnowledgeError> {
+    let record = version_at_local(local, &version.document, version.version)?;
+    objects::read_document(local, record.commit)
 }
 
 /// Every version of `document`, oldest first.
 pub fn changes(repo: &Repo, document: &DocumentRef) -> Result<Vec<ChangeEntry>, KnowledgeError> {
-    let versions = chain(repo, document)?.ok_or_else(|| {
+    changes_local(&repo.local(), document)
+}
+
+pub(crate) fn changes_local(
+    local: &gix::Repository,
+    document: &DocumentRef,
+) -> Result<Vec<ChangeEntry>, KnowledgeError> {
+    let versions = chain_local(local, document)?.ok_or_else(|| {
         KnowledgeError::NotFound(format!("{}/{}", document.collection, document.entry_id))
     })?;
     Ok(entries(&versions))
@@ -279,7 +323,15 @@ pub fn log(
     from: &DocumentVersion,
     to: &DocumentVersion,
 ) -> Result<Vec<ChangeEntry>, KnowledgeError> {
-    Ok(entries(&range_at(repo, from, to)?))
+    log_local(&repo.local(), from, to)
+}
+
+pub(crate) fn log_local(
+    local: &gix::Repository,
+    from: &DocumentVersion,
+    to: &DocumentVersion,
+) -> Result<Vec<ChangeEntry>, KnowledgeError> {
+    Ok(entries(&range_at_local(local, from, to)?))
 }
 
 /// The section delta between two versions of one document.
@@ -293,6 +345,14 @@ pub fn diff(
     from: &DocumentVersion,
     to: &DocumentVersion,
 ) -> Result<DocumentDiff, KnowledgeError> {
+    diff_local(&repo.local(), from, to)
+}
+
+pub(crate) fn diff_local(
+    local: &gix::Repository,
+    from: &DocumentVersion,
+    to: &DocumentVersion,
+) -> Result<DocumentDiff, KnowledgeError> {
     if from.document != to.document {
         return Err(KnowledgeError::InvalidDocument(
             "diff spans two documents".to_owned(),
@@ -300,17 +360,15 @@ pub fn diff(
     }
     // Both endpoints are resolved from **one** head snapshot: two independent lookups could read
     // two different heads and describe a document that never existed.
-    let head = repo
-        .read_ref(&refs::document_head(&from.document)?)?
+    let head = super::read_ref(local, &refs::document_head(&from.document)?)?
         .ok_or_else(|| KnowledgeError::NotFound(label(from)))?;
     // One walk from the head to the *older* endpoint, collecting every commit it passes — the newer
     // endpoint is on that same path, so the shared prefix is read once rather than twice.
     let older = if from.version <= to.version { from } else { to };
     let mut prefix = Vec::new();
-    let local = repo.local();
     let mut cursor = Some(head);
     while let Some(commit) = cursor {
-        let (trailers, parent) = objects::version_and_parent(&local, commit)?;
+        let (trailers, parent) = objects::version_and_parent(local, commit)?;
         let observed = trailers.version;
         prefix.push(Version { commit, trailers });
         // Stop at the *older* endpoint: both endpoints are on this path, so walking past it would
@@ -329,9 +387,8 @@ pub fn diff(
     };
     let from_record = find(from.version)?;
     let to_record = find(to.version)?;
-    let local = repo.local();
-    let from_bytes = objects::read_document(&local, from_record.commit)?;
-    let to_bytes = objects::read_document(&local, to_record.commit)?;
+    let from_bytes = objects::read_document(local, from_record.commit)?;
+    let to_bytes = objects::read_document(local, to_record.commit)?;
     let from_sections = heading_ids(&from_bytes);
     let to_sections = heading_ids(&to_bytes);
     // Membership sets of borrowed strings: the output still iterates the original vectors, so

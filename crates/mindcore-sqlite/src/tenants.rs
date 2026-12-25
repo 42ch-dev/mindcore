@@ -42,7 +42,10 @@ use crate::connection::{AccessMode, ConnectionHandle};
 use crate::open_lock::{
     canonical_database_path, check_database_leaf, OpenLock, OwnerGuard, OwnerToken, WriterLock,
 };
-use crate::store::{initialize_locked, startup_worker, worker_failure, Ack, Answer};
+use crate::store::{
+    initialize_auto, initialize_locked, initialize_read_only, startup_worker,
+    try_promote_connection, worker_failure, Ack, Answer, OpenMode,
+};
 use crate::StoreError;
 
 /// The directory under the authority root that holds one directory per tenant.
@@ -114,6 +117,25 @@ struct Registration {
     committed: bool,
 }
 
+impl TenantDb {
+    /// The effective access mode this tenant's authority database currently serves under.
+    pub fn access_mode(&self) -> AccessMode {
+        self.connection.access_mode()
+    }
+
+    /// Attempts to promote a [`AccessMode::ReadOnly`] tenant authority to
+    /// [`AccessMode::ReadWrite`] in place.
+    ///
+    /// Promoting updates the underlying shared [`ConnectionHandle`], so every clone — including
+    /// cached [`TenantAuthorities`] entries and open `Mind` handles — observes
+    /// [`AccessMode::ReadWrite`] immediately. Returns `Err(StoreError::WriterLocked(_))` without
+    /// disturbing the existing read-only connection when another process still holds the lock.
+    pub async fn try_promote_writer(&self) -> Result<AccessMode, StoreError> {
+        let canonical = canonical_database_path(&self.directory.join(AUTHORITY_DB))?;
+        try_promote_connection(&self.connection, &canonical).await
+    }
+}
+
 /// The tenant authorities under one root, each opened on first use and cached.
 ///
 /// The set of storage identities the process holds is shared by every clone, so the repository
@@ -123,6 +145,8 @@ pub struct TenantAuthorities {
     /// `<root>/tenants`, canonical once at open, so every tenant directory is compared on the
     /// same resolved form.
     tenants: PathBuf,
+    /// The default open mode used by [`Self::for_tenant`].
+    mode: OpenMode,
     opened: Arc<TenantCache>,
     /// The `(device, inode)` of every leaf this process holds, under the tenant that holds it.
     /// A leaf whose identity is already here under another tenant is refused, which is the check a
@@ -253,9 +277,39 @@ impl TenantAuthorities {
     /// its resolved form and a linked component cannot make two names one directory. A root that
     /// cannot be created is an environment fault, not a caller's mistake: no wire member names it.
     pub async fn open(root: PathBuf) -> SpokeResult<Self> {
+        Self::open_with_mode(root, OpenMode::ReadWrite).await
+    }
+
+    /// Adopt an existing `root` strictly read-only without creating any directory or file.
+    pub async fn open_read_only(root: PathBuf) -> SpokeResult<Self> {
+        Self::open_with_mode(root, OpenMode::ReadOnly).await
+    }
+
+    /// Adopt `root` under the requested [`OpenMode`].
+    ///
+    /// In [`OpenMode::ReadOnly`], `<root>/tenants` must already exist and nothing is created on
+    /// disk. In [`OpenMode::Auto`], an existing directory is adopted without modification while a
+    /// missing root is created so an uncontended opener can become the primary writer.
+    pub async fn open_with_mode(root: PathBuf, mode: OpenMode) -> SpokeResult<Self> {
         let tenants = root.join(TENANTS);
-        if let Err(error) = std::fs::create_dir_all(&tenants) {
-            return unopenable(&tenants, &error.to_string());
+        match mode {
+            OpenMode::ReadOnly => {
+                if !tenants.exists() {
+                    return open_failure(&tenants, StoreError::NotInitialized(tenants.clone()));
+                }
+            }
+            OpenMode::ReadWrite => {
+                if let Err(error) = std::fs::create_dir_all(&tenants) {
+                    return unopenable(&tenants, &error.to_string());
+                }
+            }
+            OpenMode::Auto => {
+                if !tenants.exists() {
+                    if let Err(error) = std::fs::create_dir_all(&tenants) {
+                        return unopenable(&tenants, &error.to_string());
+                    }
+                }
+            }
         }
         let tenants = match std::fs::canonicalize(&tenants) {
             Ok(canonical) => canonical,
@@ -263,6 +317,7 @@ impl TenantAuthorities {
         };
         SpokeResult::Ok(Self {
             tenants,
+            mode,
             opened: Arc::new(TenantCache {
                 entries: Mutex::new(BTreeMap::new()),
                 gate: AsyncGate::default(),
@@ -271,7 +326,12 @@ impl TenantAuthorities {
         })
     }
 
-    /// The tenant's authority, created and migrated on first use.
+    /// The default [`OpenMode`] this authority cache opens tenants under.
+    pub fn mode(&self) -> OpenMode {
+        self.mode
+    }
+
+    /// The tenant's authority, opened under this cache's default [`OpenMode`].
     ///
     /// A tenant name that is not one directory component is refused before any path is built, so
     /// no name can select a directory outside `<root>/tenants`. The open runs under the cache's
@@ -286,6 +346,19 @@ impl TenantAuthorities {
     /// An invalid name answers `INTERNAL_ERROR`: config load refuses a peer row's invalid token
     /// before a peer can carry one, so reaching this guard is a deployment fault, not caller input.
     pub async fn for_tenant(&self, tenant: &str) -> SpokeResult<Arc<TenantDb>> {
+        self.for_tenant_with_mode(tenant, self.mode).await
+    }
+
+    /// The tenant's authority, opened under the requested [`OpenMode`] if not already cached.
+    ///
+    /// In [`OpenMode::ReadOnly`], neither the tenant directory nor `authority.sqlite3` is created
+    /// and no companion writer lock is acquired; a missing or uninitialized tenant refuses with
+    /// `NOT_INITIALIZED` and an unmigrated database refuses with `MIGRATION_REQUIRED`.
+    pub async fn for_tenant_with_mode(
+        &self,
+        tenant: &str,
+        mode: OpenMode,
+    ) -> SpokeResult<Arc<TenantDb>> {
         if !is_tenant_token(tenant) {
             return invalid_tenant(tenant);
         }
@@ -296,8 +369,32 @@ impl TenantAuthorities {
             return SpokeResult::Ok(Arc::clone(db));
         }
         let directory = self.tenants.join(tenant);
-        if let Err(error) = std::fs::create_dir_all(&directory) {
-            return unopenable(&directory, &error.to_string());
+        match mode {
+            OpenMode::ReadOnly => match std::fs::symlink_metadata(&directory) {
+                Ok(meta) if meta.is_dir() => {}
+                Ok(_) => {
+                    return unopenable(
+                        &directory,
+                        "the tenant directory is a link or not a directory",
+                    );
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return open_failure(&directory, StoreError::NotInitialized(directory.clone()));
+                }
+                Err(error) => return unopenable(&directory, &error.to_string()),
+            },
+            OpenMode::ReadWrite => {
+                if let Err(error) = std::fs::create_dir_all(&directory) {
+                    return unopenable(&directory, &error.to_string());
+                }
+            }
+            OpenMode::Auto => {
+                if !directory.exists() {
+                    if let Err(error) = std::fs::create_dir_all(&directory) {
+                        return unopenable(&directory, &error.to_string());
+                    }
+                }
+            }
         }
         let canonical = match std::fs::canonicalize(&directory) {
             Ok(canonical) => canonical,
@@ -311,7 +408,7 @@ impl TenantAuthorities {
                 "the tenant directory is a link or resolves outside the tenant root",
             );
         }
-        let (db, ack) = match open_tenant(tenant, &canonical, self).await {
+        let (db, ack) = match open_tenant_with_mode(tenant, &canonical, self, mode).await {
             SpokeResult::Ok(served) => served,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
@@ -322,6 +419,19 @@ impl TenantAuthorities {
         // The cache holds the handle: the worker may release the store root's lock.
         ack.acknowledge();
         SpokeResult::Ok(db)
+    }
+
+    /// Attempts to promote a cached [`TenantDb`] for `tenant` from [`AccessMode::ReadOnly`] to
+    /// [`AccessMode::ReadWrite`] in place.
+    pub async fn try_promote_writer(&self, tenant: &str) -> SpokeResult<AccessMode> {
+        let db = match self.for_tenant(tenant).await {
+            SpokeResult::Ok(db) => db,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        match db.try_promote_writer().await {
+            Ok(mode) => SpokeResult::Ok(mode),
+            Err(error) => open_failure(&db.directory.join(AUTHORITY_DB), error),
+        }
     }
 
     /// The identity registry's lock, taken for the shortest window a claim needs.
@@ -661,10 +771,11 @@ fn release_claim(authorities: &TenantAuthorities, identity: Option<StorageIdenti
 /// and never classifies a file another is halfway through initializing. The worker owns the window,
 /// so a caller that waits here — or that drops its future — never stops it; the claim is committed
 /// only once the connection exists and dropped otherwise.
-async fn open_tenant(
+async fn open_tenant_with_mode(
     tenant: &str,
     directory: &Path,
     authorities: &TenantAuthorities,
+    mode: OpenMode,
 ) -> SpokeResult<(TenantDb, Ack)> {
     let path = match storage_leaf(directory, AUTHORITY_DB) {
         SpokeResult::Ok(path) => path,
@@ -680,7 +791,15 @@ async fn open_tenant(
     // borrow that could not cross the thread boundary.
     let worker_authorities = authorities.clone();
     let outcome = startup_worker(
-        move |answer| open_tenant_worker(&worker_tenant, &worker_path, &worker_authorities, answer),
+        move |answer| {
+            open_tenant_worker_with_mode(
+                &worker_tenant,
+                &worker_path,
+                &worker_authorities,
+                mode,
+                answer,
+            )
+        },
         || TenantOpen::Failed(worker_failure()),
     )
     .await;
@@ -733,63 +852,206 @@ enum TenantOpen {
 /// owns nothing — the connection is closed, the still-uncommitted claim drops (its registration goes
 /// with it), and the store root's lock is released last. The caller's own claim, taken on the same
 /// identity before it publishes, is what carries the registration past this worker.
+#[cfg(test)]
 fn open_tenant_worker(
     tenant: &str,
     path: &Path,
     authorities: &TenantAuthorities,
     answer: &Answer<ConnectionHandle, TenantOpen>,
 ) -> Result<(), TenantOpen> {
+    open_tenant_worker_with_mode(tenant, path, authorities, OpenMode::ReadWrite, answer)
+}
+
+fn open_tenant_worker_with_mode(
+    tenant: &str,
+    path: &Path,
+    authorities: &TenantAuthorities,
+    mode: OpenMode,
+    answer: &Answer<ConnectionHandle, TenantOpen>,
+) -> Result<(), TenantOpen> {
     let canonical = match canonical_database_path(path) {
         Ok(canonical) => canonical,
         Err(error) => return Err(TenantOpen::Failed(error)),
     };
-    let open_lock = match OpenLock::acquire_from_canonical(&canonical) {
-        Ok(lock) => lock,
-        Err(error) => return Err(TenantOpen::Failed(StoreError::Sqlx(sqlx::Error::Io(error)))),
-    };
-    // The file is created here, before the claim: the connection below writes to the file, so a
-    // fresh leaf would otherwise be claimed only after SQLite's first statement had already run on
-    // it. An existing leaf is judged by its type and never opened here, so a FIFO or a device at
-    // this path cannot stall the open on a blocking write.
-    if let SpokeResult::Reject(reject) = regular_file_leaf(&canonical) {
-        return Err(TenantOpen::Refused(reject));
-    }
-    // Check cross-tenant identity aliasing first so a hard link between two tenants in the same
-    // `TenantAuthorities` keeps its refusal naming both tenants and both paths. The claim drops —
-    // and so releases the identity — on every path that fails before the handle is published.
-    let claim = match authorities.claim_leaf(tenant, &canonical) {
-        SpokeResult::Ok(claim) => claim,
-        SpokeResult::Reject(reject) => return Err(TenantOpen::Refused(reject)),
-    };
-    // Claim the unified process-wide database ownership authority before SQLite opens the file,
-    // refusing any independent ReadWrite open from MindStore or another TenantAuthorities.
-    let owner = match OwnerToken::claim_canonical(&canonical) {
-        Ok(owner) => owner,
-        Err(error) => return Err(TenantOpen::Failed(error)),
-    };
-    if let Err(error) = check_database_leaf(&canonical) {
-        return Err(TenantOpen::Failed(error));
-    }
-    let writer_lock = match WriterLock::try_acquire(&canonical) {
-        Ok(lock) => lock,
-        Err(error) => return Err(TenantOpen::Failed(error)),
-    };
-    #[cfg(test)]
-    note_claim_at_connect(authorities, tenant, &canonical);
-    let (connection, lock) =
-        match futures_executor::block_on(initialize_locked(&canonical, open_lock)) {
-            Ok(served) => served,
-            Err(error) => return Err(TenantOpen::Failed(error)),
-        };
-    let guard = OwnerGuard::new(owner.with_identity(&canonical), Some(writer_lock));
-    let handle = match ConnectionHandle::adopt_mode(
-        connection,
-        ConnectionHandle::DEFAULT_ACQUIRE_TIMEOUT,
-        AccessMode::ReadWrite,
-        Some(guard),
-    ) {
-        Ok(handle) => handle,
-        Err(error) => return Err(TenantOpen::Failed(error)),
+    let (handle, claim, lock) = match mode {
+        OpenMode::ReadWrite => {
+            let open_lock = match OpenLock::acquire_from_canonical(&canonical) {
+                Ok(lock) => lock,
+                Err(error) => {
+                    return Err(TenantOpen::Failed(StoreError::Sqlx(sqlx::Error::Io(error))))
+                }
+            };
+            // The file is created here, before the claim: the connection below writes to the file,
+            // so a fresh leaf would otherwise be claimed only after SQLite's first statement had
+            // already run on it. An existing leaf is judged by its type and never opened here, so a
+            // FIFO or a device at this path cannot stall the open on a blocking write.
+            if let SpokeResult::Reject(reject) = regular_file_leaf(&canonical) {
+                return Err(TenantOpen::Refused(reject));
+            }
+            // Check cross-tenant identity aliasing first so a hard link between two tenants in the
+            // same `TenantAuthorities` keeps its refusal naming both tenants and both paths. The
+            // claim drops — and so releases the identity — on every path that fails before the
+            // handle is published.
+            let claim = match authorities.claim_leaf(tenant, &canonical) {
+                SpokeResult::Ok(claim) => claim,
+                SpokeResult::Reject(reject) => return Err(TenantOpen::Refused(reject)),
+            };
+            // Claim the unified process-wide database ownership authority before SQLite opens the
+            // file, refusing any independent ReadWrite open from MindStore or another
+            // TenantAuthorities.
+            let owner = match OwnerToken::claim_canonical(&canonical) {
+                Ok(owner) => owner,
+                Err(error) => return Err(TenantOpen::Failed(error)),
+            };
+            if let Err(error) = check_database_leaf(&canonical) {
+                return Err(TenantOpen::Failed(error));
+            }
+            let writer_lock = match WriterLock::try_acquire(&canonical) {
+                Ok(lock) => lock,
+                Err(error) => return Err(TenantOpen::Failed(error)),
+            };
+            #[cfg(test)]
+            note_claim_at_connect(authorities, tenant, &canonical);
+            let (connection, lock) =
+                match futures_executor::block_on(initialize_locked(&canonical, open_lock)) {
+                    Ok(served) => served,
+                    Err(error) => return Err(TenantOpen::Failed(error)),
+                };
+            let guard = OwnerGuard::new(owner.with_identity(&canonical), Some(writer_lock));
+            let handle = match ConnectionHandle::adopt_mode(
+                connection,
+                ConnectionHandle::DEFAULT_ACQUIRE_TIMEOUT,
+                AccessMode::ReadWrite,
+                Some(guard),
+            ) {
+                Ok(handle) => handle,
+                Err(error) => return Err(TenantOpen::Failed(error)),
+            };
+            (handle, claim, Some(lock))
+        }
+        OpenMode::ReadOnly => {
+            match std::fs::symlink_metadata(&canonical) {
+                Ok(meta) if meta.is_file() => {}
+                Ok(_) => {
+                    return Err(TenantOpen::Refused(
+                        match unopenable(&canonical, "the storage path is not a regular file") {
+                            SpokeResult::Reject(reject) => reject,
+                            SpokeResult::Ok(()) => unreachable!(),
+                        },
+                    ));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(TenantOpen::Failed(StoreError::NotInitialized(canonical)));
+                }
+                Err(error) => {
+                    return Err(TenantOpen::Failed(StoreError::Sqlx(sqlx::Error::Io(error))));
+                }
+            }
+            let claim = match authorities.claim_leaf(tenant, &canonical) {
+                SpokeResult::Ok(claim) => claim,
+                SpokeResult::Reject(reject) => return Err(TenantOpen::Refused(reject)),
+            };
+            let (connection, lock, guard) =
+                match futures_executor::block_on(initialize_read_only(&canonical)) {
+                    Ok(served) => served,
+                    Err(error) => return Err(TenantOpen::Failed(error)),
+                };
+            let handle = match ConnectionHandle::adopt_mode(
+                connection,
+                ConnectionHandle::DEFAULT_ACQUIRE_TIMEOUT,
+                AccessMode::ReadOnly,
+                Some(guard),
+            ) {
+                Ok(handle) => handle,
+                Err(error) => return Err(TenantOpen::Failed(error)),
+            };
+            (handle, claim, lock)
+        }
+        OpenMode::Auto => match std::fs::symlink_metadata(&canonical) {
+            Ok(meta) if meta.is_file() => {
+                let claim = match authorities.claim_leaf(tenant, &canonical) {
+                    SpokeResult::Ok(claim) => claim,
+                    SpokeResult::Reject(reject) => return Err(TenantOpen::Refused(reject)),
+                };
+                let (connection, lock, guard, access_mode) =
+                    match futures_executor::block_on(initialize_auto(&canonical)) {
+                        Ok(served) => served,
+                        Err(error) => return Err(TenantOpen::Failed(error)),
+                    };
+                let handle = match ConnectionHandle::adopt_mode(
+                    connection,
+                    ConnectionHandle::DEFAULT_ACQUIRE_TIMEOUT,
+                    access_mode,
+                    guard,
+                ) {
+                    Ok(handle) => handle,
+                    Err(error) => return Err(TenantOpen::Failed(error)),
+                };
+                (handle, claim, lock)
+            }
+            Ok(_) => {
+                return Err(TenantOpen::Refused(
+                    match unopenable(&canonical, "the storage path is not a regular file") {
+                        SpokeResult::Reject(reject) => reject,
+                        SpokeResult::Ok(()) => unreachable!(),
+                    },
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // Only create the fresh leaf if this opener wins exclusive writer ownership.
+                let owner = match OwnerToken::claim_canonical(&canonical) {
+                    Ok(owner) => owner,
+                    Err(StoreError::AlreadyOpen(_)) => {
+                        return Err(TenantOpen::Failed(StoreError::NotInitialized(canonical)));
+                    }
+                    Err(error) => return Err(TenantOpen::Failed(error)),
+                };
+                let writer_lock = match WriterLock::try_acquire(&canonical) {
+                    Ok(lock) => lock,
+                    Err(StoreError::WriterLocked(_)) => {
+                        return Err(TenantOpen::Failed(StoreError::NotInitialized(canonical)));
+                    }
+                    Err(error) => return Err(TenantOpen::Failed(error)),
+                };
+                let open_lock = match OpenLock::acquire_from_canonical(&canonical) {
+                    Ok(lock) => lock,
+                    Err(error) => {
+                        return Err(TenantOpen::Failed(StoreError::Sqlx(sqlx::Error::Io(error))))
+                    }
+                };
+                if let SpokeResult::Reject(reject) = regular_file_leaf(&canonical) {
+                    return Err(TenantOpen::Refused(reject));
+                }
+                let claim = match authorities.claim_leaf(tenant, &canonical) {
+                    SpokeResult::Ok(claim) => claim,
+                    SpokeResult::Reject(reject) => return Err(TenantOpen::Refused(reject)),
+                };
+                if let Err(error) = check_database_leaf(&canonical) {
+                    return Err(TenantOpen::Failed(error));
+                }
+                #[cfg(test)]
+                note_claim_at_connect(authorities, tenant, &canonical);
+                let (connection, lock) =
+                    match futures_executor::block_on(initialize_locked(&canonical, open_lock)) {
+                        Ok(served) => served,
+                        Err(error) => return Err(TenantOpen::Failed(error)),
+                    };
+                let guard = OwnerGuard::new(owner.with_identity(&canonical), Some(writer_lock));
+                let handle = match ConnectionHandle::adopt_mode(
+                    connection,
+                    ConnectionHandle::DEFAULT_ACQUIRE_TIMEOUT,
+                    AccessMode::ReadWrite,
+                    Some(guard),
+                ) {
+                    Ok(handle) => handle,
+                    Err(error) => return Err(TenantOpen::Failed(error)),
+                };
+                (handle, claim, Some(lock))
+            }
+            Err(error) => {
+                return Err(TenantOpen::Failed(StoreError::Sqlx(sqlx::Error::Io(error))));
+            }
+        },
     };
     // Publish the handle, then wait for the caller's ownership ack. A published value the caller
     // never takes is abandoned, so the worker keeps its own handle: it is what closes the connection
@@ -822,58 +1084,69 @@ pub(crate) fn run_tenant_worker_unclaimed_for_test(
     open_tenant_worker(tenant, path, authorities, &answer).map_err(|_| "tenant worker failed")
 }
 
-/// A schema this build cannot serve is named in the rejection; every other open failure keeps the
-/// path's own `INTERNAL_ERROR`.
+/// A schema this build cannot serve is named in the rejection; typed storage errors carry their
+/// structured `reason` and `retry_class`; every other open failure keeps the path's own
+/// `INTERNAL_ERROR`.
 fn open_failure<T>(path: &Path, error: StoreError) -> SpokeResult<T> {
+    let details_with = |reason: &str, retry_class: &str| {
+        serde_json::json!({
+            "reason": reason,
+            "retry_class": retry_class,
+        })
+        .as_object()
+        .cloned()
+    };
     match error {
         StoreError::Schema(refusal) => SpokeResult::Reject(refusal.into_spoke_reject()),
-        StoreError::AlreadyOpen(_) => {
-            let mut details = serde_json::Map::new();
-            details.insert(
-                "reason".to_owned(),
-                serde_json::Value::String("STORE_ALREADY_OPEN".to_owned()),
-            );
-            details.insert(
-                "retry_class".to_owned(),
-                serde_json::Value::String("terminal".to_owned()),
-            );
-            spoke_reject(
-                SpokeRejectCode::InternalError,
-                format!(
-                    "the tenant authority {} could not be opened: {error}",
-                    path.display()
-                ),
-                Some(details),
-            )
-        }
-        StoreError::WriterLocked(_) => {
-            let mut details = serde_json::Map::new();
-            details.insert(
-                "reason".to_owned(),
-                serde_json::Value::String("STORE_OPEN_FAILED".to_owned()),
-            );
-            details.insert(
-                "retry_class".to_owned(),
-                serde_json::Value::String("retryable".to_owned()),
-            );
-            spoke_reject(
-                SpokeRejectCode::InternalError,
-                format!(
-                    "the tenant authority {} could not be opened: {error}",
-                    path.display()
-                ),
-                Some(details),
-            )
-        }
+        StoreError::ReadOnly => spoke_reject(
+            SpokeRejectCode::InternalError,
+            error.to_string(),
+            details_with("READ_ONLY_SECONDARY", "retryable"),
+        ),
+        StoreError::WriterLocked(_) => spoke_reject(
+            SpokeRejectCode::InternalError,
+            error.to_string(),
+            details_with("WRITER_LOCKED", "retryable"),
+        ),
+        StoreError::NotInitialized(_) => spoke_reject(
+            SpokeRejectCode::InternalError,
+            error.to_string(),
+            details_with("NOT_INITIALIZED", "terminal"),
+        ),
+        StoreError::MigrationRequired {
+            ref applied,
+            ref embedded,
+        } => spoke_reject(
+            SpokeRejectCode::InternalError,
+            error.to_string(),
+            serde_json::json!({
+                "reason": "MIGRATION_REQUIRED",
+                "retry_class": "terminal",
+                "applied": applied,
+                "embedded": embedded,
+            })
+            .as_object()
+            .cloned(),
+        ),
+        StoreError::AcquireTimeout | StoreError::FenceTimeout => spoke_reject(
+            SpokeRejectCode::InternalError,
+            error.to_string(),
+            details_with("STORE_TIMEOUT", "retryable"),
+        ),
+        StoreError::AlreadyOpen(_) => spoke_reject(
+            SpokeRejectCode::InternalError,
+            error.to_string(),
+            details_with("STORE_ALREADY_OPEN", "terminal"),
+        ),
+        StoreError::HardLinkRefused(_) => spoke_reject(
+            SpokeRejectCode::InternalError,
+            error.to_string(),
+            details_with("HARD_LINK_REFUSED", "terminal"),
+        ),
         StoreError::Sqlx(error) => unopenable(path, &error.to_string()),
-        StoreError::AcquireTimeout
-        | StoreError::FenceTimeout
-        | StoreError::ConnectionClosed
-        | StoreError::InvalidAcquireTimeout
-        | StoreError::ReadOnly
-        | StoreError::NotInitialized(_)
-        | StoreError::MigrationRequired { .. }
-        | StoreError::HardLinkRefused(_) => unopenable(path, &error.to_string()),
+        StoreError::ConnectionClosed | StoreError::InvalidAcquireTimeout => {
+            unopenable(path, &error.to_string())
+        }
     }
 }
 

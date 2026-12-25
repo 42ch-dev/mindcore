@@ -251,6 +251,11 @@ path = "tests/mind.rs"
 required-features = ["spoke", "deliberation"]
 
 [[test]]
+name = "multiprocess_rw"
+path = "tests/multiprocess_rw.rs"
+required-features = ["spoke", "deliberation"]
+
+[[test]]
 name = "minds"
 path = "tests/minds.rs"
 required-features = ["spoke"]

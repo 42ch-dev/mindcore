@@ -185,6 +185,104 @@ pub fn is_mind_admission_refusal(reject: &SpokeReject) -> bool {
     reject == &refusal
 }
 
+/// Reason string carried in `SpokeReject::details.reason` when a mutation targets a read-only
+/// secondary handle.
+pub const READ_ONLY_SECONDARY: &str = "READ_ONLY_SECONDARY";
+
+/// Constructs the named retryable refusal returned by mutating operations on a read-only
+/// secondary handle before touching SQLite or Git.
+#[must_use]
+pub fn read_only_secondary_reject() -> SpokeReject {
+    SpokeReject {
+        code: SpokeRejectCode::InternalError,
+        message: "this handle is open in read-only secondary mode and cannot accept writes"
+            .to_owned(),
+        details: Some(Map::from_iter([
+            (
+                "reason".to_owned(),
+                Value::String(READ_ONLY_SECONDARY.to_owned()),
+            ),
+            (
+                "retry_class".to_owned(),
+                Value::String("retryable".to_owned()),
+            ),
+        ])),
+    }
+}
+
+/// Returns [`SpokeResult::Reject`] carrying [`READ_ONLY_SECONDARY`] with `retry_class: "retryable"`.
+pub fn read_only_secondary<T>() -> SpokeResult<T> {
+    SpokeResult::Reject(read_only_secondary_reject())
+}
+
+/// Whether `reject` is a [`READ_ONLY_SECONDARY`] refusal.
+#[must_use]
+pub fn is_read_only_secondary(reject: &SpokeReject) -> bool {
+    reject
+        .details
+        .as_ref()
+        .and_then(|details| details.get("reason"))
+        .and_then(Value::as_str)
+        == Some(READ_ONLY_SECONDARY)
+}
+
+/// Maps a [`mindcore_sqlite::StoreError`] into a structured [`SpokeReject`].
+#[must_use]
+pub fn store_error_to_reject(error: mindcore_sqlite::StoreError) -> SpokeReject {
+    use mindcore_sqlite::StoreError;
+
+    let with_reason = |reason: &str, retry_class: &str, message: String| SpokeReject {
+        code: SpokeRejectCode::InternalError,
+        message,
+        details: Some(Map::from_iter([
+            ("reason".to_owned(), Value::String(reason.to_owned())),
+            (
+                "retry_class".to_owned(),
+                Value::String(retry_class.to_owned()),
+            ),
+        ])),
+    };
+    match error {
+        StoreError::Schema(refusal) => refusal.into_spoke_reject(),
+        StoreError::ReadOnly => read_only_secondary_reject(),
+        StoreError::WriterLocked(_) => with_reason("WRITER_LOCKED", "retryable", error.to_string()),
+        StoreError::NotInitialized(_) => {
+            with_reason("NOT_INITIALIZED", "terminal", error.to_string())
+        }
+        StoreError::MigrationRequired {
+            ref applied,
+            ref embedded,
+        } => SpokeReject {
+            code: SpokeRejectCode::InternalError,
+            message: error.to_string(),
+            details: serde_json::json!({
+                "reason": "MIGRATION_REQUIRED",
+                "retry_class": "terminal",
+                "applied": applied,
+                "embedded": embedded,
+            })
+            .as_object()
+            .cloned(),
+        },
+        StoreError::AcquireTimeout | StoreError::FenceTimeout => {
+            with_reason("STORE_TIMEOUT", "retryable", error.to_string())
+        }
+        StoreError::AlreadyOpen(_) => {
+            with_reason("STORE_ALREADY_OPEN", "terminal", error.to_string())
+        }
+        StoreError::HardLinkRefused(_) => {
+            with_reason("HARD_LINK_REFUSED", "terminal", error.to_string())
+        }
+        StoreError::Sqlx(_) | StoreError::ConnectionClosed | StoreError::InvalidAcquireTimeout => {
+            SpokeReject {
+                code: SpokeRejectCode::InternalError,
+                message: error.to_string(),
+                details: None,
+            }
+        }
+    }
+}
+
 /// Project one operation result onto the wire channel.
 pub(crate) fn settle<T>(result: AResult<T>) -> SpokeResult<T> {
     match result {

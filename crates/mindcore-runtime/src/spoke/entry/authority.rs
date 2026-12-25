@@ -13,9 +13,9 @@ use std::future::poll_fn;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::task::{Poll, Waker};
 
-use crate::knowledge::store::GitDocumentStore;
+use crate::knowledge::store::{open_contained, GitDocumentStore, ReadOnlyStore};
 use mindcore_spi::{HostServices, SpiError};
-use mindcore_sqlite::{directory_leaf, TenantAuthorities};
+use mindcore_sqlite::{directory_leaf, AccessMode, TenantAuthorities};
 use spoke_operations::{spoke_reject, SpokeReject, SpokeRejectCode, SpokeResult};
 
 /// What an in-crate test may observe about the repository open ordering: whether the directory's
@@ -154,6 +154,9 @@ pub const REPOSITORY: &str = "knowledge.git";
 pub struct TenantRepos {
     authorities: Arc<TenantAuthorities>,
     opened: StdMutex<BTreeMap<String, Arc<GitDocumentStore>>>,
+    /// Cached read-only views opened via [`ReadOnlyStore::open_read_only`]. Absent repositories are
+    /// never cached so a secondary immediately observes a repository created later by the writer.
+    read_only: StdMutex<BTreeMap<String, Arc<ReadOnlyStore>>>,
     /// One open in flight per tenant, beside — not inside — the published cache.
     opening: Arc<StdMutex<BTreeMap<String, Arc<InFlight>>>>,
     /// The execution seams a tenant's open and recovery run under. The cache fills it from the
@@ -365,6 +368,7 @@ impl TenantRepos {
         Self {
             authorities,
             opened: StdMutex::new(BTreeMap::new()),
+            read_only: StdMutex::new(BTreeMap::new()),
             opening: Arc::default(),
             services: HostServices::single_threaded(),
             mutating_work: None,
@@ -431,12 +435,100 @@ impl TenantRepos {
         &self.authorities
     }
 
+    /// The tenant's effective SQLite [`AccessMode`].
+    pub async fn access_mode(&self, tenant: &str) -> SpokeResult<AccessMode> {
+        match self.authorities.for_tenant(tenant).await {
+            SpokeResult::Ok(db) => SpokeResult::Ok(db.access_mode()),
+            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        }
+    }
+
+    /// The tenant's bare-Git repository opened strictly read-only via
+    /// [`ReadOnlyStore::open_read_only`] with zero writes, locks, recovery or sentinels.
+    ///
+    /// Returns `Ok(None)` when the repository directory does not exist yet without creating it and
+    /// without caching absence, so a repository created later by the writer process is observed on
+    /// the next read.
+    pub async fn for_tenant_read_only(
+        &self,
+        tenant: &str,
+    ) -> SpokeResult<Option<Arc<ReadOnlyStore>>> {
+        if let Some(view) = self
+            .read_only
+            .lock()
+            .expect("the read-only cache")
+            .get(tenant)
+        {
+            return SpokeResult::Ok(Some(Arc::clone(view)));
+        }
+        let db = match self.authorities.for_tenant(tenant).await {
+            SpokeResult::Ok(db) => db,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let directory = db.directory.clone();
+        let path = directory.join(REPOSITORY);
+        let opened =
+            mindcore_spi::off_caller(&self.services, move || open_contained(&path, &directory))
+                .await;
+        let view = match opened {
+            Ok(Ok(Some(view))) => Arc::new(view),
+            Ok(Ok(None)) => return SpokeResult::Ok(None),
+            Ok(Err(error)) => {
+                return spoke_reject(
+                    SpokeRejectCode::InternalError,
+                    format!("the read-only document store for tenant {tenant} could not be opened: {error}"),
+                    None,
+                );
+            }
+            Err(SpiError::Settlement(reject)) => return SpokeResult::Reject(reject),
+            Err(error) => {
+                return spoke_reject(
+                    SpokeRejectCode::InternalError,
+                    format!("the read-only document store for tenant {tenant} could not be opened: {error}"),
+                    None,
+                );
+            }
+        };
+        self.read_only
+            .lock()
+            .expect("the read-only cache")
+            .insert(tenant.to_owned(), Arc::clone(&view));
+        SpokeResult::Ok(Some(view))
+    }
+
+    /// Promotes `tenant` from [`AccessMode::ReadOnly`] to [`AccessMode::ReadWrite`] for both
+    /// SQLite and its bare-Git document repository.
+    ///
+    /// If SQLite promotion succeeds, any cached [`ReadOnlyStore`] view for `tenant` is dropped and
+    /// the writable [`GitDocumentStore`] is opened so subsequent writes succeed immediately.
+    pub async fn try_promote_writer(&self, tenant: &str) -> SpokeResult<AccessMode> {
+        let mode = match self.authorities.try_promote_writer(tenant).await {
+            SpokeResult::Ok(mode) => mode,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        if mode != AccessMode::ReadWrite {
+            return SpokeResult::Ok(mode);
+        }
+        self.read_only
+            .lock()
+            .expect("the read-only cache")
+            .remove(tenant);
+        match self.for_tenant(tenant).await {
+            SpokeResult::Ok(_) => SpokeResult::Ok(AccessMode::ReadWrite),
+            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        }
+    }
+
     /// The tenant's document store, created and recovered on first use.
     ///
     /// One open per tenant runs at a time: the caller that claims the in-flight owner runs
     /// recovery and publishes the store, and every other caller of the same tenant waits for that
     /// owner to finish — no cache lock is held across that wait, and no second recovery starts.
     /// A cancelled owner is ended by its job, not by the caller's `Drop`.
+    ///
+    /// Refuses with [`crate::spoke::reject::READ_ONLY_SECONDARY`] (`retry_class: "retryable"`)
+    /// without touching the repository directory when the tenant authority is
+    /// [`AccessMode::ReadOnly`].
     pub async fn for_tenant(&self, tenant: &str) -> SpokeResult<Arc<GitDocumentStore>> {
         loop {
             if let Some(store) = self.opened.lock().expect("the document cache").get(tenant) {
@@ -505,6 +597,11 @@ impl TenantRepos {
                 return SpokeResult::Reject(reject);
             }
         };
+        if db.access_mode() == AccessMode::ReadOnly {
+            let reject = crate::spoke::reject::read_only_secondary_reject();
+            in_flight.settle(Terminal::Refusal(reject.clone()));
+            return SpokeResult::Reject(reject);
+        }
         // The configured leaf, not `repo_path`'s resolved target: a repository leaf is never a
         // link, so this is the one path a write, a served read and an export all name — a link
         // re-pointed under the socket cannot move one of them to a store the others do not read.
@@ -606,6 +703,10 @@ impl TenantRepos {
             .lock()
             .expect("the document cache")
             .insert(tenant.to_owned(), Arc::clone(&store));
+        self.read_only
+            .lock()
+            .expect("the read-only cache")
+            .remove(tenant);
         // The claim is provisional until this section: it commits only once the store is in the
         // cache, so a cancellation or failure before it leaves no permanent uncached registration.
         claim.commit();
@@ -615,17 +716,188 @@ impl TenantRepos {
     }
 
     /// Every configured tenant's store, in tenant order: the startup warm before a socket is bound.
+    ///
+    /// Tenants whose authority opened in [`AccessMode::ReadOnly`] warm their [`ReadOnlyStore`]
+    /// view instead of opening a writable [`GitDocumentStore`].
     pub async fn open_all(&self) -> SpokeResult<Vec<String>> {
         let tenants = match self.authorities.open_all().await {
             SpokeResult::Ok(tenants) => tenants,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
         for tenant in &tenants {
-            if let SpokeResult::Reject(reject) = self.for_tenant(tenant).await {
+            let mode = match self.access_mode(tenant).await {
+                SpokeResult::Ok(mode) => mode,
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            };
+            if mode == AccessMode::ReadOnly {
+                if let SpokeResult::Reject(reject) = self.for_tenant_read_only(tenant).await {
+                    return SpokeResult::Reject(reject);
+                }
+            } else if let SpokeResult::Reject(reject) = self.for_tenant(tenant).await {
                 return SpokeResult::Reject(reject);
             }
         }
         SpokeResult::Ok(tenants)
+    }
+}
+
+/// Read-only `DocumentStore` wrapper over an optional [`ReadOnlyStore`].
+///
+/// Kept outside [`ReadOnlyStore`] itself so [`ReadOnlyStore`] retains its invariant of having no
+/// `DocumentStore` impl or mutating method. Every read delegates to `ReadOnlyStore` with zero Git
+/// writes (answering empty/not-found when the repository directory does not exist yet), and every
+/// mutating method fails fast with [`crate::spoke::reject::READ_ONLY_SECONDARY`].
+pub(crate) struct ReadOnlyDocumentAdapter {
+    store: Option<Arc<ReadOnlyStore>>,
+}
+
+impl ReadOnlyDocumentAdapter {
+    pub(crate) fn new(store: Option<Arc<ReadOnlyStore>>) -> Self {
+        Self { store }
+    }
+
+    fn read_only_err() -> mindcore_spi::knowledge::KnowledgeError {
+        let reject = crate::spoke::reject::read_only_secondary_reject();
+        mindcore_spi::knowledge::KnowledgeError::HostBlockingFailed {
+            message: reject.message,
+            details: reject.details.unwrap_or_default(),
+        }
+    }
+
+    fn not_found(
+        document: &mindcore_spi::knowledge::DocumentRef,
+    ) -> mindcore_spi::knowledge::KnowledgeError {
+        mindcore_spi::knowledge::KnowledgeError::NotFound(format!(
+            "{}/{}",
+            document.collection, document.entry_id
+        ))
+    }
+}
+
+#[async_trait::async_trait]
+impl mindcore_spi::knowledge::DocumentStore for ReadOnlyDocumentAdapter {
+    fn capabilities(&self) -> mindcore_spi::knowledge::StoreCapabilities {
+        mindcore_spi::knowledge::StoreCapabilities {
+            atomic_multi_publish: false,
+        }
+    }
+
+    async fn begin_attempt(
+        &self,
+    ) -> Result<mindcore_spi::knowledge::AttemptCredential, mindcore_spi::knowledge::KnowledgeError>
+    {
+        Err(Self::read_only_err())
+    }
+
+    async fn head(
+        &self,
+        document: &mindcore_spi::knowledge::DocumentRef,
+    ) -> Result<
+        Option<mindcore_spi::knowledge::DocumentHead>,
+        mindcore_spi::knowledge::KnowledgeError,
+    > {
+        let Some(store) = self.store.as_ref() else {
+            return Ok(None);
+        };
+        store.document_head(document)
+    }
+
+    async fn blob(
+        &self,
+        version: &mindcore_spi::knowledge::DocumentVersion,
+    ) -> Result<Vec<u8>, mindcore_spi::knowledge::KnowledgeError> {
+        let Some(store) = self.store.as_ref() else {
+            return Err(Self::not_found(&version.document));
+        };
+        store.blob(version)
+    }
+
+    async fn stage(
+        &self,
+        _request: mindcore_spi::knowledge::StageRequest<'_>,
+    ) -> Result<mindcore_spi::knowledge::StagedCandidate, mindcore_spi::knowledge::KnowledgeError>
+    {
+        Err(Self::read_only_err())
+    }
+
+    async fn publish(
+        &self,
+        _attempt: &mindcore_spi::knowledge::AttemptCredential,
+        _candidate: &mindcore_spi::knowledge::StagedCandidate,
+    ) -> Result<mindcore_spi::knowledge::DocumentVersion, mindcore_spi::knowledge::KnowledgeError>
+    {
+        Err(Self::read_only_err())
+    }
+
+    async fn publish_batch(
+        &self,
+        _operation_id: &str,
+        _attempt: &mindcore_spi::knowledge::AttemptCredential,
+        _candidates: &[mindcore_spi::knowledge::StagedCandidate],
+        _lineage: Option<&mindcore_spi::knowledge::LineageRecord>,
+        _require_atomic: bool,
+    ) -> Result<mindcore_spi::knowledge::BatchOutcome, mindcore_spi::knowledge::KnowledgeError>
+    {
+        Err(Self::read_only_err())
+    }
+
+    async fn discard(
+        &self,
+        _attempt: &mindcore_spi::knowledge::AttemptCredential,
+    ) -> Result<(), mindcore_spi::knowledge::KnowledgeError> {
+        Err(Self::read_only_err())
+    }
+
+    async fn lineage(
+        &self,
+        _operation_id: &str,
+    ) -> Result<
+        Option<mindcore_spi::knowledge::LineageRecord>,
+        mindcore_spi::knowledge::KnowledgeError,
+    > {
+        Ok(None)
+    }
+
+    async fn write_lineage(
+        &self,
+        _record: &mindcore_spi::knowledge::LineageRecord,
+    ) -> Result<(), mindcore_spi::knowledge::KnowledgeError> {
+        Err(Self::read_only_err())
+    }
+
+    async fn changes(
+        &self,
+        document: &mindcore_spi::knowledge::DocumentRef,
+    ) -> Result<Vec<mindcore_spi::knowledge::ChangeEntry>, mindcore_spi::knowledge::KnowledgeError>
+    {
+        let Some(store) = self.store.as_ref() else {
+            return Err(Self::not_found(document));
+        };
+        store.changes(document)
+    }
+
+    async fn log(
+        &self,
+        from: &mindcore_spi::knowledge::DocumentVersion,
+        to: &mindcore_spi::knowledge::DocumentVersion,
+    ) -> Result<Vec<mindcore_spi::knowledge::ChangeEntry>, mindcore_spi::knowledge::KnowledgeError>
+    {
+        let Some(store) = self.store.as_ref() else {
+            return Err(Self::not_found(&to.document));
+        };
+        store.log(from, to)
+    }
+
+    async fn diff(
+        &self,
+        from: &mindcore_spi::knowledge::DocumentVersion,
+        to: &mindcore_spi::knowledge::DocumentVersion,
+    ) -> Result<mindcore_spi::knowledge::DocumentDiff, mindcore_spi::knowledge::KnowledgeError>
+    {
+        let Some(store) = self.store.as_ref() else {
+            return Err(Self::not_found(&from.document));
+        };
+        store.diff(from, to)
     }
 }
 

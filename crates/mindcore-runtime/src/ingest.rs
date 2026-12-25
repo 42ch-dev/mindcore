@@ -379,6 +379,9 @@ impl Mind {
         &self,
         import: &DocumentImport,
     ) -> SpokeResult<DocumentImportResult> {
+        if let SpokeResult::Reject(reject) = self.ensure_writable() {
+            return SpokeResult::Reject(reject);
+        }
         let sources: Vec<DeclaredSource<'_>> = import
             .documents
             .iter()
@@ -404,6 +407,9 @@ impl Mind {
         batch_id: &str,
         documents: &[SourceDocumentInput],
     ) -> SpokeResult<SourceImportResult> {
+        if let SpokeResult::Reject(reject) = self.ensure_writable() {
+            return SpokeResult::Reject(reject);
+        }
         // Equal bytes declared twice are one document, not a batch that refuses its own duplicate
         // item id: the first declared source is admitted, and the later copies are aliases of it,
         // so the first declared path is the one the document keeps. Sources compare on their full
@@ -442,6 +448,9 @@ impl Mind {
         batch_id: &str,
         documents: &[SourceDocumentInput],
     ) -> SpokeResult<(SourceImportResult, Vec<Option<String>>)> {
+        if let SpokeResult::Reject(reject) = self.ensure_writable() {
+            return SpokeResult::Reject(reject);
+        }
         let (reads, scope) = match self.source_history() {
             SpokeResult::Ok(context) => context,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
@@ -946,6 +955,9 @@ impl Mind {
     /// is the returned run with its persisted report, which accounts for every chunk and proposal
     /// whether it committed, was rejected, was held or failed.
     pub async fn start_ingest(&self, request: &StartIngest) -> SpokeResult<IngestStatus> {
+        if let SpokeResult::Reject(reject) = self.ensure_writable() {
+            return SpokeResult::Reject(reject);
+        }
         // The live grant is read before any part of the request is interpreted, so a denied caller
         // gets the one fixed refusal whatever it asked for.
         let (port, authority, requester, scope) = match self.ingest_authority().await {
@@ -1034,6 +1046,9 @@ impl Mind {
     /// One that ended without writing its report persists it from the journal, likewise without a
     /// provider: the report is the only missing part of a terminal run.
     pub async fn resume_ingest(&self, run_id: &str) -> SpokeResult<IngestStatus> {
+        if let SpokeResult::Reject(reject) = self.ensure_writable() {
+            return SpokeResult::Reject(reject);
+        }
         let (port, authority, requester, scope) = match self.ingest_authority().await {
             SpokeResult::Ok(context) => context,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
