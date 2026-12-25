@@ -1,23 +1,29 @@
 #!/usr/bin/env node
 /**
  * Bump the workspace version: `[workspace.package] version` in `Cargo.toml`,
- * every workspace member `[[package]]` version in `Cargo.lock`, and every inline
- * `version = "..."` requirement on a path dependency between members.
+ * every workspace member `[[package]]` version in `Cargo.lock`, every inline
+ * `version = "..."` requirement on a path dependency between members, and
+ * internal workspace path dependencies in Native Shell consumer manifests and
+ * lockfiles when present.
  *
  * Member manifests take their own version from `version.workspace = true`, but an
  * inline dependency (`{ path = "../mindcore-base", version = "0.1.0" }`) still
  * carries a number whose `^` requirement would reject the bumped version.
  *
- * The plain move is forward-only. `--prerelease` is the one backward step it
- * allows: it walks a stable workspace version to a prerelease of the same core
- * (`0.2.0 -> 0.2.0-alpha.1`), which is the cut an agent prepares.
+ * A prerelease target (`X.Y.Z-<identifier>`) is inferred from its `-` suffix:
+ * when it shares the workspace `major.minor.patch` core, it may move an
+ * untagged stable workspace to a prerelease of that core
+ * (`0.2.0 -> 0.2.0-alpha.1`) or advance a prerelease workspace to a strictly
+ * higher prerelease of that core (`0.2.0-alpha.1 -> 0.2.0-rc.1`). A higher-core
+ * prerelease follows the forward-only rule (`0.1.0 -> 0.2.0-rc.1`). The
+ * `--prerelease` flag stays supported to enforce same-core prerelease targets.
  *
  * CLI: node tooling/release/bump-version.mjs <X.Y.Z[-pre]> [--prerelease]
  *
  * @module tooling/release/bump-version
  */
 
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -128,6 +134,117 @@ export function replaceMemberDependencyVersions(contents, self, members, version
   );
 }
 
+/** Native Shell consumer directories relative to the workspace root. */
+export const NSH_APP_DIRS = ["fixtures/native-shell-consumer", "apps/mind-viewer"];
+
+/**
+ * Rewrite internal workspace path dependency versions in a Native Shell
+ * manifest (`nsh.json`). External registry dependencies (without `path`) and
+ * paths outside `internalDirs` are left untouched.
+ *
+ * @param {string} raw
+ * @param {string} appDir
+ * @param {Set<string>} internalDirs Resolved absolute paths to workspace member directories.
+ * @param {string} version
+ * @param {string} [label] Path shown in parse errors.
+ * @returns {string}
+ */
+export function replaceNshManifestVersions(
+  raw,
+  appDir,
+  internalDirs,
+  version,
+  label = "nsh.json",
+) {
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (error) {
+    throw new Error(
+      `${label}: invalid JSON (${error instanceof Error ? error.message : String(error)})`,
+    );
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(`${label}: expected a JSON object`);
+  }
+  let changed = false;
+  if (
+    parsed.dependencies &&
+    typeof parsed.dependencies === "object" &&
+    !Array.isArray(parsed.dependencies)
+  ) {
+    for (const spec of Object.values(parsed.dependencies)) {
+      if (
+        spec &&
+        typeof spec === "object" &&
+        !Array.isArray(spec) &&
+        typeof spec.path === "string" &&
+        typeof spec.version === "string" &&
+        internalDirs.has(resolve(appDir, spec.path))
+      ) {
+        const next = spec.version.startsWith("^") ? `^${version}` : version;
+        if (spec.version !== next) {
+          spec.version = next;
+          changed = true;
+        }
+      }
+    }
+  }
+  if (!changed) {
+    return raw;
+  }
+  return JSON.stringify(parsed, null, 2) + (raw.endsWith("\n") ? "\n" : "");
+}
+
+/**
+ * Rewrite internal workspace path package versions in a Native Shell lockfile
+ * (`nsh.lock`). External registry packages (`source` set or without `path`)
+ * and paths outside `internalDirs` are left untouched.
+ *
+ * @param {string} raw
+ * @param {string} appDir
+ * @param {Set<string>} internalDirs Resolved absolute paths to workspace member directories.
+ * @param {string} version
+ * @param {string} [label] Path shown in parse errors.
+ * @returns {string}
+ */
+export function replaceNshLockVersions(raw, appDir, internalDirs, version, label = "nsh.lock") {
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (error) {
+    throw new Error(
+      `${label}: invalid JSON (${error instanceof Error ? error.message : String(error)})`,
+    );
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(`${label}: expected a JSON object`);
+  }
+  let changed = false;
+  if (Array.isArray(parsed.packages)) {
+    for (const pkg of parsed.packages) {
+      if (
+        pkg &&
+        typeof pkg === "object" &&
+        !Array.isArray(pkg) &&
+        typeof pkg.path === "string" &&
+        typeof pkg.version === "string" &&
+        !pkg.source &&
+        internalDirs.has(resolve(appDir, pkg.path))
+      ) {
+        if (pkg.version !== version) {
+          pkg.version = version;
+          changed = true;
+        }
+      }
+    }
+  }
+  if (!changed) {
+    return raw;
+  }
+  return JSON.stringify(parsed, null, 2) + (raw.endsWith("\n") ? "\n" : "");
+}
+
 /**
  * The one spelling a version may be written as: no surrounding whitespace, no
  * build metadata, no reordered prerelease identifiers. Every rewrite below uses
@@ -165,8 +282,8 @@ export function bumpVersion(root, target, { prerelease = false } = {}) {
     throw new Error(`Refusing to bump ${current} to ${version}.`);
   }
   // Every read and validation that can refuse the bump happens before the first
-  // write, so a rejected bump leaves the Cargo manifests and the lockfile as
-  // they were.
+  // write, so a rejected bump leaves the Cargo manifests, the lockfile, and any
+  // Native Shell consumer manifests/lockfiles as they were.
   const cargoPath = join(root, "Cargo.toml");
   const cargo = readFileSync(cargoPath, "utf8");
   const manifests = parseWorkspaceMembers(cargo).map((memberPath) => {
@@ -175,6 +292,7 @@ export function bumpVersion(root, target, { prerelease = false } = {}) {
     return { dir, contents, name: parsePackageName(contents) };
   });
   const members = manifests.map((manifest) => manifest.name);
+  const internalDirs = new Set(manifests.map((manifest) => resolve(manifest.dir)));
 
   const lockPath = join(root, "Cargo.lock");
   let lock = readFileSync(lockPath, "utf8");
@@ -182,14 +300,42 @@ export function bumpVersion(root, target, { prerelease = false } = {}) {
     lock = replaceLockVersion(lock, member, version);
   }
 
-  for (const manifest of manifests) {
-    const updated = replaceMemberDependencyVersions(manifest.contents, manifest, manifests, version);
-    if (updated !== manifest.contents) {
-      writeFileSync(join(manifest.dir, "Cargo.toml"), updated, "utf8");
+  const nextCargo = replaceWorkspaceVersion(cargo, version);
+  const memberUpdates = manifests
+    .map((manifest) => ({
+      path: join(manifest.dir, "Cargo.toml"),
+      before: manifest.contents,
+      after: replaceMemberDependencyVersions(manifest.contents, manifest, manifests, version),
+    }))
+    .filter((entry) => entry.after !== entry.before);
+
+  const nshUpdates = [];
+  for (const relDir of NSH_APP_DIRS) {
+    const appDir = join(root, relDir);
+    for (const [filename, replacer] of [
+      ["nsh.json", replaceNshManifestVersions],
+      ["nsh.lock", replaceNshLockVersions],
+    ]) {
+      const filePath = join(appDir, filename);
+      if (!existsSync(filePath)) {
+        continue;
+      }
+      const before = readFileSync(filePath, "utf8");
+      const after = replacer(before, appDir, internalDirs, version, `${relDir}/${filename}`);
+      if (after !== before) {
+        nshUpdates.push({ path: filePath, after });
+      }
     }
   }
 
-  writeFileSync(cargoPath, replaceWorkspaceVersion(cargo, version), "utf8");
+  for (const update of memberUpdates) {
+    writeFileSync(update.path, update.after, "utf8");
+  }
+  for (const update of nshUpdates) {
+    writeFileSync(update.path, update.after, "utf8");
+  }
+
+  writeFileSync(cargoPath, nextCargo, "utf8");
   writeFileSync(lockPath, lock, "utf8");
   return { current, members, version };
 }

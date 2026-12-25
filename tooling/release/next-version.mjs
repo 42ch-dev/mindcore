@@ -5,15 +5,23 @@
  * CLI:
  *   node tooling/release/next-version.mjs                       # patch bump of the current version
  *   node tooling/release/next-version.mjs --current             # print the current version
- *   node tooling/release/next-version.mjs <X.Y.Z>               # validate an explicit version
- *   node tooling/release/next-version.mjs <X.Y.Z-pre> --prerelease  # same-core prerelease cut
+ *   node tooling/release/next-version.mjs <X.Y.Z[-pre]>         # validate an explicit version
+ *   node tooling/release/next-version.mjs <X.Y.Z-pre> --prerelease  # strict same-core prerelease cut
  *
  * An explicit version must exceed the current one, except before the first
  * release: with no `v*` tag in the repository, the current version is still
  * free, so naming it is how the first release ships.
  *
- * `--prerelease` is the one backward move: a stable workspace to a prerelease of
- * the same core (`0.2.0 -> 0.2.0-alpha.1`), refused once that core is tagged.
+ * A prerelease target (`X.Y.Z-<identifier>`) is inferred from its `-` suffix.
+ * When it shares the workspace `major.minor.patch` core, it may move an
+ * untagged stable workspace to a prerelease of that core
+ * (`0.2.0 -> 0.2.0-alpha.1`) or advance a prerelease workspace to a strictly
+ * higher prerelease of that core (`0.2.0-alpha.1 -> 0.2.0-rc.1`), and is
+ * refused once `v<core>` or `v<target>` already exists. A prerelease on a
+ * higher core follows the forward-only rule (`0.1.0 -> 0.2.0-rc.1`).
+ *
+ * `--prerelease` is retained for CLI compatibility and requires an explicit,
+ * same-core prerelease target.
  *
  * @module tooling/release/next-version
  */
@@ -197,9 +205,11 @@ export function hasTag(root, tag) {
 }
 
 /**
- * The `--prerelease` move: a stable workspace version to a prerelease of the same
- * core. The plain rule is forward-only, so it cannot express this one:
- * `0.2.0-alpha.1` is lower than `0.2.0` and would be refused.
+ * The `--prerelease` move: keep the workspace `major.minor.patch` core while
+ * cutting a prerelease. A stable workspace may move down to a prerelease of its
+ * own core (`0.2.0 -> 0.2.0-alpha.1`); a prerelease workspace may only advance
+ * to a strictly higher prerelease of the same core
+ * (`0.2.0-alpha.1 -> 0.2.0-rc.1`).
  *
  * @param {string} current
  * @param {string} target
@@ -214,25 +224,42 @@ export function assertPrereleaseMove(current, target) {
       `--prerelease needs a prerelease target (X.Y.Z-<identifier>); ${target} is a stable version`,
     );
   }
-  const stable = parseVersion(current);
-  if (stable === null || stable.prerelease !== null) {
-    throw new Error(`--prerelease applies to a stable workspace version; ${current} is not one`);
+  const now = parseVersion(current);
+  if (now === null) {
+    throw new Error(`Invalid current version: "${current}"`);
   }
-  if (next.major !== stable.major || next.minor !== stable.minor || next.patch !== stable.patch) {
+  if (next.major !== now.major || next.minor !== now.minor || next.patch !== now.patch) {
     throw new Error(
       `--prerelease keeps the core: ${current} -> ${target} changes major.minor.patch`,
     );
   }
+  if (now.prerelease !== null && compareVersions(target, current) <= 0) {
+    throw new Error(
+      `Prerelease ${target} must be greater than the current workspace version ${current}`,
+    );
+  }
+}
+
+/**
+ * @param {ParsedVersion} a
+ * @param {ParsedVersion} b
+ * @returns {boolean}
+ */
+function sameCore(a, b) {
+  return a.major === b.major && a.minor === b.minor && a.patch === b.patch;
 }
 
 /**
  * The one version rule: an explicit input must be strictly greater than the
  * current version — except before the first release, where the current version
  * is not yet tagged and naming it is how it ships. Otherwise the next patch is
- * the answer.
+ * the answer (or the core version for a prerelease workspace).
  *
- * `prerelease` replaces that rule with the same-core move, which no default can
- * express and which names the target: a blank input has no core to keep.
+ * A same-core prerelease target (`X.Y.Z-<identifier>`) is inferred from its
+ * `-` suffix and checked against both `v<core>` and `v<target>` tags. A
+ * cross-core prerelease follows the plain forward-only rule. Passing
+ * `prerelease: true` retains the strict CLI guard: target must be explicit,
+ * prerelease, and same-core.
  *
  * @param {string} current
  * @param {string | undefined} input
@@ -247,17 +274,29 @@ export function resolveNextVersion(current, input, root = repoRoot(), { prerelea
     }
     return patchBump(current);
   }
-  if (!parseVersion(input)) {
+  if (input !== input.trim()) {
     throw new Error(`Invalid SemVer: "${input}"`);
   }
-  if (prerelease) {
+  const parsedInput = parseVersion(input);
+  if (!parsedInput) {
+    throw new Error(`Invalid SemVer: "${input}"`);
+  }
+  const parsedCurrent = parseVersion(current);
+  if (!parsedCurrent) {
+    throw new Error(`Invalid current version: "${current}"`);
+  }
+  if (prerelease || (parsedInput.prerelease !== null && sameCore(parsedCurrent, parsedInput))) {
     assertPrereleaseMove(current, input);
+    const core = `${parsedCurrent.major}.${parsedCurrent.minor}.${parsedCurrent.patch}`;
     // The stable core already shipped: its prerelease would claim the same version
     // line retroactively, after consumers have pinned the release.
-    if (hasTag(root, `v${current}`)) {
+    if (hasTag(root, `v${core}`)) {
       throw new Error(
-        `v${current} is already released; a prerelease of a released version cannot be cut`,
+        `v${core} is already released; a prerelease of a released version cannot be cut`,
       );
+    }
+    if (hasTag(root, `v${input}`)) {
+      throw new Error(`v${input} is already released; choose a higher prerelease version`);
     }
     return input;
   }
@@ -332,7 +371,7 @@ function main(argv) {
   const unknown = flags.filter((flag) => flag !== "--prerelease");
   if (positional.length > 1 || unknown.length > 0) {
     console.error(
-      "Usage: node tooling/release/next-version.mjs [--current | [<X.Y.Z>] [--prerelease]]" +
+      "Usage: node tooling/release/next-version.mjs [--current | [<X.Y.Z[-pre]>] [--prerelease]]" +
         (unknown.length > 0 ? `\nunknown argument: ${unknown[0]}` : ""),
     );
     process.exit(1);

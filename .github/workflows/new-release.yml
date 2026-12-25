@@ -9,25 +9,19 @@ on:
     inputs:
       version:
         description: >-
-          SemVer greater than the current workspace version. No build metadata
-          (`+...`). First release only: before any `v*` tag exists, enter the
-          current workspace version explicitly — blank input bumps the patch
-          instead, which releases a version nobody chose. After that, blank =
-          the default bump: next patch of a stable version, or the core of a
-          prerelease (0.2.0-rc.1 -> 0.2.0).
+          Target SemVer without build metadata (`+...`). First release only:
+          before any `v*` tag exists, enter the current workspace version
+          explicitly — blank input bumps the patch instead, which releases a
+          version nobody chose. After that, blank takes the default bump (next
+          patch of a stable version, or the core of a prerelease such as
+          0.2.0-rc.1 -> 0.2.0). Any `X.Y.Z-<identifier>` is treated as a
+          prerelease automatically: a higher core is allowed, a same-core
+          prerelease is allowed from an untagged stable workspace, and a
+          strictly higher same-core prerelease is allowed from an existing
+          prerelease workspace (refused if `v<core>` or `v<version>` is tagged).
         required: false
         type: string
         default: ""
-      prerelease:
-        description: >-
-          Cut a prerelease of the current stable core instead of a forward
-          bump: the version must be X.Y.Z-<identifier> with the same
-          major.minor.patch as the workspace, and the core must not carry a
-          `v<version>` tag. Refused for a prerelease workspace and for a blank
-          version.
-        required: false
-        type: boolean
-        default: false
 
 # One group for every dispatch: an empty and an explicit input can compute the
 # same `release/<version>` branch, so they must never run side by side.
@@ -64,7 +58,6 @@ jobs:
         id: version
         env:
           INPUT_VERSION: ${{ inputs.version }}
-          INPUT_PRERELEASE: ${{ inputs.prerelease }}
         run: |
           set -euo pipefail
           # Tags decide the release state: fetch them before the rule reads them,
@@ -72,7 +65,6 @@ jobs:
           git fetch --tags --force origin
           ARGS=()
           if [ -n "$INPUT_VERSION" ]; then ARGS+=("$INPUT_VERSION"); fi
-          if [ "$INPUT_PRERELEASE" = "true" ]; then ARGS+=("--prerelease"); fi
           VERSION="$(node tooling/release/next-version.mjs "${ARGS[@]}")"
           TAG="v${VERSION}"
           if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
@@ -117,7 +109,6 @@ jobs:
         if: steps.pr.outputs.number == ''
         env:
           VERSION: ${{ steps.version.outputs.version }}
-          PRERELEASE: ${{ inputs.prerelease }}
         run: |
           set -euo pipefail
           BRANCH="release/${VERSION}"
@@ -125,14 +116,38 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git checkout -B "$BRANCH" origin/main
 
-          ARGS=("$VERSION")
-          if [ "$PRERELEASE" = "true" ]; then ARGS+=("--prerelease"); fi
-          node tooling/release/bump-version.mjs "${ARGS[@]}"
+          case "$VERSION" in
+            *-*) IS_PRERELEASE=true ;;
+            *) IS_PRERELEASE=false ;;
+          esac
+          PREV_VERSION="$(node tooling/release/next-version.mjs --current)"
+          node tooling/release/bump-version.mjs "$VERSION"
 
-          # Keep a section that is already committed as reviewed, and copy the
-          # prepared stable notes into a prerelease whose own section is absent.
+          # Keep a section that is already committed as reviewed. Copy the
+          # prepared stable notes when cutting from that stable core (still
+          # strict if missing) or when `## [<core>]` exists in CHANGELOG.md.
           RENDER=("$VERSION" --preserve)
-          if [ "$PRERELEASE" = "true" ]; then RENDER+=(--core "${VERSION%%-*}"); fi
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            CORE="${VERSION%%-*}"
+            if [ "$PREV_VERSION" = "$CORE" ]; then
+              RENDER+=(--core "$CORE")
+            else
+              CORE_PRESENT="$(node --input-type=module -e '
+                import { existsSync, readFileSync } from "node:fs";
+                import { sectionLabel, splitSections } from "./tooling/release/render-changelog.mjs";
+                const core = process.argv[1];
+                const found =
+                  existsSync("CHANGELOG.md") &&
+                  splitSections(readFileSync("CHANGELOG.md", "utf8")).sections.some(
+                    (entry) => sectionLabel(entry) === core,
+                  );
+                process.stdout.write(found ? "true\n" : "false\n");
+              ' "$CORE")"
+              if [ "$CORE_PRESENT" = "true" ]; then
+                RENDER+=(--core "$CORE")
+              fi
+            fi
+          fi
           node tooling/release/render-changelog.mjs "${RENDER[@]}"
           # Lock every migration this release ships; the next check reads the lock
           # from this branch, so an unlocked append would be editable after release.
@@ -146,8 +161,14 @@ jobs:
           fi
 
           # The bump rewrites the internal dependency requirements in the member
-          # manifests and the workspace version, so stage them all.
+          # manifests, the workspace version, and Native Shell consumer pins, so
+          # stage them all.
           git add Cargo.toml Cargo.lock CHANGELOG.md crates/*/Cargo.toml \
+            apps/mind-viewer/ext/folder-source/Cargo.toml \
+            fixtures/native-shell-consumer/nsh.json \
+            fixtures/native-shell-consumer/nsh.lock \
+            apps/mind-viewer/nsh.json \
+            apps/mind-viewer/nsh.lock \
             tooling/migrations/migrations.lock.json
           git commit -m "chore(release): bump version to ${VERSION}"
           # A dispatch whose PR was closed leaves the branch behind, so replace it;
