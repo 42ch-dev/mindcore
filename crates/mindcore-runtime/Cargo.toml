@@ -133,6 +133,39 @@ name = "served_history"
 path = "tests/served_history.rs"
 required-features = ["serving"]
 
+# The knowledge-only suites drive the document grammar and bare-Git store. `spoke` implies
+# `knowledge`, so default builds run them; a feature-off invocation skips them instead of
+# failing to compile.
+[[test]]
+name = "regressions"
+path = "tests/regressions.rs"
+required-features = ["knowledge"]
+
+[[test]]
+name = "store_cost"
+path = "tests/store_cost.rs"
+required-features = ["knowledge"]
+
+[[test]]
+name = "compile_fixtures"
+path = "tests/compile_fixtures.rs"
+required-features = ["knowledge"]
+
+[[test]]
+name = "definition_oracle"
+path = "tests/definition_oracle.rs"
+required-features = ["knowledge"]
+
+[[test]]
+name = "determinism"
+path = "tests/determinism.rs"
+required-features = ["knowledge"]
+
+[[test]]
+name = "validator_rules"
+path = "tests/validator_rules.rs"
+required-features = ["knowledge"]
+
 # The remaining suites drive the `spoke`-gated facade (Mind, the SPOKE adapter, SQLite stores):
 # they compile only when that feature is on, so a knowledge-only invocation skips them.
 [[test]]
