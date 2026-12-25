@@ -19,10 +19,10 @@ the assembled surface advertises.
   single-instance lock, the store, the journal root, the Unix-socket listener and the drain — and
   supplies what the runtime leaves to a host.
 
-The Connect seam is a Cargo feature, not the default. `mindcore-runtime`, `mindcore-spoke` and
-`mindcore-sqlite` compile it only with `serving`; their default closure links neither
-`spoke-connect` nor `libp2p`, and the daemon enables the feature on all three. An embedding host
-that serves a peer selects it and supplies the transport, identity, admission and publisher itself;
+The Connect seam is a Cargo feature, not the default. `mindcore-runtime` and `mindcore-sqlite`
+compile it only with `serving`; their default closure links neither `spoke-connect` nor `libp2p`,
+and the daemon enables the feature on both. An embedding host that serves a peer selects it and
+supplies the transport, identity, admission and publisher itself;
 one that only calls the facade keeps the default features and links no transport.
 
 Every form reads and writes the same store through `mindcore-sqlite`, and the cross-process
