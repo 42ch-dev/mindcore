@@ -723,7 +723,7 @@ fn map_missing_database_error(canonical: &Path, error: sqlx::Error) -> StoreErro
 
 /// Opens an existing database for in-place writer promotion: uses `create_if_missing(false)` so
 /// an externally deleted file returns [`StoreError::NotInitialized`] instead of being recreated.
-async fn initialize_for_promotion(
+pub(crate) async fn initialize_for_promotion(
     canonical: &Path,
 ) -> Result<(SqliteConnection, OpenLock, OwnerGuard), StoreError> {
     let owner = OwnerToken::claim_canonical(canonical)?;
@@ -744,7 +744,7 @@ async fn initialize_for_promotion(
 
 /// Opens `canonical` strictly read-only without creating files, taking `.<db-file-name>.writer.lock`,
 /// running migrations, or changing journal mode.
-async fn initialize_read_only(
+pub(crate) async fn initialize_read_only(
     canonical: &Path,
 ) -> Result<(SqliteConnection, Option<OpenLock>, OwnerGuard), StoreError> {
     check_database_leaf(canonical)?;
@@ -769,7 +769,7 @@ async fn initialize_read_only(
 /// Opens `canonical` in `Auto` mode using the same `OwnerToken -> WriterLock -> OpenLock` order as
 /// `ReadWrite`, falling back to `ReadOnly` when another writer (in-process or cross-process) holds
 /// ownership so concurrent `ReadWrite` + `Auto` opens never double-fail.
-async fn initialize_auto(
+pub(crate) async fn initialize_auto(
     canonical: &Path,
 ) -> Result<
     (
@@ -821,6 +821,66 @@ async fn initialize_with_mode(
         }
         OpenMode::Auto => initialize_auto(canonical).await,
     }
+}
+
+/// Promotes an existing [`AccessMode::ReadOnly`] [`ConnectionHandle`] to [`AccessMode::ReadWrite`]
+/// in place using the same `OwnerToken -> WriterLock -> OpenLock` ordering as a fresh open.
+pub(crate) async fn try_promote_connection(
+    connection: &ConnectionHandle,
+    canonical: &Path,
+) -> Result<AccessMode, StoreError> {
+    if connection.access_mode() == AccessMode::ReadWrite {
+        return Ok(AccessMode::ReadWrite);
+    }
+    let mut lease = connection.acquire().await?;
+    if lease.access_mode() == AccessMode::ReadWrite {
+        return Ok(AccessMode::ReadWrite);
+    }
+    let worker_path = canonical.to_path_buf();
+    let served = startup_worker(
+        move |answer| {
+            let (connection, open_lock, writer_guard) =
+                futures_executor::block_on(initialize_for_promotion(&worker_path))?;
+            let slot = Arc::new(Mutex::new(Some((connection, writer_guard))));
+            let handover = answer.handover(Arc::clone(&slot));
+            if !(handover.queued() && handover.wait()) {
+                let unpicked = slot
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take();
+                if let Some((candidate, guard)) = unpicked {
+                    let _ = futures_executor::block_on(candidate.close());
+                    drop(guard);
+                }
+            }
+            drop(open_lock);
+            Ok(())
+        },
+        worker_failure,
+    )
+    .await?;
+    let (slot, ack) = served.into_parts();
+    let promoted = slot
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take();
+    if let Some((new_connection, writer_guard)) = promoted {
+        match lease.promote_in_place(new_connection, writer_guard) {
+            Ok(old_connection) => {
+                ack.acknowledge();
+                let _ = old_connection.close().await;
+                return Ok(AccessMode::ReadWrite);
+            }
+            Err((candidate, guard, error)) => {
+                let _ = candidate.close().await;
+                drop(guard);
+                ack.acknowledge();
+                return Err(error);
+            }
+        }
+    }
+    ack.acknowledge();
+    Err(worker_failure())
 }
 
 /// [`initialize`] for a caller that already holds the root's lock, so it can serialize the steps
@@ -1129,58 +1189,7 @@ impl MindStore {
     /// leaving this store usable in `ReadOnly` mode. Any other failure likewise releases the
     /// candidate writer lock and leaves the existing read-only connection intact.
     pub async fn try_promote_writer(&self) -> Result<AccessMode, StoreError> {
-        if self.connection.access_mode() == AccessMode::ReadWrite {
-            return Ok(AccessMode::ReadWrite);
-        }
-        let mut lease = self.connection.acquire().await?;
-        if lease.access_mode() == AccessMode::ReadWrite {
-            return Ok(AccessMode::ReadWrite);
-        }
-        let canonical = self.path.clone();
-        let served = startup_worker(
-            move |answer| {
-                let (connection, open_lock, writer_guard) =
-                    futures_executor::block_on(initialize_for_promotion(&canonical))?;
-                let slot = Arc::new(Mutex::new(Some((connection, writer_guard))));
-                let handover = answer.handover(Arc::clone(&slot));
-                if !(handover.queued() && handover.wait()) {
-                    let unpicked = slot
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .take();
-                    if let Some((candidate, guard)) = unpicked {
-                        let _ = futures_executor::block_on(candidate.close());
-                        drop(guard);
-                    }
-                }
-                drop(open_lock);
-                Ok(())
-            },
-            worker_failure,
-        )
-        .await?;
-        let (slot, ack) = served.into_parts();
-        let promoted = slot
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
-        if let Some((new_connection, writer_guard)) = promoted {
-            match lease.promote_in_place(new_connection, writer_guard) {
-                Ok(old_connection) => {
-                    ack.acknowledge();
-                    let _ = old_connection.close().await;
-                    return Ok(AccessMode::ReadWrite);
-                }
-                Err((candidate, guard, error)) => {
-                    let _ = candidate.close().await;
-                    drop(guard);
-                    ack.acknowledge();
-                    return Err(error);
-                }
-            }
-        }
-        ack.acknowledge();
-        Err(worker_failure())
+        try_promote_connection(&self.connection, &self.path).await
     }
 
     /// Compose the host's execution seams for every handle this store opens.

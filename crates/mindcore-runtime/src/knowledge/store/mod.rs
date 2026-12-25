@@ -1654,7 +1654,7 @@ impl ReadOnlyStore {
 
     /// One version of `document`, resolved against one head snapshot.
     ///
-    /// The first-parent walk [`history::version_at`] serves, minus its `NotFound`: a head that
+    /// The first-parent walk [`history::version_at_local`] serves, minus its `NotFound`: a head that
     /// does not exist and a version outside the chain both answer `None`, and an export names
     /// both "no version".
     pub fn version(
@@ -1688,6 +1688,81 @@ impl ReadOnlyStore {
             cursor = parent;
         }
         Ok(None)
+    }
+
+    /// The document's head version and tombstone flag without touching disk.
+    pub fn document_head(
+        &self,
+        document: &DocumentRef,
+    ) -> Result<Option<DocumentHead>, KnowledgeError> {
+        history::head_local(&self.repo.to_thread_local(), document)
+    }
+
+    /// One version's exact document bytes without touching disk.
+    pub fn blob(&self, version: &DocumentVersion) -> Result<Vec<u8>, KnowledgeError> {
+        history::blob_local(&self.repo.to_thread_local(), version)
+    }
+
+    /// Every version of `document`, oldest first, without touching disk.
+    pub fn changes(&self, document: &DocumentRef) -> Result<Vec<ChangeEntry>, KnowledgeError> {
+        history::changes_local(&self.repo.to_thread_local(), document)
+    }
+
+    /// Versions `from..=to`, oldest first, without touching disk.
+    pub fn log(
+        &self,
+        from: &DocumentVersion,
+        to: &DocumentVersion,
+    ) -> Result<Vec<ChangeEntry>, KnowledgeError> {
+        history::log_local(&self.repo.to_thread_local(), from, to)
+    }
+
+    /// Every `(entry_id, head_commit)` pair in `collection`, sorted ascending, without touching disk.
+    pub fn head_commits(&self, collection: &str) -> Result<Vec<(String, String)>, KnowledgeError> {
+        let local = self.repo.to_thread_local();
+        let prefix = format!(
+            "{}/docs/{}/",
+            refs::ROOT,
+            refs::enc("collection", collection.as_bytes())?
+        );
+        let platform = local.references().map_err(provider_failed)?;
+        let scope = gix::bstr::BStr::new(&prefix);
+        let mut heads = Vec::new();
+        for reference in platform.prefixed(scope).map_err(provider_failed)? {
+            let reference = reference.map_err(provider_failed)?;
+            let name = reference.name().as_bstr().to_string();
+            let Some(relative) = name.strip_prefix(&prefix) else {
+                continue;
+            };
+            let Some(encoded) = relative.strip_suffix("/head") else {
+                continue;
+            };
+            if encoded.is_empty() || encoded.contains('/') {
+                continue;
+            }
+            let id = reference
+                .target()
+                .try_id()
+                .map(|id| id.to_owned())
+                .ok_or_else(|| {
+                    KnowledgeError::ProviderFailed(format!(
+                        "{name} is symbolic, which this store never writes"
+                    ))
+                })?;
+            let entry_id = String::from_utf8_lossy(&refs::dec(encoded)).into_owned();
+            heads.push((entry_id, id.to_string()));
+        }
+        heads.sort();
+        Ok(heads)
+    }
+
+    /// The section delta between two versions of one document without touching disk.
+    pub fn diff(
+        &self,
+        from: &DocumentVersion,
+        to: &DocumentVersion,
+    ) -> Result<DocumentDiff, KnowledgeError> {
+        history::diff_local(&self.repo.to_thread_local(), from, to)
     }
 }
 

@@ -18,6 +18,9 @@ use crate::mind::{principal, retryable_internal, uncertain};
 /// Write a Mind in one immediate-write transaction: the space, the cognition carrier, the
 /// registry row and the owner's default grant. A refusal leaves no row.
 pub async fn create(store: &MindStore, request: &CreateMind) -> SpokeResult<Mind> {
+    if store.access_mode() == mindcore_sqlite::AccessMode::ReadOnly {
+        return crate::spoke::reject::read_only_secondary();
+    }
     store.create_mind(request).await
 }
 
@@ -43,6 +46,9 @@ pub async fn save_profile(
     id: &MindId,
     input: &ProfileInput,
 ) -> SpokeResult<MindProfile> {
+    if store.access_mode() == mindcore_sqlite::AccessMode::ReadOnly {
+        return crate::spoke::reject::read_only_secondary();
+    }
     // The registry read is the visibility check: an unknown or invisible Mind stays `NotFound`
     // while a visible one without admin stays the grant refusal below.
     if let SpokeResult::Reject(reject) = get(store, caller, id).await {

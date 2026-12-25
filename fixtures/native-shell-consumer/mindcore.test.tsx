@@ -2208,3 +2208,78 @@ test(
   },
   180_000,
 );
+
+test("client open mode, accessMode, READ_ONLY_SECONDARY refusal, and tryPromoteWriter", async () => {
+  const options = ownerOptions();
+
+  // Invalid mode is refused before touching disk.
+  const badMode = await refused(MindcoreClient.open({ ...options, mode: "invalid" }));
+  expect(badMode.code).toBe("INVALID_INPUT");
+  expect(badMode.details).toEqual({
+    reason: "OPEN_MODE_INVALID",
+    retry_class: "terminal",
+  });
+
+  // read_only against a missing root refuses cleanly without creating anything.
+  const missingRoot = await refused(MindcoreClient.open({ ...options, mode: "read_only" }));
+  expect(missingRoot.code).toBe("INTERNAL_ERROR");
+  expect(missingRoot.details).toEqual({
+    reason: "STORE_NOT_INITIALIZED",
+    retry_class: "terminal",
+  });
+
+  // Seed one Mind as the default read_write owner, then close.
+  const seed = await MindcoreClient.open(options);
+  try {
+    expect(seed.accessMode()).toBe("read_write");
+    await seed.createMind({ mindId: "mind_mode_seed", displayName: "Seed" });
+  } finally {
+    await seed.close();
+  }
+
+  // Open strictly read_only: reads work, writes refuse READ_ONLY_SECONDARY, promotion upgrades in place.
+  const client = await MindcoreClient.open({ ...options, mode: "read_only" });
+  try {
+    expect(client.accessMode()).toBe("read_only");
+    const listed = await client.listMinds();
+    expect(listed.map((row) => row.id)).toEqual(["mind_mode_seed"]);
+
+    const denied = await refused(client.createMind({ mindId: "mind_denied" }));
+    expect(denied.code).toBe("INTERNAL_ERROR");
+    expect(denied.details).toEqual({
+      reason: "READ_ONLY_SECONDARY",
+      retry_class: "retryable",
+    });
+
+    const promoted = await client.tryPromoteWriter();
+    expect(promoted).toBe("read_write");
+    expect(client.accessMode()).toBe("read_write");
+
+    const created = await client.createMind({ mindId: "mind_after_promote" });
+    expect(created.id).toBe("mind_after_promote");
+  } finally {
+    await client.close();
+  }
+
+  // accessMode() refuses after close.
+  let afterClose: unknown;
+  try {
+    client.accessMode();
+  } catch (error) {
+    afterClose = error;
+  }
+  expect(refusalOf(afterClose).details).toEqual({
+    reason: "HANDLE_CLOSED",
+    retry_class: "terminal",
+  });
+
+  // Default mode when omitted is read_write; auto on uncontended root opens read_write.
+  const autoClient = await MindcoreClient.open({ ...options, mode: "auto" });
+  try {
+    expect(autoClient.accessMode()).toBe("read_write");
+    const listed = await autoClient.listMinds();
+    expect(listed.map((row) => row.id).sort()).toEqual(["mind_after_promote", "mind_mode_seed"]);
+  } finally {
+    await autoClient.close();
+  }
+});

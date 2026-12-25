@@ -25,6 +25,7 @@ fn options(root: &Path) -> OpenClientOptions {
         principal_id: "caller_one".to_owned(),
         journal_dir: None,
         adoption_route: None,
+        mode: None,
     }
 }
 

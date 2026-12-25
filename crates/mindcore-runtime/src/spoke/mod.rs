@@ -16,7 +16,7 @@ mod effects;
 mod policy;
 mod project;
 mod reflection;
-mod reject;
+pub(crate) mod reject;
 #[cfg(feature = "serving")]
 mod serve;
 mod served_history;

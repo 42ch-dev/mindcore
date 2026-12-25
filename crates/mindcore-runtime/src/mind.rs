@@ -810,6 +810,20 @@ async fn review_stage(
 }
 
 impl Mind {
+    /// The effective access mode this handle's underlying SQLite connection serves under.
+    pub fn access_mode(&self) -> mindcore_sqlite::AccessMode {
+        self.connection.access_mode()
+    }
+
+    /// Fails fast with `READ_ONLY_SECONDARY` (`retry_class: "retryable"`) before touching SQLite
+    /// or Git when this handle is open in read-only secondary mode.
+    pub(crate) fn ensure_writable(&self) -> SpokeResult<()> {
+        if self.connection.access_mode() == mindcore_sqlite::AccessMode::ReadOnly {
+            return crate::spoke::reject::read_only_secondary();
+        }
+        SpokeResult::Ok(())
+    }
+
     /// Open the Mind `mind_id` for `caller`: one call to `minds::get` under the caller's live
     /// grants. A Mind the caller cannot see answers the registry's own `NotFound`; a frozen
     /// Mind opens.
@@ -1088,6 +1102,9 @@ impl Mind {
     /// admission again and the adoption transaction re-authorizes the grant, so this call only
     /// decides which refusal wins.
     pub async fn admit_adoption(&self) -> SpokeResult<()> {
+        if let SpokeResult::Reject(reject) = self.ensure_writable() {
+            return SpokeResult::Reject(reject);
+        }
         match self.adoption_admission().await {
             SpokeResult::Ok(_) => SpokeResult::Ok(()),
             SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
@@ -1137,6 +1154,9 @@ impl Mind {
         &self,
         request: &spoke_schemas::KnowledgeAdoptRequest,
     ) -> SpokeResult<MemoryWriteOutcome<spoke_schemas::KnowledgeAdoptResponse>> {
+        if let SpokeResult::Reject(reject) = self.ensure_writable() {
+            return SpokeResult::Reject(reject);
+        }
         let (route, port, scope, principal) = match self.adoption_admission().await {
             SpokeResult::Ok(admission) => admission,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
@@ -1208,6 +1228,9 @@ impl Mind {
         expected_base_revision: Option<u64>,
         request_id: &str,
     ) -> SpokeResult<(KnowledgeEntry, bool)> {
+        if let SpokeResult::Reject(reject) = self.ensure_writable() {
+            return SpokeResult::Reject(reject);
+        }
         let Some(port) = self.knowledge_port() else {
             return not_authorized();
         };
@@ -1339,6 +1362,9 @@ impl Mind {
         &self,
         capture: &Capture<'_>,
     ) -> SpokeResult<MemoryWriteOutcome<MemoryCaptureResponse>> {
+        if let SpokeResult::Reject(reject) = self.ensure_writable() {
+            return SpokeResult::Reject(reject);
+        }
         if let SpokeResult::Reject(reject) = validate_idempotency_key(capture.idempotency_key) {
             return SpokeResult::Reject(reject);
         }
@@ -1506,6 +1532,9 @@ impl Mind {
         &self,
         capture: &Capture<'_>,
     ) -> SpokeResult<MemoryWriteOutcome<Vec<AbsorbCandidateOutcome>>> {
+        if let SpokeResult::Reject(reject) = self.ensure_writable() {
+            return SpokeResult::Reject(reject);
+        }
         if let SpokeResult::Reject(reject) = validate_idempotency_key(capture.idempotency_key) {
             return SpokeResult::Reject(reject);
         }
@@ -1543,6 +1572,9 @@ impl Mind {
         &self,
         request: &MemorySubjectsEnsureRequest,
     ) -> SpokeResult<MemorySubjectsEnsureResponse> {
+        if let SpokeResult::Reject(reject) = self.ensure_writable() {
+            return SpokeResult::Reject(reject);
+        }
         let body = match self.forced_request(request) {
             SpokeResult::Ok(body) => body,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
@@ -1605,6 +1637,9 @@ impl Mind {
         &self,
         request: &MemorySubjectsFenceRequest,
     ) -> SpokeResult<MemorySubjectsFenceResponse> {
+        if let SpokeResult::Reject(reject) = self.ensure_writable() {
+            return SpokeResult::Reject(reject);
+        }
         let body = match self.forced_request(request) {
             SpokeResult::Ok(body) => body,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
@@ -1697,6 +1732,9 @@ impl Mind {
         &self,
         request: &MemoryRecordsCreateRequest,
     ) -> SpokeResult<MemoryRecordsCreateResponse> {
+        if let SpokeResult::Reject(reject) = self.ensure_writable() {
+            return SpokeResult::Reject(reject);
+        }
         let body = match self.forced_request(request) {
             SpokeResult::Ok(body) => body,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
@@ -1836,6 +1874,9 @@ impl Mind {
         &self,
         request: &MemoryRecordsUpdateRequest,
     ) -> SpokeResult<MemoryRecordsUpdateResponse> {
+        if let SpokeResult::Reject(reject) = self.ensure_writable() {
+            return SpokeResult::Reject(reject);
+        }
         let body = match self.forced_request(request) {
             SpokeResult::Ok(body) => body,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
@@ -1872,6 +1913,9 @@ impl Mind {
         &self,
         request: &MemoryRecordsPromoteRequest,
     ) -> SpokeResult<MemoryRecordsPromoteResponse> {
+        if let SpokeResult::Reject(reject) = self.ensure_writable() {
+            return SpokeResult::Reject(reject);
+        }
         let body = match self.forced_request(request) {
             SpokeResult::Ok(body) => body,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
@@ -1908,6 +1952,9 @@ impl Mind {
         &self,
         request: &MemoryRecordsDeleteRequest,
     ) -> SpokeResult<MemoryRecordsDeleteResponse> {
+        if let SpokeResult::Reject(reject) = self.ensure_writable() {
+            return SpokeResult::Reject(reject);
+        }
         let body = match self.forced_request(request) {
             SpokeResult::Ok(body) => body,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
@@ -1944,6 +1991,9 @@ impl Mind {
         &self,
         request: &MemoryGrantsGrantRequest,
     ) -> SpokeResult<MemoryGrantsGrantResponse> {
+        if let SpokeResult::Reject(reject) = self.ensure_writable() {
+            return SpokeResult::Reject(reject);
+        }
         let body = match self.forced_request(request) {
             SpokeResult::Ok(body) => body,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
@@ -2006,6 +2056,9 @@ impl Mind {
         &self,
         request: &MemoryGrantsRevokeRequest,
     ) -> SpokeResult<MemoryGrantsRevokeResponse> {
+        if let SpokeResult::Reject(reject) = self.ensure_writable() {
+            return SpokeResult::Reject(reject);
+        }
         let body = match self.forced_request(request) {
             SpokeResult::Ok(body) => body,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
@@ -2039,6 +2092,9 @@ impl Mind {
         &self,
         request: &MemorySpacesFreezeRequest,
     ) -> SpokeResult<MemorySpacesFreezeResponse> {
+        if let SpokeResult::Reject(reject) = self.ensure_writable() {
+            return SpokeResult::Reject(reject);
+        }
         let body = match self.forced_request(request) {
             SpokeResult::Ok(body) => body,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
@@ -2070,6 +2126,9 @@ impl Mind {
         &self,
         request: &MemorySpacesUnfreezeRequest,
     ) -> SpokeResult<MemorySpacesUnfreezeResponse> {
+        if let SpokeResult::Reject(reject) = self.ensure_writable() {
+            return SpokeResult::Reject(reject);
+        }
         let body = match self.forced_request(request) {
             SpokeResult::Ok(body) => body,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
@@ -2255,6 +2314,9 @@ impl Mind {
         idempotency_key: &str,
         carrier_update: bool,
     ) -> SpokeResult<KnowledgePutOutcome> {
+        if let SpokeResult::Reject(reject) = self.ensure_writable() {
+            return SpokeResult::Reject(reject);
+        }
         if let SpokeResult::Reject(reject) = validate_idempotency_key(idempotency_key) {
             return SpokeResult::Reject(reject);
         }
@@ -2794,6 +2856,9 @@ impl Mind {
         document: &DocumentRef,
         request_id: &str,
     ) -> SpokeResult<DeletedDocument> {
+        if let SpokeResult::Reject(reject) = self.ensure_writable() {
+            return SpokeResult::Reject(reject);
+        }
         let (scoped, _, scope) = match self.scoped_scope() {
             SpokeResult::Ok(value) => value,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
@@ -3453,6 +3518,9 @@ impl Mind {
         &self,
         request: &MemoryCandidatesDismissRequest,
     ) -> SpokeResult<MemoryCandidatesDismissResponse> {
+        if let SpokeResult::Reject(reject) = self.ensure_writable() {
+            return SpokeResult::Reject(reject);
+        }
         let idempotency_key = request.idempotency_key.as_str();
         let body = match self.forced_request(request) {
             SpokeResult::Ok(body) => body,
@@ -3519,6 +3587,9 @@ impl Mind {
         decision: &Decision,
         idempotency_key: &str,
     ) -> SpokeResult<MemoryWriteOutcome<MemoryCandidatesReviewResponse>> {
+        if let SpokeResult::Reject(reject) = self.ensure_writable() {
+            return SpokeResult::Reject(reject);
+        }
         if let SpokeResult::Reject(reject) = validate_idempotency_key(idempotency_key) {
             return SpokeResult::Reject(reject);
         }
@@ -3705,6 +3776,9 @@ impl Mind {
         &self,
         deliberation: &Deliberation<'_>,
     ) -> SpokeResult<DeliberateOutcome> {
+        if let SpokeResult::Reject(reject) = self.ensure_writable() {
+            return SpokeResult::Reject(reject);
+        }
         let holder: CognitionReference = match serde_json::from_value(json!({
             "kind": "knowledge_entry",
             "namespace": "mindcore",
