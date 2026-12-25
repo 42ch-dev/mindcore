@@ -307,6 +307,7 @@ impl Journal {
 
     /// Reopen the authority database from its root, as a resumed run does after the app returns.
     async fn reopen(&mut self) {
+        let _ = self.authority.connection.close().await;
         let authorities = Arc::new(ok(TenantAuthorities::open(self.root.clone()).await));
         let authority = ok(authorities.for_tenant(TENANT).await);
         self._authorities = authorities;
@@ -2055,9 +2056,10 @@ impl DriverFixture {
         let repos = Arc::new(mindcore_runtime::TenantRepos::new(Arc::clone(&authorities)));
         ok(repos.for_tenant(TENANT).await);
         ok(mindcore_runtime::activation::activate(&authority.connection).await);
-        let store = MindStore::open(&authority.directory.join("authority.sqlite3"))
-            .await
-            .expect("the authority store");
+        let store = MindStore::from_tenant(
+            &authority,
+            mindcore_runtime::HostServices::single_threaded(),
+        );
         let caller = mindcore_base::boundary::CallerId::new(REQUESTER);
         let created = ok(mindcore_runtime::minds::create(
             &store,

@@ -497,9 +497,10 @@ impl<'a> Harness<'a> {
         let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
         ok(repos.for_tenant(TENANT).await);
         ok(activation::activate(&authority.connection).await);
-        let store = MindStore::open(&authority.directory.join("authority.sqlite3"))
-            .await
-            .expect("the authority store");
+        let store = MindStore::from_tenant(
+            &authority,
+            mindcore_runtime::HostServices::single_threaded(),
+        );
         let journal = dir.path().join("journal");
         fs::create_dir_all(&journal).expect("the journal medium");
         let principal: Principal = serde_json::from_value(json!({

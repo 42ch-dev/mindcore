@@ -57,12 +57,15 @@ impl Harness {
             },
         );
         // The Mind registry lives inside its tenant's authority, so the fixture's writer and the
-        // port's authority are one database: the Mind it creates is one the served face admits.
-        let database = match tenants.for_tenant(TENANT).await {
-            SpokeResult::Ok(db) => db.directory.join("authority.sqlite3"),
+        // port's authority share one database and one owner claim.
+        let tenant_db = match tenants.for_tenant(TENANT).await {
+            SpokeResult::Ok(db) => db,
             SpokeResult::Reject(reject) => panic!("tenant {TENANT}: {reject:?}"),
         };
-        let store = MindStore::open(&database).await.expect("open store");
+        let store = MindStore::from_tenant(
+            &tenant_db,
+            mindcore_runtime::HostServices::single_threaded(),
+        );
         let mut lease = store.connection().acquire().await.expect("a connection");
         let mut tx = TransactionGuard::begin(&mut lease, "BEGIN IMMEDIATE")
             .await

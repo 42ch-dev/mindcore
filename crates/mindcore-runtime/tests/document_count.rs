@@ -69,9 +69,7 @@ async fn host() -> Host {
     ok(repos.for_tenant(TENANT).await);
     ok(activation::activate(&tenant.connection).await);
     let store_path = authority_database(&tenant);
-    let store = MindStore::open(&store_path)
-        .await
-        .expect("the tenant authority store");
+    let store = MindStore::from_tenant(&tenant, mindcore_runtime::HostServices::single_threaded());
     let created = ok(minds::create(
         &store,
         &CreateMind {
@@ -146,9 +144,8 @@ impl Host {
             store_path,
             "the rebuilt tenant is the one the documents were imported into"
         );
-        let store = MindStore::open(&store_path)
-            .await
-            .expect("the authority store reopens");
+        let store =
+            MindStore::from_tenant(&tenant, mindcore_runtime::HostServices::single_threaded());
         let handle = open(&store, OWNER, &mind, &repos).await;
         Host {
             _dir,

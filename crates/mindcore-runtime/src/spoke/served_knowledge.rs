@@ -4831,7 +4831,7 @@ mod tests {
     async fn an_outline_is_one_pinned_snapshot_under_a_concurrent_reprojection() {
         use mindcore_spi::knowledge::StageRequest;
 
-        let (_dir, database, store, binding, connection, collection) =
+        let (_dir, database, store, _binding, connection, collection) =
             admitted_ranking_fixture().await;
         let document = DocumentRef {
             collection: collection.clone(),
@@ -4870,20 +4870,23 @@ mod tests {
             SpokeResult::Ok(_) => {}
             SpokeResult::Reject(reject) => panic!("the projection: {reject:?}"),
         }
-        let admission = SqliteReadAdmission::new(connection.clone(), "p_reader");
+        // The outline holds the read-only connection inside its read transaction, so the
+        // reprojection runs on the tenant's single writer connection without a second writer.
+        let reader = mindcore_sqlite::MindStore::open_read_only(&database)
+            .await
+            .expect("a read-only connection");
+        let reader_binding = ProjectionReadBinding::new(
+            reader.connection(),
+            store.clone() as Arc<dyn mindcore_spi::knowledge::DocumentStore>,
+        );
+        let admission = SqliteReadAdmission::new(reader.connection(), "p_reader");
         let served = ServedLayeredRead {
-            binding,
+            binding: reader_binding,
             admission,
             mind: "spc_wren".to_owned(),
             documents: store.clone() as Arc<dyn mindcore_spi::knowledge::DocumentStore>,
             services: HostServices::single_threaded(),
         };
-
-        // The outline holds the fixture connection inside its read transaction, so the
-        // reprojection lands on a second connection to the same database.
-        let second = mindcore_sqlite::MindStore::open(&database)
-            .await
-            .expect("a second connection");
         let (arrived, mut reached) = tokio::sync::mpsc::unbounded_channel();
         let release = Arc::new(tokio::sync::Notify::new());
         *OUTLINE_PAUSE.lock().expect("the probe") = Some((arrived, release.clone()));
@@ -4907,7 +4910,7 @@ mod tests {
                 .await
                 .expect("the third head");
             match crate::spoke::entry::catchup::catch_up_collection(
-                &second.connection(),
+                &connection,
                 store.as_ref(),
                 &collection,
             )
@@ -5246,9 +5249,7 @@ mod tests {
             SpokeResult::Ok(authority) => authority,
             SpokeResult::Reject(reject) => panic!("acme: {reject:?}"),
         };
-        let mind_store = MindStore::open(&authority.directory.join("authority.sqlite3"))
-            .await
-            .expect("a migrated store");
+        let mind_store = MindStore::from_tenant(&authority, HostServices::single_threaded());
         let connection = mind_store.connection();
         let mut lease = connection.acquire().await.expect("the tenant's connection");
         let mut tx = lease

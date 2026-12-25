@@ -76,9 +76,8 @@ impl Fixture {
             "the authority root",
         ));
         let db = expect_ok(authorities.for_tenant(TENANT).await, "the tenant");
-        let mind_store = MindStore::open(&db.directory.join("authority.sqlite3"))
-            .await
-            .expect("open the tenant's authority");
+        let mind_store =
+            MindStore::from_tenant(&db, mindcore_runtime::HostServices::single_threaded());
         let connection = mind_store.connection();
         let mut lease = connection.acquire().await.expect("the tenant's connection");
         let mut tx = lease.begin_with("BEGIN IMMEDIATE").await.expect("begin");

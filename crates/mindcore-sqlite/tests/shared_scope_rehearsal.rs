@@ -192,14 +192,21 @@ fn tenant_database(root: &std::path::Path) -> std::path::PathBuf {
     directory.join("authority.sqlite3")
 }
 
-/// The routed store over the tenant cache rooted at `root`, whose `tenants/<tenant>` holds the
-/// writer's own authority database.
-async fn served_over(root: &std::path::Path) -> RoutedKnowledgeStore {
+/// The routed store over the tenant cache rooted at `root`, sharing one opened connection with
+/// the fixture writer so the process never opens two independent `ReadWrite` connections.
+async fn served_tenant(root: &std::path::Path) -> (ConnectionHandle, RoutedKnowledgeStore) {
     let authorities = match TenantAuthorities::open(root.to_path_buf()).await {
         SpokeResult::Ok(authorities) => Arc::new(authorities),
         SpokeResult::Reject(reject) => panic!("authority root: {reject:?}"),
     };
-    RoutedKnowledgeStore::new(authorities)
+    let db = match authorities.for_tenant(TENANT).await {
+        SpokeResult::Ok(db) => db,
+        SpokeResult::Reject(reject) => panic!("tenant authority: {reject:?}"),
+    };
+    (
+        db.connection.clone(),
+        RoutedKnowledgeStore::new(authorities),
+    )
 }
 
 /// The shared source row as stored: revision and payload bytes, read from the column because no
@@ -352,11 +359,13 @@ async fn expect_live_disclosure(
 async fn shared_scope_holds_the_seven_named_facts() {
     let temp = TempDb::new("shared-scope-rehearsal");
     let path = tenant_database(temp.root());
-    let store = MindStore::open(&path).await.expect("open store");
-    let connection = store.connection();
-    let shared = store.knowledge(KnowledgeScope::new(SHARED));
-    let personal = store.knowledge(KnowledgeScope::new(PERSONAL));
-    let served = served_over(temp.root()).await;
+    let (connection, served) = served_tenant(temp.root()).await;
+    let shared =
+        mindcore_sqlite::ScopedKnowledgeStore::new(connection.clone(), KnowledgeScope::new(SHARED));
+    let personal = mindcore_sqlite::ScopedKnowledgeStore::new(
+        connection.clone(),
+        KnowledgeScope::new(PERSONAL),
+    );
 
     expect_ok(
         shared
@@ -684,20 +693,20 @@ async fn shared_scope_holds_the_seven_named_facts() {
         .execute(&mut *hold(&connection).await)
         .await
         .expect("checkpoint the log before the copy");
-    store.close().await;
+    connection.close().await.expect("close the source tenant");
     // The copy is a tenant authority under its own root, so the served port over that root selects
     // it exactly as the writer's root does — and no cache holds the destination file while it is
     // being written.
     let restored_root = temp.root().join("restored");
     let restored_path = tenant_database(&restored_root);
     std::fs::copy(&path, &restored_path).expect("copy the closed store as a file");
-    let restored = MindStore::open(&restored_path)
-        .await
-        .expect("reopen the copied store");
-    let connection = restored.connection();
-    let shared = restored.knowledge(KnowledgeScope::new(SHARED));
-    let personal = restored.knowledge(KnowledgeScope::new(PERSONAL));
-    let served = served_over(&restored_root).await;
+    let (connection, served) = served_tenant(&restored_root).await;
+    let shared =
+        mindcore_sqlite::ScopedKnowledgeStore::new(connection.clone(), KnowledgeScope::new(SHARED));
+    let personal = mindcore_sqlite::ScopedKnowledgeStore::new(
+        connection.clone(),
+        KnowledgeScope::new(PERSONAL),
+    );
 
     assert_eq!(
         expect_ok(
@@ -1005,7 +1014,7 @@ async fn shared_scope_holds_the_seven_named_facts() {
         "item 7: the serving store still reads after the refused second open",
     );
 
-    restored.close().await;
+    connection.close().await.expect("close restored tenant");
     let second = MindStore::open(&restored_path)
         .await
         .expect("item 7: the closed store's file is free again");

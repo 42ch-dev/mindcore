@@ -710,16 +710,17 @@ mod tests {
         // opens that tenant's own database, so the dedup selection and the fixture's rows are one
         // file through the production open path.
         let root = dir.path().join("authority");
-        let tenant_dir = root.join("tenants").join(TENANT);
-        std::fs::create_dir_all(&tenant_dir).expect("create the tenant directory");
-        let store = MindStore::open(&tenant_dir.join("authority.sqlite3"))
-            .await
-            .expect("open the tenant's authority");
-        register(&store, MIND, COLLECTION).await;
         let authorities = match TenantAuthorities::open(root).await {
             SpokeResult::Ok(authorities) => Arc::new(authorities),
             SpokeResult::Reject(reject) => panic!("authority root: {reject:?}"),
         };
+        let tenant_db = match authorities.for_tenant(TENANT).await {
+            SpokeResult::Ok(db) => db,
+            SpokeResult::Reject(reject) => panic!("tenant authority: {reject:?}"),
+        };
+        let store =
+            MindStore::from_tenant(&tenant_db, mindcore_spi::HostServices::single_threaded());
+        register(&store, MIND, COLLECTION).await;
         // Every principal the cases name, bound to this fixture's one tenant. A principal absent
         // from the table is what the unbound cases assert.
         let by_principal = Arc::new(
@@ -852,10 +853,6 @@ mod tests {
                 .expect("create the tenant directory");
         }
         // acme is a working authority; globex's leaf is a directory, which the open refuses.
-        let acme = MindStore::open(&root.join("tenants").join("acme").join("authority.sqlite3"))
-            .await
-            .expect("open acme");
-        register(&acme, MIND, COLLECTION).await;
         std::fs::create_dir(
             root.join("tenants")
                 .join("globex")
@@ -866,6 +863,12 @@ mod tests {
             SpokeResult::Ok(authorities) => Arc::new(authorities),
             SpokeResult::Reject(reject) => panic!("authority root: {reject:?}"),
         };
+        let acme_db = match authorities.for_tenant("acme").await {
+            SpokeResult::Ok(db) => db,
+            SpokeResult::Reject(reject) => panic!("acme authority: {reject:?}"),
+        };
+        let acme = MindStore::from_tenant(&acme_db, mindcore_spi::HostServices::single_threaded());
+        register(&acme, MIND, COLLECTION).await;
         let dedup = SqliteHistoryDedupStore::new(Arc::new(TenantIndex::new(
             Arc::new(BTreeMap::from([
                 ("prn_healthy".to_string(), "acme".to_string()),

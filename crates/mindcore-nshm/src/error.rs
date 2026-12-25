@@ -315,13 +315,17 @@ pub(crate) fn store_refusal(reason: &'static str, error: StoreError) -> JsError 
         // The authority's own envelope: its code, message and full schema metadata, unchanged.
         StoreError::Schema(refusal) => reject_to_js_error(refusal.into_spoke_reject()),
         StoreError::AlreadyOpen(_) => store_error("STORE_ALREADY_OPEN", "terminal", &error),
-        // A deadline that elapsed is contention, not a fault of the file.
-        StoreError::AcquireTimeout | StoreError::FenceTimeout => {
+        // A deadline that elapsed or writer lock contention is retryable, not a fault of the file.
+        StoreError::AcquireTimeout | StoreError::FenceTimeout | StoreError::WriterLocked(_) => {
             store_error(reason, "retryable", &error)
         }
-        StoreError::Sqlx(_) | StoreError::ConnectionClosed | StoreError::InvalidAcquireTimeout => {
-            store_error(reason, "terminal", &error)
-        }
+        StoreError::Sqlx(_)
+        | StoreError::ConnectionClosed
+        | StoreError::InvalidAcquireTimeout
+        | StoreError::ReadOnly
+        | StoreError::NotInitialized(_)
+        | StoreError::MigrationRequired { .. }
+        | StoreError::HardLinkRefused(_) => store_error(reason, "terminal", &error),
     }
 }
 
