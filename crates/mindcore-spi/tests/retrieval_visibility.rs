@@ -4,11 +4,15 @@
 //! `(entry_id.to_string(), section_id.to_string())` lookup, which allocated two strings per row.
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::cell::Cell;
 
 use mindcore_spi::retrieval::VisibleSet;
 
-static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
+// Per-thread count: libtest's main thread allocates its running-test bookkeeping right after
+// spawning the test thread, which a process-wide counter would attribute to the lookup.
+thread_local! {
+    static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+}
 
 struct Counting;
 
@@ -16,7 +20,7 @@ struct Counting;
 // only added state.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        let _ = ALLOCATIONS.try_with(|count| count.set(count.get() + 1));
         unsafe { System.alloc(layout) }
     }
 
@@ -37,12 +41,12 @@ fn a_visible_set_lookup_allocates_nothing() {
     let entry = String::from("entry-7");
     let section = String::from("section-7");
 
-    let before = ALLOCATIONS.load(Ordering::Relaxed);
+    let before = ALLOCATIONS.with(Cell::get);
     for _ in 0..1_000 {
         assert!(visible.contains(&entry, &section));
         assert!(!visible.contains("entry-absent", "section-absent"));
         assert!(!visible.contains(&entry, "section-absent"));
     }
-    let after = ALLOCATIONS.load(Ordering::Relaxed);
+    let after = ALLOCATIONS.with(Cell::get);
     assert_eq!(after, before, "the visibility lookup allocates");
 }
