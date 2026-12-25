@@ -121,7 +121,7 @@ kept as JSON for the intent's value-object shape.
 
 `tool` is the calling surface's own name (`"knowledge-port"` for the served face); it is not
 caller-supplied. `compiler` is `Compiler::version()` of the compiler instance the gate validated
-with (`canonical-knowledge/2` today, `crates/mindcore-runtime/src/knowledge/compiler.rs:26`).
+with (`canonical-knowledge/2` today, `crates/mindcore-runtime/src/knowledge/compiler.rs`).
 
 #### 1.3 Request digest
 
@@ -130,7 +130,7 @@ request_digest = sha256_hex(jcs(request))          // 64 lowercase hex
 ```
 
 `request` is the operation request object exactly as it arrived, and the digest is the house
-`payload_digest` (`crates/mindcore-runtime/src/spoke/policy.rs:86-120`: RFC 8785 canonical form via
+`payload_digest` (`crates/mindcore-runtime/src/spoke/policy.rs`: RFC 8785 canonical form via
 `spoke_operations::jcs_sha256_hex`, no wrapper member, no DTO re-serialization). Reusing that
 function keeps one canonicalization for replay detection across the memory and knowledge faces, and
 it keeps the endpoint-integer respelling rule (`policy.rs:98-116`) in one place.
@@ -442,7 +442,7 @@ Write-Dependencies: <enc(collection)>/<enc(entry_id)>@<version>[,<triple>]
 
 `Write-Dependencies` is present only when the intent declares at least one dependency; its triples
 are in the intent's canonical order (`## 4.1`). `enc` is the store's existing injective ref encoder
-(`crates/mindcore-runtime/src/knowledge/store/refs.rs:42-62`): `a-z`, `0-9`, `-` and `_` verbatim, every other
+(`crates/mindcore-runtime/src/knowledge/store/refs.rs`): `a-z`, `0-9`, `-` and `_` verbatim, every other
 byte as `%XX`. `,` and `@` are not verbatim, so both separators are unambiguous.
 
 #### 3.2 Value grammar
@@ -801,19 +801,19 @@ connection and a wall clock. Adding them would put two clock owners in the modul
 exists to keep the clock out of the compile path. Why not a new crate: the protocol adapter is the
 ADR-designated owner of replay and compare-and-swap rules
 (`2026-11-20-storage-ir-layering.md:18`), the request digest already lives there
-(`crates/mindcore-runtime/src/spoke/policy.rs:86-120`), the receipt shape already lives there
-(`crates/mindcore-runtime/src/spoke/content.rs:1579-1640`), and no consumer outside the daemon and the
+(`crates/mindcore-runtime/src/spoke/policy.rs`), the receipt shape already lives there
+(`crates/mindcore-runtime/src/spoke/content.rs`), and no consumer outside the daemon and the
 knowledge face exists. Ablation: an extracted `knowledge-entry` crate would separate the gate from the
 digest and receipt machinery it shares with the adapter while adding one Cargo boundary, one
 workspace member and one public surface for the same two consumers.
 
 #### 7.2 The purity list is unchanged
 
-The compile/validate domain is the six modules named at `crates/mindcore-runtime/src/knowledge/mod.rs:11-24`
+The compile/validate domain is the six modules named at `crates/mindcore-runtime/src/knowledge/mod.rs`
 — `compiler`, `grammar`, `metadata`, `digest`, `validator`, `lineage` — and the check is a scan of
 those six files for `gix`, `serde_json`, `std::time`, `std::net` and a randomness source. This
 iteration edits `store/objects.rs`, `store/mod.rs` and `store/stage.rs`, which are outside that list
-and already read the clock (`store/objects.rs:150-154`). No dependency is added to the `knowledge`
+and already read the clock (`store/objects.rs`). No dependency is added to the `knowledge`
 module, so the scan's premise is unchanged.
 
 The gate never reaches the compile path's inputs by a second route: it calls `Compiler::compile` and
