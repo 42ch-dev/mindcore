@@ -27,16 +27,18 @@ use mindcore_runtime::ingest::{
 };
 use mindcore_runtime::journal_dir;
 use mindcore_runtime::minds::{self, CreateMind};
+use mindcore_runtime::spoke::entry::batch::{
+    self, BatchIdentity, BatchState, DocumentItem, Family,
+};
+use mindcore_runtime::spoke::entry::receipt::{self as receipts, Receipt};
+use mindcore_runtime::spoke::entry::split::SplitKnowledgePort;
+use mindcore_runtime::spoke::entry::TenantRepos;
+use mindcore_runtime::spoke::MindHistoryReads;
 use mindcore_runtime::{Mind, Recall};
 use mindcore_spi::knowledge::{DocumentRef, DocumentStore as _};
 use mindcore_spi::{
     PolicyDecision, PolicyHook, Reasoner, SettlementDraft, SpiError, StructuredReasonRequest,
 };
-use mindcore_spoke::entry::batch::{self, BatchIdentity, BatchState, DocumentItem, Family};
-use mindcore_spoke::entry::receipt::{self as receipts, Receipt};
-use mindcore_spoke::entry::split::SplitKnowledgePort;
-use mindcore_spoke::entry::TenantRepos;
-use mindcore_spoke::MindHistoryReads;
 use mindcore_sqlite::ingest::{
     self as journal, IngestChunk, RunKey, StartOutcome, PERSPECTIVE_METHODOLOGY_VERSION,
     STATE_COMMITTED, STATE_COMPLETED, STATE_DECLARED, STATE_PARTIAL,
@@ -109,7 +111,7 @@ async fn fixture_with(providers: IngestProviders) -> Fixture {
     let authority = ok(authorities.for_tenant(TENANT).await);
     let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
     ok(repos.for_tenant(TENANT).await);
-    ok(mindcore_spoke::entry::activation::activate(&authority.connection).await);
+    ok(mindcore_runtime::spoke::entry::activation::activate(&authority.connection).await);
     let store_path = authority.directory.join("authority.sqlite3");
     let store = MindStore::open(&store_path)
         .await
@@ -547,7 +549,7 @@ async fn an_interrupted_step_eight_answers_the_declared_path_after_reopen() {
         correction_round: 0,
     }
     .request_id(&fixture.mind, ""));
-    mindcore_spoke::entry::gate::skip_step_eight_for(&gate_request_id);
+    mindcore_runtime::spoke::entry::gate::skip_step_eight_for(&gate_request_id);
 
     let imported = ok(fixture
         .handle
@@ -597,7 +599,7 @@ async fn a_batch_of_distinct_documents_keeps_every_path_without_step_eight_or_re
         correction_round: 0,
     }
     .request_id(&fixture.mind, ""));
-    mindcore_spoke::entry::gate::skip_step_eight_for(&gate_request_id);
+    mindcore_runtime::spoke::entry::gate::skip_step_eight_for(&gate_request_id);
 
     let imported = ok(fixture
         .handle

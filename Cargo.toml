@@ -1,11 +1,9 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/mindcore-knowledge",
     "crates/mindcore-base",
     "crates/mindcore-spi",
     "crates/mindcore-sqlite",
-    "crates/mindcore-spoke",
     "crates/mindcore-runtime",
     "crates/mindcore-daemon",
     "crates/mindcore-nshm",
@@ -15,13 +13,12 @@ members = [
     # registers it and its tests run with `-p`, as the other non-default members do.
     "apps/mind-viewer/ext/folder-source",
 ]
-# Knowledge, nshm and reference crates build explicitly with `-p`; `mindcore-knowledge` is a
-# hard dependency of the shipped runtime/spoke crates. A plain `cargo build` stays on default-members.
+# nshm and reference crates build explicitly with `-p`; the knowledge and spoke layers live inside
+# `mindcore-runtime`. A plain `cargo build` stays on default-members.
 default-members = [
     "crates/mindcore-base",
     "crates/mindcore-spi",
     "crates/mindcore-sqlite",
-    "crates/mindcore-spoke",
     "crates/mindcore-runtime",
     "crates/mindcore-daemon",
 ]

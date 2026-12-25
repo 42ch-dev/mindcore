@@ -14,7 +14,7 @@
 //! `settle_journal` cannot answer on a second connection. It cannot answer on one connection
 //! either — settling reads and writes the pair inside one transaction, so nothing else can move
 //! the intent between them. The predicate's reachable twin is the sequential pre-read guard
-//! asserted by `mindcore-spoke`'s `settle_journal_reports_mismatch_as_uncertain`: the same
+//! asserted by `mindcore-runtime`'s `settle_journal_reports_mismatch_as_uncertain`: the same
 //! `OUTCOME_UNCERTAIN` refusal for an intent that moved before the settlement read it.
 
 /// The refusal SQLite's writer produces when it refuses a transaction whose snapshot a competing
@@ -32,7 +32,7 @@ use std::time::Duration;
 
 use mindcore_base::ids::SpaceId;
 use mindcore_base::ir::MemoryRepository;
-use mindcore_spoke::{MemoryAdapter, MemoryStage};
+use mindcore_runtime::spoke::{MemoryAdapter, MemoryStage};
 use mindcore_sqlite::{MindStore, SqliteMemoryRepository};
 use serde_json::{json, Value};
 use spoke_operations::{SpokeReject, SpokeRejectCode, SpokeResult};

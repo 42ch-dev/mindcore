@@ -6,7 +6,7 @@
 //! an in-process `loopback_transport_pair`. The responder attaches a memory
 //! face only: the pinned SPOKE has no public empty or memory-only composite constructor, so
 //! the test supplies a local [`RemoteServePorts`] whose single override is
-//! `as_memory`. That face drives a real `mindcore_spoke::MemoryAdapter`
+//! `as_memory`. That face drives a real `mindcore_runtime::spoke::MemoryAdapter`
 //! `memory.recall` on a caller-owned SQLite transaction, with the principal
 //! admitted from the authenticated peer (MEM-R003), never from the payload.
 //!
@@ -25,7 +25,7 @@ use tempfile::TempDir;
 
 use mindcore_base::ids::SpaceId;
 use mindcore_base::ir::MemorySpaceRow;
-use mindcore_spoke::{MemoryAdapter, MemoryStage};
+use mindcore_runtime::spoke::{MemoryAdapter, MemoryStage};
 use mindcore_sqlite::{ConnectionHandle, MindStore, SqliteMemoryRepository};
 use spoke_connect::core::derive_peer_id_from_ed25519_pubkey;
 use spoke_connect::remote::{

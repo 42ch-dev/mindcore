@@ -3256,10 +3256,8 @@ dependencies = [
  "ed25519-dalek 3.0.0",
  "libc",
  "mindcore-base",
- "mindcore-knowledge",
  "mindcore-runtime",
  "mindcore-spi",
- "mindcore-spoke",
  "mindcore-sqlite",
  "serde",
  "serde_json",
@@ -3271,21 +3269,6 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "toml 1.2.3+spec-1.1.0",
-]
-
-[[package]]
-name = "mindcore-knowledge"
-version = "0.2.0-alpha.1"
-dependencies = [
- "async-trait",
- "blake3",
- "gix",
- "mindcore-spi",
- "pulldown-cmark",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
 ]
 
 [[package]]
@@ -3322,11 +3305,12 @@ dependencies = [
  "ed25519-dalek 3.0.0",
  "futures-executor",
  "futures-util",
+ "gix",
  "mindcore-base",
- "mindcore-knowledge",
+ "mindcore-runtime",
  "mindcore-spi",
- "mindcore-spoke",
  "mindcore-sqlite",
+ "pulldown-cmark",
  "serde",
  "serde_jcs 1.0.0",
  "serde_json",
@@ -3348,38 +3332,13 @@ dependencies = [
  "chrono",
  "futures-executor",
  "mindcore-base",
- "mindcore-knowledge",
+ "mindcore-runtime",
  "serde",
  "serde_json",
  "spoke-operations",
  "spoke-schemas",
  "tempfile",
  "thiserror 2.0.21",
- "tokio",
-]
-
-[[package]]
-name = "mindcore-spoke"
-version = "0.2.0-alpha.1"
-dependencies = [
- "async-trait",
- "base64 0.23.1",
- "blake3",
- "chrono",
- "futures-executor",
- "mindcore-base",
- "mindcore-knowledge",
- "mindcore-spi",
- "mindcore-sqlite",
- "serde",
- "serde_jcs 1.0.0",
- "serde_json",
- "sha2 0.11.3",
- "spoke-connect",
- "spoke-operations",
- "spoke-schemas",
- "sqlx",
- "tempfile",
  "tokio",
 ]
 
@@ -3396,8 +3355,8 @@ dependencies = [
  "libsqlite3-sys",
  "log",
  "mindcore-base",
+ "mindcore-runtime",
  "mindcore-spi",
- "mindcore-spoke",
  "mindcore-sqlite",
  "serde",
  "serde_jcs 1.0.0",

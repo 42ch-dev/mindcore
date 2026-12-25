@@ -16,19 +16,19 @@ use tempfile::TempDir;
 
 use mindcore_base::boundary::CallerId;
 use mindcore_base::ids::MindId;
-use mindcore_knowledge::standard_id::encode as encode_id;
-use mindcore_knowledge::store::GitDocumentStore;
-use mindcore_knowledge::CanonicalCompiler;
-use mindcore_runtime::{Mind, ScopedKnowledge, SessionNegotiation};
-use mindcore_spi::knowledge::{Compiler, DocumentRef, DocumentStore, StageRequest};
-use mindcore_spoke::carrier::{self, ViewLayer};
-use mindcore_spoke::entry::catchup::catch_up_collection;
-use mindcore_spoke::entry::receipt::Receipt;
-use mindcore_spoke::entry::split::SplitKnowledgePort;
-use mindcore_spoke::entry::TenantRepos;
-use mindcore_spoke::{
+use mindcore_runtime::knowledge::standard_id::encode as encode_id;
+use mindcore_runtime::knowledge::store::GitDocumentStore;
+use mindcore_runtime::knowledge::CanonicalCompiler;
+use mindcore_runtime::spoke::carrier::{self, ViewLayer};
+use mindcore_runtime::spoke::entry::catchup::catch_up_collection;
+use mindcore_runtime::spoke::entry::receipt::Receipt;
+use mindcore_runtime::spoke::entry::split::SplitKnowledgePort;
+use mindcore_runtime::spoke::entry::TenantRepos;
+use mindcore_runtime::spoke::{
     KnowledgeHydrationFace, KnowledgeViewFace, MindKnowledgePort, StandardKnowledgeSource,
 };
+use mindcore_runtime::{Mind, ScopedKnowledge, SessionNegotiation};
+use mindcore_spi::knowledge::{Compiler, DocumentRef, DocumentStore, StageRequest};
 use mindcore_sqlite::minds::{knowledge_collection_of, CreateMind, CARRIER_ENTRY_ID};
 use mindcore_sqlite::{
     bind_caller, write_entry, ConnectionHandle, MindStore, RoutedKnowledgeStore, TenantAuthorities,
@@ -1414,7 +1414,7 @@ async fn a_standard_view_retires_the_primary_carriers_and_refuses_mixing() {
 /// The committed `1a036ae`-cohort fixtures: the same convention the signed loopback reads.
 const M25_CONFORMANCE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../mindcore-spoke/tests/fixtures/m25/conformance"
+    "/tests/fixtures/m25/conformance"
 );
 /// V21's golden: one `AssembleResponse` success packet from the standard path.
 const V21_GOLDEN: &str = "v21-standard-assemble-packet.json";
@@ -1766,7 +1766,7 @@ async fn the_mind_facade_serves_the_scoped_surface_from_its_own_scope() {
     );
 
     expect_ok(
-        mindcore_spoke::entry::activation::activate(&harness.connection).await,
+        mindcore_runtime::spoke::entry::activation::activate(&harness.connection).await,
         "the tenant's knowledge claims",
     );
     let routed = Arc::new(RoutedKnowledgeStore::new(Arc::clone(&harness.authorities)));

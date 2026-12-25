@@ -1,7 +1,7 @@
 //! settle-parity Task 1 — Mindcore-side parity harness on the borrowed
 //! transaction seam.
 //!
-//! Every selector runs through `mindcore_spoke::MemoryAdapter` +
+//! Every selector runs through `mindcore_runtime::spoke::MemoryAdapter` +
 //! `SqliteMemoryRepository` on a caller-held `&mut sqlx::Transaction`. The
 //! fixture pool belongs to the test; the adapter only stages rows inside the
 //! transaction it is handed, so the caller's commit is what makes an effect,
@@ -27,7 +27,7 @@ use tempfile::TempDir;
 
 use mindcore_base::ids::SpaceId;
 use mindcore_base::ir::MemorySpaceRow;
-use mindcore_spoke::{MemoryAdapter, MemoryStage};
+use mindcore_runtime::spoke::{MemoryAdapter, MemoryStage};
 use mindcore_sqlite::{MindStore, SqliteMemoryRepository};
 
 const SPACE: &str = "spc_parity";

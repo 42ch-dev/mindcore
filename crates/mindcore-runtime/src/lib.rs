@@ -18,10 +18,12 @@ mod frame;
 pub mod frame_tool;
 pub mod ingest;
 pub mod journal;
+pub mod knowledge;
 pub mod mind;
 pub mod minds;
 mod providers;
 pub mod scoped_read;
+pub mod spoke;
 
 #[cfg(feature = "serving")]
 mod history_dedup;
@@ -33,10 +35,8 @@ pub mod tools;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::spoke::{entry::split::SplitKnowledgePort, MindKnowledgePort, ScopedKnowledgeBoundary};
 use mindcore_base::cognition::LastCommitted;
-use mindcore_spoke::{
-    entry::split::SplitKnowledgePort, MindKnowledgePort, ScopedKnowledgeBoundary,
-};
 use mindcore_sqlite::RoutedKnowledgeStore;
 use serde_json::Map;
 use spoke_operations::CurrentViewPolicy;
@@ -59,9 +59,9 @@ pub use mindcore_base::ids::MindId;
 pub use mindcore_base::knowledge::KnowledgeScope;
 // The host-setup surface `Mind::open_authenticated` already takes: a host that links only this
 // crate builds its tenant, store and repository cache without naming the crates underneath.
-pub use mindcore_spoke::entry::activation;
-pub use mindcore_spoke::entry::TenantRepos;
-pub use mindcore_spoke::Cognition;
+pub use crate::spoke::entry::activation;
+pub use crate::spoke::entry::TenantRepos;
+pub use crate::spoke::Cognition;
 // The storage refusals and leaf rules the host applies itself: a refused open or close keeps the
 // storage's own classification, and a path is judged by the same rules the tenant cache uses
 // instead of being recognized by message text.
@@ -93,10 +93,10 @@ pub use spoke_schemas::{
 // The result and receipt vocabulary every facade call answers with: a host that links only this
 // crate matches outcomes and refusal codes without naming `spoke-operations`, and reads a batch
 // receipt's typed state instead of decoding its JSON.
-pub use mindcore_spoke::entry::batch::{BatchReceipt, BatchState};
-pub use mindcore_spoke::entry::receipt::{Outcome as ReceiptOutcome, Receipt};
+pub use crate::spoke::entry::batch::{BatchReceipt, BatchState};
+pub use crate::spoke::entry::receipt::{Outcome as ReceiptOutcome, Receipt};
 // One document write's receipt lookup answer: the decider's state and whether this call wrote it.
-pub use mindcore_spoke::ServedWriteReceipt;
+pub use crate::spoke::ServedWriteReceipt;
 // The adoption, document-write, search and pagination DTOs the knowledge entry points take and
 // answer with, so a host that links only this crate names the existing types instead of reaching
 // beneath them.

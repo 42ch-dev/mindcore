@@ -125,7 +125,7 @@ impl PinsFixture {
 /// under.
 #[tokio::test]
 async fn a_batch_declaration_refuses_an_invalid_display_path_before_declaring() {
-    use mindcore_spoke::entry::batch::{
+    use mindcore_runtime::spoke::entry::batch::{
         declare_document_batch, BatchIdentity, DocumentItem, Family,
     };
 

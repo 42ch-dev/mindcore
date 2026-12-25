@@ -16,7 +16,7 @@ use mindcore_base::cognition::{
 use mindcore_base::ids::{MindId, SpaceId};
 use mindcore_base::ir::MemoryRepository;
 use mindcore_base::knowledge::{adoption_anchor, AdoptionWritePort, KnowledgeScope};
-use mindcore_spoke::{MemoryAdapter, MemoryStage};
+use mindcore_runtime::spoke::{MemoryAdapter, MemoryStage};
 use mindcore_sqlite::cognition::{read_carrier, write_carrier};
 use mindcore_sqlite::minds::{CreateMind, Mind, CARRIER_ENTRY_ID};
 use mindcore_sqlite::{ConnectionHandle, MindStore, SqliteMemoryRepository};
