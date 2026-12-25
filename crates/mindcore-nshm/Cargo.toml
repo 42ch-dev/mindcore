@@ -24,8 +24,8 @@ path = "tests/deliberation.rs"
 required-features = ["deliberation"]
 
 [dependencies]
-mindcore-base = { path = "../mindcore-base", version = "0.2.0-alpha.1" }
-mindcore-runtime = { path = "../mindcore-runtime", version = "0.2.0-alpha.1", default-features = false, features = ["spoke"] }
+mindcore-base = { path = "../mindcore-base", version = "0.2.0-rc.1" }
+mindcore-runtime = { path = "../mindcore-runtime", version = "0.2.0-rc.1", default-features = false, features = ["spoke"] }
 nsh-core = "0.10.1"
 serde_json.workspace = true
 

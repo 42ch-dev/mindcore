@@ -11,13 +11,13 @@
     },
     {
       "name": "mind-viewer-folder-source",
-      "version": "0.2.0-alpha.1",
+      "version": "0.2.0-rc.1",
       "path": "ext/folder-source",
       "module": "folder-source"
     },
     {
       "name": "mindcore-nshm",
-      "version": "0.2.0-alpha.1",
+      "version": "0.2.0-rc.1",
       "path": "../../crates/mindcore-nshm",
       "module": "mindcore"
     }
