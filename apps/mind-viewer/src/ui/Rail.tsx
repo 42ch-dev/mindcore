@@ -13,6 +13,7 @@ export function Rail(props: {
   active: ReadonlySet<string>;
   busy: boolean;
   loadFailed: boolean;
+  readOnly?: boolean;
   harness: HarnessView;
   harnessDialogOpen: boolean;
   onNew: () => void;
@@ -20,6 +21,7 @@ export function Rail(props: {
   onHarnessDialogOpenChange: (open: boolean) => void;
 }) {
   const narrow = useNarrowWindow();
+  const newDisabled = () => props.busy || (!!props.readOnly && !props.loadFailed);
   return (
     <View
       style={{
@@ -52,9 +54,10 @@ export function Rail(props: {
       <View
         testID="new-mind"
         role="button"
-        disabled={props.busy}
+        disabled={newDisabled()}
+        accessibilityState={{ disabled: newDisabled() }}
         onPress={props.onNew}
-        hoverStyle={hoverWash}
+        hoverStyle={newDisabled() ? undefined : hoverWash}
         focusVisibleStyle={focusRing}
         style={{
           paddingHorizontal: 10,
@@ -62,6 +65,7 @@ export function Rail(props: {
           minHeight: 32,
           borderRadius: 8,
           flexShrink: 0,
+          opacity: newDisabled() ? 0.5 : 1,
         }}
       >
         <Text style={{ fontFamily: tokens.sans, fontSize: 13.5, fontWeight: 500, color: tokens.inkSecondary }}>

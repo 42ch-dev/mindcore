@@ -19,6 +19,9 @@ export function hostAuthorityRoot(): string | null {
   return dataDir ? `${dataDir}/mindcore` : null;
 }
 
+/** The effective access mode a `MindcoreClient` serves under. */
+export type AccessMode = "read_write" | "read_only";
+
 export async function openClient(authorityRoot: string | null): Promise<MindcoreClient> {
   if (!authorityRoot) {
     throw new Error("the host gave no authority root");
@@ -28,7 +31,33 @@ export async function openClient(authorityRoot: string | null): Promise<Mindcore
     tenant: TENANT,
     principalId: PRINCIPAL,
     journalDir: `${authorityRoot}/tenants/${TENANT}`,
+    mode: "auto",
   });
+}
+
+function refusalReason(error: unknown): string | null {
+  const refusal = MindcoreClient.parseRefusal(error);
+  const details = refusal?.details;
+  if (typeof details !== "object" || details === null || Array.isArray(details)) {
+    return null;
+  }
+  const reason = (details as Record<string, unknown>).reason;
+  return typeof reason === "string" ? reason : null;
+}
+
+/** Whether a thrown value is the retryable writer-lock refusal (`STORE_WRITER_LOCKED`). */
+export function isStoreWriterLocked(error: unknown): boolean {
+  return refusalReason(error) === "STORE_WRITER_LOCKED";
+}
+
+/** Whether a thrown value is the retryable read-only secondary refusal (`READ_ONLY_SECONDARY`). */
+export function isReadOnlySecondary(error: unknown): boolean {
+  return refusalReason(error) === "READ_ONLY_SECONDARY";
+}
+
+/** Normalizes the wire access mode string returned by `MindcoreClient`. */
+export function normalizeAccessMode(value: string): AccessMode {
+  return value === "read_only" ? "read_only" : "read_write";
 }
 
 /** One Mind as the rail shows it: its name, and the definition it saved or `null`. */
@@ -71,6 +100,18 @@ export const CREATE_FAILED = "现在无法创建 Mind，请再试一次。";
 export const SAVE_FAILED = "定义没有保存，请再试一次。";
 /** The Mind list could not be read at all. */
 export const LOAD_FAILED = "现在无法读取 Mind 列表，请再试一次。";
+/** Quiet status sentence shown while the viewer opened as a read-only secondary. */
+export const READ_ONLY_STATUS = "只读模式：另一个进程正在写入。你可以继续浏览所有内容。";
+/** Button label that asks the client to retry acquiring writer ownership. */
+export const READ_ONLY_PROMOTE_LABEL = "重试获取写入权限";
+/** Button label while a writer-promotion attempt is in flight. */
+export const READ_ONLY_PROMOTE_BUSY = "正在尝试获取写入权限…";
+/** Inline feedback when retry-promote finds the lock still held by another process. */
+export const READ_ONLY_STILL_LOCKED = "写入权限仍被另一个进程占用，当前保持只读模式。";
+/** Inline feedback when retry-promote fails for another reason. */
+export const READ_ONLY_PROMOTE_FAILED = "暂时无法获取写入权限，请稍后再试。";
+/** Honest refusal message when a write is attempted while downgraded to read-only. */
+export const READ_ONLY_WRITE_REFUSED = "当前为只读模式，未能保存更改。请重试获取写入权限后再试。";
 
 /** A name neither a definition nor a display label supplied, which this app never writes. */
 const UNNAMED = "未命名";

@@ -51,6 +51,7 @@ export function Creation(props: {
   failure: string | null;
   submitLabel: string;
   submitting: boolean;
+  readOnly?: boolean;
   onDraft: (field: keyof DefinitionDraft, value: string) => void;
   onSubmit: () => void;
   onCancel?: () => void;
@@ -182,20 +183,25 @@ export function Creation(props: {
         <View
           testID="create-submit"
           role="button"
+          disabled={props.submitting || !!props.readOnly}
+          accessibilityState={{ disabled: props.submitting || !!props.readOnly }}
           onPress={props.onSubmit}
-          hoverStyle={{ backgroundColor: tokens.accentPressed }}
-          activeStyle={{ backgroundColor: tokens.accentActive }}
+          hoverStyle={props.readOnly ? undefined : { backgroundColor: tokens.accentPressed }}
+          activeStyle={props.readOnly ? undefined : { backgroundColor: tokens.accentActive }}
           focusVisibleStyle={focusRing}
           style={{
             minHeight: 34,
             paddingHorizontal: 15,
             borderRadius: 8,
-            backgroundColor: tokens.accent,
+            backgroundColor: props.readOnly ? tokens.paper : tokens.accent,
+            borderWidth: props.readOnly ? 1 : 0,
+            borderColor: tokens.control,
+            opacity: props.readOnly ? 0.5 : 1,
             alignItems: "center",
             justifyContent: "center",
           }}
         >
-          <Text style={{ fontFamily: tokens.sans, fontSize: 13.5, fontWeight: 500, color: "#ffffff" }}>
+          <Text style={{ fontFamily: tokens.sans, fontSize: 13.5, fontWeight: 500, color: props.readOnly ? tokens.ink : "#ffffff" }}>
             {props.submitting ? "保存中…" : props.submitLabel}
           </Text>
         </View>

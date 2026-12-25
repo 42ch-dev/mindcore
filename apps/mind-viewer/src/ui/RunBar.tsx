@@ -52,6 +52,7 @@ function narrowText(sentence: string, narrow: boolean) {
 
 export function RunBar(props: {
   model: RunBarModel;
+  readOnly?: boolean;
   onContinue: () => void;
   onRetry: () => void;
   onJudge: () => void;
@@ -162,25 +163,33 @@ export function RunBar(props: {
       <If when={props.model.actions.length > 0}>
         <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8, flexShrink: 0 }}>
           <Each of={props.model.actions} key={(action) => action.id}>
-            {(action) => (
-              <View
-                testID={`run-${action().id}`}
-                role="button"
-                accessibilityLabel={action().label}
-                onPress={handlers[action().id]}
-                hoverStyle={buttons[action().id] === primary ? { backgroundColor: tokens.accentPressed } : hoverWash}
-                activeStyle={buttons[action().id] === primary ? { backgroundColor: tokens.accentActive } : hoverWash}
-                focusVisibleStyle={focusRing}
-                style={buttons[action().id]}
-              >
-                <Text style={{
-                  fontFamily: tokens.sans,
-                  fontSize: buttons[action().id] === primary ? 13.5 : 12.5,
-                  fontWeight: 500,
-                  color: labelColors[action().id],
-                }}>{action().label}</Text>
-              </View>
-            )}
+            {(action) => {
+              const gated = () => !!props.readOnly && action().id === "continue";
+              const baseStyle = () => gated()
+                ? { ...button, minHeight: 34, paddingHorizontal: 16, borderWidth: 1, borderColor: tokens.control, backgroundColor: tokens.paper, opacity: 0.5 }
+                : buttons[action().id];
+              return (
+                <View
+                  testID={`run-${action().id}`}
+                  role="button"
+                  disabled={gated()}
+                  accessibilityState={{ disabled: gated() }}
+                  accessibilityLabel={action().label}
+                  onPress={handlers[action().id]}
+                  hoverStyle={gated() ? undefined : buttons[action().id] === primary ? { backgroundColor: tokens.accentPressed } : hoverWash}
+                  activeStyle={gated() ? undefined : buttons[action().id] === primary ? { backgroundColor: tokens.accentActive } : hoverWash}
+                  focusVisibleStyle={focusRing}
+                  style={baseStyle()}
+                >
+                  <Text style={{
+                    fontFamily: tokens.sans,
+                    fontSize: buttons[action().id] === primary ? 13.5 : 12.5,
+                    fontWeight: 500,
+                    color: gated() ? tokens.ink : labelColors[action().id],
+                  }}>{action().label}</Text>
+                </View>
+              );
+            }}
           </Each>
         </View>
       </If>

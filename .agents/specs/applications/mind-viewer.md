@@ -71,6 +71,14 @@ Refusals are sanitized before display: `HOST_AUTH_UNAVAILABLE` (harness host aut
 
 The application reads, stores, injects and logs no API key, credential or raw harness state. Native Rust harness drivers spawn the harness child directly and inherit the host process environment unfiltered by the `nsh.json` JavaScript `process.env` whitelist, so a harness may read its own ambient credentials from that inherited environment. `nsh.json` declares only the picker capability and grants no process, environment or write permission.
 
+### Multi-process read-only secondary mode
+
+`openClient` opens `MindcoreClient` with `mode: "auto"` by default (`apps/mind-viewer/src/state/minds.ts`). When another process already holds the companion writer lock, the viewer opens as a read-only secondary instead of failing startup and tracks the live mode from `client.accessMode()`.
+
+- **Quiet neutral status strip.** While `accessMode` is `"read_only"`, `MindWindow` renders a quiet neutral strip with the polite sentence `只读模式：另一个进程正在写入。你可以继续浏览所有内容。` (`READ_ONLY_STATUS`), an optional inline feedback line (`readonly-feedback`, polite live region), and a secondary action button `重试获取写入权限` (`readonly-promote`, busy label `正在尝试获取写入权限…` while in flight). Calling `tryPromoteWriter()` asks the client to promote in place: on success the strip disappears and editing/import controls re-enable; on `STORE_WRITER_LOCKED` it stays read-only with `写入权限仍被另一个进程占用，当前保持只读模式。` (`READ_ONLY_STILL_LOCKED`); on any other error it stays read-only with `暂时无法获取写入权限，请稍后再试。` (`READ_ONLY_PROMOTE_FAILED`).
+- **Full read-only browsing.** Reading remains completely available while read-only: the Mind rail, definitions, `记忆`, `知识`, `认知` tabs, source passages and history browsing all work normally with zero writes.
+- **Honest write gating.** Mutating entry points stay visibly disabled in read-only mode rather than letting the user fill a form that fails silently: `new-mind` (unless the Mind list failed to load), `create-submit`, `open-import`, and `run-continue` carry `disabled` and `accessibilityState.disabled`. If a direct write still races a downgrade and throws `READ_ONLY_SECONDARY`, the viewer transitions to read-only mode and surfaces `当前为只读模式，未能保存更改。请重试获取写入权限后再试。` (`READ_ONLY_WRITE_REFUSED`).
+
 ### Analysis and reading
 
 The host pulls `RoleRequest`s and answers through `ingestStep`/`ingestAnswer`; the library owns journaling, schema validation, evidence checks and settlement. Document results settle individually. An unanswered or unconfirmed result is named as uncertain and is neither counted nor shown. An interrupted run reports `x/y` and resumes only unfinished documents.
@@ -97,7 +105,7 @@ Accepted upstream platform Exclusion: the Owner-accepted upstream Native Shell (
 - Settled work is never duplicated on replay, resume or unchanged re-import.
 - Reopen reads durable MindCore state, not a window cache. Two Minds never share visible items.
 - Folder and ZIP apply equivalent admission and exclusion rules.
-- The application opens one authority owner and surfaces structured refusals without recreating or converting a refused store.
+- The application opens one `mindcore` client with `mode: "auto"`, keeps full read-only browsing available when another process holds the writer lock, gates mutating controls honestly with a quiet status strip and `重试获取写入权限` promotion action, and surfaces structured refusals without recreating or converting a refused store.
 
 ## Where it lives
 
@@ -112,7 +120,8 @@ Accepted upstream platform Exclusion: the Owner-accepted upstream Native Shell (
 - Isolated provider fixture: `fixtures/viewer-loopback-provider/`
 - Intake fixture: `fixtures/viewer-intake/`
 - Import and boundary checks: `tooling/ci/viewer-imports.mjs`, `tooling/ci/viewer-oracle.test.mjs`
-- Decision record: `.agents/adr/implemented/feature/2026-12-24-mind-viewer-agents-hub.md`
+- Decision record: `.agents/adr/implemented/feature/2026-12-24-mind-viewer-agents-hub.md`, `.agents/adr/implemented/architecture/2026-12-25-multiprocess-single-writer-readers.md`
+- Read-only secondary tests: `apps/mind-viewer/src/state/readonly.test.tsx`
 - Design tokens: `apps/mind-viewer/DESIGN.md`
 - Public usage: `docs/`
 

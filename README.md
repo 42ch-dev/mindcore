@@ -204,17 +204,22 @@ The host's obligations, the `ServeFaces` fields and the served-operation list ar
 
 ## Storage and guarantees
 
-- **One embedded store, one owner.** `mindcore-sqlite` opens the SQLite file through
-  `MindStore::open` over one connection and one append-only embedded migration set, with WAL,
-  foreign keys and a busy timeout. In one process a canonical file has one owner: a second
-  independent open answers `StoreError::AlreadyOpen` without touching the file, clones of the
-  store's connection handle share that one connection and owner, and `close` releases it so the
-  next `open` reopens the file. The open lock is advisory and covers only the initialization
-  window; `MindStore` provides no cross-process lifetime exclusion, so running two processes
-  against one file is unsupported. A symbolic link at the store path is refused rather than
-  followed — an `InvalidInput` I/O error carried in `StoreError::Sqlx`, not a
-  `StoreError::InvalidInput` variant — so its target and the link cannot be claimed as two
-  databases.
+- **Multi-process single writer, unlimited readers.** `mindcore-sqlite` opens the SQLite file
+  through `MindStore::open` (and `OpenMode::{ReadWrite, ReadOnly, Auto}`) over one connection and
+  one append-only embedded migration set, with WAL, foreign keys and a busy timeout — requiring zero
+  new SQLite migrations. In one process, a unified `OwnerRegistry` covers both `MindStore` and
+  `TenantDb` (`MindStore::from_tenant` reuses an existing tenant connection): a second conflicting
+  open answers `StoreError::AlreadyOpen` without touching the file, and worker-owned teardown
+  releases the OS lock and owner claim only after the SQLite connection closes. Across processes,
+  writers hold a non-blocking companion OS lock at `<store-dir>/.<db-file-name>.writer.lock` (never
+  `flock` on the `.sqlite3` file itself), while readers open with `PRAGMA query_only = ON` and
+  `ReadOnlyStore::open_read_only` for bare-Git knowledge with zero writes. Under `OpenMode::Auto`
+  (Native Shell `mode: "auto"`), a secondary process opens read-only when another process holds the
+  writer lock and can promote in place via `try_promote_writer()` / `tryPromoteWriter()` once the
+  writer exits. `.mindcore-open.lock` still serializes initialization and migration. Symbolic links
+  and hard-linked files (`nlink() > 1`) are refused rather than followed or opened under two names.
+  See [storage compatibility](docs/storage-compatibility.md) and the
+  [multiprocess single-writer ADR](.agents/adr/implemented/architecture/2026-12-25-multiprocess-single-writer-readers.md).
 - **Idempotent writes with receipts.** The keyed writes — `capture`, `review`, `absorb`, `adopt`,
   `knowledge_put`, `knowledge_put_carrier` and `write_document` — require a caller key of `1..=128`
   control-free bytes and answer the receipt they settled: the same key carrying the same request
@@ -247,9 +252,12 @@ version policy behind it is [SemVer](docs/semver.md).
   cross-process contract is SPOKE Connect.
 - **No data movement.** Moving an existing store or provider into Mindcore is not implemented, and
   there is no upgrade tool.
-- **One process per database file.** The single-owner rule is process-local: nothing in the library
-  detects a second process on the same canonical file, running one is unsupported, and the daemon's
-  single-instance lock is how the peer form stays one process.
+- **Single writer, unlimited readers across processes.** Only one process writes a database file at
+  a time, guarded by the companion writer lock `.<db-file-name>.writer.lock`. Additional processes
+  can open read-only directly or via `OpenMode::Auto` (`mode: "auto"`), browse live WAL state and
+  bare-Git knowledge with zero writes, and retry promotion with `try_promote_writer()` /
+  `tryPromoteWriter()` once the writer exits. Multi-writer across processes is not implemented; see
+  the [multiprocess single-writer ADR](.agents/adr/implemented/architecture/2026-12-25-multiprocess-single-writer-readers.md).
 - **Bounded list, paged reads.** `knowledge_list` keeps its 512-live-row bound and answers
   `COLLECTION_OVER_CAPACITY` over it; `knowledge_list_page` and `recall_context`'s Knowledge slot
   read the same admitted rows in `1..=512`-row keyset pages under an opaque cursor, so a larger
@@ -259,8 +267,9 @@ version policy behind it is [SemVer](docs/semver.md).
   release, so a row or a covering grant that moved during provider work is `REVISION_CONFLICT`
   rather than a partial pack.
 - **The Native Shell form is typed and persistence-only by default.** `crates/mindcore-nshm` registers
-  one `"mindcore"` nshm: `MindcoreClient` (a host-owned authority root, tenant and authenticated
-  principal) and the `MindHandle`s it opens, a cell principal's own granted handle through
+  one `"mindcore"` nshm: `MindcoreClient` (a host-owned authority root, tenant, authenticated
+  principal and optional `mode: "read_write" | "read_only" | "auto"`, exposing `accessMode()` and
+  `tryPromoteWriter()`) and the `MindHandle`s it opens, a cell principal's own granted handle through
   `openMindAs` included. The keyed writes — `capture`, `review`, `absorb`, `adopt`, `knowledgePut`,
   `knowledgePutCarrier` and `writeDocument` — require an `idempotencyKey` and answer one receipt with
   its provenance, while `issueGrant` and `revokeGrant` take a key but answer no `WriteReceipt` and
