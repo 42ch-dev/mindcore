@@ -317,7 +317,7 @@ impl MindcoreClient {
         let store = MindStore::from_tenant(&tenant_db, services.clone());
         let repos = Arc::new(TenantRepos::new(Arc::new(authorities)).with_host_services(services));
         let refused = async {
-            if tenant_db.access_mode() == AccessMode::ReadOnly {
+            if tenant_db.access_mode() != AccessMode::ReadWrite {
                 resolve(repos.for_tenant_read_only(&tenant).await)?;
             } else {
                 resolve(repos.for_tenant(&tenant).await)?;
@@ -1219,14 +1219,16 @@ fn open_mode_of(mode: Option<OpenModeKind>) -> OpenMode {
 fn access_mode_kind(mode: AccessMode) -> AccessModeKind {
     match mode {
         AccessMode::ReadWrite => AccessModeKind::ReadWrite,
+        // TODO(rc2-l2): expose AccessModeKind::SharedSqlite once Layer 2 lands NSHM API updates.
+        AccessMode::SharedSqlite => AccessModeKind::ReadOnly,
         AccessMode::ReadOnly => AccessModeKind::ReadOnly,
     }
 }
 
-/// Refuses a mutating call when the client's store is currently in read-only secondary mode or
+/// Refuses a mutating call when the client's store does not hold exclusive writer ownership or
 /// has not yet completed promotion of SQLite, Git, and activation state.
 fn ensure_store_writable(store: &MindStore, writer_ready: &AtomicBool) -> Result<(), JsError> {
-    if store.access_mode() == AccessMode::ReadOnly || !writer_ready.load(Ordering::SeqCst) {
+    if store.access_mode() != AccessMode::ReadWrite || !writer_ready.load(Ordering::SeqCst) {
         return Err(read_only_secondary());
     }
     Ok(())

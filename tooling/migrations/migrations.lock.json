@@ -102,5 +102,9 @@
   {
     "file": "0026_ingest_perspective.sql",
     "sha256": "06b321559e98dad8c78fcbb964da3346f9dbb82232e8f6df1e7f6f1ed59bcb15"
+  },
+  {
+    "file": "0027_memory_extensions.sql",
+    "sha256": "4d205d9482e72d6b58b4fe16c544e71e316b78066531d77c58688d2c2a48a6a0"
   }
 ]

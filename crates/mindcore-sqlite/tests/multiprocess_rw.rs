@@ -117,6 +117,7 @@ async fn mp_child_helper() {
     match role.as_str() {
         "writer" => child_writer(&db, mode).await,
         "reader" => child_reader(&db, mode).await,
+        "shared_sqlite" => child_shared_sqlite(&db, mode).await,
         "sigkill_writer" => child_sigkill_writer(&db).await,
         "promoter" => child_promoter(&db).await,
         "lock_holder" => child_lock_holder(&db).await,
@@ -255,6 +256,66 @@ async fn child_reader(db: &Path, mode: OpenMode) {
     store.close().await;
 }
 
+async fn child_shared_sqlite(db: &Path, mode: OpenMode) {
+    let store = MindStore::open_with_mode(db, mode)
+        .await
+        .expect("shared sqlite opens store");
+    assert_eq!(store.access_mode(), AccessMode::SharedSqlite);
+    assert_eq!(store.connection().access_mode(), AccessMode::SharedSqlite);
+    store
+        .ensure_sqlite_writable()
+        .expect("ensure_sqlite_writable must allow SharedSqlite");
+    assert!(
+        matches!(store.ensure_exclusive_writer(), Err(StoreError::ReadOnly)),
+        "ensure_exclusive_writer must refuse SharedSqlite"
+    );
+
+    // Concurrent SQLite atomic writes succeed via BEGIN IMMEDIATE + busy_timeout(5s).
+    for i in 0..50_i64 {
+        let mut lease = store.connection().acquire().await.expect("shared lease");
+        let mut tx = TransactionGuard::begin(&mut lease, "BEGIN IMMEDIATE")
+            .await
+            .expect("begin immediate on SharedSqlite");
+        sqlx::query("INSERT INTO mp_probe (id, val) VALUES (?1, ?2)")
+            .bind(10_000 + i)
+            .bind(format!("shared-{i}"))
+            .execute(&mut **tx)
+            .await
+            .expect("insert on SharedSqlite");
+        tx.commit().await.expect("commit on SharedSqlite");
+    }
+    emit("SHARED_WRITES_DONE");
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "shared sqlite timed out waiting for writer commits"
+        );
+        let mut lease = store.connection().acquire().await.expect("shared lease");
+        let writer_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mp_probe WHERE id < 10000")
+            .fetch_one(&mut *lease)
+            .await
+            .expect("read writer rows");
+        let shared_rows: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM mp_probe WHERE id >= 10000")
+                .fetch_one(&mut *lease)
+                .await
+                .expect("read shared rows");
+        assert_eq!(shared_rows, 50);
+        if writer_rows >= 60 {
+            break;
+        }
+        drop(lease);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    emit("SHARED_OBSERVED_ALL");
+
+    let cmd = read_line_blocking();
+    assert_eq!(cmd, "EXIT");
+    store.close().await;
+}
+
 async fn child_sigkill_writer(db: &Path) {
     let store = MindStore::open(db).await.expect("sigkill writer opens");
     {
@@ -283,7 +344,7 @@ async fn child_promoter(db: &Path) {
     let store = MindStore::open_with_mode(db, OpenMode::Auto)
         .await
         .expect("promoter opens auto");
-    assert_eq!(store.access_mode(), AccessMode::ReadOnly);
+    assert_eq!(store.access_mode(), AccessMode::SharedSqlite);
 
     let contended = store
         .try_promote_writer()
@@ -293,16 +354,25 @@ async fn child_promoter(db: &Path) {
         matches!(contended, StoreError::WriterLocked(_)),
         "expected WriterLocked, got {contended:?}"
     );
-    assert_eq!(store.access_mode(), AccessMode::ReadOnly);
+    assert_eq!(store.access_mode(), AccessMode::SharedSqlite);
 
-    // Handle remains usable in ReadOnly mode after refused promotion.
+    // Handle remains usable in SharedSqlite mode (both read and atomic SQLite write) after
+    // refused promotion.
     {
-        let mut lease = store.connection().acquire().await.expect("reader lease");
+        let mut lease = store.connection().acquire().await.expect("shared lease");
         let val: String = sqlx::query_scalar("SELECT val FROM mp_probe WHERE id = 1")
             .fetch_one(&mut *lease)
             .await
             .expect("read before-kill");
         assert_eq!(val, "before-kill");
+        let mut tx = TransactionGuard::begin(&mut lease, "BEGIN IMMEDIATE")
+            .await
+            .expect("begin write after failed promote");
+        sqlx::query("INSERT INTO mp_probe (id, val) VALUES (10, 'shared-after-refused-promote')")
+            .execute(&mut **tx)
+            .await
+            .expect("insert after failed promote");
+        tx.commit().await.expect("commit after failed promote");
     }
     emit("CONTENDED_OK");
 
@@ -381,23 +451,24 @@ async fn test_a_writer_and_multiple_readers_no_busy_and_readonly_refused() {
     );
 
     let (mut reader_ro, mut reader_ro_in, mut reader_ro_out) = spawn_child("reader", &db, "ro");
-    let (mut reader_auto, mut reader_auto_in, mut reader_auto_out) =
-        spawn_child("reader", &db, "auto");
 
     read_signal(&mut reader_ro_out, "READER_CHECKED_1");
-    read_signal(&mut reader_auto_out, "READER_CHECKED_1");
 
     let before_bytes = std::fs::read(&db).expect("read db bytes");
     let wal = db.with_file_name("store.sqlite3-wal");
     let before_wal = std::fs::read(&wal).unwrap_or_default();
 
-    // Trigger concurrent writes in Child A while both readers actively poll.
+    // Spawn SharedSqlite only after reader_ro verifies the initial 10-row batch
+    // and the baseline db/wal snapshot is captured.
+    let (mut shared, mut shared_in, mut shared_out) = spawn_child("shared_sqlite", &db, "auto");
+
+    // Trigger concurrent writes in Child A while ReadOnly polls and SharedSqlite writes 50 rows.
     send_cmd(&mut writer_in, "WRITE_2");
+    read_signal(&mut shared_out, "SHARED_WRITES_DONE");
     read_signal(&mut writer_out, "READY_2");
     let obs_ro = read_signal(&mut reader_ro_out, "READER_OBSERVED_ALL:");
-    let obs_auto = read_signal(&mut reader_auto_out, "READER_OBSERVED_ALL:");
+    read_signal(&mut shared_out, "SHARED_OBSERVED_ALL");
     assert!(obs_ro.starts_with("READER_OBSERVED_ALL:"));
-    assert!(obs_auto.starts_with("READER_OBSERVED_ALL:"));
 
     // Sanity check: Child A actually committed more data (readers' refused writes didn't break WAL).
     let after_bytes = std::fs::read(&db).expect("read db bytes after");
@@ -408,11 +479,11 @@ async fn test_a_writer_and_multiple_readers_no_busy_and_readonly_refused() {
     );
 
     send_cmd(&mut reader_ro_in, "EXIT");
-    send_cmd(&mut reader_auto_in, "EXIT");
+    send_cmd(&mut shared_in, "EXIT");
     send_cmd(&mut writer_in, "EXIT");
 
     assert!(reader_ro.wait().expect("wait reader_ro").success());
-    assert!(reader_auto.wait().expect("wait reader_auto").success());
+    assert!(shared.wait().expect("wait shared_sqlite").success());
     assert!(writer.wait().expect("wait writer").success());
 }
 
@@ -451,6 +522,7 @@ async fn test_b_sigkill_crash_recovery_and_promotion() {
         vec![
             (1, "before-kill".to_owned()),
             (2, "after-promote".to_owned()),
+            (10, "shared-after-refused-promote".to_owned()),
         ]
     );
     drop(lease);
@@ -855,7 +927,7 @@ async fn test_f_concurrent_readwrite_and_auto_never_double_fail() {
         match (rw_res, auto_res) {
             (Ok(rw), Ok(auto)) => {
                 assert_eq!(rw.access_mode(), AccessMode::ReadWrite);
-                assert_eq!(auto.access_mode(), AccessMode::ReadOnly);
+                assert_eq!(auto.access_mode(), AccessMode::SharedSqlite);
                 auto.close().await;
                 rw.close().await;
             }

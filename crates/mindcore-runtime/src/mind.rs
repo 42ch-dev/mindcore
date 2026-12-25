@@ -816,9 +816,20 @@ impl Mind {
     }
 
     /// Fails fast with `READ_ONLY_SECONDARY` (`retry_class: "retryable"`) before touching SQLite
-    /// or Git when this handle is open in read-only secondary mode.
-    pub(crate) fn ensure_writable(&self) -> SpokeResult<()> {
+    /// when this handle cannot perform SQLite writes ([`mindcore_sqlite::AccessMode::ReadOnly`]).
+    /// Both `ReadWrite` and `SharedSqlite` are permitted for pure SQLite atomic writes.
+    pub(crate) fn ensure_sqlite_writable(&self) -> SpokeResult<()> {
         if self.connection.access_mode() == mindcore_sqlite::AccessMode::ReadOnly {
+            return crate::spoke::reject::read_only_secondary();
+        }
+        SpokeResult::Ok(())
+    }
+
+    /// Fails fast with `READ_ONLY_SECONDARY` (`retry_class: "retryable"`) before touching bare-Git,
+    /// projection files, or multi-step `ingest` state unless this handle owns the exclusive writer
+    /// lock ([`mindcore_sqlite::AccessMode::ReadWrite`]).
+    pub(crate) fn ensure_writable(&self) -> SpokeResult<()> {
+        if self.connection.access_mode() != mindcore_sqlite::AccessMode::ReadWrite {
             return crate::spoke::reject::read_only_secondary();
         }
         SpokeResult::Ok(())
@@ -1362,7 +1373,7 @@ impl Mind {
         &self,
         capture: &Capture<'_>,
     ) -> SpokeResult<MemoryWriteOutcome<MemoryCaptureResponse>> {
-        if let SpokeResult::Reject(reject) = self.ensure_writable() {
+        if let SpokeResult::Reject(reject) = self.ensure_sqlite_writable() {
             return SpokeResult::Reject(reject);
         }
         if let SpokeResult::Reject(reject) = validate_idempotency_key(capture.idempotency_key) {
@@ -1572,7 +1583,7 @@ impl Mind {
         &self,
         request: &MemorySubjectsEnsureRequest,
     ) -> SpokeResult<MemorySubjectsEnsureResponse> {
-        if let SpokeResult::Reject(reject) = self.ensure_writable() {
+        if let SpokeResult::Reject(reject) = self.ensure_sqlite_writable() {
             return SpokeResult::Reject(reject);
         }
         let body = match self.forced_request(request) {
@@ -1637,7 +1648,7 @@ impl Mind {
         &self,
         request: &MemorySubjectsFenceRequest,
     ) -> SpokeResult<MemorySubjectsFenceResponse> {
-        if let SpokeResult::Reject(reject) = self.ensure_writable() {
+        if let SpokeResult::Reject(reject) = self.ensure_sqlite_writable() {
             return SpokeResult::Reject(reject);
         }
         let body = match self.forced_request(request) {
@@ -1991,7 +2002,7 @@ impl Mind {
         &self,
         request: &MemoryGrantsGrantRequest,
     ) -> SpokeResult<MemoryGrantsGrantResponse> {
-        if let SpokeResult::Reject(reject) = self.ensure_writable() {
+        if let SpokeResult::Reject(reject) = self.ensure_sqlite_writable() {
             return SpokeResult::Reject(reject);
         }
         let body = match self.forced_request(request) {
@@ -2056,7 +2067,7 @@ impl Mind {
         &self,
         request: &MemoryGrantsRevokeRequest,
     ) -> SpokeResult<MemoryGrantsRevokeResponse> {
-        if let SpokeResult::Reject(reject) = self.ensure_writable() {
+        if let SpokeResult::Reject(reject) = self.ensure_sqlite_writable() {
             return SpokeResult::Reject(reject);
         }
         let body = match self.forced_request(request) {

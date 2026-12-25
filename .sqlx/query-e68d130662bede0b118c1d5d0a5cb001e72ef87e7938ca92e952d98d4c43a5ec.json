@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT candidate_id, space_id, subject_id, capture_visibility, capture_context_id, kind, content_json, provenance_json, classification_json, status, consumed_by_json, content_digest, occurred_at, expires_at, revision, created_at FROM memory_candidates WHERE space_id = ? AND candidate_id = ?",
+  "query": "SELECT candidate_id, space_id, subject_id, capture_visibility, capture_context_id, kind, content_json, provenance_json, classification_json, status, consumed_by_json, content_digest, occurred_at, expires_at, revision, created_at, extensions_json FROM memory_candidates WHERE space_id = ? AND candidate_id = ?",
   "describe": {
     "columns": [
       {
@@ -178,6 +178,17 @@
             "name": "created_at"
           }
         }
+      },
+      {
+        "name": "extensions_json",
+        "ordinal": 16,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "memory_candidates",
+            "name": "extensions_json"
+          }
+        }
       }
     ],
     "parameters": {
@@ -199,8 +210,9 @@
       true,
       true,
       false,
+      false,
       false
     ]
   },
-  "hash": "ca55ee15972a5f714a80fbfffef8cf9120a9e5f976cac40064b3efe7b6a31041"
+  "hash": "e68d130662bede0b118c1d5d0a5cb001e72ef87e7938ca92e952d98d4c43a5ec"
 }

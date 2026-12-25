@@ -6788,3 +6788,615 @@ async fn legacy_minimal_capture_anchor_stays_stored_and_unpromoted() {
     tx.rollback().await.expect("rollback");
     drop(lease_of_tx);
 }
+
+#[tokio::test]
+async fn capture_review_promote_and_fragment_roundtrip_extensions_and_preserve_tombstone() {
+    let harness = Harness::open().await;
+    harness
+        .seed_grant(
+            PRINCIPAL,
+            &[
+                "capture",
+                "review",
+                "records_write",
+                "records_read",
+                "recall",
+                "admin",
+            ],
+        )
+        .await;
+    harness
+        .seed_grant(STRANGER, &["records_read", "recall"])
+        .await;
+    let adapter = MemoryAdapter::new(true);
+    let caller = principal(PRINCIPAL);
+    let reader = principal(STRANGER);
+
+    let custom_ext = json!({
+        "app": {
+            "tag": "alpha",
+            "count": 3,
+            "nested": { "flag": true, "items": ["x", "y"] }
+        },
+        "mindcore": {
+            "source_id": "src-ext-1",
+            "quote_span": { "start": 0, "end": 12 }
+        }
+    });
+
+    let mut lease = harness.lease().await;
+    let mut tx = lease.begin_with("BEGIN IMMEDIATE").await.expect("begin");
+
+    // 1. Capture -> candidate reads return exact extensions.
+    let cap_promote = ready(
+        adapter
+            .capture(
+                &mut tx,
+                &caller,
+                json!({
+                    "space_id": SPACE,
+                    "subject_id": SUBJECT,
+                    "capture_scope": { "visibility": "shared" },
+                    "extensions": custom_ext,
+                    "content": { "text": "promote extension payload" },
+                    "idempotency_key": "cap-ext-promote"
+                }),
+            )
+            .await,
+    );
+    let cand_promote = cap_promote["result"]["candidate_ids"][0]
+        .as_str()
+        .expect("promote candidate id")
+        .to_string();
+
+    let got_cand = ready(
+        adapter
+            .get_candidate(
+                &mut tx,
+                &caller,
+                json!({ "space_id": SPACE, "candidate_id": cand_promote }),
+            )
+            .await,
+    );
+    assert_eq!(got_cand["candidate"]["extensions"], custom_ext);
+
+    let listed_cands = ready(
+        adapter
+            .list_candidates(
+                &mut tx,
+                &caller,
+                json!({ "space_id": SPACE, "subject_id": SUBJECT }),
+            )
+            .await,
+    );
+    assert_eq!(listed_cands["candidates"][0]["extensions"], custom_ext);
+
+    // 2. Review (promote with content_override) propagates extensions to record and keeps them on
+    // the consumed candidate.
+    let rev_promote = adapter
+        .review_candidate(
+            &mut tx,
+            &caller,
+            json!({
+                "space_id": SPACE,
+                "candidate_id": cand_promote,
+                "expected_revision": 1,
+                "decision": {
+                    "action": "promote",
+                    "kind": "fact",
+                    "content_override": { "text": "promoted override text" }
+                },
+                "idempotency_key": "rev-ext-promote"
+            }),
+        )
+        .await;
+    let promoted_receipt = match rev_promote {
+        SpokeResult::Ok(MemoryStage::JournalPending { receipt_id, .. }) => receipt_id,
+        other => panic!("expected staged promote review, got {other:?}"),
+    };
+    let settled_promote = adapter
+        .settle_journal(&mut tx, &SpaceId::new(SPACE), &promoted_receipt)
+        .await;
+    let settled_promote = match settled_promote {
+        SpokeResult::Ok(value) => value,
+        other => panic!("expected settled promote review, got {other:?}"),
+    };
+    let promoted_record_id = settled_promote["result"]["record_ids"][0]
+        .as_str()
+        .expect("promoted record id")
+        .to_string();
+
+    let consumed_cand = ready(
+        adapter
+            .get_candidate(
+                &mut tx,
+                &caller,
+                json!({ "space_id": SPACE, "candidate_id": cand_promote }),
+            )
+            .await,
+    );
+    assert_eq!(consumed_cand["candidate"]["status"], "consumed");
+    assert_eq!(consumed_cand["candidate"]["extensions"], custom_ext);
+
+    // 3. Capture -> review (fragment) propagates extensions to every fragmented record.
+    let frag_ext = json!({
+        "app": { "batch": "frag-1", "priority": 2 },
+        "mindcore": {
+            "source_id": "src-ext-2",
+            "quote_span": { "start": 2, "end": 9 }
+        }
+    });
+    let cap_frag = ready(
+        adapter
+            .capture(
+                &mut tx,
+                &caller,
+                json!({
+                    "space_id": SPACE,
+                    "subject_id": SUBJECT,
+                    "capture_scope": { "visibility": "shared" },
+                    "extensions": frag_ext,
+                    "content": { "text": "fragment extension payload" },
+                    "idempotency_key": "cap-ext-fragment"
+                }),
+            )
+            .await,
+    );
+    let cand_frag = cap_frag["result"]["candidate_ids"][0]
+        .as_str()
+        .expect("fragment candidate id")
+        .to_string();
+    let rev_frag = adapter
+        .review_candidate(
+            &mut tx,
+            &caller,
+            json!({
+                "space_id": SPACE,
+                "candidate_id": cand_frag,
+                "expected_revision": 1,
+                "decision": {
+                    "action": "fragment",
+                    "fragments": [
+                        { "kind": "fact", "content": { "text": "first fragment" } },
+                        { "kind": "note", "content": { "text": "second fragment" } }
+                    ]
+                },
+                "idempotency_key": "rev-ext-fragment"
+            }),
+        )
+        .await;
+    let frag_receipt = match rev_frag {
+        SpokeResult::Ok(MemoryStage::JournalPending { receipt_id, .. }) => receipt_id,
+        other => panic!("expected staged fragment review, got {other:?}"),
+    };
+    let settled_frag = match adapter
+        .settle_journal(&mut tx, &SpaceId::new(SPACE), &frag_receipt)
+        .await
+    {
+        SpokeResult::Ok(value) => value,
+        other => panic!("expected settled fragment review, got {other:?}"),
+    };
+    let frag_ids: Vec<String> = settled_frag["result"]["record_ids"]
+        .as_array()
+        .expect("fragment record ids")
+        .iter()
+        .map(|v| v.as_str().expect("id").to_string())
+        .collect();
+    assert_eq!(frag_ids.len(), 2);
+
+    // 4. get_record, list_records, and recall all return exact extensions.
+    let got_promoted = ready(
+        adapter
+            .get_record(
+                &mut tx,
+                &caller,
+                json!({ "space_id": SPACE, "record_id": promoted_record_id }),
+            )
+            .await,
+    );
+    assert_eq!(got_promoted["record"]["extensions"], custom_ext);
+
+    for frag_id in &frag_ids {
+        let got_frag = ready(
+            adapter
+                .get_record(
+                    &mut tx,
+                    &caller,
+                    json!({ "space_id": SPACE, "record_id": frag_id }),
+                )
+                .await,
+        );
+        assert_eq!(got_frag["record"]["extensions"], frag_ext);
+    }
+
+    let listed = ready(
+        adapter
+            .list_records(
+                &mut tx,
+                &caller,
+                json!({ "space_id": SPACE, "subject_id": SUBJECT, "selection": { "mode": "subject_all" } }),
+            )
+            .await,
+    );
+    let listed_records = listed["records"].as_array().expect("listed records");
+    assert_eq!(listed_records.len(), 3);
+    for rec in listed_records {
+        let id = rec["record_id"].as_str().expect("record_id");
+        if id == promoted_record_id {
+            assert_eq!(rec["extensions"], custom_ext);
+        } else {
+            assert_eq!(rec["extensions"], frag_ext);
+        }
+    }
+
+    let recalled = ready(
+        adapter
+            .recall(
+                &mut tx,
+                &caller,
+                json!({
+                    "space_id": SPACE,
+                    "subject_id": SUBJECT,
+                    "selection": { "mode": "subject_all" },
+                    "budget": { "max_items": 10 }
+                }),
+            )
+            .await,
+    );
+    let recalled_records = recalled["records"].as_array().expect("recalled records");
+    assert_eq!(recalled_records.len(), 3);
+    for rec in recalled_records {
+        let id = rec["record_id"].as_str().expect("record_id");
+        if id == promoted_record_id {
+            assert_eq!(rec["extensions"], custom_ext);
+        } else {
+            assert_eq!(rec["extensions"], frag_ext);
+        }
+    }
+
+    // 5. Tombstone semantics remain intact: delete scrubs content, hides from non-admin get,
+    // excludes from default list_records and recall, refuses update, and preserves extensions for
+    // admin reads.
+    let del = adapter
+        .delete_record(
+            &mut tx,
+            &caller,
+            json!({
+                "space_id": SPACE,
+                "record_id": promoted_record_id,
+                "expected_revision": 1,
+                "reason": "superseded",
+                "idempotency_key": "del-ext-promote"
+            }),
+        )
+        .await;
+    let del_receipt = match del {
+        SpokeResult::Ok(MemoryStage::JournalPending { receipt_id, .. }) => receipt_id,
+        other => panic!("expected staged delete, got {other:?}"),
+    };
+    let _ = adapter
+        .settle_journal(&mut tx, &SpaceId::new(SPACE), &del_receipt)
+        .await;
+
+    let non_admin_get = adapter
+        .get_record(
+            &mut tx,
+            &reader,
+            json!({ "space_id": SPACE, "record_id": promoted_record_id }),
+        )
+        .await;
+    assert!(
+        matches!(
+            non_admin_get,
+            SpokeResult::Reject(ref reject) if reject.code == SpokeRejectCode::NotFound
+        ),
+        "non-admin must not see tombstoned record: {non_admin_get:?}"
+    );
+
+    let default_list = ready(
+        adapter
+            .list_records(
+                &mut tx,
+                &caller,
+                json!({ "space_id": SPACE, "subject_id": SUBJECT, "selection": { "mode": "subject_all" } }),
+            )
+            .await,
+    );
+    assert_eq!(
+        default_list["records"].as_array().expect("records").len(),
+        2
+    );
+
+    let recalled_after_del = ready(
+        adapter
+            .recall(
+                &mut tx,
+                &caller,
+                json!({
+                    "space_id": SPACE,
+                    "subject_id": SUBJECT,
+                    "selection": { "mode": "subject_all" },
+                    "budget": { "max_items": 10 }
+                }),
+            )
+            .await,
+    );
+    assert_eq!(
+        recalled_after_del["records"]
+            .as_array()
+            .expect("records")
+            .len(),
+        2
+    );
+
+    let admin_get = ready(
+        adapter
+            .get_record(
+                &mut tx,
+                &caller,
+                json!({ "space_id": SPACE, "record_id": promoted_record_id }),
+            )
+            .await,
+    );
+    assert_eq!(admin_get["record"]["content"]["text"], "");
+    assert_eq!(admin_get["record"]["tombstone"]["reason"], "superseded");
+    assert_eq!(admin_get["record"]["extensions"], custom_ext);
+
+    // 6. records.create preserves extensions; records.update keeps them intact.
+    let create_ext = json!({ "client": { "origin": "manual" } });
+    let created = adapter
+        .create_record(
+            &mut tx,
+            &caller,
+            json!({
+                "space_id": SPACE,
+                "subject_id": SUBJECT,
+                "kind": "note",
+                "scope": { "visibility": "shared" },
+                "content": { "text": "direct record" },
+                "extensions": create_ext,
+                "idempotency_key": "create-ext-1"
+            }),
+        )
+        .await;
+    let create_receipt = match created {
+        SpokeResult::Ok(MemoryStage::JournalPending { receipt_id, .. }) => receipt_id,
+        other => panic!("expected staged create, got {other:?}"),
+    };
+    let settled_create = match adapter
+        .settle_journal(&mut tx, &SpaceId::new(SPACE), &create_receipt)
+        .await
+    {
+        SpokeResult::Ok(value) => value,
+        other => panic!("expected settled create, got {other:?}"),
+    };
+    let direct_id = settled_create["result"]["record_id"]
+        .as_str()
+        .expect("record id")
+        .to_string();
+    let updated = adapter
+        .update_record(
+            &mut tx,
+            &caller,
+            json!({
+                "space_id": SPACE,
+                "record_id": direct_id,
+                "expected_revision": 1,
+                "content": { "text": "direct record updated" },
+                "idempotency_key": "update-ext-1"
+            }),
+        )
+        .await;
+    let update_receipt = match updated {
+        SpokeResult::Ok(MemoryStage::JournalPending { receipt_id, .. }) => receipt_id,
+        other => panic!("expected staged update, got {other:?}"),
+    };
+    let _ = adapter
+        .settle_journal(&mut tx, &SpaceId::new(SPACE), &update_receipt)
+        .await;
+    let got_direct = ready(
+        adapter
+            .get_record(
+                &mut tx,
+                &caller,
+                json!({ "space_id": SPACE, "record_id": direct_id }),
+            )
+            .await,
+    );
+    assert_eq!(
+        got_direct["record"]["content"]["text"],
+        "direct record updated"
+    );
+    assert_eq!(got_direct["record"]["extensions"], create_ext);
+
+    tx.rollback().await.expect("rollback");
+    drop(lease);
+}
+
+#[tokio::test]
+async fn capture_batch_preserves_extensions_and_strips_batch_envelope() {
+    let harness = Harness::open().await;
+    harness
+        .seed_grant(
+            PRINCIPAL,
+            &[
+                "capture",
+                "review",
+                "records_write",
+                "records_read",
+                "recall",
+            ],
+        )
+        .await;
+    let adapter = MemoryAdapter::new(true);
+    let caller = principal(PRINCIPAL);
+
+    let mut lease = harness.lease().await;
+    let mut tx = lease.begin_with("BEGIN IMMEDIATE").await.expect("begin");
+
+    // 1. Only `mindcore.batch` inside `mindcore`: omit empty `mindcore` object while keeping `app`.
+    let cap_only_batch = ready(
+        adapter
+            .capture(
+                &mut tx,
+                &caller,
+                json!({
+                    "space_id": SPACE,
+                    "subject_id": SUBJECT,
+                    "capture_scope": { "visibility": "shared" },
+                    "content": { "text": "" },
+                    "extensions": {
+                        "app": { "source": "batch" },
+                        "mindcore": {
+                            "batch": {
+                                "items": [
+                                    {
+                                        "item_id": "item-1",
+                                        "source_id": "src-batch-1",
+                                        "quote_span": { "start": 0, "end": 5 },
+                                        "content": { "text": "batch extension payload" }
+                                    }
+                                ]
+                            }
+                        }
+                    },
+                    "idempotency_key": "cap-batch-ext-1"
+                }),
+            )
+            .await,
+    );
+    let cand_id = cap_only_batch["result"]["candidate_ids"][0]
+        .as_str()
+        .expect("batch candidate id")
+        .to_string();
+
+    let got_cand = ready(
+        adapter
+            .get_candidate(
+                &mut tx,
+                &caller,
+                json!({ "space_id": SPACE, "candidate_id": cand_id }),
+            )
+            .await,
+    );
+    let expected_stripped = json!({ "app": { "source": "batch" } });
+    assert_eq!(got_cand["candidate"]["extensions"], expected_stripped);
+
+    // 2. Non-`batch` `mindcore` key alongside `mindcore.batch`: preserve non-`batch` key only.
+    let cap_with_tenant = ready(
+        adapter
+            .capture(
+                &mut tx,
+                &caller,
+                json!({
+                    "space_id": SPACE,
+                    "subject_id": SUBJECT,
+                    "capture_scope": { "visibility": "shared" },
+                    "content": { "text": "" },
+                    "extensions": {
+                        "app": { "source": "batch-2" },
+                        "mindcore": {
+                            "tenant": "t-batch",
+                            "batch": {
+                                "items": [
+                                    {
+                                        "item_id": "item-2",
+                                        "source_id": "src-batch-2",
+                                        "quote_span": { "start": 0, "end": 5 },
+                                        "content": { "text": "batch tenant payload" }
+                                    }
+                                ]
+                            }
+                        }
+                    },
+                    "idempotency_key": "cap-batch-ext-2"
+                }),
+            )
+            .await,
+    );
+    let cand_id_2 = cap_with_tenant["result"]["candidate_ids"][0]
+        .as_str()
+        .expect("second batch candidate id")
+        .to_string();
+
+    let got_cand_2 = ready(
+        adapter
+            .get_candidate(
+                &mut tx,
+                &caller,
+                json!({ "space_id": SPACE, "candidate_id": cand_id_2 }),
+            )
+            .await,
+    );
+    let expected_with_tenant = json!({
+        "app": { "source": "batch-2" },
+        "mindcore": { "tenant": "t-batch" }
+    });
+    assert_eq!(got_cand_2["candidate"]["extensions"], expected_with_tenant);
+
+    // 3. Promoting the first batch candidate propagates the stripped extensions to get_record and
+    // recall.
+    let rev = adapter
+        .review_candidate(
+            &mut tx,
+            &caller,
+            json!({
+                "space_id": SPACE,
+                "candidate_id": cand_id,
+                "expected_revision": 1,
+                "decision": { "action": "promote", "kind": "fact" },
+                "idempotency_key": "rev-batch-ext-1"
+            }),
+        )
+        .await;
+    let receipt_id = match rev {
+        SpokeResult::Ok(MemoryStage::JournalPending { receipt_id, .. }) => receipt_id,
+        other => panic!("expected staged promote review, got {other:?}"),
+    };
+    let settled = match adapter
+        .settle_journal(&mut tx, &SpaceId::new(SPACE), &receipt_id)
+        .await
+    {
+        SpokeResult::Ok(value) => value,
+        other => panic!("expected settled promote review, got {other:?}"),
+    };
+    let record_id = settled["result"]["record_ids"][0]
+        .as_str()
+        .expect("promoted record id")
+        .to_string();
+
+    let got_record = ready(
+        adapter
+            .get_record(
+                &mut tx,
+                &caller,
+                json!({ "space_id": SPACE, "record_id": record_id }),
+            )
+            .await,
+    );
+    assert_eq!(got_record["record"]["extensions"], expected_stripped);
+
+    let recalled = ready(
+        adapter
+            .recall(
+                &mut tx,
+                &caller,
+                json!({
+                    "space_id": SPACE,
+                    "subject_id": SUBJECT,
+                    "selection": { "mode": "subject_all" },
+                    "budget": { "max_items": 10 }
+                }),
+            )
+            .await,
+    );
+    let recalled_records = recalled["records"].as_array().expect("recalled records");
+    let promoted = recalled_records
+        .iter()
+        .find(|rec| rec["record_id"] == record_id)
+        .expect("promoted record in recall");
+    assert_eq!(promoted["extensions"], expected_stripped);
+
+    tx.rollback().await.expect("rollback");
+    drop(lease);
+}

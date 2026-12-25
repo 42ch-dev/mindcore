@@ -349,6 +349,7 @@ pub(crate) async fn recall_context(
         page_size: std::num::NonZeroUsize::new(page.get() as usize)
             .expect("a bounded page is positive"),
         cursor: knowledge.cursor,
+        knowledge_reserve: None,
     };
     let pack = resolve(
         mind.recall_context_with_plan(&recall, max_tokens, &plan)

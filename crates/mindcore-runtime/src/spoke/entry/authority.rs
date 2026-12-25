@@ -515,14 +515,14 @@ impl TenantRepos {
         };
         let mut cache = self.read_only.lock().expect("the read-only cache");
         let current_gen = cache.generations.get(tenant).copied().unwrap_or(0);
-        if current_gen == start_gen && db.access_mode() == AccessMode::ReadOnly {
+        if current_gen == start_gen && db.access_mode() != AccessMode::ReadWrite {
             cache.views.insert(tenant.to_owned(), Arc::clone(&view));
         }
         SpokeResult::Ok(Some(view))
     }
 
-    /// Promotes `tenant` from [`AccessMode::ReadOnly`] to [`AccessMode::ReadWrite`] for both
-    /// SQLite and its bare-Git document repository.
+    /// Promotes `tenant` from [`AccessMode::ReadOnly`] or [`AccessMode::SharedSqlite`] to
+    /// [`AccessMode::ReadWrite`] for both SQLite and its bare-Git document repository.
     ///
     /// If SQLite promotion succeeds, any cached [`ReadOnlyStore`] view for `tenant` is dropped and
     /// the writable [`GitDocumentStore`] is opened so subsequent writes succeed immediately.
@@ -551,8 +551,8 @@ impl TenantRepos {
     /// A cancelled owner is ended by its job, not by the caller's `Drop`.
     ///
     /// Refuses with [`crate::spoke::reject::READ_ONLY_SECONDARY`] (`retry_class: "retryable"`)
-    /// without touching the repository directory when the tenant authority is
-    /// [`AccessMode::ReadOnly`].
+    /// without touching the repository directory when the tenant authority is not
+    /// [`AccessMode::ReadWrite`].
     pub async fn for_tenant(&self, tenant: &str) -> SpokeResult<Arc<GitDocumentStore>> {
         loop {
             if let Some(store) = self.opened.lock().expect("the document cache").get(tenant) {
@@ -621,7 +621,7 @@ impl TenantRepos {
                 return SpokeResult::Reject(reject);
             }
         };
-        if db.access_mode() == AccessMode::ReadOnly {
+        if db.access_mode() != AccessMode::ReadWrite {
             let reject = crate::spoke::reject::read_only_secondary_reject();
             in_flight.settle(Terminal::Refusal(reject.clone()));
             return SpokeResult::Reject(reject);
@@ -738,7 +738,7 @@ impl TenantRepos {
 
     /// Every configured tenant's store, in tenant order: the startup warm before a socket is bound.
     ///
-    /// Tenants whose authority opened in [`AccessMode::ReadOnly`] warm their [`ReadOnlyStore`]
+    /// Tenants whose authority is not [`AccessMode::ReadWrite`] warm their [`ReadOnlyStore`]
     /// view instead of opening a writable [`GitDocumentStore`].
     pub async fn open_all(&self) -> SpokeResult<Vec<String>> {
         let tenants = match self.authorities.open_all().await {
@@ -750,7 +750,7 @@ impl TenantRepos {
                 SpokeResult::Ok(mode) => mode,
                 SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
             };
-            if mode == AccessMode::ReadOnly {
+            if mode != AccessMode::ReadWrite {
                 if let SpokeResult::Reject(reject) = self.for_tenant_read_only(tenant).await {
                     return SpokeResult::Reject(reject);
                 }

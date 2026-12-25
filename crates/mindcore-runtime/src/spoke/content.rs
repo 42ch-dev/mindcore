@@ -182,6 +182,33 @@ pub(crate) fn placement_wire(scope: &Scope) -> Value {
     project::placement_body(&scope.ir())
 }
 
+fn extensions_wire(object: &Map<String, Value>) -> Value {
+    match object.get("extensions") {
+        Some(Value::Object(map)) => Value::Object(map.clone()),
+        _ => Value::Object(Map::new()),
+    }
+}
+
+/// Request-level extensions forwarded to every staged batch candidate, without duplicating the
+/// `mindcore.batch` envelope across each candidate. If removing `batch` empties the `mindcore`
+/// namespace, that empty namespace object is omitted.
+fn batch_extensions_wire(object: &Map<String, Value>) -> Value {
+    let mut extensions = match object.get("extensions") {
+        Some(Value::Object(map)) => map.clone(),
+        _ => return Value::Object(Map::new()),
+    };
+    let remove_namespace = match extensions.get_mut(ANCHOR_NAMESPACE) {
+        Some(Value::Object(namespace)) => {
+            namespace.remove("batch").is_some() && namespace.is_empty()
+        }
+        _ => false,
+    };
+    if remove_namespace {
+        extensions.remove(ANCHOR_NAMESPACE);
+    }
+    Value::Object(extensions)
+}
+
 fn record_from_wire(wire_value: Value) -> AResult<MemoryRecordIr> {
     let (_, record) = memory_record_from_wire(wire_value)?;
     Ok(record)
@@ -398,7 +425,7 @@ impl MemoryAdapter {
                 "proposed": { "kind": kind, "content": content },
                 "created_at": policy::timestamp(op.now),
                 "revision": 1,
-                "extensions": {},
+                "extensions": extensions_wire(object),
             });
             if let Some(occurred_at) = object.get("occurred_at").and_then(Value::as_str) {
                 candidate_wire
@@ -756,7 +783,7 @@ impl MemoryAdapter {
             "created_at": policy::timestamp(op.now),
             "updated_at": policy::timestamp(op.now),
             "revision": 1,
-            "extensions": {},
+            "extensions": extensions_wire(object),
         });
         if let Some(occurred_at) = object.get("occurred_at").and_then(Value::as_str) {
             record_wire
@@ -1977,7 +2004,7 @@ impl MemoryAdapter {
                 "created_at": policy::timestamp(op.now),
                 "updated_at": policy::timestamp(op.now),
                 "revision": 1,
-                "extensions": {},
+                "extensions": candidate.extensions,
             });
             if let Some(occurred_at) = &candidate.occurred_at {
                 record_wire
@@ -2199,6 +2226,7 @@ pub(crate) enum BatchItemDisposition {
         disposition: String,
         rationale: Vec<String>,
         occurred_at: Option<String>,
+        extensions: Value,
     },
     Refused {
         code: String,
@@ -2223,6 +2251,7 @@ fn candidate_wire(
     capture_scope: Value,
     created_at: &str,
     occurred_at: Option<&str>,
+    extensions: &Value,
 ) -> Value {
     let mut candidate = json!({
         "schema_version": project::SCHEMA_VERSION,
@@ -2242,7 +2271,7 @@ fn candidate_wire(
         },
         "created_at": created_at,
         "revision": 1,
-        "extensions": {},
+        "extensions": extensions,
     });
     if let Some(occurred_at) = occurred_at {
         candidate
@@ -2372,6 +2401,7 @@ pub(crate) fn batch_item_disposition(
     // Validate the candidate shape once, with the item's own content and classification, so a
     // conversion failure is this item's refusal rather than the batch's abort and a replay can
     // reproduce it from the same pure inputs.
+    let extensions = batch_extensions_wire(request);
     let probe_wire = candidate_wire(
         &content,
         kind_hint.as_deref(),
@@ -2383,6 +2413,7 @@ pub(crate) fn batch_item_disposition(
         json!({ "visibility": "shared" }),
         &policy::timestamp(now),
         occurred_at.as_deref(),
+        &extensions,
     );
     if let Err(reject) = candidate_from_wire(probe_wire) {
         let reason = reject
@@ -2403,6 +2434,7 @@ pub(crate) fn batch_item_disposition(
         disposition: classification.disposition.to_owned(),
         rationale,
         occurred_at,
+        extensions,
     }
 }
 
@@ -2525,6 +2557,7 @@ impl MemoryAdapter {
                     disposition,
                     rationale,
                     occurred_at,
+                    extensions,
                 } => {
                     let candidate_wire = candidate_wire(
                         &content,
@@ -2537,6 +2570,7 @@ impl MemoryAdapter {
                         placement_wire(placement),
                         &policy::timestamp(op.now),
                         occurred_at.as_deref(),
+                        &extensions,
                     );
                     let candidate = match candidate_from_wire(candidate_wire) {
                         Ok(candidate) => candidate,

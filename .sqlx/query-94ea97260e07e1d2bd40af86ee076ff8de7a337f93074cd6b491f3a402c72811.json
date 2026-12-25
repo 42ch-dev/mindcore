@@ -1,16 +1,16 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT candidate_id, space_id, subject_id, capture_visibility, capture_context_id, kind, content_json, provenance_json, classification_json, status, consumed_by_json, content_digest, occurred_at, expires_at, revision, created_at FROM memory_candidates WHERE space_id = ? AND subject_id = ? AND (? OR (? AND capture_visibility = 'shared') OR capture_context_id IN (SELECT value FROM json_each(?))) AND (? IS NULL OR status = ?) ORDER BY created_at, candidate_id",
+  "query": "SELECT record_id, space_id, subject_id, kind, content_json, scope_visibility, scope_context_id, provenance_json, import_ref_json, occurred_at, tombstone_json, revision, created_at, updated_at, extensions_json FROM memory_records WHERE space_id = ? AND subject_id = ? AND (? OR tombstone_json IS NULL) AND (json_array_length(?) = 0 OR kind IN (SELECT value FROM json_each(?))) AND (? OR (? AND scope_visibility = 'shared') OR scope_context_id IN (SELECT value FROM json_each(?))) AND (? OR EXISTS (SELECT 1 FROM json_each(json_extract(provenance_json, '$.source_context_ids')) AS source JOIN json_each(?) AS f ON f.value = source.value)) ORDER BY created_at DESC, record_id",
   "describe": {
     "columns": [
       {
-        "name": "candidate_id",
+        "name": "record_id",
         "ordinal": 0,
         "type_info": "Text",
         "origin": {
           "Table": {
-            "table": "memory_candidates",
-            "name": "candidate_id"
+            "table": "memory_records",
+            "name": "record_id"
           }
         }
       },
@@ -20,7 +20,7 @@
         "type_info": "Text",
         "origin": {
           "Table": {
-            "table": "memory_candidates",
+            "table": "memory_records",
             "name": "space_id"
           }
         }
@@ -31,52 +31,52 @@
         "type_info": "Text",
         "origin": {
           "Table": {
-            "table": "memory_candidates",
+            "table": "memory_records",
             "name": "subject_id"
           }
         }
       },
       {
-        "name": "capture_visibility",
+        "name": "kind",
         "ordinal": 3,
         "type_info": "Text",
         "origin": {
           "Table": {
-            "table": "memory_candidates",
-            "name": "capture_visibility"
-          }
-        }
-      },
-      {
-        "name": "capture_context_id",
-        "ordinal": 4,
-        "type_info": "Text",
-        "origin": {
-          "Table": {
-            "table": "memory_candidates",
-            "name": "capture_context_id"
-          }
-        }
-      },
-      {
-        "name": "kind",
-        "ordinal": 5,
-        "type_info": "Text",
-        "origin": {
-          "Table": {
-            "table": "memory_candidates",
+            "table": "memory_records",
             "name": "kind"
           }
         }
       },
       {
         "name": "content_json",
+        "ordinal": 4,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "memory_records",
+            "name": "content_json"
+          }
+        }
+      },
+      {
+        "name": "scope_visibility",
+        "ordinal": 5,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "memory_records",
+            "name": "scope_visibility"
+          }
+        }
+      },
+      {
+        "name": "scope_context_id",
         "ordinal": 6,
         "type_info": "Text",
         "origin": {
           "Table": {
-            "table": "memory_candidates",
-            "name": "content_json"
+            "table": "memory_records",
+            "name": "scope_context_id"
           }
         }
       },
@@ -86,121 +86,109 @@
         "type_info": "Text",
         "origin": {
           "Table": {
-            "table": "memory_candidates",
+            "table": "memory_records",
             "name": "provenance_json"
           }
         }
       },
       {
-        "name": "classification_json",
+        "name": "import_ref_json",
         "ordinal": 8,
         "type_info": "Text",
         "origin": {
           "Table": {
-            "table": "memory_candidates",
-            "name": "classification_json"
-          }
-        }
-      },
-      {
-        "name": "status",
-        "ordinal": 9,
-        "type_info": "Text",
-        "origin": {
-          "Table": {
-            "table": "memory_candidates",
-            "name": "status"
-          }
-        }
-      },
-      {
-        "name": "consumed_by_json",
-        "ordinal": 10,
-        "type_info": "Text",
-        "origin": {
-          "Table": {
-            "table": "memory_candidates",
-            "name": "consumed_by_json"
-          }
-        }
-      },
-      {
-        "name": "content_digest",
-        "ordinal": 11,
-        "type_info": "Text",
-        "origin": {
-          "Table": {
-            "table": "memory_candidates",
-            "name": "content_digest"
+            "table": "memory_records",
+            "name": "import_ref_json"
           }
         }
       },
       {
         "name": "occurred_at",
-        "ordinal": 12,
+        "ordinal": 9,
         "type_info": "Text",
         "origin": {
           "Table": {
-            "table": "memory_candidates",
+            "table": "memory_records",
             "name": "occurred_at"
           }
         }
       },
       {
-        "name": "expires_at",
-        "ordinal": 13,
+        "name": "tombstone_json",
+        "ordinal": 10,
         "type_info": "Text",
         "origin": {
           "Table": {
-            "table": "memory_candidates",
-            "name": "expires_at"
+            "table": "memory_records",
+            "name": "tombstone_json"
           }
         }
       },
       {
         "name": "revision",
-        "ordinal": 14,
+        "ordinal": 11,
         "type_info": "Integer",
         "origin": {
           "Table": {
-            "table": "memory_candidates",
+            "table": "memory_records",
             "name": "revision"
           }
         }
       },
       {
         "name": "created_at",
-        "ordinal": 15,
+        "ordinal": 12,
         "type_info": "Text",
         "origin": {
           "Table": {
-            "table": "memory_candidates",
+            "table": "memory_records",
             "name": "created_at"
+          }
+        }
+      },
+      {
+        "name": "updated_at",
+        "ordinal": 13,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "memory_records",
+            "name": "updated_at"
+          }
+        }
+      },
+      {
+        "name": "extensions_json",
+        "ordinal": 14,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "memory_records",
+            "name": "extensions_json"
           }
         }
       }
     ],
     "parameters": {
-      "Right": 7
+      "Right": 10
     },
     "nullable": [
       false,
       false,
       false,
       false,
-      true,
-      false,
-      true,
-      false,
       false,
       false,
       true,
+      false,
       true,
       true,
       true,
+      false,
+      false,
       false,
       false
     ]
   },
-  "hash": "37160b731ebac6284ae156659d79b5c83e0d8930ad45a360b2c1ea6eec75b35c"
+  "hash": "94ea97260e07e1d2bd40af86ee076ff8de7a337f93074cd6b491f3a402c72811"
 }

@@ -24,9 +24,10 @@ use mindcore_runtime::{
     TenantAuthorities, READ_ONLY_SECONDARY,
 };
 use mindcore_runtime::{
-    MemoryCandidatesDismissRequest, MemoryGrantsGrantRequest, MemoryRecordsCreateRequest,
-    MemoryRecordsGetRequest, MemoryRecordsListRequest, MemorySpacesFreezeRequest,
-    MemorySpacesUnfreezeRequest, MemorySubjectsEnsureRequest,
+    MemoryCandidatesDismissRequest, MemoryGrantsGrantRequest, MemoryGrantsRevokeRequest,
+    MemoryRecordsCreateRequest, MemoryRecordsGetRequest, MemoryRecordsListRequest,
+    MemorySpacesFreezeRequest, MemorySpacesUnfreezeRequest, MemorySubjectsEnsureRequest,
+    MemorySubjectsFenceRequest,
 };
 use mindcore_spi::frame::{FrameAdmission, RuleReader, RuleSet};
 use mindcore_spi::knowledge::MemoryDocumentStore;
@@ -229,7 +230,7 @@ async fn read_only_refuses_missing_empty_and_unmigrated_without_creating_files()
     rw_db.connection.close().await.expect("close rw db");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cross_process_auto_secondary_reads_zero_git_writes_refuses_and_promotes() {
     if std::env::var("MINDCORE_MP_ROLE").ok().as_deref() == Some("secondary") {
         run_secondary_child().await;
@@ -318,7 +319,7 @@ async fn cross_process_auto_secondary_reads_zero_git_writes_refuses_and_promotes
         "writer populated knowledge.git"
     );
 
-    // Spawn Process B (Secondary) while Process A holds the writer lock!
+    // Spawn Process B (Secondary) while Process A holds the writer lock and writes continuously!
     let exe = std::env::current_exe().expect("current_exe");
     let mut child = Command::new(exe)
         .args([
@@ -343,16 +344,70 @@ async fn cross_process_auto_secondary_reads_zero_git_writes_refuses_and_promotes
     let mut child_stdout = BufReader::new(child.stdout.take().expect("child stdout"));
     let mut child_stdin = child.stdin.take().expect("child stdin");
 
-    // Wait until secondary finishes its read-only phase + READ_ONLY_SECONDARY refusal checks.
-    let mut line = String::new();
-    loop {
-        line.clear();
-        let n = child_stdout.read_line(&mut line).expect("read child line");
-        assert!(n > 0, "child exited before READY_TO_PROMOTE");
-        if line.trim() == "READY_TO_PROMOTE" {
-            break;
+    // Process A continuously writes SQLite captures while Process B runs 50 concurrent captures
+    // under AccessMode::SharedSqlite and verifies READ_ONLY_SECONDARY refusals.
+    let writer_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer_started = Arc::new(tokio::sync::Notify::new());
+    let writer_done_flag = Arc::clone(&writer_done);
+    let writer_started_tx = Arc::clone(&writer_started);
+    let writer_mind_clone = expect_ok(
+        Mind::open_authenticated(&store, principal(), created.id.as_str(), &repos).await,
+        "open writer mind for continuous captures",
+    );
+    let writer_task = tokio::spawn(async move {
+        let mut i = 0_usize;
+        while !writer_done_flag.load(std::sync::atomic::Ordering::SeqCst) {
+            let text = format!("writer-continuous-{i}");
+            let key = format!("writer-cont-{i}");
+            let ext = json!({
+                "mindcore": {
+                    "source_id": format!("docs/{key}"),
+                    "quote_span": { "start": 0, "end": text.len() },
+                }
+            });
+            expect_ok(
+                writer_mind_clone
+                    .capture(&Capture {
+                        subject: SUBJECT,
+                        context: None,
+                        content: &json!({ "text": text }),
+                        occurred_at: None,
+                        kind_hint: None,
+                        idempotency_key: &key,
+                        extensions: Some(&ext),
+                    })
+                    .await,
+                "writer continuous capture",
+            );
+            if i == 0 {
+                writer_started_tx.notify_one();
+            }
+            i += 1;
+            tokio::time::sleep(Duration::from_millis(2)).await;
         }
-    }
+        i
+    });
+    writer_started.notified().await;
+
+    // Wait until secondary finishes its SharedSqlite concurrent capture + refusal checks.
+    let mut line = String::new();
+    let read_result = tokio::task::spawn_blocking(move || {
+        loop {
+            line.clear();
+            let n = child_stdout.read_line(&mut line).expect("read child line");
+            assert!(n > 0, "child exited before READY_TO_PROMOTE");
+            if line.trim() == "READY_TO_PROMOTE" {
+                break;
+            }
+        }
+        child_stdout
+    })
+    .await
+    .expect("read child stdout task");
+    let _child_stdout = read_result;
+    writer_done.store(true, std::sync::atomic::Ordering::SeqCst);
+    let writer_captures = writer_task.await.expect("writer continuous task");
+    assert!(writer_captures > 0, "writer performed continuous captures");
 
     // Confirm ZERO Git writes while secondary opened and read via ReadOnlyStore::open_read_only!
     let after_ro_snapshot = snapshot_tree(&repo_dir);
@@ -426,7 +481,7 @@ async fn cross_process_sigkill_writer_allows_secondary_promotion() {
         "secondary auto open",
     ));
     let db = expect_ok(authorities.for_tenant(TENANT).await, "secondary tenant");
-    assert_eq!(db.access_mode(), AccessMode::ReadOnly);
+    assert_eq!(db.access_mode(), AccessMode::SharedSqlite);
     let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
 
     // Promotion refused while writer is alive.
@@ -500,11 +555,11 @@ async fn run_secondary_child() {
         "secondary auto open",
     ));
     let db = expect_ok(authorities.for_tenant(TENANT).await, "secondary tenant");
-    assert_eq!(db.access_mode(), AccessMode::ReadOnly);
+    assert_eq!(db.access_mode(), AccessMode::SharedSqlite);
 
     let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
     let store = MindStore::from_tenant(&db, HostServices::single_threaded());
-    assert_eq!(store.access_mode(), AccessMode::ReadOnly);
+    assert_eq!(store.access_mode(), AccessMode::SharedSqlite);
 
     let caller = CallerId::new(OWNER);
     let mind_id = MindId::new(&mind_id_str);
@@ -516,10 +571,10 @@ async fn run_secondary_child() {
 
     let mind = expect_ok(
         Mind::open_authenticated(&store, principal(), &mind_id_str, &repos).await,
-        "open authenticated mind read-only",
+        "open authenticated mind shared-sqlite",
     )
     .with_journal_publisher(|_| Ok(()));
-    assert_eq!(mind.access_mode(), AccessMode::ReadOnly);
+    assert_eq!(mind.access_mode(), AccessMode::SharedSqlite);
 
     let get_rec_req: MemoryRecordsGetRequest = serde_json::from_value(json!({
         "space_id": mind_id_str,
@@ -604,34 +659,112 @@ async fn run_secondary_child() {
         .await,
         "mind.write_document",
     );
-    expect_ro_secondary(
-        mind.capture(&Capture {
+    // 2. Pure SQLite atomic writes SUCCEED under SharedSqlite:
+    //    50 concurrent captures + idempotent replay consistency check!
+    let mut first_candidate_ids = Vec::with_capacity(50);
+    for i in 0..50_usize {
+        let key = format!("cap-shared-{i}");
+        let text = format!("shared capture {i}");
+        let ext = json!({
+            "mindcore": {
+                "source_id": format!("docs/{key}"),
+                "quote_span": { "start": 0, "end": text.len() },
+            }
+        });
+        let outcome = expect_ok(
+            mind.capture_with_receipt(&Capture {
+                subject: SUBJECT,
+                context: None,
+                content: &json!({ "text": text }),
+                occurred_at: None,
+                kind_hint: None,
+                idempotency_key: &key,
+                extensions: Some(&ext),
+            })
+            .await,
+            "shared sqlite capture",
+        );
+        assert!(!outcome.replayed, "fresh capture {i} must not replay");
+        let resp_json = serde_json::to_value(&outcome.response).expect("serialize capture");
+        first_candidate_ids.push((
+            key,
+            text,
+            ext,
+            resp_json["result"]["candidate_ids"][0].clone(),
+        ));
+    }
+    // Replay one capture with the exact same idempotency key and assert identical candidate_id.
+    let (replay_key, replay_text, replay_ext, expected_cand_id) = &first_candidate_ids[0];
+    let replayed = expect_ok(
+        mind.capture_with_receipt(&Capture {
             subject: SUBJECT,
             context: None,
-            content: &json!({ "text": "blocked capture" }),
+            content: &json!({ "text": replay_text }),
             occurred_at: None,
             kind_hint: None,
-            idempotency_key: "cap-ro-1",
-            extensions: None,
+            idempotency_key: replay_key,
+            extensions: Some(replay_ext),
         })
         .await,
-        "mind.capture",
+        "shared sqlite capture replay",
     );
-    expect_ro_secondary(
-        mind.create_record(&record_create(&mind_id_str, "rec-ro-1", "blocked"))
-            .await,
-        "mind.create_record",
+    assert!(replayed.replayed, "duplicate idempotency key must replay");
+    let replayed_json = serde_json::to_value(&replayed.response).expect("serialize replay");
+    assert_eq!(
+        replayed_json["result"]["candidate_ids"][0], *expected_cand_id,
+        "idempotent replay must return identical candidate"
     );
+
+    // ensure_subject, fence_subject, issue_grant, and revoke_grant succeed as pure SQLite atomic writes.
+    let shared_ensure: MemorySubjectsEnsureRequest = serde_json::from_value(json!({
+        "space_id": mind_id_str,
+        "subject_id": "subj-shared",
+    }))
+    .expect("shared ensure req");
+    expect_ok(
+        mind.ensure_subject(&shared_ensure).await,
+        "shared ensure_subject",
+    );
+    let fence_req: MemorySubjectsFenceRequest = serde_json::from_value(json!({
+        "space_id": mind_id_str,
+        "subject_id": "subj-shared",
+        "expected_revision": 1,
+        "action": "fence",
+        "target": { "type": "subject" },
+        "idempotency_key": "fence-shared-1",
+    }))
+    .expect("fence req");
+    expect_ok(mind.fence_subject(&fence_req).await, "shared fence_subject");
     let grant_req: MemoryGrantsGrantRequest = serde_json::from_value(json!({
         "space_id": mind_id_str,
         "principal_id": "caller_bob",
         "capabilities": ["knowledge_read"],
         "context_ids": [],
         "shared_access": false,
-        "idempotency_key": "grant-ro-1",
+        "idempotency_key": "grant-shared-1",
     }))
     .expect("grant req");
-    expect_ro_secondary(mind.issue_grant(&grant_req).await, "mind.issue_grant");
+    let granted = expect_ok(mind.issue_grant(&grant_req).await, "shared issue_grant");
+    let granted_json = serde_json::to_value(&granted).expect("serialize grant");
+    let grant_id = granted_json["result"]["grant_id"]
+        .as_str()
+        .expect("grant_id");
+    let revoke_req: MemoryGrantsRevokeRequest = serde_json::from_value(json!({
+        "space_id": mind_id_str,
+        "grant_id": grant_id,
+        "expected_revision": 1,
+        "idempotency_key": "revoke-shared-1",
+    }))
+    .expect("revoke req");
+    expect_ok(mind.revoke_grant(&revoke_req).await, "shared revoke_grant");
+
+    // 3. Bare-Git, projection-file, and multi-step ingest operations still fail fast
+    //    with READ_ONLY_SECONDARY (`retry_class: "retryable"`).
+    expect_ro_secondary(
+        mind.create_record(&record_create(&mind_id_str, "rec-ro-1", "blocked"))
+            .await,
+        "mind.create_record",
+    );
     let adopt_req = serde_json::from_value(json!({
         "source_scope_id": "src",
         "source_entry_id": "ke.alpha",
@@ -777,7 +910,28 @@ async fn run_secondary_child() {
         }
         SpokeResult::Ok(_) => panic!("promotion must fail while writer A holds lock"),
     }
-    assert_eq!(db.access_mode(), AccessMode::ReadOnly);
+    assert_eq!(db.access_mode(), AccessMode::SharedSqlite);
+    // Still usable in SharedSqlite mode after failed promotion.
+    let after_text = "after failed promote";
+    let after_ext = json!({
+        "mindcore": {
+            "source_id": "docs/cap-after-refused-promote",
+            "quote_span": { "start": 0, "end": after_text.len() },
+        }
+    });
+    expect_ok(
+        mind.capture_with_receipt(&Capture {
+            subject: SUBJECT,
+            context: None,
+            content: &json!({ "text": after_text }),
+            occurred_at: None,
+            kind_hint: None,
+            idempotency_key: "cap-after-refused-promote",
+            extensions: Some(&after_ext),
+        })
+        .await,
+        "capture after refused promotion",
+    );
 
     // Handshake with parent so parent checks zero Git writes and releases writer lock.
     println!("READY_TO_PROMOTE");
@@ -1016,7 +1170,7 @@ async fn open_secondary_observes_later_repo_and_post_promotion_frame() {
             "secondary auto open",
         ));
         let db = expect_ok(authorities.for_tenant(TENANT).await, "secondary tenant");
-        assert_eq!(db.access_mode(), AccessMode::ReadOnly);
+        assert_eq!(db.access_mode(), AccessMode::SharedSqlite);
         let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
         let store = MindStore::from_tenant(&db, HostServices::single_threaded());
 
@@ -1230,7 +1384,7 @@ async fn partial_failure_promotion_retries_git_open() {
         "secondary auto open",
     ));
     let db = expect_ok(auth.for_tenant(TENANT).await, "secondary tenant");
-    assert_eq!(db.access_mode(), AccessMode::ReadOnly);
+    assert_eq!(db.access_mode(), AccessMode::SharedSqlite);
     let repos = Arc::new(TenantRepos::new(Arc::clone(&auth)));
 
     // Release writer lock cleanly.
@@ -1417,6 +1571,22 @@ async fn read_only_secondary_write_receipt_semantics() {
     assert_eq!(
         ro_view.lineage("op-ro-lineage").expect("read lineage"),
         Some(lineage_record)
+    );
+
+    // 0. Pure SQLite writes are also rejected on strict OpenMode::ReadOnly.
+    expect_ro_secondary(
+        ro_mind
+            .capture(&Capture {
+                subject: SUBJECT,
+                context: None,
+                content: &json!({ "text": "blocked on strict read_only" }),
+                occurred_at: None,
+                kind_hint: None,
+                idempotency_key: "cap-strict-ro",
+                extensions: None,
+            })
+            .await,
+        "strict read_only capture",
     );
 
     // 1. Unseen request id -> Unknown, zero writes.

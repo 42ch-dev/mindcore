@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE memory_candidates SET subject_id = ?, capture_visibility = ?, capture_context_id = ?, kind = ?, content_json = ?, provenance_json = ?, classification_json = ?, status = ?, consumed_by_json = ?, content_digest = ?, occurred_at = ?, expires_at = ?, revision = ?, extensions_json = ? WHERE space_id = ? AND candidate_id = ? AND revision = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 17
+    },
+    "nullable": []
+  },
+  "hash": "6ec588d2eeec4b6339d81a4b65316ebd5a2f7023e13e305f032ec61f93a131cd"
+}
