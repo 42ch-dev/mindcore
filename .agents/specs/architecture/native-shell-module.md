@@ -64,12 +64,26 @@ over one shared `HostServices`. When the effective mode is `"read_only"`, it ope
 knowledge through `repos.for_tenant_read_only` (`ReadOnlyStore::open_read_only`, zero Git writes)
 and skips `activation::activate`. It never creates the journal root.
 
-`accessMode()` returns the client's effective mode (`"read_write"` or `"read_only"`).
-`tryPromoteWriter()` attempts to promote a `"read_only"` secondary client to `"read_write"` in
-place: when already writable it resolves `"read_write"` immediately; otherwise it delegates to
-`repos.try_promote_writer(&tenant)` and runs `activation::activate` on success. If another process
-still holds the companion writer lock, it rejects with `STORE_WRITER_LOCKED`
-(`retry_class: "retryable"`) and leaves the client usable in `"read_only"` mode.
+`accessMode()` returns the client's effective mode (`"read_write"`, `"shared_sqlite"` or
+`"read_only"`). `OpenModeKind::Auto` (`"auto"`) attempts `"read_write"` first and falls back to
+`"shared_sqlite"` when another process (or in-process owner) holds exclusive writer ownership.
+`tryPromoteWriter()` attempts to promote a `"read_only"` or `"shared_sqlite"` secondary client to
+`"read_write"` in place: when already writable it resolves `"read_write"` immediately; otherwise it
+delegates to `repos.try_promote_writer(&tenant)` and runs `activation::activate` on success. If
+another process still holds the companion writer lock, it rejects with `STORE_WRITER_LOCKED`
+(`retry_class: "retryable"`) and leaves the client usable in its prior mode.
+
+In `"shared_sqlite"` mode, `MindHandle` gates writes fail-closed:
+
+- Single-transaction pure SQLite atomic writes — `ensureSubject`, `capture`, `issueGrant` and
+  `revokeGrant` — run through `sqlite_writable_live` / `sqlite_writable_writer` and succeed in both
+  `"read_write"` and `"shared_sqlite"`, refusing only `"read_only"` with `READ_ONLY_SECONDARY`.
+- All other mutating methods — including 2-phase `journal_dir` projection (`review`), bare-Git and
+  multi-step operations (`absorb`, `adopt`, `knowledgePut`, `knowledgePutCarrier`, `writeDocument`,
+  `createMind`), and `freeze`/`unfreeze` — stay `"read_write"`-only and refuse with
+  `READ_ONLY_SECONDARY` (`retry_class: "retryable"`) until `tryPromoteWriter()` succeeds.
+- `writeReceipt` serves persisted terminal receipts directly with zero writes; unsettled intent
+  walks remain `"read_write"`-only.
 
 In-process ownership is unified across `MindStore` and `TenantDb` via `OwnerRegistry`: a
 conflicting open against the same canonical authority database refuses with `STORE_ALREADY_OPEN`,
@@ -127,9 +141,12 @@ recallContext(input: RecallContextInput): Promise<ContextPackView>
   `includeTombstoned`, `limit` (`1..=100`) and `cursor`. An absent `subjectId` names the handle's
   own principal, and an absent `scope` lists every record that subject holds.
 - `RecallContextInput` is `{ recall: RecallInput; maxTokens: number; knowledge?: KnowledgeReadPlan
-  | null }`, and `KnowledgeReadPlan` is `{ pageSize?: number | null; cursor?: string | null }` with
-  `pageSize` in `1..=512` (default `512`). `ContextPackView` carries the packed `records`,
-  `knowledge` and `tokensUsed`.
+  | null; knowledgeReserve?: number | null }`, and `KnowledgeReadPlan` is `{ pageSize?: number |
+  null; cursor?: string | null }` with `pageSize` in `1..=512` (default `512`). When both memory
+  and Knowledge are present, `knowledgeReserve` guarantees up to that byte reserve (clamped to
+  `maxTokens`) to Knowledge before bidirectional water-filling; omitting it uses a 50/50 split
+  (`floor(maxTokens / 2)`), and unused Knowledge bytes flow back to ranked Memory records.
+  `ContextPackView` carries the packed `records`, `knowledge` and `tokensUsed`.
 - `KnowledgeEntryView` and `MemoryRecordView` project the typed core fields and keep the open SPOKE
   bags as `unknown`, so no field is dropped. `KnowledgeEntryView` carries `body`, `modules`,
   `extensions`, `sourceAnchor` and `adoptionAnchor`; `MemoryRecordView` carries `scope`, `content`,
@@ -242,7 +259,7 @@ reasons onto the module's public wire names while preserving `retry_class`:
 
 | Storage / open condition | Public `details.reason` | `details.retry_class` |
 | --- | --- | --- |
-| Write attempted on a read-only secondary client or handle | `READ_ONLY_SECONDARY` | `"retryable"` |
+| Write attempted on a read-only secondary client or handle, or an exclusive write attempted in `"shared_sqlite"` mode | `READ_ONLY_SECONDARY` | `"retryable"` |
 | Companion writer lock held by another process (`read_write` open or `tryPromoteWriter()`) | `STORE_WRITER_LOCKED` | `"retryable"` |
 | Missing or empty database on `read_only` / `auto` open | `STORE_NOT_INITIALIZED` | `"terminal"` |
 | Unmigrated database whose applied set lags behind the embedded set on `read_only` / `auto` open | `STORE_MIGRATION_REQUIRED` | `"terminal"` |
@@ -303,12 +320,15 @@ because `nsh-core` moves faster than the workspace, while `version`, `license`, 
 - The module opens no socket, reads no ambient credential, keeps no process-wide registry and
   creates the authority root it is handed and the tenant directory beneath it, never the journal
   root.
-- One writer client per physical authority database across processes (and unified in-process
-  ownership through `OwnerRegistry` over the shared `TenantDb` / `MindStore::from_tenant`
-  connection); `"read_only"` and `"auto"` fallback clients enforce zero-write containment (no
-  directory creation, no SQLite migrations/WAL setup, no Git writes) and surface
-  `READ_ONLY_SECONDARY` on writes until `tryPromoteWriter()` succeeds. Each handle has one fixed
-  principal; closing one handle never closes another's connection.
+- One exclusive writer client per physical authority database across processes (and unified
+  in-process ownership through `OwnerRegistry` over the shared `TenantDb` / `MindStore::from_tenant`
+  connection); `"read_only"` enforces zero-write containment (no directory creation, no SQLite
+  migrations/WAL setup, no Git writes) and surfaces `READ_ONLY_SECONDARY` on writes; `"shared_sqlite"`
+  (the `"auto"` fallback when another owner holds the writer lock) permits only single-transaction
+  pure SQLite atomic writes (`ensureSubject`, `capture`, `issueGrant`, `revokeGrant`) while keeping
+  bare-Git, 2-phase projection, unsettled receipt walks, multi-step `ingest`, `createMind` and
+  `freeze`/`unfreeze` fail-closed on `READ_ONLY_SECONDARY` until `tryPromoteWriter()` succeeds. Each
+  handle has one fixed principal; closing one handle never closes another's connection.
 - No grant is cached: admission is re-read live on every call, so a revocation applies to an
   already-open handle.
 - Cursors are opaque strings only. Page bounds are `1..=512` for Knowledge and `1..=100` for

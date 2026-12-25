@@ -10,23 +10,27 @@ accepts.
 
 Within one process, database ownership is tracked by a single unified `OwnerRegistry` shared by
 both `MindStore` and `TenantDb`. A canonical database file admits at most one `ReadWrite` owner
-(and cannot mix an in-process writer with a separate independent open); `ReadOnly` opens share
-safely with one another, and `MindStore::from_tenant` reuses an already-opened `TenantDb`
-connection handle instead of claiming the file a second time. A conflicting independent open
-answers `StoreError::AlreadyOpen` and touches neither the owner nor the file. Clones of the
-store's connection handle share that one connection and owner, and `close` releases the claim so a
-subsequent open can reopen the file. One connection then serves every operation; the store opens no
-second connection for the accepted file.
+(an independent `ReadWrite` open cannot coexist with it), while `SharedSqlite` and `ReadOnly`
+secondary opens share safely with it and with one another, and `MindStore::from_tenant` reuses an
+already-opened `TenantDb` connection handle instead of claiming the file a second time. A
+conflicting independent `ReadWrite` open answers `StoreError::AlreadyOpen` and touches neither the
+owner nor the file. Clones of the store's connection handle share that one connection and owner, and
+`close` releases the claim so a subsequent open can reopen the file. One connection then serves
+every operation; the store opens no second connection for the accepted file.
 
 ### Multi-process single-writer and unlimited readers
 
-Across processes, Mindcore follows the Route B single-writer, unlimited-readers model — with no
-new SQLite schema migrations required. See the decision record at
+Across processes, Mindcore extends the Route B single-writer, unlimited-readers model with Route
+A-lite (`AccessMode::SharedSqlite`) and append-only migration
+`crates/mindcore-sqlite/migrations/0027_memory_extensions.sql`. See the decision records at
 [`.agents/adr/implemented/architecture/2026-12-25-multiprocess-single-writer-readers.md`](../.agents/adr/implemented/architecture/2026-12-25-multiprocess-single-writer-readers.md)
+and
+[`.agents/adr/implemented/architecture/2026-12-25-concurrent-sqlite-route-a-lite.md`](../.agents/adr/implemented/architecture/2026-12-25-concurrent-sqlite-route-a-lite.md),
 and the macOS lock-space pattern note at
 [`.agents/knowledge/architecture-patterns/a-process-lock-shares-the-databases-lock-space.md`](../.agents/knowledge/architecture-patterns/a-process-lock-shares-the-databases-lock-space.md).
 
-- **Per-database companion writer lock.** Writers acquire a non-blocking exclusive advisory lock on
+- **Per-database companion writer lock.** Exclusive `ReadWrite` owners acquire a non-blocking
+  exclusive advisory lock on
   `<store-dir>/.<db-file-name>.writer.lock` — never `flock` on the `.sqlite3` file itself, because
   macOS shares `flock` with SQLite's lock space and deadlocks reads and opens. Keying the companion
   name by the canonical database leaf lets independent databases coexist in one directory. The lock
@@ -41,15 +45,34 @@ and the macOS lock-space pattern note at
   unchanged and continues to serialize the short classification, WAL setup and migration window
   across cooperating openers; it is not a lifetime lock.
 
-### Read-only mode and writer promotion
+### Read-only mode, `SharedSqlite` (Route A-lite) and writer promotion
 
 - **`OpenMode` and `AccessMode`.** Callers open with `OpenMode::{ReadWrite, ReadOnly, Auto}` and
-  observe the effective `AccessMode::{ReadWrite, ReadOnly}`:
+  observe the effective `AccessMode::{ReadWrite, SharedSqlite, ReadOnly}`:
   - `ReadWrite` (default) requires the companion writer lock and fails with
     `StoreError::WriterLocked` when another process holds it.
   - `ReadOnly` never takes the writer lock and never mutates the store or directory.
-  - `Auto` tries `ReadWrite` first and falls back to `ReadOnly` when another process holds the
-    companion writer lock.
+  - `Auto` tries `ReadWrite` first and falls back to `SharedSqlite` when another writer (in-process
+    or cross-process) holds ownership (`StoreError::AlreadyOpen` or `StoreError::WriterLocked`).
+- **Route A-lite `AccessMode::SharedSqlite`.** `initialize_shared_sqlite` validates the existing
+  database under `OpenLock::acquire_shared_if_exists` and `PRAGMA query_only = ON` — refusing
+  symlinks, hard links (`nlink() > 1`), missing/empty databases (`NotInitialized`), lagging schemas
+  (`MigrationRequired`) and incompatible schemas without creating files, taking
+  `.<db-file-name>.writer.lock`, running migrations or changing journal mode — then switches
+  `PRAGMA query_only = OFF` so concurrent SQLite writes serialize through `BEGIN IMMEDIATE` + WAL +
+  `busy_timeout`. See the decision record at
+  [`.agents/adr/implemented/architecture/2026-12-25-concurrent-sqlite-route-a-lite.md`](../.agents/adr/implemented/architecture/2026-12-25-concurrent-sqlite-route-a-lite.md).
+- **Fail-closed write boundary in `SharedSqlite`.** Only single-transaction pure SQLite atomic
+  writes are allowed via `ensure_sqlite_writable()`: `capture`, `ensure_subject`, `fence_subject`,
+  `issue_grant` and `revoke_grant` (in `mindcore-nshm`: `capture`, `ensureSubject`, `issueGrant`,
+  `revokeGrant`). Operations that coordinate non-SQLite state or multi-step workflows stay
+  `ReadWrite`-only and fail fast with `READ_ONLY_SECONDARY` (`retry_class: "retryable"`):
+  - the 2-phase `journal_dir` projection `review` family;
+  - unsettled `write_receipt` evidence walks and read-repair (persisted terminal receipts still
+    answer directly);
+  - bare-Git and multi-step `ingest`, `absorb`, `knowledge_put`, `adopt`, `create_mind` and
+    `save_profile`;
+  - `freeze` / `unfreeze` and repository activation/sweep/split transitions.
 - **Read-only SQLite open.** A read-only open uses `PRAGMA query_only = ON` so SQLite rejects any
   write — including raw SQL — while still cooperating with live WAL `-shm` readers. It sets
   `create_if_missing(false)` and runs zero migrations, zero `PRAGMA journal_mode = WAL` changes and
@@ -57,13 +80,14 @@ and the macOS lock-space pattern note at
   `NotInitialized`, and databases whose applied migration set lags behind the embedded set are
   refused as `MigrationRequired` (schema refusals for newer, divergent, unrecognized or dirty files
   still apply without touching bytes).
-- **Bare-Git knowledge pairing.** Read-only tenant authorities pair SQLite read-only access with
-  `ReadOnlyStore::open_read_only` for the bare-Git knowledge store, performing zero Git writes,
-  locks, recovery steps or sentinel writes.
-- **In-place writer promotion.** A read-only secondary handle calls `try_promote_writer()` (using
-  `create_if_missing(false)`) to attempt acquiring the companion writer lock and promoting the
-  handle to `AccessMode::ReadWrite` once the previous writer exits. If the lock is still held, it
-  returns `StoreError::WriterLocked` and leaves the read-only handle intact and usable.
+- **Bare-Git knowledge pairing.** Both `ReadOnly` and `SharedSqlite` tenant authorities pair SQLite
+  access with `ReadOnlyStore::open_read_only` for the bare-Git knowledge store, performing zero Git
+  writes, locks, recovery steps or sentinel writes.
+- **In-place writer promotion.** A `ReadOnly` or `SharedSqlite` secondary handle calls
+  `try_promote_writer()` (using `create_if_missing(false)`) to attempt acquiring the companion
+  writer lock and promoting the handle to `AccessMode::ReadWrite` once the previous writer exits.
+  If the lock is still held, it returns `StoreError::WriterLocked` and leaves the existing handle
+  and access mode intact and usable.
 
 ### Worker-owned teardown
 
@@ -176,6 +200,12 @@ no later file there was nothing to append either. That single-file set is a hist
 not this build's state: this build embeds the full sequence of `NNNN_*.sql` files in
 `crates/mindcore-sqlite/migrations/` (tracked in `tooling/migrations/migrations.lock.json`) and
 classifies the same states as the matching `SchemaRefusalKind`.
+
+Appended migration `0027_memory_extensions.sql` adds `extensions_json TEXT NOT NULL DEFAULT '{}'`
+with `CHECK (json_valid(extensions_json) AND json_type(extensions_json) = 'object')` to both
+`memory_candidates` and `memory_records`. Existing rows written before that migration default to
+`'{}'` without rewriting stored payloads, while malformed or non-object JSON values are rejected at
+the SQLite constraint boundary.
 
 Later releases only append, so a database recorded at the set of release *N* opens under release
 *N* and under every later release — the appended files are pending there and the migrator applies

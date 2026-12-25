@@ -20,7 +20,7 @@ export function hostAuthorityRoot(): string | null {
 }
 
 /** The effective access mode a `MindcoreClient` serves under. */
-export type AccessMode = "read_write" | "read_only";
+export type AccessMode = "read_write" | "shared_sqlite" | "read_only";
 
 export async function openClient(authorityRoot: string | null): Promise<MindcoreClient> {
   if (!authorityRoot) {
@@ -57,7 +57,9 @@ export function isReadOnlySecondary(error: unknown): boolean {
 
 /** Normalizes the wire access mode string returned by `MindcoreClient`. */
 export function normalizeAccessMode(value: string): AccessMode {
-  return value === "read_only" ? "read_only" : "read_write";
+  if (value === "shared_sqlite") return "shared_sqlite";
+  if (value === "read_only") return "read_only";
+  return "read_write";
 }
 
 /** One Mind as the rail shows it: its name, and the definition it saved or `null`. */
@@ -102,16 +104,22 @@ export const SAVE_FAILED = "定义没有保存，请再试一次。";
 export const LOAD_FAILED = "现在无法读取 Mind 列表，请再试一次。";
 /** Quiet status sentence shown while the viewer opened as a read-only secondary. */
 export const READ_ONLY_STATUS = "只读模式：另一个进程正在写入。你可以继续浏览所有内容。";
+/** Quiet status sentence shown while the viewer shares SQLite alongside an exclusive writer. */
+export const SHARED_SQLITE_STATUS = "共享 SQLite 模式：支持并发 capture/SQLite 写入；资料导入与 bare-Git 写入暂为只读，你可以继续浏览所有内容。";
 /** Button label that asks the client to retry acquiring writer ownership. */
 export const READ_ONLY_PROMOTE_LABEL = "重试获取写入权限";
 /** Button label while a writer-promotion attempt is in flight. */
 export const READ_ONLY_PROMOTE_BUSY = "正在尝试获取写入权限…";
 /** Inline feedback when retry-promote finds the lock still held by another process. */
 export const READ_ONLY_STILL_LOCKED = "写入权限仍被另一个进程占用，当前保持只读模式。";
+/** Inline feedback when retry-promote finds the exclusive lock still held in shared SQLite mode. */
+export const SHARED_SQLITE_STILL_LOCKED = "写入权限仍被另一个进程占用，当前保持共享 SQLite 模式。";
 /** Inline feedback when retry-promote fails for another reason. */
 export const READ_ONLY_PROMOTE_FAILED = "暂时无法获取写入权限，请稍后再试。";
 /** Honest refusal message when a write is attempted while downgraded to read-only. */
 export const READ_ONLY_WRITE_REFUSED = "当前为只读模式，未能保存更改。请重试获取写入权限后再试。";
+/** Honest refusal message when an exclusive write is attempted while in shared SQLite mode. */
+export const SHARED_SQLITE_WRITE_REFUSED = "当前为共享 SQLite 模式，无法执行此写入。请重试获取写入权限后再试。";
 
 /** A name neither a definition nor a display label supplied, which this app never writes. */
 const UNNAMED = "未命名";

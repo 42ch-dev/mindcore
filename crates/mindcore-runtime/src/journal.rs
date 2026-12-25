@@ -37,7 +37,10 @@ use serde_json::Value;
 /// publication that failed between creating directories and syncing them syncs the same
 /// chain as the attempt that failed. The root's own creation entry is the host's and never
 /// the publisher's to sync: the host established it durable before the first publication,
-/// which is exactly why the publisher requires the root to exist.
+/// which is exactly why the publisher requires the root to exist. On Windows, directory
+/// `sync_all` is skipped (`#[cfg(not(windows))]`) because it fails with `ERROR_ACCESS_DENIED`
+/// (`os error 5`), while file `sync_all`, atomic rename, and readback verification remain
+/// enforced on all platforms.
 ///
 /// Permission requirement: syncing a directory opens it for reading, which POSIX refuses for
 /// a search-only directory, so the host must grant read on `root` and everything beneath it.
@@ -263,20 +266,26 @@ pub fn journal_dir(
                     "journal target {path} could not be renamed into place: {error}"
                 )))
             })?;
-            let mut cursor = Some(resolved.clone());
-            while let Some(directory) = cursor {
-                std::fs::File::open(&directory)
-                    .and_then(|directory| directory.sync_all())
-                    .map_err(|error| {
-                        SpiError::Settlement(spoke_reject(format!(
-                            "the directory {} could not be synced: {error}",
-                            directory.display()
-                        )))
-                    })?;
-                if directory == canonical_root {
-                    break;
+            // Windows refuses `File::open` + `FlushFileBuffers` (`sync_all`) on directories with
+            // `ERROR_ACCESS_DENIED` (`os error 5`), so skip directory syncing there while keeping
+            // file sync, atomic rename, and readback verification on all platforms.
+            #[cfg(not(windows))]
+            {
+                let mut cursor = Some(resolved.clone());
+                while let Some(directory) = cursor {
+                    std::fs::File::open(&directory)
+                        .and_then(|directory| directory.sync_all())
+                        .map_err(|error| {
+                            SpiError::Settlement(spoke_reject(format!(
+                                "the directory {} could not be synced: {error}",
+                                directory.display()
+                            )))
+                        })?;
+                    if directory == canonical_root {
+                        break;
+                    }
+                    cursor = directory.parent().map(Path::to_path_buf);
                 }
-                cursor = directory.parent().map(Path::to_path_buf);
             }
             let landed = std::fs::read_to_string(&file).map_err(|error| {
                 SpiError::Settlement(spoke_reject(format!(

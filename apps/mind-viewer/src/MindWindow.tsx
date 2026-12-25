@@ -5,7 +5,8 @@ import type { ProfileView } from "mindcore";
 import {
   CREATE_FAILED, LOAD_FAILED, READ_ONLY_PROMOTE_BUSY, READ_ONLY_PROMOTE_FAILED,
   READ_ONLY_PROMOTE_LABEL, READ_ONLY_STATUS, READ_ONLY_STILL_LOCKED, READ_ONLY_WRITE_REFUSED,
-  SAVE_FAILED, UNFINISHED_SENTENCE,
+  SAVE_FAILED, SHARED_SQLITE_STATUS, SHARED_SQLITE_STILL_LOCKED, SHARED_SQLITE_WRITE_REFUSED,
+  UNFINISHED_SENTENCE,
   definitionProblem, emptyDraft, hasNoName, isReadOnlySecondary, isStoreWriterLocked,
   normalizeAccessMode, readMinds, saveDefinition, startMind, stateSentence,
 } from "./state/minds";
@@ -47,6 +48,18 @@ export function createViewer(useClient: UseClient, onFinishedChange?: (mind: Fin
   let nameInput: InputRef | null = null;
   let importButton: ViewRef | null = null;
 
+  function secondaryStatus(): string {
+    return accessMode() === "shared_sqlite" ? SHARED_SQLITE_STATUS : READ_ONLY_STATUS;
+  }
+
+  function secondaryStillLocked(): string {
+    return accessMode() === "shared_sqlite" ? SHARED_SQLITE_STILL_LOCKED : READ_ONLY_STILL_LOCKED;
+  }
+
+  function secondaryWriteRefused(): string {
+    return accessMode() === "shared_sqlite" ? SHARED_SQLITE_WRITE_REFUSED : READ_ONLY_WRITE_REFUSED;
+  }
+
   function syncAccessMode(mode: AccessMode) {
     if (mode === "read_write") {
       if (accessMode() !== "read_write") {
@@ -55,25 +68,31 @@ export function createViewer(useClient: UseClient, onFinishedChange?: (mind: Fin
       }
       return;
     }
-    if (accessMode() !== "read_only") {
-      accessMode.set("read_only");
+    if (accessMode() !== mode) {
+      accessMode.set(mode);
     }
   }
 
-  function markReadOnly(feedback?: string) {
-    accessMode.set("read_only");
+  function markReadOnly(feedback?: string, mode?: "shared_sqlite" | "read_only") {
+    const nextMode = mode ?? (accessMode() === "shared_sqlite" ? "shared_sqlite" : "read_only");
+    accessMode.set(nextMode);
     if (feedback !== undefined) {
       promoteFeedback.set(feedback);
     }
   }
 
   const trackedUseClient: UseClient = (work) => useClient(async (client) => {
-    syncAccessMode(normalizeAccessMode(client.accessMode()));
+    const mode = normalizeAccessMode(client.accessMode());
+    syncAccessMode(mode);
     try {
       return await work(client);
     } catch (error) {
       if (isReadOnlySecondary(error)) {
-        markReadOnly(READ_ONLY_WRITE_REFUSED);
+        const nextMode = mode === "shared_sqlite" ? "shared_sqlite" : "read_only";
+        markReadOnly(
+          nextMode === "shared_sqlite" ? SHARED_SQLITE_WRITE_REFUSED : READ_ONLY_WRITE_REFUSED,
+          nextMode,
+        );
       }
       throw error;
     }
@@ -122,7 +141,7 @@ export function createViewer(useClient: UseClient, onFinishedChange?: (mind: Fin
       void load();
       return;
     }
-    if (view().phase !== "ready" || accessMode() === "read_only") return;
+    if (view().phase !== "ready" || accessMode() !== "read_write") return;
     if (!view().creating) {
       view.update((state) => ({
         ...state, creating: true, definitionOpen: false,
@@ -212,9 +231,9 @@ export function createViewer(useClient: UseClient, onFinishedChange?: (mind: Fin
       refreshed = outcome.minds;
     } catch (error) {
       if (isStoreWriterLocked(error)) {
-        markReadOnly(READ_ONLY_STILL_LOCKED);
+        markReadOnly(secondaryStillLocked());
       } else if (isReadOnlySecondary(error)) {
-        markReadOnly(READ_ONLY_WRITE_REFUSED);
+        markReadOnly(secondaryWriteRefused());
       } else {
         markReadOnly(READ_ONLY_PROMOTE_FAILED);
       }
@@ -223,7 +242,10 @@ export function createViewer(useClient: UseClient, onFinishedChange?: (mind: Fin
       promoting.set(false);
     }
     if (promoted !== "read_write") {
-      markReadOnly(READ_ONLY_STILL_LOCKED);
+      markReadOnly(
+        promoted === "shared_sqlite" ? SHARED_SQLITE_STILL_LOCKED : READ_ONLY_STILL_LOCKED,
+        promoted,
+      );
       return false;
     }
     syncAccessMode("read_write");
@@ -242,9 +264,10 @@ export function createViewer(useClient: UseClient, onFinishedChange?: (mind: Fin
     if (state.phase !== "ready") return;
     const target = finishing();
     if (!state.creating && !target) return;
-    if (accessMode() === "read_only") {
-      markReadOnly(READ_ONLY_WRITE_REFUSED);
-      view.update((current) => ({ ...current, failure: READ_ONLY_WRITE_REFUSED }));
+    if (accessMode() !== "read_write") {
+      const refusal = secondaryWriteRefused();
+      markReadOnly(refusal);
+      view.update((current) => ({ ...current, failure: refusal }));
       return;
     }
     if (hasNoName(state.draft)) {
@@ -277,7 +300,7 @@ export function createViewer(useClient: UseClient, onFinishedChange?: (mind: Fin
       // Once committed, only the read may be retried, never creation.
       if (savedId) readFailed(savedId);
       else if (isReadOnlySecondary(error)) {
-        view.update((current) => ({ ...current, phase: "ready", failure: READ_ONLY_WRITE_REFUSED }));
+        view.update((current) => ({ ...current, phase: "ready", failure: secondaryWriteRefused() }));
       } else {
         view.update((current) => ({ ...current, phase: "ready", failure: target ? SAVE_FAILED : CREATE_FAILED }));
       }
@@ -304,7 +327,8 @@ export function createViewer(useClient: UseClient, onFinishedChange?: (mind: Fin
     queueMicrotask(() => importButton?.focus());
   }
 
-  return { view, accessMode, promoteFeedback, promoting, syncAccessMode, markReadOnly, trackedUseClient,
+  return { view, accessMode, promoteFeedback, promoting, secondaryStatus, secondaryWriteRefused,
+    syncAccessMode, markReadOnly, trackedUseClient,
     tryPromoteWriter, current, finishing, finished, load, selectMind, newMind, cancelForm, editDraft, submit,
     toggleDefinition, nameRef, importRef, focusImport };
 }
@@ -315,7 +339,7 @@ export function MindWindow(props: { useClient: UseClient; host: WindowHost }) {
     flow.select(mind);
   });
   const { view, current, finishing, finished } = viewer;
-  const readOnly = computed(() => viewer.accessMode() === "read_only");
+  const readOnly = computed(() => viewer.accessMode() !== "read_write");
   attachReader(viewer.trackedUseClient);
   const family = signal<FamilyKind>("memory");
   const harnessDialogOpen = signal(false);
@@ -351,7 +375,7 @@ export function MindWindow(props: { useClient: UseClient; host: WindowHost }) {
 
   function confirmImport(batch: Parameters<typeof flow.confirm>[0]) {
     if (readOnly()) {
-      viewer.markReadOnly(READ_ONLY_WRITE_REFUSED);
+      viewer.markReadOnly(viewer.secondaryWriteRefused());
       closeSheet();
       return;
     }
@@ -360,7 +384,7 @@ export function MindWindow(props: { useClient: UseClient; host: WindowHost }) {
 
   function resumeRun() {
     if (readOnly()) {
-      viewer.markReadOnly(READ_ONLY_WRITE_REFUSED);
+      viewer.markReadOnly(viewer.secondaryWriteRefused());
       return;
     }
     flow.resume();
@@ -368,7 +392,7 @@ export function MindWindow(props: { useClient: UseClient; host: WindowHost }) {
 
   function approveNotice() {
     if (readOnly()) {
-      viewer.markReadOnly(READ_ONLY_WRITE_REFUSED);
+      viewer.markReadOnly(viewer.secondaryWriteRefused());
       closeSheet();
       return;
     }
@@ -424,7 +448,7 @@ export function MindWindow(props: { useClient: UseClient; host: WindowHost }) {
                 color: tokens.inkSecondary,
               }}
             >
-              {READ_ONLY_STATUS}
+              {viewer.secondaryStatus()}
             </Text>
             <If when={viewer.promoteFeedback()}>
               {(feedback) => (
