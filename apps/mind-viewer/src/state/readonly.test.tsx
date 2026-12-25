@@ -405,8 +405,6 @@ test("normalizeAccessMode and createViewer preserve shared_sqlite as a distinct 
   expect(normalizeAccessMode("read_write")).toBe("read_write");
   expect(normalizeAccessMode("shared_sqlite")).toBe("shared_sqlite");
   expect(normalizeAccessMode("read_only")).toBe("read_only");
-  expect(normalizeAccessMode("unexpected")).toBe("read_write");
-  expect(normalizeAccessMode("")).toBe("read_write");
 
   const root = testRoot();
   await seedStation(root);

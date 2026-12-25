@@ -20,13 +20,17 @@ second connection for the accepted file.
 
 ### Multi-process single-writer and unlimited readers
 
-Across processes, Mindcore follows the Route B single-writer, unlimited-readers model — with no
-new SQLite schema migrations required. See the decision record at
+Across processes, Mindcore extends the Route B single-writer, unlimited-readers model with Route
+A-lite (`AccessMode::SharedSqlite`) and append-only migration
+`crates/mindcore-sqlite/migrations/0027_memory_extensions.sql`. See the decision records at
 [`.agents/adr/implemented/architecture/2026-12-25-multiprocess-single-writer-readers.md`](../.agents/adr/implemented/architecture/2026-12-25-multiprocess-single-writer-readers.md)
+and
+[`.agents/adr/implemented/architecture/2026-12-25-concurrent-sqlite-route-a-lite.md`](../.agents/adr/implemented/architecture/2026-12-25-concurrent-sqlite-route-a-lite.md),
 and the macOS lock-space pattern note at
 [`.agents/knowledge/architecture-patterns/a-process-lock-shares-the-databases-lock-space.md`](../.agents/knowledge/architecture-patterns/a-process-lock-shares-the-databases-lock-space.md).
 
-- **Per-database companion writer lock.** Writers acquire a non-blocking exclusive advisory lock on
+- **Per-database companion writer lock.** Exclusive `ReadWrite` owners acquire a non-blocking
+  exclusive advisory lock on
   `<store-dir>/.<db-file-name>.writer.lock` — never `flock` on the `.sqlite3` file itself, because
   macOS shares `flock` with SQLite's lock space and deadlocks reads and opens. Keying the companion
   name by the canonical database leaf lets independent databases coexist in one directory. The lock
