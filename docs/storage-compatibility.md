@@ -10,13 +10,13 @@ accepts.
 
 Within one process, database ownership is tracked by a single unified `OwnerRegistry` shared by
 both `MindStore` and `TenantDb`. A canonical database file admits at most one `ReadWrite` owner
-(and cannot mix an in-process writer with a separate independent open); `ReadOnly` opens share
-safely with one another, and `MindStore::from_tenant` reuses an already-opened `TenantDb`
-connection handle instead of claiming the file a second time. A conflicting independent open
-answers `StoreError::AlreadyOpen` and touches neither the owner nor the file. Clones of the
-store's connection handle share that one connection and owner, and `close` releases the claim so a
-subsequent open can reopen the file. One connection then serves every operation; the store opens no
-second connection for the accepted file.
+(an independent `ReadWrite` open cannot coexist with it), while `SharedSqlite` and `ReadOnly`
+secondary opens share safely with it and with one another, and `MindStore::from_tenant` reuses an
+already-opened `TenantDb` connection handle instead of claiming the file a second time. A
+conflicting independent `ReadWrite` open answers `StoreError::AlreadyOpen` and touches neither the
+owner nor the file. Clones of the store's connection handle share that one connection and owner, and
+`close` releases the claim so a subsequent open can reopen the file. One connection then serves
+every operation; the store opens no second connection for the accepted file.
 
 ### Multi-process single-writer and unlimited readers
 

@@ -73,7 +73,7 @@ The application reads, stores, injects and logs no API key, credential or raw ha
 
 ### Multi-process secondary modes (`shared_sqlite` and `read_only`)
 
-`openClient` opens `MindcoreClient` with `mode: "auto"` by default (`apps/mind-viewer/src/state/minds.ts`). When another process already holds the companion writer lock, the client falls back to `"shared_sqlite"` (or `"read_only"` when SQLite cannot be opened writable) instead of failing startup, and the viewer tracks the live mode from `client.accessMode()` (`"read_write" | "shared_sqlite" | "read_only"`).
+`openClient` opens `MindcoreClient` with `mode: "auto"` by default (`apps/mind-viewer/src/state/minds.ts`). `mode: "auto"` falls back to `"shared_sqlite"` only when another owner holds exclusive writer ownership (`AlreadyOpen` / `WriterLocked`) instead of failing startup, while preflight and open errors (for example `NotInitialized`, `MigrationRequired` or I/O failures) surface as open errors; the viewer tracks the live mode from `client.accessMode()` (`"read_write" | "shared_sqlite" | "read_only"`).
 
 - **Quiet neutral status strip.** Whenever `accessMode` is not `"read_write"`, `MindWindow` renders a quiet neutral strip with a polite status sentence, an optional inline feedback line (`readonly-feedback`, polite live region), and a secondary action button `重试获取写入权限` (`readonly-promote`, busy label `正在尝试获取写入权限…` while in flight):
   - In `"read_only"` mode, the strip shows `只读模式：另一个进程正在写入。你可以继续浏览所有内容。` (`READ_ONLY_STATUS`).
