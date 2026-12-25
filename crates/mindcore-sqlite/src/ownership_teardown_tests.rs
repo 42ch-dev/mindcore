@@ -544,3 +544,27 @@ async fn startup_handover_send_failure_closes_and_releases_all_locks() {
     };
     db.connection.close().await.expect("close tenant");
 }
+
+#[test]
+fn panic_during_exit_guard_close_still_releases_owner_and_acks_exit() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let path = temp.path().join("close_panic.db");
+    let canonical = canonical_database_path(&path).expect("canonical path");
+    let store = LocalExecutor::run(MindStore::open(&path)).expect("open store");
+    let handle = store.connection();
+    let recorder = TeardownRecorder::new();
+    recorder.attach(&handle, canonical.clone());
+
+    handle.panic_in_close();
+    LocalExecutor::run(handle.close()).expect("close completes despite panic in Phase 3");
+    assert!(handle.is_exited());
+
+    let events = recorder.wait_for_exit_ack();
+    assert_eq!(
+        events,
+        vec!["connection-closed", "owner-released", "exit-acked"]
+    );
+    assert!(!has_owner(&canonical, AccessMode::ReadWrite));
+    assert!(!is_writer_lock_held(&canonical));
+    drop(store);
+}

@@ -702,3 +702,174 @@ async fn test_c_read_only_refusals_and_zero_write_invariants() {
         assert!(holder.wait().expect("wait lock holder").success());
     }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_d_hardlinked_and_fifo_lock_files_are_refused_without_blocking() {
+    // 1. Hard-linked companion writer lock is refused on ReadWrite and Auto.
+    {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let db = temp.path().join("store.sqlite3");
+        let decoy = temp.path().join("decoy-lock");
+        std::fs::write(&decoy, b"untouched").expect("create decoy lock");
+        let lock = writer_lock_path(&db);
+        std::fs::hard_link(&decoy, &lock).expect("create hard-linked writer lock");
+
+        assert!(matches!(
+            MindStore::open(&db).await,
+            Err(StoreError::Sqlx(sqlx::Error::Io(ref e)))
+                if e.kind() == std::io::ErrorKind::InvalidInput
+        ));
+        assert!(matches!(
+            MindStore::open_with_mode(&db, OpenMode::Auto).await,
+            Err(StoreError::Sqlx(sqlx::Error::Io(ref e)))
+                if e.kind() == std::io::ErrorKind::InvalidInput
+        ));
+        assert!(!db.exists(), "hard-linked writer lock must not create db");
+        assert_eq!(std::fs::read(&decoy).expect("read decoy"), b"untouched");
+    }
+
+    // 2. Hard-linked .mindcore-open.lock is refused on ReadOnly and ReadWrite.
+    {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let db = temp.path().join("store.sqlite3");
+        MindStore::open(&db)
+            .await
+            .expect("seed store")
+            .close()
+            .await;
+        let open_lock = temp.path().join(".mindcore-open.lock");
+        let alias = temp.path().join("open-lock-hardlink");
+        std::fs::hard_link(&open_lock, &alias).expect("hard-link open lock");
+
+        assert!(matches!(
+            MindStore::open_read_only(&db).await,
+            Err(StoreError::Sqlx(sqlx::Error::Io(ref e)))
+                if e.kind() == std::io::ErrorKind::InvalidInput
+        ));
+        assert!(matches!(
+            MindStore::open(&db).await,
+            Err(StoreError::Sqlx(sqlx::Error::Io(ref e)))
+                if e.kind() == std::io::ErrorKind::InvalidInput
+        ));
+    }
+
+    // 3. FIFO companion writer lock is refused without blocking on ReadWrite and Auto.
+    {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let db = temp.path().join("store.sqlite3");
+        let lock = writer_lock_path(&db);
+        let c_lock = std::ffi::CString::new(lock.as_os_str().as_encoded_bytes())
+            .expect("valid CString lock path");
+        let rc = unsafe { libc::mkfifo(c_lock.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
+
+        let rw_res = tokio::time::timeout(Duration::from_secs(2), MindStore::open(&db))
+            .await
+            .expect("FIFO writer lock must not block ReadWrite open");
+        assert!(matches!(
+            rw_res,
+            Err(StoreError::Sqlx(sqlx::Error::Io(ref e)))
+                if e.kind() == std::io::ErrorKind::InvalidInput
+        ));
+
+        let auto_res = tokio::time::timeout(
+            Duration::from_secs(2),
+            MindStore::open_with_mode(&db, OpenMode::Auto),
+        )
+        .await
+        .expect("FIFO writer lock must not block Auto open");
+        assert!(matches!(
+            auto_res,
+            Err(StoreError::Sqlx(sqlx::Error::Io(ref e)))
+                if e.kind() == std::io::ErrorKind::InvalidInput
+        ));
+        assert!(!db.exists(), "FIFO writer lock must not create db");
+    }
+}
+
+#[tokio::test]
+async fn test_e_promote_after_external_delete_returns_not_initialized_without_recreating() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let db = temp.path().join("store.sqlite3");
+    MindStore::open(&db)
+        .await
+        .expect("create store")
+        .close()
+        .await;
+
+    let reader = MindStore::open_read_only(&db)
+        .await
+        .expect("open read-only store");
+    assert_eq!(reader.access_mode(), AccessMode::ReadOnly);
+
+    // Externally unlink the database and any WAL/SHM sidecars.
+    std::fs::remove_file(&db).expect("unlink db");
+    let _ = std::fs::remove_file(db.with_file_name("store.sqlite3-wal"));
+    let _ = std::fs::remove_file(db.with_file_name("store.sqlite3-shm"));
+    assert!(!db.exists());
+
+    let err = reader
+        .try_promote_writer()
+        .await
+        .expect_err("promotion after external deletion must fail");
+    assert!(
+        matches!(err, StoreError::NotInitialized(_)),
+        "expected NotInitialized, got {err:?}"
+    );
+    assert!(!db.exists(), "promotion must not recreate a deleted db");
+    assert_eq!(reader.access_mode(), AccessMode::ReadOnly);
+
+    reader.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_f_concurrent_readwrite_and_auto_never_double_fail() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    for round in 0..16 {
+        let db = temp.path().join(format!("race-{round}.sqlite3"));
+        // Seed so Auto's ReadOnly fallback always observes an initialized store.
+        MindStore::open(&db).await.expect("seed db").close().await;
+
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+        let rw_task = {
+            let db = db.clone();
+            let barrier = std::sync::Arc::clone(&barrier);
+            tokio::spawn(async move {
+                barrier.wait().await;
+                MindStore::open_with_mode(&db, OpenMode::ReadWrite).await
+            })
+        };
+        let auto_task = {
+            let db = db.clone();
+            let barrier = std::sync::Arc::clone(&barrier);
+            tokio::spawn(async move {
+                barrier.wait().await;
+                MindStore::open_with_mode(&db, OpenMode::Auto).await
+            })
+        };
+
+        let rw_res = rw_task.await.expect("rw task");
+        let auto_res = auto_task.await.expect("auto task");
+
+        match (rw_res, auto_res) {
+            (Ok(rw), Ok(auto)) => {
+                assert_eq!(rw.access_mode(), AccessMode::ReadWrite);
+                assert_eq!(auto.access_mode(), AccessMode::ReadOnly);
+                auto.close().await;
+                rw.close().await;
+            }
+            (Err(StoreError::AlreadyOpen(_)), Ok(auto)) => {
+                assert_eq!(auto.access_mode(), AccessMode::ReadWrite);
+                auto.close().await;
+            }
+            (rw_other, auto_other) => {
+                panic!(
+                    "round {round}: unexpected concurrent open outcome: rw={:?}, auto={:?}",
+                    rw_other.as_ref().map(MindStore::access_mode),
+                    auto_other.as_ref().map(MindStore::access_mode),
+                );
+            }
+        }
+    }
+}

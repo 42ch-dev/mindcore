@@ -16,6 +16,7 @@
 //! refused instead of being serialized and served. The claim is handed to the connection worker,
 //! so the key is released only when the last handle's worker exits.
 
+use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -38,11 +39,13 @@ const WRITER_LOCK_SUFFIX: &str = ".writer.lock";
 /// Returns the companion writer lock path derived from an already-canonical database path.
 pub(crate) fn writer_lock_path(canonical: &Path) -> PathBuf {
     let root = parent_root(canonical);
-    let leaf = canonical
-        .file_name()
-        .map(|name| name.to_string_lossy())
-        .unwrap_or_else(|| std::borrow::Cow::Borrowed("mindcore"));
-    root.join(format!(".{leaf}{WRITER_LOCK_SUFFIX}"))
+    let mut name = OsString::from(".");
+    match canonical.file_name() {
+        Some(leaf) if !leaf.is_empty() => name.push(leaf),
+        _ => name.push("mindcore"),
+    }
+    name.push(WRITER_LOCK_SUFFIX);
+    root.join(name)
 }
 
 /// Unique identifier for one live [`OwnerToken`] registration in [`OWNERS`].
@@ -76,7 +79,8 @@ pub(crate) fn canonical_database_path(database: &Path) -> Result<PathBuf, StoreE
     canonical_path(database).map_err(io_failure)
 }
 
-/// Checks that an existing database leaf is neither a symbolic link nor a hard link (`nlink() > 1`).
+/// Checks that an existing database leaf is a regular file and neither a symbolic link nor a hard
+/// link (`nlink() > 1`).
 ///
 /// An absent leaf is allowed here so callers decide whether to create it (`ReadWrite`) or report
 /// [`StoreError::NotInitialized`] (`ReadOnly`). Hard links defeat name-derived locks and let
@@ -87,6 +91,7 @@ pub(crate) fn check_database_leaf(canonical: &Path) -> Result<(), StoreError> {
             io::ErrorKind::InvalidInput,
             format!("{} is a symbolic link", canonical.display()),
         ))),
+        Ok(metadata) if !metadata.is_file() => Err(io_failure(not_a_regular_file(canonical))),
         Ok(metadata) => {
             #[cfg(unix)]
             {
@@ -341,8 +346,7 @@ impl OpenLock {
     pub(crate) fn acquire_shared_if_exists(canonical: &Path) -> io::Result<Option<Self>> {
         let lock_path = parent_root(canonical).join(LOCK_NAME);
         match std::fs::symlink_metadata(&lock_path) {
-            Ok(metadata) if !metadata.is_file() => return Err(not_a_regular_file(&lock_path)),
-            Ok(_) => {}
+            Ok(metadata) => check_lock_metadata(&lock_path, &metadata)?,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
         }
@@ -354,9 +358,7 @@ impl OpenLock {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
         };
-        if !artifact.metadata()?.is_file() {
-            return Err(not_a_regular_file(&lock_path));
-        }
+        check_lock_metadata(&lock_path, &artifact.metadata()?)?;
         artifact.lock_shared()?;
         Ok(Some(Self {
             _artifact: artifact,
@@ -445,9 +447,7 @@ fn open_artifact(path: &Path) -> io::Result<File> {
         Ok(artifact) => artifact,
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
             let existing = std::fs::symlink_metadata(path)?;
-            if !existing.is_file() {
-                return Err(not_a_regular_file(path));
-            }
+            check_lock_metadata(path, &existing)?;
             let mut open = OpenOptions::new();
             open.read(true).write(true);
             hardened(&mut open);
@@ -455,12 +455,29 @@ fn open_artifact(path: &Path) -> io::Result<File> {
         }
         Err(error) => Err(error)?,
     };
-    // The name can be swapped between the type check and the open: the handle's own type is the
-    // one the lock is taken on, so a link or a FIFO that slipped through is refused here.
-    if !artifact.metadata()?.is_file() {
+    // The name can be swapped between the type check and the open: the handle's own type and link
+    // count are the ones the lock is taken on, so a link, hard link or FIFO that slipped through is
+    // refused here.
+    check_lock_metadata(path, &artifact.metadata()?)?;
+    Ok(artifact)
+}
+
+/// Refuses lock artifacts that are not regular files or have multiple hard links (`nlink() > 1`).
+fn check_lock_metadata(path: &Path, metadata: &std::fs::Metadata) -> io::Result<()> {
+    if !metadata.is_file() {
         return Err(not_a_regular_file(path));
     }
-    Ok(artifact)
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.nlink() > 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} has multiple hard links", path.display()),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn not_a_regular_file(path: &Path) -> io::Error {
@@ -468,6 +485,26 @@ fn not_a_regular_file(path: &Path) -> io::Error {
         io::ErrorKind::InvalidInput,
         format!("{} is not a regular file", path.display()),
     )
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+    #[test]
+    fn writer_lock_path_preserves_non_utf8_file_name() {
+        let dir = Path::new("/tmp/store");
+        let leaf = OsString::from_vec(vec![b'd', b'b', 0xFF, 0xFE]);
+        let path = dir.join(&leaf);
+        let lock = writer_lock_path(&path);
+        assert_eq!(lock.parent(), Some(dir));
+        let lock_name = lock.file_name().expect("lock file name").as_bytes();
+        let mut expected = b".db".to_vec();
+        expected.extend_from_slice(&[0xFF, 0xFE]);
+        expected.extend_from_slice(b".writer.lock");
+        assert_eq!(lock_name, expected.as_slice());
+    }
 }
 
 /// Keeps the artifact's open from following a link or blocking on a FIFO: the close/open ordering

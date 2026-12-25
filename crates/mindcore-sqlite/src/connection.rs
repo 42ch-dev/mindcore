@@ -198,19 +198,29 @@ impl ConnectionLease {
 
     /// Replaces the parked read-only connection with a newly opened writable connection and
     /// installs the companion writer guard atomically across all clones of this handle.
+    ///
+    /// Returns `Err((new_connection, guard, StoreError::ConnectionClosed))` if the handle was
+    /// closed before promotion committed, leaving ownership and teardown to the caller.
     pub(crate) fn promote_in_place(
         &mut self,
         new_connection: SqliteConnection,
         guard: OwnerGuard,
-    ) -> SqliteConnection {
-        let mut state = self.inner.lock();
-        state.owner_guard = Some(guard);
-        state.access_mode = AccessMode::ReadWrite;
-        drop(state);
+    ) -> Result<SqliteConnection, (SqliteConnection, OwnerGuard, StoreError)> {
+        let previous_guard = {
+            let mut state = self.inner.lock();
+            if state.closed {
+                return Err((new_connection, guard, StoreError::ConnectionClosed));
+            }
+            let previous_guard = state.owner_guard.replace(guard);
+            state.access_mode = AccessMode::ReadWrite;
+            previous_guard
+        };
+        drop(previous_guard);
         self.access_mode = AccessMode::ReadWrite;
-        self.connection
+        Ok(self
+            .connection
             .replace(new_connection)
-            .expect("a live lease holds its connection")
+            .expect("a live lease holds its connection"))
     }
 
     /// Starts a transaction borrowing this lease.
@@ -1089,8 +1099,27 @@ impl FinishHold {
 
 /// Whether a `BEGIN` statement requests a write lock up front (`IMMEDIATE` or `EXCLUSIVE`).
 fn is_write_begin(mode: &str) -> bool {
-    let upper = mode.trim().to_ascii_uppercase();
-    upper == "BEGIN IMMEDIATE" || upper == "BEGIN EXCLUSIVE"
+    let trimmed = mode.trim().trim_end_matches(';').trim_end();
+    let mut parts = trimmed.split_ascii_whitespace();
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    if !first.eq_ignore_ascii_case("BEGIN") {
+        return false;
+    }
+    let Some(second) = parts.next() else {
+        return false;
+    };
+    if !second.eq_ignore_ascii_case("IMMEDIATE") && !second.eq_ignore_ascii_case("EXCLUSIVE") {
+        return false;
+    }
+    match parts.next() {
+        None => true,
+        Some(third) => {
+            (third.eq_ignore_ascii_case("TRANSACTION") || third.eq_ignore_ascii_case("WORK"))
+                && parts.next().is_none()
+        }
+    }
 }
 
 /// The typed answer for a `BEGIN` the database never opened.
@@ -1387,6 +1416,8 @@ impl ConnectionHandle {
                 fail_next_wake_send: false,
                 #[cfg(test)]
                 fail_next_close_send: false,
+                #[cfg(test)]
+                panic_in_close: false,
                 handles_alive: true,
                 closed: false,
                 close_sent: false,
@@ -1510,6 +1541,12 @@ impl ConnectionHandle {
         self.inner().lock().fail_next_close_send = true;
     }
 
+    /// Test-only: forces the next `ExitGuard::drop` connection close to panic inside Phase 3.
+    #[cfg(test)]
+    pub(crate) fn panic_in_close(&self) {
+        self.inner().lock().panic_in_close = true;
+    }
+
     /// Test-only: sends a panic trigger directly to this instance's worker thread.
     #[cfg(test)]
     pub(crate) fn trigger_worker_panic(&self) {
@@ -1597,6 +1634,9 @@ struct State {
     /// Test-only per-instance fault injection for `Command::Close` send failure.
     #[cfg(test)]
     fail_next_close_send: bool,
+    /// Test-only per-instance fault injection for a panic during `ExitGuard::drop` Phase 3.
+    #[cfg(test)]
+    panic_in_close: bool,
     /// False once the last external [`ConnectionHandle`] clone has dropped.
     handles_alive: bool,
     closed: bool,
@@ -2032,7 +2072,16 @@ impl Drop for ExitGuard {
         };
 
         if let Some(connection) = connection {
-            let _ = futures_executor::block_on(connection.close());
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                #[cfg(test)]
+                let panic_in_close = self.inner.lock().panic_in_close;
+                #[cfg(test)]
+                if panic_in_close {
+                    drop(connection);
+                    panic!("test: injected panic during connection close");
+                }
+                let _ = futures_executor::block_on(connection.close());
+            }));
             #[cfg(test)]
             self.inner.record_teardown_event("connection-closed");
         }
@@ -2626,5 +2675,89 @@ mod tests {
         };
         drop(reclaimed);
         futures_executor::block_on(handle.close()).expect("the exited handle closes");
+    }
+
+    #[test]
+    fn is_write_begin_normalizes_whitespace_case_semicolon_and_suffix() {
+        for write_begin in [
+            "BEGIN IMMEDIATE",
+            "begin immediate",
+            "  begin \t immediate  ; ",
+            "BEGIN IMMEDIATE;",
+            "BEGIN IMMEDIATE TRANSACTION",
+            "BEGIN IMMEDIATE TRANSACTION;",
+            "BEGIN IMMEDIATE WORK",
+            "BEGIN EXCLUSIVE",
+            "begin exclusive work ;",
+            "BEGIN EXCLUSIVE TRANSACTION;",
+        ] {
+            assert!(
+                is_write_begin(write_begin),
+                "expected write begin: {write_begin:?}"
+            );
+        }
+        for non_write in [
+            "",
+            "BEGIN",
+            "BEGIN;",
+            "BEGIN TRANSACTION",
+            "BEGIN WORK",
+            "BEGIN DEFERRED",
+            "BEGIN DEFERRED TRANSACTION;",
+            "BEGIN IMMEDIATE EXTRA",
+            "SELECT 1",
+        ] {
+            assert!(
+                !is_write_begin(non_write),
+                "expected non-write begin: {non_write:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn promote_in_place_refuses_a_closed_handle_and_keeps_access_mode_readonly() {
+        let temp = tempfile::tempdir().expect("private temporary root");
+        let ro_path = temp.path().join("ro.db");
+        let rw_path = temp.path().join("rw.db");
+        let ro_owner = OwnerToken::claim_canonical_with_mode(&ro_path, AccessMode::ReadOnly)
+            .expect("claim read-only owner");
+        let ro_conn = futures_executor::block_on(SqliteConnection::connect_with(
+            &crate::store::base_options(&ro_path),
+        ))
+        .expect("open ro connection");
+        let handle = ConnectionHandle::adopt_mode(
+            ro_conn,
+            ConnectionHandle::DEFAULT_ACQUIRE_TIMEOUT,
+            AccessMode::ReadOnly,
+            Some(OwnerGuard::new(ro_owner, None)),
+        )
+        .expect("adopt ro handle");
+
+        let mut lease = futures_executor::block_on(handle.acquire()).expect("acquire lease");
+        // Mark the handle closed while the lease is still held (simulating close racing promotion).
+        let mut close_fut = Box::pin(handle.close());
+        assert!(close_fut
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending());
+
+        let rw_owner = OwnerToken::claim_canonical(&rw_path).expect("claim rw owner");
+        let rw_conn = futures_executor::block_on(SqliteConnection::connect_with(
+            &crate::store::base_options(&rw_path),
+        ))
+        .expect("open candidate rw connection");
+        let err = lease
+            .promote_in_place(rw_conn, OwnerGuard::new(rw_owner, None))
+            .err()
+            .expect("promote_in_place must refuse closed handle");
+        let (candidate, guard, store_err) = err;
+        assert!(matches!(store_err, StoreError::ConnectionClosed));
+        assert_eq!(lease.access_mode(), AccessMode::ReadOnly);
+        assert_eq!(handle.access_mode(), AccessMode::ReadOnly);
+
+        futures_executor::block_on(candidate.close()).expect("close candidate");
+        drop(guard);
+        drop(lease);
+        futures_executor::block_on(close_fut).expect("close finishes");
     }
 }

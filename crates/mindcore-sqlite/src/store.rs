@@ -51,6 +51,10 @@ pub(crate) fn base_options(path: &Path) -> SqliteConnectOptions {
 
 /// The connection settings for a read-only open: never creates files and enforces
 /// `PRAGMA query_only = ON` so SQLite rejects any write while still cooperating with live WAL `-shm`.
+///
+/// Intentionally avoids `SQLITE_OPEN_READONLY` because macOS SQLite readers on a live WAL database
+/// need write access to map/coordinate `-shm` without failing with `SQLITE_BUSY` or
+/// `SQLITE_READONLY_DBMOVED`; `PRAGMA query_only = ON` is the authoritative write barrier here.
 fn read_only_options(path: &Path) -> SqliteConnectOptions {
     SqliteConnectOptions::new()
         .filename(path)
@@ -643,9 +647,9 @@ fn io_failure(error: std::io::Error) -> StoreError {
 }
 
 /// Opens `canonical` in `ReadWrite` mode: claims the process-local owner key first (preserving
-/// `AlreadyOpen` for in-process duplicates and hard links), refuses standalone/cross-process hard
-/// links (`nlink() > 1`), acquires the non-blocking companion `.<db-file-name>.writer.lock`, then
-/// serializes initialization under `.mindcore-open.lock`.
+/// `AlreadyOpen` for in-process duplicates and hard links), checks the database leaf, acquires the
+/// non-blocking companion `.<db-file-name>.writer.lock`, then serializes initialization under
+/// `.mindcore-open.lock` and re-verifies the leaf before opening SQLite.
 async fn initialize_read_write(
     canonical: &Path,
 ) -> Result<
@@ -660,7 +664,26 @@ async fn initialize_read_write(
     let owner = OwnerToken::claim_canonical(canonical)?;
     check_database_leaf(canonical)?;
     let writer_lock = WriterLock::try_acquire(canonical)?;
+    finish_read_write(canonical, owner, writer_lock).await
+}
+
+/// Completes a `ReadWrite` open once the owner claim and companion writer lock are held,
+/// re-checking the database leaf after acquiring `.mindcore-open.lock`.
+async fn finish_read_write(
+    canonical: &Path,
+    owner: OwnerToken,
+    writer_lock: WriterLock,
+) -> Result<
+    (
+        SqliteConnection,
+        Option<OpenLock>,
+        Option<OwnerGuard>,
+        AccessMode,
+    ),
+    StoreError,
+> {
     let open_lock = OpenLock::acquire_from_canonical(canonical).map_err(io_failure)?;
+    check_database_leaf(canonical)?;
     let (connection, open_lock) = initialize_locked(canonical, open_lock).await?;
     let guard = OwnerGuard::new(owner.with_identity(canonical), Some(writer_lock));
     Ok((
@@ -671,6 +694,53 @@ async fn initialize_read_write(
     ))
 }
 
+/// Verifies `canonical` exists as a non-empty regular file without following symlinks or hard links.
+fn ensure_existing_nonempty_leaf(canonical: &Path) -> Result<(), StoreError> {
+    check_database_leaf(canonical)?;
+    match std::fs::symlink_metadata(canonical) {
+        Ok(metadata) if metadata.len() == 0 => {
+            Err(StoreError::NotInitialized(canonical.to_path_buf()))
+        }
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err(StoreError::NotInitialized(canonical.to_path_buf()))
+        }
+        Err(error) => Err(io_failure(error)),
+    }
+}
+
+/// Maps `SQLITE_CANTOPEN` (code `"14"`) to [`StoreError::NotInitialized`] when the database file
+/// disappeared between the existence check and SQLite's open.
+fn map_missing_database_error(canonical: &Path, error: sqlx::Error) -> StoreError {
+    if matches!(&error, sqlx::Error::Database(db) if db.code().as_deref() == Some("14"))
+        && !canonical.exists()
+    {
+        return StoreError::NotInitialized(canonical.to_path_buf());
+    }
+    StoreError::Sqlx(error)
+}
+
+/// Opens an existing database for in-place writer promotion: uses `create_if_missing(false)` so
+/// an externally deleted file returns [`StoreError::NotInitialized`] instead of being recreated.
+async fn initialize_for_promotion(
+    canonical: &Path,
+) -> Result<(SqliteConnection, OpenLock, OwnerGuard), StoreError> {
+    let owner = OwnerToken::claim_canonical(canonical)?;
+    check_database_leaf(canonical)?;
+    let writer_lock = WriterLock::try_acquire(canonical)?;
+    let open_lock = OpenLock::acquire_from_canonical(canonical).map_err(io_failure)?;
+    ensure_existing_nonempty_leaf(canonical)?;
+    let options = base_options(canonical).create_if_missing(false);
+    let (connection, open_lock) = initialize_locked_with(canonical, open_lock, options)
+        .await
+        .map_err(|error| match error {
+            StoreError::Sqlx(sqlx_error) => map_missing_database_error(canonical, sqlx_error),
+            other => other,
+        })?;
+    let guard = OwnerGuard::new(owner.with_identity(canonical), Some(writer_lock));
+    Ok((connection, open_lock, guard))
+}
+
 /// Opens `canonical` strictly read-only without creating files, taking `.<db-file-name>.writer.lock`,
 /// running migrations, or changing journal mode.
 async fn initialize_read_only(
@@ -679,29 +749,10 @@ async fn initialize_read_only(
     check_database_leaf(canonical)?;
     let owner = OwnerToken::claim_canonical_with_mode(canonical, AccessMode::ReadOnly)?;
     let open_lock = OpenLock::acquire_shared_if_exists(canonical).map_err(io_failure)?;
-    match std::fs::symlink_metadata(canonical) {
-        Ok(metadata) if metadata.file_type().is_symlink() => {
-            return Err(io_failure(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("{} is a symbolic link", canonical.display()),
-            )));
-        }
-        Ok(metadata) if !metadata.is_file() => {
-            return Err(io_failure(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("{} is not a regular file", canonical.display()),
-            )));
-        }
-        Ok(metadata) if metadata.len() == 0 => {
-            return Err(StoreError::NotInitialized(canonical.to_path_buf()));
-        }
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Err(StoreError::NotInitialized(canonical.to_path_buf()));
-        }
-        Err(error) => return Err(io_failure(error)),
-    }
-    let mut connection = SqliteConnection::connect_with(&read_only_options(canonical)).await?;
+    ensure_existing_nonempty_leaf(canonical)?;
+    let mut connection = SqliteConnection::connect_with(&read_only_options(canonical))
+        .await
+        .map_err(|error| map_missing_database_error(canonical, error))?;
     if let Err(error) = configure_no_checkpoint_on_close(&mut connection).await {
         let _ = connection.close().await;
         return Err(error);
@@ -714,8 +765,9 @@ async fn initialize_read_only(
     Ok((connection, open_lock, guard))
 }
 
-/// Opens `canonical` in `Auto` mode: attempts the companion writer lock first; if another writer
-/// holds it, falls back to `ReadOnly` without failing.
+/// Opens `canonical` in `Auto` mode using the same `OwnerToken -> WriterLock -> OpenLock` order as
+/// `ReadWrite`, falling back to `ReadOnly` when another writer (in-process or cross-process) holds
+/// ownership so concurrent `ReadWrite` + `Auto` opens never double-fail.
 async fn initialize_auto(
     canonical: &Path,
 ) -> Result<
@@ -727,21 +779,19 @@ async fn initialize_auto(
     ),
     StoreError,
 > {
+    let owner = match OwnerToken::claim_canonical(canonical) {
+        Ok(owner) => owner,
+        Err(StoreError::AlreadyOpen(_)) => {
+            let (connection, open_lock, guard) = initialize_read_only(canonical).await?;
+            return Ok((connection, open_lock, Some(guard), AccessMode::ReadOnly));
+        }
+        Err(other) => return Err(other),
+    };
     check_database_leaf(canonical)?;
     match WriterLock::try_acquire(canonical) {
-        Ok(writer_lock) => {
-            let owner = OwnerToken::claim_canonical(canonical)?;
-            let open_lock = OpenLock::acquire_from_canonical(canonical).map_err(io_failure)?;
-            let (connection, open_lock) = initialize_locked(canonical, open_lock).await?;
-            let guard = OwnerGuard::new(owner.with_identity(canonical), Some(writer_lock));
-            Ok((
-                connection,
-                Some(open_lock),
-                Some(guard),
-                AccessMode::ReadWrite,
-            ))
-        }
+        Ok(writer_lock) => finish_read_write(canonical, owner, writer_lock).await,
         Err(StoreError::WriterLocked(_)) => {
+            drop(owner);
             let (connection, open_lock, guard) = initialize_read_only(canonical).await?;
             Ok((connection, open_lock, Some(guard), AccessMode::ReadOnly))
         }
@@ -781,7 +831,15 @@ pub(crate) async fn initialize_locked(
     path: &Path,
     lock: OpenLock,
 ) -> Result<(SqliteConnection, OpenLock), StoreError> {
-    let mut connection = initialization_connection(path).await?;
+    initialize_locked_with(path, lock, base_options(path)).await
+}
+
+async fn initialize_locked_with(
+    _path: &Path,
+    lock: OpenLock,
+    options: SqliteConnectOptions,
+) -> Result<(SqliteConnection, OpenLock), StoreError> {
+    let mut connection = initialization_connection_with(&options).await?;
     if let Err(error) = run_initialization(&mut connection).await {
         // The refusal is the answer; teardown of an unusable connection must not replace it.
         let _ = connection.close().await;
@@ -792,9 +850,19 @@ pub(crate) async fn initialize_locked(
 
 /// The one connection the initialization window uses: the authority options plus no checkpointing
 /// on close, applied before the first statement.
+#[cfg(test)]
 async fn initialization_connection(path: &Path) -> Result<SqliteConnection, StoreError> {
-    let mut connection = SqliteConnection::connect_with(&base_options(path)).await?;
-    configure_no_checkpoint_on_close(&mut connection).await?;
+    initialization_connection_with(&base_options(path)).await
+}
+
+async fn initialization_connection_with(
+    options: &SqliteConnectOptions,
+) -> Result<SqliteConnection, StoreError> {
+    let mut connection = SqliteConnection::connect_with(options).await?;
+    if let Err(error) = configure_no_checkpoint_on_close(&mut connection).await {
+        let _ = connection.close().await;
+        return Err(error);
+    }
     Ok(connection)
 }
 
@@ -1057,8 +1125,8 @@ impl MindStore {
         let canonical = self.path.clone();
         let served = startup_worker(
             move |answer| {
-                let (connection, open_lock, writer_guard, _mode) =
-                    futures_executor::block_on(initialize_read_write(&canonical))?;
+                let (connection, open_lock, writer_guard) =
+                    futures_executor::block_on(initialize_for_promotion(&canonical))?;
                 let slot = Arc::new(Mutex::new(Some((connection, writer_guard))));
                 let handover = answer.handover(Arc::clone(&slot));
                 if !(handover.queued() && handover.wait()) {
@@ -1082,11 +1150,20 @@ impl MindStore {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take();
-        if let Some((new_connection, Some(writer_guard))) = promoted {
-            let old_connection = lease.promote_in_place(new_connection, writer_guard);
-            ack.acknowledge();
-            let _ = old_connection.close().await;
-            return Ok(AccessMode::ReadWrite);
+        if let Some((new_connection, writer_guard)) = promoted {
+            match lease.promote_in_place(new_connection, writer_guard) {
+                Ok(old_connection) => {
+                    ack.acknowledge();
+                    let _ = old_connection.close().await;
+                    return Ok(AccessMode::ReadWrite);
+                }
+                Err((candidate, guard, error)) => {
+                    let _ = candidate.close().await;
+                    drop(guard);
+                    ack.acknowledge();
+                    return Err(error);
+                }
+            }
         }
         ack.acknowledge();
         Err(worker_failure())
