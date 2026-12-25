@@ -770,11 +770,34 @@ impl TenantRepos {
 /// mutating method fails fast with [`crate::spoke::reject::READ_ONLY_SECONDARY`].
 pub(crate) struct ReadOnlyDocumentAdapter {
     store: Option<Arc<ReadOnlyStore>>,
+    services: HostServices,
 }
 
 impl ReadOnlyDocumentAdapter {
-    pub(crate) fn new(store: Option<Arc<ReadOnlyStore>>) -> Self {
-        Self { store }
+    pub(crate) fn new(store: Option<Arc<ReadOnlyStore>>, services: HostServices) -> Self {
+        Self { store, services }
+    }
+
+    async fn offloaded<U: Send + 'static>(
+        &self,
+        store: &Arc<ReadOnlyStore>,
+        job: impl FnOnce(&ReadOnlyStore) -> Result<U, mindcore_spi::knowledge::KnowledgeError>
+            + Send
+            + 'static,
+    ) -> Result<U, mindcore_spi::knowledge::KnowledgeError> {
+        let store = Arc::clone(store);
+        match mindcore_spi::off_caller(&self.services, move || job(&store)).await {
+            Ok(answer) => answer,
+            Err(SpiError::Settlement(reject)) => Err(
+                mindcore_spi::knowledge::KnowledgeError::HostBlockingFailed {
+                    message: reject.message,
+                    details: reject.details.unwrap_or_default(),
+                },
+            ),
+            Err(error) => Err(mindcore_spi::knowledge::KnowledgeError::ProviderFailed(
+                error.to_string(),
+            )),
+        }
     }
 
     fn read_only_err() -> mindcore_spi::knowledge::KnowledgeError {
@@ -820,7 +843,9 @@ impl mindcore_spi::knowledge::DocumentStore for ReadOnlyDocumentAdapter {
         let Some(store) = self.store.as_ref() else {
             return Ok(None);
         };
-        store.document_head(document)
+        let document = document.clone();
+        self.offloaded(store, move |store| store.document_head(&document))
+            .await
     }
 
     async fn blob(
@@ -830,7 +855,9 @@ impl mindcore_spi::knowledge::DocumentStore for ReadOnlyDocumentAdapter {
         let Some(store) = self.store.as_ref() else {
             return Err(Self::not_found(&version.document));
         };
-        store.blob(version)
+        let version = version.clone();
+        self.offloaded(store, move |store| store.blob(&version))
+            .await
     }
 
     async fn stage(
@@ -879,7 +906,9 @@ impl mindcore_spi::knowledge::DocumentStore for ReadOnlyDocumentAdapter {
         let Some(store) = self.store.as_ref() else {
             return Ok(None);
         };
-        store.lineage(operation_id)
+        let operation_id = operation_id.to_owned();
+        self.offloaded(store, move |store| store.lineage(&operation_id))
+            .await
     }
 
     async fn write_lineage(
@@ -897,7 +926,9 @@ impl mindcore_spi::knowledge::DocumentStore for ReadOnlyDocumentAdapter {
         let Some(store) = self.store.as_ref() else {
             return Err(Self::not_found(document));
         };
-        store.changes(document)
+        let document = document.clone();
+        self.offloaded(store, move |store| store.changes(&document))
+            .await
     }
 
     async fn log(
@@ -909,7 +940,10 @@ impl mindcore_spi::knowledge::DocumentStore for ReadOnlyDocumentAdapter {
         let Some(store) = self.store.as_ref() else {
             return Err(Self::not_found(&to.document));
         };
-        store.log(from, to)
+        let from = from.clone();
+        let to = to.clone();
+        self.offloaded(store, move |store| store.log(&from, &to))
+            .await
     }
 
     async fn diff(
@@ -921,7 +955,10 @@ impl mindcore_spi::knowledge::DocumentStore for ReadOnlyDocumentAdapter {
         let Some(store) = self.store.as_ref() else {
             return Err(Self::not_found(&from.document));
         };
-        store.diff(from, to)
+        let from = from.clone();
+        let to = to.clone();
+        self.offloaded(store, move |store| store.diff(&from, &to))
+            .await
     }
 }
 
@@ -968,13 +1005,89 @@ mod tests {
             .await
             .expect("write lineage record");
         let ro_view = ReadOnlyStore::open_read_only(writer.repository_path()).expect("open ro");
-        let adapter = ReadOnlyDocumentAdapter::new(Some(Arc::new(ro_view)));
+        let adapter =
+            ReadOnlyDocumentAdapter::new(Some(Arc::new(ro_view)), repos.services().clone());
         assert_eq!(
             adapter
                 .lineage("op-adapter-lineage")
                 .await
                 .expect("adapter lineage"),
             Some(record)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn read_only_document_adapter_reads_run_on_host_worker() {
+        use mindcore_spi::knowledge::{DocumentRef, DocumentStore, StageRequest};
+
+        let temp = tempfile::TempDir::new().expect("temporary root");
+        let authorities = Arc::new(
+            match TenantAuthorities::open(temp.path().join("root")).await {
+                SpokeResult::Ok(authorities) => authorities,
+                SpokeResult::Reject(reject) => panic!("authority root: {reject:?}"),
+            },
+        );
+        let repos = TenantRepos::new(Arc::clone(&authorities));
+        let writer = match repos.for_tenant("acme").await {
+            SpokeResult::Ok(store) => store,
+            SpokeResult::Reject(reject) => panic!("writer store: {reject:?}"),
+        };
+        let document = DocumentRef {
+            collection: "wren".to_owned(),
+            entry_id: "spec.worker".to_owned(),
+        };
+        let attempt1 = writer.begin_attempt().await.expect("attempt 1");
+        let staged1 = writer
+            .stage(StageRequest {
+                document: &document,
+                path: "spec.worker.md",
+                bytes: b"v1\n",
+                expected_base: None,
+                attempt: &attempt1,
+            })
+            .await
+            .expect("stage 1");
+        let v1 = writer
+            .publish(&attempt1, &staged1)
+            .await
+            .expect("publish 1");
+        let attempt2 = writer.begin_attempt().await.expect("attempt 2");
+        let staged2 = writer
+            .stage(StageRequest {
+                document: &document,
+                path: "spec.worker.md",
+                bytes: b"v2\n",
+                expected_base: Some(v1.version),
+                attempt: &attempt2,
+            })
+            .await
+            .expect("stage 2");
+        let v2 = writer
+            .publish(&attempt2, &staged2)
+            .await
+            .expect("publish 2");
+
+        let (services, ran_on) = crate::spoke::entry::host_fixture::threaded();
+        let ro_view = ReadOnlyStore::open_read_only(writer.repository_path()).expect("open ro");
+        let adapter = ReadOnlyDocumentAdapter::new(Some(Arc::new(ro_view)), services);
+        let awaiting = std::thread::current().id();
+
+        assert!(adapter.head(&document).await.expect("head").is_some());
+        assert_eq!(adapter.blob(&v1).await.expect("blob"), b"v1\n");
+        assert!(!adapter
+            .changes(&document)
+            .await
+            .expect("changes")
+            .is_empty());
+        assert!(!adapter.log(&v1, &v2).await.expect("log").is_empty());
+        let _ = adapter.diff(&v1, &v2).await.expect("diff");
+        assert_eq!(adapter.lineage("missing").await.expect("lineage"), None);
+
+        let ran = ran_on.lock().expect("worker record");
+        assert_eq!(ran.len(), 6, "all 6 read methods ran on the host worker");
+        assert!(
+            ran.iter().all(|id| *id != awaiting),
+            "every blocking read ran off the awaiting task: {ran:?}"
         );
     }
 

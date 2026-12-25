@@ -2735,7 +2735,12 @@ impl MindKnowledgePort {
                 SpokeResult::Ok(view) => view,
                 SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
             };
-            Arc::new(crate::spoke::entry::authority::ReadOnlyDocumentAdapter::new(view))
+            Arc::new(
+                crate::spoke::entry::authority::ReadOnlyDocumentAdapter::new(
+                    view,
+                    repos.services().clone(),
+                ),
+            )
         } else {
             match self.tenant_store(&admitted).await {
                 SpokeResult::Ok(store) => store as Arc<dyn DocumentStore>,

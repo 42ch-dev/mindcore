@@ -197,7 +197,7 @@ struct ClientState {
     adoption: Option<AdoptionRoute>,
     /// `true` once SQLite is `ReadWrite`, the writable `GitDocumentStore` is open, AND
     /// `activation::activate` has succeeded for this client.
-    writer_ready: AtomicBool,
+    writer_ready: Arc<AtomicBool>,
 }
 
 /// An owning client: one authority database, one tenant and one fixed
@@ -344,7 +344,7 @@ impl MindcoreClient {
                 caller,
                 journal,
                 adoption,
-                writer_ready: AtomicBool::new(writer_ready),
+                writer_ready: Arc::new(AtomicBool::new(writer_ready)),
             })),
             #[cfg(feature = "deliberation")]
             providers: MindProviders::default(),
@@ -428,7 +428,7 @@ impl MindcoreClient {
         options: Option<CreateMindOptions>,
     ) -> Result<MindInfo, JsError> {
         let (state, _) = Self::live(&this)?;
-        ensure_store_writable(&state.store)?;
+        ensure_store_writable(&state.store, &state.writer_ready)?;
         let options = options.unwrap_or(CreateMindOptions {
             mind_id: None,
             display_name: None,
@@ -527,6 +527,7 @@ impl MindcoreClient {
             mind,
             state.caller.as_str().to_owned(),
             Arc::clone(&state.store),
+            Arc::clone(&state.writer_ready),
             closed,
         ))
     }
@@ -542,7 +543,7 @@ impl MindcoreClient {
         input: ProfileInput,
     ) -> Result<ProfileView, JsError> {
         let (state, _) = Self::live(&this)?;
-        ensure_store_writable(&state.store)?;
+        ensure_store_writable(&state.store, &state.writer_ready)?;
         crate::production::save_profile(&state.store, &state.caller, mind_id, input).await
     }
 
@@ -601,6 +602,7 @@ impl MindcoreClient {
             mind,
             principal_id,
             Arc::clone(&state.store),
+            Arc::clone(&state.writer_ready),
             closed,
         ))
     }
@@ -688,6 +690,9 @@ pub struct MindHandle {
     mind: Option<Arc<Mind>>,
     /// The client's authority, so a profile read re-admits this handle's own principal.
     store: Arc<MindStore>,
+    /// Shared with the owning client: `true` only once SQLite is `ReadWrite`, the writable
+    /// `GitDocumentStore` is open, AND `activation::activate` has succeeded.
+    writer_ready: Arc<AtomicBool>,
     /// The owning client's flag: closing the client closes every handle it opened.
     client_closed: Arc<AtomicBool>,
     closed: bool,
@@ -1139,8 +1144,9 @@ impl MindHandle {
     /// SQLite or Git.
     fn writable_live(this: &Instance<Self>) -> Result<Arc<Mind>, JsError> {
         let mind = Self::live(this)?;
-        let store = this.with(|handle| Arc::clone(&handle.store));
-        ensure_store_writable(&store)?;
+        let (store, writer_ready) =
+            this.with(|handle| (Arc::clone(&handle.store), Arc::clone(&handle.writer_ready)));
+        ensure_store_writable(&store, &writer_ready)?;
         Ok(mind)
     }
 
@@ -1148,8 +1154,9 @@ impl MindHandle {
     /// touching SQLite or Git.
     fn writable_writer(this: &Instance<Self>) -> Result<(Arc<Mind>, String, String), JsError> {
         let (mind, principal_id, mind_id) = Self::writer(this)?;
-        let store = this.with(|handle| Arc::clone(&handle.store));
-        ensure_store_writable(&store)?;
+        let (store, writer_ready) =
+            this.with(|handle| (Arc::clone(&handle.store), Arc::clone(&handle.writer_ready)));
+        ensure_store_writable(&store, &writer_ready)?;
         Ok((mind, principal_id, mind_id))
     }
 
@@ -1184,6 +1191,7 @@ impl MindHandle {
         mind: Mind,
         principal_id: String,
         store: Arc<MindStore>,
+        writer_ready: Arc<AtomicBool>,
         client_closed: Arc<AtomicBool>,
     ) -> Self {
         Self {
@@ -1191,6 +1199,7 @@ impl MindHandle {
             principal_id,
             mind: Some(Arc::new(mind)),
             store,
+            writer_ready,
             client_closed,
             closed: false,
         }
@@ -1214,9 +1223,10 @@ fn access_mode_kind(mode: AccessMode) -> AccessModeKind {
     }
 }
 
-/// Refuses a mutating call when the client's store is currently in read-only secondary mode.
-fn ensure_store_writable(store: &MindStore) -> Result<(), JsError> {
-    if store.access_mode() == AccessMode::ReadOnly {
+/// Refuses a mutating call when the client's store is currently in read-only secondary mode or
+/// has not yet completed promotion of SQLite, Git, and activation state.
+fn ensure_store_writable(store: &MindStore, writer_ready: &AtomicBool) -> Result<(), JsError> {
+    if store.access_mode() == AccessMode::ReadOnly || !writer_ready.load(Ordering::SeqCst) {
         return Err(read_only_secondary());
     }
     Ok(())
