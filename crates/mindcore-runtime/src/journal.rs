@@ -263,20 +263,26 @@ pub fn journal_dir(
                     "journal target {path} could not be renamed into place: {error}"
                 )))
             })?;
-            let mut cursor = Some(resolved.clone());
-            while let Some(directory) = cursor {
-                std::fs::File::open(&directory)
-                    .and_then(|directory| directory.sync_all())
-                    .map_err(|error| {
-                        SpiError::Settlement(spoke_reject(format!(
-                            "the directory {} could not be synced: {error}",
-                            directory.display()
-                        )))
-                    })?;
-                if directory == canonical_root {
-                    break;
+            // Windows refuses `File::open` + `FlushFileBuffers` (`sync_all`) on directories with
+            // `ERROR_ACCESS_DENIED` (`os error 5`), so skip directory syncing there while keeping
+            // file sync, atomic rename, and readback verification on all platforms.
+            #[cfg(not(windows))]
+            {
+                let mut cursor = Some(resolved.clone());
+                while let Some(directory) = cursor {
+                    std::fs::File::open(&directory)
+                        .and_then(|directory| directory.sync_all())
+                        .map_err(|error| {
+                            SpiError::Settlement(spoke_reject(format!(
+                                "the directory {} could not be synced: {error}",
+                                directory.display()
+                            )))
+                        })?;
+                    if directory == canonical_root {
+                        break;
+                    }
+                    cursor = directory.parent().map(Path::to_path_buf);
                 }
-                cursor = directory.parent().map(Path::to_path_buf);
             }
             let landed = std::fs::read_to_string(&file).map_err(|error| {
                 SpiError::Settlement(spoke_reject(format!(
