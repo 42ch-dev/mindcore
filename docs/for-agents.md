@@ -11,9 +11,7 @@ entry: layout, checks, and documentation conventions. User-facing usage lives in
 | `crates/mindcore-base` | Domain types, IR, cognition derivation; no I/O |
 | `crates/mindcore-spi` | Workflow contracts and provider seams |
 | `crates/mindcore-sqlite` | SQLite store, scoped ports, embedded migrations |
-| `crates/mindcore-knowledge` | Git-backed document storage and validated write gate |
-| `crates/mindcore-spoke` | SPOKE adapter and per-Mind served faces |
-| `crates/mindcore-runtime` | Facade, workflow composition and Connect surface assembly |
+| `crates/mindcore-runtime` | Mind facade, workflow composition and Connect surface assembly; carries the merged knowledge (`src/knowledge`) and spoke (`src/spoke`) modules |
 | `crates/mindcore-daemon` | Unix-socket SPOKE host |
 | `crates/mindcore-nshm` | Public typed `"mindcore"` Native Shell module over the facade; the only in-process TypeScript-host form |
 | `crates/mindcore-reference` | Host-side rendering reference and probe |

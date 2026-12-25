@@ -140,7 +140,7 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
         run: echo "::notice::${VERSION} is a prerelease and never uploads; the API diff gate is skipped."
 
-  # The seven-crate public cohort publishes in the topological order of its
+  # The five-crate public cohort publishes in the topological order of its
   # internal dependencies — each manifest pins the registry version of the crates
   # it actually depends on, so this order is not a claim that every crate depends
   # on every earlier one — and each pair splits verification from the
@@ -154,9 +154,9 @@ jobs:
   # publish-*: `id-token: write` for crates.io Trusted Publishing; the upload
   # runs `--no-verify`, so no dependency build script shares its job.
   #
-  # The `needs` chain keeps that order: base, spi, sqlite, knowledge, spoke,
-  # runtime, nshm — with `tag-sqlite` between sqlite and knowledge, so the
-  # published migration set is tagged before anything that depends on it moves on.
+  # The `needs` chain keeps that order: base, spi, sqlite, runtime, nshm —
+  # with `tag-sqlite` between sqlite and runtime, so the published migration set
+  # is tagged before anything that depends on it moves on.
   # `mindcore-daemon`, `mindcore-reference` and the test-only
   # `mindcore-consumer-tests` are `publish = false` and have no job here.
 
@@ -398,109 +398,9 @@ jobs:
             echo "Created ${TAG} at ${SHA}"
           fi
 
-  verify-knowledge:
-    name: verify-knowledge
-    needs: [prepare, tag-sqlite]
-    if: >
-      needs.prepare.result == 'success' &&
-      !contains(needs.prepare.outputs.version, '-')
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.event.pull_request.merge_commit_sha }}
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        with:
-          toolchain: stable
-
-      - name: Verify mindcore-knowledge
-        run: ./tooling/release/verify-crate.sh mindcore-knowledge
-
-  publish-knowledge:
-    name: publish-knowledge
-    needs: [prepare, verify-knowledge]
-    if: >
-      needs.prepare.result == 'success' &&
-      !contains(needs.prepare.outputs.version, '-')
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      id-token: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.event.pull_request.merge_commit_sha }}
-          fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        with:
-          toolchain: stable
-
-      - name: Authenticate to crates.io
-        id: crates-io-auth
-        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
-
-      - name: Publish mindcore-knowledge
-        run: ./tooling/release/publish-crate.sh mindcore-knowledge
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ steps.crates-io-auth.outputs.token }}
-
-  verify-spoke:
-    name: verify-spoke
-    needs: [prepare, publish-knowledge]
-    if: >
-      needs.prepare.result == 'success' &&
-      !contains(needs.prepare.outputs.version, '-')
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.event.pull_request.merge_commit_sha }}
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        with:
-          toolchain: stable
-
-      - name: Verify mindcore-spoke
-        run: ./tooling/release/verify-crate.sh mindcore-spoke
-
-  publish-spoke:
-    name: publish-spoke
-    needs: [prepare, verify-spoke]
-    if: >
-      needs.prepare.result == 'success' &&
-      !contains(needs.prepare.outputs.version, '-')
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      id-token: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.event.pull_request.merge_commit_sha }}
-          fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        with:
-          toolchain: stable
-
-      - name: Authenticate to crates.io
-        id: crates-io-auth
-        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
-
-      - name: Publish mindcore-spoke
-        run: ./tooling/release/publish-crate.sh mindcore-spoke
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ steps.crates-io-auth.outputs.token }}
-
   verify-runtime:
     name: verify-runtime
-    needs: [prepare, publish-spoke]
+    needs: [prepare, tag-sqlite]
     if: >
       needs.prepare.result == 'success' &&
       !contains(needs.prepare.outputs.version, '-')
@@ -614,8 +514,6 @@ jobs:
       - publish-base
       - publish-spi
       - publish-sqlite
-      - publish-knowledge
-      - publish-spoke
       - publish-runtime
       - publish-nshm
     if: >
