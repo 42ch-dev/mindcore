@@ -76,6 +76,10 @@ pub enum StoreError {
 pub enum AccessMode {
     /// Writes are permitted; this handle owns the companion writer lock and process claim.
     ReadWrite,
+    /// SQLite atomic writes are permitted via WAL + `BEGIN IMMEDIATE` + `busy_timeout`, but this
+    /// handle does not own the companion writer lock (bare-Git and multi-step `ingest` writes must
+    /// refuse with `READ_ONLY_SECONDARY`).
+    SharedSqlite,
     /// Reads only (`PRAGMA query_only = ON`); writes fail with [`StoreError::ReadOnly`].
     ReadOnly,
 }
@@ -188,16 +192,33 @@ impl ConnectionLease {
         self.access_mode
     }
 
-    /// Returns [`StoreError::ReadOnly`] when this lease cannot perform writes.
-    pub fn ensure_writable(&self) -> Result<(), StoreError> {
+    /// Returns [`StoreError::ReadOnly`] when this lease cannot perform SQLite writes
+    /// ([`AccessMode::ReadOnly`]). Both [`AccessMode::ReadWrite`] and
+    /// [`AccessMode::SharedSqlite`] are permitted.
+    pub fn ensure_sqlite_writable(&self) -> Result<(), StoreError> {
         if self.access_mode == AccessMode::ReadOnly {
             return Err(StoreError::ReadOnly);
         }
         Ok(())
     }
 
-    /// Replaces the parked read-only connection with a newly opened writable connection and
-    /// installs the companion writer guard atomically across all clones of this handle.
+    /// Returns [`StoreError::ReadOnly`] unless this lease holds exclusive write ownership
+    /// ([`AccessMode::ReadWrite`]).
+    pub fn ensure_exclusive_writer(&self) -> Result<(), StoreError> {
+        if self.access_mode != AccessMode::ReadWrite {
+            return Err(StoreError::ReadOnly);
+        }
+        Ok(())
+    }
+
+    /// Returns [`StoreError::ReadOnly`] when this lease cannot perform SQLite writes.
+    pub fn ensure_writable(&self) -> Result<(), StoreError> {
+        self.ensure_sqlite_writable()
+    }
+
+    /// Replaces the parked read-only or shared-SQLite connection with a newly opened writable
+    /// connection and installs the companion writer guard atomically across all clones of this
+    /// handle.
     ///
     /// Returns `Err((new_connection, guard, StoreError::ConnectionClosed))` if the handle was
     /// closed before promotion committed, leaving ownership and teardown to the caller.
@@ -375,7 +396,7 @@ impl ConnectionLease {
         work: impl FnOnce(&mut Transaction<'_, Sqlite>) -> T,
         commit: impl FnOnce(&T) -> bool,
     ) -> Result<(T, FenceTerminal), StoreError> {
-        self.ensure_writable()?;
+        self.ensure_sqlite_writable()?;
         self.refuse_unprovable_begin()?;
         // SQLx sends one command to build the transaction below, and its destructor sends another on
         // a failure; an observed statement leaves the exclusive lease's command channel empty, so
@@ -1304,12 +1325,28 @@ impl ConnectionHandle {
         self.inner().lock().access_mode
     }
 
-    /// Returns [`StoreError::ReadOnly`] when this handle cannot perform writes.
-    pub fn ensure_writable(&self) -> Result<(), StoreError> {
+    /// Returns [`StoreError::ReadOnly`] when this handle cannot perform SQLite writes
+    /// ([`AccessMode::ReadOnly`]). Both [`AccessMode::ReadWrite`] and
+    /// [`AccessMode::SharedSqlite`] are permitted.
+    pub fn ensure_sqlite_writable(&self) -> Result<(), StoreError> {
         if self.access_mode() == AccessMode::ReadOnly {
             return Err(StoreError::ReadOnly);
         }
         Ok(())
+    }
+
+    /// Returns [`StoreError::ReadOnly`] unless this handle holds exclusive write ownership
+    /// ([`AccessMode::ReadWrite`]).
+    pub fn ensure_exclusive_writer(&self) -> Result<(), StoreError> {
+        if self.access_mode() != AccessMode::ReadWrite {
+            return Err(StoreError::ReadOnly);
+        }
+        Ok(())
+    }
+
+    /// Returns [`StoreError::ReadOnly`] when this handle cannot perform SQLite writes.
+    pub fn ensure_writable(&self) -> Result<(), StoreError> {
+        self.ensure_sqlite_writable()
     }
 
     /// Whether close was requested on this handle or any of its clones.

@@ -227,7 +227,7 @@ impl SplitKnowledgePort {
                 bytes,
             });
         }
-        if admitted.authority.access_mode() == mindcore_sqlite::AccessMode::ReadOnly {
+        if admitted.authority.access_mode() != mindcore_sqlite::AccessMode::ReadWrite {
             return crate::spoke::reject::read_only_secondary();
         }
         let store = match repos.for_tenant(&admitted.tenant).await {
@@ -458,8 +458,8 @@ impl SplitKnowledgePort {
         }
     }
 
-    /// Refuses with `READ_ONLY_SECONDARY` when the scope's tenant authority is currently opened
-    /// in [`mindcore_sqlite::AccessMode::ReadOnly`].
+    /// Refuses with `READ_ONLY_SECONDARY` when the scope's tenant authority is not currently opened
+    /// in [`mindcore_sqlite::AccessMode::ReadWrite`].
     async fn ensure_tenant_writable(&self, scope: &Scope) -> SpokeResult<()> {
         let Some(tenant) = scope
             .extensions
@@ -475,7 +475,7 @@ impl SplitKnowledgePort {
             SpokeResult::Ok(authority) => authority,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        if authority.access_mode() == mindcore_sqlite::AccessMode::ReadOnly {
+        if authority.access_mode() != mindcore_sqlite::AccessMode::ReadWrite {
             return crate::spoke::reject::read_only_secondary();
         }
         SpokeResult::Ok(())
@@ -602,7 +602,7 @@ impl SplitKnowledgePort {
             SpokeResult::Ok(digest) => digest,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        if admitted.authority.access_mode() == mindcore_sqlite::AccessMode::ReadOnly {
+        if admitted.authority.access_mode() != mindcore_sqlite::AccessMode::ReadWrite {
             return crate::spoke::reject::read_only_secondary();
         }
         let store = match repos.for_tenant(&admitted.tenant).await {

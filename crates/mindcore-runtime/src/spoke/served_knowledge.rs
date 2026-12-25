@@ -355,7 +355,7 @@ impl MindKnowledgePort {
             SpokeResult::Ok(admitted) => admitted,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        if admitted.authority.access_mode() == mindcore_sqlite::AccessMode::ReadOnly {
+        if admitted.authority.access_mode() != mindcore_sqlite::AccessMode::ReadWrite {
             return crate::spoke::reject::read_only_secondary();
         }
         self.revocation
@@ -672,7 +672,7 @@ impl MindKnowledgePort {
         collection: &str,
         entry_id: &str,
     ) -> SpokeResult<Vec<(DocumentRef, u64)>> {
-        if admitted.authority.access_mode() == mindcore_sqlite::AccessMode::ReadOnly {
+        if admitted.authority.access_mode() != mindcore_sqlite::AccessMode::ReadWrite {
             return SpokeResult::Ok(Vec::new());
         }
         let store = match self.tenant_store(admitted).await {
@@ -726,7 +726,7 @@ impl MindKnowledgePort {
         entry_id: &str,
         advanced: Vec<(DocumentRef, u64)>,
     ) -> SpokeResult<()> {
-        if admitted.authority.access_mode() == mindcore_sqlite::AccessMode::ReadOnly {
+        if admitted.authority.access_mode() != mindcore_sqlite::AccessMode::ReadWrite {
             return SpokeResult::Ok(());
         }
         let store = match self.tenant_store(admitted).await {
@@ -814,7 +814,7 @@ impl MindKnowledgePort {
     /// and it names the document and both commits. A collection with no head is an empty
     /// inventory, not a failure.
     async fn ensured(&self, admitted: &Admitted, collection: &str) -> SpokeResult<()> {
-        if admitted.authority.access_mode() == mindcore_sqlite::AccessMode::ReadOnly {
+        if admitted.authority.access_mode() != mindcore_sqlite::AccessMode::ReadWrite {
             return SpokeResult::Ok(());
         }
         let store = match self.tenant_store(admitted).await {
@@ -886,7 +886,7 @@ impl MindKnowledgePort {
     /// answers no error. A repair that cannot be written is not allowed to fail the read: the
     /// document is already served, and the next read repairs again.
     async fn repair(&self, admitted: &Admitted, claim: &Claim, collection: &str, entry_id: &str) {
-        if admitted.authority.access_mode() == mindcore_sqlite::AccessMode::ReadOnly {
+        if admitted.authority.access_mode() != mindcore_sqlite::AccessMode::ReadWrite {
             return;
         }
         let (Some(principal), Some(request)) =
@@ -2722,7 +2722,7 @@ impl MindKnowledgePort {
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
         let documents: Arc<dyn DocumentStore> = if admitted.authority.access_mode()
-            == mindcore_sqlite::AccessMode::ReadOnly
+            != mindcore_sqlite::AccessMode::ReadWrite
         {
             let Some(repos) = self.repos.as_ref() else {
                 return spoke_reject(
@@ -2812,7 +2812,7 @@ impl MindKnowledgePort {
         if digest.is_some_and(|digest| intent.request_digest != digest) {
             return SpokeResult::Reject(request_digest_mismatch());
         }
-        if admitted.authority.access_mode() == mindcore_sqlite::AccessMode::ReadOnly {
+        if admitted.authority.access_mode() != mindcore_sqlite::AccessMode::ReadWrite {
             // Answer persisted terminal receipts directly on a read-only secondary with zero Git
             // or SQLite writes. An unsettled intent row requires the full `receipt_of` evidence
             // walk (batch/attempt/witness/settled refs) and read-repair transaction I2, which
@@ -2877,7 +2877,7 @@ impl MindKnowledgePort {
             SpokeResult::Ok(admitted) => admitted,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        if admitted.authority.access_mode() == mindcore_sqlite::AccessMode::ReadOnly {
+        if admitted.authority.access_mode() != mindcore_sqlite::AccessMode::ReadWrite {
             return crate::spoke::reject::read_only_secondary();
         }
         let registered = match registered_collection(&admitted.authority, &scope.scope_id).await {

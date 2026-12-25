@@ -1286,11 +1286,11 @@ async fn utf8_blob_column_decodes_identically_on_point_and_list_reads() {
     connection.close().await.unwrap();
 }
 
-/// S-1: D-1 — non-empty `extensions` on candidates, records and receipts are
-/// dropped on write and reconstructed empty on read; a reflection keeps its map
-/// as the positive control.
+/// Migration 0027 persists `extensions` on candidates and records; receipts
+/// still have no `extensions_json` column and reconstruct empty on read, while
+/// reflections continue to persist their map.
 #[tokio::test]
-async fn nonempty_extensions_dropped_on_write() {
+async fn candidate_and_record_extensions_persist_while_receipts_drop() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("settlement.db");
     let repo = SqliteMemoryRepository;
@@ -1300,11 +1300,11 @@ async fn nonempty_extensions_dropped_on_write() {
     let mut candidate = pending_candidate();
     candidate
         .extensions
-        .insert("scratch".into(), json!({"note": "ephemeral"}));
+        .insert("scratch".into(), json!({"note": "kept-on-candidate"}));
     let mut record = live_record();
     record
         .extensions
-        .insert("scratch".into(), json!({"note": "ephemeral"}));
+        .insert("scratch".into(), json!({"note": "kept-on-record"}));
     let mut receipt = committed_receipt();
     receipt
         .extensions
@@ -1319,13 +1319,19 @@ async fn nonempty_extensions_dropped_on_write() {
         .await
         .unwrap()
         .unwrap();
-    assert!(read.extensions.is_empty());
+    assert_eq!(
+        read.extensions.get("scratch"),
+        Some(&json!({"note": "kept-on-candidate"}))
+    );
     let read = repo
         .record(&mut tx, &SpaceId::new("spc_workshop"), "rec_1")
         .await
         .unwrap()
         .unwrap();
-    assert!(read.extensions.is_empty());
+    assert_eq!(
+        read.extensions.get("scratch"),
+        Some(&json!({"note": "kept-on-record"}))
+    );
     match repo.review_receipt(&mut tx, &receipt_key()).await.unwrap() {
         Some(ReceiptRead::Retained(receipt)) => assert!(receipt.extensions.is_empty()),
         other => panic!("expected retained receipt, got {other:?}"),

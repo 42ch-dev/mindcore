@@ -728,7 +728,7 @@ impl<'a> Session<'a> {
         if self.is_terminal() {
             return Ok(IngestStep::Finished(self.status()?));
         }
-        if self.authority.access_mode() == mindcore_sqlite::AccessMode::ReadOnly {
+        if self.authority.access_mode() != mindcore_sqlite::AccessMode::ReadWrite {
             return Err(crate::spoke::reject::read_only_secondary_reject());
         }
         self.require_writable().await?;

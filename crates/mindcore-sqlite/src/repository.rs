@@ -3,9 +3,9 @@
 //! Every statement reborrows the caller's `&mut Transaction`; this module never acquires a
 //! connection, opens a pool, or begins/commits/rolls back a transaction. Rows decode through
 //! the wire codec's JSON shapes, so invalid persisted payloads surface as
-//! [`SqliteRepositoryError::InvalidRow`], and `extensions` on candidates, records and
-//! receipts is reconstructed empty (the pinned schema has no column for it; see
-//! `task-1-schema-map.md` §3 D-1).
+//! [`SqliteRepositoryError::InvalidRow`]; `extensions` on candidates and records is
+//! persisted in `extensions_json`, while `receipts` still reconstructs an empty map (the
+//! receipt table has no column for it; see `task-1-schema-map.md` §3 D-1).
 
 use std::future::poll_fn;
 
@@ -62,6 +62,13 @@ fn to_json(value: &Value, what: &str) -> Result<String, SqliteRepositoryError> {
 
 fn from_json(raw: &str, what: &str) -> Result<Value, SqliteRepositoryError> {
     serde_json::from_str(raw).map_err(|error| invalid_row(format_args!("{what}: {error}")))
+}
+
+fn extensions_json_object(raw: &str, what: &str) -> Result<Value, SqliteRepositoryError> {
+    match from_json(raw, what)? {
+        value @ Value::Object(_) => Ok(value),
+        _ => Err(invalid_row(format_args!("{what} is not an object"))),
+    }
 }
 
 fn revision_i64(revision: &Number) -> Result<i64, SqliteRepositoryError> {
@@ -130,6 +137,7 @@ struct CandidateRow {
     expires_at: Option<String>,
     revision: i64,
     created_at: String,
+    extensions_json: String,
 }
 
 fn candidate_ir(row: CandidateRow) -> RepoResult<MemoryCandidateIr> {
@@ -161,7 +169,10 @@ fn candidate_ir(row: CandidateRow) -> RepoResult<MemoryCandidateIr> {
     );
     wire.insert("created_at".into(), row.created_at.into());
     wire.insert("revision".into(), row.revision.into());
-    wire.insert("extensions".into(), Map::new().into());
+    wire.insert(
+        "extensions".into(),
+        extensions_json_object(&row.extensions_json, "candidate extensions")?,
+    );
     if let Some(occurred_at) = row.occurred_at {
         wire.insert("occurred_at".into(), occurred_at.into());
     }
@@ -226,11 +237,16 @@ struct CandidateColumns {
     consumed_by: Option<String>,
     content_digest: Option<String>,
     expires_at: Option<String>,
+    extensions: String,
 }
 
 fn candidate_columns(candidate: &MemoryCandidateIr) -> RepoResult<CandidateColumns> {
     let mut wire = memory_candidate_to_wire(version(), candidate.clone());
     let object = wire_object(&mut wire, "candidate wire");
+    let extensions = to_json(
+        &object.remove("extensions").unwrap_or_else(|| json!({})),
+        "candidate extensions",
+    )?;
     let mut proposed = object.remove("proposed").and_then(|mut proposed| {
         proposed
             .as_object_mut()
@@ -267,6 +283,7 @@ fn candidate_columns(candidate: &MemoryCandidateIr) -> RepoResult<CandidateColum
                 expires_at: object
                     .remove("expires_at")
                     .and_then(|value| value.as_str().map(str::to_string)),
+                extensions,
             })
         }
         CandidateState::Consumed {
@@ -293,6 +310,7 @@ fn candidate_columns(candidate: &MemoryCandidateIr) -> RepoResult<CandidateColum
                 )?),
                 content_digest: Some(content_digest.clone()),
                 expires_at: None,
+                extensions,
             })
         }
     }
@@ -345,7 +363,8 @@ async fn candidate_by_key(
         CandidateRow,
         "SELECT candidate_id, space_id, subject_id, capture_visibility, \
          capture_context_id, kind, content_json, provenance_json, classification_json, status, \
-         consumed_by_json, content_digest, occurred_at, expires_at, revision, created_at \
+         consumed_by_json, content_digest, occurred_at, expires_at, revision, created_at, \
+         extensions_json \
          FROM memory_candidates WHERE space_id = ? AND candidate_id = ?",
         space.as_str(),
         id,
@@ -368,8 +387,8 @@ async fn insert_candidate_row(tx: &mut Tx<'_>, candidate: &MemoryCandidateIr) ->
         "INSERT INTO memory_candidates \
          (candidate_id, space_id, subject_id, capture_visibility, capture_context_id, kind, \
           content_json, provenance_json, classification_json, status, consumed_by_json, \
-          content_digest, occurred_at, expires_at, revision, created_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          content_digest, occurred_at, expires_at, revision, created_at, extensions_json) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         &candidate.candidate_id,
         &candidate.space_id,
         &candidate.subject_id,
@@ -386,6 +405,7 @@ async fn insert_candidate_row(tx: &mut Tx<'_>, candidate: &MemoryCandidateIr) ->
         &columns.expires_at,
         revision_i64(&candidate.revision)?,
         &candidate.created_at,
+        &columns.extensions,
     )
     .execute(&mut **tx)
     .await
@@ -415,6 +435,7 @@ struct RecordRow {
     revision: i64,
     created_at: String,
     updated_at: String,
+    extensions_json: String,
 }
 
 fn record_ir(row: RecordRow) -> RepoResult<MemoryRecordIr> {
@@ -458,7 +479,10 @@ fn record_ir(row: RecordRow) -> RepoResult<MemoryRecordIr> {
     wire.insert("created_at".into(), row.created_at.into());
     wire.insert("updated_at".into(), row.updated_at.into());
     wire.insert("revision".into(), row.revision.into());
-    wire.insert("extensions".into(), Map::new().into());
+    wire.insert(
+        "extensions".into(),
+        extensions_json_object(&row.extensions_json, "record extensions")?,
+    );
     let (_, ir) = memory_record_from_wire(wire.into()).map_err(invalid_row)?;
     Ok(ir)
 }
@@ -468,6 +492,7 @@ struct RecordColumns {
     provenance: String,
     tombstone: Option<String>,
     import_ref: Option<String>,
+    extensions: String,
 }
 
 fn record_columns(record: &MemoryRecordIr) -> RepoResult<RecordColumns> {
@@ -490,6 +515,10 @@ fn record_columns(record: &MemoryRecordIr) -> RepoResult<RecordColumns> {
             .remove("import_ref")
             .map(|value| to_json(&value, "record import ref"))
             .transpose()?,
+        extensions: to_json(
+            &object.remove("extensions").unwrap_or_else(|| json!({})),
+            "record extensions",
+        )?,
     })
 }
 
@@ -542,7 +571,7 @@ async fn record_by_key(
         RecordRow,
         "SELECT record_id, space_id, subject_id, kind, content_json, \
          scope_visibility, scope_context_id, provenance_json, import_ref_json, occurred_at, \
-         tombstone_json, revision, created_at, updated_at \
+         tombstone_json, revision, created_at, updated_at, extensions_json \
          FROM memory_records WHERE space_id = ? AND record_id = ?",
         space.as_str(),
         id,
@@ -561,8 +590,8 @@ async fn insert_record_row(tx: &mut Tx<'_>, record: &MemoryRecordIr) -> RepoResu
         "INSERT INTO memory_records \
          (record_id, space_id, subject_id, kind, content_json, scope_visibility, \
           scope_context_id, provenance_json, import_ref_json, occurred_at, tombstone_json, \
-          revision, created_at, updated_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          revision, created_at, updated_at, extensions_json) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         &record.record_id,
         &record.space_id,
         &record.subject_id,
@@ -577,6 +606,7 @@ async fn insert_record_row(tx: &mut Tx<'_>, record: &MemoryRecordIr) -> RepoResu
         revision_i64(&record.revision)?,
         &record.created_at,
         &record.updated_at,
+        &columns.extensions,
     )
     .execute(&mut **tx)
     .await
@@ -1985,7 +2015,8 @@ impl MemoryRepository for SqliteMemoryRepository {
             RecordRow,
             "SELECT record_id, space_id, subject_id, kind, content_json, \
              scope_visibility, scope_context_id, provenance_json, import_ref_json, occurred_at, \
-             tombstone_json, revision, created_at, updated_at FROM memory_records \
+             tombstone_json, revision, created_at, updated_at, extensions_json \
+             FROM memory_records \
              WHERE space_id = ? AND subject_id = ? AND tombstone_json IS NULL \
              AND (? IS NULL OR scope_context_id = ?) \
              ORDER BY created_at DESC, record_id",
@@ -2321,7 +2352,8 @@ impl MemoryRepository for SqliteMemoryRepository {
             CandidateRow,
             "SELECT candidate_id, space_id, subject_id, capture_visibility, \
              capture_context_id, kind, content_json, provenance_json, classification_json, status, \
-             consumed_by_json, content_digest, occurred_at, expires_at, revision, created_at \
+             consumed_by_json, content_digest, occurred_at, expires_at, revision, created_at, \
+             extensions_json \
              FROM memory_candidates \
              WHERE space_id = ? AND subject_id = ? \
              AND (? OR (? AND capture_visibility = 'shared') \
@@ -2372,7 +2404,7 @@ impl MemoryRepository for SqliteMemoryRepository {
             "UPDATE memory_candidates SET subject_id = ?, capture_visibility = ?, \
              capture_context_id = ?, kind = ?, content_json = ?, provenance_json = ?, \
              classification_json = ?, status = ?, consumed_by_json = ?, content_digest = ?, \
-             occurred_at = ?, expires_at = ?, revision = ? \
+             occurred_at = ?, expires_at = ?, revision = ?, extensions_json = ? \
              WHERE space_id = ? AND candidate_id = ? AND revision = ?",
             &row.subject_id,
             visibility,
@@ -2387,6 +2419,7 @@ impl MemoryRepository for SqliteMemoryRepository {
             &row.occurred_at,
             &columns.expires_at,
             revision_i64(&row.revision)?,
+            &columns.extensions,
             &row.space_id,
             &row.candidate_id,
             revision_i64(observed_revision)?,
@@ -2410,7 +2443,7 @@ impl MemoryRepository for SqliteMemoryRepository {
             RecordRow,
             "SELECT record_id, space_id, subject_id, kind, content_json, \
              scope_visibility, scope_context_id, provenance_json, import_ref_json, occurred_at, \
-             tombstone_json, revision, created_at, updated_at \
+             tombstone_json, revision, created_at, updated_at, extensions_json \
              FROM memory_records \
              WHERE space_id = ? AND subject_id = ? \
              AND (? OR tombstone_json IS NULL) \
@@ -2457,7 +2490,7 @@ impl MemoryRepository for SqliteMemoryRepository {
             "UPDATE memory_records SET subject_id = ?, kind = ?, content_json = ?, \
              scope_visibility = ?, scope_context_id = ?, provenance_json = ?, \
              import_ref_json = ?, occurred_at = ?, tombstone_json = ?, updated_at = ?, \
-             revision = ? \
+             revision = ?, extensions_json = ? \
              WHERE space_id = ? AND record_id = ? AND revision = ?",
             &row.subject_id,
             &row.kind,
@@ -2470,6 +2503,7 @@ impl MemoryRepository for SqliteMemoryRepository {
             &columns.tombstone,
             &row.updated_at,
             revision_i64(&row.revision)?,
+            &columns.extensions,
             &row.space_id,
             &row.record_id,
             revision_i64(observed_revision)?,
@@ -2941,6 +2975,7 @@ mod tests {
             expires_at: None,
             revision: 1,
             created_at: TIME.into(),
+            extensions_json: "{}".into(),
         }
     }
 

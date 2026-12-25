@@ -32,7 +32,7 @@ impl MindReviewDecisions {
             SpokeResult::Ok(db) => db,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        if db.access_mode() == mindcore_sqlite::AccessMode::ReadOnly {
+        if db.access_mode() != mindcore_sqlite::AccessMode::ReadWrite {
             return crate::spoke::reject::read_only_secondary();
         }
         let store = match repos.for_tenant(tenant).await {
