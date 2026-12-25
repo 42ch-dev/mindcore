@@ -63,11 +63,11 @@ blake3 = { version = "1", optional = true }
 chrono = { workspace = true, optional = true }
 futures-executor = { workspace = true, optional = true }
 futures-util = { version = "0.3", default-features = false, features = ["std"], optional = true }
-mindcore-base = { path = "../mindcore-base", version = "0.2.0-alpha.1", optional = true }
+mindcore-base = { path = "../mindcore-base", version = "0.2.0-rc.1", optional = true }
 # The write entry holds the tenant's bare-Git store beside its pool: only this layer depends on
 # both halves of the dual-store boundary (write-entry-orchestration.md §7.1).
-mindcore-sqlite = { path = "../mindcore-sqlite", version = "0.2.0-alpha.1", optional = true }
-mindcore-spi = { path = "../mindcore-spi", version = "0.2.0-alpha.1", default-features = false }
+mindcore-sqlite = { path = "../mindcore-sqlite", version = "0.2.0-rc.1", optional = true }
+mindcore-spi = { path = "../mindcore-spi", version = "0.2.0-rc.1", default-features = false }
 pulldown-cmark = { version = "=0.13.6", default-features = false, optional = true }
 # The store's medium: a bare repository per tenant, read and written through the
 # umbrella crate with only the two features the store actually needs. See
