@@ -69,9 +69,10 @@ impl PinsFixture {
         let repos = Arc::new(mindcore_runtime::TenantRepos::new(Arc::clone(&authorities)));
         ok(repos.for_tenant(TENANT).await);
         ok(mindcore_runtime::activation::activate(&authority.connection).await);
-        let store = MindStore::open(&authority.directory.join("authority.sqlite3"))
-            .await
-            .expect("the authority store");
+        let store = MindStore::from_tenant(
+            &authority,
+            mindcore_runtime::HostServices::single_threaded(),
+        );
         let caller = mindcore_base::boundary::CallerId::new(REQUESTER);
         let created = ok(mindcore_runtime::minds::create(
             &store,

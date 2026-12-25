@@ -4909,9 +4909,7 @@ mod legacy_replay_tests {
             SpokeResult::Ok(_) => {}
             SpokeResult::Reject(reject) => panic!("the tenant did not activate: {reject:?}"),
         }
-        let store = MindStore::open(&authority.directory.join("authority.sqlite3"))
-            .await
-            .expect("the authority store");
+        let store = MindStore::from_tenant(&authority, HostServices::single_threaded());
         let created = match minds::create(
             &store,
             &CreateMind {

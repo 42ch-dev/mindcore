@@ -15,13 +15,12 @@ use mindcore_runtime::ingest::{
 };
 use mindcore_runtime::minds::{self, CreateMind};
 use mindcore_runtime::{
-    activation, authority_database, journal_dir, AdoptionRoute, BatchState, CallerId, Capture,
-    KnowledgeAdoptRequest, KnowledgeEntry, KnowledgeScope, MemoryCandidatesDismissRequest,
-    MemoryCandidatesListRequest, MemoryRecordsCreateRequest, MemoryRecordsDeleteRequest,
-    MemoryRecordsUpdateRequest, MemorySubjectsEnsureRequest, MemorySubjectsFenceRequest,
-    MemorySubjectsGetRequest, Mind, MindStore, PolicyDecision, PolicyHook, Principal, Reasoner,
-    SettlementDraft, SpiError, SpokeRejectCode, SpokeResult, StructuredReasonRequest,
-    TenantAuthorities, TenantRepos,
+    activation, journal_dir, AdoptionRoute, BatchState, CallerId, Capture, KnowledgeAdoptRequest,
+    KnowledgeEntry, KnowledgeScope, MemoryCandidatesDismissRequest, MemoryCandidatesListRequest,
+    MemoryRecordsCreateRequest, MemoryRecordsDeleteRequest, MemoryRecordsUpdateRequest,
+    MemorySubjectsEnsureRequest, MemorySubjectsFenceRequest, MemorySubjectsGetRequest, Mind,
+    MindStore, PolicyDecision, PolicyHook, Principal, Reasoner, SettlementDraft, SpiError,
+    SpokeRejectCode, SpokeResult, StructuredReasonRequest, TenantAuthorities, TenantRepos,
 };
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -444,9 +443,7 @@ async fn the_documented_step_8_composition_runs_beside_step_1_and_2() {
     let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
     ok(repos.for_tenant("acme").await);
     ok(activation::activate(&tenant.connection).await);
-    let store = MindStore::open(&authority_database(&tenant))
-        .await
-        .expect("the tenant authority store");
+    let store = MindStore::from_tenant(&tenant, mindcore_runtime::HostServices::single_threaded());
     let created = ok(minds::create(
         &store,
         &CreateMind {
@@ -472,9 +469,10 @@ async fn the_documented_step_8_composition_runs_beside_step_1_and_2() {
     let ingest_repos = Arc::new(TenantRepos::new(Arc::clone(&ingest_authorities)));
     ok(ingest_repos.for_tenant("acme").await);
     ok(activation::activate(&ingest_tenant.connection).await);
-    let ingest_store = MindStore::open(&authority_database(&ingest_tenant))
-        .await
-        .expect("the tenant authority store");
+    let ingest_store = MindStore::from_tenant(
+        &ingest_tenant,
+        mindcore_runtime::HostServices::single_threaded(),
+    );
     let ingest_created = ok(minds::create(
         &ingest_store,
         &CreateMind {
@@ -613,9 +611,7 @@ async fn the_documented_step_10_sequence_runs_as_assembled() {
     let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
     ok(repos.for_tenant("acme").await);
     ok(activation::activate(&tenant.connection).await);
-    let store = MindStore::open(&authority_database(&tenant))
-        .await
-        .expect("the tenant authority store");
+    let store = MindStore::from_tenant(&tenant, mindcore_runtime::HostServices::single_threaded());
     let created = ok(minds::create(
         &store,
         &CreateMind {

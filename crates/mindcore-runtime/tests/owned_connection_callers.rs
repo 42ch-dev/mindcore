@@ -417,23 +417,24 @@ async fn a_refused_admission_returns_the_tenants_connection_instead_of_closing_i
 #[cfg(feature = "serving")]
 #[tokio::test]
 async fn a_cancelled_begin_closes_the_connection_instead_of_parking_it() {
-    use mindcore_sqlite::{MindStore, StoreError, TransactionGuard};
+    use mindcore_sqlite::StoreError;
     use spoke_connect::remote::RemoteMemoryService;
+    use sqlx::Connection as _;
 
     let harness = Harness::open().await;
     let database = match harness.authorities.for_tenant(TENANT).await {
         SpokeResult::Ok(db) => db.directory.join("authority.sqlite3"),
         SpokeResult::Reject(reject) => panic!("tenant {TENANT}: {reject:?}"),
     };
-    let second = MindStore::open(&database)
-        .await
-        .expect("a second connection");
-    let mut blocker = second
-        .connection()
-        .acquire()
-        .await
-        .expect("the blocker's lease");
-    let fence = TransactionGuard::begin(&mut blocker, "BEGIN IMMEDIATE")
+    let mut external_writer = sqlx::sqlite::SqliteConnection::connect_with(
+        &sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&database)
+            .busy_timeout(std::time::Duration::from_secs(5)),
+    )
+    .await
+    .expect("an external writer connection");
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut external_writer)
         .await
         .expect("the competing write lock");
     // The seam's own pause: the operation's `BEGIN` is polled and its answer withheld until this
@@ -465,8 +466,8 @@ async fn a_cancelled_begin_closes_the_connection_instead_of_parking_it() {
         "the caller was cancelled while its begin waited: {cancelled:?}"
     );
     hold.release();
-    drop(fence);
-    drop(blocker);
+    let _ = sqlx::query("ROLLBACK").execute(&mut external_writer).await;
+    let _ = external_writer.close().await;
 
     assert!(
         matches!(

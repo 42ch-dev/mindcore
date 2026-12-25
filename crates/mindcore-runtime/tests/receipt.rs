@@ -1251,6 +1251,7 @@ async fn a_persisted_receipt_answers_the_same_state_after_a_restart() {
         .await
         .expect("the revocation");
     let repaired = row(&tenant.db.connection, PRINCIPAL, REQUEST).await;
+    let _ = tenant.db.connection.close().await;
 
     let reopened = open(&tenant.root).await;
     let restarted = expect_ok(

@@ -118,9 +118,10 @@ impl Harness {
         ));
         let authority = ok(authorities.for_tenant(TENANT).await, "the tenant");
         let repo_path = authority.repo_path.clone();
-        let mind_store = MindStore::open(&authority.directory.join("authority.sqlite3"))
-            .await
-            .expect("a migrated store");
+        let mind_store = MindStore::from_tenant(
+            &authority,
+            mindcore_runtime::HostServices::single_threaded(),
+        );
         let connection = mind_store.connection();
         for mind in [MIND, SECOND_MIND] {
             let mut lease = connection.acquire().await.expect("the tenant's connection");

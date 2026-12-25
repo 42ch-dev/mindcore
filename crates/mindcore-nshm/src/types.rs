@@ -8,9 +8,8 @@ use std::task::{Context, Waker};
 
 use mindcore_runtime::minds::{CreateMind, Mind as MindRecord, MindStatus};
 use mindcore_runtime::{
-    AdoptionRoute, CallerId, KnowledgeScope, Mind, MindId, MindStore, Principal, SpokeResult,
-    TenantAuthorities, TenantDb, TenantRepos, activation, is_tenant_token, journal_dir, minds,
-    tenant_database,
+    AdoptionRoute, CallerId, KnowledgeScope, Mind, MindId, MindStore, Principal, TenantAuthorities,
+    TenantDb, TenantRepos, activation, is_tenant_token, journal_dir, minds, tenant_database,
 };
 #[cfg(feature = "deliberation")]
 use mindcore_runtime::{DomainLens, MindProviders, PolicyHook, Reasoner};
@@ -21,7 +20,7 @@ use nsh_core::element::{Instance, JsError, JsObject, PropEnum, class};
 use crate::deliberate::{DeliberateInput, DeliberateOutcomeView};
 use crate::error::{
     MindcoreRefusal, RefusalProbe, SpokeRejectCode, disposed, handle_closed, invalid_input,
-    reject_to_js_error, resolve, store_refusal,
+    resolve, store_refusal,
 };
 use crate::production::{
     DocumentImportRequest, DocumentImportResult, IngestAnswerInput, IngestRunSummary,
@@ -264,30 +263,14 @@ impl MindcoreClient {
         // One composition for the repository cache and the store: a handle opened over them must
         // name the same authority or the runtime refuses it.
         let services = host_services();
-        // The store claims this process's exclusive ownership of the authority database before the
-        // tenant cache opens anything: a second open is refused before any tenant work runs, and
-        // the claim lasts until the worker `close` awaits exits. The path itself is resolved by the
-        // storage's own rules, so an escaping or non-regular leaf is refused before any open,
-        // lock, checkpoint or migration.
-        let database = resolve(tenant_database(Path::new(&authority_root), &tenant))?;
-        let store = MindStore::open_with_services(&database, services.clone())
-            .await
-            .map_err(|error| store_refusal("STORE_OPEN_FAILED", error))?;
-        let authorities = match TenantAuthorities::open(PathBuf::from(&authority_root)).await {
-            SpokeResult::Ok(authorities) => authorities,
-            SpokeResult::Reject(reject) => {
-                // Nothing this open started may outlive it.
-                let _ = store.connection().close().await;
-                return Err(reject_to_js_error(reject));
-            }
-        };
-        let tenant_db = match authorities.for_tenant(&tenant).await {
-            SpokeResult::Ok(tenant_db) => tenant_db,
-            SpokeResult::Reject(reject) => {
-                let _ = store.connection().close().await;
-                return Err(reject_to_js_error(reject));
-            }
-        };
+        // The path itself is resolved by the storage's own rules, so an escaping or non-regular
+        // leaf is refused before any open, lock, checkpoint or migration.
+        let _database = resolve(tenant_database(Path::new(&authority_root), &tenant))?;
+        // Open the tenant authority once and share its connection with `MindStore`: one handle,
+        // one owner claim, and one writer lock per physical authority database.
+        let authorities = resolve(TenantAuthorities::open(PathBuf::from(&authority_root)).await)?;
+        let tenant_db = resolve(authorities.for_tenant(&tenant).await)?;
+        let store = MindStore::from_tenant(&tenant_db, services.clone());
         let repos = Arc::new(TenantRepos::new(Arc::new(authorities)).with_host_services(services));
         let refused = async {
             resolve(repos.for_tenant(&tenant).await)?;
@@ -297,7 +280,6 @@ impl MindcoreClient {
         .await;
         if let Err(error) = refused {
             let _ = tenant_db.connection.close().await;
-            let _ = store.connection().close().await;
             return Err(error);
         }
 

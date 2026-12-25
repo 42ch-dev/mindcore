@@ -67,21 +67,24 @@ pub async fn rebuild(config_path: &Path, tenant: &str) -> Result<Report, DaemonE
     let store = match repos.for_tenant(tenant).await {
         SpokeResult::Ok(store) => store,
         SpokeResult::Reject(reject) => {
+            let _ = connection.close().await;
             return Err(DaemonError::Store(format!(
                 "{}: {}",
                 reject.code, reject.message
-            )))
+            )));
         }
     };
     let outcome = match rebuild::rebuild(&connection, store.as_ref()).await {
         SpokeResult::Ok(outcome) => outcome,
         SpokeResult::Reject(reject) => {
+            let _ = connection.close().await;
             return Err(DaemonError::Store(format!(
                 "{}: {}",
                 reject.code, reject.message
-            )))
+            )));
         }
     };
+    let _ = connection.close().await;
     Ok(Report {
         dropped: outcome.dropped.len(),
         replayed: outcome

@@ -114,8 +114,7 @@ impl Fixture {
             SpokeResult::Ok(store) => store,
             SpokeResult::Reject(reject) => panic!("the repository: {reject:?}"),
         };
-        let database = authority.directory.join("authority.sqlite3");
-        let mind_store = MindStore::open(&database).await.expect("a migrated store");
+        let mind_store = MindStore::from_tenant(&authority, bare_services().clone());
         let mut lease = mind_store
             .connection()
             .acquire()
@@ -153,12 +152,18 @@ impl Fixture {
     /// authorities again over the same directory, exactly as a restarted process would. This
     /// fixture's own `connection` is a second open and stays as it is.
     pub(crate) async fn restart(&mut self) {
+        let _ = self.connection.close().await;
         let root = self._dir.path().join("root");
         let authorities = Arc::new(match TenantAuthorities::open(root).await {
             SpokeResult::Ok(authorities) => authorities,
             SpokeResult::Reject(reject) => panic!("the restarted authority root: {reject:?}"),
         });
+        let authority = match authorities.for_tenant(TENANT).await {
+            SpokeResult::Ok(authority) => authority,
+            SpokeResult::Reject(reject) => panic!("the restarted tenant: {reject:?}"),
+        };
         let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
+        self.connection = authority.connection.clone();
         self.authorities = authorities;
         self.repos = Arc::clone(&repos);
         self.store = match repos.for_tenant(TENANT).await {

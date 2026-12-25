@@ -14,9 +14,7 @@ use mindcore_nshm::{
     OpenClientOptions, ReviewWriteRequest, SubjectInfo, WriteOperationKind, WriteReceipt,
     WriteReceiptQuery, WriteReceiptState,
 };
-use mindcore_runtime::{
-    KnowledgeScope, MindStore, SpokeResult, TenantAuthorities, authority_database,
-};
+use mindcore_runtime::{HostServices, KnowledgeScope, MindStore, SpokeResult, TenantAuthorities};
 use nsh_core::JsonValue;
 use nsh_core::element::{Instance, JsError};
 use serde_json::json;
@@ -1172,6 +1170,20 @@ fn shared_entry() -> JsonValue {
     })
 }
 
+/// A direct SQLite connection to the tenant authority for out-of-band fault-injection mutations
+/// while a `MindcoreClient` holds the in-process owner claim.
+async fn tenant_sql(root: &Path) -> sqlx::sqlite::SqliteConnection {
+    use sqlx::Connection as _;
+    let path = root.join("tenants").join(TENANT).join("authority.sqlite3");
+    sqlx::sqlite::SqliteConnection::connect_with(
+        &sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(path)
+            .busy_timeout(std::time::Duration::from_secs(5)),
+    )
+    .await
+    .expect("direct tenant SQL connection")
+}
+
 /// One connection set over the authority root, for the persisted states only a fault leaves behind.
 async fn tenant_authority(
     root: &Path,
@@ -1195,9 +1207,7 @@ async fn tenant_authority(
 /// storage, configured the way every facade adoption configures one.
 async fn seed_shared_source(root: &Path) {
     let (authorities, tenant) = tenant_authority(root).await;
-    let store = MindStore::open(&authority_database(&tenant))
-        .await
-        .expect("the tenant's authority store");
+    let store = MindStore::from_tenant(&tenant, HostServices::single_threaded());
     let written = store
         .knowledge(KnowledgeScope::new(SHARED_COLLECTION))
         .write_carrier_entry(
@@ -1321,13 +1331,9 @@ async fn a_host_configured_route_adopts_replays_and_projects_the_receipt_bound_c
         .with(|handle| handle.info())
         .expect("the handle info")
         .knowledge_collection;
-    let (_authorities, tenant) = tenant_authority(&host.root).await;
+    use sqlx::Connection as _;
+    let mut sql = tenant_sql(&host.root).await;
     {
-        let mut lease = tenant
-            .connection
-            .acquire()
-            .await
-            .expect("the tenant connection");
         // The stored payload carries the served revision, so both move: this is the state a later
         // update of the copy leaves.
         sqlx::query(
@@ -1336,7 +1342,7 @@ async fn a_host_configured_route_adopts_replays_and_projects_the_receipt_bound_c
         )
         .bind(&collection)
         .bind(SHARED_ENTRY)
-        .execute(&mut *lease)
+        .execute(&mut sql)
         .await
         .expect("advance the copy's current state");
     }
@@ -1350,24 +1356,20 @@ async fn a_host_configured_route_adopts_replays_and_projects_the_receipt_bound_c
     );
 
     {
-        let mut lease = tenant
-            .connection
-            .acquire()
-            .await
-            .expect("the tenant connection");
         sqlx::query("DELETE FROM knowledge_entry_revisions WHERE collection = ? AND entry_id = ?")
             .bind(&collection)
             .bind(SHARED_ENTRY)
-            .execute(&mut *lease)
+            .execute(&mut sql)
             .await
             .expect("remove the copy's preimages");
         sqlx::query("DELETE FROM knowledge_entries WHERE collection = ? AND entry_id = ?")
             .bind(&collection)
             .bind(SHARED_ENTRY)
-            .execute(&mut *lease)
+            .execute(&mut sql)
             .await
             .expect("remove the copy");
     }
+    let _ = sql.close().await;
     let after_delete = MindHandle::adopt(host.handle.clone(), adopt_input("adopt-1", 1))
         .await
         .expect("a deletion does not break the replay");
@@ -1584,26 +1586,23 @@ async fn an_in_flight_review_receipt_is_re_read_once_the_repeat_settles_it() {
 
     // The retained state a settlement fault leaves: the receipt and its intent are durable and
     // unsettled, which no API path can stage deliberately.
-    let (_authorities, tenant) = tenant_authority(&host.root).await;
+    use sqlx::Connection as _;
+    let mut sql = tenant_sql(&host.root).await;
     {
-        let mut lease = tenant
-            .connection
-            .acquire()
-            .await
-            .expect("the tenant connection");
         sqlx::query(
             "UPDATE memory_receipts SET status = 'pending', result_json = NULL, completed_at = NULL \
              WHERE op = 'memory.candidates.review' AND idempotency_key = ?",
         )
         .bind("rev-recover")
-        .execute(&mut *lease)
+        .execute(&mut sql)
         .await
         .expect("retain the review receipt");
         sqlx::query("UPDATE memory_journal SET state = 'pending' WHERE state = 'applied'")
-            .execute(&mut *lease)
+            .execute(&mut sql)
             .await
             .expect("restore the intent to pending");
     }
+    let _ = sql.close().await;
 
     let recovered =
         MindHandle::review(host.handle.clone(), review_input("rev-recover", &candidate))
@@ -1995,18 +1994,15 @@ async fn a_revoked_or_expired_subject_grant_reads_no_receipt() {
     .await
     .expect("the subject A capture settles");
     {
-        let (_authorities, tenant) = tenant_authority(&host.root).await;
-        let mut lease = tenant
-            .connection
-            .acquire()
-            .await
-            .expect("the tenant connection");
+        use sqlx::Connection as _;
+        let mut sql = tenant_sql(&host.root).await;
         sqlx::query("UPDATE memory_grants SET expires_at = ? WHERE grant_id = ?")
             .bind("2000-01-01T00:00:00Z")
             .bind(&expiring.grant_id)
-            .execute(&mut *lease)
+            .execute(&mut sql)
             .await
             .expect("the subject A grant expires");
+        let _ = sql.close().await;
     }
     let (code, details) = refused(
         MindHandle::write_receipt(
@@ -2178,26 +2174,23 @@ async fn a_subject_scoped_in_flight_review_retry_settles_its_receipt() {
 
     // The retained state a settlement fault leaves: the receipt and its intent are durable and
     // unsettled, which no API path can stage deliberately.
-    let (_authorities, tenant) = tenant_authority(&host.root).await;
+    use sqlx::Connection as _;
+    let mut sql = tenant_sql(&host.root).await;
     {
-        let mut lease = tenant
-            .connection
-            .acquire()
-            .await
-            .expect("the tenant connection");
         sqlx::query(
             "UPDATE memory_receipts SET status = 'pending', result_json = NULL, completed_at = NULL \
              WHERE op = 'memory.candidates.review' AND idempotency_key = ?",
         )
         .bind("rev-cell-recover")
-        .execute(&mut *lease)
+        .execute(&mut sql)
         .await
         .expect("retain the review receipt");
         sqlx::query("UPDATE memory_journal SET state = 'pending' WHERE state = 'applied'")
-            .execute(&mut *lease)
+            .execute(&mut sql)
             .await
             .expect("restore the intent to pending");
     }
+    let _ = sql.close().await;
 
     let recovered = MindHandle::review(cell.clone(), review_input("rev-cell-recover", &candidate))
         .await
@@ -2240,22 +2233,19 @@ async fn a_subject_scoped_evicted_key_answers_expiry_and_conflict() {
     .expect("the capture settles");
     assert_eq!(captured.candidate_ids.len(), 1);
 
-    let (_authorities, tenant) = tenant_authority(&host.root).await;
+    use sqlx::Connection as _;
+    let mut sql = tenant_sql(&host.root).await;
     {
-        let mut lease = tenant
-            .connection
-            .acquire()
-            .await
-            .expect("the tenant connection");
         sqlx::query(
             "UPDATE memory_receipts SET result_json = NULL \
              WHERE op = 'memory.capture' AND idempotency_key = ?",
         )
         .bind("cap-cell-evicted")
-        .execute(&mut *lease)
+        .execute(&mut sql)
         .await
         .expect("the receipt body is reclaimed");
     }
+    let _ = sql.close().await;
 
     let (code, details) = refused(
         MindHandle::capture(

@@ -142,6 +142,9 @@ async fn a_crash_rolls_back_the_claim_and_the_owner_write() {
             .expect("the crashed handle's close"),
         SpokeResult::Reject(reject) => panic!("the tenant after the crash: {reject:?}"),
     }
+    // The crash closed the connection the dropped call held, so both the rollback check and the
+    // retry run on a restarted process: one fresh authority root over the same directory.
+    fixture.restart().await;
     assert_eq!(
         fixture.count("finding_reanchor_operations").await,
         0,
@@ -154,9 +157,6 @@ async fn a_crash_rolls_back_the_claim_and_the_owner_write() {
     );
     assert_eq!(fixture.count("finding_review_decisions").await, 0);
 
-    // The crash closed the connection the dropped call held, so the retry is a restarted process:
-    // one fresh authority root over the same directory, writing once.
-    fixture.restart().await;
     let reanchored = expect_ok(
         fixture
             .review()

@@ -72,9 +72,7 @@ async fn host(providers: IngestProviders) -> Host {
     ok(repos.for_tenant(TENANT).await);
     ok(activation::activate(&tenant.connection).await);
     let store_path = authority_database(&tenant);
-    let store = MindStore::open(&store_path)
-        .await
-        .expect("the tenant authority store");
+    let store = MindStore::from_tenant(&tenant, mindcore_runtime::HostServices::single_threaded());
     let created = ok(minds::create(
         &store,
         &CreateMind {
@@ -126,9 +124,7 @@ async fn cold_reopen(
         store_path,
         "the rebuilt tenant is the one the run was journaled in"
     );
-    let store = MindStore::open(store_path)
-        .await
-        .expect("the authority store reopens");
+    let store = MindStore::from_tenant(&tenant, mindcore_runtime::HostServices::single_threaded());
     let handle = ok(Mind::open_authenticated(&store, principal.clone(), mind, &repos).await)
         .with_journal_publisher(journal_dir(journal.to_path_buf()))
         .with_ingest_providers(providers);

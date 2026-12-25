@@ -100,8 +100,8 @@ impl Harness {
             SpokeResult::Ok(db) => db,
             SpokeResult::Reject(reject) => panic!("tenant {TENANT}: {reject:?}"),
         };
-        let database = db.directory.join("authority.sqlite3");
-        let mind_store = MindStore::open(&database).await.expect("open store");
+        let mind_store =
+            MindStore::from_tenant(&db, mindcore_runtime::HostServices::single_threaded());
         let connection = mind_store.connection();
         let mut lease = connection.acquire().await.expect("the tenant's connection");
         let mut tx = lease.begin_with("BEGIN IMMEDIATE").await.expect("begin");

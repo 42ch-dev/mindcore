@@ -17,6 +17,7 @@ use crate::open_lock::{
     canonical_database_path, check_database_leaf, OpenLock, OwnerGuard, OwnerToken, WriterLock,
 };
 use crate::schema::{classify, SchemaRefusal, SchemaRefusalKind};
+use crate::tenants::{TenantDb, AUTHORITY_DB};
 
 pub(crate) static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 
@@ -1101,6 +1102,19 @@ impl MindStore {
         // The store exists: its owner now holds the connection, so the worker may release the root.
         ack.acknowledge();
         Ok(store)
+    }
+
+    /// Reuses an already-opened [`TenantDb`]'s authority connection as a [`MindStore`].
+    ///
+    /// Both values share the same [`ConnectionHandle`], owner claim, writer lock, and atomic
+    /// access mode — no second connection or lock is created.
+    pub fn from_tenant(tenant: &TenantDb, services: HostServices) -> Self {
+        Self {
+            connection: tenant.connection.clone(),
+            path: tenant.directory.join(AUTHORITY_DB),
+            services,
+            seam: Arc::new(SnapshotSeam::default()),
+        }
     }
 
     /// The effective access mode this store currently serves under.

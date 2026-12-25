@@ -13,10 +13,9 @@ use mindcore_nshm::{
 };
 use mindcore_runtime::ingest::SourceDocument;
 use mindcore_runtime::{
-    Capture, KnowledgeAdoptRequest, KnowledgeEntry, MemoryCandidatesReviewDecision,
+    Capture, HostServices, KnowledgeAdoptRequest, KnowledgeEntry, MemoryCandidatesReviewDecision,
     MemoryRecordsListRequest, MemoryWriteReceipt, MemoryWriteReceiptState, Mind, MindStore,
-    Principal, SpokeResult, TenantAuthorities, TenantRepos, activation, authority_database,
-    journal_dir,
+    Principal, SpokeResult, TenantAuthorities, TenantRepos, activation, journal_dir,
 };
 use nsh_core::element::{Instance, JsError};
 use serde_json::{Value, json};
@@ -479,9 +478,7 @@ async fn nshm_answers_match_the_facade_reference_for_success_replay_and_refusal(
     let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
     let _documents = ok(repos.for_tenant(TENANT).await);
     ok(activation::activate(&tenant.connection).await);
-    let store = MindStore::open(&authority_database(&tenant))
-        .await
-        .expect("the tenant authority store");
+    let store = MindStore::from_tenant(&tenant, HostServices::single_threaded());
     let principal: Principal = serde_json::from_value(json!({
         "principal_id": OWNER,
         "extensions": {"mindcore": {"tenant": TENANT}},

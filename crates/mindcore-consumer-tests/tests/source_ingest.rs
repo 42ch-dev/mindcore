@@ -70,9 +70,7 @@ async fn host() -> Host {
     ok(repos.for_tenant(TENANT).await);
     ok(activation::activate(&tenant.connection).await);
     let store_path = authority_database(&tenant);
-    let store = MindStore::open(&store_path)
-        .await
-        .expect("the tenant authority store");
+    let store = MindStore::from_tenant(&tenant, mindcore_runtime::HostServices::single_threaded());
     let created = ok(minds::create(
         &store,
         &CreateMind {
@@ -240,9 +238,7 @@ async fn the_public_journey_survives_a_store_reopen() {
         store_path,
         "the rebuilt tenant is the one the run was journaled in"
     );
-    let store = MindStore::open(&store_path)
-        .await
-        .expect("the authority store reopens");
+    let store = MindStore::from_tenant(&tenant, mindcore_runtime::HostServices::single_threaded());
     let reopened = ok(Mind::open_authenticated(&store, principal.clone(), &mind, &repos).await);
 
     assert_eq!(

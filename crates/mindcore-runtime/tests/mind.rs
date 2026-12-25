@@ -117,13 +117,15 @@ async fn authenticated_open_binds_the_registry_caller_and_requires_a_tenant() {
     )
     .await));
     let authority = ok(authorities.for_tenant("acme").await);
-    let store = MindStore::open(&authority.directory.join("authority.sqlite3"))
-        .await
-        .unwrap();
+    let store = MindStore::from_tenant(
+        &authority,
+        mindcore_runtime::HostServices::single_threaded(),
+    );
     let foreign_authority = ok(authorities.for_tenant("other").await);
-    let foreign_store = MindStore::open(&foreign_authority.directory.join("authority.sqlite3"))
-        .await
-        .unwrap();
+    let foreign_store = MindStore::from_tenant(
+        &foreign_authority,
+        mindcore_runtime::HostServices::single_threaded(),
+    );
     let created = ok(minds::create(&store, &request(OWNER)).await);
     let foreign = ok(minds::create(&foreign_store, &request(OWNER)).await);
     let repos = Arc::new(mindcore_runtime::spoke::entry::TenantRepos::new(
@@ -3884,14 +3886,35 @@ mod frame_refusal {
             DateTime::parse_from_rfc3339(&std::env::var("MINDCORE_FRAME_TEST_AUTH_NOW").unwrap())
                 .unwrap()
                 .with_timezone(&Utc);
+        fn copy_dir(src: &std::path::Path, dst: &std::path::Path) {
+            std::fs::create_dir_all(dst).unwrap();
+            for entry in std::fs::read_dir(src).unwrap() {
+                let entry = entry.unwrap();
+                let ty = entry.file_type().unwrap();
+                let to = dst.join(entry.file_name());
+                if ty.is_dir() {
+                    copy_dir(&entry.path(), &to);
+                } else {
+                    std::fs::copy(entry.path(), to).unwrap();
+                }
+            }
+        }
+        // Snapshot the authority root into a child-owned temp dir so the child process can open
+        // `ReadWrite` without contending on the parent's companion writer lock.
+        let child_root = TempDir::new().unwrap();
+        copy_dir(
+            &std::path::Path::new(&root).join("tenants"),
+            &child_root.path().join("tenants"),
+        );
         let authorities = Arc::new(ok(mindcore_sqlite::TenantAuthorities::open(
-            std::path::Path::new(&root).join("tenants"),
+            child_root.path().join("tenants"),
         )
         .await));
         let authority = ok(authorities.for_tenant("acme").await);
-        let store = MindStore::open(&authority.directory.join("authority.sqlite3"))
-            .await
-            .unwrap();
+        let store = MindStore::from_tenant(
+            &authority,
+            mindcore_runtime::HostServices::single_threaded(),
+        );
         let repos = Arc::new(mindcore_runtime::spoke::entry::TenantRepos::new(
             authorities,
         ));
@@ -4032,9 +4055,10 @@ mod frame_refusal {
         )
         .await));
         let authority = ok(authorities.for_tenant("acme").await);
-        let store = MindStore::open(&authority.directory.join("authority.sqlite3"))
-            .await
-            .unwrap();
+        let store = MindStore::from_tenant(
+            &authority,
+            mindcore_runtime::HostServices::single_threaded(),
+        );
         let created = ok(minds::create(&store, &request(OWNER)).await);
         // The same caller owns a second Mind; the handle for `created` must refuse its frames.
         let sibling = ok(minds::create(&store, &request(OWNER)).await);
@@ -6635,9 +6659,10 @@ async fn knowledge_fixture_activated(activated: bool) -> KnowledgeFixture {
         ok(mindcore_runtime::spoke::entry::activation::activate(&authority.connection).await);
     }
     ok(repos.for_tenant(TENANT).await);
-    let store = MindStore::open(&authority.directory.join("authority.sqlite3"))
-        .await
-        .expect("the tenant's authority store");
+    let store = MindStore::from_tenant(
+        &authority,
+        mindcore_runtime::HostServices::single_threaded(),
+    );
     let created = ok(minds::create(&store, &request(OWNER)).await);
     let principal: mindcore_runtime::Principal = serde_json::from_value(json!({
         "principal_id": OWNER,
@@ -7846,9 +7871,7 @@ async fn a_written_document_is_still_searchable_after_the_mind_reopens() {
     ));
     let tenant = ok(authorities.for_tenant(TENANT).await);
     ok(repos.for_tenant(TENANT).await);
-    let store = MindStore::open(&mindcore_runtime::authority_database(&tenant))
-        .await
-        .expect("the authority store reopens");
+    let store = MindStore::from_tenant(&tenant, mindcore_runtime::HostServices::single_threaded());
     let reopened =
         ok(
             Mind::open_authenticated(&store, fixture.principal.clone(), &fixture.mind, &repos)
@@ -8651,9 +8674,10 @@ async fn a_review_receipt_keeps_its_candidates_capture_placement() {
     )
     .await));
     let authority = ok(authorities.for_tenant("acme").await);
-    let store = MindStore::open(&authority.directory.join("authority.sqlite3"))
-        .await
-        .expect("the tenant store opens");
+    let store = MindStore::from_tenant(
+        &authority,
+        mindcore_runtime::HostServices::single_threaded(),
+    );
     let created = ok(minds::create(&store, &request(OWNER)).await);
     let space = created.id.as_str();
     ensure_subject(&store, space).await;

@@ -82,8 +82,10 @@ impl Harness {
                 .await,
             "the tenant's repository",
         );
-        let database = authority.directory.join("authority.sqlite3");
-        let mind_store = MindStore::open(&database).await.expect("a migrated store");
+        let mind_store = MindStore::from_tenant(
+            &authority,
+            mindcore_runtime::HostServices::single_threaded(),
+        );
         for mind in minds {
             let mut lease = mind_store
                 .connection()
@@ -1033,9 +1035,8 @@ async fn a_foreign_tenant_never_reads_this_tenants_history() {
     // The second tenant holds a Mind of the same id and a document of the same id and version,
     // with its own bytes.
     let globex = expect_ok(harness.authorities.for_tenant("globex").await, "globex");
-    let globex_store = MindStore::open(&globex.directory.join("authority.sqlite3"))
-        .await
-        .expect("a migrated globex store");
+    let globex_store =
+        MindStore::from_tenant(&globex, mindcore_runtime::HostServices::single_threaded());
     let mut lease = globex_store
         .connection()
         .acquire()

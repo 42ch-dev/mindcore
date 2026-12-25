@@ -811,7 +811,7 @@ mod tests {
     use super::*;
     use crate::knowledge::store::GitDocumentStore;
     use mindcore_spi::knowledge::StageRequest;
-    use mindcore_sqlite::{MindStore, TenantAuthorities};
+    use mindcore_sqlite::MindStore;
     use sqlx::Connection as _;
 
     use tempfile::TempDir;
@@ -857,18 +857,11 @@ mod tests {
         path
     }
 
-    /// A second physical connection on the pair's file, outside the process ownership claim: the
-    /// tenant cache's adopted handle beside the store's registered owner. The store owns the file
-    /// once, so the competitor cannot be a second store.
-    async fn unowned_connection_on(temp: &TempDir) -> ConnectionHandle {
-        let authorities = match TenantAuthorities::open(temp.path().join("authority")).await {
-            SpokeResult::Ok(authorities) => authorities,
-            SpokeResult::Reject(reject) => panic!("the authority root: {reject:?}"),
-        };
-        match authorities.for_tenant("acme").await {
-            SpokeResult::Ok(db) => db.connection.clone(),
-            SpokeResult::Reject(reject) => panic!("the tenant: {reject:?}"),
-        }
+    /// One authority connection shared between the competing catch-up driver and the test's
+    /// interleaved writer (which lands its fenced update while the driver is paused at `step_seam`,
+    /// after releasing the lease).
+    async fn competing_connection_from(winner: &ConnectionHandle) -> ConnectionHandle {
+        winner.clone()
     }
 
     /// One acquisition for a fixture statement: the durable state a walk leaves is written
@@ -1231,7 +1224,7 @@ mod tests {
         publish(&store, &document, 1, 1).await;
         let shared = shared_authority(&temp);
         let winner = connection_on(&shared).await;
-        let loser = unowned_connection_on(&temp).await;
+        let loser = competing_connection_from(&winner).await;
         expect_ok(
             catch_up_bare(&winner, store.as_ref(), &document).await,
             "project v1",
@@ -1272,7 +1265,7 @@ mod tests {
         publish(&store, &document, 1, 1).await;
         let shared = shared_authority(&temp);
         let winner = connection_on(&shared).await;
-        let loser = unowned_connection_on(&temp).await;
+        let loser = competing_connection_from(&winner).await;
         expect_ok(
             catch_up_bare(&winner, store.as_ref(), &document).await,
             "project v1",
@@ -1730,7 +1723,7 @@ mod tests {
         publish(&store, &document, 1, 1).await;
         let shared = shared_authority(&temp);
         let winner = connection_on(&shared).await;
-        let loser = unowned_connection_on(&temp).await;
+        let loser = competing_connection_from(&winner).await;
         seed_older_compiler(&winner, store.as_ref(), &document, 1).await;
 
         let (to_test, mut at_seam) = tokio::sync::mpsc::unbounded_channel();
@@ -1804,7 +1797,7 @@ mod tests {
         publish(&store, &document, 1, 2).await;
         let shared = shared_authority(&temp);
         let winner = connection_on(&shared).await;
-        let loser = unowned_connection_on(&temp).await;
+        let loser = competing_connection_from(&winner).await;
         seed_older_compiler(&winner, store.as_ref(), &document, 1).await;
 
         let (to_test, mut at_seam) = tokio::sync::mpsc::unbounded_channel();
@@ -1860,7 +1853,7 @@ mod tests {
         publish(&store, &document, 1, 3).await;
         let shared = shared_authority(&temp);
         let winner = connection_on(&shared).await;
-        let loser = unowned_connection_on(&temp).await;
+        let loser = competing_connection_from(&winner).await;
         seed_older_compiler(&winner, store.as_ref(), &document, 1).await;
 
         let (to_test, mut at_seam) = tokio::sync::mpsc::unbounded_channel();
@@ -1924,7 +1917,7 @@ mod tests {
         publish(&store, &document, 1, 1).await;
         let shared = shared_authority(&temp);
         let winner = connection_on(&shared).await;
-        let loser = unowned_connection_on(&temp).await;
+        let loser = competing_connection_from(&winner).await;
         expect_ok(
             catch_up_bare(&winner, store.as_ref(), &document).await,
             "project v1",
@@ -1977,7 +1970,7 @@ mod tests {
         publish(&store, &document, 1, 1).await;
         let shared = shared_authority(&temp);
         let winner = connection_on(&shared).await;
-        let loser = unowned_connection_on(&temp).await;
+        let loser = competing_connection_from(&winner).await;
         seed_older_compiler(&winner, store.as_ref(), &document, 1).await;
 
         let (to_test, mut at_seam) = tokio::sync::mpsc::unbounded_channel();
@@ -2054,7 +2047,7 @@ mod tests {
         publish(&store, &document, 1, 3).await;
         let shared = shared_authority(&temp);
         let winner = connection_on(&shared).await;
-        let loser = unowned_connection_on(&temp).await;
+        let loser = competing_connection_from(&winner).await;
         seed_older_compiler(&winner, store.as_ref(), &document, 1).await;
 
         let (to_test, mut at_seam) = tokio::sync::mpsc::unbounded_channel();
@@ -2102,7 +2095,7 @@ mod tests {
         publish(&store, &document, 1, 1).await;
         let shared = shared_authority(&temp);
         let winner = connection_on(&shared).await;
-        let loser = unowned_connection_on(&temp).await;
+        let loser = competing_connection_from(&winner).await;
         // v1 is projected at the active compiler and the head is two versions on, so the loser's
         // first pass is a plain walk — the pass that will lose its fence.
         expect_ok(

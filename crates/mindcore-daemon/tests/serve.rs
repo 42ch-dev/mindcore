@@ -29,7 +29,9 @@ use mindcore_daemon::transport::{SessionInvokeGate, UnixSocketTransport};
 use mindcore_runtime::minds::{self, CreateMind};
 use mindcore_runtime::spoke::entry::catchup::catch_up_collection;
 use mindcore_runtime::spoke::entry::TenantRepos;
-use mindcore_runtime::{Mind, MindProviders, MindcoreServe, ServeFaces, SessionPorts};
+use mindcore_runtime::{
+    HostServices, Mind, MindProviders, MindcoreServe, ServeFaces, SessionPorts,
+};
 use mindcore_spi::knowledge::{DocumentRef, DocumentStore, StageRequest};
 use mindcore_sqlite::minds::{knowledge_collection_of, CARRIER_ENTRY_ID};
 use mindcore_sqlite::{write_entry, MindStore, TenantAuthorities};
@@ -183,11 +185,12 @@ async fn seed(dir: &Path) -> MindId {
     // face reads.
     let root = dir.join(STORE_FILE);
     std::fs::create_dir_all(&root).expect("create the authority root");
-    let tenant_dir = root.join("tenants").join(TENANT);
-    std::fs::create_dir_all(&tenant_dir).expect("create the tenant directory");
-    let store = MindStore::open(&tenant_dir.join("authority.sqlite3"))
-        .await
-        .expect("open the tenant's authority");
+    let tenants = Arc::new(ok(
+        TenantAuthorities::open(root.clone()).await,
+        "the authority root",
+    ));
+    let tenant_db = ok(tenants.for_tenant(TENANT).await, "the tenant authority");
+    let store = MindStore::from_tenant(&tenant_db, HostServices::single_threaded());
     let owner = CallerId::new(PRINCIPAL);
     let mind = ok(
         minds::create(
@@ -206,19 +209,15 @@ async fn seed(dir: &Path) -> MindId {
         handle.knowledge_put(entry(), None, "serve-entry").await,
         "store the entry",
     );
-    publish_document(&store, &root, &mind.id).await;
+    publish_document(&store, &tenants, &mind.id).await;
     store.close().await;
     mind.id
 }
 
 /// One published document into the Mind's own collection, its disclosure row, and the projection
 /// walk: the standard view's L1 catalog reads exactly this head.
-async fn publish_document(store: &MindStore, root: &Path, mind: &MindId) {
-    let tenants = Arc::new(ok(
-        TenantAuthorities::open(root.to_path_buf()).await,
-        "the authority root",
-    ));
-    let repos = TenantRepos::new(Arc::clone(&tenants));
+async fn publish_document(store: &MindStore, tenants: &Arc<TenantAuthorities>, mind: &MindId) {
+    let repos = TenantRepos::new(Arc::clone(tenants));
     let documents = ok(repos.for_tenant(TENANT).await, "the tenant repository");
     let collection = knowledge_collection_of(mind);
     let document = DocumentRef {
@@ -696,9 +695,8 @@ async fn open_overlap(dir: &Path, gated: bool) -> Overlap {
         TenantAuthorities::open(root.clone()).await,
         "the authority root",
     ));
-    let store = MindStore::open(&root.join("tenants").join(TENANT).join("authority.sqlite3"))
-        .await
-        .expect("open the tenant's authority");
+    let tenant_db = ok(tenants.for_tenant(TENANT).await, "the tenant authority");
+    let store = MindStore::from_tenant(&tenant_db, HostServices::single_threaded());
     let repos = Arc::new(TenantRepos::new(Arc::clone(&tenants)));
     let serve = match MindcoreServe::new(store, tenants, repos, false, |_targets: &[Value]| Ok(()))
     {
