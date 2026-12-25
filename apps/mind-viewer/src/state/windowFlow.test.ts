@@ -367,6 +367,7 @@ test("a new batch hides the prior completed bar before the first step and keeps 
     await app.waitFor("text:分析中");
     expect(app.shows("id:run-judge")).toBe(false);
     expect(app.shows("id:run-bar")).toBe(false);
+    await app.waitFor("id:item-0");
     await app.press("id:item-0");
     await app.waitFor(`text:${B.path}`);
     const before = await readStation(app);
