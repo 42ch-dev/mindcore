@@ -2151,6 +2151,7 @@ mod tests {
         assert!(result_record_ids(None).is_empty());
     }
 
+    #[cfg(feature = "deliberation")]
     #[test]
     fn an_acquired_connection_is_refused_once_its_deadline_elapsed() {
         let start = std::time::Instant::now();
@@ -2217,6 +2218,7 @@ mod tests {
     /// instant the lease was in hand, so the case proves the handover happened with time left —
     /// merely outliving the deadline is refused at acquisition, which is why the settle would pass
     /// with the re-check deleted.
+    #[cfg(feature = "deliberation")]
     #[tokio::test]
     async fn a_lease_in_hand_after_the_deadline_is_refused() {
         let dir = tempfile::TempDir::new().expect("temporary directory");

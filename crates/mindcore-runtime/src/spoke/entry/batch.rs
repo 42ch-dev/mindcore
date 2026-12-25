@@ -2913,9 +2913,11 @@ mod tests {
 
     use mindcore_base::boundary::CallerId;
     use mindcore_base::ids::MindId;
+    #[cfg(feature = "deliberation")]
+    use mindcore_spi::Evidence;
     use mindcore_spi::{
-        Evidence, MindCapabilities, PolicyDecision, PolicyHook, Reasoner, SettlementDraft,
-        SpiError, SpiMindWorkflows, StructuredReasonRequest,
+        MindCapabilities, PolicyDecision, PolicyHook, Reasoner, SettlementDraft, SpiError,
+        SpiMindWorkflows, StructuredReasonRequest,
     };
     use mindcore_sqlite::minds::{knowledge_collection_of, CreateMind};
     use mindcore_sqlite::{bind_caller, RoutedKnowledgeStore, TenantAuthorities, TenantDb};
@@ -3571,6 +3573,7 @@ mod tests {
         json!({ "kind": "knowledge_entry", "namespace": "mindcore", "id": id })
     }
 
+    #[cfg(feature = "deliberation")]
     static EVIDENCE: [Evidence<'static>; 1] = [Evidence {
         id: "ev_gate",
         text: "the gate test passed on this commit",
@@ -3620,6 +3623,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "deliberation")]
     struct CognitionFixture {
         _dir: TempDir,
         connection: mindcore_sqlite::ConnectionHandle,
@@ -3627,6 +3631,7 @@ mod tests {
         workflows: SpiMindWorkflows,
     }
 
+    #[cfg(feature = "deliberation")]
     async fn cognition_fixture() -> CognitionFixture {
         let dir = TempDir::new().expect("dir");
         let connection = mindcore_sqlite::MindStore::open(&dir.path().join("cognition.db"))
@@ -3750,11 +3755,13 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "deliberation")]
     fn cog_principal() -> spoke_schemas::Principal {
         serde_json::from_value(json!({ "principal_id": PRINCIPAL, "extensions": {} }))
             .expect("principal")
     }
 
+    #[cfg(feature = "deliberation")]
     fn cog_request_parts<'a>(
         holder: &'a spoke_schemas::data::cognition::CognitionReference,
         target: &'a spoke_schemas::data::cognition::CognitionTarget,
@@ -3770,10 +3777,12 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "deliberation")]
     fn cog_holder() -> spoke_schemas::data::cognition::CognitionReference {
         serde_json::from_value(reference("ke_wren")).expect("holder")
     }
 
+    #[cfg(feature = "deliberation")]
     fn cog_target() -> spoke_schemas::data::cognition::CognitionTarget {
         serde_json::from_value(json!({
             "carrier": reference("ke_shared_gate"),
@@ -3783,6 +3792,7 @@ mod tests {
         .expect("target")
     }
 
+    #[cfg(feature = "deliberation")]
     async fn cognition_records(connection: &mindcore_sqlite::ConnectionHandle) -> i64 {
         sqlx::query_scalar("SELECT COUNT(*) FROM cognition_records WHERE entry_id = 'ke_wren'")
             .fetch_one(&mut *connection.acquire().await.expect("the tenant's connection"))
@@ -3790,6 +3800,7 @@ mod tests {
             .expect("records")
     }
 
+    #[cfg(feature = "deliberation")]
     #[tokio::test]
     async fn a_crash_before_the_cognition_append_resumes_with_one_append() {
         let fixture = cognition_fixture().await;
@@ -3838,6 +3849,7 @@ mod tests {
         assert_eq!(cognition_records(&fixture.connection).await, 1);
     }
 
+    #[cfg(feature = "deliberation")]
     #[tokio::test]
     async fn a_crash_after_the_cognition_append_answers_unconfirmed() {
         let fixture = cognition_fixture().await;
@@ -3891,6 +3903,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "deliberation")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_second_cognition_call_of_one_identity_is_refused_in_flight() {
         let fixture = cognition_fixture().await;
