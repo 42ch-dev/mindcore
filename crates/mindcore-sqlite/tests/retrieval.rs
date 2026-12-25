@@ -907,8 +907,9 @@ async fn retrieval_child_probe() {
     let Ok(path) = std::env::var(PROBE_ENV) else {
         return;
     };
-    // A second process over the same file: the store opens it and the channel ranks its rows.
-    let store = MindStore::open(std::path::Path::new(&path))
+    // A second process over the same file: the parent still holds the writer lock, so the
+    // read-only child probe opens in read-only mode and ranks its rows.
+    let store = MindStore::open_read_only(std::path::Path::new(&path))
         .await
         .expect("the seeded tenant database");
     let response = search(

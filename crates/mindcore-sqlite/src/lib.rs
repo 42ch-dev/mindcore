@@ -4,6 +4,8 @@ mod connection;
 mod executor;
 mod knowledge;
 mod open_lock;
+#[cfg(test)]
+mod ownership_teardown_tests;
 mod repository;
 mod schema;
 mod store;
@@ -20,7 +22,7 @@ pub mod tenants;
 pub mod vectors;
 
 pub use connection::{
-    ConnectionHandle, ConnectionLease, FenceTerminal, StoreError, TransactionGuard,
+    AccessMode, ConnectionHandle, ConnectionLease, FenceTerminal, StoreError, TransactionGuard,
 };
 #[doc(hidden)]
 pub use executor::{LocalExecutor, LOCAL_EXECUTOR_POLL_QUANTUM};
@@ -54,4 +56,4 @@ pub use repository::{
     SqliteMemoryRepository, SqliteRepositoryError,
 };
 pub use schema::{SchemaRefusal, SchemaRefusalKind};
-pub use store::MindStore;
+pub use store::{MindStore, OpenMode};

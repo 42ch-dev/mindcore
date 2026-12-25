@@ -38,8 +38,10 @@ use std::os::unix::fs::MetadataExt;
 
 use spoke_operations::{spoke_reject, SpokeReject, SpokeRejectCode, SpokeResult};
 
-use crate::connection::ConnectionHandle;
-use crate::open_lock::OpenLock;
+use crate::connection::{AccessMode, ConnectionHandle};
+use crate::open_lock::{
+    canonical_database_path, check_database_leaf, OpenLock, OwnerGuard, OwnerToken, WriterLock,
+};
 use crate::store::{initialize_locked, startup_worker, worker_failure, Ack, Answer};
 use crate::StoreError;
 
@@ -729,7 +731,11 @@ fn open_tenant_worker(
     authorities: &TenantAuthorities,
     answer: &Answer<ConnectionHandle, TenantOpen>,
 ) -> Result<(), TenantOpen> {
-    let open_lock = match OpenLock::acquire(path) {
+    let canonical = match canonical_database_path(path) {
+        Ok(canonical) => canonical,
+        Err(error) => return Err(TenantOpen::Failed(error)),
+    };
+    let open_lock = match OpenLock::acquire_from_canonical(&canonical) {
         Ok(lock) => lock,
         Err(error) => return Err(TenantOpen::Failed(StoreError::Sqlx(sqlx::Error::Io(error)))),
     };
@@ -737,26 +743,46 @@ fn open_tenant_worker(
     // fresh leaf would otherwise be claimed only after SQLite's first statement had already run on
     // it. An existing leaf is judged by its type and never opened here, so a FIFO or a device at
     // this path cannot stall the open on a blocking write.
-    if let SpokeResult::Reject(reject) = regular_file_leaf(path) {
+    if let SpokeResult::Reject(reject) = regular_file_leaf(&canonical) {
         return Err(TenantOpen::Refused(reject));
     }
-    // The claim drops — and so releases the identity — on every path that fails before the handle
-    // is published, so a failed open never keeps a claim that could refuse a later tenant.
-    let claim = match authorities.claim_leaf(tenant, path) {
+    // Check cross-tenant identity aliasing first so a hard link between two tenants in the same
+    // `TenantAuthorities` keeps its refusal naming both tenants and both paths. The claim drops —
+    // and so releases the identity — on every path that fails before the handle is published.
+    let claim = match authorities.claim_leaf(tenant, &canonical) {
         SpokeResult::Ok(claim) => claim,
         SpokeResult::Reject(reject) => return Err(TenantOpen::Refused(reject)),
     };
-    #[cfg(test)]
-    note_claim_at_connect(authorities, tenant, path);
-    let (connection, lock) = match futures_executor::block_on(initialize_locked(path, open_lock)) {
-        Ok(served) => served,
+    // Claim the unified process-wide database ownership authority before SQLite opens the file,
+    // refusing any independent ReadWrite open from MindStore or another TenantAuthorities.
+    let owner = match OwnerToken::claim_canonical(&canonical) {
+        Ok(owner) => owner,
         Err(error) => return Err(TenantOpen::Failed(error)),
     };
-    let handle =
-        match ConnectionHandle::adopt(connection, ConnectionHandle::DEFAULT_ACQUIRE_TIMEOUT) {
-            Ok(handle) => handle,
+    if let Err(error) = check_database_leaf(&canonical) {
+        return Err(TenantOpen::Failed(error));
+    }
+    let writer_lock = match WriterLock::try_acquire(&canonical) {
+        Ok(lock) => lock,
+        Err(error) => return Err(TenantOpen::Failed(error)),
+    };
+    #[cfg(test)]
+    note_claim_at_connect(authorities, tenant, &canonical);
+    let (connection, lock) =
+        match futures_executor::block_on(initialize_locked(&canonical, open_lock)) {
+            Ok(served) => served,
             Err(error) => return Err(TenantOpen::Failed(error)),
         };
+    let guard = OwnerGuard::new(owner.with_identity(&canonical), Some(writer_lock));
+    let handle = match ConnectionHandle::adopt_mode(
+        connection,
+        ConnectionHandle::DEFAULT_ACQUIRE_TIMEOUT,
+        AccessMode::ReadWrite,
+        Some(guard),
+    ) {
+        Ok(handle) => handle,
+        Err(error) => return Err(TenantOpen::Failed(error)),
+    };
     // Publish the handle, then wait for the caller's ownership ack. A published value the caller
     // never takes is abandoned, so the worker keeps its own handle: it is what closes the connection
     // when the ack never comes.
@@ -778,6 +804,16 @@ fn open_tenant_worker(
     Ok(())
 }
 
+#[cfg(test)]
+pub(crate) fn run_tenant_worker_unclaimed_for_test(
+    tenant: &str,
+    path: &Path,
+    authorities: &TenantAuthorities,
+) -> Result<(), &'static str> {
+    let answer = Answer::unclaimed();
+    open_tenant_worker(tenant, path, authorities, &answer).map_err(|_| "tenant worker failed")
+}
+
 /// A schema this build cannot serve is named in the rejection; every other open failure keeps the
 /// path's own `INTERNAL_ERROR`.
 fn open_failure<T>(path: &Path, error: StoreError) -> SpokeResult<T> {
@@ -788,7 +824,12 @@ fn open_failure<T>(path: &Path, error: StoreError) -> SpokeResult<T> {
         | StoreError::FenceTimeout
         | StoreError::ConnectionClosed
         | StoreError::AlreadyOpen(_)
-        | StoreError::InvalidAcquireTimeout => unopenable(path, &error.to_string()),
+        | StoreError::InvalidAcquireTimeout
+        | StoreError::ReadOnly
+        | StoreError::NotInitialized(_)
+        | StoreError::MigrationRequired { .. }
+        | StoreError::WriterLocked(_)
+        | StoreError::HardLinkRefused(_) => unopenable(path, &error.to_string()),
     }
 }
 
