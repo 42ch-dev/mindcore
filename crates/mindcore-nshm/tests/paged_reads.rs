@@ -10,9 +10,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use mindcore_nshm::{
-    ContextPackView, GrantRevokeInput, KnowledgeEntryPageView, KnowledgeListPageOptions,
-    KnowledgeReadPlan, MindHandle, MindcoreClient, OpenClientOptions, RecallContextInput,
-    RecallInput, RecordsListInput,
+    CaptureWriteRequest, ContextPackView, EnsureSubjectInput, GrantRevokeInput,
+    KnowledgeEntryPageView, KnowledgeListPageOptions, KnowledgePutWriteRequest, KnowledgeReadPlan,
+    MindHandle, MindcoreClient, OpenClientOptions, RecallContextInput, RecallInput,
+    RecordsListInput, ReviewWriteRequest,
 };
 use mindcore_runtime::minds::{self, CreateMind, ProfileInput};
 use mindcore_runtime::{
@@ -1491,7 +1492,11 @@ async fn a_cursor_moves_with_its_caller_its_predicate_and_its_grants() {
 }
 
 /// One context-pack request over the seeded subject, with the plan the caller plans.
-fn pack_input(max_tokens: u32, knowledge: Option<KnowledgeReadPlan>) -> RecallContextInput {
+fn pack_input(
+    max_tokens: u32,
+    knowledge: Option<KnowledgeReadPlan>,
+    knowledge_reserve: Option<u32>,
+) -> RecallContextInput {
     RecallContextInput {
         recall: RecallInput {
             subject: SUBJECT.to_owned(),
@@ -1503,6 +1508,7 @@ fn pack_input(max_tokens: u32, knowledge: Option<KnowledgeReadPlan>) -> RecallCo
         },
         max_tokens,
         knowledge,
+        knowledge_reserve,
     }
 }
 
@@ -1524,7 +1530,7 @@ async fn a_context_pack_serves_every_row_past_the_bound_and_follows_its_cursor()
     let handle = open_handle(&owner_client, &seeded.mind).await;
 
     // No plan: the whole collection, page by page, under a budget that fits all of it.
-    let pack = MindHandle::recall_context(handle.clone(), pack_input(200_000, None))
+    let pack = MindHandle::recall_context(handle.clone(), pack_input(200_000, None, None))
         .await
         .expect("a collection past the bound packs without refusing");
     assert_eq!(
@@ -1535,7 +1541,7 @@ async fn a_context_pack_serves_every_row_past_the_bound_and_follows_its_cursor()
     assert_eq!(pack.records.len(), 1, "the Memory page takes its own bound");
     assert!(pack.tokens_used > 0, "the pack reports what it charged");
 
-    let again = MindHandle::recall_context(handle.clone(), pack_input(200_000, None))
+    let again = MindHandle::recall_context(handle.clone(), pack_input(200_000, None, None))
         .await
         .expect("the same read packs the same way");
     assert_eq!(packed(&again), packed(&pack), "the pack is deterministic");
@@ -1558,6 +1564,7 @@ async fn a_context_pack_serves_every_row_past_the_bound_and_follows_its_cursor()
                 page_size: Some(2),
                 cursor: Some(cursor.clone()),
             }),
+            None,
         ),
     )
     .await
@@ -1583,6 +1590,7 @@ async fn a_context_pack_serves_every_row_past_the_bound_and_follows_its_cursor()
                         page_size: Some(page_size),
                         cursor: None,
                     }),
+                    None,
                 ),
             )
             .await
@@ -1608,9 +1616,12 @@ async fn a_context_pack_serves_every_row_past_the_bound_and_follows_its_cursor()
     ] {
         assert_eq!(
             code(
-                MindHandle::recall_context(handle.clone(), pack_input(200_000, Some(refused)))
-                    .await
-                    .expect_err("a foreign cursor is refused")
+                MindHandle::recall_context(
+                    handle.clone(),
+                    pack_input(200_000, Some(refused), None),
+                )
+                .await
+                .expect_err("a foreign cursor is refused")
             ),
             "CURSOR_INVALID"
         );
@@ -1631,6 +1642,7 @@ async fn a_context_pack_serves_every_row_past_the_bound_and_follows_its_cursor()
                         page_size: Some(2),
                         cursor: Some(cursor),
                     }),
+                    None,
                 ),
             )
             .await
@@ -1872,4 +1884,185 @@ async fn memory_pages_walk_every_record_once() {
         ),
         "CURSOR_INVALID"
     );
+}
+
+#[tokio::test]
+async fn recall_context_50_50_default_and_explicit_knowledge_reserve() {
+    let dir = TempDir::new().expect("a temporary authority root");
+    let root = dir.path().join("authority");
+    let journal = dir.path().join("journal");
+    std::fs::create_dir_all(&journal).expect("create journal dir");
+    let owner_client = Instance::new(
+        MindcoreClient::open(OpenClientOptions {
+            authority_root: root.display().to_string(),
+            tenant: TENANT.to_owned(),
+            principal_id: OWNER.to_owned(),
+            journal_dir: Some(journal.display().to_string()),
+            adoption_route: None,
+            mode: None,
+        })
+        .await
+        .expect("the client opens"),
+    );
+    let mind = MindcoreClient::create_mind(owner_client.clone(), None)
+        .await
+        .expect("create mind");
+    let handle = open_handle(&owner_client, &mind.id).await;
+
+    MindHandle::ensure_subject(
+        handle.clone(),
+        EnsureSubjectInput {
+            subject_id: SUBJECT.to_owned(),
+        },
+    )
+    .await
+    .expect("ensure subject");
+
+    // Seed 13 knowledge entries (~200B body note each) and 8 verbose memory records (~1200B each).
+    for i in 0..13 {
+        MindHandle::knowledge_put(
+            handle.clone(),
+            KnowledgePutWriteRequest {
+                idempotency_key: format!("kr-ke-{i:02}"),
+                entry: json!({
+                    "schema_version": 1,
+                    "entry_id": format!("ke_{i:02}"),
+                    "entry_type": "character",
+                    "canonical_name": format!("Entry {i:02}"),
+                    "status": "confirmed",
+                    "body": { "summary": "k".repeat(200) },
+                    "extensions": { "mindcore": { "tag": format!("k{i:02}") } },
+                    "source_anchor": {
+                        "schema_version": 1,
+                        "source_id": format!("docs/ke_{i:02}"),
+                        "extensions": { "mindcore": {} },
+                    },
+                }),
+                expected_base_revision: None,
+            },
+        )
+        .await
+        .expect("put knowledge entry");
+    }
+
+    for i in 0..8 {
+        let text = format!("memory-{i:02} {}", "m".repeat(1200));
+        let captured = MindHandle::capture(
+            handle.clone(),
+            CaptureWriteRequest {
+                idempotency_key: format!("kr-mem-{i:02}"),
+                subject: SUBJECT.to_owned(),
+                text: text.clone(),
+                context: None,
+                kind_hint: Some("fact".to_owned()),
+                extensions: Some(json!({
+                    "custom": { "idx": i },
+                    "mindcore": {
+                        "source_id": format!("docs/kr-mem-{i:02}"),
+                        "quote_span": { "start": 0, "end": text.len() },
+                    }
+                })),
+            },
+        )
+        .await
+        .expect("capture memory");
+        MindHandle::review(
+            handle.clone(),
+            ReviewWriteRequest {
+                idempotency_key: format!("kr-rev-{i:02}"),
+                candidate_id: captured.candidate_ids[0].clone(),
+                decision: json!({ "action": "promote" }),
+            },
+        )
+        .await
+        .expect("promote memory");
+    }
+
+    let recall_req = RecallInput {
+        subject: SUBJECT.to_owned(),
+        selection: json!({"mode": "subject_all"}),
+        max_items: 8,
+        max_bytes: None,
+        query: None,
+        cursor: None,
+    };
+
+    // Default 50/50 split at 8192B: neither knowledge nor verbose memory starves.
+    let default_pack = MindHandle::recall_context(
+        handle.clone(),
+        RecallContextInput {
+            recall: recall_req.clone(),
+            max_tokens: 8192,
+            knowledge: None,
+            knowledge_reserve: None,
+        },
+    )
+    .await
+    .expect("default 50/50 recall_context");
+    assert!(
+        !default_pack.knowledge.is_empty(),
+        "knowledge must not be starved under default 50/50 split"
+    );
+    assert!(
+        !default_pack.records.is_empty(),
+        "records must also be packed under default 50/50 split"
+    );
+    assert!(default_pack.tokens_used <= 8192);
+    for entry in &default_pack.knowledge {
+        if entry.entry_id != mind.carrier_entry_id {
+            assert!(entry.extensions["mindcore"]["tag"].is_string());
+        }
+    }
+    for record in &default_pack.records {
+        assert!(record.extensions["custom"]["idx"].is_number());
+    }
+
+    // Explicit `knowledgeReserve: 8192` guarantees the whole budget to Knowledge first.
+    let knowledge_first = MindHandle::recall_context(
+        handle.clone(),
+        RecallContextInput {
+            recall: recall_req.clone(),
+            max_tokens: 8192,
+            knowledge: None,
+            knowledge_reserve: Some(8192),
+        },
+    )
+    .await
+    .expect("knowledgeReserve=8192 recall_context");
+    let seeded_ids: Vec<&str> = knowledge_first
+        .knowledge
+        .iter()
+        .filter(|entry| entry.entry_id != mind.carrier_entry_id)
+        .map(|entry| entry.entry_id.as_str())
+        .collect();
+    assert_eq!(
+        seeded_ids.len(),
+        13,
+        "all 13 seeded knowledge entries fit when reserved the full 8192B budget, got: {seeded_ids:?}"
+    );
+    assert!(knowledge_first.tokens_used <= 8192);
+    assert!(
+        knowledge_first.records.len() <= default_pack.records.len(),
+        "reserving full budget for knowledge must not pack more records than 50/50"
+    );
+
+    // Explicit `knowledgeReserve: 0` gives Memory priority, then spills leftover to Knowledge.
+    let memory_first = MindHandle::recall_context(
+        handle.clone(),
+        RecallContextInput {
+            recall: recall_req,
+            max_tokens: 8192,
+            knowledge: None,
+            knowledge_reserve: Some(0),
+        },
+    )
+    .await
+    .expect("knowledgeReserve=0 recall_context");
+    assert!(
+        memory_first.records.len() >= default_pack.records.len(),
+        "knowledgeReserve=0 lets verbose memory claim at least as many records as 50/50"
+    );
+    assert!(memory_first.tokens_used <= 8192);
+
+    close_session(handle, owner_client).await;
 }

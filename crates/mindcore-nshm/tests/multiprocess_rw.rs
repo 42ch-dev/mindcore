@@ -5,9 +5,11 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use mindcore_nshm::{
-    AccessModeKind, CreateMindOptions, DocumentWriteRequest, EnsureSubjectInput,
+    AbsorbWriteRequest, AccessModeKind, AdoptWriteRequest, CaptureWriteRequest, CreateMindOptions,
+    DocumentWriteRequest, EnsureSubjectInput, GrantIssueInput, GrantRevokeInput,
     KnowledgePutWriteRequest, MindHandle, MindcoreClient, OpenClientOptions, OpenModeKind,
-    ProfileInput,
+    ProfileInput, RecallContextInput, RecallInput, RecordsListInput, ReviewWriteRequest,
+    StartIngestRequest,
 };
 use nsh_core::JsonValue;
 use nsh_core::element::{Instance, JsError};
@@ -19,15 +21,23 @@ const OWNER: &str = "owner_mp";
 const ROLE_ENV: &str = "MINDCORE_NSHM_MP_ROLE";
 const ROOT_ENV: &str = "MINDCORE_NSHM_MP_ROOT";
 
-fn opts(root: &Path, mode: Option<OpenModeKind>) -> OpenClientOptions {
+fn opts_with_journal(
+    root: &Path,
+    mode: Option<OpenModeKind>,
+    journal: Option<&Path>,
+) -> OpenClientOptions {
     OpenClientOptions {
         authority_root: root.display().to_string(),
         tenant: TENANT.to_owned(),
         principal_id: OWNER.to_owned(),
-        journal_dir: None,
+        journal_dir: journal.map(|p| p.display().to_string()),
         adoption_route: None,
         mode,
     }
+}
+
+fn opts(root: &Path, mode: Option<OpenModeKind>) -> OpenClientOptions {
+    opts_with_journal(root, mode, None)
 }
 
 fn knowledge_entry(entry_id: &str, name: &str) -> JsonValue {
@@ -148,7 +158,7 @@ async fn cross_process_auto_secondary_reads_refuses_writes_and_promotes_after_wr
         }
     }
 
-    // Open B in strict `read_only` mode first: reads succeed, write refuses.
+    // Open B in strict `read_only` mode first: reads succeed, ALL writes refuse (incl. SQLite).
     let ro_client = Instance::new(
         MindcoreClient::open(opts(&root, Some(OpenModeKind::ReadOnly)))
             .await
@@ -163,6 +173,11 @@ async fn cross_process_auto_secondary_reads_refuses_writes_and_promotes_after_wr
         .expect("read_only list_minds");
     assert_eq!(minds.len(), 1);
     assert_eq!(minds[0].id, "mind_one");
+    let ro_handle = Instance::new(
+        MindcoreClient::open_mind(ro_client.clone(), "mind_one".to_owned())
+            .await
+            .expect("read_only open_mind"),
+    );
     let err = MindcoreClient::create_mind(
         ro_client.clone(),
         Some(CreateMindOptions {
@@ -173,6 +188,37 @@ async fn cross_process_auto_secondary_reads_refuses_writes_and_promotes_after_wr
     .await
     .expect_err("read_only create_mind refused");
     assert_reason(err, "INTERNAL_ERROR", "READ_ONLY_SECONDARY", "retryable");
+    assert_reason(
+        MindHandle::ensure_subject(
+            ro_handle.clone(),
+            EnsureSubjectInput {
+                subject_id: "subj_ro_blocked".to_owned(),
+            },
+        )
+        .await
+        .expect_err("read_only ensure_subject refused"),
+        "INTERNAL_ERROR",
+        "READ_ONLY_SECONDARY",
+        "retryable",
+    );
+    assert_reason(
+        MindHandle::capture(
+            ro_handle.clone(),
+            CaptureWriteRequest {
+                idempotency_key: "cap-ro-blocked".to_owned(),
+                subject: "subj_ro_blocked".to_owned(),
+                text: "must not write".to_owned(),
+                context: None,
+                kind_hint: None,
+                extensions: None,
+            },
+        )
+        .await
+        .expect_err("read_only capture refused"),
+        "INTERNAL_ERROR",
+        "READ_ONLY_SECONDARY",
+        "retryable",
+    );
     MindcoreClient::close(ro_client)
         .await
         .expect("read_only client closes");
@@ -183,15 +229,21 @@ async fn cross_process_auto_secondary_reads_refuses_writes_and_promotes_after_wr
         .expect_err("second read_write open refused");
     assert_reason(err, "INTERNAL_ERROR", "STORE_WRITER_LOCKED", "retryable");
 
-    // Now open B with `mode: "auto"` while A is still alive.
+    // Now open B with `mode: "auto"` while A is still alive -> `shared_sqlite`.
+    let journal = dir.path().join("journal");
+    std::fs::create_dir_all(&journal).expect("create journal dir");
     let secondary = Instance::new(
-        MindcoreClient::open(opts(&root, Some(OpenModeKind::Auto)))
-            .await
-            .expect("auto secondary opens"),
+        MindcoreClient::open(opts_with_journal(
+            &root,
+            Some(OpenModeKind::Auto),
+            Some(&journal),
+        ))
+        .await
+        .expect("auto secondary opens"),
     );
     assert_eq!(
         secondary.with(|c| c.access_mode()).expect("accessMode"),
-        AccessModeKind::ReadOnly
+        AccessModeKind::SharedSqlite
     );
 
     // Secondary reads A's committed Mind and Knowledge entry.
@@ -210,7 +262,72 @@ async fn cross_process_auto_secondary_reads_refuses_writes_and_promotes_after_wr
         .expect("secondary knowledge_get");
     assert_eq!(entry.entry_id, "note.from_writer");
 
-    // Every mutating call refuses READ_ONLY_SECONDARY before touching SQLite or Git.
+    // Single-tx pure SQLite atomic writes SUCCEED under `shared_sqlite` while A owns RW.
+    let subject = MindHandle::ensure_subject(
+        handle.clone(),
+        EnsureSubjectInput {
+            subject_id: "subj_shared".to_owned(),
+        },
+    )
+    .await
+    .expect("ensure_subject succeeds under shared_sqlite");
+    assert_eq!(subject.subject_id, "subj_shared");
+    assert!(subject.created);
+
+    let text = "Shared sqlite capture with extensions.";
+    let custom_ext = json!({
+        "viewer": { "pinned": true, "color": "amber" },
+        "mindcore": {
+            "source_id": "docs/cap-shared-1",
+            "quote_span": { "start": 0, "end": text.len() },
+            "tag": "shared-capture"
+        }
+    });
+    let captured = MindHandle::capture(
+        handle.clone(),
+        CaptureWriteRequest {
+            idempotency_key: "cap-shared-1".to_owned(),
+            subject: "subj_shared".to_owned(),
+            text: text.to_owned(),
+            context: None,
+            kind_hint: Some("fact".to_owned()),
+            extensions: Some(custom_ext.clone()),
+        },
+    )
+    .await
+    .expect("capture succeeds under shared_sqlite");
+    assert_eq!(captured.candidate_ids.len(), 1);
+    assert!(!captured.receipt.replayed);
+    let captured_candidate = captured.candidate_ids[0].clone();
+
+    let granted = MindHandle::issue_grant(
+        handle.clone(),
+        GrantIssueInput {
+            principal_id: "viewer_peer".to_owned(),
+            capabilities: vec!["memory.read".to_owned()],
+            context_ids: None,
+            shared_access: None,
+            subject_id: Some("subj_shared".to_owned()),
+            expires_at: None,
+            idempotency_key: "grant-shared-1".to_owned(),
+        },
+    )
+    .await
+    .expect("issue_grant succeeds under shared_sqlite");
+    let revoked = MindHandle::revoke_grant(
+        handle.clone(),
+        GrantRevokeInput {
+            grant_id: granted.grant_id,
+            expected_revision: granted.revision,
+            idempotency_key: "revoke-shared-1".to_owned(),
+        },
+    )
+    .await
+    .expect("revoke_grant succeeds under shared_sqlite");
+    assert!(revoked.revoked);
+
+    // Every bare-Git, 2-phase projection, or multi-step ingest write still refuses
+    // READ_ONLY_SECONDARY before touching SQLite or Git.
     assert_reason(
         MindcoreClient::create_mind(
             secondary.clone(),
@@ -243,19 +360,6 @@ async fn cross_process_auto_secondary_reads_refuses_writes_and_promotes_after_wr
         "retryable",
     );
     assert_reason(
-        MindHandle::ensure_subject(
-            handle.clone(),
-            EnsureSubjectInput {
-                subject_id: "subj_blocked".to_owned(),
-            },
-        )
-        .await
-        .expect_err("ensure_subject refused"),
-        "INTERNAL_ERROR",
-        "READ_ONLY_SECONDARY",
-        "retryable",
-    );
-    assert_reason(
         MindHandle::knowledge_put(
             handle.clone(),
             KnowledgePutWriteRequest {
@@ -271,6 +375,72 @@ async fn cross_process_auto_secondary_reads_refuses_writes_and_promotes_after_wr
         "retryable",
     );
     assert_reason(
+        MindHandle::review(
+            handle.clone(),
+            ReviewWriteRequest {
+                idempotency_key: "rev-blocked".to_owned(),
+                candidate_id: captured_candidate.clone(),
+                decision: json!({ "action": "promote" }),
+            },
+        )
+        .await
+        .expect_err("review refused under shared_sqlite"),
+        "INTERNAL_ERROR",
+        "READ_ONLY_SECONDARY",
+        "retryable",
+    );
+    assert_reason(
+        MindHandle::adopt(
+            handle.clone(),
+            AdoptWriteRequest {
+                idempotency_key: "adopt-blocked".to_owned(),
+                source_scope_id: "shared".to_owned(),
+                source_entry_id: "note.src".to_owned(),
+                source_revision: 1,
+                destination_entry_id: None,
+            },
+        )
+        .await
+        .expect_err("adopt refused under shared_sqlite"),
+        "INTERNAL_ERROR",
+        "READ_ONLY_SECONDARY",
+        "retryable",
+    );
+    assert_reason(
+        MindHandle::absorb(
+            handle.clone(),
+            AbsorbWriteRequest {
+                idempotency_key: "absorb-blocked".to_owned(),
+                subject: "subj_shared".to_owned(),
+                text: "blocked absorb".to_owned(),
+                context: None,
+                kind_hint: None,
+                extensions: None,
+            },
+        )
+        .await
+        .expect_err("absorb refused under shared_sqlite"),
+        "INTERNAL_ERROR",
+        "READ_ONLY_SECONDARY",
+        "retryable",
+    );
+    assert_reason(
+        MindHandle::start_ingest(
+            handle.clone(),
+            StartIngestRequest {
+                run_id: "ingest-blocked".to_owned(),
+                sources: None,
+                import: None,
+                source_note: None,
+            },
+        )
+        .await
+        .expect_err("start_ingest refused under shared_sqlite"),
+        "INTERNAL_ERROR",
+        "READ_ONLY_SECONDARY",
+        "retryable",
+    );
+    assert_reason(
         MindHandle::ingest_step(handle.clone(), "run-ro-1".to_owned())
             .await
             .expect_err("ingest_step refused"),
@@ -279,7 +449,7 @@ async fn cross_process_auto_secondary_reads_refuses_writes_and_promotes_after_wr
         "retryable",
     );
 
-    // Promotion refuses while A holds the writer lock, keeping B usable in read_only mode.
+    // Promotion refuses while A holds the writer lock, keeping B usable in `shared_sqlite` mode.
     assert_reason(
         MindcoreClient::try_promote_writer(secondary.clone())
             .await
@@ -291,8 +461,8 @@ async fn cross_process_auto_secondary_reads_refuses_writes_and_promotes_after_wr
     assert_eq!(
         secondary
             .with(|c| c.access_mode())
-            .expect("still read_only"),
-        AccessModeKind::ReadOnly
+            .expect("still shared_sqlite"),
+        AccessModeKind::SharedSqlite
     );
 
     // Ask writer A to close and exit.
@@ -320,6 +490,73 @@ async fn cross_process_auto_secondary_reads_refuses_writes_and_promotes_after_wr
             .expect("re-promote idempotent"),
         AccessModeKind::ReadWrite
     );
+
+    // Promote the candidate captured under `shared_sqlite` and verify custom `extensions`
+    // round-trip verbatim through `recordsList`, `recall`, and `recallContext`.
+    let reviewed = MindHandle::review(
+        handle.clone(),
+        ReviewWriteRequest {
+            idempotency_key: "rev-after-promote".to_owned(),
+            candidate_id: captured_candidate,
+            decision: json!({ "action": "promote" }),
+        },
+    )
+    .await
+    .expect("review succeeds after promote");
+    assert_eq!(reviewed.outcome, "promoted");
+
+    let listed = MindHandle::records_list(
+        handle.clone(),
+        RecordsListInput {
+            subject_id: Some("subj_shared".to_owned()),
+            profile_subject: None,
+            scope: None,
+            include_tombstoned: None,
+            limit: None,
+            cursor: None,
+        },
+    )
+    .await
+    .expect("records_list succeeds");
+    assert_eq!(listed.records.len(), 1);
+    assert_eq!(listed.records[0].extensions, custom_ext);
+
+    let recalled = MindHandle::recall(
+        handle.clone(),
+        RecallInput {
+            subject: "subj_shared".to_owned(),
+            selection: json!({"mode": "subject_all"}),
+            max_items: 10,
+            max_bytes: None,
+            query: None,
+            cursor: None,
+        },
+    )
+    .await
+    .expect("recall succeeds");
+    assert_eq!(recalled.records.len(), 1);
+    assert_eq!(recalled.records[0].extensions, custom_ext);
+
+    let packed = MindHandle::recall_context(
+        handle.clone(),
+        RecallContextInput {
+            recall: RecallInput {
+                subject: "subj_shared".to_owned(),
+                selection: json!({"mode": "subject_all"}),
+                max_items: 10,
+                max_bytes: None,
+                query: None,
+                cursor: None,
+            },
+            max_tokens: 8192,
+            knowledge: None,
+            knowledge_reserve: None,
+        },
+    )
+    .await
+    .expect("recall_context succeeds");
+    assert_eq!(packed.records.len(), 1);
+    assert_eq!(packed.records[0].extensions, custom_ext);
 
     let created = MindcoreClient::create_mind(
         secondary.clone(),
@@ -473,11 +710,11 @@ async fn partial_failure_try_promote_writer_retries_instead_of_short_circuiting(
     let secondary = Instance::new(
         MindcoreClient::open(opts(&root, Some(OpenModeKind::Auto)))
             .await
-            .expect("secondary opens read_only"),
+            .expect("secondary opens shared_sqlite"),
     );
     assert_eq!(
         secondary.with(|c| c.access_mode()).expect("accessMode"),
-        AccessModeKind::ReadOnly
+        AccessModeKind::SharedSqlite
     );
     let handle = Instance::new(
         MindcoreClient::open_mind(secondary.clone(), "mind_partial".to_owned())

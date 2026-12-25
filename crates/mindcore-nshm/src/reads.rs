@@ -190,6 +190,10 @@ pub struct RecallContextInput {
     pub max_tokens: u32,
     /// The bounded Knowledge read; absent reads the whole collection, page by page.
     pub knowledge: Option<KnowledgeReadPlan>,
+    /// Optional byte reserve guaranteed to the Knowledge slot before bidirectional water-filling;
+    /// absent uses a 50/50 split (`floor(maxTokens / 2)`), and values above `maxTokens` clamp to
+    /// `maxTokens`.
+    pub knowledge_reserve: Option<u32>,
 }
 
 /// One packed context as JS reads it.
@@ -345,11 +349,22 @@ pub(crate) async fn recall_context(
         query: input.recall.query.as_deref(),
         cursor: input.recall.cursor.as_deref(),
     };
+    let knowledge_reserve = input
+        .knowledge_reserve
+        .map(|value| {
+            usize::try_from(value).map_err(|_| {
+                invalid_input(
+                    "KNOWLEDGE_RESERVE_INVALID",
+                    "`knowledgeReserve` does not fit this platform's budget range",
+                )
+            })
+        })
+        .transpose()?;
     let plan = mindcore_runtime::KnowledgeReadPlan {
         page_size: std::num::NonZeroUsize::new(page.get() as usize)
             .expect("a bounded page is positive"),
         cursor: knowledge.cursor,
-        knowledge_reserve: None,
+        knowledge_reserve,
     };
     let pack = resolve(
         mind.recall_context_with_plan(&recall, max_tokens, &plan)

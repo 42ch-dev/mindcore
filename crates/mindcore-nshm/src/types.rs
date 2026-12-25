@@ -75,7 +75,8 @@ pub enum OpenModeKind {
     /// Open strictly read-only without creating files or taking the writer lock.
     #[prop(rename = "read_only")]
     ReadOnly,
-    /// Open read-write when uncontended; fall back to read-only when another process owns writes.
+    /// Open read-write when uncontended; fall back to `shared_sqlite` when another process owns
+    /// exclusive writes (or `read_only` when the authority cannot be opened read-write).
     #[prop(rename = "auto")]
     Auto,
 }
@@ -83,9 +84,14 @@ pub enum OpenModeKind {
 /// Effective access mode of an open client.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
 pub enum AccessModeKind {
-    /// The client owns the writer lock and accepts writes.
+    /// The client owns the writer lock and accepts all writes.
     #[prop(rename = "read_write")]
     ReadWrite,
+    /// The client shares SQLite for single-transaction atomic writes (`capture`, `ensureSubject`,
+    /// `issueGrant`, `revokeGrant`) while bare-Git, 2-phase projection, and multi-step `ingest`
+    /// writes refuse with `READ_ONLY_SECONDARY`.
+    #[prop(rename = "shared_sqlite")]
+    SharedSqlite,
     /// The client is a read-only secondary and refuses writes with `READ_ONLY_SECONDARY`.
     #[prop(rename = "read_only")]
     ReadOnly,
@@ -388,8 +394,8 @@ impl MindcoreClient {
         self.closed.load(Ordering::SeqCst)
     }
 
-    /// The effective access mode this client currently serves under: `"read_write"` or
-    /// `"read_only"`.
+    /// The effective access mode this client currently serves under: `"read_write"`,
+    /// `"shared_sqlite"`, or `"read_only"`.
     pub fn access_mode(&self) -> Result<AccessModeKind, JsError> {
         if self.is_closed() {
             return Err(handle_closed("the mindcore client"));
@@ -973,12 +979,12 @@ impl MindHandle {
     /// Registers one subject in this Mind's space.
     ///
     /// `subjectId` names the subject; an existing one answers its current status and revision with
-    /// `created: false`.
+    /// `created: false`. Permitted in `"read_write"` and `"shared_sqlite"` modes.
     pub async fn ensure_subject(
         this: Instance<Self>,
         input: EnsureSubjectInput,
     ) -> Result<SubjectInfo, JsError> {
-        let mind = Self::writable_live(&this)?;
+        let mind = Self::sqlite_writable_live(&this)?;
         crate::write::ensure_subject(&mind, input).await
     }
 
@@ -987,12 +993,12 @@ impl MindHandle {
     /// The answer names the candidates the capture classified and the receipt it settled under
     /// `idempotencyKey`. The same key carrying the same request replays that receipt
     /// (`replayed: true`) and classifies nothing new; the same key carrying another request
-    /// refuses `IDEMPOTENCY_CONFLICT`.
+    /// refuses `IDEMPOTENCY_CONFLICT`. Permitted in `"read_write"` and `"shared_sqlite"` modes.
     pub async fn capture(
         this: Instance<Self>,
         input: CaptureWriteRequest,
     ) -> Result<CaptureWriteResult, JsError> {
-        let (mind, principal_id, mind_id) = Self::writable_writer(&this)?;
+        let (mind, principal_id, mind_id) = Self::sqlite_writable_writer(&this)?;
         crate::write::capture(&mind, &principal_id, &mind_id, input).await
     }
 
@@ -1079,11 +1085,12 @@ impl MindHandle {
     ///
     /// The granter's live admin coverage and the authority's non-amplification rule decide it;
     /// `details.reason` carries the authority's refusal. The space is this handle's Mind.
+    /// Permitted in `"read_write"` and `"shared_sqlite"` modes.
     pub async fn issue_grant(
         this: Instance<Self>,
         input: GrantIssueInput,
     ) -> Result<GrantIssueResult, JsError> {
-        let (mind, _, mind_id) = Self::writable_writer(&this)?;
+        let (mind, _, mind_id) = Self::sqlite_writable_writer(&this)?;
         crate::write::issue_grant(&mind, &mind_id, input).await
     }
 
@@ -1104,11 +1111,12 @@ impl MindHandle {
     ///
     /// The next operation on any already-open handle re-reads its live grants and refuses the
     /// revoked one with `NOT_AUTHORIZED`; no handle holds a grant across the revocation.
+    /// Permitted in `"read_write"` and `"shared_sqlite"` modes.
     pub async fn revoke_grant(
         this: Instance<Self>,
         input: GrantRevokeInput,
     ) -> Result<GrantRevokeResult, JsError> {
-        let (mind, _, mind_id) = Self::writable_writer(&this)?;
+        let (mind, _, mind_id) = Self::sqlite_writable_writer(&this)?;
         crate::write::revoke_grant(&mind, &mind_id, input).await
     }
 
@@ -1137,6 +1145,26 @@ impl MindHandle {
         let mind = Self::live(this)?;
         let (principal_id, mind_id) =
             this.with(|handle| (handle.principal_id.clone(), handle.info.id.clone()));
+        Ok((mind, principal_id, mind_id))
+    }
+
+    /// The live Mind for a single-transaction pure SQLite atomic write: allows `ReadWrite` and
+    /// `SharedSqlite`, refusing `ReadOnly` with `READ_ONLY_SECONDARY`.
+    fn sqlite_writable_live(this: &Instance<Self>) -> Result<Arc<Mind>, JsError> {
+        let mind = Self::live(this)?;
+        let store = this.with(|handle| Arc::clone(&handle.store));
+        ensure_sqlite_writable(&store)?;
+        Ok(mind)
+    }
+
+    /// The live Mind and identity for a single-transaction pure SQLite atomic write: allows
+    /// `ReadWrite` and `SharedSqlite`, refusing `ReadOnly` with `READ_ONLY_SECONDARY`.
+    fn sqlite_writable_writer(
+        this: &Instance<Self>,
+    ) -> Result<(Arc<Mind>, String, String), JsError> {
+        let (mind, principal_id, mind_id) = Self::writer(this)?;
+        let store = this.with(|handle| Arc::clone(&handle.store));
+        ensure_sqlite_writable(&store)?;
         Ok((mind, principal_id, mind_id))
     }
 
@@ -1219,10 +1247,18 @@ fn open_mode_of(mode: Option<OpenModeKind>) -> OpenMode {
 fn access_mode_kind(mode: AccessMode) -> AccessModeKind {
     match mode {
         AccessMode::ReadWrite => AccessModeKind::ReadWrite,
-        // TODO(rc2-l2): expose AccessModeKind::SharedSqlite once Layer 2 lands NSHM API updates.
-        AccessMode::SharedSqlite => AccessModeKind::ReadOnly,
+        AccessMode::SharedSqlite => AccessModeKind::SharedSqlite,
         AccessMode::ReadOnly => AccessModeKind::ReadOnly,
     }
+}
+
+/// Allows single-transaction pure SQLite atomic writes in [`AccessMode::ReadWrite`] and
+/// [`AccessMode::SharedSqlite`], refusing [`AccessMode::ReadOnly`] with `READ_ONLY_SECONDARY`.
+fn ensure_sqlite_writable(store: &MindStore) -> Result<(), JsError> {
+    if store.access_mode() == AccessMode::ReadOnly {
+        return Err(read_only_secondary());
+    }
+    Ok(())
 }
 
 /// Refuses a mutating call when the client's store does not hold exclusive writer ownership or
