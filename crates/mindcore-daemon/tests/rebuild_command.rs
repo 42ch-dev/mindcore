@@ -12,9 +12,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use mindcore_knowledge::store::GitDocumentStore;
+use mindcore_runtime::knowledge::store::GitDocumentStore;
+use mindcore_runtime::spoke::entry::TenantRepos;
 use mindcore_spi::knowledge::{DocumentRef, DocumentStore, StageRequest};
-use mindcore_spoke::entry::TenantRepos;
 use mindcore_sqlite::projection;
 use mindcore_sqlite::{ConnectionHandle, TenantAuthorities};
 use spoke_operations::SpokeResult;
@@ -340,7 +340,8 @@ mod binary {
                 spoke_operations::SpokeResult::Reject(_) => panic!("the authority root"),
             },
         );
-        let repos = mindcore_spoke::entry::TenantRepos::new(std::sync::Arc::clone(&authorities));
+        let repos =
+            mindcore_runtime::spoke::entry::TenantRepos::new(std::sync::Arc::clone(&authorities));
         match repos.for_tenant("acme").await {
             spoke_operations::SpokeResult::Ok(_) => {}
             spoke_operations::SpokeResult::Reject(_) => panic!("the tenant store"),

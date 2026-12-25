@@ -17,6 +17,8 @@ use futures_util::lock::Mutex;
 use serde_json::{json, Map};
 use sqlx::{Sqlite, Transaction};
 
+use crate::spoke::authorize_knowledge;
+use crate::spoke::entry::intent::REQUEST_DIGEST_MISMATCH;
 use mindcore_base::boundary::CallerId;
 use mindcore_base::ids::{mint, SpaceId};
 use mindcore_base::ir::{MemoryRepository, ReceiptKey, ReceiptRead, ReceiptState, ReviewReceiptIr};
@@ -24,8 +26,6 @@ use mindcore_base::knowledge::{
     adoption_fault as fixed_fault, AdoptionWritePort, KnowledgeScope, SERVED_REVISION_BOUND,
 };
 use mindcore_spi::{adopt_knowledge_entry_typed, AdoptionOutcome};
-use mindcore_spoke::authorize_knowledge;
-use mindcore_spoke::entry::intent::REQUEST_DIGEST_MISMATCH;
 use mindcore_sqlite::minds::registered_collection;
 use mindcore_sqlite::{
     load_retirement_entry, read_entry, retirement_successors_of, write_entry, LocalExecutor,

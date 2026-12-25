@@ -78,8 +78,6 @@ crate, or a host can hold two copies of the same types.
 | `mindcore-base` | public | [SemVer policy](docs/semver.md) | declared in [`Cargo.toml`](Cargo.toml), resolved in [`Cargo.lock`](Cargo.lock) |
 | `mindcore-spi` | public | [SemVer policy](docs/semver.md) | declared in [`Cargo.toml`](Cargo.toml), resolved in [`Cargo.lock`](Cargo.lock) |
 | `mindcore-sqlite` | public | [SemVer policy](docs/semver.md); the shipped migration set is immutable | declared in [`Cargo.toml`](Cargo.toml), resolved in [`Cargo.lock`](Cargo.lock) |
-| `mindcore-knowledge` | public | [SemVer policy](docs/semver.md) | declared in [`Cargo.toml`](Cargo.toml), resolved in [`Cargo.lock`](Cargo.lock) |
-| `mindcore-spoke` | public | [SemVer policy](docs/semver.md) | declared in [`Cargo.toml`](Cargo.toml), resolved in [`Cargo.lock`](Cargo.lock) |
 | `mindcore-runtime` | public | [SemVer policy](docs/semver.md) | declared in [`Cargo.toml`](Cargo.toml), resolved in [`Cargo.lock`](Cargo.lock) |
 | `mindcore-nshm` | public | [SemVer policy](docs/semver.md) | declared in [`Cargo.toml`](Cargo.toml), resolved in [`Cargo.lock`](Cargo.lock) |
 | `mindcore-daemon` | private | none outside this workspace | git, `publish = false`; the `mindcore-daemon` binary |
@@ -163,8 +161,8 @@ What it serves is `mindcore-runtime`'s. `MindcoreServe` composes the workflow en
 knowledge face, the host's memory service and the optional history and adoption faces into a
 `MindcoreSurface`, and the advertised
 `capabilities` and `tools` are derived from what is actually served, never from a host-supplied
-string. Connect is opt-in: `mindcore-runtime`, `mindcore-spoke` and `mindcore-sqlite` compile it
-only under their `serving` feature, the default build links no transport, and an embedding host that
+string. Connect is opt-in: `mindcore-runtime` and `mindcore-sqlite` compile it only under their
+`serving` feature, the default build links no transport, and an embedding host that
 supplies transport, identity, admission and the journal publisher assembles the same surface itself
 and needs no daemon.
 

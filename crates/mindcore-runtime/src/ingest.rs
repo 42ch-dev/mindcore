@@ -1,7 +1,7 @@
 //! Public source-document import: the Mind handle over the existing document gate.
 //!
 //! The handle composes, it does not write: each import builds the batch's declared document items
-//! and hands them to [`mindcore_spoke::entry::batch::documents`] through the split the
+//! and hands them to [`crate::spoke::entry::batch::documents`] through the split the
 //! authenticated port already holds, so validation, compare-and-swap, declarations and receipts are
 //! the gate's own. There is no sequential fallback and no per-document retry that could turn one
 //! gate decision into several.
@@ -18,18 +18,18 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
+use crate::spoke::entry::batch::{
+    self, BatchIdentity, BatchReceipt, BatchState, CommittedIdentity, CommittedItem, DocumentItem,
+    Family, MemoryItem,
+};
+use crate::spoke::entry::receipt::Receipt;
+use crate::spoke::entry::split::{DOCUMENT_LABEL_INVALID, DOCUMENT_PREFIX, DOCUMENT_TYPE};
+use crate::spoke::{MemoryStage, MindHistoryReads, MindKnowledgePort, ServedWriteReceipt};
 use mindcore_base::boundary::CallerId;
 use mindcore_base::ids::SpaceId;
 use mindcore_base::ir::{MemoryRepository, ReceiptKey, ReceiptRead, ReceiptState};
 use mindcore_spi::knowledge::{DocumentRef, DocumentVersion};
 use mindcore_spi::{HostServices, PolicyDecision, PolicyHook, Reasoner, SettlementDraft, SpiError};
-use mindcore_spoke::entry::batch::{
-    self, BatchIdentity, BatchReceipt, BatchState, CommittedIdentity, CommittedItem, DocumentItem,
-    Family, MemoryItem,
-};
-use mindcore_spoke::entry::receipt::Receipt;
-use mindcore_spoke::entry::split::{DOCUMENT_LABEL_INVALID, DOCUMENT_PREFIX, DOCUMENT_TYPE};
-use mindcore_spoke::{MemoryStage, MindHistoryReads, MindKnowledgePort, ServedWriteReceipt};
 use mindcore_sqlite::ingest::{
     self, ChunkCheckpoint, IngestRun, ProposalRow, RunKey, StartOutcome, STATE_COMMITTED,
     STATE_COMPLETED, STATE_DECLARED, STATE_FAILED, STATE_PARTIAL, STATE_PENDING, STATE_REJECTED,
@@ -3728,7 +3728,7 @@ fn structural_marker(line: &str) -> Option<usize> {
         }
         // A thematic break (`***`, `* * *`, `- - -`, `___`) opens a rule in whatever container
         // holds it, whichever marker it uses, and the compiler's own predicate decides that line.
-        if mindcore_knowledge::compiler::thematic_break(&bytes[offset..]) {
+        if crate::knowledge::compiler::thematic_break(&bytes[offset..]) {
             return Some(offset);
         }
         // A line that is only `-` or `=` is a setext underline or a rule in whatever container
@@ -4637,7 +4637,7 @@ mod envelope_tests {
         let envelope = source_envelope_versioned(ENVELOPE_VERSION, "spec.notes", source.as_bytes());
         assert_eq!(restored("spec.notes", &envelope), source);
 
-        let compilation = mindcore_knowledge::compiler::compile(envelope.as_bytes());
+        let compilation = crate::knowledge::compiler::compile(envelope.as_bytes());
         assert!(
             compilation.violations.is_empty(),
             "the envelope is canonical Markdown: {:?}",
@@ -4668,7 +4668,7 @@ mod envelope_tests {
         let envelope = source_envelope_versioned(ENVELOPE_VERSION, "spec.notes", source.as_bytes());
         assert_eq!(restored("spec.notes", &envelope), source);
 
-        let compilation = mindcore_knowledge::compiler::compile(envelope.as_bytes());
+        let compilation = crate::knowledge::compiler::compile(envelope.as_bytes());
         assert!(
             compilation.violations.is_empty(),
             "adversarial text is still canonical: {:?}",
@@ -4754,7 +4754,7 @@ mod envelope_tests {
                       - [ ] ## Task child\n- item\n    ## Continued child\n- ## 桦树标题\n";
         let envelope = source_envelope_versioned(ENVELOPE_VERSION, "spec.notes", source.as_bytes());
         assert_eq!(restored("spec.notes", &envelope), source);
-        let compilation = mindcore_knowledge::compiler::compile(envelope.as_bytes());
+        let compilation = crate::knowledge::compiler::compile(envelope.as_bytes());
         assert!(
             compilation.violations.is_empty(),
             "list-container headings stay prose: {:?}",
@@ -4780,7 +4780,7 @@ mod envelope_tests {
         let envelope = source_envelope_versioned(ENVELOPE_VERSION, "spec.rules", source.as_bytes());
         assert_eq!(restored("spec.rules", &envelope), source);
 
-        let compilation = mindcore_knowledge::compiler::compile(envelope.as_bytes());
+        let compilation = crate::knowledge::compiler::compile(envelope.as_bytes());
         assert!(
             compilation.violations.is_empty(),
             "escaped breaks are canonical: {:?}",
@@ -4865,9 +4865,9 @@ Page two
 mod legacy_replay_tests {
     use super::*;
     use crate::minds::{self, CreateMind};
+    use crate::spoke::entry::TenantRepos;
     use crate::TenantAuthorities;
     use mindcore_base::boundary::CallerId;
-    use mindcore_spoke::entry::TenantRepos;
     use mindcore_sqlite::MindStore;
     use spoke_schemas::Principal;
     use std::sync::Arc;
@@ -4905,7 +4905,7 @@ mod legacy_replay_tests {
             SpokeResult::Reject(reject) => panic!("the tenant did not open: {reject:?}"),
         };
         let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
-        match mindcore_spoke::entry::activation::activate(&authority.connection).await {
+        match crate::spoke::entry::activation::activate(&authority.connection).await {
             SpokeResult::Ok(_) => {}
             SpokeResult::Reject(reject) => panic!("the tenant did not activate: {reject:?}"),
         }

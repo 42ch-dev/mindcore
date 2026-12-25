@@ -24,13 +24,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use mindcore_base::knowledge::KnowledgeScope;
+use mindcore_runtime::spoke::entry::activation;
+use mindcore_runtime::spoke::entry::sweep::{SweepReport, Sweeper};
+use mindcore_runtime::spoke::entry::TenantRepos;
 use mindcore_runtime::{
     journal_dir, AdoptionRoute, Blocking, BlockingJoin, BlockingOutcome, DeadlineTimer,
     HostServices, MindcoreServe, MindcoreSurface, ServeFaces, Timer,
 };
-use mindcore_spoke::entry::activation;
-use mindcore_spoke::entry::sweep::{SweepReport, Sweeper};
-use mindcore_spoke::entry::TenantRepos;
 use mindcore_sqlite::{ConnectionHandle, MindStore, StoreError, TenantAuthorities};
 use serde_json::json;
 use spoke_connect::remote::{
@@ -856,7 +856,7 @@ async fn sweep_until_stopped(
 ///
 /// A stop that lands during a pass must be honoured after it, and that window is otherwise
 /// unreachable from this crate — the pass is fast and the store's own park is internal to
-/// `mindcore-spoke`. Under `cfg(test)` a test arms this for one authority root before spawning the
+/// `mindcore-runtime`. Under `cfg(test)` a test arms this for one authority root before spawning the
 /// task, and only that root's pass is parked: two tests' sweepers run in parallel, and an unkeyed
 /// arm would let one test's pass take another's.
 ///

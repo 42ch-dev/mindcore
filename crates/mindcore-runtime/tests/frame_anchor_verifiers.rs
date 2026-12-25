@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use tempfile::TempDir;
 
 use mindcore_base::boundary::CallerId;
-use mindcore_knowledge::CanonicalCompiler;
+use mindcore_runtime::knowledge::CanonicalCompiler;
 use mindcore_runtime::{Mind, MindProviders};
 use mindcore_spi::frame::{FrameAdmission, FrameDeps, FrameRequest, RuleReader, RuleSet};
 use mindcore_spi::knowledge::memory::MemoryDocumentStore;
@@ -67,7 +67,7 @@ fn ok<T>(result: SpokeResult<T>) -> T {
 
 /// Publish one document body at `entry_id` in `collection`, over the tenant's own repositories.
 async fn publish_document(
-    repos: &mindcore_spoke::entry::TenantRepos,
+    repos: &mindcore_runtime::spoke::entry::TenantRepos,
     collection: &str,
     entry_id: &str,
     path: &str,
@@ -164,7 +164,7 @@ struct Fixture {
     /// The one store over this fixture's database. A serving side takes it for good: the file is
     /// never opened twice in this process, and a case that needs the facade opens it first.
     store: Option<MindStore>,
-    repos: Arc<mindcore_spoke::entry::TenantRepos>,
+    repos: Arc<mindcore_runtime::spoke::entry::TenantRepos>,
     collection: String,
     connection: ConnectionHandle,
     /// The tenant's bare document repository, for storage-fault induction.
@@ -204,7 +204,7 @@ impl Fixture {
         drop(lease);
         let mut lease = store.connection().acquire().await.expect("conn");
         let mut tx = lease.transaction().await.expect("begin the subject");
-        ok(mindcore_spoke::MemoryAdapter::new(false)
+        ok(mindcore_runtime::spoke::MemoryAdapter::new(false)
             .ensure_subject(
                 &mut tx,
                 &principal(),
@@ -213,9 +213,9 @@ impl Fixture {
             .await);
         tx.commit().await.expect("commit the subject");
         drop(lease);
-        let repos = Arc::new(mindcore_spoke::entry::TenantRepos::new(Arc::clone(
-            &authorities,
-        )));
+        let repos = Arc::new(mindcore_runtime::spoke::entry::TenantRepos::new(
+            Arc::clone(&authorities),
+        ));
         let collection =
             mindcore_sqlite::minds::knowledge_collection_of(&mindcore_base::ids::MindId::new(MIND));
         publish_document(&repos, &collection, SOURCE, "docs/spec.rules.md", DOCUMENT).await;
@@ -373,7 +373,7 @@ impl Fixture {
             documents: &documents,
         };
         let workflows = mindcore_spi::SpiMindWorkflows::new(
-            mindcore_spoke::MemoryWorkflowBinding::new(self.connection.clone(), false),
+            mindcore_runtime::spoke::MemoryWorkflowBinding::new(self.connection.clone(), false),
         )
         .with_frame_session(session);
         match workflows
@@ -639,7 +639,7 @@ async fn foreign_source(root: &TempDir) -> (String, String) {
     .await);
     tx.commit().await.expect("commit the foreign Mind");
     drop(lease);
-    let repos = mindcore_spoke::entry::TenantRepos::new(Arc::clone(&authorities));
+    let repos = mindcore_runtime::spoke::entry::TenantRepos::new(Arc::clone(&authorities));
     let documents = ok(repos.for_tenant("other").await);
     let collection = mindcore_sqlite::minds::knowledge_collection_of(
         &mindcore_base::ids::MindId::new("spc_ash"),
@@ -2303,7 +2303,7 @@ async fn both_production_entry_paths_release_no_unverified_memory() {
 #[cfg(feature = "serving")]
 struct MovingSource {
     inner: Arc<dyn mindcore_spi::frame::FrameSession>,
-    repositories: Arc<mindcore_spoke::entry::TenantRepos>,
+    repositories: Arc<mindcore_runtime::spoke::entry::TenantRepos>,
     connection: ConnectionHandle,
     collection: String,
     admissions: AtomicUsize,
@@ -2313,7 +2313,7 @@ struct MovingSource {
 impl MovingSource {
     fn new(
         inner: Arc<dyn mindcore_spi::frame::FrameSession>,
-        repositories: Arc<mindcore_spoke::entry::TenantRepos>,
+        repositories: Arc<mindcore_runtime::spoke::entry::TenantRepos>,
         connection: ConnectionHandle,
         collection: &str,
     ) -> Self {
@@ -2354,7 +2354,7 @@ impl mindcore_spi::frame::FrameSession for MovingSource {
 #[cfg(feature = "serving")]
 struct MovingSourceSnapshot<'a> {
     inner: Box<dyn mindcore_spi::frame::FrameSnapshot + 'a>,
-    repositories: &'a Arc<mindcore_spoke::entry::TenantRepos>,
+    repositories: &'a Arc<mindcore_runtime::spoke::entry::TenantRepos>,
     connection: &'a ConnectionHandle,
     collection: &'a str,
 }
@@ -2432,7 +2432,7 @@ impl MovingSourceSnapshot<'_> {
             .publish(&attempt, &staged)
             .await
             .map_err(|_| SpiError::InvalidInput("the source head is unavailable".into()))?;
-        match mindcore_spoke::MindKnowledgePort::ensure_collection(
+        match mindcore_runtime::spoke::MindKnowledgePort::ensure_collection(
             self.connection,
             documents.as_ref(),
             self.collection,
@@ -2639,7 +2639,8 @@ async fn an_authenticated_open_refuses_two_host_compositions() {
     let fixture = Fixture::open().await;
     let authorities = Arc::clone(fixture.repos.authorities());
     let mixed = Arc::new(
-        mindcore_spoke::entry::TenantRepos::new(authorities).with_host_services(custom_services()),
+        mindcore_runtime::spoke::entry::TenantRepos::new(authorities)
+            .with_host_services(custom_services()),
     );
     let refused = Mind::open_authenticated(fixture.store(), principal(), MIND, &mixed).await;
     match refused {

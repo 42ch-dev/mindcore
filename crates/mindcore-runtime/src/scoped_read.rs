@@ -16,13 +16,13 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use mindcore_knowledge::standard_id::{decode, encode, Error as IdError};
-use mindcore_spi::knowledge::{DocumentRef, SectionHandle};
-use mindcore_spoke::{
+use crate::knowledge::standard_id::{decode, encode, Error as IdError};
+use crate::spoke::{
     carrier, document_entry, layer_refusal, retired_primary_carrier, view_request_refusal,
     ContainerCursor, ContainerView, DeletedDocument, MindHistoryReads, MindKnowledgePort,
     ServedWriteReceipt, StandardKnowledgeSource, DOCUMENT_TYPE,
 };
+use mindcore_spi::knowledge::{DocumentRef, SectionHandle};
 use mindcore_sqlite::bound_caller;
 use spoke_operations::{
     filter_knowledge_entries_by_scope, hydrate_knowledge, project_knowledge_view_entry,
@@ -136,10 +136,10 @@ pub fn write_receipt_value(
     digest: Option<&str>,
 ) -> Value {
     let (state, outcomes) = match receipt.receipt {
-        mindcore_spoke::entry::receipt::Receipt::Committed(outcomes) => ("committed", outcomes),
-        mindcore_spoke::entry::receipt::Receipt::Incomplete(outcomes) => ("incomplete", outcomes),
-        mindcore_spoke::entry::receipt::Receipt::InFlight => ("in_flight", Vec::new()),
-        mindcore_spoke::entry::receipt::Receipt::Unknown => ("unknown", Vec::new()),
+        crate::spoke::entry::receipt::Receipt::Committed(outcomes) => ("committed", outcomes),
+        crate::spoke::entry::receipt::Receipt::Incomplete(outcomes) => ("incomplete", outcomes),
+        crate::spoke::entry::receipt::Receipt::InFlight => ("in_flight", Vec::new()),
+        crate::spoke::entry::receipt::Receipt::Unknown => ("unknown", Vec::new()),
     };
     let mut result = json!({
         "request_id": request_id,

@@ -11,7 +11,7 @@ use tempfile::TempDir;
 
 use mindcore_base::ids::SpaceId;
 use mindcore_base::ir::MemorySpaceRow;
-use mindcore_spoke::{MemoryAdapter, MemoryStage};
+use mindcore_runtime::spoke::{MemoryAdapter, MemoryStage};
 use mindcore_sqlite::{ConnectionHandle, ConnectionLease, MindStore, SqliteMemoryRepository};
 use spoke_operations::{SpokeRejectCode, SpokeResult};
 use spoke_schemas::Principal;

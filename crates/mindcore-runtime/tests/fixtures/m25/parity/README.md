@@ -154,7 +154,7 @@ surface (the facade method or the SPOKE tool). The nshm write surface
 
 `knowledge_container_view` over SPOKE takes `scope_id` from the step's Mind; the
 harness adds it. The facade returns the typed view, so the in-process harness reduces
-it with the same wire projection (`mindcore_spoke::carrier::container_value`) before
+it with the same wire projection (`mindcore_runtime::spoke::carrier::container_value`) before
 comparison. The delete and receipt are reduced with `DeletedDocument::to_value` and
 `write_receipt_value`. No other reduction exists.
 
@@ -230,7 +230,7 @@ messages.
 entry_type: "character", extensions: {}, revision: 1, schema_version: 1, status:
 "confirmed" }]`. The `minds::create` carrier writer and the bare-list query are
 unchanged since `1a036ae`, and the wp1 old-client recording
-(`crates/mindcore-spoke/tests/fixtures/m25/old-client/document-free-collection-list.json`)
+(`crates/mindcore-runtime/tests/fixtures/m25/old-client/document-free-collection-list.json`)
 proves the same `KnowledgeEntry` serialization shape at that baseline, so this is the
 `1a036ae` answer for equivalent state.
 

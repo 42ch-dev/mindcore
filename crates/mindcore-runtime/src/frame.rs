@@ -3,8 +3,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use crate::knowledge::store::GitDocumentStore;
+use crate::spoke::carrier::{MemoryAnchorCarrier, SourceAnchorCarrier};
+use crate::spoke::entry::TenantRepos;
+use crate::spoke::frame_reader::{load_hard_rules, StoreRuleVersionFence};
+use crate::spoke::{
+    admitted_mind_at, authorize_knowledge_at, MindKnowledgePort, ProjectionReadBinding,
+    SqliteReadAdmission,
+};
 use mindcore_base::ids::SpaceId;
-use mindcore_knowledge::store::GitDocumentStore;
 use mindcore_spi::frame::{FrameAdmission, RuleReader, RuleSet, SectionKey};
 use mindcore_spi::knowledge::{
     AdmittedReadBinding, DocumentVersion, KnowledgeError, ReadScope, ReadTarget,
@@ -12,13 +19,6 @@ use mindcore_spi::knowledge::{
 use mindcore_spi::retrieval::{is_reserved_kind, HARD_RULE_KINDS};
 use mindcore_spi::DocumentStore;
 use mindcore_spi::{Suppression, VisibleSet};
-use mindcore_spoke::carrier::{MemoryAnchorCarrier, SourceAnchorCarrier};
-use mindcore_spoke::entry::TenantRepos;
-use mindcore_spoke::frame_reader::{load_hard_rules, StoreRuleVersionFence};
-use mindcore_spoke::{
-    admitted_mind_at, authorize_knowledge_at, MindKnowledgePort, ProjectionReadBinding,
-    SqliteReadAdmission,
-};
 use mindcore_sqlite::{principal_tenant, retrieval::SqliteRetrieval, TenantDb, TransactionGuard};
 use spoke_operations::{
     filter_knowledge_entries_by_scope, SpokeReject, SpokeRejectCode, SpokeResult,
@@ -631,7 +631,7 @@ impl mindcore_spi::frame::FrameSession for FrameComposition {
             mind: mind_id.to_owned(),
             collection: collection.clone(),
         };
-        let admission = mindcore_spoke::SqliteReadAdmission::new(
+        let admission = crate::spoke::SqliteReadAdmission::new(
             self.authority.connection.clone(),
             self.principal.principal_id.as_str().to_owned(),
         );
@@ -824,7 +824,7 @@ impl mindcore_spi::frame::FrameSnapshot for AdmittedFrame<'_> {
         request: &spoke_schemas::MemoryRecallRequest,
         query: Option<&mindcore_spi::VectorQuery>,
     ) -> Result<mindcore_spi::PageVectors, mindcore_spi::SpiError> {
-        let binding = mindcore_spoke::MemoryWorkflowBinding::new(
+        let binding = crate::spoke::MemoryWorkflowBinding::new(
             self.session.authority.connection.clone(),
             false,
         )
@@ -835,7 +835,7 @@ impl mindcore_spi::frame::FrameSnapshot for AdmittedFrame<'_> {
         self.resolve_memory_anchors(&records).await?;
         if let Some(query) = query {
             let expected = mindcore_spi::page_fact(&records);
-            let binding = mindcore_spoke::MemoryWorkflowBinding::new(
+            let binding = crate::spoke::MemoryWorkflowBinding::new(
                 self.session.authority.connection.clone(),
                 false,
             )
@@ -864,7 +864,7 @@ impl mindcore_spi::frame::FrameSnapshot for AdmittedFrame<'_> {
     /// expired or narrowed between admission and release refuses here, before any rule, procedure
     /// or item body is released. The clock is the host clock, never the caller's assembly time.
     async fn revalidate_release(&self) -> Result<(), mindcore_spi::SpiError> {
-        let admission = mindcore_spoke::SqliteReadAdmission::new(
+        let admission = crate::spoke::SqliteReadAdmission::new(
             self.session.authority.connection.clone(),
             self.session.principal.principal_id.as_str().to_owned(),
         );
@@ -1165,7 +1165,7 @@ fn whole_document_span_verifies(bytes: &[u8], anchor: &SourceAnchorCarrier) -> b
 /// disclosed documents at their projected heads, ordered by `(collection, entry_id)`. Admission
 /// derives it, and the release checkpoint derives it again.
 async fn admitted_read_set(
-    admission: &mindcore_spoke::SqliteReadAdmission,
+    admission: &crate::spoke::SqliteReadAdmission,
     scope: &mindcore_spi::knowledge::ReadScope,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<Vec<(String, String, u64)>, mindcore_spi::SpiError> {
@@ -1287,7 +1287,7 @@ mod tests {
             .await
             .unwrap();
         let repos = Arc::new(
-            mindcore_spoke::entry::TenantRepos::new(Arc::clone(&authorities))
+            crate::spoke::entry::TenantRepos::new(Arc::clone(&authorities))
                 .with_host_services(HostServices::new(Arc::new(Pending), Arc::new(Inline))),
         );
         let refused = crate::MindcoreServe::new(store, authorities, repos, false, |_| Ok(()));
@@ -1310,7 +1310,7 @@ mod tests {
         use std::any::Any;
         use std::sync::Mutex;
 
-        use mindcore_knowledge::store::GitDocumentStore;
+        use crate::knowledge::store::GitDocumentStore;
         use mindcore_spi::knowledge::DocumentStore;
         use mindcore_spi::{Blocking, BlockingJoin, BlockingOutcome, HostServices};
 
@@ -1375,7 +1375,7 @@ mod tests {
             }),
         );
         let repos = Arc::new(
-            mindcore_spoke::entry::TenantRepos::new(Arc::clone(&authorities))
+            crate::spoke::entry::TenantRepos::new(Arc::clone(&authorities))
                 .with_host_services(services),
         );
         let store: Arc<GitDocumentStore> = match repos.for_tenant("acme").await {
@@ -1684,7 +1684,7 @@ mod tests {
             .await
             .unwrap();
         documents.publish(&attempt, &staged).await.unwrap();
-        match mindcore_spoke::entry::catchup::catch_up_collection(
+        match crate::spoke::entry::catchup::catch_up_collection(
             &authority.connection,
             documents.as_ref(),
             &collection,

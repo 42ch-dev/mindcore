@@ -3,9 +3,9 @@
 
 use std::sync::Arc;
 
+use crate::spoke::entry::{activation, TenantRepos};
+use crate::spoke::MemoryAdapter;
 use mindcore_base::boundary::CallerId;
-use mindcore_spoke::entry::{activation, TenantRepos};
-use mindcore_spoke::MemoryAdapter;
 use mindcore_sqlite::ingest::{self, ProposalRow, RunKey};
 use mindcore_sqlite::{MindStore, TenantAuthorities};
 use serde_json::{json, Value};

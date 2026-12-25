@@ -18,13 +18,13 @@ use mindcore_sqlite::ConnectionHandle;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use crate::spoke::entry::TenantRepos;
+use crate::spoke::MemoryWorkflowBinding;
 use mindcore_spi::frame::{
     FrameAdmission, FrameDeps, FrameRequest, FrameSession, SystemFrameClock, Watermark,
 };
 use mindcore_spi::frame_binding::HostExt;
 use mindcore_spi::{MindWorkflows, RetrievalInput, SpiError, SpiMindWorkflows, VisibleSet};
-use mindcore_spoke::entry::TenantRepos;
-use mindcore_spoke::MemoryWorkflowBinding;
 use spoke_operations::{spoke_reject, SpokeReject, SpokeRejectCode, SpokeResult};
 use spoke_schemas::{MemoryRecallRequest, Principal};
 
