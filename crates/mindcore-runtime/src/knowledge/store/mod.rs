@@ -1764,6 +1764,11 @@ impl ReadOnlyStore {
     ) -> Result<DocumentDiff, KnowledgeError> {
         history::diff_local(&self.repo.to_thread_local(), from, to)
     }
+
+    /// Reads one retained lineage record by `operation_id` without touching disk.
+    pub fn lineage(&self, operation_id: &str) -> Result<Option<LineageRecord>, KnowledgeError> {
+        lineage::read_local(&self.repo.to_thread_local(), operation_id)
+    }
 }
 
 #[cfg(test)]

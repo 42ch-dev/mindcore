@@ -344,6 +344,23 @@ pub fn read(repo: &Repo, operation_id: &str) -> Result<Option<LineageRecord>, Kn
     read_of(repo, &operation)
 }
 
+/// Reads a retained bare lineage record directly from a read-only `gix::Repository`.
+pub(crate) fn read_local(
+    local: &gix::Repository,
+    operation_id: &str,
+) -> Result<Option<LineageRecord>, KnowledgeError> {
+    let operation = refs::OperationId::bare(operation_id)?;
+    let name = refs::lineage_of(&operation)?;
+    let Some(commit) = super::read_ref(local, &name)? else {
+        return Ok(None);
+    };
+    let bytes = objects::read_record_bytes(local, &name, commit)?;
+    let stored: StoredRecord = serde_json::from_slice(&bytes).map_err(|error| {
+        KnowledgeError::ProviderFailed(format!("lineage record {name}: {error}"))
+    })?;
+    Ok(Some(stored.into_record()?))
+}
+
 /// [`read`] for a shape-carrying id: the concrete qualified path's idempotent read.
 ///
 /// The batch uses this under its operation fence to read the declaration a `record: None`

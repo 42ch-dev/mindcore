@@ -871,12 +871,15 @@ impl mindcore_spi::knowledge::DocumentStore for ReadOnlyDocumentAdapter {
 
     async fn lineage(
         &self,
-        _operation_id: &str,
+        operation_id: &str,
     ) -> Result<
         Option<mindcore_spi::knowledge::LineageRecord>,
         mindcore_spi::knowledge::KnowledgeError,
     > {
-        Ok(None)
+        let Some(store) = self.store.as_ref() else {
+            return Ok(None);
+        };
+        store.lineage(operation_id)
     }
 
     async fn write_lineage(
