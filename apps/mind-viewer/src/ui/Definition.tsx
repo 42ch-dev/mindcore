@@ -20,9 +20,11 @@ export function Definition(props: {
   onImport: () => void;
   secondary: boolean;
   available: boolean;
+  readOnly?: boolean;
 }) {
   const narrow = useNarrowWindow();
   const stacked = useStackedLayout();
+  const quietImport = () => props.secondary || !!props.readOnly;
   function rows(): Row[] {
     const definition = props.entry.definition;
     const listed: Row[] = [];
@@ -69,17 +71,20 @@ export function Definition(props: {
             testID="open-import"
             ref={props.importRef}
             role="button"
+            disabled={!!props.readOnly}
+            accessibilityState={{ disabled: !!props.readOnly }}
             onPress={props.onImport}
             focusVisibleStyle={focusRing}
-            hoverStyle={props.secondary ? hoverWash : { backgroundColor: tokens.accentPressed }}
+            hoverStyle={props.readOnly ? undefined : quietImport() ? hoverWash : { backgroundColor: tokens.accentPressed }}
             style={{
               minHeight: 34, marginLeft: "auto", paddingHorizontal: 16, flexShrink: 0,
               borderRadius: 8, alignItems: "center", justifyContent: "center",
-              backgroundColor: props.secondary ? tokens.paper : tokens.accent,
-              borderWidth: 1, borderColor: props.secondary ? tokens.control : tokens.accent,
+              backgroundColor: quietImport() ? tokens.paper : tokens.accent,
+              borderWidth: 1, borderColor: quietImport() ? tokens.control : tokens.accent,
+              opacity: props.readOnly ? 0.5 : 1,
             }}
           >
-            <Text style={{ fontFamily: tokens.sans, fontSize: 13.5, fontWeight: 600, color: props.secondary ? tokens.ink : "#ffffff" }}>
+            <Text style={{ fontFamily: tokens.sans, fontSize: 13.5, fontWeight: 600, color: quietImport() ? tokens.ink : "#ffffff" }}>
               导入
             </Text>
           </View>

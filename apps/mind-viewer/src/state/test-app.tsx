@@ -24,6 +24,7 @@ import {
   type HubLike,
   type RawSession,
 } from "../reasoning/hub";
+import { MindcoreClient } from "mindcore";
 import { createSession, type UseClient } from "./minds";
 import { A, B, answer } from "./station.fixture";
 import { createWindowHost, type WindowHost } from "./windowFlow";
@@ -217,7 +218,46 @@ async function start() {
   events.on("release-start", () => release.resolve());
   const releaseDiscovery = Promise.withResolvers<void>();
   events.on("release-discovery", () => releaseDiscovery.resolve());
-  const useClient: UseClient = (work) => session(async (client) => {
+  let simulatedLock = scenario === "readonly-locked";
+  events.on("release-writer-lock", () => { simulatedLock = false; });
+  const rawUseClient: UseClient = scenario === "readonly-locked"
+    ? async (work) => {
+      const client = await MindcoreClient.open({
+        authorityRoot: root,
+        tenant: "local",
+        principalId: "local_viewer",
+        journalDir: `${root}/tenants/local`,
+        mode: simulatedLock ? "read_only" : "auto",
+      });
+      try {
+        // Expose a real read-only client while locked, rejecting promotion with the module's
+        // retryable writer-lock refusal until the test releases the simulated competing writer.
+        const view = simulatedLock
+          ? new Proxy(client, {
+            get(target, prop, receiver) {
+              if (prop === "tryPromoteWriter") {
+                return async () => {
+                  const err = new Error("writer lock is held by another process") as Error & {
+                    code: string;
+                    details: Record<string, string>;
+                  };
+                  err.code = "INTERNAL_ERROR";
+                  err.details = { reason: "STORE_WRITER_LOCKED", retry_class: "retryable" };
+                  throw err;
+                };
+              }
+              const value = Reflect.get(target, prop, receiver);
+              return typeof value === "function" ? value.bind(target) : value;
+            },
+          })
+          : client;
+        return await work(view);
+      } finally {
+        await client.close();
+      }
+    }
+    : session;
+  const useClient: UseClient = (work) => rawUseClient(async (client) => {
     if (refuseNextRead) {
       refuseNextRead = false;
       await client.getMind("missing-progress-owner");
