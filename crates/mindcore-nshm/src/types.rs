@@ -406,12 +406,13 @@ impl MindcoreClient {
         Ok(access_mode_kind(state.tenant.access_mode()))
     }
 
-    /// Attempts to promote a read-only secondary client to `"read_write"` in place.
+    /// Attempts to promote a `"read_only"` or `"shared_sqlite"` secondary client to
+    /// `"read_write"` in place.
     ///
     /// Resolves `"read_write"` when already writable or after promoting SQLite, the tenant
     /// document store, and activation state. Rejects with `STORE_WRITER_LOCKED`
     /// (`retry_class: "retryable"`) if another process still holds the writer lock, leaving this
-    /// client usable in `"read_only"` mode.
+    /// client usable in its prior mode (`"read_only"` or `"shared_sqlite"`).
     pub async fn try_promote_writer(this: Instance<Self>) -> Result<AccessModeKind, JsError> {
         let (state, _) = Self::live(&this)?;
         if state.writer_ready.load(Ordering::SeqCst)

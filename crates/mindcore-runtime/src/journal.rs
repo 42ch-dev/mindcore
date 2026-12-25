@@ -37,7 +37,10 @@ use serde_json::Value;
 /// publication that failed between creating directories and syncing them syncs the same
 /// chain as the attempt that failed. The root's own creation entry is the host's and never
 /// the publisher's to sync: the host established it durable before the first publication,
-/// which is exactly why the publisher requires the root to exist.
+/// which is exactly why the publisher requires the root to exist. On Windows, directory
+/// `sync_all` is skipped (`#[cfg(not(windows))]`) because it fails with `ERROR_ACCESS_DENIED`
+/// (`os error 5`), while file `sync_all`, atomic rename, and readback verification remain
+/// enforced on all platforms.
 ///
 /// Permission requirement: syncing a directory opens it for reading, which POSIX refuses for
 /// a search-only directory, so the host must grant read on `root` and everything beneath it.
