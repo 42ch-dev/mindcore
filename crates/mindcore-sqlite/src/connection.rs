@@ -2748,8 +2748,7 @@ mod tests {
         .expect("open candidate rw connection");
         let err = lease
             .promote_in_place(rw_conn, OwnerGuard::new(rw_owner, None))
-            .err()
-            .expect("promote_in_place must refuse closed handle");
+            .expect_err("promote_in_place must refuse closed handle");
         let (candidate, guard, store_err) = err;
         assert!(matches!(store_err, StoreError::ConnectionClosed));
         assert_eq!(lease.access_mode(), AccessMode::ReadOnly);
