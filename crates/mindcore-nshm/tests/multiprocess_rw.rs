@@ -513,6 +513,32 @@ async fn partial_failure_try_promote_writer_retries_instead_of_short_circuiting(
         AccessModeKind::ReadWrite
     );
 
+    // While half-promoted (SQLite ReadWrite, writer_ready == false), mutations must still refuse
+    // READ_ONLY_SECONDARY (retryable) on both the client and already-open handles.
+    let err = MindcoreClient::create_mind(
+        secondary.clone(),
+        Some(CreateMindOptions {
+            mind_id: Some("mind_half_promoted".to_owned()),
+            display_name: Some("Half".to_owned()),
+        }),
+    )
+    .await
+    .expect_err("createMind must refuse while half-promoted");
+    assert_reason(err, "INTERNAL_ERROR", "READ_ONLY_SECONDARY", "retryable");
+
+    let err = MindHandle::write_document(
+        handle.clone(),
+        DocumentWriteRequest {
+            idempotency_key: "doc-while-half-promoted".to_owned(),
+            entry_id: "spec.half".to_owned(),
+            bytes: "# Half\n\nShould not write yet.\n".to_owned(),
+            expected_base_revision: None,
+        },
+    )
+    .await
+    .expect_err("writeDocument must refuse while half-promoted");
+    assert_reason(err, "INTERNAL_ERROR", "READ_ONLY_SECONDARY", "retryable");
+
     // Restore real knowledge.git and retry: tryPromoteWriter must NOT short-circuit!
     std::fs::remove_file(&repo).expect("remove blocker");
     std::fs::rename(&saved_repo, &repo).expect("restore knowledge.git");

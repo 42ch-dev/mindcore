@@ -298,7 +298,10 @@ impl MindHistoryReads {
                 SpokeResult::Ok(view) => view,
                 SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
             };
-            return SpokeResult::Ok(Arc::new(ReadOnlyDocumentAdapter::new(view)));
+            return SpokeResult::Ok(Arc::new(ReadOnlyDocumentAdapter::new(
+                view,
+                repos.services().clone(),
+            )));
         }
         match repos.for_tenant(tenant).await {
             SpokeResult::Ok(store) => SpokeResult::Ok(store as Arc<dyn DocumentStore>),

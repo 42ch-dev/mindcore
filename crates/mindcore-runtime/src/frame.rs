@@ -32,12 +32,15 @@ enum FrameStore {
 }
 
 impl FrameStore {
-    fn as_document_store(&self) -> Arc<dyn DocumentStore> {
+    fn as_document_store(&self, services: &mindcore_spi::HostServices) -> Arc<dyn DocumentStore> {
         match self {
             FrameStore::Writable(store) => Arc::clone(store) as Arc<dyn DocumentStore>,
-            FrameStore::ReadOnly(view) => {
-                Arc::new(crate::spoke::entry::authority::ReadOnlyDocumentAdapter::new(view.clone()))
-            }
+            FrameStore::ReadOnly(view) => Arc::new(
+                crate::spoke::entry::authority::ReadOnlyDocumentAdapter::new(
+                    view.clone(),
+                    services.clone(),
+                ),
+            ),
         }
     }
 }
@@ -57,7 +60,10 @@ impl DynamicDocumentStore {
         if self.authority.access_mode() == mindcore_sqlite::AccessMode::ReadOnly {
             match self.repos.for_tenant_read_only(tenant).await {
                 SpokeResult::Ok(view) => Ok(Arc::new(
-                    crate::spoke::entry::authority::ReadOnlyDocumentAdapter::new(view),
+                    crate::spoke::entry::authority::ReadOnlyDocumentAdapter::new(
+                        view,
+                        self.repos.services().clone(),
+                    ),
                 )),
                 SpokeResult::Reject(reject) => Err(KnowledgeError::HostBlockingFailed {
                     message: reject.message,
@@ -1020,7 +1026,7 @@ impl mindcore_spi::frame::FrameSnapshot for AdmittedFrame<'_> {
     }
 
     async fn read_rules(&self) -> Result<RuleSet, mindcore_spi::SpiError> {
-        let documents = self.store.as_document_store();
+        let documents = self.store.as_document_store(&self.session.services);
         let fence = StoreRuleVersionFence {
             documents: documents.as_ref(),
         };
@@ -1160,7 +1166,8 @@ impl AdmittedFrame<'_> {
             self.session.principal.principal_id.as_str().to_owned(),
         )
         .with_clock(Arc::clone(&self.session.clock));
-        let documents: Arc<dyn DocumentStore> = self.store.as_document_store();
+        let documents: Arc<dyn DocumentStore> =
+            self.store.as_document_store(&self.session.services);
         let binding =
             ProjectionReadBinding::new(self.session.authority.connection.clone(), documents);
         let reader = AdmittedReadBinding {
@@ -1260,7 +1267,8 @@ impl AdmittedFrame<'_> {
             self.session.principal.principal_id.as_str().to_owned(),
         )
         .with_clock(Arc::clone(&self.session.clock));
-        let documents: Arc<dyn DocumentStore> = self.store.as_document_store();
+        let documents: Arc<dyn DocumentStore> =
+            self.store.as_document_store(&self.session.services);
         let binding =
             ProjectionReadBinding::new(self.session.authority.connection.clone(), documents);
         let reader = AdmittedReadBinding {
