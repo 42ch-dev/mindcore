@@ -1267,3 +1267,207 @@ async fn partial_failure_promotion_retries_git_open() {
         "writable Git repository is now initialized"
     );
 }
+
+#[tokio::test]
+async fn read_only_secondary_write_receipt_semantics() {
+    let temp = TempDir::new().expect("tempdir");
+    let root = temp.path().join("root");
+    let writer_auth = Arc::new(expect_ok(
+        TenantAuthorities::open(root.clone()).await,
+        "writer open",
+    ));
+    let writer_db = expect_ok(writer_auth.for_tenant(TENANT).await, "writer tenant");
+    let writer_repos = Arc::new(TenantRepos::new(Arc::clone(&writer_auth)));
+    let writer_store = MindStore::from_tenant(&writer_db, HostServices::single_threaded());
+
+    let created = expect_ok(
+        minds::create(
+            &writer_store,
+            &CreateMind {
+                mind_id: None,
+                display_name: Some("ReceiptRO".to_owned()),
+                owner: CallerId::new(OWNER),
+            },
+        )
+        .await,
+        "create mind",
+    );
+    let collection = mindcore_sqlite::minds::knowledge_collection_of(&created.id);
+    expect_ok(
+        activation::activate(&writer_db.connection).await,
+        "activate",
+    );
+    let writer_mind = expect_ok(
+        Mind::open_authenticated(
+            &writer_store,
+            principal(),
+            created.id.as_str(),
+            &writer_repos,
+        )
+        .await,
+        "writer open mind",
+    );
+    expect_ok(
+        writer_mind
+            .write_document(
+                &SourceDocument {
+                    entry_id: DOC_A.to_owned(),
+                    bytes: "# Alpha\n\nCommitted receipt.\n".to_owned(),
+                },
+                None,
+                "committed-doc-1",
+            )
+            .await,
+        "writer write doc",
+    );
+    let expected = expect_ok(
+        writer_mind
+            .document_write_receipt("committed-doc-1", None)
+            .await,
+        "writer committed receipt",
+    );
+    let expected_digest = expected
+        .request_digest
+        .clone()
+        .expect("committed receipt has digest");
+    assert!(matches!(
+        expected.receipt,
+        mindcore_runtime::spoke::entry::receipt::Receipt::Committed(_)
+    ));
+
+    // Seed an unsettled intent row (receipt = NULL) to verify ReadOnly refuses read-repair.
+    let unsettled_targets = [mindcore_sqlite::entry::AdmittedTarget {
+        collection: &collection,
+        entry_id: "spec.unsettled",
+        operation: mindcore_sqlite::entry::TargetOperation::Create,
+    }];
+    expect_ok(
+        mindcore_sqlite::entry::insert_intent(
+            &writer_db.connection,
+            &mindcore_sqlite::entry::NewIntent {
+                collection: &collection,
+                principal_id: OWNER,
+                request_id: "unsettled-doc-1",
+                session_id: "sess-ro-test",
+                request_digest: &"0".repeat(64),
+                tool: "knowledge.put",
+                compiler: "test",
+                targets: &unsettled_targets,
+                dependencies: &[],
+                lease_expires_at: "2026-12-25T00:00:00Z",
+            },
+        )
+        .await,
+        "insert unsettled intent",
+    );
+
+    // Also record one lineage entry so ReadOnlyStore::lineage returning Some(record) is proved.
+    let lineage_record = mindcore_spi::knowledge::LineageRecord {
+        operation_id: "op-ro-lineage".to_owned(),
+        bindings: vec![mindcore_spi::knowledge::LineageBinding {
+            document: DocumentRef {
+                collection: collection.clone(),
+                entry_id: DOC_A.to_owned(),
+            },
+            from_section: "alpha".to_owned(),
+            to_section: "beta".to_owned(),
+            kind: mindcore_spi::knowledge::LineageKind::Move,
+            target: Some(DocumentRef {
+                collection: collection.clone(),
+                entry_id: DOC_B.to_owned(),
+            }),
+        }],
+    };
+    mindcore_spi::knowledge::DocumentStore::write_lineage(
+        expect_ok(writer_repos.for_tenant(TENANT).await, "writer store").as_ref(),
+        &lineage_record,
+    )
+    .await
+    .expect("write lineage record");
+
+    let git_dir = writer_db.directory.join("knowledge.git");
+    let before_snap = snapshot_tree(&git_dir);
+
+    // Close writer so a ReadOnly opener can run cleanly in-process.
+    drop(writer_mind);
+    drop(writer_store);
+    drop(writer_repos);
+    writer_db.connection.close().await.expect("close writer db");
+    drop(writer_auth);
+
+    let ro_auth = Arc::new(expect_ok(
+        TenantAuthorities::open_with_mode(root, OpenMode::ReadOnly).await,
+        "ro open",
+    ));
+    let ro_db = expect_ok(ro_auth.for_tenant(TENANT).await, "ro tenant");
+    assert_eq!(ro_db.access_mode(), AccessMode::ReadOnly);
+    let ro_repos = Arc::new(TenantRepos::new(Arc::clone(&ro_auth)));
+    let ro_store = MindStore::from_tenant(&ro_db, HostServices::single_threaded());
+    let ro_mind = expect_ok(
+        Mind::open_authenticated(&ro_store, principal(), created.id.as_str(), &ro_repos).await,
+        "ro open mind",
+    );
+
+    // ReadOnlyStore::lineage returns the committed lineage record without writing.
+    let ro_view = expect_ok(
+        ro_repos.for_tenant_read_only(TENANT).await,
+        "ro view for lineage",
+    )
+    .expect("knowledge.git exists");
+    assert_eq!(
+        ro_view.lineage("op-ro-lineage").expect("read lineage"),
+        Some(lineage_record)
+    );
+
+    // 1. Unseen request id -> Unknown, zero writes.
+    let unseen = expect_ok(
+        ro_mind.document_write_receipt("never-seen", None).await,
+        "ro unseen receipt",
+    );
+    assert_eq!(
+        unseen.receipt,
+        mindcore_runtime::spoke::entry::receipt::Receipt::Unknown
+    );
+    assert!(!unseen.written);
+    assert!(unseen.request_digest.is_none());
+
+    // 2. Persisted committed receipt -> exact receipt, written == false, zero writes.
+    let got = expect_ok(
+        ro_mind
+            .document_write_receipt("committed-doc-1", Some(&expected_digest))
+            .await,
+        "ro committed receipt",
+    );
+    assert_eq!(got.receipt, expected.receipt);
+    assert!(!got.written);
+    assert_eq!(
+        got.request_digest.as_deref(),
+        Some(expected_digest.as_str())
+    );
+
+    // 3. Mismatched digest on persisted receipt -> digest mismatch reject (not READ_ONLY_SECONDARY).
+    match ro_mind
+        .document_write_receipt("committed-doc-1", Some(&"f".repeat(64)))
+        .await
+    {
+        SpokeResult::Reject(reject) => assert!(
+            !is_read_only_secondary(&reject),
+            "digest mismatch must not be reported as READ_ONLY_SECONDARY: {reject:?}"
+        ),
+        SpokeResult::Ok(_) => panic!("mismatched digest must reject"),
+    }
+
+    // 4. Unsettled intent row -> READ_ONLY_SECONDARY (never fabricate Unknown).
+    expect_ro_secondary(
+        ro_mind
+            .document_write_receipt("unsettled-doc-1", None)
+            .await,
+        "ro unsettled receipt",
+    );
+
+    assert_eq!(
+        before_snap,
+        snapshot_tree(&git_dir),
+        "read-only write_receipt lookups must perform zero Git writes"
+    );
+}

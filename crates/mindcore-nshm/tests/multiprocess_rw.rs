@@ -5,8 +5,9 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use mindcore_nshm::{
-    CreateMindOptions, DocumentWriteRequest, EnsureSubjectInput, KnowledgePutWriteRequest,
-    MindHandle, MindcoreClient, OpenClientOptions, ProfileInput,
+    AccessModeKind, CreateMindOptions, DocumentWriteRequest, EnsureSubjectInput,
+    KnowledgePutWriteRequest, MindHandle, MindcoreClient, OpenClientOptions, OpenModeKind,
+    ProfileInput,
 };
 use nsh_core::JsonValue;
 use nsh_core::element::{Instance, JsError};
@@ -18,14 +19,14 @@ const OWNER: &str = "owner_mp";
 const ROLE_ENV: &str = "MINDCORE_NSHM_MP_ROLE";
 const ROOT_ENV: &str = "MINDCORE_NSHM_MP_ROOT";
 
-fn opts(root: &Path, mode: Option<&str>) -> OpenClientOptions {
+fn opts(root: &Path, mode: Option<OpenModeKind>) -> OpenClientOptions {
     OpenClientOptions {
         authority_root: root.display().to_string(),
         tenant: TENANT.to_owned(),
         principal_id: OWNER.to_owned(),
         journal_dir: None,
         adoption_route: None,
-        mode: mode.map(str::to_owned),
+        mode,
     }
 }
 
@@ -76,17 +77,11 @@ fn assert_reason(error: JsError, expected_code: &str, expected_reason: &str, exp
 }
 
 #[tokio::test]
-async fn invalid_mode_and_missing_read_only_root_refuse_without_writing() {
+async fn missing_read_only_root_refuses_without_writing() {
     let dir = TempDir::new().expect("temp dir");
     let root = dir.path().join("authority");
 
-    let err = MindcoreClient::open(opts(&root, Some("invalid")))
-        .await
-        .expect_err("invalid mode must be refused");
-    assert_reason(err, "INVALID_INPUT", "OPEN_MODE_INVALID", "terminal");
-    assert!(!root.exists(), "invalid mode must create nothing");
-
-    let err = MindcoreClient::open(opts(&root, Some("read_only")))
+    let err = MindcoreClient::open(opts(&root, Some(OpenModeKind::ReadOnly)))
         .await
         .expect_err("missing read_only root must be refused");
     assert_reason(err, "INTERNAL_ERROR", "STORE_NOT_INITIALIZED", "terminal");
@@ -104,7 +99,7 @@ async fn access_mode_refuses_after_close() {
     );
     assert_eq!(
         client.with(|c| c.access_mode()).expect("accessMode"),
-        "read_write"
+        AccessModeKind::ReadWrite
     );
     MindcoreClient::close(client.clone())
         .await
@@ -155,13 +150,13 @@ async fn cross_process_auto_secondary_reads_refuses_writes_and_promotes_after_wr
 
     // Open B in strict `read_only` mode first: reads succeed, write refuses.
     let ro_client = Instance::new(
-        MindcoreClient::open(opts(&root, Some("read_only")))
+        MindcoreClient::open(opts(&root, Some(OpenModeKind::ReadOnly)))
             .await
             .expect("read_only client opens"),
     );
     assert_eq!(
         ro_client.with(|c| c.access_mode()).expect("accessMode"),
-        "read_only"
+        AccessModeKind::ReadOnly
     );
     let minds = MindcoreClient::list_minds(ro_client.clone())
         .await
@@ -183,20 +178,20 @@ async fn cross_process_auto_secondary_reads_refuses_writes_and_promotes_after_wr
         .expect("read_only client closes");
 
     // A competing `read_write` open is refused with STORE_WRITER_LOCKED.
-    let err = MindcoreClient::open(opts(&root, Some("read_write")))
+    let err = MindcoreClient::open(opts(&root, Some(OpenModeKind::ReadWrite)))
         .await
         .expect_err("second read_write open refused");
     assert_reason(err, "INTERNAL_ERROR", "STORE_WRITER_LOCKED", "retryable");
 
     // Now open B with `mode: "auto"` while A is still alive.
     let secondary = Instance::new(
-        MindcoreClient::open(opts(&root, Some("auto")))
+        MindcoreClient::open(opts(&root, Some(OpenModeKind::Auto)))
             .await
             .expect("auto secondary opens"),
     );
     assert_eq!(
         secondary.with(|c| c.access_mode()).expect("accessMode"),
-        "read_only"
+        AccessModeKind::ReadOnly
     );
 
     // Secondary reads A's committed Mind and Knowledge entry.
@@ -297,7 +292,7 @@ async fn cross_process_auto_secondary_reads_refuses_writes_and_promotes_after_wr
         secondary
             .with(|c| c.access_mode())
             .expect("still read_only"),
-        "read_only"
+        AccessModeKind::ReadOnly
     );
 
     // Ask writer A to close and exit.
@@ -313,17 +308,17 @@ async fn cross_process_auto_secondary_reads_refuses_writes_and_promotes_after_wr
     let promoted = MindcoreClient::try_promote_writer(secondary.clone())
         .await
         .expect("promote succeeds after writer exits");
-    assert_eq!(promoted, "read_write");
+    assert_eq!(promoted, AccessModeKind::ReadWrite);
     assert_eq!(
         secondary.with(|c| c.access_mode()).expect("now read_write"),
-        "read_write"
+        AccessModeKind::ReadWrite
     );
     // Calling promote again when already RW is a no-op returning "read_write".
     assert_eq!(
         MindcoreClient::try_promote_writer(secondary.clone())
             .await
             .expect("re-promote idempotent"),
-        "read_write"
+        AccessModeKind::ReadWrite
     );
 
     let created = MindcoreClient::create_mind(
@@ -363,7 +358,7 @@ async fn run_child(role: &str, root: &Path) {
     );
     assert_eq!(
         client.with(|c| c.access_mode()).expect("writer accessMode"),
-        "read_write"
+        AccessModeKind::ReadWrite
     );
     MindcoreClient::create_mind(
         client.clone(),
@@ -413,7 +408,7 @@ async fn symlink_tenants_dir_refused_in_read_only_and_auto() {
     let missing_target = dir.path().join("never-create");
     symlink(&missing_target, root.join("tenants")).expect("create broken symlink");
 
-    for mode in ["read_only", "auto"] {
+    for mode in [OpenModeKind::ReadOnly, OpenModeKind::Auto] {
         let err = MindcoreClient::open(opts(&root, Some(mode)))
             .await
             .expect_err("broken tenants symlink must refuse");
@@ -421,7 +416,7 @@ async fn symlink_tenants_dir_refused_in_read_only_and_auto() {
         assert_eq!(code, "INTERNAL_ERROR");
         assert!(
             !missing_target.exists(),
-            "mode={mode} must not create target of broken symlink"
+            "mode={mode:?} must not create target of broken symlink"
         );
     }
 }
@@ -476,13 +471,13 @@ async fn partial_failure_try_promote_writer_retries_instead_of_short_circuiting(
     }
 
     let secondary = Instance::new(
-        MindcoreClient::open(opts(&root, Some("auto")))
+        MindcoreClient::open(opts(&root, Some(OpenModeKind::Auto)))
             .await
             .expect("secondary opens read_only"),
     );
     assert_eq!(
         secondary.with(|c| c.access_mode()).expect("accessMode"),
-        "read_only"
+        AccessModeKind::ReadOnly
     );
     let handle = Instance::new(
         MindcoreClient::open_mind(secondary.clone(), "mind_partial".to_owned())
@@ -515,7 +510,7 @@ async fn partial_failure_try_promote_writer_retries_instead_of_short_circuiting(
         secondary
             .with(|c| c.access_mode())
             .expect("sqlite promoted"),
-        "read_write"
+        AccessModeKind::ReadWrite
     );
 
     // Restore real knowledge.git and retry: tryPromoteWriter must NOT short-circuit!
@@ -525,7 +520,7 @@ async fn partial_failure_try_promote_writer_retries_instead_of_short_circuiting(
     let promoted = MindcoreClient::try_promote_writer(secondary.clone())
         .await
         .expect("second tryPromoteWriter completes promotion");
-    assert_eq!(promoted, "read_write");
+    assert_eq!(promoted, AccessModeKind::ReadWrite);
 
     let written = MindHandle::write_document(
         handle,

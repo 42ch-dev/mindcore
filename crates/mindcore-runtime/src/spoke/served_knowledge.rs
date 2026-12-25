@@ -2780,9 +2780,6 @@ impl MindKnowledgePort {
             SpokeResult::Ok(admitted) => admitted,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        if admitted.authority.access_mode() == mindcore_sqlite::AccessMode::ReadOnly {
-            return crate::spoke::reject::read_only_secondary();
-        }
         let registered = match registered_collection(&admitted.authority, &scope.scope_id).await {
             SpokeResult::Ok(collection) => collection,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
@@ -2809,6 +2806,25 @@ impl MindKnowledgePort {
         };
         if digest.is_some_and(|digest| intent.request_digest != digest) {
             return SpokeResult::Reject(request_digest_mismatch());
+        }
+        if admitted.authority.access_mode() == mindcore_sqlite::AccessMode::ReadOnly {
+            // Answer persisted terminal receipts directly on a read-only secondary with zero Git
+            // or SQLite writes. An unsettled intent row requires the full `receipt_of` evidence
+            // walk (batch/attempt/witness/settled refs) and read-repair transaction I2, which
+            // cannot run read-only; refuse rather than fabricating `Unknown` or opening a writable
+            // `GitDocumentStore`.
+            return match intent.receipt {
+                Some(stored) => match crate::spoke::entry::receipt::stored_receipt(stored, &intent)
+                {
+                    SpokeResult::Ok(receipt) => SpokeResult::Ok(ServedWriteReceipt {
+                        receipt,
+                        written: false,
+                        request_digest: Some(intent.request_digest),
+                    }),
+                    SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+                },
+                None => crate::spoke::reject::read_only_secondary(),
+            };
         }
         let store = match self.tenant_store(&admitted).await {
             SpokeResult::Ok(store) => store,

@@ -62,8 +62,33 @@ pub struct OpenClientOptions {
     /// no adoption request selects one.
     pub adoption_route: Option<AdoptionRouteOptions>,
     /// How to open the tenant authority: `"read_write"` (default when omitted), `"read_only"`, or
-    /// `"auto"`. Any other value is refused `INVALID_INPUT` (`OPEN_MODE_INVALID`).
-    pub mode: Option<String>,
+    /// `"auto"`.
+    pub mode: Option<OpenModeKind>,
+}
+
+/// Requested tenant-authority open mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
+pub enum OpenModeKind {
+    /// Require exclusive read-write ownership.
+    #[prop(rename = "read_write")]
+    ReadWrite,
+    /// Open strictly read-only without creating files or taking the writer lock.
+    #[prop(rename = "read_only")]
+    ReadOnly,
+    /// Open read-write when uncontended; fall back to read-only when another process owns writes.
+    #[prop(rename = "auto")]
+    Auto,
+}
+
+/// Effective access mode of an open client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
+pub enum AccessModeKind {
+    /// The client owns the writer lock and accepts writes.
+    #[prop(rename = "read_write")]
+    ReadWrite,
+    /// The client is a read-only secondary and refuses writes with `READ_ONLY_SECONDARY`.
+    #[prop(rename = "read_only")]
+    ReadOnly,
 }
 
 /// The host's one shared adoption source: the id its copies carry on the wire and the collection
@@ -265,7 +290,7 @@ impl MindcoreClient {
         let adoption = adoption_route
             .map(AdoptionRouteOptions::into_route)
             .transpose()?;
-        let open_mode = parse_open_mode(mode)?;
+        let open_mode = open_mode_of(mode);
         let principal = host_principal(&principal_id, &tenant)?;
         let caller = CallerId::new(principal_id.clone());
 
@@ -365,14 +390,14 @@ impl MindcoreClient {
 
     /// The effective access mode this client currently serves under: `"read_write"` or
     /// `"read_only"`.
-    pub fn access_mode(&self) -> Result<String, JsError> {
+    pub fn access_mode(&self) -> Result<AccessModeKind, JsError> {
         if self.is_closed() {
             return Err(handle_closed("the mindcore client"));
         }
         let Some(state) = &self.state else {
             return Err(handle_closed("the mindcore client"));
         };
-        Ok(access_mode_wire(state.tenant.access_mode()).to_owned())
+        Ok(access_mode_kind(state.tenant.access_mode()))
     }
 
     /// Attempts to promote a read-only secondary client to `"read_write"` in place.
@@ -381,12 +406,12 @@ impl MindcoreClient {
     /// document store, and activation state. Rejects with `STORE_WRITER_LOCKED`
     /// (`retry_class: "retryable"`) if another process still holds the writer lock, leaving this
     /// client usable in `"read_only"` mode.
-    pub async fn try_promote_writer(this: Instance<Self>) -> Result<String, JsError> {
+    pub async fn try_promote_writer(this: Instance<Self>) -> Result<AccessModeKind, JsError> {
         let (state, _) = Self::live(&this)?;
         if state.writer_ready.load(Ordering::SeqCst)
             && state.tenant.access_mode() == AccessMode::ReadWrite
         {
-            return Ok(access_mode_wire(AccessMode::ReadWrite).to_owned());
+            return Ok(AccessModeKind::ReadWrite);
         }
         let tenant = this.with(|client| client.tenant.clone());
         let mode = resolve(state.repos.try_promote_writer(&tenant).await)?;
@@ -394,7 +419,7 @@ impl MindcoreClient {
             resolve(activation::activate(&state.tenant.connection).await)?;
             state.writer_ready.store(true, Ordering::SeqCst);
         }
-        Ok(access_mode_wire(mode).to_owned())
+        Ok(access_mode_kind(mode))
     }
 
     /// Creates one Mind under this client's tenant.
@@ -1172,26 +1197,20 @@ impl MindHandle {
     }
 }
 
-/// Parses `OpenClientOptions.mode`, defaulting to `read_write` when omitted.
-fn parse_open_mode(mode: Option<String>) -> Result<OpenMode, JsError> {
-    match mode.as_deref() {
-        None | Some("read_write") => Ok(OpenMode::ReadWrite),
-        Some("read_only") => Ok(OpenMode::ReadOnly),
-        Some("auto") => Ok(OpenMode::Auto),
-        Some(other) => Err(invalid_input(
-            "OPEN_MODE_INVALID",
-            format!(
-                "unsupported open mode {other:?}: expected \"read_write\", \"read_only\", or \"auto\""
-            ),
-        )),
+/// Converts `OpenClientOptions.mode`, defaulting to `ReadWrite` when omitted.
+fn open_mode_of(mode: Option<OpenModeKind>) -> OpenMode {
+    match mode {
+        None | Some(OpenModeKind::ReadWrite) => OpenMode::ReadWrite,
+        Some(OpenModeKind::ReadOnly) => OpenMode::ReadOnly,
+        Some(OpenModeKind::Auto) => OpenMode::Auto,
     }
 }
 
-/// Wire string for an effective [`AccessMode`].
-fn access_mode_wire(mode: AccessMode) -> &'static str {
+/// Converts an effective [`AccessMode`] into its typed JS enum value.
+fn access_mode_kind(mode: AccessMode) -> AccessModeKind {
     match mode {
-        AccessMode::ReadWrite => "read_write",
-        AccessMode::ReadOnly => "read_only",
+        AccessMode::ReadWrite => AccessModeKind::ReadWrite,
+        AccessMode::ReadOnly => AccessModeKind::ReadOnly,
     }
 }
 
