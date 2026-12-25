@@ -39,6 +39,9 @@ fn value_of<T: serde::Serialize>(response: &T) -> Value {
 #[tokio::main]
 async fn main() {
     let dir = tempfile::TempDir::new().expect("a scratch directory");
+    // Windows refuses `File::open` + `FlushFileBuffers` (`sync_all`) on directories with
+    // `ERROR_ACCESS_DENIED` (`os error 5`).
+    #[cfg(not(windows))]
     std::fs::File::open(
         dir.path()
             .parent()
@@ -77,6 +80,9 @@ async fn main() {
 
     let journal_root = dir.path().join("journal");
     std::fs::create_dir_all(&journal_root).expect("the host creates the journal root");
+    // Windows refuses `File::open` + `FlushFileBuffers` (`sync_all`) on directories with
+    // `ERROR_ACCESS_DENIED` (`os error 5`).
+    #[cfg(not(windows))]
     std::fs::File::open(
         journal_root
             .parent()
