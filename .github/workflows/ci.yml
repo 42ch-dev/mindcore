@@ -260,12 +260,12 @@ jobs:
           cargo check --locked -p mindcore-runtime --no-default-features --features knowledge
           # `set -e` does not abort on a failed substitution passed as an argument, so each
           # tree is captured in an assignment first; a failed `cargo tree` exits here.
-          tree="$(cargo tree -p mindcore-runtime --no-default-features --features knowledge -e normal)" || exit 1
+          tree="$(cargo tree --locked -p mindcore-runtime --no-default-features --features knowledge -e normal)" || exit 1
           assert_absent \
             "knowledge closure must not contain sqlx, libsqlite3-sys, mindcore-sqlite, spoke-connect or libp2p" \
             "sqlx|libsqlite3-sys|mindcore-sqlite|spoke-connect|libp2p" \
             "$tree"
-          tree="$(cargo tree -p mindcore-runtime --no-default-features --features knowledge -e normal --depth 1)" || exit 1
+          tree="$(cargo tree --locked -p mindcore-runtime --no-default-features --features knowledge -e normal --depth 1)" || exit 1
           assert_absent \
             "knowledge direct dependencies must not contain mindcore-base, spoke-schemas or spoke-operations" \
             "mindcore-base|spoke-schemas|spoke-operations" \
@@ -274,7 +274,10 @@ jobs:
           # required-features = ["spoke"] so `cargo test` skips them instead of failing to compile.
           cargo test --locked -p mindcore-runtime --no-default-features --features knowledge --no-run
           cargo check --locked -p mindcore-runtime --no-default-features --features spoke
-          tree="$(cargo tree -p mindcore-runtime --no-default-features --features spoke -e normal)" || exit 1
+          # Guards that spoke-only test targets compile: suites using deliberation-only symbols
+          # declare required-features = ["spoke", "deliberation"].
+          cargo test --locked -p mindcore-runtime --no-default-features --features spoke --no-run
+          tree="$(cargo tree --locked -p mindcore-runtime --no-default-features --features spoke -e normal)" || exit 1
           assert_absent \
             "spoke closure must not contain spoke-connect or libp2p" \
             "spoke-connect|libp2p" \
@@ -283,7 +286,7 @@ jobs:
           cargo check --locked -p mindcore-runtime
           cargo check --locked -p mindcore-nshm
           cargo check --locked -p mindcore-nshm --features deliberation
-          tree="$(cargo tree -p mindcore-nshm -e normal)" || exit 1
+          tree="$(cargo tree --locked -p mindcore-nshm -e normal)" || exit 1
           assert_absent \
             "mindcore-nshm closure must not contain spoke-connect or libp2p" \
             "spoke-connect|libp2p" \

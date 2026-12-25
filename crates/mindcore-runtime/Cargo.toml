@@ -168,10 +168,12 @@ required-features = ["knowledge"]
 
 # The remaining suites drive the `spoke`-gated facade (Mind, the SPOKE adapter, SQLite stores):
 # they compile only when that feature is on, so a knowledge-only invocation skips them.
+# The deliberation suites use `Deliberation` / `DeliberateRequest` / `DeliberateOutcome`, which
+# only compile when `deliberation` is on; a spoke-only test build skips them.
 [[test]]
 name = "batch"
 path = "tests/batch.rs"
-required-features = ["spoke"]
+required-features = ["spoke", "deliberation"]
 
 [[test]]
 name = "carrier"
@@ -246,7 +248,7 @@ required-features = ["spoke"]
 [[test]]
 name = "mind"
 path = "tests/mind.rs"
-required-features = ["spoke"]
+required-features = ["spoke", "deliberation"]
 
 [[test]]
 name = "minds"
@@ -311,7 +313,7 @@ required-features = ["spoke"]
 [[test]]
 name = "workflows"
 path = "tests/workflows.rs"
-required-features = ["spoke"]
+required-features = ["spoke", "deliberation"]
 
 [[test]]
 name = "write_split"
