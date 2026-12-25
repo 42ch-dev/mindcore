@@ -14,7 +14,7 @@
 - **Host-owned execution model:**
   - Hosts compose one `HostServices` value (host `Timer`/`DeadlineTimer` and `Blocking` worker, or `HostServices::single_threaded()`) passed through `with_host_services` / `open_with_services`; `mindcore-runtime` re-exports the seam.
   - `mindcore-spi` drops `futures-timer`; root `Cargo.toml` configures `sqlx` without `runtime-tokio` (`sqlite`, `macros`, `migrate` only); `MindStore` owns one `SqliteConnection` per handle with bounded acquisition deadline and worker drain on close.
-  - Default `mindcore-runtime` closure (`default = ["deliberation"]`) is runtime-free; `serving` (pulling `spoke-connect`/`libp2p`) and `tokio-completion` are opt-in.
+  - Default `mindcore-runtime` closure (`default = ["spoke", "deliberation"]`; `spoke` implies `knowledge`) is runtime-free; `serving` (pulling `spoke-connect` and `tokio-completion`) and `tokio-completion` (`dep:tokio`) are opt-in.
 
 - **Durable ingest and Mind production (`0021`–`0026`):**
   - Append-only migrations `0021_ingest_runs.sql` through `0026_ingest_perspective.sql` are embedded and locked in `tooling/migrations/migrations.lock.json`.
