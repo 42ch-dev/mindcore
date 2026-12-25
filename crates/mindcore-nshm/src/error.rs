@@ -268,12 +268,47 @@ impl SpokeRejectCode {
 
 /// One authority refusal as JS receives it: its code as `code`, its message as the `Error`'s own
 /// and its details untouched beside them.
+///
+/// Storage-layer reason codes are normalized to this module's `STORE_*` namespace while keeping
+/// `READ_ONLY_SECONDARY` and `STORE_ALREADY_OPEN` unchanged.
 pub(crate) fn reject_to_js_error(reject: SpokeReject) -> JsError {
     let error = JsError::Error(reject.message).with_code(reject.code.as_str());
     match reject.details {
-        Some(details) => error.with("details", JsonValue::Object(details)),
+        Some(mut details) => {
+            normalize_store_details(&mut details);
+            error.with("details", JsonValue::Object(details))
+        }
         None => error,
     }
+}
+
+/// Normalizes typed storage reasons from `mindcore-sqlite`/`mindcore-runtime` onto this module's
+/// public `STORE_*` / `READ_ONLY_SECONDARY` wire names.
+fn normalize_store_details(details: &mut serde_json::Map<String, JsonValue>) {
+    let Some(reason) = details.get("reason").and_then(JsonValue::as_str) else {
+        return;
+    };
+    let mapped = match reason {
+        "WRITER_LOCKED" => Some(("STORE_WRITER_LOCKED", "retryable")),
+        "NOT_INITIALIZED" => Some(("STORE_NOT_INITIALIZED", "terminal")),
+        "MIGRATION_REQUIRED" => Some(("STORE_MIGRATION_REQUIRED", "terminal")),
+        "HARD_LINK_REFUSED" => Some(("STORE_HARD_LINK_REFUSED", "terminal")),
+        "READ_ONLY_SECONDARY" => Some(("READ_ONLY_SECONDARY", "retryable")),
+        "STORE_ALREADY_OPEN" => Some(("STORE_ALREADY_OPEN", "terminal")),
+        _ => None,
+    };
+    if let Some((reason, retry_class)) = mapped {
+        details.insert("reason".to_owned(), JsonValue::String(reason.to_owned()));
+        details.insert(
+            "retry_class".to_owned(),
+            JsonValue::String(retry_class.to_owned()),
+        );
+    }
+}
+
+/// The refusal a write answers on a read-only secondary client or handle.
+pub(crate) fn read_only_secondary() -> JsError {
+    reject_to_js_error(mindcore_runtime::read_only_secondary_reject())
 }
 
 /// One authority result as a method's answer.
@@ -315,17 +350,38 @@ pub(crate) fn store_refusal(reason: &'static str, error: StoreError) -> JsError 
         // The authority's own envelope: its code, message and full schema metadata, unchanged.
         StoreError::Schema(refusal) => reject_to_js_error(refusal.into_spoke_reject()),
         StoreError::AlreadyOpen(_) => store_error("STORE_ALREADY_OPEN", "terminal", &error),
-        // A deadline that elapsed or writer lock contention is retryable, not a fault of the file.
-        StoreError::AcquireTimeout | StoreError::FenceTimeout | StoreError::WriterLocked(_) => {
+        StoreError::ReadOnly => store_error("READ_ONLY_SECONDARY", "retryable", &error),
+        StoreError::WriterLocked(_) => store_error("STORE_WRITER_LOCKED", "retryable", &error),
+        StoreError::NotInitialized(_) => store_error("STORE_NOT_INITIALIZED", "terminal", &error),
+        StoreError::MigrationRequired {
+            ref applied,
+            ref embedded,
+        } => {
+            let mut map = serde_json::Map::new();
+            map.insert(
+                "reason".to_owned(),
+                JsonValue::String("STORE_MIGRATION_REQUIRED".to_owned()),
+            );
+            map.insert(
+                "retry_class".to_owned(),
+                JsonValue::String("terminal".to_owned()),
+            );
+            map.insert("applied".to_owned(), serde_json::json!(applied));
+            map.insert("embedded".to_owned(), serde_json::json!(embedded));
+            JsError::Error(error.to_string())
+                .with_code(SpokeRejectCode::InternalError.js_name())
+                .with("details", JsonValue::Object(map))
+        }
+        StoreError::HardLinkRefused(_) => {
+            store_error("STORE_HARD_LINK_REFUSED", "terminal", &error)
+        }
+        // A deadline that elapsed is retryable, not a fault of the file.
+        StoreError::AcquireTimeout | StoreError::FenceTimeout => {
             store_error(reason, "retryable", &error)
         }
-        StoreError::Sqlx(_)
-        | StoreError::ConnectionClosed
-        | StoreError::InvalidAcquireTimeout
-        | StoreError::ReadOnly
-        | StoreError::NotInitialized(_)
-        | StoreError::MigrationRequired { .. }
-        | StoreError::HardLinkRefused(_) => store_error(reason, "terminal", &error),
+        StoreError::Sqlx(_) | StoreError::ConnectionClosed | StoreError::InvalidAcquireTimeout => {
+            store_error(reason, "terminal", &error)
+        }
     }
 }
 
@@ -428,5 +484,75 @@ mod tests {
         assert_eq!(code, "INTERNAL_ERROR");
         assert_eq!(details["reason"], "STORE_CLOSE_FAILED");
         assert_eq!(details["retry_class"], "terminal");
+    }
+
+    #[test]
+    fn multiprocess_store_errors_map_to_documented_reasons_and_retry_classes() {
+        let (_, _, details) = split(store_refusal(
+            "STORE_OPEN_FAILED",
+            StoreError::WriterLocked(PathBuf::from("/authority/.authority.sqlite3.writer.lock")),
+        ));
+        assert_eq!(details["reason"], "STORE_WRITER_LOCKED");
+        assert_eq!(details["retry_class"], "retryable");
+
+        let (_, _, details) = split(store_refusal("STORE_OPEN_FAILED", StoreError::ReadOnly));
+        assert_eq!(details["reason"], "READ_ONLY_SECONDARY");
+        assert_eq!(details["retry_class"], "retryable");
+
+        let (_, _, details) = split(store_refusal(
+            "STORE_OPEN_FAILED",
+            StoreError::NotInitialized(PathBuf::from("/authority/tenants/acme")),
+        ));
+        assert_eq!(details["reason"], "STORE_NOT_INITIALIZED");
+        assert_eq!(details["retry_class"], "terminal");
+
+        let (_, _, details) = split(store_refusal(
+            "STORE_OPEN_FAILED",
+            StoreError::MigrationRequired {
+                applied: vec![1],
+                embedded: vec![1, 2],
+            },
+        ));
+        assert_eq!(details["reason"], "STORE_MIGRATION_REQUIRED");
+        assert_eq!(details["retry_class"], "terminal");
+        assert_eq!(details["applied"], serde_json::json!([1]));
+        assert_eq!(details["embedded"], serde_json::json!([1, 2]));
+
+        let (_, _, details) = split(store_refusal(
+            "STORE_OPEN_FAILED",
+            StoreError::HardLinkRefused(PathBuf::from("/authority/tenants/acme/authority.sqlite3")),
+        ));
+        assert_eq!(details["reason"], "STORE_HARD_LINK_REFUSED");
+        assert_eq!(details["retry_class"], "terminal");
+
+        let (_, _, details) = split(read_only_secondary());
+        assert_eq!(details["reason"], "READ_ONLY_SECONDARY");
+        assert_eq!(details["retry_class"], "retryable");
+    }
+
+    #[test]
+    fn runtime_store_reasons_normalize_to_nshm_wire_names() {
+        for (raw_reason, expected_reason, expected_retry) in [
+            ("WRITER_LOCKED", "STORE_WRITER_LOCKED", "retryable"),
+            ("NOT_INITIALIZED", "STORE_NOT_INITIALIZED", "terminal"),
+            ("MIGRATION_REQUIRED", "STORE_MIGRATION_REQUIRED", "terminal"),
+            ("HARD_LINK_REFUSED", "STORE_HARD_LINK_REFUSED", "terminal"),
+            ("READ_ONLY_SECONDARY", "READ_ONLY_SECONDARY", "retryable"),
+            ("STORE_ALREADY_OPEN", "STORE_ALREADY_OPEN", "terminal"),
+        ] {
+            let reject = SpokeReject {
+                code: mindcore_runtime::SpokeRejectCode::InternalError,
+                message: "boom".to_owned(),
+                details: serde_json::json!({
+                    "reason": raw_reason,
+                    "retry_class": "terminal",
+                })
+                .as_object()
+                .cloned(),
+            };
+            let (_, _, details) = split(reject_to_js_error(reject));
+            assert_eq!(details["reason"], expected_reason, "{raw_reason}");
+            assert_eq!(details["retry_class"], expected_retry, "{raw_reason}");
+        }
     }
 }

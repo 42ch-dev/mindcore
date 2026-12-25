@@ -1,0 +1,395 @@
+//! Cross-process multi-process RW tests for the `mindcore-nshm` client surface.
+
+use std::io::{BufRead, BufReader, Write};
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+use mindcore_nshm::{
+    CreateMindOptions, EnsureSubjectInput, KnowledgePutWriteRequest, MindHandle, MindcoreClient,
+    OpenClientOptions, ProfileInput,
+};
+use nsh_core::JsonValue;
+use nsh_core::element::{Instance, JsError};
+use serde_json::json;
+use tempfile::TempDir;
+
+const TENANT: &str = "tenant_mp";
+const OWNER: &str = "owner_mp";
+const ROLE_ENV: &str = "MINDCORE_NSHM_MP_ROLE";
+const ROOT_ENV: &str = "MINDCORE_NSHM_MP_ROOT";
+
+fn opts(root: &Path, mode: Option<&str>) -> OpenClientOptions {
+    OpenClientOptions {
+        authority_root: root.display().to_string(),
+        tenant: TENANT.to_owned(),
+        principal_id: OWNER.to_owned(),
+        journal_dir: None,
+        adoption_route: None,
+        mode: mode.map(str::to_owned),
+    }
+}
+
+fn knowledge_entry(entry_id: &str, name: &str) -> JsonValue {
+    json!({
+        "schema_version": 1,
+        "entry_id": entry_id,
+        "entry_type": "character",
+        "canonical_name": name,
+        "status": "confirmed",
+        "body": {},
+        "extensions": {},
+        "source_anchor": {
+            "schema_version": 1,
+            "source_id": format!("docs/{entry_id}"),
+            "extensions": {"mindcore": {}},
+        },
+    })
+}
+
+fn split_refusal(error: JsError) -> (String, String, JsonValue) {
+    let JsError::Fields(fields) = error else {
+        panic!("expected a structured refusal, got {error:?}");
+    };
+    let mut code = None;
+    let mut details = JsonValue::Null;
+    for (name, value) in &fields.fields {
+        match *name {
+            "code" => code = value.as_str().map(str::to_owned),
+            "details" => details = value.clone(),
+            _ => {}
+        }
+    }
+    (code.unwrap_or_default(), fields.message, details)
+}
+
+fn assert_reason(error: JsError, expected_code: &str, expected_reason: &str, expected_retry: &str) {
+    let (code, message, details) = split_refusal(error);
+    assert_eq!(code, expected_code, "message={message}, details={details}");
+    assert_eq!(
+        details["reason"], expected_reason,
+        "message={message}, details={details}"
+    );
+    assert_eq!(
+        details["retry_class"], expected_retry,
+        "message={message}, details={details}"
+    );
+}
+
+#[tokio::test]
+async fn invalid_mode_and_missing_read_only_root_refuse_without_writing() {
+    let dir = TempDir::new().expect("temp dir");
+    let root = dir.path().join("authority");
+
+    let err = MindcoreClient::open(opts(&root, Some("invalid")))
+        .await
+        .expect_err("invalid mode must be refused");
+    assert_reason(err, "INVALID_INPUT", "OPEN_MODE_INVALID", "terminal");
+    assert!(!root.exists(), "invalid mode must create nothing");
+
+    let err = MindcoreClient::open(opts(&root, Some("read_only")))
+        .await
+        .expect_err("missing read_only root must be refused");
+    assert_reason(err, "INTERNAL_ERROR", "STORE_NOT_INITIALIZED", "terminal");
+    assert!(!root.exists(), "read_only open must create nothing");
+}
+
+#[tokio::test]
+async fn access_mode_refuses_after_close() {
+    let dir = TempDir::new().expect("temp dir");
+    let root = dir.path().join("authority");
+    let client = Instance::new(
+        MindcoreClient::open(opts(&root, None))
+            .await
+            .expect("client opens"),
+    );
+    assert_eq!(
+        client.with(|c| c.access_mode()).expect("accessMode"),
+        "read_write"
+    );
+    MindcoreClient::close(client.clone())
+        .await
+        .expect("client closes");
+    let err = client
+        .with(|c| c.access_mode())
+        .expect_err("closed client refuses accessMode");
+    assert_reason(err, "INVALID_INPUT", "HANDLE_CLOSED", "terminal");
+}
+
+#[tokio::test]
+async fn cross_process_auto_secondary_reads_refuses_writes_and_promotes_after_writer_exits() {
+    if let Ok(role) = std::env::var(ROLE_ENV) {
+        let root = std::path::PathBuf::from(std::env::var(ROOT_ENV).expect("root env"));
+        run_child(&role, &root).await;
+        return;
+    }
+
+    let dir = TempDir::new().expect("temp dir");
+    let root = dir.path().join("authority");
+    let exe = std::env::current_exe().expect("current exe");
+
+    // Spawn writer A.
+    let mut writer = Command::new(&exe)
+        .arg("--exact")
+        .arg("cross_process_auto_secondary_reads_refuses_writes_and_promotes_after_writer_exits")
+        .arg("--nocapture")
+        .env(ROLE_ENV, "writer")
+        .env(ROOT_ENV, &root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn writer");
+
+    let mut writer_stdout = BufReader::new(writer.stdout.take().expect("writer stdout"));
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let read = writer_stdout
+            .read_line(&mut line)
+            .expect("read writer line");
+        assert!(read > 0, "writer exited before READY");
+        if line.trim() == "WRITER_READY" {
+            break;
+        }
+    }
+
+    // Open B in strict `read_only` mode first: reads succeed, write refuses.
+    let ro_client = Instance::new(
+        MindcoreClient::open(opts(&root, Some("read_only")))
+            .await
+            .expect("read_only client opens"),
+    );
+    assert_eq!(
+        ro_client.with(|c| c.access_mode()).expect("accessMode"),
+        "read_only"
+    );
+    let minds = MindcoreClient::list_minds(ro_client.clone())
+        .await
+        .expect("read_only list_minds");
+    assert_eq!(minds.len(), 1);
+    assert_eq!(minds[0].id, "mind_one");
+    let err = MindcoreClient::create_mind(
+        ro_client.clone(),
+        Some(CreateMindOptions {
+            mind_id: Some("mind_ro".to_owned()),
+            display_name: None,
+        }),
+    )
+    .await
+    .expect_err("read_only create_mind refused");
+    assert_reason(err, "INTERNAL_ERROR", "READ_ONLY_SECONDARY", "retryable");
+    MindcoreClient::close(ro_client)
+        .await
+        .expect("read_only client closes");
+
+    // A competing `read_write` open is refused with STORE_WRITER_LOCKED.
+    let err = MindcoreClient::open(opts(&root, Some("read_write")))
+        .await
+        .expect_err("second read_write open refused");
+    assert_reason(err, "INTERNAL_ERROR", "STORE_WRITER_LOCKED", "retryable");
+
+    // Now open B with `mode: "auto"` while A is still alive.
+    let secondary = Instance::new(
+        MindcoreClient::open(opts(&root, Some("auto")))
+            .await
+            .expect("auto secondary opens"),
+    );
+    assert_eq!(
+        secondary.with(|c| c.access_mode()).expect("accessMode"),
+        "read_only"
+    );
+
+    // Secondary reads A's committed Mind and Knowledge entry.
+    let minds = MindcoreClient::list_minds(secondary.clone())
+        .await
+        .expect("secondary list_minds");
+    assert_eq!(minds.len(), 1);
+    assert_eq!(minds[0].id, "mind_one");
+    let handle = Instance::new(
+        MindcoreClient::open_mind(secondary.clone(), "mind_one".to_owned())
+            .await
+            .expect("secondary open_mind"),
+    );
+    let entry = MindHandle::knowledge_get(handle.clone(), "note.from_writer".to_owned(), None)
+        .await
+        .expect("secondary knowledge_get");
+    assert_eq!(entry.entry_id, "note.from_writer");
+
+    // Every mutating call refuses READ_ONLY_SECONDARY before touching SQLite or Git.
+    assert_reason(
+        MindcoreClient::create_mind(
+            secondary.clone(),
+            Some(CreateMindOptions {
+                mind_id: Some("mind_blocked".to_owned()),
+                display_name: None,
+            }),
+        )
+        .await
+        .expect_err("create_mind refused"),
+        "INTERNAL_ERROR",
+        "READ_ONLY_SECONDARY",
+        "retryable",
+    );
+    assert_reason(
+        MindcoreClient::save_profile(
+            secondary.clone(),
+            "mind_one".to_owned(),
+            ProfileInput {
+                name: "Blocked".to_owned(),
+                tags: vec![],
+                description: None,
+                aliases: vec![],
+            },
+        )
+        .await
+        .expect_err("save_profile refused"),
+        "INTERNAL_ERROR",
+        "READ_ONLY_SECONDARY",
+        "retryable",
+    );
+    assert_reason(
+        MindHandle::ensure_subject(
+            handle.clone(),
+            EnsureSubjectInput {
+                subject_id: "subj_blocked".to_owned(),
+            },
+        )
+        .await
+        .expect_err("ensure_subject refused"),
+        "INTERNAL_ERROR",
+        "READ_ONLY_SECONDARY",
+        "retryable",
+    );
+    assert_reason(
+        MindHandle::knowledge_put(
+            handle.clone(),
+            KnowledgePutWriteRequest {
+                idempotency_key: "put-blocked".to_owned(),
+                entry: knowledge_entry("note.blocked", "Blocked"),
+                expected_base_revision: None,
+            },
+        )
+        .await
+        .expect_err("knowledge_put refused"),
+        "INTERNAL_ERROR",
+        "READ_ONLY_SECONDARY",
+        "retryable",
+    );
+
+    // Promotion refuses while A holds the writer lock, keeping B usable in read_only mode.
+    assert_reason(
+        MindcoreClient::try_promote_writer(secondary.clone())
+            .await
+            .expect_err("promote refused while writer alive"),
+        "INTERNAL_ERROR",
+        "STORE_WRITER_LOCKED",
+        "retryable",
+    );
+    assert_eq!(
+        secondary
+            .with(|c| c.access_mode())
+            .expect("still read_only"),
+        "read_only"
+    );
+
+    // Ask writer A to close and exit.
+    {
+        let mut stdin = writer.stdin.take().expect("writer stdin");
+        writeln!(stdin, "EXIT").expect("send EXIT");
+        stdin.flush().expect("flush EXIT");
+    }
+    let status = writer.wait().expect("wait writer");
+    assert!(status.success(), "writer exited with {status}");
+
+    // Now B promotes in place to read_write and writes through both client and existing handle.
+    let promoted = MindcoreClient::try_promote_writer(secondary.clone())
+        .await
+        .expect("promote succeeds after writer exits");
+    assert_eq!(promoted, "read_write");
+    assert_eq!(
+        secondary.with(|c| c.access_mode()).expect("now read_write"),
+        "read_write"
+    );
+    // Calling promote again when already RW is a no-op returning "read_write".
+    assert_eq!(
+        MindcoreClient::try_promote_writer(secondary.clone())
+            .await
+            .expect("re-promote idempotent"),
+        "read_write"
+    );
+
+    let created = MindcoreClient::create_mind(
+        secondary.clone(),
+        Some(CreateMindOptions {
+            mind_id: Some("mind_after_promote".to_owned()),
+            display_name: None,
+        }),
+    )
+    .await
+    .expect("create_mind succeeds after promote");
+    assert_eq!(created.id, "mind_after_promote");
+
+    let put = MindHandle::knowledge_put(
+        handle.clone(),
+        KnowledgePutWriteRequest {
+            idempotency_key: "put-after-promote".to_owned(),
+            entry: knowledge_entry("note.from_promoted", "Promoted"),
+            expected_base_revision: None,
+        },
+    )
+    .await
+    .expect("knowledge_put succeeds on existing handle after promote");
+    assert_eq!(put.entry.entry_id, "note.from_promoted");
+
+    MindcoreClient::close(secondary)
+        .await
+        .expect("secondary closes cleanly");
+}
+
+async fn run_child(role: &str, root: &Path) {
+    assert_eq!(role, "writer");
+    let client = Instance::new(
+        MindcoreClient::open(opts(root, None))
+            .await
+            .expect("writer opens"),
+    );
+    assert_eq!(
+        client.with(|c| c.access_mode()).expect("writer accessMode"),
+        "read_write"
+    );
+    MindcoreClient::create_mind(
+        client.clone(),
+        Some(CreateMindOptions {
+            mind_id: Some("mind_one".to_owned()),
+            display_name: Some("Mind One".to_owned()),
+        }),
+    )
+    .await
+    .expect("writer creates mind_one");
+    let handle = Instance::new(
+        MindcoreClient::open_mind(client.clone(), "mind_one".to_owned())
+            .await
+            .expect("writer opens mind_one"),
+    );
+    MindHandle::knowledge_put(
+        handle,
+        KnowledgePutWriteRequest {
+            idempotency_key: "writer-put-1".to_owned(),
+            entry: knowledge_entry("note.from_writer", "Writer"),
+            expected_base_revision: None,
+        },
+    )
+    .await
+    .expect("writer puts knowledge entry");
+
+    println!("WRITER_READY");
+    std::io::stdout().flush().expect("flush WRITER_READY");
+
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).expect("read command");
+    assert_eq!(line.trim(), "EXIT");
+
+    MindcoreClient::close(client)
+        .await
+        .expect("writer closes cleanly");
+}

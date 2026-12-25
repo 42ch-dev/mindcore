@@ -375,20 +375,17 @@ async fn cross_process_auto_secondary_reads_zero_git_writes_refuses_and_promotes
 
 #[tokio::test]
 async fn cross_process_sigkill_writer_allows_secondary_promotion() {
-    match std::env::var("MINDCORE_MP_KILL_ROLE").ok().as_deref() {
-        Some("writer") => {
-            let root = PathBuf::from(std::env::var("MINDCORE_MP_ROOT").expect("root env"));
-            let authorities = expect_ok(TenantAuthorities::open(root).await, "writer open");
-            let db = expect_ok(authorities.for_tenant(TENANT).await, "writer tenant");
-            let repos = TenantRepos::new(Arc::new(authorities));
-            let _store = expect_ok(repos.for_tenant(TENANT).await, "writer git");
-            expect_ok(activation::activate(&db.connection).await, "activate");
-            println!("WRITER_LOCKED");
-            let _ = std::io::stdout().flush();
-            std::thread::sleep(Duration::from_secs(60));
-            return;
-        }
-        _ => {}
+    if let Some("writer") = std::env::var("MINDCORE_MP_KILL_ROLE").ok().as_deref() {
+        let root = PathBuf::from(std::env::var("MINDCORE_MP_ROOT").expect("root env"));
+        let authorities = expect_ok(TenantAuthorities::open(root).await, "writer open");
+        let db = expect_ok(authorities.for_tenant(TENANT).await, "writer tenant");
+        let repos = TenantRepos::new(Arc::new(authorities));
+        let _store = expect_ok(repos.for_tenant(TENANT).await, "writer git");
+        expect_ok(activation::activate(&db.connection).await, "activate");
+        println!("WRITER_LOCKED");
+        let _ = std::io::stdout().flush();
+        std::thread::sleep(Duration::from_secs(60));
+        return;
     }
 
     let temp = TempDir::new().expect("tempdir");

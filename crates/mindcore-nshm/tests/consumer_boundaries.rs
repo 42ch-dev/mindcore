@@ -51,6 +51,7 @@ fn options(root: &Path, principal_id: &str) -> OpenClientOptions {
         principal_id: principal_id.to_owned(),
         journal_dir: None,
         adoption_route: None,
+        mode: None,
     }
 }
 

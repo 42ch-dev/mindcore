@@ -23,11 +23,6 @@ pub struct Version {
 }
 
 /// The whole chain of `document`, oldest first, or `None` when no head exists.
-#[cfg(test)]
-pub fn chain(repo: &Repo, document: &DocumentRef) -> Result<Option<Vec<Version>>, KnowledgeError> {
-    chain_local(&repo.local(), document)
-}
-
 pub(crate) fn chain_local(
     local: &gix::Repository,
     document: &DocumentRef,
@@ -53,15 +48,6 @@ pub(crate) fn chain_local(
 ///
 /// Versions are contiguous from 1, so the distance to walk is the head's own version minus the
 /// requested one; each step decodes one commit once, for both its trailers and its parent link.
-#[cfg(test)]
-pub fn version_at(
-    repo: &Repo,
-    document: &DocumentRef,
-    version: u64,
-) -> Result<Version, KnowledgeError> {
-    version_at_local(&repo.local(), document, version)
-}
-
 pub(crate) fn version_at_local(
     local: &gix::Repository,
     document: &DocumentRef,
@@ -115,15 +101,6 @@ fn version_from_local(
 }
 
 /// Versions `from..=to`, walking no further than `to` and stopping once `from` is reached.
-#[cfg(test)]
-pub fn range_at(
-    repo: &Repo,
-    from: &DocumentVersion,
-    to: &DocumentVersion,
-) -> Result<Vec<Version>, KnowledgeError> {
-    range_at_local(&repo.local(), from, to)
-}
-
 pub(crate) fn range_at_local(
     local: &gix::Repository,
     from: &DocumentVersion,

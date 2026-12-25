@@ -80,19 +80,16 @@ impl FrameComposition {
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
         let services = repos.services().clone();
-        let (documents, writable, read_only): (
-            Arc<dyn DocumentStore>,
-            Option<Arc<GitDocumentStore>>,
-            Option<Arc<ReadOnlyStore>>,
-        ) = if db.access_mode() == mindcore_sqlite::AccessMode::ReadOnly {
+        let (documents, writable, read_only) = if db.access_mode()
+            == mindcore_sqlite::AccessMode::ReadOnly
+        {
             let view = match repos.for_tenant_read_only(tenant).await {
                 SpokeResult::Ok(view) => view,
                 SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
             };
             (
-                Arc::new(
-                    crate::spoke::entry::authority::ReadOnlyDocumentAdapter::new(view.clone()),
-                ),
+                Arc::new(crate::spoke::entry::authority::ReadOnlyDocumentAdapter::new(view.clone()))
+                    as Arc<dyn DocumentStore>,
                 None,
                 view,
             )

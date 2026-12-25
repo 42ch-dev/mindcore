@@ -1654,7 +1654,7 @@ impl ReadOnlyStore {
 
     /// One version of `document`, resolved against one head snapshot.
     ///
-    /// The first-parent walk [`history::version_at`] serves, minus its `NotFound`: a head that
+    /// The first-parent walk [`history::version_at_local`] serves, minus its `NotFound`: a head that
     /// does not exist and a version outside the chain both answer `None`, and an export names
     /// both "no version".
     pub fn version(
