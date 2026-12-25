@@ -9,14 +9,41 @@ description = "The Mind facade and serving surface: one Mind's memory, knowledge
 include = ["src/**/*.rs", "src/schemas/*.json", "Cargo.toml", "LICENSE"]
 
 [features]
-default = ["deliberation"]
+default = ["spoke", "deliberation"]
+# The document grammar, compiler and bare-Git store on their own: no SQLite and no SPOKE protocol
+# adapter.
+knowledge = [
+    "dep:async-trait",
+    "dep:blake3",
+    "dep:gix",
+    "dep:pulldown-cmark",
+    "dep:serde",
+    "dep:serde_json",
+]
+# The Mind facade, the SPOKE protocol adapter and the in-process entry points. Implies `knowledge`
+# and stays transport-free: `serving` is what adds `spoke-connect`.
+spoke = [
+    "knowledge",
+    "dep:base64",
+    "dep:chrono",
+    "dep:futures-executor",
+    "dep:futures-util",
+    "dep:mindcore-base",
+    "dep:mindcore-sqlite",
+    "dep:serde_jcs",
+    "dep:sha2",
+    "dep:spoke-operations",
+    "dep:spoke-schemas",
+    "dep:sqlx",
+]
 # The reasoner-driven settlement leg (`Mind::deliberate`); a persistence-only host turns it off.
-deliberation = ["mindcore-spi/deliberation"]
+deliberation = ["mindcore-spi/deliberation", "spoke"]
 # The Connect serving surface is opt-in: the default crate links no transport. The served
 # dispatch registers and runs the deliberation route, so serving carries the leg it dispatches:
 # `default-features = false, features = ["serving"]` is the configuration hosts already declare.
 serving = [
     "deliberation",
+    "spoke",
     "mindcore-sqlite/serving",
     "dep:spoke-connect",
     "spoke-connect/remote-adapter",
@@ -28,24 +55,24 @@ tokio-completion = ["dep:tokio"]
 test-gates = []
 
 [dependencies]
-async-trait.workspace = true
-base64 = "0.23"
+async-trait = { workspace = true, optional = true }
+base64 = { version = "0.23", optional = true }
 # BLAKE3-128, the same digest the compiler uses: the cache identity and its fingerprint are
 # rendered at that width, so a key never changes spelling between layers.
-blake3 = "1"
-chrono.workspace = true
-futures-executor.workspace = true
-futures-util = { version = "0.3", default-features = false, features = ["std"] }
-mindcore-base = { path = "../mindcore-base", version = "0.2.0-alpha.1" }
+blake3 = { version = "1", optional = true }
+chrono = { workspace = true, optional = true }
+futures-executor = { workspace = true, optional = true }
+futures-util = { version = "0.3", default-features = false, features = ["std"], optional = true }
+mindcore-base = { path = "../mindcore-base", version = "0.2.0-alpha.1", optional = true }
 # The write entry holds the tenant's bare-Git store beside its pool: only this layer depends on
 # both halves of the dual-store boundary (write-entry-orchestration.md §7.1).
-mindcore-sqlite = { path = "../mindcore-sqlite", version = "0.2.0-alpha.1" }
+mindcore-sqlite = { path = "../mindcore-sqlite", version = "0.2.0-alpha.1", optional = true }
 mindcore-spi = { path = "../mindcore-spi", version = "0.2.0-alpha.1", default-features = false }
-pulldown-cmark = { version = "=0.13.6", default-features = false }
+pulldown-cmark = { version = "=0.13.6", default-features = false, optional = true }
 # The store's medium: a bare repository per tenant, read and written through the
 # umbrella crate with only the two features the store actually needs. See
 # `src/knowledge/store/mod.rs` for the write surface this enables.
-gix = { version = "0.91", default-features = false, features = [
+gix = { version = "0.91", default-features = false, optional = true, features = [
     # Object hashing: the crate does not compile with no hash algorithm enabled,
     # and every object id this store names is a SHA-1 id.
     "sha1",
@@ -55,16 +82,16 @@ gix = { version = "0.91", default-features = false, features = [
 ] }
 # The retained lineage record is a JSON blob; the batch and settlement records take
 # the same shape. Only the store path names these.
-serde.workspace = true
-serde_json.workspace = true
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
 # RFC 8785 canonical bytes, pinned to the version `spoke-operations` itself digests with: the
 # document digest writes those same bytes into SHA-256 instead of a `Value` per payload byte.
-serde_jcs = "1.0"
-sha2 = "0.11"
+serde_jcs = { version = "1.0", optional = true }
+sha2 = { version = "0.11", optional = true }
 spoke-connect = { workspace = true, optional = true, features = ["remote-adapter"] }
-spoke-operations.workspace = true
-spoke-schemas.workspace = true
-sqlx.workspace = true
+spoke-operations = { workspace = true, optional = true }
+spoke-schemas = { workspace = true, optional = true }
+sqlx = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 
 [dev-dependencies]
@@ -105,3 +132,196 @@ required-features = ["serving"]
 name = "served_history"
 path = "tests/served_history.rs"
 required-features = ["serving"]
+
+# The knowledge-only suites drive the document grammar and bare-Git store. `spoke` implies
+# `knowledge`, so default builds run them; a feature-off invocation skips them instead of
+# failing to compile.
+[[test]]
+name = "regressions"
+path = "tests/regressions.rs"
+required-features = ["knowledge"]
+
+[[test]]
+name = "store_cost"
+path = "tests/store_cost.rs"
+required-features = ["knowledge"]
+
+[[test]]
+name = "compile_fixtures"
+path = "tests/compile_fixtures.rs"
+required-features = ["knowledge"]
+
+[[test]]
+name = "definition_oracle"
+path = "tests/definition_oracle.rs"
+required-features = ["knowledge"]
+
+[[test]]
+name = "determinism"
+path = "tests/determinism.rs"
+required-features = ["knowledge"]
+
+[[test]]
+name = "validator_rules"
+path = "tests/validator_rules.rs"
+required-features = ["knowledge"]
+
+# The remaining suites drive the `spoke`-gated facade (Mind, the SPOKE adapter, SQLite stores):
+# they compile only when that feature is on, so a knowledge-only invocation skips them.
+# The deliberation suites use `Deliberation` / `DeliberateRequest` / `DeliberateOutcome`, which
+# only compile when `deliberation` is on; a spoke-only test build skips them.
+[[test]]
+name = "batch"
+path = "tests/batch.rs"
+required-features = ["spoke", "deliberation"]
+
+[[test]]
+name = "carrier"
+path = "tests/carrier.rs"
+required-features = ["spoke"]
+
+[[test]]
+name = "claims_routing"
+path = "tests/claims_routing.rs"
+required-features = ["spoke"]
+
+[[test]]
+name = "container_cache"
+path = "tests/container_cache.rs"
+required-features = ["spoke"]
+
+[[test]]
+name = "document_count"
+path = "tests/document_count.rs"
+required-features = ["spoke"]
+
+[[test]]
+name = "evidence"
+path = "tests/evidence.rs"
+required-features = ["spoke"]
+
+[[test]]
+name = "extension_tools"
+path = "tests/extension_tools.rs"
+required-features = ["spoke"]
+
+[[test]]
+name = "fence_window"
+path = "tests/fence_window.rs"
+required-features = ["spoke"]
+
+[[test]]
+name = "frame_anchor_verifiers"
+path = "tests/frame_anchor_verifiers.rs"
+required-features = ["spoke"]
+
+[[test]]
+name = "frame_reader"
+path = "tests/frame_reader.rs"
+required-features = ["spoke"]
+
+[[test]]
+name = "history_cold_path"
+path = "tests/history_cold_path.rs"
+required-features = ["spoke"]
+
+[[test]]
+name = "ingest"
+path = "tests/ingest.rs"
+required-features = ["spoke"]
+
+[[test]]
+name = "ingest_methodology"
+path = "tests/ingest_methodology.rs"
+required-features = ["spoke"]
+
+[[test]]
+name = "layered_read"
+path = "tests/layered_read.rs"
+required-features = ["spoke"]
+
+[[test]]
+name = "memory_adapter"
+path = "tests/memory_adapter.rs"
+required-features = ["spoke"]
+
+[[test]]
+name = "mind"
+path = "tests/mind.rs"
+required-features = ["spoke", "deliberation"]
+
+[[test]]
+name = "minds"
+path = "tests/minds.rs"
+required-features = ["spoke"]
+
+[[test]]
+name = "owned_connection_callers"
+path = "tests/owned_connection_callers.rs"
+required-features = ["spoke"]
+
+[[test]]
+name = "owned_publication"
+path = "tests/owned_publication.rs"
+required-features = ["spoke"]
+
+[[test]]
+name = "perspective"
+path = "tests/perspective.rs"
+required-features = ["spoke"]
+
+[[test]]
+name = "production_pins"
+path = "tests/production_pins.rs"
+required-features = ["spoke"]
+
+[[test]]
+name = "projection_rebuild"
+path = "tests/projection_rebuild.rs"
+required-features = ["spoke"]
+
+[[test]]
+name = "receipt"
+path = "tests/receipt.rs"
+required-features = ["spoke"]
+
+[[test]]
+name = "review_flow"
+path = "tests/review_flow.rs"
+required-features = ["spoke"]
+
+[[test]]
+name = "scoped_read"
+path = "tests/scoped_read.rs"
+required-features = ["spoke"]
+
+[[test]]
+name = "served_knowledge"
+path = "tests/served_knowledge.rs"
+required-features = ["spoke"]
+
+[[test]]
+name = "tenant_repos"
+path = "tests/tenant_repos.rs"
+required-features = ["spoke"]
+
+[[test]]
+name = "viewer_baseline"
+path = "tests/viewer_baseline.rs"
+required-features = ["spoke"]
+
+[[test]]
+name = "workflows"
+path = "tests/workflows.rs"
+required-features = ["spoke", "deliberation"]
+
+[[test]]
+name = "write_split"
+path = "tests/write_split.rs"
+required-features = ["spoke"]
+
+# The facade example drives `mindcore_runtime::Mind` and `minds`, both `spoke`-gated.
+[[example]]
+name = "mind_facade"
+path = "examples/mind_facade.rs"
+required-features = ["spoke"]

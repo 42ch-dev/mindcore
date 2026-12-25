@@ -11,18 +11,29 @@
 //! responder options from `MindcoreSurface`; the default crate links neither `spoke-connect` nor
 //! `libp2p`.
 
+#[cfg(feature = "spoke")]
 mod adoption;
 #[cfg(feature = "tokio-completion")]
 mod completion;
+#[cfg(feature = "spoke")]
 mod frame;
+#[cfg(feature = "spoke")]
 pub mod frame_tool;
+#[cfg(feature = "spoke")]
 pub mod ingest;
+#[cfg(feature = "spoke")]
 pub mod journal;
+#[cfg(feature = "knowledge")]
 pub mod knowledge;
+#[cfg(feature = "spoke")]
 pub mod mind;
+#[cfg(feature = "spoke")]
 pub mod minds;
+#[cfg(feature = "spoke")]
 mod providers;
+#[cfg(feature = "spoke")]
 pub mod scoped_read;
+#[cfg(feature = "spoke")]
 pub mod spoke;
 
 #[cfg(feature = "serving")]
@@ -32,48 +43,70 @@ mod serving;
 #[cfg(feature = "serving")]
 pub mod tools;
 
+#[cfg(feature = "spoke")]
 use std::path::{Path, PathBuf};
+#[cfg(feature = "spoke")]
 use std::sync::Arc;
 
+#[cfg(feature = "spoke")]
 use crate::spoke::{entry::split::SplitKnowledgePort, MindKnowledgePort, ScopedKnowledgeBoundary};
+#[cfg(feature = "spoke")]
 use mindcore_base::cognition::LastCommitted;
+#[cfg(feature = "spoke")]
 use mindcore_sqlite::RoutedKnowledgeStore;
+#[cfg(feature = "spoke")]
 use serde_json::Map;
+#[cfg(feature = "spoke")]
 use spoke_operations::CurrentViewPolicy;
+#[cfg(feature = "spoke")]
 use spoke_schemas::Scope;
 
+#[cfg(feature = "spoke")]
 pub use adoption::AdoptionRoute;
 #[cfg(feature = "tokio-completion")]
 pub use completion::TokioCompletion;
 // The scope type an `AdoptionRoute` names its source with: a host building the route does not
 // reach into the storage crate for it.
+#[cfg(feature = "spoke")]
 pub use journal::journal_dir;
 #[cfg(feature = "deliberation")]
 pub use mind::Deliberation;
+#[cfg(feature = "spoke")]
 pub use mind::{
     Capture, KnowledgePutOutcome, MemoryWriteOutcome, MemoryWriteReceipt, MemoryWriteReceiptState,
     Mind, Recall,
 };
+#[cfg(feature = "spoke")]
 pub use mindcore_base::boundary::CallerId;
+#[cfg(feature = "spoke")]
 pub use mindcore_base::ids::MindId;
+#[cfg(feature = "spoke")]
 pub use mindcore_base::knowledge::KnowledgeScope;
 // The host-setup surface `Mind::open_authenticated` already takes: a host that links only this
 // crate builds its tenant, store and repository cache without naming the crates underneath.
+#[cfg(feature = "spoke")]
 pub use crate::spoke::entry::activation;
+#[cfg(feature = "spoke")]
 pub use crate::spoke::entry::TenantRepos;
+#[cfg(feature = "spoke")]
 pub use crate::spoke::Cognition;
 // The storage refusals and leaf rules the host applies itself: a refused open or close keeps the
 // storage's own classification, and a path is judged by the same rules the tenant cache uses
 // instead of being recognized by message text.
+#[cfg(feature = "spoke")]
 pub use mindcore_sqlite::{
     directory_leaf, is_tenant_token, regular_file_leaf, storage_leaf, KnowledgeEntryPage,
     MindStore, TenantAuthorities, TenantDb,
 };
+#[cfg(feature = "spoke")]
 pub use mindcore_sqlite::{SchemaRefusal, SchemaRefusalKind, StoreError};
+#[cfg(feature = "spoke")]
 pub use scoped_read::{ScopedKnowledge, SessionNegotiation};
+#[cfg(feature = "spoke")]
 pub use spoke_schemas::Principal;
 // The Memory lifecycle DTOs the facade methods take and answer with: a host that links only this
 // crate names the existing SPOKE request and response types instead of a parallel schema.
+#[cfg(feature = "spoke")]
 pub use spoke_schemas::{
     MemoryCandidatesDismissRequest, MemoryCandidatesDismissResponse, MemoryCandidatesGetRequest,
     MemoryCandidatesGetResponse, MemoryCandidatesListRequest, MemoryCandidatesListResponse,
@@ -93,16 +126,21 @@ pub use spoke_schemas::{
 // The result and receipt vocabulary every facade call answers with: a host that links only this
 // crate matches outcomes and refusal codes without naming `spoke-operations`, and reads a batch
 // receipt's typed state instead of decoding its JSON.
+#[cfg(feature = "spoke")]
 pub use crate::spoke::entry::batch::{BatchReceipt, BatchState};
+#[cfg(feature = "spoke")]
 pub use crate::spoke::entry::receipt::{Outcome as ReceiptOutcome, Receipt};
 // One document write's receipt lookup answer: the decider's state and whether this call wrote it.
+#[cfg(feature = "spoke")]
 pub use crate::spoke::ServedWriteReceipt;
 // The adoption, document-write, search and pagination DTOs the knowledge entry points take and
 // answer with, so a host that links only this crate names the existing types instead of reaching
 // beneath them.
+#[cfg(feature = "spoke")]
 pub use spoke_schemas::{KnowledgeAdoptRequest, KnowledgeAdoptResponse, KnowledgeEntry};
 // The collaborator seam `IngestProviders` binds: a host that links only this crate implements
 // its extractor, reviewer and settlement policy without naming `mindcore-spi`.
+#[cfg(feature = "spoke")]
 pub use mindcore_spi::{
     DocumentRef, PolicyDecision, PolicyHook, Reasoner, SearchHit, SectionHandle, SettlementDraft,
     SpiError, StructuredReasonRequest,
@@ -110,6 +148,7 @@ pub use mindcore_spi::{
 // The workflow facade's return types and the provider traits a host builds its mocks with: a
 // consumer that links only this crate reads a pack and an absorb outcome, and implements its
 // embedder, reasoner and lens without naming `mindcore-spi` or the workflow binding.
+#[cfg(feature = "spoke")]
 pub use mindcore_spi::{
     AbsorbCandidateOutcome, CognitiveTaskKind, ContextPack, DomainLens, Embedder,
     EmbeddingIdentity, LensOutput, ProposalDraft, Recommendation,
@@ -118,12 +157,14 @@ pub use mindcore_spi::{
 pub use mindcore_spi::{DeliberateOutcome, Evidence};
 // The execution seams a host composes once: it names its own timer and worker, and no
 // `mindcore-spi` dependency enters its graph for that.
+#[cfg(feature = "spoke")]
 pub use mindcore_spi::{
     Blocking, BlockingJoin, BlockingOutcome, Completion, DeadlineTimer, HostServices,
     MutatingWorkRegistry, Timer, WorkerRegistration,
 };
 // The external consumer's mock workflow binding uses only the existing SPI contract. These are
 // visibility-only re-exports; no production entry point or behavior is added.
+#[cfg(feature = "spoke")]
 pub use mindcore_spi::{
     pack_knowledge, AbsorbSnapshot, CandidateLifecycle, CaptureOutcome, CapturedCandidate,
     CitedRecord, KnowledgePack, KnowledgePin, KnowledgeReadPlan, MindCapabilities, PageFact,
@@ -134,22 +175,29 @@ pub use mindcore_spi::{
 pub use mindcore_spi::{DeliberateRequest, DeliberateSnapshot};
 // The record vocabulary a context pack and a validated proposal expose: a consumer reads a
 // pack's records and a cognition proposal without naming `spoke-schemas`.
+#[cfg(feature = "spoke")]
 pub use spoke_operations::{SpokeReject, SpokeRejectCode, SpokeResult};
+#[cfg(feature = "spoke")]
 pub use spoke_schemas::data::cognition::{CognitionReference, CognitionTarget};
+#[cfg(feature = "spoke")]
 pub use spoke_schemas::memory_candidates_review_request::Decision as MemoryCandidatesReviewDecision;
+#[cfg(feature = "spoke")]
 pub use spoke_schemas::{CognitionRecord, RetainedRecord};
 // The provider handles and the one workflow-failure mapping both feature modes answer with.
+#[cfg(feature = "spoke")]
 pub use providers::{workflow_reject, MindProviders};
 // The frozen serving surface: present only with `serving`, absent without it.
 #[cfg(feature = "serving")]
 pub use serving::{MindcoreServe, MindcoreSurface, ServeFaces, SessionPorts, ToolRegistration};
 
 /// The file name every tenant's authority database carries beside its repository.
+#[cfg(feature = "spoke")]
 const AUTHORITY_DATABASE: &str = "authority.sqlite3";
 
 /// The tenant authority database file `MindStore::open` must open so that
 /// `Mind::open_authenticated` accepts the pair: `<tenant>/authority.sqlite3`, the layout the
 /// tenant cache already writes.
+#[cfg(feature = "spoke")]
 pub fn authority_database(tenant: &TenantDb) -> std::path::PathBuf {
     tenant.directory.join(AUTHORITY_DATABASE)
 }
@@ -162,6 +210,7 @@ pub fn authority_database(tenant: &TenantDb) -> std::path::PathBuf {
 /// out of it, and the leaf is the storage's regular file resolving inside that directory. A leaf
 /// that would escape is refused
 /// here — before the store opens the file, takes its lock, checkpoints or migrates anything.
+#[cfg(feature = "spoke")]
 pub fn tenant_database(root: &Path, tenant: &str) -> SpokeResult<PathBuf> {
     // A tenant that is not a token is the caller's own input, refused as input; only a path the
     // storage would not open is an internal error.
@@ -208,6 +257,7 @@ pub fn tenant_database(root: &Path, tenant: &str) -> SpokeResult<PathBuf> {
 }
 
 /// One tenant path the storage would not open, refused exactly as the tenant cache refuses it.
+#[cfg(feature = "spoke")]
 fn unopenable<T>(path: &Path, reason: &str) -> SpokeResult<T> {
     SpokeResult::Reject(SpokeReject {
         code: SpokeRejectCode::InternalError,
@@ -222,6 +272,7 @@ fn unopenable<T>(path: &Path, reason: &str) -> SpokeResult<T> {
 /// The host's current-view policy for a served `assemble`: the same `mindcore_append_order`
 /// selection the derived `MindState` answers with, so one host never refuses a peer's current
 /// cognition view while its own cognition read renders it.
+#[cfg(feature = "spoke")]
 pub fn assemble_view_policy() -> Arc<dyn CurrentViewPolicy + Send + Sync> {
     Arc::new(LastCommitted)
 }
@@ -229,6 +280,7 @@ pub fn assemble_view_policy() -> Arc<dyn CurrentViewPolicy + Send + Sync> {
 /// The served knowledge port: the split write boundary over the per-call routed store, wrapped by
 /// the caller-authorizing face. One construction serves every connection and the container tool;
 /// the connection's own scope binding is what distinguishes its requests.
+#[cfg(feature = "spoke")]
 pub(crate) fn knowledge_port(
     tenants: &Arc<TenantAuthorities>,
     repos: &Arc<TenantRepos>,
@@ -254,6 +306,7 @@ pub(crate) fn knowledge_port(
 /// The admitted scope every served face returns: the Mind the selector names and no other
 /// member. A face adds only its own step — the knowledge face binds the caller, and history and
 /// adoption return it as it is.
+#[cfg(feature = "spoke")]
 pub(crate) fn base_scope(scope_id: String) -> Scope {
     Scope {
         cognition: None,
