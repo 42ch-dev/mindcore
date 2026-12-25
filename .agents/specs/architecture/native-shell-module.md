@@ -52,9 +52,9 @@ Native Shell generates `pub fn registry() -> Registry` for Rust-side declaration
 
 `MindcoreClient.open(options: OpenClientOptions)` validates every option before touching the
 filesystem — non-empty control-free `authorityRoot` and `principalId`, a valid `tenant` token, a
-non-empty `journalDir` when one is given, and `mode?: "read_write" | "read_only" | "auto"`
-(default `"read_write"`; any other value refuses `INVALID_INPUT` with `details.reason =
-"OPEN_MODE_INVALID"` and `details.retry_class = "terminal"`) — then checks containment before any
+non-empty `journalDir` when one is given, and `mode?: OpenModeKind | null` (`"read_write" |
+"read_only" | "auto"`, default `"read_write"`; unsupported strings are rejected by the `nsh-core`
+prop-enum binding boundary and at compile time by TypeScript) — then checks containment before any
 open, lock, checkpoint or migration. For `"read_write"`, it validates and creates
 `<authorityRoot>/tenants/<tenant>/`; for `"read_only"` and `"auto"`, it runs
 `validate_read_only_containment` so a missing root or tenant directory is never materialized ahead
@@ -248,7 +248,6 @@ reasons onto the module's public wire names while preserving `retry_class`:
 | Unmigrated database whose applied set lags behind the embedded set on `read_only` / `auto` open | `STORE_MIGRATION_REQUIRED` | `"terminal"` |
 | Database file with hard link count above one (`nlink() > 1`) | `STORE_HARD_LINK_REFUSED` | `"terminal"` |
 | Conflicting in-process open against the same canonical database | `STORE_ALREADY_OPEN` | `"terminal"` |
-| Unsupported `OpenClientOptions.mode` value | `OPEN_MODE_INVALID` (under `INVALID_INPUT`) | `"terminal"` |
 
 `MindcoreClient.parseRefusal(error)` reads those members from a thrown value and answers `null`
 unless `code` is a wire refusal code, which keeps the refusal enums referenced by a registered
