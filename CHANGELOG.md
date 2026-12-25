@@ -2,43 +2,53 @@
 
 ## [0.2.0-rc.1] - 2026-12-25
 
-- **Breaking — dependencies:** the SPOKE cohort moves from 0.19.1 to the `0.20` line (`>=0.20.0,
-  <0.21.0`, locked at 0.20.0): `spoke-schemas` and `spoke-operations` in `[workspace.dependencies]`
-  and `spoke-connect` for the SQLite tests. Under the pre-1.0 rule the SPOKE minor bump makes this a
-  Mindcore minor. Decision: `ADR 2026-12-05 SPOKE 0.20 serving cohort`.
+> **Prerelease (`0.2.0-rc.1`):** Git-only tag and GitHub Pre-release. No crates.io upload runs for a SemVer prerelease; the stable `v0.2.0` release remains Owner-manual via `.github/workflows/new-release.yml`.
 
-- **`mindcore-spoke` / `mindcore-sqlite`:** `HistoryPort` implements the 0.20-required
-  `list_history_revisions` and `diff_history_revisions` behind the existing `KNOWLEDGE_READ` grant.
-  The list pages an entry's retained revisions ascending from `history_floor_revision` to the live
-  revision with a cursor bound to the scope, entity and limit; the diff is a JSON patch (RFC 6902
-  `add`/`remove`/`replace` with RFC 8785 key order) between two retained revisions, and equal
-  endpoints answer an empty patch. A revision below the floor answers `HISTORY_TRUNCATED`, a
-  missing or hidden entry answers the same `NOT_FOUND` as replay, and a backwards range answers
-  `INVALID_INPUT`. No new table: both read the existing revision chain. A `HistoryPort`
-  implementor outside this workspace must add the two methods.
+### Highlights since `v0.2.0-alpha.1`
 
-- **`mindcore-sqlite`: history replay preserves stored bytes.** A replayed snapshot is the stored
-  JSON with the requested revision substituted: `created_at` / `updated_at` spellings and the
-  presence of `modules` are no longer normalised. A dedicated cognition append advances the payload
-  as raw JSON, so replaying a revision earlier than the append reproduces what was stored. The new
-  append-only migration `0020_cognition_append_prior_shape.sql` widens
-  `cognition_records.append_prior_shape` to `(0,1,2,3)`; shape `3` records that `modules` was
-  present without a cognition module before the append (it may be empty or contain other
-  namespace members), where shape `1` records that it was absent. A database that
-  applied `0020` is refused by 0.1.0, so keep a pre-upgrade copy to roll back.
+- **Five-crate public cohort consolidation ([#259](https://github.com/42ch-dev/mindcore/issues/259), [#260](https://github.com/42ch-dev/mindcore/issues/260), [#261](https://github.com/42ch-dev/mindcore/issues/261)):**
+  - `mindcore-knowledge` and `mindcore-spoke` are merged into `mindcore-runtime` behind additive Cargo features (`knowledge`, `spoke`, `deliberation`, `serving`, `tokio-completion`).
+  - Publish order is now five public crates: `mindcore-base` → `mindcore-spi` → `mindcore-sqlite` → `mindcore-runtime` → `mindcore-nshm`.
+  - Added the `mindcore-runtime` feature-matrix CI gate, per-thread allocation counting in the `mindcore-spi` visibility test, and synced docs, specs, and consolidation ADR.
 
-- **`mindcore-base`:** `SourceAnchor` admits the optional 0.20 members `source_snapshot`
-  (`revision` required, `system` optional) and `span_digest` (`algorithm: "sha256"`, 64 lowercase
-  hex). Malformed shapes and unknown keys are still refused, and anchors stored without the
-  members read and re-encode unchanged. Cognition projection and `validate_mind_state` take the
-  0.20 lineage record and slot-inventory signatures; stored cognition records without lineage
-  members are unchanged on the wire.
+- **Host-owned execution model:**
+  - Hosts compose one `HostServices` value (host `Timer`/`DeadlineTimer` and `Blocking` worker, or `HostServices::single_threaded()`) passed through `with_host_services` / `open_with_services`; `mindcore-runtime` re-exports the seam.
+  - `mindcore-spi` drops `futures-timer`; root `Cargo.toml` configures `sqlx` without `runtime-tokio` (`sqlite`, `macros`, `migrate` only); `MindStore` owns one `SqliteConnection` per handle with bounded acquisition deadline and worker drain on close.
+  - Default `mindcore-runtime` closure (`default = ["deliberation"]`) is runtime-free; `serving` (pulling `spoke-connect`/`libp2p`) and `tokio-completion` are opt-in.
 
-- **`mindcore-runtime` / `mindcore-daemon`:** the 0.20 Connect responder requires an
-  `assemble_view_policy`. The daemon passes the product policy (`LastCommitted`, the one
-  `read_cognition` already uses) through the new `mindcore_runtime::assemble_view_policy()`. The
-  host still composes no baseline face, so served `assemble` is refused before the policy is
-  consulted; no new capability is advertised.
+- **Durable ingest and Mind production (`0021`–`0026`):**
+  - Append-only migrations `0021_ingest_runs.sql` through `0026_ingest_perspective.sql` are embedded and locked in `tooling/migrations/migrations.lock.json`.
+  - Runtime and `mindcore-nshm` expose `importDocuments`, `startIngest`, `ingestStep`, `ingestAnswer`, `ingestStatus`, `listIngestRuns`, `runContributions`, `saveProfile`, `profile`, `sourceIdentities`, `readSource`, and `sourcePassage`.
+
+- **Native Shell module (`mindcore-nshm`) and Node addon retirement ([#252](https://github.com/42ch-dev/mindcore/issues/252), [#254](https://github.com/42ch-dev/mindcore/issues/254), [#256](https://github.com/42ch-dev/mindcore/issues/256), [#257](https://github.com/42ch-dev/mindcore/issues/257)):**
+  - `crates/mindcore-nshm` registers one module specifier (`"mindcore"`) exporting `MindcoreClient`, `MindHandle`, and typed `MindcoreRefusal`, with opt-in `deliberation` (`default = []`).
+  - `crates/mindcore-binding` and `bindings/node` are removed with no `.node` loader or compatibility shim.
+
+- **Mind Viewer and `agents-hub-nshm` `0.3.0` ([#250](https://github.com/42ch-dev/mindcore/issues/250), [#255](https://github.com/42ch-dev/mindcore/issues/255), [#258](https://github.com/42ch-dev/mindcore/issues/258)):**
+  - Migrated harness execution to `agents-hub-nshm` and upgraded `apps/mind-viewer` to `agents-hub-nshm` `0.3.0`.
+  - Added two-tier consent, searchable provider/model picker, reconciled launch recovery, preview-intent-bound approvals, and truthful failure labels.
+
+- **CI and release tooling ([#262](https://github.com/42ch-dev/mindcore/issues/262)):**
+  - Removed the redundant `prerelease` checkbox from `.github/workflows/new-release.yml`; prereleases are inferred solely from the SemVer `-` suffix, advancing same-core prereleases are supported, and the `CHANGELOG.md` core-section probe is fail-closed.
+  - `tooling/release/bump-version.mjs` atomically syncs internal workspace path dependencies in `fixtures/native-shell-consumer/nsh.{json,lock}` and `apps/mind-viewer/nsh.{json,lock}` while leaving external registry packages (such as `agents-hub-nshm`) untouched.
+  - CI runs `node tooling/semver/check.mjs --static` only (API diff stays at the release gate) plus sharded nextest and the `nshm` lane (`nsh check` / `nsh test`).
+
+### Breaking changes & upgrade notes
+
+- **Consolidated crates:** Depend on `mindcore-runtime` with the needed additive features (`knowledge`, `spoke`, `deliberation`, `serving`, `tokio-completion`) instead of removed `mindcore-knowledge` / `mindcore-spoke` crates.
+- **Node addon removed:** Migrate TypeScript/Native Shell consumers to `mindcore-nshm` (`"mindcore"` import, `MindcoreClient.open`, `openMindAs`, keyed writes with `idempotencyKey`, typed `MindcoreRefusal`).
+- **Rust embedders:** Supply `HostServices` at the composition boundary; enable `serving` / `tokio-completion` explicitly if needed.
+- **Storage schema (`0021`–`0026`):** Keep a pre-upgrade backup before opening an existing store with this build; forward migration preserves rows, while older builds refuse a database that applied a later migration (`docs/storage-compatibility.md`).
+  - `0021_ingest_runs.sql`: immutable ingest run manifest and deterministic source chunks.
+  - `0022_ingest_production.sql`: producer journal (role checkpoints, chunk vocabulary, settled proposals).
+  - `0023_ingest_reviewer_absent.sql`: reviewer-absence state on failed reviews.
+  - `0024_ingest_settlement_decision.sql`: persisted settlement decision metadata for deterministic replay.
+  - `0025_mind_profiles.sql`: Mind definition bound to one primary Subject.
+  - `0026_ingest_perspective.sql`: per-document access decisions and answered judgment batches.
+- **Before stable `v0.2.0` (Owner-manual):** Confirm crates.io name claim and Trusted Publishing for `mindcore-nshm` and ownership/policy for `mindcore-runtime` before dispatching stable `0.2.0`.
+- **Deferred:** SQLite cross-process exclusive ownership (`I-000405`–`I-000407`), M13–M44, and `#53` / `I-000142`.
+
+*(Note: Previous `v0.2.0-alpha.1` SPOKE `0.20` cohort notes remain in the `## [0.2.0-alpha.1]` section below.)*
 
 ### Added
 
