@@ -6,12 +6,15 @@ import { AgentsHub } from "agents-hub";
 import type {
   CapabilitySupportView,
   CapabilityView,
+  CatalogReason,
+  CatalogTier,
   ContractView,
   DiscoveryView,
   FrameView,
   HostAuthStatus,
   ModelCatalogView,
   ProfileBindingView,
+  ProviderKind,
   PureReasoningSupportView,
   ReclaimProofView,
   RuntimeView,
@@ -224,6 +227,8 @@ export interface HarnessCandidate {
   bindings: ProfileBindingInfo[];
   catalogAvailable: boolean;
   catalogSource: string | null;
+  catalogTier: CatalogTier;
+  catalogReason: CatalogReason | null;
 }
 
 /** What one discovery pass found: app-ready candidates plus unready entry ids. */
@@ -297,6 +302,8 @@ export function mapDiscovery(
       bindings,
       catalogAvailable: adaptation.catalogAvailable,
       catalogSource: adaptation.catalogSource ?? null,
+      catalogTier: adaptation.catalogTier,
+      catalogReason: adaptation.catalogReason ?? null,
     });
   }
   return {
@@ -322,6 +329,7 @@ export interface ModelChoice {
   modelId: string;
   api: string | null;
   baseUrl: string | null;
+  providerKind: ProviderKind;
 }
 
 export interface ModelCatalogResult {
@@ -340,6 +348,7 @@ export function mapModelCatalog(catalog: ModelCatalogView): ModelCatalogResult {
         modelId: model.modelId,
         api: model.api ?? null,
         baseUrl: model.baseUrl ?? null,
+        providerKind: provider.kind,
       });
     }
   }
@@ -375,6 +384,7 @@ export function exactDestination(choice: ModelChoice): ResolvedDestination | nul
   if (
     choice.provider.length === 0 ||
     choice.modelId.length === 0 ||
+    choice.providerKind !== "real" ||
     choice.api === null ||
     choice.api.length === 0 ||
     choice.baseUrl === null ||

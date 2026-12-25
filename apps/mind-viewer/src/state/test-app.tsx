@@ -5,7 +5,9 @@ import type {
   DiscoveryView,
   FrameView,
   ModelCatalogView,
+  ModelView,
   ProfileBindingView,
+  ProviderView,
   ReclaimProofView,
   RuntimeView,
   SessionProfileView,
@@ -28,6 +30,22 @@ import { createWindowHost, type WindowHost } from "./windowFlow";
 
 const OMP_RUNTIME: RuntimeView = { handle: `rt_${"a".repeat(32)}`, entry: "omp" };
 const CLAUDE_RUNTIME: RuntimeView = { handle: `rt_${"b".repeat(32)}`, entry: "claude" };
+
+function modelView(modelId: string, overrides: Partial<ModelView> = {}): ModelView {
+  return {
+    modelId,
+    isDefault: false,
+    capabilities: [],
+    inputModalities: [],
+    reasoningEfforts: [],
+    serviceTiers: [],
+    ...overrides,
+  };
+}
+
+function providerView(id: string, models: ModelView[], overrides: Partial<ProviderView> = {}): ProviderView {
+  return { id, models, kind: "real", isDefault: false, canEdit: true, ...overrides };
+}
 
 function productionBinding(profile: SessionProfileView): ProfileBindingView {
   return {
@@ -105,6 +123,8 @@ class ProductionHub implements HubLike {
           profileBindings: [],
           catalogAvailable: true,
           catalogSource: "fixture_catalog",
+          catalogTier: "catalog",
+          catalogReason: null,
         },
         {
           entry: "claude",
@@ -114,6 +134,8 @@ class ProductionHub implements HubLike {
           profileBindings: [],
           catalogAvailable: true,
           catalogSource: "claude_catalog",
+          catalogTier: "catalog",
+          catalogReason: null,
         },
       ],
       spellings: [{ spelling: "omp", entry: "omp" }, { spelling: "claude", entry: "claude" }],
@@ -127,23 +149,24 @@ class ProductionHub implements HubLike {
   async listModels(runtime: RuntimeView): Promise<ModelCatalogView> {
     if (runtime.entry === "omp") {
       return {
-        providers: [{
-          id: "loopback",
-          models: [
-            { modelId: "synthetic-model", api: "openai-completions", baseUrl: DESTINATION.baseUrl },
-            { modelId: "other-model", api: "openai-completions", baseUrl: "https://second.invalid/v1" },
-          ],
-        }],
+        providers: [providerView("loopback", [
+          modelView("synthetic-model", { api: "openai-completions", baseUrl: DESTINATION.baseUrl }),
+          modelView("other-model", { api: "openai-completions", baseUrl: "https://second.invalid/v1" }),
+        ])],
         source: "fixture_catalog",
         customizable: true,
         readonlyReason: null,
+        harnessId: "omp",
+        droppedCount: 0,
       };
     }
     return {
-      providers: [{ id: "anthropic", models: [{ modelId: "sonnet" }, { modelId: "haiku" }] }],
+      providers: [providerView("anthropic", [modelView("sonnet"), modelView("haiku")])],
       source: "claude_catalog",
       customizable: false,
       readonlyReason: "runtime_managed_destination",
+      harnessId: "claude",
+      droppedCount: 0,
     };
   }
 

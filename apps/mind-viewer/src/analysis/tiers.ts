@@ -638,7 +638,7 @@ export function structuredShotPrompt(
 }
 
 /**
- * The 0.2.1 turn input for one tier. Tier 2 embeds the system prompt in `prompt`
+ * The turn input for one tier. Tier 2 embeds the system prompt in `prompt`
  * and never sets `instructions` (the kernel refuses it); Tier 1 sends the
  * payload as `prompt` and the system prompt as `instructions`.
  */
@@ -682,9 +682,12 @@ export async function openTierSessionHost(
   if (plan.tier === "pure_reasoning" && !completeDestination(plan.destination)) {
     throw new HubRefusal("CONSENT_MISSING", "the consent destination is incomplete");
   }
+  // A host-managed provider is the host account's destination, never a provider override.
   const model = plan.tier === "structured_shot" && plan.model !== null
     ? {
-        ...(plan.binding.supportsModelProvider ? { provider: plan.model.provider } : {}),
+        ...(plan.binding.supportsModelProvider && plan.model.providerKind === "real"
+          ? { provider: plan.model.provider }
+          : {}),
         modelId: plan.model.modelId,
       }
     : undefined;

@@ -9,7 +9,9 @@ import type {
   DiscoveryView,
   FrameView,
   ModelCatalogView,
+  ModelView,
   ProfileBindingView,
+  ProviderView,
   ReclaimProofView,
   RuntimeView,
   SessionProfileView,
@@ -42,6 +44,22 @@ const DESTINATION: ResolvedDestination = {
   api: "openai-completions",
   baseUrl: "http://127.0.0.1:43117/v1",
 };
+
+function modelView(modelId: string, overrides: Partial<ModelView> = {}): ModelView {
+  return {
+    modelId,
+    isDefault: false,
+    capabilities: [],
+    inputModalities: [],
+    reasoningEfforts: [],
+    serviceTiers: [],
+    ...overrides,
+  };
+}
+
+function providerView(id: string, models: ModelView[], overrides: Partial<ProviderView> = {}): ProviderView {
+  return { id, models, kind: "real", isDefault: false, canEdit: true, ...overrides };
+}
 
 function support(level: CapabilitySupport = "supported"): CapabilitySupportView {
   return {
@@ -92,6 +110,8 @@ function discovery(overrides: Partial<DiscoveryView> = {}): DiscoveryView {
         profileBindings: [binding()],
         catalogAvailable: true,
         catalogSource: "omp_rpc_available_models",
+        catalogTier: "catalog",
+        catalogReason: null,
       },
     ],
     spellings: [{ spelling: "omp", entry: "omp" }],
@@ -101,16 +121,15 @@ function discovery(overrides: Partial<DiscoveryView> = {}): DiscoveryView {
 
 const CATALOG: ModelCatalogView = {
   providers: [
-    {
-      id: "loopback",
-      models: [
-        { modelId: "synthetic-model", api: "openai-completions", baseUrl: DESTINATION.baseUrl },
-      ],
-    },
+    providerView("loopback", [
+      modelView("synthetic-model", { api: "openai-completions", baseUrl: DESTINATION.baseUrl }),
+    ]),
   ],
   source: "omp_rpc_available_models",
   customizable: true,
   readonlyReason: null,
+  harnessId: "omp",
+  droppedCount: 0,
 };
 
 function refusalError(code: string, message = "refused"): Error {
@@ -241,6 +260,8 @@ test("discovery maps verified runtimes into candidates with capability rows", ()
   });
   expect(candidate.supportsModelSelection).toBe(false);
   expect(candidate.catalogSource).toBe("omp_rpc_available_models");
+  expect(candidate.catalogTier).toBe("catalog");
+  expect(candidate.catalogReason).toBeNull();
   expect(candidate.bindings.length).toBe(1);
   expect(mapped.notInstalled).toEqual([]);
 });
@@ -259,6 +280,8 @@ test("discovery preserves untrusted lists and maps structured-shot rows", () => 
         profileBindings: [],
         catalogAvailable: false,
         catalogSource: null,
+        catalogTier: "unavailable",
+        catalogReason: "no_recipe",
       },
     ],
   });
@@ -293,21 +316,21 @@ test("discoverHarnesses inspects every supported profile of each runtime", async
 test("model catalogs map exact destinations and never guess a missing field", () => {
   const result = mapModelCatalog({
     providers: [
-      {
-        id: "loopback",
-        models: [
-          { modelId: "synthetic-model", api: "openai-completions", baseUrl: DESTINATION.baseUrl },
-          { modelId: "other-model", api: "openai-completions", baseUrl: DESTINATION.baseUrl },
-          { modelId: "partial-model", api: "openai-completions" },
-          { modelId: "no-api", baseUrl: DESTINATION.baseUrl },
-        ],
-      },
+      providerView("loopback", [
+        modelView("synthetic-model", { api: "openai-completions", baseUrl: DESTINATION.baseUrl }),
+        modelView("other-model", { api: "openai-completions", baseUrl: DESTINATION.baseUrl }),
+        modelView("partial-model", { api: "openai-completions" }),
+        modelView("no-api", { baseUrl: DESTINATION.baseUrl }),
+      ]),
     ],
     source: "omp_rpc_available_models",
     customizable: true,
     readonlyReason: null,
+    harnessId: "omp",
+    droppedCount: 0,
   });
   expect(result.choices.length).toBe(4);
+  expect(result.choices[0].providerKind).toBe("real");
   // Two exact destinations are ambiguous: never silently take the first one.
   expect(selectDestination(result.choices)).toBeNull();
   expect(selectDestination([{ ...result.choices[0] }])).toEqual(DESTINATION);
