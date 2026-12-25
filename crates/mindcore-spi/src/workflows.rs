@@ -76,14 +76,17 @@ pub struct KnowledgePin {
     pub after_entry_id: Option<String>,
 }
 
-/// The bounded Knowledge read a recall plans: rows per page step and the
-/// opaque cursor a previous page issued.
+/// The bounded Knowledge read a recall plans: rows per page step, the
+/// opaque cursor a previous page issued, and an optional byte reserve.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KnowledgeReadPlan {
     /// Rows per page step, `1..=512`.
     pub page_size: NonZeroUsize,
     /// The `kp1.` cursor to continue; `None` starts the sequence.
     pub cursor: Option<String>,
+    /// Optional byte reserve for Knowledge when both memory and Knowledge exist.
+    /// `None` uses the default 50/50 bidirectional water-filling split.
+    pub knowledge_reserve: Option<usize>,
 }
 
 impl Default for KnowledgeReadPlan {
@@ -92,6 +95,7 @@ impl Default for KnowledgeReadPlan {
             // The collection bound every read surface shares.
             page_size: NonZeroUsize::new(512).expect("the shared page bound"),
             cursor: None,
+            knowledge_reserve: None,
         }
     }
 }
@@ -691,7 +695,11 @@ impl SpiMindWorkflows {
     /// The pin reads the page and folds the admitted Knowledge sequence's
     /// digest without retaining an entry; ranking and record packing run with
     /// no transaction open; the release revalidates both and streams the
-    /// Knowledge sequence into the bytes the records left. Retained memory is
+    /// Knowledge sequence into its water-filled budget. When either side is
+    /// absent the other receives `max_tokens`; when both exist they share a
+    /// bidirectional 50/50 split (or `plan.knowledge_reserve`, clamped to
+    /// `max_tokens`), and any bytes left unused by Knowledge flow back to the
+    /// ranked records in memory with no extra storage read. Retained memory is
     /// therefore `O(page_size + max_tokens)`, whatever the collection holds.
     pub async fn recall_context_with_plan(
         &self,
@@ -705,13 +713,33 @@ impl SpiMindWorkflows {
             .binding
             .recall_snapshot(principal, request, plan)
             .await?;
+        let has_knowledge = knowledge.snapshot_digest.is_some();
         let expected = snapshot_fact(&records, knowledge);
         let RankedRecall {
             records: ranked,
             fills,
             query,
         } = self.rank(principal, request, records, caps).await?;
-        let (packed_records, record_tokens) = pack_records(ranked, max_tokens.get())?;
+        let total = max_tokens.get();
+        let sizes = record_sizes(&ranked)?;
+        let (initial_memory_budget, mut selected, mut record_tokens, knowledge_budget) =
+            if !has_knowledge {
+                let (selected, used) = select_records(&sizes, total);
+                (total, selected, used, 0)
+            } else if ranked.is_empty() {
+                (0, Vec::new(), 0, total)
+            } else {
+                let target_knowledge_reserve =
+                    plan.knowledge_reserve.map_or(total / 2, |r| r.min(total));
+                let initial_memory_budget = total.saturating_sub(target_knowledge_reserve);
+                let (selected, used) = select_records(&sizes, initial_memory_budget);
+                (
+                    initial_memory_budget,
+                    selected,
+                    used,
+                    total.saturating_sub(used),
+                )
+            };
         let identity = caps.embedder.and_then(|embedder| embedder.identity());
         let knowledge = self
             .binding
@@ -722,9 +750,16 @@ impl SpiMindWorkflows {
                 &expected,
                 &fills,
                 plan,
-                max_tokens.get().saturating_sub(record_tokens),
+                knowledge_budget,
             )
             .await?;
+        if has_knowledge && !ranked.is_empty() {
+            let remaining_for_memory = total.saturating_sub(knowledge.tokens_used);
+            if remaining_for_memory > initial_memory_budget {
+                (selected, record_tokens) = select_records(&sizes, remaining_for_memory);
+            }
+        }
+        let packed_records = collect_selected(ranked, selected);
         if let Some(slot) = query {
             self.install_query(slot);
         }
@@ -2703,23 +2738,43 @@ async fn reasoner_permutation(
     Ok(permutation)
 }
 
+/// Serialized byte length of each record, computed once for initial packing
+/// and optional in-memory backfill.
+fn record_sizes(records: &[RetainedRecord]) -> Result<Vec<usize>, SpiError> {
+    records.iter().map(serialized_len).collect()
+}
+
 /// Whole records only, in rank order; one token is charged per UTF-8 byte of the
 /// serialized item and an item that does not fit is skipped rather than cut.
-fn pack_records(
-    records: Vec<RetainedRecord>,
-    budget: usize,
-) -> Result<(Vec<RetainedRecord>, usize), SpiError> {
+fn select_records(sizes: &[usize], budget: usize) -> (Vec<usize>, usize) {
     let mut tokens_used = 0usize;
-    let mut packed = Vec::new();
-    for record in records {
-        let size = serialized_len(&record)?;
+    let mut selected = Vec::new();
+    for (index, &size) in sizes.iter().enumerate() {
         if size > budget.saturating_sub(tokens_used) {
             continue;
         }
         tokens_used += size;
-        packed.push(record);
+        selected.push(index);
     }
-    Ok((packed, tokens_used))
+    (selected, tokens_used)
+}
+
+/// Retain only the strictly ascending `selected` indices from `records`,
+/// preserving rank order without cloning.
+fn collect_selected(records: Vec<RetainedRecord>, selected: Vec<usize>) -> Vec<RetainedRecord> {
+    let mut selected = selected.into_iter().peekable();
+    records
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, record)| {
+            if selected.peek() == Some(&index) {
+                selected.next();
+                Some(record)
+            } else {
+                None
+            }
+        })
+        .collect()
 }
 
 /// Whole knowledge entries only, in the sequence's own order, under `budget`:

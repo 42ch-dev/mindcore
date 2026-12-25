@@ -7472,6 +7472,7 @@ async fn recall_context_shares_the_page_viewpoint_and_its_cursor() {
     let plan = KnowledgeReadPlan {
         page_size: std::num::NonZeroUsize::new(2).expect("a bounded page size"),
         cursor: Some(cursor),
+        knowledge_reserve: None,
     };
     let continued = ok(handle
         .recall_context_with_plan(&recall_query(&selection), token_budget(), &plan)
@@ -7554,6 +7555,7 @@ async fn recall_context_shares_the_page_viewpoint_and_its_cursor() {
     let foreign = KnowledgeReadPlan {
         page_size: std::num::NonZeroUsize::new(2).expect("a bounded page size"),
         cursor: elsewhere_page.next_cursor.clone(),
+        knowledge_reserve: None,
     };
     assert_eq!(
         reject_of(
@@ -7594,6 +7596,7 @@ async fn recall_context_shares_the_page_viewpoint_and_its_cursor() {
     let over = KnowledgeReadPlan {
         page_size: std::num::NonZeroUsize::new(513).expect("a positive page size"),
         cursor: None,
+        knowledge_reserve: None,
     };
     assert_eq!(
         reject_of(

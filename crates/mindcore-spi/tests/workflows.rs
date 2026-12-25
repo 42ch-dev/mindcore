@@ -1232,10 +1232,14 @@ async fn budget_counts_both_slots_and_emits_whole_items() {
     let caps = bare_caps();
 
     let exact = workflows
-        .recall_context(
+        .recall_context_with_plan(
             &principal(),
             &request(None),
             budget(sizes[0] + entry_sizes[0]),
+            &KnowledgeReadPlan {
+                knowledge_reserve: Some(entry_sizes[0]),
+                ..KnowledgeReadPlan::default()
+            },
             &caps,
         )
         .await
@@ -1246,10 +1250,14 @@ async fn budget_counts_both_slots_and_emits_whole_items() {
     assert_eq!(exact.knowledge[0].entry_id, "ke_gate");
 
     let partial = workflows
-        .recall_context(
+        .recall_context_with_plan(
             &principal(),
             &request(None),
             budget(sizes[0] + entry_sizes[0] - 1),
+            &KnowledgeReadPlan {
+                knowledge_reserve: Some(entry_sizes[0].saturating_sub(1)),
+                ..KnowledgeReadPlan::default()
+            },
             &caps,
         )
         .await
@@ -1257,6 +1265,21 @@ async fn budget_counts_both_slots_and_emits_whole_items() {
     assert_eq!(partial.tokens_used, sizes[0]);
     assert_eq!(ids(&partial), ["rec_a"]);
     assert!(partial.knowledge.is_empty());
+
+    // Under the default 50/50 split, `sizes[0]` exceeds half of `sizes[0] + entry_sizes[0]`,
+    // so unused memory budget spills to knowledge without overflowing the total cap.
+    let waterfilled = workflows
+        .recall_context(
+            &principal(),
+            &request(None),
+            budget(sizes[0] + entry_sizes[0]),
+            &caps,
+        )
+        .await
+        .expect("pack");
+    assert_eq!(waterfilled.tokens_used, entry_sizes[0] + entry_sizes[1]);
+    assert!(waterfilled.records.is_empty());
+    assert_eq!(waterfilled.knowledge.len(), 2);
 
     let empty = workflows
         .recall_context(&principal(), &request(None), budget(1), &caps)
@@ -5011,4 +5034,542 @@ async fn only_the_lens_differs_across_the_narrative_and_engineering_absorb() {
     assert!(narrative.contains("a narrative continuity editor"));
     assert!(engineering.contains("an engineering evaluator"));
     assert!(engineering.contains("- never promote an unverified observation to an ADR"));
+}
+
+#[derive(Clone)]
+struct WaterfillBinding {
+    inner: Arc<WaterfillInner>,
+}
+
+struct WaterfillInner {
+    records: Vec<RetainedRecord>,
+    knowledge: Vec<KnowledgeEntry>,
+    pin_digest: Option<String>,
+    recall_snapshot_calls: AtomicUsize,
+    settle_recall_calls: AtomicUsize,
+    last_knowledge_budget: Mutex<Option<usize>>,
+}
+
+impl WaterfillBinding {
+    fn new(
+        records: Vec<RetainedRecord>,
+        knowledge: Vec<KnowledgeEntry>,
+        pin_digest: Option<String>,
+    ) -> Self {
+        Self {
+            inner: Arc::new(WaterfillInner {
+                records,
+                knowledge,
+                pin_digest,
+                recall_snapshot_calls: AtomicUsize::new(0),
+                settle_recall_calls: AtomicUsize::new(0),
+                last_knowledge_budget: Mutex::new(None),
+            }),
+        }
+    }
+
+    fn pin(&self) -> KnowledgePin {
+        KnowledgePin {
+            snapshot_digest: self.inner.pin_digest.clone(),
+            after_entry_id: None,
+        }
+    }
+
+    fn recall_snapshot_calls(&self) -> usize {
+        self.inner.recall_snapshot_calls.load(Ordering::SeqCst)
+    }
+
+    fn settle_recall_calls(&self) -> usize {
+        self.inner.settle_recall_calls.load(Ordering::SeqCst)
+    }
+
+    fn last_knowledge_budget(&self) -> Option<usize> {
+        *self
+            .inner
+            .last_knowledge_budget
+            .lock()
+            .expect("last knowledge budget")
+    }
+}
+
+#[async_trait]
+impl WorkflowBinding for WaterfillBinding {
+    async fn recall_snapshot(
+        &self,
+        _principal: &Principal,
+        _request: &MemoryRecallRequest,
+        _plan: &KnowledgeReadPlan,
+    ) -> Result<RecallSnapshot, SpiError> {
+        self.inner
+            .recall_snapshot_calls
+            .fetch_add(1, Ordering::SeqCst);
+        Ok(RecallSnapshot {
+            records: self.inner.records.clone(),
+            knowledge: self.pin(),
+        })
+    }
+
+    async fn recall_vectors(
+        &self,
+        _principal: &Principal,
+        _request: &MemoryRecallRequest,
+        _identity: &EmbeddingIdentity,
+        _expected: &[PageFact],
+    ) -> Result<PageVectors, SpiError> {
+        unserved()
+    }
+
+    async fn capture(
+        &self,
+        _principal: &Principal,
+        _request: &MemoryCaptureRequest,
+        _body: &Value,
+    ) -> Result<CaptureOutcome, SpiError> {
+        unserved()
+    }
+
+    async fn record_absorb_pending(
+        &self,
+        _principal: &Principal,
+        _request: &MemoryCaptureRequest,
+        _body: &Value,
+        _pending_candidate_ids: &[&str],
+    ) -> Result<(), SpiError> {
+        unserved()
+    }
+
+    async fn absorb_snapshot(
+        &self,
+        _principal: &Principal,
+        _space_id: &str,
+        _candidate_id: &str,
+        _max_items: u64,
+    ) -> Result<AbsorbSnapshot, SpiError> {
+        unserved()
+    }
+
+    async fn review_candidate(
+        &self,
+        _principal: &Principal,
+        _request: &MemoryCandidatesReviewRequest,
+        _cited: &[CitedRecord],
+    ) -> Result<Vec<SettledRevision>, SpiError> {
+        unserved()
+    }
+
+    async fn update_candidate(
+        &self,
+        _principal: &Principal,
+        _space_id: &str,
+        _update: &MemoryRecordsUpdateRequest,
+        _dismiss: &MemoryCandidatesDismissRequest,
+        _cited: &[CitedRecord],
+    ) -> Result<Vec<SettledRevision>, SpiError> {
+        unserved()
+    }
+
+    async fn recorded_update(
+        &self,
+        _principal: &Principal,
+        _space_id: &str,
+        _idempotency_key: &str,
+    ) -> Result<Option<String>, SpiError> {
+        unserved()
+    }
+
+    async fn settled_record(
+        &self,
+        _principal: &Principal,
+        _space_id: &str,
+        _record_id: &str,
+    ) -> Result<Option<SettledRecord>, SpiError> {
+        unserved()
+    }
+
+    async fn settle_recall(
+        &self,
+        _principal: &Principal,
+        _request: &MemoryRecallRequest,
+        _identity: Option<&EmbeddingIdentity>,
+        expected: &SnapshotFact,
+        _fills: &[RecordFill],
+        _plan: &KnowledgeReadPlan,
+        knowledge_budget: usize,
+    ) -> Result<KnowledgePack, SpiError> {
+        self.inner
+            .settle_recall_calls
+            .fetch_add(1, Ordering::SeqCst);
+        *self
+            .inner
+            .last_knowledge_budget
+            .lock()
+            .expect("last knowledge budget") = Some(knowledge_budget);
+        assert_eq!(snapshot_fact(&self.inner.records, self.pin()), *expected);
+        let (entries, tokens_used) =
+            pack_knowledge(self.inner.knowledge.clone(), knowledge_budget)?;
+        Ok(KnowledgePack {
+            entries,
+            tokens_used,
+        })
+    }
+
+    async fn fill_record_vectors(
+        &self,
+        _principal: &Principal,
+        _space_id: &str,
+        _identity: &EmbeddingIdentity,
+        _fills: &[RecordFill],
+    ) -> Result<(), SpiError> {
+        unserved()
+    }
+
+    async fn deliberate_snapshot(
+        &self,
+        _principal: &Principal,
+        _space_id: &str,
+        _subject_id: Option<&str>,
+        _holder: &CognitionReference,
+        _max_items: u64,
+    ) -> Result<DeliberateSnapshot, SpiError> {
+        unserved()
+    }
+
+    async fn commit_cognition(
+        &self,
+        _principal: &Principal,
+        _space_id: &str,
+        _subject_id: Option<&str>,
+        _holder: &CognitionReference,
+        _expected_carrier_revision: u64,
+        _record: Value,
+        _cited: &[CitedRecord],
+        _deadline: std::time::Instant,
+    ) -> Result<u64, SpiError> {
+        unserved()
+    }
+}
+
+fn json_len<T: serde::Serialize>(item: &T) -> usize {
+    serde_json::to_string(item).expect("serialize").len()
+}
+
+fn first_fit_record_bytes(records: &[RetainedRecord], max_bytes: usize) -> usize {
+    let mut used = 0usize;
+    for rec in records {
+        let len = json_len(rec);
+        if len <= max_bytes.saturating_sub(used) {
+            used += len;
+        }
+    }
+    used
+}
+
+fn padded_record(id: &str, target_len: usize) -> RetainedRecord {
+    let base = json_len(&record(id, "", 1));
+    let pad = target_len.saturating_sub(base);
+    record(id, &"m".repeat(pad), 1)
+}
+
+fn padded_entry(id: &str, target_len: usize) -> KnowledgeEntry {
+    let base = json_len(&entry(id, ""));
+    let pad = target_len.saturating_sub(base);
+    entry(id, &"k".repeat(pad))
+}
+
+#[tokio::test]
+async fn recall_context_repro_mixed_13_knowledge_8_verbose_records_at_8192() {
+    let records: Vec<_> = (0..8)
+        .map(|i| record(&format!("rec_{i:02}"), &"m".repeat(1200), 1))
+        .collect();
+    let knowledge: Vec<_> = (0..13)
+        .map(|i| entry(&format!("ke_{i:02}"), &"k".repeat(200)))
+        .collect();
+    let binding = WaterfillBinding::new(records, knowledge, Some("snap-13".to_owned()));
+    let workflows = SpiMindWorkflows::new(binding.clone());
+
+    let pack = workflows
+        .recall_context(&principal(), &request(None), budget(8192), &bare_caps())
+        .await
+        .expect("pack");
+
+    assert!(!pack.knowledge.is_empty(), "knowledge must not be starved");
+    assert!(!pack.records.is_empty(), "records must also be packed");
+    assert!(pack.tokens_used <= 8192, "total must stay within budget");
+    assert_eq!(binding.recall_snapshot_calls(), 1);
+    assert_eq!(binding.settle_recall_calls(), 1);
+}
+
+#[tokio::test]
+async fn recall_context_memory_only_gets_full_budget() {
+    let records: Vec<_> = (0..10)
+        .map(|i| padded_record(&format!("rec_{i:02}"), 1000))
+        .collect();
+    let expected_mem = first_fit_record_bytes(&records, 8192);
+    assert!(expected_mem > 4096);
+    let binding = WaterfillBinding::new(records, Vec::new(), None);
+    let workflows = SpiMindWorkflows::new(binding.clone());
+
+    let pack = workflows
+        .recall_context(&principal(), &request(None), budget(8192), &bare_caps())
+        .await
+        .expect("pack");
+
+    assert!(pack.knowledge.is_empty());
+    assert_eq!(binding.last_knowledge_budget(), Some(0));
+    assert_eq!(pack.tokens_used, expected_mem);
+    assert_eq!(binding.recall_snapshot_calls(), 1);
+    assert_eq!(binding.settle_recall_calls(), 1);
+}
+
+#[tokio::test]
+async fn recall_context_knowledge_only_gets_full_budget() {
+    let knowledge: Vec<_> = (0..25)
+        .map(|i| padded_entry(&format!("ke_{i:02}"), 400))
+        .collect();
+    let (_, expected_k) = pack_knowledge(knowledge.clone(), 8192).expect("pack knowledge");
+    assert!(expected_k > 4096);
+    let binding = WaterfillBinding::new(Vec::new(), knowledge, Some("snap-k".to_owned()));
+    let workflows = SpiMindWorkflows::new(binding.clone());
+
+    let pack = workflows
+        .recall_context(&principal(), &request(None), budget(8192), &bare_caps())
+        .await
+        .expect("pack");
+
+    assert!(pack.records.is_empty());
+    assert_eq!(binding.last_knowledge_budget(), Some(8192));
+    assert_eq!(pack.tokens_used, expected_k);
+    assert_eq!(binding.recall_snapshot_calls(), 1);
+    assert_eq!(binding.settle_recall_calls(), 1);
+}
+
+#[tokio::test]
+async fn recall_context_under_budget_knowledge_backfills_memory_without_extra_reads() {
+    let records: Vec<_> = (0..10)
+        .map(|i| padded_record(&format!("rec_{i:02}"), 1000))
+        .collect();
+    let knowledge = vec![padded_entry("ke_small", 1000)];
+    let k_used = json_len(&knowledge[0]);
+    let expected_mem = first_fit_record_bytes(&records, 8192 - k_used);
+    assert!(expected_mem > 4096, "memory should backfill past 50%");
+
+    let binding = WaterfillBinding::new(records, knowledge, Some("snap-small-k".to_owned()));
+    let workflows = SpiMindWorkflows::new(binding.clone());
+
+    let pack = workflows
+        .recall_context(&principal(), &request(None), budget(8192), &bare_caps())
+        .await
+        .expect("pack");
+
+    let mem_used: usize = pack.records.iter().map(json_len).sum();
+    let pack_k_used: usize = pack.knowledge.iter().map(json_len).sum();
+    assert_eq!(pack_k_used, k_used);
+    assert_eq!(mem_used, expected_mem);
+    assert_eq!(pack.tokens_used, mem_used + k_used);
+    assert!(pack.tokens_used <= 8192);
+    assert_eq!(binding.recall_snapshot_calls(), 1);
+    assert_eq!(binding.settle_recall_calls(), 1);
+}
+
+#[tokio::test]
+async fn recall_context_under_budget_memory_backfills_knowledge() {
+    let records = vec![padded_record("rec_small", 1000)];
+    let mem_size = json_len(&records[0]);
+    let knowledge: Vec<_> = (0..25)
+        .map(|i| padded_entry(&format!("ke_{i:02}"), 400))
+        .collect();
+    let (_, expected_k) =
+        pack_knowledge(knowledge.clone(), 8192 - mem_size).expect("pack knowledge");
+    assert!(expected_k > 4096, "knowledge should backfill past 50%");
+
+    let binding = WaterfillBinding::new(records, knowledge, Some("snap-small-m".to_owned()));
+    let workflows = SpiMindWorkflows::new(binding.clone());
+
+    let pack = workflows
+        .recall_context(&principal(), &request(None), budget(8192), &bare_caps())
+        .await
+        .expect("pack");
+
+    assert_eq!(binding.last_knowledge_budget(), Some(8192 - mem_size));
+    assert_eq!(pack.records.len(), 1);
+    assert_eq!(pack.tokens_used, mem_size + expected_k);
+    assert!(pack.tokens_used <= 8192);
+    assert_eq!(binding.recall_snapshot_calls(), 1);
+    assert_eq!(binding.settle_recall_calls(), 1);
+}
+
+#[tokio::test]
+async fn recall_context_explicit_knowledge_reserve_and_edge_clamping() {
+    let records: Vec<_> = (0..10)
+        .map(|i| padded_record(&format!("rec_{i:02}"), 1000))
+        .collect();
+    let knowledge: Vec<_> = (0..25)
+        .map(|i| padded_entry(&format!("ke_{i:02}"), 400))
+        .collect();
+
+    // Reserve 6000 for knowledge on 8192B.
+    let binding = WaterfillBinding::new(
+        records.clone(),
+        knowledge.clone(),
+        Some("snap-6000".to_owned()),
+    );
+    let workflows = SpiMindWorkflows::new(binding.clone());
+    let pack = workflows
+        .recall_context_with_plan(
+            &principal(),
+            &request(None),
+            budget(8192),
+            &KnowledgeReadPlan {
+                knowledge_reserve: Some(6000),
+                ..KnowledgeReadPlan::default()
+            },
+            &bare_caps(),
+        )
+        .await
+        .expect("pack");
+    let mem_used: usize = pack.records.iter().map(json_len).sum();
+    let k_used: usize = pack.knowledge.iter().map(json_len).sum();
+    assert!(mem_used <= 2192);
+    assert!(binding.last_knowledge_budget().expect("budget") >= 6000);
+    assert!(k_used >= 5600);
+    assert_eq!(pack.tokens_used, mem_used + k_used);
+    assert!(pack.tokens_used <= 8192);
+
+    // Reserve 0 gives memory priority for the full 8192B; knowledge only gets leftovers.
+    let binding = WaterfillBinding::new(
+        records.clone(),
+        knowledge.clone(),
+        Some("snap-0".to_owned()),
+    );
+    let workflows = SpiMindWorkflows::new(binding.clone());
+    let pack = workflows
+        .recall_context_with_plan(
+            &principal(),
+            &request(None),
+            budget(8192),
+            &KnowledgeReadPlan {
+                knowledge_reserve: Some(0),
+                ..KnowledgeReadPlan::default()
+            },
+            &bare_caps(),
+        )
+        .await
+        .expect("pack");
+    let mem_used: usize = pack.records.iter().map(json_len).sum();
+    assert_eq!(mem_used, first_fit_record_bytes(&records, 8192));
+    assert_eq!(binding.last_knowledge_budget(), Some(8192 - mem_used));
+    assert!(pack.tokens_used <= 8192);
+
+    // Reserve 10000 clamps to 8192B: knowledge gets the full budget first, memory backfills leftovers.
+    let binding = WaterfillBinding::new(
+        records.clone(),
+        knowledge.clone(),
+        Some("snap-10000".to_owned()),
+    );
+    let workflows = SpiMindWorkflows::new(binding.clone());
+    let pack = workflows
+        .recall_context_with_plan(
+            &principal(),
+            &request(None),
+            budget(8192),
+            &KnowledgeReadPlan {
+                knowledge_reserve: Some(10_000),
+                ..KnowledgeReadPlan::default()
+            },
+            &bare_caps(),
+        )
+        .await
+        .expect("pack");
+    let (_, expected_k) = pack_knowledge(knowledge.clone(), 8192).expect("pack knowledge");
+    let mem_used: usize = pack.records.iter().map(json_len).sum();
+    assert_eq!(binding.last_knowledge_budget(), Some(8192));
+    assert_eq!(
+        pack.knowledge.iter().map(json_len).sum::<usize>(),
+        expected_k
+    );
+    assert_eq!(
+        mem_used,
+        first_fit_record_bytes(&records, 8192 - expected_k)
+    );
+    assert!(pack.tokens_used <= 8192);
+
+    // Clamped reserve with under-budget knowledge still backfills memory.
+    let small_k = vec![padded_entry("ke_small", 1000)];
+    let small_k_len = json_len(&small_k[0]);
+    let binding = WaterfillBinding::new(
+        records.clone(),
+        small_k,
+        Some("snap-10000-small-k".to_owned()),
+    );
+    let workflows = SpiMindWorkflows::new(binding.clone());
+    let pack = workflows
+        .recall_context_with_plan(
+            &principal(),
+            &request(None),
+            budget(8192),
+            &KnowledgeReadPlan {
+                knowledge_reserve: Some(10_000),
+                ..KnowledgeReadPlan::default()
+            },
+            &bare_caps(),
+        )
+        .await
+        .expect("pack");
+    let mem_used: usize = pack.records.iter().map(json_len).sum();
+    assert_eq!(binding.last_knowledge_budget(), Some(8192));
+    assert_eq!(
+        mem_used,
+        first_fit_record_bytes(&records, 8192 - small_k_len)
+    );
+    assert_eq!(pack.tokens_used, mem_used + small_k_len);
+
+    // max_tokens = 1 with None and Some(1): no underflow or panic.
+    for reserve in [None, Some(1)] {
+        let binding = WaterfillBinding::new(
+            records.clone(),
+            knowledge.clone(),
+            Some("snap-tiny".to_owned()),
+        );
+        let workflows = SpiMindWorkflows::new(binding.clone());
+        let pack = workflows
+            .recall_context_with_plan(
+                &principal(),
+                &request(None),
+                budget(1),
+                &KnowledgeReadPlan {
+                    knowledge_reserve: reserve,
+                    ..KnowledgeReadPlan::default()
+                },
+                &bare_caps(),
+            )
+            .await
+            .expect("pack");
+        assert_eq!(pack.tokens_used, 0);
+        assert!(pack.records.is_empty());
+        assert!(pack.knowledge.is_empty());
+        assert_eq!(binding.last_knowledge_budget(), Some(1));
+    }
+}
+
+#[tokio::test]
+async fn recall_context_empty_knowledge_page_with_snapshot_backfills_memory_to_full() {
+    let records: Vec<_> = (0..10)
+        .map(|i| padded_record(&format!("rec_{i:02}"), 1000))
+        .collect();
+    let expected_mem = first_fit_record_bytes(&records, 8192);
+    assert!(expected_mem > 4096);
+
+    // Snapshot digest is Some(...), but settle_recall returns 0 entries (e.g., cursor past end).
+    let binding = WaterfillBinding::new(records, Vec::new(), Some("snap-empty-page".to_owned()));
+    let workflows = SpiMindWorkflows::new(binding.clone());
+
+    let pack = workflows
+        .recall_context(&principal(), &request(None), budget(8192), &bare_caps())
+        .await
+        .expect("pack");
+
+    assert!(pack.knowledge.is_empty());
+    assert_eq!(pack.tokens_used, expected_mem);
+    assert_eq!(binding.recall_snapshot_calls(), 1);
+    assert_eq!(binding.settle_recall_calls(), 1);
 }
