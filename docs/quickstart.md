@@ -85,15 +85,35 @@ behavior the example needs, not a version: `macros` supplies the entry-point mac
 `rt-multi-thread` supplies the executor. Cargo selects versions; it does not infer the checkout's
 feature requirements.
 
+`mindcore-runtime`'s default features are `spoke` and `deliberation`: the `Mind` facade, the SPOKE
+protocol adapter and the reasoner-driven settlement leg, with no transport. A host that needs a
+subset selects it with `default-features = false`:
+
+```sh
+# Document grammar, compiler and bare-Git store only; no SQLite and no SPOKE protocol adapter.
+cargo add mindcore-runtime --git https://github.com/42ch-dev/mindcore \
+  --no-default-features --features knowledge
+# Facade and SPOKE protocol adapter; no transport and no reasoner-driven settlement leg.
+cargo add mindcore-runtime --git https://github.com/42ch-dev/mindcore \
+  --no-default-features --features spoke
+# Connect serving surface; implies deliberation and spoke, enables mindcore-sqlite/serving,
+# and adds spoke-connect with its remote adapter plus tokio-completion.
+cargo add mindcore-runtime --git https://github.com/42ch-dev/mindcore \
+  --no-default-features --features serving
+```
+
+The feature table and the `mindcore-sqlite`, `mindcore-spi` and `mindcore-nshm` switches are in
+the [README](../README.md#additive-features).
+
 `mindcore-base`, `mindcore-spi` and `mindcore-sqlite` have published registry implementations.
 The facade and its remaining public dependencies do not yet have a supported stable cohort;
 until `tooling/release/` publishes one, Git is the only source for the whole family. The
 checkout's `Cargo.toml` owns its preparation version, `Cargo.lock` owns the resolved revision,
 and [docs/releasing.md](releasing.md) describes the release authority. Mixing registry and Git
 members of either the Mindcore family or the SPOKE cohort would load two copies of the same types.
-A host does not need `mindcore-spi` directly unless its own code imports it; the knowledge and
-spoke modules are part of `mindcore-runtime`. The complete runnable example remains
-`crates/mindcore-runtime/examples/mind_facade.rs`.
+A host does not need `mindcore-spi` directly unless its own code imports it; the knowledge, spoke
+and deliberation layers are additive features of `mindcore-runtime`. The complete runnable example
+remains `crates/mindcore-runtime/examples/mind_facade.rs`.
 
 ## 1. Create a Mind
 
@@ -828,6 +848,9 @@ the declarations `nsh check` generates; the host chooses and owns both roots it 
 authority database directory and, when staged writes need one, the durable journal directory.
 `MindcoreClient.open` creates `<authorityRoot>/tenants/<tenant>/` (with any missing parents)
 beneath the host's root; the nshm never creates `journalDir`, and it reads no ambient credential.
+In Cargo terms `mindcore-nshm` has no default features and depends on `mindcore-runtime` with
+`default-features = false, features = ["spoke"]`, so its default closure links no transport and no
+reasoner leg; its optional `deliberation` feature forwards `mindcore-runtime/deliberation`.
 Its current contract is
 [`native-shell-module.md`](../.agents/specs/architecture/native-shell-module.md).
 

@@ -11,7 +11,7 @@ entry: layout, checks, and documentation conventions. User-facing usage lives in
 | `crates/mindcore-base` | Domain types, IR, cognition derivation; no I/O |
 | `crates/mindcore-spi` | Workflow contracts and provider seams |
 | `crates/mindcore-sqlite` | SQLite store, scoped ports, embedded migrations |
-| `crates/mindcore-runtime` | Mind facade, workflow composition and Connect surface assembly; carries the merged knowledge (`src/knowledge`) and spoke (`src/spoke`) modules |
+| `crates/mindcore-runtime` | Mind facade, workflow composition and Connect surface assembly; carries the knowledge (`src/knowledge`) and spoke (`src/spoke`) modules as additive Cargo features (`knowledge`, `spoke`, `deliberation`, `serving`; default `spoke` + `deliberation`) |
 | `crates/mindcore-daemon` | Unix-socket SPOKE host |
 | `crates/mindcore-nshm` | Public typed `"mindcore"` Native Shell module over the facade; the only in-process TypeScript-host form |
 | `crates/mindcore-reference` | Host-side rendering reference and probe |
@@ -39,13 +39,24 @@ node --test tooling/ci/*.test.mjs
 The `nshm` fixture lane is required by the CI aggregate. Use the Native Shell CLI version pinned by
 `.github/workflows/ci.yml`; the lane checks and tests the consumer fixture without deploying it.
 
+CI also checks the additive feature matrix: `mindcore-runtime` builds with
+`--no-default-features --features knowledge`, `--features spoke` and `--features serving`, and
+with its default features; `mindcore-nshm` builds with its default (persistence-only) features and
+with `--features deliberation`. The `knowledge` and `spoke` closures must stay free of the optional
+dependencies those features exist to exclude.
+
 `tooling/ci/test-supervisor.sh` bounds CI test execution and captures diagnostics before
 terminating a hung process tree. CI builds workspace tests with `--no-run` under a separate
 compile budget, then runs the unchanged suite under its own execution deadline. Fix hangs at the
 owning test or synchronization boundary; do not skip a test or extend the deadline as a waiver.
 
 The SQLx offline cache is compiled into `mindcore-sqlite`. Refresh it only when the query or
-migration surface changes:
+migration surface changes. This is the check CI runs: the loop applies every migration in
+`crates/mindcore-sqlite/migrations/` in order — a query against a table an appended migration adds
+must be checked against the full embedded schema — then regenerates the cache and fails on any
+drift. Install `sqlx-cli` at the `sqlx` crate version the workspace resolves (`cargo metadata
+--locked`), as CI does. The migration contract itself is owned by
+[storage compatibility](storage-compatibility.md).
 
 ```sh
 fixture_dir="$(mktemp -d)"

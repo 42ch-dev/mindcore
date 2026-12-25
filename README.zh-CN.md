@@ -84,6 +84,34 @@ checkout 构建——它们是本仓库的交付表面与自用测试 crate，�
 family 推荐取自 git——把上一代的 registry crate 与依赖更新模块的 git crate 混用，会加载同一套类型的
 两份副本。
 
+### 增量 feature
+
+knowledge、SPOKE 与 deliberation 三层以 `mindcore-runtime` 的 Cargo feature 发布，而不是独立的
+crate。它的默认 feature 集合是 `default = ["spoke", "deliberation"]`：`Mind` facade、SPOKE 协议
+适配器与由 reasoner 驱动的 settlement 分支，不链接任何 transport。宿主用 `default-features = false`
+只选择自己用到的部分：
+
+| 选择 | 编译内容 |
+| --- | --- |
+| `features = ["knowledge"]` | 只含文档语法、编译器与 bare-Git store——不含 SQLite，也不含 SPOKE 协议适配器 |
+| `features = ["spoke"]` | 上述内容加上 `Mind` facade、SPOKE 协议适配器与进程内入口；不链接 transport |
+| `features = ["deliberation"]` | reasoner 驱动的 settlement 分支（`Mind::deliberate`）；蕴含 `spoke`，并转发 `mindcore-spi/deliberation` |
+| `features = ["serving"]` | Connect 服务表面；蕴含 `deliberation` 与 `spoke`，启用 `mindcore-sqlite/serving`，并加入带 remote adapter 的 `spoke-connect` 与 `tokio-completion` |
+
+`tokio-completion` 是由宿主选择的 async executor 适配器，默认关闭；`test-gates` 是仅供
+dev-dependency 启用的测试 seam，永不进入宿主构建。`mindcore-sqlite` 同样有 `serving`（加入
+`spoke-connect`）与 `test-gates`；`mindcore-spi` 默认开启 `deliberation`，可用
+`default-features = false` 关闭。
+
+```toml
+[dependencies]
+mindcore-runtime = { git = "https://github.com/42ch-dev/mindcore", default-features = false, features = ["serving"] }
+```
+
+`mindcore-nshm` 没有默认 feature：它以 `default-features = false, features = ["spoke"]` 依赖
+`mindcore-runtime`，因此其默认闭包只做持久化、不链接任何 transport。它的 `deliberation` feature
+转发 `mindcore-runtime/deliberation`，并导出 `handle.deliberate`。
+
 ## 快速开始
 
 ```toml
@@ -94,6 +122,9 @@ mindcore-base = { git = "https://github.com/42ch-dev/mindcore" }
 mindcore-sqlite = { git = "https://github.com/42ch-dev/mindcore" }
 mindcore-runtime = { git = "https://github.com/42ch-dev/mindcore" }
 ```
+
+该片段使用 `mindcore-runtime` 的默认 feature；需要更窄或 serving 选择的宿主按
+[增量 feature](#增量-feature) 设置 `default-features = false`。
 
 完整可运行的示例及其解析后的依赖集合由 checkout 的 [`Cargo.toml`](Cargo.toml) 与
 [`Cargo.lock`](Cargo.lock) 拥有：SPOKE crate、本示例驱动 future 所用的 async runtime 与
@@ -147,7 +178,8 @@ cargo run --locked -p mindcore-daemon -- --config daemon.toml
 它实际提供的是 `mindcore-runtime` 的表面。`MindcoreServe` 把 workflow engine、路由后的 knowledge
 face、宿主的 memory service 以及可选的 history 与 adoption face 组装成 `MindcoreSurface`，对外声明的
 `capabilities` 与 `tools` 由实际提供的能力推导，而不是来自宿主传入的字符串。Connect 是 opt-in
-的：`mindcore-runtime` 与 `mindcore-sqlite` 只在各自的 `serving` feature 下编译它，
+的：`mindcore-runtime` 的 `serving` feature 蕴含 `deliberation` 与 `spoke`，启用
+`mindcore-sqlite/serving`，并加入带 remote adapter 的 `spoke-connect` 与 `tokio-completion`；
 默认构建不链接任何 transport，而自行提供 transport、身份、准入与 journal publisher 的嵌入式
 宿主会组装同样的表面，无需 daemon。
 

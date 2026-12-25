@@ -156,8 +156,9 @@ those edges — not a claim that every crate depends on every earlier one:
 - `mindcore-base` has no internal dependency.
 - `mindcore-spi` depends on `mindcore-base`.
 - `mindcore-sqlite` depends on `mindcore-base` and `mindcore-spi`.
-- `mindcore-runtime` depends on `mindcore-base`, `mindcore-spi` and `mindcore-sqlite`; it also
-  carries the knowledge and spoke modules merged into it.
+- `mindcore-runtime` depends on `mindcore-base`, `mindcore-spi` and `mindcore-sqlite`; the
+  knowledge, SPOKE, deliberation and serving layers ship as its additive Cargo features, so no
+  separate crate is published for them.
 - `mindcore-nshm` is the fifth public crate and depends on `mindcore-base` and
   `mindcore-runtime`; `PUBLISHABLE` in `tooling/semver/check.mjs` lists it last.
 
@@ -239,9 +240,10 @@ Every name is claimed before its first release, so no crate is published by hand
 - `mindcore-base`, `mindcore-spi` and `mindcore-sqlite` were claimed by a local publish from the
   maintainer's machine before this workflow existed; what they carry is on crates.io.
 - `mindcore-runtime` is claimed by a minimal placeholder package published separately; that claim
-  is not part of this repository and is not repeated here. The two former sub-crates are merged
-  into `mindcore-runtime` and their registry placeholders were cleaned up; `mindcore-nshm` still
-  awaits the Owner's claim.
+  is not part of this repository and is not repeated here. The two former sub-crates were removed
+  from the workspace and are no longer published — their registry placeholders were cleaned up —
+  and the layers they carried now ship as additive features of `mindcore-runtime`. `mindcore-nshm`
+  still awaits the Owner's claim.
 
 Which versions the registry holds is read on crates.io and in the repository's
 [releases](https://github.com/42ch-dev/mindcore/releases) and
