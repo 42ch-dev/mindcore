@@ -239,6 +239,46 @@ jobs:
         run: cargo clippy --locked -p mindcore-nshm --features deliberation --all-targets -- -D warnings
         env:
           SQLX_OFFLINE: "true"
+      # The additive feature contract: each combination compiles on its own, and the `knowledge`
+      # and `spoke` closures stay free of the heavy optional dependencies those features exist
+      # to exclude. `knowledge` may reach `mindcore-base`/`spoke-schemas`/`spoke-operations` only
+      # transitively through `mindcore-spi`, so the direct (`--depth 1`) tree must not list them.
+      # Package names are matched before the ` v<version>` suffix so `sqlx-core` or
+      # `spoke-operations` never trip an assertion for `sqlx` or `spoke-connect`.
+      - name: Feature matrix check
+        env:
+          SQLX_OFFLINE: "true"
+        run: |
+          set -euo pipefail
+          assert_absent() {
+            local label="$1" names="$2" tree="$3" hits
+            if hits="$(printf '%s\n' "$tree" | grep -E "(^|[^[:alnum:]_-])($names) v[0-9]")"; then
+              printf '::error::%s\n%s\n' "$label" "$hits"
+              exit 1
+            fi
+          }
+          cargo check --locked -p mindcore-runtime --no-default-features --features knowledge
+          assert_absent \
+            "knowledge closure must not contain sqlx, libsqlite3-sys, mindcore-sqlite, spoke-connect or libp2p" \
+            "sqlx|libsqlite3-sys|mindcore-sqlite|spoke-connect|libp2p" \
+            "$(cargo tree -p mindcore-runtime --no-default-features --features knowledge -e normal)"
+          assert_absent \
+            "knowledge direct dependencies must not contain mindcore-base, spoke-schemas or spoke-operations" \
+            "mindcore-base|spoke-schemas|spoke-operations" \
+            "$(cargo tree -p mindcore-runtime --no-default-features --features knowledge -e normal --depth 1)"
+          cargo check --locked -p mindcore-runtime --no-default-features --features spoke
+          assert_absent \
+            "spoke closure must not contain spoke-connect or libp2p" \
+            "spoke-connect|libp2p" \
+            "$(cargo tree -p mindcore-runtime --no-default-features --features spoke -e normal)"
+          cargo check --locked -p mindcore-runtime --no-default-features --features serving
+          cargo check --locked -p mindcore-runtime
+          cargo check --locked -p mindcore-nshm
+          cargo check --locked -p mindcore-nshm --features deliberation
+          assert_absent \
+            "mindcore-nshm closure must not contain spoke-connect or libp2p" \
+            "spoke-connect|libp2p" \
+            "$(cargo tree -p mindcore-nshm -e normal)"
 
   tooling:
     needs: docs-only
