@@ -26,8 +26,113 @@ use crate::connection::StoreError;
 /// The artifact's name inside a store root.
 const LOCK_NAME: &str = ".mindcore-open.lock";
 
+/// Suffix for the per-database companion writer lock artifact inside the canonical store root:
+/// `<store-dir>/.<db-file-name>.writer.lock`.
+///
+/// Separate from both the database file (macOS shares `flock` with SQLite's lock space and
+/// deadlocks) and `.mindcore-open.lock` (held only across the initialization/migration window).
+/// Keying the name by the resolved database leaf allows independent databases to coexist in the
+/// same directory (e.g., `seam.db` beside `other.db`, or multiple temp databases in `TMPDIR`).
+const WRITER_LOCK_SUFFIX: &str = ".writer.lock";
+
+/// Returns the companion writer lock path derived from an already-canonical database path.
+fn writer_lock_path(canonical: &Path) -> PathBuf {
+    let root = parent_root(canonical);
+    let leaf = canonical
+        .file_name()
+        .map(|name| name.to_string_lossy())
+        .unwrap_or_else(|| std::borrow::Cow::Borrowed("mindcore"));
+    root.join(format!(".{leaf}{WRITER_LOCK_SUFFIX}"))
+}
+
 /// The canonical keys one process currently serves, one exclusive claim each.
 static OWNERS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Resolves the database path once: the canonical store root plus the leaf file name.
+///
+/// Callers must pass this single resolved path to both the lock files and SQLite so a symlink
+/// re-pointed between two resolutions cannot split the lock from the database.
+pub(crate) fn canonical_database_path(database: &Path) -> Result<PathBuf, StoreError> {
+    canonical_path(database).map_err(io_failure)
+}
+
+/// Checks that an existing database leaf is neither a symbolic link nor a hard link (`nlink() > 1`).
+///
+/// An absent leaf is allowed here so callers decide whether to create it (`ReadWrite`) or report
+/// [`StoreError::NotInitialized`] (`ReadOnly`). Hard links defeat name-derived locks and let
+/// SQLite open one inode under two WAL names.
+pub(crate) fn check_database_leaf(canonical: &Path) -> Result<(), StoreError> {
+    match std::fs::symlink_metadata(canonical) {
+        Ok(metadata) if metadata.file_type().is_symlink() => Err(io_failure(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is a symbolic link", canonical.display()),
+        ))),
+        Ok(metadata) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if metadata.nlink() > 1 {
+                    return Err(StoreError::HardLinkRefused(canonical.to_path_buf()));
+                }
+            }
+            let _ = metadata;
+            Ok(())
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(io_failure(error)),
+    }
+}
+
+/// Holds both the in-process owner claim and the optional cross-process companion writer lock
+/// for the lifetime of a `ReadWrite` connection worker.
+pub(crate) struct WriterGuard {
+    _owner: OwnerToken,
+    /// Held for its advisory lock; dropping it releases the lock and leaves the file in place.
+    _writer_lock: Option<WriterLock>,
+}
+
+impl WriterGuard {
+    pub(crate) fn new(owner: OwnerToken, writer_lock: Option<WriterLock>) -> Self {
+        Self {
+            _owner: owner,
+            _writer_lock: writer_lock,
+        }
+    }
+}
+
+/// Non-blocking exclusive advisory lock on `<store-dir>/.<db-file-name>.writer.lock`.
+///
+/// Created owner-only on Unix, refused if anything other than a regular file occupies the name,
+/// and never unlinked, truncated, or followed. Held until the owning worker tears down.
+pub(crate) struct WriterLock {
+    /// Held for its advisory lock; unlocked on drop and left in place.
+    artifact: File,
+}
+
+impl WriterLock {
+    /// Attempts a non-blocking exclusive advisory lock for `canonical` (already resolved once).
+    pub(crate) fn try_acquire(canonical: &Path) -> Result<Self, StoreError> {
+        let artifact = open_artifact(&writer_lock_path(canonical)).map_err(io_failure)?;
+        match artifact.try_lock() {
+            Ok(()) => Ok(Self { artifact }),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                Err(StoreError::WriterLocked(canonical.to_path_buf()))
+            }
+            Err(std::fs::TryLockError::Error(error)) => Err(io_failure(error)),
+        }
+    }
+}
+
+impl Drop for WriterLock {
+    fn drop(&mut self) {
+        // Explicitly release the advisory lock before closing the fd: on Unix, a concurrent
+        // `fork()`/`exec()` in another thread briefly duplicates the open file description even
+        // with `O_CLOEXEC`, which would otherwise keep the `flock` held past `close()` and make
+        // an immediate reopen spuriously fail with `WriterLocked`. On `SIGKILL`, `Drop` does not
+        // run and the kernel releases the lock as the process exits.
+        let _ = self.artifact.unlock();
+    }
+}
 
 /// This process's exclusive claim on one database file, carried by its connection worker.
 ///
@@ -45,15 +150,21 @@ impl OwnerToken {
     ///
     /// The claim is taken before the root lock and before any SQLite work, so a second independent
     /// open is refused without affecting the owner or touching the file.
+    #[cfg(test)]
     pub(crate) fn claim(database: &Path) -> Result<Self, StoreError> {
         let canonical = canonical_path(database).map_err(io_failure)?;
-        let keys = claim_keys(&canonical).map_err(io_failure)?;
+        Self::claim_canonical(&canonical)
+    }
+
+    /// [`Self::claim`] for a path already resolved once via [`canonical_database_path`].
+    pub(crate) fn claim_canonical(canonical: &Path) -> Result<Self, StoreError> {
+        let keys = claim_keys(canonical).map_err(io_failure)?;
         let mut owners = OWNERS
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if keys.iter().any(|key| owners.contains(key)) {
             drop(owners);
-            return Err(StoreError::AlreadyOpen(canonical));
+            return Err(StoreError::AlreadyOpen(canonical.to_path_buf()));
         }
         owners.extend(keys.iter().cloned());
         drop(owners);
@@ -112,6 +223,54 @@ impl OpenLock {
         Ok(Self {
             _artifact: artifact,
         })
+    }
+
+    /// Exclusive blocking lock for a canonical database path already resolved once.
+    pub(crate) fn acquire_from_canonical(canonical: &Path) -> io::Result<Self> {
+        let root = parent_root(canonical);
+        let artifact = open_artifact(&root.join(LOCK_NAME))?;
+        artifact.lock()?;
+        Ok(Self {
+            _artifact: artifact,
+        })
+    }
+
+    /// Acquires a shared lock on `.mindcore-open.lock` **only if it already exists**.
+    ///
+    /// A read-only open must never create files in the store directory. If the lock file exists
+    /// and is a regular file, opening it read-only and taking a shared advisory lock waits for any
+    /// in-flight cooperating writer initialization without blocking concurrent readers.
+    pub(crate) fn acquire_shared_if_exists(canonical: &Path) -> io::Result<Option<Self>> {
+        let lock_path = parent_root(canonical).join(LOCK_NAME);
+        match std::fs::symlink_metadata(&lock_path) {
+            Ok(metadata) if !metadata.is_file() => return Err(not_a_regular_file(&lock_path)),
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        }
+        let mut open = OpenOptions::new();
+        open.read(true);
+        hardened(&mut open);
+        let artifact = match open.open(&lock_path) {
+            Ok(artifact) => artifact,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if !artifact.metadata()?.is_file() {
+            return Err(not_a_regular_file(&lock_path));
+        }
+        artifact.lock_shared()?;
+        Ok(Some(Self {
+            _artifact: artifact,
+        }))
+    }
+}
+
+/// Parent directory of an already-canonical database path.
+fn parent_root(canonical: &Path) -> &Path {
+    match canonical.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
     }
 }
 

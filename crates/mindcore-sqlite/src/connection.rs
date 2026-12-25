@@ -26,7 +26,9 @@ use sqlx::sqlite::SqliteConnection;
 use sqlx::{Connection as _, Sqlite, Transaction};
 
 use crate::executor::LocalExecutor;
+#[cfg(test)]
 use crate::open_lock::OwnerToken;
+use crate::open_lock::WriterGuard;
 use crate::schema::SchemaRefusal;
 
 /// Everything opening a store can fail with.
@@ -49,6 +51,33 @@ pub enum StoreError {
     /// Another independent open in this process already owns this database file.
     #[error("the store {} is already open in this process", .0.display())]
     AlreadyOpen(PathBuf),
+    /// A write operation was attempted on a read-only store handle.
+    #[error("the store connection is read-only")]
+    ReadOnly,
+    /// A read-only open met a database file that is missing, empty, or uninitialized.
+    #[error("the store {} is not initialized", .0.display())]
+    NotInitialized(PathBuf),
+    /// A read-only open met a database whose schema still has pending embedded migrations.
+    #[error("the store requires migrations: applied {applied:?}, embedded {embedded:?}")]
+    MigrationRequired {
+        applied: Vec<i64>,
+        embedded: Vec<i64>,
+    },
+    /// Another process (or independent writer handle) already holds the companion writer lock.
+    #[error("the store writer lock for {} is held by another process", .0.display())]
+    WriterLocked(PathBuf),
+    /// The database file has more than one hard link (`nlink() > 1`).
+    #[error("the store {} has multiple hard links and is refused", .0.display())]
+    HardLinkRefused(PathBuf),
+}
+
+/// The effective access mode a [`MindStore`](crate::MindStore) or [`ConnectionHandle`] serves under.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccessMode {
+    /// Writes are permitted; this handle owns the companion writer lock and process claim.
+    ReadWrite,
+    /// Reads only (`PRAGMA query_only = ON`); writes fail with [`StoreError::ReadOnly`].
+    ReadOnly,
 }
 
 /// A cloneable handle to one SQLite connection owned by this store.
@@ -75,6 +104,8 @@ pub enum FenceTerminal {
 pub struct ConnectionLease {
     connection: Option<SqliteConnection>,
     inner: Arc<ConnectionInner>,
+    /// The effective access mode captured when this lease started (updated atomically on promotion).
+    access_mode: AccessMode,
     /// The transaction state the lease's return decides, borrowed apart from the connection so a
     /// [`TransactionGuard`] can own the transaction and this record at the same time.
     terminal: LeaseTerminalState,
@@ -126,6 +157,36 @@ impl LeaseTerminalState {
 }
 
 impl ConnectionLease {
+    /// The effective access mode this lease currently runs under.
+    pub fn access_mode(&self) -> AccessMode {
+        self.access_mode
+    }
+
+    /// Returns [`StoreError::ReadOnly`] when this lease cannot perform writes.
+    pub fn ensure_writable(&self) -> Result<(), StoreError> {
+        if self.access_mode == AccessMode::ReadOnly {
+            return Err(StoreError::ReadOnly);
+        }
+        Ok(())
+    }
+
+    /// Replaces the parked read-only connection with a newly opened writable connection and
+    /// installs the companion writer guard atomically across all clones of this handle.
+    pub(crate) fn promote_in_place(
+        &mut self,
+        new_connection: SqliteConnection,
+        guard: WriterGuard,
+    ) -> SqliteConnection {
+        let mut state = self.inner.lock();
+        state.writer_guard = Some(Arc::new(guard));
+        state.access_mode = AccessMode::ReadWrite;
+        drop(state);
+        self.access_mode = AccessMode::ReadWrite;
+        self.connection
+            .replace(new_connection)
+            .expect("a live lease holds its connection")
+    }
+
     /// Starts a transaction borrowing this lease.
     ///
     /// The transaction's lifetime is the lease's, so callers that took
@@ -278,6 +339,7 @@ impl ConnectionLease {
         work: impl FnOnce(&mut Transaction<'_, Sqlite>) -> T,
         commit: impl FnOnce(&T) -> bool,
     ) -> Result<(T, FenceTerminal), StoreError> {
+        self.ensure_writable()?;
         self.refuse_unprovable_begin()?;
         // SQLx sends one command to build the transaction below, and its destructor sends another on
         // a failure; an observed statement leaves the exclusive lease's command channel empty, so
@@ -476,6 +538,9 @@ impl ConnectionLease {
     /// unretired and usable, exactly as [`Self::fenced_until`]'s failed begin does.
     #[doc(hidden)]
     pub async fn begin_transaction(&mut self, mode: &'static str) -> Result<(), sqlx::Error> {
+        if self.access_mode == AccessMode::ReadOnly && is_write_begin(mode) {
+            return Err(sqlx::Error::Configuration(Box::new(StoreError::ReadOnly)));
+        }
         self.refuse_unprovable_begin()?;
         self.terminal.begin_unproven = true;
         let connection = self
@@ -585,6 +650,9 @@ impl<'a> TransactionGuard<'a> {
         lease: &'a mut ConnectionLease,
         mode: &'static str,
     ) -> Result<Self, sqlx::Error> {
+        if lease.access_mode == AccessMode::ReadOnly && is_write_begin(mode) {
+            return Err(sqlx::Error::Configuration(Box::new(StoreError::ReadOnly)));
+        }
         // Every begin entry refuses the same unprovable states before issuing anything, so a
         // cancelled `BEGIN` or an owed transaction from another entry cannot be erased here.
         lease.refuse_unprovable_begin()?;
@@ -993,6 +1061,12 @@ impl FinishHold {
     }
 }
 
+/// Whether a `BEGIN` statement requests a write lock up front (`IMMEDIATE` or `EXCLUSIVE`).
+fn is_write_begin(mode: &str) -> bool {
+    let upper = mode.trim().to_ascii_uppercase();
+    upper == "BEGIN IMMEDIATE" || upper == "BEGIN EXCLUSIVE"
+}
+
 /// The typed answer for a `BEGIN` the database never opened.
 ///
 /// SQLite reports the writer contention its busy handler gave up on as `SQLITE_BUSY` (5) or
@@ -1161,6 +1235,19 @@ impl ConnectionHandle {
         self.inner.lock().acquire_timeout
     }
 
+    /// The effective access mode this handle currently serves under.
+    pub fn access_mode(&self) -> AccessMode {
+        self.inner.lock().access_mode
+    }
+
+    /// Returns [`StoreError::ReadOnly`] when this handle cannot perform writes.
+    pub fn ensure_writable(&self) -> Result<(), StoreError> {
+        if self.access_mode() == AccessMode::ReadOnly {
+            return Err(StoreError::ReadOnly);
+        }
+        Ok(())
+    }
+
     /// Whether close was requested on this handle or any of its clones.
     pub fn is_closed(&self) -> bool {
         self.inner.lock().closed
@@ -1206,22 +1293,30 @@ impl ConnectionHandle {
         connection: SqliteConnection,
         acquire_timeout: Duration,
     ) -> Result<Self, StoreError> {
-        Self::adopt_with_owner(connection, acquire_timeout, None)
+        Self::adopt_mode(connection, acquire_timeout, AccessMode::ReadWrite, None)
     }
 
     /// [`Self::adopt`] carrying a claim the worker releases only when it exits.
+    #[cfg(test)]
     pub(crate) fn adopt_owned(
         connection: SqliteConnection,
         acquire_timeout: Duration,
         owner: OwnerToken,
     ) -> Result<Self, StoreError> {
-        Self::adopt_with_owner(connection, acquire_timeout, Some(owner))
+        Self::adopt_mode(
+            connection,
+            acquire_timeout,
+            AccessMode::ReadWrite,
+            Some(WriterGuard::new(owner, None)),
+        )
     }
 
-    fn adopt_with_owner(
+    /// Adopts a connection with an explicit [`AccessMode`] and optional [`WriterGuard`].
+    pub(crate) fn adopt_mode(
         connection: SqliteConnection,
         acquire_timeout: Duration,
-        owner: Option<OwnerToken>,
+        access_mode: AccessMode,
+        writer_guard: Option<WriterGuard>,
     ) -> Result<Self, StoreError> {
         if acquire_timeout.is_zero() {
             // Nothing will serve this connection: close it on this thread, never in a destructor.
@@ -1237,9 +1332,11 @@ impl ConnectionHandle {
             state: Mutex::new(State {
                 commands,
                 acquire_timeout,
+                access_mode,
                 next_ticket: 0,
                 queue: VecDeque::new(),
                 parked: Some(connection),
+                writer_guard: writer_guard.map(Arc::new),
                 registrations: HashMap::new(),
                 next_registration: 0,
                 #[cfg(any(test, feature = "test-gates"))]
@@ -1253,27 +1350,25 @@ impl ConnectionHandle {
         });
         // The caller holds its own reference, so a worker that never starts cannot leave the
         // connection open or the claim taken.
-        let owner = owner.map(Arc::new);
         #[cfg(test)]
         if REFUSE_WORKER_START.with(|flag| flag.replace(false)) {
             let refused = StoreError::Sqlx(sqlx::Error::Configuration(
                 "the store connection worker could not be started".into(),
             ));
-            return Err(close_unserved(&inner, owner, refused));
+            return Err(close_unserved(&inner, refused));
         }
-        let worker_owner = owner.clone();
         let unwind = next_unwind();
         let weak = Arc::downgrade(&inner);
         std::thread::Builder::new()
             .name("mindcore-sqlite-connection".to_string())
-            .spawn(move || run_worker(receiver, weak, worker_owner, unwind))
+            .spawn(move || run_worker(receiver, weak, unwind))
             .map_err(|error| {
                 // The connection was never served: it closes on this thread, and only then is the
                 // claim released.
                 let refused = StoreError::Sqlx(sqlx::Error::Configuration(
                     format!("the store connection worker could not be started: {error}").into(),
                 ));
-                close_unserved(&inner, owner, refused)
+                close_unserved(&inner, refused)
             })?;
         Ok(Self { inner })
     }
@@ -1388,11 +1483,15 @@ struct Queued {
 struct State {
     commands: mpsc::Sender<Command>,
     acquire_timeout: Duration,
+    access_mode: AccessMode,
     next_ticket: u64,
     /// Waiters in arrival order; only the front one may take the connection.
     queue: VecDeque<Queued>,
     /// The connection is free and parked here; taken while a lease holds it or the close ends.
+    /// Declared before `writer_guard` so SQLite closes before the owner claim and writer lock drop.
     parked: Option<SqliteConnection>,
+    /// Process owner claim and companion writer lock held for the lifetime of a `ReadWrite` handle.
+    writer_guard: Option<Arc<WriterGuard>>,
     /// Wakers of the futures pending on this state, one per future, drained when it changes.
     registrations: HashMap<u64, Waker>,
     /// The next key handed to a pending future, so its re-polls replace one registration.
@@ -1598,12 +1697,14 @@ impl Future for Acquire {
         {
             match state.parked.take() {
                 Some(connection) => {
+                    let access_mode = state.access_mode;
                     state.queue.pop_front();
                     this.ticket = None;
                     ConnectionInner::deregister(&mut state, &mut this.registration);
                     return Poll::Ready(Ok(ConnectionLease {
                         connection: Some(connection),
                         inner: Arc::clone(&this.inner),
+                        access_mode,
                         terminal: LeaseTerminalState {
                             retired: false,
                             transaction_owed: false,
@@ -1678,16 +1779,13 @@ fn wake(wakers: impl IntoIterator<Item = Waker>) {
 }
 
 /// A connection no worker was started for: close it on the calling thread, then release the claim.
-fn close_unserved(
-    inner: &Arc<ConnectionInner>,
-    owner: Option<Arc<OwnerToken>>,
-    error: StoreError,
-) -> StoreError {
+fn close_unserved(inner: &Arc<ConnectionInner>, error: StoreError) -> StoreError {
     let parked = inner.lock().parked.take();
     if let Some(connection) = parked {
         let _ = futures_executor::block_on(connection.close());
     }
-    drop(owner);
+    let guard = inner.lock().writer_guard.take();
+    drop(guard);
     error
 }
 
@@ -1700,12 +1798,10 @@ fn close_unserved(
 fn run_worker(
     commands: mpsc::Receiver<Command>,
     inner: std::sync::Weak<ConnectionInner>,
-    owner: Option<Arc<OwnerToken>>,
     unwind: UnwindWorker,
 ) {
-    let mut exit = ExitGuard {
+    let exit = ExitGuard {
         inner: inner.clone(),
-        owner,
     };
     #[cfg(test)]
     if unwind.0 {
@@ -1750,9 +1846,12 @@ fn run_worker(
                 if let Some(connection) = parked {
                     let _ = futures_executor::block_on(connection.close());
                 }
-                // The native close comes first, and the claim is free before the exit is
-                // acknowledged, so a caller may reopen the file the moment `close` resolves.
-                drop(exit.owner.take());
+                // The native close comes first, and the claim and writer lock are free before the
+                // exit is acknowledged, so a caller may reopen the file the moment `close` resolves.
+                let guard = inner
+                    .upgrade()
+                    .and_then(|inner| inner.lock().writer_guard.take());
+                drop(guard);
                 if let Some(inner) = inner.upgrade() {
                     inner.mark_exited();
                 }
@@ -1760,26 +1859,26 @@ fn run_worker(
             }
         }
     }
+    drop(exit);
 }
 
 /// Settles the worker on every exit — close, disconnect or unwind: closes the connection it still
-/// parks, releases the claim, and only then marks the handle exited.
+/// parks, releases the claim and writer lock, and only then marks the handle exited.
 struct ExitGuard {
     inner: std::sync::Weak<ConnectionInner>,
-    owner: Option<Arc<OwnerToken>>,
 }
 
 impl Drop for ExitGuard {
     fn drop(&mut self) {
         let Some(inner) = self.inner.upgrade() else {
-            drop(self.owner.take());
             return;
         };
         let parked = inner.lock().parked.take();
         if let Some(connection) = parked {
             let _ = futures_executor::block_on(connection.close());
         }
-        drop(self.owner.take());
+        let guard = inner.lock().writer_guard.take();
+        drop(guard);
         inner.mark_exited();
     }
 }

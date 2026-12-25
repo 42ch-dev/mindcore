@@ -1,7 +1,7 @@
 //! One local database file, one owned connection, one embedded migrator.
 
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
@@ -12,14 +12,29 @@ use sqlx::migrate::{Migrate, MigrateError, Migrator};
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{Connection, SqliteConnection};
 
-use crate::connection::{ConnectionHandle, StoreError};
-use crate::open_lock::{OpenLock, OwnerToken};
+use crate::connection::{AccessMode, ConnectionHandle, StoreError};
+use crate::open_lock::{
+    canonical_database_path, check_database_leaf, OpenLock, OwnerToken, WriterGuard, WriterLock,
+};
 use crate::schema::{classify, SchemaRefusal, SchemaRefusalKind};
 
 pub(crate) static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 
 /// SQLx's migration table; preflight inspects it before the migrator does.
 const MIGRATION_TABLE: &str = "_sqlx_migrations";
+
+/// How a caller requests to open a [`MindStore`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OpenMode {
+    /// Require exclusive write ownership via the companion writer lock.
+    #[default]
+    ReadWrite,
+    /// Open strictly read-only (`PRAGMA query_only = ON`) without acquiring the writer lock or
+    /// modifying disk state.
+    ReadOnly,
+    /// Acquire the writer lock if uncontended; otherwise fall back to [`AccessMode::ReadOnly`].
+    Auto,
+}
 
 /// The connection settings every authority database opens with, apart from its journal mode.
 ///
@@ -34,9 +49,22 @@ pub(crate) fn base_options(path: &Path) -> SqliteConnectOptions {
         .busy_timeout(Duration::from_secs(5))
 }
 
+/// The connection settings for a read-only open: never creates files and enforces
+/// `PRAGMA query_only = ON` so SQLite rejects any write while still cooperating with live WAL `-shm`.
+fn read_only_options(path: &Path) -> SqliteConnectOptions {
+    SqliteConnectOptions::new()
+        .filename(path)
+        .create_if_missing(false)
+        .foreign_keys(true)
+        .busy_timeout(Duration::from_secs(5))
+        .pragma("query_only", "ON")
+}
+
 pub struct MindStore {
     /// The one connection this store owns, handed to one lease at a time.
     connection: ConnectionHandle,
+    /// The canonical database path, resolved once at open so promotion reuses the exact identity.
+    path: PathBuf,
     /// The host's execution seams, inherited by every handle opened here.
     services: HostServices,
     /// The read-projection seam every port of this store shares.
@@ -172,6 +200,84 @@ pub(crate) async fn preflight(connection: &mut SqliteConnection) -> Result<(), S
         .into());
     }
     classify(&applied, MIGRATOR.migrations.as_ref())?;
+    Ok(())
+}
+
+/// Read-only schema classification: never creates the migration table, never runs migrations, and
+/// never switches journal mode.
+async fn preflight_read_only(
+    canonical: &Path,
+    connection: &mut SqliteConnection,
+) -> Result<(), StoreError> {
+    let embedded = embedded_versions();
+    let (has_migration_table, has_user_tables): (i64, i64) = sqlx::query_as(
+        "SELECT \
+             EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1), \
+             EXISTS(SELECT 1 FROM sqlite_master \
+                    WHERE type = 'table' AND substr(name, 1, 7) <> 'sqlite_' AND name <> ?1)",
+    )
+    .bind(MIGRATION_TABLE)
+    .fetch_one(&mut *connection)
+    .await?;
+
+    if has_migration_table == 0 {
+        if has_user_tables != 0 {
+            return Err(SchemaRefusal {
+                kind: SchemaRefusalKind::UnrecognizedSchema,
+                applied: Vec::new(),
+                embedded,
+                version: None,
+            }
+            .into());
+        }
+        return Err(StoreError::NotInitialized(canonical.to_path_buf()));
+    }
+
+    if let Some(version) = connection
+        .dirty_version(MIGRATION_TABLE)
+        .await
+        .map_err(migration_sqlx)?
+    {
+        let applied = connection
+            .list_applied_migrations(MIGRATION_TABLE)
+            .await
+            .map_err(migration_sqlx)?
+            .into_iter()
+            .map(|migration| migration.version)
+            .collect();
+        return Err(SchemaRefusal {
+            kind: SchemaRefusalKind::DirtySchema,
+            applied,
+            embedded,
+            version: Some(version),
+        }
+        .into());
+    }
+
+    let applied = connection
+        .list_applied_migrations(MIGRATION_TABLE)
+        .await
+        .map_err(migration_sqlx)?;
+    if applied.is_empty() && has_user_tables != 0 {
+        return Err(SchemaRefusal {
+            kind: SchemaRefusalKind::UnrecognizedSchema,
+            applied: Vec::new(),
+            embedded,
+            version: None,
+        }
+        .into());
+    }
+    classify(&applied, MIGRATOR.migrations.as_ref())?;
+    if applied.len() < embedded.len() {
+        let applied_versions = applied
+            .into_iter()
+            .map(|migration| migration.version)
+            .collect();
+        return Err(StoreError::MigrationRequired {
+            applied: applied_versions,
+            embedded,
+        });
+    }
     Ok(())
 }
 
@@ -532,28 +638,136 @@ impl<T, E> Drop for StartupWorker<T, E> {
     }
 }
 
-/// Opens the database at `path` for serving, serialized with every other cooperating opener.
-///
-/// The process-local claim on `path` is taken first: while any other MindStore in this process
-/// serves the same canonical file, this open answers [`StoreError::AlreadyOpen`] and touches
-/// neither the owner nor the file. Otherwise the store root's open lock is taken before a
-/// connection exists and held until the returned connection is delivered or closed. One read-write
-/// connection runs the whole window — classification, WAL when the file is accepted, and the
-/// migrator — so the migrator runs on the connection that classified the file. A refusal closes
-/// that connection with no-checkpoint-on-close still enabled and releases the lock only afterwards:
-/// committed frames pending in a `-wal` stay there, and the main database is not rewritten.
-///
-/// The answer carries the still-held lock and the claim, so the caller's worker releases both only
-/// after the connection it established is delivered or closed and torn down.
-pub(crate) async fn initialize(
-    path: &Path,
-) -> Result<(SqliteConnection, OpenLock, OwnerToken), StoreError> {
-    let owner = OwnerToken::claim(path)?;
-    let lock = OpenLock::acquire(path).map_err(|error| StoreError::Sqlx(sqlx::Error::Io(error)))?;
-    let (connection, lock) = initialize_locked(path, lock).await?;
-    // The file exists now, so the claim also holds its physical identity: a hard link or a case
-    // variant of it meets the same owner.
-    Ok((connection, lock, owner.with_identity(path)))
+fn io_failure(error: std::io::Error) -> StoreError {
+    StoreError::Sqlx(sqlx::Error::Io(error))
+}
+
+/// Opens `canonical` in `ReadWrite` mode: claims the process-local owner key first (preserving
+/// `AlreadyOpen` for in-process duplicates and hard links), refuses standalone/cross-process hard
+/// links (`nlink() > 1`), acquires the non-blocking companion `.<db-file-name>.writer.lock`, then
+/// serializes initialization under `.mindcore-open.lock`.
+async fn initialize_read_write(
+    canonical: &Path,
+) -> Result<
+    (
+        SqliteConnection,
+        Option<OpenLock>,
+        Option<WriterGuard>,
+        AccessMode,
+    ),
+    StoreError,
+> {
+    let owner = OwnerToken::claim_canonical(canonical)?;
+    check_database_leaf(canonical)?;
+    let writer_lock = WriterLock::try_acquire(canonical)?;
+    let open_lock = OpenLock::acquire_from_canonical(canonical).map_err(io_failure)?;
+    let (connection, open_lock) = initialize_locked(canonical, open_lock).await?;
+    let guard = WriterGuard::new(owner.with_identity(canonical), Some(writer_lock));
+    Ok((
+        connection,
+        Some(open_lock),
+        Some(guard),
+        AccessMode::ReadWrite,
+    ))
+}
+
+/// Opens `canonical` strictly read-only without creating files, taking `.<db-file-name>.writer.lock`,
+/// running migrations, or changing journal mode.
+async fn initialize_read_only(
+    canonical: &Path,
+) -> Result<(SqliteConnection, Option<OpenLock>), StoreError> {
+    check_database_leaf(canonical)?;
+    let open_lock = OpenLock::acquire_shared_if_exists(canonical).map_err(io_failure)?;
+    match std::fs::symlink_metadata(canonical) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            return Err(io_failure(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("{} is a symbolic link", canonical.display()),
+            )));
+        }
+        Ok(metadata) if !metadata.is_file() => {
+            return Err(io_failure(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("{} is not a regular file", canonical.display()),
+            )));
+        }
+        Ok(metadata) if metadata.len() == 0 => {
+            return Err(StoreError::NotInitialized(canonical.to_path_buf()));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(StoreError::NotInitialized(canonical.to_path_buf()));
+        }
+        Err(error) => return Err(io_failure(error)),
+    }
+    let mut connection = SqliteConnection::connect_with(&read_only_options(canonical)).await?;
+    if let Err(error) = configure_no_checkpoint_on_close(&mut connection).await {
+        let _ = connection.close().await;
+        return Err(error);
+    }
+    if let Err(error) = preflight_read_only(canonical, &mut connection).await {
+        let _ = connection.close().await;
+        return Err(error);
+    }
+    Ok((connection, open_lock))
+}
+
+/// Opens `canonical` in `Auto` mode: attempts the companion writer lock first; if another writer
+/// holds it, falls back to `ReadOnly` without failing.
+async fn initialize_auto(
+    canonical: &Path,
+) -> Result<
+    (
+        SqliteConnection,
+        Option<OpenLock>,
+        Option<WriterGuard>,
+        AccessMode,
+    ),
+    StoreError,
+> {
+    check_database_leaf(canonical)?;
+    match WriterLock::try_acquire(canonical) {
+        Ok(writer_lock) => {
+            let owner = OwnerToken::claim_canonical(canonical)?;
+            let open_lock = OpenLock::acquire_from_canonical(canonical).map_err(io_failure)?;
+            let (connection, open_lock) = initialize_locked(canonical, open_lock).await?;
+            let guard = WriterGuard::new(owner.with_identity(canonical), Some(writer_lock));
+            Ok((
+                connection,
+                Some(open_lock),
+                Some(guard),
+                AccessMode::ReadWrite,
+            ))
+        }
+        Err(StoreError::WriterLocked(_)) => {
+            let (connection, open_lock) = initialize_read_only(canonical).await?;
+            Ok((connection, open_lock, None, AccessMode::ReadOnly))
+        }
+        Err(other) => Err(other),
+    }
+}
+
+/// Opens `canonical` according to `mode`.
+async fn initialize_with_mode(
+    canonical: &Path,
+    mode: OpenMode,
+) -> Result<
+    (
+        SqliteConnection,
+        Option<OpenLock>,
+        Option<WriterGuard>,
+        AccessMode,
+    ),
+    StoreError,
+> {
+    match mode {
+        OpenMode::ReadWrite => initialize_read_write(canonical).await,
+        OpenMode::ReadOnly => {
+            let (connection, open_lock) = initialize_read_only(canonical).await?;
+            Ok((connection, open_lock, None, AccessMode::ReadOnly))
+        }
+        OpenMode::Auto => initialize_auto(canonical).await,
+    }
 }
 
 /// [`initialize`] for a caller that already holds the root's lock, so it can serialize the steps
@@ -715,7 +929,8 @@ impl MindStore {
         Self::open_with_options(path, services, ConnectionHandle::DEFAULT_ACQUIRE_TIMEOUT).await
     }
 
-    /// [`Self::open`] with explicit services and acquisition deadline.
+    /// [`Self::open`] with explicit services and acquisition deadline, defaulting to
+    /// [`OpenMode::ReadWrite`].
     ///
     /// A zero deadline is refused before the file is created or modified.
     pub async fn open_with_options(
@@ -723,18 +938,76 @@ impl MindStore {
         services: HostServices,
         acquire_timeout: Duration,
     ) -> Result<Self, StoreError> {
+        Self::open_with_options_and_mode(path, services, acquire_timeout, OpenMode::ReadWrite).await
+    }
+
+    /// Opens an existing, fully migrated database strictly read-only (`PRAGMA query_only = ON`).
+    pub async fn open_read_only(path: &Path) -> Result<Self, StoreError> {
+        Self::open_with_options_and_mode(
+            path,
+            HostServices::single_threaded(),
+            ConnectionHandle::DEFAULT_ACQUIRE_TIMEOUT,
+            OpenMode::ReadOnly,
+        )
+        .await
+    }
+
+    /// Opens a store with the requested [`OpenMode`].
+    pub async fn open_with_mode(path: &Path, mode: OpenMode) -> Result<Self, StoreError> {
+        Self::open_with_options_and_mode(
+            path,
+            HostServices::single_threaded(),
+            ConnectionHandle::DEFAULT_ACQUIRE_TIMEOUT,
+            mode,
+        )
+        .await
+    }
+
+    /// Opens a store with explicit host services and [`OpenMode`].
+    pub async fn open_with_services_and_mode(
+        path: &Path,
+        services: HostServices,
+        mode: OpenMode,
+    ) -> Result<Self, StoreError> {
+        Self::open_with_options_and_mode(
+            path,
+            services,
+            ConnectionHandle::DEFAULT_ACQUIRE_TIMEOUT,
+            mode,
+        )
+        .await
+    }
+
+    /// Opens a store with explicit services, acquisition deadline, and [`OpenMode`].
+    ///
+    /// A zero deadline is refused before any lock or database file is touched. The database path
+    /// is canonicalized once and reused for the companion writer lock, the open lock, SQLite, and
+    /// any subsequent [`Self::try_promote_writer`] call.
+    pub async fn open_with_options_and_mode(
+        path: &Path,
+        services: HostServices,
+        acquire_timeout: Duration,
+        mode: OpenMode,
+    ) -> Result<Self, StoreError> {
         if acquire_timeout.is_zero() {
             return Err(StoreError::InvalidAcquireTimeout);
         }
+        let canonical = canonical_database_path(path)?;
         // The window runs on its own startup worker and this future only awaits the answer: no
         // `&mut SqliteConnection`, no lock wait and no SQLite work is part of it, so it stays `Send`
         // and an open that must wait for the store root's lock never blocks the executor.
-        let owned = path.to_path_buf();
+        let worker_path = canonical.clone();
         let served = startup_worker(
             move |answer| {
-                let (connection, lock, owner) = futures_executor::block_on(initialize(&owned))?;
+                let (connection, open_lock, writer_guard, access_mode) =
+                    futures_executor::block_on(initialize_with_mode(&worker_path, mode))?;
                 // The same initialized connection serves the store; there is no second one.
-                let handle = ConnectionHandle::adopt_owned(connection, acquire_timeout, owner)?;
+                let handle = ConnectionHandle::adopt_mode(
+                    connection,
+                    acquire_timeout,
+                    access_mode,
+                    writer_guard,
+                )?;
                 let handover = answer.handover(handle.clone());
                 if !(handover.queued() && handover.wait()) {
                     // The caller took nothing: close the connection it will never own and only
@@ -742,7 +1015,7 @@ impl MindStore {
                     futures_executor::block_on(handle.close())?;
                 }
                 drop(handle);
-                drop(lock);
+                drop(open_lock);
                 Ok(())
             },
             worker_failure,
@@ -751,12 +1024,70 @@ impl MindStore {
         let (connection, ack) = served.into_parts();
         let store = Self {
             connection,
+            path: canonical,
             services,
             seam: Arc::new(SnapshotSeam::default()),
         };
         // The store exists: its owner now holds the connection, so the worker may release the root.
         ack.acknowledge();
         Ok(store)
+    }
+
+    /// The effective access mode this store currently serves under.
+    pub fn access_mode(&self) -> AccessMode {
+        self.connection.access_mode()
+    }
+
+    /// Attempts to promote a [`AccessMode::ReadOnly`] store to [`AccessMode::ReadWrite`] in place.
+    ///
+    /// Returns `Ok(AccessMode::ReadWrite)` when already writable or when promotion succeeds.
+    /// Returns `Err(StoreError::WriterLocked(_))` when another process holds `.<db-file-name>.writer.lock`,
+    /// leaving this store usable in `ReadOnly` mode. Any other failure likewise releases the
+    /// candidate writer lock and leaves the existing read-only connection intact.
+    pub async fn try_promote_writer(&self) -> Result<AccessMode, StoreError> {
+        if self.connection.access_mode() == AccessMode::ReadWrite {
+            return Ok(AccessMode::ReadWrite);
+        }
+        let mut lease = self.connection.acquire().await?;
+        if lease.access_mode() == AccessMode::ReadWrite {
+            return Ok(AccessMode::ReadWrite);
+        }
+        let canonical = self.path.clone();
+        let served = startup_worker(
+            move |answer| {
+                let (connection, open_lock, writer_guard, _mode) =
+                    futures_executor::block_on(initialize_read_write(&canonical))?;
+                let slot = Arc::new(Mutex::new(Some((connection, writer_guard))));
+                let handover = answer.handover(Arc::clone(&slot));
+                if !(handover.queued() && handover.wait()) {
+                    let unpicked = slot
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .take();
+                    if let Some((candidate, guard)) = unpicked {
+                        let _ = futures_executor::block_on(candidate.close());
+                        drop(guard);
+                    }
+                }
+                drop(open_lock);
+                Ok(())
+            },
+            worker_failure,
+        )
+        .await?;
+        let (slot, ack) = served.into_parts();
+        let promoted = slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some((new_connection, Some(writer_guard))) = promoted {
+            let old_connection = lease.promote_in_place(new_connection, writer_guard);
+            ack.acknowledge();
+            let _ = old_connection.close().await;
+            return Ok(AccessMode::ReadWrite);
+        }
+        ack.acknowledge();
+        Err(worker_failure())
     }
 
     /// Compose the host's execution seams for every handle this store opens.
