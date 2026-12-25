@@ -604,7 +604,9 @@ test('the nshm lane runs check and test as isolated cached legs', () => {
   // The required check keeps its name and depends on the matrix, so either
   // failed leg turns it red.
   const rust = workflow.slice(end, workflow.indexOf('\n  corpus:'));
-  assert.match(rust, /^ {4}needs: \[docs-only, lint, tooling, tests, nshm\]$/m);
+  assert.match(rust, /^ {4}needs: \[docs-only, lint, tooling, tests, nshm, windows\]$/m);
   assert.ok(rust.includes('NSHM_RESULT: ${{ needs.nshm.result }}'));
   assert.ok(rust.includes('require_lane nshm "$NSHM_RESULT"'));
+  assert.ok(rust.includes('WINDOWS_RESULT: ${{ needs.windows.result }}'));
+  assert.ok(rust.includes('require_lane windows "$WINDOWS_RESULT"'));
 });

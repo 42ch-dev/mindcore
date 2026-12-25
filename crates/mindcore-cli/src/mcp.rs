@@ -1,0 +1,776 @@
+use std::io::{BufRead, Read, Write};
+use std::num::NonZeroUsize;
+
+use mindcore_runtime::{KnowledgeAdoptRequest, KnowledgeEntry, MemoryCandidatesReviewDecision};
+use serde_json::{json, Value};
+
+use crate::cli::{ConnectionArgs, ReceiptKind};
+use crate::context::{block_on, open_mind, MindConfig};
+use crate::error::CliError;
+use crate::meta::{
+    TOOL_ADOPT, TOOL_CAPTURE, TOOL_COGNITION_READ, TOOL_KNOWLEDGE_GET, TOOL_KNOWLEDGE_LIST,
+    TOOL_KNOWLEDGE_PUT, TOOL_READ_SOURCE, TOOL_RECALL, TOOL_RECALL_CONTEXT, TOOL_REVIEW,
+    TOOL_SEARCH, TOOL_SOURCE_PASSAGE, TOOL_STATUS, TOOL_WRITE_RECEIPT,
+};
+use crate::ops::{self, CaptureParams, RecallContextParams, RecallParams, WriteReceiptParams};
+
+const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
+const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
+const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Clone, Debug)]
+pub struct ToolSpec {
+    pub name: &'static str,
+    pub description: &'static str,
+    pub admin_only: bool,
+    pub input_schema: Value,
+}
+
+/// Complete MCP tool registry (single source of truth for `tools/list`, dispatch, and drift tests).
+pub fn tool_registry() -> Vec<ToolSpec> {
+    vec![
+        ToolSpec {
+            name: TOOL_STATUS,
+            description: "Check authority connectivity, effective access mode, Mind status, and carrier entry id.",
+            admin_only: false,
+            input_schema: json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }),
+        },
+        ToolSpec {
+            name: TOOL_RECALL_CONTEXT,
+            description: "Pack a budgeted context pack of memory records and knowledge entries for a subject.",
+            admin_only: false,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "subject": { "type": "string" },
+                    "selection": { "type": "object", "default": { "mode": "subject_all" } },
+                    "max_items": { "type": "integer", "minimum": 1, "default": 20 },
+                    "max_bytes": { "type": "integer", "minimum": 1 },
+                    "query": { "type": "string" },
+                    "cursor": { "type": "string" },
+                    "max_tokens": { "type": "integer", "minimum": 1, "default": 2048 },
+                    "knowledge_reserve": { "type": "integer", "minimum": 0 }
+                },
+                "required": ["subject"]
+            }),
+        },
+        ToolSpec {
+            name: TOOL_RECALL,
+            description: "Recall live memory records for a subject.",
+            admin_only: false,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "subject": { "type": "string" },
+                    "selection": { "type": "object", "default": { "mode": "subject_all" } },
+                    "max_items": { "type": "integer", "minimum": 1, "default": 20 },
+                    "max_bytes": { "type": "integer", "minimum": 1 },
+                    "query": { "type": "string" },
+                    "cursor": { "type": "string" }
+                },
+                "required": ["subject"]
+            }),
+        },
+        ToolSpec {
+            name: TOOL_SEARCH,
+            description: "Rank admitted document sections matching a query.",
+            admin_only: false,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string" },
+                    "limit": { "type": "integer", "minimum": 1, "default": 10 }
+                },
+                "required": ["query"]
+            }),
+        },
+        ToolSpec {
+            name: TOOL_KNOWLEDGE_LIST,
+            description: "List admitted knowledge entries (keyset-paginated when limit or cursor is provided).",
+            admin_only: false,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "limit": { "type": "integer", "minimum": 1 },
+                    "cursor": { "type": "string" }
+                }
+            }),
+        },
+        ToolSpec {
+            name: TOOL_KNOWLEDGE_GET,
+            description: "Read a single knowledge entry by id (optionally at a pinned revision).",
+            admin_only: false,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "entry_id": { "type": "string" },
+                    "revision": { "type": "integer", "minimum": 1 }
+                },
+                "required": ["entry_id"]
+            }),
+        },
+        ToolSpec {
+            name: TOOL_COGNITION_READ,
+            description: "Read the Mind's derived cognition records and MindState.",
+            admin_only: false,
+            input_schema: json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }),
+        },
+        ToolSpec {
+            name: TOOL_READ_SOURCE,
+            description: "Read a source document (current authorized head or pinned version).",
+            admin_only: false,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "entry_id": { "type": "string" },
+                    "version": { "type": "integer", "minimum": 1 }
+                },
+                "required": ["entry_id"]
+            }),
+        },
+        ToolSpec {
+            name: TOOL_SOURCE_PASSAGE,
+            description: "Cut a UTF-8 byte-range passage from a pinned source document version.",
+            admin_only: false,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "entry_id": { "type": "string" },
+                    "version": { "type": "integer", "minimum": 1 },
+                    "byte_start": { "type": "integer", "minimum": 0 },
+                    "byte_end": { "type": "integer", "minimum": 1 }
+                },
+                "required": ["entry_id", "version", "byte_start", "byte_end"]
+            }),
+        },
+        ToolSpec {
+            name: TOOL_CAPTURE,
+            description: "Capture one memory with mandatory idempotency_key and extensions.mindcore.{source_id, quote_span}.",
+            admin_only: false,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "subject": { "type": "string" },
+                    "content": { "description": "JSON object (e.g. {\"text\":\"...\"}) or plain string." },
+                    "context": { "type": "string" },
+                    "kind_hint": { "type": "string" },
+                    "occurred_at": { "type": "string" },
+                    "idempotency_key": { "type": "string" },
+                    "extensions": {
+                        "type": "object",
+                        "properties": {
+                            "mindcore": {
+                                "type": "object",
+                                "properties": {
+                                    "source_id": { "type": "string" },
+                                    "quote_span": { "type": "object" }
+                                },
+                                "required": ["source_id", "quote_span"]
+                            }
+                        },
+                        "required": ["mindcore"]
+                    }
+                },
+                "required": ["subject", "content", "idempotency_key", "extensions"]
+            }),
+        },
+        ToolSpec {
+            name: TOOL_REVIEW,
+            description: "Admin write: settle a pending memory candidate (requires --allow-admin-writes).",
+            admin_only: true,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "candidate_id": { "type": "string" },
+                    "decision": { "type": "object" },
+                    "idempotency_key": { "type": "string" }
+                },
+                "required": ["candidate_id", "decision", "idempotency_key"]
+            }),
+        },
+        ToolSpec {
+            name: TOOL_KNOWLEDGE_PUT,
+            description: "Admin write: write a knowledge entry (requires --allow-admin-writes).",
+            admin_only: true,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "entry": { "type": "object" },
+                    "expected_base_revision": { "type": "integer", "minimum": 1 },
+                    "idempotency_key": { "type": "string" }
+                },
+                "required": ["entry", "idempotency_key"]
+            }),
+        },
+        ToolSpec {
+            name: TOOL_ADOPT,
+            description: "Admin write: adopt a shared knowledge entry (requires --allow-admin-writes).",
+            admin_only: true,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "request": { "type": "object" }
+                },
+                "required": ["request"]
+            }),
+        },
+        ToolSpec {
+            name: TOOL_WRITE_RECEIPT,
+            description: "Admin write / receipt resolution: inspect a write receipt (requires --allow-admin-writes).",
+            admin_only: true,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "kind": { "type": "string", "enum": ["memory", "document", "knowledge"] },
+                    "operation": { "type": "string" },
+                    "idempotency_key": { "type": "string" },
+                    "request_id": { "type": "string" },
+                    "digest": { "type": "string" }
+                },
+                "required": ["kind"]
+            }),
+        },
+    ]
+}
+
+/// Run the stdio JSON-RPC 2.0 MCP server until `reader` reaches EOF.
+///
+/// Framing is strictly line-delimited JSON with trailing `\r\n` / `\n` stripped (Windows CRLF safe).
+/// Only JSON-RPC responses are written to `writer`; never emit logs there.
+pub fn serve_stdio<R: BufRead, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    conn: &ConnectionArgs,
+) -> std::io::Result<()> {
+    serve_stdio_with_limit(reader, writer, conn, MAX_LINE_BYTES)
+}
+
+/// Run the stdio JSON-RPC 2.0 MCP server with an explicit maximum byte length per line.
+pub fn serve_stdio_with_limit<R: BufRead, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    conn: &ConnectionArgs,
+    max_line_bytes: usize,
+) -> std::io::Result<()> {
+    let mut buf = Vec::new();
+    let mut drain = Vec::new();
+    // Allow up to two trailing terminator bytes (`\r\n`) beyond `max_line_bytes` so the limit
+    // measures payload bytes independently of LF, CRLF, or EOF framing.
+    let limit = max_line_bytes.saturating_add(2) as u64;
+    let drain_chunk = max_line_bytes.max(1) as u64;
+    loop {
+        buf.clear();
+        let read = reader.by_ref().take(limit).read_until(b'\n', &mut buf)?;
+        if read == 0 {
+            break;
+        }
+        let saw_newline = buf.last() == Some(&b'\n');
+        let payload = buf
+            .strip_suffix(b"\r\n")
+            .or_else(|| buf.strip_suffix(b"\n"))
+            .unwrap_or(&buf);
+        if payload.len() > max_line_bytes {
+            // Drain the remainder of the oversized line in bounded chunks before continuing.
+            let mut finished = saw_newline;
+            while !finished {
+                drain.clear();
+                let drained = reader
+                    .by_ref()
+                    .take(drain_chunk)
+                    .read_until(b'\n', &mut drain)?;
+                if drained == 0 {
+                    break;
+                }
+                finished = drain.last() == Some(&b'\n');
+            }
+            let response = json_rpc_error(
+                Value::Null,
+                -32600,
+                "Invalid Request: frame exceeds maximum line size",
+            );
+            write_response(writer, &response)?;
+            continue;
+        }
+        let line = match std::str::from_utf8(payload) {
+            Ok(s) => s,
+            Err(err) => {
+                let response = json_rpc_error(
+                    Value::Null,
+                    -32700,
+                    format!("Parse error: invalid UTF-8: {err}"),
+                );
+                write_response(writer, &response)?;
+                continue;
+            }
+        };
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.trim().is_empty() {
+            continue;
+        }
+        if let Some(response) = handle_line(trimmed, conn) {
+            write_response(writer, &response)?;
+        }
+    }
+    Ok(())
+}
+
+fn write_response<W: Write>(writer: &mut W, response: &Value) -> std::io::Result<()> {
+    let encoded = serde_json::to_string(response).unwrap_or_else(|_| {
+        r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32603,"message":"Internal serialization error"}}"#
+            .to_owned()
+    });
+    writer.write_all(encoded.as_bytes())?;
+    writer.write_all(b"\n")?;
+    writer.flush()
+}
+
+fn handle_line(raw: &str, conn: &ConnectionArgs) -> Option<Value> {
+    let parsed: Value = match serde_json::from_str(raw) {
+        Ok(value) => value,
+        Err(err) => {
+            return Some(json_rpc_error(
+                Value::Null,
+                -32700,
+                format!("Parse error: {err}"),
+            ));
+        }
+    };
+
+    let Some(obj) = parsed.as_object() else {
+        return Some(json_rpc_error(
+            Value::Null,
+            -32600,
+            "Invalid Request: expected JSON object",
+        ));
+    };
+
+    let id = obj.get("id").cloned();
+    let is_notification = id.is_none();
+
+    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        if is_notification {
+            return None;
+        }
+        return Some(json_rpc_error(
+            id.unwrap_or(Value::Null),
+            -32600,
+            "Invalid Request: jsonrpc must be \"2.0\"",
+        ));
+    }
+
+    let Some(method) = obj.get("method").and_then(Value::as_str) else {
+        if is_notification {
+            return None;
+        }
+        return Some(json_rpc_error(
+            id.unwrap_or(Value::Null),
+            -32600,
+            "Invalid Request: missing string method",
+        ));
+    };
+
+    if is_notification {
+        // Notifications (including `notifications/initialized`) receive no response.
+        return None;
+    }
+
+    let req_id = id.expect("checked Some");
+    let params = obj.get("params").cloned().unwrap_or_else(|| json!({}));
+
+    let response = match method {
+        "initialize" => {
+            let requested = params
+                .get("protocolVersion")
+                .and_then(Value::as_str)
+                .unwrap_or(DEFAULT_PROTOCOL_VERSION);
+            let negotiated = if SUPPORTED_PROTOCOL_VERSIONS.contains(&requested) {
+                requested
+            } else {
+                DEFAULT_PROTOCOL_VERSION
+            };
+            json_rpc_ok(
+                req_id,
+                json!({
+                    "protocolVersion": negotiated,
+                    "capabilities": {
+                        "tools": {}
+                    },
+                    "serverInfo": {
+                        "name": "mindcore",
+                        "version": env!("CARGO_PKG_VERSION")
+                    }
+                }),
+            )
+        }
+        "ping" => json_rpc_ok(req_id, json!({})),
+        "tools/list" => {
+            let tools: Vec<Value> = tool_registry()
+                .into_iter()
+                .filter(|spec| !spec.admin_only || conn.allow_admin_writes)
+                .map(|spec| {
+                    json!({
+                        "name": spec.name,
+                        "description": spec.description,
+                        "inputSchema": spec.input_schema,
+                    })
+                })
+                .collect();
+            json_rpc_ok(req_id, json!({ "tools": tools }))
+        }
+        "tools/call" => handle_tool_call(req_id, &params, conn),
+        _ => json_rpc_error(req_id, -32601, format!("Method not found: {method}")),
+    };
+
+    Some(response)
+}
+
+fn handle_tool_call(req_id: Value, params: &Value, conn: &ConnectionArgs) -> Value {
+    let Some(name) = params.get("name").and_then(Value::as_str) else {
+        return json_rpc_error(req_id, -32602, "Invalid params: missing tool name");
+    };
+    let args = match params.get("arguments") {
+        None | Some(Value::Null) => json!({}),
+        Some(val) if val.is_object() => val.clone(),
+        Some(_) => {
+            return json_rpc_error(
+                req_id,
+                -32602,
+                "Invalid params: arguments must be a JSON object",
+            );
+        }
+    };
+
+    let Some(spec) = tool_registry().into_iter().find(|t| t.name == name) else {
+        return json_rpc_error(req_id, -32602, format!("Unknown tool: {name}"));
+    };
+
+    if spec.admin_only && !conn.allow_admin_writes {
+        return tool_error(req_id, &CliError::admin_writes_disabled(name));
+    }
+
+    match dispatch_tool(name, &args, conn) {
+        Ok(value) => tool_ok(req_id, &value),
+        Err(err) => tool_error(req_id, &err),
+    }
+}
+
+fn dispatch_tool(name: &str, args: &Value, conn: &ConnectionArgs) -> Result<Value, CliError> {
+    let config = MindConfig::from_args(conn)?;
+    block_on(async {
+        let mind = open_mind(&config).await?;
+        match name {
+            TOOL_STATUS => Ok(ops::status(&mind, &config)),
+            TOOL_RECALL_CONTEXT => {
+                let subject = req_str(args, "subject")?;
+                let selection = args
+                    .get("selection")
+                    .cloned()
+                    .unwrap_or_else(|| json!({ "mode": "subject_all" }));
+                if !selection.is_object() {
+                    return Err(CliError::invalid_input("selection must be a JSON object"));
+                }
+                let max_items = opt_u64(args, "max_items")?.unwrap_or(20);
+                let max_bytes = opt_u64(args, "max_bytes")?;
+                let query = opt_str(args, "query")?;
+                let cursor = opt_str(args, "cursor")?;
+                let max_tokens_raw = opt_u64(args, "max_tokens")?.unwrap_or(2048);
+                let max_tokens_usize = usize::try_from(max_tokens_raw)
+                    .map_err(|_| CliError::invalid_input("max_tokens out of range"))?;
+                let max_tokens = NonZeroUsize::new(max_tokens_usize)
+                    .ok_or_else(|| CliError::invalid_input("max_tokens must be greater than 0"))?;
+                let knowledge_reserve =
+                    match opt_u64(args, "knowledge_reserve")? {
+                        Some(v) => Some(usize::try_from(v).map_err(|_| {
+                            CliError::invalid_input("knowledge_reserve out of range")
+                        })?),
+                        None => None,
+                    };
+                ops::recall_context(
+                    &mind,
+                    RecallContextParams {
+                        recall: RecallParams {
+                            subject,
+                            selection,
+                            max_items,
+                            max_bytes,
+                            query,
+                            cursor,
+                        },
+                        max_tokens,
+                        knowledge_reserve,
+                    },
+                )
+                .await
+            }
+            TOOL_RECALL => {
+                let subject = req_str(args, "subject")?;
+                let selection = args
+                    .get("selection")
+                    .cloned()
+                    .unwrap_or_else(|| json!({ "mode": "subject_all" }));
+                if !selection.is_object() {
+                    return Err(CliError::invalid_input("selection must be a JSON object"));
+                }
+                let max_items = opt_u64(args, "max_items")?.unwrap_or(20);
+                let max_bytes = opt_u64(args, "max_bytes")?;
+                let query = opt_str(args, "query")?;
+                let cursor = opt_str(args, "cursor")?;
+                ops::recall(
+                    &mind,
+                    RecallParams {
+                        subject,
+                        selection,
+                        max_items,
+                        max_bytes,
+                        query,
+                        cursor,
+                    },
+                )
+                .await
+            }
+            TOOL_SEARCH => {
+                let query = req_str(args, "query")?;
+                let limit_raw = opt_u64(args, "limit")?.unwrap_or(10);
+                let limit = usize::try_from(limit_raw)
+                    .map_err(|_| CliError::invalid_input("limit out of range"))?;
+                ops::search(&mind, query, limit).await
+            }
+            TOOL_KNOWLEDGE_LIST => {
+                let limit = match opt_u64(args, "limit")? {
+                    Some(v) => Some(
+                        u32::try_from(v)
+                            .map_err(|_| CliError::invalid_input("limit out of range"))?,
+                    ),
+                    None => None,
+                };
+                let cursor = opt_str(args, "cursor")?;
+                ops::knowledge_list(&mind, limit, cursor).await
+            }
+            TOOL_KNOWLEDGE_GET => {
+                let entry_id = req_str(args, "entry_id")?;
+                let revision = opt_u64(args, "revision")?;
+                ops::knowledge_get(&mind, entry_id, revision).await
+            }
+            TOOL_COGNITION_READ => ops::cognition_read(&mind).await,
+            TOOL_READ_SOURCE => {
+                let entry_id = req_str(args, "entry_id")?;
+                let version = opt_u64(args, "version")?;
+                ops::read_source(&mind, entry_id, version).await
+            }
+            TOOL_SOURCE_PASSAGE => {
+                let entry_id = req_str(args, "entry_id")?;
+                let version = req_u64(args, "version")?;
+                let byte_start = req_u64(args, "byte_start")?;
+                let byte_end = req_u64(args, "byte_end")?;
+                ops::source_passage(&mind, entry_id, version, byte_start, byte_end).await
+            }
+            TOOL_CAPTURE => {
+                let subject = req_str(args, "subject")?;
+                let idempotency_key = req_str(args, "idempotency_key")?;
+                let content = match args.get("content") {
+                    Some(Value::String(s)) => json!({ "text": s }),
+                    Some(obj) if obj.is_object() => obj.clone(),
+                    _ => {
+                        return Err(CliError::invalid_input(
+                            "content must be a string or JSON object",
+                        ));
+                    }
+                };
+                let extensions = args
+                    .get("extensions")
+                    .cloned()
+                    .ok_or_else(|| {
+                        CliError::invalid_input(
+                            "capture requires extensions.mindcore.source_id and extensions.mindcore.quote_span",
+                        )
+                    })?;
+                let context = opt_str(args, "context")?;
+                let kind_hint = opt_str(args, "kind_hint")?;
+                let occurred_at = match opt_str(args, "occurred_at")? {
+                    Some(s) => Some(ops::parse_rfc3339(s)?),
+                    None => None,
+                };
+                ops::capture(
+                    &mind,
+                    CaptureParams {
+                        subject,
+                        content,
+                        context,
+                        kind_hint,
+                        occurred_at,
+                        idempotency_key,
+                        extensions,
+                    },
+                )
+                .await
+            }
+            TOOL_REVIEW => {
+                let candidate_id = req_str(args, "candidate_id")?;
+                let idempotency_key = req_str(args, "idempotency_key")?;
+                let decision_val = args
+                    .get("decision")
+                    .cloned()
+                    .ok_or_else(|| CliError::invalid_input("missing required field 'decision'"))?;
+                let decision: MemoryCandidatesReviewDecision = serde_json::from_value(decision_val)
+                    .map_err(|err| {
+                        CliError::invalid_input(format!("invalid review decision: {err}"))
+                    })?;
+                ops::review(
+                    &mind,
+                    config.allow_admin_writes,
+                    candidate_id,
+                    &decision,
+                    idempotency_key,
+                )
+                .await
+            }
+            TOOL_KNOWLEDGE_PUT => {
+                let idempotency_key = req_str(args, "idempotency_key")?;
+                let expected_base_revision = opt_u64(args, "expected_base_revision")?;
+                let entry_val = args
+                    .get("entry")
+                    .cloned()
+                    .ok_or_else(|| CliError::invalid_input("missing required field 'entry'"))?;
+                let entry: KnowledgeEntry = serde_json::from_value(entry_val).map_err(|err| {
+                    CliError::invalid_input(format!("invalid KnowledgeEntry: {err}"))
+                })?;
+                ops::knowledge_put(
+                    &mind,
+                    config.allow_admin_writes,
+                    entry,
+                    expected_base_revision,
+                    idempotency_key,
+                )
+                .await
+            }
+            TOOL_ADOPT => {
+                let req_val = args
+                    .get("request")
+                    .cloned()
+                    .ok_or_else(|| CliError::invalid_input("missing required field 'request'"))?;
+                let request: KnowledgeAdoptRequest =
+                    serde_json::from_value(req_val).map_err(|err| {
+                        CliError::invalid_input(format!("invalid KnowledgeAdoptRequest: {err}"))
+                    })?;
+                ops::adopt(&mind, config.allow_admin_writes, &request).await
+            }
+            TOOL_WRITE_RECEIPT => {
+                let kind = match req_str(args, "kind")? {
+                    "memory" => ReceiptKind::Memory,
+                    "document" => ReceiptKind::Document,
+                    "knowledge" => ReceiptKind::Knowledge,
+                    other => {
+                        return Err(CliError::invalid_input(format!(
+                            "invalid receipt kind '{other}': expected memory, document, or knowledge"
+                        )));
+                    }
+                };
+                let operation = opt_str(args, "operation")?;
+                let idempotency_key = opt_str(args, "idempotency_key")?;
+                let request_id = opt_str(args, "request_id")?;
+                let digest = opt_str(args, "digest")?;
+                ops::write_receipt(
+                    &mind,
+                    config.allow_admin_writes,
+                    WriteReceiptParams {
+                        kind,
+                        operation,
+                        idempotency_key,
+                        request_id,
+                        digest,
+                    },
+                )
+                .await
+            }
+            other => Err(CliError::invalid_input(format!("unknown tool: {other}"))),
+        }
+    })
+}
+
+fn req_str<'a>(args: &'a Value, field: &str) -> Result<&'a str, CliError> {
+    args.get(field)
+        .and_then(Value::as_str)
+        .ok_or_else(|| CliError::invalid_input(format!("missing required string field '{field}'")))
+}
+
+fn opt_str<'a>(args: &'a Value, field: &str) -> Result<Option<&'a str>, CliError> {
+    match args.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.as_str())),
+        Some(_) => Err(CliError::invalid_input(format!(
+            "field '{field}' must be a string"
+        ))),
+    }
+}
+
+fn req_u64(args: &Value, field: &str) -> Result<u64, CliError> {
+    args.get(field)
+        .and_then(Value::as_u64)
+        .ok_or_else(|| CliError::invalid_input(format!("missing required integer field '{field}'")))
+}
+
+fn opt_u64(args: &Value, field: &str) -> Result<Option<u64>, CliError> {
+    match args.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => n.as_u64().map(Some).ok_or_else(|| {
+            CliError::invalid_input(format!("field '{field}' must be an unsigned integer"))
+        }),
+        Some(_) => Err(CliError::invalid_input(format!(
+            "field '{field}' must be an unsigned integer"
+        ))),
+    }
+}
+
+fn json_rpc_ok(id: Value, result: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": result,
+    })
+}
+
+fn json_rpc_error(id: Value, code: i32, message: impl Into<String>) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": code,
+            "message": message.into(),
+        }
+    })
+}
+
+fn tool_ok(id: Value, payload: &Value) -> Value {
+    let text = serde_json::to_string(payload).unwrap_or_else(|_| "{}".to_owned());
+    json_rpc_ok(
+        id,
+        json!({
+            "content": [{
+                "type": "text",
+                "text": text
+            }],
+            "isError": false
+        }),
+    )
+}
+
+fn tool_error(id: Value, error: &CliError) -> Value {
+    json_rpc_ok(
+        id,
+        json!({
+            "content": [{
+                "type": "text",
+                "text": error.render_json()
+            }],
+            "isError": true
+        }),
+    )
+}

@@ -39,9 +39,9 @@ registry 行与 owner 的默认授权行，被拒绝时不留下任何行；`lis
 `cognition_read` 与 `deliberate` 抵达当前判断及其背后的 workflows。记录模型见
 [docs/concepts.md](docs/concepts.md)，具体调用路径见 [docs/quickstart.md](docs/quickstart.md)。
 
-## 三种接入方式
+## 四种接入方式
 
-三种形态通向同一个内核，因此每一个都遵守同一条授权规则：读取任何目标之前，先对 (principal, Mind)
+四种形态通向同一个内核，因此每一个都遵守同一条授权规则：读取任何目标之前，先对 (principal, Mind)
 这一对做实时准入。跨进程的契约是 SPOKE Connect，HTTP API 不属于其中任何一种形态。
 
 | 形态 | 适合谁 | 由谁承载 | 当前状态 |
@@ -49,9 +49,10 @@ registry 行与 owner 的默认授权行，被拒绝时不留下任何行；`lis
 | 进程内 Rust | 把库链接进自己进程的 Rust 宿主 | `mindcore-runtime`：`minds::{create, list, get}` 与 `Mind` 句柄 | 公开 crate；尚无受支持的 registry 发布，已在本仓库构建（[`Cargo.toml`](Cargo.toml)、[`Cargo.lock`](Cargo.lock)） |
 | SPOKE 对端 | 任何 SPOKE Connect peer | `mindcore-daemon` 通过 Unix socket 提供一个；自行组装 `MindcoreServe` 的宿主无需 daemon 也能服务对端 | 已在本仓库构建，`publish = false` |
 | 进程内 TSX | 引擎链接 nshm 的 Native Shell 或 TypeScript 宿主——唯一的进程内 TypeScript 宿主形态 | `crates/mindcore-nshm`，唯一的带类型 `"mindcore"` 模块（`MindcoreClient`、`MindHandle`、`MindcoreRefusal`） | 公开 crate（[SemVer 策略](docs/semver.md)）；带类型的生命周期（创建、列出、读取、打开，以及 cell principal 的 `openMindAs`）、带类型的读取（单条与分页 Knowledge、cognition、Memory recall 与 record，以及 context pack）、必须携带 `idempotencyKey` 并回答一份带 provenance 的 receipt 的写入与结构化拒绝，另有 opt-in `deliberation` feature 下的 `deliberate` |
+| CLI / stdio MCP | macOS、Linux、Windows 上的编码 agent、shell 与 MCP 客户端 | `crates/mindcore-cli`（产出 `mindcore` 可执行文件）：零 daemon、零 Unix socket、零 TCP 端口、零 Node 运行时 | 公开 crate（[SemVer 策略](docs/semver.md)）；CLI 子命令、`mindcore mcp` stdio JSON-RPC 2.0 服务与内嵌 `mindcore --skill`（[docs/cli-mcp.md](docs/cli-mcp.md)） |
 
 Native Shell nshm 在自己的进程内调用 facade，而不是去连另一个进程：TSX 只导入 `"mindcore"`。
-一个连接 daemon 的 TypeScript 宿主用的是 SPOKE 对端形态，不是 Native Shell 形态。三种形态都通过
+一个连接 daemon 的 TypeScript 宿主用的是 SPOKE 对端形态，不是 Native Shell 形态。四种形态都通过
 `mindcore-sqlite` 读写同一个 SQLite 存储。
 
 ## crate 一览
@@ -75,6 +76,7 @@ checkout 构建——它们是本仓库的交付表面与自用测试 crate，�
 | `mindcore-sqlite` | 公开 | [SemVer 策略](docs/semver.md)；已发布的 migration 集合不可变 | 由 [`Cargo.toml`](Cargo.toml) 声明，由 [`Cargo.lock`](Cargo.lock) 解析 |
 | `mindcore-runtime` | 公开 | [SemVer 策略](docs/semver.md) | 由 [`Cargo.toml`](Cargo.toml) 声明，由 [`Cargo.lock`](Cargo.lock) 解析 |
 | `mindcore-nshm` | 公开 | [SemVer 策略](docs/semver.md) | 由 [`Cargo.toml`](Cargo.toml) 声明，由 [`Cargo.lock`](Cargo.lock) 解析 |
+| `mindcore-cli` | 公开 | [SemVer 策略](docs/semver.md) | 由 [`Cargo.toml`](Cargo.toml) 声明，由 [`Cargo.lock`](Cargo.lock) 解析；产出 `mindcore` 可执行文件 |
 | `mindcore-daemon` | 私有 | 本 workspace 之外无承诺 | git，`publish = false`；产出 `mindcore-daemon` 可执行文件 |
 | `mindcore-reference` | 私有 | 本 workspace 之外无承诺 | git，`publish = false`；可选的宿主侧渲染与 probe |
 | `mindcore-consumer-tests` | 私有 | 本 workspace 之外无承诺 | git，`publish = false`；面向 `mindcore-runtime` 的外部消费者旅程 |
@@ -184,6 +186,24 @@ face、宿主的 memory service 以及可选的 history 与 adoption face 组装
 宿主会组装同样的表面，无需 daemon。
 
 宿主承担的义务、`ServeFaces` 的字段与实际提供的操作清单见 [docs/serving.md](docs/serving.md)。
+
+## CLI、stdio MCP 与 agent skill
+
+`mindcore-cli` 为 macOS、Linux 与 Windows 构建独立的 `mindcore` 可执行文件——无常驻 daemon、无
+Unix socket、无 TCP 端口、无 Node 运行时。连接参数通过 flags 或 `MINDCORE_*` 环境变量传入且不含
+任何凭据；`mindcore mcp` 默认只暴露最小权限工具与要求来源证明的 `mind_capture`（管理员写操作须显式
+传入 `--allow-admin-writes` 并受实时 SQLite 授权校验）；`mindcore --skill` 原样打印内嵌规范。
+
+```sh
+cargo build --locked --release -p mindcore-cli
+mindcore --skill
+mindcore status --json
+mindcore mcp
+```
+
+完整 flags、退出码、子命令与 MCP 配置见 [docs/cli-mcp.md](docs/cli-mcp.md)，内嵌源文件见
+[`crates/mindcore-cli/SKILL.md`](crates/mindcore-cli/SKILL.md)，薄仓库 skill 入口见
+[`.agents/skills/mindcore/SKILL.md`](.agents/skills/mindcore/SKILL.md)。
 
 ## 存储与保证
 

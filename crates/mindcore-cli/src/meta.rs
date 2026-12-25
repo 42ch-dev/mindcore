@@ -1,0 +1,60 @@
+/// Embedded self-description returned verbatim by `mindcore --skill`.
+pub const SKILL_MD: &str = include_str!("../SKILL.md");
+
+/// Environment variable names supported by the CLI and MCP server.
+pub const ENV_AUTHORITY_ROOT: &str = "MINDCORE_AUTHORITY_ROOT";
+pub const ENV_JOURNAL_DIR: &str = "MINDCORE_JOURNAL_DIR";
+pub const ENV_TENANT: &str = "MINDCORE_TENANT";
+pub const ENV_MIND_ID: &str = "MINDCORE_MIND_ID";
+pub const ENV_PRINCIPAL_ID: &str = "MINDCORE_PRINCIPAL_ID";
+pub const ENV_MODE: &str = "MINDCORE_MODE";
+
+/// All `MINDCORE_*` environment variables declared by the CLI (zero credentials).
+pub const ALL_ENV_VARS: &[&str] = &[
+    ENV_AUTHORITY_ROOT,
+    ENV_JOURNAL_DIR,
+    ENV_TENANT,
+    ENV_MIND_ID,
+    ENV_PRINCIPAL_ID,
+    ENV_MODE,
+];
+
+/// Default least-privilege MCP tool names (always exposed by `mindcore mcp`).
+pub const TOOL_STATUS: &str = "mind_status";
+pub const TOOL_RECALL_CONTEXT: &str = "mind_recall_context";
+pub const TOOL_RECALL: &str = "mind_recall";
+pub const TOOL_SEARCH: &str = "mind_search";
+pub const TOOL_KNOWLEDGE_LIST: &str = "mind_knowledge_list";
+pub const TOOL_KNOWLEDGE_GET: &str = "mind_knowledge_get";
+pub const TOOL_COGNITION_READ: &str = "mind_cognition_read";
+pub const TOOL_READ_SOURCE: &str = "mind_read_source";
+pub const TOOL_SOURCE_PASSAGE: &str = "mind_source_passage";
+pub const TOOL_CAPTURE: &str = "mind_capture";
+
+/// Admin write MCP tool names (hidden and refused unless `--allow-admin-writes` is passed).
+pub const TOOL_REVIEW: &str = "mind_review";
+pub const TOOL_KNOWLEDGE_PUT: &str = "mind_knowledge_put";
+pub const TOOL_ADOPT: &str = "mind_adopt";
+pub const TOOL_WRITE_RECEIPT: &str = "mind_write_receipt";
+
+/// All default least-privilege MCP tools.
+pub const DEFAULT_MCP_TOOLS: &[&str] = &[
+    TOOL_STATUS,
+    TOOL_RECALL_CONTEXT,
+    TOOL_RECALL,
+    TOOL_SEARCH,
+    TOOL_KNOWLEDGE_LIST,
+    TOOL_KNOWLEDGE_GET,
+    TOOL_COGNITION_READ,
+    TOOL_READ_SOURCE,
+    TOOL_SOURCE_PASSAGE,
+    TOOL_CAPTURE,
+];
+
+/// All admin MCP tools gated behind `--allow-admin-writes`.
+pub const ADMIN_MCP_TOOLS: &[&str] = &[
+    TOOL_REVIEW,
+    TOOL_KNOWLEDGE_PUT,
+    TOOL_ADOPT,
+    TOOL_WRITE_RECEIPT,
+];
