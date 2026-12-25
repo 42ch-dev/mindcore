@@ -182,6 +182,13 @@ pub(crate) fn placement_wire(scope: &Scope) -> Value {
     project::placement_body(&scope.ir())
 }
 
+fn extensions_wire(object: &Map<String, Value>) -> Value {
+    match object.get("extensions") {
+        Some(Value::Object(map)) => Value::Object(map.clone()),
+        _ => Value::Object(Map::new()),
+    }
+}
+
 fn record_from_wire(wire_value: Value) -> AResult<MemoryRecordIr> {
     let (_, record) = memory_record_from_wire(wire_value)?;
     Ok(record)
@@ -398,7 +405,7 @@ impl MemoryAdapter {
                 "proposed": { "kind": kind, "content": content },
                 "created_at": policy::timestamp(op.now),
                 "revision": 1,
-                "extensions": {},
+                "extensions": extensions_wire(object),
             });
             if let Some(occurred_at) = object.get("occurred_at").and_then(Value::as_str) {
                 candidate_wire
@@ -756,7 +763,7 @@ impl MemoryAdapter {
             "created_at": policy::timestamp(op.now),
             "updated_at": policy::timestamp(op.now),
             "revision": 1,
-            "extensions": {},
+            "extensions": extensions_wire(object),
         });
         if let Some(occurred_at) = object.get("occurred_at").and_then(Value::as_str) {
             record_wire
@@ -1977,7 +1984,7 @@ impl MemoryAdapter {
                 "created_at": policy::timestamp(op.now),
                 "updated_at": policy::timestamp(op.now),
                 "revision": 1,
-                "extensions": {},
+                "extensions": candidate.extensions,
             });
             if let Some(occurred_at) = &candidate.occurred_at {
                 record_wire

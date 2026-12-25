@@ -1109,3 +1109,109 @@ async fn a_failing_appended_migration_leaves_no_half_upgraded_store() {
     );
     store.close().await;
 }
+
+/// Rows written before `0027` keep their exact columns and gain `extensions_json = '{}'`, while
+/// the appended `CHECK` constraint rejects malformed JSON and non-object JSON values on both
+/// `memory_candidates` and `memory_records`.
+#[tokio::test]
+async fn a_database_before_memory_extensions_defaults_and_enforces_object_check() {
+    let temp = tempfile::tempdir().expect("private temporary root");
+    let path = temp.path().join("mindcore.db");
+
+    let embedded = sqlx::migrate!("./migrations");
+    assert_published_bytes(&embedded);
+    let expected = embedded_versions(&embedded);
+    let previous = sqlx::migrate::Migrator {
+        migrations: std::borrow::Cow::Owned(
+            embedded
+                .migrations
+                .iter()
+                .filter(|migration| migration.version <= 26)
+                .cloned()
+                .collect(),
+        ),
+        ignore_missing: true,
+        ..embedded
+    };
+    let mut connection = raw_connection(&path).await;
+    previous
+        .run(&mut connection)
+        .await
+        .expect("write a 0026 database");
+
+    sqlx::query(
+        "INSERT INTO memory_candidates \
+         (candidate_id, space_id, subject_id, capture_visibility, capture_context_id, kind, \
+          content_json, provenance_json, classification_json, status, consumed_by_json, \
+          content_digest, occurred_at, expires_at, revision, created_at) \
+         VALUES ('cnd_old', 'spc_wren', 'wren', 'shared', NULL, 'note', \
+                 '{\"text\":\"legacy\"}', '{}', '{}', 'pending', NULL, NULL, NULL, NULL, 1, \
+                 '2026-12-01T00:00:00Z')",
+    )
+    .execute(&mut connection)
+    .await
+    .expect("seed a legacy candidate");
+    sqlx::query(
+        "INSERT INTO memory_records \
+         (record_id, space_id, subject_id, kind, content_json, scope_visibility, \
+          scope_context_id, provenance_json, import_ref_json, occurred_at, tombstone_json, \
+          revision, created_at, updated_at) \
+         VALUES ('rec_old', 'spc_wren', 'wren', 'note', '{\"text\":\"legacy\"}', 'shared', NULL, \
+                 '{}', NULL, NULL, NULL, 1, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+    )
+    .execute(&mut connection)
+    .await
+    .expect("seed a legacy record");
+    connection.close().await.expect("close the raw connection");
+
+    let store = MindStore::open(&path)
+        .await
+        .expect("a 0026 database takes migration 0027");
+    let applied: Vec<i64> =
+        sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(&mut *hold(&store).await)
+            .await
+            .expect("read the applied set");
+    assert_eq!(applied, expected, "every appended file applied");
+
+    let cand_ext: String = sqlx::query_scalar(
+        "SELECT extensions_json FROM memory_candidates WHERE candidate_id = 'cnd_old'",
+    )
+    .fetch_one(&mut *hold(&store).await)
+    .await
+    .expect("read legacy candidate extensions_json");
+    assert_eq!(cand_ext, "{}");
+
+    let rec_ext: String = sqlx::query_scalar(
+        "SELECT extensions_json FROM memory_records WHERE record_id = 'rec_old'",
+    )
+    .fetch_one(&mut *hold(&store).await)
+    .await
+    .expect("read legacy record extensions_json");
+    assert_eq!(rec_ext, "{}");
+
+    for bad in ["{bad", "[]", "\"text\"", "42", "null", "true"] {
+        let cand_err = sqlx::query(
+            "UPDATE memory_candidates SET extensions_json = ? WHERE candidate_id = 'cnd_old'",
+        )
+        .bind(bad)
+        .execute(&mut *hold(&store).await)
+        .await;
+        assert!(
+            cand_err.is_err(),
+            "memory_candidates must reject non-object/invalid extensions_json: {bad}"
+        );
+        let rec_err = sqlx::query(
+            "UPDATE memory_records SET extensions_json = ? WHERE record_id = 'rec_old'",
+        )
+        .bind(bad)
+        .execute(&mut *hold(&store).await)
+        .await;
+        assert!(
+            rec_err.is_err(),
+            "memory_records must reject non-object/invalid extensions_json: {bad}"
+        );
+    }
+
+    store.close().await;
+}
