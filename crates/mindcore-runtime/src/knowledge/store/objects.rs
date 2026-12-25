@@ -180,8 +180,14 @@ fn encode_dependencies(dependencies: &[Dependency]) -> Result<String, KnowledgeE
         }
         triples.push(format!(
             "{}/{}@{}",
-            crate::knowledge::store::refs::enc("dependency collection", dependency.collection.as_bytes())?,
-            crate::knowledge::store::refs::enc("dependency entry id", dependency.entry_id.as_bytes())?,
+            crate::knowledge::store::refs::enc(
+                "dependency collection",
+                dependency.collection.as_bytes()
+            )?,
+            crate::knowledge::store::refs::enc(
+                "dependency entry id",
+                dependency.entry_id.as_bytes()
+            )?,
             dependency.version
         ));
     }

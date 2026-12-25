@@ -17,11 +17,11 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
-use mindcore_spi::knowledge::{DocumentHead, DocumentRef};
-use mindcore_spi::{Blocking, BlockingJoin, BlockingOutcome, DeadlineTimer, HostServices, Timer};
 use mindcore_runtime::spoke::entry::gate::{self, GateRequest, Target};
 use mindcore_runtime::spoke::entry::receipt::Receipt;
 use mindcore_runtime::spoke::entry::{activation, TenantRepos};
+use mindcore_spi::knowledge::{DocumentHead, DocumentRef};
+use mindcore_spi::{Blocking, BlockingJoin, BlockingOutcome, DeadlineTimer, HostServices, Timer};
 use mindcore_sqlite::{ConnectionHandle, LocalExecutor, StoreError, TenantAuthorities};
 use spoke_operations::SpokeResult;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};

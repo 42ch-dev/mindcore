@@ -25,10 +25,10 @@ use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use mindcore_base::ids::SpaceId;
-use mindcore_base::knowledge::KnowledgeRevocation;
 use crate::knowledge::store::{open_contained, Attribution};
 use crate::knowledge::CanonicalCompiler;
+use mindcore_base::ids::SpaceId;
+use mindcore_base::knowledge::KnowledgeRevocation;
 use mindcore_spi::knowledge::{
     AdmittedReadBinding, AnchoredEntry, CurrentView, DocumentRef, DocumentStore, DocumentVersion,
     Finding, HydratedSpan, KnowledgeError, MemoryReadBinding, ReadAdmission, ReadBinding,
@@ -2577,10 +2577,11 @@ impl ServedLayeredRead {
             Ok(bytes) => bytes,
             Err(error) => return entry_refusal(error, entry_id),
         };
-        let (compiled, bytes) = match crate::spoke::entry::compile_on_host(&self.services, bytes).await {
-            Ok(compiled) => compiled,
-            Err(error) => return entry_refusal(error, entry_id),
-        };
+        let (compiled, bytes) =
+            match crate::spoke::entry::compile_on_host(&self.services, bytes).await {
+                Ok(compiled) => compiled,
+                Err(error) => return entry_refusal(error, entry_id),
+            };
         let mut sections = Vec::with_capacity(compiled.sections.len());
         for section in &compiled.sections {
             let Some(span) = bytes.get(section.span.clone()) else {
@@ -2778,8 +2779,12 @@ impl MindKnowledgePort {
             SpokeResult::Ok(store) => store,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        match crate::spoke::entry::receipt::receipt_of(&admitted.authority.connection, &store, &intent)
-            .await
+        match crate::spoke::entry::receipt::receipt_of(
+            &admitted.authority.connection,
+            &store,
+            &intent,
+        )
+        .await
         {
             SpokeResult::Ok((receipt, written)) => SpokeResult::Ok(ServedWriteReceipt {
                 receipt,
@@ -2977,13 +2982,16 @@ impl MindKnowledgePort {
         if intent.request_digest != digest {
             return SpokeResult::Reject(request_digest_mismatch());
         }
-        let (receipt, _) =
-            match crate::spoke::entry::receipt::receipt_of(&admitted.authority.connection, store, &intent)
-                .await
-            {
-                SpokeResult::Ok(answer) => answer,
-                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-            };
+        let (receipt, _) = match crate::spoke::entry::receipt::receipt_of(
+            &admitted.authority.connection,
+            store,
+            &intent,
+        )
+        .await
+        {
+            SpokeResult::Ok(answer) => answer,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
         // An unknown receipt means this id recorded an intent that published nothing (a released
         // delete): on a live target the caller must re-enter the gate's retry, not a resend
         // refusal. The absence and in-flight states keep their answers.
@@ -3305,13 +3313,14 @@ async fn served_document(
     if head.deleted {
         return absent(entry_id);
     }
-    let (compilation, _) = match crate::spoke::entry::compile_on_host(services, head.bytes.clone()).await {
-        Ok(compilation) => compilation,
-        Err(error) => match error.host_blocking_refusal() {
-            Some(reject) => return SpokeResult::Reject(reject),
-            None => return storage_unavailable(),
-        },
-    };
+    let (compilation, _) =
+        match crate::spoke::entry::compile_on_host(services, head.bytes.clone()).await {
+            Ok(compilation) => compilation,
+            Err(error) => match error.host_blocking_refusal() {
+                Some(reject) => return SpokeResult::Reject(reject),
+                None => return storage_unavailable(),
+            },
+        };
     let card = compilation.metadata;
     let canonical_name = card
         .as_ref()
@@ -4798,8 +4807,12 @@ mod tests {
             tx.commit().await.expect("commit the disclosure row");
             drop(lease);
         }
-        match crate::spoke::entry::catchup::catch_up_collection(&connection, store.as_ref(), &collection)
-            .await
+        match crate::spoke::entry::catchup::catch_up_collection(
+            &connection,
+            store.as_ref(),
+            &collection,
+        )
+        .await
         {
             SpokeResult::Ok(_) => {}
             SpokeResult::Reject(reject) => panic!("the projection: {reject:?}"),
@@ -4847,8 +4860,12 @@ mod tests {
             .publish(&attempt, &second)
             .await
             .expect("the second head");
-        match crate::spoke::entry::catchup::catch_up_collection(&connection, store.as_ref(), &collection)
-            .await
+        match crate::spoke::entry::catchup::catch_up_collection(
+            &connection,
+            store.as_ref(),
+            &collection,
+        )
+        .await
         {
             SpokeResult::Ok(_) => {}
             SpokeResult::Reject(reject) => panic!("the projection: {reject:?}"),
@@ -5275,7 +5292,9 @@ mod tests {
         .await
         .expect("the grant");
         let routed = Arc::new(RoutedKnowledgeStore::new(Arc::clone(&authorities)));
-        let repos = Arc::new(crate::spoke::entry::TenantRepos::new(Arc::clone(&authorities)));
+        let repos = Arc::new(crate::spoke::entry::TenantRepos::new(Arc::clone(
+            &authorities,
+        )));
         let split = Arc::new(crate::spoke::entry::split::SplitKnowledgePort::new(
             Arc::clone(&authorities),
             routed.clone(),
@@ -5528,8 +5547,12 @@ mod tests {
         }
         tx.commit().await.expect("commit the disclosure row");
         drop(lease);
-        match crate::spoke::entry::catchup::catch_up_collection(&connection, store.as_ref(), &collection)
-            .await
+        match crate::spoke::entry::catchup::catch_up_collection(
+            &connection,
+            store.as_ref(),
+            &collection,
+        )
+        .await
         {
             SpokeResult::Ok(_) => {}
             SpokeResult::Reject(reject) => panic!("the projection: {reject:?}"),

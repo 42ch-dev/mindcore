@@ -212,8 +212,13 @@ impl Harness {
             lease_expires_at: LEASE,
         };
         expect_ok(
-            mindcore_runtime::spoke::entry::gate::write(&self.connection, &store, &request, services())
-                .await,
+            mindcore_runtime::spoke::entry::gate::write(
+                &self.connection,
+                &store,
+                &request,
+                services(),
+            )
+            .await,
             "the document's publish",
         );
     }
@@ -389,7 +394,8 @@ async fn a_document_write_under_a_held_lease_is_a_storage_refusal() {
 async fn a_refused_admission_returns_the_tenants_connection_instead_of_closing_it() {
     let harness = Harness::open().await;
 
-    let refused = mindcore_runtime::spoke::admitted_mind(&harness.connection, OWNER, "spc_absent").await;
+    let refused =
+        mindcore_runtime::spoke::admitted_mind(&harness.connection, OWNER, "spc_absent").await;
     assert!(
         refused.is_err(),
         "an unknown Mind answers the admission refusal"

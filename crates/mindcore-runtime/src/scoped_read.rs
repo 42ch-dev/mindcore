@@ -17,12 +17,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::knowledge::standard_id::{decode, encode, Error as IdError};
-use mindcore_spi::knowledge::{DocumentRef, SectionHandle};
 use crate::spoke::{
     carrier, document_entry, layer_refusal, retired_primary_carrier, view_request_refusal,
     ContainerCursor, ContainerView, DeletedDocument, MindHistoryReads, MindKnowledgePort,
     ServedWriteReceipt, StandardKnowledgeSource, DOCUMENT_TYPE,
 };
+use mindcore_spi::knowledge::{DocumentRef, SectionHandle};
 use mindcore_sqlite::bound_caller;
 use spoke_operations::{
     filter_knowledge_entries_by_scope, hydrate_knowledge, project_knowledge_view_entry,

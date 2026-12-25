@@ -213,9 +213,9 @@ impl Fixture {
             .await);
         tx.commit().await.expect("commit the subject");
         drop(lease);
-        let repos = Arc::new(mindcore_runtime::spoke::entry::TenantRepos::new(Arc::clone(
-            &authorities,
-        )));
+        let repos = Arc::new(mindcore_runtime::spoke::entry::TenantRepos::new(
+            Arc::clone(&authorities),
+        ));
         let collection =
             mindcore_sqlite::minds::knowledge_collection_of(&mindcore_base::ids::MindId::new(MIND));
         publish_document(&repos, &collection, SOURCE, "docs/spec.rules.md", DOCUMENT).await;
@@ -2639,7 +2639,8 @@ async fn an_authenticated_open_refuses_two_host_compositions() {
     let fixture = Fixture::open().await;
     let authorities = Arc::clone(fixture.repos.authorities());
     let mixed = Arc::new(
-        mindcore_runtime::spoke::entry::TenantRepos::new(authorities).with_host_services(custom_services()),
+        mindcore_runtime::spoke::entry::TenantRepos::new(authorities)
+            .with_host_services(custom_services()),
     );
     let refused = Mind::open_authenticated(fixture.store(), principal(), MIND, &mixed).await;
     match refused {

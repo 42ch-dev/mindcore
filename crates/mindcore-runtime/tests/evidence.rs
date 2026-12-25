@@ -8,14 +8,14 @@
 use std::sync::Arc;
 
 use mindcore_runtime::knowledge::store::GitDocumentStore;
-use mindcore_spi::knowledge::{
-    AttemptCredential, DocumentRef, DocumentStore, DocumentVersion, LineageBinding, LineageKind,
-    LineageRecord, StageRequest,
-};
 use mindcore_runtime::spoke::entry::evidence::{
     evidence_for, inbound_index, rebuild, FindingKind, Retained,
 };
 use mindcore_runtime::spoke::entry::TenantRepos;
+use mindcore_spi::knowledge::{
+    AttemptCredential, DocumentRef, DocumentStore, DocumentVersion, LineageBinding, LineageKind,
+    LineageRecord, StageRequest,
+};
 use mindcore_sqlite::derived_views::{
     read_decisions, read_review_items, replace_evidence, write_decision, Decision, DecisionStatus,
     Evidence,
@@ -4237,7 +4237,9 @@ async fn a_settled_same_document_supersede_reaches_the_source_first_index() {
 
     let reference = fixture
         .store
-        .lineage_ref(&mindcore_runtime::knowledge::store::OperationId::bare(operation).expect("a bare id"))
+        .lineage_ref(
+            &mindcore_runtime::knowledge::store::OperationId::bare(operation).expect("a bare id"),
+        )
         .expect("the record's ref");
     let retained = Retained::new(reference, record).expect("the ref and spelling agree");
 

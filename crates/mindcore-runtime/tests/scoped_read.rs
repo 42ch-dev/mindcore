@@ -19,8 +19,6 @@ use mindcore_base::ids::MindId;
 use mindcore_runtime::knowledge::standard_id::encode as encode_id;
 use mindcore_runtime::knowledge::store::GitDocumentStore;
 use mindcore_runtime::knowledge::CanonicalCompiler;
-use mindcore_runtime::{Mind, ScopedKnowledge, SessionNegotiation};
-use mindcore_spi::knowledge::{Compiler, DocumentRef, DocumentStore, StageRequest};
 use mindcore_runtime::spoke::carrier::{self, ViewLayer};
 use mindcore_runtime::spoke::entry::catchup::catch_up_collection;
 use mindcore_runtime::spoke::entry::receipt::Receipt;
@@ -29,6 +27,8 @@ use mindcore_runtime::spoke::entry::TenantRepos;
 use mindcore_runtime::spoke::{
     KnowledgeHydrationFace, KnowledgeViewFace, MindKnowledgePort, StandardKnowledgeSource,
 };
+use mindcore_runtime::{Mind, ScopedKnowledge, SessionNegotiation};
+use mindcore_spi::knowledge::{Compiler, DocumentRef, DocumentStore, StageRequest};
 use mindcore_sqlite::minds::{knowledge_collection_of, CreateMind, CARRIER_ENTRY_ID};
 use mindcore_sqlite::{
     bind_caller, write_entry, ConnectionHandle, MindStore, RoutedKnowledgeStore, TenantAuthorities,

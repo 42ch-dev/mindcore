@@ -20,15 +20,15 @@ use mindcore_base::boundary::CallerId;
 use mindcore_base::ids::MindId;
 use mindcore_runtime::knowledge::store::GitDocumentStore;
 use mindcore_runtime::knowledge::CanonicalCompiler;
-use mindcore_spi::knowledge::{
-    AdmittedReadBinding, Compiler, DocumentRef, DocumentStore, DocumentVersion, KnowledgeError,
-    SectionHandle, StageRequest,
-};
 use mindcore_runtime::spoke::entry::catchup::{catch_up_collection, CatchUpOutcome};
 use mindcore_runtime::spoke::entry::TenantRepos;
 use mindcore_runtime::spoke::{
     ContainerCursor, ContainerView, MindKnowledgePort, NodeKind, OutlineView, OversizedEntry,
     ProjectionReadBinding, ServedLayeredRead, SqliteReadAdmission, B_L1,
+};
+use mindcore_spi::knowledge::{
+    AdmittedReadBinding, Compiler, DocumentRef, DocumentStore, DocumentVersion, KnowledgeError,
+    SectionHandle, StageRequest,
 };
 use mindcore_sqlite::minds::{knowledge_collection_of, CreateMind};
 use mindcore_sqlite::{bind_caller, MindStore, RoutedKnowledgeStore, TenantAuthorities, TenantDb};

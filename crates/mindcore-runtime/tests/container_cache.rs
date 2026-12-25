@@ -17,9 +17,11 @@ use mindcore_base::ids::SpaceId;
 use mindcore_base::ir::MemoryGrantRow;
 use mindcore_runtime::knowledge::compiler;
 use mindcore_runtime::knowledge::store::GitDocumentStore;
-use mindcore_spi::knowledge::{DocumentRef, DocumentStore, DocumentVersion, StageRequest};
-use mindcore_runtime::spoke::entry::container::{cached, remember, Binding, Child, Constraint, Derivation};
+use mindcore_runtime::spoke::entry::container::{
+    cached, remember, Binding, Child, Constraint, Derivation,
+};
 use mindcore_runtime::spoke::entry::TenantRepos;
+use mindcore_spi::knowledge::{DocumentRef, DocumentStore, DocumentVersion, StageRequest};
 use mindcore_sqlite::{MindStore, TenantAuthorities};
 use spoke_operations::SpokeResult;
 

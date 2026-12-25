@@ -395,10 +395,12 @@ mod tests {
         let candidate = stage_one(&first, &attempt, &document, None, b"# Raced\n").await;
         let commit: gix::hash::ObjectId = candidate.commit.0.parse().expect("object id");
 
-        let handle = crate::knowledge::store::stage::gate::arm(&crate::knowledge::store::stage::fence_gate_key(
-            first.repo(),
-            &format!("attempt-{}", attempt.0),
-        ));
+        let handle = crate::knowledge::store::stage::gate::arm(
+            &crate::knowledge::store::stage::fence_gate_key(
+                first.repo(),
+                &format!("attempt-{}", attempt.0),
+            ),
+        );
         let racing = {
             let first = std::sync::Arc::clone(&first);
             let attempt = attempt.clone();
@@ -427,7 +429,9 @@ mod tests {
         assert!(
             second
                 .repo()
-                .list_refs(&crate::knowledge::store::stage::staging_prefix(&attempt.0).expect("prefix"))
+                .list_refs(
+                    &crate::knowledge::store::stage::staging_prefix(&attempt.0).expect("prefix")
+                )
                 .expect("listing")
                 .iter()
                 .any(|(_, target)| *target == commit),
@@ -472,13 +476,15 @@ mod tests {
         let document = entry("zero-version");
         let attempt = store.begin_attempt().await.expect("attempt");
         let candidate = stage_one(&store, &attempt, &document, None, b"# W\n").await;
-        let (address, _) = crate::knowledge::store::objects::address_of(&document).expect("address");
+        let (address, _) =
+            crate::knowledge::store::objects::address_of(&document).expect("address");
         let zero = crate::knowledge::store::objects::write_record_document(
             &store.repo().local(),
             &format!(
                 "mindcore document v0\n\nDocument-Version: 0\nDocument-State: live\n\
                  Document-Address: {address}/{}\n",
-                crate::knowledge::store::refs::enc("entry id", document.entry_id.as_bytes()).expect("name")
+                crate::knowledge::store::refs::enc("entry id", document.entry_id.as_bytes())
+                    .expect("name")
             ),
         )
         .expect("commit");
@@ -549,11 +555,9 @@ mod tests {
         let winner_store =
             GitDocumentStore::open(store.repository_path()).expect("a second handle");
 
-        let handle = crate::knowledge::store::stage::gate::arm(&crate::knowledge::store::stage::head_cas_gate_key(
-            store.repo(),
-            &document,
-            &loser.0,
-        ));
+        let handle = crate::knowledge::store::stage::gate::arm(
+            &crate::knowledge::store::stage::head_cas_gate_key(store.repo(), &document, &loser.0),
+        );
         let racing = {
             let store = std::sync::Arc::clone(&store);
             let loser = loser.clone();

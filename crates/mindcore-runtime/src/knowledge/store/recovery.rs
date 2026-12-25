@@ -1434,7 +1434,8 @@ mod tests {
 
             // Both documents advanced v1 -> v2, and each new head is a child of its own v1.
             for candidate in [&left_v2, &right_v2] {
-                let name = crate::knowledge::store::refs::document_head(&candidate.document).expect("ref");
+                let name =
+                    crate::knowledge::store::refs::document_head(&candidate.document).expect("ref");
                 let head = store.repo().read_ref(&name).expect("read").expect("head");
                 assert_eq!(head.to_string(), candidate.commit.0);
                 let parent = objects::first_parent(&store.repo().local(), head)
@@ -1523,7 +1524,9 @@ mod tests {
             .expect("decide");
         let operation_id = "op-interrupted";
 
-        let gate = crate::knowledge::store::stage::gate::arm(&format!("settle-after-outcome:{operation_id}"));
+        let gate = crate::knowledge::store::stage::gate::arm(&format!(
+            "settle-after-outcome:{operation_id}"
+        ));
         let producing = {
             let store = std::sync::Arc::clone(&store);
             std::thread::spawn(move || store.settle_pending())
@@ -1725,7 +1728,10 @@ mod tests {
             .expect("decide");
 
         let stage_attempt = attempt.clone();
-        let handle = crate::knowledge::store::stage::gate::arm(&format!("in-fence-stage:{}", stage_attempt.0));
+        let handle = crate::knowledge::store::stage::gate::arm(&format!(
+            "in-fence-stage:{}",
+            stage_attempt.0
+        ));
         let parked = {
             let store = std::sync::Arc::clone(&store);
             tokio::spawn(async move {
@@ -2546,7 +2552,8 @@ mod tests {
             )
             .expect("marker live again");
 
-        let gate = crate::knowledge::store::stage::gate::arm("replay-before-revoke:op-replay-order");
+        let gate =
+            crate::knowledge::store::stage::gate::arm("replay-before-revoke:op-replay-order");
         let replaying = {
             let store = std::sync::Arc::clone(&store);
             std::thread::spawn(move || super::recover(store.repo()))
@@ -2557,7 +2564,9 @@ mod tests {
         assert!(
             store
                 .repo()
-                .read_ref(&crate::knowledge::store::refs::staging(&attempt.0, stray_commit).expect("ref"))
+                .read_ref(
+                    &crate::knowledge::store::refs::staging(&attempt.0, stray_commit).expect("ref")
+                )
                 .expect("read")
                 .is_none(),
             "the unclaimed credential is swept before the revoke, not left for phase 3"
@@ -2703,16 +2712,21 @@ mod tests {
         assert!(store
             .repo()
             .read_ref(
-                &crate::knowledge::store::refs::staging(&attempt.0, candidate.commit.0.parse().expect("id"))
-                    .expect("ref")
+                &crate::knowledge::store::refs::staging(
+                    &attempt.0,
+                    candidate.commit.0.parse().expect("id")
+                )
+                .expect("ref")
             )
             .expect("read")
             .is_some());
 
-        let gate = crate::knowledge::store::stage::gate::arm(&crate::knowledge::store::stage::fence_gate_key(
-            store.repo(),
-            &format!("attempt-{}", attempt.0),
-        ));
+        let gate = crate::knowledge::store::stage::gate::arm(
+            &crate::knowledge::store::stage::fence_gate_key(
+                store.repo(),
+                &format!("attempt-{}", attempt.0),
+            ),
+        );
         let first = {
             let store = std::sync::Arc::clone(&store);
             std::thread::spawn(move || super::recover(store.repo()))
@@ -2964,8 +2978,10 @@ mod tests {
             .expect("read")
             .expect("decision A");
 
-        let gate =
-            crate::knowledge::store::stage::gate::arm(&super::ownership_gate_key(store.repo(), "op-race-a"));
+        let gate = crate::knowledge::store::stage::gate::arm(&super::ownership_gate_key(
+            store.repo(),
+            "op-race-a",
+        ));
         let settling = {
             let store = std::sync::Arc::clone(&store);
             std::thread::spawn(move || {
@@ -2998,7 +3014,9 @@ mod tests {
         assert!(
             store
                 .repo()
-                .read_ref(&crate::knowledge::store::refs::staging(&attempt.0, b_commit).expect("ref"))
+                .read_ref(
+                    &crate::knowledge::store::refs::staging(&attempt.0, b_commit).expect("ref")
+                )
                 .expect("read")
                 .is_some(),
             "B's credential must not be swept by A's settlement"

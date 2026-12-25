@@ -16,9 +16,9 @@ use tempfile::TempDir;
 use mindcore_base::boundary::CallerId;
 use mindcore_base::ids::MindId;
 use mindcore_runtime::knowledge::store::GitDocumentStore;
-use mindcore_spi::knowledge::{DocumentRef, DocumentStore, StageRequest};
 use mindcore_runtime::spoke::entry::TenantRepos;
 use mindcore_runtime::spoke::{AnchorTarget, MindKnowledgePort, MindReviewDecisions, Reanchored};
+use mindcore_spi::knowledge::{DocumentRef, DocumentStore, StageRequest};
 use mindcore_sqlite::derived_views::{read_decisions, Decision, DecisionStatus, FindingKey};
 use mindcore_sqlite::minds::{knowledge_collection_of, CreateMind};
 use mindcore_sqlite::{MindStore, RoutedKnowledgeStore, TenantAuthorities};
@@ -957,7 +957,11 @@ async fn a_rebuild_decides_nothing_and_moves_no_anchor() {
     let owner = harness.owner_row("ke_fact").await;
 
     expect_ok(
-        mindcore_runtime::spoke::entry::rebuild::rebuild(&harness.connection, harness.store.as_ref()).await,
+        mindcore_runtime::spoke::entry::rebuild::rebuild(
+            &harness.connection,
+            harness.store.as_ref(),
+        )
+        .await,
         "the full projection rebuild",
     );
 
@@ -1034,7 +1038,11 @@ async fn a_reanchored_decision_survives_a_full_rebuild() {
     assert_eq!(decisions[0].status, DecisionStatus::Reanchored);
 
     expect_ok(
-        mindcore_runtime::spoke::entry::rebuild::rebuild(&harness.connection, harness.store.as_ref()).await,
+        mindcore_runtime::spoke::entry::rebuild::rebuild(
+            &harness.connection,
+            harness.store.as_ref(),
+        )
+        .await,
         "the full projection rebuild",
     );
 

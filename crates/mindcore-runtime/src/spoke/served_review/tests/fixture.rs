@@ -286,7 +286,8 @@ impl Fixture {
             dependencies: None,
             lease_expires_at: LEASE,
         };
-        crate::spoke::entry::gate::write(&self.connection, &self.store, &request, bare_services()).await
+        crate::spoke::entry::gate::write(&self.connection, &self.store, &request, bare_services())
+            .await
     }
 
     /// The tenant's root, the identity every park in this fixture is keyed by.

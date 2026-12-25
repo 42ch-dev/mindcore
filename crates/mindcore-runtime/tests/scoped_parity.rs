@@ -23,6 +23,10 @@ use mindcore_base::boundary::CallerId;
 use mindcore_base::ids::MindId;
 use mindcore_runtime::knowledge::standard_id::encode as encode_id;
 use mindcore_runtime::scoped_read::{write_receipt_value, ContainerAfter};
+use mindcore_runtime::spoke::carrier::{self, ViewLayer};
+use mindcore_runtime::spoke::entry::catchup::catch_up_collection;
+use mindcore_runtime::spoke::entry::TenantRepos;
+use mindcore_runtime::spoke::{MemoryAdapter, MemoryStage, MindKnowledgePort};
 use mindcore_runtime::tools::{
     ASSEMBLE_MIND_FRAME, DELETE_KNOWLEDGE_DOCUMENT, KNOWLEDGE_HISTORY_GET, KNOWLEDGE_WRITE_RECEIPT,
     READ_CONTAINER_VIEW,
@@ -32,10 +36,6 @@ use mindcore_runtime::{
     ServeFaces, SessionNegotiation,
 };
 use mindcore_spi::knowledge::{DocumentRef, DocumentStore, StageRequest};
-use mindcore_runtime::spoke::carrier::{self, ViewLayer};
-use mindcore_runtime::spoke::entry::catchup::catch_up_collection;
-use mindcore_runtime::spoke::entry::TenantRepos;
-use mindcore_runtime::spoke::{MemoryAdapter, MemoryStage, MindKnowledgePort};
 use mindcore_sqlite::minds::{knowledge_collection_of, CreateMind};
 use mindcore_sqlite::{
     bind_caller, write_entry, ConnectionHandle, MindStore, RoutedKnowledgeStore, TenantAuthorities,
@@ -1337,11 +1337,13 @@ async fn seed_gated_document(
     let port = MindKnowledgePort::new(
         Arc::clone(tenants),
         Arc::clone(repos),
-        Arc::new(mindcore_runtime::spoke::entry::split::SplitKnowledgePort::new(
-            Arc::clone(tenants),
-            routed.clone(),
-            Arc::clone(repos),
-        )),
+        Arc::new(
+            mindcore_runtime::spoke::entry::split::SplitKnowledgePort::new(
+                Arc::clone(tenants),
+                routed.clone(),
+                Arc::clone(repos),
+            ),
+        ),
         routed,
     );
     let entry: spoke_schemas::KnowledgeEntry = serde_json::from_value(json!({

@@ -36,10 +36,10 @@
 
 use std::sync::Arc;
 
+use crate::knowledge::store::GitDocumentStore;
 use async_trait::async_trait;
 use chrono::{SecondsFormat, Utc};
 use mindcore_base::ids::{mint, SpaceId};
-use crate::knowledge::store::GitDocumentStore;
 use mindcore_spi::knowledge::{DocumentRef, DocumentStore};
 use mindcore_sqlite::derived_views::{
     begin_reanchor, finish_reanchor, read_reanchor, read_review_items_on, record_decision,

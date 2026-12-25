@@ -44,8 +44,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use chrono::Utc;
 use mindcore_sqlite::ConnectionHandle;
 
-use mindcore_base::ir::MemoryGrantRow;
 use crate::knowledge::compiler;
+use mindcore_base::ir::MemoryGrantRow;
 use mindcore_spi::knowledge::DocumentRef;
 use mindcore_sqlite::derived_views::{read_cache_identity, write_cache_identity, CacheIdentity};
 use serde_json::{json, Value};

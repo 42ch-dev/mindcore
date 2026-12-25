@@ -17,12 +17,12 @@ use tempfile::TempDir;
 use mindcore_base::ids::SpaceId;
 use mindcore_base::ir::MemorySpaceRow;
 use mindcore_base::knowledge::KnowledgeScope;
+use mindcore_runtime::spoke::{MemoryAdapter, MemoryStage, MemoryWorkflowBinding};
 use mindcore_spi::{
     AbsorbCandidateOutcome, CognitiveTaskKind, Embedder, EmbeddingIdentity, HostServices,
     MindCapabilities, PolicyDecision, PolicyHook, Reasoner, SettlementDraft, SpiError,
     SpiMindWorkflows, StructuredReasonRequest, WorkflowBinding,
 };
-use mindcore_runtime::spoke::{MemoryAdapter, MemoryStage, MemoryWorkflowBinding};
 use mindcore_sqlite::{
     ConnectionHandle, MindStore, ScopedKnowledgeStore, SqliteMemoryRepository,
     SERVED_KNOWLEDGE_LIST_LIMIT,

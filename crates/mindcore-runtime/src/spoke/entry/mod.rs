@@ -671,7 +671,9 @@ pub(crate) mod host_fixture {
             std::time::Instant::now() + std::time::Duration::from_secs(5),
             |fence| {
                 mindcore_sqlite::LocalExecutor::run(
-                    crate::spoke::entry::review::write_document_metadata_in(fence, collection, entry),
+                    crate::spoke::entry::review::write_document_metadata_in(
+                        fence, collection, entry,
+                    ),
                 )
             },
             |answer| matches!(answer, spoke_operations::SpokeResult::Ok(_)),

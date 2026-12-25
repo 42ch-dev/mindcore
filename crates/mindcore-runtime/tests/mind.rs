@@ -126,7 +126,9 @@ async fn authenticated_open_binds_the_registry_caller_and_requires_a_tenant() {
         .unwrap();
     let created = ok(minds::create(&store, &request(OWNER)).await);
     let foreign = ok(minds::create(&foreign_store, &request(OWNER)).await);
-    let repos = Arc::new(mindcore_runtime::spoke::entry::TenantRepos::new(authorities));
+    let repos = Arc::new(mindcore_runtime::spoke::entry::TenantRepos::new(
+        authorities,
+    ));
     let principal = serde_json::from_value(json!({
         "principal_id": OWNER, "extensions": {"mindcore": {"tenant": "acme"}}
     }))
@@ -627,8 +629,8 @@ async fn the_journal_publication_runs_on_the_host_worker() {
 /// publishing — runs its journal publication on the host's worker, after the staging commit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_served_promote_publication_runs_on_the_host_worker() {
-    use mindcore_spi::WorkflowBinding;
     use mindcore_runtime::spoke::MemoryWorkflowBinding;
+    use mindcore_spi::WorkflowBinding;
     use spoke_schemas::Principal;
 
     let (dir, store) = fixture().await;
@@ -685,8 +687,8 @@ async fn the_served_promote_publication_runs_on_the_host_worker() {
 /// staging committed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_served_promote_join_failure_is_uncertain_after_staging() {
-    use mindcore_spi::WorkflowBinding;
     use mindcore_runtime::spoke::MemoryWorkflowBinding;
+    use mindcore_spi::WorkflowBinding;
     use spoke_schemas::Principal;
 
     let (dir, store) = fixture().await;
@@ -3381,6 +3383,7 @@ mod frame_refusal {
     use super::*;
     use async_trait::async_trait;
     use chrono::DateTime;
+    use mindcore_runtime::spoke::MemoryWorkflowBinding;
     use mindcore_spi::frame::{FrameAdmission, FrameDeps, FrameRequest, RuleReader, RuleSet};
     use mindcore_spi::knowledge::memory::MemoryDocumentStore;
     use mindcore_spi::{
@@ -3388,7 +3391,6 @@ mod frame_refusal {
         RuleVersionFence, VisibleSet,
     };
     use mindcore_spi::{MindWorkflows, SpiMindWorkflows};
-    use mindcore_runtime::spoke::MemoryWorkflowBinding;
     use spoke_schemas::Principal;
 
     struct Unreachable;
@@ -3890,7 +3892,9 @@ mod frame_refusal {
         let store = MindStore::open(&authority.directory.join("authority.sqlite3"))
             .await
             .unwrap();
-        let repos = Arc::new(mindcore_runtime::spoke::entry::TenantRepos::new(authorities));
+        let repos = Arc::new(mindcore_runtime::spoke::entry::TenantRepos::new(
+            authorities,
+        ));
         let owner: Principal = serde_json::from_value(json!({
             "principal_id": OWNER, "extensions": {"mindcore": {"tenant": "acme"}}
         }))
@@ -4036,7 +4040,9 @@ mod frame_refusal {
         let sibling = ok(minds::create(&store, &request(OWNER)).await);
         let foreign = ok(minds::create(&store, &request("foreign_owner")).await);
         ensure_subject(&store, created.id.as_str()).await;
-        let repos = Arc::new(mindcore_runtime::spoke::entry::TenantRepos::new(authorities.clone()));
+        let repos = Arc::new(mindcore_runtime::spoke::entry::TenantRepos::new(
+            authorities.clone(),
+        ));
         let owner: Principal = serde_json::from_value(json!({
             "principal_id": OWNER, "extensions": {"mindcore": {"tenant": "acme"}}
         }))
@@ -6621,9 +6627,9 @@ async fn knowledge_fixture_activated(activated: bool) -> KnowledgeFixture {
         dir.path().join("authority"),
     )
     .await));
-    let repos = Arc::new(mindcore_runtime::spoke::entry::TenantRepos::new(Arc::clone(
-        &authorities,
-    )));
+    let repos = Arc::new(mindcore_runtime::spoke::entry::TenantRepos::new(
+        Arc::clone(&authorities),
+    ));
     let authority = ok(authorities.for_tenant(TENANT).await);
     if activated {
         ok(mindcore_runtime::spoke::entry::activation::activate(&authority.connection).await);
@@ -7835,9 +7841,9 @@ async fn a_written_document_is_still_searchable_after_the_mind_reopens() {
         fixture._dir.path().join("authority"),
     )
     .await));
-    let repos = Arc::new(mindcore_runtime::spoke::entry::TenantRepos::new(Arc::clone(
-        &authorities,
-    )));
+    let repos = Arc::new(mindcore_runtime::spoke::entry::TenantRepos::new(
+        Arc::clone(&authorities),
+    ));
     let tenant = ok(authorities.for_tenant(TENANT).await);
     ok(repos.for_tenant(TENANT).await);
     let store = MindStore::open(&mindcore_runtime::authority_database(&tenant))
@@ -8651,9 +8657,9 @@ async fn a_review_receipt_keeps_its_candidates_capture_placement() {
     let created = ok(minds::create(&store, &request(OWNER)).await);
     let space = created.id.as_str();
     ensure_subject(&store, space).await;
-    let repos = Arc::new(mindcore_runtime::spoke::entry::TenantRepos::new(Arc::clone(
-        &authorities,
-    )));
+    let repos = Arc::new(mindcore_runtime::spoke::entry::TenantRepos::new(
+        Arc::clone(&authorities),
+    ));
     let principal = |id: &str| {
         serde_json::from_value(json!({
             "principal_id": id,

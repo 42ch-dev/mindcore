@@ -2038,7 +2038,9 @@ fn wire_put_entry(
         None => None,
     };
     let mut entry = item.entry.clone();
-    entry.extensions.remove(&crate::spoke::entry::split::host_key());
+    entry
+        .extensions
+        .remove(&crate::spoke::entry::split::host_key());
     let namespace = entry
         .extensions
         .entry(crate::spoke::entry::split::host_key())

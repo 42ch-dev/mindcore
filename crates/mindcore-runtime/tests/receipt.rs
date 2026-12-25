@@ -10,10 +10,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use mindcore_runtime::knowledge::store::{operation_id, Attribution, GitDocumentStore};
-use mindcore_spi::knowledge::{DocumentRef, DocumentStore, StageRequest, StagedCandidate};
 use mindcore_runtime::spoke::entry::intent::{self, Admission};
 use mindcore_runtime::spoke::entry::receipt::{receipt, Outcome, Receipt};
 use mindcore_runtime::spoke::entry::TenantRepos;
+use mindcore_spi::knowledge::{DocumentRef, DocumentStore, StageRequest, StagedCandidate};
 use mindcore_sqlite::entry::{
     read_claim, read_findings, read_intent, read_staged_commits, record_staged_commits,
     settle_intent, AdmittedTarget, ClaimState, ClaimTarget, Dependency, DependencyMove, FindingRow,
@@ -85,7 +85,10 @@ async fn tenant() -> Tenant {
 }
 
 /// The principal-qualified operation id every decided batch is named by (§2.5).
-fn operation(principal_id: &str, request_id: &str) -> mindcore_runtime::knowledge::store::OperationId {
+fn operation(
+    principal_id: &str,
+    request_id: &str,
+) -> mindcore_runtime::knowledge::store::OperationId {
     operation_id(principal_id, request_id).expect("the operation id")
 }
 

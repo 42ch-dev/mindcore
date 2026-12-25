@@ -35,10 +35,8 @@ pub mod tools;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::spoke::{entry::split::SplitKnowledgePort, MindKnowledgePort, ScopedKnowledgeBoundary};
 use mindcore_base::cognition::LastCommitted;
-use crate::spoke::{
-    entry::split::SplitKnowledgePort, MindKnowledgePort, ScopedKnowledgeBoundary,
-};
 use mindcore_sqlite::RoutedKnowledgeStore;
 use serde_json::Map;
 use spoke_operations::CurrentViewPolicy;

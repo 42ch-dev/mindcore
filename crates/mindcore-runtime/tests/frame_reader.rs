@@ -17,6 +17,7 @@ use tempfile::TempDir;
 use tokio::sync::Notify;
 
 use mindcore_runtime::knowledge::{CanonicalCompiler, VERSION};
+use mindcore_runtime::spoke::frame_reader::{load_hard_rules, StoreRuleVersionFence};
 use mindcore_spi::frame::{FrameAdmission, RuleConflict, RuleFact, RuleSection, RuleSet};
 use mindcore_spi::knowledge::{
     AttemptCredential, BatchOutcome, ChangeEntry, Compilation, Compiler, DocumentDiff,
@@ -26,7 +27,6 @@ use mindcore_spi::knowledge::{
 use mindcore_spi::retrieval::{
     RuleHead, RuleSuppression, RuleVersionFence, Suppression, HARD_RULE_ENTRY_TYPE,
 };
-use mindcore_runtime::spoke::frame_reader::{load_hard_rules, StoreRuleVersionFence};
 use mindcore_sqlite::projection::{
     replace_document, CursorFence, DocumentIndexRow, DocumentRow, ProjectionRows, SectionIndexRow,
     SectionRow,

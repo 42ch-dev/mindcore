@@ -16,13 +16,13 @@ use tempfile::TempDir;
 use mindcore_base::boundary::CallerId;
 use mindcore_base::ids::MindId;
 use mindcore_runtime::knowledge::store::{Attribution, GitDocumentStore};
-use mindcore_spi::knowledge::{AttemptCredential, DocumentRef, DocumentStore, StageRequest};
 use mindcore_runtime::spoke::entry::split::{
     request_digest, SplitKnowledgePort, DOCUMENT_IN_TRANSACTION, DOCUMENT_LABEL_INVALID,
     DOCUMENT_TYPE,
 };
 use mindcore_runtime::spoke::entry::{intent, TenantRepos};
 use mindcore_runtime::spoke::{MindKnowledgePort, ScopedKnowledgeBoundary};
+use mindcore_spi::knowledge::{AttemptCredential, DocumentRef, DocumentStore, StageRequest};
 use mindcore_sqlite::entry::{
     read_claim, read_intent, AdmittedTarget, ClaimState, IntentState, NewIntent, TargetOperation,
     LEGACY_OCCUPIED,

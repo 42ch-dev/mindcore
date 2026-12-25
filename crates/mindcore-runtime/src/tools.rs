@@ -21,13 +21,13 @@ use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
-use mindcore_spi::{AbsorbCandidateOutcome, ContextPack, HostServices, MindWorkflows};
-#[cfg(feature = "deliberation")]
-use mindcore_spi::{DeliberateOutcome, DeliberateRequest, Evidence};
 use crate::spoke::entry::batch::{self, BatchIdentity, DocumentItem, Family};
 use crate::spoke::entry::split::SplitKnowledgePort;
 use crate::spoke::entry::TenantRepos;
 use crate::spoke::{MemoryAdapter, MindKnowledgePort};
+use mindcore_spi::{AbsorbCandidateOutcome, ContextPack, HostServices, MindWorkflows};
+#[cfg(feature = "deliberation")]
+use mindcore_spi::{DeliberateOutcome, DeliberateRequest, Evidence};
 use mindcore_sqlite::{bind_caller, ConnectionHandle, LocalExecutor, TransactionGuard};
 use spoke_connect::remote::{ConnectResponder, MemoryAdmission, ToolHandler};
 use spoke_operations::{SpokeReject, SpokeRejectCode, SpokeResult};

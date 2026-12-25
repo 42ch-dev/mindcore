@@ -6,10 +6,10 @@
 
 pub use mindcore_sqlite::minds::{CreateMind, Mind, MindProfile, MindStatus, ProfileInput};
 
+use crate::spoke::MemoryAdapter;
 use mindcore_base::boundary::CallerId;
 use mindcore_base::ids::MindId;
 use mindcore_spi::SpiError;
-use crate::spoke::MemoryAdapter;
 use mindcore_sqlite::{MindStore, TransactionGuard};
 use spoke_operations::SpokeResult;
 

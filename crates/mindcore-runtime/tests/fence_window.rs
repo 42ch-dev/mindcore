@@ -17,13 +17,13 @@ use tempfile::TempDir;
 
 use mindcore_base::boundary::CallerId;
 use mindcore_base::ids::MindId;
-use mindcore_spi::host::{
-    Blocking, BlockingJoin, BlockingOutcome, DeadlineTimer, HostServices, Timer,
-};
 use mindcore_runtime::spoke::entry::gate::remaining_fence_window;
 use mindcore_runtime::spoke::entry::split::SplitKnowledgePort;
 use mindcore_runtime::spoke::entry::TenantRepos;
 use mindcore_runtime::spoke::MindKnowledgePort;
+use mindcore_spi::host::{
+    Blocking, BlockingJoin, BlockingOutcome, DeadlineTimer, HostServices, Timer,
+};
 use mindcore_sqlite::minds::CreateMind;
 use mindcore_sqlite::{bind_caller, RoutedKnowledgeStore, TenantAuthorities};
 use spoke_operations::{ScopedKnowledgePort, SpokeResult};

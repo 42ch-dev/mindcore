@@ -704,7 +704,9 @@ fn the_retirement_gate_holds_only_the_primary_spellings() {
 #[test]
 fn the_carrier_classifier_orders_the_four_classes() {
     use mindcore_runtime::spoke::carrier::{CarrierClass, Request};
-    use mindcore_runtime::spoke::{retired_primary_carrier, view_request_refusal, VIEW_CARRIER_RETIRED};
+    use mindcore_runtime::spoke::{
+        retired_primary_carrier, view_request_refusal, VIEW_CARRIER_RETIRED,
+    };
 
     let carrier_scope = |carrier: Value| -> Scope {
         serde_json::from_value(json!({

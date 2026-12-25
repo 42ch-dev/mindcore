@@ -702,7 +702,7 @@ fn kernel_identifiers_and_phase_1a_exclusions() {
         let mut files = Vec::new();
         rust_files(&root.join(name).join("src"), &mut files);
         for path in files {
-            let relative = path.strip_prefix(&root).unwrap().to_str().unwrap();
+            let relative = path.strip_prefix(root).unwrap().to_str().unwrap();
             let source = fs::read_to_string(&path).unwrap();
             let violations = retired_settlement_terms(&path, &source, &banned);
             assert!(violations.is_empty(), "{}: {violations:?}", path.display());

@@ -2375,9 +2375,7 @@ fn intent_target(target: &Target) -> IntentTarget {
 }
 
 /// The principal-qualified operation id every batch lookup is addressed by (§2.5).
-fn operation_id_of(
-    request: &GateRequest<'_>,
-) -> SpokeResult<crate::knowledge::store::OperationId> {
+fn operation_id_of(request: &GateRequest<'_>) -> SpokeResult<crate::knowledge::store::OperationId> {
     let collection = request
         .targets
         .first()
@@ -2611,7 +2609,8 @@ mod tests {
         ));
         let db = expect_ok(authorities.for_tenant("acme").await, "acme");
         let repos = Arc::new(
-            crate::spoke::entry::TenantRepos::new(Arc::clone(&authorities)).with_host_services(services),
+            crate::spoke::entry::TenantRepos::new(Arc::clone(&authorities))
+                .with_host_services(services),
         );
         let store = expect_ok(repos.for_tenant("acme").await, "acme's store");
         expect_ok(activation::activate(&db.connection).await, "activation");
@@ -2783,9 +2782,12 @@ mod tests {
         gate.release();
         // The worker rolls its own transaction back, so the connection comes back.
         let fence = expect_ok(
-            tokio::time::timeout(Duration::from_secs(5), crate::spoke::entry::acquire(&connection))
-                .await
-                .expect("the worker ended and released the connection"),
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                crate::spoke::entry::acquire(&connection),
+            )
+            .await
+            .expect("the worker ended and released the connection"),
             "the fence after the job",
         );
         drop(fence);
@@ -3385,7 +3387,9 @@ mod tests {
             }));
         let worker_store = store.clone();
         let beginning =
-            tokio::spawn(async move { crate::spoke::entry::begin_attempt_owned(&worker_store).await });
+            tokio::spawn(
+                async move { crate::spoke::entry::begin_attempt_owned(&worker_store).await },
+            );
         assert!(
             gate.wait_started(std::time::Duration::from_secs(5)),
             "the begin-attempt job was submitted"
@@ -6340,7 +6344,11 @@ mod tests {
         let second = sweeper.clone();
         let (arrived, mut reached) = tokio::sync::mpsc::unbounded_channel();
         let (release, parked) = tokio::sync::mpsc::unbounded_channel();
-        crate::spoke::entry::gate::faults::arm_metadata_park(&format!("page:{root}"), arrived, parked);
+        crate::spoke::entry::gate::faults::arm_metadata_park(
+            &format!("page:{root}"),
+            arrived,
+            parked,
+        );
         // One task, two futures: the pass parks before its page read, and the other future takes the
         // fence there and holds it until the pass has answered.
         let pass = std::pin::pin!(async {
@@ -6493,8 +6501,10 @@ mod tests {
                 std::task::Poll::Ready(std::future::Future::poll(pass.as_mut(), cx))
             })
             .await;
-            if crate::spoke::entry::sweep::gate::fence_attempted_at(fixture.store.repository_path(), &key)
-            {
+            if crate::spoke::entry::sweep::gate::fence_attempted_at(
+                fixture.store.repository_path(),
+                &key,
+            ) {
                 assert!(
                     polled.is_pending(),
                     "the pass waits at the fence: {polled:?}"

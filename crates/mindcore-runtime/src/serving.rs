@@ -26,13 +26,13 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
-use mindcore_base::ids::SpaceId;
-use mindcore_spi::{EmbeddingIdentity, MindWorkflows, SpiError, SpiMindWorkflows};
 use crate::spoke::{
     admitted_mind, authorize_knowledge, entry::split::SplitKnowledgePort, entry::TenantRepos,
     is_mind_admission_refusal, KnowledgeHydrationFace, KnowledgeViewFace, MemoryWorkflowBinding,
     MindHistoryPort, ServedMemory, StandardKnowledgeSource, TRANSFER_OPERATIONS,
 };
+use mindcore_base::ids::SpaceId;
+use mindcore_spi::{EmbeddingIdentity, MindWorkflows, SpiError, SpiMindWorkflows};
 use mindcore_sqlite::{
     bind_caller, principal_tenant, validate_admission_scope, vectors, ConnectionHandle,
     LocalExecutor, MindStore, RoutedKnowledgeStore, TenantAuthorities, TenantDb, TransactionGuard,
@@ -258,10 +258,9 @@ impl MindcoreServe {
         // One surface runs on one execution ownership: the value the store was
         // composed with, so a workflow call and its nested provider calls cannot
         // disagree about where a deadline or a blocking job runs.
-        if let SpokeResult::Reject(reject) = crate::spoke::ensure_same_composition(
-            self.store.host_services(),
-            self.repos.services(),
-        ) {
+        if let SpokeResult::Reject(reject) =
+            crate::spoke::ensure_same_composition(self.store.host_services(), self.repos.services())
+        {
             return SpokeResult::Reject(reject);
         }
         if faces.history && !faces.knowledge {

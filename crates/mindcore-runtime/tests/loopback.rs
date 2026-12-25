@@ -34,6 +34,9 @@ use mindcore_base::ir::MemorySpaceRow;
 use mindcore_base::knowledge::{KnowledgeScope, ADOPTION_FAULT, SERVED_REVISION_BOUND};
 use mindcore_runtime::knowledge::standard_id::encode as encode_id;
 use mindcore_runtime::knowledge::CanonicalCompiler;
+use mindcore_runtime::spoke::entry::catchup::catch_up_collection;
+use mindcore_runtime::spoke::entry::TenantRepos;
+use mindcore_runtime::spoke::{MemoryAdapter, MemoryStage, ServedMemory, TransferService};
 use mindcore_runtime::tools::{
     ABSORB, DELIBERATE, READ_COGNITION, READ_CONTAINER_VIEW, RECALL_CONTEXT,
 };
@@ -45,9 +48,6 @@ use mindcore_spi::{
     CognitiveTaskKind, Embedder, EmbeddingIdentity, PolicyDecision, PolicyHook, Reasoner,
     SettlementDraft, SpiError, StructuredReasonRequest,
 };
-use mindcore_runtime::spoke::entry::catchup::catch_up_collection;
-use mindcore_runtime::spoke::entry::TenantRepos;
-use mindcore_runtime::spoke::{MemoryAdapter, MemoryStage, ServedMemory, TransferService};
 use mindcore_sqlite::minds::{knowledge_collection_of, CreateMind};
 use mindcore_sqlite::{
     write_entry, ConnectionHandle, MindStore, ScopedKnowledgeStore, SqliteMemoryRepository,
@@ -7181,10 +7181,8 @@ async fn a_negotiated_connection_retires_the_primary_carriers_and_an_old_client_
 
 /// The M25 wp1 old-client fixtures, recorded at `1a036ae`: the answers a peer that never
 /// negotiates `spoke-knowledge-view` received then, and still receives.
-const OLD_CLIENT_FIXTURES: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/tests/fixtures/m25/old-client"
-);
+const OLD_CLIENT_FIXTURES: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/m25/old-client");
 
 /// The scope the baseline recorder put on the wire, copied from the retained baseline request
 /// `evidence/old-client-recorder/recorded/request-document-free-collection-list.json`. It is a

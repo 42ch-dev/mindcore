@@ -766,7 +766,10 @@ mod tests {
         assert_eq!(store.head(&document).await.expect("head"), None);
         assert!(store
             .repo()
-            .read_ref(&crate::knowledge::store::refs::batch("op-supersede-absent").expect("the decision ref"))
+            .read_ref(
+                &crate::knowledge::store::refs::batch("op-supersede-absent")
+                    .expect("the decision ref")
+            )
             .expect("read")
             .is_none());
 
@@ -852,7 +855,10 @@ mod tests {
         ));
         assert!(store
             .repo()
-            .read_ref(&crate::knowledge::store::refs::batch("op-retained-absent").expect("the decision ref"))
+            .read_ref(
+                &crate::knowledge::store::refs::batch("op-retained-absent")
+                    .expect("the decision ref")
+            )
             .expect("read")
             .is_none());
         assert_eq!(
@@ -863,7 +869,8 @@ mod tests {
         assert!(
             !store
                 .settled_for_ref(
-                    &crate::knowledge::store::refs::lineage("op-retained-absent").expect("the lineage ref")
+                    &crate::knowledge::store::refs::lineage("op-retained-absent")
+                        .expect("the lineage ref")
                 )
                 .expect("settled"),
             "a retained declaration the decision never activated is not indexed"
@@ -952,7 +959,9 @@ mod tests {
         ));
         assert!(store
             .repo()
-            .read_ref(&crate::knowledge::store::refs::batch_of(&operation).expect("the decision ref"))
+            .read_ref(
+                &crate::knowledge::store::refs::batch_of(&operation).expect("the decision ref")
+            )
             .expect("read")
             .is_none());
         assert_eq!(store.head(&document).await.expect("head"), None);
@@ -1326,7 +1335,8 @@ mod tests {
         let document = entry("alias");
         let candidate = stage_one(&store, &attempt, &document, None, b"# Alias\n").await;
         let (attempt_id, commit) =
-            crate::knowledge::store::refs::parse_staging_credential(&candidate.staging.0).expect("credential");
+            crate::knowledge::store::refs::parse_staging_credential(&candidate.staging.0)
+                .expect("credential");
         let alias = StagedCandidate {
             staging: mindcore_spi::knowledge::StagingCredential(format!(
                 "{attempt_id}/{}",
@@ -1422,9 +1432,9 @@ mod tests {
         let candidate = stage_one(&store, &attempt, &document, None, b"# L\n").await;
         let record = record("op-late-lineage", &document);
 
-        let writer_gate = crate::knowledge::store::stage::gate::arm(&crate::knowledge::store::stage::decision_gate_key(
-            "op-late-lineage",
-        ));
+        let writer_gate = crate::knowledge::store::stage::gate::arm(
+            &crate::knowledge::store::stage::decision_gate_key("op-late-lineage"),
+        );
         let writing = {
             let store = std::sync::Arc::clone(&store);
             let record = record.clone();
@@ -1438,7 +1448,10 @@ mod tests {
         // Armed before the batch runs, so the contender cannot miss it.
         let contention_gate = crate::knowledge::store::stage::gate::arm(&format!(
             "contended:{}",
-            crate::knowledge::store::stage::fence_gate_key(store.repo(), "operation-op-late-lineage")
+            crate::knowledge::store::stage::fence_gate_key(
+                store.repo(),
+                "operation-op-late-lineage"
+            )
         ));
         let batch = {
             let store = std::sync::Arc::clone(&store);
@@ -1515,12 +1528,14 @@ mod tests {
 
         // Park the retry loop on its first refusal, release the lock, then let it go:
         // the second attempt is the one that publishes.
-        let handle = crate::knowledge::store::stage::gate::arm(&crate::knowledge::store::stage::busy_gate_key(
-            store.repo(),
-            &entry("busy-transient"),
-            "busy-transient",
-            0,
-        ));
+        let handle = crate::knowledge::store::stage::gate::arm(
+            &crate::knowledge::store::stage::busy_gate_key(
+                store.repo(),
+                &entry("busy-transient"),
+                "busy-transient",
+                0,
+            ),
+        );
         let batch = {
             let store = std::sync::Arc::clone(&store);
             let attempt = attempt.clone();
@@ -1609,11 +1624,13 @@ mod tests {
         let first = stage_one(&store, &attempt, &first_doc, None, b"# A\n").await;
         let second = stage_one(&store, &attempt, &second_doc, None, b"# B\n").await;
 
-        let handle = crate::knowledge::store::stage::gate::arm(&crate::knowledge::store::stage::head_cas_gate_key(
-            store.repo(),
-            &entry("release-b"),
-            "release-b",
-        ));
+        let handle = crate::knowledge::store::stage::gate::arm(
+            &crate::knowledge::store::stage::head_cas_gate_key(
+                store.repo(),
+                &entry("release-b"),
+                "release-b",
+            ),
+        );
         let batch = {
             let store = std::sync::Arc::clone(&store);
             let attempt = attempt.clone();
@@ -1837,12 +1854,14 @@ mod tests {
         let mut rival_id = None;
         let gates: Vec<_> = (0..3)
             .map(|index| {
-                crate::knowledge::store::stage::gate::arm(&crate::knowledge::store::stage::busy_gate_key(
-                    store.repo(),
-                    &entry("final-busy"),
-                    "final-busy",
-                    index,
-                ))
+                crate::knowledge::store::stage::gate::arm(
+                    &crate::knowledge::store::stage::busy_gate_key(
+                        store.repo(),
+                        &entry("final-busy"),
+                        "final-busy",
+                        index,
+                    ),
+                )
             })
             .collect();
 
@@ -1941,11 +1960,13 @@ mod tests {
         let candidate_commit: gix::hash::ObjectId = candidate.commit.0.parse().expect("object id");
         let name = crate::knowledge::store::refs::document_head(&document).expect("ref");
 
-        let handle = crate::knowledge::store::stage::gate::arm(&crate::knowledge::store::stage::head_cas_gate_key(
-            store.repo(),
-            &entry("post-decision-parent"),
-            "post-decision-parent",
-        ));
+        let handle = crate::knowledge::store::stage::gate::arm(
+            &crate::knowledge::store::stage::head_cas_gate_key(
+                store.repo(),
+                &entry("post-decision-parent"),
+                "post-decision-parent",
+            ),
+        );
         let batch = {
             let store = std::sync::Arc::clone(&store);
             let attempt = attempt.clone();
@@ -2014,11 +2035,13 @@ mod tests {
         let v2_commit: gix::hash::ObjectId = v2.commit.0.parse().expect("object id");
         let name = crate::knowledge::store::refs::document_head(&document).expect("ref");
 
-        let gate = crate::knowledge::store::stage::gate::arm(&crate::knowledge::store::stage::head_cas_gate_key(
-            store.repo(),
-            &entry("superseded-by-later"),
-            "superseded-by-later",
-        ));
+        let gate = crate::knowledge::store::stage::gate::arm(
+            &crate::knowledge::store::stage::head_cas_gate_key(
+                store.repo(),
+                &entry("superseded-by-later"),
+                "superseded-by-later",
+            ),
+        );
         let batch = {
             let store = std::sync::Arc::clone(&store);
             let attempt = attempt.clone();
@@ -2176,8 +2199,10 @@ mod tests {
         let message = format!(
             "mindcore document v2\n\nDocument-Version: 2\nDocument-State: live\n\
              Document-Address: {}/{}\n",
-            crate::knowledge::store::refs::enc("collection", document.collection.as_bytes()).expect("enc"),
-            crate::knowledge::store::refs::enc("entry id", document.entry_id.as_bytes()).expect("enc")
+            crate::knowledge::store::refs::enc("collection", document.collection.as_bytes())
+                .expect("enc"),
+            crate::knowledge::store::refs::enc("entry id", document.entry_id.as_bytes())
+                .expect("enc")
         );
         let merged = store
             .repo()

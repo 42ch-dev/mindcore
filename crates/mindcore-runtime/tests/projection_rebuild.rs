@@ -16,10 +16,10 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use mindcore_runtime::knowledge::store::GitDocumentStore;
-use mindcore_spi::knowledge::{DocumentRef, DocumentStore, StageRequest};
 use mindcore_runtime::spoke::entry::catchup::{catch_up, catch_up_collection, CatchUpOutcome};
 use mindcore_runtime::spoke::entry::rebuild;
 use mindcore_runtime::spoke::entry::TenantRepos;
+use mindcore_spi::knowledge::{DocumentRef, DocumentStore, StageRequest};
 use mindcore_sqlite::derived_views::{read_review_items, write_decision, Decision, DecisionStatus};
 use mindcore_sqlite::projection::{self, StoredProjection};
 use mindcore_sqlite::{ConnectionHandle, TenantAuthorities, TenantDb};
@@ -811,7 +811,13 @@ async fn a_full_rebuild_restores_the_findings_and_the_decision_still_joins() {
         "the retained records",
     );
     let seeded = expect_ok(
-        mindcore_runtime::spoke::entry::evidence::rebuild(&t.db.connection, &t.store, &doc, &records).await,
+        mindcore_runtime::spoke::entry::evidence::rebuild(
+            &t.db.connection,
+            &t.store,
+            &doc,
+            &records,
+        )
+        .await,
         "the findings' first computation",
     );
     assert_eq!(
@@ -1058,8 +1064,12 @@ async fn a_rebuild_keeps_a_targets_obligation_while_a_bound_source_has_a_gap() {
             let connection = t.db.connection.clone();
             let document = document.clone();
             async move {
-                mindcore_runtime::spoke::entry::evidence::projected_shape(&connection, &document, version)
-                    .await
+                mindcore_runtime::spoke::entry::evidence::projected_shape(
+                    &connection,
+                    &document,
+                    version,
+                )
+                .await
             }
         },
     )

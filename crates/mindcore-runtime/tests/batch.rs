@@ -1067,7 +1067,10 @@ mod facts {
         assert_eq!(receipt.incomplete.len(), 1);
         let refused = &receipt.incomplete[0];
         assert_eq!(refused.position, 1, "declared order");
-        assert_eq!(refused.retry, mindcore_runtime::spoke::entry::batch::Retry::Alone);
+        assert_eq!(
+            refused.retry,
+            mindcore_runtime::spoke::entry::batch::Retry::Alone
+        );
         assert_eq!(refused.code.as_deref(), Some("INVALID_INPUT"));
         assert_eq!(
             revisions(&fixture, &["spec.fact_f1", "spec.fact_f3"]).await,
@@ -1131,7 +1134,6 @@ mod documents {
 
     use mindcore_base::boundary::CallerId;
     use mindcore_base::ids::MindId;
-    use mindcore_spi::DocumentStore;
     use mindcore_runtime::spoke::entry::batch::{
         documents, documents_declared_digest, documents_fallback, BatchIdentity, BatchRequirement,
         CommittedIdentity, DocumentItem, Retry, ATOMIC_CAPABILITY, BATCH_CAPABILITY,
@@ -1140,6 +1142,7 @@ mod documents {
     use mindcore_runtime::spoke::entry::intent::REQUEST_DIGEST_MISMATCH;
     use mindcore_runtime::spoke::entry::split::SplitKnowledgePort;
     use mindcore_runtime::spoke::entry::TenantRepos;
+    use mindcore_spi::DocumentStore;
     use mindcore_sqlite::minds::CreateMind;
     use mindcore_sqlite::ConnectionHandle;
     use mindcore_sqlite::{bind_caller, RoutedKnowledgeStore, TenantAuthorities};
@@ -2854,7 +2857,10 @@ mod documents {
         )
         .await
         .unwrap_ok("the receipt lookup");
-        assert_eq!(lookup, mindcore_runtime::spoke::entry::receipt::Receipt::Unknown);
+        assert_eq!(
+            lookup,
+            mindcore_runtime::spoke::entry::receipt::Receipt::Unknown
+        );
         let replay = expect_ok(
             documents_fallback(
                 &fixture.split,
@@ -3590,9 +3596,9 @@ mod memory {
         let items = vec![item("m-1", "the north gate is closed at dusk")];
         let receipt = expect_ok(run(&fixture, &batch, &items).await, "the batch");
         let candidate_id = match &receipt.committed[0].identity {
-            mindcore_runtime::spoke::entry::batch::CommittedIdentity::Candidate { candidate_id } => {
-                candidate_id.clone()
-            }
+            mindcore_runtime::spoke::entry::batch::CommittedIdentity::Candidate {
+                candidate_id,
+            } => candidate_id.clone(),
             other => panic!("unexpected identity {other:?}"),
         };
         let review_key = batch.request_id(SPACE, "m-1").unwrap_ok("digest");
@@ -3737,12 +3743,12 @@ mod cognition {
     use std::time::Duration;
 
     use async_trait::async_trait;
+    use mindcore_runtime::spoke::entry::batch::{cognition, BatchIdentity, CognitionItem};
+    use mindcore_runtime::spoke::MemoryWorkflowBinding;
     use mindcore_spi::{
         CognitiveTaskKind, MindCapabilities, PolicyDecision, PolicyHook, Reasoner, SettlementDraft,
         SpiError, SpiMindWorkflows, StructuredReasonRequest,
     };
-    use mindcore_runtime::spoke::entry::batch::{cognition, BatchIdentity, CognitionItem};
-    use mindcore_runtime::spoke::MemoryWorkflowBinding;
     use mindcore_sqlite::ConnectionHandle;
     use mindcore_sqlite::MindStore;
     use serde_json::json;
@@ -4059,7 +4065,8 @@ mod cognition {
             .iter()
             .map(|item| match &item.identity {
                 mindcore_runtime::spoke::entry::batch::CommittedIdentity::Cognition {
-                    append_seq, ..
+                    append_seq,
+                    ..
                 } => *append_seq,
                 other => panic!("unexpected identity {other:?}"),
             })
@@ -4150,11 +4157,6 @@ mod cross {
     use async_trait::async_trait;
     use mindcore_base::boundary::CallerId;
     use mindcore_base::ids::MindId;
-    use mindcore_spi::knowledge::DocumentStore;
-    use mindcore_spi::{
-        Evidence, MindCapabilities, PolicyDecision, PolicyHook, Reasoner, SettlementDraft,
-        SpiError, SpiMindWorkflows, StructuredReasonRequest,
-    };
     use mindcore_runtime::spoke::entry::batch::{
         cognition, documents, facts, memory, BatchIdentity, CognitionItem, DocumentItem, FactItem,
         MemoryItem,
@@ -4162,6 +4164,11 @@ mod cross {
     use mindcore_runtime::spoke::entry::split::SplitKnowledgePort;
     use mindcore_runtime::spoke::entry::TenantRepos;
     use mindcore_runtime::spoke::{MemoryAdapter, MemoryWorkflowBinding, MindKnowledgePort};
+    use mindcore_spi::knowledge::DocumentStore;
+    use mindcore_spi::{
+        Evidence, MindCapabilities, PolicyDecision, PolicyHook, Reasoner, SettlementDraft,
+        SpiError, SpiMindWorkflows, StructuredReasonRequest,
+    };
     use mindcore_sqlite::minds::knowledge_collection_of;
     use mindcore_sqlite::ConnectionHandle;
     use mindcore_sqlite::{bind_caller, RoutedKnowledgeStore, TenantAuthorities, TenantDb};

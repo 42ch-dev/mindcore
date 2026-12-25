@@ -20,6 +20,13 @@
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{json, Map, Value};
 
+use crate::spoke::carrier::ViewLayer;
+use crate::spoke::entry::intent::REQUEST_DIGEST_MISMATCH;
+use crate::spoke::entry::split::{DOCUMENT_LABEL_INVALID, DOCUMENT_PREFIX, DOCUMENT_TYPE};
+use crate::spoke::{
+    Cognition, ContainerView, DeletedDocument, MemoryAdapter, MemoryStage, MemoryWorkflowBinding,
+    MindKnowledgePort, ServedWriteReceipt,
+};
 use mindcore_base::boundary::CallerId;
 use mindcore_base::ids::{mint, MindId, SpaceId};
 use mindcore_base::ir::{
@@ -36,13 +43,6 @@ use mindcore_spi::{
 };
 #[cfg(feature = "deliberation")]
 use mindcore_spi::{DeliberateOutcome, DeliberateRequest};
-use crate::spoke::carrier::ViewLayer;
-use crate::spoke::entry::intent::REQUEST_DIGEST_MISMATCH;
-use crate::spoke::entry::split::{DOCUMENT_LABEL_INVALID, DOCUMENT_PREFIX, DOCUMENT_TYPE};
-use crate::spoke::{
-    Cognition, ContainerView, DeletedDocument, MemoryAdapter, MemoryStage, MemoryWorkflowBinding,
-    MindKnowledgePort, ServedWriteReceipt,
-};
 use mindcore_sqlite::minds::Mind as MindRow;
 use mindcore_sqlite::{
     bind_caller, knowledge_entry_page, list_entries_in, principal_tenant, read_entry,
@@ -2854,12 +2854,8 @@ impl Mind {
                 ))
             }
         };
-        match crate::spoke::admitted_mind_in(
-            &mut guard,
-            self.caller.as_str(),
-            self.row.id.as_str(),
-        )
-        .await
+        match crate::spoke::admitted_mind_in(&mut guard, self.caller.as_str(), self.row.id.as_str())
+            .await
         {
             Ok(_) => {}
             Err(reject) => {

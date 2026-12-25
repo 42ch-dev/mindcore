@@ -3,8 +3,8 @@
 
 use std::sync::Arc;
 
-use mindcore_base::ids::SpaceId;
 use crate::knowledge::store::GitDocumentStore;
+use mindcore_base::ids::SpaceId;
 use mindcore_spi::knowledge::{
     ChangeEntry, DocumentDiff, DocumentRef, DocumentStore, DocumentVersion, KnowledgeError,
 };
@@ -191,8 +191,13 @@ impl MindHistoryReads {
         let Some(tenant) = mindcore_sqlite::principal_tenant(principal) else {
             return refuse();
         };
-        self.admit_identity(crate::spoke::principal_id(principal), tenant, scope, documents)
-            .await
+        self.admit_identity(
+            crate::spoke::principal_id(principal),
+            tenant,
+            scope,
+            documents,
+        )
+        .await
     }
 
     /// The scoped entry's admission: the scope's bound caller and tenant are the only identity,

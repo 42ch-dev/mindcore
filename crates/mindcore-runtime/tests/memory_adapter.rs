@@ -6650,9 +6650,10 @@ async fn admitted_mind_answers_one_refusal_and_names_the_registered_collection()
     tx.commit().await.expect("commit mind");
     drop(lease_of_tx);
 
-    let admitted = mindcore_runtime::spoke::admitted_mind(&harness.connection, PRINCIPAL, "mind_admitted")
-        .await
-        .expect("an admitted Mind is answered");
+    let admitted =
+        mindcore_runtime::spoke::admitted_mind(&harness.connection, PRINCIPAL, "mind_admitted")
+            .await
+            .expect("an admitted Mind is answered");
     assert_eq!(
         admitted.collection,
         minds::knowledge_collection_of(&MindId::new("mind_admitted")),
@@ -6664,9 +6665,13 @@ async fn admitted_mind_answers_one_refusal_and_names_the_registered_collection()
         "the admission names the carrier entry the create wrote"
     );
     assert_eq!(
-        mindcore_runtime::spoke::admitted_carrier_entry(&harness.connection, PRINCIPAL, "mind_admitted")
-            .await
-            .expect("the carrier entry is answered"),
+        mindcore_runtime::spoke::admitted_carrier_entry(
+            &harness.connection,
+            PRINCIPAL,
+            "mind_admitted"
+        )
+        .await
+        .expect("the carrier entry is answered"),
         admitted.carrier_entry_id,
         "the deliberate entry stays the carrier id of the same admission"
     );

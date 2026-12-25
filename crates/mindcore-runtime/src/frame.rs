@@ -3,15 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use mindcore_base::ids::SpaceId;
 use crate::knowledge::store::GitDocumentStore;
-use mindcore_spi::frame::{FrameAdmission, RuleReader, RuleSet, SectionKey};
-use mindcore_spi::knowledge::{
-    AdmittedReadBinding, DocumentVersion, KnowledgeError, ReadScope, ReadTarget,
-};
-use mindcore_spi::retrieval::{is_reserved_kind, HARD_RULE_KINDS};
-use mindcore_spi::DocumentStore;
-use mindcore_spi::{Suppression, VisibleSet};
 use crate::spoke::carrier::{MemoryAnchorCarrier, SourceAnchorCarrier};
 use crate::spoke::entry::TenantRepos;
 use crate::spoke::frame_reader::{load_hard_rules, StoreRuleVersionFence};
@@ -19,6 +11,14 @@ use crate::spoke::{
     admitted_mind_at, authorize_knowledge_at, MindKnowledgePort, ProjectionReadBinding,
     SqliteReadAdmission,
 };
+use mindcore_base::ids::SpaceId;
+use mindcore_spi::frame::{FrameAdmission, RuleReader, RuleSet, SectionKey};
+use mindcore_spi::knowledge::{
+    AdmittedReadBinding, DocumentVersion, KnowledgeError, ReadScope, ReadTarget,
+};
+use mindcore_spi::retrieval::{is_reserved_kind, HARD_RULE_KINDS};
+use mindcore_spi::DocumentStore;
+use mindcore_spi::{Suppression, VisibleSet};
 use mindcore_sqlite::{principal_tenant, retrieval::SqliteRetrieval, TenantDb, TransactionGuard};
 use spoke_operations::{
     filter_knowledge_entries_by_scope, SpokeReject, SpokeRejectCode, SpokeResult,

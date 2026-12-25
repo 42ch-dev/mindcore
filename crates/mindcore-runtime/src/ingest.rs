@@ -18,11 +18,6 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
-use mindcore_base::boundary::CallerId;
-use mindcore_base::ids::SpaceId;
-use mindcore_base::ir::{MemoryRepository, ReceiptKey, ReceiptRead, ReceiptState};
-use mindcore_spi::knowledge::{DocumentRef, DocumentVersion};
-use mindcore_spi::{HostServices, PolicyDecision, PolicyHook, Reasoner, SettlementDraft, SpiError};
 use crate::spoke::entry::batch::{
     self, BatchIdentity, BatchReceipt, BatchState, CommittedIdentity, CommittedItem, DocumentItem,
     Family, MemoryItem,
@@ -30,6 +25,11 @@ use crate::spoke::entry::batch::{
 use crate::spoke::entry::receipt::Receipt;
 use crate::spoke::entry::split::{DOCUMENT_LABEL_INVALID, DOCUMENT_PREFIX, DOCUMENT_TYPE};
 use crate::spoke::{MemoryStage, MindHistoryReads, MindKnowledgePort, ServedWriteReceipt};
+use mindcore_base::boundary::CallerId;
+use mindcore_base::ids::SpaceId;
+use mindcore_base::ir::{MemoryRepository, ReceiptKey, ReceiptRead, ReceiptState};
+use mindcore_spi::knowledge::{DocumentRef, DocumentVersion};
+use mindcore_spi::{HostServices, PolicyDecision, PolicyHook, Reasoner, SettlementDraft, SpiError};
 use mindcore_sqlite::ingest::{
     self, ChunkCheckpoint, IngestRun, ProposalRow, RunKey, StartOutcome, STATE_COMMITTED,
     STATE_COMPLETED, STATE_DECLARED, STATE_FAILED, STATE_PARTIAL, STATE_PENDING, STATE_REJECTED,
@@ -4865,9 +4865,9 @@ Page two
 mod legacy_replay_tests {
     use super::*;
     use crate::minds::{self, CreateMind};
+    use crate::spoke::entry::TenantRepos;
     use crate::TenantAuthorities;
     use mindcore_base::boundary::CallerId;
-    use crate::spoke::entry::TenantRepos;
     use mindcore_sqlite::MindStore;
     use spoke_schemas::Principal;
     use std::sync::Arc;
