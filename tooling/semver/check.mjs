@@ -31,6 +31,7 @@ export const PUBLISHABLE = [
   'mindcore-sqlite',
   'mindcore-runtime',
   'mindcore-nshm',
+  'mindcore-cli',
 ];
 
 // Tables cargo rejects at package time when a path dep has no `version`.

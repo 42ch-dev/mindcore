@@ -43,7 +43,7 @@ const crateToml = (
   writeFileSync(join(dir, 'Cargo.toml'), body);
 };
 
-// The internal edges the five public crates ship: each entry lists the crates
+// The internal edges the six public crates ship: each entry lists the crates
 // below it in publish order, and each pin carries the workspace version.
 const PUBLIC_DEPS = {
   'mindcore-base': [],
@@ -51,6 +51,7 @@ const PUBLIC_DEPS = {
   'mindcore-sqlite': ['mindcore-base', 'mindcore-spi'],
   'mindcore-runtime': ['mindcore-base', 'mindcore-spi', 'mindcore-sqlite'],
   'mindcore-nshm': ['mindcore-base', 'mindcore-runtime'],
+  'mindcore-cli': ['mindcore-base', 'mindcore-runtime'],
 };
 
 // `publish = false`: never packaged for the registry, so the rules above do not
@@ -86,13 +87,14 @@ after(() => {
   for (const dir of scratch.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
-test('publishes five crates in dependency order with mindcore-nshm last', () => {
+test('publishes six crates in dependency order with mindcore-cli last', () => {
   assert.deepEqual(PUBLISHABLE, [
     'mindcore-base',
     'mindcore-spi',
     'mindcore-sqlite',
     'mindcore-runtime',
     'mindcore-nshm',
+    'mindcore-cli',
   ]);
 });
 
@@ -483,7 +485,7 @@ test('diffs the crates the baseline tag shipped and skips the names it did not p
     git('add', '--all');
     git('commit', '--quiet', '-m', 'release 0.1.0');
     git('tag', 'v0.1.0');
-    // This head makes all five public.
+    // This head makes all six public.
     cleanFixture(root);
     commit('publish the runtime closure');
 
@@ -507,7 +509,7 @@ test('diffs the crates the baseline tag shipped and skips the names it did not p
     for (const name of ['mindcore-base', 'mindcore-spi', 'mindcore-sqlite']) {
       assert.ok(diffs.includes(`-p ${name}`), `${name} shipped at v0.1.0 and must be diffed`);
     }
-    for (const name of ['mindcore-runtime', 'mindcore-nshm']) {
+    for (const name of ['mindcore-runtime', 'mindcore-nshm', 'mindcore-cli']) {
       assert.ok(!diffs.includes(`-p ${name}`), `${name} was not published at v0.1.0`);
       assert.ok(run.stdout.includes(`${name} was not published at v0.1.0`), run.stdout);
     }
