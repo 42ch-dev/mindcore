@@ -114,7 +114,7 @@ pub(super) async fn mind() -> (TempDir, MindStore, Mind) {
         SpokeResult::Ok(created) => created,
         SpokeResult::Reject(reject) => panic!("the Mind is created: {reject:?}"),
     };
-    let adapter = mindcore_spoke::MemoryAdapter::new(false);
+    let adapter = crate::spoke::MemoryAdapter::new(false);
     let caller: spoke_schemas::Principal = serde_json::from_value(json!({
         "principal_id": OWNER,
         "extensions": {},

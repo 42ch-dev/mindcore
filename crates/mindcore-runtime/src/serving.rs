@@ -28,7 +28,7 @@ use serde_json::Value;
 
 use mindcore_base::ids::SpaceId;
 use mindcore_spi::{EmbeddingIdentity, MindWorkflows, SpiError, SpiMindWorkflows};
-use mindcore_spoke::{
+use crate::spoke::{
     admitted_mind, authorize_knowledge, entry::split::SplitKnowledgePort, entry::TenantRepos,
     is_mind_admission_refusal, KnowledgeHydrationFace, KnowledgeViewFace, MemoryWorkflowBinding,
     MindHistoryPort, ServedMemory, StandardKnowledgeSource, TRANSFER_OPERATIONS,
@@ -152,7 +152,7 @@ impl MindcoreServe {
         // Every assembly validates one authority before it builds anything, with or without an
         // override builder: the store's composition and the cache's must be the same value.
         if let SpokeResult::Reject(reject) =
-            mindcore_spoke::ensure_same_composition(store.host_services(), repos.services())
+            crate::spoke::ensure_same_composition(store.host_services(), repos.services())
         {
             return SpokeResult::Reject(reject);
         }
@@ -258,7 +258,7 @@ impl MindcoreServe {
         // One surface runs on one execution ownership: the value the store was
         // composed with, so a workflow call and its nested provider calls cannot
         // disagree about where a deadline or a blocking job runs.
-        if let SpokeResult::Reject(reject) = mindcore_spoke::ensure_same_composition(
+        if let SpokeResult::Reject(reject) = crate::spoke::ensure_same_composition(
             self.store.host_services(),
             self.repos.services(),
         ) {
@@ -881,7 +881,7 @@ pub struct ServeFaces {
     pub memory: Option<Arc<dyn ServedMemory>>,
     /// Whether the per-Mind knowledge face is composed.
     ///
-    /// `true` composes the scoped knowledge face — [`mindcore_spoke::MindKnowledgePort`]
+    /// `true` composes the scoped knowledge face — [`crate::spoke::MindKnowledgePort`]
     /// over the store's per-call routed store, with one admission for every Mind — and advertises
     /// `spoke-knowledge` and `spoke-knowledge-scoped` together. `false` composes and advertises
     /// none, and the knowledge ops keep the dispatch-deny answer. `ke-ownership` is not
@@ -1212,13 +1212,13 @@ fn derive_manifest(
     if knowledge {
         // The read carriers are extension maps, so a peer learns which ones this host serves here,
         // at hello, rather than by probing and telling an omission from a refusal.
-        let key = ExtensionKey::try_from(mindcore_spoke::carrier::NAMESPACE)
+        let key = ExtensionKey::try_from(crate::spoke::carrier::NAMESPACE)
             .expect("the carrier namespace matches the manifest extension pattern");
         manifest
             .extensions
             .entry(key)
             .or_default()
-            .insert("features".to_owned(), mindcore_spoke::carrier::features());
+            .insert("features".to_owned(), crate::spoke::carrier::features());
     }
     if !tools.is_empty()
         && !manifest

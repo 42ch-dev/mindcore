@@ -126,7 +126,7 @@ async fn authenticated_open_binds_the_registry_caller_and_requires_a_tenant() {
         .unwrap();
     let created = ok(minds::create(&store, &request(OWNER)).await);
     let foreign = ok(minds::create(&foreign_store, &request(OWNER)).await);
-    let repos = Arc::new(mindcore_spoke::entry::TenantRepos::new(authorities));
+    let repos = Arc::new(mindcore_runtime::spoke::entry::TenantRepos::new(authorities));
     let principal = serde_json::from_value(json!({
         "principal_id": OWNER, "extensions": {"mindcore": {"tenant": "acme"}}
     }))
@@ -269,7 +269,7 @@ async fn capture_candidate(handle: &Mind, key: &str, text: &str) -> String {
 
 /// Register the test subject on the Mind's space, as the embedding host does before capture.
 async fn ensure_subject(store: &MindStore, space_id: &str) {
-    let adapter = mindcore_spoke::MemoryAdapter::new(false);
+    let adapter = mindcore_runtime::spoke::MemoryAdapter::new(false);
     let caller: spoke_schemas::Principal = serde_json::from_value(json!({
         "principal_id": OWNER,
         "extensions": {},
@@ -628,7 +628,7 @@ async fn the_journal_publication_runs_on_the_host_worker() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_served_promote_publication_runs_on_the_host_worker() {
     use mindcore_spi::WorkflowBinding;
-    use mindcore_spoke::MemoryWorkflowBinding;
+    use mindcore_runtime::spoke::MemoryWorkflowBinding;
     use spoke_schemas::Principal;
 
     let (dir, store) = fixture().await;
@@ -686,7 +686,7 @@ async fn the_served_promote_publication_runs_on_the_host_worker() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_served_promote_join_failure_is_uncertain_after_staging() {
     use mindcore_spi::WorkflowBinding;
-    use mindcore_spoke::MemoryWorkflowBinding;
+    use mindcore_runtime::spoke::MemoryWorkflowBinding;
     use spoke_schemas::Principal;
 
     let (dir, store) = fixture().await;
@@ -1046,7 +1046,7 @@ async fn the_public_publisher_refuses_to_replace_bytes_that_moved_past_its_prior
     let target = root.join(path);
     std::fs::create_dir_all(target.parent().expect("a parent")).expect("the target directory");
     std::fs::write(&target, "the tombstoned projection").expect("the current projection");
-    let stale_prior = mindcore_spoke::content_digest("a superseded correction")
+    let stale_prior = mindcore_runtime::spoke::content_digest("a superseded correction")
         .expect("the prior projection digests");
 
     let refused = publisher(&[json!({
@@ -1093,7 +1093,7 @@ async fn the_public_publisher_refuses_to_replace_bytes_that_moved_past_its_prior
     // The matching prior swaps the file, and a repeat of the same target (its bytes already
     // landed) republishes idempotently for a retained retry.
     let current = std::fs::read_to_string(&target).expect("the current projection");
-    let matching = mindcore_spoke::content_digest(&current).expect("the current digest");
+    let matching = mindcore_runtime::spoke::content_digest(&current).expect("the current digest");
     publisher(&[json!({
         "path": path,
         "content": "a newer projection",
@@ -1128,7 +1128,7 @@ async fn the_public_publisher_refuses_a_prior_bearing_target_symlink() {
     let path = "records/rec_escape.md";
     let link = root.join(path);
     std::os::unix::fs::symlink(&victim, &link).expect("swap in the target symlink");
-    let prior = mindcore_spoke::content_digest("bytes outside the journal root")
+    let prior = mindcore_runtime::spoke::content_digest("bytes outside the journal root")
         .expect("the referent digests");
 
     // The prior matches the referent exactly, so only the symlink itself can refuse the read.
@@ -3388,7 +3388,7 @@ mod frame_refusal {
         RuleVersionFence, VisibleSet,
     };
     use mindcore_spi::{MindWorkflows, SpiMindWorkflows};
-    use mindcore_spoke::MemoryWorkflowBinding;
+    use mindcore_runtime::spoke::MemoryWorkflowBinding;
     use spoke_schemas::Principal;
 
     struct Unreachable;
@@ -3890,7 +3890,7 @@ mod frame_refusal {
         let store = MindStore::open(&authority.directory.join("authority.sqlite3"))
             .await
             .unwrap();
-        let repos = Arc::new(mindcore_spoke::entry::TenantRepos::new(authorities));
+        let repos = Arc::new(mindcore_runtime::spoke::entry::TenantRepos::new(authorities));
         let owner: Principal = serde_json::from_value(json!({
             "principal_id": OWNER, "extensions": {"mindcore": {"tenant": "acme"}}
         }))
@@ -4036,7 +4036,7 @@ mod frame_refusal {
         let sibling = ok(minds::create(&store, &request(OWNER)).await);
         let foreign = ok(minds::create(&store, &request("foreign_owner")).await);
         ensure_subject(&store, created.id.as_str()).await;
-        let repos = Arc::new(mindcore_spoke::entry::TenantRepos::new(authorities.clone()));
+        let repos = Arc::new(mindcore_runtime::spoke::entry::TenantRepos::new(authorities.clone()));
         let owner: Principal = serde_json::from_value(json!({
             "principal_id": OWNER, "extensions": {"mindcore": {"tenant": "acme"}}
         }))
@@ -6599,7 +6599,7 @@ const SOURCE_COLLECTION: &str = "shared";
 struct KnowledgeFixture {
     _dir: TempDir,
     store: MindStore,
-    repos: Arc<mindcore_spoke::entry::TenantRepos>,
+    repos: Arc<mindcore_runtime::spoke::entry::TenantRepos>,
     principal: mindcore_runtime::Principal,
     mind: String,
 }
@@ -6621,12 +6621,12 @@ async fn knowledge_fixture_activated(activated: bool) -> KnowledgeFixture {
         dir.path().join("authority"),
     )
     .await));
-    let repos = Arc::new(mindcore_spoke::entry::TenantRepos::new(Arc::clone(
+    let repos = Arc::new(mindcore_runtime::spoke::entry::TenantRepos::new(Arc::clone(
         &authorities,
     )));
     let authority = ok(authorities.for_tenant(TENANT).await);
     if activated {
-        ok(mindcore_spoke::entry::activation::activate(&authority.connection).await);
+        ok(mindcore_runtime::spoke::entry::activation::activate(&authority.connection).await);
     }
     ok(repos.for_tenant(TENANT).await);
     let store = MindStore::open(&authority.directory.join("authority.sqlite3"))
@@ -7835,7 +7835,7 @@ async fn a_written_document_is_still_searchable_after_the_mind_reopens() {
         fixture._dir.path().join("authority"),
     )
     .await));
-    let repos = Arc::new(mindcore_spoke::entry::TenantRepos::new(Arc::clone(
+    let repos = Arc::new(mindcore_runtime::spoke::entry::TenantRepos::new(Arc::clone(
         &authorities,
     )));
     let tenant = ok(authorities.for_tenant(TENANT).await);
@@ -8002,7 +8002,7 @@ async fn a_version_one_envelope_still_reads_back() {
 #[tokio::test]
 async fn a_control_character_at_a_line_end_round_trips_and_stays_searchable() {
     use mindcore_runtime::ingest::{DocumentImport, SourceDocument};
-    use mindcore_spoke::entry::batch::BatchState;
+    use mindcore_runtime::spoke::entry::batch::BatchState;
 
     let fixture = knowledge_fixture().await;
     let handle = fixture.handle().await;
@@ -8651,7 +8651,7 @@ async fn a_review_receipt_keeps_its_candidates_capture_placement() {
     let created = ok(minds::create(&store, &request(OWNER)).await);
     let space = created.id.as_str();
     ensure_subject(&store, space).await;
-    let repos = Arc::new(mindcore_spoke::entry::TenantRepos::new(Arc::clone(
+    let repos = Arc::new(mindcore_runtime::spoke::entry::TenantRepos::new(Arc::clone(
         &authorities,
     )));
     let principal = |id: &str| {

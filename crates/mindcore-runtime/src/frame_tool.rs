@@ -23,8 +23,8 @@ use mindcore_spi::frame::{
 };
 use mindcore_spi::frame_binding::HostExt;
 use mindcore_spi::{MindWorkflows, RetrievalInput, SpiError, SpiMindWorkflows, VisibleSet};
-use mindcore_spoke::entry::TenantRepos;
-use mindcore_spoke::MemoryWorkflowBinding;
+use crate::spoke::entry::TenantRepos;
+use crate::spoke::MemoryWorkflowBinding;
 use spoke_operations::{spoke_reject, SpokeReject, SpokeRejectCode, SpokeResult};
 use spoke_schemas::{MemoryRecallRequest, Principal};
 

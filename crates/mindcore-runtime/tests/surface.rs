@@ -17,8 +17,8 @@ use mindcore_runtime::tools::{
     ABSORB, DELIBERATE, READ_COGNITION, READ_CONTAINER_VIEW, RECALL_CONTEXT,
 };
 use mindcore_runtime::{AdoptionRoute, MindProviders, MindcoreServe, ServeFaces, ToolRegistration};
-use mindcore_spoke::entry::TenantRepos;
-use mindcore_spoke::{ServedMemory, TRANSFER_OPERATIONS};
+use mindcore_runtime::spoke::entry::TenantRepos;
+use mindcore_runtime::spoke::{ServedMemory, TRANSFER_OPERATIONS};
 use mindcore_sqlite::{MindStore, TenantAuthorities};
 use spoke_connect::core::CAPABILITY_SPOKE_JUDGMENT;
 use spoke_connect::remote::{

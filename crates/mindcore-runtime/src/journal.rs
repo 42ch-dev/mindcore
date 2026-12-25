@@ -54,7 +54,7 @@ use serde_json::Value;
 /// `prior`. A file whose projection digest differs is refused before
 /// the temporary file is written and before the rename, so a stale recovery can never overwrite a
 /// newer projection (a tombstone, a later correction) with its own older bytes. The digest is the
-/// adapter's own: [`mindcore_spoke::content_digest`] over the file's content, the same algorithm
+/// adapter's own: [`crate::spoke::content_digest`] over the file's content, the same algorithm
 /// that names the effect's `digest` and `prior`.
 pub fn journal_dir(
     root: impl Into<PathBuf>,
@@ -178,14 +178,14 @@ pub fn journal_dir(
                         ))))
                     }
                 };
-                let landed = mindcore_spoke::content_digest(&current).map_err(|error| {
+                let landed = crate::spoke::content_digest(&current).map_err(|error| {
                     SpiError::Settlement(spoke_reject(format!(
                         "the projection at {path} could not be digested: {error}"
                     )))
                 })?;
                 // A retained retry republishes a target that already landed before its settlement
                 // was interrupted: its own bytes are not a newer projection to protect.
-                let own = mindcore_spoke::content_digest(content).map_err(|error| {
+                let own = crate::spoke::content_digest(content).map_err(|error| {
                     SpiError::Settlement(spoke_reject(format!(
                         "journal target {path} could not be digested: {error}"
                     )))

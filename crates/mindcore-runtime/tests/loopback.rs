@@ -32,8 +32,8 @@ use mindcore_base::boundary::CallerId;
 use mindcore_base::ids::{MindId, SpaceId};
 use mindcore_base::ir::MemorySpaceRow;
 use mindcore_base::knowledge::{KnowledgeScope, ADOPTION_FAULT, SERVED_REVISION_BOUND};
-use mindcore_knowledge::standard_id::encode as encode_id;
-use mindcore_knowledge::CanonicalCompiler;
+use mindcore_runtime::knowledge::standard_id::encode as encode_id;
+use mindcore_runtime::knowledge::CanonicalCompiler;
 use mindcore_runtime::tools::{
     ABSORB, DELIBERATE, READ_COGNITION, READ_CONTAINER_VIEW, RECALL_CONTEXT,
 };
@@ -45,9 +45,9 @@ use mindcore_spi::{
     CognitiveTaskKind, Embedder, EmbeddingIdentity, PolicyDecision, PolicyHook, Reasoner,
     SettlementDraft, SpiError, StructuredReasonRequest,
 };
-use mindcore_spoke::entry::catchup::catch_up_collection;
-use mindcore_spoke::entry::TenantRepos;
-use mindcore_spoke::{MemoryAdapter, MemoryStage, ServedMemory, TransferService};
+use mindcore_runtime::spoke::entry::catchup::catch_up_collection;
+use mindcore_runtime::spoke::entry::TenantRepos;
+use mindcore_runtime::spoke::{MemoryAdapter, MemoryStage, ServedMemory, TransferService};
 use mindcore_sqlite::minds::{knowledge_collection_of, CreateMind};
 use mindcore_sqlite::{
     write_entry, ConnectionHandle, MindStore, ScopedKnowledgeStore, SqliteMemoryRepository,
@@ -7183,7 +7183,7 @@ async fn a_negotiated_connection_retires_the_primary_carriers_and_an_old_client_
 /// negotiates `spoke-knowledge-view` received then, and still receives.
 const OLD_CLIENT_FIXTURES: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../mindcore-spoke/tests/fixtures/m25/old-client"
+    "/tests/fixtures/m25/old-client"
 );
 
 /// The scope the baseline recorder put on the wire, copied from the retained baseline request
@@ -7264,7 +7264,7 @@ fn assert_frozen_fixture(name: &str, payload: &[u8]) {
 /// M25 wp1 Task 2, closing the M24 R2 residual (`I-000262`): the three old-client answer
 /// payloads are frozen from `1a036ae` and a peer that does not negotiate
 /// `spoke-knowledge-view` reproduces them byte for byte at the wp1 head. The fixtures live in
-/// `crates/mindcore-spoke/tests/fixtures/m25/old-client/`; the same requests recorded them, and
+/// `crates/mindcore-runtime/tests/fixtures/m25/old-client/`; the same requests recorded them, and
 /// the recorder is retained under the plan's `evidence/old-client-recorder/`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_old_client_receives_the_frozen_1a036ae_bytes() {
@@ -10506,7 +10506,7 @@ async fn v33_signed_responder_list_order_and_carrier_inclusion() {
 
 // ---------------------------------------------------------------------------------------------
 // M25 wp1 Task 3 — the retained-row conformance vectors V8-V17 and V34. Each answer is the
-// `1a036ae` bytes recorded under `crates/mindcore-spoke/tests/fixtures/m25/conformance/`: the
+// `1a036ae` bytes recorded under `crates/mindcore-runtime/tests/fixtures/m25/conformance/`: the
 // answer envelope's `payload` member (a port answer) or its `error` member (a tool refusal); the
 // variable envelope members — request id, sequence, session id and signature — are excluded.
 // V17's golden is the raw feature-array slice from the signed hello, never a re-serialization.
@@ -10516,7 +10516,7 @@ async fn v33_signed_responder_list_order_and_carrier_inclusion() {
 
 const M25_CONFORMANCE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../mindcore-spoke/tests/fixtures/m25/conformance"
+    "/tests/fixtures/m25/conformance"
 );
 const M25_SHARED: &str = "shared:design";
 const M25_P12: &str = "p12";
@@ -11375,7 +11375,7 @@ async fn the_write_gate_names_both_versions_of_the_document_fence() {
     let routed = Arc::new(mindcore_sqlite::RoutedKnowledgeStore::new(Arc::clone(
         &fixture.tenants,
     )));
-    let split = mindcore_spoke::entry::split::SplitKnowledgePort::new(
+    let split = mindcore_runtime::spoke::entry::split::SplitKnowledgePort::new(
         Arc::clone(&fixture.tenants),
         routed,
         Arc::clone(&repos),
@@ -11383,7 +11383,7 @@ async fn the_write_gate_names_both_versions_of_the_document_fence() {
     let mut scope = request_scope(SPACE, None);
     mindcore_sqlite::bind_caller(&mut scope, PRINCIPAL, TENANT, M25_SESSION);
     let put = |entry: KnowledgeEntry, base: Option<u64>| {
-        <mindcore_spoke::entry::split::SplitKnowledgePort as spoke_operations::ScopedKnowledgePort>::put_scoped_knowledge_entry(
+        <mindcore_runtime::spoke::entry::split::SplitKnowledgePort as spoke_operations::ScopedKnowledgePort>::put_scoped_knowledge_entry(
             &split,
             &scope,
             entry,
@@ -11442,7 +11442,7 @@ async fn the_write_gate_names_both_versions_of_the_document_fence() {
 //
 // The Mind is created through the production registry path, so its carrier keeps the
 // `character` entry type the standard view serves. Every expected answer is an independent
-// fixture under `crates/mindcore-spoke/tests/fixtures/m25/conformance/`, taken from this
+// fixture under `crates/mindcore-runtime/tests/fixtures/m25/conformance/`, taken from this
 // responder's own `payload` bytes: no test builds the expected bytes by serializing a typed
 // value it also asserts on.
 // ---------------------------------------------------------------------------------------------

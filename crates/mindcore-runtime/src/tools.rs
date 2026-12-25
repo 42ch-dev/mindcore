@@ -24,10 +24,10 @@ use serde_json::{json, Map, Value};
 use mindcore_spi::{AbsorbCandidateOutcome, ContextPack, HostServices, MindWorkflows};
 #[cfg(feature = "deliberation")]
 use mindcore_spi::{DeliberateOutcome, DeliberateRequest, Evidence};
-use mindcore_spoke::entry::batch::{self, BatchIdentity, DocumentItem, Family};
-use mindcore_spoke::entry::split::SplitKnowledgePort;
-use mindcore_spoke::entry::TenantRepos;
-use mindcore_spoke::{MemoryAdapter, MindKnowledgePort};
+use crate::spoke::entry::batch::{self, BatchIdentity, DocumentItem, Family};
+use crate::spoke::entry::split::SplitKnowledgePort;
+use crate::spoke::entry::TenantRepos;
+use crate::spoke::{MemoryAdapter, MindKnowledgePort};
 use mindcore_sqlite::{bind_caller, ConnectionHandle, LocalExecutor, TransactionGuard};
 use spoke_connect::remote::{ConnectResponder, MemoryAdmission, ToolHandler};
 use spoke_operations::{SpokeReject, SpokeRejectCode, SpokeResult};
@@ -759,7 +759,7 @@ async fn serve_extension(
                     code: SpokeRejectCode::IdempotencyConflict,
                     message: "the declared item list digest names another list".into(),
                     details: Some(reason_details(
-                        mindcore_spoke::entry::intent::REQUEST_DIGEST_MISMATCH,
+                        crate::spoke::entry::intent::REQUEST_DIGEST_MISMATCH,
                     )),
                 });
             }
@@ -1464,7 +1464,7 @@ async fn admitted_carrier_on_host(
                 if space_id == PANICKING_SPACE {
                     panic!("the admission worker panics on the test's own space");
                 }
-                LocalExecutor::run(mindcore_spoke::admitted_carrier_entry(
+                LocalExecutor::run(crate::spoke::admitted_carrier_entry(
                     &connection,
                     &principal_id,
                     &space_id,

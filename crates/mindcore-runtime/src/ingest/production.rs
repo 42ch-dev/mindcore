@@ -434,7 +434,7 @@ impl Mind {
     /// bytes for the other's offsets.
     async fn production_sources(
         &self,
-        port: &mindcore_spoke::MindKnowledgePort,
+        port: &crate::spoke::MindKnowledgePort,
         scope: &spoke_schemas::Scope,
         selection: &ProductionSources<'_>,
     ) -> SpokeResult<Vec<VerifiedSource>> {

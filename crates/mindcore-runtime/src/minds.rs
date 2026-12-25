@@ -9,7 +9,7 @@ pub use mindcore_sqlite::minds::{CreateMind, Mind, MindProfile, MindStatus, Prof
 use mindcore_base::boundary::CallerId;
 use mindcore_base::ids::MindId;
 use mindcore_spi::SpiError;
-use mindcore_spoke::MemoryAdapter;
+use crate::spoke::MemoryAdapter;
 use mindcore_sqlite::{MindStore, TransactionGuard};
 use spoke_operations::SpokeResult;
 

@@ -36,10 +36,10 @@ use mindcore_spi::{
 };
 #[cfg(feature = "deliberation")]
 use mindcore_spi::{DeliberateOutcome, DeliberateRequest};
-use mindcore_spoke::carrier::ViewLayer;
-use mindcore_spoke::entry::intent::REQUEST_DIGEST_MISMATCH;
-use mindcore_spoke::entry::split::{DOCUMENT_LABEL_INVALID, DOCUMENT_PREFIX, DOCUMENT_TYPE};
-use mindcore_spoke::{
+use crate::spoke::carrier::ViewLayer;
+use crate::spoke::entry::intent::REQUEST_DIGEST_MISMATCH;
+use crate::spoke::entry::split::{DOCUMENT_LABEL_INVALID, DOCUMENT_PREFIX, DOCUMENT_TYPE};
+use crate::spoke::{
     Cognition, ContainerView, DeletedDocument, MemoryAdapter, MemoryStage, MemoryWorkflowBinding,
     MindKnowledgePort, ServedWriteReceipt,
 };
@@ -295,7 +295,7 @@ fn uncertain_refusal(message: impl Into<String>) -> SpokeReject {
 /// JSON cannot satisfy is the adapter's terminal invalid-input refusal, never the retryable
 /// internal failure it used to be, and both paths answer the same request identically.
 fn decode_request<T: serde::de::DeserializeOwned>(body: &Value, what: &str) -> SpokeResult<T> {
-    mindcore_spoke::decode_request::<T>(body, what)
+    crate::spoke::decode_request::<T>(body, what)
 }
 
 /// A failure after the staging commit: rows may be durable, so the outcome is unknown and
@@ -840,7 +840,7 @@ impl Mind {
         store: &MindStore,
         principal: Principal,
         mind_id: &str,
-        repos: &Arc<mindcore_spoke::entry::TenantRepos>,
+        repos: &Arc<crate::spoke::entry::TenantRepos>,
     ) -> SpokeResult<Self> {
         Self::open_authenticated_with_clock(
             store,
@@ -858,14 +858,14 @@ impl Mind {
         store: &MindStore,
         principal: Principal,
         mind_id: &str,
-        repos: &Arc<mindcore_spoke::entry::TenantRepos>,
+        repos: &Arc<crate::spoke::entry::TenantRepos>,
         clock: Arc<dyn mindcore_spi::frame::FrameClock>,
     ) -> SpokeResult<Self> {
         // One authority for the whole handle: the store it opened and the cache it serves must
         // name the same composition, or the frame and the port would run on another host than the
         // provider calls. A mismatch never builds a handle.
         if let SpokeResult::Reject(reject) =
-            mindcore_spoke::ensure_same_composition(store.host_services(), repos.services())
+            crate::spoke::ensure_same_composition(store.host_services(), repos.services())
         {
             return SpokeResult::Reject(reject);
         }
@@ -1230,7 +1230,7 @@ impl Mind {
             SpokeResult::Ok(item) => item,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        mindcore_spoke::entry::batch::document_with_replay(split, &scope, &item, request_id, None)
+        crate::spoke::entry::batch::document_with_replay(split, &scope, &item, request_id, None)
             .await
     }
 
@@ -2668,7 +2668,7 @@ impl Mind {
         };
         let collection = match layered.registered_collection().await {
             Ok(collection) => collection,
-            Err(error) => return mindcore_spoke::layer_refusal(error, &scope.scope_id),
+            Err(error) => return crate::spoke::layer_refusal(error, &scope.scope_id),
         };
         // The search discipline: adopt published heads and ensure every lagging document before
         // anything ranks it.
@@ -2681,7 +2681,7 @@ impl Mind {
             .await
         {
             Ok(hits) => SpokeResult::Ok(hits),
-            Err(error) => mindcore_spoke::layer_refusal(error, &collection),
+            Err(error) => crate::spoke::layer_refusal(error, &collection),
         }
     }
 
@@ -2854,7 +2854,7 @@ impl Mind {
                 ))
             }
         };
-        match mindcore_spoke::admitted_mind_in(
+        match crate::spoke::admitted_mind_in(
             &mut guard,
             self.caller.as_str(),
             self.row.id.as_str(),
@@ -3041,7 +3041,7 @@ impl Mind {
     /// through it, never through a second split.
     pub(crate) fn documents_split(
         &self,
-    ) -> Option<&Arc<mindcore_spoke::entry::split::SplitKnowledgePort>> {
+    ) -> Option<&Arc<crate::spoke::entry::split::SplitKnowledgePort>> {
         self.port.as_ref().and_then(|port| port.split())
     }
 
@@ -3079,7 +3079,7 @@ impl Mind {
         let Some(frame) = &self.frame else {
             return not_authorized();
         };
-        match mindcore_spoke::admitted_mind(
+        match crate::spoke::admitted_mind(
             &self.connection,
             frame.principal().principal_id.as_str(),
             self.row.id.as_str(),
@@ -3087,7 +3087,7 @@ impl Mind {
         .await
         {
             Ok(_) => SpokeResult::Ok(()),
-            Err(reject) if mindcore_spoke::is_mind_admission_refusal(&reject) => {
+            Err(reject) if crate::spoke::is_mind_admission_refusal(&reject) => {
                 SpokeResult::Reject(reject)
             }
             Err(_) => retryable_internal("the live Mind admission could not be read"),

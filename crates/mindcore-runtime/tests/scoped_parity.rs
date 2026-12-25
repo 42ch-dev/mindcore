@@ -21,7 +21,7 @@ use tempfile::TempDir;
 
 use mindcore_base::boundary::CallerId;
 use mindcore_base::ids::MindId;
-use mindcore_knowledge::standard_id::encode as encode_id;
+use mindcore_runtime::knowledge::standard_id::encode as encode_id;
 use mindcore_runtime::scoped_read::{write_receipt_value, ContainerAfter};
 use mindcore_runtime::tools::{
     ASSEMBLE_MIND_FRAME, DELETE_KNOWLEDGE_DOCUMENT, KNOWLEDGE_HISTORY_GET, KNOWLEDGE_WRITE_RECEIPT,
@@ -32,10 +32,10 @@ use mindcore_runtime::{
     ServeFaces, SessionNegotiation,
 };
 use mindcore_spi::knowledge::{DocumentRef, DocumentStore, StageRequest};
-use mindcore_spoke::carrier::{self, ViewLayer};
-use mindcore_spoke::entry::catchup::catch_up_collection;
-use mindcore_spoke::entry::TenantRepos;
-use mindcore_spoke::{MemoryAdapter, MemoryStage, MindKnowledgePort};
+use mindcore_runtime::spoke::carrier::{self, ViewLayer};
+use mindcore_runtime::spoke::entry::catchup::catch_up_collection;
+use mindcore_runtime::spoke::entry::TenantRepos;
+use mindcore_runtime::spoke::{MemoryAdapter, MemoryStage, MindKnowledgePort};
 use mindcore_sqlite::minds::{knowledge_collection_of, CreateMind};
 use mindcore_sqlite::{
     bind_caller, write_entry, ConnectionHandle, MindStore, RoutedKnowledgeStore, TenantAuthorities,
@@ -59,7 +59,7 @@ use sqlx::Row;
 const SPEC: &str = include_str!("fixtures/m25/parity/vectors.json");
 const CONFORMANCE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../mindcore-spoke/tests/fixtures/m25/conformance"
+    "/tests/fixtures/m25/conformance"
 );
 const DIALER_SEED: [u8; 32] = [0x31u8; 32];
 /// The knowledge flags and every tool the parity vectors invoke.
@@ -607,7 +607,7 @@ impl Fixture {
             "the fixture declares the activation order the harness applies"
         );
         expect_ok(
-            mindcore_spoke::entry::activation::activate(&connection).await,
+            mindcore_runtime::spoke::entry::activation::activate(&connection).await,
             "activate the tenant's claims",
         );
         for document in spec
@@ -880,7 +880,7 @@ async fn assert_seed_state(fixture: &Fixture) {
     }
 
     expect_ok(
-        mindcore_spoke::entry::activation::require_activated(&fixture.connection).await,
+        mindcore_runtime::spoke::entry::activation::require_activated(&fixture.connection).await,
         "the activated tenant",
     );
 
@@ -1337,7 +1337,7 @@ async fn seed_gated_document(
     let port = MindKnowledgePort::new(
         Arc::clone(tenants),
         Arc::clone(repos),
-        Arc::new(mindcore_spoke::entry::split::SplitKnowledgePort::new(
+        Arc::new(mindcore_runtime::spoke::entry::split::SplitKnowledgePort::new(
             Arc::clone(tenants),
             routed.clone(),
             Arc::clone(repos),
@@ -1368,7 +1368,7 @@ async fn seed_gated_document(
 /// Publish one document: staged head, disclosure record, projection walk.
 async fn publish_document(
     connection: &ConnectionHandle,
-    store: &mindcore_knowledge::store::GitDocumentStore,
+    store: &mindcore_runtime::knowledge::store::GitDocumentStore,
     collection: &str,
     entry_id: &str,
     path: &str,
