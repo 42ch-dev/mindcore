@@ -37,7 +37,7 @@ Reuse `hybrid_scores` on the same page and ordering with bit-preserving decoded 
 ## Where it lives
 
 - `crates/mindcore-spi/src/{lib,workflows}.rs`: host contract, query slot, exact ranking and revalidation sequencing.
-- `crates/mindcore-spoke/src/workflows.rs`: authorized SQLite snapshot and cache-fill boundary. `crates/mindcore-sqlite/src/vectors.rs` and `crates/mindcore-sqlite/migrations/`: vector codec, scoped lookup/upsert and bulk retirement.
+- `crates/mindcore-runtime/src/spoke/workflows.rs`: authorized SQLite snapshot and cache-fill boundary. `crates/mindcore-sqlite/src/vectors.rs` and `crates/mindcore-sqlite/migrations/`: vector codec, scoped lookup/upsert and bulk retirement.
 - `crates/mindcore-runtime/src/lib.rs`: `MindcoreSurface::retire_embedding_identity`, the one host entry that sequences the slot clear and the partition delete.
 
 ## Change obligations

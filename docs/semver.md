@@ -32,6 +32,26 @@ version of the crates it actually depends on, so publishing them in topological
 order lets crates.io resolve every upload. The order is not a claim that every
 crate depends on every earlier one.
 
+## Cargo features
+
+The knowledge, SPOKE and deliberation layers are additive Cargo features of
+`mindcore-runtime`, not separate crates. `mindcore-sqlite`, `mindcore-spi` and
+`mindcore-nshm` carry their own feature switches; each crate's `Cargo.toml` is
+the declaration of its feature set and default features. Feature names, their
+implication chains and each publishable crate's default feature set are part of
+the published contract:
+
+- Adding a feature or an additive implication is backwards-compatible, but it
+  adds public API surface, so it lands on a minor bump under the pre-stable
+  rules.
+- Removing or renaming a feature, or changing a default feature set so a host
+  that relies on the default closure loses a module or links a new transport,
+  is a breaking change and lands on a minor bump while pre-stable.
+- The private `test-scoring` probe of `mindcore-spi` and the `test-gates` seams
+  of `mindcore-runtime` and `mindcore-sqlite` are test-only and are never part of
+  a host's feature contract; `tooling/semver/check.mjs` rejects `test-scoring`
+  in `mindcore-spi`.
+
 ## Pre-stable rules
 
 While the workspace is pre-stable:

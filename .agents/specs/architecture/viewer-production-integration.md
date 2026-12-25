@@ -68,7 +68,7 @@ The v1 methodology, imports without a profile, Rust constructors, multi-subject 
 
 - Native Shell surface: `crates/mindcore-nshm/`
 - Runtime methodology and journal: `crates/mindcore-runtime/src/ingest/` and related production modules
-- Persistence and migrations: `crates/mindcore-sqlite/`, `crates/mindcore-spoke/`
+- Persistence and migrations: `crates/mindcore-sqlite/`, `crates/mindcore-runtime/src/spoke/`
 - Consumer oracle: `fixtures/native-shell-consumer/`
 - Annotated fixture: `fixtures/viewer-baseline/`, `fixtures/viewer-intake/`
 - Application integration: `apps/mind-viewer/`

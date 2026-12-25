@@ -112,14 +112,14 @@ test('a selected package pulls its workspace dev-dependency closure in', () => {
 });
 
 test('dev-dependencies of a selected package are included recursively', () => {
-  // daemon dev-depends on knowledge and spi; knowledge normally depends on spi.
+  // daemon dev-depends on runtime and spi; runtime normally depends on spi.
   const specs = [
     { name: 'spi' },
-    { name: 'knowledge', deps: [{ name: 'spi' }] },
+    { name: 'runtime', deps: [{ name: 'spi' }] },
     {
       name: 'daemon',
       deps: [
-        { name: 'knowledge', kind: 'dev' },
+        { name: 'runtime', kind: 'dev' },
         { name: 'spi', kind: 'dev' },
       ],
     },
@@ -127,7 +127,7 @@ test('dev-dependencies of a selected package are included recursively', () => {
   ];
   assert.equal(
     select(specs, ['crates/daemon/src/lib.rs']),
-    '-p daemon -p knowledge -p spi',
+    '-p daemon -p runtime -p spi',
   );
 });
 

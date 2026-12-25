@@ -90,6 +90,35 @@ release workflow publishes a supported release in dependency order. Until one is
 Git is the recommended source for the whole family — mixing a registry crate from an earlier
 generation with a git crate that builds on the newer modules loads two copies of the same types.
 
+### Additive features
+
+The knowledge, SPOKE and deliberation layers ship as Cargo features of `mindcore-runtime`, not as
+separate crates. Its default feature set is `default = ["spoke", "deliberation"]`: the `Mind`
+facade, the SPOKE protocol adapter and the reasoner-driven settlement leg, with no transport. A
+host selects only what it uses with `default-features = false`:
+
+| Selection | What it compiles |
+| --- | --- |
+| `features = ["knowledge"]` | the document grammar, compiler and bare-Git store only — no SQLite and no SPOKE protocol adapter |
+| `features = ["spoke"]` | the above plus the `Mind` facade, the SPOKE protocol adapter and the in-process entry points; transport-free |
+| `features = ["deliberation"]` | the reasoner-driven settlement leg (`Mind::deliberate`); implies `spoke` and forwards `mindcore-spi/deliberation` |
+| `features = ["serving"]` | the Connect serving surface; implies `deliberation` and `spoke`, enables `mindcore-sqlite/serving`, and adds `spoke-connect` with its remote adapter plus `tokio-completion` |
+
+`tokio-completion` is the host-selected async executor adapter and stays off by default;
+`test-gates` is a dev-dependency-only test seam that never reaches a host. `mindcore-sqlite`
+likewise has `serving` (which adds `spoke-connect`) and `test-gates`; `mindcore-spi` defaults to
+`deliberation` and turns it off with `default-features = false`.
+
+```toml
+[dependencies]
+mindcore-runtime = { git = "https://github.com/42ch-dev/mindcore", default-features = false, features = ["serving"] }
+```
+
+`mindcore-nshm` has no default features: it depends on `mindcore-runtime` with
+`default-features = false, features = ["spoke"]`, so its default closure is persistence-only and
+links no transport. Its `deliberation` feature forwards `mindcore-runtime/deliberation` and exports
+`handle.deliberate`.
+
 ## Quickstart
 
 ```toml
@@ -101,6 +130,9 @@ mindcore-base = { git = "https://github.com/42ch-dev/mindcore" }
 mindcore-sqlite = { git = "https://github.com/42ch-dev/mindcore" }
 mindcore-runtime = { git = "https://github.com/42ch-dev/mindcore" }
 ```
+
+The snippet takes `mindcore-runtime`'s default features; a host that needs a narrower or serving
+selection sets `default-features = false` as [Additive features](#additive-features) describes.
 
 The complete runnable example and its resolved dependency set are owned by the checkout's
 [`Cargo.toml`](Cargo.toml) and [`Cargo.lock`](Cargo.lock): the SPOKE crates, the async runtime the
@@ -161,8 +193,9 @@ What it serves is `mindcore-runtime`'s. `MindcoreServe` composes the workflow en
 knowledge face, the host's memory service and the optional history and adoption faces into a
 `MindcoreSurface`, and the advertised
 `capabilities` and `tools` are derived from what is actually served, never from a host-supplied
-string. Connect is opt-in: `mindcore-runtime` and `mindcore-sqlite` compile it only under their
-`serving` feature, the default build links no transport, and an embedding host that
+string. Connect is opt-in: `mindcore-runtime`'s `serving` feature implies `deliberation` and
+`spoke`, enables `mindcore-sqlite/serving`, and adds `spoke-connect` with its remote adapter plus
+`tokio-completion`; the default build links no transport, and an embedding host that
 supplies transport, identity, admission and the journal publisher assembles the same surface itself
 and needs no daemon.
 

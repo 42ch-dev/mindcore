@@ -89,7 +89,7 @@
     {
       "id": "spoke",
       "type": "backend",
-      "label": "mindcore-spoke",
+      "label": "mindcore-runtime::spoke",
       "sublabel": "SPOKE memory adapter",
       "pos": [
         560,
@@ -101,9 +101,9 @@
       ],
       "sources": [
         {
-          "path": "crates/mindcore-spoke/src/lib.rs",
+          "path": "crates/mindcore-runtime/src/spoke/mod.rs",
           "line": 1,
-          "end_line": 9,
+          "end_line": 10,
           "label": "adapter boundary"
         }
       ]

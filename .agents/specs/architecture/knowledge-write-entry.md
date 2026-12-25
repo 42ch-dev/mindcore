@@ -6,7 +6,7 @@ The orchestration half of the knowledge write entry: the intent lifecycle, the p
 
 ## Current state
 
-Implemented in `mindcore-spoke/src/entry/{gate,intent,receipt,deps,sweep,activation}.rs` and `mindcore-sqlite/migrations/{0003_write_entry,0004_publication_witness}.sql`. The receipt answers from a persisted receipt column, the append-only witness, the settled record and the decision ref, with the attribution walk as positive evidence only; a retry cannot erase an earlier attempt's candidate. Every exported document write in `mindcore-runtime` — `write_document` and each import — reaches this gate, so its caller key is the intent's `request_id` and its receipt is this decider's answer (`## 2.7`). A write's head moves go through the gate under the publication fence (`## 2.6`); the two other
+Implemented in `crates/mindcore-runtime/src/spoke/entry/{gate,intent,receipt,deps,sweep,activation}.rs` and `mindcore-sqlite/migrations/{0003_write_entry,0004_publication_witness}.sql`. The receipt answers from a persisted receipt column, the append-only witness, the settled record and the decision ref, with the attribution walk as positive evidence only; a retry cannot erase an earlier attempt's candidate. Every exported document write in `mindcore-runtime` — `write_document` and each import — reaches this gate, so its caller key is the intent's `request_id` and its receipt is this decider's answer (`## 2.7`). A write's head moves go through the gate under the publication fence (`## 2.6`); the two other
 places a head can move are the settlement entry (`entry::sweep::settle_tenant`, which takes the same
 fence) and the boot warm-before-accept, which opens each tenant's store before the socket is bound.
 
@@ -23,9 +23,9 @@ claims *read* routing, export, startup activation) is `tenant-authority.md`; the
 one both halves use.
 
 Placement (compass D10; `## 7` below): the state machines, gate, sweeper and export live in
-`crates/mindcore-spoke/src/entry/`; the SQL and the embedded migration live in
+`crates/mindcore-runtime/src/spoke/entry/`; the SQL and the embedded migration live in
 `crates/mindcore-sqlite/src/entry.rs` and `crates/mindcore-sqlite/migrations/0003_write_entry.sql`;
-commit composition and trailer parsing live in `crates/mindcore-knowledge/src/store/`. The frozen
+commit composition and trailer parsing live in `crates/mindcore-runtime/src/knowledge/store/`. The frozen
 `DocumentStore` seam is not revised (compass D2).
 
 #### 1. Write intent record
@@ -121,7 +121,7 @@ kept as JSON for the intent's value-object shape.
 
 `tool` is the calling surface's own name (`"knowledge-port"` for the served face); it is not
 caller-supplied. `compiler` is `Compiler::version()` of the compiler instance the gate validated
-with (`canonical-knowledge/2` today, `crates/mindcore-knowledge/src/lib.rs:83-84`).
+with (`canonical-knowledge/2` today, `crates/mindcore-runtime/src/knowledge/compiler.rs`).
 
 #### 1.3 Request digest
 
@@ -130,7 +130,7 @@ request_digest = sha256_hex(jcs(request))          // 64 lowercase hex
 ```
 
 `request` is the operation request object exactly as it arrived, and the digest is the house
-`payload_digest` (`crates/mindcore-spoke/src/policy.rs:86-120`: RFC 8785 canonical form via
+`payload_digest` (`crates/mindcore-runtime/src/spoke/policy.rs`: RFC 8785 canonical form via
 `spoke_operations::jcs_sha256_hex`, no wrapper member, no DTO re-serialization). Reusing that
 function keeps one canonicalization for replay detection across the memory and knowledge faces, and
 it keeps the endpoint-integer respelling rule (`policy.rs:98-116`) in one place.
@@ -442,7 +442,7 @@ Write-Dependencies: <enc(collection)>/<enc(entry_id)>@<version>[,<triple>]
 
 `Write-Dependencies` is present only when the intent declares at least one dependency; its triples
 are in the intent's canonical order (`## 4.1`). `enc` is the store's existing injective ref encoder
-(`crates/mindcore-knowledge/src/store/refs.rs:42-62`): `a-z`, `0-9`, `-` and `_` verbatim, every other
+(`crates/mindcore-runtime/src/knowledge/store/refs.rs`): `a-z`, `0-9`, `-` and `_` verbatim, every other
 byte as `%XX`. `,` and `@` are not verbatim, so both separators are unambiguous.
 
 #### 3.2 Value grammar
@@ -467,7 +467,7 @@ The attribution reaches the store through a concrete-provider entry point, not t
 seam (compass D9):
 
 ```rust
-// crates/mindcore-knowledge/src/store/mod.rs, inherent on GitDocumentStore
+// crates/mindcore-runtime/src/knowledge/store/mod.rs, inherent on GitDocumentStore
 pub async fn stage_attributed(
     &self,
     request: StageRequest<'_>,
@@ -596,10 +596,10 @@ The daemon sweeper owns attempt lease expiry (seam gap G4; the clock never enter
 #### 5.1 Shape
 
 ```rust
-// crates/mindcore-spoke/src/entry/sweep.rs
+// crates/mindcore-runtime/src/spoke/entry/sweep.rs
 pub struct Sweeper {
     tenants: Arc<TenantAuthorities>,   // mindcore-sqlite: one owned connection per tenant
-    repos: Arc<TenantRepos>,           // mindcore-spoke::entry: one GitDocumentStore per tenant
+    repos: Arc<TenantRepos>,           // mindcore_runtime::spoke::entry: one GitDocumentStore per tenant
     ttl: Duration,                     // 600 s
     pass_budget: usize,                // 64 intents
 }
@@ -790,34 +790,35 @@ returns first.
 
 | unit | crate / module | holds |
 |------|----------------|-------|
-| gate, intent, receipt, claims, dependencies, release, sweeper, activation, export | `crates/mindcore-spoke/src/entry/` | the state machines and the seven-step driver |
+| gate, intent, receipt, claims, dependencies, release, sweeper, activation, export | `crates/mindcore-runtime/src/spoke/entry/` | the state machines and the seven-step driver |
 | intent/claim/finding SQL, per-tenant connections, migration | `crates/mindcore-sqlite/src/entry.rs`, `src/tenants.rs`, `migrations/0003_write_entry.sql` | statements over the tenant authority, one `sqlx::Transaction` per rule above |
-| attribution, trailer keys, `stage_attributed`, `pending_batches` | `crates/mindcore-knowledge/src/store/` | commit composition and trailer reading |
+| attribution, trailer keys, `stage_attributed`, `pending_batches` | `crates/mindcore-runtime/src/knowledge/store/` | commit composition and trailer reading |
 
-Why not `mindcore-knowledge`: that crate is a dependency-light provider (its own `Cargo.toml` carries
-`mindcore-spi`, `gix`, `blake3`, `serde`, `serde_json` and nothing else), and the write entry needs a
-SQLite connection and a wall clock. Adding them would put two clock owners in the crate whose purity note
+Why not the `knowledge` module: it is a dependency-light provider (the `knowledge` feature in
+`crates/mindcore-runtime/Cargo.toml` enables only `async-trait`, `blake3`, `gix`, `pulldown-cmark`,
+`serde` and `serde_json` beside the non-optional `mindcore-spi`), and the write entry needs a SQLite
+connection and a wall clock. Adding them would put two clock owners in the module whose purity note
 exists to keep the clock out of the compile path. Why not a new crate: the protocol adapter is the
 ADR-designated owner of replay and compare-and-swap rules
 (`2026-11-20-storage-ir-layering.md:18`), the request digest already lives there
-(`crates/mindcore-spoke/src/policy.rs:86-120`), the receipt shape already lives there
-(`crates/mindcore-spoke/src/content.rs:1579-1640`), and no consumer outside the daemon and the
-knowledge face exists. Ablation: a `mindcore-knowledge-entry` crate would separate the gate from the
+(`crates/mindcore-runtime/src/spoke/policy.rs`), the receipt shape already lives there
+(`crates/mindcore-runtime/src/spoke/content.rs`), and no consumer outside the daemon and the
+knowledge face exists. Ablation: an extracted `knowledge-entry` crate would separate the gate from the
 digest and receipt machinery it shares with the adapter while adding one Cargo boundary, one
 workspace member and one public surface for the same two consumers.
 
 #### 7.2 The purity list is unchanged
 
-The compile/validate domain is the six modules named at `crates/mindcore-knowledge/src/lib.rs:11-24`
+The compile/validate domain is the six modules named at `crates/mindcore-runtime/src/knowledge/mod.rs`
 — `compiler`, `grammar`, `metadata`, `digest`, `validator`, `lineage` — and the check is a scan of
 those six files for `gix`, `serde_json`, `std::time`, `std::net` and a randomness source. This
 iteration edits `store/objects.rs`, `store/mod.rs` and `store/stage.rs`, which are outside that list
-and already read the clock (`store/objects.rs:150-154`). No dependency is added to
-`mindcore-knowledge`, so the scan's premise is unchanged.
+and already read the clock (`store/objects.rs`). No dependency is added to the `knowledge`
+module, so the scan's premise is unchanged.
 
 The gate never reaches the compile path's inputs by a second route: it calls `Compiler::compile` and
-`validator`, reads the clock itself, and lives in a crate that `mindcore-knowledge` does not depend
-on, so no store or entry symbol can become a compile input.
+`validator`, reads the clock itself, and lives in the `spoke` module, which the `knowledge` module
+does not depend on, so no store or entry symbol can become a compile input.
 
 #### 7.3 What the gate owns
 

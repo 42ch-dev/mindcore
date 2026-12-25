@@ -73,7 +73,7 @@ a collection and is "not a proof of admission"
 (`crates/mindcore-spi/src/knowledge/mod.rs:322-328`), so it names no caller and has nothing to
 fingerprint. The caller's binding — tenant, principal and the live grant set the read was authorized
 under — is produced by `MindKnowledgePort::admit`
-(`crates/mindcore-spoke/src/served_knowledge.rs:136-151`) and exists nowhere else. `entry/container.rs`
+(`crates/mindcore-runtime/src/spoke/served_knowledge.rs`) and exists nowhere else. `entry/container.rs`
 composes the identity from that binding and the visible child set, and `derived_views.rs` stores it in
 `container_cache_keys`; the fingerprint is a column of that table and of no wire shape.
 
@@ -184,7 +184,7 @@ rule is a desync of the record, not a cue to guess.
 ### 4.1 Authoritative row
 
 A decision row carries status, reviewer, timestamp and note. It is written only by the review path —
-`crates/mindcore-spoke/src/served_review/` — `mod.rs` (the face and its read), `admission.rs`,
+`crates/mindcore-runtime/src/spoke/served_review/` — `mod.rs` (the face and its read), `admission.rs`,
 `decision.rs`, `reanchor.rs` and `faults.rs` — the served face that reads the findings, records a
 decision and performs the one repair that writes. The reviewer is the admitted caller, never a
 caller-supplied string, and the timestamp is the call's; a decision names a finding the document's
@@ -300,7 +300,7 @@ each source commit's `Lineage-Op` trailer. No such trailer exists: the write gat
 `Document-*` and `Write-*` (`knowledge-write-entry.md` §3.1), and a grep of the tree finds no writer
 for `Lineage-Op`. The records themselves do exist and are durable — one JSON blob per operation at
 `refs/mindcore/lineage/<enc operation id>`, never deleted
-(`crates/mindcore-knowledge/src/store/lineage.rs:1-13`).
+(`crates/mindcore-runtime/src/knowledge/store/lineage.rs`).
 
 The projection therefore discovers records by enumerating that ref namespace, not by reading a
 trailer. The two carry the same bindings; the record is the copy that survives reference surgery and
@@ -330,7 +330,7 @@ therefore updates the source finding while the source document's section, outlin
 byte-identical.
 
 The first path is owned by this plan, not by the core plan (compass D16). The core catch-up seam
-(`crates/mindcore-spoke/src/entry/catchup.rs`) knows nothing of lineage or evidence: it returns
+(`crates/mindcore-runtime/src/spoke/entry/catchup.rs`) knows nothing of lineage or evidence: it returns
 `CatchUpOutcome`, and `Applied` carries every `(document, version)` it advanced. This plan adds the
 one call that turns that list into a refresh — `evidence::refresh(pool, repo, &advanced)` — at the
 seam's call site, so the two plans meet in one line of the protocol adapter and in no trait, hook or
@@ -367,14 +367,14 @@ binding does not depend on a ref that publication cleans up.
   it through the store's `ScopedKnowledgePortInTx` implementation and supplies `ReanchorGuard`, and
   the ordinary put reaches the same method with `NoGuard`. A `HEAD_MOVED` refusal is a pre-commit
   rollback of that one transaction, not a later write that undoes an earlier one.
-- Container derivation and cache identity: `crates/mindcore-spoke/src/entry/container.rs` (new;
-  `entry/mod.rs:4-13` declares none).
-- Evidence computation and successor refresh: `crates/mindcore-spoke/src/entry/evidence.rs` (new).
-- The refresh call site: one line appended to `crates/mindcore-spoke/src/entry/catchup.rs` after the
+- Container derivation and cache identity: `crates/mindcore-runtime/src/spoke/entry/container.rs`
+  (declared by `entry/mod.rs`).
+- Evidence computation and successor refresh: `crates/mindcore-runtime/src/spoke/entry/evidence.rs` (new).
+- The refresh call site: one line appended to `crates/mindcore-runtime/src/spoke/entry/catchup.rs` after the
   core plan has landed it.
 - The rebuild drop list: three names appended to `DERIVED_SET` in
   `crates/mindcore-sqlite/src/projection.rs`, which the core plan creates.
-- The review flow: `crates/mindcore-spoke/src/served_review/` (the served face — findings, decisions,
+- The review flow: `crates/mindcore-runtime/src/spoke/served_review/` (the served face — findings, decisions,
   re-anchor — with its admission, decision, re-anchor and transaction modules and their tests beside
   them). `crates/mindcore-sqlite/migrations/0015_review_reanchored.sql` widens the
   decision status set to admit `reanchored`; it moves the authoritative rows verbatim and touches no

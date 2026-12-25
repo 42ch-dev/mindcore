@@ -75,7 +75,7 @@ test still passes.
 
 ### Spoke adapter tests
 
-`crates/mindcore-spoke/tests/memory_adapter.rs`:
+`crates/mindcore-runtime/tests/memory_adapter.rs`:
 
 - The grant fixture snapshots every row ordered by id, so an in-place edit — a widened
   `capabilities_json`, a moved expiry, a revoked row — differs from the snapshot.
@@ -88,7 +88,7 @@ test still passes.
 - The creator's own row is pinned whole so a repeat that widened its capabilities or moved its
   expiry shows up; the seeded admin row lives in another space and is outside this Mind's snapshot.
 
-`crates/mindcore-spoke/tests/workflows.rs`:
+`crates/mindcore-runtime/tests/workflows.rs`:
 
 - The carrier entry is the collection's first live row, so exactly-at-the-bound means
   `SERVED_KNOWLEDGE_LIST_LIMIT - 1` seeded rows beside it.
@@ -130,7 +130,7 @@ test still passes.
 
 - `crates/mindcore-runtime/tests/loopback.rs`, `crates/mindcore-runtime/tests/mind.rs` and
   `crates/mindcore-runtime/src/tools/tests.rs`.
-- `crates/mindcore-spoke/tests/memory_adapter.rs` and `crates/mindcore-spoke/tests/workflows.rs`.
+- `crates/mindcore-runtime/tests/memory_adapter.rs` and `crates/mindcore-runtime/tests/workflows.rs`.
 - `crates/mindcore-sqlite/tests/knowledge.rs` and `crates/mindcore-sqlite/tests/minds.rs`.
 
 ## Change obligations

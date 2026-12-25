@@ -31,7 +31,7 @@ A full-entry put still validates the incoming authority and uses the same CAS. O
 ## Where it lives
 
 - `crates/mindcore-sqlite/migrations/` and `crates/mindcore-sqlite/src/{cognition,knowledge}.rs` own schema, transaction operations and the DTO projection boundary.
-- `crates/mindcore-spoke/src/workflows.rs` supplies caller admission and the expected carrier revision. `crates/mindcore-base/src/cognition.rs` owns the record rules and derived `MindState` projection.
+- `crates/mindcore-runtime/src/spoke/workflows.rs` supplies caller admission and the expected carrier revision. `crates/mindcore-base/src/cognition.rs` owns the record rules and derived `MindState` projection.
 
 ## Change obligations
 

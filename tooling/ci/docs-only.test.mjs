@@ -111,7 +111,7 @@ for (const path of [
   '.gitkeep',
   // Markdown is documentation only under the documentation trees; a fixture,
   // tooling or workflow path is source or test input.
-  'crates/mindcore-knowledge/tests/fixtures/answer.md',
+  'crates/mindcore-runtime/tests/fixtures/answer.md',
   'tooling/guide.md',
   '.github/x.md',
   'CONTRIBUTING.md',
@@ -411,7 +411,7 @@ test('the embedded fallback classifies with the same allowlist', (t) => {
   // `README-fixtures/input.md` covers the root-README pattern reaching a nested
   // path, which a bare `README*.md` case pattern would accept.
   for (const path of [
-    'crates/mindcore-knowledge/tests/fixtures/answer.md',
+    'crates/mindcore-runtime/tests/fixtures/answer.md',
     'tooling/guide.md',
     '.github/x.md',
     'README-fixtures/input.md',
