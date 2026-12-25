@@ -1,0 +1,26 @@
+[package]
+name = "mindcore-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = true
+description = "Single-binary Mindcore CLI, stdio MCP server, and embedded agent skill"
+include = ["src/**/*.rs", "SKILL.md", "Cargo.toml"]
+
+[[bin]]
+name = "mindcore"
+path = "src/main.rs"
+
+[dependencies]
+chrono.workspace = true
+clap = { version = "4", features = ["derive", "env"] }
+futures-executor.workspace = true
+mindcore-base = { path = "../mindcore-base", version = "0.2.0-rc.1" }
+mindcore-runtime = { path = "../mindcore-runtime", version = "0.2.0-rc.1", default-features = false, features = ["spoke"] }
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile = "3.27.0"
