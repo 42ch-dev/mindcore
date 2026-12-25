@@ -1023,32 +1023,10 @@ fn open_tenant_worker_with_mode(
                     ));
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    // Only create the fresh leaf if this opener wins exclusive writer ownership.
-                    // If another opener just won creation, wait briefly for it to publish and fall
-                    // back to `ReadOnly` rather than failing `NotInitialized`.
-                    let owner = match OwnerToken::claim_canonical(&canonical) {
-                        Ok(owner) => owner,
-                        Err(StoreError::AlreadyOpen(_)) => {
-                            break 'auto_mode fallback_auto_read_only(
-                                tenant,
-                                &canonical,
-                                authorities,
-                            )?;
-                        }
-                        Err(error) => return Err(TenantOpen::Failed(error)),
-                    };
-                    let writer_lock = match WriterLock::try_acquire(&canonical) {
-                        Ok(lock) => lock,
-                        Err(StoreError::WriterLocked(_)) => {
-                            drop(owner);
-                            break 'auto_mode fallback_auto_read_only(
-                                tenant,
-                                &canonical,
-                                authorities,
-                            )?;
-                        }
-                        Err(error) => return Err(TenantOpen::Failed(error)),
-                    };
+                    // Match `OpenMode::ReadWrite`'s `OpenLock -> OwnerToken -> WriterLock` order.
+                    // Acquiring `OpenLock` first serializes fresh-file creation against cooperating
+                    // `ReadWrite`/`Auto` openers so we can re-check `symlink_metadata` directly
+                    // without a polling loop.
                     let open_lock = match OpenLock::acquire_from_canonical(&canonical) {
                         Ok(lock) => lock,
                         Err(error) => {
@@ -1056,6 +1034,48 @@ fn open_tenant_worker_with_mode(
                                 error,
                             ))))
                         }
+                    };
+                    match std::fs::symlink_metadata(&canonical) {
+                        Ok(meta) if meta.is_file() => {
+                            drop(open_lock);
+                            break 'auto_mode open_auto_read_only(tenant, &canonical, authorities)?;
+                        }
+                        Ok(_) => {
+                            return Err(TenantOpen::Refused(
+                                match unopenable(
+                                    &canonical,
+                                    "the storage path is not a regular file",
+                                ) {
+                                    SpokeResult::Reject(reject) => reject,
+                                    SpokeResult::Ok(()) => unreachable!(),
+                                },
+                            ));
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => {
+                            return Err(TenantOpen::Failed(StoreError::Sqlx(sqlx::Error::Io(
+                                error,
+                            ))));
+                        }
+                    }
+                    // Still absent under `OpenLock`: claim `OwnerToken` and `WriterLock` before
+                    // creating the file so a losing opener never leaves an empty leaf on disk.
+                    let owner = match OwnerToken::claim_canonical(&canonical) {
+                        Ok(owner) => owner,
+                        Err(StoreError::AlreadyOpen(_)) => {
+                            drop(open_lock);
+                            break 'auto_mode open_auto_read_only(tenant, &canonical, authorities)?;
+                        }
+                        Err(error) => return Err(TenantOpen::Failed(error)),
+                    };
+                    let writer_lock = match WriterLock::try_acquire(&canonical) {
+                        Ok(lock) => lock,
+                        Err(StoreError::WriterLocked(_)) => {
+                            drop(owner);
+                            drop(open_lock);
+                            break 'auto_mode open_auto_read_only(tenant, &canonical, authorities)?;
+                        }
+                        Err(error) => return Err(TenantOpen::Failed(error)),
                     };
                     if let SpokeResult::Reject(reject) = regular_file_leaf(&canonical) {
                         return Err(TenantOpen::Refused(reject));
@@ -1114,72 +1134,51 @@ fn open_tenant_worker_with_mode(
     Ok(())
 }
 
-fn fallback_auto_read_only<'a>(
+fn open_auto_read_only<'a>(
     tenant: &str,
     canonical: &Path,
     authorities: &'a TenantAuthorities,
 ) -> Result<(ConnectionHandle, LeafClaim<'a>, Option<OpenLock>), TenantOpen> {
-    // Wait briefly if a concurrent creator just won `OwnerToken`/`WriterLock` before finishing
-    // `OpenLock` + database creation/migration.
-    for attempt in 0..50 {
-        let open_lock = match OpenLock::acquire_shared_if_exists(canonical) {
-            Ok(lock) => lock,
-            Err(error) => {
-                return Err(TenantOpen::Failed(StoreError::Sqlx(sqlx::Error::Io(error))));
-            }
-        };
-        drop(open_lock);
-        match std::fs::symlink_metadata(canonical) {
-            Ok(meta) if meta.is_file() => {
-                let claim = match authorities.claim_leaf(tenant, canonical) {
-                    SpokeResult::Ok(claim) => claim,
-                    SpokeResult::Reject(reject) => return Err(TenantOpen::Refused(reject)),
-                };
-                match futures_executor::block_on(initialize_read_only(canonical)) {
-                    Ok((connection, lock, guard)) => {
-                        let handle = match ConnectionHandle::adopt_mode(
-                            connection,
-                            ConnectionHandle::DEFAULT_ACQUIRE_TIMEOUT,
-                            AccessMode::ReadOnly,
-                            Some(guard),
-                        ) {
-                            Ok(handle) => handle,
-                            Err(error) => return Err(TenantOpen::Failed(error)),
-                        };
-                        return Ok((handle, claim, lock));
-                    }
-                    Err(StoreError::NotInitialized(_)) if attempt + 1 < 50 => {
-                        drop(claim);
-                        std::thread::sleep(std::time::Duration::from_millis(10));
-                    }
-                    Err(error) => return Err(TenantOpen::Failed(error)),
-                }
-            }
-            Ok(_) => {
-                return Err(TenantOpen::Refused(
-                    match unopenable(canonical, "the storage path is not a regular file") {
-                        SpokeResult::Reject(reject) => reject,
-                        SpokeResult::Ok(()) => unreachable!(),
-                    },
-                ));
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                if attempt + 1 < 50 {
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                } else {
-                    return Err(TenantOpen::Failed(StoreError::NotInitialized(
-                        canonical.to_path_buf(),
-                    )));
-                }
-            }
-            Err(error) => {
-                return Err(TenantOpen::Failed(StoreError::Sqlx(sqlx::Error::Io(error))));
-            }
+    let open_lock = match OpenLock::acquire_shared_if_exists(canonical) {
+        Ok(lock) => lock,
+        Err(error) => {
+            return Err(TenantOpen::Failed(StoreError::Sqlx(sqlx::Error::Io(error))));
         }
+    };
+    drop(open_lock);
+    match std::fs::symlink_metadata(canonical) {
+        Ok(meta) if meta.is_file() => {
+            let claim = match authorities.claim_leaf(tenant, canonical) {
+                SpokeResult::Ok(claim) => claim,
+                SpokeResult::Reject(reject) => return Err(TenantOpen::Refused(reject)),
+            };
+            let (connection, lock, guard) =
+                match futures_executor::block_on(initialize_read_only(canonical)) {
+                    Ok(served) => served,
+                    Err(error) => return Err(TenantOpen::Failed(error)),
+                };
+            let handle = match ConnectionHandle::adopt_mode(
+                connection,
+                ConnectionHandle::DEFAULT_ACQUIRE_TIMEOUT,
+                AccessMode::ReadOnly,
+                Some(guard),
+            ) {
+                Ok(handle) => handle,
+                Err(error) => return Err(TenantOpen::Failed(error)),
+            };
+            Ok((handle, claim, lock))
+        }
+        Ok(_) => Err(TenantOpen::Refused(
+            match unopenable(canonical, "the storage path is not a regular file") {
+                SpokeResult::Reject(reject) => reject,
+                SpokeResult::Ok(()) => unreachable!(),
+            },
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(TenantOpen::Failed(
+            StoreError::NotInitialized(canonical.to_path_buf()),
+        )),
+        Err(error) => Err(TenantOpen::Failed(StoreError::Sqlx(sqlx::Error::Io(error)))),
     }
-    Err(TenantOpen::Failed(StoreError::NotInitialized(
-        canonical.to_path_buf(),
-    )))
 }
 
 #[cfg(test)]

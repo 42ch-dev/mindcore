@@ -2212,13 +2212,14 @@ test(
 test("client open mode, accessMode, READ_ONLY_SECONDARY refusal, and tryPromoteWriter", async () => {
   const options = ownerOptions();
 
-  // Invalid mode is refused before touching disk.
-  const badMode = await refused(MindcoreClient.open({ ...options, mode: "invalid" }));
-  expect(badMode.code).toBe("INVALID_INPUT");
-  expect(badMode.details).toEqual({
-    reason: "OPEN_MODE_INVALID",
-    retry_class: "terminal",
-  });
+  // Invalid mode literals are rejected by the OpenModeKind PropEnum at runtime (and by TS at compile time).
+  let badModeErr: unknown;
+  try {
+    await MindcoreClient.open({ ...options, mode: "readonly" as never });
+  } catch (error) {
+    badModeErr = error;
+  }
+  expect(badModeErr).toBeDefined();
 
   // read_only against a missing root refuses cleanly without creating anything.
   const missingRoot = await refused(MindcoreClient.open({ ...options, mode: "read_only" }));

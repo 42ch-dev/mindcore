@@ -929,6 +929,55 @@ impl mindcore_spi::knowledge::DocumentStore for ReadOnlyDocumentAdapter {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn read_only_document_adapter_delegates_lineage() {
+        use mindcore_spi::knowledge::{
+            DocumentRef, DocumentStore, LineageBinding, LineageKind, LineageRecord,
+        };
+
+        let temp = tempfile::TempDir::new().expect("temporary root");
+        let authorities = Arc::new(
+            match TenantAuthorities::open(temp.path().join("root")).await {
+                SpokeResult::Ok(authorities) => authorities,
+                SpokeResult::Reject(reject) => panic!("authority root: {reject:?}"),
+            },
+        );
+        let repos = TenantRepos::new(Arc::clone(&authorities));
+        let writer = match repos.for_tenant("acme").await {
+            SpokeResult::Ok(store) => store,
+            SpokeResult::Reject(reject) => panic!("writer store: {reject:?}"),
+        };
+        let record = LineageRecord {
+            operation_id: "op-adapter-lineage".to_owned(),
+            bindings: vec![LineageBinding {
+                document: DocumentRef {
+                    collection: "wren".to_owned(),
+                    entry_id: "spec.alpha".to_owned(),
+                },
+                from_section: "alpha".to_owned(),
+                to_section: "beta".to_owned(),
+                kind: LineageKind::Move,
+                target: Some(DocumentRef {
+                    collection: "wren".to_owned(),
+                    entry_id: "spec.beta".to_owned(),
+                }),
+            }],
+        };
+        writer
+            .write_lineage(&record)
+            .await
+            .expect("write lineage record");
+        let ro_view = ReadOnlyStore::open_read_only(writer.repository_path()).expect("open ro");
+        let adapter = ReadOnlyDocumentAdapter::new(Some(Arc::new(ro_view)));
+        assert_eq!(
+            adapter
+                .lineage("op-adapter-lineage")
+                .await
+                .expect("adapter lineage"),
+            Some(record)
+        );
+    }
+
     /// `init` runs recovery, which moves refs, so a fresh repository directory has to exist and be
     /// claimed before it runs: the probe records the registry's state at the instant it does.
     #[tokio::test]

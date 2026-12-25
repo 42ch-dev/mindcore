@@ -307,9 +307,7 @@ pub(crate) async fn receipt_of(
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
     };
     match decision {
-        Decision::Stored(stored) => {
-            SpokeResult::Ok((answer(stored, ok!(stored_outcomes(intent))), false))
-        }
+        Decision::Stored(stored) => SpokeResult::Ok((ok!(stored_receipt(stored, intent)), false)),
         Decision::Record(record) => settle_from_record(connection, store, intent, &record).await,
         Decision::Proven(outcomes) => {
             let wrote = ok!(repair(
@@ -353,6 +351,11 @@ async fn settle_from_record(
     let state = terminal_state(&outcomes);
     let wrote = ok!(repair(connection, store, intent, state, &outcomes).await);
     SpokeResult::Ok((answer(state, outcomes), wrote))
+}
+
+/// Answer an already-persisted terminal receipt without touching Git or writing SQLite.
+pub(crate) fn stored_receipt(stored: ReceiptState, intent: &WriteIntent) -> SpokeResult<Receipt> {
+    SpokeResult::Ok(answer(stored, ok!(stored_outcomes(intent))))
 }
 
 /// The answer named by a stored receipt state.
