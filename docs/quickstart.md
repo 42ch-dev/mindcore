@@ -91,8 +91,8 @@ until `tooling/release/` publishes one, Git is the only source for the whole fam
 checkout's `Cargo.toml` owns its preparation version, `Cargo.lock` owns the resolved revision,
 and [docs/releasing.md](releasing.md) describes the release authority. Mixing registry and Git
 members of either the Mindcore family or the SPOKE cohort would load two copies of the same types.
-A host does not need `mindcore-spi`, `mindcore-knowledge` or `mindcore-spoke` directly unless its
-own code imports them. The complete runnable example remains
+A host does not need `mindcore-spi` directly unless its own code imports it; the knowledge and
+spoke modules are part of `mindcore-runtime`. The complete runnable example remains
 `crates/mindcore-runtime/examples/mind_facade.rs`.
 
 ## 1. Create a Mind

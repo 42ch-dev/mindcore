@@ -146,7 +146,7 @@ not dispatch it without the owner's authorization.
 ## Publish order
 
 ```
-mindcore-base → mindcore-spi → mindcore-sqlite → mindcore-knowledge → mindcore-spoke → mindcore-runtime → mindcore-nshm
+mindcore-base → mindcore-spi → mindcore-sqlite → mindcore-runtime → mindcore-nshm
 ```
 
 crates.io resolves a dependency only after it is already published, and each public crate pins the
@@ -156,11 +156,9 @@ those edges — not a claim that every crate depends on every earlier one:
 - `mindcore-base` has no internal dependency.
 - `mindcore-spi` depends on `mindcore-base`.
 - `mindcore-sqlite` depends on `mindcore-base` and `mindcore-spi`.
-- `mindcore-knowledge` depends on `mindcore-spi`.
-- `mindcore-spoke` depends on `mindcore-base`, `mindcore-spi`, `mindcore-sqlite` and
-  `mindcore-knowledge`.
-- `mindcore-runtime` depends on every earlier package in that list.
-- `mindcore-nshm` is the seventh public crate and depends on `mindcore-base` and
+- `mindcore-runtime` depends on `mindcore-base`, `mindcore-spi` and `mindcore-sqlite`; it also
+  carries the knowledge and spoke modules merged into it.
+- `mindcore-nshm` is the fifth public crate and depends on `mindcore-base` and
   `mindcore-runtime`; `PUBLISHABLE` in `tooling/semver/check.mjs` lists it last.
 
 The workflow's `verify-*`/`publish-*` chain publishes in the chain order above, and stops on the
@@ -236,12 +234,14 @@ something wrong:
 
 ## Name claims and Trusted Publishing
 
-Every name is already claimed, so no crate is published by hand:
+Every name is claimed before its first release, so no crate is published by hand:
 
 - `mindcore-base`, `mindcore-spi` and `mindcore-sqlite` were claimed by a local publish from the
   maintainer's machine before this workflow existed; what they carry is on crates.io.
-- `mindcore-knowledge`, `mindcore-spoke` and `mindcore-runtime` are claimed by minimal placeholder
-  packages published separately; that claim is not part of this repository and is not repeated here.
+- `mindcore-runtime` is claimed by a minimal placeholder package published separately; that claim
+  is not part of this repository and is not repeated here. The two former sub-crates are merged
+  into `mindcore-runtime` and their registry placeholders were cleaned up; `mindcore-nshm` still
+  awaits the Owner's claim.
 
 Which versions the registry holds is read on crates.io and in the repository's
 [releases](https://github.com/42ch-dev/mindcore/releases) and

@@ -73,8 +73,6 @@ checkout 构建——它们是本仓库的交付表面与自用测试 crate，�
 | `mindcore-base` | 公开 | [SemVer 策略](docs/semver.md) | 由 [`Cargo.toml`](Cargo.toml) 声明，由 [`Cargo.lock`](Cargo.lock) 解析 |
 | `mindcore-spi` | 公开 | [SemVer 策略](docs/semver.md) | 由 [`Cargo.toml`](Cargo.toml) 声明，由 [`Cargo.lock`](Cargo.lock) 解析 |
 | `mindcore-sqlite` | 公开 | [SemVer 策略](docs/semver.md)；已发布的 migration 集合不可变 | 由 [`Cargo.toml`](Cargo.toml) 声明，由 [`Cargo.lock`](Cargo.lock) 解析 |
-| `mindcore-knowledge` | 公开 | [SemVer 策略](docs/semver.md) | 由 [`Cargo.toml`](Cargo.toml) 声明，由 [`Cargo.lock`](Cargo.lock) 解析 |
-| `mindcore-spoke` | 公开 | [SemVer 策略](docs/semver.md) | 由 [`Cargo.toml`](Cargo.toml) 声明，由 [`Cargo.lock`](Cargo.lock) 解析 |
 | `mindcore-runtime` | 公开 | [SemVer 策略](docs/semver.md) | 由 [`Cargo.toml`](Cargo.toml) 声明，由 [`Cargo.lock`](Cargo.lock) 解析 |
 | `mindcore-nshm` | 公开 | [SemVer 策略](docs/semver.md) | 由 [`Cargo.toml`](Cargo.toml) 声明，由 [`Cargo.lock`](Cargo.lock) 解析 |
 | `mindcore-daemon` | 私有 | 本 workspace 之外无承诺 | git，`publish = false`；产出 `mindcore-daemon` 可执行文件 |
@@ -149,7 +147,7 @@ cargo run --locked -p mindcore-daemon -- --config daemon.toml
 它实际提供的是 `mindcore-runtime` 的表面。`MindcoreServe` 把 workflow engine、路由后的 knowledge
 face、宿主的 memory service 以及可选的 history 与 adoption face 组装成 `MindcoreSurface`，对外声明的
 `capabilities` 与 `tools` 由实际提供的能力推导，而不是来自宿主传入的字符串。Connect 是 opt-in
-的：`mindcore-runtime`、`mindcore-spoke` 与 `mindcore-sqlite` 只在各自的 `serving` feature 下编译它，
+的：`mindcore-runtime` 与 `mindcore-sqlite` 只在各自的 `serving` feature 下编译它，
 默认构建不链接任何 transport，而自行提供 transport、身份、准入与 journal publisher 的嵌入式
 宿主会组装同样的表面，无需 daemon。
 
