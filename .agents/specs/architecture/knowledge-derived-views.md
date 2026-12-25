@@ -73,7 +73,7 @@ a collection and is "not a proof of admission"
 (`crates/mindcore-spi/src/knowledge/mod.rs:322-328`), so it names no caller and has nothing to
 fingerprint. The caller's binding — tenant, principal and the live grant set the read was authorized
 under — is produced by `MindKnowledgePort::admit`
-(`crates/mindcore-runtime/src/spoke/served_knowledge.rs:136-151`) and exists nowhere else. `entry/container.rs`
+(`crates/mindcore-runtime/src/spoke/served_knowledge.rs`) and exists nowhere else. `entry/container.rs`
 composes the identity from that binding and the visible child set, and `derived_views.rs` stores it in
 `container_cache_keys`; the fingerprint is a column of that table and of no wire shape.
 
@@ -300,7 +300,7 @@ each source commit's `Lineage-Op` trailer. No such trailer exists: the write gat
 `Document-*` and `Write-*` (`knowledge-write-entry.md` §3.1), and a grep of the tree finds no writer
 for `Lineage-Op`. The records themselves do exist and are durable — one JSON blob per operation at
 `refs/mindcore/lineage/<enc operation id>`, never deleted
-(`crates/mindcore-runtime/src/knowledge/store/lineage.rs:1-13`).
+(`crates/mindcore-runtime/src/knowledge/store/lineage.rs`).
 
 The projection therefore discovers records by enumerating that ref namespace, not by reading a
 trailer. The two carry the same bindings; the record is the copy that survives reference surgery and
@@ -367,8 +367,8 @@ binding does not depend on a ref that publication cleans up.
   it through the store's `ScopedKnowledgePortInTx` implementation and supplies `ReanchorGuard`, and
   the ordinary put reaches the same method with `NoGuard`. A `HEAD_MOVED` refusal is a pre-commit
   rollback of that one transaction, not a later write that undoes an earlier one.
-- Container derivation and cache identity: `crates/mindcore-runtime/src/spoke/entry/container.rs` (new;
-  `entry/mod.rs:4-13` declares none).
+- Container derivation and cache identity: `crates/mindcore-runtime/src/spoke/entry/container.rs`
+  (declared by `entry/mod.rs`).
 - Evidence computation and successor refresh: `crates/mindcore-runtime/src/spoke/entry/evidence.rs` (new).
 - The refresh call site: one line appended to `crates/mindcore-runtime/src/spoke/entry/catchup.rs` after the
   core plan has landed it.
