@@ -34,6 +34,9 @@ pub const ACTIVATION_REQUIRED: &str = "ACTIVATION_REQUIRED";
 /// Zero answers either an already-active tenant or one with no `spec.` row to seed; both leave the
 /// marker in place, so a caller that needs to know which case it was reads the marker first.
 pub async fn activate(connection: &ConnectionHandle) -> SpokeResult<u64> {
+    if connection.access_mode() == mindcore_sqlite::AccessMode::ReadOnly {
+        return crate::spoke::reject::read_only_secondary();
+    }
     entry::activate(connection).await
 }
 

@@ -26,14 +26,170 @@ use spoke_operations::{
 use spoke_schemas::{KnowledgeEntry, Principal};
 use sqlx::Row;
 
+enum FrameStore {
+    Writable(Arc<GitDocumentStore>),
+    ReadOnly(Option<Arc<ReadOnlyStore>>),
+}
+
+impl FrameStore {
+    fn as_document_store(&self) -> Arc<dyn DocumentStore> {
+        match self {
+            FrameStore::Writable(store) => Arc::clone(store) as Arc<dyn DocumentStore>,
+            FrameStore::ReadOnly(view) => {
+                Arc::new(crate::spoke::entry::authority::ReadOnlyDocumentAdapter::new(view.clone()))
+            }
+        }
+    }
+}
+
+/// Resolves the tenant's live `DocumentStore` dynamically from `TenantRepos` based on the
+/// authority's current [`mindcore_sqlite::AccessMode`], so an already-open `FrameComposition`
+/// immediately observes both post-promotion writable stores and `knowledge.git` repositories
+/// created after secondary open.
+struct DynamicDocumentStore {
+    authority: Arc<TenantDb>,
+    repos: Arc<TenantRepos>,
+}
+
+impl DynamicDocumentStore {
+    async fn resolve(&self) -> Result<Arc<dyn DocumentStore>, KnowledgeError> {
+        let tenant = self.authority.tenant.as_str();
+        if self.authority.access_mode() == mindcore_sqlite::AccessMode::ReadOnly {
+            match self.repos.for_tenant_read_only(tenant).await {
+                SpokeResult::Ok(view) => Ok(Arc::new(
+                    crate::spoke::entry::authority::ReadOnlyDocumentAdapter::new(view),
+                )),
+                SpokeResult::Reject(reject) => Err(KnowledgeError::HostBlockingFailed {
+                    message: reject.message,
+                    details: reject.details.unwrap_or_default(),
+                }),
+            }
+        } else {
+            match self.repos.for_tenant(tenant).await {
+                SpokeResult::Ok(store) => Ok(store as Arc<dyn DocumentStore>),
+                SpokeResult::Reject(reject) => Err(KnowledgeError::HostBlockingFailed {
+                    message: reject.message,
+                    details: reject.details.unwrap_or_default(),
+                }),
+            }
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl DocumentStore for DynamicDocumentStore {
+    fn capabilities(&self) -> mindcore_spi::knowledge::StoreCapabilities {
+        if self.authority.access_mode() == mindcore_sqlite::AccessMode::ReadOnly {
+            mindcore_spi::knowledge::StoreCapabilities {
+                atomic_multi_publish: false,
+            }
+        } else if let Some(store) = self.repos.cached_writable(self.authority.tenant.as_str()) {
+            store.capabilities()
+        } else {
+            mindcore_spi::knowledge::StoreCapabilities {
+                atomic_multi_publish: false,
+            }
+        }
+    }
+
+    async fn begin_attempt(
+        &self,
+    ) -> Result<mindcore_spi::knowledge::AttemptCredential, KnowledgeError> {
+        self.resolve().await?.begin_attempt().await
+    }
+
+    async fn head(
+        &self,
+        document: &mindcore_spi::knowledge::DocumentRef,
+    ) -> Result<Option<mindcore_spi::knowledge::DocumentHead>, KnowledgeError> {
+        self.resolve().await?.head(document).await
+    }
+
+    async fn blob(&self, version: &DocumentVersion) -> Result<Vec<u8>, KnowledgeError> {
+        self.resolve().await?.blob(version).await
+    }
+
+    async fn stage(
+        &self,
+        request: mindcore_spi::knowledge::StageRequest<'_>,
+    ) -> Result<mindcore_spi::knowledge::StagedCandidate, KnowledgeError> {
+        self.resolve().await?.stage(request).await
+    }
+
+    async fn publish(
+        &self,
+        attempt: &mindcore_spi::knowledge::AttemptCredential,
+        candidate: &mindcore_spi::knowledge::StagedCandidate,
+    ) -> Result<DocumentVersion, KnowledgeError> {
+        self.resolve().await?.publish(attempt, candidate).await
+    }
+
+    async fn publish_batch(
+        &self,
+        operation_id: &str,
+        attempt: &mindcore_spi::knowledge::AttemptCredential,
+        candidates: &[mindcore_spi::knowledge::StagedCandidate],
+        lineage: Option<&mindcore_spi::knowledge::LineageRecord>,
+        require_atomic: bool,
+    ) -> Result<mindcore_spi::knowledge::BatchOutcome, KnowledgeError> {
+        self.resolve()
+            .await?
+            .publish_batch(operation_id, attempt, candidates, lineage, require_atomic)
+            .await
+    }
+
+    async fn discard(
+        &self,
+        attempt: &mindcore_spi::knowledge::AttemptCredential,
+    ) -> Result<(), KnowledgeError> {
+        self.resolve().await?.discard(attempt).await
+    }
+
+    async fn lineage(
+        &self,
+        operation_id: &str,
+    ) -> Result<Option<mindcore_spi::knowledge::LineageRecord>, KnowledgeError> {
+        self.resolve().await?.lineage(operation_id).await
+    }
+
+    async fn write_lineage(
+        &self,
+        record: &mindcore_spi::knowledge::LineageRecord,
+    ) -> Result<(), KnowledgeError> {
+        self.resolve().await?.write_lineage(record).await
+    }
+
+    async fn changes(
+        &self,
+        document: &mindcore_spi::knowledge::DocumentRef,
+    ) -> Result<Vec<mindcore_spi::knowledge::ChangeEntry>, KnowledgeError> {
+        self.resolve().await?.changes(document).await
+    }
+
+    async fn log(
+        &self,
+        from: &DocumentVersion,
+        to: &DocumentVersion,
+    ) -> Result<Vec<mindcore_spi::knowledge::ChangeEntry>, KnowledgeError> {
+        self.resolve().await?.log(from, to).await
+    }
+
+    async fn diff(
+        &self,
+        from: &DocumentVersion,
+        to: &DocumentVersion,
+    ) -> Result<mindcore_spi::knowledge::DocumentDiff, KnowledgeError> {
+        self.resolve().await?.diff(from, to).await
+    }
+}
+
 pub(crate) struct FrameComposition {
     principal: Principal,
     authority: Arc<TenantDb>,
+    repos: Option<Arc<TenantRepos>>,
+    /// Fixed writable store injected only by unit tests exercising custom host workers.
+    fixed_writable: Option<Arc<GitDocumentStore>>,
     documents: Arc<dyn DocumentStore>,
-    /// Writable store when opened in `ReadWrite` mode; `None` in `ReadOnly` secondary mode.
-    writable: Option<Arc<GitDocumentStore>>,
-    /// Read-only view when opened in `ReadOnly` secondary mode.
-    read_only: Option<Arc<ReadOnlyStore>>,
     services: mindcore_spi::HostServices,
     retrieval: SqliteRetrieval,
     clock: Arc<dyn mindcore_spi::frame::FrameClock>,
@@ -80,39 +236,52 @@ impl FrameComposition {
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
         let services = repos.services().clone();
-        let (documents, writable, read_only) = if db.access_mode()
-            == mindcore_sqlite::AccessMode::ReadOnly
-        {
-            let view = match repos.for_tenant_read_only(tenant).await {
-                SpokeResult::Ok(view) => view,
-                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-            };
-            (
-                Arc::new(crate::spoke::entry::authority::ReadOnlyDocumentAdapter::new(view.clone()))
-                    as Arc<dyn DocumentStore>,
-                None,
-                view,
-            )
-        } else {
-            match repos.for_tenant(tenant).await {
-                SpokeResult::Ok(store) => (
-                    Arc::clone(&store) as Arc<dyn DocumentStore>,
-                    Some(store),
-                    None,
-                ),
-                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        // Preserve open-time error semantics (e.g. symlink/corrupt repository refusal) without
+        // permanently pinning the resulting store handle.
+        if db.access_mode() == mindcore_sqlite::AccessMode::ReadOnly {
+            if let SpokeResult::Reject(reject) = repos.for_tenant_read_only(tenant).await {
+                return SpokeResult::Reject(reject);
             }
-        };
+        } else if let SpokeResult::Reject(reject) = repos.for_tenant(tenant).await {
+            return SpokeResult::Reject(reject);
+        }
+        let documents: Arc<dyn DocumentStore> = Arc::new(DynamicDocumentStore {
+            authority: Arc::clone(&db),
+            repos: Arc::clone(repos),
+        });
         SpokeResult::Ok(Self {
             retrieval: SqliteRetrieval::new(db.connection.clone()),
             principal,
             authority: db,
+            repos: Some(Arc::clone(repos)),
+            fixed_writable: None,
             documents,
-            writable,
-            read_only,
             services,
             clock,
         })
+    }
+
+    /// Resolves the tenant's current document store snapshot dynamically from `repos` so an
+    /// already-open composition observes promotions and repositories created after open.
+    async fn current_store(&self) -> SpokeResult<FrameStore> {
+        if let Some(store) = self.fixed_writable.as_ref() {
+            return SpokeResult::Ok(FrameStore::Writable(Arc::clone(store)));
+        }
+        let Some(repos) = self.repos.as_ref() else {
+            return frame_storage_error();
+        };
+        let tenant = self.authority.tenant.as_str();
+        if self.authority.access_mode() == mindcore_sqlite::AccessMode::ReadOnly {
+            match repos.for_tenant_read_only(tenant).await {
+                SpokeResult::Ok(view) => SpokeResult::Ok(FrameStore::ReadOnly(view)),
+                SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+            }
+        } else {
+            match repos.for_tenant(tenant).await {
+                SpokeResult::Ok(store) => SpokeResult::Ok(FrameStore::Writable(store)),
+                SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+            }
+        }
     }
 
     pub(crate) fn principal(&self) -> &Principal {
@@ -145,10 +314,25 @@ impl FrameComposition {
         self.admit_frame_content_at(mind_id, self.clock.now()).await
     }
 
+    #[cfg(test)]
     async fn admit_frame_content_at(
         &self,
         mind_id: &str,
         now: chrono::DateTime<chrono::Utc>,
+    ) -> SpokeResult<FrameAdmissionDecision> {
+        let store = match self.current_store().await {
+            SpokeResult::Ok(store) => store,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        self.admit_frame_content_with_store(mind_id, now, &store)
+            .await
+    }
+
+    async fn admit_frame_content_with_store(
+        &self,
+        mind_id: &str,
+        now: chrono::DateTime<chrono::Utc>,
+        store: &FrameStore,
     ) -> SpokeResult<FrameAdmissionDecision> {
         let mind = match admitted_mind_at(
             &self.authority.connection,
@@ -186,7 +370,7 @@ impl FrameComposition {
         }
         // The catch-up opens its own lease of the same handle: this one has to go back first.
         drop(lease);
-        if let Some(store) = self.writable.as_ref() {
+        if let FrameStore::Writable(store) = store {
             if let SpokeResult::Reject(reject) = MindKnowledgePort::ensure_collection(
                 &self.authority.connection,
                 store.as_ref(),
@@ -458,6 +642,7 @@ impl RuleReader for FrameComposition {
 
 struct AdmittedFrame<'a> {
     session: &'a FrameComposition,
+    store: FrameStore,
     decision: FrameAdmissionDecision,
     content: mindcore_spi::frame::FrameContent,
     mind: String,
@@ -646,9 +831,13 @@ impl mindcore_spi::frame::FrameSession for FrameComposition {
         }
         // The catch-up opens its own lease of the same handle: this one goes back first.
         drop(lease);
+        let store = match self.current_store().await {
+            SpokeResult::Ok(store) => store,
+            SpokeResult::Reject(reject) => return Err(mindcore_spi::SpiError::Settlement(reject)),
+        };
         // The collection's projection must exist before the first snapshot: the decision ensures
         // it too, and a projection created between the two derivations would read as a moved set.
-        if let Some(store) = self.writable.as_ref() {
+        if let FrameStore::Writable(store) = &store {
             if let SpokeResult::Reject(reject) = MindKnowledgePort::ensure_collection(
                 &self.authority.connection,
                 store.as_ref(),
@@ -669,7 +858,7 @@ impl mindcore_spi::frame::FrameSession for FrameComposition {
         );
         let before = admitted_read_set(&admission, &scope, authorization_time).await?;
         let decision = match self
-            .admit_frame_content_at(mind_id, authorization_time)
+            .admit_frame_content_with_store(mind_id, authorization_time, &store)
             .await
         {
             SpokeResult::Ok(decision) => decision,
@@ -768,6 +957,7 @@ impl mindcore_spi::frame::FrameSession for FrameComposition {
         let facts = AdmittedFactVerifier::new(content.collection.clone());
         Ok(Box::new(AdmittedFrame {
             session: self,
+            store,
             decision,
             content,
             mind: mind_id.to_owned(),
@@ -797,39 +987,49 @@ impl mindcore_spi::frame::FrameSnapshot for AdmittedFrame<'_> {
         // worker that did not finish keeps its typed refusal instead of a storage sentence.
         let services = self.session.services.clone();
         let collection = self.decision.collection.clone();
-        if let Some(documents) = self.session.writable.clone() {
-            let heads = mindcore_spi::off_caller(&services, move || {
-                let mut heads = Vec::new();
-                for head in documents.heads(&collection)? {
-                    let current = documents.head_attribution(&head.document)?.ok_or_else(|| {
-                        KnowledgeError::ProviderFailed(format!(
-                            "{}/{} names no head commit",
-                            head.document.collection, head.document.entry_id
-                        ))
-                    })?;
-                    heads.push((head.document.entry_id, current.commit));
-                }
-                heads.sort();
-                Ok::<_, KnowledgeError>(heads)
-            })
-            .await?;
-            return heads.map_err(knowledge_refusal);
+        match &self.store {
+            FrameStore::Writable(documents) => {
+                let documents = Arc::clone(documents);
+                let heads = mindcore_spi::off_caller(&services, move || {
+                    let mut heads = Vec::new();
+                    for head in documents.heads(&collection)? {
+                        let current =
+                            documents.head_attribution(&head.document)?.ok_or_else(|| {
+                                KnowledgeError::ProviderFailed(format!(
+                                    "{}/{} names no head commit",
+                                    head.document.collection, head.document.entry_id
+                                ))
+                            })?;
+                        heads.push((head.document.entry_id, current.commit));
+                    }
+                    heads.sort();
+                    Ok::<_, KnowledgeError>(heads)
+                })
+                .await?;
+                heads.map_err(knowledge_refusal)
+            }
+            FrameStore::ReadOnly(Some(view)) => {
+                let view = Arc::clone(view);
+                let heads =
+                    mindcore_spi::off_caller(&services, move || view.head_commits(&collection))
+                        .await?;
+                heads.map_err(knowledge_refusal)
+            }
+            FrameStore::ReadOnly(None) => Ok(Vec::new()),
         }
-        let Some(view) = self.session.read_only.clone() else {
-            return Ok(Vec::new());
-        };
-        let heads =
-            mindcore_spi::off_caller(&services, move || view.head_commits(&collection)).await?;
-        heads.map_err(knowledge_refusal)
     }
 
     async fn read_rules(&self) -> Result<RuleSet, mindcore_spi::SpiError> {
+        let documents = self.store.as_document_store();
+        let fence = StoreRuleVersionFence {
+            documents: documents.as_ref(),
+        };
         let rules = match RuleReader::read_rules(
             self.session,
-            self.session.documents(),
+            documents.as_ref(),
             &self.decision.collection,
             &self.decision.admission,
-            &self.session.rule_version_fence(),
+            &fence,
         )
         .await
         {
@@ -960,7 +1160,7 @@ impl AdmittedFrame<'_> {
             self.session.principal.principal_id.as_str().to_owned(),
         )
         .with_clock(Arc::clone(&self.session.clock));
-        let documents: Arc<dyn DocumentStore> = self.session.documents.clone();
+        let documents: Arc<dyn DocumentStore> = self.store.as_document_store();
         let binding =
             ProjectionReadBinding::new(self.session.authority.connection.clone(), documents);
         let reader = AdmittedReadBinding {
@@ -1060,7 +1260,7 @@ impl AdmittedFrame<'_> {
             self.session.principal.principal_id.as_str().to_owned(),
         )
         .with_clock(Arc::clone(&self.session.clock));
-        let documents: Arc<dyn DocumentStore> = self.session.documents.clone();
+        let documents: Arc<dyn DocumentStore> = self.store.as_document_store();
         let binding =
             ProjectionReadBinding::new(self.session.authority.connection.clone(), documents);
         let reader = AdmittedReadBinding {
@@ -1446,9 +1646,9 @@ mod tests {
         let composition = FrameComposition {
             principal: principal("acme"),
             authority: Arc::clone(&db),
+            repos: None,
+            fixed_writable: Some(Arc::clone(&store)),
             documents: Arc::clone(&store) as Arc<dyn DocumentStore>,
-            writable: Some(Arc::clone(&store)),
-            read_only: None,
             services: store.services().clone(),
             retrieval: mindcore_sqlite::retrieval::SqliteRetrieval::new(db.connection.clone()),
             clock: Arc::new(mindcore_spi::frame::SystemFrameClock),
@@ -1481,9 +1681,9 @@ mod tests {
         let refusing_composition = FrameComposition {
             principal: principal("acme"),
             authority: Arc::clone(&db),
+            repos: None,
+            fixed_writable: Some(Arc::clone(&refusing_store)),
             documents: Arc::clone(&refusing_store) as Arc<dyn DocumentStore>,
-            writable: Some(Arc::clone(&refusing_store)),
-            read_only: None,
             services: refusing_store.services().clone(),
             retrieval: mindcore_sqlite::retrieval::SqliteRetrieval::new(db.connection.clone()),
             clock: Arc::new(mindcore_spi::frame::SystemFrameClock),
@@ -1511,8 +1711,14 @@ mod tests {
 
     /// An admitted frame over one composition, with only the fields the head snapshot reads.
     fn admitted_for<'a>(session: &'a FrameComposition, collection: &str) -> AdmittedFrame<'a> {
+        let store = session
+            .fixed_writable
+            .as_ref()
+            .map(|store| FrameStore::Writable(Arc::clone(store)))
+            .unwrap_or(FrameStore::ReadOnly(None));
         AdmittedFrame {
             session,
+            store,
             decision: FrameAdmissionDecision {
                 collection: collection.to_string(),
                 admission: FrameAdmission::default(),

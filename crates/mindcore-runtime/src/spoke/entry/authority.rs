@@ -150,13 +150,21 @@ fn note_claim_at_init(authorities: &TenantAuthorities, leaf: &std::path::Path) {
 /// The repository leaf inside a tenant directory: the authority layout's name for it.
 pub const REPOSITORY: &str = "knowledge.git";
 
+/// Cached read-only views plus a per-tenant promotion generation counter so an in-flight
+/// read-only open started before `try_promote_writer` cannot repopulate the cache afterward.
+#[derive(Default)]
+struct ReadOnlyCache {
+    views: BTreeMap<String, Arc<ReadOnlyStore>>,
+    generations: BTreeMap<String, u64>,
+}
+
 /// The document stores behind one tenant authority set, one per tenant.
 pub struct TenantRepos {
     authorities: Arc<TenantAuthorities>,
     opened: StdMutex<BTreeMap<String, Arc<GitDocumentStore>>>,
     /// Cached read-only views opened via [`ReadOnlyStore::open_read_only`]. Absent repositories are
     /// never cached so a secondary immediately observes a repository created later by the writer.
-    read_only: StdMutex<BTreeMap<String, Arc<ReadOnlyStore>>>,
+    read_only: StdMutex<ReadOnlyCache>,
     /// One open in flight per tenant, beside — not inside — the published cache.
     opening: Arc<StdMutex<BTreeMap<String, Arc<InFlight>>>>,
     /// The execution seams a tenant's open and recovery run under. The cache fills it from the
@@ -368,7 +376,7 @@ impl TenantRepos {
         Self {
             authorities,
             opened: StdMutex::new(BTreeMap::new()),
-            read_only: StdMutex::new(BTreeMap::new()),
+            read_only: StdMutex::new(ReadOnlyCache::default()),
             opening: Arc::default(),
             services: HostServices::single_threaded(),
             mutating_work: None,
@@ -443,6 +451,23 @@ impl TenantRepos {
         }
     }
 
+    /// Returns the already-cached writable [`GitDocumentStore`] for `tenant`, if any.
+    pub(crate) fn cached_writable(&self, tenant: &str) -> Option<Arc<GitDocumentStore>> {
+        self.opened
+            .lock()
+            .expect("the document cache")
+            .get(tenant)
+            .cloned()
+    }
+
+    /// Invalidates any cached read-only view for `tenant` and bumps its generation so any
+    /// in-flight read-only open cannot repopulate the cache afterward.
+    fn invalidate_read_only(&self, tenant: &str) {
+        let mut cache = self.read_only.lock().expect("the read-only cache");
+        cache.views.remove(tenant);
+        *cache.generations.entry(tenant.to_owned()).or_insert(0) += 1;
+    }
+
     /// The tenant's bare-Git repository opened strictly read-only via
     /// [`ReadOnlyStore::open_read_only`] with zero writes, locks, recovery or sentinels.
     ///
@@ -453,14 +478,13 @@ impl TenantRepos {
         &self,
         tenant: &str,
     ) -> SpokeResult<Option<Arc<ReadOnlyStore>>> {
-        if let Some(view) = self
-            .read_only
-            .lock()
-            .expect("the read-only cache")
-            .get(tenant)
-        {
-            return SpokeResult::Ok(Some(Arc::clone(view)));
-        }
+        let start_gen = {
+            let cache = self.read_only.lock().expect("the read-only cache");
+            if let Some(view) = cache.views.get(tenant) {
+                return SpokeResult::Ok(Some(Arc::clone(view)));
+            }
+            cache.generations.get(tenant).copied().unwrap_or(0)
+        };
         let db = match self.authorities.for_tenant(tenant).await {
             SpokeResult::Ok(db) => db,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
@@ -489,10 +513,11 @@ impl TenantRepos {
                 );
             }
         };
-        self.read_only
-            .lock()
-            .expect("the read-only cache")
-            .insert(tenant.to_owned(), Arc::clone(&view));
+        let mut cache = self.read_only.lock().expect("the read-only cache");
+        let current_gen = cache.generations.get(tenant).copied().unwrap_or(0);
+        if current_gen == start_gen && db.access_mode() == AccessMode::ReadOnly {
+            cache.views.insert(tenant.to_owned(), Arc::clone(&view));
+        }
         SpokeResult::Ok(Some(view))
     }
 
@@ -501,6 +526,8 @@ impl TenantRepos {
     ///
     /// If SQLite promotion succeeds, any cached [`ReadOnlyStore`] view for `tenant` is dropped and
     /// the writable [`GitDocumentStore`] is opened so subsequent writes succeed immediately.
+    /// Retrying after a partial failure (SQLite promoted, Git store open failed) completes the
+    /// remaining repository open instead of short-circuiting.
     pub async fn try_promote_writer(&self, tenant: &str) -> SpokeResult<AccessMode> {
         let mode = match self.authorities.try_promote_writer(tenant).await {
             SpokeResult::Ok(mode) => mode,
@@ -509,10 +536,7 @@ impl TenantRepos {
         if mode != AccessMode::ReadWrite {
             return SpokeResult::Ok(mode);
         }
-        self.read_only
-            .lock()
-            .expect("the read-only cache")
-            .remove(tenant);
+        self.invalidate_read_only(tenant);
         match self.for_tenant(tenant).await {
             SpokeResult::Ok(_) => SpokeResult::Ok(AccessMode::ReadWrite),
             SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
@@ -703,10 +727,7 @@ impl TenantRepos {
             .lock()
             .expect("the document cache")
             .insert(tenant.to_owned(), Arc::clone(&store));
-        self.read_only
-            .lock()
-            .expect("the read-only cache")
-            .remove(tenant);
+        self.invalidate_read_only(tenant);
         // The claim is provisional until this section: it commits only once the store is in the
         // cache, so a cancellation or failure before it leaves no permanent uncached registration.
         claim.commit();
