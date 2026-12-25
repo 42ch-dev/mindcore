@@ -281,15 +281,113 @@ describe("next-version", () => {
     }
   });
 
-  it("refuses --prerelease on a prerelease workspace", () => {
-    const root = createTaggedFixture();
+  it("infers same-core prerelease moves without --prerelease", () => {
+    const stable = createTaggedFixture();
+    writeFileSync(
+      join(stable, "Cargo.toml"),
+      CARGO_TOML.replace('version = "0.1.0"', 'version = "0.2.0"'),
+    );
+    const first = run(stable, "next-version.mjs", ["0.2.0-alpha.1"]);
+    assert.equal(first.status, 0, first.stderr);
+    assert.equal(first.stdout.trim(), "0.2.0-alpha.1");
+
+    const taggedCore = createTaggedFixture("v0.2.0");
+    writeFileSync(
+      join(taggedCore, "Cargo.toml"),
+      CARGO_TOML.replace('version = "0.1.0"', 'version = "0.2.0"'),
+    );
+    const refusedCore = run(taggedCore, "next-version.mjs", ["0.2.0-alpha.1"]);
+    assert.notEqual(refusedCore.status, 0);
+    assert.match(refusedCore.stderr, /v0\.2\.0 is already released/);
+
+    const taggedTarget = createTaggedFixture("v0.2.0-alpha.1");
+    writeFileSync(
+      join(taggedTarget, "Cargo.toml"),
+      CARGO_TOML.replace('version = "0.1.0"', 'version = "0.2.0"'),
+    );
+    const refusedTarget = run(taggedTarget, "next-version.mjs", ["0.2.0-alpha.1"]);
+    assert.notEqual(refusedTarget.status, 0);
+    assert.match(refusedTarget.stderr, /v0\.2\.0-alpha\.1 is already released/);
+
+    const pre = createTaggedFixture("v0.2.0-alpha.1");
+    writeFileSync(
+      join(pre, "Cargo.toml"),
+      CARGO_TOML.replace('version = "0.1.0"', 'version = "0.2.0-alpha.1"'),
+    );
+    for (const target of ["0.2.0-alpha.2", "0.2.0-rc.1"]) {
+      const result = run(pre, "next-version.mjs", [target]);
+      assert.equal(result.status, 0, `${target}: ${result.stderr}`);
+      assert.equal(result.stdout.trim(), target);
+    }
+    for (const bad of ["0.2.0-alpha.1", "0.2.0-alpha.0"]) {
+      const result = run(pre, "next-version.mjs", [bad]);
+      assert.notEqual(result.status, 0, `${bad} should be refused`);
+      assert.match(result.stderr, /must be greater than/);
+    }
+    git(pre, ["tag", "v0.2.0"]);
+    const coreNowTagged = run(pre, "next-version.mjs", ["0.2.0-rc.1"]);
+    assert.notEqual(coreNowTagged.status, 0);
+    assert.match(coreNowTagged.stderr, /v0\.2\.0 is already released/);
+  });
+
+  it("handles cross-core prerelease targets with the forward-only rule", () => {
+    const root = createTaggedFixture("v0.1.0");
+    const higher = run(root, "next-version.mjs", ["0.2.0-rc.1"]);
+    assert.equal(higher.status, 0, higher.stderr);
+    assert.equal(higher.stdout.trim(), "0.2.0-rc.1");
+
+    const lower = run(root, "next-version.mjs", ["0.0.9-rc.1"]);
+    assert.notEqual(lower.status, 0);
+    assert.match(lower.stderr, /must be greater/);
+  });
+
+  it("fails closed for inferred same-core prereleases in shallow or non-git trees", () => {
+    const nonGit = createFixture();
+    const noGitResult = run(nonGit, "next-version.mjs", ["0.1.0-alpha.1"]);
+    assert.notEqual(noGitResult.status, 0);
+    assert.match(noGitResult.stderr, /could not tell whether this clone is shallow/);
+
+    const source = createTaggedFixture();
+    const shallow = mkdtempSync(join(tmpdir(), "mindcore-release-shallow-next-"));
+    tempDirs.push(shallow);
+    git(shallow, ["clone", "--quiet", "--depth", "1", `file://${source}`, "."]);
+    const shallowResult = run(shallow, "next-version.mjs", ["0.1.0-alpha.1"]);
+    assert.notEqual(shallowResult.status, 0);
+    assert.match(shallowResult.stderr, /shallow clone/);
+  });
+
+  it("advances a prerelease workspace on the same core with --prerelease", () => {
+    const root = createTaggedFixture("v0.1.0-alpha.1");
     writeFileSync(
       join(root, "Cargo.toml"),
       CARGO_TOML.replace('version = "0.1.0"', 'version = "0.1.0-alpha.1"'),
     );
-    const result = run(root, "next-version.mjs", ["0.1.0-alpha.2", "--prerelease"]);
+    for (const target of ["0.1.0-alpha.2", "0.1.0-rc.1"]) {
+      const result = run(root, "next-version.mjs", [target, "--prerelease"]);
+      assert.equal(result.status, 0, `${target}: ${result.stderr}`);
+      assert.equal(result.stdout.trim(), target);
+    }
+    for (const bad of ["0.1.0-alpha.1", "0.1.0-alpha.0"]) {
+      const result = run(root, "next-version.mjs", [bad, "--prerelease"]);
+      assert.notEqual(result.status, 0, `${bad} should be refused`);
+      assert.match(result.stderr, /must be greater than/);
+    }
+    git(root, ["tag", "v0.1.0-rc.1"]);
+    const alreadyTagged = run(root, "next-version.mjs", ["0.1.0-rc.1", "--prerelease"]);
+    assert.notEqual(alreadyTagged.status, 0);
+    assert.match(alreadyTagged.stderr, /v0\.1\.0-rc\.1 is already released/);
+  });
+
+  it("refuses --prerelease once a prerelease workspace core is tagged", () => {
+    const root = createTaggedFixture("v0.1.0");
+    writeFileSync(
+      join(root, "Cargo.toml"),
+      CARGO_TOML.replace('version = "0.1.0"', 'version = "0.1.0-alpha.1"'),
+    );
+    const result = run(root, "next-version.mjs", ["0.1.0-rc.1", "--prerelease"]);
     assert.notEqual(result.status, 0);
-    assert.match(result.stderr, /stable workspace version/);
+    assert.equal(result.stdout, "");
+    assert.match(result.stderr, /v0\.1\.0 is already released/);
   });
 
   it("refuses an unknown flag", () => {
@@ -489,20 +587,34 @@ describe("bump-version", () => {
     assert.equal(readFileSync(join(root, "Cargo.lock"), "utf8"), lock);
   });
 
-  it("is idempotent under --prerelease: a second run refuses and changes nothing", () => {
+  it("refuses equal or lower same-core prereleases and allows advancing", () => {
     const root = createPathDependencyFixture();
     initRepo(root);
     assert.equal(run(root, "bump-version.mjs", ["0.1.0-alpha.1", "--prerelease"]).status, 0);
-    const cargo = readFileSync(join(root, "Cargo.toml"), "utf8");
-    const lock = readFileSync(join(root, "Cargo.lock"), "utf8");
+    const cargoAfterAlpha = readFileSync(join(root, "Cargo.toml"), "utf8");
+    const lockAfterAlpha = readFileSync(join(root, "Cargo.lock"), "utf8");
 
-    for (const target of ["0.1.0-alpha.1", "0.1.0-alpha.2"]) {
+    for (const target of ["0.1.0-alpha.1", "0.1.0-alpha.0"]) {
       const again = run(root, "bump-version.mjs", [target, "--prerelease"]);
-      assert.notEqual(again.status, 0);
-      assert.match(again.stderr, /stable workspace version/);
-      assert.equal(readFileSync(join(root, "Cargo.toml"), "utf8"), cargo);
-      assert.equal(readFileSync(join(root, "Cargo.lock"), "utf8"), lock);
+      assert.notEqual(again.status, 0, `${target} should be refused`);
+      assert.match(again.stderr, /must be greater than/);
+      assert.equal(readFileSync(join(root, "Cargo.toml"), "utf8"), cargoAfterAlpha);
+      assert.equal(readFileSync(join(root, "Cargo.lock"), "utf8"), lockAfterAlpha);
     }
+
+    const forward = run(root, "bump-version.mjs", ["0.1.0-alpha.2", "--prerelease"]);
+    assert.equal(forward.status, 0, forward.stderr);
+    assert.match(
+      readFileSync(join(root, "Cargo.toml"), "utf8"),
+      /^version = "0\.1\.0-alpha\.2"$/m,
+    );
+    const lockAfterAlpha2 = readFileSync(join(root, "Cargo.lock"), "utf8");
+    assert.match(lockAfterAlpha2, /name = "a"\nversion = "0\.1\.0-alpha\.2"/);
+    assert.match(lockAfterAlpha2, /name = "b"\nversion = "0\.1\.0-alpha\.2"/);
+
+    const downgrade = run(root, "bump-version.mjs", ["0.1.0-alpha.1", "--prerelease"]);
+    assert.notEqual(downgrade.status, 0);
+    assert.match(downgrade.stderr, /must be greater than/);
   });
 
   it("refuses a --prerelease target that is stable, another core or malformed", () => {
@@ -546,12 +658,199 @@ describe("bump-version", () => {
     }
   });
 
-  it("keeps the plain bump forward-only for a prerelease target", () => {
+  it("infers same-core prerelease moves and keeps lower-core targets refused", () => {
     const root = createPathDependencyFixture();
-    const before = readFileSync(join(root, "Cargo.toml"), "utf8");
-    const result = run(root, "bump-version.mjs", ["0.1.0-alpha.1"]);
-    assert.notEqual(result.status, 0);
-    assert.equal(readFileSync(join(root, "Cargo.toml"), "utf8"), before);
+    initRepo(root);
+    const lowerCore = run(root, "bump-version.mjs", ["0.0.9-alpha.1"]);
+    assert.notEqual(lowerCore.status, 0);
+    assert.match(lowerCore.stderr, /must be greater/);
+
+    const sameCore = run(root, "bump-version.mjs", ["0.1.0-alpha.1"]);
+    assert.equal(sameCore.status, 0, sameCore.stderr);
+    assert.match(
+      readFileSync(join(root, "Cargo.toml"), "utf8"),
+      /^version = "0\.1\.0-alpha\.1"$/m,
+    );
+
+    const advance = run(root, "bump-version.mjs", ["0.1.0-rc.1"]);
+    assert.equal(advance.status, 0, advance.stderr);
+    assert.match(
+      readFileSync(join(root, "Cargo.toml"), "utf8"),
+      /^version = "0\.1\.0-rc\.1"$/m,
+    );
+  });
+
+  it("updates internal nsh.json/nsh.lock pins and leaves external dependencies untouched", () => {
+    const root = mkdtempSync(join(tmpdir(), "mindcore-release-nsh-"));
+    tempDirs.push(root);
+    mkdirSync(join(root, "crates/mindcore-nshm"), { recursive: true });
+    mkdirSync(join(root, "apps/mind-viewer/ext/folder-source"), { recursive: true });
+    mkdirSync(join(root, "fixtures/native-shell-consumer"), { recursive: true });
+
+    writeFileSync(
+      join(root, "Cargo.toml"),
+      `[workspace]\nresolver = "2"\nmembers = [\n    "crates/mindcore-nshm",\n    "apps/mind-viewer/ext/folder-source",\n]\n\n[workspace.package]\nversion = "0.2.0-alpha.1"\nedition = "2021"\n`,
+    );
+    writeFileSync(
+      join(root, "Cargo.lock"),
+      `version = 4\n\n[[package]]\nname = "mindcore-nshm"\nversion = "0.2.0-alpha.1"\n\n[[package]]\nname = "mind-viewer-folder-source"\nversion = "0.2.0-alpha.1"\n`,
+    );
+    writeFileSync(
+      join(root, "crates/mindcore-nshm/Cargo.toml"),
+      `[package]\nname = "mindcore-nshm"\nversion.workspace = true\n`,
+    );
+    writeFileSync(
+      join(root, "apps/mind-viewer/ext/folder-source/Cargo.toml"),
+      `[package]\nname = "mind-viewer-folder-source"\nversion.workspace = true\n`,
+    );
+
+    const fixtureManifest = `{
+  "name": "native-shell-consumer",
+  "version": "1.0.0",
+  "dependencies": {
+    "mindcore-nshm": {
+      "path": "../../crates/mindcore-nshm",
+      "version": "^0.2.0-alpha.1"
+    }
+  }
+}`;
+    const fixtureLock = `{
+  "version": 2,
+  "packages": [
+    {
+      "name": "mindcore-nshm",
+      "version": "0.2.0-alpha.1",
+      "path": "../../crates/mindcore-nshm",
+      "module": "mindcore"
+    }
+  ]
+}\n`;
+    const viewerManifest = `{
+  "name": "Mind Viewer",
+  "version": "0.0.1",
+  "dependencies": {
+    "mindcore-nshm": {
+      "path": "../../crates/mindcore-nshm",
+      "version": "^0.2.0-alpha.1"
+    },
+    "mind-viewer-folder-source": {
+      "path": "ext/folder-source",
+      "version": "^0.2.0-alpha.1"
+    },
+    "agents-hub-nshm": {
+      "version": "0.3.0",
+      "features": [
+        "all-drivers"
+      ]
+    }
+  }
+}\n`;
+    const viewerLock = `{
+  "version": 2,
+  "packages": [
+    {
+      "name": "agents-hub-nshm",
+      "version": "0.3.0",
+      "source": "crates.io",
+      "checksum": "sha256-deadbeef",
+      "dir": "agents-hub-nshm/0.3.0",
+      "module": "agents-hub"
+    },
+    {
+      "name": "mind-viewer-folder-source",
+      "version": "0.2.0-alpha.1",
+      "path": "ext/folder-source",
+      "module": "folder-source"
+    },
+    {
+      "name": "mindcore-nshm",
+      "version": "0.2.0-alpha.1",
+      "path": "../../crates/mindcore-nshm",
+      "module": "mindcore"
+    }
+  ]
+}`;
+    writeFileSync(join(root, "fixtures/native-shell-consumer/nsh.json"), fixtureManifest);
+    writeFileSync(join(root, "fixtures/native-shell-consumer/nsh.lock"), fixtureLock);
+    writeFileSync(join(root, "apps/mind-viewer/nsh.json"), viewerManifest);
+    writeFileSync(join(root, "apps/mind-viewer/nsh.lock"), viewerLock);
+    initRepo(root, "v0.2.0-alpha.1");
+
+    const result = run(root, "bump-version.mjs", ["0.2.0-rc.1"]);
+    assert.equal(result.status, 0, result.stderr);
+
+    const updatedFixtureManifestRaw = readFileSync(
+      join(root, "fixtures/native-shell-consumer/nsh.json"),
+      "utf8",
+    );
+    assert.equal(updatedFixtureManifestRaw.endsWith("\n"), false);
+    const updatedFixtureManifest = JSON.parse(updatedFixtureManifestRaw);
+    assert.equal(updatedFixtureManifest.dependencies["mindcore-nshm"].version, "^0.2.0-rc.1");
+
+    const updatedFixtureLockRaw = readFileSync(
+      join(root, "fixtures/native-shell-consumer/nsh.lock"),
+      "utf8",
+    );
+    assert.equal(updatedFixtureLockRaw.endsWith("\n"), true);
+    const updatedFixtureLock = JSON.parse(updatedFixtureLockRaw);
+    assert.equal(updatedFixtureLock.packages[0].version, "0.2.0-rc.1");
+
+    const updatedViewerManifestRaw = readFileSync(join(root, "apps/mind-viewer/nsh.json"), "utf8");
+    assert.equal(updatedViewerManifestRaw.endsWith("\n"), true);
+    const updatedViewerManifest = JSON.parse(updatedViewerManifestRaw);
+    assert.equal(updatedViewerManifest.dependencies["mindcore-nshm"].version, "^0.2.0-rc.1");
+    assert.equal(
+      updatedViewerManifest.dependencies["mind-viewer-folder-source"].version,
+      "^0.2.0-rc.1",
+    );
+    assert.deepEqual(updatedViewerManifest.dependencies["agents-hub-nshm"], {
+      version: "0.3.0",
+      features: ["all-drivers"],
+    });
+
+    const updatedViewerLockRaw = readFileSync(join(root, "apps/mind-viewer/nsh.lock"), "utf8");
+    assert.equal(updatedViewerLockRaw.endsWith("\n"), false);
+    const updatedViewerLock = JSON.parse(updatedViewerLockRaw);
+    assert.deepEqual(updatedViewerLock.packages[0], {
+      name: "agents-hub-nshm",
+      version: "0.3.0",
+      source: "crates.io",
+      checksum: "sha256-deadbeef",
+      dir: "agents-hub-nshm/0.3.0",
+      module: "agents-hub",
+    });
+    assert.equal(updatedViewerLock.packages[1].version, "0.2.0-rc.1");
+    assert.equal(updatedViewerLock.packages[2].version, "0.2.0-rc.1");
+  });
+
+  it("leaves all files untouched when an nsh.json or nsh.lock is malformed or the bump is refused", () => {
+    const root = createPathDependencyFixture();
+    mkdirSync(join(root, "apps/mind-viewer"), { recursive: true });
+    mkdirSync(join(root, "fixtures/native-shell-consumer"), { recursive: true });
+    const goodManifest = `{\n  "dependencies": {\n    "a": {\n      "path": "../../crates/a",\n      "version": "^0.1.0"\n    }\n  }\n}\n`;
+    const badLock = "{ not valid json";
+    writeFileSync(join(root, "fixtures/native-shell-consumer/nsh.json"), goodManifest);
+    writeFileSync(join(root, "apps/mind-viewer/nsh.lock"), badLock);
+    const cargoBefore = readFileSync(join(root, "Cargo.toml"), "utf8");
+    const lockBefore = readFileSync(join(root, "Cargo.lock"), "utf8");
+    const memberBefore = readFileSync(join(root, "crates/b/Cargo.toml"), "utf8");
+
+    const malformed = run(root, "bump-version.mjs", ["0.2.0"]);
+    assert.notEqual(malformed.status, 0);
+    assert.match(malformed.stderr, /apps\/mind-viewer\/nsh\.lock: invalid JSON/);
+    assert.equal(readFileSync(join(root, "Cargo.toml"), "utf8"), cargoBefore);
+    assert.equal(readFileSync(join(root, "Cargo.lock"), "utf8"), lockBefore);
+    assert.equal(readFileSync(join(root, "crates/b/Cargo.toml"), "utf8"), memberBefore);
+    assert.equal(readFileSync(join(root, "fixtures/native-shell-consumer/nsh.json"), "utf8"), goodManifest);
+    assert.equal(readFileSync(join(root, "apps/mind-viewer/nsh.lock"), "utf8"), badLock);
+
+    const goodLock = `{\n  "version": 2,\n  "packages": []\n}\n`;
+    writeFileSync(join(root, "apps/mind-viewer/nsh.lock"), goodLock);
+    const refused = run(root, "bump-version.mjs", ["0.0.9"]);
+    assert.notEqual(refused.status, 0);
+    assert.equal(readFileSync(join(root, "Cargo.toml"), "utf8"), cargoBefore);
+    assert.equal(readFileSync(join(root, "fixtures/native-shell-consumer/nsh.json"), "utf8"), goodManifest);
+    assert.equal(readFileSync(join(root, "apps/mind-viewer/nsh.lock"), "utf8"), goodLock);
   });
 });
 
@@ -976,5 +1275,42 @@ describe("git-cliff", () => {
     assert.match(rendered.stdout, /## \[0\.1\.1\]/);
     assert.match(rendered.stdout, /Two/);
     assert.doesNotMatch(rendered.stdout, /One/);
+  });
+
+  it("renders a prerelease via render-changelog.mjs without --core when the core section is absent", { skip }, () => {
+    assert.ok(
+      available,
+      "REQUIRE_GIT_CLIFF=1 but `git-cliff --version` did not succeed; install git-cliff@2",
+    );
+    const root = mkdtempSync(join(tmpdir(), "mindcore-cliff-rc-"));
+    tempDirs.push(root);
+    git(root, ["init", "--quiet", "--initial-branch", "main"]);
+    for (const [key, value] of [
+      ["user.name", "release-test"],
+      ["user.email", "release-test@example.invalid"],
+      ["commit.gpgsign", "false"],
+      ["tag.gpgsign", "false"],
+    ]) {
+      git(root, ["config", key, value]);
+    }
+    writeFileSync(join(root, "cliff.toml"), readFileSync(join(SCRIPT_DIR, "../../cliff.toml"), "utf8"));
+    writeFileSync(
+      join(root, "CHANGELOG.md"),
+      "# Changelog\n\n## [0.2.0-alpha.1] - 2026-12-05\n\n### Added\n\n- Alpha feature.\n",
+    );
+    git(root, ["add", "cliff.toml", "CHANGELOG.md"]);
+    git(root, ["commit", "--quiet", "-m", "feat: alpha feature"]);
+    git(root, ["tag", "v0.2.0-alpha.1"]);
+    writeFileSync(join(root, "fix.txt"), "fixed\n");
+    git(root, ["add", "fix.txt"]);
+    git(root, ["commit", "--quiet", "-m", "fix: release candidate fix"]);
+
+    const result = run(root, "render-changelog.mjs", ["0.2.0-rc.1", "--preserve"]);
+    assert.equal(result.status, 0, result.stderr);
+    const changelog = readFileSync(join(root, "CHANGELOG.md"), "utf8");
+    assert.match(changelog, /^## \[0\.2\.0-rc\.1\] - \d{4}-\d{2}-\d{2}/m);
+    assert.match(changelog, /Release candidate fix/);
+    assert.doesNotMatch(changelog.split("## [0.2.0-alpha.1]")[0], /Alpha feature/);
+    assert.match(changelog, /## \[0\.2\.0-alpha\.1\] - 2026-12-05/);
   });
 });

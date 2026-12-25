@@ -98,45 +98,53 @@ tagged is read from crates.io and the repository's
 [tags](https://github.com/42ch-dev/mindcore/tags); this page states neither. The workspace number
 grants no release authority, and a version already prepared on `main` is not re-cut as itself.
 
-Every release is cut by dispatching `new-release.yml` — its `version` and `prerelease` inputs, and
-the validation they run, are defined there; there is no manual release branch, release pull request,
-tag or GitHub Release path.
+Every release is cut by dispatching `new-release.yml` — its sole `version` input and the
+validation it runs are defined there; there is no `prerelease` checkbox, and no manual release
+branch, release pull request, tag or GitHub Release path.
 
-An agent-prepared release is the same-core prerelease of that prepared version, dispatched against
-`main`. Its prerequisite is an untagged stable workspace at the target's core; the `--prerelease`
-check in `tooling/release/next-version.mjs` verifies exactly that and refuses the dispatch before a
-release pull request can open, so a workspace that already reads a prerelease cannot dispatch that
-version again. Take the target from the configuration, not from this page:
+An agent-prepared release is a prerelease (`X.Y.Z-<identifier>`), dispatched against `main`.
+`next-version.mjs` and `bump-version.mjs` infer prerelease handling directly from the SemVer `-`
+suffix (while keeping the `--prerelease` CLI flag for strict same-core validation). A higher-core
+prerelease follows the forward-only rule; a same-core prerelease requires an untagged core
+(`v<core>`) matching the workspace's `major.minor.patch` — from a stable workspace any same-core
+prerelease is accepted, and from a prerelease workspace only a strictly higher same-core prerelease
+is accepted — and also refuses an already-tagged target (`v<version>`) before a release pull
+request can open. Take the target from the configuration, not from this page:
 
 ```bash
 set -e
 # Read the core from the workspace configuration; the maintainer chooses only
 # the prerelease identifier. Validate the result before dispatching.
-core="$(node tooling/release/next-version.mjs --current)"
+current="$(node tooling/release/next-version.mjs --current)"
+core="${current%%-*}"
 read -r -p "Prerelease identifier: " identifier
 target_version="${core}-${identifier}"
-node tooling/release/next-version.mjs "$target_version" --prerelease
-gh workflow run new-release.yml --ref main -f version="$target_version" -f prerelease=true
+node tooling/release/next-version.mjs "$target_version"
+gh workflow run new-release.yml --ref main -f version="$target_version"
 ```
 
-`prerelease=true` applies the same rule as `bump-version.mjs --prerelease`: the target must be a
-prerelease, the workspace must be stable, the target must keep the same major.minor.patch
-(`X.Y.Z` -> `X.Y.Z-<identifier>`) and the core must not be tagged (`vX.Y.Z`) — it refuses a stable
-target, a different core, an already-prerelease workspace, a released core and a shallow or
-unreadable clone, and never reads a missing answer as "untagged". The dispatch then bumps
-`[workspace.package]`, every member lock entry and every internal `version` pin, renders the
-`## [<version>]` changelog section —
-copying the prepared stable core's `## [<core>]` notes into it while that section stays in place —
-and opens the `release`-labelled pull request. A section already committed for the target version is
-preserved as reviewed: only generated entries it does not already carry are added. Review that
-section on the pull request — what merges is what gets tagged — then merge it: `release.yml` tags
-the merge commit from Git and uploads nothing.
+For any same-core prerelease target `X.Y.Z-<identifier>`, neither `vX.Y.Z` nor `v<target>` may be
+tagged, and when the workspace is already a prerelease the target must be strictly greater than the
+current workspace version — it refuses an equal or lower prerelease, a released core or target, and
+a shallow or unreadable clone, and never reads a missing answer as "untagged". The explicit
+`--prerelease` CLI flag applies that same rule while also refusing a blank input, a stable target,
+or a different core. The dispatch then bumps `[workspace.package]`, every member lock entry, every
+internal Cargo `version` pin, and internal workspace path dependencies in the Native Shell consumer
+manifests and lockfiles (`fixtures/native-shell-consumer/nsh.{json,lock}` and
+`apps/mind-viewer/nsh.{json,lock}`), leaving external registry dependencies untouched. It then
+renders the `## [<version>]` changelog section — copying the prepared stable core's `## [<core>]`
+notes into it (while that section stays in place) when cutting from that stable core or when
+`## [<core>]` exists in `CHANGELOG.md`, and omitting `--core` otherwise so `git-cliff --unreleased`
+generates notes from commits after the previous tag — and opens the `release`-labelled pull
+request. A section already committed for the target version is preserved as reviewed: only generated
+entries it does not already carry are added. Review that section on the pull request — what merges
+is what gets tagged — then merge it: `release.yml` tags the merge commit from Git and uploads
+nothing.
 
-An explicit version dispatched without `prerelease=true` follows the forward-only rule — the default
-for that form, not a description of `--prerelease`: it must be greater than the current workspace
-version — equality is accepted only before any `v*` tag exists, where naming the current version is
-how the first release ships — and a blank dispatch still takes the next patch of a stable version
-(or the core of a prerelease).
+A stable version dispatched through `version` follows the forward-only rule: it must be greater than
+the current workspace version — equality is accepted only before any `v*` tag exists, where naming
+the current version is how the first release ships — and a blank dispatch still takes the next patch
+of a stable version (or the core of a prerelease).
 
 **The stable cut is the owner's, through the same dispatch.** After the prerelease, a blank dispatch
 resolves the current version to its core — a prerelease's default bump is its core. Cutting that
@@ -252,9 +260,12 @@ current workspace version and `CHANGELOG.md` the sections prepared for it, shipp
 workspace number grants release authority. A prerelease of a prepared core is that core's
 agent-prepared cut — dispatched through New release, tagged from Git and never uploaded — and the
 later stable cut of the same core stays the owner's action through the same dispatch.
-`tooling/release/bump-version.mjs` only moves forward by default, so a local recipe that lowers the
-version is refused. Its `--prerelease` path is the one guarded exception: from an untagged stable
-workspace it allows the same-core move `X.Y.Z` -> `X.Y.Z-<identifier>`.
+`tooling/release/bump-version.mjs` only moves forward for stable targets and higher-core
+prereleases, so a local recipe that lowers the version to another core or an older release is
+refused. For a same-core prerelease (inferred from the `-` suffix, or forced with `--prerelease`),
+with neither `v<core>` nor `v<target>` tagged, it allows moving an untagged stable workspace to a
+same-core prerelease (`X.Y.Z` -> `X.Y.Z-<identifier>`) or advancing a prerelease workspace to a
+strictly higher same-core prerelease (`X.Y.Z-<old>` -> `X.Y.Z-<new>`).
 
 Trusted Publishing comes after the claim: for each publishable crate on crates.io, add this
 repository and `.github/workflows/release.yml` as a trusted publisher. From that point each
