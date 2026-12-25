@@ -28,7 +28,7 @@ reserved); automatic migration of soft content into procedures; Phase 1B host tu
 The scan precedes the freeze, by the hard-constraint record's method.
 
 - **Stored section kinds.** `kind=<value>` over `.agents/`, `fixtures/`, `docs/` and
-  `crates/mindcore-runtime/docs/`: `decision`, `trade-off` (grammar examples only). No stored
+  `crates/mindcore-knowledge/docs/`: `decision`, `trade-off` (grammar examples only). No stored
   section kind begins with `procedure`.
 - **Stored Fact `entry_type` values.** `"entry_type"` values in fixtures and crates: `character`,
   `claim`, `fact`, `location`, `note`, `product_character`, `spec`, `t`. None begins with
@@ -96,7 +96,7 @@ The slot ships in this head: M20 lands it on `feature/m20-soft-procedure` (featu
 - `B_PROC`, `FrameProcedure`, `ProcedureHandle`, `MindFrame.m1_proc` and the `M1_hard` / `M1_proc`
   meter split (`crates/mindcore-spi/src/frame.rs`);
 - the reader's procedure part with suppression, head and span proof, and `unanchored` naming
-  (`crates/mindcore-runtime/src/spoke/frame_reader.rs`);
+  (`crates/mindcore-spoke/src/frame_reader.rs`);
 - the reserved-kind exclusion in the visible set (`crates/mindcore-runtime/src/frame.rs`) and in
   retrieval candidates (`crates/mindcore-sqlite/src/retrieval.rs`);
 - the render order hard → procedure → evidence (`crates/mindcore-reference/src/lib.rs`).
@@ -122,7 +122,7 @@ that is the pre-implementation state this registration is measured from, not the
   vocabulary membership beside `HARD_RULE_KINDS`.
 - `crates/mindcore-spi/src/frame.rs` — `B_PROC`, `FrameProcedure`, `ProcedureHandle`,
   `MindFrame.m1_proc`, the `M1_hard` / `M1_proc` meter split and the packing rule.
-- `crates/mindcore-runtime/src/spoke/frame_reader.rs` — procedure loading, head and span proof, and
+- `crates/mindcore-spoke/src/frame_reader.rs` — procedure loading, head and span proof, and
   `unanchored` naming.
 - `crates/mindcore-runtime/src/frame.rs` — the reserved-kind exclusion from the visible set.
 - `crates/mindcore-sqlite/src/retrieval.rs` — the reserved-kind exclusion from `M2` candidates.

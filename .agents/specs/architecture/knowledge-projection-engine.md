@@ -325,7 +325,7 @@ explicit.
   supersession record (`RPS:78`). Migration:
   `crates/mindcore-sqlite/migrations/0008_revocation_and_supersedes.sql`.
 - Catch-up planning and the apply step: `crates/mindcore-runtime/src/knowledge/projection/` (a new module;
-  `mod.rs:86-94` declares none today). It is outside the six-module purity list (`mod.rs:11-24`) and
+  `mod.rs:121-129` declares none today). It is outside the six-module purity list (`mod.rs:11-24`) and
   still names neither the clock nor a connection.
 - Read discipline seam: `crates/mindcore-runtime/src/spoke/entry/catchup.rs` (new; `entry/mod.rs:4-13`
   declares none). Its store reads go through `TenantRepos` (`entry/authority.rs:103`), the handle

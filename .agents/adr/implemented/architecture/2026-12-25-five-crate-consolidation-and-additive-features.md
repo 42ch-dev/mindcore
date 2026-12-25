@@ -182,7 +182,7 @@ published contract (`docs/semver.md`).
   the pre-stable minor-bump rule. Mitigation: the feature contract is stated in `docs/semver.md`
   and the nshm pins its own selection explicitly.
 - **`knowledge` still links `mindcore-spi` transitively.** `mindcore-base`, `spoke-schemas` and
-  `spoke-operations` remain in the `knowledge` closure through `mindcore-spi`; the r2 allowance
+  `spoke-operations` remain in the `knowledge` closure through `mindcore-spi`; the contract
   accepts that transitive path and forbids a direct edge from `mindcore-runtime`. Mitigation: the
   feature matrix asserts the depth-one closure contains none of the three, and the forbidden
   dependencies stay absent.

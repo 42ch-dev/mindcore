@@ -154,7 +154,7 @@ The repository half of the handle lives beside the gate, in
 `crates/mindcore-runtime/src/spoke/entry/authority.rs` (`TenantRepos`: one `Arc<GitDocumentStore>` per
 tenant, opened with `GitDocumentStore::open` so its recovery runs before the first request, cached
 for the process's life). It sits there rather than in `mindcore-sqlite` because only the entry layer
-depends on both crates; the SQLite crate keeps the connections and the path layout, and never names `gix`.
+depends on both stores; the SQLite crate keeps the connections and the path layout, and never names `gix`.
 
 #### 1.6 Session mint
 
