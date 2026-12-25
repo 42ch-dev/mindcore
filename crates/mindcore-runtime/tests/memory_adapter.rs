@@ -7212,3 +7212,191 @@ async fn capture_review_promote_and_fragment_roundtrip_extensions_and_preserve_t
     tx.rollback().await.expect("rollback");
     drop(lease);
 }
+
+#[tokio::test]
+async fn capture_batch_preserves_extensions_and_strips_batch_envelope() {
+    let harness = Harness::open().await;
+    harness
+        .seed_grant(
+            PRINCIPAL,
+            &[
+                "capture",
+                "review",
+                "records_write",
+                "records_read",
+                "recall",
+            ],
+        )
+        .await;
+    let adapter = MemoryAdapter::new(true);
+    let caller = principal(PRINCIPAL);
+
+    let mut lease = harness.lease().await;
+    let mut tx = lease.begin_with("BEGIN IMMEDIATE").await.expect("begin");
+
+    // 1. Only `mindcore.batch` inside `mindcore`: omit empty `mindcore` object while keeping `app`.
+    let cap_only_batch = ready(
+        adapter
+            .capture(
+                &mut tx,
+                &caller,
+                json!({
+                    "space_id": SPACE,
+                    "subject_id": SUBJECT,
+                    "capture_scope": { "visibility": "shared" },
+                    "content": { "text": "" },
+                    "extensions": {
+                        "app": { "source": "batch" },
+                        "mindcore": {
+                            "batch": {
+                                "items": [
+                                    {
+                                        "item_id": "item-1",
+                                        "source_id": "src-batch-1",
+                                        "quote_span": { "start": 0, "end": 5 },
+                                        "content": { "text": "batch extension payload" }
+                                    }
+                                ]
+                            }
+                        }
+                    },
+                    "idempotency_key": "cap-batch-ext-1"
+                }),
+            )
+            .await,
+    );
+    let cand_id = cap_only_batch["result"]["candidate_ids"][0]
+        .as_str()
+        .expect("batch candidate id")
+        .to_string();
+
+    let got_cand = ready(
+        adapter
+            .get_candidate(
+                &mut tx,
+                &caller,
+                json!({ "space_id": SPACE, "candidate_id": cand_id }),
+            )
+            .await,
+    );
+    let expected_stripped = json!({ "app": { "source": "batch" } });
+    assert_eq!(got_cand["candidate"]["extensions"], expected_stripped);
+
+    // 2. Non-`batch` `mindcore` key alongside `mindcore.batch`: preserve non-`batch` key only.
+    let cap_with_tenant = ready(
+        adapter
+            .capture(
+                &mut tx,
+                &caller,
+                json!({
+                    "space_id": SPACE,
+                    "subject_id": SUBJECT,
+                    "capture_scope": { "visibility": "shared" },
+                    "content": { "text": "" },
+                    "extensions": {
+                        "app": { "source": "batch-2" },
+                        "mindcore": {
+                            "tenant": "t-batch",
+                            "batch": {
+                                "items": [
+                                    {
+                                        "item_id": "item-2",
+                                        "source_id": "src-batch-2",
+                                        "quote_span": { "start": 0, "end": 5 },
+                                        "content": { "text": "batch tenant payload" }
+                                    }
+                                ]
+                            }
+                        }
+                    },
+                    "idempotency_key": "cap-batch-ext-2"
+                }),
+            )
+            .await,
+    );
+    let cand_id_2 = cap_with_tenant["result"]["candidate_ids"][0]
+        .as_str()
+        .expect("second batch candidate id")
+        .to_string();
+
+    let got_cand_2 = ready(
+        adapter
+            .get_candidate(
+                &mut tx,
+                &caller,
+                json!({ "space_id": SPACE, "candidate_id": cand_id_2 }),
+            )
+            .await,
+    );
+    let expected_with_tenant = json!({
+        "app": { "source": "batch-2" },
+        "mindcore": { "tenant": "t-batch" }
+    });
+    assert_eq!(got_cand_2["candidate"]["extensions"], expected_with_tenant);
+
+    // 3. Promoting the first batch candidate propagates the stripped extensions to get_record and
+    // recall.
+    let rev = adapter
+        .review_candidate(
+            &mut tx,
+            &caller,
+            json!({
+                "space_id": SPACE,
+                "candidate_id": cand_id,
+                "expected_revision": 1,
+                "decision": { "action": "promote", "kind": "fact" },
+                "idempotency_key": "rev-batch-ext-1"
+            }),
+        )
+        .await;
+    let receipt_id = match rev {
+        SpokeResult::Ok(MemoryStage::JournalPending { receipt_id, .. }) => receipt_id,
+        other => panic!("expected staged promote review, got {other:?}"),
+    };
+    let settled = match adapter
+        .settle_journal(&mut tx, &SpaceId::new(SPACE), &receipt_id)
+        .await
+    {
+        SpokeResult::Ok(value) => value,
+        other => panic!("expected settled promote review, got {other:?}"),
+    };
+    let record_id = settled["result"]["record_ids"][0]
+        .as_str()
+        .expect("promoted record id")
+        .to_string();
+
+    let got_record = ready(
+        adapter
+            .get_record(
+                &mut tx,
+                &caller,
+                json!({ "space_id": SPACE, "record_id": record_id }),
+            )
+            .await,
+    );
+    assert_eq!(got_record["record"]["extensions"], expected_stripped);
+
+    let recalled = ready(
+        adapter
+            .recall(
+                &mut tx,
+                &caller,
+                json!({
+                    "space_id": SPACE,
+                    "subject_id": SUBJECT,
+                    "selection": { "mode": "subject_all" },
+                    "budget": { "max_items": 10 }
+                }),
+            )
+            .await,
+    );
+    let recalled_records = recalled["records"].as_array().expect("recalled records");
+    let promoted = recalled_records
+        .iter()
+        .find(|rec| rec["record_id"] == record_id)
+        .expect("promoted record in recall");
+    assert_eq!(promoted["extensions"], expected_stripped);
+
+    tx.rollback().await.expect("rollback");
+    drop(lease);
+}

@@ -1626,17 +1626,24 @@ async fn remote_consumer_recalls_context_through_the_composed_surface() {
         "the served recall_context tool",
     );
 
-    assert_eq!(packed_record_ids(&result), ["rec_market", "rec_north_gate"]);
+    assert_eq!(packed_record_ids(&result), ["rec_market"]);
     assert!(
         result["tokens_used"]
             .as_u64()
             .is_some_and(|tokens| tokens > 0),
         "the pack reports the tokens it used: {result}"
     );
+    let knowledge = result["knowledge"]
+        .as_array()
+        .expect("the pack carries a knowledge array");
     assert_eq!(
-        result["knowledge"],
-        json!([]),
-        "the workflow binding serves no knowledge slot of its own"
+        knowledge.len(),
+        1,
+        "default 50/50 water-filling reserves room for the carrier entry: {result}"
+    );
+    assert_eq!(
+        knowledge[0]["entry_id"], CARRIER,
+        "the pack includes the Mind's carrier entry under default 50/50 water-filling: {result}"
     );
 }
 
