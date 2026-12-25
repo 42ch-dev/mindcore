@@ -128,7 +128,7 @@ mindcore capture \
   --content "Track 2 CLI shipped with CRLF-safe stdio MCP framing." \
   --idempotency-key cap-track2-001 \
   --source-id docs/track2 \
-  --quote-span '{"byte_start":0,"byte_end":52}' \
+  --quote-span '{"byte_start":0,"byte_end":53}' \
   --json
 ```
 
