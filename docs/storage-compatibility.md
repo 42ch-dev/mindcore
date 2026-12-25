@@ -1,24 +1,85 @@
 # Storage compatibility
 
-`MindStore::open` owns one SQLite file, one connection and one embedded migration set
+`MindStore::open` (and the mode-aware open entries in `mindcore-sqlite`, `mindcore-runtime` and
+`mindcore-nshm`) owns one SQLite file, one connection and one embedded migration set
 (`crates/mindcore-sqlite/migrations/`, compiled in by `sqlx::migrate!`). This page is the contract
 those files are held to from the first published release onward, and the matrix of databases `open`
 accepts.
 
 ## One owner per process
 
-Each process serves each canonical database file once. `open` claims the file before it creates a
-connection: while any other `MindStore` in this process serves the same canonical path, a second
-independent open answers `StoreError::AlreadyOpen` and touches neither the owner nor the file.
-Clones of the store's connection handle share that one connection and owner, and `MindStore::close`
-releases the claim, so the next `open` reopens the file. One connection then serves every operation;
-the store opens no second connection for the accepted file.
+Within one process, database ownership is tracked by a single unified `OwnerRegistry` shared by
+both `MindStore` and `TenantDb`. A canonical database file admits at most one `ReadWrite` owner
+(and cannot mix an in-process writer with a separate independent open); `ReadOnly` opens share
+safely with one another, and `MindStore::from_tenant` reuses an already-opened `TenantDb`
+connection handle instead of claiming the file a second time. A conflicting independent open
+answers `StoreError::AlreadyOpen` and touches neither the owner nor the file. Clones of the
+store's connection handle share that one connection and owner, and `close` releases the claim so a
+subsequent open can reopen the file. One connection then serves every operation; the store opens no
+second connection for the accepted file.
 
-The claim is process-local. The store root's open lock (`<canonical database
-directory>/.mindcore-open.lock`) serializes initialization across cooperating processes, but it is
-not a lifetime lock: another process that opens the same file is not detected by the owner rule,
-and running two processes against one file is unsupported. The daemon's single-instance lock is what
-keeps the peer form to one process.
+### Multi-process single-writer and unlimited readers
+
+Across processes, Mindcore follows the Route B single-writer, unlimited-readers model — with no
+new SQLite schema migrations required. See the decision record at
+[`.agents/adr/implemented/architecture/2026-12-25-multiprocess-single-writer-readers.md`](../.agents/adr/implemented/architecture/2026-12-25-multiprocess-single-writer-readers.md)
+and the macOS lock-space pattern note at
+[`.agents/knowledge/architecture-patterns/a-process-lock-shares-the-databases-lock-space.md`](../.agents/knowledge/architecture-patterns/a-process-lock-shares-the-databases-lock-space.md).
+
+- **Per-database companion writer lock.** Writers acquire a non-blocking exclusive advisory lock on
+  `<store-dir>/.<db-file-name>.writer.lock` — never `flock` on the `.sqlite3` file itself, because
+  macOS shares `flock` with SQLite's lock space and deadlocks reads and opens. Keying the companion
+  name by the canonical database leaf lets independent databases coexist in one directory. The lock
+  file is opened with `O_NOFOLLOW | O_NONBLOCK` and owner-only permissions (`0o600` on Unix);
+  symlinks, FIFOs, directories, other non-regular files and hard links (`nlink() > 1`) are refused
+  without following, unlinking or truncating them. On normal teardown the lock is explicitly
+  unlocked on drop; on `SIGKILL` the kernel releases it automatically.
+- **Hard-linked databases refused.** Opening a database whose link count exceeds one
+  (`nlink() > 1`) is refused with `StoreError::HardLinkRefused` on both read-write and read-only
+  paths, because hard links bypass any name-derived lock and split SQLite's name-keyed WAL.
+- **Separate initialization lock.** `<canonical database directory>/.mindcore-open.lock` remains
+  unchanged and continues to serialize the short classification, WAL setup and migration window
+  across cooperating openers; it is not a lifetime lock.
+
+### Read-only mode and writer promotion
+
+- **`OpenMode` and `AccessMode`.** Callers open with `OpenMode::{ReadWrite, ReadOnly, Auto}` and
+  observe the effective `AccessMode::{ReadWrite, ReadOnly}`:
+  - `ReadWrite` (default) requires the companion writer lock and fails with
+    `StoreError::WriterLocked` when another process holds it.
+  - `ReadOnly` never takes the writer lock and never mutates the store or directory.
+  - `Auto` tries `ReadWrite` first and falls back to `ReadOnly` when another process holds the
+    companion writer lock.
+- **Read-only SQLite open.** A read-only open uses `PRAGMA query_only = ON` so SQLite rejects any
+  write — including raw SQL — while still cooperating with live WAL `-shm` readers. It sets
+  `create_if_missing(false)` and runs zero migrations, zero `PRAGMA journal_mode = WAL` changes and
+  zero `ensure_migrations_table` writes. Missing or empty databases are refused as
+  `NotInitialized`, and databases whose applied migration set lags behind the embedded set are
+  refused as `MigrationRequired` (schema refusals for newer, divergent, unrecognized or dirty files
+  still apply without touching bytes).
+- **Bare-Git knowledge pairing.** Read-only tenant authorities pair SQLite read-only access with
+  `ReadOnlyStore::open_read_only` for the bare-Git knowledge store, performing zero Git writes,
+  locks, recovery steps or sentinel writes.
+- **In-place writer promotion.** A read-only secondary handle calls `try_promote_writer()` (using
+  `create_if_missing(false)`) to attempt acquiring the companion writer lock and promoting the
+  handle to `AccessMode::ReadWrite` once the previous writer exits. If the lock is still held, it
+  returns `StoreError::WriterLocked` and leaves the read-only handle intact and usable.
+
+### Worker-owned teardown
+
+Every handle's connection worker owns teardown via its `ExitGuard` across close, last-handle drop,
+send/wake failure and unwind, executing five ordered phases:
+
+1. Mark the handle closed, disconnect its command channel and wake queued waiters.
+2. Wait until any outstanding connection lease returns its connection.
+3. Explicitly close the SQLite connection on the worker thread.
+4. Drop the owner guard, unlocking the OS companion writer lock before releasing the in-process
+   `OwnerRegistry` claim.
+5. Mark the handle exited and notify all close waiters.
+
+Because the OS writer lock and in-process owner claim are released only after the SQLite
+connection closes, a caller whose `close` resolves (or a subsequent process observing the unlocked
+file) sees a clean hand-off without dangling owners.
 
 ## Published set
 

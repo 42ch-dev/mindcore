@@ -187,14 +187,20 @@ face、宿主的 memory service 以及可选的 history 与 adoption face 组装
 
 ## 存储与保证
 
-- **单一嵌入式存储，单一 owner。** `mindcore-sqlite` 通过 `MindStore::open` 在一条连接与一套只追加的
-  内嵌 migration 集合上打开该 SQLite 文件，启用 WAL、外键与 busy timeout。一个进程内，同一个
-  canonical 文件只有一个 owner：第二次独立打开会回答 `StoreError::AlreadyOpen` 且不触碰该文件，
-  store 连接句柄的 clone 共享这一条连接与这个 owner，`close` 释放它之后下一次 `open` 可以重开该
-  文件。open lock 是 advisory 的，只覆盖初始化窗口；`MindStore` 不提供跨进程的生命周期互斥，
-  因此让两个进程同时使用同一个文件不受支持。store 路径上的符号链接会拒绝而不会被跟随——载体是
-  `StoreError::Sqlx` 内的 `InvalidInput` I/O 错误，不是 `StoreError::InvalidInput` 变体——因此它
-  的目标与链接不会被当成两个数据库。
+- **多进程单写者、无限读者。** `mindcore-sqlite` 通过 `MindStore::open`（及
+  `OpenMode::{ReadWrite, ReadOnly, Auto}`）在一条连接与一套只追加的内嵌 migration 集合上打开该
+  SQLite 文件，启用 WAL、外键与 busy timeout——无需任何新的 SQLite migration。单个进程内，统一
+  的 `OwnerRegistry` 同时覆盖 `MindStore` 与 `TenantDb`（`MindStore::from_tenant` 复用既有
+  tenant 连接）：第二次冲突打开会回答 `StoreError::AlreadyOpen` 且不触碰该文件，worker 托管的
+  收尾流程会在 SQLite 连接关闭之后才释放 OS 锁与 owner 声明。跨进程时，写者持有非阻塞的伴随
+  OS 锁 `<store-dir>/.<db-file-name>.writer.lock`（绝不对 `.sqlite3` 文件本身执行 `flock`），
+  读者以 `PRAGMA query_only = ON` 打开，并搭配 `ReadOnlyStore::open_read_only` 以零写入方式读取
+  bare-Git 知识库。在 `OpenMode::Auto`（Native Shell `mode: "auto"`）下，另一个进程持有写锁时
+  次级进程自动以只读模式打开，并在写者退出后通过 `try_promote_writer()` / `tryPromoteWriter()`
+  原地升级为写者。`.mindcore-open.lock` 继续串行化初始化与 migration 窗口。符号链接与硬链接
+  （`nlink() > 1`）文件会被拒绝，不会跟随或以两个名字打开。详见
+  [存储兼容性](docs/storage-compatibility.md)与
+  [多进程单写者 ADR](.agents/adr/implemented/architecture/2026-12-25-multiprocess-single-writer-readers.md)。
 - **带回执的幂等写入。** 需要 key 的写操作——`capture`、`review`、`absorb`、`adopt`、
   `knowledge_put`、`knowledge_put_carrier` 与 `write_document`——要求调用方 key（`1..=128`
   字节、不含控制字符），并回答它结算的 receipt：同一 key 携带同一请求时重新返回已记录的结果与
@@ -221,8 +227,11 @@ face、宿主的 memory service 以及可选的 history 与 adoption face 组装
 - **没有 HTTP 表面。** 本仓库不含任何 HTTP listener、route 或 request type；跨进程契约是
   SPOKE Connect。
 - **尚无数据搬迁。** 把既有 store 或 provider 迁入 Mindcore 尚未实现，也没有升级工具。
-- **每个数据库文件一个进程。** 单 owner 规则是进程内的：库不会检测同一 canonical 文件上的第二个
-  进程，这样运行不受支持；daemon 的单实例锁是对端形态保持单进程的方式。
+- **跨进程单写者、无限读者。** 同一时间只有一个进程可以写入数据库文件，由伴随写锁
+  `.<db-file-name>.writer.lock` 保护。其他进程可以直接以只读模式或通过 `OpenMode::Auto`
+  （`mode: "auto"`）打开，以零写入方式浏览实时 WAL 状态与 bare-Git 知识库，并在写者退出后通过
+  `try_promote_writer()` / `tryPromoteWriter()` 重试获取写入权限。跨进程多写尚未实现；详见
+  [多进程单写者 ADR](.agents/adr/implemented/architecture/2026-12-25-multiprocess-single-writer-readers.md)。
 - **列表有界，读取分页。** `knowledge_list` 保留 512 行存活行上限，超过时回答
   `COLLECTION_OVER_CAPACITY`；`knowledge_list_page` 与 `recall_context` 的 knowledge 槽都按
   `1..=512` 行的 keyset 分页读取同一批被准入的行，因此更大的集合可以被走完或打包而不被截断。
@@ -232,7 +241,8 @@ face、宿主的 memory service 以及可选的 history 与 adoption face 组装
   时重新校验，因此 provider 工作期间发生移动的行或覆盖授权是 `REVISION_CONFLICT`，而不是部分
   pack。
 - **Native Shell 形态是带类型的，默认只做持久化。** `crates/mindcore-nshm` 注册一个 `"mindcore"`
-  nshm：`MindcoreClient`（由宿主持有 authority root、tenant 与已认证 principal）以及它打开的
+  nshm：`MindcoreClient`（由宿主持有 authority root、tenant、已认证 principal 与可选的
+  `mode: "read_write" | "read_only" | "auto"`，并提供 `accessMode()` 与 `tryPromoteWriter()`）以及它打开的
   `MindHandle`，其中包含 cell principal 通过 `openMindAs` 打开的、带授权的独立句柄。需要 key 的
   写操作——`capture`、`review`、`absorb`、`adopt`、`knowledgePut`、`knowledgePutCarrier` 与
   `writeDocument`——要求 `idempotencyKey` 并回答一份带 provenance 的 receipt；`issueGrant` 与

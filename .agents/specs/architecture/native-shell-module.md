@@ -51,16 +51,30 @@ Native Shell generates `pub fn registry() -> Registry` for Rust-side declaration
 ### The client
 
 `MindcoreClient.open(options: OpenClientOptions)` validates every option before touching the
-filesystem — non-empty control-free `authorityRoot` and `principalId`, a valid `tenant` token, and
-a non-empty `journalDir` when one is given — then creates
-`<authorityRoot>/tenants/<tenant>/`, composes the tenant authorities, repository set and served
-activation over one shared `HostServices`, and opens one owning `MindStore`. It never creates the
-journal root.
+filesystem — non-empty control-free `authorityRoot` and `principalId`, a valid `tenant` token, a
+non-empty `journalDir` when one is given, and `mode?: "read_write" | "read_only" | "auto"`
+(default `"read_write"`; any other value refuses `INVALID_INPUT` with `details.reason =
+"OPEN_MODE_INVALID"` and `details.retry_class = "terminal"`) — then checks containment before any
+open, lock, checkpoint or migration. For `"read_write"`, it validates and creates
+`<authorityRoot>/tenants/<tenant>/`; for `"read_only"` and `"auto"`, it runs
+`validate_read_only_containment` so a missing root or tenant directory is never materialized ahead
+of `TenantAuthorities::open_with_mode` (zero-write containment). It opens the tenant authority once
+and shares that single connection with `MindStore::from_tenant`, binding the served repository set
+over one shared `HostServices`. When the effective mode is `"read_only"`, it opens bare-Git
+knowledge through `repos.for_tenant_read_only` (`ReadOnlyStore::open_read_only`, zero Git writes)
+and skips `activation::activate`. It never creates the journal root.
 
-One owning client per physical authority database per process: a second open against the same
-database is refused by the store's owner token and mapped to a structured refusal. The client
-carries one fixed authenticated principal; `principalId`, `tenant` and `isClosed` are getters, and
-every other exported member is a method.
+`accessMode()` returns the client's effective mode (`"read_write"` or `"read_only"`).
+`tryPromoteWriter()` attempts to promote a `"read_only"` secondary client to `"read_write"` in
+place: when already writable it resolves `"read_write"` immediately; otherwise it delegates to
+`repos.try_promote_writer(&tenant)` and runs `activation::activate` on success. If another process
+still holds the companion writer lock, it rejects with `STORE_WRITER_LOCKED`
+(`retry_class: "retryable"`) and leaves the client usable in `"read_only"` mode.
+
+In-process ownership is unified across `MindStore` and `TenantDb` via `OwnerRegistry`: a
+conflicting open against the same canonical authority database refuses with `STORE_ALREADY_OPEN`,
+while read-only opens share safely. The client carries one fixed authenticated principal;
+`principalId`, `tenant` and `isClosed` are getters, and every other exported member is a method.
 
 `close()` is asynchronous, idempotent and concurrent-safe: it marks the client closed, awaits both
 connection releases (tenant authority and store), and only then drops them, so a resolved `close`
@@ -223,10 +237,22 @@ snapshot with `mind.with_providers(...)` before returning the handle. Handles op
 Every fallible export answers `Result<T, JsError>`, so a consumer awaits typed values directly. One
 shared mapping turns a facade or gate refusal into a native `Error` carrying its `code`
 (`SpokeRejectCode::as_str()`), its `message` and, when the refusal has one, its structured
-`details`; nothing is flattened into a message string. `MindcoreClient.parseRefusal(error)` reads
-those members from a thrown value and answers `null` unless `code` is a wire refusal code, which
-keeps the refusal enums referenced by a registered signature so the generated declarations include
-them.
+`details`; nothing is flattened into a message string. `normalize_store_details` maps typed storage
+reasons onto the module's public wire names while preserving `retry_class`:
+
+| Storage / open condition | Public `details.reason` | `details.retry_class` |
+| --- | --- | --- |
+| Write attempted on a read-only secondary client or handle | `READ_ONLY_SECONDARY` | `"retryable"` |
+| Companion writer lock held by another process (`read_write` open or `tryPromoteWriter()`) | `STORE_WRITER_LOCKED` | `"retryable"` |
+| Missing or empty database on `read_only` / `auto` open | `STORE_NOT_INITIALIZED` | `"terminal"` |
+| Unmigrated database whose applied set lags behind the embedded set on `read_only` / `auto` open | `STORE_MIGRATION_REQUIRED` | `"terminal"` |
+| Database file with hard link count above one (`nlink() > 1`) | `STORE_HARD_LINK_REFUSED` | `"terminal"` |
+| Conflicting in-process open against the same canonical database | `STORE_ALREADY_OPEN` | `"terminal"` |
+| Unsupported `OpenClientOptions.mode` value | `OPEN_MODE_INVALID` (under `INVALID_INPUT`) | `"terminal"` |
+
+`MindcoreClient.parseRefusal(error)` reads those members from a thrown value and answers `null`
+unless `code` is a wire refusal code, which keeps the refusal enums referenced by a registered
+signature so the generated declarations include them.
 
 ### The declaration surface
 
@@ -278,7 +304,11 @@ because `nsh-core` moves faster than the workspace, while `version`, `license`, 
 - The module opens no socket, reads no ambient credential, keeps no process-wide registry and
   creates the authority root it is handed and the tenant directory beneath it, never the journal
   root.
-- One owning client per physical authority database per process; each handle has one fixed
+- One writer client per physical authority database across processes (and unified in-process
+  ownership through `OwnerRegistry` over the shared `TenantDb` / `MindStore::from_tenant`
+  connection); `"read_only"` and `"auto"` fallback clients enforce zero-write containment (no
+  directory creation, no SQLite migrations/WAL setup, no Git writes) and surface
+  `READ_ONLY_SECONDARY` on writes until `tryPromoteWriter()` succeeds. Each handle has one fixed
   principal; closing one handle never closes another's connection.
 - No grant is cached: admission is re-read live on every call, so a revocation applies to an
   already-open handle.
@@ -311,10 +341,11 @@ because `nsh-core` moves faster than the workspace, while `version`, `license`, 
 - `crates/mindcore-nshm/src/services.rs` — the `HostServices` wiring.
 - `crates/mindcore-nshm/Cargo.toml` — the features, the runtime dependency and the edition
   override.
-- `crates/mindcore-nshm/tests/{client_surface,declarations,deliberation,paged_reads,write_contract}.rs`
-  — the lifecycle, declaration, feature-gated deliberation, paging and write-contract suites; the
-  declaration test enables `nsh-core`'s `declarations` feature and asserts an empty undocumented
-  set, checking both feature-on and default declaration sets.
+- `crates/mindcore-nshm/tests/{client_surface,declarations,deliberation,multiprocess_rw,paged_reads,write_contract}.rs`
+  — the lifecycle, declaration, feature-gated deliberation, multi-process open mode/promotion/error
+  mapping, paging and write-contract suites; the declaration test enables `nsh-core`'s
+  `declarations` feature and asserts an empty undocumented set, checking both feature-on and
+  default declaration sets.
 - `fixtures/native-shell-consumer/{nsh.json,nsh.lock,App.tsx,mindcore.test.tsx}` — the consumer
   proof.
 - `.github/workflows/ci.yml` — the `nshm` job that runs `nsh check` and `nsh test` in the fixture.
