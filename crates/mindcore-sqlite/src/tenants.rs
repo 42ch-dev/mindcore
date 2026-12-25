@@ -83,9 +83,79 @@ pub fn storage_identity(path: &Path) -> std::io::Result<Option<StorageIdentity>>
     }
 }
 
-// shortcut: no portable file identity outside unix, so the registry holds nothing there; add a
-// Windows identity (volume serial + file index) when a Windows target ships.
-#[cfg(not(unix))]
+#[cfg(any(windows, test))]
+#[allow(dead_code)]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct FileTime {
+    dw_low_date_time: u32,
+    dw_high_date_time: u32,
+}
+
+#[cfg(any(windows, test))]
+#[allow(dead_code)]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ByHandleFileInformation {
+    dw_file_attributes: u32,
+    ft_creation_time: FileTime,
+    ft_last_access_time: FileTime,
+    ft_last_write_time: FileTime,
+    dw_volume_serial_number: u32,
+    n_file_size_high: u32,
+    n_file_size_low: u32,
+    n_number_of_links: u32,
+    n_file_index_high: u32,
+    n_file_index_low: u32,
+}
+
+/// The identity of `path`, read without following a reparse point.
+///
+/// An absent leaf answers `None`; the open creates it and claims what it created, because a leaf
+/// has no identity to claim until it exists.
+#[cfg(windows)]
+pub fn storage_identity(path: &Path) -> std::io::Result<Option<StorageIdentity>> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFileInformationByHandle(
+            handle: *mut core::ffi::c_void,
+            info: *mut ByHandleFileInformation,
+        ) -> i32;
+    }
+
+    let file = match std::fs::OpenOptions::new()
+        .access_mode(0)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+
+    let mut info = std::mem::MaybeUninit::<ByHandleFileInformation>::zeroed();
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let info = unsafe { info.assume_init() };
+    Ok(Some(StorageIdentity {
+        device: u64::from(info.dw_volume_serial_number),
+        inode: (u64::from(info.n_file_index_high) << 32) | u64::from(info.n_file_index_low),
+    }))
+}
+
+#[cfg(not(any(unix, windows)))]
 pub fn storage_identity(_path: &Path) -> std::io::Result<Option<StorageIdentity>> {
     Ok(None)
 }
@@ -1815,5 +1885,24 @@ mod delivery_tests {
         drop(lease);
         assert_eq!(applied, embedded_versions(), "the later open is served");
         db.connection.close().await.expect("close the tenant");
+    }
+
+    #[test]
+    fn by_handle_file_information_matches_win32_layout() {
+        assert_eq!(std::mem::size_of::<FileTime>(), 8);
+        assert_eq!(std::mem::size_of::<ByHandleFileInformation>(), 52);
+        assert_eq!(std::mem::align_of::<ByHandleFileInformation>(), 4);
+        assert_eq!(
+            std::mem::offset_of!(ByHandleFileInformation, dw_volume_serial_number),
+            28
+        );
+        assert_eq!(
+            std::mem::offset_of!(ByHandleFileInformation, n_file_index_high),
+            44
+        );
+        assert_eq!(
+            std::mem::offset_of!(ByHandleFileInformation, n_file_index_low),
+            48
+        );
     }
 }
