@@ -8,7 +8,7 @@ How a knowledge entry behaves over time: the history a write leaves behind, the 
 
 ### The served write's grant rule
 
-`mindcore_spoke::MindKnowledgePort` wraps the served storage port (`RoutedKnowledgeStore`) and
+`mindcore_runtime::spoke::MindKnowledgePort` wraps the served storage port (`RoutedKnowledgeStore`) and
 authorizes each operation on the caller's own live grant in the admitted Mind's space before the
 store is reached, and `mindcore_sqlite::bind_caller` / `bound_caller` own the binding's shape: the
 caller is not a port argument, so the admission binds it into the `Scope` it returns, under the
@@ -18,7 +18,7 @@ face is composed: `ServeFaces.knowledge` installs it on the surface, its admissi
 the binding for every peer it admits, and a wire `port.knowledge.get`, `put` or
 `port.scope.list_knowledge_entries` reaches the guard and then the store
 ([`serving-seam.md`](../architecture/serving-seam.md)). Layer 1 proved the port directly, by
-`crates/mindcore-spoke/tests/served_knowledge.rs` driving it with scopes the test binds and by the
+`crates/mindcore-runtime/tests/served_knowledge.rs` driving it with scopes the test binds and by the
 binding helpers' own tests; the composed face proves the same rules over a signed session.
 
 A get and a list require one live grant covering `knowledge_read`; a put requires one grant covering
@@ -63,7 +63,7 @@ A revision below the entry's floor answers `HistoryTruncated` with the message `
 
 An unassigned revision, revision 0, a value above the representable range, a revision above the live one, and a missing entry all answer `KnowledgeEntryNotFound` with the message `knowledge entry revision not found` and no details.
 
-**Served reachability.** Both local operations are published as protocol operations when the host enables `ServeFaces.history`: `history.revisions.get` replays one revision and `history.revisions.prune` runs the same prune. `RoutedKnowledgeStore` implements `spoke_operations::HistoryPort` beside `ScopedKnowledgePort`, so the served ops reuse this page's replay, retention, admission and disclosure rules rather than a second history path: a served replay answers this page's `HistoryTruncated` and `KnowledgeEntryNotFound` cases, and a served prune answers the wire `HistoryPruneResult` whose `floor_revision` is this page's local `PruneReport.floor`. The face installs `mindcore_spoke::MindHistoryPort`, which authorizes each operation on the caller's own live grant in the admitted Mind's space before the store is reached — `knowledge_read` for a replay, one grant covering `knowledge_write` and `knowledge_read` for a prune, because a prune is the destructive companion of a put whose anchor read passes through `get` — and refuses with the knowledge face's own fixed `NOT_AUTHORIZED` and no `details`. History therefore grants no access the knowledge face does not. The wire decode, the protocol refusal set and its `details`, the `RevisionSnapshot` projection, the `knowledge_entry`-only coverage and the prune dedup, including how long its records live, belong to `.agents/specs/architecture/serving-seam.md` alone; that page carries the read and prune refusal sets, and its row-level refusals answer the same absence whether a row is missing, retired or peer-hidden.
+**Served reachability.** Both local operations are published as protocol operations when the host enables `ServeFaces.history`: `history.revisions.get` replays one revision and `history.revisions.prune` runs the same prune. `RoutedKnowledgeStore` implements `spoke_operations::HistoryPort` beside `ScopedKnowledgePort`, so the served ops reuse this page's replay, retention, admission and disclosure rules rather than a second history path: a served replay answers this page's `HistoryTruncated` and `KnowledgeEntryNotFound` cases, and a served prune answers the wire `HistoryPruneResult` whose `floor_revision` is this page's local `PruneReport.floor`. The face installs `mindcore_runtime::spoke::MindHistoryPort`, which authorizes each operation on the caller's own live grant in the admitted Mind's space before the store is reached — `knowledge_read` for a replay, one grant covering `knowledge_write` and `knowledge_read` for a prune, because a prune is the destructive companion of a put whose anchor read passes through `get` — and refuses with the knowledge face's own fixed `NOT_AUTHORIZED` and no `details`. History therefore grants no access the knowledge face does not. The wire decode, the protocol refusal set and its `details`, the `RevisionSnapshot` projection, the `knowledge_entry`-only coverage and the prune dedup, including how long its records live, belong to `.agents/specs/architecture/serving-seam.md` alone; that page carries the read and prune refusal sets, and its row-level refusals answer the same absence whether a row is missing, retired or peer-hidden.
 
 ### Adoption
 
@@ -269,7 +269,7 @@ Only one writer can hold the reservation, and an acquisition that cannot obtain 
   `adoption_anchor_introduced`, `fact_put_needs_anchor`, `source_anchor_required`), with the SQLite
   implementation in `crates/mindcore-sqlite/src/knowledge.rs` (`write_adopted_entry`, delegating to
   `write_carrier_entry`), the served revocation seam in
-  `crates/mindcore-spoke/src/served_knowledge.rs` and the runtime destination in
+  `crates/mindcore-runtime/src/spoke/served_knowledge.rs` and the runtime destination in
   `crates/mindcore-runtime/src/adoption.rs`.
 - The served half — scope comparison, the source's per-call collision re-check, retirement-chain
   resolution, the one transaction and the refusal hygiene: `crates/mindcore-runtime/src/adoption.rs`
@@ -277,13 +277,13 @@ Only one writer can hold the reservation, and an acquisition that cannot obtain 
   `crates/mindcore-runtime/src/lib.rs`, and its wire contract is
   `.agents/specs/architecture/serving-seam.md`.
 - End-to-end evidence: `crates/mindcore-sqlite/tests/knowledge_lifecycle.rs`.
-- Served write guard and caller binding: `crates/mindcore-spoke/src/served_knowledge.rs`
+- Served write guard and caller binding: `crates/mindcore-runtime/src/spoke/served_knowledge.rs`
   (`MindKnowledgePort`, `authorize_knowledge`) and `crates/mindcore-sqlite/src/knowledge.rs`
   (`bind_caller`, `bound_caller`, `validate_admission_scope`); evidence in
-  `crates/mindcore-spoke/tests/served_knowledge.rs`. The composed face that installs the port, its
+  `crates/mindcore-runtime/tests/served_knowledge.rs`. The composed face that installs the port, its
   admission callback and the signed-session evidence are `crates/mindcore-runtime/src/lib.rs`
   (`MindcoreServe::scoped_knowledge`) and `crates/mindcore-runtime/tests/loopback.rs`.
-- Served history: the `HistoryPort` impl and `RevisionSnapshot` projection in `crates/mindcore-sqlite/src/knowledge.rs` (`admit_history`); the composed face, its admission and the `spoke-history` flag in `crates/mindcore-runtime/src/lib.rs` (`MindcoreServe::served_history`); the grant-checking port in `crates/mindcore-spoke/src/served_history.rs` (`MindHistoryPort`); the prune dedup record in `crates/mindcore-runtime/src/history_dedup.rs`; over-the-wire evidence in `crates/mindcore-runtime/tests/loopback.rs`. The wire contract is `.agents/specs/architecture/serving-seam.md` § History.
+- Served history: the `HistoryPort` impl and `RevisionSnapshot` projection in `crates/mindcore-sqlite/src/knowledge.rs` (`admit_history`); the composed face, its admission and the `spoke-history` flag in `crates/mindcore-runtime/src/lib.rs` (`MindcoreServe::served_history`); the grant-checking port in `crates/mindcore-runtime/src/spoke/served_history.rs` (`MindHistoryPort`); the prune dedup record in `crates/mindcore-runtime/src/history_dedup.rs`; over-the-wire evidence in `crates/mindcore-runtime/tests/loopback.rs`. The wire contract is `.agents/specs/architecture/serving-seam.md` § History.
 
 ## Served failure messages
 

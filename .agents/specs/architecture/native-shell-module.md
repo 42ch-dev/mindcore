@@ -256,7 +256,8 @@ refuses the already-open cell handle, and a `cognitionRead` that is `null`.
 to `mindcore-runtime/deliberation` and turns on the `deliberate` export, its DTOs and the Rust-only
 `set_providers` method. Its default normal dependency closure contains neither `spoke-connect` nor
 `libp2p` nor `futures-timer`; deadlines run on `HostServices.timer()`. The crate depends on
-`mindcore-runtime` with `default-features = false`, `mindcore-base`, `nsh-core` and `serde_json`.
+`mindcore-runtime` with `default-features = false, features = ["spoke"]`, `mindcore-base`, `nsh-core`
+and `serde_json`.
 It defines no `serving` feature and adds no `.sqlx` entries. The crate is a workspace member, not a
 default member, and is publishable — it is listed last in `PUBLISHABLE` in
 `tooling/semver/check.mjs`. It carries a per-crate `edition` override

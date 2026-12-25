@@ -95,7 +95,11 @@ behind a narrow selection.
 
 The public crates and their publish order are owned by `tooling/semver/check.mjs`, and
 `.github/workflows/release.yml` publishes in that order; crates not in that cohort declare
-`publish = false`.
+`publish = false`. The knowledge, SPOKE and deliberation layers are additive Cargo features of
+`mindcore-runtime`, not separate crates; each publishable crate's `Cargo.toml` declares its
+feature set and default features. Feature names, implication chains and default sets are part of
+the published contract ([`docs/semver.md`](docs/semver.md)), and `.github/workflows/ci.yml`
+checks the feature matrix.
 
 The TypeScript-host delivery form is the single typed `"mindcore"` Native Shell module in
 `crates/mindcore-nshm`; the retired Node addon and its separate bindings package are no longer

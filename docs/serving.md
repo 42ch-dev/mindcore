@@ -19,11 +19,14 @@ the assembled surface advertises.
   single-instance lock, the store, the journal root, the Unix-socket listener and the drain — and
   supplies what the runtime leaves to a host.
 
-The Connect seam is a Cargo feature, not the default. `mindcore-runtime` and `mindcore-sqlite`
-compile it only with `serving`; their default closure links neither `spoke-connect` nor `libp2p`,
-and the daemon enables the feature on both. An embedding host that serves a peer selects it and
-supplies the transport, identity, admission and publisher itself;
-one that only calls the facade keeps the default features and links no transport.
+The Connect seam is a Cargo feature, not the default. `mindcore-runtime`'s `serving` feature
+implies `deliberation` and `spoke`, enables `mindcore-sqlite/serving`, and adds `spoke-connect`
+with its remote adapter plus `tokio-completion`; `mindcore-sqlite`'s own `serving` feature adds
+`spoke-connect`. Their default closure links neither `spoke-connect` nor `libp2p`, and the daemon
+enables `serving` on both. An embedding host that serves a peer declares
+`default-features = false, features = ["serving"]` and supplies the transport, identity, admission
+and publisher itself; one that only calls the facade keeps the default features and links no
+transport.
 
 Every form reads and writes the same store through `mindcore-sqlite`, and the cross-process
 contract is SPOKE Connect. No HTTP surface exists.
@@ -56,10 +59,12 @@ granted handle through `openMindAs`, with a principal fixed at open and no calle
 revocation rejects the next call on an already-open handle. None of this is served: the module opens
 no listener and no wire operation changes.
 
-Its manifest's default closure is persistence-only — no `serving` feature, no `deliberation`, and
-neither `spoke-connect` nor `libp2p` — which the Rust assertions in
+Its manifest's default closure is persistence-only — no default features, no `deliberation`
+feature, no `serving` transport, and neither `spoke-connect` nor `libp2p`. It depends on
+`mindcore-runtime` with `default-features = false, features = ["spoke"]`; its own `deliberation`
+feature forwards `mindcore-runtime/deliberation` and exports `deliberate`. The Rust assertions in
 [`crates/mindcore-consumer-tests/tests/serving_feature.rs`](../crates/mindcore-consumer-tests/tests/serving_feature.rs)
-and `cargo tree -p mindcore-nshm` both pin. The fixture in
+and `cargo tree -p mindcore-nshm` both pin that closure. The fixture in
 [`fixtures/native-shell-consumer/`](../fixtures/native-shell-consumer) compiles the module headless:
 `nsh check` against the declarations Native Shell generates, then `nsh test` for the complete
 deterministic journey — the client and handle lifecycles, the keyed writes with their replays,
@@ -71,9 +76,17 @@ above or uses `mindcore-daemon`; the Native Shell form never becomes that listen
 
 ```sh
 cargo run --locked -p mindcore-daemon -- --config daemon.toml
+cargo run --locked -p mindcore-daemon -- export --config daemon.toml \
+  --tenant acme --collection ke_shared_library --entry spec.note --version 1 --out export_dir
+cargo run --locked -p mindcore-daemon -- rebuild --config daemon.toml --tenant acme
 ```
 
-The binary takes `--config <path>` and `--help`; the file is read once, at start.
+Without a subcommand the binary serves the config's socket. `export` writes one version's
+`document.md` and `manifest.json` into `--out` and exits: it reads only the config's `store_path`
+as the authority root, takes no store lock and runs no recovery. `rebuild` drops one tenant's
+derived projection, replays every head and exits; the tenant must already exist and the rebuild
+takes the store lock, so it refuses while a serving daemon holds it. `--help` prints the usage,
+and the config file is read once, at start.
 
 ```toml
 store_path = "mind.db"
@@ -193,10 +206,16 @@ let repos = Arc::new(
     TenantRepos::new(Arc::clone(&tenants)).with_host_services(store.host_services().clone()),
 );
 
-let serve = match MindcoreServe::new(store, tenants, repos, false, |targets| {
-    // Must publish every staged target. Returning Ok(()) without writing loses them.
-    publish_journal_targets(targets)
-}) {
+let serve = match MindcoreServe::new(
+    store,   // the opened MindStore
+    tenants, // the host's TenantAuthorities cache
+    repos,   // the one TenantRepos cache over those tenants
+    false,   // reflections: matches the memory adapter instance the host serves
+    |targets| {
+        // Must publish every staged target. Returning Ok(()) without writing loses them.
+        publish_journal_targets(targets)
+    },
+) {
     SpokeResult::Ok(serve) => serve,
     SpokeResult::Reject(reject) => return Err(reject.into()),
 };
@@ -224,7 +243,7 @@ across provider work.
 | `principals` | peer id → `Principal` | the mapping the workflow tools and every composed face admit through; never read from the wire |
 | `principal_tenants` | principal id → tenant id | the history prune's dedup store sees only Connect's retry key — a principal and no session — so it selects the tenant from this table. The daemon derives both maps from one peer table; a host must supply the same correspondence. No `Default`: every assembly supplies it |
 | `providers` | embedder, reasoner, policy hook and domain lens | injected into each workflow call; absent ones follow each workflow's own rule, which degrades except for `deliberate` (above) |
-| `tools` | extra host tools | every descriptor is advertised and installed except the runtime's reserved ids — its own eleven tool ids (the four workflow tools, `read_container_view` and the six extension tools) and the retired `tools.mindcore.adopt` — which are dropped |
+| `tools` | extra host tools | every descriptor is advertised and installed except the runtime's reserved ids — its own eleven tool ids (the four workflow tools, `read_container_view` and the six extension tools) and the retired `tools.mindcore.adopt`, twelve ids in total — which are dropped |
 
 There is no route map. A served call names a Mind through the wire (`space_id`, or the knowledge
 scope's `scope_id`), admission maps the peer to its `Principal`, and the Mind's registry row names
@@ -235,6 +254,41 @@ blocking pool; each drives its own store read through a runtime-neutral local dr
 thread, so it needs no Tokio handle of its own. The host still runs its transport tasks and signals
 on the runtime it chose — the reference daemon uses a multi-thread Tokio runtime and composes its
 `HostServices` from it.
+
+### Build the `ServeFaces` value
+
+Every field the runtime cannot invent is supplied in one value:
+
+```rust
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use mindcore_runtime::{AdoptionRoute, KnowledgeScope, MindProviders, ServeFaces};
+
+// The host's peer table supplies both maps: peer id -> Principal and principal id -> tenant id.
+let principals = peer_admission(); // MemoryAdmission
+let principal_tenants = Arc::new(
+    [("caller_wren".to_owned(), "acme".to_owned())]
+        .into_iter()
+        .collect::<BTreeMap<_, _>>(),
+);
+
+let faces = ServeFaces {
+    manifest,          // hello metadata; capabilities and tools are replaced from what is served
+    memory: None,      // or Some(memory_service): the host's ServedMemory
+    knowledge: true,   // composes the per-Mind knowledge face and all three knowledge capabilities
+    history: false,    // requires knowledge: true
+    adoption: None,    // or Some(AdoptionRoute { scope_id, source: KnowledgeScope::new(collection) })
+    principals,        // peer id -> Principal, never read from the wire
+    principal_tenants, // principal id -> tenant id; no Default, every assembly supplies it
+    providers: MindProviders::default(),
+    tools: Vec::new(), // extra host tools; runtime-reserved ids are dropped
+};
+```
+
+`principal_tenants` is keyed by principal id and names the same tenant as the `principals`
+mapping; the daemon derives both from one `[peers]` table, and a host must supply the same
+correspondence.
 
 ### Assemble, then register
 
@@ -331,9 +385,10 @@ string:
 - `spoke-history` when `history` is true, and never otherwise.
 - `spoke-knowledge-adoption` when an adoption source is configured.
 - `spoke-judgment` when the `tools.mindcore.deliberate` tool is registered, and one capability id
-  per registered tool — the runtime's eleven when the knowledge face is composed, plus any host
-  tool that survives the reserved-id filter. The `mindcore` namespace is advertised when at least
-  one tool is registered.
+  per registered tool — the runtime's eleven tool ids when the knowledge face is composed (the four
+  workflow tools, `read_container_view` and the six extension tools), plus any host tool that
+  survives the reserved-id filter, which also drops the retired `tools.mindcore.adopt`. The
+  `mindcore` namespace is advertised when at least one tool is registered.
 - The retired product tool `tools.mindcore.adopt` is dropped from every registration: no manifest
   advertises it and no handler answers it. `knowledge.adopt` replaces it; migration details are in
   [Migrating from `tools.mindcore.adopt`](migrating-from-tools-adopt.md).

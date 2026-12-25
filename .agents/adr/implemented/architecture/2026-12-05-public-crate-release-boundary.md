@@ -1,6 +1,6 @@
 # ADR: Publish the runtime closure, keep the delivery surfaces private
 
-Status: implemented — the release surface names seven public crates including mindcore-nshm after retirement of the native binding, while daemon/reference/consumer-tests stay private and consumer-tests stays test-only
+Status: implemented — the release surface names seven public crates including mindcore-nshm after retirement of the native binding, superseded in part by `2026-12-25-five-crate-consolidation-and-additive-features.md` which consolidates the public cohort to five crates with additive features; the daemon/reference/consumer-tests privacy boundary and release policy still stand
 Date: 2026-12-05
 
 ## Problem
@@ -45,6 +45,8 @@ last. The six-crate boundary originally recorded here is partially superseded by
 `mindcore-binding`; the remaining public/private rationale and release policy still stand.
 
 > **Superseded-by:** `2026-12-08-mind-access-as-an-nshm.md` — the six-crate public boundary and the `mindcore-binding` private clause no longer hold: `mindcore-binding` is retired and `mindcore-nshm` joins the public cohort as a seventh crate. The remaining public/private rationale and release policy stand.
+>
+> **Superseded-by:** `2026-12-25-five-crate-consolidation-and-additive-features.md` — the seven-crate public cohort no longer holds: `mindcore-knowledge` and `mindcore-spoke` are merged into `mindcore-runtime` and their layers ship as additive Cargo features, so the public cohort is five crates. The public/private boundary for the daemon, reference and consumer-tests, and the release policy, still stand.
 
 `mindcore-daemon`, `mindcore-reference` and `mindcore-consumer-tests` declare `publish = false`:
 

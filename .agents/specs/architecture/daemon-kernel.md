@@ -28,10 +28,10 @@ Each follows from the three-delivery-forms decision.
   The providers are Rust trait objects an embedding host injects, and a TOML file cannot stand for
   one; consequently `tools.mindcore.deliberate` is advertised (the tool is registered) and is
   answered with the workflow's own unavailability refusal.
-- **No listener in a library crate.** `mindcore-runtime`, `mindcore-spoke` and `mindcore-sqlite`
-  stay libraries; the transport, the listener and the accept loop live in this crate alone. The
-  Connect seam those crates expose is behind the opt-in `serving` Cargo feature, which this crate
-  enables on all three; the default closure links neither `spoke-connect` nor `libp2p`.
+- **No listener in a library crate.** `mindcore-runtime` and `mindcore-sqlite` stay libraries; the
+  transport, the listener and the accept loop live in this crate alone. The Connect seam those
+  crates expose is behind the opt-in `serving` Cargo feature, which this crate enables on both;
+  the default closure links neither `spoke-connect` nor `libp2p`.
 
 ## Current state
 

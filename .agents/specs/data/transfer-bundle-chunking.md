@@ -69,13 +69,13 @@ What an export bundle carries, how it is partitioned into wire chunks and reasse
 
 ## Where it lives
 
-- `crates/mindcore-spoke/src/transfer/bundle.rs` — bundle assembly, sealing and the subject/candidate filters.
-- `crates/mindcore-spoke/src/transfer/chunk.rs` — partitioning, frame measurement and the per-chunk digest.
-- `crates/mindcore-spoke/src/transfer/stage.rs` — staging, reassembly, verification and the correlation-label screen.
-- `crates/mindcore-spoke/src/transfer/activate.rs` — identity mapping, `import_ref`, reflections and the adoption cover.
-- `crates/mindcore-spoke/src/transfer/exports.rs` — export creation and page reads.
+- `crates/mindcore-runtime/src/spoke/transfer/bundle.rs` — bundle assembly, sealing and the subject/candidate filters.
+- `crates/mindcore-runtime/src/spoke/transfer/chunk.rs` — partitioning, frame measurement and the per-chunk digest.
+- `crates/mindcore-runtime/src/spoke/transfer/stage.rs` — staging, reassembly, verification and the correlation-label screen.
+- `crates/mindcore-runtime/src/spoke/transfer/activate.rs` — identity mapping, `import_ref`, reflections and the adoption cover.
+- `crates/mindcore-runtime/src/spoke/transfer/exports.rs` — export creation and page reads.
 - Tables: `memory_exports`, `memory_export_chunks`, `memory_imports`, `memory_import_chunks` (`store-schema.md`).
-- Tests: `crates/mindcore-spoke/src/transfer/tests.rs`.
+- Tests: `crates/mindcore-runtime/src/spoke/transfer/tests.rs`.
 
 ## Change obligations
 

@@ -465,8 +465,9 @@ test('a tool failure in the API diff fails even when non-blocking', () => {
 
 test('diffs the crates the baseline tag shipped and skips the names it did not publish', () => {
   gitRepo(({ root, git, commit }) => {
-    // v0.1.0 shipped base, spi and sqlite, and did not have runtime or nshm at
-    // all: neither owes a compatible API.
+    // v0.1.0 shipped base, spi and sqlite, kept runtime private, and did not
+    // have nshm at all: neither owes a compatible API. The runtime manifest
+    // exercises the `publish = false` baseline branch; nshm the absent one.
     workspace(root);
     for (const name of ['mindcore-base', 'mindcore-spi', 'mindcore-sqlite']) {
       const deps = PUBLIC_DEPS[name]
@@ -474,6 +475,7 @@ test('diffs the crates the baseline tag shipped and skips the names it did not p
         .join('');
       crateToml(root, name, { deps });
     }
+    crateToml(root, 'mindcore-runtime', { publish: 'false', deps: '' });
     mkdirSync(join(root, 'tooling', 'semver'), { recursive: true });
     mkdirSync(join(root, 'tooling', 'git'), { recursive: true });
     cpSync(join(HERE, 'check.mjs'), join(root, 'tooling', 'semver', 'check.mjs'));
