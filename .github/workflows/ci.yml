@@ -270,6 +270,9 @@ jobs:
             "knowledge direct dependencies must not contain mindcore-base, spoke-schemas or spoke-operations" \
             "mindcore-base|spoke-schemas|spoke-operations" \
             "$tree"
+          # Guards that knowledge-only test targets compile; spoke-requiring targets are declared
+          # required-features = ["spoke"] so `cargo test` skips them instead of failing to compile.
+          cargo test --locked -p mindcore-runtime --no-default-features --features knowledge --no-run
           cargo check --locked -p mindcore-runtime --no-default-features --features spoke
           tree="$(cargo tree -p mindcore-runtime --no-default-features --features spoke -e normal)" || exit 1
           assert_absent \

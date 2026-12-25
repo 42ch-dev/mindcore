@@ -132,3 +132,161 @@ required-features = ["serving"]
 name = "served_history"
 path = "tests/served_history.rs"
 required-features = ["serving"]
+
+# The remaining suites drive the `spoke`-gated facade (Mind, the SPOKE adapter, SQLite stores):
+# they compile only when that feature is on, so a knowledge-only invocation skips them.
+[[test]]
+name = "batch"
+path = "tests/batch.rs"
+required-features = ["spoke"]
+
+[[test]]
+name = "carrier"
+path = "tests/carrier.rs"
+required-features = ["spoke"]
+
+[[test]]
+name = "claims_routing"
+path = "tests/claims_routing.rs"
+required-features = ["spoke"]
+
+[[test]]
+name = "container_cache"
+path = "tests/container_cache.rs"
+required-features = ["spoke"]
+
+[[test]]
+name = "document_count"
+path = "tests/document_count.rs"
+required-features = ["spoke"]
+
+[[test]]
+name = "evidence"
+path = "tests/evidence.rs"
+required-features = ["spoke"]
+
+[[test]]
+name = "extension_tools"
+path = "tests/extension_tools.rs"
+required-features = ["spoke"]
+
+[[test]]
+name = "fence_window"
+path = "tests/fence_window.rs"
+required-features = ["spoke"]
+
+[[test]]
+name = "frame_anchor_verifiers"
+path = "tests/frame_anchor_verifiers.rs"
+required-features = ["spoke"]
+
+[[test]]
+name = "frame_reader"
+path = "tests/frame_reader.rs"
+required-features = ["spoke"]
+
+[[test]]
+name = "history_cold_path"
+path = "tests/history_cold_path.rs"
+required-features = ["spoke"]
+
+[[test]]
+name = "ingest"
+path = "tests/ingest.rs"
+required-features = ["spoke"]
+
+[[test]]
+name = "ingest_methodology"
+path = "tests/ingest_methodology.rs"
+required-features = ["spoke"]
+
+[[test]]
+name = "layered_read"
+path = "tests/layered_read.rs"
+required-features = ["spoke"]
+
+[[test]]
+name = "memory_adapter"
+path = "tests/memory_adapter.rs"
+required-features = ["spoke"]
+
+[[test]]
+name = "mind"
+path = "tests/mind.rs"
+required-features = ["spoke"]
+
+[[test]]
+name = "minds"
+path = "tests/minds.rs"
+required-features = ["spoke"]
+
+[[test]]
+name = "owned_connection_callers"
+path = "tests/owned_connection_callers.rs"
+required-features = ["spoke"]
+
+[[test]]
+name = "owned_publication"
+path = "tests/owned_publication.rs"
+required-features = ["spoke"]
+
+[[test]]
+name = "perspective"
+path = "tests/perspective.rs"
+required-features = ["spoke"]
+
+[[test]]
+name = "production_pins"
+path = "tests/production_pins.rs"
+required-features = ["spoke"]
+
+[[test]]
+name = "projection_rebuild"
+path = "tests/projection_rebuild.rs"
+required-features = ["spoke"]
+
+[[test]]
+name = "receipt"
+path = "tests/receipt.rs"
+required-features = ["spoke"]
+
+[[test]]
+name = "review_flow"
+path = "tests/review_flow.rs"
+required-features = ["spoke"]
+
+[[test]]
+name = "scoped_read"
+path = "tests/scoped_read.rs"
+required-features = ["spoke"]
+
+[[test]]
+name = "served_knowledge"
+path = "tests/served_knowledge.rs"
+required-features = ["spoke"]
+
+[[test]]
+name = "tenant_repos"
+path = "tests/tenant_repos.rs"
+required-features = ["spoke"]
+
+[[test]]
+name = "viewer_baseline"
+path = "tests/viewer_baseline.rs"
+required-features = ["spoke"]
+
+[[test]]
+name = "workflows"
+path = "tests/workflows.rs"
+required-features = ["spoke"]
+
+[[test]]
+name = "write_split"
+path = "tests/write_split.rs"
+required-features = ["spoke"]
+
+# The facade example drives `mindcore_runtime::Mind` and `minds`, both `spoke`-gated.
+[[example]]
+name = "mind_facade"
+path = "examples/mind_facade.rs"
+required-features = ["spoke"]
