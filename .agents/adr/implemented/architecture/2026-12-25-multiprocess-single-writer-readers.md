@@ -85,12 +85,13 @@ without changing the SQLite schema or adding any migration.
 
 - `mindcore-runtime` wires `OpenMode`, `AccessMode`, `ReadOnlyStore` pairing,
   `try_promote_writer()` and the retryable `READ_ONLY_SECONDARY` refusal.
-- `mindcore-nshm` adds `OpenClientOptions.mode?: "read_write" | "read_only" | "auto"` (default
-  `"read_write"`), zero-write containment checks for `"read_only"` and `"auto"`,
-  `MindcoreClient.accessMode()`, `tryPromoteWriter()`, and normalized wire details:
-  `READ_ONLY_SECONDARY` and `STORE_WRITER_LOCKED` (`retry_class: "retryable"`), plus terminal
-  `STORE_NOT_INITIALIZED`, `STORE_MIGRATION_REQUIRED`, `STORE_HARD_LINK_REFUSED`,
-  `STORE_ALREADY_OPEN` and `OPEN_MODE_INVALID`.
+- `mindcore-nshm` adds `OpenModeKind` (`"read_write" | "read_only" | "auto"`) and `AccessModeKind`
+  (`"read_write" | "read_only"`) `PropEnum` types, `OpenClientOptions.mode?: OpenModeKind | null`
+  (default `"read_write"`), zero-write containment checks for `"read_only"` and `"auto"`,
+  `MindcoreClient.accessMode(): AccessModeKind`, `tryPromoteWriter(): Promise<AccessModeKind>`, and
+  normalized wire details: `READ_ONLY_SECONDARY` and `STORE_WRITER_LOCKED`
+  (`retry_class: "retryable"`), plus terminal `STORE_NOT_INITIALIZED`,
+  `STORE_MIGRATION_REQUIRED`, `STORE_HARD_LINK_REFUSED` and `STORE_ALREADY_OPEN`.
 - `apps/mind-viewer` opens with `mode: "auto"` by default, shows a quiet neutral read-only status
   strip with a `重试获取写入权限` action while secondary, preserves full read-only browsing, and
   disables mutating controls honestly until promotion succeeds.
@@ -134,8 +135,9 @@ without changing the SQLite schema or adding any migration.
   `NotInitialized` / `MigrationRequired` / `HardLinkRefused` / non-regular lock refusals, and
   `try_promote_writer()` with `create_if_missing(false)`.
 - `crates/mindcore-nshm/tests/multiprocess_rw.rs` — exercises `OpenClientOptions.mode`,
-  `OPEN_MODE_INVALID`, `accessMode()`, `tryPromoteWriter()`, zero-write containment and `STORE_*` /
-  `READ_ONLY_SECONDARY` refusal normalization.
+  `accessMode()`, `tryPromoteWriter()`, zero-write containment, half-promoted `writer_ready`
+  gating, and `STORE_*` / `READ_ONLY_SECONDARY` refusal normalization (`fixtures/native-shell-consumer/mindcore.test.tsx`
+  verifies `PropEnum` rejection of unsupported mode strings).
 - `apps/mind-viewer/src/state/readonly.test.tsx` — exercises `mode: "auto"` startup, quiet
   read-only status strip, full read-only browsing, write gating and in-place promotion.
 - See [`docs/storage-compatibility.md`](../../../../docs/storage-compatibility.md) for the full
