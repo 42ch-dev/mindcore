@@ -293,7 +293,7 @@ impl MindHistoryReads {
                 None,
             );
         };
-        if selected.access_mode() == AccessMode::ReadOnly {
+        if selected.access_mode() != AccessMode::ReadWrite {
             let view = match repos.for_tenant_read_only(tenant).await {
                 SpokeResult::Ok(view) => view,
                 SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),

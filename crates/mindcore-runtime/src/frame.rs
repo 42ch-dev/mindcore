@@ -57,7 +57,7 @@ struct DynamicDocumentStore {
 impl DynamicDocumentStore {
     async fn resolve(&self) -> Result<Arc<dyn DocumentStore>, KnowledgeError> {
         let tenant = self.authority.tenant.as_str();
-        if self.authority.access_mode() == mindcore_sqlite::AccessMode::ReadOnly {
+        if self.authority.access_mode() != mindcore_sqlite::AccessMode::ReadWrite {
             match self.repos.for_tenant_read_only(tenant).await {
                 SpokeResult::Ok(view) => Ok(Arc::new(
                     crate::spoke::entry::authority::ReadOnlyDocumentAdapter::new(
@@ -85,7 +85,7 @@ impl DynamicDocumentStore {
 #[async_trait::async_trait]
 impl DocumentStore for DynamicDocumentStore {
     fn capabilities(&self) -> mindcore_spi::knowledge::StoreCapabilities {
-        if self.authority.access_mode() == mindcore_sqlite::AccessMode::ReadOnly {
+        if self.authority.access_mode() != mindcore_sqlite::AccessMode::ReadWrite {
             mindcore_spi::knowledge::StoreCapabilities {
                 atomic_multi_publish: false,
             }
@@ -244,7 +244,7 @@ impl FrameComposition {
         let services = repos.services().clone();
         // Preserve open-time error semantics (e.g. symlink/corrupt repository refusal) without
         // permanently pinning the resulting store handle.
-        if db.access_mode() == mindcore_sqlite::AccessMode::ReadOnly {
+        if db.access_mode() != mindcore_sqlite::AccessMode::ReadWrite {
             if let SpokeResult::Reject(reject) = repos.for_tenant_read_only(tenant).await {
                 return SpokeResult::Reject(reject);
             }
@@ -277,7 +277,7 @@ impl FrameComposition {
             return frame_storage_error();
         };
         let tenant = self.authority.tenant.as_str();
-        if self.authority.access_mode() == mindcore_sqlite::AccessMode::ReadOnly {
+        if self.authority.access_mode() != mindcore_sqlite::AccessMode::ReadWrite {
             match repos.for_tenant_read_only(tenant).await {
                 SpokeResult::Ok(view) => SpokeResult::Ok(FrameStore::ReadOnly(view)),
                 SpokeResult::Reject(reject) => SpokeResult::Reject(reject),

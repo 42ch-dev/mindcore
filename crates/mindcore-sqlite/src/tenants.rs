@@ -43,8 +43,8 @@ use crate::open_lock::{
     canonical_database_path, check_database_leaf, OpenLock, OwnerGuard, OwnerToken, WriterLock,
 };
 use crate::store::{
-    initialize_auto, initialize_locked, initialize_read_only, startup_worker,
-    try_promote_connection, worker_failure, Ack, Answer, OpenMode,
+    initialize_auto, initialize_locked, initialize_read_only, initialize_shared_sqlite,
+    startup_worker, try_promote_connection, worker_failure, Ack, Answer, OpenMode,
 };
 use crate::StoreError;
 
@@ -123,13 +123,13 @@ impl TenantDb {
         self.connection.access_mode()
     }
 
-    /// Attempts to promote a [`AccessMode::ReadOnly`] tenant authority to
-    /// [`AccessMode::ReadWrite`] in place.
+    /// Attempts to promote a [`AccessMode::ReadOnly`] or [`AccessMode::SharedSqlite`] tenant
+    /// authority to [`AccessMode::ReadWrite`] in place.
     ///
     /// Promoting updates the underlying shared [`ConnectionHandle`], so every clone — including
     /// cached [`TenantAuthorities`] entries and open `Mind` handles — observes
     /// [`AccessMode::ReadWrite`] immediately. Returns `Err(StoreError::WriterLocked(_))` without
-    /// disturbing the existing read-only connection when another process still holds the lock.
+    /// disturbing the existing connection or access mode when another process still holds the lock.
     pub async fn try_promote_writer(&self) -> Result<AccessMode, StoreError> {
         let canonical = canonical_database_path(&self.directory.join(AUTHORITY_DB))?;
         try_promote_connection(&self.connection, &canonical).await
@@ -445,8 +445,8 @@ impl TenantAuthorities {
         SpokeResult::Ok(db)
     }
 
-    /// Attempts to promote a cached [`TenantDb`] for `tenant` from [`AccessMode::ReadOnly`] to
-    /// [`AccessMode::ReadWrite`] in place.
+    /// Attempts to promote a cached [`TenantDb`] for `tenant` from [`AccessMode::ReadOnly`] or
+    /// [`AccessMode::SharedSqlite`] to [`AccessMode::ReadWrite`] in place.
     pub async fn try_promote_writer(&self, tenant: &str) -> SpokeResult<AccessMode> {
         let db = match self.for_tenant(tenant).await {
             SpokeResult::Ok(db) => db,
@@ -1038,7 +1038,11 @@ fn open_tenant_worker_with_mode(
                     match std::fs::symlink_metadata(&canonical) {
                         Ok(meta) if meta.is_file() => {
                             drop(open_lock);
-                            break 'auto_mode open_auto_read_only(tenant, &canonical, authorities)?;
+                            break 'auto_mode open_auto_shared_sqlite(
+                                tenant,
+                                &canonical,
+                                authorities,
+                            )?;
                         }
                         Ok(_) => {
                             return Err(TenantOpen::Refused(
@@ -1064,7 +1068,11 @@ fn open_tenant_worker_with_mode(
                         Ok(owner) => owner,
                         Err(StoreError::AlreadyOpen(_)) => {
                             drop(open_lock);
-                            break 'auto_mode open_auto_read_only(tenant, &canonical, authorities)?;
+                            break 'auto_mode open_auto_shared_sqlite(
+                                tenant,
+                                &canonical,
+                                authorities,
+                            )?;
                         }
                         Err(error) => return Err(TenantOpen::Failed(error)),
                     };
@@ -1073,7 +1081,11 @@ fn open_tenant_worker_with_mode(
                         Err(StoreError::WriterLocked(_)) => {
                             drop(owner);
                             drop(open_lock);
-                            break 'auto_mode open_auto_read_only(tenant, &canonical, authorities)?;
+                            break 'auto_mode open_auto_shared_sqlite(
+                                tenant,
+                                &canonical,
+                                authorities,
+                            )?;
                         }
                         Err(error) => return Err(TenantOpen::Failed(error)),
                     };
@@ -1134,7 +1146,7 @@ fn open_tenant_worker_with_mode(
     Ok(())
 }
 
-fn open_auto_read_only<'a>(
+fn open_auto_shared_sqlite<'a>(
     tenant: &str,
     canonical: &Path,
     authorities: &'a TenantAuthorities,
@@ -1153,14 +1165,14 @@ fn open_auto_read_only<'a>(
                 SpokeResult::Reject(reject) => return Err(TenantOpen::Refused(reject)),
             };
             let (connection, lock, guard) =
-                match futures_executor::block_on(initialize_read_only(canonical)) {
+                match futures_executor::block_on(initialize_shared_sqlite(canonical)) {
                     Ok(served) => served,
                     Err(error) => return Err(TenantOpen::Failed(error)),
                 };
             let handle = match ConnectionHandle::adopt_mode(
                 connection,
                 ConnectionHandle::DEFAULT_ACQUIRE_TIMEOUT,
-                AccessMode::ReadOnly,
+                AccessMode::SharedSqlite,
                 Some(guard),
             ) {
                 Ok(handle) => handle,

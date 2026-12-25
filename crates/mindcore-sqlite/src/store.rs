@@ -33,7 +33,8 @@ pub enum OpenMode {
     /// Open strictly read-only (`PRAGMA query_only = ON`) without acquiring the writer lock or
     /// modifying disk state.
     ReadOnly,
-    /// Acquire the writer lock if uncontended; otherwise fall back to [`AccessMode::ReadOnly`].
+    /// Acquire the writer lock if uncontended; otherwise fall back to
+    /// [`AccessMode::SharedSqlite`] after a read-only schema preflight.
     Auto,
 }
 
@@ -766,9 +767,42 @@ pub(crate) async fn initialize_read_only(
     Ok((connection, open_lock, guard))
 }
 
+/// Opens `canonical` in [`AccessMode::SharedSqlite`] mode: validates the existing schema under
+/// `PRAGMA query_only = ON` without creating files, taking `.<db-file-name>.writer.lock`, running
+/// migrations, or changing journal mode, then switches `PRAGMA query_only = OFF` so atomic SQLite
+/// writes serialize through `BEGIN IMMEDIATE` + WAL + `busy_timeout(5s)`.
+pub(crate) async fn initialize_shared_sqlite(
+    canonical: &Path,
+) -> Result<(SqliteConnection, Option<OpenLock>, OwnerGuard), StoreError> {
+    check_database_leaf(canonical)?;
+    let owner = OwnerToken::claim_canonical_with_mode(canonical, AccessMode::SharedSqlite)?;
+    let open_lock = OpenLock::acquire_shared_if_exists(canonical).map_err(io_failure)?;
+    ensure_existing_nonempty_leaf(canonical)?;
+    let mut connection = SqliteConnection::connect_with(&read_only_options(canonical))
+        .await
+        .map_err(|error| map_missing_database_error(canonical, error))?;
+    if let Err(error) = configure_no_checkpoint_on_close(&mut connection).await {
+        let _ = connection.close().await;
+        return Err(error);
+    }
+    if let Err(error) = preflight_read_only(canonical, &mut connection).await {
+        let _ = connection.close().await;
+        return Err(error);
+    }
+    if let Err(error) = sqlx::query("PRAGMA query_only = OFF")
+        .execute(&mut connection)
+        .await
+    {
+        let _ = connection.close().await;
+        return Err(StoreError::Sqlx(error));
+    }
+    let guard = OwnerGuard::new(owner.with_identity(canonical), None);
+    Ok((connection, open_lock, guard))
+}
+
 /// Opens `canonical` in `Auto` mode using the same `OwnerToken -> WriterLock -> OpenLock` order as
-/// `ReadWrite`, falling back to `ReadOnly` when another writer (in-process or cross-process) holds
-/// ownership so concurrent `ReadWrite` + `Auto` opens never double-fail.
+/// `ReadWrite`, falling back to [`AccessMode::SharedSqlite`] when another writer (in-process or
+/// cross-process) holds ownership so concurrent `ReadWrite` + `Auto` opens never double-fail.
 pub(crate) async fn initialize_auto(
     canonical: &Path,
 ) -> Result<
@@ -783,8 +817,8 @@ pub(crate) async fn initialize_auto(
     let owner = match OwnerToken::claim_canonical(canonical) {
         Ok(owner) => owner,
         Err(StoreError::AlreadyOpen(_)) => {
-            let (connection, open_lock, guard) = initialize_read_only(canonical).await?;
-            return Ok((connection, open_lock, Some(guard), AccessMode::ReadOnly));
+            let (connection, open_lock, guard) = initialize_shared_sqlite(canonical).await?;
+            return Ok((connection, open_lock, Some(guard), AccessMode::SharedSqlite));
         }
         Err(other) => return Err(other),
     };
@@ -793,8 +827,8 @@ pub(crate) async fn initialize_auto(
         Ok(writer_lock) => finish_read_write(canonical, owner, writer_lock).await,
         Err(StoreError::WriterLocked(_)) => {
             drop(owner);
-            let (connection, open_lock, guard) = initialize_read_only(canonical).await?;
-            Ok((connection, open_lock, Some(guard), AccessMode::ReadOnly))
+            let (connection, open_lock, guard) = initialize_shared_sqlite(canonical).await?;
+            Ok((connection, open_lock, Some(guard), AccessMode::SharedSqlite))
         }
         Err(other) => Err(other),
     }
@@ -823,8 +857,9 @@ async fn initialize_with_mode(
     }
 }
 
-/// Promotes an existing [`AccessMode::ReadOnly`] [`ConnectionHandle`] to [`AccessMode::ReadWrite`]
-/// in place using the same `OwnerToken -> WriterLock -> OpenLock` ordering as a fresh open.
+/// Promotes an existing [`AccessMode::ReadOnly`] or [`AccessMode::SharedSqlite`]
+/// [`ConnectionHandle`] to [`AccessMode::ReadWrite`] in place using the same
+/// `OwnerToken -> WriterLock -> OpenLock` ordering as a fresh open.
 pub(crate) async fn try_promote_connection(
     connection: &ConnectionHandle,
     canonical: &Path,
@@ -1182,12 +1217,26 @@ impl MindStore {
         self.connection.access_mode()
     }
 
-    /// Attempts to promote a [`AccessMode::ReadOnly`] store to [`AccessMode::ReadWrite`] in place.
+    /// Returns [`StoreError::ReadOnly`] when this store cannot perform SQLite writes
+    /// ([`AccessMode::ReadOnly`]). Both [`AccessMode::ReadWrite`] and
+    /// [`AccessMode::SharedSqlite`] are permitted.
+    pub fn ensure_sqlite_writable(&self) -> Result<(), StoreError> {
+        self.connection.ensure_sqlite_writable()
+    }
+
+    /// Returns [`StoreError::ReadOnly`] unless this store holds exclusive write ownership
+    /// ([`AccessMode::ReadWrite`]).
+    pub fn ensure_exclusive_writer(&self) -> Result<(), StoreError> {
+        self.connection.ensure_exclusive_writer()
+    }
+
+    /// Attempts to promote a [`AccessMode::ReadOnly`] or [`AccessMode::SharedSqlite`] store to
+    /// [`AccessMode::ReadWrite`] in place.
     ///
     /// Returns `Ok(AccessMode::ReadWrite)` when already writable or when promotion succeeds.
     /// Returns `Err(StoreError::WriterLocked(_))` when another process holds `.<db-file-name>.writer.lock`,
-    /// leaving this store usable in `ReadOnly` mode. Any other failure likewise releases the
-    /// candidate writer lock and leaves the existing read-only connection intact.
+    /// leaving this store usable in its prior mode. Any other failure likewise releases the
+    /// candidate writer lock and leaves the existing connection intact.
     pub async fn try_promote_writer(&self) -> Result<AccessMode, StoreError> {
         try_promote_connection(&self.connection, &self.path).await
     }
