@@ -98,7 +98,7 @@ tokio = { workspace = true, optional = true }
 # The gate's one-shot fault seams drive the interruption regression from `tests/`, which are
 # compiled into the library only under this feature; a dev-dependency on this package is the way
 # to enable them.
-mindcore-runtime = { path = ".", features = ["test-gates"] }
+mindcore-runtime = { path = ".", default-features = false, features = ["test-gates"] }
 ed25519-dalek = "3"
 # The durability regression arms the store's own I2 metadata-write failure, a seam no production
 # build carries.
