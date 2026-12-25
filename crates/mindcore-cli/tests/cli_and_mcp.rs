@@ -12,8 +12,9 @@ use mindcore_cli::meta::{ADMIN_MCP_TOOLS, ALL_ENV_VARS, DEFAULT_MCP_TOOLS};
 use mindcore_runtime::ingest::SourceDocument;
 use mindcore_runtime::minds::{self, CreateMind};
 use mindcore_runtime::{
-    activation, HostServices, MemorySubjectsEnsureRequest, Mind, MindStore, Principal, SpokeResult,
-    TenantAuthorities, TenantRepos,
+    activation, journal_dir, AccessMode, Capture, HostServices, KnowledgeEntry,
+    MemoryCandidatesReviewDecision, MemoryRecordsGetRequest, MemorySubjectsEnsureRequest, Mind,
+    MindStore, OpenMode, Principal, SpokeResult, TenantAuthorities, TenantRepos,
 };
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -369,20 +370,6 @@ fn cli_error_codes_and_exit_codes() {
         OWNER,
         "--json",
     ];
-
-    // knowledge_reserve rejected cleanly with exit 2 (not silently ignored).
-    let out = bin()
-        .args(base_args)
-        .args([
-            "recall-context",
-            "--subject",
-            SUBJECT,
-            "--knowledge-reserve",
-            "256",
-        ])
-        .output()
-        .expect("run recall-context reserve");
-    assert_json_error(&out, 2, "INVALID_INPUT", "knowledge_reserve pre-rebase");
 
     // capture missing source_id / quote_span -> exit 2.
     let out = bin()
@@ -920,5 +907,547 @@ fn mcp_stdio_crlf_least_privilege_and_admin_gate() {
         admin_resps[2]["result"]["isError"], false,
         "resp: {}",
         admin_resps[2]
+    );
+}
+
+fn parse_tool_payload(resp: &Value, ctx: &str) -> Value {
+    let text = resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{ctx}: missing content[0].text in {resp}"));
+    serde_json::from_str(text)
+        .unwrap_or_else(|err| panic!("{ctx}: invalid tool JSON ({err}): {text}"))
+}
+
+#[test]
+fn shared_sqlite_concurrent_mcp_and_fail_closed_refusal() {
+    let seeded = seed_authority();
+
+    // Hold the companion writer lock open in-process via OpenMode::ReadWrite.
+    futures_executor::block_on(async {
+        let authorities = Arc::new(expect_ok(
+            TenantAuthorities::open_with_mode(seeded.root.clone(), OpenMode::ReadWrite).await,
+            "open rw authorities",
+        ));
+        let db = expect_ok(authorities.for_tenant(TENANT).await, "open rw tenant");
+        assert_eq!(db.access_mode(), AccessMode::ReadWrite);
+
+        // Spawn 3 concurrent MCP child processes synchronized at a barrier.
+        let barrier = Arc::new(std::sync::Barrier::new(3));
+        let handles: Vec<_> = (0..3)
+            .map(|idx| {
+                let root = seeded.root.clone();
+                let journal = seeded.journal_dir.clone();
+                let mind_id = seeded.mind_id.clone();
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    let mut child = bin()
+                        .env("MINDCORE_AUTHORITY_ROOT", &root)
+                        .env("MINDCORE_JOURNAL_DIR", &journal)
+                        .env("MINDCORE_TENANT", TENANT)
+                        .env("MINDCORE_MIND_ID", &mind_id)
+                        .env("MINDCORE_PRINCIPAL_ID", OWNER)
+                        .args(["mcp", "--mode", "auto", "--allow-admin-writes"])
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped())
+                        .spawn()
+                        .expect("spawn shared_sqlite mcp");
+
+                    let cap_key = format!("shared-cap-{idx}");
+                    let ke_key = format!("shared-ke-{idx}");
+                    let rev_key = format!("shared-rev-{idx}");
+                    let requests = [
+                        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"shared-test","version":"1"}}}"#.to_owned(),
+                        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mind_status","arguments":{}}}"#.to_owned(),
+                        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"mind_recall_context","arguments":{"subject":"subj_project","max_tokens":512}}}"#.to_owned(),
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": 4,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "mind_capture",
+                                "arguments": {
+                                    "subject": SUBJECT,
+                                    "content": format!("concurrent capture from worker {idx}"),
+                                    "idempotency_key": cap_key,
+                                    "extensions": {
+                                        "mindcore": {
+                                            "source_id": DOC_ID,
+                                            "quote_span": { "byte_start": 0, "byte_end": 8 }
+                                        }
+                                    }
+                                }
+                            }
+                        })
+                        .to_string(),
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": 5,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "mind_knowledge_put",
+                                "arguments": {
+                                    "idempotency_key": ke_key,
+                                    "entry": {
+                                        "entry_id": format!("ke.shared.{idx}"),
+                                        "entry_type": "character",
+                                        "canonical_name": "Should Fail",
+                                        "status": "confirmed",
+                                        "schema_version": 1,
+                                        "revision": 1,
+                                        "body": {},
+                                        "extensions": {},
+                                        "modules": {},
+                                        "source_anchor": {
+                                            "schema_version": 1,
+                                            "source_id": DOC_ID,
+                                            "extensions": { "mindcore": {} }
+                                        }
+                                    }
+                                }
+                            }
+                        })
+                        .to_string(),
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": 6,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "mind_review",
+                                "arguments": {
+                                    "candidate_id": "cand_unused",
+                                    "decision": { "action": "promote" },
+                                    "idempotency_key": rev_key
+                                }
+                            }
+                        })
+                        .to_string(),
+                    ];
+
+                    barrier.wait();
+                    {
+                        let mut stdin = child.stdin.take().expect("stdin");
+                        for line in &requests {
+                            stdin.write_all(line.as_bytes()).expect("write request");
+                            stdin.write_all(b"\r\n").expect("write crlf");
+                        }
+                        stdin.flush().expect("flush stdin");
+                    }
+
+                    let stdout = child.stdout.take().expect("stdout");
+                    let reader = BufReader::new(stdout);
+                    let mut responses = Vec::new();
+                    for line in reader.lines() {
+                        let line = line.expect("read stdout");
+                        let parsed: Value =
+                            serde_json::from_str(&line).expect("valid json-rpc response");
+                        responses.push(parsed);
+                    }
+                    let status = child.wait().expect("wait mcp");
+                    assert!(status.success(), "worker {idx} exited non-zero: {status:?}");
+                    (idx, responses)
+                })
+            })
+            .collect();
+
+        for handle in handles {
+            let (idx, responses) = handle.join().expect("join worker");
+            assert_eq!(responses.len(), 6, "worker {idx} responses: {responses:#?}");
+
+            // mind_status -> shared_sqlite
+            assert_eq!(
+                responses[1]["result"]["isError"], false,
+                "worker {idx} status: {}",
+                responses[1]
+            );
+            let st = parse_tool_payload(&responses[1], "mind_status");
+            assert_eq!(
+                st["access_mode"], "shared_sqlite",
+                "worker {idx} expected shared_sqlite, got {st}"
+            );
+
+            // mind_recall_context -> ok
+            assert_eq!(
+                responses[2]["result"]["isError"], false,
+                "worker {idx} recall_context: {}",
+                responses[2]
+            );
+
+            // mind_capture -> ok (concurrent SQLite atomic write)
+            assert_eq!(
+                responses[3]["result"]["isError"], false,
+                "worker {idx} capture: {}",
+                responses[3]
+            );
+            let cap = parse_tool_payload(&responses[3], "mind_capture");
+            assert_eq!(cap["replayed"], false, "worker {idx} capture: {cap}");
+
+            // mind_knowledge_put -> fail-closed READ_ONLY_SECONDARY
+            assert_eq!(
+                responses[4]["result"]["isError"], true,
+                "worker {idx} knowledge_put must fail: {}",
+                responses[4]
+            );
+            let ke_err = parse_tool_payload(&responses[4], "mind_knowledge_put");
+            assert_eq!(
+                ke_err["code"], "READ_ONLY_SECONDARY",
+                "worker {idx} knowledge_put error: {ke_err}"
+            );
+
+            // mind_review -> fail-closed READ_ONLY_SECONDARY
+            assert_eq!(
+                responses[5]["result"]["isError"], true,
+                "worker {idx} review must fail: {}",
+                responses[5]
+            );
+            let rev_err = parse_tool_payload(&responses[5], "mind_review");
+            assert_eq!(
+                rev_err["code"], "READ_ONLY_SECONDARY",
+                "worker {idx} review error: {rev_err}"
+            );
+        }
+
+        db.connection.close().await.expect("close rw db");
+    });
+}
+
+#[test]
+fn recall_context_8192_mixed_and_knowledge_reserve() {
+    let seeded = seed_authority();
+
+    // Seed 13 knowledge entries + 8 verbose promoted memory records (> 8192B each side).
+    futures_executor::block_on(async {
+        let authorities = Arc::new(expect_ok(
+            TenantAuthorities::open_with_mode(seeded.root.clone(), OpenMode::ReadWrite).await,
+            "open rw authorities",
+        ));
+        let db = expect_ok(authorities.for_tenant(TENANT).await, "open rw tenant");
+        let services = HostServices::single_threaded();
+        let repos = Arc::new(
+            TenantRepos::new(Arc::clone(&authorities)).with_host_services(services.clone()),
+        );
+        let store = MindStore::from_tenant(&db, services);
+        let principal: Principal = serde_json::from_value(json!({
+            "principal_id": OWNER,
+            "extensions": { "mindcore": { "tenant": TENANT } }
+        }))
+        .expect("principal");
+        let mind = expect_ok(
+            Mind::open_authenticated(&store, principal, &seeded.mind_id, &repos).await,
+            "open mind",
+        )
+        .with_journal_publisher(journal_dir(seeded.journal_dir.clone()));
+
+        let kb_padding = "k".repeat(420);
+        for i in 0..13 {
+            let entry: KnowledgeEntry = serde_json::from_value(json!({
+                "entry_id": format!("ke.mix.{i:02}"),
+                "entry_type": "location",
+                "canonical_name": format!("Mixed Knowledge {i:02}"),
+                "status": "confirmed",
+                "schema_version": 1,
+                "revision": 1,
+                "body": { "summary": format!("knowledge entry {i:02} {kb_padding}") },
+                "extensions": {},
+                "modules": {},
+                "source_anchor": {
+                    "schema_version": 1,
+                    "source_id": DOC_ID,
+                    "extensions": { "mindcore": {} }
+                }
+            }))
+            .expect("knowledge entry");
+            expect_ok(
+                mind.knowledge_put(entry, None, &format!("seed-ke-{i:02}"))
+                    .await,
+                "seed knowledge_put",
+            );
+        }
+
+        let mem_padding = "m".repeat(1200);
+        let ext = json!({
+            "mindcore": {
+                "source_id": DOC_ID,
+                "quote_span": { "byte_start": 0, "byte_end": 8 }
+            }
+        });
+        let promote: MemoryCandidatesReviewDecision =
+            serde_json::from_value(json!({ "action": "promote" })).expect("promote");
+        for i in 0..8 {
+            let content = json!({ "text": format!("verbose memory {i:02} {mem_padding}") });
+            let cap_key = format!("seed-mem-cap-{i:02}");
+            let cap = Capture {
+                subject: SUBJECT,
+                context: None,
+                content: &content,
+                occurred_at: None,
+                kind_hint: None,
+                idempotency_key: &cap_key,
+                extensions: Some(&ext),
+            };
+            let outcome = expect_ok(mind.capture_with_receipt(&cap).await, "seed capture");
+            let cap_val = serde_json::to_value(&outcome.response).expect("serialize capture");
+            let cand_id = cap_val["result"]["candidate_ids"][0]
+                .as_str()
+                .expect("candidate id");
+            expect_ok(
+                mind.review_with_receipt(cand_id, &promote, &format!("seed-mem-rev-{i:02}"))
+                    .await,
+                "seed promote",
+            );
+        }
+
+        drop(mind);
+        drop(store);
+        drop(repos);
+        db.connection.close().await.expect("close rw db");
+    });
+
+    let base_env = [
+        ("MINDCORE_AUTHORITY_ROOT", seeded.root.to_str().unwrap()),
+        ("MINDCORE_JOURNAL_DIR", seeded.journal_dir.to_str().unwrap()),
+        ("MINDCORE_TENANT", TENANT),
+        ("MINDCORE_MIND_ID", seeded.mind_id.as_str()),
+        ("MINDCORE_PRINCIPAL_ID", OWNER),
+        ("MINDCORE_MODE", "auto"),
+    ];
+
+    // Default 50/50 bidirectional water-filling split at 8192 bytes.
+    let default_pack = parse_json_stdout(
+        &bin()
+            .envs(base_env)
+            .args([
+                "recall-context",
+                "--subject",
+                SUBJECT,
+                "--max-tokens",
+                "8192",
+                "--json",
+            ])
+            .output()
+            .expect("recall-context 8192 default"),
+        "recall-context 8192 default",
+    );
+    let default_k = default_pack["knowledge"].as_array().unwrap().len();
+    let default_r = default_pack["records"].as_array().unwrap().len();
+    let default_tokens = default_pack["tokens_used"].as_u64().unwrap();
+    assert!(
+        default_k > 0,
+        "expected knowledge entries in default 8192B pack: {default_pack}"
+    );
+    assert!(
+        default_r > 0,
+        "expected memory records in default 8192B pack: {default_pack}"
+    );
+    assert!(
+        default_tokens <= 8192,
+        "default pack exceeded 8192B: {default_tokens}"
+    );
+
+    // Explicit --knowledge-reserve 1024.
+    let reserve_1024 = parse_json_stdout(
+        &bin()
+            .envs(base_env)
+            .args([
+                "recall-context",
+                "--subject",
+                SUBJECT,
+                "--max-tokens",
+                "8192",
+                "--knowledge-reserve",
+                "1024",
+                "--json",
+            ])
+            .output()
+            .expect("recall-context reserve 1024"),
+        "recall-context reserve 1024",
+    );
+    let k_1024 = reserve_1024["knowledge"].as_array().unwrap().len();
+    let r_1024 = reserve_1024["records"].as_array().unwrap().len();
+    let t_1024 = reserve_1024["tokens_used"].as_u64().unwrap();
+    assert!(k_1024 > 0, "expected knowledge with reserve 1024");
+    assert!(r_1024 > 0, "expected records with reserve 1024");
+    assert!(t_1024 <= 8192, "reserve 1024 exceeded 8192B: {t_1024}");
+
+    // Explicit --knowledge-reserve 4096.
+    let reserve_4096 = parse_json_stdout(
+        &bin()
+            .envs(base_env)
+            .args([
+                "recall-context",
+                "--subject",
+                SUBJECT,
+                "--max-tokens",
+                "8192",
+                "--knowledge-reserve",
+                "4096",
+                "--json",
+            ])
+            .output()
+            .expect("recall-context reserve 4096"),
+        "recall-context reserve 4096",
+    );
+    let k_4096 = reserve_4096["knowledge"].as_array().unwrap().len();
+    let r_4096 = reserve_4096["records"].as_array().unwrap().len();
+    let t_4096 = reserve_4096["tokens_used"].as_u64().unwrap();
+    assert!(k_4096 > 0, "expected knowledge with reserve 4096");
+    assert!(r_4096 > 0, "expected records with reserve 4096");
+    assert!(t_4096 <= 8192, "reserve 4096 exceeded 8192B: {t_4096}");
+    assert!(
+        k_4096 > k_1024,
+        "expected larger knowledge reserve (4096 -> {k_4096}) to pack more knowledge than 1024 -> {k_1024}"
+    );
+    assert!(
+        r_1024 >= r_4096,
+        "expected smaller knowledge reserve (1024 -> {r_1024}) to leave at least as much room for memory as 4096 -> {r_4096}"
+    );
+
+    // Oversized --knowledge-reserve clamps cleanly to max_tokens.
+    let reserve_clamped = parse_json_stdout(
+        &bin()
+            .envs(base_env)
+            .args([
+                "recall-context",
+                "--subject",
+                SUBJECT,
+                "--max-tokens",
+                "8192",
+                "--knowledge-reserve",
+                "12000",
+                "--json",
+            ])
+            .output()
+            .expect("recall-context reserve clamped"),
+        "recall-context reserve clamped",
+    );
+    let t_clamped = reserve_clamped["tokens_used"].as_u64().unwrap();
+    assert!(
+        t_clamped <= 8192,
+        "clamped reserve exceeded 8192B: {t_clamped}"
+    );
+}
+
+#[test]
+fn capture_extensions_round_trip() {
+    let seeded = seed_authority();
+    let base_env = [
+        ("MINDCORE_AUTHORITY_ROOT", seeded.root.to_str().unwrap()),
+        ("MINDCORE_JOURNAL_DIR", seeded.journal_dir.to_str().unwrap()),
+        ("MINDCORE_TENANT", TENANT),
+        ("MINDCORE_MIND_ID", seeded.mind_id.as_str()),
+        ("MINDCORE_PRINCIPAL_ID", OWNER),
+        ("MINDCORE_MODE", "auto"),
+    ];
+
+    let expected_extensions = json!({
+        "mindcore": {
+            "source_id": DOC_ID,
+            "quote_span": { "byte_start": 0, "byte_end": 8 }
+        },
+        "custom": {
+            "tag": "rc2-e2e"
+        }
+    });
+
+    // 1. Capture via CLI with both mindcore provenance and custom extension bag.
+    let cap_out = parse_json_stdout(
+        &bin()
+            .envs(base_env)
+            .args([
+                "capture",
+                "--subject",
+                SUBJECT,
+                "--content",
+                "extensions round-trip fact",
+                "--idempotency-key",
+                "cap-ext-rt-1",
+                "--extensions-json",
+                &expected_extensions.to_string(),
+                "--json",
+            ])
+            .output()
+            .expect("capture with extensions"),
+        "capture with extensions",
+    );
+    let candidate_id = cap_out["response"]["result"]["candidate_ids"][0]
+        .as_str()
+        .expect("candidate_id")
+        .to_owned();
+
+    // 2. Promote candidate via ReadWrite Mind handle with journal_dir, then check get_record.
+    let record_id = futures_executor::block_on(async {
+        let authorities = Arc::new(expect_ok(
+            TenantAuthorities::open_with_mode(seeded.root.clone(), OpenMode::ReadWrite).await,
+            "open rw authorities",
+        ));
+        let db = expect_ok(authorities.for_tenant(TENANT).await, "open rw tenant");
+        let services = HostServices::single_threaded();
+        let repos = Arc::new(
+            TenantRepos::new(Arc::clone(&authorities)).with_host_services(services.clone()),
+        );
+        let store = MindStore::from_tenant(&db, services);
+        let principal: Principal = serde_json::from_value(json!({
+            "principal_id": OWNER,
+            "extensions": { "mindcore": { "tenant": TENANT } }
+        }))
+        .expect("principal");
+        let mind = expect_ok(
+            Mind::open_authenticated(&store, principal, &seeded.mind_id, &repos).await,
+            "open mind",
+        )
+        .with_journal_publisher(journal_dir(seeded.journal_dir.clone()));
+
+        let promote: MemoryCandidatesReviewDecision =
+            serde_json::from_value(json!({ "action": "promote" })).expect("promote");
+        let review = expect_ok(
+            mind.review_with_receipt(&candidate_id, &promote, "rev-ext-rt-1")
+                .await,
+            "promote candidate",
+        );
+        let rev_val = serde_json::to_value(&review.response).expect("serialize review");
+        let record_id = rev_val["result"]["record_ids"][0]
+            .as_str()
+            .expect("record_id")
+            .to_owned();
+
+        let get_req: MemoryRecordsGetRequest = serde_json::from_value(json!({
+            "space_id": seeded.mind_id,
+            "record_id": record_id,
+        }))
+        .expect("get record req");
+        let got = expect_ok(mind.get_record(&get_req).await, "get_record");
+        let got_val = serde_json::to_value(&got).expect("serialize get_record");
+        assert_eq!(
+            got_val["record"]["extensions"], expected_extensions,
+            "get_record extensions mismatch: {got_val}"
+        );
+
+        drop(mind);
+        drop(store);
+        drop(repos);
+        db.connection.close().await.expect("close rw db");
+        record_id
+    });
+
+    // 3. Verify extensions round-trips intact through `mindcore recall`.
+    let recalled = parse_json_stdout(
+        &bin()
+            .envs(base_env)
+            .args(["recall", "--subject", SUBJECT, "--json"])
+            .output()
+            .expect("recall"),
+        "recall",
+    );
+    let records = recalled["records"]
+        .as_array()
+        .or_else(|| recalled["result"]["records"].as_array())
+        .unwrap_or_else(|| panic!("expected records array in recall response: {recalled}"));
+    let found = records
+        .iter()
+        .find(|r| r["record_id"] == record_id)
+        .unwrap_or_else(|| panic!("promoted record {record_id} missing from recall: {recalled}"));
+    assert_eq!(
+        found["extensions"], expected_extensions,
+        "recall extensions mismatch: {found}"
     );
 }

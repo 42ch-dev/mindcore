@@ -23,10 +23,11 @@ No credentials are accepted or read. All connection parameters may be supplied a
 
 ## Multi-Process Concurrency Semantics
 
-- `auto` (default): opens `read_write` when uncontended; falls back to `read_only` (`PRAGMA query_only = ON`) when another process holds the writer lock. Write attempts on a read-only secondary fail fast with `READ_ONLY_SECONDARY` (exit `3`).
-- `read_only`: strictly read-only, never creates directories or files on missing roots/tenants (fails with `NOT_INITIALIZED`, exit `4`), and performs zero Git writes.
+- `auto` (default): opens `read_write` when uncontended; when another process holds the companion writer lock, serves `shared_sqlite` (`AccessMode::SharedSqlite`).
+  - **Allowed concurrently** under `shared_sqlite` (single-tx SQLite atomic writes): `capture` / `capture_with_receipt`, `ensure_subject`, `fence_subject`, `issue_grant`, `revoke_grant`.
+  - **Still `read_write`-only -> `READ_ONLY_SECONDARY` (exit `3`)**: `review` family (2-phase journal projection), unsettled `write_receipt`, `knowledge put`, `adopt`, and all bare-Git/`ingest` operations.
+- `read_only`: strictly `PRAGMA query_only = ON` (zero writes), never creates directories or files on missing roots/tenants (fails with `NOT_INITIALIZED`, exit `4`), and performs zero Git writes.
 - `read_write`: requires exclusive writer lock; fails with `WRITER_LOCKED` (exit `5`) if contended.
-- On the upcoming Track 1 `SharedSqlite` release, `auto` will cooperate with concurrent multi-process writers under WAL mode without changing these CLI flags or MCP tool contracts.
 
 ## Error Format & Stable Exit Codes
 
@@ -49,7 +50,7 @@ With `--json`, errors are written as a single JSON line to **stderr** (stdout re
 ### Inspection & Recall (default least-privilege)
 
 - `status` — verify authority access, effective `access_mode`, `mind_status`, and `carrier_entry_id`.
-- `recall-context` — pack a budgeted `ContextPack` (`--subject`, `--selection` default `{"mode":"subject_all"}` (modes: `subject_all`, `shared_only`, `selected_contexts`), `--max-items`, `--max-bytes`, `--query`, `--cursor`, `--max-tokens`, optional `--knowledge-reserve`*).
+- `recall-context` — pack a budgeted `ContextPack` (`--subject`, `--selection` default `{"mode":"subject_all"}` (modes: `subject_all`, `shared_only`, `selected_contexts`), `--max-items`, `--max-bytes`, `--query`, `--cursor`, `--max-tokens`, optional `--knowledge-reserve`). When both memory and Knowledge exist, budgeting defaults to a 50/50 bidirectional water-filling split; `--knowledge-reserve` overrides the Knowledge byte reserve (clamped to `--max-tokens`), and unused bytes flow back to memory.
 - `recall` — recall live memory records for a subject (`--subject`, `--selection` default `{"mode":"subject_all"}`, `--max-items`, `--max-bytes`, `--query`, `--cursor`).
 - `search` — rank admitted document sections (`--query`, `--limit`).
 - `knowledge list` — list admitted knowledge entries (keyset-paginated when `--limit` or `--cursor` is provided).
@@ -58,8 +59,6 @@ With `--json`, errors are written as a single JSON line to **stderr** (stdout re
 - `source read` — read a source document (`--entry-id`, optional `--version`).
 - `source passage` — cut a UTF-8 byte-range passage (`--entry-id`, `--version`, `--byte-start`, `--byte-end`).
 - `capture` — capture one memory with **mandatory** `--idempotency-key` (1..=128 bytes, no control chars) and provenance (`--source-id` + `--quote-span` JSON object, or `extensions.mindcore.{source_id, quote_span}` via `--extensions-json`).
-
-> \* `--knowledge-reserve` is validated and rejected with `INVALID_INPUT` (exit `2`) until the Track 1 L1+L2 reserve contract is merged.
 
 ### Administrative Writes (require explicit `--allow-admin-writes` + live SQLite grants)
 

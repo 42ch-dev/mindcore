@@ -116,7 +116,7 @@ pub enum Command {
         #[arg(long, default_value_t = NonZeroUsize::new(2048).expect("nonzero"))]
         max_tokens: NonZeroUsize,
 
-        /// Optional token reserve for Knowledge entries (reserved for Track 1 L1+L2 rebase).
+        /// Optional byte reserve for Knowledge entries (defaults to 50/50 water-filling split, clamped to max_tokens).
         #[arg(long)]
         knowledge_reserve: Option<usize>,
     },

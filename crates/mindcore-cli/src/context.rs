@@ -72,6 +72,7 @@ impl MindConfig {
 pub fn access_mode_str(mode: AccessMode) -> &'static str {
     match mode {
         AccessMode::ReadWrite => "read_write",
+        AccessMode::SharedSqlite => "shared_sqlite",
         AccessMode::ReadOnly => "read_only",
     }
 }

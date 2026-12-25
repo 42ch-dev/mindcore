@@ -4,7 +4,7 @@ use chrono::{DateTime, Utc};
 use mindcore_runtime::minds::MindStatus;
 use mindcore_runtime::scoped_read::write_receipt_value;
 use mindcore_runtime::{
-    Capture, Cognition, ContextPack, KnowledgeAdoptRequest, KnowledgeEntry,
+    Capture, Cognition, ContextPack, KnowledgeAdoptRequest, KnowledgeEntry, KnowledgeReadPlan,
     MemoryCandidatesReviewDecision, MemoryWriteReceipt, MemoryWriteReceiptState, Mind, Recall,
     SearchHit, SpokeResult,
 };
@@ -177,11 +177,6 @@ pub async fn recall_context(
     mind: &Mind,
     params: RecallContextParams<'_>,
 ) -> Result<Value, CliError> {
-    if params.knowledge_reserve.is_some() {
-        return Err(CliError::invalid_input(
-            "knowledge_reserve is not yet supported on this baseline (pending Track 1 L1+L2 rebase); omit it instead of passing a value",
-        ));
-    }
     if params.recall.max_items == 0 {
         return Err(CliError::invalid_input("max_items must be greater than 0"));
     }
@@ -193,7 +188,14 @@ pub async fn recall_context(
         query: params.recall.query,
         cursor: params.recall.cursor,
     };
-    match mind.recall_context(&recall, params.max_tokens).await {
+    let plan = KnowledgeReadPlan {
+        knowledge_reserve: params.knowledge_reserve,
+        ..KnowledgeReadPlan::default()
+    };
+    match mind
+        .recall_context_with_plan(&recall, params.max_tokens, &plan)
+        .await
+    {
         SpokeResult::Ok(pack) => context_pack_to_json(pack),
         SpokeResult::Reject(reject) => Err(CliError::from_reject(reject)),
     }

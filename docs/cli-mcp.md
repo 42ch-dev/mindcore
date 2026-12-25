@@ -46,11 +46,13 @@ Each CLI invocation (and each MCP tool call) opens the configured tenant authori
 
 The `--mode` / `MINDCORE_MODE` flag maps directly onto `mindcore_runtime::OpenMode`:
 
-- `auto` (default): opens `read_write` when uncontended and falls back to `read_only` (`PRAGMA query_only = ON`) when another process holds the writer lock. Writes on a read-only secondary fail fast with `READ_ONLY_SECONDARY` (exit `3`).
-- `read_only` (alias `read-only`): strictly read-only, never creates directories or files when a root or tenant is missing (`NOT_INITIALIZED`, exit `4`), and performs zero Git writes.
+- `auto` (default): opens `read_write` when uncontended; when another process holds the companion writer lock, serves `shared_sqlite` (`AccessMode::SharedSqlite`).
+  - **Allowed concurrently** under `shared_sqlite` (single-tx SQLite atomic writes): `capture` / `capture_with_receipt`, `ensure_subject`, `fence_subject`, `issue_grant`, `revoke_grant`.
+  - **Still `read_write`-only -> `READ_ONLY_SECONDARY` (exit `3`)**: `review` family (2-phase journal projection), unsettled `write_receipt`, `knowledge put`, `adopt`, and all bare-Git/`ingest` operations.
+- `read_only` (alias `read-only`): strictly `PRAGMA query_only = ON` (zero writes), never creates directories or files when a root or tenant is missing (`NOT_INITIALIZED`, exit `4`), and performs zero Git writes.
 - `read_write` (alias `read-write`): requires the exclusive companion writer lock and fails with `WRITER_LOCKED` (exit `5`) if another process holds it.
 
-See [docs/storage-compatibility.md](storage-compatibility.md) for the locking model and compatibility guarantees. On the upcoming Track 1 `SharedSqlite` release, `auto` will cooperate with concurrent multi-process writers under WAL mode without changing these CLI flags or MCP tool contracts.
+See [docs/storage-compatibility.md](storage-compatibility.md) for the locking model and compatibility guarantees.
 
 ## Subcommands
 
@@ -59,7 +61,7 @@ See [docs/storage-compatibility.md](storage-compatibility.md) for the locking mo
 | Subcommand | Purpose | Key flags |
 | --- | --- | --- |
 | `status` | Verify authority access, effective `access_mode`, `mind_status`, `carrier_entry_id`, `collection`, and `allow_admin_writes`. | Global flags only. |
-| `recall-context` | Pack a budgeted `ContextPack` of memory records and knowledge entries. | `--subject`, `--selection` (default `{"mode":"subject_all"}`; modes: `subject_all`, `shared_only`, `selected_contexts`), `--max-items` (default `20`), `--max-bytes`, `--query`, `--cursor`, `--max-tokens` (default `2048`), optional `--knowledge-reserve` (validated and rejected with `INVALID_INPUT` / exit `2` until Track 1 L1+L2 lands). |
+| `recall-context` | Pack a budgeted `ContextPack` of memory records and knowledge entries. | `--subject`, `--selection` (default `{"mode":"subject_all"}`; modes: `subject_all`, `shared_only`, `selected_contexts`), `--max-items` (default `20`), `--max-bytes`, `--query`, `--cursor`, `--max-tokens` (default `2048`), optional `--knowledge-reserve` (byte reserve override clamped to `--max-tokens`; defaults to a 50/50 bidirectional water-filling split when both memory and Knowledge exist, with unused bytes flowing back to memory). |
 | `recall` | Recall live memory records for a subject. | `--subject`, `--selection` (default `{"mode":"subject_all"}`), `--max-items` (default `20`), `--max-bytes`, `--query`, `--cursor`. |
 | `search` | Rank admitted document sections matching a query. | `--query`, `--limit` (default `10`). |
 | `knowledge list` | List admitted knowledge entries (keyset-paginated when `--limit` or `--cursor` is supplied). | `--limit`, `--cursor`. |
