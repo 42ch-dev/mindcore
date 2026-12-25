@@ -351,9 +351,12 @@ impl MindKnowledgePort {
     /// the row, its history and its payload stay readable at their pinned versions. A document id
     /// owns no row here and answers the routed store's not-found.
     pub async fn revoke_entry(&self, scope: &Scope, entry_id: &str) -> SpokeResult<u64> {
-        match self.authorize(scope, &[KNOWLEDGE_WRITE]).await {
-            SpokeResult::Ok(_) => {}
+        let admitted = match self.authorize(scope, &[KNOWLEDGE_WRITE]).await {
+            SpokeResult::Ok(admitted) => admitted,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        if admitted.authority.access_mode() == mindcore_sqlite::AccessMode::ReadOnly {
+            return crate::spoke::reject::read_only_secondary();
         }
         self.revocation
             .revoke_scoped_knowledge_entry(scope, entry_id)

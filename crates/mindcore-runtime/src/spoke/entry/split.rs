@@ -458,6 +458,29 @@ impl SplitKnowledgePort {
         }
     }
 
+    /// Refuses with `READ_ONLY_SECONDARY` when the scope's tenant authority is currently opened
+    /// in [`mindcore_sqlite::AccessMode::ReadOnly`].
+    async fn ensure_tenant_writable(&self, scope: &Scope) -> SpokeResult<()> {
+        let Some(tenant) = scope
+            .extensions
+            .as_ref()
+            .and_then(|extensions| extensions.0.get(&caller_key()))
+            .and_then(|namespace| namespace.get(TENANT_MEMBER))
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+        else {
+            return SpokeResult::Ok(());
+        };
+        let authority = match self.authorities.for_tenant(tenant).await {
+            SpokeResult::Ok(authority) => authority,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        if authority.access_mode() == mindcore_sqlite::AccessMode::ReadOnly {
+            return crate::spoke::reject::read_only_secondary();
+        }
+        SpokeResult::Ok(())
+    }
+
     /// One document write, answering the entry and whether this call replayed a persisted receipt.
     ///
     /// The label decides exactly as the typed port does: a labelled write runs on the gate, every
@@ -470,6 +493,9 @@ impl SplitKnowledgePort {
         expected_base_revision: Option<u64>,
     ) -> SpokeResult<(KnowledgeEntry, bool)> {
         if entry.entry_type != DOCUMENT_TYPE {
+            if let SpokeResult::Reject(reject) = self.ensure_tenant_writable(scope).await {
+                return SpokeResult::Reject(reject);
+            }
             return match self
                 .put_scoped_knowledge_entry_guarded(
                     scope,

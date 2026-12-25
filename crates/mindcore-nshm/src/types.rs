@@ -170,6 +170,9 @@ struct ClientState {
     journal: Option<PathBuf>,
     /// The host's configured adoption source, bound to every handle this client opens.
     adoption: Option<AdoptionRoute>,
+    /// `true` once SQLite is `ReadWrite`, the writable `GitDocumentStore` is open, AND
+    /// `activation::activate` has succeeded for this client.
+    writer_ready: AtomicBool,
 }
 
 /// An owning client: one authority database, one tenant and one fixed
@@ -303,6 +306,7 @@ impl MindcoreClient {
             return Err(error);
         }
 
+        let writer_ready = tenant_db.access_mode() == AccessMode::ReadWrite;
         Ok(Self {
             principal_id,
             tenant,
@@ -315,6 +319,7 @@ impl MindcoreClient {
                 caller,
                 journal,
                 adoption,
+                writer_ready: AtomicBool::new(writer_ready),
             })),
             #[cfg(feature = "deliberation")]
             providers: MindProviders::default(),
@@ -378,13 +383,16 @@ impl MindcoreClient {
     /// client usable in `"read_only"` mode.
     pub async fn try_promote_writer(this: Instance<Self>) -> Result<String, JsError> {
         let (state, _) = Self::live(&this)?;
-        if state.tenant.access_mode() == AccessMode::ReadWrite {
+        if state.writer_ready.load(Ordering::SeqCst)
+            && state.tenant.access_mode() == AccessMode::ReadWrite
+        {
             return Ok(access_mode_wire(AccessMode::ReadWrite).to_owned());
         }
         let tenant = this.with(|client| client.tenant.clone());
         let mode = resolve(state.repos.try_promote_writer(&tenant).await)?;
         if mode == AccessMode::ReadWrite {
             resolve(activation::activate(&state.tenant.connection).await)?;
+            state.writer_ready.store(true, Ordering::SeqCst);
         }
         Ok(access_mode_wire(mode).to_owned())
     }
@@ -776,7 +784,7 @@ impl MindHandle {
     /// The journal is the only recovery authority: a check-pointed reply is revalidated and never
     /// asked again, so a reopened handle continues exactly where the last answer stopped.
     pub async fn ingest_step(this: Instance<Self>, run_id: String) -> Result<IngestStep, JsError> {
-        let mind = Self::live(&this)?;
+        let mind = Self::writable_live(&this)?;
         crate::production::ingest_step(&mind, run_id).await
     }
 

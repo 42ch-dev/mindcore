@@ -5,8 +5,8 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use mindcore_nshm::{
-    CreateMindOptions, EnsureSubjectInput, KnowledgePutWriteRequest, MindHandle, MindcoreClient,
-    OpenClientOptions, ProfileInput,
+    CreateMindOptions, DocumentWriteRequest, EnsureSubjectInput, KnowledgePutWriteRequest,
+    MindHandle, MindcoreClient, OpenClientOptions, ProfileInput,
 };
 use nsh_core::JsonValue;
 use nsh_core::element::{Instance, JsError};
@@ -275,6 +275,14 @@ async fn cross_process_auto_secondary_reads_refuses_writes_and_promotes_after_wr
         "READ_ONLY_SECONDARY",
         "retryable",
     );
+    assert_reason(
+        MindHandle::ingest_step(handle.clone(), "run-ro-1".to_owned())
+            .await
+            .expect_err("ingest_step refused"),
+        "INTERNAL_ERROR",
+        "READ_ONLY_SECONDARY",
+        "retryable",
+    );
 
     // Promotion refuses while A holds the writer lock, keeping B usable in read_only mode.
     assert_reason(
@@ -392,4 +400,147 @@ async fn run_child(role: &str, root: &Path) {
     MindcoreClient::close(client)
         .await
         .expect("writer closes cleanly");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn symlink_tenants_dir_refused_in_read_only_and_auto() {
+    use std::os::unix::fs::symlink;
+
+    let dir = TempDir::new().expect("temp dir");
+    let root = dir.path().join("authority");
+    std::fs::create_dir_all(&root).expect("create root");
+    let missing_target = dir.path().join("never-create");
+    symlink(&missing_target, root.join("tenants")).expect("create broken symlink");
+
+    for mode in ["read_only", "auto"] {
+        let err = MindcoreClient::open(opts(&root, Some(mode)))
+            .await
+            .expect_err("broken tenants symlink must refuse");
+        let (code, _, _) = split_refusal(err);
+        assert_eq!(code, "INTERNAL_ERROR");
+        assert!(
+            !missing_target.exists(),
+            "mode={mode} must not create target of broken symlink"
+        );
+    }
+}
+
+#[tokio::test]
+async fn partial_failure_try_promote_writer_retries_instead_of_short_circuiting() {
+    if let Some("writer") = std::env::var("MINDCORE_NSHM_PARTIAL_ROLE").ok().as_deref() {
+        let root = std::path::PathBuf::from(std::env::var(ROOT_ENV).expect("root env"));
+        let client = Instance::new(
+            MindcoreClient::open(opts(&root, None))
+                .await
+                .expect("writer opens"),
+        );
+        MindcoreClient::create_mind(
+            client.clone(),
+            Some(CreateMindOptions {
+                mind_id: Some("mind_partial".to_owned()),
+                display_name: Some("Partial".to_owned()),
+            }),
+        )
+        .await
+        .expect("create mind_partial");
+        println!("WRITER_READY");
+        std::io::stdout().flush().expect("flush");
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line).expect("read");
+        MindcoreClient::close(client).await.expect("writer closes");
+        return;
+    }
+
+    let dir = TempDir::new().expect("temp dir");
+    let root = dir.path().join("authority");
+    let exe = std::env::current_exe().expect("current exe");
+    let mut writer = Command::new(&exe)
+        .arg("--exact")
+        .arg("partial_failure_try_promote_writer_retries_instead_of_short_circuiting")
+        .arg("--nocapture")
+        .env("MINDCORE_NSHM_PARTIAL_ROLE", "writer")
+        .env(ROOT_ENV, &root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn writer");
+    let mut stdout = BufReader::new(writer.stdout.take().expect("stdout"));
+    let mut line = String::new();
+    while stdout.read_line(&mut line).expect("read") > 0 {
+        if line.trim() == "WRITER_READY" {
+            break;
+        }
+        line.clear();
+    }
+
+    let secondary = Instance::new(
+        MindcoreClient::open(opts(&root, Some("auto")))
+            .await
+            .expect("secondary opens read_only"),
+    );
+    assert_eq!(
+        secondary.with(|c| c.access_mode()).expect("accessMode"),
+        "read_only"
+    );
+    let handle = Instance::new(
+        MindcoreClient::open_mind(secondary.clone(), "mind_partial".to_owned())
+            .await
+            .expect("open mind_partial"),
+    );
+
+    // Let writer exit, then temporarily replace knowledge.git with a regular file so SQLite
+    // promotes while Git store open fails.
+    {
+        let mut stdin = writer.stdin.take().expect("stdin");
+        writeln!(stdin, "EXIT").expect("send EXIT");
+        stdin.flush().expect("flush");
+    }
+    assert!(writer.wait().expect("wait writer").success());
+
+    let repo = root.join("tenants").join(TENANT).join("knowledge.git");
+    let saved_repo = root
+        .join("tenants")
+        .join(TENANT)
+        .join("knowledge.git.saved");
+    std::fs::rename(&repo, &saved_repo).expect("move knowledge.git aside");
+    std::fs::write(&repo, b"blocker").expect("write blocker file");
+
+    let err = MindcoreClient::try_promote_writer(secondary.clone())
+        .await
+        .expect_err("first tryPromoteWriter must fail on blocked knowledge.git");
+    assert_eq!(split_refusal(err).0, "INTERNAL_ERROR");
+    assert_eq!(
+        secondary
+            .with(|c| c.access_mode())
+            .expect("sqlite promoted"),
+        "read_write"
+    );
+
+    // Restore real knowledge.git and retry: tryPromoteWriter must NOT short-circuit!
+    std::fs::remove_file(&repo).expect("remove blocker");
+    std::fs::rename(&saved_repo, &repo).expect("restore knowledge.git");
+
+    let promoted = MindcoreClient::try_promote_writer(secondary.clone())
+        .await
+        .expect("second tryPromoteWriter completes promotion");
+    assert_eq!(promoted, "read_write");
+
+    let written = MindHandle::write_document(
+        handle,
+        DocumentWriteRequest {
+            idempotency_key: "doc-after-partial-retry".to_owned(),
+            entry_id: "spec.retry".to_owned(),
+            bytes: "# Retry\n\nPromoted after partial failure.\n".to_owned(),
+            expected_base_revision: None,
+        },
+    )
+    .await
+    .expect("writeDocument succeeds after retried promotion");
+    assert_eq!(written.entry.entry_id, "spec.retry");
+
+    MindcoreClient::close(secondary)
+        .await
+        .expect("secondary closes cleanly");
 }

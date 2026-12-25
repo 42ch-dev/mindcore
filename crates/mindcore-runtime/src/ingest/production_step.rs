@@ -244,6 +244,9 @@ impl Mind {
         &self,
         request: &ProductionStart,
     ) -> SpokeResult<IngestStatusView> {
+        if let SpokeResult::Reject(reject) = self.ensure_writable() {
+            return SpokeResult::Reject(reject);
+        }
         let started = self
             .start_production_run(&StartProduction {
                 run_id: &request.run_id,
@@ -265,6 +268,9 @@ impl Mind {
         &self,
         request: &ProductionPinsStart,
     ) -> SpokeResult<IngestStatusView> {
+        if let SpokeResult::Reject(reject) = self.ensure_writable() {
+            return SpokeResult::Reject(reject);
+        }
         let pins = ordered_pins(&request.sources);
         let started = self
             .start_production_run(&StartProduction {
@@ -288,6 +294,9 @@ impl Mind {
         &self,
         request: &ProductionImportStart,
     ) -> SpokeResult<IngestStatusView> {
+        if let SpokeResult::Reject(reject) = self.ensure_writable() {
+            return SpokeResult::Reject(reject);
+        }
         let pins = ordered_pins(&request.sources);
         let started = self
             .start_production_run(&StartProduction {
@@ -322,6 +331,9 @@ impl Mind {
 
     /// The next role call this run needs, or its finished status.
     pub async fn ingest_step(&self, run_id: &str) -> SpokeResult<IngestStep> {
+        if let SpokeResult::Reject(reject) = self.ensure_writable() {
+            return SpokeResult::Reject(reject);
+        }
         let mut session = match Session::resume(self, run_id).await {
             Ok(session) => session,
             Err(reject) => return SpokeResult::Reject(reject),
@@ -340,6 +352,9 @@ impl Mind {
         call_id: &str,
         reply: &RoleReply,
     ) -> SpokeResult<IngestStep> {
+        if let SpokeResult::Reject(reject) = self.ensure_writable() {
+            return SpokeResult::Reject(reject);
+        }
         onward(self.answer(run_id, call_id, reply).await)
     }
 
@@ -712,6 +727,9 @@ impl<'a> Session<'a> {
     pub(super) async fn next(&mut self) -> Result<IngestStep, SpokeReject> {
         if self.is_terminal() {
             return Ok(IngestStep::Finished(self.status()?));
+        }
+        if self.authority.access_mode() == mindcore_sqlite::AccessMode::ReadOnly {
+            return Err(crate::spoke::reject::read_only_secondary_reject());
         }
         self.require_writable().await?;
         if self.run.state == journal::STATE_DECLARED {

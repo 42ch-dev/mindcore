@@ -11,8 +11,12 @@ use std::time::Duration;
 
 use mindcore_base::boundary::CallerId;
 use mindcore_base::ids::MindId;
-use mindcore_runtime::ingest::{SourceDocument, SourceDocumentInput};
+use mindcore_runtime::ingest::{
+    DocumentImportResult, ProductionImportStart, ProductionPinsStart, ProductionStart, RoleReply,
+    SourceDocument, SourceDocumentInput,
+};
 use mindcore_runtime::minds::{self, CreateMind, ProfileInput};
+use mindcore_runtime::spoke::entry::batch::{BatchReceipt, BatchState, Family, Mode};
 use mindcore_runtime::spoke::entry::TenantRepos;
 use mindcore_runtime::{
     activation, is_read_only_secondary, AccessMode, Capture, Deliberation, DocumentRef,
@@ -24,6 +28,9 @@ use mindcore_runtime::{
     MemoryRecordsGetRequest, MemoryRecordsListRequest, MemorySpacesFreezeRequest,
     MemorySpacesUnfreezeRequest, MemorySubjectsEnsureRequest,
 };
+use mindcore_spi::frame::{FrameAdmission, RuleReader, RuleSet};
+use mindcore_spi::knowledge::MemoryDocumentStore;
+use mindcore_spi::{FrameDeps, FrameRequest, RetrievalInput, RuleHead, VisibleSet};
 use serde_json::json;
 use spoke_schemas::data::cognition::CognitionTarget;
 use spoke_schemas::data::knowledge_entry::{KnowledgeEntryBody, KnowledgeEntryCanonicalName};
@@ -699,6 +706,61 @@ async fn run_secondary_child() {
         .await,
         "mind.deliberate",
     );
+    expect_ro_secondary(
+        mind.start_production(&ProductionStart {
+            run_id: "run-ro-1".to_owned(),
+            import: DocumentImportResult {
+                request_id: "req-ro-1".to_owned(),
+                request_digest: "0".repeat(64),
+                receipt: BatchReceipt {
+                    batch_id: "batch-ro-1".to_owned(),
+                    family: Family::Documents,
+                    mode: Mode::Gate,
+                    n: 0,
+                    item_list_digest: "0".repeat(64),
+                    correction_round: 0,
+                    committed: Vec::new(),
+                    incomplete: Vec::new(),
+                    skipped: Vec::new(),
+                    state: BatchState::Committed,
+                },
+                documents: Vec::new(),
+            },
+            source_note: None,
+        })
+        .await,
+        "mind.start_production",
+    );
+    expect_ro_secondary(
+        mind.start_production_pins(&ProductionPinsStart {
+            run_id: "run-ro-2".to_owned(),
+            sources: Vec::new(),
+            source_note: None,
+        })
+        .await,
+        "mind.start_production_pins",
+    );
+    expect_ro_secondary(
+        mind.start_production_import(&ProductionImportStart {
+            run_id: "run-ro-3".to_owned(),
+            request_id: "req-ro-3".to_owned(),
+            request_digest: "0".repeat(64),
+            sources: Vec::new(),
+            source_note: None,
+        })
+        .await,
+        "mind.start_production_import",
+    );
+    expect_ro_secondary(mind.ingest_step("run-ro-1").await, "mind.ingest_step");
+    expect_ro_secondary(
+        mind.ingest_answer("run-ro-1", "call_1", &RoleReply::Failed("ro".to_owned()))
+            .await,
+        "mind.ingest_answer",
+    );
+    expect_ro_secondary(
+        activation::activate(&db.connection).await,
+        "activation::activate",
+    );
 
     // 3. Promotion fails with WRITER_LOCKED while writer A is alive.
     match repos.try_promote_writer(TENANT).await {
@@ -802,5 +864,406 @@ async fn run_secondary_child() {
     assert!(
         String::from_utf8_lossy(&beta_head.bytes).contains("Written by promoted secondary B."),
         "promoted secondary bare-Git write is readable back"
+    );
+}
+
+#[derive(Clone, Copy)]
+struct UnusedFrameDep;
+
+#[async_trait::async_trait]
+impl mindcore_spi::RetrievalChannel for UnusedFrameDep {
+    async fn search(
+        &self,
+        _collection: &str,
+        _input: &RetrievalInput,
+    ) -> SpokeResult<mindcore_spi::RetrievalResponse> {
+        unreachable!("session-backed frame assembly uses FrameComposition")
+    }
+}
+
+#[async_trait::async_trait]
+impl RuleReader for UnusedFrameDep {
+    async fn read_rules(
+        &self,
+        _documents: &dyn mindcore_spi::DocumentStore,
+        _collection: &str,
+        _admission: &FrameAdmission,
+        _freshness: &dyn mindcore_spi::RuleVersionFence,
+    ) -> SpokeResult<RuleSet> {
+        unreachable!("session-backed frame assembly uses FrameComposition")
+    }
+}
+
+#[async_trait::async_trait]
+impl mindcore_spi::RuleVersionFence for UnusedFrameDep {
+    async fn head(&self, _collection: &str, _entry_id: &str) -> SpokeResult<Option<RuleHead>> {
+        unreachable!("session-backed frame assembly uses FrameComposition")
+    }
+}
+
+async fn assemble_frame(mind: &Mind, collection: &str) -> mindcore_spi::MindFrame {
+    let admission = FrameAdmission::default();
+    let documents = MemoryDocumentStore::default();
+    let deps = FrameDeps {
+        retrieval: &UnusedFrameDep,
+        rule_reader: &UnusedFrameDep,
+        admission: &admission,
+        freshness: &UnusedFrameDep,
+        documents: &documents,
+    };
+    let request = FrameRequest {
+        mind_id: mind.row().id.as_str(),
+        memory: serde_json::from_value(json!({
+            "space_id": mind.row().id.as_str(),
+            "subject_id": SUBJECT,
+            "selection": { "mode": "subject_all" },
+            "budget": { "max_items": 10 },
+        }))
+        .expect("memory request"),
+        counterparty_id: "other",
+        scene_ctx: "scene",
+        collection,
+        retrieval: RetrievalInput {
+            text: "scene".to_owned(),
+            query: None,
+            k: 10,
+            per_document_cap: 10,
+            visible: VisibleSet::new(),
+        },
+        budget: 4096,
+        min_reserve: 0,
+        tokenizer: str::len,
+        host_ext: Default::default(),
+        watermark: None,
+    };
+    expect_ok(
+        mind.assemble_mind_frame(&request, &deps, chrono::Utc::now(), None)
+            .await,
+        "assemble_mind_frame",
+    )
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn symlink_refused_in_read_only_and_auto_without_creating_paths() {
+    use std::os::unix::fs::symlink;
+
+    let temp = TempDir::new().expect("tempdir");
+
+    // 1. Broken symlink at <root>/tenants.
+    let broken_root = temp.path().join("broken-tenants-root");
+    std::fs::create_dir_all(&broken_root).expect("create root");
+    let missing_target = temp.path().join("never-create-tenants");
+    symlink(&missing_target, broken_root.join("tenants")).expect("create broken symlink");
+    for mode in [OpenMode::ReadOnly, OpenMode::Auto] {
+        match TenantAuthorities::open_with_mode(broken_root.clone(), mode).await {
+            SpokeResult::Reject(_) => {}
+            SpokeResult::Ok(_) => panic!("broken tenants symlink must be refused in {mode:?}"),
+        }
+        assert!(
+            !missing_target.exists(),
+            "must not create target of broken symlink in {mode:?}"
+        );
+    }
+
+    // 2. Live symlink at <root>/tenants.
+    let live_root = temp.path().join("live-tenants-root");
+    let live_target = temp.path().join("live-tenants-target");
+    std::fs::create_dir_all(&live_root).expect("create live root");
+    std::fs::create_dir_all(&live_target).expect("create live target");
+    symlink(&live_target, live_root.join("tenants")).expect("create live symlink");
+    for mode in [OpenMode::ReadOnly, OpenMode::Auto] {
+        match TenantAuthorities::open_with_mode(live_root.clone(), mode).await {
+            SpokeResult::Reject(_) => {}
+            SpokeResult::Ok(_) => panic!("live tenants symlink must be refused in {mode:?}"),
+        }
+    }
+
+    // 3. Broken symlink at <root>/tenants/<tenant>.
+    let tenant_root = temp.path().join("tenant-link-root");
+    std::fs::create_dir_all(tenant_root.join("tenants")).expect("create tenants dir");
+    let missing_tenant_target = temp.path().join("never-create-tenant");
+    symlink(
+        &missing_tenant_target,
+        tenant_root.join("tenants").join(TENANT),
+    )
+    .expect("create broken tenant symlink");
+    for mode in [OpenMode::ReadOnly, OpenMode::Auto] {
+        let auth = expect_ok(
+            TenantAuthorities::open_with_mode(tenant_root.clone(), mode).await,
+            "open root with broken tenant link",
+        );
+        match auth.for_tenant(TENANT).await {
+            SpokeResult::Reject(_) => {}
+            SpokeResult::Ok(_) => panic!("broken tenant symlink must be refused in {mode:?}"),
+        }
+        assert!(
+            !missing_tenant_target.exists(),
+            "must not create target of broken tenant symlink in {mode:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn open_secondary_observes_later_repo_and_post_promotion_frame() {
+    if std::env::var("MINDCORE_MP_FRAME_ROLE").ok().as_deref() == Some("secondary") {
+        let root = PathBuf::from(std::env::var("MINDCORE_MP_ROOT").expect("root env"));
+        let mind_id_str = std::env::var("MINDCORE_MP_MIND").expect("mind env");
+        let collection = std::env::var("MINDCORE_MP_COLLECTION").expect("collection env");
+
+        let authorities = Arc::new(expect_ok(
+            TenantAuthorities::open_with_mode(root, OpenMode::Auto).await,
+            "secondary auto open",
+        ));
+        let db = expect_ok(authorities.for_tenant(TENANT).await, "secondary tenant");
+        assert_eq!(db.access_mode(), AccessMode::ReadOnly);
+        let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
+        let store = MindStore::from_tenant(&db, HostServices::single_threaded());
+
+        // Open Mind handle BEFORE knowledge.git exists.
+        let mind = expect_ok(
+            Mind::open_authenticated(&store, principal(), &mind_id_str, &repos).await,
+            "open mind before knowledge.git exists",
+        );
+        assert!(
+            expect_ok(repos.for_tenant_read_only(TENANT).await, "initial ro view").is_none(),
+            "knowledge.git does not exist yet"
+        );
+        let _empty_frame = assemble_frame(&mind, &collection).await;
+
+        // Ask writer to create knowledge.git and publish spec.later.
+        println!("OPENED_WITHOUT_REPO");
+        std::io::stdout().flush().expect("flush");
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line).expect("read");
+        assert_eq!(line.trim(), "REPO_CREATED");
+
+        // Already-open handle must now observe knowledge.git and assemble frame cleanly!
+        let _after_repo_frame = assemble_frame(&mind, &collection).await;
+        let view = expect_ok(repos.for_tenant_read_only(TENANT).await, "later ro view")
+            .expect("knowledge.git now visible");
+        let head = view
+            .head(&DocumentRef {
+                collection: collection.clone(),
+                entry_id: "spec.later".to_owned(),
+            })
+            .expect("read head")
+            .expect("spec.later exists");
+        assert_eq!(head.version, 1);
+
+        // Now ask writer to exit, promote in place, and verify assemble_mind_frame + write work
+        // through the SAME already-open Mind handle.
+        println!("OBSERVED_REPO");
+        std::io::stdout().flush().expect("flush");
+        line.clear();
+        std::io::stdin().read_line(&mut line).expect("read");
+        assert_eq!(line.trim(), "PROMOTE");
+
+        let promoted = expect_ok(
+            repos.try_promote_writer(TENANT).await,
+            "promote after writer exit",
+        );
+        assert_eq!(promoted, AccessMode::ReadWrite);
+        assert_eq!(mind.access_mode(), AccessMode::ReadWrite);
+
+        let _post_promote_frame = assemble_frame(&mind, &collection).await;
+        expect_ok(
+            mind.write_document(
+                &SourceDocument {
+                    entry_id: "spec.after-frame-promote".to_owned(),
+                    bytes: "# Promoted\n\nFrame switched dynamically.\n".to_owned(),
+                },
+                None,
+                "doc-frame-promote",
+            )
+            .await,
+            "write_document after promotion",
+        );
+        return;
+    }
+
+    let temp = TempDir::new().expect("tempdir");
+    let root = temp.path().join("root");
+    let authorities = Arc::new(expect_ok(
+        TenantAuthorities::open(root.clone()).await,
+        "writer open",
+    ));
+    let db = expect_ok(authorities.for_tenant(TENANT).await, "writer tenant");
+    let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
+    let store = MindStore::from_tenant(&db, HostServices::single_threaded());
+    let created = expect_ok(
+        minds::create(
+            &store,
+            &CreateMind {
+                mind_id: None,
+                display_name: Some("FrameMind".to_owned()),
+                owner: CallerId::new(OWNER),
+            },
+        )
+        .await,
+        "create mind",
+    );
+    let collection = mindcore_sqlite::minds::knowledge_collection_of(&created.id);
+    assert!(
+        !db.directory.join("knowledge.git").exists(),
+        "writer has not created knowledge.git yet"
+    );
+
+    let exe = std::env::current_exe().expect("current_exe");
+    let mut child = Command::new(exe)
+        .args([
+            "--exact",
+            "open_secondary_observes_later_repo_and_post_promotion_frame",
+            "--nocapture",
+        ])
+        .env("MINDCORE_MP_FRAME_ROLE", "secondary")
+        .env("MINDCORE_MP_ROOT", &root)
+        .env("MINDCORE_MP_MIND", created.id.as_str())
+        .env("MINDCORE_MP_COLLECTION", &collection)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn secondary");
+    let mut stdout = BufReader::new(child.stdout.take().expect("stdout"));
+    let mut stdin = child.stdin.take().expect("stdin");
+
+    let mut line = String::new();
+    while stdout.read_line(&mut line).expect("read") > 0 {
+        if line.trim() == "OPENED_WITHOUT_REPO" {
+            break;
+        }
+        line.clear();
+    }
+
+    // Writer now creates knowledge.git and writes spec.later while secondary is already open.
+    expect_ok(activation::activate(&db.connection).await, "activate");
+    let writer_mind = expect_ok(
+        Mind::open_authenticated(&store, principal(), created.id.as_str(), &repos).await,
+        "writer open mind",
+    );
+    expect_ok(
+        writer_mind
+            .write_document(
+                &SourceDocument {
+                    entry_id: "spec.later".to_owned(),
+                    bytes: "# Later\n\nCreated after secondary opened.\n".to_owned(),
+                },
+                None,
+                "doc-later-1",
+            )
+            .await,
+        "writer write spec.later",
+    );
+    let before_snap = snapshot_tree(&db.directory.join("knowledge.git"));
+    writeln!(stdin, "REPO_CREATED").expect("send REPO_CREATED");
+    stdin.flush().expect("flush");
+
+    line.clear();
+    while stdout.read_line(&mut line).expect("read") > 0 {
+        if line.trim() == "OBSERVED_REPO" {
+            break;
+        }
+        line.clear();
+    }
+    assert_eq!(
+        before_snap,
+        snapshot_tree(&db.directory.join("knowledge.git")),
+        "secondary observing newly created knowledge.git must perform zero Git writes"
+    );
+
+    // Release writer lock so secondary promotes.
+    drop(writer_mind);
+    drop(store);
+    drop(repos);
+    db.connection.close().await.expect("close writer db");
+    drop(authorities);
+
+    writeln!(stdin, "PROMOTE").expect("send PROMOTE");
+    stdin.flush().expect("flush");
+    drop(stdin);
+
+    let status = child.wait().expect("wait secondary");
+    assert!(status.success(), "secondary failed: {status}");
+}
+
+#[tokio::test]
+async fn partial_failure_promotion_retries_git_open() {
+    if std::env::var("MINDCORE_MP_PARTIAL_ROLE").ok().as_deref() == Some("writer") {
+        let root = PathBuf::from(std::env::var("MINDCORE_MP_ROOT").expect("root env"));
+        let auth = expect_ok(TenantAuthorities::open(root).await, "writer open");
+        let db = expect_ok(auth.for_tenant(TENANT).await, "writer tenant");
+        println!("WRITER_LOCKED");
+        let _ = std::io::stdout().flush();
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line).expect("read exit");
+        db.connection.close().await.expect("close writer db");
+        return;
+    }
+
+    let temp = TempDir::new().expect("tempdir");
+    let root = temp.path().join("root");
+    let exe = std::env::current_exe().expect("current_exe");
+    let mut writer = Command::new(exe)
+        .args([
+            "--exact",
+            "partial_failure_promotion_retries_git_open",
+            "--nocapture",
+        ])
+        .env("MINDCORE_MP_PARTIAL_ROLE", "writer")
+        .env("MINDCORE_MP_ROOT", &root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn writer");
+    let mut out = BufReader::new(writer.stdout.take().expect("stdout"));
+    let mut stdin = writer.stdin.take().expect("stdin");
+    let mut line = String::new();
+    while out.read_line(&mut line).expect("read") > 0 {
+        if line.trim() == "WRITER_LOCKED" {
+            break;
+        }
+        line.clear();
+    }
+
+    let auth = Arc::new(expect_ok(
+        TenantAuthorities::open_with_mode(root, OpenMode::Auto).await,
+        "secondary auto open",
+    ));
+    let db = expect_ok(auth.for_tenant(TENANT).await, "secondary tenant");
+    assert_eq!(db.access_mode(), AccessMode::ReadOnly);
+    let repos = Arc::new(TenantRepos::new(Arc::clone(&auth)));
+
+    // Release writer lock cleanly.
+    writeln!(stdin, "EXIT").expect("send EXIT");
+    stdin.flush().expect("flush");
+    drop(stdin);
+    assert!(writer.wait().expect("wait writer").success());
+
+    // Place a blocking regular file at knowledge.git so SQLite promotes while Git open fails.
+    let repo_path = db.directory.join("knowledge.git");
+    std::fs::write(&repo_path, b"blocker").expect("write blocker");
+
+    match repos.try_promote_writer(TENANT).await {
+        SpokeResult::Reject(_) => {}
+        SpokeResult::Ok(_) => panic!("promotion must fail when knowledge.git is blocked"),
+    }
+    assert_eq!(
+        db.access_mode(),
+        AccessMode::ReadWrite,
+        "SQLite promoted before Git open failed"
+    );
+
+    // Clear blocker and retry: must NOT short-circuit and must open writable Git store.
+    std::fs::remove_file(&repo_path).expect("remove blocker");
+    let mode = expect_ok(
+        repos.try_promote_writer(TENANT).await,
+        "retry promotion after clearing blocker",
+    );
+    assert_eq!(mode, AccessMode::ReadWrite);
+    assert!(
+        expect_ok(repos.for_tenant(TENANT).await, "writable store after retry")
+            .repository_path()
+            .exists(),
+        "writable Git repository is now initialized"
     );
 }
