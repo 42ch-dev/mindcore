@@ -451,13 +451,16 @@ async fn test_a_writer_and_multiple_readers_no_busy_and_readonly_refused() {
     );
 
     let (mut reader_ro, mut reader_ro_in, mut reader_ro_out) = spawn_child("reader", &db, "ro");
-    let (mut shared, mut shared_in, mut shared_out) = spawn_child("shared_sqlite", &db, "auto");
 
     read_signal(&mut reader_ro_out, "READER_CHECKED_1");
 
     let before_bytes = std::fs::read(&db).expect("read db bytes");
     let wal = db.with_file_name("store.sqlite3-wal");
     let before_wal = std::fs::read(&wal).unwrap_or_default();
+
+    // Spawn SharedSqlite only after reader_ro verifies the initial 10-row batch
+    // and the baseline db/wal snapshot is captured.
+    let (mut shared, mut shared_in, mut shared_out) = spawn_child("shared_sqlite", &db, "auto");
 
     // Trigger concurrent writes in Child A while ReadOnly polls and SharedSqlite writes 50 rows.
     send_cmd(&mut writer_in, "WRITE_2");
