@@ -1,7 +1,7 @@
 //! The external consumer journey over the public `mindcore-runtime` API only.
 //!
 //! This crate is deliberately outside the library: it links `mindcore-runtime` and the public
-//! result types, and nothing beneath them. No `mindcore-spoke`, no `mindcore-sqlite`, no raw SQL
+//! result types, and nothing beneath them. No `mindcore-sqlite`, no raw SQL
 //! and no provider credential — if this file needed one, the public surface would not be a
 //! public surface.
 //!

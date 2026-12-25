@@ -5,7 +5,7 @@
 use mindcore_base::boundary::CallerId;
 use mindcore_base::ids::{MindId, SpaceId};
 use mindcore_base::ir::MemoryRepository;
-use mindcore_spoke::{MemoryAdapter, MemoryStage};
+use mindcore_runtime::spoke::{MemoryAdapter, MemoryStage};
 use mindcore_sqlite::minds::CreateMind;
 use mindcore_sqlite::{ConnectionHandle, MindStore, SqliteMemoryRepository};
 use serde_json::{json, Value};

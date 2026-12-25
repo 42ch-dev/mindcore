@@ -20,11 +20,11 @@ use std::process::Command;
 
 use serde_json::{json, Value};
 
-/// Q04-AC1's three trees: the runtime, the spoke adapter, and this consumer's whole closure. The
-/// consumer's edges are `normal,dev` because every dependency it has is a dev-dependency.
-const DEFAULT_TREES: [(&str, &str); 3] = [
+/// Q04-AC1's trees: the runtime, which now holds the spoke adapter, and this consumer's whole
+/// closure. The consumer's edges are `normal,dev` because every dependency it has is a
+/// dev-dependency.
+const DEFAULT_TREES: [(&str, &str); 2] = [
     ("mindcore-runtime", "normal"),
-    ("mindcore-spoke", "normal"),
     ("mindcore-consumer-tests", "normal,dev"),
 ];
 
@@ -138,14 +138,7 @@ fn the_nshm_manifest_stays_persistence_only() {
         }
         let name = dependency["name"].as_str().unwrap_or_default();
         assert!(
-            ![
-                "mindcore-spi",
-                "mindcore-spoke",
-                "mindcore-sqlite",
-                "spoke-connect",
-                "libp2p"
-            ]
-            .contains(&name),
+            !["mindcore-spi", "mindcore-sqlite", "spoke-connect", "libp2p"].contains(&name),
             "mindcore-nshm depends directly on `{name}`"
         );
     }
@@ -259,9 +252,8 @@ fn the_serving_feature_carries_the_leg_it_dispatches() {
 }
 
 /// Additive features: a dependency's default features must never leave another crate's trait impl
-/// incomplete. `mindcore-spoke` without its own deliberation, against a `mindcore-spi` that has it
-/// on, is the resolution a host gets from `mindcore-runtime` with defaults off and `mindcore-spi`
-/// with defaults on.
+/// incomplete. `mindcore-runtime` without its own deliberation, against a `mindcore-spi` that has
+/// it on, is the resolution a host gets with the runtime's defaults off and `mindcore-spi`'s on.
 #[test]
 fn the_mixed_feature_graph_compiles() {
     let output = Command::new(cargo())
@@ -269,7 +261,7 @@ fn the_mixed_feature_graph_compiles() {
             "check",
             "--frozen",
             "-p",
-            "mindcore-spoke",
+            "mindcore-runtime",
             "--no-default-features",
             "--features",
             "mindcore-spi/deliberation",

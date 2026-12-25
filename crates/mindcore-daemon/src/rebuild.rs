@@ -9,7 +9,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use mindcore_spoke::entry::{rebuild, TenantRepos};
+use mindcore_runtime::spoke::entry::{rebuild, TenantRepos};
 use mindcore_sqlite::TenantAuthorities;
 use spoke_operations::SpokeResult;
 
@@ -25,7 +25,7 @@ pub struct Report {
     pub replayed: usize,
     /// The anchors the evidence pass could not classify — owner kind, identity, section and
     /// cited version — reported to the operator, never silently dropped (D25).
-    pub unclassifiable: Vec<mindcore_spoke::entry::evidence::Unclassifiable>,
+    pub unclassifiable: Vec<mindcore_runtime::spoke::entry::evidence::Unclassifiable>,
 }
 
 /// Rebuild `tenant` under the authority root `config_path` names, and answer what it did.

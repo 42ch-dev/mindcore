@@ -930,7 +930,7 @@ impl MindStore {
 /// carries no principal, so this adapter cannot tell whose grant an operation should be
 /// authorized on, and a host that installs it as a face answers every caller the route admits,
 /// whatever that caller may do. The caller-authorizing face is
-/// `MindKnowledgePort` (in `mindcore-spoke`), which wraps this adapter and reads the admission
+/// `MindKnowledgePort` (in `mindcore-runtime`), which wraps this adapter and reads the admission
 /// binding (`bound_caller`) back out of the scope; the runtime composes that wrapper.
 ///
 /// The same holds for the `HistoryPort` methods this type implements: replay and prune receive

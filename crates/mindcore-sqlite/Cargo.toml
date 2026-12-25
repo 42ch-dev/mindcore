@@ -61,8 +61,9 @@ mindcore-sqlite = { path = ".", features = ["test-gates"] }
 ed25519-dalek = "3"
 tempfile = "3.27.0"
 # settle-parity Task 1: the embed_parity harness drives `MemoryAdapter` +
-# `SqliteMemoryRepository` on a caller-held transaction. Test-only edge.
-mindcore-spoke = { path = "../mindcore-spoke" }
+# `SqliteMemoryRepository` on a caller-held transaction. Test-only edge; the
+# merged runtime supplies the adapter, and a dev-dependency cycle is legal.
+mindcore-runtime = { path = "../mindcore-runtime" }
 # I-000060: `spaces_list_query_count` sets `log_statements` (a `log::LevelFilter`)
 # and counts the driver's `sqlx::query` tracing events. Both crates are already in
 # the graph through sqlx.

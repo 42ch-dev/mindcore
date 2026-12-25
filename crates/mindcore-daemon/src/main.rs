@@ -12,7 +12,7 @@ use mindcore_daemon::config;
 use mindcore_daemon::lock::{self, StoreLock};
 use mindcore_daemon::serve;
 use mindcore_daemon::DaemonError;
-use mindcore_spoke::entry::evidence::Gap;
+use mindcore_runtime::spoke::entry::evidence::Gap;
 
 const USAGE: &str = "\
 usage: mindcore-daemon --config <path>
@@ -151,7 +151,7 @@ fn command(args: impl Iterator<Item = std::ffi::OsString>) -> Result<Option<Comm
 /// read-only (tenant-authority.md §5.1).
 fn export(args: &ExportArgs) -> Result<(), String> {
     let config = config::load(&args.config).map_err(|error| error.to_string())?;
-    mindcore_spoke::entry::export::export(
+    mindcore_runtime::spoke::entry::export::export(
         &config.store_path,
         &args.tenant,
         &args.collection,

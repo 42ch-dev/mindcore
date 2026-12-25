@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use mindcore_knowledge::store::GitDocumentStore;
+use mindcore_runtime::knowledge::store::GitDocumentStore;
 use mindcore_spi::knowledge::{Compiler, DocumentStore, MemoryReadBinding, ReadBinding};
 
 use super::{read, seed_versions, writable, write_refusal, LineCompiler};
