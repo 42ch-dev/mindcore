@@ -154,7 +154,7 @@ not dispatch it without the owner's authorization.
 ## Publish order
 
 ```
-mindcore-base → mindcore-spi → mindcore-sqlite → mindcore-runtime → mindcore-nshm
+mindcore-base → mindcore-spi → mindcore-sqlite → mindcore-runtime → { mindcore-nshm, mindcore-cli }
 ```
 
 crates.io resolves a dependency only after it is already published, and each public crate pins the
@@ -167,12 +167,15 @@ those edges — not a claim that every crate depends on every earlier one:
 - `mindcore-runtime` depends on `mindcore-base`, `mindcore-spi` and `mindcore-sqlite`; the
   knowledge, SPOKE, deliberation and serving layers ship as its additive Cargo features, so no
   separate crate is published for them.
-- `mindcore-nshm` is the fifth public crate and depends on `mindcore-base` and
-  `mindcore-runtime`; `PUBLISHABLE` in `tooling/semver/check.mjs` lists it last.
+- `mindcore-nshm` is the fifth public crate and depends on `mindcore-base` and `mindcore-runtime`;
+  its `verify-nshm`/`publish-nshm` pair waits on `publish-runtime`.
+- `mindcore-cli` is the sixth public crate (shipping the `mindcore` binary) and depends on
+  `mindcore-base` and `mindcore-runtime`; its `verify-cli`/`publish-cli` pair also waits on
+  `publish-runtime`, and `PUBLISHABLE` in `tooling/semver/check.mjs` lists it last.
 
-The workflow's `verify-*`/`publish-*` chain publishes in the chain order above, and stops on the
-first failure: a crate that cannot be published leaves the later crates unpublished rather than half
-released.
+`finalize` waits for both `publish-nshm` and `publish-cli`. The workflow's `verify-*`/`publish-*`
+chain stops on the first failure: a crate that cannot be published leaves the later crates
+unpublished rather than half released.
 
 Each pair is idempotent. `tooling/release/verify-crate.sh` runs `cargo publish --locked --dry-run`;
 `tooling/release/publish-crate.sh` reads the workspace version from `cargo metadata`, skips the
@@ -251,7 +254,10 @@ Every name is claimed before its first release, so no crate is published by hand
   is not part of this repository and is not repeated here. The two former sub-crates were removed
   from the workspace and are no longer published — their registry placeholders were cleaned up —
   and the layers they carried now ship as additive features of `mindcore-runtime`. `mindcore-nshm`
-  still awaits the Owner's claim.
+  and `mindcore-cli` (which ships the `mindcore` binary) still await the Owner's crates.io claim
+  and Trusted Publishing registration. The crate is named `mindcore-cli` rather than `mindcore`
+  because `mindcore` is already occupied on crates.io by an unrelated third-party package, while
+  `mindcore-cli` is available; its `[[bin]]` target keeps the `mindcore` binary name.
 
 Which versions the registry holds is read on crates.io and in the repository's
 [releases](https://github.com/42ch-dev/mindcore/releases) and

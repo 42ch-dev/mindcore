@@ -41,9 +41,9 @@ the scoped store, and `cognition_read` and `deliberate` reach the current judgme
 workflows behind it. The record model is in [docs/concepts.md](docs/concepts.md), and the guided
 calls are in [docs/quickstart.md](docs/quickstart.md).
 
-## Three ways to reach one
+## Four ways to reach one
 
-All three reach one kernel, so one authorization rule holds for each: live admission of the
+All four reach one kernel, so one authorization rule holds for each: live admission of the
 (principal, Mind) pair before any target is read. The cross-process contract is SPOKE Connect, and
 an HTTP API is not one of the forms.
 
@@ -52,6 +52,7 @@ an HTTP API is not one of the forms.
 | In-process Rust | a Rust host that links the library into its own process | `mindcore-runtime`: `minds::{create, list, get}` and the `Mind` handle | public crate; no supported registry release yet — built in this repository ([`Cargo.toml`](Cargo.toml), [`Cargo.lock`](Cargo.lock)) |
 | SPOKE peer | any SPOKE Connect peer | `mindcore-daemon` serves one over a Unix socket; a host that assembles `MindcoreServe` itself serves peers without it | built in this repository, `publish = false` |
 | In-process TSX | a Native Shell or TypeScript host whose engine links the nshm — the only in-process TypeScript-host form | `crates/mindcore-nshm`, the single typed `"mindcore"` module (`MindcoreClient`, `MindHandle`, `MindcoreRefusal`) | public crate ([SemVer policy](docs/semver.md)); typed lifecycle (create, list, get, open, and a cell principal's `openMindAs`), typed reads (single and paged Knowledge, cognition, Memory recall and records, and the context pack), keyed writes that answer one receipt with provenance and structured refusals, plus `deliberate` behind the opt-in `deliberation` feature |
+| CLI / stdio MCP | coding agents, shells, and MCP clients on macOS, Linux, or Windows | `crates/mindcore-cli` (the `mindcore` binary): zero daemon, zero Unix socket, zero TCP port, zero Node runtime | public crate ([SemVer policy](docs/semver.md)); CLI subcommands, `mindcore mcp` stdio JSON-RPC 2.0 server, and embedded `mindcore --skill` ([docs/cli-mcp.md](docs/cli-mcp.md)) |
 
 The Native Shell nshm calls the facade in-process rather than dialling another process: TSX imports
 only `"mindcore"`. A TypeScript host that connects to a daemon is using the SPOKE-peer form, not the
@@ -80,6 +81,7 @@ crate, or a host can hold two copies of the same types.
 | `mindcore-sqlite` | public | [SemVer policy](docs/semver.md); the shipped migration set is immutable | declared in [`Cargo.toml`](Cargo.toml), resolved in [`Cargo.lock`](Cargo.lock) |
 | `mindcore-runtime` | public | [SemVer policy](docs/semver.md) | declared in [`Cargo.toml`](Cargo.toml), resolved in [`Cargo.lock`](Cargo.lock) |
 | `mindcore-nshm` | public | [SemVer policy](docs/semver.md) | declared in [`Cargo.toml`](Cargo.toml), resolved in [`Cargo.lock`](Cargo.lock) |
+| `mindcore-cli` | public | [SemVer policy](docs/semver.md) | declared in [`Cargo.toml`](Cargo.toml), resolved in [`Cargo.lock`](Cargo.lock); the `mindcore` binary |
 | `mindcore-daemon` | private | none outside this workspace | git, `publish = false`; the `mindcore-daemon` binary |
 | `mindcore-reference` | private | none outside this workspace | git, `publish = false`; optional host-side rendering and probe |
 | `mindcore-consumer-tests` | private | none outside this workspace | git, `publish = false`; the external consumer journeys over `mindcore-runtime` |
@@ -201,6 +203,26 @@ and needs no daemon.
 
 The host's obligations, the `ServeFaces` fields and the served-operation list are in
 [docs/serving.md](docs/serving.md).
+
+## CLI, stdio MCP, and agent skill
+
+`mindcore-cli` builds the standalone `mindcore` binary for macOS, Linux, and Windows — no sidecar
+daemon, no Unix socket, no TCP port, and no Node runtime. Connection settings come from flags or
+`MINDCORE_*` environment variables with zero credentials; `mindcore mcp` serves least-privilege
+tools plus provenance-backed `mind_capture` by default (with admin writes gated behind
+`--allow-admin-writes` and live SQLite grants), and `mindcore --skill` prints the embedded
+specification verbatim.
+
+```sh
+cargo build --locked --release -p mindcore-cli
+mindcore --skill
+mindcore status --json
+mindcore mcp
+```
+
+Full flags, exit codes, subcommands, and MCP configuration are in [docs/cli-mcp.md](docs/cli-mcp.md),
+the embedded source is [`crates/mindcore-cli/SKILL.md`](crates/mindcore-cli/SKILL.md), and the thin
+repository skill entry point is [`.agents/skills/mindcore/SKILL.md`](.agents/skills/mindcore/SKILL.md).
 
 ## Storage and guarantees
 
