@@ -33,6 +33,7 @@ import {
   type ConsentOffer,
 } from "./consent";
 import type { PreferenceStore } from "./harness";
+import { isReadOnlySecondary, READ_ONLY_WRITE_REFUSED } from "./minds";
 import type { MindEntry, UseClient } from "./minds";
 import { alreadyAnalyzedBar, readRun, runBarOf, unreadableBar } from "./run";
 import type { RunBarInput, RunBarModel } from "./run";
@@ -687,6 +688,7 @@ export function windowFlow(
     page.update((current) => current && { ...current, bar: null, trusted: false });
     let outcome: RunOutcome | undefined;
     let startFailed = false;
+    let readOnlyRefusal = false;
     try {
       outcome = await withMind(mind.id, (handle) => drive(approved, handle));
     } catch (error) {
@@ -699,6 +701,8 @@ export function windowFlow(
           code,
           status: null,
         };
+      } else if (isReadOnlySecondary(error)) {
+        readOnlyRefusal = true;
       } else if (approved.plan.kind === "resume") {
         startFailed = true;
       }
@@ -746,7 +750,8 @@ export function windowFlow(
       }
     } else if (outcome?.kind === "declined") present({ sentence: CHANGED });
     else if (!outcome || outcome.kind === "no_profile") {
-      if (!blocked() && !admitted) present({ sentence: FAILED });
+      if (readOnlyRefusal) present({ sentence: READ_ONLY_WRITE_REFUSED });
+      else if (!blocked() && !admitted) present({ sentence: FAILED });
       else if (startFailed && page()?.bar?.kind === "interrupted") present({ sentence: RESUME_FAILED });
     } else if (outcome.kind === "already_analyzed") {
       page.update((value) => value && { ...value, bar: alreadyAnalyzedBar() });
