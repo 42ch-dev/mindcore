@@ -48,10 +48,9 @@ pub fn run() -> i32 {
 
     if cli.skill {
         let mut out = io::stdout().lock();
-        if out.write_all(SKILL_MD.as_bytes()).is_err() {
-            return 1;
+        if out.write_all(SKILL_MD.as_bytes()).is_err() || out.flush().is_err() {
+            return error::EXIT_INTERNAL;
         }
-        let _ = out.flush();
         return 0;
     }
 
@@ -78,7 +77,11 @@ pub fn run() -> i32 {
 
     match execute_command(&cli.conn, command) {
         Ok(value) => {
-            emit_success(&value, cli.conn.json);
+            if let Err(io_err) = emit_success(&value, cli.conn.json) {
+                let err = CliError::internal(format!("failed to write output to stdout: {io_err}"));
+                emit_error(&err, cli.conn.json);
+                return err.exit_code;
+            }
             0
         }
         Err(err) => {
@@ -333,15 +336,15 @@ fn read_json_input(
     }
 }
 
-fn emit_success(value: &Value, as_json: bool) {
+fn emit_success(value: &Value, as_json: bool) -> io::Result<()> {
     let mut out = io::stdout().lock();
     let rendered = if as_json {
         serde_json::to_string(value).unwrap_or_else(|_| "{}".to_owned())
     } else {
         serde_json::to_string_pretty(value).unwrap_or_else(|_| "{}".to_owned())
     };
-    let _ = writeln!(out, "{rendered}");
-    let _ = out.flush();
+    writeln!(out, "{rendered}")?;
+    out.flush()
 }
 
 fn emit_error(error: &CliError, as_json: bool) {

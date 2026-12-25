@@ -219,9 +219,24 @@ fn skill_flag_and_drift_guard() {
     collect_subcommands(&cmd, "", &mut subcommands);
     assert!(!subcommands.is_empty());
     for sub in &subcommands {
+        // Parent group names (e.g. `knowledge`, `source`) are covered by their leaf bullets
+        // (`- `knowledge list``, `- `source read``); every leaf must have its own exact bullet.
+        let is_group = subcommands.iter().any(|other| {
+            other.len() > sub.len() && other.starts_with(sub) && other.as_bytes()[sub.len()] == b' '
+        });
+        if is_group {
+            continue;
+        }
+        let bullet = format!("- `{sub}`");
         assert!(
-            skill.contains(sub),
-            "SKILL.md is missing CLI subcommand '{sub}'"
+            skill
+                .lines()
+                .any(|line| line.trim_start().starts_with(&bullet)
+                    && matches!(
+                        line.trim_start().as_bytes().get(bullet.len()),
+                        None | Some(b' ') | Some(b'\t')
+                    )),
+            "SKILL.md is missing bullet documentation entry '{bullet}' for CLI subcommand '{sub}'"
         );
     }
 

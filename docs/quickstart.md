@@ -3,11 +3,12 @@
 This tutorial takes you from an empty directory to a Mind that has heard something, settled it
 into a record, recalled it, written one judgment and read the `MindState` derived from it. You
 operate the Mind through `mindcore_runtime::Mind`, the facade in `mindcore-runtime` — one of the
-three ways to reach a Mind: the In-process Rust form, the one a Rust host links into its own
-process. The [README](../README.md#three-ways-to-reach-one) names the other two — the SPOKE peer
-and the In-process TSX via `mindcore-nshm`; [Serving a peer](serving.md) covers the SPOKE-peer
-form and its [Native Shell form](serving.md#the-native-shell-form) section covers the in-process
-TypeScript-host form.
+four ways to reach a Mind: the In-process Rust form, the one a Rust host links into its own
+process. The [README](../README.md#four-ways-to-reach-one) names the other three — the SPOKE peer,
+the In-process TSX via `mindcore-nshm`, and the single-binary CLI / stdio MCP server via
+`mindcore-cli`; [Serving a peer](serving.md) covers the SPOKE-peer form and its
+[Native Shell form](serving.md#the-native-shell-form) section covers the in-process TypeScript-host
+form, while [CLI and stdio MCP](cli-mcp.md) covers `mindcore`.
 
 It is a guided path, not a complete API reference. The record model is in
 [Concepts](concepts.md), and the facade's full contract is

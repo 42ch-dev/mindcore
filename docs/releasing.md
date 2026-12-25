@@ -173,9 +173,11 @@ those edges — not a claim that every crate depends on every earlier one:
   `mindcore-base` and `mindcore-runtime`; its `verify-cli`/`publish-cli` pair also waits on
   `publish-runtime`, and `PUBLISHABLE` in `tooling/semver/check.mjs` lists it last.
 
-`finalize` waits for both `publish-nshm` and `publish-cli`. The workflow's `verify-*`/`publish-*`
-chain stops on the first failure: a crate that cannot be published leaves the later crates
-unpublished rather than half released.
+`finalize` waits for both `publish-nshm` and `publish-cli`. Up through `publish-runtime`, the
+`verify-*`/`publish-*` chain stops on the first failure so no later crate uploads. The two leaf
+pairs (`verify-nshm`/`publish-nshm` and `verify-cli`/`publish-cli`) both depend on
+`publish-runtime` and publish independently in parallel, so a failure in one leaf withholds
+`finalize` without stopping the other leaf from uploading.
 
 Each pair is idempotent. `tooling/release/verify-crate.sh` runs `cargo publish --locked --dry-run`;
 `tooling/release/publish-crate.sh` reads the workspace version from `cargo metadata`, skips the
