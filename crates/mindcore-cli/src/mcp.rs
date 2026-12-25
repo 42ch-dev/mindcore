@@ -1,4 +1,4 @@
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Write};
 use std::num::NonZeroUsize;
 
 use mindcore_runtime::{KnowledgeAdoptRequest, KnowledgeEntry, MemoryCandidatesReviewDecision};
@@ -16,6 +16,7 @@ use crate::ops::{self, CaptureParams, RecallContextParams, RecallParams, WriteRe
 
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
+const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct ToolSpec {
@@ -249,26 +250,79 @@ pub fn serve_stdio<R: BufRead, W: Write>(
     writer: &mut W,
     conn: &ConnectionArgs,
 ) -> std::io::Result<()> {
-    let mut line = String::new();
+    serve_stdio_with_limit(reader, writer, conn, MAX_LINE_BYTES)
+}
+
+/// Run the stdio JSON-RPC 2.0 MCP server with an explicit maximum byte length per line.
+pub fn serve_stdio_with_limit<R: BufRead, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    conn: &ConnectionArgs,
+    max_line_bytes: usize,
+) -> std::io::Result<()> {
+    let mut buf = Vec::new();
+    let mut drain = Vec::new();
+    let limit = max_line_bytes.saturating_add(1) as u64;
+    let drain_chunk = max_line_bytes.max(1) as u64;
     loop {
-        line.clear();
-        let read = reader.read_line(&mut line)?;
+        buf.clear();
+        let read = reader.by_ref().take(limit).read_until(b'\n', &mut buf)?;
         if read == 0 {
             break;
         }
+        if buf.len() > max_line_bytes {
+            // Drain the remainder of the oversized line in bounded chunks before continuing.
+            let mut saw_newline = buf.last() == Some(&b'\n');
+            while !saw_newline {
+                drain.clear();
+                let drained = reader
+                    .by_ref()
+                    .take(drain_chunk)
+                    .read_until(b'\n', &mut drain)?;
+                if drained == 0 {
+                    break;
+                }
+                saw_newline = drain.last() == Some(&b'\n');
+            }
+            let response = json_rpc_error(
+                Value::Null,
+                -32600,
+                "Invalid Request: frame exceeds maximum line size",
+            );
+            write_response(writer, &response)?;
+            continue;
+        }
+        let line = match std::str::from_utf8(&buf) {
+            Ok(s) => s,
+            Err(err) => {
+                let response = json_rpc_error(
+                    Value::Null,
+                    -32700,
+                    format!("Parse error: invalid UTF-8: {err}"),
+                );
+                write_response(writer, &response)?;
+                continue;
+            }
+        };
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.trim().is_empty() {
             continue;
         }
         if let Some(response) = handle_line(trimmed, conn) {
-            let encoded = serde_json::to_string(&response)
-                .unwrap_or_else(|_| r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32603,"message":"Internal serialization error"}}"#.to_owned());
-            writer.write_all(encoded.as_bytes())?;
-            writer.write_all(b"\n")?;
-            writer.flush()?;
+            write_response(writer, &response)?;
         }
     }
     Ok(())
+}
+
+fn write_response<W: Write>(writer: &mut W, response: &Value) -> std::io::Result<()> {
+    let encoded = serde_json::to_string(response).unwrap_or_else(|_| {
+        r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32603,"message":"Internal serialization error"}}"#
+            .to_owned()
+    });
+    writer.write_all(encoded.as_bytes())?;
+    writer.write_all(b"\n")?;
+    writer.flush()
 }
 
 fn handle_line(raw: &str, conn: &ConnectionArgs) -> Option<Value> {

@@ -13,7 +13,7 @@ do not classify a change for you.
 
 ## Publish scope
 
-Five crates are public and published to crates.io in dependency order; three
+Six crates are public and published to crates.io in dependency order; three
 stay private and `cargo publish` refuses them.
 
 | Crate                | Published to crates.io |
@@ -23,6 +23,7 @@ stay private and `cargo publish` refuses them.
 | `mindcore-sqlite`    | yes — public API       |
 | `mindcore-runtime`   | yes — public API       |
 | `mindcore-nshm`      | yes — public API       |
+| `mindcore-cli`       | yes — public API       |
 | `mindcore-daemon`    | no — `publish = false` |
 | `mindcore-reference` | no — `publish = false` |
 | `mindcore-consumer-tests` | no — `publish = false` |
@@ -98,7 +99,7 @@ policy; a storage-format change still follows the pre-stable breaking-release ru
   must never ship;
 - `[workspace.package] version` is not valid SemVer.
 
-Every static rule above applies to the five public crates. A private crate
+Every static rule above applies to the six public crates. A private crate
 (`mindcore-daemon`, `mindcore-reference`, `mindcore-consumer-tests`) is never packaged,
 so its `publish = false` and a versionless internal `path` dependency are both
 legal there.

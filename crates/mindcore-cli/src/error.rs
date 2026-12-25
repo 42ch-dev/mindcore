@@ -77,32 +77,9 @@ impl CliError {
             Some("SPACE_FROZEN") => ("SPACE_FROZEN", EXIT_CONFLICT),
             Some("HARD_LINK_REFUSED") => ("HARD_LINK_REFUSED", EXIT_NOT_AUTHORIZED),
             Some("MIGRATION_REQUIRED") => ("MIGRATION_REQUIRED", EXIT_CONFLICT),
-            _ => match reject.code {
-                SpokeRejectCode::InvalidInput
-                | SpokeRejectCode::InvalidStatus
-                | SpokeRejectCode::CursorInvalid => {
-                    (reject_code_str(reject.code), EXIT_INVALID_INPUT)
-                }
-                SpokeRejectCode::NotAuthorized => {
-                    (reject_code_str(reject.code), EXIT_NOT_AUTHORIZED)
-                }
-                SpokeRejectCode::NotFound | SpokeRejectCode::KnowledgeEntryNotFound => {
-                    (reject_code_str(reject.code), EXIT_NOT_FOUND)
-                }
-                SpokeRejectCode::IdempotencyConflict
-                | SpokeRejectCode::RevisionConflict
-                | SpokeRejectCode::StoredRevisionStale
-                | SpokeRejectCode::KnowledgeEntryAlreadyExists
-                | SpokeRejectCode::SpaceFrozen
-                | SpokeRejectCode::CandidateConsumed
-                | SpokeRejectCode::ImportConflict
-                | SpokeRejectCode::SourceRetired => (reject_code_str(reject.code), EXIT_CONFLICT),
-                SpokeRejectCode::SubjectFenced => {
-                    (reject_code_str(reject.code), EXIT_NOT_AUTHORIZED)
-                }
-                SpokeRejectCode::OutcomeUncertain => ("OUTCOME_UNCERTAIN", EXIT_INTERNAL),
-                _ => (reject_code_str(reject.code), EXIT_INTERNAL),
-            },
+            Some("STORE_TIMEOUT") => ("STORE_TIMEOUT", EXIT_CONFLICT),
+            Some("STORE_ALREADY_OPEN") => ("STORE_ALREADY_OPEN", EXIT_CONFLICT),
+            _ => reject_mapping(reject.code),
         };
 
         Self::new(
@@ -129,31 +106,64 @@ impl CliError {
     }
 }
 
-fn reject_code_str(code: SpokeRejectCode) -> &'static str {
+/// Exhaustive wire-name and exit-code mapping for every `SpokeRejectCode` variant.
+fn reject_mapping(code: SpokeRejectCode) -> (&'static str, i32) {
     match code {
-        SpokeRejectCode::InvalidInput => "INVALID_INPUT",
-        SpokeRejectCode::InvalidStatus => "INVALID_STATUS",
-        SpokeRejectCode::CursorInvalid => "CURSOR_INVALID",
-        SpokeRejectCode::NotAuthorized => "NOT_AUTHORIZED",
-        SpokeRejectCode::NotFound => "NOT_FOUND",
-        SpokeRejectCode::KnowledgeEntryNotFound => "KNOWLEDGE_ENTRY_NOT_FOUND",
-        SpokeRejectCode::KnowledgeEntryAlreadyExists => "KNOWLEDGE_ENTRY_ALREADY_EXISTS",
-        SpokeRejectCode::IdempotencyConflict => "IDEMPOTENCY_CONFLICT",
-        SpokeRejectCode::RevisionConflict => "VERSION_CONFLICT",
-        SpokeRejectCode::StoredRevisionStale => "STORED_REVISION_STALE",
-        SpokeRejectCode::SpaceFrozen => "SPACE_FROZEN",
-        SpokeRejectCode::SubjectFenced => "SUBJECT_FENCED",
-        SpokeRejectCode::CandidateConsumed => "CANDIDATE_CONSUMED",
-        SpokeRejectCode::ImportConflict => "IMPORT_CONFLICT",
-        SpokeRejectCode::SourceRetired => "SOURCE_RETIRED",
-        SpokeRejectCode::OutcomeUncertain => "OUTCOME_UNCERTAIN",
-        SpokeRejectCode::InternalError => "INTERNAL_ERROR",
-        other => {
-            // Leak-free fallback via static formatting isn't needed for unknown future variants;
-            // callers receive the Debug/Display name from to_string() in CliError::from_reject_string.
-            let _ = other;
-            "INTERNAL_ERROR"
+        SpokeRejectCode::InvalidInput => ("INVALID_INPUT", EXIT_INVALID_INPUT),
+        SpokeRejectCode::InvalidStatus => ("INVALID_STATUS", EXIT_INVALID_INPUT),
+        SpokeRejectCode::InvalidStatusTransition => ("INVALID_STATUS_TRANSITION", EXIT_CONFLICT),
+        SpokeRejectCode::CandidateNotProvisional => ("CANDIDATE_NOT_PROVISIONAL", EXIT_CONFLICT),
+        SpokeRejectCode::CandidateTerminalStatus => ("CANDIDATE_TERMINAL_STATUS", EXIT_CONFLICT),
+        SpokeRejectCode::EmptyCanonicalName => ("EMPTY_CANONICAL_NAME", EXIT_INVALID_INPUT),
+        SpokeRejectCode::MergeTargetSelf => ("MERGE_TARGET_SELF", EXIT_INVALID_INPUT),
+        SpokeRejectCode::MissingRequiredField => ("MISSING_REQUIRED_FIELD", EXIT_INVALID_INPUT),
+        SpokeRejectCode::InvalidPacketInput => ("INVALID_PACKET_INPUT", EXIT_INVALID_INPUT),
+        SpokeRejectCode::RevisionConflict => ("REVISION_CONFLICT", EXIT_CONFLICT),
+        SpokeRejectCode::StoredRevisionStale => ("STORED_REVISION_STALE", EXIT_CONFLICT),
+        SpokeRejectCode::InvalidKnowledgeEntryStatus => {
+            ("INVALID_KNOWLEDGE_ENTRY_STATUS", EXIT_INVALID_INPUT)
         }
+        SpokeRejectCode::InvalidKnowledgeEntryStatusTransition => {
+            ("INVALID_KNOWLEDGE_ENTRY_STATUS_TRANSITION", EXIT_CONFLICT)
+        }
+        SpokeRejectCode::DuplicateActiveKnowledgeEntry => {
+            ("DUPLICATE_ACTIVE_KNOWLEDGE_ENTRY", EXIT_CONFLICT)
+        }
+        SpokeRejectCode::KnowledgeEntryNotFound => ("KNOWLEDGE_ENTRY_NOT_FOUND", EXIT_NOT_FOUND),
+        SpokeRejectCode::KnowledgeEntryAlreadyExists => {
+            ("KNOWLEDGE_ENTRY_ALREADY_EXISTS", EXIT_CONFLICT)
+        }
+        SpokeRejectCode::KnowledgeEntryTerminalStatus => {
+            ("KNOWLEDGE_ENTRY_TERMINAL_STATUS", EXIT_CONFLICT)
+        }
+        SpokeRejectCode::RelationSelfEdge => ("RELATION_SELF_EDGE", EXIT_INVALID_INPUT),
+        SpokeRejectCode::RelationMissingEndpoint => ("RELATION_MISSING_ENDPOINT", EXIT_NOT_FOUND),
+        SpokeRejectCode::RelationNotFound => ("RELATION_NOT_FOUND", EXIT_NOT_FOUND),
+        SpokeRejectCode::RelationAlreadyExists => ("RELATION_ALREADY_EXISTS", EXIT_CONFLICT),
+        SpokeRejectCode::CapabilityPortMissing => ("CAPABILITY_PORT_MISSING", EXIT_INTERNAL),
+        SpokeRejectCode::CapabilityMissing => ("CAPABILITY_MISSING", EXIT_NOT_AUTHORIZED),
+        SpokeRejectCode::InternalError => ("INTERNAL_ERROR", EXIT_INTERNAL),
+        SpokeRejectCode::NotFound => ("NOT_FOUND", EXIT_NOT_FOUND),
+        SpokeRejectCode::NotAuthorized => ("NOT_AUTHORIZED", EXIT_NOT_AUTHORIZED),
+        SpokeRejectCode::GrantRevoked => ("GRANT_REVOKED", EXIT_NOT_AUTHORIZED),
+        SpokeRejectCode::SpaceFrozen => ("SPACE_FROZEN", EXIT_CONFLICT),
+        SpokeRejectCode::SubjectFenced => ("SUBJECT_FENCED", EXIT_NOT_AUTHORIZED),
+        SpokeRejectCode::CandidateConsumed => ("CANDIDATE_CONSUMED", EXIT_CONFLICT),
+        SpokeRejectCode::ProfileIncomplete => ("PROFILE_INCOMPLETE", EXIT_CONFLICT),
+        SpokeRejectCode::InsufficientData => ("INSUFFICIENT_DATA", EXIT_CONFLICT),
+        SpokeRejectCode::IdempotencyConflict => ("IDEMPOTENCY_CONFLICT", EXIT_CONFLICT),
+        SpokeRejectCode::OutcomeUncertain => ("OUTCOME_UNCERTAIN", EXIT_INTERNAL),
+        SpokeRejectCode::ExportExpired => ("EXPORT_EXPIRED", EXIT_NOT_FOUND),
+        SpokeRejectCode::ImportConflict => ("IMPORT_CONFLICT", EXIT_CONFLICT),
+        SpokeRejectCode::ReceiptExpired => ("RECEIPT_EXPIRED", EXIT_NOT_FOUND),
+        SpokeRejectCode::CursorInvalid => ("CURSOR_INVALID", EXIT_INVALID_INPUT),
+        SpokeRejectCode::HistoryTruncated => ("HISTORY_TRUNCATED", EXIT_NOT_FOUND),
+        SpokeRejectCode::HistoryEntityUnsupported => {
+            ("HISTORY_ENTITY_UNSUPPORTED", EXIT_INVALID_INPUT)
+        }
+        SpokeRejectCode::HistoryNotRetained => ("HISTORY_NOT_RETAINED", EXIT_NOT_FOUND),
+        SpokeRejectCode::AdoptionAnchorImmutable => ("ADOPTION_ANCHOR_IMMUTABLE", EXIT_CONFLICT),
+        SpokeRejectCode::SourceRetired => ("SOURCE_RETIRED", EXIT_CONFLICT),
     }
 }
 
@@ -164,3 +174,54 @@ impl std::fmt::Display for CliError {
 }
 
 impl std::error::Error for CliError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reject(code: SpokeRejectCode, reason: Option<&str>) -> SpokeReject {
+        let details = reason.map(|r| {
+            let mut m = Map::new();
+            m.insert("reason".to_owned(), Value::String(r.to_owned()));
+            m
+        });
+        SpokeReject {
+            code,
+            message: "msg".to_owned(),
+            details,
+        }
+    }
+
+    #[test]
+    fn maps_revision_conflict_and_auth_and_store_reasons() {
+        let rev = CliError::from_reject(reject(SpokeRejectCode::RevisionConflict, None));
+        assert_eq!(rev.code, "REVISION_CONFLICT");
+        assert_eq!(rev.exit_code, EXIT_CONFLICT);
+
+        let revoked = CliError::from_reject(reject(SpokeRejectCode::GrantRevoked, None));
+        assert_eq!(revoked.code, "GRANT_REVOKED");
+        assert_eq!(revoked.exit_code, EXIT_NOT_AUTHORIZED);
+
+        let expired = CliError::from_reject(reject(SpokeRejectCode::ReceiptExpired, None));
+        assert_eq!(expired.code, "RECEIPT_EXPIRED");
+        assert_eq!(expired.exit_code, EXIT_NOT_FOUND);
+
+        let port = CliError::from_reject(reject(SpokeRejectCode::CapabilityPortMissing, None));
+        assert_eq!(port.code, "CAPABILITY_PORT_MISSING");
+        assert_eq!(port.exit_code, EXIT_INTERNAL);
+
+        let timeout = CliError::from_reject(reject(
+            SpokeRejectCode::InternalError,
+            Some("STORE_TIMEOUT"),
+        ));
+        assert_eq!(timeout.code, "STORE_TIMEOUT");
+        assert_eq!(timeout.exit_code, EXIT_CONFLICT);
+
+        let open = CliError::from_reject(reject(
+            SpokeRejectCode::InternalError,
+            Some("STORE_ALREADY_OPEN"),
+        ));
+        assert_eq!(open.code, "STORE_ALREADY_OPEN");
+        assert_eq!(open.exit_code, EXIT_CONFLICT);
+    }
+}

@@ -473,6 +473,7 @@ pub async fn write_receipt(
                     SpokeResult::Reject(reject) => Err(CliError::from_reject(reject)),
                 }
             } else if let Some(request_id) = params.request_id {
+                // Uses document_write_receipt because knowledge_write_receipt requires scoped_scope().
                 match mind.document_write_receipt(request_id, params.digest).await {
                     SpokeResult::Ok(receipt) => {
                         Ok(write_receipt_value(receipt, request_id, params.digest))

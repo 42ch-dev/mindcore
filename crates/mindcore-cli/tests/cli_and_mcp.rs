@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 
-use clap::CommandFactory;
+use clap::{CommandFactory, Parser};
 use mindcore_base::boundary::CallerId;
 use mindcore_cli::cli::Cli;
 use mindcore_cli::mcp;
@@ -449,7 +449,7 @@ fn cli_end_to_end_roundtrip() {
         "--source-id",
         DOC_ID,
         "--quote-span",
-        r#"{"byte_start":10,"byte_end":48}"#,
+        r#"{"byte_start":10,"byte_end":47}"#,
         "--json",
     ];
     let first = parse_json_stdout(
@@ -490,7 +490,7 @@ fn cli_end_to_end_roundtrip() {
             "--source-id",
             DOC_ID,
             "--quote-span",
-            r#"{"byte_start":10,"byte_end":48}"#,
+            r#"{"byte_start":10,"byte_end":47}"#,
             "--json",
         ])
         .output()
@@ -1320,7 +1320,17 @@ fn recall_context_8192_mixed_and_knowledge_reserve() {
             .expect("recall-context reserve clamped"),
         "recall-context reserve clamped",
     );
+    let k_clamped = reserve_clamped["knowledge"].as_array().unwrap().len();
+    let r_clamped = reserve_clamped["records"].as_array().unwrap().len();
     let t_clamped = reserve_clamped["tokens_used"].as_u64().unwrap();
+    assert_eq!(
+        r_clamped, 0,
+        "clamped reserve should leave no budget for memory records: {reserve_clamped}"
+    );
+    assert!(
+        k_clamped > 0,
+        "expected knowledge entries with clamped reserve: {reserve_clamped}"
+    );
     assert!(
         t_clamped <= 8192,
         "clamped reserve exceeded 8192B: {t_clamped}"
@@ -1450,4 +1460,90 @@ fn capture_extensions_round_trip() {
         found["extensions"], expected_extensions,
         "recall extensions mismatch: {found}"
     );
+}
+
+#[test]
+fn mcp_stdio_invalid_utf8_and_oversized_line_recover() {
+    let conn = Cli::try_parse_from(["mindcore", "mcp"]).unwrap().conn;
+    let mut input = Vec::new();
+    // 0: oversized valid JSON line (> 128 bytes) -> -32600, id null, drained cleanly.
+    input.extend_from_slice(
+        format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"ping","pad":"{}"}}"#,
+            "x".repeat(160)
+        )
+        .as_bytes(),
+    );
+    input.extend_from_slice(b"\r\n");
+    // 1: invalid UTF-8 line -> -32700, id null.
+    input.extend_from_slice(b"\xff\xfe\r\n");
+    // 2: valid ping -> ok, server stayed alive.
+    input.extend_from_slice(br#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#);
+    input.extend_from_slice(b"\r\n");
+
+    let mut reader = BufReader::new(input.as_slice());
+    let mut output = Vec::new();
+    mcp::serve_stdio_with_limit(&mut reader, &mut output, &conn, 128)
+        .expect("serve_stdio_with_limit");
+
+    let lines: Vec<Value> = String::from_utf8(output)
+        .expect("utf8 output")
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("valid json-rpc response"))
+        .collect();
+    assert_eq!(lines.len(), 3, "lines: {lines:#?}");
+    assert_eq!(lines[0]["id"], Value::Null);
+    assert_eq!(lines[0]["error"]["code"], -32600);
+    assert!(
+        lines[0]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("maximum line size"),
+        "unexpected oversized message: {}",
+        lines[0]
+    );
+    assert_eq!(lines[1]["id"], Value::Null);
+    assert_eq!(lines[1]["error"]["code"], -32700);
+    assert!(
+        lines[1]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("invalid UTF-8"),
+        "unexpected utf8 message: {}",
+        lines[1]
+    );
+    assert_eq!(lines[2]["id"], 2);
+    assert_eq!(lines[2]["result"], json!({}));
+
+    // Also verify invalid UTF-8 over the actual `mindcore mcp` child process stays alive for ping.
+    let mut child = bin()
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn mcp");
+    {
+        let mut stdin = child.stdin.take().expect("stdin");
+        stdin
+            .write_all(b"\xff\xfe\r\n")
+            .expect("write invalid utf8");
+        stdin
+            .write_all(br#"{"jsonrpc":"2.0","id":7,"method":"ping"}"#)
+            .expect("write ping");
+        stdin.write_all(b"\r\n").expect("write crlf");
+        stdin.flush().expect("flush");
+    }
+    let stdout = child.stdout.take().expect("stdout");
+    let responses: Vec<Value> = BufReader::new(stdout)
+        .lines()
+        .map(|l| serde_json::from_str(&l.expect("line")).expect("json"))
+        .collect();
+    let status = child.wait().expect("wait");
+    assert!(status.success(), "mcp exited non-zero: {status:?}");
+    assert_eq!(responses.len(), 2, "responses: {responses:#?}");
+    assert_eq!(responses[0]["id"], Value::Null);
+    assert_eq!(responses[0]["error"]["code"], -32700);
+    assert_eq!(responses[1]["id"], 7);
+    assert_eq!(responses[1]["result"], json!({}));
 }

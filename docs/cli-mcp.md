@@ -48,7 +48,7 @@ The `--mode` / `MINDCORE_MODE` flag maps directly onto `mindcore_runtime::OpenMo
 
 - `auto` (default): opens `read_write` when uncontended; when another process holds the companion writer lock, serves `shared_sqlite` (`AccessMode::SharedSqlite`).
   - **Allowed concurrently** under `shared_sqlite` (single-tx SQLite atomic writes): `capture` / `capture_with_receipt`, `ensure_subject`, `fence_subject`, `issue_grant`, `revoke_grant`.
-  - **Still `read_write`-only -> `READ_ONLY_SECONDARY` (exit `3`)**: `review` family (2-phase journal projection), unsettled `write_receipt`, `knowledge put`, `adopt`, and all bare-Git/`ingest` operations.
+  - **Still `read_write`-only -> `READ_ONLY_SECONDARY` (exit `3`)**: `review` family (2-phase journal projection), 2-phase settlement of unsettled write receipts (read-only lookups via `write-receipt` / `mind_write_receipt` work without `ensure_writable()`, including under `shared_sqlite`), `knowledge put`, `adopt`, and all bare-Git/`ingest` operations.
 - `read_only` (alias `read-only`): strictly `PRAGMA query_only = ON` (zero writes), never creates directories or files when a root or tenant is missing (`NOT_INITIALIZED`, exit `4`), and performs zero Git writes.
 - `read_write` (alias `read-write`): requires the exclusive companion writer lock and fails with `WRITER_LOCKED` (exit `5`) if another process holds it.
 
@@ -102,7 +102,7 @@ With `--json`, failures emit a single JSON line to **stderr** and leave **stdout
 | `2` | Invalid input or usage error | `INVALID_INPUT`, `INVALID_STATUS`, `CURSOR_INVALID` |
 | `3` | Authorization or permission refusal | `NOT_AUTHORIZED`, `READ_ONLY_SECONDARY`, `ADMIN_WRITES_DISABLED`, `SUBJECT_FENCED`, `HARD_LINK_REFUSED` |
 | `4` | Missing resource or uninitialized store | `NOT_FOUND`, `KNOWLEDGE_ENTRY_NOT_FOUND`, `NOT_INITIALIZED` |
-| `5` | Conflict, lock, or frozen state | `IDEMPOTENCY_CONFLICT`, `VERSION_CONFLICT`, `STORED_REVISION_STALE`, `SPACE_FROZEN`, `WRITER_LOCKED`, `KNOWLEDGE_ENTRY_ALREADY_EXISTS`, `CANDIDATE_CONSUMED`, `IMPORT_CONFLICT`, `SOURCE_RETIRED`, `MIGRATION_REQUIRED` |
+| `5` | Conflict, lock, or frozen state | `IDEMPOTENCY_CONFLICT`, `REVISION_CONFLICT`, `STORED_REVISION_STALE`, `SPACE_FROZEN`, `WRITER_LOCKED`, `KNOWLEDGE_ENTRY_ALREADY_EXISTS`, `CANDIDATE_CONSUMED`, `IMPORT_CONFLICT`, `SOURCE_RETIRED`, `MIGRATION_REQUIRED` |
 
 ## `mindcore mcp` stdio JSON-RPC 2.0 server
 
