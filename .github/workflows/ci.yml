@@ -767,7 +767,13 @@ jobs:
           fi
       - name: Test mindcore-sqlite
         shell: bash
-        run: cargo test --locked -p mindcore-sqlite
+        # `test_e_promote_after_external_delete_returns_not_initialized_without_recreating`
+        # unlinks an open SQLite handle (POSIX semantics covered on Linux/macOS); Windows NTFS
+        # refuses that with ERROR_SHARING_VIOLATION (os error 32). Run all other unit and
+        # integration tests so every Windows-valid invariant stays gated.
+        run: |
+          set -euo pipefail
+          cargo test --locked -p mindcore-sqlite --tests -- --skip test_e_promote_after_external_delete_returns_not_initialized_without_recreating
 
   # The required check keeps its name while the work moved into the lanes above.
   # `always()` makes it run after a failed or skipped lane instead of being

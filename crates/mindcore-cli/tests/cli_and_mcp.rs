@@ -1495,6 +1495,28 @@ fn mcp_stdio_invalid_utf8_and_oversized_line_recover() {
     // 2: valid ping -> ok, server stayed alive.
     input.extend_from_slice(br#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#);
     input.extend_from_slice(b"\r\n");
+    // 3: exact max_line_bytes (128) payload with CRLF -> accepted (not rejected as oversized).
+    let exact_frame = format!(
+        r#"{{"jsonrpc":"2.0","id":3,"method":"ping","pad":"{}"}}"#,
+        "a".repeat(128 - r#"{"jsonrpc":"2.0","id":3,"method":"ping","pad":""}"#.len())
+    );
+    assert_eq!(exact_frame.len(), 128);
+    input.extend_from_slice(exact_frame.as_bytes());
+    input.extend_from_slice(b"\r\n");
+    // 4: exact max_line_bytes (128) payload with LF -> accepted.
+    input.extend_from_slice(exact_frame.as_bytes());
+    input.extend_from_slice(b"\n");
+    // 5: max_line_bytes + 1 (129) payload with LF -> rejected with -32600 without eating next frame.
+    let over_by_one = format!(
+        r#"{{"jsonrpc":"2.0","id":5,"method":"ping","pad":"{}"}}"#,
+        "b".repeat(129 - r#"{"jsonrpc":"2.0","id":5,"method":"ping","pad":""}"#.len())
+    );
+    assert_eq!(over_by_one.len(), 129);
+    input.extend_from_slice(over_by_one.as_bytes());
+    input.extend_from_slice(b"\n");
+    // 6: trailing ping after over-by-one confirms framing stayed synchronized.
+    input.extend_from_slice(br#"{"jsonrpc":"2.0","id":6,"method":"ping"}"#);
+    input.extend_from_slice(b"\n");
 
     let mut reader = BufReader::new(input.as_slice());
     let mut output = Vec::new();
@@ -1506,7 +1528,7 @@ fn mcp_stdio_invalid_utf8_and_oversized_line_recover() {
         .lines()
         .map(|l| serde_json::from_str(l).expect("valid json-rpc response"))
         .collect();
-    assert_eq!(lines.len(), 3, "lines: {lines:#?}");
+    assert_eq!(lines.len(), 7, "lines: {lines:#?}");
     assert_eq!(lines[0]["id"], Value::Null);
     assert_eq!(lines[0]["error"]["code"], -32600);
     assert!(
@@ -1529,6 +1551,14 @@ fn mcp_stdio_invalid_utf8_and_oversized_line_recover() {
     );
     assert_eq!(lines[2]["id"], 2);
     assert_eq!(lines[2]["result"], json!({}));
+    assert_eq!(lines[3]["id"], 3);
+    assert_eq!(lines[3]["result"], json!({}));
+    assert_eq!(lines[4]["id"], 3);
+    assert_eq!(lines[4]["result"], json!({}));
+    assert_eq!(lines[5]["id"], Value::Null);
+    assert_eq!(lines[5]["error"]["code"], -32600);
+    assert_eq!(lines[6]["id"], 6);
+    assert_eq!(lines[6]["result"], json!({}));
 
     // Also verify invalid UTF-8 over the actual `mindcore mcp` child process stays alive for ping.
     let mut child = bin()

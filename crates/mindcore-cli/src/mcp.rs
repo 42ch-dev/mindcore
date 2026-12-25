@@ -262,7 +262,9 @@ pub fn serve_stdio_with_limit<R: BufRead, W: Write>(
 ) -> std::io::Result<()> {
     let mut buf = Vec::new();
     let mut drain = Vec::new();
-    let limit = max_line_bytes.saturating_add(1) as u64;
+    // Allow up to two trailing terminator bytes (`\r\n`) beyond `max_line_bytes` so the limit
+    // measures payload bytes independently of LF, CRLF, or EOF framing.
+    let limit = max_line_bytes.saturating_add(2) as u64;
     let drain_chunk = max_line_bytes.max(1) as u64;
     loop {
         buf.clear();
@@ -270,10 +272,15 @@ pub fn serve_stdio_with_limit<R: BufRead, W: Write>(
         if read == 0 {
             break;
         }
-        if buf.len() > max_line_bytes {
+        let saw_newline = buf.last() == Some(&b'\n');
+        let payload = buf
+            .strip_suffix(b"\r\n")
+            .or_else(|| buf.strip_suffix(b"\n"))
+            .unwrap_or(&buf);
+        if payload.len() > max_line_bytes {
             // Drain the remainder of the oversized line in bounded chunks before continuing.
-            let mut saw_newline = buf.last() == Some(&b'\n');
-            while !saw_newline {
+            let mut finished = saw_newline;
+            while !finished {
                 drain.clear();
                 let drained = reader
                     .by_ref()
@@ -282,7 +289,7 @@ pub fn serve_stdio_with_limit<R: BufRead, W: Write>(
                 if drained == 0 {
                     break;
                 }
-                saw_newline = drain.last() == Some(&b'\n');
+                finished = drain.last() == Some(&b'\n');
             }
             let response = json_rpc_error(
                 Value::Null,
@@ -292,7 +299,7 @@ pub fn serve_stdio_with_limit<R: BufRead, W: Write>(
             write_response(writer, &response)?;
             continue;
         }
-        let line = match std::str::from_utf8(&buf) {
+        let line = match std::str::from_utf8(payload) {
             Ok(s) => s,
             Err(err) => {
                 let response = json_rpc_error(
