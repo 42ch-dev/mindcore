@@ -29,7 +29,7 @@ a second time.
 ### Resolution and admission
 
 Every Mind-level operation reaches the store through an adapter entry, and each begins by looking
-the Mind up. `admission::admit_mind` (`crates/mindcore-spoke/src/admission.rs`) is that lookup:
+the Mind up. `admission::admit_mind` (`crates/mindcore-runtime/src/spoke/admission.rs`) is that lookup:
 the caller's own grant rows in the space first, then the space row. No live grant and no space row
 answer one `NOT_AUTHORIZED` with a fixed message and no `details`, so an unknown Mind, an
 unadmitted one and a frozen one the caller holds no grant in are one answer.
@@ -41,7 +41,7 @@ allowlist, while serving every operation that is not freeze-gated. Only a caller
 admission reaches either check.
 
 The carrier paths resolve through the registry row on the caller's transaction, after the same
-order — `admit_carrier_location` (`crates/mindcore-spoke/src/workflows.rs`) is the shared first
+order — `admit_carrier_location` (`crates/mindcore-runtime/src/spoke/workflows.rs`) is the shared first
 step: a live grant of the caller's (any capability), then the space row, then the registry row. A
 `space_id` with no registry row answers the admission refusal before any carrier is read.
 
@@ -57,7 +57,7 @@ subject's, or the capability's — is the one a caller sees.
 `deliberate` settles onto exactly one carrier entry, so it needs exactly one collection per call.
 
 - The collection and carrier are the registry row's, resolved through
-  `MemoryWorkflowBinding::carrier_collection` (`crates/mindcore-spoke/src/workflows.rs`) on the
+  `MemoryWorkflowBinding::carrier_collection` (`crates/mindcore-runtime/src/spoke/workflows.rs`) on the
   caller's transaction; a binding an in-process facade opened may pin its own Mind first. A space
   with no row answers the admission refusal before any carrier access.
 - The request does not name the carrier: `holder` is not a member of the served argument object, so
@@ -97,7 +97,7 @@ registry row is not listed even under a live grant. The wire shape, cursor and m
 - The write is the library's `create` on the host service's one transaction, so the space row, the
   carrier entry, the registry row and the creator's one default grant row are written once, by one
   operation, and the route is persisted rather than configured
-  (`crates/mindcore-spoke/src/control.rs`, `create_space`).
+  (`crates/mindcore-runtime/src/spoke/control.rs`, `create_space`).
 - The order is the port's: dedup probe, then the existing-space `admin` requirement, then the freeze
   gate. Only an existing row is admitted and gated; a new id needs no grant, because an
   authenticated principal creates.
@@ -123,7 +123,7 @@ and served when `ServeFaces.knowledge` is true:
   and the required scope of the list op. No selector names a collection, and a request that names
   no scope names no Mind.
 - The admission resolves it. The face's callback maps the peer through the host's `principals`
-  admission, then calls `admitted_mind` (`crates/mindcore-spoke/src/workflows.rs`) — the caller's
+  admission, then calls `admitted_mind` (`crates/mindcore-runtime/src/spoke/workflows.rs`) — the caller's
   own live grant rows, then the space row, then the registry row — and refuses an unknown Mind, an
   unadmitted one and one the caller holds no live grant in with the same target-free
   `NOT_AUTHORIZED`. It then binds the caller into the `Scope` it returns
@@ -243,16 +243,16 @@ configurations are refused the same way.
 
 ## Where it lives
 
-- `crates/mindcore-spoke/src/admission.rs` — `admit_mind` (grant rows, then the space row),
+- `crates/mindcore-runtime/src/spoke/admission.rs` — `admit_mind` (grant rows, then the space row),
   `refuse_coverage`, `refuse_space_coverage` and `gate` (the freeze and subject gates).
-- `crates/mindcore-spoke/src/workflows.rs` — `admitted_mind` (the one admission all three composed
+- `crates/mindcore-runtime/src/spoke/workflows.rs` — `admitted_mind` (the one admission all three composed
   faces reuse: grant rows, then the space row, then the registry row), `carrier_collection` (the one
   registry-row lookup both readers share), `knowledge_slot`, and `admitted_carrier` /
   `admitted_carrier_entry` (the carrier admissions).
 - `crates/mindcore-runtime/src/adoption.rs` — `AdoptionRoute` (the source side only) and
   `AdoptionService`, the one `BEGIN IMMEDIATE` transaction: grant, destination registry row,
   source collision re-check, chain resolution, slot read and create-only write.
-- `crates/mindcore-spoke/src/served_history.rs` — `MindHistoryPort`, the grant-checking history port
+- `crates/mindcore-runtime/src/spoke/served_history.rs` — `MindHistoryPort`, the grant-checking history port
   the composed face installs.
 - `crates/mindcore-runtime/src/history_dedup.rs` — `SqliteHistoryDedupStore`, whose namespace is the
   admitted Mind's registered collection, resolved per call from the retry key.
@@ -261,7 +261,7 @@ configurations are refused the same way.
 - `crates/mindcore-sqlite/src/knowledge.rs` — `RoutedKnowledgeStore`, its per-call `admit`, and the
   `HistoryPort` impl whose `admit_history` resolves the admitted Mind's collection on the op's own
   transaction.
-- `crates/mindcore-spoke/src/control.rs` — `MemoryAdapter::create_space`, the served create that
+- `crates/mindcore-runtime/src/spoke/control.rs` — `MemoryAdapter::create_space`, the served create that
   resolves no existing route and writes one; `crates/mindcore-runtime/tests/loopback.rs` drives it
   on a signed session.
 - `crates/mindcore-runtime/src/tools.rs` — the served `deliberate` and `read_cognition` argument
@@ -278,7 +278,7 @@ configurations are refused the same way.
   adversarial loopbacks, the served history ops per Mind with their grant and admission cases, the
   adoption face's adopt-and-read-back, grant, target-free and `NOT_FOUND` cases, and the advertised
   set.
-- `crates/mindcore-spoke/tests/memory_adapter.rs` — the admission-first assertions over every
+- `crates/mindcore-runtime/tests/memory_adapter.rs` — the admission-first assertions over every
   Mind-level read path and the registry-derived `memory.spaces.list`.
 
 ## Known limit

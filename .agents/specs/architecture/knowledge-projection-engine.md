@@ -124,7 +124,7 @@ The ancestry rows are decided against the commit column, not the version column.
 the document's whole chain once (`DocumentStore::changes`, oldest first) and compares the cursor's
 commit with the entry at its version: `DocumentStore::log(from, to)` resolves both endpoints by
 version on the head's chain and answers a same-version different-commit cursor as an ordinary range
-(`crates/mindcore-knowledge/src/store/history.rs:103-115`), so it cannot see the desync the fourth
+(`crates/mindcore-runtime/src/knowledge/store/history.rs:103-115`), so it cannot see the desync the fourth
 row names. That one chain read also yields the step list for §3, so classification and the walk share
 it.
 
@@ -149,9 +149,9 @@ connection, and a store read inside a transaction that holds it would deadlock t
 than merely slow it.
 
 The store handle is the tenant's warmed `GitDocumentStore` behind `TenantRepos::for_tenant`
-(`crates/mindcore-spoke/src/entry/authority.rs:103`; compass D11): it already exposes the chain
+(`crates/mindcore-runtime/src/spoke/entry/authority.rs:103`; compass D11): it already exposes the chain
 read (`changes`), the blob read, the lineage read and the collection head listing (`heads`,
-`crates/mindcore-knowledge/src/store/mod.rs:636`). The read-only export view is not used — it offers
+`crates/mindcore-runtime/src/knowledge/store/mod.rs:636`). The read-only export view is not used — it offers
 `head` and `version` only (`mod.rs:984`, `mod.rs:1013`) — and an absent repository leaf is never
 opened for a catch-up: the calling read has already found no head and stops before naming a repo.
 
@@ -168,7 +168,7 @@ rows, and a step is never applied on top of a foreign version.
 A rebuild does not advance the version, so it is not a step: the step's meaning is "one
 `(version, commit)` applied, cursor advanced", and a rebuild that shared that name would make
 "catch-up of lag one" mean two different things. The active compiler version is a process constant
-(`crates/mindcore-knowledge/src/compiler.rs:26`), so one invocation never sees it change under it.
+(`crates/mindcore-runtime/src/knowledge/compiler.rs:26`), so one invocation never sees it change under it.
 
 An interrupted rebuild is an interrupted projection transaction: it rolls back, the cursor still
 names the old compiler version, and the next access detects the mismatch and rebuilds again. It adds
@@ -212,7 +212,7 @@ no cursor row is adopted: its chain is replayed from its root, which also covers
 published before any projection row existed.
 
 The enumeration cost is one ref read per document per invocation
-(`crates/mindcore-knowledge/src/store/history.rs:423`), proportional to the document count and
+(`crates/mindcore-runtime/src/knowledge/store/history.rs:423`), proportional to the document count and
 independent of document bytes. It is counted per invocation and exposed, so the measurement required
 by the roadmap's reported metric is possible without instrumentation work later.
 
@@ -231,7 +231,7 @@ finding read additionally ensures every target document its bindings name
 (`derived-views-and-review.md` §5.2).
 
 The by-id read that triggers the discipline is `MindKnowledgePort::read`
-(`crates/mindcore-spoke/src/served_knowledge.rs:195`): after the claim routes to the file store and
+(`crates/mindcore-runtime/src/spoke/served_knowledge.rs:195`): after the claim routes to the file store and
 the head is read, it calls the catch-up seam with the head it already holds, so the catch-up names a
 repository only when a head exists. The answer itself still comes from the head's bytes; the
 catch-up is there so the projection agrees with what was served. `MindKnowledgePort` therefore holds
@@ -295,7 +295,7 @@ projection transaction is a rollback to the same lag.
 | external ref surgery | cursor commit unrelated to head | `desync` refusal, explicit rebuild |
 
 Tests construct each durable state rather than injecting a fault, following the existing convention
-(`crates/mindcore-spoke/tests/receipt.rs`). A repair is required only for the desync window, and it is
+(`crates/mindcore-runtime/tests/receipt.rs`). A repair is required only for the desync window, and it is
 explicit.
 
 ## Invariants
@@ -324,17 +324,17 @@ explicit.
   source-first **read** path is not landed yet — it is new work named by the read-path
   supersession record (`RPS:78`). Migration:
   `crates/mindcore-sqlite/migrations/0008_revocation_and_supersedes.sql`.
-- Catch-up planning and the apply step: `crates/mindcore-knowledge/src/projection/` (a new module;
-  `lib.rs:86-94` declares none today). It is outside the six-module purity list (`lib.rs:11-24`) and
+- Catch-up planning and the apply step: `crates/mindcore-runtime/src/knowledge/projection/` (a new module;
+  `mod.rs:86-94` declares none today). It is outside the six-module purity list (`mod.rs:11-24`) and
   still names neither the clock nor a connection.
-- Read discipline seam: `crates/mindcore-spoke/src/entry/catchup.rs` (new; `entry/mod.rs:4-13`
+- Read discipline seam: `crates/mindcore-runtime/src/spoke/entry/catchup.rs` (new; `entry/mod.rs:4-13`
   declares none). Its store reads go through `TenantRepos` (`entry/authority.rs:103`), the handle
-  only this layer holds because only it depends on both crates.
-- Wiring: `crates/mindcore-spoke/src/served_knowledge.rs` (`MindKnowledgePort::read`, `:195`) and the
+  only this layer holds because only it depends on both stores.
+- Wiring: `crates/mindcore-runtime/src/spoke/served_knowledge.rs` (`MindKnowledgePort::read`, `:195`) and the
   surface that constructs the port (`crates/mindcore-runtime/src/serving.rs`, compiled with the
   `serving` feature).
 
-No new crate. `mindcore-knowledge` stays free of the clock and the connection: the step receives compiled
+No new crate. The `knowledge` module stays free of the clock and the connection: the step receives compiled
 content and returns rows, and the caller owns the transaction. The catch-up seam returns what it
 advanced — `CatchUpOutcome::Applied { advanced: Vec<(DocumentRef, u64)> }` — and calls nothing in
 the derived-views plan; that plan's refresh hangs off the outcome at the call site

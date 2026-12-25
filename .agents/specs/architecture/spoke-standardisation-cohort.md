@@ -126,17 +126,17 @@ repository-owned TypeScript mirror of `spoke-schemas`.
 
 ## Where it lives
 
-- `crates/mindcore-knowledge/src/standard_id.rs` — v1 encode/decode and
+- `crates/mindcore-runtime/src/knowledge/standard_id.rs` — v1 encode/decode and
   wire bounds.
 - `crates/mindcore-runtime/src/scoped_read.rs` — shared view, hydration, container,
   history, delete and receipt implementation.
-- `crates/mindcore-spoke/src/served_knowledge.rs`,
-  `crates/mindcore-spoke/src/carrier.rs` — standard face, carrier classification
+- `crates/mindcore-runtime/src/spoke/served_knowledge.rs`,
+  `crates/mindcore-runtime/src/spoke/carrier.rs` — standard face, carrier classification
   and retained extensions.
 - `crates/mindcore-daemon/src/serve.rs` — per-session invoke gate and signed send.
 - `crates/mindcore-runtime/tests/loopback.rs` — signed V1–V6/V18/V22–V24 and
   old-client conformance.
-- `crates/mindcore-spoke/tests/fixtures/m25/` — old-client and retained-row goldens.
+- `crates/mindcore-runtime/tests/fixtures/m25/` — old-client and retained-row goldens.
 - `.agents/adr/implemented/architecture/2026-12-06-spoke-standardisation-cohort.md`
   — cohort decision and retained-extension rationale.
 

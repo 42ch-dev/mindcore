@@ -6,7 +6,7 @@ The admission half of the knowledge write entry: per-tenant authority selection,
 
 ## Current state
 
-Implemented in `mindcore-spoke/src/entry/{gate,split,routing,export,authority}.rs`, `served_knowledge.rs`, `mindcore-sqlite/src/{tenants,entry,knowledge}.rs` and `mindcore-daemon/src/{serve,main}.rs`. The gate is the only head-moving path (AC11); the claim decides the store for a by-id read; `knowledge.git` is a directory and never a link.
+Implemented in `crates/mindcore-runtime/src/spoke/entry/{gate,split,routing,export,authority}.rs`, `crates/mindcore-runtime/src/spoke/served_knowledge.rs`, `mindcore-sqlite/src/{tenants,entry,knowledge}.rs` and `mindcore-daemon/src/{serve,main}.rs`. The gate is the only head-moving path (AC11); the claim decides the store for a by-id read; `knowledge.git` is a directory and never a link.
 
 ## Invariants
 
@@ -151,7 +151,7 @@ pub struct TenantDb {
   unmapped peer gets.
 
 The repository half of the handle lives beside the gate, in
-`crates/mindcore-spoke/src/entry/authority.rs` (`TenantRepos`: one `Arc<GitDocumentStore>` per
+`crates/mindcore-runtime/src/spoke/entry/authority.rs` (`TenantRepos`: one `Arc<GitDocumentStore>` per
 tenant, opened with `GitDocumentStore::open` so its recovery runs before the first request, cached
 for the process's life). It sits there rather than in `mindcore-sqlite` because only the entry layer
 depends on both crates; the SQLite crate keeps the connections and the path layout, and never names `gix`.
@@ -160,7 +160,7 @@ depends on both crates; the SQLite crate keeps the connections and the path layo
 
 `serve_connection` (`crates/mindcore-daemon/src/serve.rs:1367-1395`) mints one session id per
 accepted connection: `<unix nanos>-<connection ordinal>`, the mint shape `begin_attempt` already
-uses (`crates/mindcore-knowledge/src/store/stage.rs:451-468`), so no dependency is added. The id is
+uses (`crates/mindcore-runtime/src/knowledge/store/stage.rs:451-468`), so no dependency is added. The id is
 bound into the knowledge face's admission binding for every knowledge request of that connection,
 and it dies with the process: a session does not survive a restart, which is what "session" means
 for attribution.
@@ -298,8 +298,8 @@ That split is what keeps one tenant's single write connection free while a stage
 does its work, and it is why every boundary in §2.2 has a repair instead of a lock.
 
 **One head-moving path.** `DocumentStore::publish` and `DocumentStore::publish_batch` are called from
-`crates/mindcore-spoke/src/entry/gate.rs` and from nowhere else; the store exposes no other method
-that moves a head ref (`crates/mindcore-knowledge/src/store/mod.rs:479-559` is the whole trait
+`crates/mindcore-runtime/src/spoke/entry/gate.rs` and from nowhere else; the store exposes no other method
+that moves a head ref (`crates/mindcore-runtime/src/knowledge/store/mod.rs:479-559` is the whole trait
 surface, and the inherent methods listed at `:458-476` read refs or settle a decision). AC11's grep
 therefore has one call site to find.
 
@@ -555,7 +555,7 @@ The subcommand opens the tenant's repository **read-only** and writes two files 
 `document.md` (the blob's exact bytes) and `manifest.json`. It takes no store lock — a read of a bare
 repository's immutable objects is safe while the daemon serves — and it runs no recovery, so it never
 writes a ref. The read-only open is a new inherent constructor beside `open`
-(`crates/mindcore-knowledge/src/store/mod.rs:415-447`):
+(`crates/mindcore-runtime/src/knowledge/store/mod.rs:415-447`):
 
 ```rust
 pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self, KnowledgeError>;
@@ -592,7 +592,7 @@ caller must recover.
 
 `sections` are the compiled sections of the exported bytes: `span`, `span_digest` and `fingerprint`
 come from `Compiler::compile` unchanged (`crates/mindcore-spi/src/knowledge/mod.rs:220-253`; the two
-digests are BLAKE3-128 as `crates/mindcore-knowledge/src/digest.rs:1-8` defines them), so a reader can
+digests are BLAKE3-128 as `crates/mindcore-runtime/src/knowledge/digest.rs:1-8` defines them), so a reader can
 prove it holds the bytes the digests name. `attribution` and `dependencies` are
 `objects::read_attribution` over the version's commit; a version staged without attribution (the
 trait-`stage` path, `write-entry-orchestration.md` §3.3) omits `attribution` rather than inventing
