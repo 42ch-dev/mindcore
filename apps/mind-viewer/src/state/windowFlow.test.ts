@@ -6,7 +6,9 @@ import type {
   DiscoveryView,
   FrameView,
   ModelCatalogView,
+  ModelView,
   ProfileBindingView,
+  ProviderView,
   ReclaimProofView,
   RuntimeView,
   SessionProfileView,
@@ -28,23 +30,41 @@ const KNOWLEDGE = "补给船 11 月 28 日到站。";
 
 const OMP_RUNTIME: RuntimeView = { handle: `rt_${"a".repeat(32)}`, entry: "omp" };
 const CODEX_RUNTIME: RuntimeView = { handle: `rt_${"b".repeat(32)}`, entry: "codex" };
+
+function modelView(modelId: string, overrides: Partial<ModelView> = {}): ModelView {
+  return {
+    modelId,
+    isDefault: false,
+    capabilities: [],
+    inputModalities: [],
+    reasoningEfforts: [],
+    serviceTiers: [],
+    ...overrides,
+  };
+}
+
+function providerView(id: string, models: ModelView[], overrides: Partial<ProviderView> = {}): ProviderView {
+  return { id, models, kind: "real", isDefault: false, canEdit: true, ...overrides };
+}
+
 const WINDOW_EXACT: ModelCatalogView = {
-  providers: [{
-    id: "loopback",
-    models: [
-      { modelId: "synthetic-model", api: "openai-completions", baseUrl: DESTINATION.baseUrl },
-      { modelId: "other-model", api: "openai-completions", baseUrl: "https://second.invalid/v1" },
-    ],
-  }],
+  providers: [providerView("loopback", [
+    modelView("synthetic-model", { api: "openai-completions", baseUrl: DESTINATION.baseUrl }),
+    modelView("other-model", { api: "openai-completions", baseUrl: "https://second.invalid/v1" }),
+  ])],
   source: "fixture_catalog",
   customizable: true,
   readonlyReason: null,
+  harnessId: "omp",
+  droppedCount: 0,
 };
 const WINDOW_STRUCTURED: ModelCatalogView = {
-  providers: [{ id: "openai", models: [{ modelId: "gpt-5-codex" }, { modelId: "gpt-5-mini" }] }],
+  providers: [providerView("openai", [modelView("gpt-5-codex"), modelView("gpt-5-mini")])],
   source: "codex_model_list",
   customizable: false,
   readonlyReason: "runtime_managed_destination",
+  harnessId: "codex",
+  droppedCount: 0,
 };
 
 function windowBinding(profile: SessionProfileView): ProfileBindingView {
@@ -86,6 +106,8 @@ function windowDiscovery(
       profileBindings: [],
       catalogAvailable: true,
       catalogSource: "fixture_catalog",
+      catalogTier: "catalog",
+      catalogReason: null,
     })),
     spellings: entries.map((entry) => ({ spelling: entry.runtime.entry, entry: entry.runtime.entry })),
   };

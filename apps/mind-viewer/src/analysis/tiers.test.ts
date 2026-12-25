@@ -1,13 +1,15 @@
-// Tier selection, honest Tier 2 targets, strict schemas and the 0.2.1 turn
-// frame: Tier 1 is preferred only with seal and attestation; Tier 2 discloses
-// the harness model honestly and never sets instructions or fabricates a host.
+// Tier selection, honest Tier 2 targets, strict schemas and the turn frame:
+// Tier 1 is preferred only with seal and attestation; Tier 2 discloses the
+// harness model honestly and never sets instructions or fabricates a host.
 import { expect, test } from "nsh/test";
 import type {
   ContractView,
   DiscoveryView,
   FrameView,
   ModelCatalogView,
+  ModelView,
   ProfileBindingView,
+  ProviderView,
   ReclaimProofView,
   RuntimeView,
   SessionProfileView,
@@ -47,46 +49,69 @@ const DESTINATION: ResolvedDestination = {
   baseUrl: "https://first.invalid/v1",
 };
 
+function modelView(modelId: string, overrides: Partial<ModelView> = {}): ModelView {
+  return {
+    modelId,
+    isDefault: false,
+    capabilities: [],
+    inputModalities: [],
+    reasoningEfforts: [],
+    serviceTiers: [],
+    ...overrides,
+  };
+}
+
+function providerView(id: string, models: ModelView[], overrides: Partial<ProviderView> = {}): ProviderView {
+  return { id, models, kind: "real", isDefault: false, canEdit: true, ...overrides };
+}
+
 const ONE_EXACT: ModelCatalogView = {
   providers: [
-    { id: "loopback", models: [{ modelId: "synthetic-model", api: "openai-completions", baseUrl: DESTINATION.baseUrl }] },
+    providerView("loopback", [
+      modelView("synthetic-model", { api: "openai-completions", baseUrl: DESTINATION.baseUrl }),
+    ]),
   ],
   source: "fixture_catalog",
   customizable: true,
   readonlyReason: null,
+  harnessId: "omp",
+  droppedCount: 0,
 };
 
 const TWO_EXACT: ModelCatalogView = {
   providers: [
-    {
-      id: "loopback",
-      models: [
-        { modelId: "synthetic-model", api: "openai-completions", baseUrl: DESTINATION.baseUrl },
-        { modelId: "other-model", api: "openai-completions", baseUrl: "https://second.invalid/v1" },
-        { modelId: "partial-model", api: "openai-completions" },
-      ],
-    },
+    providerView("loopback", [
+      modelView("synthetic-model", { api: "openai-completions", baseUrl: DESTINATION.baseUrl }),
+      modelView("other-model", { api: "openai-completions", baseUrl: "https://second.invalid/v1" }),
+      modelView("partial-model", { api: "openai-completions" }),
+    ]),
   ],
   source: "fixture_catalog",
   customizable: true,
   readonlyReason: null,
+  harnessId: "omp",
+  droppedCount: 0,
 };
 
 const ONE_STRUCTURED: ModelCatalogView = {
-  providers: [{ id: "openai", models: [{ modelId: "gpt-5-codex" }] }],
+  providers: [providerView("openai", [modelView("gpt-5-codex")])],
   source: "codex_model_list",
   customizable: false,
   readonlyReason: "runtime_managed_destination",
+  harnessId: "codex",
+  droppedCount: 0,
 };
 
 const TWO_STRUCTURED: ModelCatalogView = {
   providers: [
-    { id: "openai", models: [{ modelId: "gpt-5-codex" }, { modelId: "gpt-5-mini" }] },
-    { id: "anthropic", models: [{ modelId: "claude-sonnet" }] },
+    providerView("openai", [modelView("gpt-5-codex"), modelView("gpt-5-mini")]),
+    providerView("anthropic", [modelView("claude-sonnet")]),
   ],
   source: "codex_model_list",
   customizable: false,
   readonlyReason: "runtime_managed_destination",
+  harnessId: "codex",
+  droppedCount: 0,
 };
 
 const TWO_STRUCTURED_CUSTOMIZABLE: ModelCatalogView = {
@@ -106,6 +131,8 @@ const EMPTY_CATALOG: ModelCatalogView = {
   source: "fixture_catalog",
   customizable: false,
   readonlyReason: null,
+  harnessId: "fixture",
+  droppedCount: 0,
 };
 
 function binding(profile: SessionProfileView, overrides: Partial<ProfileBindingView> = {}): ProfileBindingView {
@@ -158,6 +185,8 @@ function mapped(
         profileBindings: [],
         catalogAvailable: true,
         catalogSource: "fixture_catalog",
+        catalogTier: "catalog",
+        catalogReason: null,
       },
     ],
     spellings: [{ spelling: runtime.entry, entry: runtime.entry }],
@@ -266,6 +295,8 @@ function withDiscovery(
       profileBindings: [],
       catalogAvailable: true,
       catalogSource: "fixture_catalog",
+      catalogTier: "catalog",
+      catalogReason: null,
     })),
     spellings: entries.map((entry) => ({ spelling: entry.runtime.entry, entry: entry.runtime.entry })),
     ...extras,
@@ -416,10 +447,15 @@ test("multi-model catalogs auto-select one exact model and expose ambiguity to t
   const partial = await selectTier(
     new FakeHub({
       omp: {
-        providers: [{ id: "loopback", models: [{ modelId: "synthetic-model", api: "openai-completions", baseUrl: DESTINATION.baseUrl }, { modelId: "partial", api: "openai-completions" }] }],
+        providers: [providerView("loopback", [
+          modelView("synthetic-model", { api: "openai-completions", baseUrl: DESTINATION.baseUrl }),
+          modelView("partial", { api: "openai-completions" }),
+        ])],
         source: "fixture",
         customizable: true,
         readonlyReason: null,
+        harnessId: "omp",
+        droppedCount: 0,
       },
     }),
     report,
@@ -443,7 +479,7 @@ test("Tier 2 read-only catalogs expose selectable models and only non-selecting 
   });
   expect(picked.kind).toBe("selected");
   if (picked.kind === "selected" && picked.plan.tier === "structured_shot") {
-    expect(picked.plan.model).toEqual({ provider: "openai", modelId: "gpt-5-mini", api: null, baseUrl: null });
+    expect(picked.plan.model).toEqual({ provider: "openai", modelId: "gpt-5-mini", api: null, baseUrl: null, providerKind: "real" });
     expect(picked.plan.target.model).toEqual({ provider: "openai", modelId: "gpt-5-mini" });
   }
   expect(await selectTier(hub, report, {
@@ -459,7 +495,7 @@ test("Tier 2 read-only catalogs expose selectable models and only non-selecting 
   const single = await selectTier(new FakeHub({ codex: ONE_STRUCTURED }), report);
   expect(single.kind).toBe("selected");
   if (single.kind === "selected" && single.plan.tier === "structured_shot") {
-    expect(single.plan.model).toEqual({ provider: "openai", modelId: "gpt-5-codex", api: null, baseUrl: null });
+    expect(single.plan.model).toEqual({ provider: "openai", modelId: "gpt-5-codex", api: null, baseUrl: null, providerKind: "real" });
     expect(single.plan.target.model).toEqual({ provider: "openai", modelId: "gpt-5-codex" });
   }
   const noSelection = mapped(CODEX, ["structured_shot"], { supportsModelSelection: false });
@@ -482,13 +518,12 @@ test("Tier 2 read-only catalogs expose selectable models and only non-selecting 
 test("a read-only codex catalog exposes gpt-6-luna in the picker and allows selecting it", async () => {
   const report = mapped(CODEX, ["structured_shot"]);
   const readOnlyCodex: ModelCatalogView = {
-    providers: [{
-      id: "openai",
-      models: [{ modelId: "gpt-6-luna" }, { modelId: "gpt-5-codex" }],
-    }],
+    providers: [providerView("openai", [modelView("gpt-6-luna"), modelView("gpt-5-codex")])],
     source: "codex_model_list",
     customizable: false,
     readonlyReason: "runtime_managed_destination",
+    harnessId: "codex",
+    droppedCount: 0,
   };
   const hub = withDiscovery(new FakeHub({ codex: readOnlyCodex }), [
     { runtime: CODEX, profiles: ["structured_shot"] },
@@ -511,10 +546,12 @@ test("a read-only codex catalog exposes gpt-6-luna in the picker and allows sele
 
 test("a non-provider binding omits provider from ContractView.model while a provider binding includes it", async () => {
   const readOnlyCodex: ModelCatalogView = {
-    providers: [{ id: "openai", models: [{ modelId: "gpt-6-luna" }, { modelId: "gpt-5-codex" }] }],
+    providers: [providerView("openai", [modelView("gpt-6-luna"), modelView("gpt-5-codex")])],
     source: "codex_model_list",
     customizable: false,
     readonlyReason: "runtime_managed_destination",
+    harnessId: "codex",
+    droppedCount: 0,
   };
   for (const supportsModelProvider of [false, true]) {
     const hub = new FakeHub({ codex: readOnlyCodex });
@@ -535,6 +572,52 @@ test("a non-provider binding omits provider from ContractView.model while a prov
     if (!supportsModelProvider) expect("provider" in (hub.contracts[0].contract.model ?? {})).toBe(false);
     await host.close();
   }
+});
+
+test("a host-managed catalog omits provider from the Tier 2 contract", async () => {
+  const hostManaged: ModelCatalogView = {
+    providers: [providerView(
+      "host_managed",
+      [modelView("account-model")],
+      { kind: "host_managed", canEdit: false },
+    )],
+    source: "cli_recipe",
+    customizable: false,
+    readonlyReason: "host_managed_destination",
+    harnessId: "codex",
+    droppedCount: 0,
+  };
+  const hub = new FakeHub({ codex: hostManaged });
+  const report = mapped(CODEX, ["structured_shot"], { supportsModelProvider: true });
+  const choice = await selectTier(hub, report, {
+    tier: "structured_shot",
+    preferred: { provider: "host_managed", modelId: "account-model" },
+  });
+  expect(choice.kind).toBe("selected");
+  if (choice.kind !== "selected" || choice.plan.tier !== "structured_shot") return;
+  expect(choice.plan.model?.providerKind).toBe("host_managed");
+  await openTierSessionHost(hub, choice.plan);
+  expect(hub.contracts[0].contract.model).toEqual({ modelId: "account-model" });
+});
+
+test("a host-managed provider never supplies an exact Tier 1 destination", async () => {
+  const hostManaged: ModelCatalogView = {
+    providers: [providerView(
+      "host_managed",
+      [modelView("account-model", { api: "openai-completions", baseUrl: DESTINATION.baseUrl })],
+      { kind: "host_managed", canEdit: false },
+    )],
+    source: "cli_recipe",
+    customizable: false,
+    readonlyReason: "host_managed_destination",
+    harnessId: "omp",
+    droppedCount: 0,
+  };
+  expect(await selectTier(new FakeHub({ omp: hostManaged }), mapped(OMP, ["pure_reasoning"]))).toEqual({
+    kind: "refused",
+    code: "CAPABILITY_UNPROVEN",
+    message: "the harness catalog names no exact destination",
+  });
 });
 
 test("Tier 2 selectable catalogs auto-select one model and expose exact overrides only when allowed", async () => {
@@ -909,6 +992,8 @@ test("resolveTier reads discovery once and selects without sending", async () =>
         profileBindings: [],
         catalogAvailable: true,
         catalogSource: "fixture_catalog",
+        catalogTier: "catalog",
+        catalogReason: null,
       },
     ],
     spellings: [{ spelling: "omp", entry: "omp" }],
