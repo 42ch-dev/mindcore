@@ -14,7 +14,7 @@ use sqlx::{Connection, SqliteConnection};
 
 use crate::connection::{AccessMode, ConnectionHandle, StoreError};
 use crate::open_lock::{
-    canonical_database_path, check_database_leaf, OpenLock, OwnerToken, WriterGuard, WriterLock,
+    canonical_database_path, check_database_leaf, OpenLock, OwnerGuard, OwnerToken, WriterLock,
 };
 use crate::schema::{classify, SchemaRefusal, SchemaRefusalKind};
 
@@ -652,7 +652,7 @@ async fn initialize_read_write(
     (
         SqliteConnection,
         Option<OpenLock>,
-        Option<WriterGuard>,
+        Option<OwnerGuard>,
         AccessMode,
     ),
     StoreError,
@@ -662,7 +662,7 @@ async fn initialize_read_write(
     let writer_lock = WriterLock::try_acquire(canonical)?;
     let open_lock = OpenLock::acquire_from_canonical(canonical).map_err(io_failure)?;
     let (connection, open_lock) = initialize_locked(canonical, open_lock).await?;
-    let guard = WriterGuard::new(owner.with_identity(canonical), Some(writer_lock));
+    let guard = OwnerGuard::new(owner.with_identity(canonical), Some(writer_lock));
     Ok((
         connection,
         Some(open_lock),
@@ -675,8 +675,9 @@ async fn initialize_read_write(
 /// running migrations, or changing journal mode.
 async fn initialize_read_only(
     canonical: &Path,
-) -> Result<(SqliteConnection, Option<OpenLock>), StoreError> {
+) -> Result<(SqliteConnection, Option<OpenLock>, OwnerGuard), StoreError> {
     check_database_leaf(canonical)?;
+    let owner = OwnerToken::claim_canonical_with_mode(canonical, AccessMode::ReadOnly)?;
     let open_lock = OpenLock::acquire_shared_if_exists(canonical).map_err(io_failure)?;
     match std::fs::symlink_metadata(canonical) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
@@ -709,7 +710,8 @@ async fn initialize_read_only(
         let _ = connection.close().await;
         return Err(error);
     }
-    Ok((connection, open_lock))
+    let guard = OwnerGuard::new(owner.with_identity(canonical), None);
+    Ok((connection, open_lock, guard))
 }
 
 /// Opens `canonical` in `Auto` mode: attempts the companion writer lock first; if another writer
@@ -720,7 +722,7 @@ async fn initialize_auto(
     (
         SqliteConnection,
         Option<OpenLock>,
-        Option<WriterGuard>,
+        Option<OwnerGuard>,
         AccessMode,
     ),
     StoreError,
@@ -731,7 +733,7 @@ async fn initialize_auto(
             let owner = OwnerToken::claim_canonical(canonical)?;
             let open_lock = OpenLock::acquire_from_canonical(canonical).map_err(io_failure)?;
             let (connection, open_lock) = initialize_locked(canonical, open_lock).await?;
-            let guard = WriterGuard::new(owner.with_identity(canonical), Some(writer_lock));
+            let guard = OwnerGuard::new(owner.with_identity(canonical), Some(writer_lock));
             Ok((
                 connection,
                 Some(open_lock),
@@ -740,8 +742,8 @@ async fn initialize_auto(
             ))
         }
         Err(StoreError::WriterLocked(_)) => {
-            let (connection, open_lock) = initialize_read_only(canonical).await?;
-            Ok((connection, open_lock, None, AccessMode::ReadOnly))
+            let (connection, open_lock, guard) = initialize_read_only(canonical).await?;
+            Ok((connection, open_lock, Some(guard), AccessMode::ReadOnly))
         }
         Err(other) => Err(other),
     }
@@ -755,7 +757,7 @@ async fn initialize_with_mode(
     (
         SqliteConnection,
         Option<OpenLock>,
-        Option<WriterGuard>,
+        Option<OwnerGuard>,
         AccessMode,
     ),
     StoreError,
@@ -763,8 +765,8 @@ async fn initialize_with_mode(
     match mode {
         OpenMode::ReadWrite => initialize_read_write(canonical).await,
         OpenMode::ReadOnly => {
-            let (connection, open_lock) = initialize_read_only(canonical).await?;
-            Ok((connection, open_lock, None, AccessMode::ReadOnly))
+            let (connection, open_lock, guard) = initialize_read_only(canonical).await?;
+            Ok((connection, open_lock, Some(guard), AccessMode::ReadOnly))
         }
         OpenMode::Auto => initialize_auto(canonical).await,
     }

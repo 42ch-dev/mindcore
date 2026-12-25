@@ -21,7 +21,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use crate::connection::StoreError;
+use crate::connection::{AccessMode, StoreError};
 
 /// The artifact's name inside a store root.
 const LOCK_NAME: &str = ".mindcore-open.lock";
@@ -36,7 +36,7 @@ const LOCK_NAME: &str = ".mindcore-open.lock";
 const WRITER_LOCK_SUFFIX: &str = ".writer.lock";
 
 /// Returns the companion writer lock path derived from an already-canonical database path.
-fn writer_lock_path(canonical: &Path) -> PathBuf {
+pub(crate) fn writer_lock_path(canonical: &Path) -> PathBuf {
     let root = parent_root(canonical);
     let leaf = canonical
         .file_name()
@@ -45,8 +45,28 @@ fn writer_lock_path(canonical: &Path) -> PathBuf {
     root.join(format!(".{leaf}{WRITER_LOCK_SUFFIX}"))
 }
 
-/// The canonical keys one process currently serves, one exclusive claim each.
-static OWNERS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+/// Unique identifier for one live [`OwnerToken`] registration in [`OWNERS`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OwnerId(u64);
+
+struct OwnerEntry {
+    id: OwnerId,
+    mode: AccessMode,
+    keys: Vec<PathBuf>,
+}
+
+struct OwnerRegistry {
+    next_id: u64,
+    entries: Vec<OwnerEntry>,
+}
+
+/// Unified in-process ownership authority covering both direct (`MindStore`) and tenant
+/// (`TenantDb`) database opens, distinguishing exclusive `ReadWrite` writers from shared
+/// `ReadOnly` readers.
+static OWNERS: Mutex<OwnerRegistry> = Mutex::new(OwnerRegistry {
+    next_id: 1,
+    entries: Vec::new(),
+});
 
 /// Resolves the database path once: the canonical store root plus the leaf file name.
 ///
@@ -83,19 +103,22 @@ pub(crate) fn check_database_leaf(canonical: &Path) -> Result<(), StoreError> {
     }
 }
 
-/// Holds both the in-process owner claim and the optional cross-process companion writer lock
-/// for the lifetime of a `ReadWrite` connection worker.
-pub(crate) struct WriterGuard {
-    _owner: OwnerToken,
-    /// Held for its advisory lock; dropping it releases the lock and leaves the file in place.
+/// Holds the unified in-process owner claim and, for `ReadWrite` opens, the cross-process
+/// companion writer lock for the lifetime of a connection worker.
+pub(crate) struct OwnerGuard {
+    // Declaration order is load-bearing: Rust drops fields top-to-bottom, so `_writer_lock`
+    // explicitly calls `unlock()` to release the OS advisory lock BEFORE `_owner` removes the
+    // in-process claim from `OWNERS`. Reversing this would allow another thread in this process
+    // to claim `_owner` and hit a spurious self-inflicted `WriterLocked`.
     _writer_lock: Option<WriterLock>,
+    _owner: OwnerToken,
 }
 
-impl WriterGuard {
+impl OwnerGuard {
     pub(crate) fn new(owner: OwnerToken, writer_lock: Option<WriterLock>) -> Self {
         Self {
-            _owner: owner,
             _writer_lock: writer_lock,
+            _owner: owner,
         }
     }
 }
@@ -134,19 +157,23 @@ impl Drop for WriterLock {
     }
 }
 
-/// This process's exclusive claim on one database file, carried by its connection worker.
+/// This process's claim on one database file, carried by its connection worker.
 ///
 /// A claim holds the file's physical identity when the file exists — `inode:<dev>:<ino>` on unix,
 /// the canonicalized full path elsewhere — and always its canonical parent-plus-name key, so the
-/// same path is refused even while the identifier is being created. Every handle clone shares the
-/// worker, so the claim lasts exactly as long as the served connection: a clone that survives a
-/// dropped store keeps the keys claimed, and they are free again only after the worker exits.
+/// same path is refused even while the identifier is being created. `ReadWrite` claims are
+/// exclusive among `ReadWrite` owners (across both direct `MindStore` and `TenantDb` opens);
+/// `ReadOnly` claims are recorded without taking the writer lock or conflicting with a writer or
+/// other readers. Every handle clone shares the worker, so the claim lasts exactly as long as the
+/// served connection: a clone that survives a dropped store or `TenantAuthorities` keeps the
+/// claim and writer lock held until the worker exits.
 pub(crate) struct OwnerToken {
-    keys: Vec<PathBuf>,
+    id: OwnerId,
 }
 
 impl OwnerToken {
-    /// Claims `database`'s keys, or names the canonical path another open already serves.
+    /// Claims `database`'s keys in `ReadWrite` mode, or names the canonical path another writer
+    /// already serves.
     ///
     /// The claim is taken before the root lock and before any SQLite work, so a second independent
     /// open is refused without affecting the owner or touching the file.
@@ -158,23 +185,42 @@ impl OwnerToken {
 
     /// [`Self::claim`] for a path already resolved once via [`canonical_database_path`].
     pub(crate) fn claim_canonical(canonical: &Path) -> Result<Self, StoreError> {
+        Self::claim_canonical_with_mode(canonical, AccessMode::ReadWrite)
+    }
+
+    /// Claims `canonical` under the requested [`AccessMode`] in the unified owner registry.
+    ///
+    /// `ReadWrite` conflicts only with another live `ReadWrite` claim sharing any canonical or
+    /// physical identity key; `ReadOnly` never conflicts with an existing writer or reader.
+    pub(crate) fn claim_canonical_with_mode(
+        canonical: &Path,
+        mode: AccessMode,
+    ) -> Result<Self, StoreError> {
         let keys = claim_keys(canonical).map_err(io_failure)?;
-        let mut owners = OWNERS
+        let mut registry = OWNERS
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if keys.iter().any(|key| owners.contains(key)) {
-            drop(owners);
-            return Err(StoreError::AlreadyOpen(canonical.to_path_buf()));
+        if mode == AccessMode::ReadWrite {
+            let conflicted = registry.entries.iter().any(|entry| {
+                entry.mode == AccessMode::ReadWrite
+                    && keys.iter().any(|key| entry.keys.contains(key))
+            });
+            if conflicted {
+                drop(registry);
+                return Err(StoreError::AlreadyOpen(canonical.to_path_buf()));
+            }
         }
-        owners.extend(keys.iter().cloned());
-        drop(owners);
-        Ok(Self { keys })
+        let id = OwnerId(registry.next_id);
+        registry.next_id += 1;
+        registry.entries.push(OwnerEntry { id, mode, keys });
+        drop(registry);
+        Ok(Self { id })
     }
 
     /// Adds the file's physical identity once initialization created it: a claim on a file that
     /// did not exist yet held only its path key, and a hard link or a case variant of that file
     /// must meet the same owner.
-    pub(crate) fn with_identity(mut self, database: &Path) -> Self {
+    pub(crate) fn with_identity(self, database: &Path) -> Self {
         let Ok(canonical) = canonical_path(database) else {
             return self;
         };
@@ -185,16 +231,33 @@ impl OwnerToken {
             return self;
         }
         let identity = physical_identity(&canonical, &metadata);
-        if self.keys.contains(&identity) {
-            return self;
-        }
-        let mut owners = OWNERS
+        let mut registry = OWNERS
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !owners.contains(&identity) {
-            owners.push(identity.clone());
-            self.keys.push(identity);
+        let is_writer = registry
+            .entries
+            .iter()
+            .find(|entry| entry.id == self.id)
+            .map(|entry| entry.mode == AccessMode::ReadWrite)
+            .unwrap_or(false);
+        let taken_by_other_writer = is_writer
+            && registry.entries.iter().any(|entry| {
+                entry.id != self.id
+                    && entry.mode == AccessMode::ReadWrite
+                    && entry.keys.contains(&identity)
+            });
+        if !taken_by_other_writer {
+            if let Some(entry) = registry
+                .entries
+                .iter_mut()
+                .find(|entry| entry.id == self.id)
+            {
+                if !entry.keys.contains(&identity) {
+                    entry.keys.push(identity);
+                }
+            }
         }
+        drop(registry);
         self
     }
 }
@@ -204,7 +267,41 @@ impl Drop for OwnerToken {
         OWNERS
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .retain(|claimed| !self.keys.contains(claimed));
+            .entries
+            .retain(|entry| entry.id != self.id);
+    }
+}
+
+/// Test-only inspection helpers for the unified ownership registry.
+#[cfg(test)]
+pub(crate) fn has_owner(canonical: &Path, mode: AccessMode) -> bool {
+    let keys = claim_keys(canonical).unwrap_or_else(|_| vec![canonical.to_path_buf()]);
+    OWNERS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .entries
+        .iter()
+        .any(|entry| entry.mode == mode && keys.iter().any(|key| entry.keys.contains(key)))
+}
+
+/// Test-only check whether the companion writer lock file is currently locked by another open fd.
+#[cfg(test)]
+pub(crate) fn is_writer_lock_held(canonical: &Path) -> bool {
+    let path = writer_lock_path(canonical);
+    let Ok(file) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+    else {
+        return false;
+    };
+    match file.try_lock() {
+        Ok(()) => {
+            let _ = file.unlock();
+            false
+        }
+        Err(std::fs::TryLockError::WouldBlock) => true,
+        Err(std::fs::TryLockError::Error(_)) => false,
     }
 }
 
@@ -216,6 +313,7 @@ pub(crate) struct OpenLock {
 
 impl OpenLock {
     /// Locks the canonical store root that holds `database`, before any SQLite connection exists.
+    #[cfg(test)]
     pub(crate) fn acquire(database: &Path) -> io::Result<Self> {
         let root = canonical_root(database)?;
         let artifact = open_artifact(&root.join(LOCK_NAME))?;

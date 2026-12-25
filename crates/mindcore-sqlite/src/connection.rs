@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
@@ -26,9 +26,9 @@ use sqlx::sqlite::SqliteConnection;
 use sqlx::{Connection as _, Sqlite, Transaction};
 
 use crate::executor::LocalExecutor;
+use crate::open_lock::OwnerGuard;
 #[cfg(test)]
 use crate::open_lock::OwnerToken;
-use crate::open_lock::WriterGuard;
 use crate::schema::SchemaRefusal;
 
 /// Everything opening a store can fail with.
@@ -83,9 +83,35 @@ pub enum AccessMode {
 /// A cloneable handle to one SQLite connection owned by this store.
 ///
 /// Every clone names the same connection and the same worker: closing one closes all of them.
+/// Dropping the last clone notifies the worker without destroying the shared state or parked
+/// connection on the caller thread; the worker retains its own `Arc<ConnectionInner>` and runs
+/// close -> release owner/writer lock -> ack exit before exiting.
 #[derive(Clone)]
 pub struct ConnectionHandle {
+    handle: Arc<HandleToken>,
+}
+
+/// Tracks live external [`ConnectionHandle`] clones separately from the worker's own
+/// `Arc<ConnectionInner>` so last-handle drop never tears down the connection on the caller thread.
+struct HandleToken {
     inner: Arc<ConnectionInner>,
+}
+
+impl Drop for HandleToken {
+    fn drop(&mut self) {
+        let wakers = {
+            let mut state = self.inner.lock();
+            state.handles_alive = false;
+            state.closed = true;
+            // Signal the worker without marking `exited`: dropping the sender wakes `recv()` with
+            // `Disconnected` even if a close send had failed, and `ExitGuard` runs full teardown
+            // (await any outstanding lease -> close connection -> release owner/lock -> ack exit).
+            state.commands.take();
+            state.take_wakers()
+        };
+        self.inner.teardown_cv.notify_all();
+        wake(wakers);
+    }
 }
 
 /// Which terminal statement a fence actually observed, as opposed to the decision it was handed.
@@ -175,10 +201,10 @@ impl ConnectionLease {
     pub(crate) fn promote_in_place(
         &mut self,
         new_connection: SqliteConnection,
-        guard: WriterGuard,
+        guard: OwnerGuard,
     ) -> SqliteConnection {
         let mut state = self.inner.lock();
-        state.writer_guard = Some(Arc::new(guard));
+        state.owner_guard = Some(guard);
         state.access_mode = AccessMode::ReadWrite;
         drop(state);
         self.access_mode = AccessMode::ReadWrite;
@@ -1129,11 +1155,12 @@ impl Drop for ConnectionLease {
         let Some(mut connection) = self.connection.take() else {
             return;
         };
-        // A retired or unproven connection is closed, never served again: nothing it could still
-        // owe is worth a statement on this thread, because closing decides both the transaction and
-        // the policy. A worker still running a late `BEGIN` needs no answer from here either — it
-        // rolls that transaction back as it closes.
-        if self.terminal.retired || std::mem::take(&mut self.terminal.begin_unproven) {
+        // A retired, unproven, or already-closing connection is closed on the worker, never served
+        // again: nothing it could still owe is worth a statement on this thread, because closing
+        // decides both the transaction and the policy. A worker still running a late `BEGIN` needs
+        // no answer from here either — it rolls that transaction back as it closes.
+        let closing = self.inner.lock().closed;
+        if closing || self.terminal.retired || std::mem::take(&mut self.terminal.begin_unproven) {
             self.terminal.quarantine_owed_transaction();
         } else {
             // A transaction its caller opened and never ended is this function's: an early refusal,
@@ -1170,7 +1197,7 @@ impl Drop for ConnectionLease {
                 }
             }
         }
-        let wakers = {
+        let (notify_teardown, wakers) = {
             let mut state = self.inner.lock();
             // A retired connection is never served again: the handle closes instead of parking a
             // connection whose transaction state the database did not prove.
@@ -1178,10 +1205,14 @@ impl Drop for ConnectionLease {
                 state.closed = true;
             }
             state.parked = Some(connection);
+            state.lease_out = false;
             // A close whose future was cancelled still ends the worker once this lease returns.
-            ConnectionInner::request_close(&mut state);
-            state.take_wakers()
+            let disconnected = ConnectionInner::request_close(&mut state);
+            (state.closed || disconnected, state.take_wakers())
         };
+        if notify_teardown {
+            self.inner.teardown_cv.notify_all();
+        }
         wake(wakers);
     }
 }
@@ -1189,6 +1220,10 @@ impl Drop for ConnectionLease {
 impl ConnectionHandle {
     /// Five-second handle-acquisition deadline, matching SQLite's busy timeout.
     pub const DEFAULT_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
+
+    fn inner(&self) -> &Arc<ConnectionInner> {
+        &self.handle.inner
+    }
 
     /// Takes the connection under the handle's current deadline.
     pub async fn acquire(&self) -> Result<ConnectionLease, StoreError> {
@@ -1209,7 +1244,7 @@ impl ConnectionHandle {
             return Err(StoreError::InvalidAcquireTimeout);
         }
         Acquire {
-            inner: Arc::clone(&self.inner),
+            inner: Arc::clone(self.inner()),
             deadline: Instant::now() + timeout,
             ticket: None,
             registration: None,
@@ -1219,7 +1254,7 @@ impl ConnectionHandle {
 
     /// Changes the deadline later acquisitions start with; waiters keep the one they began with.
     pub fn set_acquire_timeout(&self, timeout: Duration) -> Result<(), StoreError> {
-        let mut state = self.inner.lock();
+        let mut state = self.inner().lock();
         if state.closed {
             return Err(StoreError::ConnectionClosed);
         }
@@ -1232,12 +1267,12 @@ impl ConnectionHandle {
 
     /// The deadline new acquisitions start with.
     pub fn acquire_timeout(&self) -> Duration {
-        self.inner.lock().acquire_timeout
+        self.inner().lock().acquire_timeout
     }
 
     /// The effective access mode this handle currently serves under.
     pub fn access_mode(&self) -> AccessMode {
-        self.inner.lock().access_mode
+        self.inner().lock().access_mode
     }
 
     /// Returns [`StoreError::ReadOnly`] when this handle cannot perform writes.
@@ -1250,7 +1285,7 @@ impl ConnectionHandle {
 
     /// Whether close was requested on this handle or any of its clones.
     pub fn is_closed(&self) -> bool {
-        self.inner.lock().closed
+        self.inner().lock().closed
     }
 
     /// Closes the connection and resolves after the worker acknowledged the exit.
@@ -1260,7 +1295,7 @@ impl ConnectionHandle {
     /// that same acknowledgement. A waiter woken by the close answers
     /// [`StoreError::ConnectionClosed`].
     pub async fn close(&self) -> Result<(), StoreError> {
-        self.inner.close().await
+        self.inner().close().await
     }
 
     /// Runs one synchronous job on this handle's only connection.
@@ -1288,7 +1323,8 @@ impl ConnectionHandle {
     /// Adopts an already initialized connection onto a worker of its own.
     ///
     /// An unregistered adoption: the connection carries no process ownership claim, so this is the
-    /// seam for test, in-memory and tenant handles.
+    /// seam for test and in-memory handles.
+    #[cfg(test)]
     pub(crate) fn adopt(
         connection: SqliteConnection,
         acquire_timeout: Duration,
@@ -1307,16 +1343,16 @@ impl ConnectionHandle {
             connection,
             acquire_timeout,
             AccessMode::ReadWrite,
-            Some(WriterGuard::new(owner, None)),
+            Some(OwnerGuard::new(owner, None)),
         )
     }
 
-    /// Adopts a connection with an explicit [`AccessMode`] and optional [`WriterGuard`].
+    /// Adopts a connection with an explicit [`AccessMode`] and optional [`OwnerGuard`].
     pub(crate) fn adopt_mode(
         connection: SqliteConnection,
         acquire_timeout: Duration,
         access_mode: AccessMode,
-        writer_guard: Option<WriterGuard>,
+        owner_guard: Option<OwnerGuard>,
     ) -> Result<Self, StoreError> {
         if acquire_timeout.is_zero() {
             // Nothing will serve this connection: close it on this thread, never in a destructor.
@@ -1325,24 +1361,33 @@ impl ConnectionHandle {
         }
         let (commands, receiver) = mpsc::channel();
         let inner = Arc::new(ConnectionInner {
+            teardown_cv: Condvar::new(),
             begin_suspensions: AtomicUsize::new(0),
             policy_restores: AtomicUsize::new(0),
             terminal_suspensions: AtomicUsize::new(0),
             transactions: AtomicUsize::new(0),
             state: Mutex::new(State {
-                commands,
+                commands: Some(commands),
                 acquire_timeout,
                 access_mode,
                 next_ticket: 0,
                 queue: VecDeque::new(),
                 parked: Some(connection),
-                writer_guard: writer_guard.map(Arc::new),
+                lease_out: false,
+                owner_guard,
                 registrations: HashMap::new(),
                 next_registration: 0,
                 #[cfg(any(test, feature = "test-gates"))]
                 begin_hold: None,
                 #[cfg(any(test, feature = "test-gates"))]
                 finish_hold: None,
+                #[cfg(test)]
+                teardown_probe: None,
+                #[cfg(test)]
+                fail_next_wake_send: false,
+                #[cfg(test)]
+                fail_next_close_send: false,
+                handles_alive: true,
                 closed: false,
                 close_sent: false,
                 exited: false,
@@ -1358,10 +1403,10 @@ impl ConnectionHandle {
             return Err(close_unserved(&inner, refused));
         }
         let unwind = next_unwind();
-        let weak = Arc::downgrade(&inner);
+        let worker_inner = Arc::clone(&inner);
         std::thread::Builder::new()
             .name("mindcore-sqlite-connection".to_string())
-            .spawn(move || run_worker(receiver, weak, unwind))
+            .spawn(move || run_worker(receiver, worker_inner, unwind))
             .map_err(|error| {
                 // The connection was never served: it closes on this thread, and only then is the
                 // claim released.
@@ -1370,13 +1415,15 @@ impl ConnectionHandle {
                 ));
                 close_unserved(&inner, refused)
             })?;
-        Ok(Self { inner })
+        Ok(Self {
+            handle: Arc::new(HandleToken { inner }),
+        })
     }
 
     /// The number of waiters queued for the connection, for the deterministic in-crate tests.
     #[cfg(test)]
     fn waiting(&self) -> usize {
-        self.inner.lock().queue.len()
+        self.inner().lock().queue.len()
     }
 
     /// How many `BEGIN` statement futures on this handle reached their first suspension.
@@ -1386,7 +1433,7 @@ impl ConnectionHandle {
     /// earlier statements drained that channel sees its first suspension as the handoff.
     #[doc(hidden)]
     pub fn begin_suspensions(&self) -> usize {
-        self.inner.begin_suspensions.load(Ordering::SeqCst)
+        self.inner().begin_suspensions.load(Ordering::SeqCst)
     }
 
     /// Test seam: pauses this handle's next `BEGIN` after its first poll until the returned hold
@@ -1394,9 +1441,9 @@ impl ConnectionHandle {
     #[cfg(any(test, feature = "test-gates"))]
     #[doc(hidden)]
     pub fn hold_next_begin(&self) -> BeginHold {
-        self.inner.lock().begin_hold = Some(HeldBegin::default());
+        self.inner().lock().begin_hold = Some(HeldBegin::default());
         BeginHold {
-            inner: Arc::clone(&self.inner),
+            inner: Arc::clone(self.inner()),
         }
     }
 
@@ -1407,12 +1454,12 @@ impl ConnectionHandle {
     pub fn hold_next_finish(&self) -> FinishHold {
         let (entered, entered_events) = mpsc::channel();
         let (release, released) = mpsc::channel();
-        self.inner.lock().finish_hold = Some(HeldFinish {
+        self.inner().lock().finish_hold = Some(HeldFinish {
             entered,
             release: released,
         });
         FinishHold {
-            inner: Arc::clone(&self.inner),
+            inner: Arc::clone(self.inner()),
             entered: entered_events,
             release,
         }
@@ -1424,7 +1471,7 @@ impl ConnectionHandle {
     /// so a regression can tell a batched read from one round trip per item.
     #[doc(hidden)]
     pub fn transactions(&self) -> usize {
-        self.inner.transactions.load(Ordering::SeqCst)
+        self.inner().transactions.load(Ordering::SeqCst)
     }
 
     /// How many drop-time busy-policy restores this handle's leases drove.
@@ -1433,7 +1480,7 @@ impl ConnectionHandle {
     /// any statement, so this stays at zero for that path.
     #[doc(hidden)]
     pub fn policy_restores(&self) -> usize {
-        self.inner.policy_restores.load(Ordering::SeqCst)
+        self.inner().policy_restores.load(Ordering::SeqCst)
     }
 
     /// How many terminal statement futures on this handle reached their first suspension.
@@ -1442,13 +1489,47 @@ impl ConnectionHandle {
     /// is still owed, which is the cancellation window the regressions drive.
     #[doc(hidden)]
     pub fn terminal_suspensions(&self) -> usize {
-        self.inner.terminal_suspensions.load(Ordering::SeqCst)
+        self.inner().terminal_suspensions.load(Ordering::SeqCst)
+    }
+
+    /// Test-only: attaches an instance-scoped teardown observer invoked outside the state mutex.
+    #[cfg(test)]
+    pub(crate) fn set_teardown_probe(&self, probe: Arc<dyn Fn(&'static str) + Send + Sync>) {
+        self.inner().lock().teardown_probe = Some(probe);
+    }
+
+    /// Test-only: forces the next `Command::Wake` send on this instance to fail.
+    #[cfg(test)]
+    pub(crate) fn fail_next_wake_send(&self) {
+        self.inner().lock().fail_next_wake_send = true;
+    }
+
+    /// Test-only: forces the next `Command::Close` send on this instance to fail.
+    #[cfg(test)]
+    pub(crate) fn fail_next_close_send(&self) {
+        self.inner().lock().fail_next_close_send = true;
+    }
+
+    /// Test-only: sends a panic trigger directly to this instance's worker thread.
+    #[cfg(test)]
+    pub(crate) fn trigger_worker_panic(&self) {
+        let mut state = self.inner().lock();
+        let _ = ConnectionInner::send_command(&mut state, Command::PanicForTest);
+    }
+
+    /// Test-only: returns whether this instance's worker has acknowledged exit.
+    #[cfg(test)]
+    pub(crate) fn is_exited(&self) -> bool {
+        self.inner().lock().exited
     }
 }
 
 /// The shared control block: one connection, one queue, one worker.
 struct ConnectionInner {
     state: Mutex<State>,
+    /// Notified when an outstanding lease returns or teardown starts while a worker waits in
+    /// [`ExitGuard::drop`].
+    teardown_cv: Condvar,
     /// How many `BEGIN` statement futures on this handle reached their first suspension. A
     /// suspension is not by itself a handoff: a send on SQLx's bounded command channel can be
     /// pending too, so this counts the stage the lease reached, never a delivery the worker
@@ -1472,6 +1553,9 @@ enum Command {
     Wake,
     /// Close the connection and end the worker.
     Close,
+    /// Test-only: panics on this worker instance to exercise `ExitGuard` unwind teardown.
+    #[cfg(test)]
+    PanicForTest,
 }
 
 /// One queued acquisition, in arrival order.
@@ -1481,17 +1565,19 @@ struct Queued {
 }
 
 struct State {
-    commands: mpsc::Sender<Command>,
+    commands: Option<mpsc::Sender<Command>>,
     acquire_timeout: Duration,
     access_mode: AccessMode,
     next_ticket: u64,
     /// Waiters in arrival order; only the front one may take the connection.
     queue: VecDeque<Queued>,
     /// The connection is free and parked here; taken while a lease holds it or the close ends.
-    /// Declared before `writer_guard` so SQLite closes before the owner claim and writer lock drop.
+    /// Declared before `owner_guard` so SQLite closes before the owner claim and writer lock drop.
     parked: Option<SqliteConnection>,
-    /// Process owner claim and companion writer lock held for the lifetime of a `ReadWrite` handle.
-    writer_guard: Option<Arc<WriterGuard>>,
+    /// True while a [`ConnectionLease`] currently owns the connection.
+    lease_out: bool,
+    /// Process owner claim and, for `ReadWrite` handles, companion writer lock.
+    owner_guard: Option<OwnerGuard>,
     /// Wakers of the futures pending on this state, one per future, drained when it changes.
     registrations: HashMap<u64, Waker>,
     /// The next key handed to a pending future, so its re-polls replace one registration.
@@ -1502,6 +1588,17 @@ struct State {
     /// Test seam: the arm that pauses the next terminal once it first suspends.
     #[cfg(any(test, feature = "test-gates"))]
     finish_hold: Option<HeldFinish>,
+    /// Test-only per-instance teardown observer.
+    #[cfg(test)]
+    teardown_probe: Option<Arc<dyn Fn(&'static str) + Send + Sync>>,
+    /// Test-only per-instance fault injection for `Command::Wake` send failure.
+    #[cfg(test)]
+    fail_next_wake_send: bool,
+    /// Test-only per-instance fault injection for `Command::Close` send failure.
+    #[cfg(test)]
+    fail_next_close_send: bool,
+    /// False once the last external [`ConnectionHandle`] clone has dropped.
+    handles_alive: bool,
     closed: bool,
     close_sent: bool,
     exited: bool,
@@ -1546,14 +1643,17 @@ impl ConnectionInner {
     /// exit acknowledgement.
     ///
     /// The request is recorded in the state before the first `Pending`, so it outlives this
-    /// future: the lease return or the first poll sends the one close command, and cancelling the
-    /// waiter strands neither the worker nor the connection. Any close caller may send it, and
+    /// future: the worker awaits any outstanding lease, closes the connection, releases the owner
+    /// claim and writer lock, and only then marks exited. Any close caller may trigger it, and
     /// later callers wait for that same acknowledgement.
     async fn close(self: &Arc<Self>) -> Result<(), StoreError> {
-        {
+        let disconnected = {
             let mut state = self.lock();
             state.closed = true;
-            Self::request_close(&mut state);
+            Self::request_close(&mut state)
+        };
+        if disconnected {
+            self.teardown_cv.notify_all();
         }
         self.wake_all();
         let mut registration = Registration {
@@ -1565,13 +1665,16 @@ impl ConnectionInner {
             if state.exited {
                 return Poll::Ready(Ok(()));
             }
-            Self::request_close(&mut state);
-            if state.exited {
-                // The worker is gone, so there is nothing left to acknowledge.
-                let wakers = state.take_wakers();
+            let disconnected = Self::request_close(&mut state);
+            if disconnected {
                 drop(state);
-                wake(wakers);
-                return Poll::Ready(Ok(()));
+                registration.inner.teardown_cv.notify_all();
+                let mut state = registration.inner.lock();
+                if state.exited {
+                    return Poll::Ready(Ok(()));
+                }
+                Self::register(&mut state, &mut registration.id, context.waker());
+                return Poll::Pending;
             }
             Self::register(&mut state, &mut registration.id, context.waker());
             Poll::Pending
@@ -1579,16 +1682,49 @@ impl ConnectionInner {
         .await
     }
 
-    /// Sends the one close command once the connection is parked and close was requested, so the
-    /// request survives the future that made it: a later lease return still ends the worker.
-    fn request_close(state: &mut State) {
-        if !state.closed || state.close_sent || state.parked.is_none() {
-            return;
+    /// Sends a command to the worker, honoring per-instance test fault injection.
+    fn send_command(state: &mut State, command: Command) -> bool {
+        #[cfg(test)]
+        match command {
+            Command::Wake if state.fail_next_wake_send => {
+                state.fail_next_wake_send = false;
+                return false;
+            }
+            Command::Close if state.fail_next_close_send => {
+                state.fail_next_close_send = false;
+                return false;
+            }
+            _ => {}
+        }
+        match state.commands.as_ref() {
+            Some(sender) => sender.send(command).is_ok(),
+            None => false,
+        }
+    }
+
+    /// Sends the one close command once close was requested.
+    ///
+    /// Returns `true` when sending failed and the channel sender was dropped to disconnect the
+    /// worker so it wakes and performs worker-owned teardown. Never marks `exited = true` on the
+    /// caller thread: only the worker marks exit after closing SQLite and releasing ownership.
+    fn request_close(state: &mut State) -> bool {
+        if !state.closed || state.close_sent {
+            return false;
         }
         state.close_sent = true;
-        if state.commands.send(Command::Close).is_err() {
-            // The worker is gone, so there is nothing left to acknowledge.
-            state.exited = true;
+        if !Self::send_command(state, Command::Close) {
+            state.commands.take();
+            return true;
+        }
+        false
+    }
+
+    /// Records a teardown milestone on the per-instance observer (invoked outside the lock).
+    #[cfg(test)]
+    fn record_teardown_event(&self, event: &'static str) {
+        let probe = self.lock().teardown_probe.clone();
+        if let Some(probe) = probe {
+            probe(event);
         }
     }
 
@@ -1681,7 +1817,20 @@ impl Future for Acquire {
             });
             this.ticket = Some(ticket);
             // The worker sleeps until the earliest queued deadline; tell it the queue moved.
-            let _ = state.commands.send(Command::Wake);
+            // If sending Wake fails, disconnect the channel so the worker runs full teardown
+            // (await lease -> close -> release owner/lock -> ack exit) instead of stranding.
+            if !ConnectionInner::send_command(&mut state, Command::Wake) {
+                state.closed = true;
+                state.commands.take();
+                ConnectionInner::leave(&mut state, ticket);
+                this.ticket = None;
+                ConnectionInner::deregister(&mut state, &mut this.registration);
+                let wakers = state.take_wakers();
+                drop(state);
+                this.inner.teardown_cv.notify_all();
+                wake(wakers);
+                return Poll::Ready(Err(StoreError::ConnectionClosed));
+            }
         }
         let ticket = this.ticket.expect("a queued acquisition holds a ticket");
         let refusal = if state.closed {
@@ -1698,6 +1847,7 @@ impl Future for Acquire {
             match state.parked.take() {
                 Some(connection) => {
                     let access_mode = state.access_mode;
+                    state.lease_out = true;
                     state.queue.pop_front();
                     this.ticket = None;
                     ConnectionInner::deregister(&mut state, &mut this.registration);
@@ -1784,24 +1934,26 @@ fn close_unserved(inner: &Arc<ConnectionInner>, error: StoreError) -> StoreError
     if let Some(connection) = parked {
         let _ = futures_executor::block_on(connection.close());
     }
-    let guard = inner.lock().writer_guard.take();
+    let guard = inner.lock().owner_guard.take();
     drop(guard);
+    inner.mark_exited();
     error
 }
 
-/// Runs the handle's worker: closes the connection on request and wakes deadline waiters.
+/// Runs the handle's worker: wakes deadline waiters and owns teardown on every exit path.
 ///
-/// The worker sleeps no longer than the earliest queued deadline, so a caller parked on an
-/// executor that only re-polls on a wake still observes its timeout when the lease never returns.
-/// It exits when the last handle — a lease keeps one alive — is dropped, so a handle dropped
-/// without close still releases its connection on this thread.
+/// The worker holds a strong [`Arc<ConnectionInner>`] so last-handle drop never destroys the
+/// control block or parked connection on the caller thread. On close, last-handle disconnect, wake
+/// or send failure, or panic unwind, [`ExitGuard`] waits for any outstanding lease to return,
+/// closes the SQLite connection, releases the owner claim and companion writer lock, and only then
+/// marks the handle exited.
 fn run_worker(
     commands: mpsc::Receiver<Command>,
-    inner: std::sync::Weak<ConnectionInner>,
+    inner: Arc<ConnectionInner>,
     unwind: UnwindWorker,
 ) {
     let exit = ExitGuard {
-        inner: inner.clone(),
+        inner: Arc::clone(&inner),
     };
     #[cfg(test)]
     if unwind.0 {
@@ -1810,26 +1962,23 @@ fn run_worker(
     #[cfg(not(test))]
     let _ = unwind;
     loop {
-        let limit = match inner.upgrade() {
-            Some(inner) => {
-                let state = inner.lock();
-                state
-                    .queue
-                    .iter()
-                    .map(|queued| queued.deadline)
-                    .min()
-                    .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+        let limit = {
+            let state = inner.lock();
+            if state.closed || !state.handles_alive {
+                break;
             }
-            // Every handle and lease is gone; the connection went with the state.
-            None => break,
+            state
+                .queue
+                .iter()
+                .map(|queued| queued.deadline)
+                .min()
+                .map(|deadline| deadline.saturating_duration_since(Instant::now()))
         };
         let command = match limit {
             Some(limit) => match commands.recv_timeout(limit) {
                 Ok(command) => command,
                 Err(RecvTimeoutError::Timeout) => {
-                    if let Some(inner) = inner.upgrade() {
-                        inner.expire_waiters();
-                    }
+                    inner.expire_waiters();
                     continue;
                 }
                 Err(RecvTimeoutError::Disconnected) => break,
@@ -1841,45 +1990,64 @@ fn run_worker(
         };
         match command {
             Command::Wake => {}
-            Command::Close => {
-                let parked = inner.upgrade().and_then(|inner| inner.lock().parked.take());
-                if let Some(connection) = parked {
-                    let _ = futures_executor::block_on(connection.close());
-                }
-                // The native close comes first, and the claim and writer lock are free before the
-                // exit is acknowledged, so a caller may reopen the file the moment `close` resolves.
-                let guard = inner
-                    .upgrade()
-                    .and_then(|inner| inner.lock().writer_guard.take());
-                drop(guard);
-                if let Some(inner) = inner.upgrade() {
-                    inner.mark_exited();
-                }
-                break;
-            }
+            Command::Close => break,
+            #[cfg(test)]
+            Command::PanicForTest => panic!("test: runtime worker panic"),
         }
     }
     drop(exit);
 }
 
-/// Settles the worker on every exit — close, disconnect or unwind: closes the connection it still
-/// parks, releases the claim and writer lock, and only then marks the handle exited.
+/// Settles the worker on every exit — close, last-handle drop, send/wake failure, or unwind:
+/// 1. Marks closed, disconnects the command channel, and wakes queued waiters.
+/// 2. Waits until any outstanding lease returns its connection.
+/// 3. Explicitly closes the SQLite connection on the worker thread.
+/// 4. Drops the owner guard (unlocking the OS companion writer lock before releasing the
+///    in-process owner claim).
+/// 5. Marks the handle exited and notifies all close waiters.
 struct ExitGuard {
-    inner: std::sync::Weak<ConnectionInner>,
+    inner: Arc<ConnectionInner>,
 }
 
 impl Drop for ExitGuard {
     fn drop(&mut self) {
-        let Some(inner) = self.inner.upgrade() else {
-            return;
+        let wakers = {
+            let mut state = self.inner.lock();
+            state.closed = true;
+            state.commands.take();
+            state.take_wakers()
         };
-        let parked = inner.lock().parked.take();
-        if let Some(connection) = parked {
+        wake(wakers);
+
+        let connection = {
+            let mut state = self.inner.lock();
+            while state.lease_out {
+                state = self
+                    .inner
+                    .teardown_cv
+                    .wait(state)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+            state.parked.take()
+        };
+
+        if let Some(connection) = connection {
             let _ = futures_executor::block_on(connection.close());
+            #[cfg(test)]
+            self.inner.record_teardown_event("connection-closed");
         }
-        let guard = inner.lock().writer_guard.take();
+
+        let guard = {
+            let mut state = self.inner.lock();
+            state.owner_guard.take()
+        };
         drop(guard);
-        inner.mark_exited();
+        #[cfg(test)]
+        self.inner.record_teardown_event("owner-released");
+
+        #[cfg(test)]
+        self.inner.record_teardown_event("exit-acked");
+        self.inner.mark_exited();
     }
 }
 
@@ -2076,13 +2244,13 @@ mod tests {
         // Cancelled like an outer deadline would: no future is left to poll it again.
         drop(close);
         assert!(
-            !handle.inner.lock().exited,
+            !handle.inner().lock().exited,
             "the worker is still waiting for the lease"
         );
 
         drop(held);
         wait_until(|| {
-            let state = handle.inner.lock();
+            let state = handle.inner().lock();
             state.exited && state.parked.is_none()
         });
     }

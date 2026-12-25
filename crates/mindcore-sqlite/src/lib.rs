@@ -4,6 +4,8 @@ mod connection;
 mod executor;
 mod knowledge;
 mod open_lock;
+#[cfg(test)]
+mod ownership_teardown_tests;
 mod repository;
 mod schema;
 mod store;

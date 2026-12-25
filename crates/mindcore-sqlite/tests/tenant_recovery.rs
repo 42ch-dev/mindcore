@@ -127,9 +127,10 @@ async fn a_newer_tenant_authority_keeps_a_pending_wal_byte_identical() {
     );
 }
 
-/// Two independent openers — each with its own cache, as two `open_authenticated_client` calls are
-/// — cannot serialize on the per-instance cache lock, so the root's open lock is what keeps a fresh
-/// tenant authority from being classified as foreign.
+/// Multiple independent openers racing the first open of one tenant serialize initialization on
+/// the root open lock and enforce unified single-writer ownership: exactly one succeeds and serves
+/// a complete migration set, while every other independent opener is refused cleanly with the
+/// already-open or writer-locked refusal instead of silently opening duplicate writable connections.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn concurrent_first_opens_of_one_tenant_serialize_on_the_root_lock() {
     let temp = tempfile::tempdir().expect("private temporary root");
@@ -153,27 +154,45 @@ async fn concurrent_first_opens_of_one_tenant_serialize_on_the_root_lock() {
             }
         }));
     }
+    let mut winners = Vec::new();
+    let mut refused_count = 0usize;
     for task in tasks {
-        let connection = task
-            .await
-            .expect("the open task")
-            .expect("a fresh tenant authority opens for every cooperating caller");
-        let mut lease = connection
-            .acquire()
-            .await
-            .expect("the authority's connection");
-        let applied: Vec<i64> =
-            sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
-                .fetch_all(&mut *lease)
-                .await
-                .expect("read the applied set");
-        assert_eq!(applied, embedded_versions(), "one complete migration set");
-        drop(lease);
-        connection
-            .close()
-            .await
-            .expect("close the authority's connection");
+        match task.await.expect("the open task") {
+            Ok(connection) => winners.push(connection),
+            Err(message) => {
+                assert!(
+                    message.contains("already open") || message.contains("writer lock"),
+                    "unexpected refusal for losing concurrent opener: {message}"
+                );
+                refused_count += 1;
+            }
+        }
     }
+    assert_eq!(
+        winners.len(),
+        1,
+        "exactly one independent ReadWrite opener wins unified ownership"
+    );
+    assert_eq!(
+        refused_count, 5,
+        "the five losing openers are refused cleanly"
+    );
+    let connection = winners.pop().expect("winning connection");
+    let mut lease = connection
+        .acquire()
+        .await
+        .expect("the authority's connection");
+    let applied: Vec<i64> =
+        sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(&mut *lease)
+            .await
+            .expect("read the applied set");
+    assert_eq!(applied, embedded_versions(), "one complete migration set");
+    drop(lease);
+    connection
+        .close()
+        .await
+        .expect("close the authority's connection");
     assert!(
         root.join("tenants")
             .join(TENANT)
@@ -201,7 +220,8 @@ async fn first_open(
 
 /// Q08-AC13: two independent tenant caches race the first open of one authority on a
 /// single-threaded executor. Each open's whole window runs on its startup worker, so neither can
-/// hold the only executor thread while waiting for the lock the other must release.
+/// hold the only executor thread while waiting for the lock the other must release; exactly one
+/// wins unified ReadWrite ownership and the other is refused cleanly without deadlock.
 #[tokio::test(flavor = "current_thread")]
 async fn concurrent_first_opens_of_one_tenant_complete_on_a_single_executor_thread() {
     let temp = tempfile::tempdir().expect("private temporary root");
@@ -215,26 +235,29 @@ async fn concurrent_first_opens_of_one_tenant_complete_on_a_single_executor_thre
     })
     .await
     .expect("both first opens finish on one executor thread");
-    for connection in [
-        first.expect("the first caller is served"),
-        second.expect("the second caller is served"),
-    ] {
-        let mut lease = connection
-            .acquire()
+    let (winner, loser) = match (first, second) {
+        (Ok(winner), Err(loser)) | (Err(loser), Ok(winner)) => (winner, loser),
+        (Ok(_), Ok(_)) => panic!("two independent ReadWrite tenant openers must not both succeed"),
+        (Err(first), Err(second)) => {
+            panic!("one concurrent opener must win, got: {first}; {second}")
+        }
+    };
+    assert!(
+        loser.contains("already open") || loser.contains("writer lock"),
+        "unexpected refusal for losing concurrent opener: {loser}"
+    );
+    let mut lease = winner.acquire().await.expect("the authority's connection");
+    let applied: Vec<i64> =
+        sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(&mut *lease)
             .await
-            .expect("the authority's connection");
-        let applied: Vec<i64> =
-            sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
-                .fetch_all(&mut *lease)
-                .await
-                .expect("read the applied set");
-        assert_eq!(applied, embedded_versions(), "one complete migration set");
-        drop(lease);
-        connection
-            .close()
-            .await
-            .expect("close the authority's connection");
-    }
+            .expect("read the applied set");
+    assert_eq!(applied, embedded_versions(), "one complete migration set");
+    drop(lease);
+    winner
+        .close()
+        .await
+        .expect("close the authority's connection");
 }
 
 /// A probe connection on the authority that never creates it: an absent file is an error, not a new file.
