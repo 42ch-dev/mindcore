@@ -10,6 +10,7 @@ import {
   unreleasedBody,
   withCuratedBody,
 } from "./render-changelog.mjs";
+import { replaceNshLockVersions, replaceNshManifestVersions } from "./bump-version.mjs";
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 
@@ -221,7 +222,15 @@ describe("next-version", () => {
 
   it("rejects non-strict SemVer inputs", () => {
     const root = createFixture();
-    for (const bad of ["0.02.0", "0.2.0-rc.01", "0.2.0-01", "0.2.0-", "0.2.0-alpha..1", "00.2.0"]) {
+    for (const bad of [
+      "0.02.0",
+      "0.2.0-rc.01",
+      "0.2.0-01",
+      "0.2.0-",
+      "0.2.0-alpha..1",
+      "00.2.0",
+      " 0.2.0-rc.1 ",
+    ]) {
       const result = run(root, "next-version.mjs", [bad]);
       assert.notEqual(result.status, 0, `${bad} should be refused`);
       assert.match(result.stderr, /Invalid SemVer/);
@@ -821,6 +830,40 @@ describe("bump-version", () => {
     });
     assert.equal(updatedViewerLock.packages[1].version, "0.2.0-rc.1");
     assert.equal(updatedViewerLock.packages[2].version, "0.2.0-rc.1");
+  });
+
+  it("handles non-caret pins, unchanged formatting, and path+source lock entries", () => {
+    const appDir = "/repo/apps/mind-viewer";
+    const internalDirs = new Set(["/repo/crates/mindcore-nshm"]);
+
+    const nonCaretManifest = `{\n  "dependencies": {\n    "mindcore-nshm": {\n      "path": "../../crates/mindcore-nshm",\n      "version": "0.2.0-alpha.1"\n    }\n  }\n}\n`;
+    const bumpedManifest = replaceNshManifestVersions(
+      nonCaretManifest,
+      appDir,
+      internalDirs,
+      "0.2.0-rc.1",
+    );
+    assert.equal(
+      JSON.parse(bumpedManifest).dependencies["mindcore-nshm"].version,
+      "0.2.0-rc.1",
+    );
+
+    const compactUnchangedManifest = `{"dependencies":{"mindcore-nshm":{"path":"../../crates/mindcore-nshm","version":"0.2.0-rc.1"}}}`;
+    assert.equal(
+      replaceNshManifestVersions(
+        compactUnchangedManifest,
+        appDir,
+        internalDirs,
+        "0.2.0-rc.1",
+      ),
+      compactUnchangedManifest,
+    );
+
+    const sourcedLock = `{"version":2,"packages":[{"name":"mindcore-nshm","version":"0.2.0-alpha.1","path":"../../crates/mindcore-nshm","source":"crates.io"}]}`;
+    assert.equal(
+      replaceNshLockVersions(sourcedLock, appDir, internalDirs, "0.2.0-rc.1"),
+      sourcedLock,
+    );
   });
 
   it("leaves all files untouched when an nsh.json or nsh.lock is malformed or the bump is refused", () => {

@@ -133,8 +133,8 @@ internal Cargo `version` pin, and internal workspace path dependencies in the Na
 manifests and lockfiles (`fixtures/native-shell-consumer/nsh.{json,lock}` and
 `apps/mind-viewer/nsh.{json,lock}`), leaving external registry dependencies untouched. It then
 renders the `## [<version>]` changelog section — copying the prepared stable core's `## [<core>]`
-notes into it (while that section stays in place) when cutting from that stable core or when
-`## [<core>]` exists in `CHANGELOG.md`, and omitting `--core` otherwise so `git-cliff --unreleased`
+notes into it (while that section stays in place) when cutting from that stable core (which strictly
+requires `## [<core>]` to exist) or when `## [<core>]` exists in `CHANGELOG.md`, and omitting `--core` otherwise so `git-cliff --unreleased`
 generates notes from commits after the previous tag — and opens the `release`-labelled pull
 request. A section already committed for the target version is preserved as reviewed: only generated
 entries it does not already carry are added. Review that section on the pull request — what merges

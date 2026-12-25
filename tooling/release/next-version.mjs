@@ -274,6 +274,9 @@ export function resolveNextVersion(current, input, root = repoRoot(), { prerelea
     }
     return patchBump(current);
   }
+  if (input !== input.trim()) {
+    throw new Error(`Invalid SemVer: "${input}"`);
+  }
   const parsedInput = parseVersion(input);
   if (!parsedInput) {
     throw new Error(`Invalid SemVer: "${input}"`);
@@ -368,7 +371,7 @@ function main(argv) {
   const unknown = flags.filter((flag) => flag !== "--prerelease");
   if (positional.length > 1 || unknown.length > 0) {
     console.error(
-      "Usage: node tooling/release/next-version.mjs [--current | [<X.Y.Z>] [--prerelease]]" +
+      "Usage: node tooling/release/next-version.mjs [--current | [<X.Y.Z[-pre]>] [--prerelease]]" +
         (unknown.length > 0 ? `\nunknown argument: ${unknown[0]}` : ""),
     );
     process.exit(1);

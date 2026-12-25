@@ -129,14 +129,23 @@ jobs:
           RENDER=("$VERSION" --preserve)
           if [ "$IS_PRERELEASE" = "true" ]; then
             CORE="${VERSION%%-*}"
-            if [ "$PREV_VERSION" = "$CORE" ] || node --input-type=module -e '
-              import { readFileSync } from "node:fs";
-              import { sectionLabel, splitSections } from "./tooling/release/render-changelog.mjs";
-              const core = process.argv[1];
-              const { sections } = splitSections(readFileSync("CHANGELOG.md", "utf8"));
-              process.exit(sections.some((entry) => sectionLabel(entry) === core) ? 0 : 1);
-            ' "$CORE"; then
+            if [ "$PREV_VERSION" = "$CORE" ]; then
               RENDER+=(--core "$CORE")
+            else
+              CORE_PRESENT="$(node --input-type=module -e '
+                import { existsSync, readFileSync } from "node:fs";
+                import { sectionLabel, splitSections } from "./tooling/release/render-changelog.mjs";
+                const core = process.argv[1];
+                const found =
+                  existsSync("CHANGELOG.md") &&
+                  splitSections(readFileSync("CHANGELOG.md", "utf8")).sections.some(
+                    (entry) => sectionLabel(entry) === core,
+                  );
+                process.stdout.write(found ? "true\n" : "false\n");
+              ' "$CORE")"
+              if [ "$CORE_PRESENT" = "true" ]; then
+                RENDER+=(--core "$CORE")
+              fi
             fi
           fi
           node tooling/release/render-changelog.mjs "${RENDER[@]}"
@@ -155,6 +164,7 @@ jobs:
           # manifests, the workspace version, and Native Shell consumer pins, so
           # stage them all.
           git add Cargo.toml Cargo.lock CHANGELOG.md crates/*/Cargo.toml \
+            apps/mind-viewer/ext/folder-source/Cargo.toml \
             fixtures/native-shell-consumer/nsh.json \
             fixtures/native-shell-consumer/nsh.lock \
             apps/mind-viewer/nsh.json \
