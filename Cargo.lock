@@ -3215,7 +3215,7 @@ dependencies = [
 
 [[package]]
 name = "mind-viewer-folder-source"
-version = "0.2.0-alpha.1"
+version = "0.2.0-rc.1"
 dependencies = [
  "nsh-core",
  "rustix",
@@ -3225,7 +3225,7 @@ dependencies = [
 
 [[package]]
 name = "mindcore-base"
-version = "0.2.0-alpha.1"
+version = "0.2.0-rc.1"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3238,7 +3238,7 @@ dependencies = [
 
 [[package]]
 name = "mindcore-consumer-tests"
-version = "0.2.0-alpha.1"
+version = "0.2.0-rc.1"
 dependencies = [
  "async-trait",
  "blake3",
@@ -3250,7 +3250,7 @@ dependencies = [
 
 [[package]]
 name = "mindcore-daemon"
-version = "0.2.0-alpha.1"
+version = "0.2.0-rc.1"
 dependencies = [
  "async-trait",
  "ed25519-dalek 3.0.0",
@@ -3273,7 +3273,7 @@ dependencies = [
 
 [[package]]
 name = "mindcore-nshm"
-version = "0.2.0-alpha.1"
+version = "0.2.0-rc.1"
 dependencies = [
  "mindcore-base",
  "mindcore-runtime",
@@ -3286,7 +3286,7 @@ dependencies = [
 
 [[package]]
 name = "mindcore-reference"
-version = "0.2.0-alpha.1"
+version = "0.2.0-rc.1"
 dependencies = [
  "mindcore-spi",
  "quote",
@@ -3296,7 +3296,7 @@ dependencies = [
 
 [[package]]
 name = "mindcore-runtime"
-version = "0.2.0-alpha.1"
+version = "0.2.0-rc.1"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -3325,7 +3325,7 @@ dependencies = [
 
 [[package]]
 name = "mindcore-spi"
-version = "0.2.0-alpha.1"
+version = "0.2.0-rc.1"
 dependencies = [
  "async-trait",
  "blake3",
@@ -3344,7 +3344,7 @@ dependencies = [
 
 [[package]]
 name = "mindcore-sqlite"
-version = "0.2.0-alpha.1"
+version = "0.2.0-rc.1"
 dependencies = [
  "async-trait",
  "blake3",
