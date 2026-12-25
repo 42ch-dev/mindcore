@@ -16,10 +16,10 @@ use mindcore_nshm::{
 };
 use mindcore_runtime::minds::{self, CreateMind, ProfileInput};
 use mindcore_runtime::{
-    CallerId, KnowledgeEntry, MemoryGrantsGrantRequest, MemoryGrantsRevokeRequest,
+    CallerId, HostServices, KnowledgeEntry, MemoryGrantsGrantRequest, MemoryGrantsRevokeRequest,
     MemoryRecordsCreateRequest, MemoryRecordsDeleteRequest, MemorySubjectsEnsureRequest, Mind,
     MindId, MindStore, SpokeResult, TenantAuthorities, TenantDb, TenantRepos, activation,
-    authority_database, journal_dir,
+    journal_dir,
 };
 use nsh_core::JsonValue;
 use nsh_core::element::{Instance, JsError};
@@ -83,9 +83,7 @@ impl Runtime {
         let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
         ok(repos.for_tenant(TENANT).await);
         ok(activation::activate(&tenant.connection).await);
-        let store = MindStore::open(&authority_database(&tenant))
-            .await
-            .expect("the tenant authority store");
+        let store = MindStore::from_tenant(&tenant, HostServices::single_threaded());
         Self {
             store,
             tenant,

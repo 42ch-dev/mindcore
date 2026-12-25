@@ -186,9 +186,10 @@ impl Fixture {
     async fn open_in(dir: TempDir) -> Self {
         let authorities = Arc::new(ok(TenantAuthorities::open(dir.path().join("root")).await));
         let authority = ok(authorities.for_tenant(TENANT).await);
-        let store = MindStore::open(&authority.directory.join("authority.sqlite3"))
-            .await
-            .expect("the tenant's migrated store");
+        let store = MindStore::from_tenant(
+            &authority,
+            mindcore_runtime::HostServices::single_threaded(),
+        );
         let mut lease = store.connection().acquire().await.expect("conn");
         let mut tx = lease.transaction().await.expect("begin the Mind");
         ok(mindcore_sqlite::minds::create(
@@ -623,9 +624,10 @@ async fn foreign_source(root: &TempDir) -> (String, String) {
         TenantAuthorities::open(root.path().join("foreign")).await
     ));
     let authority = ok(authorities.for_tenant("other").await);
-    let store = MindStore::open(&authority.directory.join("authority.sqlite3"))
-        .await
-        .expect("the foreign tenant's store");
+    let store = MindStore::from_tenant(
+        &authority,
+        mindcore_runtime::HostServices::single_threaded(),
+    );
     let mut lease = store.connection().acquire().await.expect("conn");
     let mut tx = lease.transaction().await.expect("begin the foreign Mind");
     ok(mindcore_sqlite::minds::create(

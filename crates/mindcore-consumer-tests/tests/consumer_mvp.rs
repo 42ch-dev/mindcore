@@ -107,9 +107,7 @@ async fn host() -> Host {
     ok(repos.for_tenant(TENANT).await);
     ok(activation::activate(&tenant.connection).await);
     let store_path = authority_database(&tenant);
-    let store = MindStore::open(&store_path)
-        .await
-        .expect("the tenant authority store");
+    let store = MindStore::from_tenant(&tenant, mindcore_runtime::HostServices::single_threaded());
     // The host's shared source, written before the journey: an adoption is the caller's, the
     // source row is the host's configuration.
     ok(store
@@ -196,9 +194,7 @@ async fn reopen(host: Host) -> Host {
         store_path,
         "the rebuilt tenant is the one the journey wrote in"
     );
-    let store = MindStore::open(&store_path)
-        .await
-        .expect("the authority store reopens");
+    let store = MindStore::from_tenant(&tenant, mindcore_runtime::HostServices::single_threaded());
     Host {
         _dir,
         store,

@@ -89,11 +89,13 @@ impl Fixture {
                 SpokeResult::Reject(reject) => panic!("authority root: {reject:?}"),
             },
         );
-        let database = match tenants.for_tenant(TENANT).await {
-            SpokeResult::Ok(db) => db.directory.join("authority.sqlite3"),
+        let tenant_db = match tenants.for_tenant(TENANT).await {
+            SpokeResult::Ok(db) => db,
             SpokeResult::Reject(reject) => panic!("tenant {TENANT}: {reject:?}"),
         };
-        let store = MindStore::open(&database).await.expect("open store");
+        let database = tenant_db.directory.join("authority.sqlite3");
+        let store =
+            MindStore::from_tenant(&tenant_db, mindcore_spi::HostServices::single_threaded());
         let wren = store.knowledge(KnowledgeScope::new(COLLECTION));
         for (entry_id, summary) in [("ke_alpha", "alpha shared"), ("ke_beta", "beta shared")] {
             expect_ok(

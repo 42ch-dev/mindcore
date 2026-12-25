@@ -149,9 +149,12 @@ impl Fixture {
                 SpokeResult::Reject(reject) => panic!("authority root: {reject:?}"),
             },
         );
-        let store = MindStore::open(&tenant_database(dir.path()))
-            .await
-            .expect("open the tenant's authority");
+        let tenant = match tenants.for_tenant("acme").await {
+            SpokeResult::Ok(tenant) => tenant,
+            SpokeResult::Reject(reject) => panic!("tenant: {reject:?}"),
+        };
+        let store =
+            MindStore::from_tenant(&tenant, mindcore_runtime::HostServices::single_threaded());
         let connection = store.connection();
         let mut lease = connection.acquire().await.expect("conn");
         let mut tx = lease.transaction().await.expect("begin");
@@ -4599,15 +4602,46 @@ mod tenant_boundary {
         store
     }
 
-    /// A surface over `root`, serving the tenant authority `database` names, with the tenant-bearing
-    /// peer table `rows` and the faces `with` selects.
+    /// A surface over `root`, serving `tenant`'s authority via `TenantAuthorities` so the surface
+    /// and tenant cache share one connection and one owner claim.
     async fn surface_over(
         root: &std::path::Path,
-        database: &std::path::Path,
+        tenant: &str,
         rows: &[(&str, &str, &str)],
         with: fn(&mut ServeFaces),
     ) -> (MindcoreSurface, TempDir) {
-        let (surface, host, _connection) = surface_over_owned(root, database, rows, with).await;
+        let tenants = Arc::new(match TenantAuthorities::open(root.to_path_buf()).await {
+            SpokeResult::Ok(tenants) => tenants,
+            SpokeResult::Reject(reject) => panic!("authority root: {reject:?}"),
+        });
+        let tenant_db = expect_ok(tenants.for_tenant(tenant).await, tenant);
+        let store = MindStore::from_tenant(
+            &tenant_db,
+            mindcore_runtime::HostServices::single_threaded(),
+        );
+        let (principals, principal_tenants) = peer_rows(rows);
+        let mut faces = super::faces(
+            super::hello("runtime", &KNOWLEDGE_CAPABILITIES),
+            None,
+            MindProviders::default(),
+        );
+        faces.knowledge = true;
+        faces.principals = principals;
+        faces.principal_tenants = principal_tenants;
+        with(&mut faces);
+        let repos = Arc::new(TenantRepos::new(Arc::clone(&tenants)));
+        let host = TempDir::new().expect("journal directory");
+        let serve = expect_ok(
+            MindcoreServe::new(
+                store,
+                tenants,
+                repos,
+                false,
+                mindcore_runtime::journal_dir(host.path().to_path_buf()),
+            ),
+            "the serve assembly",
+        );
+        let surface = expect_ok(serve.surface(faces).await, "assemble the surface");
         (surface, host)
     }
 
@@ -4668,17 +4702,12 @@ mod tenant_boundary {
     async fn the_container_view_tool_is_advertised_and_served() {
         let root = root_with(&["acme"]).await;
         let store = seed_tenant(root.path(), "acme", "p_wren", Some("p_wren"), None).await;
-        let database = root
-            .path()
-            .join("tenants")
-            .join("acme")
-            .join("authority.sqlite3");
         store.close().await;
 
         let dialer = dialer_peer_id();
         let (surface, _host) = surface_over(
             root.path(),
-            &database,
+            "acme",
             &[(&dialer, "p_wren", "acme")],
             knowledge_only,
         )
@@ -4774,17 +4803,12 @@ mod tenant_boundary {
     async fn a_forged_tenant_changes_no_tenant_through_the_port() {
         let root = root_with(&["acme", "globex"]).await;
         let acme_store = seed_tenant(root.path(), "acme", "p_wren", None, None).await;
-        let database = root
-            .path()
-            .join("tenants")
-            .join("acme")
-            .join("authority.sqlite3");
         acme_store.close().await;
 
         let dialer = dialer_peer_id();
         let (surface, _host) = surface_over(
             root.path(),
-            &database,
+            "acme",
             &[(&dialer, "p_wren", "acme")],
             knowledge_only,
         )
@@ -4820,26 +4844,36 @@ mod tenant_boundary {
         );
         assert_eq!(refused.code, SpokeRejectCode::InvalidInput);
 
-        let tenants = Arc::new(
-            match TenantAuthorities::open(root.path().to_path_buf()).await {
-                SpokeResult::Ok(tenants) => tenants,
-                SpokeResult::Reject(reject) => panic!("authority root: {reject:?}"),
-            },
-        );
-        let acme = expect_ok(tenants.for_tenant("acme").await, "acme");
+        let reader = MindStore::open_read_only(
+            &root
+                .path()
+                .join("tenants")
+                .join("acme")
+                .join("authority.sqlite3"),
+        )
+        .await
+        .expect("read-only acme observer");
         let landed: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM knowledge_entries WHERE entry_id = ?")
                 .bind("ke_forged_tenant")
-                .fetch_one(&mut *acme.connection.acquire().await.expect("conn"))
+                .fetch_one(&mut *reader.connection().acquire().await.expect("conn"))
                 .await
                 .expect("count acme's rows");
         assert_eq!(
             landed, 1,
             "the admitted binding's put landed on the host's tenant"
         );
-        let globex = expect_ok(tenants.for_tenant("globex").await, "globex");
+        let globex_reader = MindStore::open_read_only(
+            &root
+                .path()
+                .join("tenants")
+                .join("globex")
+                .join("authority.sqlite3"),
+        )
+        .await
+        .expect("read-only globex observer");
         let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM knowledge_entries")
-            .fetch_one(&mut *globex.connection.acquire().await.expect("conn"))
+            .fetch_one(&mut *globex_reader.connection().acquire().await.expect("conn"))
             .await
             .expect("count globex's rows");
         assert_eq!(rows, 0, "the forged tenant holds no row the put wrote");
@@ -4851,11 +4885,6 @@ mod tenant_boundary {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_mapped_principal_without_a_tenant_is_not_authorized() {
         let root = root_with(&["acme"]).await;
-        let database = root
-            .path()
-            .join("tenants")
-            .join("acme")
-            .join("authority.sqlite3");
         let dialer = dialer_peer_id();
         let principals: MemoryAdmission = Arc::new(move |peer: &str| match peer == dialer {
             true => spoke_ok(
@@ -4874,9 +4903,11 @@ mod tenant_boundary {
                 SpokeResult::Reject(reject) => panic!("authority root: {reject:?}"),
             },
         );
-        let store = MindStore::open(&database)
-            .await
-            .expect("open the serving database");
+        let tenant_db = expect_ok(tenants.for_tenant("acme").await, "acme");
+        let store = MindStore::from_tenant(
+            &tenant_db,
+            mindcore_runtime::HostServices::single_threaded(),
+        );
         let mut faces = super::faces(
             super::hello("runtime", &KNOWLEDGE_CAPABILITIES),
             None,
@@ -4945,6 +4976,8 @@ mod tenant_boundary {
                 "append a checkpoint",
             );
         }
+        // Close the seeding handle before the served session opens `acme` via `TenantAuthorities`.
+        tenant_store.close().await;
         // A host database of its own, with no Mind of this id: the split the daemon serves.
         let host = TempDir::new().expect("host database");
         let host_database = host.path().join("host.sqlite3");
@@ -4979,15 +5012,17 @@ mod tenant_boundary {
             "the prune ran: it cut one checkpoint"
         );
 
-        let tenants = Arc::new(
-            match TenantAuthorities::open(root.path().to_path_buf()).await {
-                SpokeResult::Ok(tenants) => tenants,
-                SpokeResult::Reject(reject) => panic!("authority root: {reject:?}"),
-            },
-        );
-        let acme = expect_ok(tenants.for_tenant("acme").await, "acme");
+        let reader = MindStore::open_read_only(
+            &root
+                .path()
+                .join("tenants")
+                .join("acme")
+                .join("authority.sqlite3"),
+        )
+        .await
+        .expect("read-only acme observer");
         let recorded: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM history_dedup")
-            .fetch_one(&mut *acme.connection.acquire().await.expect("conn"))
+            .fetch_one(&mut *reader.connection().acquire().await.expect("conn"))
             .await
             .expect("count the tenant's dedup rows");
         assert_eq!(recorded, 1, "the outcome settled on the tenant's authority");
@@ -5037,17 +5072,12 @@ mod tenant_boundary {
             None,
         )
         .await;
-        let database = root
-            .path()
-            .join("tenants")
-            .join("acme")
-            .join("authority.sqlite3");
         acme_store.close().await;
         globex_store.close().await;
 
         let (surface, _host) = surface_over(
             root.path(),
-            &database,
+            "acme",
             &[(&dialer, "p_acme", "acme"), (&second, "p_globex", "globex")],
             knowledge_only,
         )
@@ -5149,28 +5179,48 @@ mod tenant_boundary {
         }
         seed.commit().await.expect("commit the occupied row");
         drop(lease);
-        let database = root
-            .path()
-            .join("tenants")
-            .join("acme")
-            .join("authority.sqlite3");
         expect_ok(
             mindcore_sqlite::entry::activate(&acme_store.connection()).await,
             "activate acme",
         );
         acme_store.close().await;
-        let tenant = MindStore::open(&database)
-            .await
-            .expect("reopen the tenant's authority");
+        let tenants = Arc::new(
+            match TenantAuthorities::open(root.path().to_path_buf()).await {
+                SpokeResult::Ok(tenants) => tenants,
+                SpokeResult::Reject(reject) => panic!("authority root: {reject:?}"),
+            },
+        );
+        let tenant_db = expect_ok(tenants.for_tenant("acme").await, "acme");
+        let tenant = MindStore::from_tenant(
+            &tenant_db,
+            mindcore_runtime::HostServices::single_threaded(),
+        );
+        let tenant_connection = tenant.connection();
 
         let dialer = dialer_peer_id();
-        let (surface, _host, tenant_connection) = surface_over_store(
-            tenant,
-            root.path(),
-            &[(&dialer, "p_writer", "acme")],
-            knowledge_only,
-        )
-        .await;
+        let (principals, principal_tenants) = peer_rows(&[(&dialer, "p_writer", "acme")]);
+        let mut faces = super::faces(
+            super::hello("runtime", &KNOWLEDGE_CAPABILITIES),
+            None,
+            MindProviders::default(),
+        );
+        faces.knowledge = true;
+        faces.principals = principals;
+        faces.principal_tenants = principal_tenants;
+        knowledge_only(&mut faces);
+        let repos = Arc::new(TenantRepos::new(Arc::clone(&tenants)));
+        let _host = TempDir::new().expect("journal directory");
+        let serve = expect_ok(
+            MindcoreServe::new(
+                tenant,
+                tenants,
+                repos,
+                false,
+                mindcore_runtime::journal_dir(_host.path().to_path_buf()),
+            ),
+            "the serve assembly",
+        );
+        let surface = expect_ok(serve.surface(faces).await, "assemble the surface");
         let session = connect(&surface, &KNOWLEDGE_TOOL_CAPABILITIES).await;
         let dialer = &*session.adapter;
         let scope = request_scope(SPACE, None);
@@ -8158,15 +8208,25 @@ async fn a_prune_replays_its_recorded_outcome_after_the_store_is_reopened() {
         "the row is a settled outcome, not a claim: {first_row:?}"
     );
 
+    drop(tenants);
     drop(serve);
     connection
         .close()
         .await
         .expect("close the prune replay connection");
 
-    let reopened = MindStore::open(&path)
-        .await
-        .expect("reopen the same database file");
+    let root = path
+        .parent()
+        .and_then(std::path::Path::parent)
+        .and_then(std::path::Path::parent)
+        .expect("authority root above tenants/<tenant>/authority.sqlite3")
+        .to_path_buf();
+    let tenants = Arc::new(match TenantAuthorities::open(root).await {
+        SpokeResult::Ok(tenants) => tenants,
+        SpokeResult::Reject(reject) => panic!("reopen authority root: {reject:?}"),
+    });
+    let acme = expect_ok(tenants.for_tenant("acme").await, "reopen acme");
+    let reopened = MindStore::from_tenant(&acme, mindcore_runtime::HostServices::single_threaded());
     append_revision(
         &reopened,
         COLLECTION,

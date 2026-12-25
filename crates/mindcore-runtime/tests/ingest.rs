@@ -113,9 +113,10 @@ async fn fixture_with(providers: IngestProviders) -> Fixture {
     ok(repos.for_tenant(TENANT).await);
     ok(mindcore_runtime::spoke::entry::activation::activate(&authority.connection).await);
     let store_path = authority.directory.join("authority.sqlite3");
-    let store = MindStore::open(&store_path)
-        .await
-        .expect("the authority store");
+    let store = MindStore::from_tenant(
+        &authority,
+        mindcore_runtime::HostServices::single_threaded(),
+    );
     let created = ok(minds::create(
         &store,
         &CreateMind {
@@ -2877,9 +2878,7 @@ async fn status_and_resume_survive_reopen_without_duplicate_documents() {
         fixture.store_path,
         "the rebuilt tenant is the one the run was journaled in"
     );
-    let store = MindStore::open(&fixture.store_path)
-        .await
-        .expect("the authority store reopens");
+    let store = MindStore::from_tenant(&tenant, mindcore_runtime::HostServices::single_threaded());
     let reopened =
         ok(
             Mind::open_authenticated(&store, fixture.principal.clone(), &fixture.mind, &repos)

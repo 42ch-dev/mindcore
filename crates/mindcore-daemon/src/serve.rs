@@ -277,6 +277,15 @@ impl Drop for BoundSocket {
     }
 }
 
+/// Closes the host store's connection and every cached tenant connection on exit.
+///
+/// `close` marks each handle closed before waiting for its worker, so a fault it reports cannot
+/// change the answer this start is already returning.
+async fn close_stores(connection: &ConnectionHandle, tenants: &TenantAuthorities) {
+    tenants.close_all().await;
+    let _ = connection.close().await;
+}
+
 /// Closes the host store's connection on a start that answers before its drain.
 ///
 /// `close` marks the handle closed before it waits for the worker, so a fault it reports cannot
@@ -327,11 +336,11 @@ pub async fn run(
             .with_mutating_work_registry(drain.clone()),
     );
     if let Err(error) = activate_tenants(&tenants, &repos, &config, &store_path).await {
-        close_host_store(&connection).await;
+        close_stores(&connection, &tenants).await;
         return Err(error);
     }
     if let Err(error) = journal_root(&config.journal.dir).await {
-        close_host_store(&connection).await;
+        close_stores(&connection, &tenants).await;
         return Err(error);
     }
     let serve = match MindcoreServe::new(
@@ -347,7 +356,7 @@ pub async fn run(
     let serve = match serve {
         Ok(serve) => serve,
         Err(reject) => {
-            close_host_store(&connection).await;
+            close_stores(&connection, &tenants).await;
             return Err(DaemonError::Surface(format!(
                 "one host composition could not be installed: {}: {}",
                 reject.code, reject.message
@@ -361,7 +370,7 @@ pub async fn run(
             Arc::new(surface)
         }
         SpokeResult::Reject(reject) => {
-            close_host_store(&connection).await;
+            close_stores(&connection, &tenants).await;
             return Err(DaemonError::Surface(format!(
                 "{}: {}",
                 reject.code, reject.message
@@ -371,14 +380,14 @@ pub async fn run(
     let (mut terminate, mut interrupt) = match signals() {
         Ok(signals) => signals,
         Err(error) => {
-            close_host_store(&connection).await;
+            close_stores(&connection, &tenants).await;
             return Err(error);
         }
     };
     let mut bound = match listen(&config).await {
         Ok(bound) => bound,
         Err(error) => {
-            close_host_store(&connection).await;
+            close_stores(&connection, &tenants).await;
             return Err(error);
         }
     };
@@ -426,7 +435,7 @@ pub async fn run(
     let removed = remove_own_socket(&config.socket_path, host.socket).await;
     #[cfg(test)]
     trace::record(&store_path, "connection-close");
-    close_host_store(&connection).await;
+    close_stores(&connection, &tenants).await;
     drain.drain().await;
     #[cfg(test)]
     trace::record(&store_path, "drained");
@@ -3615,6 +3624,7 @@ mod tests {
                 !db.repo_path.exists(),
                 "{tenant}'s repository is created by the start, not by the refusal"
             );
+            let _ = db.connection.close().await;
         }
         drop(before);
 

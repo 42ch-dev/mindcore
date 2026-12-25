@@ -3160,9 +3160,18 @@ mod tests {
         .await
         .expect("the cleanup park waiter");
 
-        // A connection of its own: sharing the tenant's handle would make the wait below prove
-        // that the parked cleanup holds the connection, not that it holds the exclusion.
-        let connection = observer(&fixture).await;
+        // An independent activated authority database lets `second` contend on the tenant's
+        // writer exclusion without double-opening the same SQLite authority file in-process.
+        let competing_dir = TempDir::new().expect("a competing authority directory");
+        let competing_store =
+            mindcore_sqlite::MindStore::open(&competing_dir.path().join("authority.sqlite3"))
+                .await
+                .expect("a competing authority store");
+        let connection = competing_store.connection();
+        expect_ok(
+            crate::spoke::entry::activation::activate(&connection).await,
+            "activate the competing authority store",
+        );
         let second_store = fixture.store.clone();
         let second_services = services.clone();
         let mut second = tokio::spawn(async move {
@@ -3974,16 +3983,15 @@ mod tests {
                 .await
                 .expect("the authority database path");
         use sqlx::Connection as _;
-        let second = mindcore_sqlite::MindStore::open(std::path::Path::new(&authority))
-            .await
-            .expect("a second connection");
-        let mut second_lease = second
-            .connection()
-            .acquire()
-            .await
-            .expect("the second connection");
-        let locked = second_lease
-            .begin_with("BEGIN IMMEDIATE")
+        let mut external_writer = sqlx::sqlite::SqliteConnection::connect_with(
+            &sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(&authority)
+                .busy_timeout(std::time::Duration::from_secs(5)),
+        )
+        .await
+        .expect("an external writer connection");
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut external_writer)
             .await
             .expect("the competing write lock");
         root_gate.release(&key);
@@ -4000,12 +4008,15 @@ mod tests {
             "the retry is pending on the held write lock"
         );
         writing.abort();
-        let _ = locked.rollback().await;
+        let _ = sqlx::query("ROLLBACK").execute(&mut external_writer).await;
+        let _ = external_writer.close().await;
         let _ = writing.await;
-        // The second connection is free once its own lease is dropped: it is where a test reads a
-        // tenant whose handle the cancelled `BEGIN` closed.
-        drop(second_lease);
-        let observer = second.connection();
+        // Read the committed/uninstalled state on a read-only connection: the abort may have
+        // closed the tenant's own handle.
+        let reader = mindcore_sqlite::MindStore::open_read_only(std::path::Path::new(&authority))
+            .await
+            .expect("a read-only observer");
+        let observer = reader.connection();
 
         let mut revoked = false;
         for _ in 0..500 {
@@ -4763,9 +4774,9 @@ mod tests {
     /// `BEGIN` unproven. A test that must read a row in either window reads it here, on a
     /// connection of its own, instead of waiting for the tenant's.
     async fn observer(fixture: &Fixture) -> mindcore_sqlite::ConnectionHandle {
-        mindcore_sqlite::MindStore::open(&fixture.db.directory.join("authority.sqlite3"))
+        mindcore_sqlite::MindStore::open_read_only(&fixture.db.directory.join("authority.sqlite3"))
             .await
-            .expect("a second connection")
+            .expect("a read-only observer connection")
             .connection()
     }
 
@@ -8997,11 +9008,11 @@ mod tests {
         let park = format!("publication-i2:{PRINCIPAL}/{request_id}");
         let root_gate = receipt::gate::RootGuard::new(fixture.store.repository_path());
         root_gate.arm(&park);
-        // The second handle is opened before the fence takes the write lock, which it would
-        // otherwise have to wait out.
-        let external = mindcore_sqlite::MindStore::open(&database(&fixture))
+        // The external read-only handle is the one this case drops; the close future, its request
+        // and the worker are not touched by it.
+        let external = mindcore_sqlite::MindStore::open_read_only(&database(&fixture))
             .await
-            .expect("a second handle on the tenant's database");
+            .expect("a read-only handle on the tenant's database");
 
         let connection = fixture.db.connection.clone();
         let write_store = store.clone();

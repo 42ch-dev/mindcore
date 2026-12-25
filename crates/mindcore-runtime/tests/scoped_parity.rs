@@ -473,7 +473,7 @@ struct Fixture {
     spec: Spec,
     /// The tenant database file, so a second serve setting can open the same state.
     db_path: std::path::PathBuf,
-    tenants: Arc<TenantAuthorities>,
+    _tenants: Arc<TenantAuthorities>,
     connection: ConnectionHandle,
     repos: Arc<TenantRepos>,
     principal: Principal,
@@ -511,9 +511,10 @@ impl Fixture {
             "the authority root",
         ));
         let authority = expect_ok(tenants.for_tenant(&spec.tenant).await, "the tenant");
-        let store = MindStore::open(&authority.directory.join("authority.sqlite3"))
-            .await
-            .expect("the tenant store");
+        let store = MindStore::from_tenant(
+            &authority,
+            mindcore_runtime::HostServices::single_threaded(),
+        );
         let connection = store.connection();
         let repos = Arc::new(TenantRepos::new(Arc::clone(&tenants)));
         let document_store = expect_ok(repos.for_tenant(&spec.tenant).await, "the repository");
@@ -713,7 +714,7 @@ impl Fixture {
             reflections,
             spec,
             db_path: authority.directory.join("authority.sqlite3"),
-            tenants,
+            _tenants: tenants,
             connection,
             repos,
             principal,
@@ -1121,9 +1122,10 @@ async fn apply_parity_prelude(root: PathBuf, vector_id: &str) -> Result<Value, S
         "the authority root",
     ));
     let authority = expect_ok(tenants.for_tenant(&spec.tenant).await, "the tenant");
-    let store = MindStore::open(&authority.directory.join("authority.sqlite3"))
-        .await
-        .map_err(|error| format!("the seeded tenant store: {error}"))?;
+    let store = MindStore::from_tenant(
+        &authority,
+        mindcore_runtime::HostServices::single_threaded(),
+    );
     let connection = store.connection();
     let repos = Arc::new(TenantRepos::new(Arc::clone(&tenants)));
     let advanced = advance_document(
@@ -1211,17 +1213,25 @@ fn faces_for(spec: &Spec) -> ServeFaces {
 /// A second serve setting over the **same** tenant database: the setting is the only variable
 /// between this session and the fixture's primary one.
 async fn extra_session(fixture: &Fixture, reflections: bool) -> Session {
-    let store = MindStore::open(&fixture.db_path)
-        .await
-        .expect("the same tenant store");
+    let root = fixture
+        .db_path
+        .parent()
+        .and_then(std::path::Path::parent)
+        .and_then(std::path::Path::parent)
+        .expect("authority root above tenants/<tenant>/authority.sqlite3")
+        .to_path_buf();
+    let tenants = Arc::new(expect_ok(
+        TenantAuthorities::open(root).await,
+        "the reopened authority root",
+    ));
+    let repos = Arc::new(TenantRepos::new(Arc::clone(&tenants)));
+    let authority = expect_ok(tenants.for_tenant(&fixture.spec.tenant).await, "the tenant");
+    let store = MindStore::from_tenant(
+        &authority,
+        mindcore_runtime::HostServices::single_threaded(),
+    );
     let serve = expect_ok(
-        MindcoreServe::new(
-            store,
-            Arc::clone(&fixture.tenants),
-            Arc::clone(&fixture.repos),
-            reflections,
-            |_| Ok(()),
-        ),
+        MindcoreServe::new(store, tenants, repos, reflections, |_| Ok(())),
         "the serve assembly",
     );
     let surface = expect_ok(
@@ -2867,9 +2877,10 @@ async fn the_prelude_advances_a_seeded_root_and_refreshes_its_report() {
         "the authority root",
     ));
     let authority = expect_ok(tenants.for_tenant(&spec.tenant).await, "the tenant");
-    let store = MindStore::open(&authority.directory.join("authority.sqlite3"))
-        .await
-        .expect("the seeded tenant store");
+    let store = MindStore::from_tenant(
+        &authority,
+        mindcore_runtime::HostServices::single_threaded(),
+    );
     let connection = store.connection();
     let repos = Arc::new(TenantRepos::new(Arc::clone(&tenants)));
     let document_store = expect_ok(repos.for_tenant(&spec.tenant).await, "the repository");

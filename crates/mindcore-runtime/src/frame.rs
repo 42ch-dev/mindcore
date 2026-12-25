@@ -1545,10 +1545,6 @@ mod tests {
             SpokeResult::Ok(value) => value,
             SpokeResult::Reject(error) => panic!("{error:?}"),
         };
-        let _store =
-            mindcore_sqlite::MindStore::open(&authority.directory.join("authority.sqlite3"))
-                .await
-                .unwrap();
         let mut lease = authority.connection.acquire().await.unwrap();
         let mut tx = lease.transaction().await.unwrap();
         match mindcore_sqlite::minds::create(
@@ -1641,10 +1637,6 @@ mod tests {
             SpokeResult::Ok(value) => value,
             SpokeResult::Reject(error) => panic!("{error:?}"),
         };
-        let _store =
-            mindcore_sqlite::MindStore::open(&authority.directory.join("authority.sqlite3"))
-                .await
-                .unwrap();
         let mut lease = authority.connection.acquire().await.unwrap();
         let mut tx = lease.transaction().await.unwrap();
         match mindcore_sqlite::minds::create(

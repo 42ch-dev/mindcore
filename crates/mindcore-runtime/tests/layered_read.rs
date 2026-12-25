@@ -84,8 +84,10 @@ impl Harness {
                 .await,
             "the tenant's repository",
         );
-        let database = authority.directory.join("authority.sqlite3");
-        let mind_store = MindStore::open(&database).await.expect("a migrated store");
+        let mind_store = MindStore::from_tenant(
+            &authority,
+            mindcore_runtime::HostServices::single_threaded(),
+        );
         for mind in minds {
             let mut lease = mind_store
                 .connection()
@@ -2220,6 +2222,29 @@ async fn l0_and_l1_bytes_are_identical_across_two_processes() {
         .parent()
         .and_then(std::path::Path::parent)
         .expect("the authority root above the tenant");
+    // Capture the parent's own served bytes before closing its connection so both child
+    // processes can open the same persisted authority root independently.
+    let parent_served = expect_ok(
+        harness
+            .port()
+            .layered_read(&bound_scope(READER, MIND))
+            .await,
+        "the admitted read",
+    );
+    let cards = expect_read_ok(
+        parent_served.l0(&collection, None).await,
+        "the parent's L0 cards",
+    );
+    let children = expect_read_ok(
+        parent_served
+            .container(&collection, "docs", None, B_L1)
+            .await,
+        "the parent's container L1",
+    );
+    let parent_l0 = hex(&serde_json::to_vec(&cards).expect("the L0 bytes"));
+    let parent_l1 = hex(&serde_json::to_vec(&children).expect("the L1 bytes"));
+    let _ = harness.authority().connection.close().await;
+
     let executable = std::env::current_exe().expect("the test binary");
     let probe = |executable: &std::path::Path| {
         std::process::Command::new(executable)
@@ -2267,31 +2292,8 @@ async fn l0_and_l1_bytes_are_identical_across_two_processes() {
         payload(&second.stdout, "L1:"),
         "two processes serialize byte-identical L1 payloads for the same admitted set"
     );
-
-    // The parent's own served read is the same bytes, so the probe measures the production
-    // interface rather than a fixture of it.
-    let served = expect_ok(
-        harness
-            .port()
-            .layered_read(&bound_scope(READER, MIND))
-            .await,
-        "the admitted read",
-    );
-    let cards = expect_read_ok(served.l0(&collection, None).await, "the parent's L0 cards");
-    let children = expect_read_ok(
-        served.container(&collection, "docs", None, B_L1).await,
-        "the parent's container L1",
-    );
-    assert_eq!(
-        hex(&serde_json::to_vec(&cards).expect("the L0 bytes")),
-        l0,
-        "the child's L0 cards are the parent's"
-    );
-    assert_eq!(
-        hex(&serde_json::to_vec(&children).expect("the L1 bytes")),
-        l1,
-        "the child's container L1 is the parent's"
-    );
+    assert_eq!(parent_l0, l0, "the child's L0 cards are the parent's");
+    assert_eq!(parent_l1, l1, "the child's container L1 is the parent's");
     assert_eq!(cards.len(), 1, "one admitted card");
     assert_eq!(cards[0].entry_id, "spec.rules");
     assert_eq!(cards[0].canonical_path, "docs/spec.rules.md");

@@ -49,7 +49,7 @@ use crate::StoreError;
 const TENANTS: &str = "tenants";
 
 /// A tenant's authority database, the leaf `for_tenant` creates and migrates on first use.
-const AUTHORITY_DB: &str = "authority.sqlite3";
+pub(crate) const AUTHORITY_DB: &str = "authority.sqlite3";
 
 /// Longest tenant token, in bytes.
 const MAX_TENANT: usize = 63;
@@ -473,6 +473,14 @@ impl TenantAuthorities {
         SpokeResult::Ok(names)
     }
 
+    /// Closes every cached tenant authority connection and waits for each worker to exit.
+    pub async fn close_all(&self) {
+        let entries: Vec<Arc<TenantDb>> = self.opened.entries().values().cloned().collect();
+        for db in entries {
+            let _ = db.connection.close().await;
+        }
+    }
+
     /// Whether `root` already holds `tenant`'s authority database, judged from paths alone.
     ///
     /// [`for_tenant`](Self::for_tenant) creates a tenant on demand, so an operator path that
@@ -819,16 +827,52 @@ pub(crate) fn run_tenant_worker_unclaimed_for_test(
 fn open_failure<T>(path: &Path, error: StoreError) -> SpokeResult<T> {
     match error {
         StoreError::Schema(refusal) => SpokeResult::Reject(refusal.into_spoke_reject()),
+        StoreError::AlreadyOpen(_) => {
+            let mut details = serde_json::Map::new();
+            details.insert(
+                "reason".to_owned(),
+                serde_json::Value::String("STORE_ALREADY_OPEN".to_owned()),
+            );
+            details.insert(
+                "retry_class".to_owned(),
+                serde_json::Value::String("terminal".to_owned()),
+            );
+            spoke_reject(
+                SpokeRejectCode::InternalError,
+                format!(
+                    "the tenant authority {} could not be opened: {error}",
+                    path.display()
+                ),
+                Some(details),
+            )
+        }
+        StoreError::WriterLocked(_) => {
+            let mut details = serde_json::Map::new();
+            details.insert(
+                "reason".to_owned(),
+                serde_json::Value::String("STORE_OPEN_FAILED".to_owned()),
+            );
+            details.insert(
+                "retry_class".to_owned(),
+                serde_json::Value::String("retryable".to_owned()),
+            );
+            spoke_reject(
+                SpokeRejectCode::InternalError,
+                format!(
+                    "the tenant authority {} could not be opened: {error}",
+                    path.display()
+                ),
+                Some(details),
+            )
+        }
         StoreError::Sqlx(error) => unopenable(path, &error.to_string()),
         StoreError::AcquireTimeout
         | StoreError::FenceTimeout
         | StoreError::ConnectionClosed
-        | StoreError::AlreadyOpen(_)
         | StoreError::InvalidAcquireTimeout
         | StoreError::ReadOnly
         | StoreError::NotInitialized(_)
         | StoreError::MigrationRequired { .. }
-        | StoreError::WriterLocked(_)
         | StoreError::HardLinkRefused(_) => unopenable(path, &error.to_string()),
     }
 }

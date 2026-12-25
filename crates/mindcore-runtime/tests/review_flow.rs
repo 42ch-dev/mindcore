@@ -72,8 +72,10 @@ impl Harness {
         let authority = expect_ok(authorities.for_tenant(TENANT).await, "the tenant");
         let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
         let store = expect_ok(repos.for_tenant(TENANT).await, "the tenant's repository");
-        let database = authority.directory.join("authority.sqlite3");
-        let mind_store = MindStore::open(&database).await.expect("a migrated store");
+        let mind_store = MindStore::from_tenant(
+            &authority,
+            mindcore_runtime::HostServices::single_threaded(),
+        );
         let mut lease = mind_store
             .connection()
             .acquire()

@@ -85,6 +85,11 @@ impl AdoptionService {
         Self { tenants, source }
     }
 
+    #[cfg(test)]
+    fn tenants(&self) -> Arc<TenantAuthorities> {
+        Arc::clone(&self.tenants)
+    }
+
     /// [`AdoptionPort::adopt_knowledge_entry`] answering the receipt the same transaction filed:
     /// a fresh copy answers the row this call wrote, and a repeated key answers the retained one,
     /// with the port's own replay classification. The response is never derived from the receipt
@@ -875,14 +880,16 @@ mod tests {
         }
     }
 
-    /// `TENANT`'s authority database path: the fixture's writer handle and the port's authority are
-    /// one database, so a Mind the fixture creates is one the served face admits.
-    async fn tenant_database(dir: &TempDir) -> std::path::PathBuf {
-        let db = match tenants(dir).await.for_tenant(TENANT).await {
+    /// Opens `TENANT`'s authority once and returns the shared cache alongside a `MindStore` over
+    /// its single connection, so writer setup and served reads share one owner claim.
+    async fn tenant_store(dir: &TempDir) -> (Arc<TenantAuthorities>, MindStore) {
+        let authorities = tenants(dir).await;
+        let db = match authorities.for_tenant(TENANT).await {
             SpokeResult::Ok(db) => db,
             SpokeResult::Reject(reject) => panic!("tenant {TENANT}: {reject:?}"),
         };
-        db.directory.join("authority.sqlite3")
+        let store = MindStore::from_tenant(&db, mindcore_spi::HostServices::single_threaded());
+        (authorities, store)
     }
 
     fn scope(scope_id: &str) -> Scope {
@@ -906,10 +913,7 @@ mod tests {
     /// has — and the port over it. The service holds no destination: each call reads the row.
     async fn service() -> (TempDir, MindStore, AdoptionService) {
         let dir = TempDir::new().expect("temporary directory");
-        let tenants = tenants(&dir).await;
-        let store = MindStore::open(&tenant_database(&dir).await)
-            .await
-            .expect("open the tenant's authority");
+        let (tenants, store) = tenant_store(&dir).await;
         let created = store
             .create_mind(&CreateMind {
                 mind_id: Some(MindId::new(DESTINATION_MIND)),
@@ -1307,9 +1311,9 @@ mod tests {
     /// learns nothing about which collection is configured.
     #[tokio::test]
     async fn a_destination_collection_equal_to_the_source_is_not_found() {
-        let (dir, _store, _service) = service().await;
+        let (_dir, _store, base) = service().await;
         let colliding = AdoptionService::new(
-            tenants(&dir).await,
+            base.tenants(),
             AdoptionRoute {
                 scope_id: SHARED_SCOPE.to_string(),
                 source: KnowledgeScope::new(DESTINATION_COLLECTION),
@@ -1349,9 +1353,9 @@ mod tests {
     /// same shape for the Minds it can see; this is the call-time half for a Mind created after.
     #[tokio::test]
     async fn a_source_scope_naming_the_admitted_mind_is_not_found() {
-        let (dir, _store, _service) = service().await;
+        let (_dir, _store, base) = service().await;
         let colliding = AdoptionService::new(
-            tenants(&dir).await,
+            base.tenants(),
             AdoptionRoute {
                 scope_id: DESTINATION_MIND.to_string(),
                 source: KnowledgeScope::new(SOURCE_COLLECTION),
@@ -1383,7 +1387,7 @@ mod tests {
     /// unauthorized assertion cannot pass by being unreachable.
     #[tokio::test]
     async fn the_grant_check_precedes_the_registry_lookup_whose_row_names_the_source() {
-        let (dir, store, _service) = service().await;
+        let (_dir, store, base) = service().await;
         let resolved = ok(
             mindcore_sqlite::minds::registered_collection(
                 &mut *store.connection().acquire().await.expect("conn"),
@@ -1398,7 +1402,7 @@ mod tests {
             "the row is there to be read, so the control is not vacuous"
         );
         let colliding = AdoptionService::new(
-            tenants(&dir).await,
+            base.tenants(),
             AdoptionRoute {
                 scope_id: SHARED_SCOPE.to_string(),
                 source: KnowledgeScope::new(DESTINATION_COLLECTION),
@@ -2000,13 +2004,11 @@ mod tests {
     #[tokio::test]
     async fn a_later_minds_collection_never_becomes_the_shared_source() {
         let dir = TempDir::new().expect("temporary directory");
-        let store = MindStore::open(&tenant_database(&dir).await)
-            .await
-            .expect("open the tenant's authority");
+        let (tenants, store) = tenant_store(&dir).await;
         registered_mind(&store, DESTINATION_MIND, OWNER).await;
         seed_source(&store).await;
         let service = AdoptionService::new(
-            tenants(&dir).await,
+            Arc::clone(&tenants),
             AdoptionRoute {
                 scope_id: SHARED_SCOPE.to_string(),
                 source: KnowledgeScope::new("mind:spc_future"),
@@ -2038,7 +2040,7 @@ mod tests {
         assert_eq!(refused_answer.code, SpokeRejectCode::NotFound);
         assert!(refused_answer.details.is_none(), "{refused_answer:?}");
         let generic = AdoptionService::new(
-            tenants(&dir).await,
+            tenants,
             AdoptionRoute {
                 scope_id: SHARED_SCOPE.to_string(),
                 source: KnowledgeScope::new(SOURCE_COLLECTION),
@@ -2072,14 +2074,12 @@ mod tests {
     #[tokio::test]
     async fn a_later_minds_id_never_names_the_shared_source() {
         let dir = TempDir::new().expect("temporary directory");
-        let store = MindStore::open(&tenant_database(&dir).await)
-            .await
-            .expect("open the tenant's authority");
+        let (tenants, store) = tenant_store(&dir).await;
         registered_mind(&store, DESTINATION_MIND, OWNER).await;
         seed_source(&store).await;
         const LATER: &str = "spc_later";
         let service = AdoptionService::new(
-            tenants(&dir).await,
+            tenants,
             AdoptionRoute {
                 scope_id: LATER.to_string(),
                 source: KnowledgeScope::new(SOURCE_COLLECTION),
