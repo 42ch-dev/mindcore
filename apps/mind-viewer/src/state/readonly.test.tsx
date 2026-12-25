@@ -16,8 +16,12 @@ import {
   READ_ONLY_STATUS,
   READ_ONLY_STILL_LOCKED,
   READ_ONLY_WRITE_REFUSED,
+  SHARED_SQLITE_STATUS,
+  SHARED_SQLITE_STILL_LOCKED,
+  SHARED_SQLITE_WRITE_REFUSED,
   isReadOnlySecondary,
   isStoreWriterLocked,
+  normalizeAccessMode,
   openClient,
 } from "./minds";
 import type { UseClient } from "./minds";
@@ -354,7 +358,9 @@ test("mounted MindWindow shows quiet read-only status, allows full browsing, gat
     await app.waitFor("id:create-submit");
     await app.type("label:名称", SECOND_STATION);
     await app.press("id:create-submit");
-    await app.waitFor(`text:${SECOND_STATION}`);
+    await app.waitFor("id:rail-mind-1");
+    await app.waitFor("id:definition-panel");
+    expect(app.texts()).toContain(SECOND_STATION);
     expect(app.count("id:rail-mind-1")).toBe(1);
   } finally {
     for (const app of apps) app.dispose();
@@ -394,3 +400,94 @@ test("mounted MindWindow on an empty read-only store gates create-submit until p
     for (const app of apps) app.dispose();
   }
 }, 90_000);
+
+test("normalizeAccessMode and createViewer preserve shared_sqlite as a distinct secondary mode", async () => {
+  expect(normalizeAccessMode("read_write")).toBe("read_write");
+  expect(normalizeAccessMode("shared_sqlite")).toBe("shared_sqlite");
+  expect(normalizeAccessMode("read_only")).toBe("read_only");
+  expect(normalizeAccessMode("unexpected")).toBe("read_write");
+  expect(normalizeAccessMode("")).toBe("read_write");
+
+  const root = testRoot();
+  await seedStation(root);
+
+  let mode: "shared_sqlite" | "read_write" = "shared_sqlite";
+  let promoteResult: "return_shared" | "throw_locked" | "promote" = "throw_locked";
+  const held = await MindcoreClient.open({
+    authorityRoot: root,
+    tenant: TENANT,
+    principalId: PRINCIPAL,
+    journalDir: `${root}/tenants/${TENANT}`,
+    mode: "read_only",
+  });
+  try {
+    const useShared: UseClient = async (work) => {
+      const view = mode === "shared_sqlite"
+        ? new Proxy(held, {
+          get(target, prop, receiver) {
+            if (prop === "accessMode") {
+              return () => "shared_sqlite";
+            }
+            if (prop === "tryPromoteWriter") {
+              return async () => {
+                if (promoteResult === "return_shared") return "shared_sqlite";
+                if (promoteResult === "throw_locked") throw writerLockedError();
+                mode = "read_write";
+                return target.tryPromoteWriter();
+              };
+            }
+            const value = Reflect.get(target, prop, receiver);
+            return typeof value === "function" ? value.bind(target) : value;
+          },
+        })
+        : held;
+      return work(view);
+    };
+
+    const viewer = createViewer(useShared);
+    await viewer.load();
+    expect(viewer.accessMode()).toBe("shared_sqlite");
+    expect(viewer.secondaryStatus()).toBe(SHARED_SQLITE_STATUS);
+    expect(viewer.secondaryStatus()).not.toBe(READ_ONLY_STATUS);
+    expect(viewer.view().minds.length).toBe(1);
+    expect(viewer.view().minds[0].name).toBe(STATION);
+
+    // Exclusive writes remain honestly gated while in shared_sqlite mode.
+    viewer.newMind();
+    expect(viewer.view().creating).toBe(false);
+
+    // A READ_ONLY_SECONDARY refusal preserves shared_sqlite (does not collapse to read_only).
+    let caught: unknown = null;
+    try {
+      await viewer.trackedUseClient((client) => client.createMind({ displayName: "Refused" }));
+    } catch (error) {
+      caught = error;
+    }
+    expect(isReadOnlySecondary(caught)).toBe(true);
+    expect(viewer.accessMode()).toBe("shared_sqlite");
+    expect(viewer.promoteFeedback()).toBe(SHARED_SQLITE_WRITE_REFUSED);
+
+    // Retrying promotion while locked (both throw and return) preserves shared_sqlite feedback.
+    promoteResult = "throw_locked";
+    expect(await viewer.tryPromoteWriter()).toBe(false);
+    expect(viewer.accessMode()).toBe("shared_sqlite");
+    expect(viewer.promoteFeedback()).toBe(SHARED_SQLITE_STILL_LOCKED);
+
+    promoteResult = "return_shared";
+    expect(await viewer.tryPromoteWriter()).toBe(false);
+    expect(viewer.accessMode()).toBe("shared_sqlite");
+    expect(viewer.promoteFeedback()).toBe(SHARED_SQLITE_STILL_LOCKED);
+
+    // Once unlocked, retry-promote upgrades cleanly to read_write and clears feedback.
+    promoteResult = "promote";
+    expect(await viewer.tryPromoteWriter()).toBe(true);
+    expect(held.accessMode()).toBe("read_write");
+    expect(viewer.accessMode()).toBe("read_write");
+    expect(viewer.promoteFeedback()).toBe(null);
+
+    viewer.newMind();
+    expect(viewer.view().creating).toBe(true);
+  } finally {
+    await held.close();
+  }
+}, 60_000);
