@@ -3,16 +3,17 @@
 
 use std::sync::Arc;
 
-use crate::knowledge::store::GitDocumentStore;
 use mindcore_base::ids::SpaceId;
 use mindcore_spi::knowledge::{
     ChangeEntry, DocumentDiff, DocumentRef, DocumentStore, DocumentVersion, KnowledgeError,
 };
+use mindcore_sqlite::AccessMode;
 use mindcore_sqlite::TenantAuthorities;
 use mindcore_sqlite::TransactionGuard;
 use spoke_operations::{spoke_reject, SpokeRejectCode, SpokeResult};
 use spoke_schemas::{Principal, Scope};
 
+use crate::spoke::entry::authority::ReadOnlyDocumentAdapter;
 use crate::spoke::entry::TenantRepos;
 use crate::spoke::served_knowledge::{authorize_knowledge, refuse, storage_unavailable};
 
@@ -110,7 +111,7 @@ impl MindHistoryReads {
     /// The one-entry replay over an admitted chain.
     async fn replay(
         &self,
-        store: Arc<GitDocumentStore>,
+        store: Arc<dyn DocumentStore>,
         document: &DocumentRef,
         version: u64,
     ) -> SpokeResult<ServedRevision> {
@@ -187,7 +188,7 @@ impl MindHistoryReads {
         principal: &Principal,
         scope: &Scope,
         documents: &[&DocumentRef],
-    ) -> SpokeResult<Arc<GitDocumentStore>> {
+    ) -> SpokeResult<Arc<dyn DocumentStore>> {
         let Some(tenant) = mindcore_sqlite::principal_tenant(principal) else {
             return refuse();
         };
@@ -206,7 +207,7 @@ impl MindHistoryReads {
         &self,
         scope: &Scope,
         documents: &[&DocumentRef],
-    ) -> SpokeResult<Arc<GitDocumentStore>> {
+    ) -> SpokeResult<Arc<dyn DocumentStore>> {
         let (Some(principal), Some(tenant)) = (
             mindcore_sqlite::bound_caller(scope),
             mindcore_sqlite::bound_tenant(scope),
@@ -224,7 +225,7 @@ impl MindHistoryReads {
         tenant: &str,
         scope: &Scope,
         documents: &[&DocumentRef],
-    ) -> SpokeResult<Arc<GitDocumentStore>> {
+    ) -> SpokeResult<Arc<dyn DocumentStore>> {
         if let SpokeResult::Reject(reject) = mindcore_sqlite::validate_admission_scope(scope) {
             return SpokeResult::Reject(reject);
         }
@@ -292,7 +293,20 @@ impl MindHistoryReads {
                 None,
             );
         };
-        repos.for_tenant(tenant).await
+        if selected.access_mode() == AccessMode::ReadOnly {
+            let view = match repos.for_tenant_read_only(tenant).await {
+                SpokeResult::Ok(view) => view,
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            };
+            return SpokeResult::Ok(Arc::new(ReadOnlyDocumentAdapter::new(
+                view,
+                repos.services().clone(),
+            )));
+        }
+        match repos.for_tenant(tenant).await {
+            SpokeResult::Ok(store) => SpokeResult::Ok(store as Arc<dyn DocumentStore>),
+            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        }
     }
 }
 

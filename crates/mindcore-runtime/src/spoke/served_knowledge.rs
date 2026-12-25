@@ -351,9 +351,12 @@ impl MindKnowledgePort {
     /// the row, its history and its payload stay readable at their pinned versions. A document id
     /// owns no row here and answers the routed store's not-found.
     pub async fn revoke_entry(&self, scope: &Scope, entry_id: &str) -> SpokeResult<u64> {
-        match self.authorize(scope, &[KNOWLEDGE_WRITE]).await {
-            SpokeResult::Ok(_) => {}
+        let admitted = match self.authorize(scope, &[KNOWLEDGE_WRITE]).await {
+            SpokeResult::Ok(admitted) => admitted,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        if admitted.authority.access_mode() == mindcore_sqlite::AccessMode::ReadOnly {
+            return crate::spoke::reject::read_only_secondary();
         }
         self.revocation
             .revoke_scoped_knowledge_entry(scope, entry_id)
@@ -669,6 +672,9 @@ impl MindKnowledgePort {
         collection: &str,
         entry_id: &str,
     ) -> SpokeResult<Vec<(DocumentRef, u64)>> {
+        if admitted.authority.access_mode() == mindcore_sqlite::AccessMode::ReadOnly {
+            return SpokeResult::Ok(Vec::new());
+        }
         let store = match self.tenant_store(admitted).await {
             SpokeResult::Ok(store) => store,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
@@ -720,6 +726,9 @@ impl MindKnowledgePort {
         entry_id: &str,
         advanced: Vec<(DocumentRef, u64)>,
     ) -> SpokeResult<()> {
+        if admitted.authority.access_mode() == mindcore_sqlite::AccessMode::ReadOnly {
+            return SpokeResult::Ok(());
+        }
         let store = match self.tenant_store(admitted).await {
             SpokeResult::Ok(store) => store,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
@@ -805,6 +814,9 @@ impl MindKnowledgePort {
     /// and it names the document and both commits. A collection with no head is an empty
     /// inventory, not a failure.
     async fn ensured(&self, admitted: &Admitted, collection: &str) -> SpokeResult<()> {
+        if admitted.authority.access_mode() == mindcore_sqlite::AccessMode::ReadOnly {
+            return SpokeResult::Ok(());
+        }
         let store = match self.tenant_store(admitted).await {
             SpokeResult::Ok(store) => store,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
@@ -874,6 +886,9 @@ impl MindKnowledgePort {
     /// answers no error. A repair that cannot be written is not allowed to fail the read: the
     /// document is already served, and the next read repairs again.
     async fn repair(&self, admitted: &Admitted, claim: &Claim, collection: &str, entry_id: &str) {
+        if admitted.authority.access_mode() == mindcore_sqlite::AccessMode::ReadOnly {
+            return;
+        }
         let (Some(principal), Some(request)) =
             (claim.principal_id.as_deref(), claim.request_id.as_deref())
         else {
@@ -2706,21 +2721,43 @@ impl MindKnowledgePort {
             SpokeResult::Ok(admitted) => admitted,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let store = match self.tenant_store(&admitted).await {
-            SpokeResult::Ok(store) => store,
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        let documents: Arc<dyn DocumentStore> = if admitted.authority.access_mode()
+            == mindcore_sqlite::AccessMode::ReadOnly
+        {
+            let Some(repos) = self.repos.as_ref() else {
+                return spoke_reject(
+                        SpokeRejectCode::InternalError,
+                        "the served face was built over a document-store cache of another authority root",
+                        None,
+                    );
+            };
+            let view = match repos.for_tenant_read_only(&admitted.authority.tenant).await {
+                SpokeResult::Ok(view) => view,
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            };
+            Arc::new(
+                crate::spoke::entry::authority::ReadOnlyDocumentAdapter::new(
+                    view,
+                    repos.services().clone(),
+                ),
+            )
+        } else {
+            match self.tenant_store(&admitted).await {
+                SpokeResult::Ok(store) => store as Arc<dyn DocumentStore>,
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            }
         };
         SpokeResult::Ok(ServedLayeredRead {
             binding: ProjectionReadBinding::new(
                 admitted.authority.connection.clone(),
-                store.clone() as Arc<dyn DocumentStore>,
+                Arc::clone(&documents),
             ),
             admission: SqliteReadAdmission::new(
                 admitted.authority.connection.clone(),
                 admitted.principal.clone(),
             ),
             mind: scope.scope_id.clone(),
-            documents: store as Arc<dyn DocumentStore>,
+            documents,
             services: self.services.clone(),
         })
     }
@@ -2775,6 +2812,25 @@ impl MindKnowledgePort {
         if digest.is_some_and(|digest| intent.request_digest != digest) {
             return SpokeResult::Reject(request_digest_mismatch());
         }
+        if admitted.authority.access_mode() == mindcore_sqlite::AccessMode::ReadOnly {
+            // Answer persisted terminal receipts directly on a read-only secondary with zero Git
+            // or SQLite writes. An unsettled intent row requires the full `receipt_of` evidence
+            // walk (batch/attempt/witness/settled refs) and read-repair transaction I2, which
+            // cannot run read-only; refuse rather than fabricating `Unknown` or opening a writable
+            // `GitDocumentStore`.
+            return match intent.receipt {
+                Some(stored) => match crate::spoke::entry::receipt::stored_receipt(stored, &intent)
+                {
+                    SpokeResult::Ok(receipt) => SpokeResult::Ok(ServedWriteReceipt {
+                        receipt,
+                        written: false,
+                        request_digest: Some(intent.request_digest),
+                    }),
+                    SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+                },
+                None => crate::spoke::reject::read_only_secondary(),
+            };
+        }
         let store = match self.tenant_store(&admitted).await {
             SpokeResult::Ok(store) => store,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
@@ -2821,6 +2877,9 @@ impl MindKnowledgePort {
             SpokeResult::Ok(admitted) => admitted,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
+        if admitted.authority.access_mode() == mindcore_sqlite::AccessMode::ReadOnly {
+            return crate::spoke::reject::read_only_secondary();
+        }
         let registered = match registered_collection(&admitted.authority, &scope.scope_id).await {
             SpokeResult::Ok(collection) => collection,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),

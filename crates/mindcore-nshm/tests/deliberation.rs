@@ -52,6 +52,7 @@ async fn host() -> (Host, String) {
             principal_id: OWNER.to_owned(),
             journal_dir: None,
             adoption_route: None,
+            mode: None,
         })
         .await
         .expect("the client opens"),

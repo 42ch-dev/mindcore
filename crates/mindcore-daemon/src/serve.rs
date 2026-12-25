@@ -394,7 +394,7 @@ pub async fn run(
     let host = match prepare(surface, &config, &mut bound).await {
         Ok(prepared) => prepared,
         Err(error) => {
-            close_host_store(&connection).await;
+            close_stores(&connection, &tenants).await;
             return Err(cleanup_refusal(&mut bound, error).await);
         }
     };

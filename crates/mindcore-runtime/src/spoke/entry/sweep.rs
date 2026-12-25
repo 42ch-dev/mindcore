@@ -202,6 +202,9 @@ impl Sweeper {
             SpokeResult::Ok(db) => db,
             SpokeResult::Reject(reject) => return Err(reject),
         };
+        if db.access_mode() == mindcore_sqlite::AccessMode::ReadOnly {
+            return Ok(());
+        }
         let store = match self.repos.for_tenant(tenant).await {
             SpokeResult::Ok(store) => store,
             SpokeResult::Reject(reject) => return Err(reject),

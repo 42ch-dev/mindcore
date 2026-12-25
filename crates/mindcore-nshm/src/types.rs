@@ -8,8 +8,9 @@ use std::task::{Context, Waker};
 
 use mindcore_runtime::minds::{CreateMind, Mind as MindRecord, MindStatus};
 use mindcore_runtime::{
-    AdoptionRoute, CallerId, KnowledgeScope, Mind, MindId, MindStore, Principal, TenantAuthorities,
-    TenantDb, TenantRepos, activation, is_tenant_token, journal_dir, minds, tenant_database,
+    AccessMode, AdoptionRoute, CallerId, KnowledgeScope, Mind, MindId, MindStore, OpenMode,
+    Principal, TenantAuthorities, TenantDb, TenantRepos, activation, is_tenant_token, journal_dir,
+    minds, storage_leaf, tenant_database,
 };
 #[cfg(feature = "deliberation")]
 use mindcore_runtime::{DomainLens, MindProviders, PolicyHook, Reasoner};
@@ -20,7 +21,7 @@ use nsh_core::element::{Instance, JsError, JsObject, PropEnum, class};
 use crate::deliberate::{DeliberateInput, DeliberateOutcomeView};
 use crate::error::{
     MindcoreRefusal, RefusalProbe, SpokeRejectCode, disposed, handle_closed, invalid_input,
-    resolve, store_refusal,
+    read_only_secondary, resolve, store_refusal,
 };
 use crate::production::{
     DocumentImportRequest, DocumentImportResult, IngestAnswerInput, IngestRunSummary,
@@ -60,6 +61,34 @@ pub struct OpenClientOptions {
     /// it; absent, `adopt` keeps its fixed `NOT_AUTHORIZED`. The module never invents a source and
     /// no adoption request selects one.
     pub adoption_route: Option<AdoptionRouteOptions>,
+    /// How to open the tenant authority: `"read_write"` (default when omitted), `"read_only"`, or
+    /// `"auto"`.
+    pub mode: Option<OpenModeKind>,
+}
+
+/// Requested tenant-authority open mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
+pub enum OpenModeKind {
+    /// Require exclusive read-write ownership.
+    #[prop(rename = "read_write")]
+    ReadWrite,
+    /// Open strictly read-only without creating files or taking the writer lock.
+    #[prop(rename = "read_only")]
+    ReadOnly,
+    /// Open read-write when uncontended; fall back to read-only when another process owns writes.
+    #[prop(rename = "auto")]
+    Auto,
+}
+
+/// Effective access mode of an open client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
+pub enum AccessModeKind {
+    /// The client owns the writer lock and accepts writes.
+    #[prop(rename = "read_write")]
+    ReadWrite,
+    /// The client is a read-only secondary and refuses writes with `READ_ONLY_SECONDARY`.
+    #[prop(rename = "read_only")]
+    ReadOnly,
 }
 
 /// The host's one shared adoption source: the id its copies carry on the wire and the collection
@@ -166,6 +195,9 @@ struct ClientState {
     journal: Option<PathBuf>,
     /// The host's configured adoption source, bound to every handle this client opens.
     adoption: Option<AdoptionRoute>,
+    /// `true` once SQLite is `ReadWrite`, the writable `GitDocumentStore` is open, AND
+    /// `activation::activate` has succeeded for this client.
+    writer_ready: Arc<AtomicBool>,
 }
 
 /// An owning client: one authority database, one tenant and one fixed
@@ -235,6 +267,7 @@ impl MindcoreClient {
             principal_id,
             journal_dir: journal,
             adoption_route,
+            mode,
         } = options;
         validate_text(
             &authority_root,
@@ -257,24 +290,39 @@ impl MindcoreClient {
         let adoption = adoption_route
             .map(AdoptionRouteOptions::into_route)
             .transpose()?;
+        let open_mode = open_mode_of(mode);
         let principal = host_principal(&principal_id, &tenant)?;
         let caller = CallerId::new(principal_id.clone());
 
         // One composition for the repository cache and the store: a handle opened over them must
         // name the same authority or the runtime refuses it.
         let services = host_services();
-        // The path itself is resolved by the storage's own rules, so an escaping or non-regular
-        // leaf is refused before any open, lock, checkpoint or migration.
-        let _database = resolve(tenant_database(Path::new(&authority_root), &tenant))?;
+        // Validate containment before any open, lock, checkpoint or migration. For `read_only`
+        // and `auto`, use the zero-write check so a missing root or tenant is never materialized
+        // ahead of `TenantAuthorities::open_with_mode`.
+        match open_mode {
+            OpenMode::ReadWrite => {
+                let _database = resolve(tenant_database(Path::new(&authority_root), &tenant))?;
+            }
+            OpenMode::ReadOnly | OpenMode::Auto => {
+                validate_read_only_containment(Path::new(&authority_root), &tenant)?;
+            }
+        }
         // Open the tenant authority once and share its connection with `MindStore`: one handle,
-        // one owner claim, and one writer lock per physical authority database.
-        let authorities = resolve(TenantAuthorities::open(PathBuf::from(&authority_root)).await)?;
+        // one owner claim, and at most one writer lock per physical authority database.
+        let authorities = resolve(
+            TenantAuthorities::open_with_mode(PathBuf::from(&authority_root), open_mode).await,
+        )?;
         let tenant_db = resolve(authorities.for_tenant(&tenant).await)?;
         let store = MindStore::from_tenant(&tenant_db, services.clone());
         let repos = Arc::new(TenantRepos::new(Arc::new(authorities)).with_host_services(services));
         let refused = async {
-            resolve(repos.for_tenant(&tenant).await)?;
-            resolve(activation::activate(&tenant_db.connection).await)?;
+            if tenant_db.access_mode() == AccessMode::ReadOnly {
+                resolve(repos.for_tenant_read_only(&tenant).await)?;
+            } else {
+                resolve(repos.for_tenant(&tenant).await)?;
+                resolve(activation::activate(&tenant_db.connection).await)?;
+            }
             Ok::<(), JsError>(())
         }
         .await;
@@ -283,6 +331,7 @@ impl MindcoreClient {
             return Err(error);
         }
 
+        let writer_ready = tenant_db.access_mode() == AccessMode::ReadWrite;
         Ok(Self {
             principal_id,
             tenant,
@@ -295,6 +344,7 @@ impl MindcoreClient {
                 caller,
                 journal,
                 adoption,
+                writer_ready: Arc::new(AtomicBool::new(writer_ready)),
             })),
             #[cfg(feature = "deliberation")]
             providers: MindProviders::default(),
@@ -338,12 +388,47 @@ impl MindcoreClient {
         self.closed.load(Ordering::SeqCst)
     }
 
+    /// The effective access mode this client currently serves under: `"read_write"` or
+    /// `"read_only"`.
+    pub fn access_mode(&self) -> Result<AccessModeKind, JsError> {
+        if self.is_closed() {
+            return Err(handle_closed("the mindcore client"));
+        }
+        let Some(state) = &self.state else {
+            return Err(handle_closed("the mindcore client"));
+        };
+        Ok(access_mode_kind(state.tenant.access_mode()))
+    }
+
+    /// Attempts to promote a read-only secondary client to `"read_write"` in place.
+    ///
+    /// Resolves `"read_write"` when already writable or after promoting SQLite, the tenant
+    /// document store, and activation state. Rejects with `STORE_WRITER_LOCKED`
+    /// (`retry_class: "retryable"`) if another process still holds the writer lock, leaving this
+    /// client usable in `"read_only"` mode.
+    pub async fn try_promote_writer(this: Instance<Self>) -> Result<AccessModeKind, JsError> {
+        let (state, _) = Self::live(&this)?;
+        if state.writer_ready.load(Ordering::SeqCst)
+            && state.tenant.access_mode() == AccessMode::ReadWrite
+        {
+            return Ok(AccessModeKind::ReadWrite);
+        }
+        let tenant = this.with(|client| client.tenant.clone());
+        let mode = resolve(state.repos.try_promote_writer(&tenant).await)?;
+        if mode == AccessMode::ReadWrite {
+            resolve(activation::activate(&state.tenant.connection).await)?;
+            state.writer_ready.store(true, Ordering::SeqCst);
+        }
+        Ok(access_mode_kind(mode))
+    }
+
     /// Creates one Mind under this client's tenant.
     pub async fn create_mind(
         this: Instance<Self>,
         options: Option<CreateMindOptions>,
     ) -> Result<MindInfo, JsError> {
         let (state, _) = Self::live(&this)?;
+        ensure_store_writable(&state.store, &state.writer_ready)?;
         let options = options.unwrap_or(CreateMindOptions {
             mind_id: None,
             display_name: None,
@@ -442,6 +527,7 @@ impl MindcoreClient {
             mind,
             state.caller.as_str().to_owned(),
             Arc::clone(&state.store),
+            Arc::clone(&state.writer_ready),
             closed,
         ))
     }
@@ -457,6 +543,7 @@ impl MindcoreClient {
         input: ProfileInput,
     ) -> Result<ProfileView, JsError> {
         let (state, _) = Self::live(&this)?;
+        ensure_store_writable(&state.store, &state.writer_ready)?;
         crate::production::save_profile(&state.store, &state.caller, mind_id, input).await
     }
 
@@ -515,6 +602,7 @@ impl MindcoreClient {
             mind,
             principal_id,
             Arc::clone(&state.store),
+            Arc::clone(&state.writer_ready),
             closed,
         ))
     }
@@ -602,6 +690,9 @@ pub struct MindHandle {
     mind: Option<Arc<Mind>>,
     /// The client's authority, so a profile read re-admits this handle's own principal.
     store: Arc<MindStore>,
+    /// Shared with the owning client: `true` only once SQLite is `ReadWrite`, the writable
+    /// `GitDocumentStore` is open, AND `activation::activate` has succeeded.
+    writer_ready: Arc<AtomicBool>,
     /// The owning client's flag: closing the client closes every handle it opened.
     client_closed: Arc<AtomicBool>,
     closed: bool,
@@ -688,7 +779,7 @@ impl MindHandle {
         this: Instance<Self>,
         input: DocumentImportRequest,
     ) -> Result<DocumentImportResult, JsError> {
-        let (mind, principal_id, mind_id) = Self::writer(&this)?;
+        let (mind, principal_id, mind_id) = Self::writable_writer(&this)?;
         crate::production::import_documents(&mind, &principal_id, &mind_id, input).await
     }
 
@@ -723,7 +814,7 @@ impl MindHandle {
     /// The journal is the only recovery authority: a check-pointed reply is revalidated and never
     /// asked again, so a reopened handle continues exactly where the last answer stopped.
     pub async fn ingest_step(this: Instance<Self>, run_id: String) -> Result<IngestStep, JsError> {
-        let mind = Self::live(&this)?;
+        let mind = Self::writable_live(&this)?;
         crate::production::ingest_step(&mind, run_id).await
     }
 
@@ -736,7 +827,7 @@ impl MindHandle {
         this: Instance<Self>,
         input: IngestAnswerInput,
     ) -> Result<IngestStep, JsError> {
-        let mind = Self::live(&this)?;
+        let mind = Self::writable_live(&this)?;
         crate::production::ingest_answer(&mind, input).await
     }
 
@@ -779,7 +870,7 @@ impl MindHandle {
         this: Instance<Self>,
         input: StartIngestRequest,
     ) -> Result<IngestStep, JsError> {
-        let mind = Self::live(&this)?;
+        let mind = Self::writable_live(&this)?;
         crate::production::start_ingest(&mind, input).await
     }
 
@@ -819,7 +910,7 @@ impl MindHandle {
         this: Instance<Self>,
         input: DeliberateInput,
     ) -> Result<DeliberateOutcomeView, JsError> {
-        let mind = Self::live(&this)?;
+        let mind = Self::writable_live(&this)?;
         crate::deliberate::deliberate(&mind, input).await
     }
 
@@ -887,7 +978,7 @@ impl MindHandle {
         this: Instance<Self>,
         input: EnsureSubjectInput,
     ) -> Result<SubjectInfo, JsError> {
-        let mind = Self::live(&this)?;
+        let mind = Self::writable_live(&this)?;
         crate::write::ensure_subject(&mind, input).await
     }
 
@@ -901,7 +992,7 @@ impl MindHandle {
         this: Instance<Self>,
         input: CaptureWriteRequest,
     ) -> Result<CaptureWriteResult, JsError> {
-        let (mind, principal_id, mind_id) = Self::writer(&this)?;
+        let (mind, principal_id, mind_id) = Self::writable_writer(&this)?;
         crate::write::capture(&mind, &principal_id, &mind_id, input).await
     }
 
@@ -913,7 +1004,7 @@ impl MindHandle {
         this: Instance<Self>,
         input: ReviewWriteRequest,
     ) -> Result<ReviewWriteResult, JsError> {
-        let (mind, principal_id, mind_id) = Self::writer(&this)?;
+        let (mind, principal_id, mind_id) = Self::writable_writer(&this)?;
         crate::write::review(&mind, &principal_id, &mind_id, input).await
     }
 
@@ -925,7 +1016,7 @@ impl MindHandle {
         this: Instance<Self>,
         input: AbsorbWriteRequest,
     ) -> Result<AbsorbWriteResult, JsError> {
-        let (mind, principal_id, mind_id) = Self::writer(&this)?;
+        let (mind, principal_id, mind_id) = Self::writable_writer(&this)?;
         crate::write::absorb(&mind, &principal_id, &mind_id, input).await
     }
 
@@ -941,7 +1032,7 @@ impl MindHandle {
         this: Instance<Self>,
         input: AdoptWriteRequest,
     ) -> Result<AdoptWriteResult, JsError> {
-        let (mind, principal_id, mind_id) = Self::writer(&this)?;
+        let (mind, principal_id, mind_id) = Self::writable_writer(&this)?;
         crate::write::adopt(&mind, &principal_id, &mind_id, input).await
     }
 
@@ -955,7 +1046,7 @@ impl MindHandle {
         this: Instance<Self>,
         input: KnowledgePutWriteRequest,
     ) -> Result<KnowledgePutWriteResult, JsError> {
-        let (mind, principal_id, mind_id) = Self::writer(&this)?;
+        let (mind, principal_id, mind_id) = Self::writable_writer(&this)?;
         crate::write::knowledge_put(&mind, &principal_id, &mind_id, input).await
     }
 
@@ -968,7 +1059,7 @@ impl MindHandle {
         this: Instance<Self>,
         input: KnowledgePutCarrierWriteRequest,
     ) -> Result<KnowledgePutWriteResult, JsError> {
-        let (mind, principal_id, mind_id) = Self::writer(&this)?;
+        let (mind, principal_id, mind_id) = Self::writable_writer(&this)?;
         crate::write::knowledge_put_carrier(&mind, &principal_id, &mind_id, input).await
     }
 
@@ -980,7 +1071,7 @@ impl MindHandle {
         this: Instance<Self>,
         input: DocumentWriteRequest,
     ) -> Result<KnowledgePutWriteResult, JsError> {
-        let (mind, principal_id, mind_id) = Self::writer(&this)?;
+        let (mind, principal_id, mind_id) = Self::writable_writer(&this)?;
         crate::write::write_document(&mind, &principal_id, &mind_id, input).await
     }
 
@@ -992,7 +1083,7 @@ impl MindHandle {
         this: Instance<Self>,
         input: GrantIssueInput,
     ) -> Result<GrantIssueResult, JsError> {
-        let (mind, _, mind_id) = Self::writer(&this)?;
+        let (mind, _, mind_id) = Self::writable_writer(&this)?;
         crate::write::issue_grant(&mind, &mind_id, input).await
     }
 
@@ -1017,7 +1108,7 @@ impl MindHandle {
         this: Instance<Self>,
         input: GrantRevokeInput,
     ) -> Result<GrantRevokeResult, JsError> {
-        let (mind, _, mind_id) = Self::writer(&this)?;
+        let (mind, _, mind_id) = Self::writable_writer(&this)?;
         crate::write::revoke_grant(&mind, &mind_id, input).await
     }
 
@@ -1041,11 +1132,31 @@ impl MindHandle {
         self.mind = None;
     }
 
-    /// The live Mind and the identity every write of this handle is attributed to.
+    /// The live Mind and the identity every read or write of this handle is attributed to.
     fn writer(this: &Instance<Self>) -> Result<(Arc<Mind>, String, String), JsError> {
         let mind = Self::live(this)?;
         let (principal_id, mind_id) =
             this.with(|handle| (handle.principal_id.clone(), handle.info.id.clone()));
+        Ok((mind, principal_id, mind_id))
+    }
+
+    /// The live Mind for a mutating operation: refuses `READ_ONLY_SECONDARY` before touching
+    /// SQLite or Git.
+    fn writable_live(this: &Instance<Self>) -> Result<Arc<Mind>, JsError> {
+        let mind = Self::live(this)?;
+        let (store, writer_ready) =
+            this.with(|handle| (Arc::clone(&handle.store), Arc::clone(&handle.writer_ready)));
+        ensure_store_writable(&store, &writer_ready)?;
+        Ok(mind)
+    }
+
+    /// The live Mind and identity for a mutating operation: refuses `READ_ONLY_SECONDARY` before
+    /// touching SQLite or Git.
+    fn writable_writer(this: &Instance<Self>) -> Result<(Arc<Mind>, String, String), JsError> {
+        let (mind, principal_id, mind_id) = Self::writer(this)?;
+        let (store, writer_ready) =
+            this.with(|handle| (Arc::clone(&handle.store), Arc::clone(&handle.writer_ready)));
+        ensure_store_writable(&store, &writer_ready)?;
         Ok((mind, principal_id, mind_id))
     }
 
@@ -1080,6 +1191,7 @@ impl MindHandle {
         mind: Mind,
         principal_id: String,
         store: Arc<MindStore>,
+        writer_ready: Arc<AtomicBool>,
         client_closed: Arc<AtomicBool>,
     ) -> Self {
         Self {
@@ -1087,9 +1199,116 @@ impl MindHandle {
             principal_id,
             mind: Some(Arc::new(mind)),
             store,
+            writer_ready,
             client_closed,
             closed: false,
         }
+    }
+}
+
+/// Converts `OpenClientOptions.mode`, defaulting to `ReadWrite` when omitted.
+fn open_mode_of(mode: Option<OpenModeKind>) -> OpenMode {
+    match mode {
+        None | Some(OpenModeKind::ReadWrite) => OpenMode::ReadWrite,
+        Some(OpenModeKind::ReadOnly) => OpenMode::ReadOnly,
+        Some(OpenModeKind::Auto) => OpenMode::Auto,
+    }
+}
+
+/// Converts an effective [`AccessMode`] into its typed JS enum value.
+fn access_mode_kind(mode: AccessMode) -> AccessModeKind {
+    match mode {
+        AccessMode::ReadWrite => AccessModeKind::ReadWrite,
+        AccessMode::ReadOnly => AccessModeKind::ReadOnly,
+    }
+}
+
+/// Refuses a mutating call when the client's store is currently in read-only secondary mode or
+/// has not yet completed promotion of SQLite, Git, and activation state.
+fn ensure_store_writable(store: &MindStore, writer_ready: &AtomicBool) -> Result<(), JsError> {
+    if store.access_mode() == AccessMode::ReadOnly || !writer_ready.load(Ordering::SeqCst) {
+        return Err(read_only_secondary());
+    }
+    Ok(())
+}
+
+/// Zero-write containment check for `read_only` and `auto` opens: verifies any existing
+/// `<root>/tenants`, `<root>/tenants/<tenant>`, and `authority.sqlite3` leaf without creating any
+/// directory or file.
+fn validate_read_only_containment(root: &Path, tenant: &str) -> Result<(), JsError> {
+    let tenants = root.join("tenants");
+    match std::fs::symlink_metadata(&tenants) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => {
+            return Err(JsError::Error(format!(
+                "the tenant authority {} could not be opened: the storage path is not a directory",
+                tenants.display()
+            ))
+            .with_code(SpokeRejectCode::InternalError.js_name()));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(JsError::Error(format!(
+                "the tenant authority {} could not be opened: {error}",
+                tenants.display()
+            ))
+            .with_code(SpokeRejectCode::InternalError.js_name()));
+        }
+    }
+    let canonical_tenants = std::fs::canonicalize(&tenants).map_err(|error| {
+        JsError::Error(format!(
+            "the tenant authority {} could not be opened: {error}",
+            tenants.display()
+        ))
+        .with_code(SpokeRejectCode::InternalError.js_name())
+    })?;
+    let directory = canonical_tenants.join(tenant);
+    match std::fs::symlink_metadata(&directory) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => {
+            return Err(JsError::Error(format!(
+                "the tenant authority {} could not be opened: the storage path is not a directory",
+                directory.display()
+            ))
+            .with_code(SpokeRejectCode::InternalError.js_name()));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(JsError::Error(format!(
+                "the tenant authority {} could not be opened: {error}",
+                directory.display()
+            ))
+            .with_code(SpokeRejectCode::InternalError.js_name()));
+        }
+    }
+    let canonical_dir = std::fs::canonicalize(&directory).map_err(|error| {
+        JsError::Error(format!(
+            "the tenant authority {} could not be opened: {error}",
+            directory.display()
+        ))
+        .with_code(SpokeRejectCode::InternalError.js_name())
+    })?;
+    if canonical_dir != directory {
+        return Err(JsError::Error(format!(
+            "the tenant authority {} could not be opened: the tenant directory is a link or resolves outside the tenant root",
+            directory.display()
+        ))
+        .with_code(SpokeRejectCode::InternalError.js_name()));
+    }
+    let leaf = resolve(storage_leaf(&canonical_dir, "authority.sqlite3"))?;
+    match std::fs::symlink_metadata(&leaf) {
+        Ok(meta) if meta.is_file() => Ok(()),
+        Ok(_) => Err(JsError::Error(format!(
+            "the tenant authority {} could not be opened: the storage path is not a regular file",
+            leaf.display()
+        ))
+        .with_code(SpokeRejectCode::InternalError.js_name())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(JsError::Error(format!(
+            "the tenant authority {} could not be opened: {error}",
+            leaf.display()
+        ))
+        .with_code(SpokeRejectCode::InternalError.js_name())),
     }
 }
 

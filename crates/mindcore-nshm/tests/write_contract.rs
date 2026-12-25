@@ -87,6 +87,7 @@ async fn open(root: &Path, journal: &Path) -> Instance<MindcoreClient> {
             principal_id: OWNER.to_owned(),
             journal_dir: Some(journal.display().to_string()),
             adoption_route: None,
+            mode: None,
         })
         .await
         .expect("the client opens"),
@@ -1240,6 +1241,7 @@ async fn adoption_host() -> Host {
                 scope_id: SHARED_SCOPE.to_owned(),
                 source_collection: SHARED_COLLECTION.to_owned(),
             }),
+            mode: None,
         })
         .await
         .expect("the client opens over its configured route"),
