@@ -42,6 +42,86 @@ fn evidence_keeps_whole_rules_and_only_real_anchors() {
 }
 
 #[test]
+fn anchored_knowledge_renders_present_anchor_fields() {
+    let mut frame = frame();
+    frame.m2[1] = serde_json::from_value(json!({
+        "source": "knowledge",
+        "collection": "c",
+        "entry_id": "e",
+        "section_id": "s",
+        "source_id": "docs/e.md",
+        "quote_span": {"byte_start": 4, "byte_end": 18, "span_digest": "0123456789abcdef0123456789abcdef"},
+        "version": 3
+    }))
+    .unwrap();
+    let output = render(&frame);
+    let lines: Vec<_> = output.lines().collect();
+    let knowledge: Value = serde_json::from_str(lines[3]).unwrap();
+    assert_eq!(knowledge["anchor_status"], "present");
+    assert_eq!(knowledge["source_id"], "docs/e.md");
+    assert_eq!(
+        knowledge["quote_span"],
+        json!({"byte_start": 4, "byte_end": 18, "span_digest": "0123456789abcdef0123456789abcdef"})
+    );
+    assert_eq!(knowledge["version"], 3);
+}
+
+#[test]
+fn partial_or_malformed_knowledge_anchors_render_unavailable() {
+    let cases = [
+        // Empty source_id
+        json!({
+            "source": "knowledge",
+            "collection": "c",
+            "entry_id": "e",
+            "section_id": "s",
+            "source_id": "",
+            "quote_span": {"byte_start": 0, "byte_end": 4, "span_digest": "abcd"},
+            "version": 1
+        }),
+        // Non-object quote_span
+        json!({
+            "source": "knowledge",
+            "collection": "c",
+            "entry_id": "e",
+            "section_id": "s",
+            "source_id": "docs/e.md",
+            "quote_span": "not-an-object",
+            "version": 1
+        }),
+        // Missing version
+        json!({
+            "source": "knowledge",
+            "collection": "c",
+            "entry_id": "e",
+            "section_id": "s",
+            "source_id": "docs/e.md",
+            "quote_span": {"byte_start": 0, "byte_end": 4, "span_digest": "abcd"}
+        }),
+    ];
+    for case in cases {
+        let mut frame = frame();
+        frame.m2[1] = serde_json::from_value(case.clone()).unwrap();
+        let output = render(&frame);
+        let lines: Vec<_> = output.lines().collect();
+        let knowledge: Value = serde_json::from_str(lines[3]).unwrap();
+        assert_eq!(knowledge["anchor_status"], "unavailable", "case: {case}");
+        if case["quote_span"].is_string() {
+            assert!(
+                knowledge.get("quote_span").is_none(),
+                "non-object quote_span must be omitted: {knowledge}"
+            );
+        }
+        if case["source_id"] == "" {
+            assert!(
+                knowledge.get("source_id").is_none(),
+                "empty source_id must be omitted: {knowledge}"
+            );
+        }
+    }
+}
+
+#[test]
 fn procedures_render_after_the_hard_part_and_before_evidence() {
     let mut frame = frame();
     frame.m1_proc.push(

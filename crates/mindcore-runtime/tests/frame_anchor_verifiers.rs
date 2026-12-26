@@ -1122,6 +1122,13 @@ impl mindcore_spi::frame::FrameSnapshot for RevisionBump<'_> {
     async fn revalidate_release(&self) -> Result<(), SpiError> {
         self.0.revalidate_release().await
     }
+
+    async fn revalidate_host_selections(
+        &self,
+        selections: &[mindcore_spi::routing::HostSelection],
+    ) -> Result<(), SpiError> {
+        self.0.revalidate_host_selections(selections).await
+    }
 }
 
 /// A frame session whose admitted snapshot bumps recalled record revisions.
@@ -1640,6 +1647,13 @@ impl mindcore_spi::frame::FrameSnapshot for UnprovingFacts<'_> {
 
     async fn revalidate_release(&self) -> Result<(), SpiError> {
         self.0.revalidate_release().await
+    }
+
+    async fn revalidate_host_selections(
+        &self,
+        selections: &[mindcore_spi::routing::HostSelection],
+    ) -> Result<(), SpiError> {
+        self.0.revalidate_host_selections(selections).await
     }
 }
 
@@ -2401,6 +2415,13 @@ impl mindcore_spi::frame::FrameSnapshot for MovingSourceSnapshot<'_> {
         // project a new source version here, so only that re-derivation can see the movement.
         self.move_source().await?;
         self.inner.revalidate_release().await
+    }
+
+    async fn revalidate_host_selections(
+        &self,
+        selections: &[mindcore_spi::routing::HostSelection],
+    ) -> Result<(), SpiError> {
+        self.inner.revalidate_host_selections(selections).await
     }
 }
 

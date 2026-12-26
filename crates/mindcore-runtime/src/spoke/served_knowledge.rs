@@ -1854,28 +1854,54 @@ fn budget_too_small() -> KnowledgeError {
 
 /// The document-level lexical score of one card: how many distinct query terms its own index row
 /// carries. L0 ranks from document-level rows, never from a section list or a row order.
+///
+/// Single-character CJK query terms match both standalone unigram keys and bigram keys containing
+/// that ideograph, keeping query scoring aligned with the bigram projection index. All CJK
+/// ideographs present in the document's token keys are indexed in one pass when needed so scoring
+/// stays linear in `|V_d| + |Q|`.
 fn document_score(tokens: &str, terms: &[String]) -> usize {
+    if terms.is_empty() {
+        return 0;
+    }
     let Ok(positions) =
         serde_json::from_str::<std::collections::BTreeMap<String, Vec<usize>>>(tokens)
     else {
         return 0;
     };
+    let has_single_cjk = terms
+        .iter()
+        .any(|term| mindcore_base::tokenize::is_single_cjk_term(term));
+    let cjk_chars: Option<std::collections::BTreeSet<char>> = has_single_cjk.then(|| {
+        let mut chars = std::collections::BTreeSet::new();
+        for key in positions.keys() {
+            for ch in key.chars() {
+                if mindcore_base::tokenize::is_cjk_ideograph(ch) {
+                    chars.insert(ch);
+                }
+            }
+        }
+        chars
+    });
     terms
         .iter()
-        .filter(|term| positions.contains_key(term.as_str()))
+        .filter(|term| {
+            if mindcore_base::tokenize::is_single_cjk_term(term) {
+                term.chars()
+                    .next()
+                    .is_some_and(|ch| cjk_chars.as_ref().is_some_and(|set| set.contains(&ch)))
+            } else {
+                positions.contains_key(term.as_str())
+            }
+        })
         .count()
 }
 
-/// The query's distinct lowercase terms, the document-level ranking input.
+/// The query's distinct lowercase terms, capped at [`mindcore_base::tokenize::MAX_QUERY_TERMS`].
 fn layer_terms(query: Option<&str>) -> Vec<String> {
-    let mut terms: Vec<String> = query
-        .unwrap_or_default()
-        .split(|character: char| !character.is_alphanumeric())
-        .filter(|term| !term.is_empty())
-        .map(str::to_lowercase)
-        .collect();
-    terms.sort();
-    terms.dedup();
+    let mut terms = query
+        .map(mindcore_base::tokenize::query_terms)
+        .unwrap_or_default();
+    terms.truncate(mindcore_base::tokenize::MAX_QUERY_TERMS);
     terms
 }
 

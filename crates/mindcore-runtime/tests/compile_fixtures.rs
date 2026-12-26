@@ -109,7 +109,7 @@ fn sorted(mut set: Vec<(&'static str, Range<usize>)>) -> Vec<(&'static str, Rang
 
 #[test]
 fn version_is_pinned() {
-    assert_eq!(CanonicalCompiler.version(), "canonical-knowledge/2");
+    assert_eq!(CanonicalCompiler.version(), "canonical-knowledge/3");
     assert_eq!(VERSION, CanonicalCompiler.version());
 }
 

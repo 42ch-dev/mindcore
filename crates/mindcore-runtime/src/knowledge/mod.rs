@@ -116,7 +116,7 @@
 //! lockfile would otherwise select a different patch release while the compiler
 //! version — a derivation-cache key component — stayed the same. Any parser upgrade
 //! that changes a derived output therefore requires a compiler version bump, and
-//! `canonical-knowledge/2` is the current such contract.
+//! `canonical-knowledge/3` is the current such contract.
 
 pub mod compiler;
 mod digest;

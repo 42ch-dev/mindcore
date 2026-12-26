@@ -23,7 +23,7 @@ use crate::knowledge::grammar::{self, violation};
 use crate::knowledge::metadata;
 
 /// Pinned into every view compiled by this implementation.
-pub const VERSION: &str = "canonical-knowledge/2";
+pub const VERSION: &str = "canonical-knowledge/3";
 
 /// The deterministic compiler over the canonical dialect.
 #[derive(Clone, Copy, Debug, Default)]

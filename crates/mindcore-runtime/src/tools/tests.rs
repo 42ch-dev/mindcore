@@ -1900,3 +1900,58 @@ fn minimal(schema: &Value, root: &Value) -> Value {
         }
     }
 }
+
+#[test]
+fn read_container_view_output_and_layer_nodes_name_node_kind() {
+    use crate::spoke::{ContainerCard, ContainerChild, L0Card, NodeKind};
+
+    let schema = read_container_view_output();
+    let card_desc = schema["properties"]["card"]["description"]
+        .as_str()
+        .expect("card description");
+    let children_desc = schema["properties"]["children"]["description"]
+        .as_str()
+        .expect("children description");
+    assert!(card_desc.contains("node_kind"));
+    assert!(card_desc.contains("\"collection\""));
+    assert!(children_desc.contains("node_kind"));
+    assert!(children_desc.contains("\"collection\""));
+    assert!(children_desc.contains("\"document\""));
+
+    let l0 = serde_json::to_value(L0Card {
+        node_kind: NodeKind::Document,
+        collection: "mind:spc_demo".into(),
+        entry_id: "doc.1".into(),
+        canonical_path: "docs/doc.1.md".into(),
+        title: "Doc 1".into(),
+        kind: None,
+        tags: Vec::new(),
+        summary: "summary".into(),
+        version: 1,
+        sections: 1,
+        size: 10,
+    })
+    .unwrap();
+    let container = serde_json::to_value(ContainerCard {
+        node_kind: NodeKind::Collection,
+        canonical_path: "docs".into(),
+        parent: None,
+        name: "docs".into(),
+        depth: 1,
+        summary: "docs: 1 document(s)".into(),
+        kind: None,
+        children: 1,
+    })
+    .unwrap();
+    let child = serde_json::to_value(ContainerChild {
+        node_kind: NodeKind::Document,
+        entry_id: "doc.1".into(),
+        canonical_path: "docs/doc.1.md".into(),
+        kind: None,
+        version: 1,
+    })
+    .unwrap();
+    assert_eq!(l0["node_kind"], "document");
+    assert_eq!(container["node_kind"], "collection");
+    assert_eq!(child["node_kind"], "document");
+}

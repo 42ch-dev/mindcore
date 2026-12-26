@@ -357,10 +357,40 @@ async fn only_admitted_sections_rank_and_a_hidden_one_moves_no_score_or_cap_slot
         &input(PROBE_QUERY, 10, 1, admitted),
     )
     .await;
+    let ranked_key = |c: &mindcore_spi::retrieval::RetrievalCandidate| {
+        (
+            c.collection.clone(),
+            c.entry_id.clone(),
+            c.section_id.clone(),
+            c.score.to_bits(),
+            c.source_id.clone(),
+            c.version,
+        )
+    };
     assert_eq!(
-        response.candidates, reference.candidates,
+        response
+            .candidates
+            .iter()
+            .map(ranked_key)
+            .collect::<Vec<_>>(),
+        reference
+            .candidates
+            .iter()
+            .map(ranked_key)
+            .collect::<Vec<_>>(),
         "a hidden section moves no score and takes no cap slot"
     );
+    assert_eq!(
+        response.candidates[0].source_id.as_deref(),
+        Some("docs/spec.a.md")
+    );
+    assert_eq!(response.candidates[0].version, Some(1));
+    assert!(response.candidates[0]
+        .quote_span
+        .as_ref()
+        .is_some_and(|span| span["byte_start"].is_u64()
+            && span["byte_end"].is_u64()
+            && span["span_digest"].is_string()));
     assert_eq!(response.readiness.truncated, reference.readiness.truncated);
     assert_eq!(order(&response), ["mind_a/spec.a/s2"]);
 }
@@ -406,7 +436,21 @@ async fn a_reserved_rule_section_never_enters_the_ranked_set_or_its_statistics()
         &input(PROBE_QUERY, 10, 8, all),
     )
     .await;
-    assert_eq!(plain, ranked);
+    let ranked_key = |c: &mindcore_spi::retrieval::RetrievalCandidate| {
+        (
+            c.collection.clone(),
+            c.entry_id.clone(),
+            c.section_id.clone(),
+            c.score.to_bits(),
+            c.source_id.clone(),
+            c.version,
+        )
+    };
+    assert_eq!(
+        plain.candidates.iter().map(ranked_key).collect::<Vec<_>>(),
+        ranked.candidates.iter().map(ranked_key).collect::<Vec<_>>(),
+    );
+    assert_eq!(plain.readiness, ranked.readiness);
     assert!(ranked
         .candidates
         .iter()
@@ -988,5 +1032,104 @@ async fn the_candidate_statement_is_bounded_by_the_admitted_pins() {
         order(&own),
         vec!["mind_a/spec.b/s1", "mind_a/spec.b/s2"],
         "the unpinned document ranks under its own pin"
+    );
+}
+
+fn encoded_tokens(text: &str) -> String {
+    let mut positions: std::collections::BTreeMap<String, Vec<usize>> =
+        std::collections::BTreeMap::new();
+    for (position, term) in mindcore_base::tokenize::tokenize(text)
+        .into_iter()
+        .enumerate()
+    {
+        positions.entry(term).or_default().push(position);
+    }
+    serde_json::to_string(&positions).expect("token map serializes")
+}
+
+#[tokio::test]
+async fn bm25_ranks_english_cjk_single_char_and_mixed_queries() {
+    let temp = TempDir::new().expect("temporary root");
+    let connection = store(&temp, "cjk_bm25").await.connection();
+    let channel = SqliteRetrieval::new(connection.clone());
+
+    let doc_full_cjk = encoded_tokens("更新发布策略文档");
+    let doc_partial_cjk = encoded_tokens("发布新版本");
+    let doc_single_cjk = encoded_tokens("策");
+    let doc_mixed_full = encoded_tokens("Route A-lite 支持并发写入");
+    let doc_mixed_partial = encoded_tokens("Route A-lite 单线程");
+    let doc_english = encoded_tokens("Release policy checklist");
+    let doc_unrelated = encoded_tokens("完全无关的内容");
+
+    for (entry_id, tokens) in [
+        ("doc.full_cjk", &doc_full_cjk),
+        ("doc.partial_cjk", &doc_partial_cjk),
+        ("doc.single_cjk", &doc_single_cjk),
+        ("doc.mixed_full", &doc_mixed_full),
+        ("doc.mixed_partial", &doc_mixed_partial),
+        ("doc.english", &doc_english),
+        ("doc.unrelated", &doc_unrelated),
+    ] {
+        seed(
+            &connection,
+            &projection("mind_a", entry_id, &[note("s1", tokens)]),
+        )
+        .await;
+    }
+
+    let vis = visible(&[
+        ("doc.full_cjk", &["s1"]),
+        ("doc.partial_cjk", &["s1"]),
+        ("doc.single_cjk", &["s1"]),
+        ("doc.mixed_full", &["s1"]),
+        ("doc.mixed_partial", &["s1"]),
+        ("doc.english", &["s1"]),
+        ("doc.unrelated", &["s1"]),
+    ]);
+
+    let eng = search(
+        &channel,
+        "mind_a",
+        &input("release policy", 10, 10, vis.clone()),
+    )
+    .await;
+    assert_eq!(order(&eng), vec!["mind_a/doc.english/s1"]);
+
+    let zh = search(&channel, "mind_a", &input("发布策略", 10, 10, vis.clone())).await;
+    assert_eq!(
+        order(&zh),
+        vec!["mind_a/doc.full_cjk/s1", "mind_a/doc.partial_cjk/s1"],
+        "full bigram match outranks partial bigram match and excludes unrelated docs"
+    );
+
+    let single = search(&channel, "mind_a", &input("策", 10, 10, vis.clone())).await;
+    let single_order = order(&single);
+    assert!(
+        single_order.contains(&"mind_a/doc.single_cjk/s1".to_string()),
+        "single-char CJK query matches unigram doc: {single_order:?}"
+    );
+    assert!(
+        single_order.contains(&"mind_a/doc.full_cjk/s1".to_string()),
+        "single-char CJK query matches multi-char bigram doc: {single_order:?}"
+    );
+    assert!(
+        !single_order.contains(&"mind_a/doc.unrelated/s1".to_string()),
+        "single-char CJK query excludes unrelated doc: {single_order:?}"
+    );
+    assert!(
+        !single_order.contains(&"mind_a/doc.partial_cjk/s1".to_string()),
+        "single-char CJK query excludes doc without the character: {single_order:?}"
+    );
+
+    let mixed = search(
+        &channel,
+        "mind_a",
+        &input("Route A-lite 并发写入", 10, 10, vis),
+    )
+    .await;
+    assert_eq!(
+        order(&mixed),
+        vec!["mind_a/doc.mixed_full/s1", "mind_a/doc.mixed_partial/s1"],
+        "mixed ASCII+CJK match outranks ASCII-only partial match"
     );
 }

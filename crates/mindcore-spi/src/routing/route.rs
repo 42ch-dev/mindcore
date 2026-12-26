@@ -10,10 +10,9 @@
 //! The assembly's release re-verification runs again after the provider call, so
 //! a frame grant revoked while the router ran refuses the release instead of
 //! releasing admitted content, on a route that succeeded and on one that was
-//! dropped alike. That check covers the frame's own content, rules and watermark;
-//! the records a host-named group carries were admitted by the caller and are
-//! not re-read by id, so a host record retired during the call can still be
-//! released (residual I-000256).
+//! dropped alike. When the pack carries host-named selections, the same release
+//! checkpoint revalidates each selected record's liveness, authorization, and
+//! revision before releasing the pack.
 //!
 //! A dropped route is never silent: the pack is the un-routed authorized pack and
 //! [`RoutedPack::route_degrade`] names exactly one cause.
@@ -140,9 +139,9 @@ pub struct HostSelection {
     pub record_id: String,
     /// The revision the caller admitted.
     pub revision: u64,
-    /// The record's provenance anchor, as the caller admitted it. It is not
-    /// re-read at release: host records are caller-admitted, so one retired
-    /// during the provider call can still be released (residual I-000256).
+    /// The record's provenance anchor, as the caller admitted it. Release
+    /// revalidation verifies that the selected record is still live, still
+    /// authorized for the principal, and still at `revision`.
     pub anchor: Value,
     /// What the main model is shown in place of the record.
     pub summary: String,
@@ -218,12 +217,12 @@ pub(crate) fn required_router<'a>(
 ///
 /// The assembly's release re-verification runs again after the provider call,
 /// so a frame grant revoked, expired or narrowed while the router ran refuses the
-/// release instead of releasing admitted content. The halted frame is the one
-/// path without a second check: its own release check ran inside the assembly
-/// and no provider call followed it. The check covers the frame's content, rules
-/// and watermark only: host-named records are caller-admitted and are not
-/// re-read by id, so one retired during the call can still be released (residual
-/// I-000256).
+/// release instead of releasing admitted content. When the pack carries
+/// host-named selections, the same release checkpoint revalidates each selected
+/// record's liveness, authorization and revision (empty `host_selections` skips
+/// per-item lookup). The halted frame is the one path without a second check:
+/// its own release check ran inside the assembly and no provider call followed
+/// it.
 pub(crate) async fn route_session(
     session: &dyn FrameSession,
     request: &RouteRecallRequest<'_>,
@@ -243,7 +242,9 @@ pub(crate) async fn route_session(
         });
     }
     let pack = routed(frame, request, lens, router, services).await?;
-    release.revalidate(session, &request.frame).await?;
+    release
+        .revalidate_with_hosts(session, &request.frame, &pack.host_selections)
+        .await?;
     Ok(pack)
 }
 
@@ -422,10 +423,27 @@ fn ranked_records(frame: &MindFrame) -> Vec<RecallRecord> {
                 collection,
                 entry_id,
                 section_id,
+                source_id,
+                quote_span,
+                version,
             } => RecallRecord {
                 record_id: knowledge_id(collection, entry_id, section_id),
-                revision: frame.watermark.knowledge_rev,
-                anchor: serde_json::json!([collection, entry_id, section_id]),
+                revision: version.unwrap_or(frame.watermark.knowledge_rev),
+                anchor: match (source_id, quote_span, version) {
+                    (Some(source_id), Some(quote_span), Some(version))
+                        if !source_id.is_empty() && quote_span.is_object() =>
+                    {
+                        serde_json::json!({
+                            "collection": collection,
+                            "entry_id": entry_id,
+                            "section_id": section_id,
+                            "source_id": source_id,
+                            "quote_span": quote_span,
+                            "version": version,
+                        })
+                    }
+                    _ => serde_json::json!([collection, entry_id, section_id]),
+                },
                 summary: KNOWLEDGE_SUMMARY.to_string(),
                 subitems: None,
             },

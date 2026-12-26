@@ -12,3 +12,4 @@ pub mod ids;
 pub mod ir;
 pub mod knowledge;
 pub mod memory;
+pub mod tokenize;

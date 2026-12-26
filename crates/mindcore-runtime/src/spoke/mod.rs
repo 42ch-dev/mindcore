@@ -8,7 +8,7 @@
 //! (never wire data) says whether that stage is durable as-is or still owes a
 //! publication phase.
 
-mod admission;
+pub(crate) mod admission;
 pub mod carrier;
 mod content;
 mod control;

@@ -741,15 +741,11 @@ fn rows(
 /// row byte-identical to the step that first wrote it.
 fn tokens(text: &str) -> String {
     let mut positions: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-    for (position, term) in text
-        .split(|character: char| !character.is_alphanumeric())
-        .filter(|term| !term.is_empty())
+    for (position, term) in mindcore_base::tokenize::tokenize(text)
+        .into_iter()
         .enumerate()
     {
-        positions
-            .entry(term.to_lowercase())
-            .or_default()
-            .push(position);
+        positions.entry(term).or_default().push(position);
     }
     serde_json::to_string(&positions).expect("a map of terms to positions serialises")
 }
@@ -3263,5 +3259,23 @@ mod refusal_tests {
             details.get("retry_class").and_then(|value| value.as_str()),
             Some("retryable")
         );
+    }
+
+    #[test]
+    fn tokens_uses_shared_cjk_and_ascii_tokenizer() {
+        let encoded = tokens("Route A-lite 并发写入 发布策略 策");
+        let parsed: BTreeMap<String, Vec<usize>> =
+            serde_json::from_str(&encoded).expect("valid token map");
+        assert_eq!(parsed.get("route"), Some(&vec![0]));
+        assert_eq!(parsed.get("a"), Some(&vec![1]));
+        assert_eq!(parsed.get("lite"), Some(&vec![2]));
+        assert_eq!(parsed.get("并发"), Some(&vec![3]));
+        assert_eq!(parsed.get("发写"), Some(&vec![4]));
+        assert_eq!(parsed.get("写入"), Some(&vec![5]));
+        assert_eq!(parsed.get("发布"), Some(&vec![6]));
+        assert_eq!(parsed.get("布策"), Some(&vec![7]));
+        assert_eq!(parsed.get("策略"), Some(&vec![8]));
+        assert_eq!(parsed.get("策"), Some(&vec![9]));
+        assert_eq!(VERSION, "canonical-knowledge/3");
     }
 }
