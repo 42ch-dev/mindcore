@@ -7400,3 +7400,149 @@ async fn capture_batch_preserves_extensions_and_strips_batch_envelope() {
     tx.rollback().await.expect("rollback");
     drop(lease);
 }
+
+#[tokio::test]
+async fn recall_ranks_english_cjk_single_char_and_mixed_queries() {
+    let harness = Harness::open().await;
+    harness.seed_grant(PRINCIPAL, &["recall"]).await;
+    let adapter = MemoryAdapter::new(true);
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
+
+    seed_record(
+        &mut tx,
+        "rec_en_full",
+        "Release policy checklist",
+        "2026-11-20T09:00:01.000Z",
+    )
+    .await;
+    seed_record(
+        &mut tx,
+        "rec_en_part",
+        "Release notes",
+        "2026-11-20T09:00:02.000Z",
+    )
+    .await;
+    seed_record(
+        &mut tx,
+        "rec_zh_full",
+        "更新发布策略文档",
+        "2026-11-20T09:00:03.000Z",
+    )
+    .await;
+    seed_record(
+        &mut tx,
+        "rec_zh_part",
+        "发布新版本",
+        "2026-11-20T09:00:04.000Z",
+    )
+    .await;
+    seed_record(&mut tx, "rec_zh_one", "策", "2026-11-20T09:00:05.000Z").await;
+    seed_record(
+        &mut tx,
+        "rec_mix_full",
+        "Route A-lite 支持并发写入",
+        "2026-11-20T09:00:06.000Z",
+    )
+    .await;
+    seed_record(
+        &mut tx,
+        "rec_mix_part",
+        "Route A-lite 单线程",
+        "2026-11-20T09:00:07.000Z",
+    )
+    .await;
+    seed_record(
+        &mut tx,
+        "rec_other",
+        "完全无关的内容",
+        "2026-11-20T09:00:08.000Z",
+    )
+    .await;
+
+    let recall_ids = |body: Value| -> Vec<String> {
+        body["records"]
+            .as_array()
+            .expect("records")
+            .iter()
+            .map(|rec| rec["record_id"].as_str().expect("record_id").to_string())
+            .collect()
+    };
+
+    let en = recall_ids(ready(
+        adapter
+            .recall(
+                &mut tx,
+                &principal(PRINCIPAL),
+                json!({
+                    "space_id": SPACE,
+                    "subject_id": SUBJECT,
+                    "selection": { "mode": "subject_all" },
+                    "query": "release policy",
+                    "budget": { "max_items": 10 }
+                }),
+            )
+            .await,
+    ));
+    assert_eq!(en[0], "rec_en_full");
+    assert_eq!(en[1], "rec_en_part");
+
+    let zh = recall_ids(ready(
+        adapter
+            .recall(
+                &mut tx,
+                &principal(PRINCIPAL),
+                json!({
+                    "space_id": SPACE,
+                    "subject_id": SUBJECT,
+                    "selection": { "mode": "subject_all" },
+                    "query": "发布策略",
+                    "budget": { "max_items": 10 }
+                }),
+            )
+            .await,
+    ));
+    assert_eq!(zh[0], "rec_zh_full");
+    assert_eq!(zh[1], "rec_zh_part");
+
+    let single = recall_ids(ready(
+        adapter
+            .recall(
+                &mut tx,
+                &principal(PRINCIPAL),
+                json!({
+                    "space_id": SPACE,
+                    "subject_id": SUBJECT,
+                    "selection": { "mode": "subject_all" },
+                    "query": "策",
+                    "budget": { "max_items": 10 }
+                }),
+            )
+            .await,
+    ));
+    // Both rec_zh_one ("策") and rec_zh_full ("更新发布策略文档") score 1; rec_zh_one is newer.
+    assert_eq!(&single[..2], &["rec_zh_one", "rec_zh_full"]);
+
+    let mixed = recall_ids(ready(
+        adapter
+            .recall(
+                &mut tx,
+                &principal(PRINCIPAL),
+                json!({
+                    "space_id": SPACE,
+                    "subject_id": SUBJECT,
+                    "selection": { "mode": "subject_all" },
+                    "query": "Route A-lite 并发写入",
+                    "budget": { "max_items": 10 }
+                }),
+            )
+            .await,
+    ));
+    assert_eq!(mixed[0], "rec_mix_full");
+    assert_eq!(mixed[1], "rec_mix_part");
+
+    tx.rollback().await.expect("rollback");
+}

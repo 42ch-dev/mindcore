@@ -387,21 +387,56 @@ fn lexical_scores(candidates: &mut [Candidate], terms: &[String]) {
         return;
     }
     for term in terms {
-        let matching = candidates
+        let frequencies: Vec<usize> = candidates
             .iter()
-            .filter(|candidate| candidate.terms.contains_key(term))
-            .count() as f64;
+            .map(|candidate| term_frequency(&candidate.terms, term))
+            .collect();
+        let matching = frequencies.iter().filter(|&&freq| freq > 0).count() as f64;
         let idf = (1.0 + (count - matching + 0.5) / (matching + 0.5)).ln();
-        for candidate in candidates.iter_mut() {
-            let frequency = candidate.terms.get(term).copied().unwrap_or(0) as f64;
-            if frequency == 0.0 {
+        for (candidate, &frequency) in candidates.iter_mut().zip(&frequencies) {
+            if frequency == 0 {
                 continue;
             }
+            let frequency = frequency as f64;
             let length = candidate.length as f64;
             let denominator = frequency + BM25_K1 * (1.0 - BM25_B + BM25_B * length / average);
             candidate.lexical += idf * frequency * (BM25_K1 + 1.0) / denominator;
         }
     }
+}
+
+/// Term frequency of `term` within a candidate's token map.
+///
+/// For ordinary ASCII/Latin and multi-character CJK bigram terms, this is an exact map lookup.
+/// For a single-character CJK query term, it checks both standalone unigrams and bigrams that
+/// contain the ideograph, using `unigram + max(starts_with, ends_with)` so an interior character
+/// inside a bigram run is not double-counted while still bounding the result by the section length.
+fn term_frequency(terms: &BTreeMap<String, usize>, term: &str) -> usize {
+    if !mindcore_base::tokenize::is_single_cjk_term(term) {
+        return terms.get(term).copied().unwrap_or(0);
+    }
+    let Some(target) = term.chars().next() else {
+        return 0;
+    };
+    let mut exact = 0usize;
+    let mut starts = 0usize;
+    let mut ends = 0usize;
+    for (key, &count) in terms {
+        if key == term {
+            exact += count;
+            continue;
+        }
+        let mut chars = key.chars();
+        if let (Some(first), Some(second), None) = (chars.next(), chars.next(), chars.next()) {
+            if first == target {
+                starts += count;
+            }
+            if second == target {
+                ends += count;
+            }
+        }
+    }
+    exact + starts.max(ends)
 }
 
 /// The deterministic tie-break: document identity, then section position, then section id.
@@ -414,17 +449,7 @@ fn section_order(left: &Candidate, right: &Candidate) -> Ordering {
 
 /// The query's terms, in first-seen order and lowercased — the token rule the projection applies.
 fn query_terms(query: &str) -> Vec<String> {
-    let mut terms: Vec<String> = Vec::new();
-    for term in query.split(|character: char| !character.is_alphanumeric()) {
-        if term.is_empty() {
-            continue;
-        }
-        let term = term.to_lowercase();
-        if !terms.contains(&term) {
-            terms.push(term);
-        }
-    }
-    terms
+    mindcore_base::tokenize::query_terms(query)
 }
 
 fn cosine(left: &[f32], right: &[f32]) -> f64 {

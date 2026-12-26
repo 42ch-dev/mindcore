@@ -1854,6 +1854,9 @@ fn budget_too_small() -> KnowledgeError {
 
 /// The document-level lexical score of one card: how many distinct query terms its own index row
 /// carries. L0 ranks from document-level rows, never from a section list or a row order.
+///
+/// Single-character CJK query terms match both standalone unigram keys and bigram keys containing
+/// that ideograph, keeping query scoring aligned with the bigram projection index.
 fn document_score(tokens: &str, terms: &[String]) -> usize {
     let Ok(positions) =
         serde_json::from_str::<std::collections::BTreeMap<String, Vec<usize>>>(tokens)
@@ -1862,21 +1865,21 @@ fn document_score(tokens: &str, terms: &[String]) -> usize {
     };
     terms
         .iter()
-        .filter(|term| positions.contains_key(term.as_str()))
+        .filter(|term| {
+            if mindcore_base::tokenize::is_single_cjk_term(term) {
+                positions.keys().any(|key| key.contains(term.as_str()))
+            } else {
+                positions.contains_key(term.as_str())
+            }
+        })
         .count()
 }
 
 /// The query's distinct lowercase terms, the document-level ranking input.
 fn layer_terms(query: Option<&str>) -> Vec<String> {
-    let mut terms: Vec<String> = query
+    query
+        .map(mindcore_base::tokenize::query_terms)
         .unwrap_or_default()
-        .split(|character: char| !character.is_alphanumeric())
-        .filter(|term| !term.is_empty())
-        .map(str::to_lowercase)
-        .collect();
-    terms.sort();
-    terms.dedup();
-    terms
 }
 
 /// The one assembled layered read a served face hands out: the projection-backed binding and the

@@ -386,19 +386,9 @@ pub(crate) fn classify(text: &str, kind_hint: Option<&str>) -> Classification {
     }
 }
 
-/// §9.2 ranking hint terms: lowercase alphanumeric words, de-duplicated.
+/// §9.2 ranking hint terms: shared deterministic lowercase ASCII + CJK tokenizer, de-duplicated.
 pub(crate) fn query_terms(query: &str) -> Vec<String> {
-    let mut terms: Vec<String> = Vec::new();
-    for term in query.split(|character: char| !character.is_alphanumeric()) {
-        if term.is_empty() {
-            continue;
-        }
-        let term = term.to_lowercase();
-        if !terms.contains(&term) {
-            terms.push(term);
-        }
-    }
-    terms
+    mindcore_base::tokenize::query_terms(query)
 }
 
 /// §9.2: how many distinct query terms occur in the record text.

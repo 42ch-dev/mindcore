@@ -496,7 +496,7 @@ async fn a_version_change_and_a_path_change_move_the_identity() {
 
     // The compiler version: everything else identical, and a key composed at another version is
     // another key. Mutation: dropping `compiler_version` makes this equal.
-    let at_other_version = before.identity_at(&binding("acme", &high), "canonical-knowledge/3");
+    let at_other_version = before.identity_at(&binding("acme", &high), "canonical-knowledge/2");
     assert_eq!(
         at_other_version.visible_children, first.visible_children,
         "the child set is held fixed"
