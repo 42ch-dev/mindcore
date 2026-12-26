@@ -10,6 +10,7 @@ import {
   BLANK_SENTENCE,
   isReadOnlySecondary,
   READ_ONLY_WRITE_REFUSED,
+  SHARED_SQLITE_WRITE_REFUSED,
   type AccessMode,
   type UseClient,
 } from "../state/minds";
@@ -105,8 +106,10 @@ export function Families(props: {
   accessMode?: AccessMode;
   /** Client runner carrying optional `.review` for pure-SQLite candidate review. */
   reviewClient?: UseClient;
-  /** Optional callback invoked when a write hits `READ_ONLY_SECONDARY`. */
-  onWriteRefused?: (error: unknown) => void;
+  /** Optional non-display authority namespace for the local withdrawn disclosure ledger. */
+  ledgerNamespace?: string;
+  /** Optional callback invoked when a write hits `READ_ONLY_SECONDARY`. May return resolved copy. */
+  onWriteRefused?: (error: unknown) => string | void;
 }) {
   const kind = props.family ?? signal<FamilyKind>("memory");
   const accessMode = computed<AccessMode>(() => props.accessMode ?? "read_write");
@@ -132,29 +135,80 @@ export function Families(props: {
     props.mindId;
     return null;
   });
-  const candidateBusyId = signal<string | null>(null);
+  const candidateBusyId = linkedSignal<string | null>(() => {
+    props.mindId;
+    return null;
+  });
+  const candidateBusyAction = linkedSignal<"adopt" | "dismiss" | null>(() => {
+    props.mindId;
+    return null;
+  });
   const workbenchRevision = signal(0);
   const supersedeTarget = linkedSignal<ReadingItem | null>(() => {
     props.mindId;
     return null;
   });
-  const supersedeDraft = signal("");
-  const supersedeError = signal<string | null>(null);
-  const supersedeConflict = signal(false);
-  const supersedeBusy = signal(false);
+  const supersedeDraft = linkedSignal<string>(() => {
+    props.mindId;
+    return "";
+  });
+  const supersedeError = linkedSignal<string | null>(() => {
+    props.mindId;
+    return null;
+  });
+  const supersedeConflict = linkedSignal<boolean>(() => {
+    props.mindId;
+    return false;
+  });
+  const supersedeBusy = linkedSignal<boolean>(() => {
+    props.mindId;
+    return false;
+  });
+  const supersedeTargetGone = linkedSignal<boolean>(() => {
+    props.mindId;
+    return false;
+  });
   const revokeTarget = linkedSignal<ReadingItem | null>(() => {
     props.mindId;
     return null;
   });
-  const revokeError = signal<string | null>(null);
-  const revokeConflict = signal(false);
-  const revokeBusy = signal(false);
-  const modalRefreshing = signal(false);
+  const revokeError = linkedSignal<string | null>(() => {
+    props.mindId;
+    return null;
+  });
+  const revokeConflict = linkedSignal<boolean>(() => {
+    props.mindId;
+    return false;
+  });
+  const revokeBusy = linkedSignal<boolean>(() => {
+    props.mindId;
+    return false;
+  });
+  const revokeTargetGone = linkedSignal<boolean>(() => {
+    props.mindId;
+    return false;
+  });
+  const modalRefreshing = linkedSignal<boolean>(() => {
+    props.mindId;
+    return false;
+  });
   const withdrawnOpen = linkedSignal<boolean>(() => {
     props.mindId;
     return false;
   });
-  const withdrawnItems = signal<WithdrawnKnowledgeItem[]>([]);
+  const withdrawnItems = linkedSignal<WithdrawnKnowledgeItem[]>(() => {
+    props.mindId;
+    return [];
+  });
+  let mutationEpoch = 0;
+  let lastMindId = props.mindId;
+  effect(() => {
+    const currentMindId = props.mindId;
+    if (currentMindId !== lastMindId) {
+      lastMindId = currentMindId;
+      mutationEpoch++;
+    }
+  });
 
   const viewEpoch = computed(() => ({ mindId: props.mindId, family: kind(), runId: props.latestRunId }));
   const settled = signal<{ epoch: object; state: LoadState } | null>(null);
@@ -260,10 +314,11 @@ export function Families(props: {
   // Load withdrawn Knowledge disclosure ledger whenever Mind or revisions change.
   effect(() => {
     const mindId = props.mindId;
+    const ledgerNamespace = props.ledgerNamespace;
     void props.revision;
     void workbenchRevision();
     let active = true;
-    void loadWithdrawnKnowledge(mindId).then(
+    void loadWithdrawnKnowledge(mindId, ledgerNamespace).then(
       (items) => {
         if (active) withdrawnItems.set(items);
       },
@@ -365,66 +420,98 @@ export function Families(props: {
     searchQuery.set("");
   }
 
+  function resolveWriteRefused(error: unknown): string {
+    const returned = props.onWriteRefused?.(error);
+    if (typeof returned === "string" && returned.length > 0) {
+      return returned;
+    }
+    return accessMode() === "shared_sqlite"
+      ? SHARED_SQLITE_WRITE_REFUSED
+      : READ_ONLY_WRITE_REFUSED;
+  }
+
   function openSupersede(item: ReadingItem) {
     if (accessMode() !== "read_write") return;
+    mutationEpoch++;
     supersedeTarget.set(item);
     supersedeDraft.set(item.text);
     supersedeError.set(null);
     supersedeConflict.set(false);
     supersedeBusy.set(false);
+    supersedeTargetGone.set(false);
+    modalRefreshing.set(false);
   }
 
   function closeSupersede() {
+    mutationEpoch++;
     supersedeTarget.set(null);
     supersedeDraft.set("");
     supersedeError.set(null);
     supersedeConflict.set(false);
     supersedeBusy.set(false);
+    supersedeTargetGone.set(false);
+    modalRefreshing.set(false);
   }
 
   function openRevoke(item: ReadingItem) {
     if (accessMode() !== "read_write") return;
+    mutationEpoch++;
     revokeTarget.set(item);
     revokeError.set(null);
     revokeConflict.set(false);
     revokeBusy.set(false);
+    revokeTargetGone.set(false);
+    modalRefreshing.set(false);
   }
 
   function closeRevoke() {
+    mutationEpoch++;
     revokeTarget.set(null);
     revokeError.set(null);
     revokeConflict.set(false);
     revokeBusy.set(false);
+    revokeTargetGone.set(false);
+    modalRefreshing.set(false);
   }
 
   function handleSupersedeConfirm() {
     const target = supersedeTarget();
-    if (!target || supersedeBusy()) return;
+    if (
+      !target ||
+      supersedeBusy() ||
+      supersedeConflict() ||
+      modalRefreshing() ||
+      supersedeTargetGone()
+    ) return;
     if (supersedeDraft().trim().length === 0) {
       supersedeError.set("请先填写新内容。");
       return;
     }
+    const initiatedMind = props.mindId;
+    const epoch = ++mutationEpoch;
+    const isStale = () => props.mindId !== initiatedMind || epoch !== mutationEpoch;
     supersedeBusy.set(true);
     supersedeError.set(null);
     void supersedeKnowledgeItem(
-      props.mindId,
+      initiatedMind,
       target,
       supersedeDraft(),
       { client: props.client },
     ).then(
       () => {
+        if (isStale()) return;
         closeSupersede();
         workbenchRevision.set(workbenchRevision() + 1);
         notice.set({ text: "已以新内容替代，旧内容保留在「此前的版本」中。" });
       },
       (error: unknown) => {
+        if (isStale()) return;
         supersedeBusy.set(false);
         if (isKnowledgeConflict(error)) {
           supersedeConflict.set(true);
           supersedeError.set(null);
         } else if (isReadOnlySecondary(error)) {
-          props.onWriteRefused?.(error);
-          supersedeError.set(READ_ONLY_WRITE_REFUSED);
+          supersedeError.set(resolveWriteRefused(error));
         } else {
           supersedeError.set("暂时无法替代这条知识，请再试一次。");
         }
@@ -434,27 +521,38 @@ export function Families(props: {
 
   function handleRevokeConfirm() {
     const target = revokeTarget();
-    if (!target || revokeBusy()) return;
+    if (
+      !target ||
+      revokeBusy() ||
+      revokeConflict() ||
+      modalRefreshing() ||
+      revokeTargetGone()
+    ) return;
+    const initiatedMind = props.mindId;
+    const epoch = ++mutationEpoch;
+    const isStale = () => props.mindId !== initiatedMind || epoch !== mutationEpoch;
     revokeBusy.set(true);
     revokeError.set(null);
     void revokeKnowledgeItem(
-      props.mindId,
+      initiatedMind,
       target,
       { client: props.client },
+      props.ledgerNamespace,
     ).then(
       () => {
+        if (isStale()) return;
         closeRevoke();
         workbenchRevision.set(workbenchRevision() + 1);
         notice.set({ text: "已撤回该条知识，检索与上下文预览中已移除。" });
       },
       (error: unknown) => {
+        if (isStale()) return;
         revokeBusy.set(false);
         if (isKnowledgeConflict(error)) {
           revokeConflict.set(true);
           revokeError.set(null);
         } else if (isReadOnlySecondary(error)) {
-          props.onWriteRefused?.(error);
-          revokeError.set(READ_ONLY_WRITE_REFUSED);
+          revokeError.set(resolveWriteRefused(error));
         } else {
           revokeError.set("暂时无法撤回这条知识，请再试一次。");
         }
@@ -465,10 +563,14 @@ export function Families(props: {
   function handleRefreshConflict(mode: "supersede" | "revoke") {
     const target = mode === "supersede" ? supersedeTarget() : revokeTarget();
     if (!target || modalRefreshing()) return;
+    const initiatedMind = props.mindId;
+    const epoch = ++mutationEpoch;
+    const isStale = () => props.mindId !== initiatedMind || epoch !== mutationEpoch;
     modalRefreshing.set(true);
     const scopedRun = props.runs >= 2 ? props.latestRunId : null;
-    void loadFamily(props.mindId, "knowledge", scopedRun, { client: props.client }).then(
+    void loadFamily(initiatedMind, "knowledge", scopedRun, { client: props.client }).then(
       (view) => {
+        if (isStale()) return;
         modalRefreshing.set(false);
         const fresh =
           view.items.find((entry) => entry.id === target.id) ??
@@ -482,21 +584,26 @@ export function Families(props: {
           if (fresh) {
             // Preserve the user's edited draft intact while updating target revision & snapshot.
             supersedeTarget.set(fresh);
+            supersedeTargetGone.set(false);
             supersedeError.set(null);
           } else {
-            supersedeError.set("这条知识已被其他进程撤回，你的草稿仍保留在此。");
+            supersedeTargetGone.set(true);
+            supersedeError.set("这条知识已被其他进程替代或撤回，你的草稿仍保留在此。");
           }
         } else {
           revokeConflict.set(false);
           if (fresh) {
             revokeTarget.set(fresh);
+            revokeTargetGone.set(false);
             revokeError.set(null);
           } else {
-            revokeError.set("这条知识已被其他进程撤回。");
+            revokeTargetGone.set(true);
+            revokeError.set("这条知识已被其他进程替代或撤回。");
           }
         }
       },
       () => {
+        if (isStale()) return;
         modalRefreshing.set(false);
         if (mode === "supersede") {
           supersedeError.set("暂时无法刷新最新内容，请再试一次。");
@@ -509,15 +616,21 @@ export function Families(props: {
 
   function handleReview(candidate: PendingCandidate, action: "adopt" | "dismiss") {
     if (accessMode() === "read_only" || candidateBusyId() !== null) return;
+    const initiatedMind = props.mindId;
+    const epoch = ++mutationEpoch;
+    const isStale = () => props.mindId !== initiatedMind || epoch !== mutationEpoch;
     candidateBusyId.set(candidate.id);
+    candidateBusyAction.set(action);
     const access = props.client
       ? { client: props.client }
       : props.reviewClient
         ? { useClient: props.reviewClient }
         : {};
-    void reviewCandidate(props.mindId, candidate, action, access).then(
+    void reviewCandidate(initiatedMind, candidate, action, access).then(
       () => {
+        if (isStale()) return;
         candidateBusyId.set(null);
+        candidateBusyAction.set(null);
         workbenchRevision.set(workbenchRevision() + 1);
         if (action === "adopt") {
           notice.set({
@@ -534,10 +647,11 @@ export function Families(props: {
         }
       },
       (error: unknown) => {
+        if (isStale()) return;
         candidateBusyId.set(null);
+        candidateBusyAction.set(null);
         if (isReadOnlySecondary(error)) {
-          props.onWriteRefused?.(error);
-          notice.set({ text: READ_ONLY_WRITE_REFUSED });
+          notice.set({ text: resolveWriteRefused(error) });
         } else {
           notice.set({ text: "暂时无法处理该候选，请再试一次。" });
         }
@@ -815,6 +929,7 @@ export function Families(props: {
               loading={candidates().status === "loading"}
               failed={candidates().status === "failed"}
               busyId={candidateBusyId()}
+              busyAction={candidateBusyAction()}
               onAdopt={(candidate) => handleReview(candidate, "adopt")}
               onDismiss={(candidate) => handleReview(candidate, "dismiss")}
               onClose={() => queueOpen.set(false)}
@@ -886,6 +1001,7 @@ export function Families(props: {
                             role="button"
                             onPress={() => {
                               queueOpen.set(false);
+                              if (scope() === "current") scope.set("all");
                               kind.set(hit().family);
                             }}
                             hoverStyle={{ backgroundColor: tokens.accentBed }}
@@ -1104,11 +1220,12 @@ export function Families(props: {
         draft={supersedeDraft()}
         error={supersedeError()}
         conflict={supersedeConflict()}
+        targetGone={supersedeTargetGone()}
         busy={supersedeBusy()}
         refreshing={modalRefreshing()}
         onDraftChange={(value) => {
           supersedeDraft.set(value);
-          if (supersedeError()) supersedeError.set(null);
+          if (supersedeError() && !supersedeTargetGone()) supersedeError.set(null);
         }}
         onRefresh={() => handleRefreshConflict("supersede")}
         onConfirm={handleSupersedeConfirm}
@@ -1119,6 +1236,7 @@ export function Families(props: {
         target={revokeTarget()}
         error={revokeError()}
         conflict={revokeConflict()}
+        targetGone={revokeTargetGone()}
         busy={revokeBusy()}
         refreshing={modalRefreshing()}
         onRefresh={() => handleRefreshConflict("revoke")}

@@ -13,6 +13,7 @@ import { loadFamily } from "./reading";
 import {
   loadPendingCandidates,
   reviewCandidate,
+  revokeKnowledgeItem,
   supersedeKnowledgeItem,
 } from "./workbench";
 
@@ -39,6 +40,8 @@ const FORBIDDEN_RAW_TOKENS = [
   "STORED_REVISION_STALE",
   "REVISION_CONFLICT",
   "READ_ONLY_SECONDARY",
+  "NOT_AUTHORIZED",
+  "doc_",
   "ke_",
   "cand_",
   "rec_",
@@ -307,6 +310,9 @@ test("AC-3.1 & AC-3.2: search, cross-tab jump, context preview, candidate adopt/
     await app.type("id:workbench-search-input", "generator");
     await app.waitFor(`text:${CANDIDATE_ADOPT}`);
     await app.waitFor("id:context-budgeted-hits");
+    await app.waitUntil(() =>
+      app.texts().filter((t) => t === CANDIDATE_ADOPT).length >= 2,
+    );
     assertNoRawTokens(app);
   } finally {
     app.dispose();
@@ -355,6 +361,7 @@ test("AC-3.3: supersede with prior versions, real conflict recovery preserving d
     await app.press("id:supersede-confirm");
     await app.waitFor("id:knowledge-conflict-notice");
     expect(app.value("id:supersede-input")).toBe(KNOWLEDGE_CONFLICT_DRAFT);
+    expect(app.accessibility("id:supersede-confirm")?.disabled).toBe(true);
     assertNoRawTokens(app);
 
     // Refresh latest content -> clears conflict notice, updates current snapshot, preserves draft!
@@ -362,6 +369,7 @@ test("AC-3.3: supersede with prior versions, real conflict recovery preserving d
     await app.waitFor("id:knowledge-conflict-notice", { state: "gone" });
     expect(app.texts()).toContain(KNOWLEDGE_EXTERNAL);
     expect(app.value("id:supersede-input")).toBe(KNOWLEDGE_CONFLICT_DRAFT);
+    expect(app.accessibility("id:supersede-confirm")?.disabled).toBe(false);
 
     // Retry supersede against refreshed revision -> succeeds!
     await replaceInput(app, "id:supersede-input", KNOWLEDGE_SUPERSEDED);
@@ -409,6 +417,54 @@ test("AC-3.3: supersede with prior versions, real conflict recovery preserving d
     await app.waitFor("id:withdrawn-list");
     expect(app.texts()).toContain(KNOWLEDGE_SUPERSEDED);
     expect(app.texts()).toContain("已撤回");
+    assertNoRawTokens(app);
+  } finally {
+    app.dispose();
+  }
+}, 90_000);
+
+test("AC-3.3: externally revoked target stays disabled after conflict refresh and preserves draft", async () => {
+  const root = testRoot();
+  const { mindId } = await seedStation(root);
+
+  const app = await open("./test-app.tsx", {
+    platform: "macos",
+    width: 860,
+    height: 760,
+    storage: { authorityRoot: root },
+  });
+  try {
+    await app.waitFor("id:family-knowledge", { timeout: 60_000 });
+    await app.press("id:family-knowledge");
+    await app.waitFor(`text:${KNOWLEDGE_TEXT}`);
+    await app.press("id:item-0");
+    await app.waitFor("id:item-supersede-0");
+    await app.press("id:item-supersede-0");
+    await app.waitFor("id:supersede-dialog");
+
+    // Revoke the target externally while the supersede dialog is open.
+    const otherClient = await openClient(root);
+    try {
+      const before = await loadFamily(mindId, "knowledge", null, { client: otherClient });
+      await revokeKnowledgeItem(mindId, before.items[0], { client: otherClient }, "ext-revoke-test");
+    } finally {
+      await otherClient.close();
+    }
+
+    await replaceInput(app, "id:supersede-input", KNOWLEDGE_CONFLICT_DRAFT);
+    await app.press("id:supersede-confirm");
+    await app.waitFor("id:knowledge-conflict-notice");
+    expect(app.accessibility("id:supersede-confirm")?.disabled).toBe(true);
+
+    // Refresh finds fresh === null -> confirm stays disabled, draft stays intact, copy is honest.
+    await app.press("id:knowledge-conflict-refresh");
+    await app.waitFor("id:supersede-error");
+    expect(app.texts()).toContain("这条知识已被其他进程替代或撤回，你的草稿仍保留在此。");
+    expect(app.value("id:supersede-input")).toBe(KNOWLEDGE_CONFLICT_DRAFT);
+    expect(app.accessibility("id:supersede-confirm")?.disabled).toBe(true);
+    expect(app.accessibility("id:supersede-cancel")?.disabled).toBe(false);
+    await app.press("id:supersede-cancel");
+    await app.waitFor("id:supersede-dialog", { state: "gone" });
     assertNoRawTokens(app);
   } finally {
     app.dispose();

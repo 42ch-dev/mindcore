@@ -280,10 +280,11 @@ export async function loadPendingCandidates(
     try {
       await collectPendingPages(handle, {}, collected);
     } catch (error) {
-      if (!profileSucceeded && isNotAuthorized(error)) {
-        return { items: [], restricted: true };
-      }
-      if (!profileSucceeded) {
+      if (isNotAuthorized(error)) {
+        if (!profileSucceeded) {
+          return { items: [], restricted: true };
+        }
+      } else {
         throw error;
       }
     }
@@ -454,6 +455,21 @@ export async function revokeKnowledgeItem(
   }, access);
 }
 
+/** Derives a compact non-display storage namespace for one authority root. */
+export function ledgerNamespaceFor(authorityRoot: string): string {
+  // Two independent 32-bit FNV-1a lanes keep the key distinct without storing host paths.
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  for (let i = 0; i < authorityRoot.length; i++) {
+    const code = authorityRoot.charCodeAt(i);
+    h1 ^= code;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= code ^ (i & 0xff);
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  return `${(h1 >>> 0).toString(16).padStart(8, "0")}${(h2 >>> 0).toString(16).padStart(8, "0")}`;
+}
+
 function withdrawnStorageKey(mindId: string, namespace: string): string {
   return namespace === DEFAULT_LEDGER_NAMESPACE
     ? `${WITHDRAWN_KEY_PREFIX}:${mindId}`
@@ -468,6 +484,10 @@ export async function loadWithdrawnKnowledge(
   const key = withdrawnStorageKey(mindId, namespace);
   try {
     const raw = await Storage.getItem(key);
+    if (raw === null) {
+      memoryWithdrawnLedger.set(key, []);
+      return [];
+    }
     if (typeof raw === "string" && raw.length > 0) {
       const parsed = JSON.parse(raw) as unknown;
       if (Array.isArray(parsed)) {
@@ -477,6 +497,10 @@ export async function loadWithdrawnKnowledge(
         memoryWithdrawnLedger.set(key, items);
         return items;
       }
+    }
+    if (typeof raw === "string" && raw.length === 0) {
+      memoryWithdrawnLedger.set(key, []);
+      return [];
     }
   } catch {
     // Fall back to the in-memory ledger when host Storage is unavailable.

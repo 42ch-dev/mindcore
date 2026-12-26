@@ -549,6 +549,27 @@ test("I-000496: trackedUseClient re-reads accessMode after a mid-call downgrade 
     expect(isReadOnlySecondary(caught)).toBe(true);
     expect(viewer.accessMode()).toBe("shared_sqlite");
     expect(viewer.promoteFeedback()).toBe(SHARED_SQLITE_WRITE_REFUSED);
+
+    // Also verify trackedUseClient.review handles mid-call read_write -> shared_sqlite (I-000496).
+    const useTransitionWithReview: UseClient = (work) => useTransition(work);
+    useTransitionWithReview.review = useTransition;
+    const reviewViewer = createViewer(useTransitionWithReview);
+    liveMode = "read_write";
+    await reviewViewer.load();
+    expect(reviewViewer.accessMode()).toBe("read_write");
+    caught = null;
+    try {
+      await reviewViewer.trackedUseClient.review!(async () => {
+        liveMode = "shared_sqlite";
+        throw readOnlySecondaryError();
+      });
+    } catch (error) {
+      caught = error;
+    }
+    expect(isReadOnlySecondary(caught)).toBe(true);
+    expect(reviewViewer.accessMode()).toBe("shared_sqlite");
+    expect(reviewViewer.secondaryStatus()).toBe(SHARED_SQLITE_STATUS);
+    expect(reviewViewer.promoteFeedback()).toBe(SHARED_SQLITE_WRITE_REFUSED);
   } finally {
     await held.close();
   }

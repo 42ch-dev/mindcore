@@ -345,7 +345,7 @@ export function createViewer(useClient: UseClient, onFinishedChange?: (mind: Fin
     toggleDefinition, nameRef, importRef, focusImport };
 }
 
-export function MindWindow(props: { useClient: UseClient; host: WindowHost }) {
+export function MindWindow(props: { useClient: UseClient; host: WindowHost; ledgerNamespace?: string }) {
   const viewer = createViewer(props.useClient, (mind) => {
     family.set("memory");
     flow.select(mind);
@@ -590,7 +590,12 @@ export function MindWindow(props: { useClient: UseClient; host: WindowHost }) {
               runs={page().runs} revision={page().revision} family={family}
               accessMode={viewer.accessMode()}
               reviewClient={viewer.trackedUseClient}
-              onWriteRefused={() => viewer.markReadOnly(viewer.secondaryWriteRefused())}
+              ledgerNamespace={props.ledgerNamespace}
+              onWriteRefused={() => {
+                const message = viewer.secondaryWriteRefused();
+                viewer.markReadOnly(message);
+                return message;
+              }}
             />
           </View>
         )}

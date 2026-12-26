@@ -2,6 +2,7 @@
 // authorities: EN/ZH search, deterministic Agent Context Preview, pending candidate review (with
 // Option 2a pure-SQLite review in `shared_sqlite`), and Knowledge supersede/revoke with CAS fencing.
 import { expect, test } from "nsh/test";
+import { Storage } from "nsh";
 import { MindcoreClient } from "mindcore";
 import type {
   AdmittedDocument,
@@ -11,6 +12,7 @@ import type {
   RoleRequest,
 } from "mindcore";
 import {
+  createSession,
   isReadOnlySecondary,
   openClient,
   runCandidateReview,
@@ -25,9 +27,11 @@ import {
 } from "./reading";
 import {
   isRevisionConflict,
+  ledgerNamespaceFor,
   loadContextPreview,
   loadPendingCandidates,
   loadWithdrawnKnowledge,
+  recordWithdrawnKnowledge,
   reviewCandidate,
   revokeKnowledgeItem,
   supersedeKnowledgeItem,
@@ -423,3 +427,161 @@ test("Option 2a: pure-SQLite review succeeds without journalDir while journaled 
     await ro.close();
   }
 }, 60_000);
+
+test("createSession never deadlocks when client.close() rejects in runWithJournal or runReview", async () => {
+  let journalCloseAttempts = 0;
+  let reviewCloseAttempts = 0;
+  const fakeOpen: typeof openClient = async (_root, options) => {
+    const withJournal = options?.withJournal !== false;
+    return {
+      async close() {
+        if (withJournal) {
+          journalCloseAttempts++;
+          if (journalCloseAttempts === 1) {
+            throw new Error("simulated journal close failure");
+          }
+          return;
+        }
+        reviewCloseAttempts++;
+        if (reviewCloseAttempts === 1) {
+          throw new Error("simulated review close failure");
+        }
+      },
+    } as unknown as MindcoreClient;
+  };
+
+  const session = createSession("fake-root", fakeOpen);
+  const releaseJournal = Promise.withResolvers<void>();
+  const journalStarted = Promise.withResolvers<void>();
+
+  // 1. Start a journaled call and queue a review call behind it; fail the journal client.close().
+  const firstJournal = session(async () => {
+    journalStarted.resolve();
+    await releaseJournal.promise;
+    return "first-ok";
+  });
+  await journalStarted.promise;
+  const firstReview = session.review!(async () => "review-ok");
+  releaseJournal.resolve();
+
+  let journalError: unknown = null;
+  try {
+    await firstJournal;
+  } catch (error) {
+    journalError = error;
+  }
+  expect(journalError instanceof Error).toBe(true);
+  expect((journalError as Error).message).toContain("simulated journal close failure");
+
+  // Queued review must wake up from waitForIdle() and run even though journal close threw;
+  // then fail review client.close() and confirm a subsequent journaled call is never deadlocked!
+  const waitingJournal = session(async () => "after-review-ok");
+  let reviewError: unknown = null;
+  try {
+    await firstReview;
+  } catch (error) {
+    reviewError = error;
+  }
+  expect(reviewError instanceof Error).toBe(true);
+  expect((reviewError as Error).message).toContain("simulated review close failure");
+
+  expect(await waitingJournal).toBe("after-review-ok");
+  expect(await session.review!(async () => "second-review-ok")).toBe("second-review-ok");
+});
+
+test("withdrawn ledger clears stale cache on null and isolates distinct authority namespaces", async () => {
+  const mindId = `mind_${crypto.randomUUID()}`;
+  const nsA = ledgerNamespaceFor("/tmp/authority-a/mindcore");
+  const nsB = ledgerNamespaceFor("/tmp/authority-b/mindcore");
+  expect(nsA).not.toBe(nsB);
+  expect(nsA).not.toContain("/tmp/authority-a");
+
+  await recordWithdrawnKnowledge(
+    mindId,
+    {
+      entryId: "ke_a",
+      text: "Authority A revoked fact",
+      date: "2026-12-26",
+      path: "a.md",
+      withdrawnAt: "2026-12-26T00:00:00.000Z",
+      revision: 2,
+      evidence: [],
+    },
+    nsA,
+  );
+  await recordWithdrawnKnowledge(
+    mindId,
+    {
+      entryId: "ke_b",
+      text: "Authority B revoked fact",
+      date: "2026-12-26",
+      path: "b.md",
+      withdrawnAt: "2026-12-26T00:00:00.000Z",
+      revision: 3,
+      evidence: [],
+    },
+    nsB,
+  );
+
+  expect((await loadWithdrawnKnowledge(mindId, nsA)).map((item) => item.entryId)).toEqual(["ke_a"]);
+  expect((await loadWithdrawnKnowledge(mindId, nsB)).map((item) => item.entryId)).toEqual(["ke_b"]);
+
+  // Removing the persisted Storage key returns null and must clear the in-memory mirror.
+  await Storage.removeItem(`withdrawnKnowledge:${nsA}:${mindId}`);
+  expect(await loadWithdrawnKnowledge(mindId, nsA)).toEqual([]);
+  expect((await loadWithdrawnKnowledge(mindId, nsB)).map((item) => item.entryId)).toEqual(["ke_b"]);
+  await Storage.removeItem(`withdrawnKnowledge:${nsB}:${mindId}`);
+});
+
+test("loadPendingCandidates handles NOT_AUTHORIZED as restricted and rethrows unexpected fallback errors", async () => {
+  const notAuthorizedError = () => {
+    const err = new Error("forbidden") as Error & { code: string };
+    err.code = "NOT_AUTHORIZED";
+    return err;
+  };
+  const fakeClient = (onList: (scope: { profileSubject?: boolean }) => Promise<unknown>) =>
+    ({
+      async openMind() {
+        return {
+          listCandidates: onList,
+          close() {},
+        };
+      },
+    }) as unknown as MindcoreClient;
+
+  // Profile query throws NOT_AUTHORIZED -> restricted: true, items: [].
+  const restricted = await loadPendingCandidates("mind_restricted", {
+    client: fakeClient(async () => {
+      throw notAuthorizedError();
+    }),
+  });
+  expect(restricted).toEqual({ items: [], restricted: true });
+
+  // Profile succeeds, fallback default-subject query throws NOT_AUTHORIZED -> suppressed.
+  const partial = await loadPendingCandidates("mind_partial", {
+    client: fakeClient(async (scope) => {
+      if (scope.profileSubject) {
+        return { candidates: [], nextCursor: null };
+      }
+      throw notAuthorizedError();
+    }),
+  });
+  expect(partial).toEqual({ items: [], restricted: false });
+
+  // Profile succeeds, fallback throws unexpected error -> rethrown (not swallowed).
+  let unexpected: unknown = null;
+  try {
+    await loadPendingCandidates("mind_boom", {
+      client: fakeClient(async (scope) => {
+        if (scope.profileSubject) {
+          return { candidates: [], nextCursor: null };
+        }
+        throw new Error("unexpected storage failure");
+      }),
+    });
+  } catch (error) {
+    unexpected = error;
+  }
+  expect(unexpected instanceof Error).toBe(true);
+  expect((unexpected as Error).message).toContain("unexpected storage failure");
+});

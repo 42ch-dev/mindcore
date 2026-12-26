@@ -139,6 +139,7 @@ export interface SupersedeKnowledgeDialogProps {
   draft: string;
   error: string | null;
   conflict: boolean;
+  targetGone?: boolean;
   busy: boolean;
   refreshing: boolean;
   onDraftChange: (value: string) => void;
@@ -149,9 +150,12 @@ export interface SupersedeKnowledgeDialogProps {
 
 export function SupersedeKnowledgeDialog(props: SupersedeKnowledgeDialogProps) {
   let inputRef: InputRef | null = null;
+  const confirmDisabled = () =>
+    props.busy || props.conflict || props.refreshing || Boolean(props.targetGone);
+  const cancelDisabled = () => props.busy || props.refreshing;
 
   function handleConfirm() {
-    if (props.busy) return;
+    if (confirmDisabled()) return;
     if (props.draft.trim().length === 0) {
       inputRef?.focus();
     }
@@ -166,7 +170,7 @@ export function SupersedeKnowledgeDialog(props: SupersedeKnowledgeDialogProps) {
           open={true}
           animation="none"
           onCancel={() => {
-            if (!props.busy) props.onCancel();
+            if (!props.busy && !props.refreshing) props.onCancel();
           }}
           accessibilityLabel="以新内容替代"
           backdropStyle={{ backgroundColor: tokens.inkOverlay }}
@@ -261,28 +265,28 @@ export function SupersedeKnowledgeDialog(props: SupersedeKnowledgeDialogProps) {
               <View
                 testID="supersede-cancel"
                 role="button"
-                disabled={props.busy}
+                disabled={cancelDisabled()}
                 accessibilityLabel="取消"
-                accessibilityState={{ disabled: props.busy }}
-                onPress={props.busy ? undefined : props.onCancel}
-                hoverStyle={props.busy ? undefined : hoverWash}
+                accessibilityState={{ disabled: cancelDisabled() }}
+                onPress={cancelDisabled() ? undefined : props.onCancel}
+                hoverStyle={cancelDisabled() ? undefined : hoverWash}
                 focusVisibleStyle={focusRing}
-                style={[buttonBase, { opacity: props.busy ? 0.5 : 1 }]}
+                style={[buttonBase, { opacity: cancelDisabled() ? 0.5 : 1 }]}
               >
                 <Text style={buttonLabelStyle}>取消</Text>
               </View>
               <View
                 testID="supersede-confirm"
                 role="button"
-                disabled={props.busy}
+                disabled={confirmDisabled()}
                 accessibilityLabel="确认替代"
-                accessibilityState={{ disabled: props.busy }}
-                onPress={handleConfirm}
-                hoverStyle={props.busy ? undefined : { backgroundColor: tokens.accentBed }}
+                accessibilityState={{ disabled: confirmDisabled() }}
+                onPress={confirmDisabled() ? undefined : handleConfirm}
+                hoverStyle={confirmDisabled() ? undefined : { backgroundColor: tokens.accentBed }}
                 focusVisibleStyle={focusRing}
-                style={[buttonBase, { opacity: props.busy ? 0.5 : 1 }]}
+                style={[buttonBase, { opacity: confirmDisabled() ? 0.5 : 1 }]}
               >
-                <Text style={[buttonLabelStyle, { color: tokens.accent }]}>
+                <Text style={[buttonLabelStyle, { color: confirmDisabled() ? tokens.inkSecondary : tokens.accent }]}>
                   {props.busy ? "正在保存…" : "确认替代"}
                 </Text>
               </View>
@@ -298,6 +302,7 @@ export interface RevokeKnowledgeDialogProps {
   target: ReadingItem | null;
   error: string | null;
   conflict: boolean;
+  targetGone?: boolean;
   busy: boolean;
   refreshing: boolean;
   onRefresh: () => void;
@@ -306,6 +311,10 @@ export interface RevokeKnowledgeDialogProps {
 }
 
 export function RevokeKnowledgeDialog(props: RevokeKnowledgeDialogProps) {
+  const confirmDisabled = () =>
+    props.busy || props.conflict || props.refreshing || Boolean(props.targetGone);
+  const cancelDisabled = () => props.busy || props.refreshing;
+
   return (
     <If when={props.target}>
       {(target) => (
@@ -314,7 +323,7 @@ export function RevokeKnowledgeDialog(props: RevokeKnowledgeDialogProps) {
           open={true}
           animation="none"
           onCancel={() => {
-            if (!props.busy) props.onCancel();
+            if (!props.busy && !props.refreshing) props.onCancel();
           }}
           accessibilityLabel="撤回此条"
           backdropStyle={{ backgroundColor: tokens.inkOverlay }}
@@ -380,28 +389,28 @@ export function RevokeKnowledgeDialog(props: RevokeKnowledgeDialogProps) {
               <View
                 testID="revoke-cancel"
                 role="button"
-                disabled={props.busy}
+                disabled={cancelDisabled()}
                 accessibilityLabel="取消"
-                accessibilityState={{ disabled: props.busy }}
-                onPress={props.busy ? undefined : props.onCancel}
-                hoverStyle={props.busy ? undefined : hoverWash}
+                accessibilityState={{ disabled: cancelDisabled() }}
+                onPress={cancelDisabled() ? undefined : props.onCancel}
+                hoverStyle={cancelDisabled() ? undefined : hoverWash}
                 focusVisibleStyle={focusRing}
-                style={[buttonBase, { opacity: props.busy ? 0.5 : 1 }]}
+                style={[buttonBase, { opacity: cancelDisabled() ? 0.5 : 1 }]}
               >
                 <Text style={buttonLabelStyle}>取消</Text>
               </View>
               <View
                 testID="revoke-confirm"
                 role="button"
-                disabled={props.busy}
+                disabled={confirmDisabled()}
                 accessibilityLabel="确认撤回"
-                accessibilityState={{ disabled: props.busy }}
-                onPress={props.busy ? undefined : props.onConfirm}
-                hoverStyle={props.busy ? undefined : hoverWash}
+                accessibilityState={{ disabled: confirmDisabled() }}
+                onPress={confirmDisabled() ? undefined : props.onConfirm}
+                hoverStyle={confirmDisabled() ? undefined : hoverWash}
                 focusVisibleStyle={focusRing}
-                style={[buttonBase, { opacity: props.busy ? 0.5 : 1 }]}
+                style={[buttonBase, { opacity: confirmDisabled() ? 0.5 : 1 }]}
               >
-                <Text style={buttonLabelStyle}>
+                <Text style={[buttonLabelStyle, { color: confirmDisabled() ? tokens.inkSecondary : tokens.ink }]}>
                   {props.busy ? "正在撤回…" : "确认撤回"}
                 </Text>
               </View>

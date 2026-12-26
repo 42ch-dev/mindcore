@@ -221,7 +221,7 @@ export async function runCandidateReview<T>(
 // A store has one owner per process. Overlapping reads and analysis borrow the journaled client
 // until the last operation ends; pure-SQLite review drains active borrowers before swapping to a
 // journal-less client so `shared_sqlite` review succeeds without hitting `STORE_ALREADY_OPEN`.
-export function createSession(root: string | null): UseClient {
+export function createSession(root: string | null, opener: typeof openClient = openClient): UseClient {
   let opening: Promise<MindcoreClient> | undefined;
   let closing: Promise<void> | undefined;
   let borrowers = 0;
@@ -248,21 +248,34 @@ export function createSession(root: string | null): UseClient {
       await (reviewGate ?? closing);
     }
     borrowers++;
+    let hasWorkError = false;
     let client: MindcoreClient | undefined;
     try {
-      client = await (opening ??= openClient(root));
+      client = await (opening ??= opener(root));
       return await work(client);
+    } catch (error) {
+      hasWorkError = true;
+      throw error;
     } finally {
       if (--borrowers === 0) {
         opening = undefined;
-        if (client) {
-          try {
-            await (closing = client.close());
-          } finally {
-            closing = undefined;
+        try {
+          if (client) {
+            const closePromise = client.close();
+            // Settling `closing` independently keeps waiters from inheriting a close rejection
+            // while the caller that triggered close still receives the error if `work` succeeded.
+            closing = closePromise.then(() => undefined, () => undefined);
+            try {
+              await closePromise;
+            } catch (closeError) {
+              if (!hasWorkError) throw closeError;
+            } finally {
+              closing = undefined;
+            }
           }
+        } finally {
+          notifyIdle();
         }
-        notifyIdle();
       }
     }
   }
@@ -277,24 +290,35 @@ export function createSession(root: string | null): UseClient {
     const task = reviewQueue.then(async () => {
       await waitForIdle();
       if (closing) await closing;
+      let hasWorkError = false;
       let client: MindcoreClient | undefined;
       try {
-        client = await openClient(root, { withJournal: false });
+        client = await opener(root, { withJournal: false });
         return await work(client);
+      } catch (error) {
+        hasWorkError = true;
+        throw error;
       } finally {
-        if (client) {
-          try {
-            await (closing = client.close());
-          } finally {
-            closing = undefined;
+        try {
+          if (client) {
+            const closePromise = client.close();
+            closing = closePromise.then(() => undefined, () => undefined);
+            try {
+              await closePromise;
+            } catch (closeError) {
+              if (!hasWorkError) throw closeError;
+            } finally {
+              closing = undefined;
+            }
           }
-        }
-        reviewPending--;
-        if (reviewPending === 0) {
-          const release = releaseReviewGate;
-          reviewGate = undefined;
-          releaseReviewGate = undefined;
-          release?.();
+        } finally {
+          reviewPending--;
+          if (reviewPending === 0) {
+            const release = releaseReviewGate;
+            reviewGate = undefined;
+            releaseReviewGate = undefined;
+            release?.();
+          }
         }
       }
     });

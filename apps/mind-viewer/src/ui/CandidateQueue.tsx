@@ -99,7 +99,7 @@ function CandidateRow(props: {
   candidate: PendingCandidate;
   index: number;
   actionsDisabled: boolean;
-  busy: boolean;
+  busyAction: "adopt" | "dismiss" | null;
   onAdopt: (candidate: PendingCandidate) => void;
   onDismiss: (candidate: PendingCandidate) => void;
 }) {
@@ -192,7 +192,7 @@ function CandidateRow(props: {
               color: props.actionsDisabled ? tokens.inkSecondary : tokens.accent,
             }}
           >
-            {props.busy ? "正在处理…" : "采纳为记忆"}
+            {props.busyAction === "adopt" ? "正在处理…" : "采纳为记忆"}
           </Text>
         </View>
         <View
@@ -224,7 +224,7 @@ function CandidateRow(props: {
               color: tokens.inkSecondary,
             }}
           >
-            忽略
+            {props.busyAction === "dismiss" ? "正在处理…" : "忽略"}
           </Text>
         </View>
         <If when={hasEvidence}>
@@ -270,6 +270,7 @@ export interface CandidateQueueProps {
   loading: boolean;
   failed: boolean;
   busyId: string | null;
+  busyAction: "adopt" | "dismiss" | null;
   onAdopt: (candidate: PendingCandidate) => void;
   onDismiss: (candidate: PendingCandidate) => void;
   onClose: () => void;
@@ -386,7 +387,7 @@ export function CandidateQueue(props: CandidateQueueProps) {
                 candidate={candidate()}
                 index={index()}
                 actionsDisabled={reviewBlocked()}
-                busy={props.busyId === candidate().id}
+                busyAction={props.busyId === candidate().id ? props.busyAction : null}
                 onAdopt={props.onAdopt}
                 onDismiss={props.onDismiss}
               />
