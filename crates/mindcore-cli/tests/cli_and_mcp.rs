@@ -266,8 +266,8 @@ fn skill_flag_and_drift_guard() {
         .collect();
     assert_eq!(reg_default, DEFAULT_MCP_TOOLS);
     assert_eq!(reg_admin, ADMIN_MCP_TOOLS);
-    assert_eq!(reg_default.len(), 10);
-    assert_eq!(reg_admin.len(), 4);
+    assert_eq!(reg_default.len(), 11);
+    assert_eq!(reg_admin.len(), 6);
     for spec in &registry {
         assert!(
             skill.contains(spec.name),
@@ -336,6 +336,26 @@ fn cli_error_codes_and_exit_codes() {
             "put",
             "--entry-json",
             "{}",
+            "--idempotency-key",
+            "k1",
+        ],
+        vec![
+            "knowledge",
+            "supersede",
+            "--entry-id",
+            "ke.1",
+            "--expected-base-revision",
+            "1",
+            "--superseding-entry-id",
+            "ke.2",
+            "--idempotency-key",
+            "k1",
+        ],
+        vec![
+            "knowledge",
+            "revoke",
+            "--entry-id",
+            "ke.1",
             "--idempotency-key",
             "k1",
         ],
@@ -889,7 +909,7 @@ fn mcp_stdio_crlf_least_privilege_and_admin_gate() {
     assert_eq!(responses[13]["error"]["code"], -32601);
     assert_eq!(responses[14]["error"]["code"], -32602);
 
-    // With --allow-admin-writes: all 14 tools exposed and mind_knowledge_put works.
+    // With --allow-admin-writes: all registered tools exposed and mind_knowledge_put works.
     let admin_requests = [
         r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
         r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mind_knowledge_put","arguments":{"idempotency_key":"mcp-ke-1","entry":{"entry_id":"ke.mcp","entry_type":"character","canonical_name":"MCP Fact","status":"confirmed","schema_version":1,"revision":1,"body":{},"extensions":{},"modules":{},"source_anchor":{"schema_version":1,"source_id":"spec.policy","extensions":{"mindcore":{}}}}}}}"#,

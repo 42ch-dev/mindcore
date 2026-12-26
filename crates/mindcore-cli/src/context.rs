@@ -2,8 +2,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use mindcore_runtime::{
-    is_tenant_token, journal_dir, AccessMode, HostServices, Mind, MindStore, OpenMode, Principal,
-    SpokeResult, TenantAuthorities, TenantRepos,
+    is_tenant_token, journal_dir, AccessMode, CallerId, HostServices, Mind, MindStore, OpenMode,
+    Principal, SpokeResult, TenantAuthorities, TenantDb, TenantRepos,
 };
 use serde_json::json;
 
@@ -11,19 +11,18 @@ use crate::cli::ConnectionArgs;
 use crate::error::CliError;
 use crate::meta::{ENV_AUTHORITY_ROOT, ENV_MIND_ID, ENV_PRINCIPAL_ID, ENV_TENANT};
 
-/// Validated, resolved connection configuration shared by CLI subcommands and MCP tool calls.
+/// Validated tenant-level connection configuration (does not require `--mind-id`).
 #[derive(Clone, Debug)]
-pub struct MindConfig {
+pub struct TenantConfig {
     pub authority_root: PathBuf,
     pub journal_dir: Option<PathBuf>,
     pub tenant: String,
-    pub mind_id: String,
     pub principal_id: String,
     pub mode: OpenMode,
     pub allow_admin_writes: bool,
 }
 
-impl MindConfig {
+impl TenantConfig {
     pub fn from_args(args: &ConnectionArgs) -> Result<Self, CliError> {
         let authority_root = args.authority_root.clone().ok_or_else(|| {
             CliError::invalid_input(format!(
@@ -37,14 +36,6 @@ impl MindConfig {
             return Err(CliError::invalid_input(format!(
                 "invalid tenant '{tenant}': must match ^[a-z0-9][a-z0-9_-]{{0,62}}$"
             )));
-        }
-        let mind_id = args.mind_id.clone().ok_or_else(|| {
-            CliError::invalid_input(format!("missing required --mind-id (or {ENV_MIND_ID})"))
-        })?;
-        if mind_id.is_empty() || mind_id.chars().any(char::is_control) {
-            return Err(CliError::invalid_input(
-                "invalid --mind-id: must be non-empty with no control characters",
-            ));
         }
         let principal_id = args.principal_id.clone().ok_or_else(|| {
             CliError::invalid_input(format!(
@@ -60,11 +51,105 @@ impl MindConfig {
             authority_root,
             journal_dir: args.journal_dir.clone(),
             tenant,
-            mind_id,
             principal_id,
             mode: args.mode.into(),
             allow_admin_writes: args.allow_admin_writes,
         })
+    }
+}
+
+/// Validated, resolved connection configuration shared by Mind-scoped CLI subcommands and MCP tool calls.
+#[derive(Clone, Debug)]
+pub struct MindConfig {
+    pub authority_root: PathBuf,
+    pub journal_dir: Option<PathBuf>,
+    pub tenant: String,
+    pub mind_id: String,
+    pub principal_id: String,
+    pub mode: OpenMode,
+    pub allow_admin_writes: bool,
+}
+
+impl MindConfig {
+    pub fn from_args(args: &ConnectionArgs) -> Result<Self, CliError> {
+        let tenant = TenantConfig::from_args(args)?;
+        let mind_id = args.mind_id.clone().ok_or_else(|| {
+            CliError::invalid_input(format!("missing required --mind-id (or {ENV_MIND_ID})"))
+        })?;
+        validate_mind_id(&mind_id)?;
+        Ok(Self {
+            authority_root: tenant.authority_root,
+            journal_dir: tenant.journal_dir,
+            tenant: tenant.tenant,
+            mind_id,
+            principal_id: tenant.principal_id,
+            mode: tenant.mode,
+            allow_admin_writes: tenant.allow_admin_writes,
+        })
+    }
+
+    pub fn tenant_config(&self) -> TenantConfig {
+        TenantConfig {
+            authority_root: self.authority_root.clone(),
+            journal_dir: self.journal_dir.clone(),
+            tenant: self.tenant.clone(),
+            principal_id: self.principal_id.clone(),
+            mode: self.mode,
+            allow_admin_writes: self.allow_admin_writes,
+        }
+    }
+}
+
+pub fn validate_mind_id(mind_id: &str) -> Result<(), CliError> {
+    if mind_id.is_empty() || mind_id.chars().any(char::is_control) {
+        return Err(CliError::invalid_input(
+            "invalid --mind-id: must be non-empty with no control characters",
+        ));
+    }
+    Ok(())
+}
+
+/// An opened tenant authority and store handle used by tenant-level lifecycle operations.
+pub struct OpenedTenant {
+    pub _authorities: Arc<TenantAuthorities>,
+    pub db: Arc<TenantDb>,
+    pub repos: Arc<TenantRepos>,
+    pub store: MindStore,
+    pub caller: CallerId,
+}
+
+impl OpenedTenant {
+    /// Drop derived handles and await closure of the SQLite worker so any OS writer lock is
+    /// released before returning to the caller.
+    pub async fn close(self) {
+        let Self {
+            _authorities,
+            db,
+            repos,
+            store,
+            caller: _,
+        } = self;
+        drop(repos);
+        drop(store);
+        let _ = db.connection.close().await;
+        drop(db);
+        drop(_authorities);
+    }
+}
+
+/// An opened tenant authority paired with an authenticated `Mind` handle.
+pub struct OpenedMind {
+    pub tenant: OpenedTenant,
+    pub mind: Mind,
+}
+
+impl OpenedMind {
+    /// Drop the `Mind` handle and await closure of the underlying SQLite worker so any OS writer
+    /// lock is released before the next CLI/MCP operation opens the store.
+    pub async fn close(self) {
+        let Self { tenant, mind } = self;
+        drop(mind);
+        tenant.close().await;
     }
 }
 
@@ -77,11 +162,8 @@ pub fn access_mode_str(mode: AccessMode) -> &'static str {
     }
 }
 
-/// Open the configured tenant authority and authenticated `Mind` handle.
-///
-/// Connections are opened per invocation (or lazily per MCP tool call) and never cache grants:
-/// every operation re-reads live SQLite grants and handles read-only secondary fallback cleanly.
-pub async fn open_mind(config: &MindConfig) -> Result<Mind, CliError> {
+/// Open the configured tenant authority and `MindStore` without requiring a pre-existing Mind.
+pub async fn open_store(config: &TenantConfig) -> Result<OpenedTenant, CliError> {
     let authorities =
         match TenantAuthorities::open_with_mode(config.authority_root.clone(), config.mode).await {
             SpokeResult::Ok(auth) => Arc::new(auth),
@@ -90,35 +172,72 @@ pub async fn open_mind(config: &MindConfig) -> Result<Mind, CliError> {
 
     let db = match authorities.for_tenant(&config.tenant).await {
         SpokeResult::Ok(db) => db,
-        SpokeResult::Reject(reject) => return Err(CliError::from_reject(reject)),
+        SpokeResult::Reject(reject) => {
+            authorities.close_all().await;
+            return Err(CliError::from_reject(reject));
+        }
     };
 
     let services = HostServices::single_threaded();
     let repos =
         Arc::new(TenantRepos::new(Arc::clone(&authorities)).with_host_services(services.clone()));
     let store = MindStore::from_tenant(&db, services);
+    let caller = CallerId::new(&config.principal_id);
 
-    let principal: Principal = serde_json::from_value(json!({
+    Ok(OpenedTenant {
+        _authorities: authorities,
+        db,
+        repos,
+        store,
+        caller,
+    })
+}
+
+/// Open the configured tenant authority and authenticated `Mind` handle.
+///
+/// Connections are opened per invocation (or lazily per MCP tool call) and never cache grants:
+/// every operation re-reads live SQLite grants and handles read-only secondary fallback cleanly.
+/// Callers must await [`OpenedMind::close`] on both success and error paths before opening the
+/// same authority again.
+pub async fn open_mind(config: &MindConfig) -> Result<OpenedMind, CliError> {
+    let opened = open_store(&config.tenant_config()).await?;
+
+    let principal: Principal = match serde_json::from_value(json!({
         "principal_id": config.principal_id,
         "extensions": {
             "mindcore": {
                 "tenant": config.tenant,
             }
         }
-    }))
-    .map_err(|err| CliError::internal(format!("failed to construct principal: {err}")))?;
-
-    let mut mind = match Mind::open_authenticated(&store, principal, &config.mind_id, &repos).await
-    {
-        SpokeResult::Ok(mind) => mind,
-        SpokeResult::Reject(reject) => return Err(CliError::from_reject(reject)),
+    })) {
+        Ok(principal) => principal,
+        Err(err) => {
+            opened.close().await;
+            return Err(CliError::internal(format!(
+                "failed to construct principal: {err}"
+            )));
+        }
     };
+
+    let mut mind =
+        match Mind::open_authenticated(&opened.store, principal, &config.mind_id, &opened.repos)
+            .await
+        {
+            SpokeResult::Ok(mind) => mind,
+            SpokeResult::Reject(reject) => {
+                opened.close().await;
+                return Err(CliError::from_reject(reject));
+            }
+        };
 
     if let Some(dir) = &config.journal_dir {
         mind = mind.with_journal_publisher(journal_dir(dir.clone()));
     }
 
-    Ok(mind)
+    Ok(OpenedMind {
+        tenant: opened,
+        mind,
+    })
 }
 
 /// Run an async operation on a lightweight single-threaded executor (zero Tokio).

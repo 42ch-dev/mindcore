@@ -1,4 +1,4 @@
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -82,6 +82,93 @@ pub struct Cli {
 
 #[derive(Clone, Debug, Subcommand)]
 pub enum Command {
+    /// Manage Minds in the tenant authority (create, list, get).
+    Mind {
+        #[command(subcommand)]
+        command: MindCommand,
+    },
+
+    /// Manage subjects within the target Mind.
+    Subject {
+        #[command(subcommand)]
+        command: SubjectCommand,
+    },
+
+    /// Manage live SQLite grants within the target Mind.
+    Grant {
+        #[command(subcommand)]
+        command: GrantCommand,
+    },
+
+    /// Inspect memory candidates awaiting review within the target Mind.
+    Candidates {
+        #[command(subcommand)]
+        command: CandidatesCommand,
+    },
+
+    /// Assemble a deterministic MindFrame via the authenticated frame composition.
+    Frame {
+        /// Complete `FrameArguments` JSON string (pass-through replay mode).
+        #[arg(long, conflicts_with_all = ["file", "subject", "counterparty_id", "scene_ctx", "query", "selection", "max_items", "k", "per_document_cap", "budget", "min_reserve", "now", "host_ext_json", "watermark_json"])]
+        request_json: Option<String>,
+
+        /// Path to a JSON file containing complete `FrameArguments` (pass-through replay mode).
+        #[arg(long, conflicts_with_all = ["request_json", "subject", "counterparty_id", "scene_ctx", "query", "selection", "max_items", "k", "per_document_cap", "budget", "min_reserve", "now", "host_ext_json", "watermark_json"])]
+        file: Option<PathBuf>,
+
+        /// Subject identifier for memory recall (ergonomic mode).
+        #[arg(long)]
+        subject: Option<String>,
+
+        /// Counterparty identifier for frame assembly (default: empty string).
+        #[arg(long)]
+        counterparty_id: Option<String>,
+
+        /// Scene context text metered into `m_delta` (default: empty string).
+        #[arg(long)]
+        scene_ctx: Option<String>,
+
+        /// Retrieval query text (default: empty string).
+        #[arg(long)]
+        query: Option<String>,
+
+        /// Memory selection JSON object (default: `{"mode":"subject_all"}`).
+        #[arg(long)]
+        selection: Option<String>,
+
+        /// Maximum recalled memory items (default: 20).
+        #[arg(long)]
+        max_items: Option<u64>,
+
+        /// Maximum retrieval results `k` (default: 10).
+        #[arg(long)]
+        k: Option<usize>,
+
+        /// Maximum retrieved sections per document (default: 5).
+        #[arg(long)]
+        per_document_cap: Option<usize>,
+
+        /// Total frame token/byte budget (default: 2048).
+        #[arg(long)]
+        budget: Option<usize>,
+
+        /// Minimum reserve budget (default: 0).
+        #[arg(long)]
+        min_reserve: Option<usize>,
+
+        /// Explicit RFC 3339 assembly timestamp (defaults to current UTC time).
+        #[arg(long)]
+        now: Option<String>,
+
+        /// Optional `host_ext` JSON object (admits only `correlation_id` and `timestamp`).
+        #[arg(long)]
+        host_ext_json: Option<String>,
+
+        /// Optional watermark JSON object for re-presented frame checks.
+        #[arg(long)]
+        watermark_json: Option<String>,
+    },
+
     /// Check authority connectivity, effective access mode, Mind status, and carrier id.
     Status,
 
@@ -215,6 +302,10 @@ pub enum Command {
         /// Optional JSON object merged into wire `extensions` (may supply `mindcore.source_id` / `mindcore.quote_span`).
         #[arg(long)]
         extensions_json: Option<String>,
+
+        /// Opt-in: immediately promote captured candidate(s) (default: false; requires `--allow-admin-writes`, live `review` + `records_write` grants, and no `--journal-dir` in `shared_sqlite`).
+        #[arg(long)]
+        auto_promote: bool,
     },
 
     /// Admin write: review a pending memory candidate (requires `--allow-admin-writes`).
@@ -317,6 +408,40 @@ pub enum KnowledgeCommand {
         #[arg(long)]
         idempotency_key: String,
     },
+
+    /// Admin write: supersede a knowledge entry with another live entry (requires `--allow-admin-writes`).
+    Supersede {
+        /// Knowledge entry identifier to supersede.
+        #[arg(long)]
+        entry_id: String,
+
+        /// Optimistic concurrency base revision of the entry being superseded.
+        #[arg(long)]
+        expected_base_revision: u64,
+
+        /// Identifier of the live replacement knowledge entry.
+        #[arg(long)]
+        superseding_entry_id: String,
+
+        /// Mandatory idempotency key (1..=128 bytes, no control characters).
+        #[arg(long)]
+        idempotency_key: String,
+    },
+
+    /// Admin write: revoke a knowledge entry without a successor (requires `--allow-admin-writes`).
+    Revoke {
+        /// Knowledge entry identifier to revoke.
+        #[arg(long)]
+        entry_id: String,
+
+        /// Optional optimistic concurrency base revision.
+        #[arg(long)]
+        expected_base_revision: Option<u64>,
+
+        /// Mandatory idempotency key (1..=128 bytes, no control characters).
+        #[arg(long)]
+        idempotency_key: String,
+    },
 }
 
 #[derive(Clone, Debug, Subcommand)]
@@ -350,6 +475,136 @@ pub enum SourceCommand {
         #[arg(long)]
         byte_end: u64,
     },
+}
+
+#[derive(Clone, Debug, Subcommand)]
+pub enum MindCommand {
+    /// Create a new Mind in the tenant authority (uses global `--mind-id` if provided).
+    Create {
+        /// Optional human-readable display name for the new Mind.
+        #[arg(long)]
+        display_name: Option<String>,
+    },
+
+    /// List Minds visible to `--principal-id` (does not require `--mind-id`).
+    List,
+
+    /// Read metadata for a single Mind (uses global `--mind-id`).
+    Get,
+}
+
+#[derive(Clone, Debug, Subcommand)]
+pub enum SubjectCommand {
+    /// Idempotently get or create a subject (requires live `capture` or `admin` grant).
+    Ensure {
+        /// Subject identifier to ensure.
+        #[arg(long)]
+        subject: String,
+
+        /// Optional kind namespace (must be paired with `--kind-id`).
+        #[arg(long)]
+        kind_ns: Option<String>,
+
+        /// Optional kind identifier (must be paired with `--kind-ns`).
+        #[arg(long)]
+        kind_id: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug, Subcommand)]
+pub enum GrantCommand {
+    /// Admin write: issue a grant in the target Mind (requires `--allow-admin-writes`).
+    Issue {
+        /// Grantee principal identifier receiving the grant.
+        #[arg(long)]
+        grantee: String,
+
+        /// Capability name(s) to grant (repeatable or comma-separated).
+        #[arg(long = "capability", value_delimiter = ',', required = true)]
+        capabilities: Vec<String>,
+
+        /// Optional subject scope (omitted = space-wide).
+        #[arg(long)]
+        subject: Option<String>,
+
+        /// Optional placement context restriction(s) (repeatable or comma-separated).
+        #[arg(long = "context-id", value_delimiter = ',')]
+        context_ids: Vec<String>,
+
+        /// Allow shared visibility when `--context-id` is set.
+        #[arg(long)]
+        shared_access: bool,
+
+        /// Optional RFC 3339 expiry timestamp.
+        #[arg(long)]
+        expires_at: Option<String>,
+
+        /// Mandatory idempotency key (1..=128 bytes, no control characters).
+        #[arg(long)]
+        idempotency_key: String,
+    },
+
+    /// Admin write: revoke an existing grant (requires `--allow-admin-writes`).
+    Revoke {
+        /// Grant identifier to revoke.
+        #[arg(long)]
+        grant_id: String,
+
+        /// Optimistic concurrency expected revision (positive integer).
+        #[arg(long)]
+        expected_revision: NonZeroU64,
+
+        /// Mandatory idempotency key (1..=128 bytes, no control characters).
+        #[arg(long)]
+        idempotency_key: String,
+    },
+
+    /// List grants visible to the authenticated principal (admin sees all; others see own).
+    List {
+        /// Optional admin-only filter selecting grants held by this grantee.
+        #[arg(long)]
+        grantee: Option<String>,
+
+        /// Optional subject scope filter.
+        #[arg(long)]
+        subject: Option<String>,
+
+        /// Optional positive page size.
+        #[arg(long)]
+        limit: Option<NonZeroU64>,
+
+        /// Optional opaque pagination cursor.
+        #[arg(long)]
+        cursor: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug, Subcommand)]
+pub enum CandidatesCommand {
+    /// List memory candidates for a subject (requires live `review` grant).
+    List {
+        /// Subject identifier to list candidates for.
+        #[arg(long)]
+        subject: String,
+
+        /// Optional status filter: `pending` or `consumed`.
+        #[arg(long, value_enum)]
+        status: Option<CandidateStatusArg>,
+
+        /// Optional positive page size.
+        #[arg(long)]
+        limit: Option<NonZeroU64>,
+
+        /// Optional opaque pagination cursor.
+        #[arg(long)]
+        cursor: Option<String>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum CandidateStatusArg {
+    Pending,
+    Consumed,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]

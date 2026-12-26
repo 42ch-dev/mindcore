@@ -29,8 +29,9 @@ It leaves out everything the module merely projects: the Rust facade's semantics
 - **No global registry and no ambient state.** No process-wide client table, no ambient
   `data_dir()`, no credential read, and no creation of the host's journal root.
 - **No application.** No `apps/` tree exists; the fixture is a headless consumer proof, not a UI.
-- **No parallel scoped frame/view export.** `assemble_frame` and the `knowledge_view*` surface stay
-  on the facade and SPOKE forms; this module adds no compatibility methods for them.
+- **No parallel scoped frame/view export.** `assemble_frame` (raw JSON) and the `knowledge_view*`
+  surface stay on the facade and SPOKE forms; the module exposes only the typed
+  `assembleMindFrame` method on `MindHandle` and adds no compatibility methods for `knowledge_view*`.
 
 ## Current state
 
@@ -65,23 +66,32 @@ knowledge through `repos.for_tenant_read_only` (`ReadOnlyStore::open_read_only`,
 and skips `activation::activate`. It never creates the journal root.
 
 `accessMode()` returns the client's effective mode (`"read_write"`, `"shared_sqlite"` or
-`"read_only"`). `OpenModeKind::Auto` (`"auto"`) attempts `"read_write"` first and falls back to
-`"shared_sqlite"` when another process (or in-process owner) holds exclusive writer ownership.
-`tryPromoteWriter()` attempts to promote a `"read_only"` or `"shared_sqlite"` secondary client to
-`"read_write"` in place: when already writable it resolves `"read_write"` immediately; otherwise it
-delegates to `repos.try_promote_writer(&tenant)` and runs `activation::activate` on success. If
-another process still holds the companion writer lock, it rejects with `STORE_WRITER_LOCKED`
+`"read_only"`), gated on `writer_ready` when SQLite holds `AccessMode::ReadWrite`: if SQLite is
+`ReadWrite` before bare-Git open or `activation::activate` succeeds, `accessMode()` reports
+`"shared_sqlite"` rather than `"read_write"` so callers observe the truthful effective capability
+while exclusive writes stay refused with `READ_ONLY_SECONDARY`. `OpenModeKind::Auto` (`"auto"`)
+attempts `"read_write"` first and falls back to `"shared_sqlite"` when another process (or
+in-process owner) holds exclusive writer ownership. `tryPromoteWriter()` attempts to promote a
+`"read_only"` or `"shared_sqlite"` secondary client to `"read_write"` in place: when already
+writable (`writer_ready` and `AccessMode::ReadWrite`) it resolves `"read_write"` immediately;
+otherwise it delegates to `repos.try_promote_writer(&tenant)` and runs `activation::activate` on
+success before flipping `writer_ready` to `true`. If `activation::activate` fails after SQLite
+promotion, `writer_ready` remains `false` and `accessMode()` continues reporting `"shared_sqlite"`.
+If another process still holds the companion writer lock, it rejects with `STORE_WRITER_LOCKED`
 (`retry_class: "retryable"`) and leaves the client usable in its prior mode.
 
 In `"shared_sqlite"` mode, `MindHandle` gates writes fail-closed:
 
 - Single-transaction pure SQLite atomic writes — `ensureSubject`, `capture`, `issueGrant` and
-  `revokeGrant` — run through `sqlite_writable_live` / `sqlite_writable_writer` and succeed in both
-  `"read_write"` and `"shared_sqlite"`, refusing only `"read_only"` with `READ_ONLY_SECONDARY`.
-- All other mutating methods — including 2-phase `journal_dir` projection (`review`), bare-Git and
-  multi-step operations (`absorb`, `adopt`, `knowledgePut`, `knowledgePutCarrier`, `writeDocument`,
-  `createMind`), and `freeze`/`unfreeze` — stay `"read_write"`-only and refuse with
-  `READ_ONLY_SECONDARY` (`retry_class: "retryable"`) until `tryPromoteWriter()` succeeds.
+  `revokeGrant`, plus `review` when `journalDir` is omitted (still gated by live `review` grants)
+  — run through `sqlite_writable_live` / `sqlite_writable_writer` / `review_writer` and succeed in
+  both `"read_write"` and `"shared_sqlite"`, refusing only `"read_only"` with
+  `READ_ONLY_SECONDARY`.
+- All other mutating methods — including `review` when `journalDir` is configured (2-phase
+  projection), bare-Git and multi-step operations (`absorb`, `adopt`, `knowledgePut`,
+  `knowledgePutCarrier`, `supersedeKnowledge`, `revokeKnowledge`, `writeDocument`, `createMind`),
+  and `freeze`/`unfreeze` — stay `"read_write"`-only and refuse with `READ_ONLY_SECONDARY`
+  (`retry_class: "retryable"`) until `tryPromoteWriter()` succeeds.
 - `writeReceipt` serves persisted terminal receipts directly with zero writes; unsettled intent
   walks remain `"read_write"`-only.
 
@@ -131,15 +141,36 @@ knowledgeListPage(options: KnowledgeListPageOptions): Promise<KnowledgeEntryPage
 cognitionRead(): Promise<CognitionView | null>
 recall(input: RecallInput): Promise<MemoryRecallPageView>
 recordsList(input: RecordsListInput): Promise<MemoryRecordsPageView>
+listCandidates(input: CandidatesListInput): Promise<MemoryCandidatesPageView>
 recallContext(input: RecallContextInput): Promise<ContextPackView>
+assembleMindFrame(input: AssembleMindFrameInput): Promise<MindFrameView>
 ```
 
 - `KnowledgeListPageOptions` is `{ limit: number; cursor?: string | null }`; `limit` is `1..=512`.
   `KnowledgeEntryPageView` is `{ entries: KnowledgeEntryView[]; nextCursor?: string | null }`.
 - `RecallInput` carries `subject`, `selection`, `maxItems` (`1..=100`), optional `maxBytes`,
-  `query` and `cursor`; `RecordsListInput` carries optional `subjectId`, `scope`,
+  `query` and `cursor`; `RecordsListInput` carries optional `subjectId`, `profileSubject`, `scope`,
   `includeTombstoned`, `limit` (`1..=100`) and `cursor`. An absent `subjectId` names the handle's
   own principal, and an absent `scope` lists every record that subject holds.
+- `CandidatesListInput` carries optional `subjectId`, `profileSubject`, `status`
+  (`CandidateStatusKind`: `"pending" | "consumed"`), `limit` (`1..=100`) and `cursor`. It delegates
+  to `Mind::list_candidates`, checks live `review` grants over the subject and each candidate's
+  placement, works in `"read_only"` and `"shared_sqlite"` modes, and returns
+  `MemoryCandidatesPageView` (`{ candidates: MemoryCandidateView[]; nextCursor?: string | null }`).
+  Each `MemoryCandidateView` projects typed core fields (`candidateId`, `spaceId`, `subjectId`,
+  `status`, `revision`, `contentDigest`, `occurredAt`, `expiresAt`, `createdAt`) and keeps open
+  SPOKE bags (`captureScope`, `classification`, `provenance`, `proposed`, `consumedBy`,
+  `extensions`) untouched as `unknown`.
+- `AssembleMindFrameInput` carries `recall` (`RecallInput`), `counterpartyId`, `sceneCtx`,
+  `retrieval` (`FrameRetrievalInput`: `{ text, query?, k, perDocumentCap }`), `budget`, optional
+  `minReserve`, explicit RFC 3339 `now`, optional `hostExt` and optional `watermark`. The handle
+  binds `mindId` and `collection`, omits caller `visible` so the authenticated snapshot supplies
+  admission, delegates to `Mind::assemble_frame` (which runs `assemble_mind_frame` through the
+  handle's authenticated `FrameComposition`), and works in `"read_only"` and `"shared_sqlite"`
+  modes. `MindFrameView` projects `m0`, `m1` (`FrameRuleView[]`), `m1Proc` (`FrameProcedureView[]`
+  with pinned `FrameProcedureHandleView`), `m2` (source-tagged provenance items untouched), `mDelta`,
+  `modHints`, `completenessFlags` (`FrameCompletenessFlagsView` with `FrameTokenMeterView`),
+  `watermark` (opaque round-trip snapshot object) and `hostExtKeys`.
 - `RecallContextInput` is `{ recall: RecallInput; maxTokens: number; knowledge?: KnowledgeReadPlan
   | null; knowledgeReserve?: number | null }`, and `KnowledgeReadPlan` is `{ pageSize?: number |
   null; cursor?: string | null }` with `pageSize` in `1..=512` (default `512`). When both memory
@@ -164,9 +195,10 @@ enforces its own page bounds and forwards the refusals.
 ### The write surface
 
 `ensureSubject` is an unkeyed, naturally idempotent subject-provisioning transition and answers no
-`WriteReceipt`. The seven keyed writes — `capture`, `review`, `absorb`, `adopt`, `knowledgePut`,
-`knowledgePutCarrier` and `writeDocument` — require an `idempotencyKey` (1–128 control-free bytes)
-and answer the operation's result beside one uniform `WriteReceipt`.
+`WriteReceipt`. The keyed writes — `capture`, `review`, `absorb`, `adopt`, `knowledgePut`,
+`knowledgePutCarrier`, `supersedeKnowledge`, `revokeKnowledge` and `writeDocument` — require an
+`idempotencyKey` (control-free bounded bytes) and answer the operation's result beside one uniform
+`WriteReceipt`.
 
 ```ts
 capture(input: CaptureWriteRequest): Promise<CaptureWriteResult>            // { candidateIds, classified, receipt }
@@ -175,6 +207,8 @@ absorb(input: AbsorbWriteRequest): Promise<AbsorbWriteResult>               // {
 adopt(input: AdoptWriteRequest): Promise<AdoptWriteResult>                  // { outcome, entry, receipt }
 knowledgePut(input: KnowledgePutWriteRequest): Promise<KnowledgePutWriteResult>        // { entry, receipt }
 knowledgePutCarrier(input: KnowledgePutCarrierWriteRequest): Promise<KnowledgePutWriteResult>
+supersedeKnowledge(input: KnowledgeSupersedeWriteRequest): Promise<KnowledgeRetireWriteResult> // { entryId, revision, supersededBy?, receipt, replayed }
+revokeKnowledge(input: KnowledgeRevokeWriteRequest): Promise<KnowledgeRetireWriteResult>       // { entryId, revision, supersededBy?, receipt, replayed }
 writeDocument(input: DocumentWriteRequest): Promise<KnowledgePutWriteResult>
 writeReceipt(query: WriteReceiptQuery): Promise<WriteReceipt>
 issueGrant(input: GrantIssueInput): Promise<GrantIssueResult>
@@ -199,7 +233,14 @@ principal and Mind; another principal reads `unknown` and learns neither existen
 `knowledgePut` and `knowledgePutCarrier` run the validated Knowledge gate with the key as the
 gate's request identity and answer a `KnowledgePutOutcome`-shaped entry plus receipt; a `spec`-typed
 entry or a `spec.`-prefixed id is refused there rather than written as a raw row, and document bytes
-go through `writeDocument`, which reaches the document write entry. `issueGrant` and `revokeGrant`
+go through `writeDocument`, which reaches the document write entry. `supersedeKnowledge` and
+`revokeKnowledge` delegate to `Mind::knowledge_supersede` and `Mind::knowledge_revoke` under live
+`knowledge_write` admission and exclusive `"read_write"` mode, answering
+`KnowledgeRetireWriteResult` (`{ entryId, revision, supersededBy?, receipt, replayed }`) with
+`WriteOperationKind` `"knowledge.supersede"` / `"knowledge.revoke"`, refusing registered carriers,
+reserved `spec.` document entries, stale base revisions (`STORED_REVISION_STALE`) and mismatched
+idempotency digests (`IDEMPOTENCY_CONFLICT`). Retired entries disappear from `knowledgeListPage`,
+`recallContext` and `assembleMindFrame`. `issueGrant` and `revokeGrant`
 are keyed grant operations but answer no `WriteReceipt`; `listGrants` is a read. All three wrap the
 facade's issue/list/revoke with no grant cache of their own.
 
@@ -325,16 +366,18 @@ because `nsh-core` moves faster than the workspace, while `version`, `license`, 
   connection); `"read_only"` enforces zero-write containment (no directory creation, no SQLite
   migrations/WAL setup, no Git writes) and surfaces `READ_ONLY_SECONDARY` on writes; `"shared_sqlite"`
   (the `"auto"` fallback when another owner holds the writer lock) permits only single-transaction
-  pure SQLite atomic writes (`ensureSubject`, `capture`, `issueGrant`, `revokeGrant`) while keeping
-  bare-Git, 2-phase projection, unsettled receipt walks, multi-step `ingest`, `createMind` and
-  `freeze`/`unfreeze` fail-closed on `READ_ONLY_SECONDARY` until `tryPromoteWriter()` succeeds. Each
+  pure SQLite atomic writes (`ensureSubject`, `capture`, `issueGrant`, `revokeGrant`, and `review`
+  when `journalDir` is omitted) while keeping journal-attached `review`, bare-Git, 2-phase
+  projection, `supersedeKnowledge`, `revokeKnowledge`, unsettled receipt walks, multi-step
+  `ingest`, `createMind` and `freeze`/`unfreeze` fail-closed on `READ_ONLY_SECONDARY` until
+  `tryPromoteWriter()` succeeds. Each
   handle has one fixed principal; closing one handle never closes another's connection.
 - No grant is cached: admission is re-read live on every call, so a revocation applies to an
   already-open handle.
 - Cursors are opaque strings only. Page bounds are `1..=512` for Knowledge and `1..=100` for
   Memory; anything outside answers `INVALID_INPUT`, and a stale or foreign cursor answers
   `CURSOR_INVALID` without restart or skip.
-- The seven keyed writes take a caller key and answer one receipt with provenance; grant writes
+- The keyed writes take a caller key and answer one receipt with provenance; grant writes
   take keys without `WriteReceipt`, and `ensureSubject` is unkeyed. An unsettled outcome stays
   uncertain and is never reported as committed.
 - Receipt lookup is principal- and Mind-scoped; another principal reads `unknown`.
@@ -358,6 +401,9 @@ because `nsh-core` moves faster than the workspace, while `version`, `license`, 
 - `crates/mindcore-nshm/src/error.rs` — the refusal probe, the wire code enum and the shared
   refusal mapping.
 - `crates/mindcore-nshm/src/services.rs` — the `HostServices` wiring.
+- `crates/mindcore-nshm/nsh-api/` — the API record produced by `nsh compat record` over all Cargo
+  features (including `deliberation`) and packaged via `include` in
+  `crates/mindcore-nshm/Cargo.toml`; `nsh compat check` therefore expects that same feature set.
 - `crates/mindcore-nshm/Cargo.toml` — the features, the runtime dependency and the edition
   override.
 - `crates/mindcore-nshm/tests/{client_surface,declarations,deliberation,multiprocess_rw,paged_reads,write_contract}.rs`

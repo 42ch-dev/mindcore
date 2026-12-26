@@ -30,9 +30,13 @@ pub use production::{
     StartIngestRequest,
 };
 pub use reads::{
-    CognitionView, ContextPackView, EvidenceRef, KnowledgeEntryPageView, KnowledgeEntryView,
-    KnowledgeListPageOptions, KnowledgeReadPlan, MemoryRecallPageView, MemoryRecordView,
-    MemoryRecordsPageView, RecallContextInput, RecallInput, RecordsListInput,
+    AssembleMindFrameInput, CandidateStatusKind, CandidatesListInput, CognitionView,
+    ContextPackView, EvidenceRef, FrameCompletenessFlagsView, FrameEmbeddingIdentity,
+    FrameProcedureHandleView, FrameProcedureView, FrameRetrievalInput, FrameRuleView,
+    FrameTokenMeterView, FrameVectorQuery, KnowledgeEntryPageView, KnowledgeEntryView,
+    KnowledgeListPageOptions, KnowledgeReadPlan, MemoryCandidateView, MemoryCandidatesPageView,
+    MemoryRecallPageView, MemoryRecordView, MemoryRecordsPageView, MindFrameView,
+    RecallContextInput, RecallInput, RecordsListInput,
 };
 pub use types::{
     AccessModeKind, AdoptionRouteOptions, CreateMindOptions, MindHandle, MindInfo, MindStatusKind,
@@ -43,9 +47,10 @@ pub use write::{
     AdoptWriteResult, CaptureWriteRequest, CaptureWriteResult, DocumentWriteRequest,
     EnsureSubjectInput, GrantIssueInput, GrantIssueResult, GrantRevokeInput, GrantRevokeResult,
     GrantView, GrantsListInput, GrantsListResult, KnowledgePutCarrierWriteRequest,
-    KnowledgePutWriteRequest, KnowledgePutWriteResult, ReviewWriteRequest, ReviewWriteResult,
-    SubjectInfo, WriteOperationKind, WriteProvenance, WriteReceipt, WriteReceiptQuery,
-    WriteReceiptState, WriteTargetOutcome,
+    KnowledgePutWriteRequest, KnowledgePutWriteResult, KnowledgeRetireWriteResult,
+    KnowledgeRevokeWriteRequest, KnowledgeSupersedeWriteRequest, ReviewWriteRequest,
+    ReviewWriteResult, SubjectInfo, WriteOperationKind, WriteProvenance, WriteReceipt,
+    WriteReceiptQuery, WriteReceiptState, WriteTargetOutcome,
 };
 
 /// `native` registers the module's classes: the single entry `"mindcore"`.

@@ -8,11 +8,13 @@
 use std::path::{Path, PathBuf};
 
 use mindcore_nshm::{
-    AbsorbWriteRequest, AdoptWriteRequest, CaptureWriteRequest, CaptureWriteResult,
-    DocumentWriteRequest, EnsureSubjectInput, GrantIssueInput, GrantRevokeInput,
-    KnowledgePutCarrierWriteRequest, KnowledgePutWriteRequest, MindHandle, MindcoreClient,
-    OpenClientOptions, ReviewWriteRequest, SubjectInfo, WriteOperationKind, WriteReceipt,
-    WriteReceiptQuery, WriteReceiptState,
+    AbsorbWriteRequest, AdoptWriteRequest, AssembleMindFrameInput, CaptureWriteRequest,
+    CaptureWriteResult, DocumentWriteRequest, EnsureSubjectInput, FrameRetrievalInput,
+    GrantIssueInput, GrantRevokeInput, KnowledgeListPageOptions, KnowledgePutCarrierWriteRequest,
+    KnowledgePutWriteRequest, KnowledgeRevokeWriteRequest, KnowledgeSupersedeWriteRequest,
+    MindHandle, MindcoreClient, OpenClientOptions, RecallContextInput, RecallInput,
+    ReviewWriteRequest, SubjectInfo, WriteOperationKind, WriteReceipt, WriteReceiptQuery,
+    WriteReceiptState,
 };
 use mindcore_runtime::{HostServices, KnowledgeScope, MindStore, SpokeResult, TenantAuthorities};
 use nsh_core::JsonValue;
@@ -2326,5 +2328,427 @@ async fn an_absent_receipt_lookup_needs_a_live_grant_for_its_capabilities() {
         .expect_err("a capture grant never answers a review lookup"),
     );
     assert_eq!(code, "NOT_AUTHORIZED");
+    host.shutdown().await;
+}
+
+#[tokio::test]
+async fn supersede_and_revoke_knowledge_enforce_receipts_cas_carrier_and_grants() {
+    let host = host().await;
+    registered(&host).await;
+    let carrier_id = host.handle.with(|handle| handle.carrier_entry_id());
+
+    // Seed three entries: one to supersede, its live successor, and one to revoke.
+    let old = MindHandle::knowledge_put(
+        host.handle.clone(),
+        knowledge_input_at("kp-ret-old", "ke_ret_old", "alpha retirement note", None),
+    )
+    .await
+    .expect("old entry writes");
+    let old_rev = old.entry.revision.expect("old revision");
+    let successor = MindHandle::knowledge_put(
+        host.handle.clone(),
+        knowledge_input_at("kp-ret-new", "ke_ret_new", "beta successor note", None),
+    )
+    .await
+    .expect("successor entry writes");
+    let revoked_src = MindHandle::knowledge_put(
+        host.handle.clone(),
+        knowledge_input_at("kp-ret-rvk", "ke_ret_rvk", "gamma revoked note", None),
+    )
+    .await
+    .expect("revoke target writes");
+    let revoked_src_rev = revoked_src.entry.revision.expect("revoked target revision");
+    assert_eq!(successor.entry.entry_id, "ke_ret_new");
+
+    // Input validation refuses empty ids and invalid keys before hitting the store.
+    let (code, _) = refused(
+        MindHandle::supersede_knowledge(
+            host.handle.clone(),
+            KnowledgeSupersedeWriteRequest {
+                idempotency_key: "sup-bad-id".to_owned(),
+                entry_id: String::new(),
+                expected_base_revision: old_rev,
+                superseding_entry_id: "ke_ret_new".to_owned(),
+            },
+        )
+        .await
+        .expect_err("empty entry_id must refuse"),
+    );
+    assert_eq!(code, "INVALID_INPUT");
+    let (code, _) = refused(
+        MindHandle::revoke_knowledge(
+            host.handle.clone(),
+            KnowledgeRevokeWriteRequest {
+                idempotency_key: String::new(),
+                entry_id: "ke_ret_rvk".to_owned(),
+                expected_base_revision: None,
+            },
+        )
+        .await
+        .expect_err("empty idempotencyKey must refuse"),
+    );
+    assert_eq!(code, "INVALID_INPUT");
+
+    // Missing `knowledge_write` grant refuses NOT_AUTHORIZED.
+    MindHandle::issue_grant(
+        host.handle.clone(),
+        grant_input(CELL, &["recall"], "g-cell-no-kw"),
+    )
+    .await
+    .expect("grant issues");
+    let cell = open_as(&host, CELL).await;
+    let (code, _) = refused(
+        MindHandle::supersede_knowledge(
+            cell.clone(),
+            KnowledgeSupersedeWriteRequest {
+                idempotency_key: "sup-no-grant".to_owned(),
+                entry_id: "ke_ret_old".to_owned(),
+                expected_base_revision: old_rev,
+                superseding_entry_id: "ke_ret_new".to_owned(),
+            },
+        )
+        .await
+        .expect_err("missing knowledge_write refuses supersede"),
+    );
+    assert_eq!(code, "NOT_AUTHORIZED");
+    let (code, _) = refused(
+        MindHandle::revoke_knowledge(
+            cell,
+            KnowledgeRevokeWriteRequest {
+                idempotency_key: "rvk-no-grant".to_owned(),
+                entry_id: "ke_ret_rvk".to_owned(),
+                expected_base_revision: None,
+            },
+        )
+        .await
+        .expect_err("missing knowledge_write refuses revoke"),
+    );
+    assert_eq!(code, "NOT_AUTHORIZED");
+
+    // Carrier entry cannot be superseded or revoked.
+    let carrier_rev = MindHandle::knowledge_get(host.handle.clone(), carrier_id.clone(), None)
+        .await
+        .expect("carrier reads")
+        .revision
+        .expect("carrier revision");
+    let (code, _) = refused(
+        MindHandle::supersede_knowledge(
+            host.handle.clone(),
+            KnowledgeSupersedeWriteRequest {
+                idempotency_key: "sup-carrier".to_owned(),
+                entry_id: carrier_id.clone(),
+                expected_base_revision: carrier_rev,
+                superseding_entry_id: "ke_ret_new".to_owned(),
+            },
+        )
+        .await
+        .expect_err("carrier supersede must refuse"),
+    );
+    assert_eq!(code, "INVALID_INPUT");
+    let (code, _) = refused(
+        MindHandle::revoke_knowledge(
+            host.handle.clone(),
+            KnowledgeRevokeWriteRequest {
+                idempotency_key: "rvk-carrier".to_owned(),
+                entry_id: carrier_id,
+                expected_base_revision: None,
+            },
+        )
+        .await
+        .expect_err("carrier revoke must refuse"),
+    );
+    assert_eq!(code, "INVALID_INPUT");
+
+    // CAS mismatch refuses STORED_REVISION_STALE for both supersede and revoke.
+    let (code, _) = refused(
+        MindHandle::supersede_knowledge(
+            host.handle.clone(),
+            KnowledgeSupersedeWriteRequest {
+                idempotency_key: "sup-stale".to_owned(),
+                entry_id: "ke_ret_old".to_owned(),
+                expected_base_revision: old_rev + 9,
+                superseding_entry_id: "ke_ret_new".to_owned(),
+            },
+        )
+        .await
+        .expect_err("stale supersede must refuse"),
+    );
+    assert_eq!(code, "STORED_REVISION_STALE");
+    let (code, _) = refused(
+        MindHandle::revoke_knowledge(
+            host.handle.clone(),
+            KnowledgeRevokeWriteRequest {
+                idempotency_key: "rvk-stale".to_owned(),
+                entry_id: "ke_ret_rvk".to_owned(),
+                expected_base_revision: Some(revoked_src_rev + 9),
+            },
+        )
+        .await
+        .expect_err("stale revoke must refuse"),
+    );
+    assert_eq!(code, "STORED_REVISION_STALE");
+
+    // Supersede succeeds, replays identically, conflicts on changed payload, and exposes receipt.
+    let sup_first = MindHandle::supersede_knowledge(
+        host.handle.clone(),
+        KnowledgeSupersedeWriteRequest {
+            idempotency_key: "sup-ok-1".to_owned(),
+            entry_id: "ke_ret_old".to_owned(),
+            expected_base_revision: old_rev,
+            superseding_entry_id: "ke_ret_new".to_owned(),
+        },
+    )
+    .await
+    .expect("supersede succeeds");
+    assert_eq!(sup_first.entry_id, "ke_ret_old");
+    assert_eq!(sup_first.revision, old_rev + 1);
+    assert_eq!(sup_first.superseded_by.as_deref(), Some("ke_ret_new"));
+    assert!(!sup_first.replayed);
+    assert!(!sup_first.receipt.replayed);
+    assert_eq!(
+        sup_first.receipt.provenance.operation,
+        WriteOperationKind::KnowledgeSupersede
+    );
+    assert_eq!(
+        sup_first.receipt.provenance.artifact_ids,
+        vec!["ke_ret_old"]
+    );
+    assert_eq!(
+        sup_first.receipt.provenance.committed_revision,
+        Some(old_rev + 1)
+    );
+
+    let sup_replay = MindHandle::supersede_knowledge(
+        host.handle.clone(),
+        KnowledgeSupersedeWriteRequest {
+            idempotency_key: "sup-ok-1".to_owned(),
+            entry_id: "ke_ret_old".to_owned(),
+            expected_base_revision: old_rev,
+            superseding_entry_id: "ke_ret_new".to_owned(),
+        },
+    )
+    .await
+    .expect("supersede replays");
+    assert!(sup_replay.replayed);
+    assert!(sup_replay.receipt.replayed);
+    assert_eq!(sup_replay.revision, sup_first.revision);
+    assert_eq!(sup_replay.receipt.receipt_id, sup_first.receipt.receipt_id);
+
+    let (code, _) = refused(
+        MindHandle::supersede_knowledge(
+            host.handle.clone(),
+            KnowledgeSupersedeWriteRequest {
+                idempotency_key: "sup-ok-1".to_owned(),
+                entry_id: "ke_ret_rvk".to_owned(),
+                expected_base_revision: revoked_src_rev,
+                superseding_entry_id: "ke_ret_new".to_owned(),
+            },
+        )
+        .await
+        .expect_err("reused key with different payload conflicts"),
+    );
+    assert_eq!(code, "IDEMPOTENCY_CONFLICT");
+
+    let sup_held = receipt(
+        &host.handle,
+        WriteOperationKind::KnowledgeSupersede,
+        "sup-ok-1",
+    )
+    .await;
+    assert_eq!(sup_held.state, WriteReceiptState::Committed);
+    assert_eq!(sup_held.provenance.artifact_ids, vec!["ke_ret_old"]);
+    assert_eq!(sup_held.provenance.committed_revision, Some(old_rev + 1));
+
+    // Revoke succeeds, replays identically, and exposes receipt.
+    let rvk_first = MindHandle::revoke_knowledge(
+        host.handle.clone(),
+        KnowledgeRevokeWriteRequest {
+            idempotency_key: "rvk-ok-1".to_owned(),
+            entry_id: "ke_ret_rvk".to_owned(),
+            expected_base_revision: Some(revoked_src_rev),
+        },
+    )
+    .await
+    .expect("revoke succeeds");
+    assert_eq!(rvk_first.entry_id, "ke_ret_rvk");
+    assert_eq!(rvk_first.revision, revoked_src_rev + 1);
+    assert_eq!(rvk_first.superseded_by, None);
+    assert!(!rvk_first.replayed);
+    assert!(!rvk_first.receipt.replayed);
+    assert_eq!(
+        rvk_first.receipt.provenance.operation,
+        WriteOperationKind::KnowledgeRevoke
+    );
+    assert_eq!(
+        rvk_first.receipt.provenance.artifact_ids,
+        vec!["ke_ret_rvk"]
+    );
+    assert_eq!(
+        rvk_first.receipt.provenance.committed_revision,
+        Some(revoked_src_rev + 1)
+    );
+
+    let rvk_replay = MindHandle::revoke_knowledge(
+        host.handle.clone(),
+        KnowledgeRevokeWriteRequest {
+            idempotency_key: "rvk-ok-1".to_owned(),
+            entry_id: "ke_ret_rvk".to_owned(),
+            expected_base_revision: Some(revoked_src_rev),
+        },
+    )
+    .await
+    .expect("revoke replays");
+    assert!(rvk_replay.replayed);
+    assert!(rvk_replay.receipt.replayed);
+    assert_eq!(rvk_replay.receipt.receipt_id, rvk_first.receipt.receipt_id);
+
+    let rvk_held = receipt(
+        &host.handle,
+        WriteOperationKind::KnowledgeRevoke,
+        "rvk-ok-1",
+    )
+    .await;
+    assert_eq!(rvk_held.state, WriteReceiptState::Committed);
+    assert_eq!(rvk_held.provenance.artifact_ids, vec!["ke_ret_rvk"]);
+    assert_eq!(
+        rvk_held.provenance.committed_revision,
+        Some(revoked_src_rev + 1)
+    );
+
+    // Retired entries disappear from knowledgeListPage, recallContext, and assembleMindFrame.
+    let page = MindHandle::knowledge_list_page(
+        host.handle.clone(),
+        KnowledgeListPageOptions {
+            limit: 50,
+            cursor: None,
+        },
+    )
+    .await
+    .expect("knowledgeListPage reads");
+    let listed_ids: Vec<&str> = page.entries.iter().map(|e| e.entry_id.as_str()).collect();
+    assert!(
+        listed_ids.contains(&"ke_ret_new"),
+        "live successor remains visible: {listed_ids:?}"
+    );
+    assert!(
+        !listed_ids.contains(&"ke_ret_old"),
+        "superseded entry disappears: {listed_ids:?}"
+    );
+    assert!(
+        !listed_ids.contains(&"ke_ret_rvk"),
+        "revoked entry disappears: {listed_ids:?}"
+    );
+
+    let packed = MindHandle::recall_context(
+        host.handle.clone(),
+        RecallContextInput {
+            recall: RecallInput {
+                subject: SUBJECT.to_owned(),
+                selection: json!({"mode": "subject_all"}),
+                max_items: 10,
+                max_bytes: None,
+                query: None,
+                cursor: None,
+            },
+            max_tokens: 4096,
+            knowledge: None,
+            knowledge_reserve: None,
+        },
+    )
+    .await
+    .expect("recallContext reads");
+    let packed_ids: Vec<&str> = packed
+        .knowledge
+        .iter()
+        .map(|e| e.entry_id.as_str())
+        .collect();
+    assert!(
+        packed_ids.contains(&"ke_ret_new"),
+        "live successor packed: {packed_ids:?}"
+    );
+    assert!(
+        !packed_ids.contains(&"ke_ret_old"),
+        "superseded entry absent from recallContext: {packed_ids:?}"
+    );
+    assert!(
+        !packed_ids.contains(&"ke_ret_rvk"),
+        "revoked entry absent from recallContext: {packed_ids:?}"
+    );
+
+    let frame = MindHandle::assemble_mind_frame(
+        host.handle.clone(),
+        AssembleMindFrameInput {
+            recall: RecallInput {
+                subject: SUBJECT.to_owned(),
+                selection: json!({"mode": "subject_all"}),
+                max_items: 10,
+                max_bytes: None,
+                query: None,
+                cursor: None,
+            },
+            counterparty_id: "cp_ret".to_owned(),
+            scene_ctx: "retirement check".to_owned(),
+            retrieval: FrameRetrievalInput {
+                text: "alpha beta gamma note".to_owned(),
+                query: None,
+                k: 10,
+                per_document_cap: 5,
+            },
+            budget: 4096,
+            min_reserve: Some(64),
+            now: "2026-12-26T12:00:00Z".to_owned(),
+            host_ext: None,
+            watermark: None,
+        },
+    )
+    .await
+    .expect("assembleMindFrame reads");
+    let frame_json = serde_json::to_string(&frame.m2).expect("m2 serializes");
+    assert!(
+        !frame_json.contains("ke_ret_old"),
+        "superseded entry absent from frame m2: {frame_json}"
+    );
+    assert!(
+        !frame_json.contains("ke_ret_rvk"),
+        "revoked entry absent from frame m2: {frame_json}"
+    );
+    let m1_debug = format!("{:?}", frame.m1);
+    assert!(
+        !m1_debug.contains("ke_ret_old") && !m1_debug.contains("ke_ret_rvk"),
+        "retired entries absent from frame m1: {m1_debug}"
+    );
+    let wm_json = serde_json::to_string(&frame.watermark).expect("watermark serializes");
+    assert!(
+        !wm_json.contains("ke_ret_old") && !wm_json.contains("ke_ret_rvk"),
+        "retired entries absent from frame watermark: {wm_json}"
+    );
+    assert!(
+        !frame
+            .completeness_flags
+            .suppressed
+            .iter()
+            .any(|id| id == "ke_ret_new"),
+        "live successor is not suppressed: {:?}",
+        frame.completeness_flags.suppressed
+    );
+    assert!(
+        frame
+            .completeness_flags
+            .suppressed
+            .iter()
+            .any(|id| id.contains("ke_ret_old")),
+        "superseded entry recorded as suppressed: {:?}",
+        frame.completeness_flags.suppressed
+    );
+    assert!(
+        frame
+            .completeness_flags
+            .suppressed
+            .iter()
+            .any(|id| id.contains("ke_ret_rvk")),
+        "revoked entry recorded as suppressed: {:?}",
+        frame.completeness_flags.suppressed
+    );
+
     host.shutdown().await;
 }

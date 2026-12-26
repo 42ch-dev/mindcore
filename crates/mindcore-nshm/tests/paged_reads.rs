@@ -10,10 +10,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use mindcore_nshm::{
-    CaptureWriteRequest, ContextPackView, EnsureSubjectInput, GrantRevokeInput,
-    KnowledgeEntryPageView, KnowledgeListPageOptions, KnowledgePutWriteRequest, KnowledgeReadPlan,
-    MindHandle, MindcoreClient, OpenClientOptions, RecallContextInput, RecallInput,
-    RecordsListInput, ReviewWriteRequest,
+    AssembleMindFrameInput, CandidateStatusKind, CandidatesListInput, CaptureWriteRequest,
+    ContextPackView, EnsureSubjectInput, FrameEmbeddingIdentity, FrameRetrievalInput,
+    FrameVectorQuery, GrantRevokeInput, KnowledgeEntryPageView, KnowledgeListPageOptions,
+    KnowledgePutWriteRequest, KnowledgeReadPlan, MindHandle, MindcoreClient, OpenClientOptions,
+    OpenModeKind, RecallContextInput, RecallInput, RecordsListInput, ReviewWriteRequest,
 };
 use mindcore_runtime::minds::{self, CreateMind, ProfileInput};
 use mindcore_runtime::{
@@ -2065,4 +2066,579 @@ async fn recall_context_50_50_default_and_explicit_knowledge_reserve() {
     assert!(memory_first.tokens_used <= 8192);
 
     close_session(handle, owner_client).await;
+}
+
+#[tokio::test]
+async fn list_candidates_paginates_filters_enforces_grants_and_works_read_only() {
+    let dir = TempDir::new().expect("temp dir");
+    let root = dir.path().join("authority");
+    let journal = root.join("journal");
+    std::fs::create_dir_all(&journal).expect("journal dir");
+    let owner_client = Instance::new(
+        MindcoreClient::open(OpenClientOptions {
+            authority_root: root.display().to_string(),
+            tenant: TENANT.to_owned(),
+            principal_id: OWNER.to_owned(),
+            journal_dir: Some(journal.display().to_string()),
+            adoption_route: None,
+            mode: Some(OpenModeKind::ReadWrite),
+        })
+        .await
+        .expect("owner opens"),
+    );
+    let mind = MindcoreClient::create_mind(
+        owner_client.clone(),
+        Some(mindcore_nshm::CreateMindOptions {
+            mind_id: Some(MIND.to_owned()),
+            display_name: Some("Candidates".to_owned()),
+        }),
+    )
+    .await
+    .expect("mind created");
+    let handle = open_handle(&owner_client, &mind.id).await;
+    MindHandle::ensure_subject(
+        handle.clone(),
+        EnsureSubjectInput {
+            subject_id: SUBJECT.to_owned(),
+        },
+    )
+    .await
+    .expect("ensure subject");
+
+    // Empty result before any capture.
+    let empty = MindHandle::list_candidates(
+        handle.clone(),
+        CandidatesListInput {
+            subject_id: Some(SUBJECT.to_owned()),
+            profile_subject: None,
+            status: None,
+            limit: Some(10),
+            cursor: None,
+        },
+    )
+    .await
+    .expect("empty candidate list");
+    assert!(empty.candidates.is_empty());
+    assert!(empty.next_cursor.is_none());
+
+    // Bounds checks: 0 and 101 refuse INVALID_INPUT.
+    for bad in [0, 101] {
+        let (err_code, _, details) = refusal(
+            MindHandle::list_candidates(
+                handle.clone(),
+                CandidatesListInput {
+                    subject_id: Some(SUBJECT.to_owned()),
+                    profile_subject: None,
+                    status: None,
+                    limit: Some(bad),
+                    cursor: None,
+                },
+            )
+            .await
+            .expect_err("out-of-range limit must refuse"),
+        );
+        assert_eq!(err_code, "INVALID_INPUT");
+        assert_eq!(details["reason"], "PAGE_LIMIT_INVALID");
+    }
+
+    // Mutually exclusive subject selection and absent profile refuse cleanly.
+    let (err_code, _, details) = refusal(
+        MindHandle::list_candidates(
+            handle.clone(),
+            CandidatesListInput {
+                subject_id: Some(SUBJECT.to_owned()),
+                profile_subject: Some(true),
+                status: None,
+                limit: None,
+                cursor: None,
+            },
+        )
+        .await
+        .expect_err("exclusive subject selection refuses"),
+    );
+    assert_eq!(err_code, "INVALID_INPUT");
+    assert_eq!(details["reason"], "SUBJECT_SELECTION_INVALID");
+    let (err_code, _, details) = refusal(
+        MindHandle::list_candidates(
+            handle.clone(),
+            CandidatesListInput {
+                subject_id: None,
+                profile_subject: Some(true),
+                status: None,
+                limit: None,
+                cursor: None,
+            },
+        )
+        .await
+        .expect_err("absent profile refuses"),
+    );
+    assert_eq!(err_code, "INVALID_INPUT");
+    assert_eq!(details["reason"], "PROFILE_ABSENT");
+
+    // Capture three candidates, review one into consumed.
+    let mut captured = Vec::new();
+    for (idx, text) in ["cand one", "cand two", "cand three"].iter().enumerate() {
+        let key = format!("cap-cand-{idx}");
+        let res = MindHandle::capture(
+            handle.clone(),
+            CaptureWriteRequest {
+                idempotency_key: key.clone(),
+                subject: SUBJECT.to_owned(),
+                text: (*text).to_owned(),
+                context: None,
+                kind_hint: None,
+                extensions: Some(json!({
+                    "mindcore": {
+                        "source_id": format!("docs/{key}"),
+                        "quote_span": { "start": 0, "end": text.len() },
+                    }
+                })),
+            },
+        )
+        .await
+        .expect("capture");
+        captured.push(res.candidate_ids[0].clone());
+    }
+    MindHandle::review(
+        handle.clone(),
+        ReviewWriteRequest {
+            idempotency_key: "rev-cand-0".to_owned(),
+            candidate_id: captured[0].clone(),
+            decision: json!({ "action": "promote" }),
+        },
+    )
+    .await
+    .expect("review");
+
+    // Status filters separate pending and consumed.
+    let pending = MindHandle::list_candidates(
+        handle.clone(),
+        CandidatesListInput {
+            subject_id: Some(SUBJECT.to_owned()),
+            profile_subject: None,
+            status: Some(CandidateStatusKind::Pending),
+            limit: Some(10),
+            cursor: None,
+        },
+    )
+    .await
+    .expect("pending list");
+    assert_eq!(pending.candidates.len(), 2);
+    assert!(
+        pending
+            .candidates
+            .iter()
+            .all(|c| c.status == CandidateStatusKind::Pending && c.consumed_by.is_none())
+    );
+    let consumed = MindHandle::list_candidates(
+        handle.clone(),
+        CandidatesListInput {
+            subject_id: Some(SUBJECT.to_owned()),
+            profile_subject: None,
+            status: Some(CandidateStatusKind::Consumed),
+            limit: Some(10),
+            cursor: None,
+        },
+    )
+    .await
+    .expect("consumed list");
+    assert_eq!(consumed.candidates.len(), 1);
+    assert_eq!(consumed.candidates[0].candidate_id, captured[0]);
+    assert!(consumed.candidates[0].consumed_by.is_some());
+
+    // Bounded pagination with limit=1 yields every candidate across 3 pages.
+    let mut seen = Vec::new();
+    let mut cursor = None;
+    let mut pages = 0;
+    loop {
+        let page = MindHandle::list_candidates(
+            handle.clone(),
+            CandidatesListInput {
+                subject_id: Some(SUBJECT.to_owned()),
+                profile_subject: None,
+                status: None,
+                limit: Some(1),
+                cursor,
+            },
+        )
+        .await
+        .expect("paged candidate list");
+        pages += 1;
+        assert_eq!(page.candidates.len(), 1);
+        seen.push(page.candidates[0].candidate_id.clone());
+        match page.next_cursor {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+    assert_eq!(pages, 3);
+    seen.sort();
+    captured.sort();
+    assert_eq!(seen, captured);
+
+    // Live grant enforcement: read-only cell without `review` refuses NOT_AUTHORIZED; granting
+    // `review` admits it, revoking `review` refuses the already-open handle.
+    let read_only_grant = MindHandle::issue_grant(
+        handle.clone(),
+        mindcore_nshm::GrantIssueInput {
+            idempotency_key: "grant-cand-read-only".to_owned(),
+            principal_id: READER.to_owned(),
+            capabilities: vec!["knowledge_read".to_owned()],
+            context_ids: None,
+            shared_access: Some(false),
+            subject_id: None,
+            expires_at: None,
+        },
+    )
+    .await
+    .expect("issue knowledge_read grant");
+    assert!(!read_only_grant.grant_id.is_empty());
+
+    let reader_handle = Instance::new(
+        MindcoreClient::open_mind_as(owner_client.clone(), mind.id.clone(), READER.to_owned())
+            .await
+            .expect("reader opens"),
+    );
+    assert_eq!(
+        code(
+            MindHandle::list_candidates(
+                reader_handle.clone(),
+                CandidatesListInput {
+                    subject_id: Some(SUBJECT.to_owned()),
+                    profile_subject: None,
+                    status: None,
+                    limit: Some(10),
+                    cursor: None,
+                },
+            )
+            .await
+            .expect_err("without review grant must refuse"),
+        ),
+        "NOT_AUTHORIZED"
+    );
+
+    let review_grant = MindHandle::issue_grant(
+        handle.clone(),
+        mindcore_nshm::GrantIssueInput {
+            idempotency_key: "grant-cand-review".to_owned(),
+            principal_id: READER.to_owned(),
+            capabilities: vec!["review".to_owned()],
+            context_ids: None,
+            shared_access: Some(true),
+            subject_id: None,
+            expires_at: None,
+        },
+    )
+    .await
+    .expect("issue review grant");
+    let reader_page = MindHandle::list_candidates(
+        reader_handle.clone(),
+        CandidatesListInput {
+            subject_id: Some(SUBJECT.to_owned()),
+            profile_subject: None,
+            status: Some(CandidateStatusKind::Pending),
+            limit: Some(10),
+            cursor: None,
+        },
+    )
+    .await
+    .expect("with review grant succeeds");
+    assert_eq!(reader_page.candidates.len(), 2);
+
+    MindHandle::revoke_grant(
+        handle.clone(),
+        GrantRevokeInput {
+            idempotency_key: "revoke-cand-review".to_owned(),
+            grant_id: review_grant.grant_id,
+            expected_revision: 1,
+        },
+    )
+    .await
+    .expect("revoke review grant");
+    assert_eq!(
+        code(
+            MindHandle::list_candidates(
+                reader_handle.clone(),
+                CandidatesListInput {
+                    subject_id: Some(SUBJECT.to_owned()),
+                    profile_subject: None,
+                    status: None,
+                    limit: Some(10),
+                    cursor: None,
+                },
+            )
+            .await
+            .expect_err("revoked review grant refuses immediately"),
+        ),
+        "NOT_AUTHORIZED"
+    );
+
+    reader_handle.with_mut(|h| h.close());
+    close_session(handle, owner_client).await;
+
+    // Reopen strictly read_only: listCandidates stays available.
+    let ro_client = Instance::new(
+        MindcoreClient::open(OpenClientOptions {
+            authority_root: root.display().to_string(),
+            tenant: TENANT.to_owned(),
+            principal_id: OWNER.to_owned(),
+            journal_dir: None,
+            adoption_route: None,
+            mode: Some(OpenModeKind::ReadOnly),
+        })
+        .await
+        .expect("read_only client opens"),
+    );
+    let ro_handle = open_handle(&ro_client, &mind.id).await;
+    let ro_page = MindHandle::list_candidates(
+        ro_handle.clone(),
+        CandidatesListInput {
+            subject_id: Some(SUBJECT.to_owned()),
+            profile_subject: None,
+            status: Some(CandidateStatusKind::Pending),
+            limit: Some(10),
+            cursor: None,
+        },
+    )
+    .await
+    .expect("read_only listCandidates succeeds");
+    assert_eq!(ro_page.candidates.len(), 2);
+    close_session(ro_handle, ro_client).await;
+}
+
+#[tokio::test]
+async fn assemble_mind_frame_is_deterministic_preserves_reserve_provenance_and_refuses_invalid() {
+    let dir = TempDir::new().expect("temp dir");
+    let root = dir.path().join("authority");
+    let journal = root.join("journal");
+    std::fs::create_dir_all(&journal).expect("journal dir");
+    let owner_client = Instance::new(
+        MindcoreClient::open(OpenClientOptions {
+            authority_root: root.display().to_string(),
+            tenant: TENANT.to_owned(),
+            principal_id: OWNER.to_owned(),
+            journal_dir: Some(journal.display().to_string()),
+            adoption_route: None,
+            mode: Some(OpenModeKind::ReadWrite),
+        })
+        .await
+        .expect("owner opens"),
+    );
+    let mind = MindcoreClient::create_mind(
+        owner_client.clone(),
+        Some(mindcore_nshm::CreateMindOptions {
+            mind_id: Some(MIND.to_owned()),
+            display_name: Some("Frame".to_owned()),
+        }),
+    )
+    .await
+    .expect("mind created");
+    let handle = open_handle(&owner_client, &mind.id).await;
+    MindHandle::ensure_subject(
+        handle.clone(),
+        EnsureSubjectInput {
+            subject_id: SUBJECT.to_owned(),
+        },
+    )
+    .await
+    .expect("ensure subject");
+
+    let text = "always preserve source provenance in frames";
+    let cap = MindHandle::capture(
+        handle.clone(),
+        CaptureWriteRequest {
+            idempotency_key: "cap-frame-1".to_owned(),
+            subject: SUBJECT.to_owned(),
+            text: text.to_owned(),
+            context: None,
+            kind_hint: None,
+            extensions: Some(json!({
+                "mindcore": {
+                    "source_id": "docs/frame-1",
+                    "quote_span": { "start": 0, "end": text.len() },
+                }
+            })),
+        },
+    )
+    .await
+    .expect("capture");
+    let rev = MindHandle::review(
+        handle.clone(),
+        ReviewWriteRequest {
+            idempotency_key: "rev-frame-1".to_owned(),
+            candidate_id: cap.candidate_ids[0].clone(),
+            decision: json!({ "action": "promote" }),
+        },
+    )
+    .await
+    .expect("review");
+    let record_id = rev.record_ids[0].clone();
+
+    let make_input = |budget: u32, watermark: Option<JsonValue>, host_ext: Option<JsonValue>| {
+        AssembleMindFrameInput {
+            recall: RecallInput {
+                subject: SUBJECT.to_owned(),
+                selection: json!({ "mode": "subject_all" }),
+                max_items: 10,
+                max_bytes: None,
+                query: None,
+                cursor: None,
+            },
+            counterparty_id: "counterparty_one".to_owned(),
+            scene_ctx: "scene context".to_owned(),
+            retrieval: FrameRetrievalInput {
+                text: "provenance".to_owned(),
+                query: None,
+                k: 10,
+                per_document_cap: 5,
+            },
+            budget,
+            min_reserve: Some(256),
+            now: "2026-12-26T12:00:00Z".to_owned(),
+            host_ext,
+            watermark,
+        }
+    };
+
+    let first = MindHandle::assemble_mind_frame(
+        handle.clone(),
+        make_input(4096, None, Some(json!({ "correlation_id": "corr-1" }))),
+    )
+    .await
+    .expect("first frame");
+    let second = MindHandle::assemble_mind_frame(
+        handle.clone(),
+        make_input(4096, None, Some(json!({ "correlation_id": "corr-1" }))),
+    )
+    .await
+    .expect("second frame");
+
+    assert_eq!(first.m0, second.m0);
+    assert_eq!(first.m1, second.m1);
+    assert_eq!(first.m1_proc, second.m1_proc);
+    assert_eq!(first.m2, second.m2);
+    assert_eq!(first.m_delta, "scene context");
+    assert_eq!(first.host_ext_keys, vec!["correlation_id".to_owned()]);
+    assert_eq!(first.completeness_flags.token_meter.total, 4096);
+    assert_eq!(first.completeness_flags.token_meter.min_reserve, 256);
+    assert_eq!(first.watermark, second.watermark);
+    // The unanchored memory record is explicitly reported (never silently dropped) and tracked
+    // in the frame watermark.
+    assert!(
+        first.completeness_flags.unanchored.contains(&record_id),
+        "expected unanchored memory record {record_id} in {:?}",
+        first.completeness_flags.unanchored
+    );
+    assert!(
+        first.watermark["memory_snapshot"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|pair| pair[0] == record_id)),
+        "expected record {record_id} in watermark.memory_snapshot: {}",
+        first.watermark
+    );
+
+    // Budget accounting reflects `min_reserve` even when no hard rules are admitted.
+    let smaller = MindHandle::assemble_mind_frame(handle.clone(), make_input(512, None, None))
+        .await
+        .expect("smaller budget frame");
+    assert_eq!(smaller.completeness_flags.token_meter.total, 512);
+    assert_eq!(smaller.completeness_flags.token_meter.min_reserve, 256);
+
+    // Re-presenting the identical watermark succeeds.
+    let replayed = MindHandle::assemble_mind_frame(
+        handle.clone(),
+        make_input(4096, Some(first.watermark.clone()), None),
+    )
+    .await
+    .expect("matching watermark succeeds");
+    assert_eq!(replayed.watermark, first.watermark);
+
+    // Decision-bearing host_ext key is refused.
+    let (err_code, _, _) = refusal(
+        MindHandle::assemble_mind_frame(
+            handle.clone(),
+            make_input(4096, None, Some(json!({ "override_policy": true }))),
+        )
+        .await
+        .expect_err("decision-bearing host_ext must refuse"),
+    );
+    assert_eq!(err_code, "INVALID_INPUT");
+
+    // Mutated watermark refuses.
+    let mut stale = first.watermark.clone();
+    stale["knowledge_rev"] = json!(999_999);
+    assert!(
+        MindHandle::assemble_mind_frame(handle.clone(), make_input(4096, Some(stale), None))
+            .await
+            .is_err(),
+        "stale watermark must refuse"
+    );
+
+    // Non-finite vector query refuses before calling the runtime.
+    let mut bad_vec = make_input(4096, None, None);
+    bad_vec.retrieval.query = Some(FrameVectorQuery {
+        vector: vec![f64::NAN],
+        identity: FrameEmbeddingIdentity {
+            provider_id: "p".to_owned(),
+            model_id: "m".to_owned(),
+            model_version: "1".to_owned(),
+            dim: 1,
+        },
+    });
+    let (err_code, _, details) = refusal(
+        MindHandle::assemble_mind_frame(handle.clone(), bad_vec)
+            .await
+            .expect_err("non-finite vector must refuse"),
+    );
+    assert_eq!(err_code, "INVALID_INPUT");
+    assert_eq!(details["reason"], "VECTOR_QUERY_INVALID");
+
+    // Invalid timestamp refuses.
+    let mut bad_now = make_input(4096, None, None);
+    bad_now.now = "not-a-timestamp".to_owned();
+    assert_eq!(
+        code(
+            MindHandle::assemble_mind_frame(handle.clone(), bad_now)
+                .await
+                .expect_err("invalid now must refuse"),
+        ),
+        "INVALID_INPUT"
+    );
+
+    // Closed handle refuses cleanly.
+    handle.with_mut(|h| h.close());
+    let (err_code, _, details) = refusal(
+        MindHandle::assemble_mind_frame(handle.clone(), make_input(4096, None, None))
+            .await
+            .expect_err("closed handle must refuse"),
+    );
+    assert_eq!(err_code, "INVALID_INPUT");
+    assert_eq!(details["reason"], "HANDLE_CLOSED");
+
+    MindcoreClient::close(owner_client)
+        .await
+        .expect("owner closes");
+
+    // Reopen strictly read_only: assembleMindFrame remains available.
+    let ro_client = Instance::new(
+        MindcoreClient::open(OpenClientOptions {
+            authority_root: root.display().to_string(),
+            tenant: TENANT.to_owned(),
+            principal_id: OWNER.to_owned(),
+            journal_dir: None,
+            adoption_route: None,
+            mode: Some(OpenModeKind::ReadOnly),
+        })
+        .await
+        .expect("read_only client opens"),
+    );
+    let ro_handle = open_handle(&ro_client, &mind.id).await;
+    let ro_frame = MindHandle::assemble_mind_frame(ro_handle.clone(), make_input(4096, None, None))
+        .await
+        .expect("read_only assembleMindFrame succeeds");
+    assert_eq!(ro_frame.m_delta, "scene context");
+    assert_eq!(ro_frame.completeness_flags.token_meter.min_reserve, 256);
+    assert_eq!(ro_frame.m1, first.m1);
+    assert_eq!(ro_frame.m2, first.m2);
+    close_session(ro_handle, ro_client).await;
 }

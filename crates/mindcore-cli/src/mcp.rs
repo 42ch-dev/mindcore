@@ -8,11 +8,15 @@ use crate::cli::{ConnectionArgs, ReceiptKind};
 use crate::context::{block_on, open_mind, MindConfig};
 use crate::error::CliError;
 use crate::meta::{
-    TOOL_ADOPT, TOOL_CAPTURE, TOOL_COGNITION_READ, TOOL_KNOWLEDGE_GET, TOOL_KNOWLEDGE_LIST,
-    TOOL_KNOWLEDGE_PUT, TOOL_READ_SOURCE, TOOL_RECALL, TOOL_RECALL_CONTEXT, TOOL_REVIEW,
-    TOOL_SEARCH, TOOL_SOURCE_PASSAGE, TOOL_STATUS, TOOL_WRITE_RECEIPT,
+    TOOL_ADOPT, TOOL_CAPTURE, TOOL_COGNITION_READ, TOOL_FRAME, TOOL_KNOWLEDGE_GET,
+    TOOL_KNOWLEDGE_LIST, TOOL_KNOWLEDGE_PUT, TOOL_KNOWLEDGE_REVOKE, TOOL_KNOWLEDGE_SUPERSEDE,
+    TOOL_READ_SOURCE, TOOL_RECALL, TOOL_RECALL_CONTEXT, TOOL_REVIEW, TOOL_SEARCH,
+    TOOL_SOURCE_PASSAGE, TOOL_STATUS, TOOL_WRITE_RECEIPT,
 };
-use crate::ops::{self, CaptureParams, RecallContextParams, RecallParams, WriteReceiptParams};
+use crate::ops::{
+    self, AutoPromoteContext, CaptureParams, FrameParams, RecallContextParams, RecallParams,
+    WriteReceiptParams,
+};
 
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
@@ -124,6 +128,30 @@ pub fn tool_registry() -> Vec<ToolSpec> {
             }),
         },
         ToolSpec {
+            name: TOOL_FRAME,
+            description: "Assemble a deterministic MindFrame via the authenticated frame composition (accepts either a complete `request` object or ergonomic fields starting with `subject`).",
+            admin_only: false,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "request": { "type": "object", "description": "Optional complete FrameArguments object passed directly to assemble_frame." },
+                    "subject": { "type": "string" },
+                    "counterparty_id": { "type": "string", "default": "" },
+                    "scene_ctx": { "type": "string", "default": "" },
+                    "query": { "type": "string", "default": "" },
+                    "selection": { "type": "object", "default": { "mode": "subject_all" } },
+                    "max_items": { "type": "integer", "minimum": 1, "default": 20 },
+                    "k": { "type": "integer", "minimum": 0, "default": 10 },
+                    "per_document_cap": { "type": "integer", "minimum": 0, "default": 5 },
+                    "budget": { "type": "integer", "minimum": 0, "default": 2048 },
+                    "min_reserve": { "type": "integer", "minimum": 0, "default": 0 },
+                    "now": { "type": "string", "description": "Optional RFC 3339 assembly timestamp." },
+                    "host_ext": { "type": "object" },
+                    "watermark": { "type": "object" }
+                }
+            }),
+        },
+        ToolSpec {
             name: TOOL_READ_SOURCE,
             description: "Read a source document (current authorized head or pinned version).",
             admin_only: false,
@@ -164,6 +192,11 @@ pub fn tool_registry() -> Vec<ToolSpec> {
                     "kind_hint": { "type": "string" },
                     "occurred_at": { "type": "string" },
                     "idempotency_key": { "type": "string" },
+                    "auto_promote": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Opt-in immediate promotion of captured candidate(s); requires --allow-admin-writes, live review + records_write grants, and no --journal-dir in shared_sqlite."
+                    },
                     "extensions": {
                         "type": "object",
                         "properties": {
@@ -208,6 +241,35 @@ pub fn tool_registry() -> Vec<ToolSpec> {
                     "idempotency_key": { "type": "string" }
                 },
                 "required": ["entry", "idempotency_key"]
+            }),
+        },
+        ToolSpec {
+            name: TOOL_KNOWLEDGE_SUPERSEDE,
+            description: "Admin write: supersede a live knowledge entry with another live entry (requires --allow-admin-writes).",
+            admin_only: true,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "entry_id": { "type": "string" },
+                    "expected_base_revision": { "type": "integer", "minimum": 1 },
+                    "superseding_entry_id": { "type": "string" },
+                    "idempotency_key": { "type": "string" }
+                },
+                "required": ["entry_id", "expected_base_revision", "superseding_entry_id", "idempotency_key"]
+            }),
+        },
+        ToolSpec {
+            name: TOOL_KNOWLEDGE_REVOKE,
+            description: "Admin write: revoke a live knowledge entry without a successor (requires --allow-admin-writes).",
+            admin_only: true,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "entry_id": { "type": "string" },
+                    "expected_base_revision": { "type": "integer", "minimum": 1 },
+                    "idempotency_key": { "type": "string" }
+                },
+                "required": ["entry_id", "idempotency_key"]
             }),
         },
         ToolSpec {
@@ -456,18 +518,49 @@ fn handle_tool_call(req_id: Value, params: &Value, conn: &ConnectionArgs) -> Val
         return tool_error(req_id, &CliError::admin_writes_disabled(name));
     }
 
+    if name == TOOL_CAPTURE
+        && args
+            .get("auto_promote")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        && !conn.allow_admin_writes
+    {
+        return tool_error(
+            req_id,
+            &CliError::admin_writes_disabled("mind_capture auto_promote"),
+        );
+    }
+
     match dispatch_tool(name, &args, conn) {
         Ok(value) => tool_ok(req_id, &value),
         Err(err) => tool_error(req_id, &err),
     }
 }
 
+const FRAME_ERGONOMIC_KEYS: &[&str] = &[
+    "subject",
+    "counterparty_id",
+    "scene_ctx",
+    "query",
+    "selection",
+    "max_items",
+    "k",
+    "per_document_cap",
+    "budget",
+    "min_reserve",
+    "now",
+    "host_ext",
+    "watermark",
+];
+
 fn dispatch_tool(name: &str, args: &Value, conn: &ConnectionArgs) -> Result<Value, CliError> {
     let config = MindConfig::from_args(conn)?;
     block_on(async {
-        let mind = open_mind(&config).await?;
-        match name {
-            TOOL_STATUS => Ok(ops::status(&mind, &config)),
+        let opened = open_mind(&config).await?;
+        let mind = &opened.mind;
+        let result = async {
+            match name {
+                TOOL_STATUS => Ok(ops::status(mind, &config)),
             TOOL_RECALL_CONTEXT => {
                 let subject = req_str(args, "subject")?;
                 let selection = args
@@ -494,7 +587,7 @@ fn dispatch_tool(name: &str, args: &Value, conn: &ConnectionArgs) -> Result<Valu
                         None => None,
                     };
                 ops::recall_context(
-                    &mind,
+                    mind,
                     RecallContextParams {
                         recall: RecallParams {
                             subject,
@@ -524,7 +617,7 @@ fn dispatch_tool(name: &str, args: &Value, conn: &ConnectionArgs) -> Result<Valu
                 let query = opt_str(args, "query")?;
                 let cursor = opt_str(args, "cursor")?;
                 ops::recall(
-                    &mind,
+                    mind,
                     RecallParams {
                         subject,
                         selection,
@@ -541,7 +634,7 @@ fn dispatch_tool(name: &str, args: &Value, conn: &ConnectionArgs) -> Result<Valu
                 let limit_raw = opt_u64(args, "limit")?.unwrap_or(10);
                 let limit = usize::try_from(limit_raw)
                     .map_err(|_| CliError::invalid_input("limit out of range"))?;
-                ops::search(&mind, query, limit).await
+                ops::search(mind, query, limit).await
             }
             TOOL_KNOWLEDGE_LIST => {
                 let limit = match opt_u64(args, "limit")? {
@@ -552,25 +645,106 @@ fn dispatch_tool(name: &str, args: &Value, conn: &ConnectionArgs) -> Result<Valu
                     None => None,
                 };
                 let cursor = opt_str(args, "cursor")?;
-                ops::knowledge_list(&mind, limit, cursor).await
+                ops::knowledge_list(mind, limit, cursor).await
             }
             TOOL_KNOWLEDGE_GET => {
                 let entry_id = req_str(args, "entry_id")?;
                 let revision = opt_u64(args, "revision")?;
-                ops::knowledge_get(&mind, entry_id, revision).await
+                ops::knowledge_get(mind, entry_id, revision).await
             }
-            TOOL_COGNITION_READ => ops::cognition_read(&mind).await,
+            TOOL_COGNITION_READ => ops::cognition_read(mind).await,
+            TOOL_FRAME => {
+                let request_arg = match args.get("request") {
+                    None | Some(Value::Null) => None,
+                    Some(val) if val.is_object() => Some(val),
+                    Some(_) => {
+                        return Err(CliError::invalid_input("request must be a JSON object"));
+                    }
+                };
+                let arguments = if let Some(req_val) = request_arg {
+                    if let Some(conflict) = FRAME_ERGONOMIC_KEYS
+                        .iter()
+                        .find(|key| args.get(**key).is_some_and(|v| !v.is_null()))
+                    {
+                        return Err(CliError::invalid_input(format!(
+                            "request cannot be combined with ergonomic parameter '{conflict}'"
+                        )));
+                    }
+                    req_val.clone()
+                } else {
+                    let subject = req_str(args, "subject")?;
+                    let counterparty_id = opt_str(args, "counterparty_id")?.unwrap_or("");
+                    let scene_ctx = opt_str(args, "scene_ctx")?.unwrap_or("");
+                    let query = opt_str(args, "query")?.unwrap_or("");
+                    let selection = match args.get("selection") {
+                        None | Some(Value::Null) => json!({ "mode": "subject_all" }),
+                        Some(val) if val.is_object() => val.clone(),
+                        Some(_) => {
+                            return Err(CliError::invalid_input("selection must be a JSON object"));
+                        }
+                    };
+                    let max_items = opt_u64(args, "max_items")?.unwrap_or(20);
+                    let k = usize::try_from(opt_u64(args, "k")?.unwrap_or(10))
+                        .map_err(|_| CliError::invalid_input("k out of range"))?;
+                    let per_document_cap = usize::try_from(
+                        opt_u64(args, "per_document_cap")?.unwrap_or(5),
+                    )
+                    .map_err(|_| CliError::invalid_input("per_document_cap out of range"))?;
+                    let budget = usize::try_from(opt_u64(args, "budget")?.unwrap_or(2048))
+                        .map_err(|_| CliError::invalid_input("budget out of range"))?;
+                    let min_reserve =
+                        usize::try_from(opt_u64(args, "min_reserve")?.unwrap_or(0))
+                            .map_err(|_| CliError::invalid_input("min_reserve out of range"))?;
+                    let now = match opt_str(args, "now")? {
+                        Some(raw) => Some(ops::parse_rfc3339(raw, "now")?),
+                        None => None,
+                    };
+                    let host_ext = match args.get("host_ext") {
+                        None | Some(Value::Null) => None,
+                        Some(val) if val.is_object() => Some(val.clone()),
+                        Some(_) => {
+                            return Err(CliError::invalid_input("host_ext must be a JSON object"));
+                        }
+                    };
+                    let watermark = match args.get("watermark") {
+                        None | Some(Value::Null) => None,
+                        Some(val) if val.is_object() => Some(val.clone()),
+                        Some(_) => {
+                            return Err(CliError::invalid_input("watermark must be a JSON object"));
+                        }
+                    };
+                    ops::build_frame_arguments(
+                        mind,
+                        FrameParams {
+                            subject,
+                            counterparty_id,
+                            scene_ctx,
+                            query,
+                            selection,
+                            max_items,
+                            k,
+                            per_document_cap,
+                            budget,
+                            min_reserve,
+                            now,
+                            host_ext,
+                            watermark,
+                        },
+                    )?
+                };
+                ops::frame(mind, arguments).await
+            }
             TOOL_READ_SOURCE => {
                 let entry_id = req_str(args, "entry_id")?;
                 let version = opt_u64(args, "version")?;
-                ops::read_source(&mind, entry_id, version).await
+                ops::read_source(mind, entry_id, version).await
             }
             TOOL_SOURCE_PASSAGE => {
                 let entry_id = req_str(args, "entry_id")?;
                 let version = req_u64(args, "version")?;
                 let byte_start = req_u64(args, "byte_start")?;
                 let byte_end = req_u64(args, "byte_end")?;
-                ops::source_passage(&mind, entry_id, version, byte_start, byte_end).await
+                ops::source_passage(mind, entry_id, version, byte_start, byte_end).await
             }
             TOOL_CAPTURE => {
                 let subject = req_str(args, "subject")?;
@@ -595,22 +769,41 @@ fn dispatch_tool(name: &str, args: &Value, conn: &ConnectionArgs) -> Result<Valu
                 let context = opt_str(args, "context")?;
                 let kind_hint = opt_str(args, "kind_hint")?;
                 let occurred_at = match opt_str(args, "occurred_at")? {
-                    Some(s) => Some(ops::parse_rfc3339(s)?),
+                    Some(s) => Some(ops::parse_rfc3339(s, "occurred_at")?),
                     None => None,
                 };
-                ops::capture(
-                    &mind,
-                    CaptureParams {
-                        subject,
-                        content,
-                        context,
-                        kind_hint,
-                        occurred_at,
-                        idempotency_key,
-                        extensions,
-                    },
-                )
-                .await
+                let auto_promote = match args.get("auto_promote") {
+                    None | Some(Value::Null) => false,
+                    Some(Value::Bool(flag)) => *flag,
+                    Some(_) => {
+                        return Err(CliError::invalid_input(
+                            "field 'auto_promote' must be a boolean",
+                        ));
+                    }
+                };
+                let params = CaptureParams {
+                    subject,
+                    content,
+                    context,
+                    kind_hint,
+                    occurred_at,
+                    idempotency_key,
+                    extensions,
+                };
+                if auto_promote {
+                    ops::capture_auto_promote(
+                        mind,
+                        params,
+                        AutoPromoteContext {
+                            allow_admin_writes: config.allow_admin_writes,
+                            principal_id: &config.principal_id,
+                            has_journal_dir: config.journal_dir.is_some(),
+                        },
+                    )
+                    .await
+                } else {
+                    ops::capture(mind, params).await
+                }
             }
             TOOL_REVIEW => {
                 let candidate_id = req_str(args, "candidate_id")?;
@@ -624,7 +817,7 @@ fn dispatch_tool(name: &str, args: &Value, conn: &ConnectionArgs) -> Result<Valu
                         CliError::invalid_input(format!("invalid review decision: {err}"))
                     })?;
                 ops::review(
-                    &mind,
+                    mind,
                     config.allow_admin_writes,
                     candidate_id,
                     &decision,
@@ -643,9 +836,37 @@ fn dispatch_tool(name: &str, args: &Value, conn: &ConnectionArgs) -> Result<Valu
                     CliError::invalid_input(format!("invalid KnowledgeEntry: {err}"))
                 })?;
                 ops::knowledge_put(
-                    &mind,
+                    mind,
                     config.allow_admin_writes,
                     entry,
+                    expected_base_revision,
+                    idempotency_key,
+                )
+                .await
+            }
+            TOOL_KNOWLEDGE_SUPERSEDE => {
+                let entry_id = req_str(args, "entry_id")?;
+                let expected_base_revision = req_u64(args, "expected_base_revision")?;
+                let superseding_entry_id = req_str(args, "superseding_entry_id")?;
+                let idempotency_key = req_str(args, "idempotency_key")?;
+                ops::knowledge_supersede(
+                    mind,
+                    config.allow_admin_writes,
+                    entry_id,
+                    expected_base_revision,
+                    superseding_entry_id,
+                    idempotency_key,
+                )
+                .await
+            }
+            TOOL_KNOWLEDGE_REVOKE => {
+                let entry_id = req_str(args, "entry_id")?;
+                let expected_base_revision = opt_u64(args, "expected_base_revision")?;
+                let idempotency_key = req_str(args, "idempotency_key")?;
+                ops::knowledge_revoke(
+                    mind,
+                    config.allow_admin_writes,
+                    entry_id,
                     expected_base_revision,
                     idempotency_key,
                 )
@@ -660,7 +881,7 @@ fn dispatch_tool(name: &str, args: &Value, conn: &ConnectionArgs) -> Result<Valu
                     serde_json::from_value(req_val).map_err(|err| {
                         CliError::invalid_input(format!("invalid KnowledgeAdoptRequest: {err}"))
                     })?;
-                ops::adopt(&mind, config.allow_admin_writes, &request).await
+                ops::adopt(mind, config.allow_admin_writes, &request).await
             }
             TOOL_WRITE_RECEIPT => {
                 let kind = match req_str(args, "kind")? {
@@ -678,7 +899,7 @@ fn dispatch_tool(name: &str, args: &Value, conn: &ConnectionArgs) -> Result<Valu
                 let request_id = opt_str(args, "request_id")?;
                 let digest = opt_str(args, "digest")?;
                 ops::write_receipt(
-                    &mind,
+                    mind,
                     config.allow_admin_writes,
                     WriteReceiptParams {
                         kind,
@@ -691,7 +912,11 @@ fn dispatch_tool(name: &str, args: &Value, conn: &ConnectionArgs) -> Result<Valu
                 .await
             }
             other => Err(CliError::invalid_input(format!("unknown tool: {other}"))),
+            }
         }
+        .await;
+        opened.close().await;
+        result
     })
 }
 

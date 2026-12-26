@@ -1,7 +1,8 @@
 //! The writes a Mind handle answers with: one caller key, one durable receipt, one provenance.
 //!
 //! The keyed receipt writes here — `capture`, `review`, `absorb`, `adopt`, `knowledge_put`,
-//! `knowledge_put_carrier` and `write_document` — require an `idempotencyKey` (`1` to `128` bytes,
+//! `knowledge_put_carrier`, `knowledge_supersede`, `knowledge_revoke` and `write_document` —
+//! require an `idempotencyKey` (`1` to `128` bytes,
 //! no control characters) and answer the receipt the authority settled under it. `issue_grant` and
 //! `revoke_grant` are keyed grant operations that answer no `WriteReceipt`, and `ensure_subject` is
 //! unkeyed. A repeated key replays the answer its receipt already holds (`replayed: true`) and
@@ -17,9 +18,9 @@
 use mindcore_runtime::ingest::SourceDocument;
 use mindcore_runtime::{
     AbsorbCandidateOutcome, Capture, KnowledgeAdoptRequest, KnowledgeAdoptResponse, KnowledgeEntry,
-    MemoryCandidatesReviewDecision, MemoryGrantsGrantRequest, MemoryGrantsListRequest,
-    MemoryGrantsRevokeRequest, MemorySubjectsEnsureRequest, MemoryWriteReceipt,
-    MemoryWriteReceiptState, Mind, Receipt, ReceiptOutcome,
+    KnowledgeRetireOutcome, MemoryCandidatesReviewDecision, MemoryGrantsGrantRequest,
+    MemoryGrantsListRequest, MemoryGrantsRevokeRequest, MemorySubjectsEnsureRequest,
+    MemoryWriteReceipt, MemoryWriteReceiptState, Mind, Receipt, ReceiptOutcome,
 };
 use nsh_core::JsonValue;
 use nsh_core::element::{JsError, JsObject, PropEnum};
@@ -72,6 +73,12 @@ pub enum WriteOperationKind {
     /// `knowledgePutCarrier`: the Mind's own carrier entry.
     #[prop(rename = "knowledge.put_carrier")]
     KnowledgePutCarrier,
+    /// `supersedeKnowledge`: mark one Knowledge entry superseded by another live entry.
+    #[prop(rename = "knowledge.supersede")]
+    KnowledgeSupersede,
+    /// `revokeKnowledge`: withdraw one Knowledge entry without naming a successor.
+    #[prop(rename = "knowledge.revoke")]
+    KnowledgeRevoke,
     /// `adopt`: one shared entry copied into this Mind.
     #[prop(rename = "knowledge.adopt")]
     KnowledgeAdopt,
@@ -333,6 +340,49 @@ pub struct KnowledgePutWriteResult {
     pub entry: KnowledgeEntryView,
     /// The receipt the write settled under the caller's key.
     pub receipt: WriteReceipt,
+}
+
+/// One Knowledge entry to supersede with another live entry in the same collection.
+#[derive(Debug, Clone, JsObject)]
+#[prop(exact)]
+pub struct KnowledgeSupersedeWriteRequest {
+    /// The caller key; `1` to `128` bytes and no control characters.
+    pub idempotency_key: String,
+    /// The entry id to mark superseded.
+    pub entry_id: String,
+    /// The base revision the caller expects for the entry being superseded.
+    pub expected_base_revision: u64,
+    /// The live same-collection entry id that supersedes it.
+    pub superseding_entry_id: String,
+}
+
+/// One Knowledge entry to revoke without naming a successor.
+#[derive(Debug, Clone, JsObject)]
+#[prop(exact)]
+pub struct KnowledgeRevokeWriteRequest {
+    /// The caller key; `1` to `128` bytes and no control characters.
+    pub idempotency_key: String,
+    /// The entry id to revoke.
+    pub entry_id: String,
+    /// The base revision the caller expects; absent revokes the current revision.
+    pub expected_base_revision: Option<u64>,
+}
+
+/// One Knowledge retire answer: the retired entry id, its new revision, its optional successor,
+/// its receipt and whether this call replayed a prior receipt.
+#[derive(Debug, Clone, JsObject)]
+pub struct KnowledgeRetireWriteResult {
+    /// The retired entry id.
+    pub entry_id: String,
+    /// The new revision assigned by the supersede or revoke update.
+    pub revision: u64,
+    /// The superseding entry id for `supersedeKnowledge`; absent for `revokeKnowledge`.
+    #[prop(skip_none)]
+    pub superseded_by: Option<String>,
+    /// The receipt the write settled under the caller's key.
+    pub receipt: WriteReceipt,
+    /// Whether this call replayed a previously persisted receipt without writing.
+    pub replayed: bool,
 }
 
 /// One subject to ensure.
@@ -831,6 +881,90 @@ async fn knowledge_put_inner(
     })
 }
 
+/// Marks one Knowledge entry superseded by another live entry under the caller's key.
+pub(crate) async fn knowledge_supersede(
+    mind: &Mind,
+    principal_id: &str,
+    mind_id: &str,
+    input: KnowledgeSupersedeWriteRequest,
+) -> Result<KnowledgeRetireWriteResult, JsError> {
+    validate_key(&input.idempotency_key)?;
+    validate_text(&input.entry_id, "ENTRY_ID_INVALID", "the entry id")?;
+    validate_text(
+        &input.superseding_entry_id,
+        "ENTRY_ID_INVALID",
+        "the superseding entry id",
+    )?;
+    let written = resolve(
+        mind.knowledge_supersede(
+            &input.entry_id,
+            input.expected_base_revision,
+            &input.superseding_entry_id,
+            &input.idempotency_key,
+        )
+        .await,
+    )?;
+    Ok(knowledge_retire_result(
+        principal_id,
+        mind_id,
+        WriteOperationKind::KnowledgeSupersede,
+        &input.idempotency_key,
+        written,
+    ))
+}
+
+/// Withdraws one Knowledge entry without naming a successor under the caller's key.
+pub(crate) async fn knowledge_revoke(
+    mind: &Mind,
+    principal_id: &str,
+    mind_id: &str,
+    input: KnowledgeRevokeWriteRequest,
+) -> Result<KnowledgeRetireWriteResult, JsError> {
+    validate_key(&input.idempotency_key)?;
+    validate_text(&input.entry_id, "ENTRY_ID_INVALID", "the entry id")?;
+    let written = resolve(
+        mind.knowledge_revoke(
+            &input.entry_id,
+            input.expected_base_revision,
+            &input.idempotency_key,
+        )
+        .await,
+    )?;
+    Ok(knowledge_retire_result(
+        principal_id,
+        mind_id,
+        WriteOperationKind::KnowledgeRevoke,
+        &input.idempotency_key,
+        written,
+    ))
+}
+
+/// Projects one runtime retire outcome into this module's DTO and uniform write receipt.
+fn knowledge_retire_result(
+    principal_id: &str,
+    mind_id: &str,
+    operation: WriteOperationKind,
+    idempotency_key: &str,
+    written: KnowledgeRetireOutcome,
+) -> KnowledgeRetireWriteResult {
+    let replayed = written.replayed;
+    let receipt = memory_receipt(
+        principal_id,
+        mind_id,
+        operation,
+        idempotency_key,
+        written.receipt,
+        replayed,
+    );
+    KnowledgeRetireWriteResult {
+        entry_id: written.entry_id,
+        revision: written.revision,
+        superseded_by: written.superseded_by,
+        receipt,
+        replayed,
+    }
+}
+
 /// Writes one `spec.` document through the document gate under the caller's key.
 pub(crate) async fn write_document(
     mind: &Mind,
@@ -1122,6 +1256,14 @@ fn published_result(
             ),
             None => (Vec::new(), None),
         },
+        WriteOperationKind::KnowledgeSupersede | WriteOperationKind::KnowledgeRevoke => (
+            result
+                .get("entry_id")
+                .and_then(JsonValue::as_str)
+                .map(|entry_id| vec![entry_id.to_owned()])
+                .unwrap_or_default(),
+            result.get("revision").and_then(JsonValue::as_u64),
+        ),
         _ => (Vec::new(), None),
     }
 }
