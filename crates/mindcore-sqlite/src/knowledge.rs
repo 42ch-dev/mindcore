@@ -18,6 +18,7 @@ use mindcore_base::knowledge::{
     adoption_anchor_introduced, adoption_anchor_parts, adoption_anchor_reserved,
     fact_put_needs_anchor, source_anchor_required, AdoptionWritePort, KnowledgeScope,
 };
+use mindcore_base::tokenize::{is_cjk_ideograph, is_single_cjk_term, query_terms, tokenize};
 use spoke_operations::{
     assert_adoption_anchor_preserved, decode_history_cursor, diff_json_values,
     encode_history_cursor, filter_knowledge_entries_by_scope, knowledge_entry_visible_to_viewpoint,
@@ -5345,6 +5346,7 @@ mod tests {
                     page_size: 200,
                     after_entry_id: pinned.after_entry_id.as_deref(),
                     budget: usize::MAX,
+                    query: None,
                 },
             )
             .await,
@@ -5387,6 +5389,7 @@ mod tests {
                     page_size: 7,
                     after_entry_id: None,
                     budget: 300,
+                    query: None,
                 },
             )
             .await,
@@ -5450,6 +5453,7 @@ mod tests {
                     page_size: 7,
                     after_entry_id: None,
                     budget: usize::MAX,
+                    query: None,
                 },
             )
             .await,
@@ -5533,6 +5537,7 @@ mod tests {
                     page_size: 7,
                     after_entry_id: Some("ke_9999"),
                     budget: usize::MAX,
+                    query: None,
                 },
             )
             .await,
@@ -5559,6 +5564,7 @@ mod tests {
                     page_size: 7,
                     after_entry_id: None,
                     budget: 0,
+                    query: None,
                 },
             )
             .await,
@@ -5597,6 +5603,7 @@ mod tests {
                     page_size: 6,
                     after_entry_id: None,
                     budget: usize::MAX,
+                    query: None,
                 },
             )
             .await,
@@ -5623,6 +5630,7 @@ mod tests {
                     page_size: 2,
                     after_entry_id: None,
                     budget: 2 * size + size / 2,
+                    query: None,
                 },
             )
             .await,
@@ -5683,6 +5691,7 @@ mod tests {
                     page_size: 1,
                     after_entry_id: None,
                     budget: 1000,
+                    query: None,
                 },
             )
             .await,
@@ -5745,6 +5754,7 @@ mod tests {
                     page_size,
                     after_entry_id: None,
                     budget: usize::MAX,
+                    query: None,
                 },
             )
             .await
@@ -5794,6 +5804,361 @@ mod tests {
             SpokeResult::Reject(reject) => assert_eq!(reject.code, SpokeRejectCode::CursorInvalid),
             SpokeResult::Ok(_) => panic!("a moved snapshot refuses the cursor"),
         }
+    }
+
+    fn named_summary_entry(
+        entry_id: &str,
+        name: &str,
+        summary: &str,
+        tags: &[&str],
+    ) -> KnowledgeEntry {
+        serde_json::from_value(json!({
+            "schema_version": 1,
+            "entry_id": entry_id,
+            "entry_type": "character",
+            "canonical_name": name,
+            "status": "confirmed",
+            "body": { "summary": summary, "tags": tags },
+            "revision": 1,
+            "extensions": {},
+        }))
+        .expect("a valid named summary entry")
+    }
+
+    /// AC-1.2: with >=30 distractors (`a_00..a_29`) and a tight byte budget, English, multi-char
+    /// Chinese, and single-char Chinese queries surface `z_target_*`; empty/whitespace queries and
+    /// cursor-paginated calls preserve `entry_id ASC` keyset order; and the digest matches `pin`.
+    #[tokio::test]
+    async fn knowledge_release_ranks_english_and_chinese_under_tight_budget() {
+        let temp = TempDir::new().expect("temp dir");
+        let store = MindStore::open(&temp.path().join("ranked.db"))
+            .await
+            .expect("open store");
+        let mut lease = hold(&store).await;
+        let mut tx = lease.begin().await.expect("begin");
+        for index in 0..30 {
+            let entry_id = format!("a_{index:02}");
+            expect_ok(
+                write_entry(
+                    &mut tx,
+                    "wren",
+                    named_summary_entry(
+                        &entry_id,
+                        "distractor item",
+                        "routine background note without target terms",
+                        &["misc", "background"],
+                    ),
+                    None,
+                )
+                .await,
+                "seed distractor",
+            );
+        }
+        expect_ok(
+            write_entry(
+                &mut tx,
+                "wren",
+                named_summary_entry(
+                    "z_target_en",
+                    "Canary Deployment Policy",
+                    "Rollback canary release when error budget spikes",
+                    &["release", "canary"],
+                ),
+                None,
+            )
+            .await,
+            "seed english target",
+        );
+        expect_ok(
+            write_entry(
+                &mut tx,
+                "wren",
+                named_summary_entry(
+                    "z_target_zh",
+                    "核心发布策略",
+                    "灰度发布策略与回滚方案说明",
+                    &["发布", "灰度"],
+                ),
+                None,
+            )
+            .await,
+            "seed chinese target",
+        );
+        tx.commit().await.expect("commit seed");
+        drop(lease);
+
+        let scope = scope_of("wren");
+        // Size budget to hold ~3 entries so `a_00..a_29` strictly starve `z_target_*` in keyset order.
+        let mut lease = hold(&store).await;
+        let mut tx = lease.begin().await.expect("begin");
+        let pinned = expect_ok(
+            knowledge_pin(
+                &mut tx,
+                &KnowledgePinQuery {
+                    collection: "wren",
+                    principal_id: "p_wren",
+                    space_id: "spc_wren",
+                    scope: &scope,
+                    cursor: None,
+                    grant_revisions: &[],
+                },
+            )
+            .await,
+            "pin",
+        );
+        let single_budget = expect_ok(
+            serialized_len(&named_summary_entry(
+                "z_target_zh",
+                "核心发布策略",
+                "灰度发布策略与回滚方案说明",
+                &["发布", "灰度"],
+            )),
+            "measure target",
+        );
+        let tight_budget = single_budget * 3;
+
+        let en = expect_ok(
+            knowledge_release(
+                &mut tx,
+                &KnowledgeReleaseQuery {
+                    collection: "wren",
+                    scope: &scope,
+                    grant_revisions: &[],
+                    page_size: 8,
+                    after_entry_id: None,
+                    budget: tight_budget,
+                    query: Some("canary deployment rollback"),
+                },
+            )
+            .await,
+            "english ranked release",
+        );
+        assert_eq!(en.snapshot_digest, pinned.snapshot_digest);
+        assert!(en.tokens_used <= tight_budget);
+        assert_eq!(
+            en.entries.first().map(|entry| entry.entry_id.as_str()),
+            Some("z_target_en"),
+            "english query surfaces z_target_en first"
+        );
+
+        let zh = expect_ok(
+            knowledge_release(
+                &mut tx,
+                &KnowledgeReleaseQuery {
+                    collection: "wren",
+                    scope: &scope,
+                    grant_revisions: &[],
+                    page_size: 8,
+                    after_entry_id: None,
+                    budget: tight_budget,
+                    query: Some("发布策略"),
+                },
+            )
+            .await,
+            "chinese ranked release",
+        );
+        assert_eq!(zh.snapshot_digest, pinned.snapshot_digest);
+        assert!(zh.tokens_used <= tight_budget);
+        assert_eq!(
+            zh.entries.first().map(|entry| entry.entry_id.as_str()),
+            Some("z_target_zh"),
+            "chinese query surfaces z_target_zh first"
+        );
+
+        let zh_single = expect_ok(
+            knowledge_release(
+                &mut tx,
+                &KnowledgeReleaseQuery {
+                    collection: "wren",
+                    scope: &scope,
+                    grant_revisions: &[],
+                    page_size: 8,
+                    after_entry_id: None,
+                    budget: tight_budget,
+                    query: Some("策"),
+                },
+            )
+            .await,
+            "single-char chinese ranked release",
+        );
+        assert_eq!(zh_single.snapshot_digest, pinned.snapshot_digest);
+        assert!(zh_single.tokens_used <= tight_budget);
+        assert_eq!(
+            zh_single
+                .entries
+                .first()
+                .map(|entry| entry.entry_id.as_str()),
+            Some("z_target_zh"),
+            "single-char CJK query surfaces z_target_zh first"
+        );
+
+        let empty = expect_ok(
+            knowledge_release(
+                &mut tx,
+                &KnowledgeReleaseQuery {
+                    collection: "wren",
+                    scope: &scope,
+                    grant_revisions: &[],
+                    page_size: 8,
+                    after_entry_id: None,
+                    budget: tight_budget,
+                    query: Some("   \t... "),
+                },
+            )
+            .await,
+            "whitespace release",
+        );
+        let empty_ids: Vec<&str> = empty
+            .entries
+            .iter()
+            .map(|entry| entry.entry_id.as_str())
+            .collect();
+        assert_eq!(empty.snapshot_digest, pinned.snapshot_digest);
+        assert!(
+            empty_ids.windows(2).all(|pair| pair[0] < pair[1]),
+            "empty/whitespace query keeps entry_id ASC order: {empty_ids:?}"
+        );
+        assert_eq!(empty_ids.first().copied(), Some("a_00"));
+        assert!(!empty_ids.contains(&"z_target_en"));
+        assert!(!empty_ids.contains(&"z_target_zh"));
+
+        let cursored = expect_ok(
+            knowledge_release(
+                &mut tx,
+                &KnowledgeReleaseQuery {
+                    collection: "wren",
+                    scope: &scope,
+                    grant_revisions: &[],
+                    page_size: 8,
+                    after_entry_id: Some("a_10"),
+                    budget: tight_budget,
+                    query: Some("canary deployment rollback"),
+                },
+            )
+            .await,
+            "cursor release",
+        );
+        let cursored_ids: Vec<&str> = cursored
+            .entries
+            .iter()
+            .map(|entry| entry.entry_id.as_str())
+            .collect();
+        assert_eq!(cursored.snapshot_digest, pinned.snapshot_digest);
+        assert_eq!(
+            cursored_ids.first().copied(),
+            Some("a_11"),
+            "after_entry_id cursor preserves keyset order even with non-empty query: {cursored_ids:?}"
+        );
+        assert!(
+            cursored_ids.iter().all(|id| *id > "a_10"),
+            "every cursored row sorts after a_10: {cursored_ids:?}"
+        );
+        let _ = tx.rollback().await;
+    }
+
+    /// JSON object keys inside `body` (like `"summary"`) do not match distractor entries.
+    #[test]
+    fn score_knowledge_entry_ignores_body_json_keys() {
+        let entry = named_summary_entry("a_00", "item", "plain value", &["tagvalue"]);
+        let terms = query_terms("summary tags");
+        let has_single_cjk = terms.iter().any(|t| is_single_cjk_term(t));
+        assert_eq!(score_knowledge_entry(&entry, &terms, has_single_cjk), 0);
+        let hit_terms = query_terms("plain tagvalue");
+        let hit_cjk = hit_terms.iter().any(|t| is_single_cjk_term(t));
+        assert_eq!(score_knowledge_entry(&entry, &hit_terms, hit_cjk), 2);
+    }
+
+    /// Mutating a row or covering grant between pin and ranked release changes `snapshot_digest`.
+    #[tokio::test]
+    async fn knowledge_release_ranked_detects_row_and_grant_mutations() {
+        let temp = TempDir::new().expect("temp dir");
+        let store = MindStore::open(&temp.path().join("ranked_digest.db"))
+            .await
+            .expect("open store");
+        let mut lease = hold(&store).await;
+        let mut tx = lease.begin().await.expect("begin");
+        expect_ok(
+            write_entry(
+                &mut tx,
+                "wren",
+                named_summary_entry("z_target_zh", "发布策略", "初始内容", &[]),
+                None,
+            )
+            .await,
+            "seed",
+        );
+        tx.commit().await.expect("commit seed");
+        drop(lease);
+
+        let scope = scope_of("wren");
+        let grants = vec![("g_1".to_owned(), 1i64)];
+        let mut lease = hold(&store).await;
+        let mut tx = lease.begin().await.expect("begin");
+        let pinned = expect_ok(
+            knowledge_pin(
+                &mut tx,
+                &KnowledgePinQuery {
+                    collection: "wren",
+                    principal_id: "p_wren",
+                    space_id: "spc_wren",
+                    scope: &scope,
+                    cursor: None,
+                    grant_revisions: &grants,
+                },
+            )
+            .await,
+            "pin",
+        );
+        let grant_moved = expect_ok(
+            knowledge_release(
+                &mut tx,
+                &KnowledgeReleaseQuery {
+                    collection: "wren",
+                    scope: &scope,
+                    grant_revisions: &[("g_1".to_owned(), 2i64)],
+                    page_size: 8,
+                    after_entry_id: None,
+                    budget: 4096,
+                    query: Some("发布策略"),
+                },
+            )
+            .await,
+            "release with moved grant",
+        );
+        let _ = tx.rollback().await;
+        assert_ne!(grant_moved.snapshot_digest, pinned.snapshot_digest);
+
+        let mut tx = lease.begin().await.expect("begin mutate");
+        expect_ok(
+            write_entry(
+                &mut tx,
+                "wren",
+                named_summary_entry("z_target_zh", "发布策略", "已更新内容", &[]),
+                Some(1),
+            )
+            .await,
+            "update",
+        );
+        tx.commit().await.expect("commit update");
+        let mut tx = lease.begin().await.expect("begin re-read");
+        let row_moved = expect_ok(
+            knowledge_release(
+                &mut tx,
+                &KnowledgeReleaseQuery {
+                    collection: "wren",
+                    scope: &scope,
+                    grant_revisions: &grants,
+                    page_size: 8,
+                    after_entry_id: None,
+                    budget: 4096,
+                    query: Some("发布策略"),
+                },
+            )
+            .await,
+            "release with moved row",
+        );
+        let _ = tx.rollback().await;
+        assert_ne!(row_moved.snapshot_digest, pinned.snapshot_digest);
     }
 
     /// An `owner-private` row under a named owner.
@@ -6611,6 +6976,11 @@ pub struct KnowledgeReleaseQuery<'a> {
     pub after_entry_id: Option<&'a str>,
     /// The bytes left after the Memory slot; a row that does not fit is dropped, never cut.
     pub budget: usize,
+    /// Optional lexical recall query. When non-empty (after tokenization) and no keyset cursor
+    /// (`after_entry_id`) is active, admitted rows are ranked deterministically by
+    /// `(score DESC, entry_id ASC)` while the snapshot digest still folds in strict
+    /// `entry_id ASC` order.
+    pub query: Option<&'a str>,
 }
 
 /// Stream the admitted sequence into the remaining byte budget and fold the same digest the pin
@@ -6628,6 +6998,10 @@ pub async fn knowledge_release(
         SpokeResult::Ok(digest) => digest,
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
     };
+    let terms = query.query.map(query_terms).unwrap_or_default();
+    if !terms.is_empty() && query.after_entry_id.is_none() {
+        return knowledge_release_ranked(tx, query, &predicate, &terms).await;
+    }
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let mut digest = KnowledgeDigest::new(query.collection, &predicate);
@@ -6684,6 +7058,268 @@ pub async fn knowledge_release(
         tokens_used,
         snapshot_digest: digest.finish(),
     })
+}
+
+/// Compact per-entry ranking metadata retained during the single `entry_id ASC` digest walk.
+struct RankedCandidate {
+    entry_id: String,
+    score: usize,
+    base_size: usize,
+}
+
+/// Rank admitted entries deterministically against `terms` while folding the snapshot digest in
+/// strict `entry_id ASC` order, then fetch/hydrate matching entries before zero-score entries.
+async fn knowledge_release_ranked(
+    tx: &mut Transaction<'_, Sqlite>,
+    query: &KnowledgeReleaseQuery<'_>,
+    predicate: &str,
+    terms: &[String],
+) -> SpokeResult<KnowledgeRelease> {
+    let has_single_cjk = terms.iter().any(|term| is_single_cjk_term(term));
+    let mut digest = KnowledgeDigest::new(query.collection, predicate);
+    let mut matched: Vec<RankedCandidate> = Vec::new();
+    let mut unmatched: Vec<RankedCandidate> = Vec::new();
+
+    // Fold every admitted row in strict `entry_id ASC` order so `snapshot_digest` stays
+    // byte-identical to `knowledge_pin` and `kp1.` cursors.
+    let walked = fold_admitted(
+        tx,
+        query.collection,
+        query.scope,
+        &mut digest,
+        |entry_id, _, entry| {
+            if query.budget == 0 {
+                return SpokeResult::Ok(());
+            }
+            let base_size = match serialized_len(entry) {
+                SpokeResult::Ok(size) => size,
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            };
+            // Hydration only appends cognition records, so `base_size` is a lower bound on the
+            // packed byte cost: an entry already above `budget` can never fit.
+            if base_size > query.budget {
+                return SpokeResult::Ok(());
+            }
+            let score = score_knowledge_entry(entry, terms, has_single_cjk);
+            let candidate = RankedCandidate {
+                entry_id: entry_id.to_owned(),
+                score,
+                base_size,
+            };
+            if score > 0 {
+                matched.push(candidate);
+            } else {
+                unmatched.push(candidate);
+            }
+            SpokeResult::Ok(())
+        },
+    )
+    .await;
+    if let SpokeResult::Reject(reject) = walked {
+        return SpokeResult::Reject(reject);
+    }
+    digest.grants(query.grant_revisions);
+    let snapshot_digest = digest.finish();
+
+    if query.budget == 0 || (matched.is_empty() && unmatched.is_empty()) {
+        return SpokeResult::Ok(KnowledgeRelease {
+            entries: Vec::new(),
+            tokens_used: 0,
+            snapshot_digest,
+        });
+    }
+
+    // Matching entries come first ordered by `(score DESC, entry_id ASC)`; zero-score entries
+    // stay in the `entry_id ASC` order produced by `fold_admitted` and fill leftover budget.
+    matched.sort_by(|left, right| {
+        right
+            .score
+            .cmp(&left.score)
+            .then_with(|| left.entry_id.cmp(&right.entry_id))
+    });
+
+    let mut entries = Vec::new();
+    let mut tokens_used = 0usize;
+    let mut batch_ids: Vec<&str> = Vec::with_capacity(query.page_size);
+    let mut projected = 0usize;
+
+    for candidate in matched.iter().chain(unmatched.iter()) {
+        let remaining = query.budget.saturating_sub(tokens_used);
+        if remaining == 0 {
+            break;
+        }
+        if candidate.base_size > remaining {
+            continue;
+        }
+        batch_ids.push(&candidate.entry_id);
+        projected = projected.saturating_add(candidate.base_size);
+        if batch_ids.len() == query.page_size || projected >= remaining {
+            if let SpokeResult::Reject(reject) = pack_ranked_batch(
+                tx,
+                query.collection,
+                &batch_ids,
+                query.budget,
+                &mut tokens_used,
+                &mut entries,
+            )
+            .await
+            {
+                return SpokeResult::Reject(reject);
+            }
+            batch_ids.clear();
+            projected = 0;
+        }
+    }
+    if !batch_ids.is_empty() && tokens_used < query.budget {
+        if let SpokeResult::Reject(reject) = pack_ranked_batch(
+            tx,
+            query.collection,
+            &batch_ids,
+            query.budget,
+            &mut tokens_used,
+            &mut entries,
+        )
+        .await
+        {
+            return SpokeResult::Reject(reject);
+        }
+    }
+
+    SpokeResult::Ok(KnowledgeRelease {
+        entries,
+        tokens_used,
+        snapshot_digest,
+    })
+}
+
+async fn pack_ranked_batch(
+    tx: &mut Transaction<'_, Sqlite>,
+    collection: &str,
+    batch_ids: &[&str],
+    budget: usize,
+    tokens_used: &mut usize,
+    entries: &mut Vec<KnowledgeEntry>,
+) -> SpokeResult<()> {
+    let ids_json = match serde_json::to_string(batch_ids) {
+        Ok(ids) => ids,
+        Err(error) => return internal(format!("ranked entry ids could not be rendered: {error}")),
+    };
+    let rows: Result<Vec<(String, String)>, sqlx::Error> = sqlx::query_as(
+        "SELECT entry_id, payload FROM knowledge_entries \
+         WHERE collection = ? AND superseded_by IS NULL AND revoked_at IS NULL \
+           AND entry_id IN (SELECT value FROM json_each(?))",
+    )
+    .bind(collection)
+    .bind(ids_json)
+    .fetch_all(&mut **tx)
+    .await;
+    let rows = match rows {
+        Ok(rows) => rows,
+        Err(error) => return internal_error_string(&error),
+    };
+    let mut by_id: HashMap<String, KnowledgeEntry> = HashMap::with_capacity(rows.len());
+    for (entry_id, payload) in rows {
+        let entry = match decode(&payload) {
+            SpokeResult::Ok(entry) => entry,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        by_id.insert(entry_id, entry);
+    }
+    let mut batch_entries: Vec<KnowledgeEntry> = Vec::with_capacity(batch_ids.len());
+    for &entry_id in batch_ids {
+        let Some(entry) = by_id.remove(entry_id) else {
+            return internal(format!(
+                "ranked knowledge entry {entry_id} vanished inside pinned snapshot"
+            ));
+        };
+        batch_entries.push(entry);
+    }
+    #[cfg(test)]
+    {
+        PACKED_PAGES.with(|count| count.set(count.get() + 1));
+        HYDRATED_PAGES.with(|count| count.set(count.get() + 1));
+    }
+    if let SpokeResult::Reject(reject) =
+        hydrate_cognition_records(tx, collection, &mut batch_entries, &SnapshotSeam::default())
+            .await
+    {
+        return SpokeResult::Reject(reject);
+    }
+    for entry in batch_entries {
+        let remaining = budget.saturating_sub(*tokens_used);
+        if remaining == 0 {
+            break;
+        }
+        let size = match serialized_len(&entry) {
+            SpokeResult::Ok(size) => size,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        if size <= remaining {
+            *tokens_used += size;
+            entries.push(entry);
+        }
+    }
+    SpokeResult::Ok(())
+}
+
+/// Pure, deterministic lexical match count over an entry's identifier, canonical name, type,
+/// owner, and body string values (excluding JSON object keys to avoid matching schema field names).
+fn score_knowledge_entry(entry: &KnowledgeEntry, terms: &[String], has_single_cjk: bool) -> usize {
+    if terms.is_empty() {
+        return 0;
+    }
+    let mut tokens = BTreeSet::new();
+    let mut cjk_chars = BTreeSet::new();
+    let mut visit = |text: &str| {
+        for token in tokenize(text) {
+            tokens.insert(token);
+        }
+        if has_single_cjk {
+            for ch in text.chars() {
+                if is_cjk_ideograph(ch) {
+                    cjk_chars.insert(ch);
+                }
+            }
+        }
+    };
+    visit(&entry.entry_id);
+    visit(&entry.canonical_name);
+    visit(&entry.entry_type);
+    if let Some(owner) = &entry.owner {
+        visit(owner);
+    }
+    if let Ok(body_value) = serde_json::to_value(&entry.body) {
+        visit_json_strings(&body_value, &mut visit);
+    }
+    terms
+        .iter()
+        .filter(|term| {
+            if is_single_cjk_term(term) {
+                term.chars()
+                    .next()
+                    .is_some_and(|ch| cjk_chars.contains(&ch))
+            } else {
+                tokens.contains(term.as_str())
+            }
+        })
+        .count()
+}
+
+fn visit_json_strings(value: &Value, visit: &mut impl FnMut(&str)) {
+    match value {
+        Value::String(text) => visit(text),
+        Value::Array(items) => {
+            for item in items {
+                visit_json_strings(item, visit);
+            }
+        }
+        Value::Object(map) => {
+            for item in map.values() {
+                visit_json_strings(item, visit);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
 }
 
 /// One bounded keyset page of `collection`'s live non-document rows under `query.scope`, plus the

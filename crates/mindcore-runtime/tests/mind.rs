@@ -7608,6 +7608,228 @@ async fn recall_context_shares_the_page_viewpoint_and_its_cursor() {
         SpokeRejectCode::InvalidInput
     );
 }
+
+/// AC-1.2 end-to-end through `Mind::recall_context`: with >=30 distractors (`a_00..a_29`) and a
+/// tight `max_tokens` budget, English and Chinese queries surface `z_target_*`, empty/whitespace
+/// queries and cursor-paginated calls preserve keyset order, and mutating a knowledge row between
+/// pin and ranked release returns `RevisionConflict`.
+#[tokio::test]
+async fn recall_context_ranks_knowledge_by_query_and_preserves_snapshot_revalidation() {
+    let fixture = knowledge_fixture().await;
+    ensure_subject(&fixture.store, &fixture.mind).await;
+    let collection =
+        mindcore_sqlite::minds::knowledge_collection_of(&MindId::new(fixture.mind.as_str()));
+    let make_entry = |entry_id: &str, name: &str, summary: &str, tags: &[&str]| -> KnowledgeEntry {
+        serde_json::from_value(json!({
+            "schema_version": 1,
+            "entry_id": entry_id,
+            "entry_type": "character",
+            "canonical_name": name,
+            "status": "confirmed",
+            "body": { "summary": summary, "tags": tags },
+            "revision": 1,
+            "source_anchor": {
+                "schema_version": 1,
+                "source_id": format!("docs/{entry_id}"),
+                "extensions": {"mindcore": {}},
+            },
+            "extensions": {},
+        }))
+        .expect("a valid knowledge entry")
+    };
+    let mut lease = fixture.store.connection().acquire().await.expect("conn");
+    let mut tx = lease.transaction().await.expect("begin seed");
+    for index in 0..30 {
+        let entry_id = format!("a_{index:02}");
+        ok(mindcore_sqlite::write_entry(
+            &mut tx,
+            &collection,
+            make_entry(
+                &entry_id,
+                "routine distractor",
+                "background placeholder note for recall ranking",
+                &["misc"],
+            ),
+            None,
+        )
+        .await);
+    }
+    ok(mindcore_sqlite::write_entry(
+        &mut tx,
+        &collection,
+        make_entry(
+            "z_target_en",
+            "Canary Rollout Policy",
+            "Staged rollout and rollback trigger thresholds",
+            &["canary", "rollout"],
+        ),
+        None,
+    )
+    .await);
+    ok(mindcore_sqlite::write_entry(
+        &mut tx,
+        &collection,
+        make_entry(
+            "z_target_zh",
+            "核心发布策略",
+            "灰度发布策略与回滚方案说明",
+            &["发布", "灰度"],
+        ),
+        None,
+    )
+    .await);
+    tx.commit().await.expect("commit seed");
+    drop(lease);
+
+    let handle = fixture.handle().await;
+    let selection = json!({ "mode": "subject_all" });
+    // Tight budget holds only a handful of entries (far fewer than 30 distractors).
+    let tight = NonZeroUsize::new(1200).expect("tight budget");
+
+    let recall_with = |query: Option<&'static str>| Recall {
+        subject: SUBJECT,
+        selection: &selection,
+        max_items: 10,
+        max_bytes: None,
+        query,
+        cursor: None,
+    };
+
+    let en = ok(handle
+        .recall_context(&recall_with(Some("canary rollout policy")), tight)
+        .await);
+    assert!(en.tokens_used <= tight.get());
+    assert_eq!(
+        en.knowledge.first().map(|e| e.entry_id.as_str()),
+        Some("z_target_en"),
+        "English query surfaces z_target_en under tight budget"
+    );
+
+    let zh = ok(handle
+        .recall_context(&recall_with(Some("发布策略")), tight)
+        .await);
+    assert!(zh.tokens_used <= tight.get());
+    assert_eq!(
+        zh.knowledge.first().map(|e| e.entry_id.as_str()),
+        Some("z_target_zh"),
+        "Chinese query surfaces z_target_zh under tight budget"
+    );
+
+    let zh_single = ok(handle.recall_context(&recall_with(Some("策")), tight).await);
+    assert!(zh_single.tokens_used <= tight.get());
+    assert_eq!(
+        zh_single.knowledge.first().map(|e| e.entry_id.as_str()),
+        Some("z_target_zh"),
+        "Single-char CJK query surfaces z_target_zh under tight budget"
+    );
+
+    let empty = ok(handle
+        .recall_context(&recall_with(Some("   ")), tight)
+        .await);
+    let empty_ids: Vec<&str> = empty
+        .knowledge
+        .iter()
+        .map(|e| e.entry_id.as_str())
+        .collect();
+    assert!(
+        !empty_ids.is_empty() && empty_ids.windows(2).all(|pair| pair[0] < pair[1]),
+        "whitespace query keeps entry_id ASC order: {empty_ids:?}"
+    );
+    assert_eq!(empty_ids.first().copied(), Some("a_00"));
+    assert!(!empty_ids.contains(&"z_target_en"));
+    assert!(!empty_ids.contains(&"z_target_zh"));
+
+    // Cursor-paginated call keeps keyset order even with a non-empty query.
+    let first_page = ok(handle.knowledge_list_page(limit(2), None).await);
+    let cursor = first_page.next_cursor.expect("cursor continues");
+    let after = first_page
+        .entries
+        .last()
+        .expect("last row of first page")
+        .entry_id
+        .clone();
+    let plan = KnowledgeReadPlan {
+        page_size: std::num::NonZeroUsize::new(4).expect("page size"),
+        cursor: Some(cursor),
+        knowledge_reserve: None,
+    };
+    let continued = ok(handle
+        .recall_context_with_plan(&recall_with(Some("canary rollout policy")), tight, &plan)
+        .await);
+    let continued_ids: Vec<&str> = continued
+        .knowledge
+        .iter()
+        .map(|e| e.entry_id.as_str())
+        .collect();
+    assert!(!continued_ids.is_empty());
+    assert!(
+        continued_ids.iter().all(|id| *id > after.as_str()),
+        "cursor-paginated recall stays after {after}: {continued_ids:?}"
+    );
+    assert!(
+        continued_ids.windows(2).all(|pair| pair[0] < pair[1]),
+        "cursor-paginated recall stays in keyset order: {continued_ids:?}"
+    );
+
+    // Knowledge mutation between pin and ranked release still triggers RevisionConflict.
+    struct MoveKnowledgeReasoner {
+        connection: ConnectionHandle,
+        collection: String,
+    }
+    #[async_trait::async_trait]
+    impl mindcore_spi::Reasoner for MoveKnowledgeReasoner {
+        async fn reason_structured(
+            &self,
+            request: mindcore_spi::StructuredReasonRequest<'_>,
+        ) -> Result<Value, SpiError> {
+            let payload: Value =
+                serde_json::from_str(request.user_payload).expect("rerank payload");
+            let ids: Vec<Value> = payload["records"]
+                .as_array()
+                .expect("prompted page")
+                .iter()
+                .map(|record| record["record_id"].clone())
+                .collect();
+            sqlx::query(
+                "UPDATE knowledge_entries SET revision = revision + 1 \
+                 WHERE collection = ? AND entry_id = 'z_target_zh'",
+            )
+            .bind(&self.collection)
+            .execute(&mut *self.connection.acquire().await.expect("conn"))
+            .await
+            .expect("bump knowledge revision");
+            Ok(json!({ "record_ids": ids }))
+        }
+    }
+    std::fs::create_dir_all(fixture._dir.path().join("journal")).expect("create journal root");
+    let moving_handle = handle
+        .with_journal_publisher(journal_dir(fixture._dir.path()))
+        .with_providers(MindProviders {
+            embedder: Some(Arc::new(FixedEmbedder::new())),
+            reasoner: Some(Arc::new(MoveKnowledgeReasoner {
+                connection: fixture.store.connection(),
+                collection,
+            })),
+            ..MindProviders::default()
+        });
+    let _ = ok(moving_handle
+        .create_record(&record_create(
+            fixture.mind.as_str(),
+            "rec-ranked-moved",
+            "发布策略记录",
+        ))
+        .await);
+    let refusal = reject_of(
+        moving_handle
+            .recall_context(&recall_with(Some("发布策略")), tight)
+            .await,
+    );
+    assert_eq!(
+        refusal.code,
+        SpokeRejectCode::RevisionConflict,
+        "ranked release revalidates snapshot digest against pin: {refusal:?}"
+    );
+}
 /// S04-AC4 through the public handle: another Mind's page and a moved snapshot both refuse the
 /// cursor, and a limit past the bound is the caller's own input error.
 #[tokio::test]
