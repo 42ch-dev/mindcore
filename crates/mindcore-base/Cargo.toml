@@ -6,7 +6,8 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 description = "Storage-agnostic MIND domain core: records, knowledge, cognition and boundary types"
-include = ["src/**/*.rs", "Cargo.toml", "LICENSE"]
+readme = "README.md"
+include = ["src/**/*.rs", "Cargo.toml", "LICENSE", "README.md"]
 
 [dependencies]
 spoke-schemas.workspace = true

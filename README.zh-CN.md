@@ -57,8 +57,11 @@ Native Shell nshm 在自己的进程内调用 facade，而不是去连另一个�
 
 ## crate 一览
 
-一个仓库，一个内核。公开 crate 是受支持的 API，按依赖顺序发布到 crates.io，适用
-[SemVer 策略](docs/semver.md)；私有 crate 设 `publish = false`，`cargo publish` 会拒绝它们，只能从
+一个仓库，一个内核。6 个公开 crate 按依赖顺序发布到 crates.io，适用
+[SemVer 策略](docs/semver.md)：其中 **3 个是面向用户的入口 crate**（`mindcore-runtime`、
+`mindcore-nshm`、`mindcore-cli`），另外 **3 个是内部基础 crate**（`mindcore-base`、
+`mindcore-spi`、`mindcore-sqlite`），因为 crates.io 要求公开依赖图中的传递依赖一并发布——大多数
+宿主无需直接依赖它们。3 个私有 crate 设 `publish = false`，`cargo publish` 会拒绝它们，只能从
 checkout 构建——它们是本仓库的交付表面与自用测试 crate，不是受支持的公开 API。版本的权威在机器配置里：
 [`Cargo.toml`](Cargo.toml) 声明依赖范围，[`Cargo.lock`](Cargo.lock) 记录解析出的版本，
 [release tag](https://github.com/42ch-dev/mindcore/tags) 承载已发布身份，
@@ -69,17 +72,17 @@ checkout 构建——它们是本仓库的交付表面与自用测试 crate，�
 否则使用同一个 git revision，`{ git = "https://github.com/42ch-dev/mindcore" }`。不要逐个 crate
 混用 registry 与 Git，否则宿主可能持有同一份类型的两份副本。
 
-| crate | 可见性 | 稳定性承诺 | 版本来源 |
-| --- | --- | --- | --- |
-| `mindcore-base` | 公开 | [SemVer 策略](docs/semver.md) | 由 [`Cargo.toml`](Cargo.toml) 声明，由 [`Cargo.lock`](Cargo.lock) 解析 |
-| `mindcore-spi` | 公开 | [SemVer 策略](docs/semver.md) | 由 [`Cargo.toml`](Cargo.toml) 声明，由 [`Cargo.lock`](Cargo.lock) 解析 |
-| `mindcore-sqlite` | 公开 | [SemVer 策略](docs/semver.md)；已发布的 migration 集合不可变 | 由 [`Cargo.toml`](Cargo.toml) 声明，由 [`Cargo.lock`](Cargo.lock) 解析 |
-| `mindcore-runtime` | 公开 | [SemVer 策略](docs/semver.md) | 由 [`Cargo.toml`](Cargo.toml) 声明，由 [`Cargo.lock`](Cargo.lock) 解析 |
-| `mindcore-nshm` | 公开 | [SemVer 策略](docs/semver.md) | 由 [`Cargo.toml`](Cargo.toml) 声明，由 [`Cargo.lock`](Cargo.lock) 解析 |
-| `mindcore-cli` | 公开 | [SemVer 策略](docs/semver.md) | 由 [`Cargo.toml`](Cargo.toml) 声明，由 [`Cargo.lock`](Cargo.lock) 解析；产出 `mindcore` 可执行文件 |
-| `mindcore-daemon` | 私有 | 本 workspace 之外无承诺 | git，`publish = false`；产出 `mindcore-daemon` 可执行文件 |
-| `mindcore-reference` | 私有 | 本 workspace 之外无承诺 | git，`publish = false`；可选的宿主侧渲染与 probe |
-| `mindcore-consumer-tests` | 私有 | 本 workspace 之外无承诺 | git，`publish = false`；面向 `mindcore-runtime` 的外部消费者旅程 |
+| crate | 可见性 | 定位 | 稳定性承诺 | 版本来源 |
+| --- | --- | --- | --- | --- |
+| [`mindcore-runtime`](crates/mindcore-runtime/README.md) | 公开 | 入口（Rust） | [SemVer 策略](docs/semver.md) | 由 [`Cargo.toml`](Cargo.toml) 声明，由 [`Cargo.lock`](Cargo.lock) 解析 |
+| [`mindcore-nshm`](crates/mindcore-nshm/README.md) | 公开 | 入口（Native Shell / TypeScript） | [SemVer 策略](docs/semver.md) | 由 [`Cargo.toml`](Cargo.toml) 声明，由 [`Cargo.lock`](Cargo.lock) 解析 |
+| [`mindcore-cli`](crates/mindcore-cli/README.md) | 公开 | 入口（CLI / stdio MCP） | [SemVer 策略](docs/semver.md) | 由 [`Cargo.toml`](Cargo.toml) 声明，由 [`Cargo.lock`](Cargo.lock) 解析；产出 `mindcore` 可执行文件 |
+| [`mindcore-base`](crates/mindcore-base/README.md) | 公开 | 内部基础（传递依赖） | [SemVer 策略](docs/semver.md) | 由 [`Cargo.toml`](Cargo.toml) 声明，由 [`Cargo.lock`](Cargo.lock) 解析 |
+| [`mindcore-spi`](crates/mindcore-spi/README.md) | 公开 | 内部基础（传递依赖） | [SemVer 策略](docs/semver.md) | 由 [`Cargo.toml`](Cargo.toml) 声明，由 [`Cargo.lock`](Cargo.lock) 解析 |
+| [`mindcore-sqlite`](crates/mindcore-sqlite/README.md) | 公开 | 内部基础（传递依赖） | [SemVer 策略](docs/semver.md)；已发布的 migration 集合不可变 | 由 [`Cargo.toml`](Cargo.toml) 声明，由 [`Cargo.lock`](Cargo.lock) 解析 |
+| `mindcore-daemon` | 私有 | workspace 可执行文件 | 本 workspace 之外无承诺 | git，`publish = false`；产出 `mindcore-daemon` 可执行文件 |
+| `mindcore-reference` | 私有 | workspace 工具 | 本 workspace 之外无承诺 | git，`publish = false`；可选的宿主侧渲染与 probe |
+| `mindcore-consumer-tests` | 私有 | workspace 测试 | 本 workspace 之外无承诺 | git，`publish = false`；面向 `mindcore-runtime` 的外部消费者旅程 |
 
 有些公开 crate 在 crates.io 上的名称由最小占位包占用。占位包只保留名称，不是受支持的实现，因此
 不应依赖它；release workflow 会按依赖顺序发布受支持的版本。在受支持版本进入 registry 之前，整个
@@ -118,15 +121,16 @@ mindcore-runtime = { git = "https://github.com/42ch-dev/mindcore", default-featu
 
 ```toml
 [dependencies]
-# 整个 mindcore family 取自本仓库的同一个 revision：把 registry crate 与同一个 family 的 git crate
-# 混用会得到同一套类型的第二份副本，facade 不会接受它。
-mindcore-base = { git = "https://github.com/42ch-dev/mindcore" }
-mindcore-sqlite = { git = "https://github.com/42ch-dev/mindcore" }
+# 只依赖单个入口 crate `mindcore-runtime`；它重导出了 Rust 宿主需要的类型。整个 mindcore
+# family 必须取自同一个来源：把 registry crate 与同一个 family 的 git crate 混用会加载同一套
+# 类型的第二份副本，facade 不会接受它。
 mindcore-runtime = { git = "https://github.com/42ch-dev/mindcore" }
 ```
 
-该片段使用 `mindcore-runtime` 的默认 feature；需要更窄或 serving 选择的宿主按
-[增量 feature](#增量-feature) 设置 `default-features = false`。
+该片段使用 `mindcore-runtime` 的默认 feature，并重导出 Rust 宿主所需的存储、边界与 SPI 类型
+（与 [`crates/mindcore-consumer-tests/Cargo.toml`](crates/mindcore-consumer-tests/Cargo.toml)
+一致）；需要更窄或 serving 选择的宿主按 [增量 feature](#增量-feature) 设置
+`default-features = false`。
 
 完整可运行的示例及其解析后的依赖集合由 checkout 的 [`Cargo.toml`](Cargo.toml) 与
 [`Cargo.lock`](Cargo.lock) 拥有：SPOKE crate、本示例驱动 future 所用的 async runtime 与

@@ -7,7 +7,8 @@ authors.workspace = true
 repository.workspace = true
 publish = true
 description = "Single-binary Mindcore CLI, stdio MCP server, and embedded agent skill"
-include = ["src/**/*.rs", "SKILL.md", "Cargo.toml"]
+readme = "README.md"
+include = ["src/**/*.rs", "SKILL.md", "Cargo.toml", "LICENSE", "README.md"]
 
 [[bin]]
 name = "mindcore"

@@ -60,9 +60,13 @@ Native Shell form. Every form reads and writes the same SQLite store through `mi
 
 ## Crates
 
-One repository, one kernel. The public crates are the supported API, published to crates.io in
-dependency order under the [SemVer policy](docs/semver.md); the private ones set `publish = false`,
-so `cargo publish` refuses them and they are built from a checkout — this repository's delivery
+One repository, one kernel. The 6 public crates are published to crates.io in dependency order
+under the [SemVer policy](docs/semver.md): **3 are user-facing entry-point crates**
+(`mindcore-runtime`, `mindcore-nshm`, `mindcore-cli`), and **3 are internal foundation crates**
+(`mindcore-base`, `mindcore-spi`, `mindcore-sqlite`) published because crates.io requires
+transitive dependencies in the public dependency graph to be published alongside entry crates —
+most hosts do not need to depend on them directly. The 3 private crates set `publish = false`, so
+`cargo publish` refuses them and they are built from a checkout — this repository's delivery
 surfaces and its own test crate, not a supported public API. Version authority is machine-owned:
 [`Cargo.toml`](Cargo.toml) declares dependency ranges, [`Cargo.lock`](Cargo.lock) records resolved
 versions, [release tags](https://github.com/42ch-dev/mindcore/tags) carry published identities, and
@@ -74,17 +78,17 @@ release of the family exists, otherwise use one git revision,
 `{ git = "https://github.com/42ch-dev/mindcore" }`. Do not select registry and Git separately per
 crate, or a host can hold two copies of the same types.
 
-| Crate | Visibility | Stability promise | Source authority |
-| --- | --- | --- | --- |
-| `mindcore-base` | public | [SemVer policy](docs/semver.md) | declared in [`Cargo.toml`](Cargo.toml), resolved in [`Cargo.lock`](Cargo.lock) |
-| `mindcore-spi` | public | [SemVer policy](docs/semver.md) | declared in [`Cargo.toml`](Cargo.toml), resolved in [`Cargo.lock`](Cargo.lock) |
-| `mindcore-sqlite` | public | [SemVer policy](docs/semver.md); the shipped migration set is immutable | declared in [`Cargo.toml`](Cargo.toml), resolved in [`Cargo.lock`](Cargo.lock) |
-| `mindcore-runtime` | public | [SemVer policy](docs/semver.md) | declared in [`Cargo.toml`](Cargo.toml), resolved in [`Cargo.lock`](Cargo.lock) |
-| `mindcore-nshm` | public | [SemVer policy](docs/semver.md) | declared in [`Cargo.toml`](Cargo.toml), resolved in [`Cargo.lock`](Cargo.lock) |
-| `mindcore-cli` | public | [SemVer policy](docs/semver.md) | declared in [`Cargo.toml`](Cargo.toml), resolved in [`Cargo.lock`](Cargo.lock); the `mindcore` binary |
-| `mindcore-daemon` | private | none outside this workspace | git, `publish = false`; the `mindcore-daemon` binary |
-| `mindcore-reference` | private | none outside this workspace | git, `publish = false`; optional host-side rendering and probe |
-| `mindcore-consumer-tests` | private | none outside this workspace | git, `publish = false`; the external consumer journeys over `mindcore-runtime` |
+| Crate | Visibility | Role | Stability promise | Source authority |
+| --- | --- | --- | --- | --- |
+| [`mindcore-runtime`](crates/mindcore-runtime/README.md) | public | entry-point (Rust) | [SemVer policy](docs/semver.md) | declared in [`Cargo.toml`](Cargo.toml), resolved in [`Cargo.lock`](Cargo.lock) |
+| [`mindcore-nshm`](crates/mindcore-nshm/README.md) | public | entry-point (Native Shell / TypeScript) | [SemVer policy](docs/semver.md) | declared in [`Cargo.toml`](Cargo.toml), resolved in [`Cargo.lock`](Cargo.lock) |
+| [`mindcore-cli`](crates/mindcore-cli/README.md) | public | entry-point (CLI / stdio MCP) | [SemVer policy](docs/semver.md) | declared in [`Cargo.toml`](Cargo.toml), resolved in [`Cargo.lock`](Cargo.lock); the `mindcore` binary |
+| [`mindcore-base`](crates/mindcore-base/README.md) | public | internal foundation (transitive dep) | [SemVer policy](docs/semver.md) | declared in [`Cargo.toml`](Cargo.toml), resolved in [`Cargo.lock`](Cargo.lock) |
+| [`mindcore-spi`](crates/mindcore-spi/README.md) | public | internal foundation (transitive dep) | [SemVer policy](docs/semver.md) | declared in [`Cargo.toml`](Cargo.toml), resolved in [`Cargo.lock`](Cargo.lock) |
+| [`mindcore-sqlite`](crates/mindcore-sqlite/README.md) | public | internal foundation (transitive dep) | [SemVer policy](docs/semver.md); the shipped migration set is immutable | declared in [`Cargo.toml`](Cargo.toml), resolved in [`Cargo.lock`](Cargo.lock) |
+| `mindcore-daemon` | private | workspace binary | none outside this workspace | git, `publish = false`; the `mindcore-daemon` binary |
+| `mindcore-reference` | private | workspace utility | none outside this workspace | git, `publish = false`; optional host-side rendering and probe |
+| `mindcore-consumer-tests` | private | workspace tests | none outside this workspace | git, `publish = false`; the external consumer journeys over `mindcore-runtime` |
 
 Some public crates' names on crates.io are claimed by minimal placeholder packages. A placeholder
 reserves a name; it is not a supported implementation, so nothing should depend on it, and the
@@ -125,16 +129,17 @@ links no transport. Its `deliberation` feature forwards `mindcore-runtime/delibe
 
 ```toml
 [dependencies]
-# The whole mindcore family comes from this repository at one revision: a registry crate beside a
-# git crate of the same family would be a second copy of the same types, and the facade would not
-# accept its types.
-mindcore-base = { git = "https://github.com/42ch-dev/mindcore" }
-mindcore-sqlite = { git = "https://github.com/42ch-dev/mindcore" }
+# Depend on the single entry-point crate `mindcore-runtime`; it re-exports the types Rust hosts
+# need. Keep the whole mindcore family from one source: mixing a registry crate beside a git crate
+# of the same family loads a second copy of the same types, and the facade will not accept them.
 mindcore-runtime = { git = "https://github.com/42ch-dev/mindcore" }
 ```
 
-The snippet takes `mindcore-runtime`'s default features; a host that needs a narrower or serving
-selection sets `default-features = false` as [Additive features](#additive-features) describes.
+The snippet takes `mindcore-runtime`'s default features and re-exports the storage, boundary, and
+SPI types Rust hosts need (consistent with
+[`crates/mindcore-consumer-tests/Cargo.toml`](crates/mindcore-consumer-tests/Cargo.toml)); a host
+that needs a narrower or serving selection sets `default-features = false` as
+[Additive features](#additive-features) describes.
 
 The complete runnable example and its resolved dependency set are owned by the checkout's
 [`Cargo.toml`](Cargo.toml) and [`Cargo.lock`](Cargo.lock): the SPOKE crates, the async runtime the

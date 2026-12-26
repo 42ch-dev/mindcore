@@ -6,6 +6,7 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 description = "SQLite storage adapter for the MIND core: records, knowledge, cognition and vectors"
+readme = "README.md"
 include = [
     "src/**/*.rs",
     "migrations/**/*.sql",
@@ -16,6 +17,7 @@ include = [
     ".sqlx/*.json",
     "Cargo.toml",
     "LICENSE",
+    "README.md",
 ]
 
 [features]
