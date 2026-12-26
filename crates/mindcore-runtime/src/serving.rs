@@ -882,8 +882,9 @@ pub struct ServeFaces {
     ///
     /// `true` composes the scoped knowledge face — [`crate::spoke::MindKnowledgePort`]
     /// over the store's per-call routed store, with one admission for every Mind — and advertises
-    /// `spoke-knowledge` and `spoke-knowledge-scoped` together. `false` composes and advertises
-    /// none, and the knowledge ops keep the dispatch-deny answer. `ke-ownership` is not
+    /// `spoke-knowledge`, `spoke-knowledge-scoped`, and `spoke-knowledge-view` together. `false`
+    /// composes and advertises none, and the knowledge ops keep the dispatch-deny answer.
+    /// `ke-ownership` is not
     /// advertised in either case: the admitted scope carries no `viewpoint`, so the face cannot
     /// honour the flag and a request naming a `viewpoint` is refused — wire `op_unsupported` on
     /// the ownership conjunct — rather than silently served with the member dropped.
@@ -928,8 +929,11 @@ pub struct ServeFaces {
     /// Providers and the domain lens injected into each workflow call.
     pub providers: MindProviders,
     /// Additional host tools: every descriptor is advertised and its handler installed, except
-    /// registrations carrying one of the runtime's reserved tool ids — the four tools the
-    /// runtime registers itself and the retired `tools.mindcore.adopt` — which are dropped on
+    /// registrations carrying one of the runtime's reserved tool ids from [`reserved_tools`] —
+    /// the workflow tools from [`WorkflowTools::advertised`], the knowledge, extension, and frame
+    /// tools (`read_container_view`, `knowledge_write_receipt`, `delete_knowledge_document`,
+    /// `knowledge_history_get`, `knowledge_publish_batch`, `knowledge_batch_identity`,
+    /// `assemble_mind_frame`), and the retired `tools.mindcore.adopt` — which are dropped on
     /// every surface.
     pub tools: Vec<ToolRegistration>,
 }
@@ -1149,7 +1153,8 @@ fn fault_out_of_admission<T>(fault: &SpokeReject) -> T {
 
 /// The advertised capabilities follow the composed faces: the memory family flag when a memory
 /// service is attached and the transfer family flag when that service reports every one of
-/// [`TRANSFER_OPERATIONS`]; the two knowledge flags the face can honour, `spoke-history` and
+/// [`TRANSFER_OPERATIONS`]; the three knowledge flags (`spoke-knowledge`,
+/// `spoke-knowledge-scoped`, `spoke-knowledge-view`), `spoke-history`, and
 /// `spoke-knowledge-adoption` when each face is composed. No other family is composed, so none is
 /// advertised.
 fn face_capabilities(
