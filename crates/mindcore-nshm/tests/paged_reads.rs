@@ -2525,10 +2525,7 @@ async fn assemble_mind_frame_is_deterministic_preserves_reserve_provenance_and_r
     // The unanchored memory record is explicitly reported (never silently dropped) and tracked
     // in the frame watermark.
     assert!(
-        first
-            .completeness_flags
-            .unanchored
-            .contains(&record_id),
+        first.completeness_flags.unanchored.contains(&record_id),
         "expected unanchored memory record {record_id} in {:?}",
         first.completeness_flags.unanchored
     );

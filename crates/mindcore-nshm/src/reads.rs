@@ -1042,7 +1042,8 @@ impl MindFrameView {
         let m2 = array(&mut fields, "m2")?;
         let mod_hints = string_array(&mut fields, "mod_hints")?;
         let host_ext_keys = string_array(&mut fields, "host_ext_keys")?;
-        let completeness_flags = FrameCompletenessFlagsView::of(req_value(&mut fields, "completeness_flags")?)?;
+        let completeness_flags =
+            FrameCompletenessFlagsView::of(req_value(&mut fields, "completeness_flags")?)?;
         let watermark = req_value(&mut fields, "watermark")?;
         Ok(Self {
             m0: text(&mut fields, "m0")?,
@@ -1649,6 +1650,9 @@ mod tests {
         .expect("projects consumed candidate");
         assert_eq!(consumed.status, CandidateStatusKind::Consumed);
         assert_eq!(consumed.content_digest.as_deref(), Some("abc123"));
-        assert_eq!(consumed.consumed_by.as_ref().unwrap()["outcome"], "promoted");
+        assert_eq!(
+            consumed.consumed_by.as_ref().unwrap()["outcome"],
+            "promoted"
+        );
     }
 }

@@ -197,10 +197,10 @@ pub fn parse_json_object(raw: &str, label: &str) -> Result<Value, CliError> {
     Ok(parsed)
 }
 
-pub fn parse_rfc3339(raw: &str) -> Result<DateTime<Utc>, CliError> {
+pub fn parse_rfc3339(raw: &str, field: &str) -> Result<DateTime<Utc>, CliError> {
     DateTime::parse_from_rfc3339(raw)
         .map(|dt| dt.with_timezone(&Utc))
-        .map_err(|err| CliError::invalid_input(format!("invalid RFC 3339 occurred_at: {err}")))
+        .map_err(|err| CliError::invalid_input(format!("invalid RFC 3339 {field}: {err}")))
 }
 
 fn mind_status_str(status: MindStatus) -> &'static str {
@@ -948,22 +948,26 @@ async fn ensure_live_auto_promote_grants(
             .map_err(|err| CliError::internal(format!("failed to read grants response: {err}")))?;
         if let Some(grants) = value.get("grants").and_then(Value::as_array) {
             for grant in grants {
-                if !grant_covers_scope(grant, now, subject, context) {
+                if !grant_covers_scope(grant, principal_id, now, subject, context) {
                     continue;
                 }
+                let mut grant_has_review = false;
+                let mut grant_has_records_write = false;
                 if let Some(caps) = grant.get("capabilities").and_then(Value::as_array) {
                     for cap in caps.iter().filter_map(Value::as_str) {
                         if cap == "review" {
-                            has_review = true;
+                            grant_has_review = true;
                         } else if cap == "records_write" {
-                            has_records_write = true;
+                            grant_has_records_write = true;
                         }
                     }
                 }
+                has_review |= grant_has_review;
+                has_records_write |= grant_has_records_write;
+                if grant_has_review && grant_has_records_write {
+                    return Ok(());
+                }
             }
-        }
-        if has_review && has_records_write {
-            return Ok(());
         }
         match value.get("next_cursor").and_then(Value::as_str) {
             Some(next) if !next.is_empty() => cursor = Some(next.to_owned()),
@@ -978,14 +982,24 @@ async fn ensure_live_auto_promote_grants(
     if !has_records_write {
         missing.push("records_write");
     }
+    let split_across_grants = has_review && has_records_write;
+    let message = if split_across_grants {
+        format!(
+            "capture --auto-promote requires a single live grant carrying both review and records_write covering subject '{subject}' (found split across separate grants)"
+        )
+    } else {
+        format!(
+            "capture --auto-promote requires a single live grant carrying both review and records_write covering subject '{subject}' (missing {})",
+            missing.join(" and ")
+        )
+    };
     Err(CliError::new(
         "NOT_AUTHORIZED",
-        format!(
-            "capture --auto-promote requires live {} grant(s) covering subject '{subject}'",
-            missing.join(" and ")
-        ),
+        message,
         Some(json!({
             "missing_capabilities": missing,
+            "required_capabilities": ["review", "records_write"],
+            "split_across_grants": split_across_grants,
             "subject_id": subject,
             "context_id": context,
             "pre_checked": true,
@@ -996,36 +1010,52 @@ async fn ensure_live_auto_promote_grants(
 
 fn grant_covers_scope(
     grant: &Value,
+    principal_id: &str,
     now: DateTime<Utc>,
     subject: &str,
     context: Option<&str>,
 ) -> bool {
+    if grant.get("principal_id").and_then(Value::as_str) != Some(principal_id) {
+        return false;
+    }
     if grant.get("revoked_at").is_some_and(|v| !v.is_null()) {
         return false;
     }
-    if let Some(expires_raw) = grant.get("expires_at").and_then(Value::as_str) {
-        let Ok(expires_at) = DateTime::parse_from_rfc3339(expires_raw) else {
-            return false;
-        };
-        if expires_at.with_timezone(&Utc) <= now {
-            return false;
-        }
-    }
-    if let Some(grant_subject) = grant.get("subject_id").and_then(Value::as_str) {
-        if grant_subject != subject {
-            return false;
-        }
-    }
-    if let Some(contexts) = grant.get("context_ids").and_then(Value::as_array) {
-        if !contexts.is_empty() {
-            return match context {
-                Some(ctx) => contexts.iter().any(|c| c.as_str() == Some(ctx)),
-                None => grant
-                    .get("shared_access")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
+    match grant.get("expires_at") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(expires_raw)) => {
+            let Ok(expires_at) = DateTime::parse_from_rfc3339(expires_raw) else {
+                return false;
             };
+            if expires_at.with_timezone(&Utc) <= now {
+                return false;
+            }
         }
+        Some(_) => return false,
+    }
+    match grant.get("subject_id") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(grant_subject)) => {
+            if grant_subject != subject {
+                return false;
+            }
+        }
+        Some(_) => return false,
+    }
+    match grant.get("context_ids") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(contexts)) => {
+            if !contexts.is_empty() {
+                return match context {
+                    Some(ctx) => contexts.iter().any(|c| c.as_str() == Some(ctx)),
+                    None => grant
+                        .get("shared_access")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                };
+            }
+        }
+        Some(_) => return false,
     }
     true
 }
@@ -1196,4 +1226,91 @@ fn receipt_to_json(receipt: &MemoryWriteReceipt) -> Value {
         "created_at": receipt.created_at,
         "state": state,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grant_covers_scope_fails_closed_on_principal_and_unexpected_types() {
+        let now = Utc::now();
+        let future = (now + chrono::Duration::hours(1)).to_rfc3339();
+        let base = json!({
+            "principal_id": "agent_a",
+            "revoked_at": null,
+            "expires_at": future,
+            "subject_id": "subj_1",
+            "context_ids": null,
+        });
+        assert!(grant_covers_scope(&base, "agent_a", now, "subj_1", None));
+        assert!(!grant_covers_scope(&base, "agent_b", now, "subj_1", None));
+
+        let mut missing_principal = base.clone();
+        missing_principal
+            .as_object_mut()
+            .unwrap()
+            .remove("principal_id");
+        assert!(!grant_covers_scope(
+            &missing_principal,
+            "agent_a",
+            now,
+            "subj_1",
+            None
+        ));
+
+        let mut bad_expires = base.clone();
+        bad_expires["expires_at"] = json!(12345);
+        assert!(!grant_covers_scope(
+            &bad_expires,
+            "agent_a",
+            now,
+            "subj_1",
+            None
+        ));
+
+        let mut bad_subject = base.clone();
+        bad_subject["subject_id"] = json!(["subj_1"]);
+        assert!(!grant_covers_scope(
+            &bad_subject,
+            "agent_a",
+            now,
+            "subj_1",
+            None
+        ));
+
+        let mut bad_contexts = base.clone();
+        bad_contexts["context_ids"] = json!("ctx_1");
+        assert!(!grant_covers_scope(
+            &bad_contexts,
+            "agent_a",
+            now,
+            "subj_1",
+            Some("ctx_1")
+        ));
+
+        let mut null_unrestricted = base;
+        null_unrestricted["expires_at"] = Value::Null;
+        null_unrestricted["subject_id"] = Value::Null;
+        null_unrestricted["context_ids"] = Value::Null;
+        assert!(grant_covers_scope(
+            &null_unrestricted,
+            "agent_a",
+            now,
+            "any_subject",
+            Some("any_ctx")
+        ));
+    }
+
+    #[test]
+    fn parse_rfc3339_includes_field_label_in_error() {
+        for field in ["occurred_at", "expires_at", "now"] {
+            let err = parse_rfc3339("not-a-timestamp", field).unwrap_err();
+            assert!(
+                err.message.contains(&format!("invalid RFC 3339 {field}:")),
+                "unexpected message for {field}: {}",
+                err.message
+            );
+        }
+    }
 }

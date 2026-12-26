@@ -118,6 +118,41 @@ pub struct OpenedTenant {
     pub caller: CallerId,
 }
 
+impl OpenedTenant {
+    /// Drop derived handles and await closure of the SQLite worker so any OS writer lock is
+    /// released before returning to the caller.
+    pub async fn close(self) {
+        let Self {
+            _authorities,
+            db,
+            repos,
+            store,
+            caller: _,
+        } = self;
+        drop(repos);
+        drop(store);
+        let _ = db.connection.close().await;
+        drop(db);
+        drop(_authorities);
+    }
+}
+
+/// An opened tenant authority paired with an authenticated `Mind` handle.
+pub struct OpenedMind {
+    pub tenant: OpenedTenant,
+    pub mind: Mind,
+}
+
+impl OpenedMind {
+    /// Drop the `Mind` handle and await closure of the underlying SQLite worker so any OS writer
+    /// lock is released before the next CLI/MCP operation opens the store.
+    pub async fn close(self) {
+        let Self { tenant, mind } = self;
+        drop(mind);
+        tenant.close().await;
+    }
+}
+
 /// Format an effective SQLite [`AccessMode`] for CLI/MCP JSON responses.
 pub fn access_mode_str(mode: AccessMode) -> &'static str {
     match mode {
@@ -137,7 +172,10 @@ pub async fn open_store(config: &TenantConfig) -> Result<OpenedTenant, CliError>
 
     let db = match authorities.for_tenant(&config.tenant).await {
         SpokeResult::Ok(db) => db,
-        SpokeResult::Reject(reject) => return Err(CliError::from_reject(reject)),
+        SpokeResult::Reject(reject) => {
+            authorities.close_all().await;
+            return Err(CliError::from_reject(reject));
+        }
     };
 
     let services = HostServices::single_threaded();
@@ -159,32 +197,47 @@ pub async fn open_store(config: &TenantConfig) -> Result<OpenedTenant, CliError>
 ///
 /// Connections are opened per invocation (or lazily per MCP tool call) and never cache grants:
 /// every operation re-reads live SQLite grants and handles read-only secondary fallback cleanly.
-pub async fn open_mind(config: &MindConfig) -> Result<Mind, CliError> {
+/// Callers must await [`OpenedMind::close`] on both success and error paths before opening the
+/// same authority again.
+pub async fn open_mind(config: &MindConfig) -> Result<OpenedMind, CliError> {
     let opened = open_store(&config.tenant_config()).await?;
 
-    let principal: Principal = serde_json::from_value(json!({
+    let principal: Principal = match serde_json::from_value(json!({
         "principal_id": config.principal_id,
         "extensions": {
             "mindcore": {
                 "tenant": config.tenant,
             }
         }
-    }))
-    .map_err(|err| CliError::internal(format!("failed to construct principal: {err}")))?;
+    })) {
+        Ok(principal) => principal,
+        Err(err) => {
+            opened.close().await;
+            return Err(CliError::internal(format!(
+                "failed to construct principal: {err}"
+            )));
+        }
+    };
 
     let mut mind =
         match Mind::open_authenticated(&opened.store, principal, &config.mind_id, &opened.repos)
             .await
         {
             SpokeResult::Ok(mind) => mind,
-            SpokeResult::Reject(reject) => return Err(CliError::from_reject(reject)),
+            SpokeResult::Reject(reject) => {
+                opened.close().await;
+                return Err(CliError::from_reject(reject));
+            }
         };
 
     if let Some(dir) = &config.journal_dir {
         mind = mind.with_journal_publisher(journal_dir(dir.clone()));
     }
 
-    Ok(mind)
+    Ok(OpenedMind {
+        tenant: opened,
+        mind,
+    })
 }
 
 /// Run an async operation on a lightweight single-threaded executor (zero Tokio).

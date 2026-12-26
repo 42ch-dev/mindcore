@@ -930,3 +930,183 @@ fn derive_auto_promote_key_is_deterministic_and_bounded() {
     assert_ne!(prefixed, "ap1:custom");
     assert!(prefixed.len() <= 128);
 }
+
+#[test]
+fn capture_auto_promote_rejects_split_grants_and_read_only_mode() {
+    let temp = TempDir::new().expect("tempdir");
+    let root = temp.path().join("authority");
+    let journal = temp.path().join("journal");
+    std::fs::create_dir_all(&journal).expect("create journal dir");
+
+    let owner_env = [
+        ("MINDCORE_AUTHORITY_ROOT", root.to_str().unwrap()),
+        ("MINDCORE_JOURNAL_DIR", journal.to_str().unwrap()),
+        ("MINDCORE_TENANT", TENANT),
+        ("MINDCORE_PRINCIPAL_ID", OWNER),
+        ("MINDCORE_MODE", "auto"),
+    ];
+
+    let created = parse_json_stdout(
+        &bin()
+            .envs(owner_env)
+            .args(["mind", "create", "--display-name", "SplitGrant", "--json"])
+            .output()
+            .expect("mind create"),
+        "mind create",
+    );
+    let mind_id = created["mind_id"].as_str().unwrap().to_owned();
+
+    let mind_env = [
+        ("MINDCORE_AUTHORITY_ROOT", root.to_str().unwrap()),
+        ("MINDCORE_JOURNAL_DIR", journal.to_str().unwrap()),
+        ("MINDCORE_TENANT", TENANT),
+        ("MINDCORE_MIND_ID", mind_id.as_str()),
+        ("MINDCORE_PRINCIPAL_ID", OWNER),
+        ("MINDCORE_MODE", "auto"),
+    ];
+
+    parse_json_stdout(
+        &bin()
+            .envs(mind_env)
+            .args(["subject", "ensure", "--subject", SUBJECT, "--json"])
+            .output()
+            .expect("subject ensure"),
+        "subject ensure",
+    );
+
+    // Issue separate grants: `capture`, `review`, and `records_write` — no single grant has both
+    // `review` and `records_write`.
+    for (cap, key) in [
+        ("capture", "grt-split-cap"),
+        ("review", "grt-split-rev"),
+        ("records_write", "grt-split-rw"),
+    ] {
+        parse_json_stdout(
+            &bin()
+                .envs(mind_env)
+                .args([
+                    "--allow-admin-writes",
+                    "--json",
+                    "grant",
+                    "issue",
+                    "--grantee",
+                    WORKER,
+                    "--capability",
+                    cap,
+                    "--subject",
+                    SUBJECT,
+                    "--idempotency-key",
+                    key,
+                ])
+                .output()
+                .expect("grant issue split"),
+            key,
+        );
+    }
+
+    let worker_env = [
+        ("MINDCORE_AUTHORITY_ROOT", root.to_str().unwrap()),
+        ("MINDCORE_JOURNAL_DIR", journal.to_str().unwrap()),
+        ("MINDCORE_TENANT", TENANT),
+        ("MINDCORE_MIND_ID", mind_id.as_str()),
+        ("MINDCORE_PRINCIPAL_ID", WORKER),
+        ("MINDCORE_MODE", "auto"),
+    ];
+
+    let split_refusal = bin()
+        .envs(worker_env)
+        .args([
+            "--allow-admin-writes",
+            "--json",
+            "capture",
+            "--subject",
+            SUBJECT,
+            "--content",
+            "Split grants must not auto-promote or capture.",
+            "--idempotency-key",
+            "ap-split-1",
+            "--source-id",
+            "src/split",
+            "--quote-span",
+            r#"{"byte_start":0,"byte_end":5}"#,
+            "--auto-promote",
+        ])
+        .output()
+        .expect("capture auto-promote split grants");
+    assert_json_error(
+        &split_refusal,
+        3,
+        "NOT_AUTHORIZED",
+        "capture --auto-promote with split review/records_write grants",
+    );
+    let split_err: Value = serde_json::from_slice(&split_refusal.stderr).unwrap();
+    assert_eq!(split_err["details"]["split_across_grants"], true);
+
+    let pending_after_split = parse_json_stdout(
+        &bin()
+            .envs(mind_env)
+            .args([
+                "candidates",
+                "list",
+                "--subject",
+                SUBJECT,
+                "--status",
+                "pending",
+                "--json",
+            ])
+            .output()
+            .expect("candidates list after split refusal"),
+        "candidates list after split refusal",
+    );
+    assert!(
+        pending_after_split["candidates"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "split-grant refusal must leave zero pending candidates: {pending_after_split}"
+    );
+
+    // CLI --mode read_only + --allow-admin-writes must refuse READ_ONLY_SECONDARY (exit 3).
+    let read_only_refusal = bin()
+        .envs(mind_env)
+        .args([
+            "--mode",
+            "read_only",
+            "--allow-admin-writes",
+            "--json",
+            "capture",
+            "--subject",
+            SUBJECT,
+            "--content",
+            "Read-only must refuse auto-promote.",
+            "--idempotency-key",
+            "ap-ro-1",
+            "--source-id",
+            "src/ro",
+            "--quote-span",
+            r#"{"byte_start":0,"byte_end":5}"#,
+            "--auto-promote",
+        ])
+        .output()
+        .expect("capture auto-promote read_only");
+    assert_json_error(
+        &read_only_refusal,
+        3,
+        "READ_ONLY_SECONDARY",
+        "capture --auto-promote in read_only mode",
+    );
+
+    // MCP mind_frame null-as-omitted and request+ergonomic conflict checks.
+    let mcp_reqs = [
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"mind_frame","arguments":{"request":null,"subject":"subj_bootstrap","selection":null,"host_ext":null,"watermark":null,"budget":1024,"now":"2026-12-26T12:00:00Z"}}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mind_frame","arguments":{"request":{"mind_id":"x"},"subject":"subj_bootstrap"}}}"#,
+    ];
+    let resps = run_mcp_session(&root, &mind_id, OWNER, Some(&journal), false, &mcp_reqs);
+    assert_eq!(resps.len(), 2);
+    assert_eq!(resps[0]["result"]["isError"], false, "{}", resps[0]);
+    assert_eq!(resps[1]["result"]["isError"], true, "{}", resps[1]);
+    assert_eq!(
+        parse_tool_payload(&resps[1], "mind_frame request conflict")["code"],
+        "INVALID_INPUT"
+    );
+}

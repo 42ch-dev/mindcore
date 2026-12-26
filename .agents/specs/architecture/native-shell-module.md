@@ -401,8 +401,9 @@ because `nsh-core` moves faster than the workspace, while `version`, `license`, 
 - `crates/mindcore-nshm/src/error.rs` — the refusal probe, the wire code enum and the shared
   refusal mapping.
 - `crates/mindcore-nshm/src/services.rs` — the `HostServices` wiring.
-- `crates/mindcore-nshm/nsh-api/` — the API record produced by `nsh compat record` and packaged
-  via `include` in `crates/mindcore-nshm/Cargo.toml`.
+- `crates/mindcore-nshm/nsh-api/` — the API record produced by `nsh compat record` over all Cargo
+  features (including `deliberation`) and packaged via `include` in
+  `crates/mindcore-nshm/Cargo.toml`; `nsh compat check` therefore expects that same feature set.
 - `crates/mindcore-nshm/Cargo.toml` — the features, the runtime dependency and the edition
   override.
 - `crates/mindcore-nshm/tests/{client_surface,declarations,deliberation,multiprocess_rw,paged_reads,write_contract}.rs`

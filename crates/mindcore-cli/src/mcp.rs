@@ -537,12 +537,30 @@ fn handle_tool_call(req_id: Value, params: &Value, conn: &ConnectionArgs) -> Val
     }
 }
 
+const FRAME_ERGONOMIC_KEYS: &[&str] = &[
+    "subject",
+    "counterparty_id",
+    "scene_ctx",
+    "query",
+    "selection",
+    "max_items",
+    "k",
+    "per_document_cap",
+    "budget",
+    "min_reserve",
+    "now",
+    "host_ext",
+    "watermark",
+];
+
 fn dispatch_tool(name: &str, args: &Value, conn: &ConnectionArgs) -> Result<Value, CliError> {
     let config = MindConfig::from_args(conn)?;
     block_on(async {
-        let mind = open_mind(&config).await?;
-        match name {
-            TOOL_STATUS => Ok(ops::status(&mind, &config)),
+        let opened = open_mind(&config).await?;
+        let mind = &opened.mind;
+        let result = async {
+            match name {
+                TOOL_STATUS => Ok(ops::status(mind, &config)),
             TOOL_RECALL_CONTEXT => {
                 let subject = req_str(args, "subject")?;
                 let selection = args
@@ -569,7 +587,7 @@ fn dispatch_tool(name: &str, args: &Value, conn: &ConnectionArgs) -> Result<Valu
                         None => None,
                     };
                 ops::recall_context(
-                    &mind,
+                    mind,
                     RecallContextParams {
                         recall: RecallParams {
                             subject,
@@ -599,7 +617,7 @@ fn dispatch_tool(name: &str, args: &Value, conn: &ConnectionArgs) -> Result<Valu
                 let query = opt_str(args, "query")?;
                 let cursor = opt_str(args, "cursor")?;
                 ops::recall(
-                    &mind,
+                    mind,
                     RecallParams {
                         subject,
                         selection,
@@ -616,7 +634,7 @@ fn dispatch_tool(name: &str, args: &Value, conn: &ConnectionArgs) -> Result<Valu
                 let limit_raw = opt_u64(args, "limit")?.unwrap_or(10);
                 let limit = usize::try_from(limit_raw)
                     .map_err(|_| CliError::invalid_input("limit out of range"))?;
-                ops::search(&mind, query, limit).await
+                ops::search(mind, query, limit).await
             }
             TOOL_KNOWLEDGE_LIST => {
                 let limit = match opt_u64(args, "limit")? {
@@ -627,18 +645,30 @@ fn dispatch_tool(name: &str, args: &Value, conn: &ConnectionArgs) -> Result<Valu
                     None => None,
                 };
                 let cursor = opt_str(args, "cursor")?;
-                ops::knowledge_list(&mind, limit, cursor).await
+                ops::knowledge_list(mind, limit, cursor).await
             }
             TOOL_KNOWLEDGE_GET => {
                 let entry_id = req_str(args, "entry_id")?;
                 let revision = opt_u64(args, "revision")?;
-                ops::knowledge_get(&mind, entry_id, revision).await
+                ops::knowledge_get(mind, entry_id, revision).await
             }
-            TOOL_COGNITION_READ => ops::cognition_read(&mind).await,
+            TOOL_COGNITION_READ => ops::cognition_read(mind).await,
             TOOL_FRAME => {
-                let arguments = if let Some(req_val) = args.get("request") {
-                    if !req_val.is_object() {
+                let request_arg = match args.get("request") {
+                    None | Some(Value::Null) => None,
+                    Some(val) if val.is_object() => Some(val),
+                    Some(_) => {
                         return Err(CliError::invalid_input("request must be a JSON object"));
+                    }
+                };
+                let arguments = if let Some(req_val) = request_arg {
+                    if let Some(conflict) = FRAME_ERGONOMIC_KEYS
+                        .iter()
+                        .find(|key| args.get(**key).is_some_and(|v| !v.is_null()))
+                    {
+                        return Err(CliError::invalid_input(format!(
+                            "request cannot be combined with ergonomic parameter '{conflict}'"
+                        )));
                     }
                     req_val.clone()
                 } else {
@@ -646,10 +676,13 @@ fn dispatch_tool(name: &str, args: &Value, conn: &ConnectionArgs) -> Result<Valu
                     let counterparty_id = opt_str(args, "counterparty_id")?.unwrap_or("");
                     let scene_ctx = opt_str(args, "scene_ctx")?.unwrap_or("");
                     let query = opt_str(args, "query")?.unwrap_or("");
-                    let selection = args
-                        .get("selection")
-                        .cloned()
-                        .unwrap_or_else(|| json!({ "mode": "subject_all" }));
+                    let selection = match args.get("selection") {
+                        None | Some(Value::Null) => json!({ "mode": "subject_all" }),
+                        Some(val) if val.is_object() => val.clone(),
+                        Some(_) => {
+                            return Err(CliError::invalid_input("selection must be a JSON object"));
+                        }
+                    };
                     let max_items = opt_u64(args, "max_items")?.unwrap_or(20);
                     let k = usize::try_from(opt_u64(args, "k")?.unwrap_or(10))
                         .map_err(|_| CliError::invalid_input("k out of range"))?;
@@ -663,13 +696,25 @@ fn dispatch_tool(name: &str, args: &Value, conn: &ConnectionArgs) -> Result<Valu
                         usize::try_from(opt_u64(args, "min_reserve")?.unwrap_or(0))
                             .map_err(|_| CliError::invalid_input("min_reserve out of range"))?;
                     let now = match opt_str(args, "now")? {
-                        Some(raw) => Some(ops::parse_rfc3339(raw)?),
+                        Some(raw) => Some(ops::parse_rfc3339(raw, "now")?),
                         None => None,
                     };
-                    let host_ext = args.get("host_ext").cloned();
-                    let watermark = args.get("watermark").cloned();
+                    let host_ext = match args.get("host_ext") {
+                        None | Some(Value::Null) => None,
+                        Some(val) if val.is_object() => Some(val.clone()),
+                        Some(_) => {
+                            return Err(CliError::invalid_input("host_ext must be a JSON object"));
+                        }
+                    };
+                    let watermark = match args.get("watermark") {
+                        None | Some(Value::Null) => None,
+                        Some(val) if val.is_object() => Some(val.clone()),
+                        Some(_) => {
+                            return Err(CliError::invalid_input("watermark must be a JSON object"));
+                        }
+                    };
                     ops::build_frame_arguments(
-                        &mind,
+                        mind,
                         FrameParams {
                             subject,
                             counterparty_id,
@@ -687,19 +732,19 @@ fn dispatch_tool(name: &str, args: &Value, conn: &ConnectionArgs) -> Result<Valu
                         },
                     )?
                 };
-                ops::frame(&mind, arguments).await
+                ops::frame(mind, arguments).await
             }
             TOOL_READ_SOURCE => {
                 let entry_id = req_str(args, "entry_id")?;
                 let version = opt_u64(args, "version")?;
-                ops::read_source(&mind, entry_id, version).await
+                ops::read_source(mind, entry_id, version).await
             }
             TOOL_SOURCE_PASSAGE => {
                 let entry_id = req_str(args, "entry_id")?;
                 let version = req_u64(args, "version")?;
                 let byte_start = req_u64(args, "byte_start")?;
                 let byte_end = req_u64(args, "byte_end")?;
-                ops::source_passage(&mind, entry_id, version, byte_start, byte_end).await
+                ops::source_passage(mind, entry_id, version, byte_start, byte_end).await
             }
             TOOL_CAPTURE => {
                 let subject = req_str(args, "subject")?;
@@ -724,7 +769,7 @@ fn dispatch_tool(name: &str, args: &Value, conn: &ConnectionArgs) -> Result<Valu
                 let context = opt_str(args, "context")?;
                 let kind_hint = opt_str(args, "kind_hint")?;
                 let occurred_at = match opt_str(args, "occurred_at")? {
-                    Some(s) => Some(ops::parse_rfc3339(s)?),
+                    Some(s) => Some(ops::parse_rfc3339(s, "occurred_at")?),
                     None => None,
                 };
                 let auto_promote = match args.get("auto_promote") {
@@ -747,7 +792,7 @@ fn dispatch_tool(name: &str, args: &Value, conn: &ConnectionArgs) -> Result<Valu
                 };
                 if auto_promote {
                     ops::capture_auto_promote(
-                        &mind,
+                        mind,
                         params,
                         AutoPromoteContext {
                             allow_admin_writes: config.allow_admin_writes,
@@ -757,7 +802,7 @@ fn dispatch_tool(name: &str, args: &Value, conn: &ConnectionArgs) -> Result<Valu
                     )
                     .await
                 } else {
-                    ops::capture(&mind, params).await
+                    ops::capture(mind, params).await
                 }
             }
             TOOL_REVIEW => {
@@ -772,7 +817,7 @@ fn dispatch_tool(name: &str, args: &Value, conn: &ConnectionArgs) -> Result<Valu
                         CliError::invalid_input(format!("invalid review decision: {err}"))
                     })?;
                 ops::review(
-                    &mind,
+                    mind,
                     config.allow_admin_writes,
                     candidate_id,
                     &decision,
@@ -791,7 +836,7 @@ fn dispatch_tool(name: &str, args: &Value, conn: &ConnectionArgs) -> Result<Valu
                     CliError::invalid_input(format!("invalid KnowledgeEntry: {err}"))
                 })?;
                 ops::knowledge_put(
-                    &mind,
+                    mind,
                     config.allow_admin_writes,
                     entry,
                     expected_base_revision,
@@ -805,7 +850,7 @@ fn dispatch_tool(name: &str, args: &Value, conn: &ConnectionArgs) -> Result<Valu
                 let superseding_entry_id = req_str(args, "superseding_entry_id")?;
                 let idempotency_key = req_str(args, "idempotency_key")?;
                 ops::knowledge_supersede(
-                    &mind,
+                    mind,
                     config.allow_admin_writes,
                     entry_id,
                     expected_base_revision,
@@ -819,7 +864,7 @@ fn dispatch_tool(name: &str, args: &Value, conn: &ConnectionArgs) -> Result<Valu
                 let expected_base_revision = opt_u64(args, "expected_base_revision")?;
                 let idempotency_key = req_str(args, "idempotency_key")?;
                 ops::knowledge_revoke(
-                    &mind,
+                    mind,
                     config.allow_admin_writes,
                     entry_id,
                     expected_base_revision,
@@ -836,7 +881,7 @@ fn dispatch_tool(name: &str, args: &Value, conn: &ConnectionArgs) -> Result<Valu
                     serde_json::from_value(req_val).map_err(|err| {
                         CliError::invalid_input(format!("invalid KnowledgeAdoptRequest: {err}"))
                     })?;
-                ops::adopt(&mind, config.allow_admin_writes, &request).await
+                ops::adopt(mind, config.allow_admin_writes, &request).await
             }
             TOOL_WRITE_RECEIPT => {
                 let kind = match req_str(args, "kind")? {
@@ -854,7 +899,7 @@ fn dispatch_tool(name: &str, args: &Value, conn: &ConnectionArgs) -> Result<Valu
                 let request_id = opt_str(args, "request_id")?;
                 let digest = opt_str(args, "digest")?;
                 ops::write_receipt(
-                    &mind,
+                    mind,
                     config.allow_admin_writes,
                     WriteReceiptParams {
                         kind,
@@ -867,7 +912,11 @@ fn dispatch_tool(name: &str, args: &Value, conn: &ConnectionArgs) -> Result<Valu
                 .await
             }
             other => Err(CliError::invalid_input(format!("unknown tool: {other}"))),
+            }
         }
+        .await;
+        opened.close().await;
+        result
     })
 }
 

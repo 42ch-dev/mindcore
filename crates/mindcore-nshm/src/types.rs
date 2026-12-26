@@ -1599,8 +1599,6 @@ mod tests {
             AccessModeKind::ReadWrite
         );
 
-        MindcoreClient::close(client)
-            .await
-            .expect("client closes");
+        MindcoreClient::close(client).await.expect("client closes");
     }
 }
