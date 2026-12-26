@@ -30,8 +30,8 @@ serving = ["dep:spoke-connect", "spoke-connect/remote-adapter"]
 test-gates = []
 
 [dependencies]
-mindcore-base = { path = "../mindcore-base", version = "0.2.0-rc.1" }
-mindcore-spi = { path = "../mindcore-spi", version = "0.2.0-rc.1", default-features = false }
+mindcore-base = { path = "../mindcore-base", version = "0.2.0-rc.2" }
+mindcore-spi = { path = "../mindcore-spi", version = "0.2.0-rc.2", default-features = false }
 spoke-schemas.workspace = true
 spoke-operations.workspace = true
 serde.workspace = true
