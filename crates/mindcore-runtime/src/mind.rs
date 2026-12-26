@@ -457,18 +457,12 @@ fn validate_idempotency_key(key: &str) -> SpokeResult<()> {
     )
 }
 
-/// One entry aimed at the reserved document label: the type and the id prefix both belong to the
-/// document gate, so a raw row is never written under either.
-fn document_label_refusal(entry: &KnowledgeEntry) -> Option<SpokeReject> {
-    if entry.entry_type != DOCUMENT_TYPE && !entry.entry_id.starts_with(DOCUMENT_PREFIX) {
-        return None;
-    }
-    Some(SpokeReject {
+fn document_label_reject(entry_id: &str) -> SpokeReject {
+    SpokeReject {
         code: SpokeRejectCode::InvalidInput,
         message: format!(
-            "knowledge entry {} carries the reserved document label; write it through the \
-             document gate",
-            entry.entry_id
+            "knowledge entry {entry_id} carries the reserved document label; write it through \
+             the document gate"
         ),
         details: Some(Map::from_iter([
             (
@@ -480,7 +474,37 @@ fn document_label_refusal(entry: &KnowledgeEntry) -> Option<SpokeReject> {
                 Value::String("terminal".to_string()),
             ),
         ])),
-    })
+    }
+}
+
+/// One entry aimed at the reserved document label: the type and the id prefix both belong to the
+/// document gate, so a raw row is never written under either.
+fn document_label_refusal(entry: &KnowledgeEntry) -> Option<SpokeReject> {
+    if entry.entry_type != DOCUMENT_TYPE && !entry.entry_id.starts_with(DOCUMENT_PREFIX) {
+        return None;
+    }
+    Some(document_label_reject(&entry.entry_id))
+}
+
+/// Refuse retiring or targeting a reserved document row (`spec.` prefix or `spec` entry type),
+/// matching [`document_label_refusal`] on [`Mind::knowledge_put_inner`].
+async fn document_retire_refusal(
+    tx: &mut Transaction<'_, Sqlite>,
+    collection: &str,
+    entry_id: &str,
+) -> Option<SpokeReject> {
+    if entry_id.starts_with(DOCUMENT_PREFIX) {
+        return Some(document_label_reject(entry_id));
+    }
+    match read_entry(tx, collection, entry_id).await {
+        SpokeResult::Ok(entry) => document_label_refusal(&entry),
+        // Missing or already-retired rows fall through to supersede_entry_in / revoke_entry_in so
+        // they keep their own NotFound / already-retired refusal semantics.
+        SpokeResult::Reject(reject) if reject.code == SpokeRejectCode::KnowledgeEntryNotFound => {
+            None
+        }
+        SpokeResult::Reject(reject) => Some(reject),
+    }
 }
 
 /// One Knowledge put's request digest: the Mind, the collection, the target, whether this is the
@@ -2753,6 +2777,7 @@ impl Mind {
     ///
     /// Live `knowledge_write` admission, the idempotency probe, the supersede update, and the
     /// committed receipt insert share one `BEGIN IMMEDIATE` transaction. A registered carrier, a
+    /// reserved document entry (`spec.` id or `spec` entry type, as source or target), a
     /// self-supersede, a missing or already retired entry, a revision mismatch
     /// (`StoredRevisionStale`), or a mismatched idempotency digest (`IdempotencyConflict`) is
     /// refused without writing.
@@ -2778,9 +2803,9 @@ impl Mind {
     ///
     /// Live `knowledge_write` admission, the idempotency probe, the revoke update, and the
     /// committed receipt insert share one `BEGIN IMMEDIATE` transaction. A registered carrier, a
-    /// missing or already retired entry, a stale `expected_base_revision`
-    /// (`StoredRevisionStale`), or a mismatched idempotency digest (`IdempotencyConflict`) is
-    /// refused without writing.
+    /// reserved document entry (`spec.` id or `spec` entry type), a missing or already retired
+    /// entry, a stale `expected_base_revision` (`StoredRevisionStale`), or a mismatched idempotency
+    /// digest (`IdempotencyConflict`) is refused without writing.
     pub async fn knowledge_revoke(
         &self,
         entry_id: &str,
@@ -2872,6 +2897,22 @@ impl Mind {
             }
             SpokeResult::Ok(None) => {}
             SpokeResult::Reject(reject) => {
+                let _ = guard.rollback().await;
+                return SpokeResult::Reject(reject);
+            }
+        }
+        // Reserved document rows (`spec.` id or `spec` entry type) belong to the Git-backed
+        // document lifecycle seam, matching `knowledge_put_inner`.
+        if let Some(reject) =
+            document_retire_refusal(&mut guard, &self.row.knowledge.collection, entry_id).await
+        {
+            let _ = guard.rollback().await;
+            return SpokeResult::Reject(reject);
+        }
+        if let Some(target) = superseding_entry_id {
+            if let Some(reject) =
+                document_retire_refusal(&mut guard, &self.row.knowledge.collection, target).await
+            {
                 let _ = guard.rollback().await;
                 return SpokeResult::Reject(reject);
             }
@@ -3965,9 +4006,14 @@ impl Mind {
         }
     }
 
-    /// Dismiss one pending candidate and answer the settled receipt, not a `MemoryStage`: the
-    /// same stage → publish → settle fold `review` runs, without the records a decision stages.
-    /// The candidate's admission, revision and idempotency semantics are the adapter's.
+    /// Dismiss one pending candidate and answer the settled receipt, not a `MemoryStage`.
+    ///
+    /// When no journal publisher is bound, fresh dismissals settle atomically in a single SQLite
+    /// transaction and are allowed under `AccessMode::SharedSqlite` as well as `ReadWrite`
+    /// (`AccessMode::ReadOnly` refuses `READ_ONLY_SECONDARY`). When a publisher is bound, the
+    /// handle requires exclusive `AccessMode::ReadWrite` and runs the same stage → publish → settle
+    /// fold `review` runs, without the records a decision stages. The candidate's admission,
+    /// revision and idempotency semantics are the adapter's.
     pub async fn dismiss_candidate(
         &self,
         request: &MemoryCandidatesDismissRequest,
@@ -4007,12 +4053,18 @@ impl Mind {
 
     /// Review one pending candidate and answer the settled receipt, not a `MemoryStage`.
     ///
-    /// The fold stages the whole decision inside one immediate-write transaction, reads the
-    /// staged intent on it and publishes the owed targets before the staging is durable: a
-    /// refused publication rolls everything back — no record, no intent, a pending candidate —
-    /// and the same idempotency key can be repeated. Only after a successful publication does
-    /// the staging commit; settlement then runs on a second transaction, and any failure from
-    /// there answers `OUTCOME_UNCERTAIN` because durable work may be outstanding.
+    /// When no journal publisher is bound, fresh decisions settle atomically in a single SQLite
+    /// transaction and are allowed under `AccessMode::SharedSqlite` as well as `ReadWrite`
+    /// (`AccessMode::ReadOnly` refuses `READ_ONLY_SECONDARY`). Retained unsettled receipts from a
+    /// prior publisher-bound run still answer `OUTCOME_UNCERTAIN` without a publisher.
+    ///
+    /// When a journal publisher is bound, the handle requires exclusive `AccessMode::ReadWrite` and
+    /// the fold stages the whole decision inside one immediate-write transaction, reads the staged
+    /// intent on it and publishes the owed targets before the staging is durable: a refused
+    /// publication rolls everything back — no record, no intent, a pending candidate — and the same
+    /// idempotency key can be repeated. Only after a successful publication does the staging
+    /// commit; settlement then runs on a second transaction, and any failure from there answers
+    /// `OUTCOME_UNCERTAIN` because durable work may be outstanding.
     ///
     /// Every read the decision rests on — the candidate's status and revision, the admission
     /// read behind a live candidate — happens inside the accepted job too: the caller's
@@ -4034,8 +4086,12 @@ impl Mind {
 
     /// [`Self::review`] answering the receipt it settled: the candidate's own admission runs in
     /// the staging transaction, a repeated key reports the receipt that transaction already holds,
-    /// and an in-flight staging is settled and read back before its settlement commits. The
-    /// returned receipt is therefore the committed row itself, never a lookup after the write.
+    /// and a fresh decision settles and reads the receipt back before committing — inside the same
+    /// SQLite transaction when no publisher is bound (allowed under `ReadWrite` and `SharedSqlite`),
+    /// or during the second settlement transaction when a publisher is bound (exclusive `ReadWrite`
+    /// only). Retained unsettled receipts from a prior publisher-bound run still answer
+    /// `OUTCOME_UNCERTAIN` without a publisher. The returned receipt is therefore the committed row
+    /// itself, never a lookup after the write.
     ///
     /// The caller key is judged first: an empty, over-128-byte or control-carrying key refuses
     /// `INVALID_INPUT` before any transaction opens, so a refused review stages nothing.

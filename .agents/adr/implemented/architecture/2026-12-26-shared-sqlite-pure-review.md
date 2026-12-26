@@ -1,7 +1,7 @@
 # ADR: Pure-SQLite `review` and `dismiss_candidate` under `AccessMode::SharedSqlite`
 Status: implemented — shipped in `mindcore-runtime`
 Date: 2026-12-26
-Related: `2026-12-25-concurrent-sqlite-route-a-lite.md`, `2026-12-25-multiprocess-single-writer-readers.md`, `../../specs/architecture/facade.md`
+Related: `2026-12-25-concurrent-sqlite-route-a-lite.md`, `2026-12-25-multiprocess-single-writer-readers.md`, `../../../specs/architecture/facade.md`
 Builds-on: `2026-12-25-concurrent-sqlite-route-a-lite.md` (Route A-lite `AccessMode::SharedSqlite` and `ensure_sqlite_writable()`)
 
 ## Problem
@@ -105,4 +105,4 @@ any promoted records:
   publisher (`a_dismissal_without_a_publisher_settles_atomically_in_sqlite`) and retained
   unsettled receipt refusal without a publisher
   (`a_retained_receipt_without_a_publisher_keeps_the_uncertain_outcome`).
-- See [`facade.md`](../../specs/architecture/facade.md) for the updated facade contract.
+- See [`facade.md`](../../../specs/architecture/facade.md) for the updated facade contract.

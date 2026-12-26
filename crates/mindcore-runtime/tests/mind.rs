@@ -1813,6 +1813,95 @@ async fn knowledge_supersede_and_revoke_enforce_admission_carrier_self_cas_and_r
     );
 }
 
+#[tokio::test]
+async fn knowledge_supersede_and_revoke_refuse_reserved_document_entries() {
+    let fixture = knowledge_fixture().await;
+    let handle = fixture.handle().await;
+
+    ok(handle
+        .knowledge_put(entry("ke_live", "ordinary live fact"), None, "kp-live")
+        .await);
+    ok(handle
+        .write_document(&source("spec.notes", "Hello world\n"), None, "wd-spec")
+        .await);
+
+    // Insert a non-`spec.` row carrying the reserved `spec` entry type directly to prove the
+    // stored-type guard catches rows that lack the `spec.` prefix.
+    let collection =
+        mindcore_sqlite::minds::knowledge_collection_of(&MindId::new(fixture.mind.as_str()));
+    let mut typed = entry("ke_spec_type", "document by type");
+    typed.entry_type = "spec".to_string();
+    typed.revision = Some(1);
+    let payload = serde_json::to_string(&typed).expect("serialize typed document row");
+    sqlx::query(
+        "INSERT INTO knowledge_entries \
+         (collection, entry_id, revision, payload, created_at, updated_at) \
+         VALUES (?, ?, 1, ?, '2026-12-26T00:00:00Z', '2026-12-26T00:00:00Z')",
+    )
+    .bind(&collection)
+    .bind(&typed.entry_id)
+    .bind(payload)
+    .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
+    .await
+    .expect("seed non-prefixed spec row");
+
+    for (label, result) in [
+        (
+            "supersede spec. source",
+            handle
+                .knowledge_supersede("spec.notes", 1, "ke_live", "ks-spec-src")
+                .await,
+        ),
+        (
+            "supersede spec. target",
+            handle
+                .knowledge_supersede("ke_live", 1, "spec.notes", "ks-spec-dst")
+                .await,
+        ),
+        (
+            "revoke spec.",
+            handle
+                .knowledge_revoke("spec.notes", Some(1), "kr-spec")
+                .await,
+        ),
+        (
+            "supersede spec-typed source",
+            handle
+                .knowledge_supersede("ke_spec_type", 1, "ke_live", "ks-type-src")
+                .await,
+        ),
+        (
+            "supersede spec-typed target",
+            handle
+                .knowledge_supersede("ke_live", 1, "ke_spec_type", "ks-type-dst")
+                .await,
+        ),
+        (
+            "revoke spec-typed",
+            handle
+                .knowledge_revoke("ke_spec_type", Some(1), "kr-type")
+                .await,
+        ),
+    ] {
+        let reject = reject_of(result);
+        assert_eq!(reject.code, SpokeRejectCode::InvalidInput, "{label}");
+        assert_eq!(reason(&reject), Some("DOCUMENT_LABEL_INVALID"), "{label}");
+    }
+
+    // Nothing was mutated and no receipt was recorded for any refused attempt.
+    let live = ok(handle.knowledge_get("ke_live", None).await);
+    assert_eq!(live.revision, Some(1));
+    let mut conn = fixture.store.connection().acquire().await.expect("conn");
+    let receipts: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM memory_receipts WHERE idempotency_key IN \
+         ('ks-spec-src', 'ks-spec-dst', 'kr-spec', 'ks-type-src', 'ks-type-dst', 'kr-type')",
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .expect("count receipts");
+    assert_eq!(receipts, 0);
+}
+
 /// One promotion over the supplied evidence; `record_ids` names no memory record
 /// because a subjectless snapshot serves no memory page.
 struct SettlingReasoner;

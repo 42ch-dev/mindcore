@@ -79,6 +79,8 @@ destination are the host's and the Mind's, never request-selected.
 | `knowledge_get(entry_id, revision)` | `read_entry`, or `read_entry_at_revision` when a revision is named, on the row's collection | one read transaction, rolled back | space-wide `knowledge_read` |
 | `knowledge_put(entry, expected, key)` | the validated write gate on the row's collection: live admission, the receipt probe under the caller's key, the anchor/CAS checks, the store's `write_entry` — the one cognition validation boundary — and the receipt that binds the write | one `BEGIN IMMEDIATE`, committed | the gate's live space-wide `knowledge_write` admission on that transaction, before the key's receipt is probed |
 | `knowledge_put_carrier(entry, expected, key)` | the same gate on the carrier seam: the id must be the row's `carrier_entry_id`, the entry stays unanchored and keeps its stored `entry_type` | one `BEGIN IMMEDIATE`, committed | the gate's live space-wide `knowledge_write` admission on that transaction |
+| `knowledge_supersede(entry_id, expected_base_revision, superseding_entry_id, key)` | the gated supersede path on the row's collection: `ensure_writable()`, key validation, live admission, the receipt probe under the caller's key, reserved-document refusal on both source and target, `supersede_entry_in` (carrier, self-supersede, missing/already-retired and `StoredRevisionStale` checks) and the committed receipt, returning `KnowledgeRetireOutcome` | one `BEGIN IMMEDIATE`, committed (exclusive `ReadWrite`-only; `READ_ONLY_SECONDARY` under `SharedSqlite` and `ReadOnly`) | live space-wide `knowledge_write` admission on that transaction, before the key's receipt is probed |
+| `knowledge_revoke(entry_id, expected_base_revision, key)` | the gated revoke path on the row's collection: `ensure_writable()`, key validation, live admission, the receipt probe under the caller's key, reserved-document refusal, `revoke_entry_in` (carrier, missing/already-retired and optional `StoredRevisionStale` checks) and the committed receipt, returning `KnowledgeRetireOutcome` | one `BEGIN IMMEDIATE`, committed (exclusive `ReadWrite`-only; `READ_ONLY_SECONDARY` under `SharedSqlite` and `ReadOnly`) | live space-wide `knowledge_write` admission on that transaction, before the key's receipt is probed |
 | `knowledge_list()` | `list_entries_in` on the row's collection — the bounded list: over 512 live entries the store's `COLLECTION_OVER_CAPACITY` answers, and `knowledge_list_page` is the separate path past that bound | one read transaction, rolled back | space-wide `knowledge_read` |
 | `knowledge_list_page(limit, cursor)` | the store's `knowledge_entry_page` keyset helper on the row's collection — the same live, non-document predicate and `entry_id ASC` order as `knowledge_list`, `1..=512` rows per page | one read transaction, rolled back | space-wide `knowledge_read` |
 | `knowledge_get_many(entry_ids)` | `read_entry` per id on the row's collection, all on one transaction, answering aligned slots: an absent row answers `None`, any other refusal the call's | one read transaction, rolled back; an empty set opens no transaction | space-wide `knowledge_read`, admitted once for a non-empty set; an empty set performs no admission |
@@ -158,7 +160,8 @@ reads that grant before it interprets the run id, the methodology, the import or
 
 Every receipted export takes the caller's own key: `capture`, `review` and `absorb` carry it as the
 request's `idempotency_key`, `adopt` as the adoption request's, `knowledge_put`,
-`knowledge_put_carrier` and `write_document` as their third argument or request id — one
+`knowledge_put_carrier` and `write_document` as their third argument or request id, and
+`knowledge_supersede` and `knowledge_revoke` as their final argument — one
 `1..=128`-byte, control-free domain, refused `InvalidInput` before any transaction opens, so a
 refused key writes no receipt, intent or row. The key's identity is the handle's authenticated
 principal, the opened Mind, the operation and the key, so one principal's key in one Mind is one
@@ -168,11 +171,17 @@ naturally idempotent or unkeyed state transitions, take no caller key and answer
 
 A write answers the receipt it settled, not only its record. Inside the write's own transaction the
 gate probes its receipt store before writing — `memory_receipts` for the Memory writes and for
-`knowledge_put`/`knowledge_put_carrier` (`knowledge.adopt` for an adoption), `write_intents` for a
-document — under the RFC 8785 JCS SHA-256 digest of the request, reusing the one canonicalization the
-served surface uses. The same key carrying the same request replays one record and the receipt it
-holds (`replayed: true`) and writes nothing; the same key carrying another request answers
-`IdempotencyConflict`, with `details.reason = "REQUEST_DIGEST_MISMATCH"` on the Knowledge paths. A
+`knowledge_put`/`knowledge_put_carrier`/`knowledge_supersede`/`knowledge_revoke` (`knowledge.adopt`
+for an adoption), `write_intents` for a document — under the RFC 8785 JCS SHA-256 digest of the
+request, reusing the one canonicalization the served surface uses. The same key carrying the same
+request replays one record and the receipt it holds (`replayed: true`) and writes nothing; the same
+key carrying another request answers `IdempotencyConflict`, with `details.reason =
+"REQUEST_DIGEST_MISMATCH"` on the Knowledge paths. `knowledge_supersede` and `knowledge_revoke`
+return `KnowledgeRetireOutcome` (`entry_id`, `revision`, `superseded_by`, `receipt` and `replayed`),
+run `ensure_writable()` (refusing `READ_ONLY_SECONDARY` under `SharedSqlite` and `ReadOnly`), admit
+live space-wide `knowledge_write` before probing the receipt, and refuse reserved document entries
+(`spec.` id or `spec` entry type, including a `knowledge_supersede` target), registered carriers,
+self-supersede, missing or already-retired entries, and `StoredRevisionStale` without writing. A
 Memory write whose receipt is still in flight answers `OutcomeUncertain` (`retry_class: uncertain`),
 and a document write that published nothing and holds no receipt answers `RevisionConflict` with
 `details.reason = "WRITE_UNSETTLED"`; both are resolved by repeating the same request under the same
@@ -644,13 +653,19 @@ host that needs it embeds the adapter or the served surface directly.
 - A failed publication leaves no record, no intent and a pending candidate; a failure after a
   durable staging answers `OUTCOME_UNCERTAIN`.
 - The keyed exports — `capture`, `review`, `absorb`, `adopt`, `knowledge_put`,
-  `knowledge_put_carrier` and `write_document` — require a caller key of `1..=128` control-free
-  bytes, judged before the write's own transaction opens (`adopt` reads the live grant first); the
-  same key and request replay one record with `replayed: true`, and another request under that key
-  answers `IdempotencyConflict`. An uncertain
+  `knowledge_put_carrier`, `knowledge_supersede`, `knowledge_revoke` and `write_document` — require
+  a caller key of `1..=128` control-free bytes, judged before the write's own transaction opens
+  (`adopt` reads the live grant first); the same key and request replay one record with
+  `replayed: true`, and another request under that key answers `IdempotencyConflict`. An uncertain
   Memory settlement stays `OutcomeUncertain` and an unsettled document write answers
   `WRITE_UNSETTLED`; both resolve under the same key. `ensure_subject`, `freeze` and `unfreeze` are
   not keyed: they are naturally idempotent or unkeyed transitions and answer no receipt.
+- `knowledge_supersede` and `knowledge_revoke` answer `KnowledgeRetireOutcome`, run `ensure_writable()`
+  (exclusive `ReadWrite`-only; `READ_ONLY_SECONDARY` under `SharedSqlite` and `ReadOnly`), execute
+  in one `BEGIN IMMEDIATE` transaction with live space-wide `knowledge_write` admission before the
+  receipt probe, and refuse reserved document entries (`spec.` id or `spec` entry type, including a
+  `knowledge_supersede` target), registered carriers, self-supersede, missing or already-retired
+  entries and `StoredRevisionStale` without writing.
 - A receipt lookup runs the handle's live admission before it reads a row: a revoked grant answers
   the fixed `NOT_AUTHORIZED`, and another principal's key — or one used under another Mind — answers
   as unknown without disclosing the record or its digest. No facade step caches a receipt or retries
