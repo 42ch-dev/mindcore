@@ -475,121 +475,21 @@ impl ScopedKnowledgeStore {
             Ok(transaction) => transaction,
             Err(error) => return internal(format!("knowledge supersede could not begin: {error}")),
         };
-        // see .agents/adr/implemented/architecture/2026-11-28-registered-carrier-cannot-be-superseded.md
-        let registered = sqlx::query_scalar::<_, i64>(
-            "SELECT COUNT(*) FROM minds WHERE knowledge_collection = ? AND carrier_entry_id = ?",
-        )
-        .bind(&self.scope.collection)
-        .bind(entry_id)
-        .fetch_one(&mut **transaction)
-        .await;
-        match registered {
-            Ok(0) => {}
-            Ok(_) => {
-                let _ = transaction.rollback().await;
-                return crate::minds::carrier_cannot_be_superseded(entry_id);
-            }
-            Err(error) => {
-                let _ = transaction.rollback().await;
-                return internal(format!(
-                    "the carrier registration could not be read: {error}"
-                ));
-            }
-        }
-        let source = match read_stored_row(
+        let next = match supersede_entry_in(
             &mut transaction,
             &self.scope.collection,
             entry_id,
-            false,
-        )
-        .await
-        {
-            SpokeResult::Ok(source) => source,
-            SpokeResult::Reject(reject) => {
-                let _ = transaction.rollback().await;
-                return SpokeResult::Reject(reject);
-            }
-        };
-        let Ok(stored) = u64::try_from(source.revision) else {
-            let _ = transaction.rollback().await;
-            return internal(format!(
-                "knowledge entry {entry_id} revision column is not a valid revision"
-            ));
-        };
-        if source.superseded_by.is_some() || source.revoked_at.is_some() {
-            let _ = transaction.rollback().await;
-            return invalid_input(format!("knowledge entry {entry_id} is already superseded"));
-        }
-        let mut marked = match decode(&source.payload) {
-            SpokeResult::Ok(entry) => entry,
-            SpokeResult::Reject(reject) => {
-                let _ = transaction.rollback().await;
-                return SpokeResult::Reject(reject);
-            }
-        };
-        if marked.revision != Some(stored) {
-            let _ = transaction.rollback().await;
-            return internal(format!(
-                "knowledge entry {entry_id} revision column and payload disagree"
-            ));
-        }
-        if stored != expected_base_revision {
-            let _ = transaction.rollback().await;
-            return stale(entry_id, Some(expected_base_revision), Some(stored));
-        }
-        let target = match read_stored_row(
-            &mut transaction,
-            &self.scope.collection,
+            expected_base_revision,
             superseding_entry_id,
-            false,
         )
         .await
         {
-            SpokeResult::Ok(target) => target,
+            SpokeResult::Ok(next) => next,
             SpokeResult::Reject(reject) => {
                 let _ = transaction.rollback().await;
                 return SpokeResult::Reject(reject);
             }
         };
-        if target.superseded_by.is_some() || target.revoked_at.is_some() {
-            let _ = transaction.rollback().await;
-            return invalid_input(format!(
-                "knowledge entry {superseding_entry_id} is already superseded"
-            ));
-        }
-        let Some(next) = stored.checked_add(1) else {
-            let _ = transaction.rollback().await;
-            return internal(format!("knowledge entry {entry_id} revision is exhausted"));
-        };
-        let Ok(revision) = i64::try_from(next) else {
-            let _ = transaction.rollback().await;
-            return internal(format!("knowledge entry {entry_id} revision is exhausted"));
-        };
-        marked.revision = Some(next);
-        let payload = match encode(&marked) {
-            SpokeResult::Ok(payload) => payload,
-            SpokeResult::Reject(reject) => {
-                let _ = transaction.rollback().await;
-                return SpokeResult::Reject(reject);
-            }
-        };
-        let written = sqlx::query(
-            "UPDATE knowledge_entries \
-             SET superseded_by = ?, revision = ?, payload = ?, updated_at = ? \
-             WHERE collection = ? AND entry_id = ?",
-        )
-        .bind(superseding_entry_id)
-        .bind(revision)
-        .bind(&payload)
-        .bind(encode_timestamp(Utc::now()))
-        .bind(&self.scope.collection)
-        .bind(entry_id)
-        .execute(&mut **transaction)
-        .await;
-        if let Err(error) = written {
-            let _ = transaction.rollback().await;
-            return internal(format!("knowledge supersede could not be written: {error}"));
-        }
         if let Err(error) = transaction.commit().await {
             return internal(format!("knowledge supersede could not commit: {error}"));
         }
@@ -3469,6 +3369,102 @@ mod faults {
     }
 }
 
+/// Mark `entry_id` superseded by another live entry of `collection` at
+/// `expected_base_revision` inside the caller's transaction, and return the source's new revision.
+///
+/// Self-supersede, a registered cognition carrier, a missing or already retired source, a revision
+/// mismatch (`StoredRevisionStale`), a payload/column revision disagreement, and a missing or
+/// already retired target are each refused without writing.
+pub async fn supersede_entry_in(
+    tx: &mut Transaction<'_, Sqlite>,
+    collection: &str,
+    entry_id: &str,
+    expected_base_revision: u64,
+    superseding_entry_id: &str,
+) -> SpokeResult<u64> {
+    if entry_id == superseding_entry_id {
+        return invalid_input("a knowledge entry cannot be superseded by itself");
+    }
+    // see .agents/adr/implemented/architecture/2026-11-28-registered-carrier-cannot-be-superseded.md
+    let registered = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM minds WHERE knowledge_collection = ? AND carrier_entry_id = ?",
+    )
+    .bind(collection)
+    .bind(entry_id)
+    .fetch_one(&mut **tx)
+    .await;
+    match registered {
+        Ok(0) => {}
+        Ok(_) => return crate::minds::carrier_cannot_be_superseded(entry_id),
+        Err(error) => {
+            return internal(format!(
+                "the carrier registration could not be read: {error}"
+            ))
+        }
+    }
+    let source = match read_stored_row(tx, collection, entry_id, false).await {
+        SpokeResult::Ok(source) => source,
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    let Ok(stored) = u64::try_from(source.revision) else {
+        return internal(format!(
+            "knowledge entry {entry_id} revision column is not a valid revision"
+        ));
+    };
+    if source.superseded_by.is_some() || source.revoked_at.is_some() {
+        return invalid_input(format!("knowledge entry {entry_id} is already superseded"));
+    }
+    let mut marked = match decode(&source.payload) {
+        SpokeResult::Ok(entry) => entry,
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    if marked.revision != Some(stored) {
+        return internal(format!(
+            "knowledge entry {entry_id} revision column and payload disagree"
+        ));
+    }
+    if stored != expected_base_revision {
+        return stale(entry_id, Some(expected_base_revision), Some(stored));
+    }
+    let target = match read_stored_row(tx, collection, superseding_entry_id, false).await {
+        SpokeResult::Ok(target) => target,
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    if target.superseded_by.is_some() || target.revoked_at.is_some() {
+        return invalid_input(format!(
+            "knowledge entry {superseding_entry_id} is already superseded"
+        ));
+    }
+    let Some(next) = stored.checked_add(1) else {
+        return internal(format!("knowledge entry {entry_id} revision is exhausted"));
+    };
+    let Ok(revision) = i64::try_from(next) else {
+        return internal(format!("knowledge entry {entry_id} revision is exhausted"));
+    };
+    marked.revision = Some(next);
+    let payload = match encode(&marked) {
+        SpokeResult::Ok(payload) => payload,
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    let written = sqlx::query(
+        "UPDATE knowledge_entries \
+         SET superseded_by = ?, revision = ?, payload = ?, updated_at = ? \
+         WHERE collection = ? AND entry_id = ?",
+    )
+    .bind(superseding_entry_id)
+    .bind(revision)
+    .bind(&payload)
+    .bind(encode_timestamp(Utc::now()))
+    .bind(collection)
+    .bind(entry_id)
+    .execute(&mut **tx)
+    .await;
+    if let Err(error) = written {
+        return internal(format!("knowledge supersede could not be written: {error}"));
+    }
+    SpokeResult::Ok(next)
+}
+
 /// Withdraw `entry_id` without naming a successor through the caller's transaction: set the
 /// storage-owned `revoked_at`, advance the revision — which advances the store-level `knowledge_rev`
 /// — and return the new revision.
@@ -3480,6 +3476,22 @@ pub(crate) async fn revoke_entry(
     tx: &mut Transaction<'_, Sqlite>,
     collection: &str,
     entry_id: &str,
+) -> SpokeResult<u64> {
+    revoke_entry_in(tx, collection, entry_id, None).await
+}
+
+/// Withdraw `entry_id` without naming a successor through the caller's transaction, optionally
+/// fencing the stored revision with `expected_base_revision`.
+///
+/// A registered cognition carrier, a missing entry, a superseded entry, an already revoked entry,
+/// a payload/column revision disagreement, and a stale `expected_base_revision`
+/// (`StoredRevisionStale`) are each refused without writing. `revoked_at` is not payload-settable:
+/// only this operation writes it.
+pub async fn revoke_entry_in(
+    tx: &mut Transaction<'_, Sqlite>,
+    collection: &str,
+    entry_id: &str,
+    expected_base_revision: Option<u64>,
 ) -> SpokeResult<u64> {
     let registered = sqlx::query_scalar::<_, i64>(
         "SELECT COUNT(*) FROM minds WHERE knowledge_collection = ? AND carrier_entry_id = ?",
@@ -3520,6 +3532,11 @@ pub(crate) async fn revoke_entry(
         return internal(format!(
             "knowledge entry {entry_id} revision column and payload disagree"
         ));
+    }
+    if let Some(expected) = expected_base_revision {
+        if stored != expected {
+            return stale(entry_id, Some(expected), Some(stored));
+        }
     }
     let Some(next) = stored.checked_add(1) else {
         return internal(format!("knowledge entry {entry_id} revision is exhausted"));

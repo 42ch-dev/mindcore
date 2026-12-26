@@ -648,6 +648,15 @@ async fn run_secondary_child() {
         "mind.knowledge_put",
     );
     expect_ro_secondary(
+        mind.knowledge_supersede("ke.alpha", 1, "ke.ro", "ks-ro-1")
+            .await,
+        "mind.knowledge_supersede",
+    );
+    expect_ro_secondary(
+        mind.knowledge_revoke("ke.alpha", Some(1), "kr-ro-1").await,
+        "mind.knowledge_revoke",
+    );
+    expect_ro_secondary(
         mind.write_document(
             &SourceDocument {
                 entry_id: "spec.blocked".to_owned(),
@@ -1587,6 +1596,18 @@ async fn read_only_secondary_write_receipt_semantics() {
             })
             .await,
         "strict read_only capture",
+    );
+    expect_ro_secondary(
+        ro_mind
+            .knowledge_supersede("ke.alpha", 1, "ke.ro", "ks-strict-ro")
+            .await,
+        "strict read_only knowledge_supersede",
+    );
+    expect_ro_secondary(
+        ro_mind
+            .knowledge_revoke("ke.alpha", Some(1), "kr-strict-ro")
+            .await,
+        "strict read_only knowledge_revoke",
     );
 
     // 1. Unseen request id -> Unknown, zero writes.

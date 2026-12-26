@@ -841,6 +841,11 @@ fn four_write_boundaries_are_present() {
                 // The same row writer on a connection already inside its transaction: I2 writes
                 // the declaration's metadata row with the receipt, and crosses no new boundary.
                 "write_entry_in",
+                // The supersede and revoke writes on a caller-owned transaction: the Mind facade
+                // runs live grant admission, receipt probing, retirement, and receipt insertion
+                // inside one BEGIN IMMEDIATE transaction and crosses no new boundary.
+                "supersede_entry_in",
+                "revoke_entry_in",
                 // I2's metadata row itself: create-or-fill on the same transaction, and the
                 // test-only failure arm. Neither opens a boundary the receipt does not already
                 // hold.

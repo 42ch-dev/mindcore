@@ -37,13 +37,13 @@ pub use knowledge::{
     disclosed_head_in, document_count_in, document_in_transaction, history_document_admitted_in,
     knowledge_entry_page, knowledge_pin, knowledge_release, list_entries_in, load_retirement_entry,
     principal_tenant, prune_entry_history, read_carrier_header, read_entry, read_entry_at_revision,
-    retirement_successors_of, served, validate_admission_scope, write_entry, CarrierHeader,
-    KnowledgeEntryLifecycle, KnowledgeEntryPage, KnowledgePageQuery, KnowledgePin,
-    KnowledgePinQuery, KnowledgeRelease, KnowledgeReleaseQuery, NoGuard, PruneReport,
-    RoutedKnowledgeStore, ScopedKnowledgePortInTx, ScopedKnowledgeStore, ScopedPutGuard,
-    CALLER_MEMBER, CALLER_NAMESPACE, DOCUMENT_ENTRY_TYPE, DOCUMENT_IN_TRANSACTION,
-    DOCUMENT_NAMESPACE_RESERVED, DOCUMENT_PREFIX, PRINCIPAL_NAMESPACE, SERVED_KNOWLEDGE_LIST_LIMIT,
-    SESSION_MEMBER, TENANT_MEMBER,
+    retirement_successors_of, revoke_entry_in, served, supersede_entry_in,
+    validate_admission_scope, write_entry, CarrierHeader, KnowledgeEntryLifecycle,
+    KnowledgeEntryPage, KnowledgePageQuery, KnowledgePin, KnowledgePinQuery, KnowledgeRelease,
+    KnowledgeReleaseQuery, NoGuard, PruneReport, RoutedKnowledgeStore, ScopedKnowledgePortInTx,
+    ScopedKnowledgeStore, ScopedPutGuard, CALLER_MEMBER, CALLER_NAMESPACE, DOCUMENT_ENTRY_TYPE,
+    DOCUMENT_IN_TRANSACTION, DOCUMENT_NAMESPACE_RESERVED, DOCUMENT_PREFIX, PRINCIPAL_NAMESPACE,
+    SERVED_KNOWLEDGE_LIST_LIMIT, SESSION_MEMBER, TENANT_MEMBER,
 };
 // Transaction I2's metadata row, between the receipt transaction and the knowledge module: the
 // gate's step 8 fills the same row, so the write is shared rather than duplicated.

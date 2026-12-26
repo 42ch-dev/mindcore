@@ -1593,6 +1593,226 @@ async fn an_in_flight_receipt_keeps_the_uncertain_outcome_and_resolves_under_its
     assert_eq!(replay.entry.revision, Some(1));
 }
 
+#[tokio::test]
+async fn knowledge_supersede_and_revoke_enforce_admission_carrier_self_cas_and_receipts() {
+    let (_dir, store) = fixture().await;
+    let owner = CallerId::new(OWNER);
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    let handle = ok(Mind::open(&store, &owner, &created.id).await);
+
+    ok(handle
+        .knowledge_put(entry("ke_src", "source fact"), None, "kp-src")
+        .await);
+    ok(handle
+        .knowledge_put(entry("ke_dst", "target fact"), None, "kp-dst")
+        .await);
+    ok(handle
+        .knowledge_put(entry("ke_rev", "revoke fact"), None, "kp-rev")
+        .await);
+    ok(handle
+        .knowledge_put(entry("ke_unguarded", "unguarded fact"), None, "kp-ung")
+        .await);
+    // Advance `ke_src` to revision 2 so stale CAS against revision 1 is exercised.
+    ok(handle
+        .knowledge_put(entry("ke_src", "source fact v2"), Some(1), "kp-src-v2")
+        .await);
+
+    // 1. Live `knowledge_write` admission runs before any input or row check.
+    let reader = CallerId::new("caller_reader");
+    grant(
+        &store,
+        created.id.as_str(),
+        "caller_reader",
+        &["knowledge_read"],
+    )
+    .await;
+    let reader_handle = ok(Mind::open(&store, &reader, &created.id).await);
+    assert_eq!(
+        reject_code(
+            reader_handle
+                .knowledge_supersede("ke_src", 2, "ke_src", "ks-reader-self")
+                .await
+        ),
+        SpokeRejectCode::NotAuthorized,
+        "a reader without knowledge_write is refused before self-supersede checks"
+    );
+    assert_eq!(
+        reject_code(
+            reader_handle
+                .knowledge_revoke("ke_missing", None, "kr-reader-missing")
+                .await
+        ),
+        SpokeRejectCode::NotAuthorized,
+        "a reader without knowledge_write is refused before row lookup"
+    );
+
+    // 2. Registered carrier cannot be superseded or revoked.
+    let carrier_sup = reject_of(
+        handle
+            .knowledge_supersede(created.carrier_entry_id.as_str(), 1, "ke_dst", "ks-carrier")
+            .await,
+    );
+    assert_eq!(carrier_sup.code, SpokeRejectCode::InvalidInput);
+    assert_eq!(
+        reason(&carrier_sup),
+        Some("MIND_CARRIER_CANNOT_BE_SUPERSEDED")
+    );
+
+    let carrier_rev = reject_of(
+        handle
+            .knowledge_revoke(created.carrier_entry_id.as_str(), Some(1), "kr-carrier")
+            .await,
+    );
+    assert_eq!(carrier_rev.code, SpokeRejectCode::InvalidInput);
+    assert_eq!(reason(&carrier_rev), Some("MIND_CARRIER_CANNOT_BE_REVOKED"));
+
+    // 3. Self-supersede is refused without mutating the entry.
+    assert_eq!(
+        reject_code(
+            handle
+                .knowledge_supersede("ke_src", 2, "ke_src", "ks-self")
+                .await
+        ),
+        SpokeRejectCode::InvalidInput
+    );
+
+    // 4. CAS revision mismatch refuses `StoredRevisionStale` on both supersede and revoke.
+    assert_eq!(
+        reject_code(
+            handle
+                .knowledge_supersede("ke_src", 1, "ke_dst", "ks-stale")
+                .await
+        ),
+        SpokeRejectCode::StoredRevisionStale
+    );
+    assert_eq!(
+        reject_code(
+            handle
+                .knowledge_revoke("ke_rev", Some(99), "kr-stale")
+                .await
+        ),
+        SpokeRejectCode::StoredRevisionStale
+    );
+
+    // 5. Fresh supersede succeeds, replays identically, and conflicts on a changed digest.
+    let superseded = ok(handle
+        .knowledge_supersede("ke_src", 2, "ke_dst", "ks-ok")
+        .await);
+    assert_eq!(superseded.entry_id, "ke_src");
+    assert_eq!(superseded.revision, 3);
+    assert_eq!(superseded.superseded_by.as_deref(), Some("ke_dst"));
+    assert!(!superseded.replayed);
+
+    let sup_replay = ok(handle
+        .knowledge_supersede("ke_src", 2, "ke_dst", "ks-ok")
+        .await);
+    assert!(sup_replay.replayed);
+    assert_eq!(sup_replay.entry_id, superseded.entry_id);
+    assert_eq!(sup_replay.revision, superseded.revision);
+    assert_eq!(sup_replay.superseded_by, superseded.superseded_by);
+    assert_eq!(sup_replay.receipt.receipt_id, superseded.receipt.receipt_id);
+
+    let sup_conflict = reject_of(
+        handle
+            .knowledge_supersede("ke_src", 2, "ke_rev", "ks-ok")
+            .await,
+    );
+    assert_eq!(sup_conflict.code, SpokeRejectCode::IdempotencyConflict);
+    assert_eq!(reason(&sup_conflict), Some("REQUEST_DIGEST_MISMATCH"));
+
+    // Already-superseded entry cannot be superseded or revoked again.
+    assert_eq!(
+        reject_code(
+            handle
+                .knowledge_supersede("ke_src", 3, "ke_dst", "ks-again")
+                .await
+        ),
+        SpokeRejectCode::InvalidInput
+    );
+    assert_eq!(
+        reject_code(
+            handle
+                .knowledge_revoke("ke_src", None, "kr-after-sup")
+                .await
+        ),
+        SpokeRejectCode::InvalidInput
+    );
+
+    // 6. Fresh guarded revoke succeeds, replays identically, and conflicts on a changed digest.
+    let revoked = ok(handle.knowledge_revoke("ke_rev", Some(1), "kr-ok").await);
+    assert_eq!(revoked.entry_id, "ke_rev");
+    assert_eq!(revoked.revision, 2);
+    assert_eq!(revoked.superseded_by, None);
+    assert!(!revoked.replayed);
+
+    let rev_replay = ok(handle.knowledge_revoke("ke_rev", Some(1), "kr-ok").await);
+    assert!(rev_replay.replayed);
+    assert_eq!(rev_replay.entry_id, revoked.entry_id);
+    assert_eq!(rev_replay.revision, revoked.revision);
+    assert_eq!(rev_replay.superseded_by, None);
+    assert_eq!(rev_replay.receipt.receipt_id, revoked.receipt.receipt_id);
+
+    let rev_conflict = reject_of(handle.knowledge_revoke("ke_rev", None, "kr-ok").await);
+    assert_eq!(rev_conflict.code, SpokeRejectCode::IdempotencyConflict);
+    assert_eq!(reason(&rev_conflict), Some("REQUEST_DIGEST_MISMATCH"));
+
+    // 7. Unguarded revoke (`expected_base_revision: None`) succeeds.
+    let unguarded = ok(handle
+        .knowledge_revoke("ke_unguarded", None, "kr-unguarded")
+        .await);
+    assert_eq!(unguarded.entry_id, "ke_unguarded");
+    assert_eq!(unguarded.revision, 2);
+    assert_eq!(unguarded.superseded_by, None);
+
+    // 8. Pending receipt returns `OutcomeUncertain`, then replays once settled.
+    let (result, completed_at): (String, String) = sqlx::query_as(
+        "SELECT result_json, completed_at FROM memory_receipts WHERE idempotency_key = ?",
+    )
+    .bind("kr-ok")
+    .fetch_one(&mut *store.connection().acquire().await.expect("conn"))
+    .await
+    .expect("settled revoke receipt");
+    sqlx::query(
+        "UPDATE memory_receipts SET status = 'pending', result_json = NULL, completed_at = NULL \
+         WHERE idempotency_key = ?",
+    )
+    .bind("kr-ok")
+    .execute(&mut *store.connection().acquire().await.expect("conn"))
+    .await
+    .expect("stage revoke receipt");
+    let pending = reject_of(
+        handle
+            .knowledge_revoke("ke_rev", Some(2), "kr-pending")
+            .await,
+    );
+    assert_eq!(pending.code, SpokeRejectCode::InvalidInput);
+    let pending_hit = reject_of(handle.knowledge_revoke("ke_rev", Some(1), "kr-ok").await);
+    assert_eq!(pending_hit.code, SpokeRejectCode::OutcomeUncertain);
+    sqlx::query(
+        "UPDATE memory_receipts SET status = 'committed', result_json = ?, completed_at = ? \
+         WHERE idempotency_key = ?",
+    )
+    .bind(result)
+    .bind(completed_at)
+    .bind("kr-ok")
+    .execute(&mut *store.connection().acquire().await.expect("conn"))
+    .await
+    .expect("restore revoke receipt");
+    let restored = ok(handle.knowledge_revoke("ke_rev", Some(1), "kr-ok").await);
+    assert!(restored.replayed);
+    assert_eq!(restored.revision, 2);
+
+    // 9. Target cannot be an already-retired entry.
+    assert_eq!(
+        reject_code(
+            handle
+                .knowledge_supersede("ke_dst", 1, "ke_rev", "ks-target-revoked")
+                .await
+        ),
+        SpokeRejectCode::InvalidInput
+    );
+}
+
 /// One promotion over the supplied evidence; `record_ids` names no memory record
 /// because a subjectless snapshot serves no memory page.
 struct SettlingReasoner;
@@ -5142,6 +5362,232 @@ mod frame_refusal {
                 panic!("the handle assembled another Mind's frame: {value}")
             }
         }
+    }
+
+    #[tokio::test]
+    async fn knowledge_supersede_and_revoke_hide_on_all_five_read_surfaces_and_resolve_chains() {
+        let dir = TempDir::new().expect("temporary root");
+        let authorities = Arc::new(ok(mindcore_sqlite::TenantAuthorities::open(
+            dir.path().join("tenants"),
+        )
+        .await));
+        let authority = ok(authorities.for_tenant("acme").await);
+        let store = MindStore::from_tenant(
+            &authority,
+            mindcore_runtime::HostServices::single_threaded(),
+        );
+        let repos = Arc::new(mindcore_runtime::spoke::entry::TenantRepos::new(
+            Arc::clone(&authorities),
+        ));
+        let created = ok(minds::create(&store, &request(OWNER)).await);
+        ensure_subject(&store, created.id.as_str()).await;
+        let owner: Principal = serde_json::from_value(json!({
+            "principal_id": OWNER,
+            "extensions": {"mindcore": {"tenant": "acme"}}
+        }))
+        .expect("owner principal");
+        let handle = ok(Mind::open_authenticated(&store, owner, created.id.as_str(), &repos).await);
+
+        // Chain 1: ke_a -> ke_b -> ke_c (live tail).
+        // Chain 2: ke_x -> ke_y (revoked tail).
+        // Standalone: ke_rev (directly revoked), ke_live (live).
+        for (id, name) in [
+            ("ke_a", "chain alpha"),
+            ("ke_b", "chain beta"),
+            ("ke_c", "chain gamma"),
+            ("ke_x", "revchain x"),
+            ("ke_y", "revchain y"),
+            ("ke_rev", "direct revoked"),
+            ("ke_live", "still live"),
+        ] {
+            ok(handle
+                .knowledge_put(entry(id, name), None, &format!("put-{id}"))
+                .await);
+        }
+        ok(handle
+            .knowledge_supersede("ke_a", 1, "ke_b", "sup-a-b")
+            .await);
+        ok(handle
+            .knowledge_supersede("ke_b", 1, "ke_c", "sup-b-c")
+            .await);
+        ok(handle
+            .knowledge_supersede("ke_x", 1, "ke_y", "sup-x-y")
+            .await);
+        ok(handle.knowledge_revoke("ke_y", Some(1), "rev-y").await);
+        ok(handle
+            .knowledge_revoke("ke_rev", Some(1), "rev-direct")
+            .await);
+
+        let hidden = ["ke_a", "ke_b", "ke_x", "ke_y", "ke_rev"];
+        let visible = ["ke_c", "ke_live"];
+
+        // Surface 1: knowledge_get (live hides retired; pinned revision still resolves).
+        for id in hidden {
+            assert_eq!(
+                reject_code(handle.knowledge_get(id, None).await),
+                SpokeRejectCode::KnowledgeEntryNotFound,
+                "knowledge_get(None) must hide {id}"
+            );
+            let pinned = ok(handle.knowledge_get(id, Some(1)).await);
+            assert_eq!(
+                pinned.entry_id, id,
+                "pinned revision 1 stays readable for {id}"
+            );
+        }
+        for id in visible {
+            assert_eq!(ok(handle.knowledge_get(id, None).await).entry_id, id);
+        }
+
+        // Surface 2: knowledge_list.
+        let listed = ok(handle.knowledge_list().await);
+        let listed_ids: Vec<&str> = listed.iter().map(|e| e.entry_id.as_str()).collect();
+        for id in hidden {
+            assert!(
+                !listed_ids.contains(&id),
+                "knowledge_list must hide {id}: {listed_ids:?}"
+            );
+        }
+        for id in visible {
+            assert!(
+                listed_ids.contains(&id),
+                "knowledge_list must include {id}: {listed_ids:?}"
+            );
+        }
+
+        // Surface 3: knowledge_list_page.
+        let page = ok(handle
+            .knowledge_list_page(std::num::NonZeroU32::new(50).expect("non-zero"), None)
+            .await);
+        let page_ids: Vec<&str> = page.entries.iter().map(|e| e.entry_id.as_str()).collect();
+        for id in hidden {
+            assert!(
+                !page_ids.contains(&id),
+                "knowledge_list_page must hide {id}: {page_ids:?}"
+            );
+        }
+        for id in visible {
+            assert!(
+                page_ids.contains(&id),
+                "knowledge_list_page must include {id}: {page_ids:?}"
+            );
+        }
+
+        // Surface 4: recall_context.
+        let selection = json!({ "mode": "subject_all" });
+        let pack = ok(handle
+            .recall_context(&recall_query(&selection), token_budget())
+            .await);
+        let packed_ids: Vec<&str> = pack.knowledge.iter().map(|e| e.entry_id.as_str()).collect();
+        for id in hidden {
+            assert!(
+                !packed_ids.contains(&id),
+                "recall_context must hide {id}: {packed_ids:?}"
+            );
+        }
+        for id in visible {
+            assert!(
+                packed_ids.contains(&id),
+                "recall_context must include {id}: {packed_ids:?}"
+            );
+        }
+
+        // Surface 5: assemble_mind_frame suppresses retired entries with typed reasons.
+        let collection = mindcore_sqlite::minds::knowledge_collection_of(&created.id);
+        let admission = FrameAdmission::default();
+        let documents = MemoryDocumentStore::default();
+        let deps = FrameDeps {
+            retrieval: &Unreachable,
+            rule_reader: &Unreachable,
+            admission: &admission,
+            freshness: &Unreachable,
+            documents: &documents,
+        };
+        let frame_request = FrameRequest {
+            mind_id: created.id.as_str(),
+            memory: serde_json::from_value(json!({
+                "space_id": created.id.as_str(),
+                "subject_id": SUBJECT,
+                "selection": { "mode": "subject_all" },
+                "budget": { "max_items": 10 }
+            }))
+            .expect("recall request"),
+            counterparty_id: "other",
+            scene_ctx: "scene",
+            collection: &collection,
+            retrieval: RetrievalInput {
+                text: "chain".into(),
+                query: None,
+                k: 10,
+                per_document_cap: 10,
+                visible: VisibleSet::new(),
+            },
+            budget: 1000,
+            min_reserve: 0,
+            tokenizer: str::len,
+            host_ext: Default::default(),
+            watermark: None,
+        };
+        let frame = ok(handle
+            .assemble_mind_frame(&frame_request, &deps, Utc::now(), None)
+            .await);
+        let reasons = &frame.completeness_flags.suppressed_reasons;
+        assert_eq!(
+            reasons.get("ke_a").copied(),
+            Some(mindcore_spi::frame::SuppressionReason::Superseded)
+        );
+        assert_eq!(
+            reasons.get("ke_b").copied(),
+            Some(mindcore_spi::frame::SuppressionReason::Superseded)
+        );
+        assert_eq!(
+            reasons.get("ke_x").copied(),
+            Some(mindcore_spi::frame::SuppressionReason::Superseded)
+        );
+        assert_eq!(
+            reasons.get("ke_y").copied(),
+            Some(mindcore_spi::frame::SuppressionReason::Revoked)
+        );
+        assert_eq!(
+            reasons.get("ke_rev").copied(),
+            Some(mindcore_spi::frame::SuppressionReason::Revoked)
+        );
+        for id in visible {
+            assert!(
+                !frame.completeness_flags.suppressed.iter().any(|s| s == id),
+                "assemble_mind_frame must not suppress live entry {id}"
+            );
+            assert!(
+                !reasons.contains_key(id),
+                "assemble_mind_frame must not record a suppression reason for live entry {id}"
+            );
+        }
+
+        // Retirement chain resolution walks ke_a -> ke_b -> ke_c and ke_x -> ke_y -> [].
+        let mut lease = store.connection().acquire().await.expect("conn");
+        let mut tx = mindcore_sqlite::TransactionGuard::begin(&mut lease, "BEGIN DEFERRED")
+            .await
+            .expect("begin");
+        assert_eq!(
+            ok(mindcore_sqlite::retirement_successors_of(&mut tx, &collection, "ke_a").await),
+            Some(vec!["ke_b".to_owned()])
+        );
+        assert_eq!(
+            ok(mindcore_sqlite::retirement_successors_of(&mut tx, &collection, "ke_b").await),
+            Some(vec!["ke_c".to_owned()])
+        );
+        assert_eq!(
+            ok(mindcore_sqlite::retirement_successors_of(&mut tx, &collection, "ke_c").await),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            ok(mindcore_sqlite::retirement_successors_of(&mut tx, &collection, "ke_x").await),
+            Some(vec!["ke_y".to_owned()])
+        );
+        assert_eq!(
+            ok(mindcore_sqlite::retirement_successors_of(&mut tx, &collection, "ke_y").await),
+            Some(Vec::new())
+        );
+        let _ = tx.rollback().await;
     }
 }
 
