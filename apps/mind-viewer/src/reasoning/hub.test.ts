@@ -550,6 +550,132 @@ test("cancel forwards to the raw session and maps refusals", async () => {
   expect((caught as HubRefusal).code).toBe("TIMEOUT");
 });
 
+test("cancel rejecting with promptDispatched records delivery sent", async () => {
+  const raw = new FakeRaw();
+  raw.cancelFailure = refusalError("TIMEOUT", "cancel timed out", true);
+  const session = new HubSession(raw, "pure_reasoning");
+  let caught: unknown;
+  try {
+    await session.cancel();
+  } catch (error) {
+    caught = error;
+  }
+  expect(caught instanceof HubRefusal).toBe(true);
+  expect((caught as HubRefusal).code).toBe("TIMEOUT");
+  expect((caught as HubRefusal).delivery).toBe("sent");
+  expect(session.delivery).toBe("sent");
+});
+
+test("concurrent cancel with promptDispatched still fires onWritten once when turn ends cancelled", async () => {
+  let finishTurn: ((outcome: TurnOutcomeView) => void) | null = null;
+  const raw: RawSession = {
+    async turn() {
+      return new Promise<TurnOutcomeView>((resolve) => {
+        finishTurn = resolve;
+      });
+    },
+    async cancel() {
+      throw refusalError("TIMEOUT", "cancel timed out", true);
+    },
+    async close() {
+      return proof();
+    },
+  };
+  const session = new HubSession(raw, "pure_reasoning");
+  let written = 0;
+  const turnPromise = session.turn(
+    { prompt: '{"a":1}', consent: DESTINATION },
+    undefined,
+    () => {
+      written += 1;
+    },
+  );
+  let cancelCaught: unknown;
+  try {
+    await session.cancel();
+  } catch (error) {
+    cancelCaught = error;
+  }
+  expect(cancelCaught instanceof HubRefusal).toBe(true);
+  expect((cancelCaught as HubRefusal).delivery).toBe("sent");
+  expect(session.delivery).toBe("sent");
+  expect(written).toBe(0);
+
+  finishTurn!({ stop: { reason: "cancelled" } });
+  let turnCaught: unknown;
+  try {
+    await turnPromise;
+  } catch (error) {
+    turnCaught = error;
+  }
+  expect(turnCaught instanceof Error).toBe(true);
+  expect(turnCaught instanceof HubRefusal).toBe(false);
+  expect(session.delivery).toBe("sent");
+  expect(written).toBe(1);
+});
+
+test("concurrent cancel with promptDispatched fires onWritten once when turn throws a plain error", async () => {
+  let failTurn: ((error: Error) => void) | null = null;
+  const raw: RawSession = {
+    async turn() {
+      return new Promise<TurnOutcomeView>((_resolve, reject) => {
+        failTurn = reject;
+      });
+    },
+    async cancel() {
+      throw refusalError("TIMEOUT", "cancel timed out", true);
+    },
+    async close() {
+      return proof();
+    },
+  };
+  const session = new HubSession(raw, "pure_reasoning");
+  let written = 0;
+  const turnPromise = session.turn(
+    { prompt: '{"a":1}', consent: DESTINATION },
+    undefined,
+    () => {
+      written += 1;
+    },
+  );
+  try {
+    await session.cancel();
+  } catch {
+    // Expected refusal with promptDispatched: true.
+  }
+  failTurn!(new Error("transport closed"));
+  let turnCaught: unknown;
+  try {
+    await turnPromise;
+  } catch (error) {
+    turnCaught = error;
+  }
+  expect(turnCaught instanceof Error).toBe(true);
+  expect(turnCaught instanceof HubRefusal).toBe(false);
+  expect(session.delivery).toBe("sent");
+  expect(written).toBe(1);
+});
+
+test("DestinationChanged marked promptDispatched preserves delivery sent and notifies once", async () => {
+  const raw = new FakeRaw();
+  raw.failure = refusalError("DESTINATION_CHANGED", "changed", true);
+  const session = new HubSession(raw, "pure_reasoning");
+  let written = 0;
+  let caught: unknown;
+  try {
+    await session.turn({ prompt: '{"a":1}', consent: DESTINATION }, undefined, () => {
+      written += 1;
+    });
+  } catch (error) {
+    caught = error;
+  }
+  expect(caught instanceof DestinationChanged).toBe(true);
+  expect((caught as DestinationChanged).code).toBe("DESTINATION_CHANGED");
+  expect((caught as DestinationChanged).delivery).toBe("sent");
+  expect(session.delivery).toBe("sent");
+  expect(written).toBe(1);
+});
+
 test("close validates the reclaim proof and fails on survivors or a missing proof", async () => {
   const raw = new FakeRaw();
   const session = new HubSession(raw, "pure_reasoning");

@@ -541,7 +541,6 @@ export class HubSession {
     const textParts: string[] = [];
     let notified = false;
     const markSent = () => {
-      if (this.currentDelivery === "sent") return;
       this.currentDelivery = "sent";
       if (!notified) {
         notified = true;
@@ -563,6 +562,7 @@ export class HubSession {
         if (mapped.delivery === "sent") markSent();
         mapped.delivery = this.currentDelivery;
       }
+      if (this.delivery === "sent") markSent();
       throw mapped;
     }
     markSent();
