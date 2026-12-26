@@ -174,6 +174,33 @@ test("a changed destination asks again instead of failing the call", async () =>
   }
 }, 30_000);
 
+test("destination and preflight refusals after dispatch preserve delivery sent", async () => {
+  const destinationChanged = new DestinationChanged("DESTINATION_CHANGED", "changed");
+  destinationChanged.delivery = "sent";
+  const upstreamChanged = new DestinationChanged("UPSTREAM_CHANGED", "changed");
+  upstreamChanged.delivery = "sent";
+  const preflight = new HubRefusal("PRELUDE_MODEL_UNREADABLE", "unreadable");
+  preflight.delivery = "sent";
+  const plainDestination = new HubRefusal("DESTINATION_CHANGED", "changed");
+  plainDestination.delivery = "sent";
+  const auth = new HubRefusal("HOST_AUTH_UNAVAILABLE", "auth");
+  auth.delivery = "sent";
+
+  for (const error of [destinationChanged, upstreamChanged, preflight, plainDestination, auth]) {
+    const host = hostOf(async () => {
+      throw error;
+    });
+    const result = await answerRequest(host, REQUEST);
+    expect(result).toEqual({
+      kind: "reply",
+      reply: { kind: "failed", value: null, detail: "the role call failed" },
+      written: true,
+      timedOut: false,
+      delivery: "sent",
+    });
+  }
+}, 30_000);
+
 test("a structured shot validates the strict schema before any prompt byte is sent", async () => {
   const loose: RoleRequest = {
     ...REQUEST,

@@ -639,7 +639,8 @@ export function structuredShotPrompt(
 
 /**
  * The turn input for one tier. Tier 2 embeds the system prompt in `prompt`
- * and never sets `instructions` (the kernel refuses it); Tier 1 sends the
+ * without setting `instructions` for uniform framing (even when the upstream
+ * module accepts `instructions` on `structured_shot`); Tier 1 sends the
  * payload as `prompt` and the system prompt as `instructions`.
  */
 export function turnInputForTier(

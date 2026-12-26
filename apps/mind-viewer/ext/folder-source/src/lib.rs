@@ -16,9 +16,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, TryLockError};
 
 use nsh_core::element::{
-    class, native_module, pick_paths, Instance, JsError, JsObject, PropEnum, Registry,
+    class, file_dialog, native_module, Instance, JsError, JsObject, PropEnum, Registry,
 };
-use nsh_core::file_dialog::OpenDialog;
 
 mod core;
 
@@ -150,10 +149,11 @@ impl FolderSource {
             None => core::Limits::new(None, None, None, None),
         }
         .map_err(throw)?;
-        let picked = pick_paths(OpenDialog::folders())
+        let Some(path) = file_dialog()
+            .open_folder()
             .await
-            .map_err(|detail| JsError::Error(detail).with_code("DIALOG_FAILED"))?;
-        let Some(path) = picked.and_then(|paths| paths.into_iter().next()) else {
+            .map_err(|detail| JsError::Error(detail).with_code("DIALOG_FAILED"))?
+        else {
             return Ok(None);
         };
         let folder = core::Folder::open(&path, limits).map_err(throw)?;

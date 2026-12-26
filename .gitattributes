@@ -1,0 +1,2 @@
+# Preserve LF line endings on SQLite migration files so sqlx checksums match on Windows checkouts.
+*.sql text eol=lf

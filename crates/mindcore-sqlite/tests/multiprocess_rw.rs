@@ -860,6 +860,9 @@ async fn test_d_hardlinked_and_fifo_lock_files_are_refused_without_blocking() {
     }
 }
 
+// Unlinking an open SQLite database file relies on POSIX unlink-while-open semantics;
+// Windows NTFS rejects the delete with ERROR_SHARING_VIOLATION (os error 32).
+#[cfg(unix)]
 #[tokio::test]
 async fn test_e_promote_after_external_delete_returns_not_initialized_without_recreating() {
     let temp = tempfile::tempdir().expect("tempdir");

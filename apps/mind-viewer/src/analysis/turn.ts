@@ -113,22 +113,24 @@ export async function answerRequest(
       deadlineMs,
     );
   } catch (error) {
-    if (error instanceof DestinationChanged) {
+    if (error instanceof DestinationChanged && error.delivery !== "sent") {
       return error.code === "UPSTREAM_CHANGED"
         ? { kind: "upstream_changed", code: "UPSTREAM_CHANGED", delivery: "blocked" }
         : { kind: "destination_changed", code: "DESTINATION_CHANGED", delivery: "blocked" };
     }
     if (error instanceof HubRefusal) {
-      if (error.code === "HOST_AUTH_UNAVAILABLE" || error.code === "UNTRUSTED_FILE") {
-        if (error.delivery !== "sent") {
+      if (error.delivery !== "sent") {
+        if (error.code === "HOST_AUTH_UNAVAILABLE" || error.code === "UNTRUSTED_FILE") {
           return { kind: "refused", code: error.code, delivery: "blocked" };
         }
-      } else if (error.code === "DESTINATION_CHANGED" || error.code === "UPSTREAM_CHANGED") {
-        return error.code === "UPSTREAM_CHANGED"
-          ? { kind: "upstream_changed", code: "UPSTREAM_CHANGED", delivery: "blocked" }
-          : { kind: "destination_changed", code: "DESTINATION_CHANGED", delivery: "blocked" };
-      } else if (isPreflightRefusalCode(error.code)) {
-        return { kind: "unknown_destination", code: error.code, delivery: "blocked" };
+        if (error.code === "DESTINATION_CHANGED" || error.code === "UPSTREAM_CHANGED") {
+          return error.code === "UPSTREAM_CHANGED"
+            ? { kind: "upstream_changed", code: "UPSTREAM_CHANGED", delivery: "blocked" }
+            : { kind: "destination_changed", code: "DESTINATION_CHANGED", delivery: "blocked" };
+        }
+        if (isPreflightRefusalCode(error.code)) {
+          return { kind: "unknown_destination", code: error.code, delivery: "blocked" };
+        }
       }
       if (error.delivery === "sent") written = true;
       const timedOut = error.code === "TIMEOUT";
