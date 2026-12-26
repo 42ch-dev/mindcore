@@ -46,9 +46,9 @@ use mindcore_spi::{DeliberateOutcome, DeliberateRequest};
 use mindcore_sqlite::minds::Mind as MindRow;
 use mindcore_sqlite::{
     bind_caller, knowledge_entry_page, list_entries_in, principal_tenant, read_entry,
-    read_entry_at_revision, validate_admission_scope, write_entry, ConnectionHandle,
-    ConnectionLease, KnowledgeEntryPage, KnowledgePageQuery, LocalExecutor, MindStore,
-    RoutedKnowledgeStore, SqliteMemoryRepository, TransactionGuard,
+    read_entry_at_revision, revoke_entry_in, supersede_entry_in, validate_admission_scope,
+    write_entry, ConnectionHandle, ConnectionLease, KnowledgeEntryPage, KnowledgePageQuery,
+    LocalExecutor, MindStore, RoutedKnowledgeStore, SqliteMemoryRepository, TransactionGuard,
 };
 use spoke_operations::{jcs_sha256_hex, SpokeReject, SpokeRejectCode, SpokeResult};
 #[cfg(feature = "deliberation")]
@@ -126,6 +126,12 @@ const KNOWLEDGE_PUT_OPERATION: &str = "knowledge.put";
 /// The `memory_receipts` operation the Mind's own carrier update is filed under.
 const KNOWLEDGE_PUT_CARRIER_OPERATION: &str = "knowledge.put_carrier";
 
+/// The `memory_receipts` operation a gated Knowledge supersede is filed under.
+const KNOWLEDGE_SUPERSEDE_OPERATION: &str = "knowledge.supersede";
+
+/// The `memory_receipts` operation a gated Knowledge revoke is filed under.
+const KNOWLEDGE_REVOKE_OPERATION: &str = "knowledge.revoke";
+
 /// The longest caller key the authority accepts, in bytes.
 const MAX_KEY_BYTES: usize = 128;
 
@@ -165,6 +171,24 @@ pub enum MemoryWriteReceiptState {
 pub struct KnowledgePutOutcome {
     /// The entry the write stored, or the one the replayed receipt holds.
     pub entry: KnowledgeEntry,
+    /// The receipt filed under the caller's key.
+    pub receipt: MemoryWriteReceipt,
+    /// `true` when the answer is a persisted receipt, not a fresh write.
+    pub replayed: bool,
+}
+
+/// One gated Knowledge retire (`knowledge_supersede` or `knowledge_revoke`) answer: the retired
+/// entry id and its new revision, the optional successor id, the receipt settled under the
+/// caller's key, and whether this call replayed a receipt instead of writing.
+#[derive(Clone, Debug, PartialEq)]
+pub struct KnowledgeRetireOutcome {
+    /// The retired entry's id.
+    pub entry_id: String,
+    /// The new revision assigned by the supersede or revoke update.
+    pub revision: u64,
+    /// The same-collection live successor entry id for `knowledge_supersede`, or `None` for
+    /// `knowledge_revoke`.
+    pub superseded_by: Option<String>,
     /// The receipt filed under the caller's key.
     pub receipt: MemoryWriteReceipt,
     /// `true` when the answer is a persisted receipt, not a fresh write.
@@ -332,7 +356,10 @@ fn receipt_capabilities(operation: &str) -> Option<&'static [&'static str]> {
     match operation {
         "memory.capture" => Some(&["capture"]),
         "memory.candidates.review" => Some(&["review", "records_write"]),
-        KNOWLEDGE_PUT_OPERATION | KNOWLEDGE_PUT_CARRIER_OPERATION => Some(&["knowledge_write"]),
+        KNOWLEDGE_PUT_OPERATION
+        | KNOWLEDGE_PUT_CARRIER_OPERATION
+        | KNOWLEDGE_SUPERSEDE_OPERATION
+        | KNOWLEDGE_REVOKE_OPERATION => Some(&["knowledge_write"]),
         // Filed by the adoption transaction under the port's own pair.
         "knowledge.adopt" => Some(&crate::adoption::ADOPTION_CAPABILITIES),
         _ => None,
@@ -430,18 +457,12 @@ fn validate_idempotency_key(key: &str) -> SpokeResult<()> {
     )
 }
 
-/// One entry aimed at the reserved document label: the type and the id prefix both belong to the
-/// document gate, so a raw row is never written under either.
-fn document_label_refusal(entry: &KnowledgeEntry) -> Option<SpokeReject> {
-    if entry.entry_type != DOCUMENT_TYPE && !entry.entry_id.starts_with(DOCUMENT_PREFIX) {
-        return None;
-    }
-    Some(SpokeReject {
+fn document_label_reject(entry_id: &str) -> SpokeReject {
+    SpokeReject {
         code: SpokeRejectCode::InvalidInput,
         message: format!(
-            "knowledge entry {} carries the reserved document label; write it through the \
-             document gate",
-            entry.entry_id
+            "knowledge entry {entry_id} carries the reserved document label; write it through \
+             the document gate"
         ),
         details: Some(Map::from_iter([
             (
@@ -453,7 +474,37 @@ fn document_label_refusal(entry: &KnowledgeEntry) -> Option<SpokeReject> {
                 Value::String("terminal".to_string()),
             ),
         ])),
-    })
+    }
+}
+
+/// One entry aimed at the reserved document label: the type and the id prefix both belong to the
+/// document gate, so a raw row is never written under either.
+fn document_label_refusal(entry: &KnowledgeEntry) -> Option<SpokeReject> {
+    if entry.entry_type != DOCUMENT_TYPE && !entry.entry_id.starts_with(DOCUMENT_PREFIX) {
+        return None;
+    }
+    Some(document_label_reject(&entry.entry_id))
+}
+
+/// Refuse retiring or targeting a reserved document row (`spec.` prefix or `spec` entry type),
+/// matching [`document_label_refusal`] on [`Mind::knowledge_put_inner`].
+async fn document_retire_refusal(
+    tx: &mut Transaction<'_, Sqlite>,
+    collection: &str,
+    entry_id: &str,
+) -> Option<SpokeReject> {
+    if entry_id.starts_with(DOCUMENT_PREFIX) {
+        return Some(document_label_reject(entry_id));
+    }
+    match read_entry(tx, collection, entry_id).await {
+        SpokeResult::Ok(entry) => document_label_refusal(&entry),
+        // Missing or already-retired rows fall through to supersede_entry_in / revoke_entry_in so
+        // they keep their own NotFound / already-retired refusal semantics.
+        SpokeResult::Reject(reject) if reject.code == SpokeRejectCode::KnowledgeEntryNotFound => {
+            None
+        }
+        SpokeResult::Reject(reject) => Some(reject),
+    }
 }
 
 /// One Knowledge put's request digest: the Mind, the collection, the target, whether this is the
@@ -476,17 +527,37 @@ fn knowledge_put_digest(
     }))
 }
 
-/// The receipt a repeated key already holds for this Mind, principal and operation, or `None` when
-/// the key is fresh. The lookup runs before any row or anchor read, so a replay answers the
-/// original write from the receipt alone; another principal's key is invisible here.
-async fn knowledge_put_replay(
+/// One Knowledge retire's request digest: the Mind, the collection, the operation name, the
+/// target entry id, the optional successor entry id, and the caller's baseline revision fence.
+fn knowledge_retire_digest(
+    scope_id: &str,
+    collection: &str,
+    operation: &str,
+    entry_id: &str,
+    superseding_entry_id: Option<&str>,
+    expected_base_revision: Option<u64>,
+) -> SpokeResult<String> {
+    jcs_sha256_hex(&json!({
+        "scope_id": scope_id,
+        "collection": collection,
+        "operation": operation,
+        "entry_id": entry_id,
+        "superseding_entry_id": superseding_entry_id,
+        "expected_base_revision": expected_base_revision,
+    }))
+}
+
+/// Probe the receipt a repeated key already holds for this Mind, principal and Knowledge write
+/// operation, returning `(result_json, receipt)` when a committed receipt matches `digest`, or
+/// `None` when the key is fresh.
+async fn probe_knowledge_receipt(
     transaction: &mut Transaction<'_, Sqlite>,
     space: &MindId,
     caller: &CallerId,
     operation: &str,
     idempotency_key: &str,
     digest: &str,
-) -> SpokeResult<Option<KnowledgePutOutcome>> {
+) -> SpokeResult<Option<(Value, MemoryWriteReceipt)>> {
     let key = ReceiptKey {
         space: SpaceId::new(space.as_str()),
         requester: caller.clone(),
@@ -506,21 +577,10 @@ async fn knowledge_put_replay(
             }
             let outcome = MemoryWriteReceipt::of(*receipt.clone());
             match receipt.state {
-                ReceiptState::Committed { result, .. } => match result.get("entry") {
-                    Some(entry) => match serde_json::from_value(entry.clone()) {
-                        Ok(entry) => SpokeResult::Ok(Some(KnowledgePutOutcome {
-                            entry,
-                            receipt: outcome,
-                            replayed: true,
-                        })),
-                        Err(_) => retryable_internal(
-                            "the knowledge write receipt's entry does not decode",
-                        ),
-                    },
-                    None => retryable_internal("the knowledge write receipt carries no entry"),
-                },
-                // A put receipt is only ever written settled, so a pending row is not an answer
-                // this call may replay: the caller resolves the key instead of retrying blind.
+                ReceiptState::Committed { result, .. } => SpokeResult::Ok(Some((result, outcome))),
+                // A knowledge write receipt is only ever written settled, so a pending row is not
+                // an answer this call may replay: the caller resolves the key instead of retrying
+                // blind.
                 ReceiptState::Pending => {
                     uncertain("the knowledge write under this idempotency key is still in flight")
                 }
@@ -545,6 +605,90 @@ async fn knowledge_put_replay(
             )
         }
     }
+}
+
+/// The receipt a repeated key already holds for this Mind, principal and operation, or `None` when
+/// the key is fresh. The lookup runs before any row or anchor read, so a replay answers the
+/// original write from the receipt alone; another principal's key is invisible here.
+async fn knowledge_put_replay(
+    transaction: &mut Transaction<'_, Sqlite>,
+    space: &MindId,
+    caller: &CallerId,
+    operation: &str,
+    idempotency_key: &str,
+    digest: &str,
+) -> SpokeResult<Option<KnowledgePutOutcome>> {
+    let (result, receipt) = match probe_knowledge_receipt(
+        transaction,
+        space,
+        caller,
+        operation,
+        idempotency_key,
+        digest,
+    )
+    .await
+    {
+        SpokeResult::Ok(Some(hit)) => hit,
+        SpokeResult::Ok(None) => return SpokeResult::Ok(None),
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    match result.get("entry") {
+        Some(entry) => match serde_json::from_value(entry.clone()) {
+            Ok(entry) => SpokeResult::Ok(Some(KnowledgePutOutcome {
+                entry,
+                receipt,
+                replayed: true,
+            })),
+            Err(_) => retryable_internal("the knowledge write receipt's entry does not decode"),
+        },
+        None => retryable_internal("the knowledge write receipt carries no entry"),
+    }
+}
+
+/// The receipt a repeated key already holds for a supersede or revoke operation, or `None` when
+/// the key is fresh.
+async fn knowledge_retire_replay(
+    transaction: &mut Transaction<'_, Sqlite>,
+    space: &MindId,
+    caller: &CallerId,
+    operation: &str,
+    idempotency_key: &str,
+    digest: &str,
+) -> SpokeResult<Option<KnowledgeRetireOutcome>> {
+    let (result, receipt) = match probe_knowledge_receipt(
+        transaction,
+        space,
+        caller,
+        operation,
+        idempotency_key,
+        digest,
+    )
+    .await
+    {
+        SpokeResult::Ok(Some(hit)) => hit,
+        SpokeResult::Ok(None) => return SpokeResult::Ok(None),
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    let Some(entry_id) = result.get("entry_id").and_then(Value::as_str) else {
+        return retryable_internal("the knowledge retire receipt carries no entry_id");
+    };
+    let Some(revision) = result.get("revision").and_then(Value::as_u64) else {
+        return retryable_internal("the knowledge retire receipt carries no revision");
+    };
+    let superseded_by = match result.get("superseded_by") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(id)) => Some(id.clone()),
+        Some(_) => {
+            return retryable_internal("the knowledge retire receipt's superseded_by is invalid")
+        }
+    };
+    SpokeResult::Ok(Some(KnowledgeRetireOutcome {
+        entry_id: entry_id.to_owned(),
+        revision,
+        superseded_by,
+        receipt,
+        replayed: true,
+    }))
 }
 
 /// One key aimed at a different Knowledge write.
@@ -606,10 +750,56 @@ struct PublishedStage {
     receipt: Option<Box<ReviewReceiptIr>>,
 }
 
+/// How [`Mind::settle_staged_with_receipt`] resolves a `JournalPending` stage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PublishMode {
+    /// An external projection publisher is required (record mutations, or any handle with a bound
+    /// publisher).
+    RequirePublisher,
+    /// Pure-SQLite atomic settlement for `review` / `dismiss_candidate` when no publisher is
+    /// bound: a fresh stage settles inside the same `BEGIN IMMEDIATE` transaction without writing
+    /// external projection files. Retained unsettled receipts (e.g. from a prior two-phase
+    /// `journal_dir` handle) keep returning `OUTCOME_UNCERTAIN`.
+    PureSqliteFresh,
+}
+
+/// The resolved publication policy inside one staging job, making `(Some(publisher),
+/// PureSqliteFresh)` unrepresentable.
+enum PublishPlan<'a> {
+    Publisher(&'a Arc<JournalPublisher>),
+    MissingPublisher,
+    PureSqliteFresh,
+}
+
+impl<'a> PublishPlan<'a> {
+    fn new(publisher: Option<&'a Arc<JournalPublisher>>, mode: PublishMode) -> Self {
+        match (publisher, mode) {
+            (Some(publisher), _) => Self::Publisher(publisher),
+            (None, PublishMode::PureSqliteFresh) => Self::PureSqliteFresh,
+            (None, PublishMode::RequirePublisher) => Self::MissingPublisher,
+        }
+    }
+}
+
+/// Metadata identifying one staged settlement call.
+struct StagedCall<'a> {
+    operation: &'a str,
+    begin_failure: &'a str,
+    idempotency_key: &'a str,
+    publish_mode: PublishMode,
+}
+
 /// The classification one accepted publication job reaches after its staging ran.
 enum StagedAnswer {
     /// The adapter's ready body: no receipt, nothing to publish.
     Ready(Value),
+    /// A fresh pure-SQLite stage settled atomically inside the staging transaction: no external
+    /// projection file was written, and the receipt is read inside the same transaction.
+    Settled {
+        receipt_id: String,
+        body: Value,
+        receipt: Box<ReviewReceiptIr>,
+    },
     /// A receipt is pending — `fresh` says this call staged it — and `published` is the publisher's
     /// own answer.
     Pending {
@@ -625,6 +815,7 @@ enum StagedAnswer {
 /// records it because the fence drops the answer it failed to end.
 enum StageTerminal {
     Ready,
+    Settled(String),
     Pending(String),
     Refused,
 }
@@ -633,6 +824,7 @@ impl StageTerminal {
     fn of(answer: &StagedAnswer) -> Self {
         match answer {
             StagedAnswer::Ready(_) => StageTerminal::Ready,
+            StagedAnswer::Settled { receipt_id, .. } => StageTerminal::Settled(receipt_id.clone()),
             // A receipt id is a short owned string; the refusals this names are terminal failures.
             StagedAnswer::Pending { receipt_id, .. } => StageTerminal::Pending(receipt_id.clone()),
             StagedAnswer::Rejected(_) => StageTerminal::Refused,
@@ -640,19 +832,23 @@ impl StageTerminal {
     }
 }
 
-/// The accepted publication job's synchronous body: stage, classify, read the durable intent and
-/// publish its targets, all on the fence's own transaction.
+/// The accepted publication job's synchronous body: stage, classify, and either settle a fresh
+/// pure-SQLite stage atomically in the same transaction (when `publish_mode` is
+/// [`PublishMode::PureSqliteFresh`] and no publisher is bound) or read the durable intent and
+/// publish its targets before staging commits.
 ///
 /// The ready/retained classification lives here because it is only knowable from the staging: an
 /// `OUTCOME_UNCERTAIN` refusal is a replay only when the repository still holds its receipt, and a
-/// fresh stage is one whose idempotency key is pending with the intent this job publishes.
+/// fresh stage is one whose idempotency key is pending with the intent this job settles or
+/// publishes.
 fn publish_staged(
     transaction: &mut Transaction<'_, Sqlite>,
+    adapter: &MemoryAdapter,
     staged: SpokeResult<MemoryStage>,
     operation: &str,
     key: &ReceiptKey,
     space: &SpaceId,
-    publisher: Option<&Arc<JournalPublisher>>,
+    plan: PublishPlan<'_>,
 ) -> StagedAnswer {
     let (receipt_id, fresh) = match staged {
         SpokeResult::Ok(MemoryStage::JournalPending { receipt_id, .. }) => (receipt_id, true),
@@ -683,21 +879,46 @@ fn publish_staged(
             uncertain_refusal(message)
         }
     };
-    let Some(publisher) = publisher else {
-        return StagedAnswer::Rejected(if fresh {
-            refusal(
-                SpokeRejectCode::InvalidInput,
-                format!(
-                    "this Mind handle has no journal publisher, so it cannot settle {operation}"
-                ),
-                "terminal",
-            )
-        } else {
-            uncertain_refusal(format!(
-                "this Mind handle has no journal publisher, so it cannot settle the durable \
-                 {operation} receipt {receipt_id}"
-            ))
-        });
+    let publisher = match plan {
+        PublishPlan::Publisher(publisher) => publisher,
+        PublishPlan::PureSqliteFresh if fresh => {
+            let body =
+                match LocalExecutor::run(adapter.settle_journal(transaction, space, &receipt_id)) {
+                    SpokeResult::Ok(body) => body,
+                    SpokeResult::Reject(reject) => return StagedAnswer::Rejected(reject),
+                };
+            let receipt = match LocalExecutor::run(
+                SqliteMemoryRepository.review_receipt(&mut *transaction, key),
+            ) {
+                Ok(Some(ReceiptRead::Retained(receipt))) => receipt,
+                _ => {
+                    return StagedAnswer::Rejected(retryable_refusal(format!(
+                        "settlement of receipt {receipt_id} did not retain its receipt"
+                    )))
+                }
+            };
+            return StagedAnswer::Settled {
+                receipt_id,
+                body,
+                receipt,
+            };
+        }
+        PublishPlan::MissingPublisher | PublishPlan::PureSqliteFresh => {
+            return StagedAnswer::Rejected(if fresh {
+                refusal(
+                    SpokeRejectCode::InvalidInput,
+                    format!(
+                        "this Mind handle has no journal publisher, so it cannot settle {operation}"
+                    ),
+                    "terminal",
+                )
+            } else {
+                uncertain_refusal(format!(
+                    "this Mind handle has no journal publisher, so it cannot settle the durable \
+                     {operation} receipt {receipt_id}"
+                ))
+            });
+        }
     };
     let intent = match LocalExecutor::run(SqliteMemoryRepository.journal_intent(
         &mut *transaction,
@@ -835,6 +1056,17 @@ impl Mind {
         SpokeResult::Ok(())
     }
 
+    /// Guards `review`, `review_with_receipt`, and `dismiss_candidate`: when no external publisher
+    /// is bound, pure-SQLite atomic settlement runs under both `ReadWrite` and `SharedSqlite`; when
+    /// a publisher is bound, two-phase file projection stays exclusive `ReadWrite`-only.
+    fn ensure_review_writable(&self) -> (SpokeResult<()>, PublishMode) {
+        if self.publisher.is_none() {
+            (self.ensure_sqlite_writable(), PublishMode::PureSqliteFresh)
+        } else {
+            (self.ensure_writable(), PublishMode::RequirePublisher)
+        }
+    }
+
     /// Open the Mind `mind_id` for `caller`: one call to `minds::get` under the caller's live
     /// grants. A Mind the caller cannot see answers the registry's own `NotFound`; a frozen
     /// Mind opens.
@@ -970,10 +1202,11 @@ impl Mind {
     /// The closure returns `Ok(())` only after every target's exact bytes are durable. It runs
     /// while the handle holds the store's one connection, so it must not touch the store.
     ///
-    /// The publisher is required by every staged method — `review` and `dismiss_candidate` as much
-    /// as the four record mutations — whenever the call has journal work to publish, fresh or
-    /// recovered; without one such a call is refused and its staging rolls back. A `Ready` answer
-    /// (`capture` always, a no-op `promote_record`) publishes nothing and needs no publisher.
+    /// The publisher is required by the four record mutations and by multi-step `ingest`; without
+    /// one, `review`, `review_with_receipt` and `dismiss_candidate` settle fresh work atomically
+    /// inside SQLite (including under `SharedSqlite`), while retained unsettled receipts from a
+    /// prior publisher-bound run still refuse `OUTCOME_UNCERTAIN`. A `Ready` answer (`capture`
+    /// always, a no-op `promote_record`, or a replay) publishes nothing and needs no publisher.
     /// `journal_dir(root)` is the crate's own publisher; it honours each target's `prior` digest as
     /// a compare-and-swap, so a recovery cannot republish bytes a newer projection replaced.
     #[must_use]
@@ -1763,9 +1996,12 @@ impl Mind {
         let adapter = self.adapter.clone();
         let caller = principal(&self.caller);
         self.settle_staged(
-            "memory.records.create",
-            "the record creation transaction could not begin",
-            &key,
+            StagedCall {
+                operation: "memory.records.create",
+                begin_failure: "the record creation transaction could not begin",
+                idempotency_key: &key,
+                publish_mode: PublishMode::RequirePublisher,
+            },
             lease,
             deadline,
             move |transaction| {
@@ -1905,9 +2141,12 @@ impl Mind {
         let adapter = self.adapter.clone();
         let caller = principal(&self.caller);
         self.settle_staged(
-            "memory.records.update",
-            "the record update transaction could not begin",
-            &key,
+            StagedCall {
+                operation: "memory.records.update",
+                begin_failure: "the record update transaction could not begin",
+                idempotency_key: &key,
+                publish_mode: PublishMode::RequirePublisher,
+            },
             lease,
             deadline,
             move |transaction| {
@@ -1944,9 +2183,12 @@ impl Mind {
         let adapter = self.adapter.clone();
         let caller = principal(&self.caller);
         self.settle_staged(
-            "memory.records.promote",
-            "the record promotion transaction could not begin",
-            &key,
+            StagedCall {
+                operation: "memory.records.promote",
+                begin_failure: "the record promotion transaction could not begin",
+                idempotency_key: &key,
+                publish_mode: PublishMode::RequirePublisher,
+            },
             lease,
             deadline,
             move |transaction| {
@@ -1983,9 +2225,12 @@ impl Mind {
         let adapter = self.adapter.clone();
         let caller = principal(&self.caller);
         self.settle_staged(
-            "memory.records.delete",
-            "the record deletion transaction could not begin",
-            &key,
+            StagedCall {
+                operation: "memory.records.delete",
+                begin_failure: "the record deletion transaction could not begin",
+                idempotency_key: &key,
+                publish_mode: PublishMode::RequirePublisher,
+            },
             lease,
             deadline,
             move |transaction| {
@@ -2522,6 +2767,222 @@ impl Mind {
         if let Err(error) = guard.commit().await {
             return uncertain(format!(
                 "knowledge write committed an unknown outcome: {error}"
+            ));
+        }
+        SpokeResult::Ok(answer)
+    }
+
+    /// Mark `entry_id` superseded by another live entry (`superseding_entry_id`) in this Mind's
+    /// collection under `expected_base_revision` and the caller's idempotency key.
+    ///
+    /// Live `knowledge_write` admission, the idempotency probe, the supersede update, and the
+    /// committed receipt insert share one `BEGIN IMMEDIATE` transaction. A registered carrier, a
+    /// reserved document entry (`spec.` id or `spec` entry type, as source or target), a
+    /// self-supersede, a missing or already retired entry, a revision mismatch
+    /// (`StoredRevisionStale`), or a mismatched idempotency digest (`IdempotencyConflict`) is
+    /// refused without writing.
+    pub async fn knowledge_supersede(
+        &self,
+        entry_id: &str,
+        expected_base_revision: u64,
+        superseding_entry_id: &str,
+        idempotency_key: &str,
+    ) -> SpokeResult<KnowledgeRetireOutcome> {
+        self.knowledge_retire_inner(
+            KNOWLEDGE_SUPERSEDE_OPERATION,
+            entry_id,
+            Some(expected_base_revision),
+            Some(superseding_entry_id),
+            idempotency_key,
+        )
+        .await
+    }
+
+    /// Withdraw `entry_id` in this Mind's collection without naming a successor, optionally fenced
+    /// by `expected_base_revision`, under the caller's idempotency key.
+    ///
+    /// Live `knowledge_write` admission, the idempotency probe, the revoke update, and the
+    /// committed receipt insert share one `BEGIN IMMEDIATE` transaction. A registered carrier, a
+    /// reserved document entry (`spec.` id or `spec` entry type), a missing or already retired
+    /// entry, a stale `expected_base_revision` (`StoredRevisionStale`), or a mismatched idempotency
+    /// digest (`IdempotencyConflict`) is refused without writing.
+    pub async fn knowledge_revoke(
+        &self,
+        entry_id: &str,
+        expected_base_revision: Option<u64>,
+        idempotency_key: &str,
+    ) -> SpokeResult<KnowledgeRetireOutcome> {
+        self.knowledge_retire_inner(
+            KNOWLEDGE_REVOKE_OPERATION,
+            entry_id,
+            expected_base_revision,
+            None,
+            idempotency_key,
+        )
+        .await
+    }
+
+    async fn knowledge_retire_inner(
+        &self,
+        operation: &str,
+        entry_id: &str,
+        expected_base_revision: Option<u64>,
+        superseding_entry_id: Option<&str>,
+        idempotency_key: &str,
+    ) -> SpokeResult<KnowledgeRetireOutcome> {
+        if let SpokeResult::Reject(reject) = self.ensure_writable() {
+            return SpokeResult::Reject(reject);
+        }
+        if let SpokeResult::Reject(reject) = validate_idempotency_key(idempotency_key) {
+            return SpokeResult::Reject(reject);
+        }
+        let mut lease = match self.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return retryable_internal("mind storage is unavailable"),
+        };
+        let mut guard = match TransactionGuard::begin(&mut lease, "BEGIN IMMEDIATE").await {
+            Ok(guard) => guard,
+            Err(error) => {
+                return retryable_internal(format!(
+                    "knowledge retire transaction could not begin: {error}"
+                ))
+            }
+        };
+        // Live admission precedes every other input or row check so a revoked handle always
+        // answers NOT_AUTHORIZED regardless of the arguments it carries.
+        if let Err(error) = self
+            .adapter
+            .require_space_grants(
+                &mut guard,
+                &principal(&self.caller),
+                self.row.id.as_str(),
+                &["knowledge_write"],
+            )
+            .await
+        {
+            let _ = guard.rollback().await;
+            return match error {
+                SpiError::Settlement(reject) => SpokeResult::Reject(reject),
+                other => retryable_internal(format!("knowledge admission failed: {other}")),
+            };
+        }
+        let digest = match knowledge_retire_digest(
+            self.row.id.as_str(),
+            &self.row.knowledge.collection,
+            operation,
+            entry_id,
+            superseding_entry_id,
+            expected_base_revision,
+        ) {
+            SpokeResult::Ok(digest) => digest,
+            SpokeResult::Reject(reject) => {
+                let _ = guard.rollback().await;
+                return SpokeResult::Reject(reject);
+            }
+        };
+        // Probe the receipt before any row read so a matching retry replays from the receipt.
+        match knowledge_retire_replay(
+            &mut guard,
+            &self.row.id,
+            &self.caller,
+            operation,
+            idempotency_key,
+            &digest,
+        )
+        .await
+        {
+            SpokeResult::Ok(Some(outcome)) => {
+                let _ = guard.rollback().await;
+                return SpokeResult::Ok(outcome);
+            }
+            SpokeResult::Ok(None) => {}
+            SpokeResult::Reject(reject) => {
+                let _ = guard.rollback().await;
+                return SpokeResult::Reject(reject);
+            }
+        }
+        // Reserved document rows (`spec.` id or `spec` entry type) belong to the Git-backed
+        // document lifecycle seam, matching `knowledge_put_inner`.
+        if let Some(reject) =
+            document_retire_refusal(&mut guard, &self.row.knowledge.collection, entry_id).await
+        {
+            let _ = guard.rollback().await;
+            return SpokeResult::Reject(reject);
+        }
+        if let Some(target) = superseding_entry_id {
+            if let Some(reject) =
+                document_retire_refusal(&mut guard, &self.row.knowledge.collection, target).await
+            {
+                let _ = guard.rollback().await;
+                return SpokeResult::Reject(reject);
+            }
+        }
+        let retired = match superseding_entry_id {
+            Some(target) => {
+                let expected = expected_base_revision.expect("supersede supplies a base revision");
+                supersede_entry_in(
+                    &mut guard,
+                    &self.row.knowledge.collection,
+                    entry_id,
+                    expected,
+                    target,
+                )
+                .await
+            }
+            None => {
+                revoke_entry_in(
+                    &mut guard,
+                    &self.row.knowledge.collection,
+                    entry_id,
+                    expected_base_revision,
+                )
+                .await
+            }
+        };
+        let next = match retired {
+            SpokeResult::Ok(next) => next,
+            SpokeResult::Reject(reject) => {
+                let _ = guard.rollback().await;
+                return SpokeResult::Reject(reject);
+            }
+        };
+        let now = Utc::now();
+        let receipt = ReviewReceiptIr {
+            receipt_id: mint("rct"),
+            space_id: self.row.id.as_str().to_owned(),
+            requester: self.caller.as_str().to_owned(),
+            operation: operation.to_owned(),
+            idempotency_key: Some(idempotency_key.to_owned()),
+            payload_digest: digest,
+            created_at: stamp(now),
+            state: ReceiptState::Committed {
+                completed_at: stamp(now),
+                result: json!({
+                    "entry_id": entry_id,
+                    "revision": next,
+                    "superseded_by": superseding_entry_id,
+                }),
+            },
+            extensions: Map::new(),
+        };
+        let inserted =
+            LocalExecutor::run(SqliteMemoryRepository.insert_receipt(&mut *guard, &receipt, None));
+        if let Err(error) = inserted {
+            let _ = guard.rollback().await;
+            return retryable_internal(format!(
+                "the knowledge retire receipt could not be recorded: {error}"
+            ));
+        }
+        let answer = KnowledgeRetireOutcome {
+            entry_id: entry_id.to_owned(),
+            revision: next,
+            superseded_by: superseding_entry_id.map(str::to_owned),
+            receipt: MemoryWriteReceipt::of(receipt),
+            replayed: false,
+        };
+        if let Err(error) = guard.commit().await {
+            return uncertain(format!(
+                "knowledge retire committed an unknown outcome: {error}"
             ));
         }
         SpokeResult::Ok(answer)
@@ -3261,22 +3722,13 @@ impl Mind {
     /// because durable work may be outstanding.
     async fn settle_staged<T: serde::de::DeserializeOwned>(
         &self,
-        operation: &str,
-        begin_failure: &str,
-        idempotency_key: &str,
+        call: StagedCall<'_>,
         lease: ConnectionLease,
         deadline: std::time::Instant,
         stage: impl FnOnce(&mut Transaction<'_, Sqlite>) -> SpokeResult<MemoryStage> + Send + 'static,
     ) -> SpokeResult<T> {
         match self
-            .settle_staged_with_receipt(
-                operation,
-                begin_failure,
-                idempotency_key,
-                lease,
-                deadline,
-                stage,
-            )
+            .settle_staged_with_receipt(call, lease, deadline, stage)
             .await
         {
             SpokeResult::Ok((response, _, _)) => SpokeResult::Ok(response),
@@ -3291,15 +3743,20 @@ impl Mind {
     /// write can be followed by a refusal.
     async fn settle_staged_with_receipt<T: serde::de::DeserializeOwned>(
         &self,
-        operation: &str,
-        begin_failure: &str,
-        idempotency_key: &str,
+        call: StagedCall<'_>,
         lease: ConnectionLease,
         deadline: std::time::Instant,
         stage: impl FnOnce(&mut Transaction<'_, Sqlite>) -> SpokeResult<MemoryStage> + Send + 'static,
     ) -> SpokeResult<(T, MemoryWriteReceipt, bool)> {
+        let StagedCall {
+            operation,
+            begin_failure,
+            idempotency_key,
+            publish_mode,
+        } = call;
         let space = SpaceId::new(self.row.id.as_str());
         let job_space = space.clone();
+        let job_adapter = self.adapter.clone();
         let publisher = self.publisher.as_ref().map(Arc::clone);
         let key = ReceiptKey {
             space: space.clone(),
@@ -3338,11 +3795,12 @@ impl Mind {
                         }
                         publish_staged(
                             transaction,
+                            &job_adapter,
                             staged,
                             &operation_owned,
                             &job_key,
                             &job_space,
-                            publisher.as_ref(),
+                            PublishPlan::new(publisher.as_ref(), publish_mode),
                         )
                     },
                     |answer: &StagedAnswer| {
@@ -3350,7 +3808,9 @@ impl Mind {
                         committed = match answer {
                             // A ready body is the adapter's whole work: it commits unless the
                             // caller is already gone.
-                            StagedAnswer::Ready(_) => !cancelled.is_cancelled(),
+                            StagedAnswer::Ready(_) | StagedAnswer::Settled { .. } => {
+                                !cancelled.is_cancelled()
+                            }
                             StagedAnswer::Pending {
                                 fresh, published, ..
                             } => *fresh && published.is_ok() && !cancelled.is_cancelled(),
@@ -3373,6 +3833,10 @@ impl Mind {
                         Some(StageTerminal::Ready) => uncertain(format!(
                             "{operation_owned}'s ready transaction committed an unknown outcome: \
                              {error}"
+                        )),
+                        Some(StageTerminal::Settled(receipt_id)) => uncertain(format!(
+                            "{operation_owned}'s pure-SQLite transaction for receipt {receipt_id} \
+                             committed an unknown outcome: {error}"
                         )),
                         Some(StageTerminal::Pending(receipt_id)) => uncertain(format!(
                             "publication of receipt {receipt_id} could not complete its staging \
@@ -3432,6 +3896,26 @@ impl Mind {
                     }
                     Err(error) => retryable_internal(format!(
                         "the adapter's ready answer does not match its schema: {error}"
+                    )),
+                };
+            }
+            StagedAnswer::Settled {
+                receipt_id,
+                body,
+                receipt,
+            } => {
+                if !committed {
+                    return uncertain(format!(
+                        "{operation}'s pure-SQLite transaction for receipt {receipt_id} was rolled \
+                         back before it committed"
+                    ));
+                }
+                return match serde_json::from_value(body) {
+                    Ok(response) => {
+                        SpokeResult::Ok((response, MemoryWriteReceipt::of(*receipt), false))
+                    }
+                    Err(error) => uncertain(format!(
+                        "the settled receipt {receipt_id} does not match its schema: {error}"
                     )),
                 };
             }
@@ -3522,14 +4006,20 @@ impl Mind {
         }
     }
 
-    /// Dismiss one pending candidate and answer the settled receipt, not a `MemoryStage`: the
-    /// same stage → publish → settle fold `review` runs, without the records a decision stages.
-    /// The candidate's admission, revision and idempotency semantics are the adapter's.
+    /// Dismiss one pending candidate and answer the settled receipt, not a `MemoryStage`.
+    ///
+    /// When no journal publisher is bound, fresh dismissals settle atomically in a single SQLite
+    /// transaction and are allowed under `AccessMode::SharedSqlite` as well as `ReadWrite`
+    /// (`AccessMode::ReadOnly` refuses `READ_ONLY_SECONDARY`). When a publisher is bound, the
+    /// handle requires exclusive `AccessMode::ReadWrite` and runs the same stage → publish → settle
+    /// fold `review` runs, without the records a decision stages. The candidate's admission,
+    /// revision and idempotency semantics are the adapter's.
     pub async fn dismiss_candidate(
         &self,
         request: &MemoryCandidatesDismissRequest,
     ) -> SpokeResult<MemoryCandidatesDismissResponse> {
-        if let SpokeResult::Reject(reject) = self.ensure_writable() {
+        let (writable, publish_mode) = self.ensure_review_writable();
+        if let SpokeResult::Reject(reject) = writable {
             return SpokeResult::Reject(reject);
         }
         let idempotency_key = request.idempotency_key.as_str();
@@ -3546,9 +4036,12 @@ impl Mind {
         let adapter = self.adapter.clone();
         let caller = principal(&self.caller);
         self.settle_staged(
-            "memory.candidates.dismiss",
-            "the dismissal staging transaction could not begin",
-            idempotency_key,
+            StagedCall {
+                operation: "memory.candidates.dismiss",
+                begin_failure: "the dismissal staging transaction could not begin",
+                idempotency_key,
+                publish_mode,
+            },
             lease,
             deadline,
             move |transaction| {
@@ -3560,12 +4053,18 @@ impl Mind {
 
     /// Review one pending candidate and answer the settled receipt, not a `MemoryStage`.
     ///
-    /// The fold stages the whole decision inside one immediate-write transaction, reads the
-    /// staged intent on it and publishes the owed targets before the staging is durable: a
-    /// refused publication rolls everything back — no record, no intent, a pending candidate —
-    /// and the same idempotency key can be repeated. Only after a successful publication does
-    /// the staging commit; settlement then runs on a second transaction, and any failure from
-    /// there answers `OUTCOME_UNCERTAIN` because durable work may be outstanding.
+    /// When no journal publisher is bound, fresh decisions settle atomically in a single SQLite
+    /// transaction and are allowed under `AccessMode::SharedSqlite` as well as `ReadWrite`
+    /// (`AccessMode::ReadOnly` refuses `READ_ONLY_SECONDARY`). Retained unsettled receipts from a
+    /// prior publisher-bound run still answer `OUTCOME_UNCERTAIN` without a publisher.
+    ///
+    /// When a journal publisher is bound, the handle requires exclusive `AccessMode::ReadWrite` and
+    /// the fold stages the whole decision inside one immediate-write transaction, reads the staged
+    /// intent on it and publishes the owed targets before the staging is durable: a refused
+    /// publication rolls everything back — no record, no intent, a pending candidate — and the same
+    /// idempotency key can be repeated. Only after a successful publication does the staging
+    /// commit; settlement then runs on a second transaction, and any failure from there answers
+    /// `OUTCOME_UNCERTAIN` because durable work may be outstanding.
     ///
     /// Every read the decision rests on — the candidate's status and revision, the admission
     /// read behind a live candidate — happens inside the accepted job too: the caller's
@@ -3587,8 +4086,12 @@ impl Mind {
 
     /// [`Self::review`] answering the receipt it settled: the candidate's own admission runs in
     /// the staging transaction, a repeated key reports the receipt that transaction already holds,
-    /// and an in-flight staging is settled and read back before its settlement commits. The
-    /// returned receipt is therefore the committed row itself, never a lookup after the write.
+    /// and a fresh decision settles and reads the receipt back before committing — inside the same
+    /// SQLite transaction when no publisher is bound (allowed under `ReadWrite` and `SharedSqlite`),
+    /// or during the second settlement transaction when a publisher is bound (exclusive `ReadWrite`
+    /// only). Retained unsettled receipts from a prior publisher-bound run still answer
+    /// `OUTCOME_UNCERTAIN` without a publisher. The returned receipt is therefore the committed row
+    /// itself, never a lookup after the write.
     ///
     /// The caller key is judged first: an empty, over-128-byte or control-carrying key refuses
     /// `INVALID_INPUT` before any transaction opens, so a refused review stages nothing.
@@ -3598,7 +4101,8 @@ impl Mind {
         decision: &Decision,
         idempotency_key: &str,
     ) -> SpokeResult<MemoryWriteOutcome<MemoryCandidatesReviewResponse>> {
-        if let SpokeResult::Reject(reject) = self.ensure_writable() {
+        let (writable, publish_mode) = self.ensure_review_writable();
+        if let SpokeResult::Reject(reject) = writable {
             return SpokeResult::Reject(reject);
         }
         if let SpokeResult::Reject(reject) = validate_idempotency_key(idempotency_key) {
@@ -3618,9 +4122,12 @@ impl Mind {
         };
         match self
             .settle_staged_with_receipt(
-                "memory.candidates.review",
-                "review staging transaction could not begin",
-                idempotency_key,
+                StagedCall {
+                    operation: "memory.candidates.review",
+                    begin_failure: "review staging transaction could not begin",
+                    idempotency_key,
+                    publish_mode,
+                },
                 lease,
                 deadline,
                 move |transaction| {

@@ -8,7 +8,7 @@ use tempfile::TempDir;
 
 use mindcore_base::ids::SpaceId;
 use mindcore_base::ir::MemorySpaceRow;
-use mindcore_runtime::spoke::{MemoryAdapter, MemoryStage};
+use mindcore_runtime::spoke::{CreateAdmission, MemoryAdapter, MemoryStage};
 use mindcore_sqlite::{ConnectionHandle, ConnectionLease, MindStore, SqliteMemoryRepository};
 use spoke_operations::{SpokeReject, SpokeRejectCode, SpokeResult};
 use spoke_schemas::Principal;
@@ -6113,7 +6113,10 @@ async fn a_good_grant_after_an_undecodable_row_still_admits() {
 async fn create_of_an_existing_space_without_admin_answers_the_admission_refusal() {
     let harness = Harness::open().await;
     harness.seed_grant(PRINCIPAL, &["recall"]).await;
-    let adapter = MemoryAdapter::new(true);
+    let adapter =
+        MemoryAdapter::new(true).with_create_admission(CreateAdmission::policy(|caller, space| {
+            caller == PRINCIPAL && space == SPACE
+        }));
     let mut lease_of_tx = harness.lease().await;
     let mut tx = lease_of_tx
         .begin_with("BEGIN IMMEDIATE")
@@ -6167,13 +6170,194 @@ async fn create_of_an_existing_space_without_admin_answers_the_admission_refusal
     drop(lease_of_tx);
 }
 
-/// A create of a new id needs no grant — an authenticated principal creates — and it writes the
-/// creator's one default grant row inside the same transaction as the space, the carrier and the
-/// registry row. The row is space-wide, with no subject, no context restriction and no expiry.
+/// By default (`CreateAdmission::DenyAll`), served `memory.spaces.create` fails closed before
+/// inspecting whether `space_id` exists: both an existing id and a free id return the exact same
+/// undetailed `NOT_AUTHORIZED`, closing both the occupancy oracle and ungranted ID pre-emption
+/// (`I-000155`), with zero database rows created.
+#[tokio::test]
+async fn create_default_policy_denies_existing_and_free_ids_identically() {
+    let harness = Harness::open().await;
+    let adapter = MemoryAdapter::new(true);
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
+
+    let existing_refusal = adapter
+        .create_space(
+            &mut tx,
+            &principal(STRANGER),
+            json!({ "space_id": SPACE, "idempotency_key": "deny-existing" }),
+        )
+        .await;
+    let free_refusal = adapter
+        .create_space(
+            &mut tx,
+            &principal(STRANGER),
+            json!({ "space_id": "sp_unclaimed", "idempotency_key": "deny-free" }),
+        )
+        .await;
+    let existing_reject = reject(&existing_refusal);
+    let free_reject = reject(&free_refusal);
+    assert_admission_refusal(existing_reject, "default deny on existing space");
+    assert_admission_refusal(free_reject, "default deny on free space");
+    assert_eq!(existing_reject.code, free_reject.code);
+    assert_eq!(existing_reject.message, free_reject.message);
+    assert_eq!(existing_reject.details, free_reject.details);
+
+    assert_eq!(
+        harness
+            .count(&mut tx, "memory_spaces WHERE space_id = 'sp_unclaimed'")
+            .await,
+        0,
+        "denied create must not create a space row"
+    );
+    assert_eq!(
+        harness
+            .count(&mut tx, "minds WHERE space_id = 'sp_unclaimed'")
+            .await,
+        0,
+        "denied create must not create a mind registry row"
+    );
+    assert_eq!(
+        harness
+            .count(&mut tx, "memory_grants WHERE space_id = 'sp_unclaimed'")
+            .await,
+        0,
+        "denied create must not write a grant row"
+    );
+    assert_eq!(
+        harness.count(&mut tx, "memory_receipts").await,
+        0,
+        "denied create must not stage a receipt"
+    );
+    tx.rollback().await.expect("rollback");
+    drop(lease_of_tx);
+}
+
+/// An explicit host create-admission policy permits only the allowed `(principal, space_id)` pair
+/// and refuses unpermitted principals and unpermitted space ids with the same undetailed
+/// `NOT_AUTHORIZED` whether the target id exists or is free.
+#[tokio::test]
+async fn create_explicit_policy_allows_permitted_pair_and_denies_others_identically() {
+    let harness = Harness::open().await;
+    let adapter =
+        MemoryAdapter::new(true).with_create_admission(CreateAdmission::policy(|caller, space| {
+            caller == PRINCIPAL && space == "sp_allowed"
+        }));
+    let mut lease_of_tx = harness.lease().await;
+    let mut tx = lease_of_tx
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin");
+
+    let body = ready(
+        adapter
+            .create_space(
+                &mut tx,
+                &principal(PRINCIPAL),
+                json!({ "space_id": "sp_allowed", "idempotency_key": "policy-allow" }),
+            )
+            .await,
+    );
+    assert_eq!(body["result"]["space_id"], json!("sp_allowed"));
+    assert_eq!(body["result"]["created"], json!(true));
+    assert_eq!(
+        harness
+            .count(
+                &mut tx,
+                "memory_grants WHERE space_id = 'sp_allowed' AND principal_id = 'p_1'"
+            )
+            .await,
+        1,
+        "permitted create writes the creator's default admin grant"
+    );
+
+    let other_principal_existing = adapter
+        .create_space(
+            &mut tx,
+            &principal(STRANGER),
+            json!({ "space_id": "sp_allowed", "idempotency_key": "policy-deny-caller-existing" }),
+        )
+        .await;
+    let other_principal_free = adapter
+        .create_space(
+            &mut tx,
+            &principal(STRANGER),
+            json!({ "space_id": "sp_other_free", "idempotency_key": "policy-deny-caller-free" }),
+        )
+        .await;
+    let unpermitted_space_free = adapter
+        .create_space(
+            &mut tx,
+            &principal(PRINCIPAL),
+            json!({ "space_id": "sp_other_free", "idempotency_key": "policy-deny-space-free" }),
+        )
+        .await;
+    let unpermitted_space_existing = adapter
+        .create_space(
+            &mut tx,
+            &principal(PRINCIPAL),
+            json!({ "space_id": SPACE, "idempotency_key": "policy-deny-space-existing" }),
+        )
+        .await;
+
+    for (label, refused) in [
+        (
+            "other principal on existing space",
+            &other_principal_existing,
+        ),
+        ("other principal on free space", &other_principal_free),
+        (
+            "permitted principal on unpermitted free space",
+            &unpermitted_space_free,
+        ),
+        (
+            "permitted principal on unpermitted existing space",
+            &unpermitted_space_existing,
+        ),
+    ] {
+        assert_admission_refusal(reject(refused), label);
+    }
+    let baseline = reject(&other_principal_existing);
+    for refused in [
+        &other_principal_free,
+        &unpermitted_space_free,
+        &unpermitted_space_existing,
+    ] {
+        let r = reject(refused);
+        assert_eq!(r.code, baseline.code);
+        assert_eq!(r.message, baseline.message);
+        assert_eq!(r.details, baseline.details);
+    }
+    assert_eq!(
+        harness
+            .count(&mut tx, "memory_spaces WHERE space_id = 'sp_other_free'")
+            .await,
+        0,
+        "unpermitted space id must not be created"
+    );
+    assert_eq!(
+        harness.count(&mut tx, "memory_receipts").await,
+        1,
+        "only the permitted create wrote a receipt"
+    );
+    tx.rollback().await.expect("rollback");
+    drop(lease_of_tx);
+}
+
+/// A create of a new id permitted by the host's create-admission policy needs no prior grant and
+/// writes the creator's one default grant row inside the same transaction as the space, the
+/// carrier and the registry row. The row is space-wide, with no subject, no context restriction and
+/// no expiry.
 #[tokio::test]
 async fn create_of_a_new_id_writes_the_creators_one_default_grant() {
     let harness = Harness::open().await;
-    let adapter = MemoryAdapter::new(true);
+    let adapter =
+        MemoryAdapter::new(true).with_create_admission(CreateAdmission::policy(|caller, space| {
+            caller == PRINCIPAL && space == "sp_fresh"
+        }));
     let mut lease_of_tx = harness.lease().await;
     let mut tx = lease_of_tx
         .begin_with("BEGIN IMMEDIATE")
@@ -6253,7 +6437,10 @@ async fn create_of_a_new_id_writes_the_creators_one_default_grant() {
 #[tokio::test]
 async fn a_retained_create_receipt_answers_before_the_grant_and_freeze_checks() {
     let harness = Harness::open().await;
-    let adapter = MemoryAdapter::new(true);
+    let adapter =
+        MemoryAdapter::new(true).with_create_admission(CreateAdmission::policy(|caller, space| {
+            caller == PRINCIPAL && space == "sp_replay"
+        }));
     let request = json!({ "space_id": "sp_replay", "idempotency_key": "create-replay" });
 
     let mut lease_of_tx = harness.lease().await;
@@ -6295,8 +6482,9 @@ async fn a_retained_create_receipt_answers_before_the_grant_and_freeze_checks() 
         .begin_with("BEGIN IMMEDIATE")
         .await
         .expect("begin");
+    // Replay survives even under the default fail-closed create-admission policy.
     let replay = ready(
-        adapter
+        MemoryAdapter::new(true)
             .create_space(&mut tx, &principal(PRINCIPAL), request)
             .await,
     );
@@ -6325,7 +6513,10 @@ async fn a_retained_create_receipt_answers_before_the_grant_and_freeze_checks() 
 #[tokio::test]
 async fn a_create_key_reused_with_a_different_display_name_rejects_as_idempotency_conflict() {
     let harness = Harness::open().await;
-    let adapter = MemoryAdapter::new(true);
+    let adapter =
+        MemoryAdapter::new(true).with_create_admission(CreateAdmission::policy(|caller, space| {
+            caller == PRINCIPAL && space == "sp_conflict"
+        }));
 
     let mut lease_of_tx = harness.lease().await;
     let mut tx = lease_of_tx
@@ -6401,7 +6592,10 @@ async fn create_of_a_frozen_space_under_admin_answers_space_frozen() {
         )
         .await
         .expect("freeze the space");
-    let adapter = MemoryAdapter::new(true);
+    let adapter =
+        MemoryAdapter::new(true).with_create_admission(CreateAdmission::policy(|caller, space| {
+            caller == PRINCIPAL && space == SPACE
+        }));
     let mut lease_of_tx = harness.lease().await;
     let mut tx = lease_of_tx
         .begin_with("BEGIN IMMEDIATE")
@@ -6442,7 +6636,10 @@ async fn create_of_a_frozen_space_under_admin_answers_space_frozen() {
 async fn a_repeat_create_under_a_fresh_key_writes_one_receipt_and_nothing_else() {
     let harness = Harness::open().await;
     harness.seed_grant(PRINCIPAL, &["admin"]).await;
-    let adapter = MemoryAdapter::new(true);
+    let adapter =
+        MemoryAdapter::new(true).with_create_admission(CreateAdmission::policy(|caller, space| {
+            caller == PRINCIPAL && space == "sp_repeat"
+        }));
 
     let mut lease_of_tx = harness.lease().await;
     let mut tx = lease_of_tx

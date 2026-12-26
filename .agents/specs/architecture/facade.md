@@ -36,11 +36,14 @@ and every already-open handle keep their own; no second store opens and no grant
 revocation refuses the next operation on the already-open cell handle.
 
 Two inputs are the host's and the handle never invents them, as on the served surface: the journal
-publisher `review` settles through, supplied with `with_journal_publisher` (`journal_dir(root)` is
-the one publisher the crate offers), and the providers `recall_context`, `absorb` and `deliberate`
-work with, supplied with `with_providers`. `review` without a publisher and `deliberate` without a
-reasoner are refused with the binding's and the workflow's own refusals; the other two degrade
-instead (below).
+publisher record mutations and multi-step `ingest` settle through, supplied with
+`with_journal_publisher` (`journal_dir(root)` is the one publisher the crate offers), and the
+providers `recall_context`, `absorb` and `deliberate` work with, supplied with `with_providers`.
+When no publisher is attached, `review`, `review_with_receipt` and `dismiss_candidate` run in
+pure-SQLite mode (below) and settle fresh work atomically inside one SQLite transaction;
+`create_record`, `update_record`, `promote_record`, `delete_record` and multi-step `ingest` still
+require a publisher, and `deliberate` without a reasoner is refused with the workflow's own
+refusal, while `recall_context` and `absorb` degrade instead (below).
 
 A third is the production run's collaborator set, supplied with `with_ingest_providers`: the
 extractor and reviewer `Reasoner`s and the settlement `PolicyHook`. Their trait and request types
@@ -62,12 +65,12 @@ destination are the host's and the Mind's, never request-selected.
 |---|---|---|---|
 | `capture(&Capture)` | the memory adapter's `capture` with the Mind's id as `space_id` | one `BEGIN IMMEDIATE`, committed | the adapter's own, over the caller-named subject and placement |
 | `absorb(&Capture)` | `SpiMindWorkflows::absorb` over the same `MemoryCaptureRequest` `capture` sends, with the Mind's id as `space_id`, the handle's lens and providers, and its publisher when bound | the workflow's own: the capture transaction, each settlement on the capture and review boundaries' transactions, and one durable pending-decision marker | the same capture admission `capture` runs, then each settlement's own |
-| `review(candidate_id, decision, key)` | the candidate's revision and status read as metadata; `review_candidate` staged in one `BEGIN IMMEDIATE`; the staged intent read on it; publication off the async worker before the staging commits; `settle_journal` on a second transaction | the fold below | the adapter's own: `review` and `records_write` over the candidate |
+| `review(candidate_id, decision, key)` | the candidate's revision and status read as metadata; `review_candidate` staged in one `BEGIN IMMEDIATE`; with a bound publisher, the staged intent read on it, publication off the async worker before the staging commits, and `settle_journal` on a second transaction; without a publisher, pure-SQLite atomic settlement inside the same `BEGIN IMMEDIATE` (permitted under both `ReadWrite` and `SharedSqlite`) | the fold below; publisher-bound handles stay exclusive `ReadWrite`-only (`READ_ONLY_SECONDARY` under `SharedSqlite`) | the adapter's own: `review` and `records_write` over the candidate |
 | `recall(&Recall)` | the memory adapter's `recall`; `max_items` is that adapter's own page bound (`max_page_size`, `1..=100`), never the Knowledge collection's | one read transaction, rolled back | the adapter's own, over the caller-named selection |
 | `recall_context(&Recall, max_tokens)` / `recall_context_with_plan(&Recall, max_tokens, &KnowledgeReadPlan)` | `SpiMindWorkflows::recall_context` over the same `MemoryRecallRequest` `recall` sends, with the Mind's id as `space_id` and the handle's providers; the Knowledge slot is pinned, then released page by page (below) | the workflow's own: the recall snapshot and its vector read, then the projection fill; the release is one transaction that re-reads the page, streams the admitted Knowledge set and verifies the pin before it commits the fills | the recall snapshot's own admission and withhold, rebuilt on each snapshot read, and the release's own re-read of the admitted rows and the covering `knowledge_read` grants |
 | `ensure_subject` / `get_subject` / `fence_subject` | the memory adapter's `ensure_subject`, `get_subject` and `fence_subject` with the Mind's id as `space_id` | the writes one `BEGIN IMMEDIATE`, committed; the read one transaction, rolled back | the adapter's own live space and subject grant, fence and freeze gates |
 | `list_candidates` / `get_candidate` | the memory adapter's reads | one read transaction, rolled back | the adapter's own, over the caller-named subject |
-| `dismiss_candidate` | the adapter's staged `dismiss_candidate`, then the one fold: intent read on the staging transaction, publication before it commits, `settle_journal` on a second transaction | one `BEGIN IMMEDIATE`, then the settlement transaction | the adapter's own: `review` over the candidate |
+| `dismiss_candidate` | the adapter's staged `dismiss_candidate`, then the same fold: with a bound publisher, intent read on the staging transaction, publication before it commits, and `settle_journal` on a second transaction; without a publisher, pure-SQLite atomic settlement inside the same `BEGIN IMMEDIATE` (permitted under both `ReadWrite` and `SharedSqlite`) | one `BEGIN IMMEDIATE` (plus a settlement transaction when a publisher is bound); publisher-bound handles stay exclusive `ReadWrite`-only (`READ_ONLY_SECONDARY` under `SharedSqlite`) | the adapter's own: `review` over the candidate |
 | `create_record` / `update_record` / `promote_record` / `delete_record` | the adapter's staged operation, then the same one fold | one `BEGIN IMMEDIATE`, then the settlement transaction; a no-op promotion answers `Ready` and commits its own transaction | the adapter's own live grant, subject, placement, freeze and revision gates |
 | `get_record` / `list_records` | the memory adapter's reads; a record list's `limit` is that adapter's own page bound (`max_page_size`, `1..=100`) | one read transaction, rolled back | the adapter's own live grant and placement selection, tombstone visibility included |
 | `issue_grant` / `revoke_grant` | the memory adapter's `grant` and `revoke_grant` | one `BEGIN IMMEDIATE`, committed | the adapter's live space `admin`, and for issuance its non-amplification rule |
@@ -76,6 +79,8 @@ destination are the host's and the Mind's, never request-selected.
 | `knowledge_get(entry_id, revision)` | `read_entry`, or `read_entry_at_revision` when a revision is named, on the row's collection | one read transaction, rolled back | space-wide `knowledge_read` |
 | `knowledge_put(entry, expected, key)` | the validated write gate on the row's collection: live admission, the receipt probe under the caller's key, the anchor/CAS checks, the store's `write_entry` — the one cognition validation boundary — and the receipt that binds the write | one `BEGIN IMMEDIATE`, committed | the gate's live space-wide `knowledge_write` admission on that transaction, before the key's receipt is probed |
 | `knowledge_put_carrier(entry, expected, key)` | the same gate on the carrier seam: the id must be the row's `carrier_entry_id`, the entry stays unanchored and keeps its stored `entry_type` | one `BEGIN IMMEDIATE`, committed | the gate's live space-wide `knowledge_write` admission on that transaction |
+| `knowledge_supersede(entry_id, expected_base_revision, superseding_entry_id, key)` | the gated supersede path on the row's collection: `ensure_writable()`, key validation, live admission, the receipt probe under the caller's key, reserved-document refusal on both source and target, `supersede_entry_in` (carrier, self-supersede, missing/already-retired and `StoredRevisionStale` checks) and the committed receipt, returning `KnowledgeRetireOutcome` | one `BEGIN IMMEDIATE`, committed (exclusive `ReadWrite`-only; `READ_ONLY_SECONDARY` under `SharedSqlite` and `ReadOnly`) | live space-wide `knowledge_write` admission on that transaction, before the key's receipt is probed |
+| `knowledge_revoke(entry_id, expected_base_revision, key)` | the gated revoke path on the row's collection: `ensure_writable()`, key validation, live admission, the receipt probe under the caller's key, reserved-document refusal, `revoke_entry_in` (carrier, missing/already-retired and optional `StoredRevisionStale` checks) and the committed receipt, returning `KnowledgeRetireOutcome` | one `BEGIN IMMEDIATE`, committed (exclusive `ReadWrite`-only; `READ_ONLY_SECONDARY` under `SharedSqlite` and `ReadOnly`) | live space-wide `knowledge_write` admission on that transaction, before the key's receipt is probed |
 | `knowledge_list()` | `list_entries_in` on the row's collection — the bounded list: over 512 live entries the store's `COLLECTION_OVER_CAPACITY` answers, and `knowledge_list_page` is the separate path past that bound | one read transaction, rolled back | space-wide `knowledge_read` |
 | `knowledge_list_page(limit, cursor)` | the store's `knowledge_entry_page` keyset helper on the row's collection — the same live, non-document predicate and `entry_id ASC` order as `knowledge_list`, `1..=512` rows per page | one read transaction, rolled back | space-wide `knowledge_read` |
 | `knowledge_get_many(entry_ids)` | `read_entry` per id on the row's collection, all on one transaction, answering aligned slots: an absent row answers `None`, any other refusal the call's | one read transaction, rolled back; an empty set opens no transaction | space-wide `knowledge_read`, admitted once for a non-empty set; an empty set performs no admission |
@@ -155,7 +160,8 @@ reads that grant before it interprets the run id, the methodology, the import or
 
 Every receipted export takes the caller's own key: `capture`, `review` and `absorb` carry it as the
 request's `idempotency_key`, `adopt` as the adoption request's, `knowledge_put`,
-`knowledge_put_carrier` and `write_document` as their third argument or request id — one
+`knowledge_put_carrier` and `write_document` as their third argument or request id, and
+`knowledge_supersede` and `knowledge_revoke` as their final argument — one
 `1..=128`-byte, control-free domain, refused `InvalidInput` before any transaction opens, so a
 refused key writes no receipt, intent or row. The key's identity is the handle's authenticated
 principal, the opened Mind, the operation and the key, so one principal's key in one Mind is one
@@ -165,11 +171,17 @@ naturally idempotent or unkeyed state transitions, take no caller key and answer
 
 A write answers the receipt it settled, not only its record. Inside the write's own transaction the
 gate probes its receipt store before writing — `memory_receipts` for the Memory writes and for
-`knowledge_put`/`knowledge_put_carrier` (`knowledge.adopt` for an adoption), `write_intents` for a
-document — under the RFC 8785 JCS SHA-256 digest of the request, reusing the one canonicalization the
-served surface uses. The same key carrying the same request replays one record and the receipt it
-holds (`replayed: true`) and writes nothing; the same key carrying another request answers
-`IdempotencyConflict`, with `details.reason = "REQUEST_DIGEST_MISMATCH"` on the Knowledge paths. A
+`knowledge_put`/`knowledge_put_carrier`/`knowledge_supersede`/`knowledge_revoke` (`knowledge.adopt`
+for an adoption), `write_intents` for a document — under the RFC 8785 JCS SHA-256 digest of the
+request, reusing the one canonicalization the served surface uses. The same key carrying the same
+request replays one record and the receipt it holds (`replayed: true`) and writes nothing; the same
+key carrying another request answers `IdempotencyConflict`, with `details.reason =
+"REQUEST_DIGEST_MISMATCH"` on the Knowledge paths. `knowledge_supersede` and `knowledge_revoke`
+return `KnowledgeRetireOutcome` (`entry_id`, `revision`, `superseded_by`, `receipt` and `replayed`),
+run `ensure_writable()` (refusing `READ_ONLY_SECONDARY` under `SharedSqlite` and `ReadOnly`), admit
+live space-wide `knowledge_write` before probing the receipt, and refuse reserved document entries
+(`spec.` id or `spec` entry type, including a `knowledge_supersede` target), registered carriers,
+self-supersede, missing or already-retired entries, and `StoredRevisionStale` without writing. A
 Memory write whose receipt is still in flight answers `OutcomeUncertain` (`retry_class: uncertain`),
 and a document write that published nothing and holds no receipt answers `RevisionConflict` with
 `details.reason = "WRITE_UNSETTLED"`; both are resolved by repeating the same request under the same
@@ -353,6 +365,34 @@ space is unsettled, whether another of the same subject's intents or another sub
 same space. Admission does not move: `review_candidate` authorizes the write, probes the
 receipt first and applies every fresh-work gate on its own, and a replay is digest-identical,
 so either path only rebuilds the original `expected_revision`.
+
+When a handle carries **no** journal publisher (`with_journal_publisher` was never called),
+`review`, `review_with_receipt` and `dismiss_candidate` run in pure-SQLite mode:
+
+- Access-mode gating uses `ensure_sqlite_writable()` instead of `ensure_writable()`, so fresh
+  review and dismissal execute under both `AccessMode::ReadWrite` and `AccessMode::SharedSqlite`
+  (serialized through SQLite WAL, `BEGIN IMMEDIATE` and `busy_timeout`), while
+  `AccessMode::ReadOnly` still refuses `READ_ONLY_SECONDARY`.
+- When a handle **does** carry a journal publisher (such as `journal_dir(root)`), all three
+  methods keep `ensure_writable()` and refuse `READ_ONLY_SECONDARY` under `SharedSqlite` and
+  `ReadOnly`.
+- Inside the single `BEGIN IMMEDIATE` transaction, a fresh `JournalPending` stage settles
+  immediately via `adapter.settle_journal` — marking the intent `applied`, scrubbing `targets` and
+  committing the receipt — and reads the committed receipt back before the transaction commits.
+  No external projection file is written, no pending journal intent survives the call, and pending
+  candidates remain invisible to `recall` and `recall_context` until reviewed.
+- A retained unsettled receipt (for example, one left `deferred` or pending by an earlier
+  publisher-bound run) is **never** silently settled without a publisher: it continues to answer
+  `OUTCOME_UNCERTAIN` until a publisher-bound `ReadWrite` handle recovers it.
+- Record mutations (`create_record`, `update_record`, `promote_record`, `delete_record`) and
+  multi-step `ingest` stay exclusive `ReadWrite`-only and still require a bound publisher.
+- Admission is unchanged: a caller with no live grant in the Mind is refused `NOT_AUTHORIZED`; a
+  live caller lacking `review` (or `review` + `records_write` for `review`) is concealed as
+  `NotFound` on `Coverage::Candidate`; a revoked handle refuses the next call immediately.
+- Mixing pure-SQLite `review(promote)` with a later publisher-bound `update_record`,
+  `promote_record` or `delete_record` on that same record hits `journal_dir`'s predecessor
+  compare-and-swap check, because no on-disk `records/<id>.md` was created by the pure-SQLite
+  promotion.
 
 The fold reads the staged intent on the same transaction and publishes the owed targets off
 the async worker — the publisher writes and fsyncs synchronously, so it runs on the blocking
@@ -602,16 +642,30 @@ host that needs it embeds the adapter or the served surface directly.
   revocation and the replay of an already-committed key — stays available under it.
 - Record mutations and candidate dismissal settle through the one fold; a `Ready` answer commits
   its own transaction, so a no-op promotion's receipt is durable before it answers.
+- `review`, `review_with_receipt` and `dismiss_candidate` allow `AccessMode::SharedSqlite` (via
+  `ensure_sqlite_writable()`) if and only if no journal publisher is attached, settling fresh work
+  atomically inside one `BEGIN IMMEDIATE` transaction under live `review` admission (`review` +
+  `records_write` for `review`). When a publisher is attached they keep `ensure_writable()` and
+  refuse `READ_ONLY_SECONDARY` under `SharedSqlite`; `AccessMode::ReadOnly` refuses in both cases.
+  Retained unsettled receipts from a prior publisher-bound run still refuse `OUTCOME_UNCERTAIN`
+  without a publisher. Pending candidates remain invisible to `recall` and `recall_context` until
+  reviewed.
 - A failed publication leaves no record, no intent and a pending candidate; a failure after a
   durable staging answers `OUTCOME_UNCERTAIN`.
 - The keyed exports — `capture`, `review`, `absorb`, `adopt`, `knowledge_put`,
-  `knowledge_put_carrier` and `write_document` — require a caller key of `1..=128` control-free
-  bytes, judged before the write's own transaction opens (`adopt` reads the live grant first); the
-  same key and request replay one record with `replayed: true`, and another request under that key
-  answers `IdempotencyConflict`. An uncertain
+  `knowledge_put_carrier`, `knowledge_supersede`, `knowledge_revoke` and `write_document` — require
+  a caller key of `1..=128` control-free bytes, judged before the write's own transaction opens
+  (`adopt` reads the live grant first); the same key and request replay one record with
+  `replayed: true`, and another request under that key answers `IdempotencyConflict`. An uncertain
   Memory settlement stays `OutcomeUncertain` and an unsettled document write answers
   `WRITE_UNSETTLED`; both resolve under the same key. `ensure_subject`, `freeze` and `unfreeze` are
   not keyed: they are naturally idempotent or unkeyed transitions and answer no receipt.
+- `knowledge_supersede` and `knowledge_revoke` answer `KnowledgeRetireOutcome`, run `ensure_writable()`
+  (exclusive `ReadWrite`-only; `READ_ONLY_SECONDARY` under `SharedSqlite` and `ReadOnly`), execute
+  in one `BEGIN IMMEDIATE` transaction with live space-wide `knowledge_write` admission before the
+  receipt probe, and refuse reserved document entries (`spec.` id or `spec` entry type, including a
+  `knowledge_supersede` target), registered carriers, self-supersede, missing or already-retired
+  entries and `StoredRevisionStale` without writing.
 - A receipt lookup runs the handle's live admission before it reads a row: a revoked grant answers
   the fixed `NOT_AUTHORIZED`, and another principal's key — or one used under another Mind — answers
   as unknown without disclosing the record or its digest. No facade step caches a receipt or retries
@@ -704,7 +758,9 @@ host that needs it embeds the adapter or the served surface directly.
 - `crates/mindcore-runtime/examples/mind_facade.rs` — the documented end-to-end example:
 
   `cargo run --locked -p mindcore-runtime --example mind_facade`.
-- Tests: `crates/mindcore-runtime/tests/mind.rs`, and
+- Tests: `crates/mindcore-runtime/tests/mind.rs`,
+  `crates/mindcore-runtime/tests/multiprocess_rw.rs` (cross-process `ReadWrite` / `SharedSqlite` /
+  `ReadOnly` coexistence including pure-SQLite `review` and `dismiss_candidate`), and
   `crates/mindcore-nshm/tests/write_contract.rs` for the boundary's key, replay, provenance and
   principal-scoped receipt contract.
 - `fixtures/native-shell-consumer/mindcore.test.tsx` — the headless Native Shell journey over the

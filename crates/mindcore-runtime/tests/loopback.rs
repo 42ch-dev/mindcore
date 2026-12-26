@@ -36,7 +36,9 @@ use mindcore_runtime::knowledge::standard_id::encode as encode_id;
 use mindcore_runtime::knowledge::CanonicalCompiler;
 use mindcore_runtime::spoke::entry::catchup::catch_up_collection;
 use mindcore_runtime::spoke::entry::TenantRepos;
-use mindcore_runtime::spoke::{MemoryAdapter, MemoryStage, ServedMemory, TransferService};
+use mindcore_runtime::spoke::{
+    CreateAdmission, MemoryAdapter, MemoryStage, ServedMemory, TransferService,
+};
 use mindcore_runtime::tools::{
     ABSORB, DELIBERATE, READ_COGNITION, READ_CONTAINER_VIEW, RECALL_CONTEXT,
 };
@@ -3832,6 +3834,7 @@ async fn retiring_a_warm_identity_forces_its_next_query_embed() {
 struct CreateSpaceFace {
     connection: ConnectionHandle,
     admission: MemoryAdmission,
+    create_admission: CreateAdmission,
 }
 
 /// The create face's lost-acknowledgement answer: the commit was not confirmed, so the caller
@@ -3911,6 +3914,7 @@ impl RemoteMemoryService for CreateSpaceFace {
             }
         };
         let stage = MemoryAdapter::new(false)
+            .with_create_admission(self.create_admission.clone())
             .create_space(&mut tx, &principal, payload)
             .await;
         match stage {
@@ -3950,6 +3954,9 @@ async fn a_peer_creates_a_mind_through_the_signed_loopback() {
             Some(Arc::new(CreateSpaceFace {
                 connection: connection.clone(),
                 admission: principal_admission(),
+                create_admission: CreateAdmission::policy(|caller, space| {
+                    caller == PRINCIPAL && space == "spc_wire"
+                }),
             })),
             MindProviders::default(),
         ),
@@ -4189,8 +4196,81 @@ async fn a_peer_creates_a_mind_through_the_signed_loopback() {
     );
 }
 
-/// A peer without space-wide `admin` on an existing Mind cannot create over it, and the answer is
-/// the fixed admission refusal — never the library's `MIND_ALREADY_EXISTS`, which names the id.
+/// Under the default fail-closed `CreateAdmission::DenyAll`, a signed peer calling
+/// `memory.spaces.create` receives the exact same undetailed `NOT_AUTHORIZED` for both an existing
+/// Mind and a free id, with zero receipts or spaces created.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_signed_create_under_default_policy_denies_existing_and_free_ids_identically() {
+    let fixture = Fixture::open().await;
+    let connection = fixture.store.connection();
+    let (_dir, serve) = fixture.serve();
+    let surface = surface(
+        &serve,
+        faces(
+            hello("runtime", &["spoke-memory"]),
+            Some(Arc::new(CreateSpaceFace {
+                connection: connection.clone(),
+                admission: principal_admission(),
+                create_admission: CreateAdmission::DenyAll,
+            })),
+            MindProviders::default(),
+        ),
+    )
+    .await;
+    let session = connect(&surface, &["spoke-memory"]).await;
+    session.wire.drain();
+
+    let existing = expect_reject(
+        MemoryPort::create_space(
+            &*session.adapter,
+            &principal(),
+            typed(json!({ "space_id": SPACE, "idempotency_key": "wire-deny-existing" })),
+        )
+        .await,
+        "default deny on existing Mind",
+    );
+    assert_caller_absent(
+        &session,
+        "the existing default-deny refusal",
+        ExpectsReceipt::No,
+    );
+    let free = expect_reject(
+        MemoryPort::create_space(
+            &*session.adapter,
+            &principal(),
+            typed(json!({ "space_id": "spc_unclaimed", "idempotency_key": "wire-deny-free" })),
+        )
+        .await,
+        "default deny on free Mind id",
+    );
+    assert_caller_absent(
+        &session,
+        "the free default-deny refusal",
+        ExpectsReceipt::No,
+    );
+
+    assert_eq!(existing.code, SpokeRejectCode::NotAuthorized);
+    assert_eq!(existing.code, free.code);
+    assert_eq!(existing.message, free.message);
+    assert!(existing.details.is_none());
+    assert_eq!(existing.details, free.details);
+
+    let spaces: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM memory_spaces WHERE space_id = 'spc_unclaimed'")
+            .fetch_one(&mut *connection.acquire().await.expect("conn"))
+            .await
+            .expect("count spaces");
+    let receipts: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memory_receipts")
+        .fetch_one(&mut *connection.acquire().await.expect("conn"))
+        .await
+        .expect("count receipts");
+    assert_eq!(spaces, 0, "denied create must write no space");
+    assert_eq!(receipts, 0, "denied create must stage no receipt");
+}
+
+/// A peer permitted by the host's create-admission policy but without space-wide `admin` on an
+/// existing Mind cannot create over it, and the answer is the fixed admission refusal — never the
+/// library's `MIND_ALREADY_EXISTS`, which names the id.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_signed_create_of_an_existing_mind_without_admin_learns_nothing() {
     let fixture = Fixture::open().await;
@@ -4203,6 +4283,9 @@ async fn a_signed_create_of_an_existing_mind_without_admin_learns_nothing() {
             Some(Arc::new(CreateSpaceFace {
                 connection: connection.clone(),
                 admission: principal_admission(),
+                create_admission: CreateAdmission::policy(|caller, space| {
+                    caller == PRINCIPAL && space == SPACE
+                }),
             })),
             MindProviders::default(),
         ),
@@ -4264,6 +4347,9 @@ async fn a_signed_create_of_a_frozen_mind_answers_space_frozen() {
             Some(Arc::new(CreateSpaceFace {
                 connection: connection.clone(),
                 admission: principal_admission(),
+                create_admission: CreateAdmission::policy(|caller, space| {
+                    caller == PRINCIPAL && space == SPACE
+                }),
             })),
             MindProviders::default(),
         ),
