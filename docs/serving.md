@@ -100,6 +100,7 @@ Follow these command behaviors.
 - `rebuild` drops one tenant's derived projection, replays every head, and exits.
   The tenant must already exist.
   Because `rebuild` takes the store lock, it refuses to run while a serving daemon holds that lock.
+  It exits `0` when clean and `3` if unclassifiable anchors remain.
 - `--help` prints usage.
 - The daemon reads the config file once at start.
 

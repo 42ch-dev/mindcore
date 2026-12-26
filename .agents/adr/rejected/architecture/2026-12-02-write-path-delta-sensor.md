@@ -1,6 +1,6 @@
 # ADR: A write-path delta sensor proposes through absorb — verbatim quote_span, lens, policy hook and review — never a fifth write boundary
 
-Status: proposed — no sensor task kind exists, the term and scope its corrections need are the Phase 1B validity row, and both inputs place it as a write channel the production record forbids
+Status: rejected — 2026-12-26 Owner scope pruning (v0.3 focuses on core closed-loop runtime; speculative delta sensor write channel frozen)
 Date: 2026-12-02
 Scope: What a write-path delta sensor is — a proposal source inside `absorb`, not a trait, a channel or a state — what it reads and outputs, the verbatim `quote_span` rule, the delivered chain its proposals ride, where scope and term live, and why reasoning text is never a record
 Related: `2026-12-02-knowledge-production-and-admission.md`, `2026-12-02-recall-envelope-short-id-validation.md`, `2026-12-02-provenance-anchors-across-kmc.md`, `2026-12-02-read-path-supersession-and-revocation.md`, `2026-12-02-production-hardening-and-data-control.md`, `2026-12-02-mod-lifecycle-and-data-sovereignty.md`, `2026-12-02-generic-core-and-consumer-boundary.md`, `2026-12-02-end-to-end-knowledge-lifecycle.md`, `2026-12-02-zero-mod-core-kernel-boundary.md`, `2026-11-21-absorb-decision-log.md`

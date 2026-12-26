@@ -204,16 +204,13 @@ Verify each precondition before releasing, because each one causes `cargo publis
 - The workspace version in `Cargo.toml` matches the version that `release.yml` tags.
 - Every crate name is claimed on crates.io and registers this repository as a trusted publisher. The repository stores no registry secret.
 
-## Claim crate names and configure Trusted Publishing
+## Crate names and Trusted Publishing
 
-Claim each crate name before its first release so no crate requires manual publishing.
+All six public crates (`mindcore-base`, `mindcore-spi`, `mindcore-sqlite`, `mindcore-runtime`, `mindcore-nshm`, and `mindcore-cli`) are claimed on crates.io and have Trusted Publishing via GitHub OIDC active.
 
-- `mindcore-base`, `mindcore-spi`, and `mindcore-sqlite` were claimed by a local publish before this workflow existed.
-- `mindcore-runtime` was claimed by a minimal placeholder package published separately outside this repository.
-  Two former sub-crates were removed and their registry placeholders cleaned up.
-  Their layers now ship as additive features of `mindcore-runtime`.
-- `mindcore-nshm` and `mindcore-cli` still await the owner's crates.io claim and Trusted Publishing registration.
-  The CLI crate is named `mindcore-cli` because an unrelated third-party package already occupies `mindcore` on crates.io, while its `[[bin]]` target keeps the name `mindcore`.
+- `mindcore-base`, `mindcore-spi`, `mindcore-sqlite`, `mindcore-runtime`, `mindcore-nshm`, and `mindcore-cli` are all registered with this repository and `.github/workflows/release.yml` as their trusted publisher on crates.io.
+- Two former sub-crates were removed and their layers now ship as additive Cargo features of `mindcore-runtime`.
+- The CLI crate is named `mindcore-cli` because an unrelated third-party package already occupies `mindcore` on crates.io, while its `[[bin]]` target keeps the name `mindcore`.
 
 Check crates.io and the repository [releases](https://github.com/42ch-dev/mindcore/releases) and [tags](https://github.com/42ch-dev/mindcore/tags) for shipped versions.
 `Cargo.toml` holds the current workspace version and `CHANGELOG.md` holds prepared sections, shipped or not, and neither grants release authority.
@@ -225,10 +222,9 @@ For a same-core prerelease (inferred from `-` or forced with `--prerelease`), ne
 Under that condition, it allows moving an untagged stable workspace from `X.Y.Z` to `X.Y.Z-<identifier>`.
 It also allows moving a prerelease workspace from `X.Y.Z-<old>` to a strictly higher `X.Y.Z-<new>`.
 
-After claiming a crate, add this repository and `.github/workflows/release.yml` as a trusted publisher on crates.io.
-Each `publish-*` job then mints a short-lived OIDC token with `rust-lang/crates-io-auth-action`.
+Because this repository and `.github/workflows/release.yml` are registered as the trusted publisher on crates.io for every public crate, each `publish-*` job mints a short-lived OIDC token with `rust-lang/crates-io-auth-action`.
 No registry secret is stored or rotated.
-If a crate lacks trusted publisher registration, its `publish-*` job fails before uploading.
+If a new public crate is added without trusted publisher registration, its `publish-*` job fails before uploading.
 
 Verification and upload run in separate jobs so build scripts never share a process with publish credentials.
 Unsetting `CARGO_REGISTRY_TOKEN` and `ACTIONS_ID_TOKEN_REQUEST_*` with `env -u` is insufficient because the parent shell still holds them.
