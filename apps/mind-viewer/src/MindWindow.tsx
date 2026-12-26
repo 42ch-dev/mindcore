@@ -591,10 +591,14 @@ export function MindWindow(props: { useClient: UseClient; host: WindowHost; ledg
               accessMode={viewer.accessMode()}
               reviewClient={viewer.trackedUseClient}
               ledgerNamespace={props.ledgerNamespace}
-              onWriteRefused={() => {
-                const message = viewer.secondaryWriteRefused();
-                viewer.markReadOnly(message);
-                return message;
+              onWriteRefused={(error) => {
+                // Normal writes go through `viewer.trackedUseClient`, whose `runWithTracking` has
+                // already re-read `client.accessMode()` (preserving `shared_sqlite`) before throwing
+                // back to `Families`. Only mark read-only if a caller bypassed it.
+                if (isReadOnlySecondary(error) && viewer.accessMode() === "read_write") {
+                  viewer.markReadOnly(viewer.secondaryWriteRefused());
+                }
+                return viewer.secondaryWriteRefused();
               }}
             />
           </View>

@@ -92,7 +92,7 @@ interface WorkbenchNotice {
  * batches the Mind has, which shows the switch from the second batch on. `client` is the window's
  * own open client while an analysis holds the store; without one each load opens and closes its own.
  */
-export function Families(props: {
+export interface FamiliesProps {
   mindId: string;
   name: string;
   latestRunId: string | null;
@@ -110,7 +110,15 @@ export function Families(props: {
   ledgerNamespace?: string;
   /** Optional callback invoked when a write hits `READ_ONLY_SECONDARY`. May return resolved copy. */
   onWriteRefused?: (error: unknown) => string | void;
-}) {
+}
+
+/**
+ * Reactive state and actions for one Mind's reading column.
+ *
+ * Exported alongside `Families` (mirroring `createViewer` in `MindWindow.tsx`) so unit tests can
+ * drive epoch races and deferred writes directly without extra harness fixtures.
+ */
+export function createFamiliesController(props: FamiliesProps) {
   const kind = props.family ?? signal<FamilyKind>("memory");
   const accessMode = computed<AccessMode>(() => props.accessMode ?? "read_write");
   const scope = linkedSignal<ReadingScope>(() => {
@@ -126,7 +134,10 @@ export function Families(props: {
     props.mindId;
     return false;
   });
-  const contextPreset = signal<ContextBudgetPreset>("standard");
+  const contextPreset = linkedSignal<ContextBudgetPreset>(() => {
+    props.mindId;
+    return "standard";
+  });
   const queueOpen = linkedSignal<boolean>(() => {
     props.mindId;
     return false;
@@ -201,12 +212,14 @@ export function Families(props: {
     return [];
   });
   let mutationEpoch = 0;
+  let reviewEpoch = 0;
   let lastMindId = props.mindId;
   effect(() => {
     const currentMindId = props.mindId;
     if (currentMindId !== lastMindId) {
       lastMindId = currentMindId;
       mutationEpoch++;
+      reviewEpoch++;
     }
   });
 
@@ -617,8 +630,8 @@ export function Families(props: {
   function handleReview(candidate: PendingCandidate, action: "adopt" | "dismiss") {
     if (accessMode() === "read_only" || candidateBusyId() !== null) return;
     const initiatedMind = props.mindId;
-    const epoch = ++mutationEpoch;
-    const isStale = () => props.mindId !== initiatedMind || epoch !== mutationEpoch;
+    const epoch = ++reviewEpoch;
+    const isStale = () => props.mindId !== initiatedMind || epoch !== reviewEpoch;
     candidateBusyId.set(candidate.id);
     candidateBusyAction.set(action);
     const access = props.client
@@ -628,9 +641,14 @@ export function Families(props: {
         : {};
     void reviewCandidate(initiatedMind, candidate, action, access).then(
       () => {
+        if (
+          props.mindId === initiatedMind &&
+          (epoch === reviewEpoch || candidateBusyId() === candidate.id)
+        ) {
+          candidateBusyId.set(null);
+          candidateBusyAction.set(null);
+        }
         if (isStale()) return;
-        candidateBusyId.set(null);
-        candidateBusyAction.set(null);
         workbenchRevision.set(workbenchRevision() + 1);
         if (action === "adopt") {
           notice.set({
@@ -647,9 +665,14 @@ export function Families(props: {
         }
       },
       (error: unknown) => {
+        if (
+          props.mindId === initiatedMind &&
+          (epoch === reviewEpoch || candidateBusyId() === candidate.id)
+        ) {
+          candidateBusyId.set(null);
+          candidateBusyAction.set(null);
+        }
         if (isStale()) return;
-        candidateBusyId.set(null);
-        candidateBusyAction.set(null);
         if (isReadOnlySecondary(error)) {
           notice.set({ text: resolveWriteRefused(error) });
         } else {
@@ -658,6 +681,101 @@ export function Families(props: {
       },
     );
   }
+
+  return {
+    kind,
+    accessMode,
+    scope,
+    searchQuery,
+    contextOpen,
+    contextPreset,
+    queueOpen,
+    notice,
+    candidateBusyId,
+    candidateBusyAction,
+    workbenchRevision,
+    supersedeTarget,
+    supersedeDraft,
+    supersedeError,
+    supersedeConflict,
+    supersedeBusy,
+    supersedeTargetGone,
+    revokeTarget,
+    revokeError,
+    revokeConflict,
+    revokeBusy,
+    revokeTargetGone,
+    modalRefreshing,
+    withdrawnOpen,
+    withdrawnItems,
+    loaded,
+    candidates,
+    contextState,
+    trimmedQuery,
+    hasSearch,
+    latestCompleted,
+    visible,
+    crossTabHits,
+    emptyMessage,
+    candidateButtonLabel,
+    clearSearch,
+    openSupersede,
+    closeSupersede,
+    openRevoke,
+    closeRevoke,
+    handleSupersedeConfirm,
+    handleRevokeConfirm,
+    handleRefreshConflict,
+    handleReview,
+  };
+}
+
+export function Families(props: FamiliesProps) {
+  const {
+    kind,
+    accessMode,
+    scope,
+    searchQuery,
+    contextOpen,
+    contextPreset,
+    queueOpen,
+    notice,
+    candidateBusyId,
+    candidateBusyAction,
+    supersedeTarget,
+    supersedeDraft,
+    supersedeError,
+    supersedeConflict,
+    supersedeBusy,
+    supersedeTargetGone,
+    revokeTarget,
+    revokeError,
+    revokeConflict,
+    revokeBusy,
+    revokeTargetGone,
+    modalRefreshing,
+    withdrawnOpen,
+    withdrawnItems,
+    loaded,
+    candidates,
+    contextState,
+    trimmedQuery,
+    hasSearch,
+    latestCompleted,
+    visible,
+    crossTabHits,
+    emptyMessage,
+    candidateButtonLabel,
+    clearSearch,
+    openSupersede,
+    closeSupersede,
+    openRevoke,
+    closeRevoke,
+    handleSupersedeConfirm,
+    handleRevokeConfirm,
+    handleRefreshConflict,
+    handleReview,
+  } = createFamiliesController(props);
 
   const toggleButtonStyle = (active: boolean) => ({
     minHeight: 30,

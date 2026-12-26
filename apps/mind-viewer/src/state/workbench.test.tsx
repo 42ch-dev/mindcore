@@ -3,18 +3,21 @@
 // - AC-3.2: Pending candidate review queue (adopt/dismiss + refresh) & Option 2a mode gating
 // - AC-3.3: Knowledge supersede (prior versions), revoke (withdrawn ledger), & conflict recovery
 // - AC-3.4: Wide (860x760) and narrow (360x680) unclipped layouts, Esc dialog close, zero raw IDs
+import { signal } from "nsh";
 import { expect, open, test } from "nsh/test";
 import type { App } from "nsh/test";
 import type { DocumentImportResult, MindHandle, RoleReply, RoleRequest } from "mindcore";
 import { createViewer } from "../MindWindow";
+import { createFamiliesController } from "../ui/Families";
 import { openClient, runCandidateReview } from "./minds";
 import type { UseClient } from "./minds";
-import { loadFamily } from "./reading";
+import { loadFamily, type ReadingItem } from "./reading";
 import {
   loadPendingCandidates,
   reviewCandidate,
   revokeKnowledgeItem,
   supersedeKnowledgeItem,
+  type PendingCandidate,
 } from "./workbench";
 
 const STATION = "白湖科考站";
@@ -587,3 +590,158 @@ test("AC-3.4: wide (860x760) and narrow (360x680) startup keep workbench control
     }
   }
 }, 90_000);
+
+function deferred<T>() {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+async function flushMicrotasks() {
+  // Drain nested async/await chains (handle.review -> withMindHandle -> reviewClient -> .then)
+  // plus any queued reactive effects before asserting settled controller state.
+  await new Promise<void>((resolve) => setTimeout(resolve, 0));
+}
+
+test("PR #279: reviewEpoch stays decoupled from Knowledge modal mutationEpoch, contextPreset resets per Mind, and mid-review switch stays isolated", async () => {
+  const activeMindId = signal("mind-a");
+  const pendingReview = signal<ReturnType<typeof deferred<{ outcome: string; recordIds: string[] }>> | null>(null);
+  const reviewClient: UseClient = async (work) => {
+    const fakeClient = {
+      accessMode: () => "read_write",
+      openMind: async () => ({
+        listRecords: async () => ({ records: [], nextCursor: null }),
+        listKnowledge: async () => ({ entries: [], nextCursor: null }),
+        listPendingCandidates: async () => ({ candidates: [], nextCursor: null }),
+        listIngestRuns: async () => [],
+        getProfile: async () => null,
+        review: async () => {
+          const current = pendingReview();
+          if (!current) throw new Error("missing deferred review");
+          return current.promise;
+        },
+        close: () => {},
+      }),
+    } as unknown as Parameters<Parameters<UseClient>[0]>[0];
+    return work(fakeClient);
+  };
+  reviewClient.review = reviewClient;
+
+  const sampleKnowledge: ReadingItem = {
+    id: "ke_fact_sample",
+    family: "knowledge",
+    text: KNOWLEDGE_TEXT,
+    date: "10 月 22 日",
+    path: "logs/october-station.md",
+    evidence: [],
+    revision: 1,
+    entryType: "fact",
+    canonicalName: "record",
+  };
+  const candidateA: PendingCandidate = {
+    id: "cand_a",
+    text: CANDIDATE_ADOPT,
+    kind: null,
+    date: null,
+    path: null,
+    sourceExcerpt: null,
+    revision: 1,
+    occurredAt: null,
+    createdAt: "2026-10-22T00:00:00Z",
+    evidence: [],
+  };
+  const candidateB: PendingCandidate = {
+    ...candidateA,
+    id: "cand_b",
+    text: CANDIDATE_DISMISS,
+  };
+
+  const controller = createFamiliesController({
+    get mindId() { return activeMindId(); },
+    name: STATION,
+    latestRunId: null,
+    runs: 1,
+    accessMode: "read_write",
+    reviewClient,
+  });
+
+  // 1. Opening and closing Knowledge modals while a candidate review is in flight MUST NOT
+  //    invalidate the review's epoch, suppress refresh/notice, or leave controls stuck busy.
+  const firstAdopt = deferred<{ outcome: string; recordIds: string[] }>();
+  pendingReview.set(firstAdopt);
+  const revBeforeAdopt = controller.workbenchRevision();
+  controller.handleReview(candidateA, "adopt");
+  expect(controller.candidateBusyId()).toBe(candidateA.id);
+  expect(controller.candidateBusyAction()).toBe("adopt");
+
+  controller.openSupersede(sampleKnowledge);
+  controller.closeSupersede();
+  controller.openRevoke(sampleKnowledge);
+  controller.closeRevoke();
+
+  firstAdopt.resolve({ outcome: "promoted", recordIds: ["rec_1"] });
+  await flushMicrotasks();
+
+  expect(controller.candidateBusyId()).toBeNull();
+  expect(controller.candidateBusyAction()).toBeNull();
+  expect(controller.workbenchRevision()).toBe(revBeforeAdopt + 1);
+  expect(controller.notice()?.text).toBe("已采纳为记忆，检索与上下文预览已更新。");
+
+  // 1b. Rejection after modal open/close also clears busy state and surfaces failure notice.
+  const failedDismiss = deferred<{ outcome: string; recordIds: string[] }>();
+  pendingReview.set(failedDismiss);
+  controller.handleReview(candidateA, "dismiss");
+  expect(controller.candidateBusyId()).toBe(candidateA.id);
+  controller.openSupersede(sampleKnowledge);
+  controller.closeSupersede();
+  failedDismiss.reject(new Error("transient review failure"));
+  await flushMicrotasks();
+
+  expect(controller.candidateBusyId()).toBeNull();
+  expect(controller.candidateBusyAction()).toBeNull();
+  expect(controller.notice()?.text).toBe("暂时无法处理该候选，请再试一次。");
+
+  // 2. contextPreset resets to "standard" when switching Mind, and a stale review resolving after
+  //    switching mindId suppresses updates without disabling or clobbering the new Mind's controls.
+  controller.contextPreset.set("compact");
+  expect(controller.contextPreset()).toBe("compact");
+
+  const staleReview = deferred<{ outcome: string; recordIds: string[] }>();
+  pendingReview.set(staleReview);
+  const revBeforeSwitch = controller.workbenchRevision();
+  controller.handleReview(candidateA, "adopt");
+  expect(controller.candidateBusyId()).toBe(candidateA.id);
+
+  activeMindId.set("mind-b");
+  await flushMicrotasks();
+  expect(controller.contextPreset()).toBe("standard");
+  expect(controller.candidateBusyId()).toBeNull();
+  expect(controller.candidateBusyAction()).toBeNull();
+  expect(controller.notice()).toBeNull();
+
+  // Start a review on the new Mind so we also prove stale resolution cannot clear it.
+  const mindBReview = deferred<{ outcome: string; recordIds: string[] }>();
+  pendingReview.set(mindBReview);
+  controller.handleReview(candidateB, "dismiss");
+  expect(controller.candidateBusyId()).toBe(candidateB.id);
+
+  // Settle the stale review from mind-a: must be completely suppressed on mind-b.
+  staleReview.resolve({ outcome: "promoted", recordIds: ["rec_stale"] });
+  await flushMicrotasks();
+  expect(controller.candidateBusyId()).toBe(candidateB.id);
+  expect(controller.candidateBusyAction()).toBe("dismiss");
+  expect(controller.workbenchRevision()).toBe(revBeforeSwitch);
+  expect(controller.notice()).toBeNull();
+
+  // Settling mind-b's own review clears controls, increments revision, and posts notice.
+  mindBReview.resolve({ outcome: "dropped", recordIds: [] });
+  await flushMicrotasks();
+  expect(controller.candidateBusyId()).toBeNull();
+  expect(controller.candidateBusyAction()).toBeNull();
+  expect(controller.workbenchRevision()).toBe(revBeforeSwitch + 1);
+  expect(controller.notice()?.text).toBe("已忽略该候选。");
+});
