@@ -1,7 +1,7 @@
 import { computed, Scroll, signal, Text, View, windowSize } from "nsh";
 import { Dialog } from "nsh/base";
 import type { InputRef, ViewRef } from "nsh";
-import type { ProfileView } from "mindcore";
+import type { MindcoreClient, ProfileView } from "mindcore";
 import {
   CREATE_FAILED, LOAD_FAILED, READ_ONLY_PROMOTE_BUSY, READ_ONLY_PROMOTE_FAILED,
   READ_ONLY_PROMOTE_LABEL, READ_ONLY_STATUS, READ_ONLY_STILL_LOCKED, READ_ONLY_WRITE_REFUSED,
@@ -81,22 +81,34 @@ export function createViewer(useClient: UseClient, onFinishedChange?: (mind: Fin
     }
   }
 
-  const trackedUseClient: UseClient = (work) => useClient(async (client) => {
-    const mode = normalizeAccessMode(client.accessMode());
-    syncAccessMode(mode);
-    try {
-      return await work(client);
-    } catch (error) {
-      if (isReadOnlySecondary(error)) {
-        const nextMode = mode === "shared_sqlite" ? "shared_sqlite" : "read_only";
-        markReadOnly(
-          nextMode === "shared_sqlite" ? SHARED_SQLITE_WRITE_REFUSED : READ_ONLY_WRITE_REFUSED,
-          nextMode,
-        );
+  function runWithTracking<T>(
+    runner: <R>(work: (client: MindcoreClient) => Promise<R>) => Promise<R>,
+    work: (client: MindcoreClient) => Promise<T>,
+  ): Promise<T> {
+    return runner(async (client) => {
+      const mode = normalizeAccessMode(client.accessMode());
+      syncAccessMode(mode);
+      try {
+        return await work(client);
+      } catch (error) {
+        if (isReadOnlySecondary(error)) {
+          const currentMode = normalizeAccessMode(client.accessMode());
+          const nextMode = currentMode === "shared_sqlite" ? "shared_sqlite" : "read_only";
+          markReadOnly(
+            nextMode === "shared_sqlite" ? SHARED_SQLITE_WRITE_REFUSED : READ_ONLY_WRITE_REFUSED,
+            nextMode,
+          );
+        }
+        throw error;
       }
-      throw error;
-    }
-  });
+    });
+  }
+
+  const trackedUseClient: UseClient = (work) => runWithTracking(useClient, work);
+  if (useClient.review) {
+    const reviewRunner = useClient.review;
+    trackedUseClient.review = (work) => runWithTracking(reviewRunner, work);
+  }
 
   function current() {
     const state = view();
@@ -333,7 +345,7 @@ export function createViewer(useClient: UseClient, onFinishedChange?: (mind: Fin
     toggleDefinition, nameRef, importRef, focusImport };
 }
 
-export function MindWindow(props: { useClient: UseClient; host: WindowHost }) {
+export function MindWindow(props: { useClient: UseClient; host: WindowHost; ledgerNamespace?: string }) {
   const viewer = createViewer(props.useClient, (mind) => {
     family.set("memory");
     flow.select(mind);
@@ -576,6 +588,18 @@ export function MindWindow(props: { useClient: UseClient; host: WindowHost }) {
               mindId={page().id} name={finished()?.name ?? ""}
               latestRunId={page().run?.state === "completed" ? (page().run?.runId ?? null) : null}
               runs={page().runs} revision={page().revision} family={family}
+              accessMode={viewer.accessMode()}
+              reviewClient={viewer.trackedUseClient}
+              ledgerNamespace={props.ledgerNamespace}
+              onWriteRefused={(error) => {
+                // Normal writes go through `viewer.trackedUseClient`, whose `runWithTracking` has
+                // already re-read `client.accessMode()` (preserving `shared_sqlite`) before throwing
+                // back to `Families`. Only mark read-only if a caller bypassed it.
+                if (isReadOnlySecondary(error) && viewer.accessMode() === "read_write") {
+                  viewer.markReadOnly(viewer.secondaryWriteRefused());
+                }
+                return viewer.secondaryWriteRefused();
+              }}
             />
           </View>
         )}

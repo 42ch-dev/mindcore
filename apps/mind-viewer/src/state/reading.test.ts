@@ -562,7 +562,8 @@ test("read three families, their exact passages and their judgment history", asy
     await app.waitFor("id:fixture-close", { state: "gone" });
     apps.pop()?.dispose();
 
-    // ---- A record without stored evidence: no chevron, no expansion, and no other control.
+    // ---- A record without stored evidence: toolbar toggles remain, and knowledge rows stay
+    // expandable solely for correction actions while rendering zero passage cards.
     const bareApp = await open("./reading.fixture.tsx", {
       platform: "macos",
       storage: {
@@ -579,10 +580,18 @@ test("read three families, their exact passages and their judgment history", asy
     expect(bareApp.texts()).not.toContain(BLANK);
     await bareApp.press("id:family-knowledge");
     await bareApp.waitFor("text:没有存下出处的一句话。");
-    expect(bareApp.count("id:chevron-0")).toBe(0);
+    expect(bareApp.count("id:toggle-candidate-queue")).toBe(1);
+    expect(bareApp.count("id:toggle-context-preview")).toBe(1);
+    expect(bareApp.count("id:chevron-0")).toBe(1);
     expect(bareApp.count("id:passages-0")).toBe(0);
-    expect(bareApp.accessibility("id:item-0")?.role ?? null).toBeNull();
-    expect(bareApp.count("role:button")).toBe(0);
+    expect(bareApp.count("id:item-passages-0")).toBe(0);
+    expect(bareApp.accessibility("id:item-0")?.role ?? null).toBe("button");
+    expect(bareApp.count("role:button")).toBe(3);
+    await bareApp.press("id:item-0");
+    await bareApp.waitFor("id:item-actions-0");
+    expect(bareApp.count("id:item-passages-0")).toBe(0);
+    expect(bareApp.count("id:item-supersede-0")).toBe(1);
+    expect(bareApp.count("id:item-revoke-0")).toBe(1);
     apps.pop()?.dispose();
 
     const pendingApp = await open("./reading.fixture.tsx", {
