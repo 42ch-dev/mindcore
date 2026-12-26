@@ -1469,6 +1469,7 @@ fn classify_host_selection<'a>(
                         let entry = non_blank_str(entry)?;
                         let section = non_blank_str(section)?;
                         if col != collection
+                            || section_id.is_some_and(|expected| expected != section)
                             || !matches_knowledge_triple(record_id, col, entry, section)
                         {
                             return None;
@@ -3648,6 +3649,11 @@ mod tests {
                 "object without entry_id vs triple with wrong collection",
                 serde_json::json!(["other_col", "doc.route", "sec_1"]).to_string(),
                 serde_json::json!({ "collection": collection }),
+            ),
+            (
+                "object without entry_id vs triple with conflicting section_id",
+                serde_json::json!([collection, "doc.route", "sec_2"]).to_string(),
+                serde_json::json!({ "collection": collection, "section_id": "sec_1" }),
             ),
             (
                 "object without entry_id vs malformed JSON array record_id",
