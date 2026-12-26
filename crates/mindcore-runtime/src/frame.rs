@@ -207,6 +207,7 @@ pub(crate) struct FrameAdmissionDecision {
     pub(crate) visible: VisibleSet,
     pub(crate) suppressed: Vec<SectionKey>,
     pub(crate) suppressed_facts: Vec<String>,
+    pub(crate) suppressed_fact_reasons: BTreeMap<String, mindcore_spi::frame::SuppressionReason>,
     pub(crate) unanchored_facts: Vec<String>,
     pub(crate) fact_conflicts: Vec<String>,
 }
@@ -579,14 +580,22 @@ impl FrameComposition {
             }
         }
         let mut suppressed_facts = Vec::new();
+        let mut suppressed_fact_reasons = BTreeMap::new();
         let mut unanchored_facts = Vec::new();
         for (id, (row, fact, payload)) in &admitted_facts {
             let has_visible_successor = row
                 .get::<Option<String>, _>("superseded_by")
                 .is_some_and(|next| admitted_facts.contains_key(&next));
             let is_revoked = row.get::<Option<String>, _>("revoked_at").is_some();
-            if has_visible_successor || is_revoked {
+            let reason = match (has_visible_successor, is_revoked) {
+                (true, true) => Some(mindcore_spi::frame::SuppressionReason::SupersededAndRevoked),
+                (true, false) => Some(mindcore_spi::frame::SuppressionReason::Superseded),
+                (false, true) => Some(mindcore_spi::frame::SuppressionReason::Revoked),
+                (false, false) => None,
+            };
+            if let Some(reason) = reason {
                 suppressed_facts.push(id.clone());
+                suppressed_fact_reasons.insert(id.clone(), reason);
             }
             if has_visible_successor || is_revoked || fact_conflicts.contains(id) {
                 continue;
@@ -610,6 +619,7 @@ impl FrameComposition {
             visible,
             suppressed,
             suppressed_facts,
+            suppressed_fact_reasons,
             unanchored_facts,
             fact_conflicts: fact_conflicts.into_iter().collect(),
         })
@@ -954,6 +964,7 @@ impl mindcore_spi::frame::FrameSession for FrameComposition {
             knowledge_rev: rev as u64,
             projection,
             suppressed,
+            suppressed_reasons: decision.suppressed_fact_reasons.clone(),
             conflicts,
             unanchored: decision.unanchored_facts.clone(),
             read_set,
@@ -1992,6 +2003,7 @@ mod tests {
                 visible: VisibleSet::new(),
                 suppressed: Vec::new(),
                 suppressed_facts: Vec::new(),
+                suppressed_fact_reasons: BTreeMap::new(),
                 unanchored_facts: Vec::new(),
                 fact_conflicts: Vec::new(),
             },
@@ -2001,6 +2013,7 @@ mod tests {
                 knowledge_rev: 0,
                 projection: Vec::new(),
                 suppressed: Vec::new(),
+                suppressed_reasons: BTreeMap::new(),
                 conflicts: Vec::new(),
                 unanchored: Vec::new(),
                 read_set: Vec::new(),
@@ -2517,6 +2530,16 @@ mod tests {
             decision.suppressed_facts.contains(&"revoked".to_string()),
             "revoked-only fact must appear in suppressed_facts"
         );
+        assert_eq!(
+            decision.suppressed_fact_reasons.get("revoked"),
+            Some(&mindcore_spi::frame::SuppressionReason::Revoked),
+            "revoked-only fact must report SuppressionReason::Revoked"
+        );
+        assert_eq!(
+            decision.suppressed_fact_reasons.get("old"),
+            Some(&mindcore_spi::frame::SuppressionReason::Superseded),
+            "superseded fact must report SuppressionReason::Superseded"
+        );
         assert!(
             !decision.fact_conflicts.contains(&"revoked".to_string()),
             "standalone revoked fact must not be treated as a conflict"
@@ -2533,6 +2556,16 @@ mod tests {
                 .suppressed
                 .contains(&"revoked".to_string()),
             "revoked-only fact must surface in FrameContent.suppressed"
+        );
+        assert_eq!(
+            admitted.content().suppressed_reasons.get("revoked"),
+            Some(&mindcore_spi::frame::SuppressionReason::Revoked),
+            "revoked-only fact must surface Revoked in FrameContent.suppressed_reasons"
+        );
+        assert_eq!(
+            admitted.content().suppressed_reasons.get("old"),
+            Some(&mindcore_spi::frame::SuppressionReason::Superseded),
+            "superseded fact must surface Superseded in FrameContent.suppressed_reasons"
         );
         let fence = composition.rule_version_fence();
         let loaded = composition
@@ -3403,6 +3436,14 @@ mod tests {
                 .count(),
             1,
             "revoked conflicting fact must appear in suppressed_facts exactly once"
+        );
+        assert_eq!(
+            decision.suppressed_fact_reasons.get("revoked-head"),
+            Some(&mindcore_spi::frame::SuppressionReason::Revoked)
+        );
+        assert_eq!(
+            decision.suppressed_fact_reasons.get("pred"),
+            Some(&mindcore_spi::frame::SuppressionReason::Superseded)
         );
     }
 }

@@ -2634,24 +2634,13 @@ fn bm25_scores(texts: &[&str], query: &str) -> Vec<f64> {
 }
 
 fn query_terms(query: &str) -> Vec<String> {
-    let mut terms: Vec<String> = Vec::new();
-    for term in query.split(|character: char| !character.is_alphanumeric()) {
-        if term.is_empty() {
-            continue;
-        }
-        let term = term.to_lowercase();
-        if !terms.contains(&term) {
-            terms.push(term);
-        }
-    }
+    let mut terms = mindcore_base::tokenize::query_terms(query);
+    terms.truncate(mindcore_base::tokenize::MAX_QUERY_TERMS);
     terms
 }
 
 fn terms_of(text: &str) -> Vec<String> {
-    text.split(|character: char| !character.is_alphanumeric())
-        .filter(|term| !term.is_empty())
-        .map(str::to_lowercase)
-        .collect()
+    mindcore_base::tokenize::tokenize(text)
 }
 
 fn cosine(left: &[f32], right: &[f32]) -> f64 {
@@ -3123,5 +3112,12 @@ mod tests {
         );
         assert_eq!(scores.len(), 2);
         assert!(scores.iter().all(|score| score.is_finite()));
+    }
+
+    #[test]
+    fn bm25_scores_use_shared_cjk_tokenizer() {
+        let scores = bm25_scores(&["关于发布策略的说明", "完全无关的内容"], "发布策略");
+        assert!(scores[0] > scores[1]);
+        assert_eq!(scores[1], 0.0);
     }
 }

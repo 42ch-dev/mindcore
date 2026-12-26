@@ -44,6 +44,7 @@ fn content() -> FrameContent {
         knowledge_rev: 3,
         projection: Vec::new(),
         suppressed: Vec::new(),
+        suppressed_reasons: std::collections::BTreeMap::new(),
         conflicts: Vec::new(),
         unanchored: Vec::new(),
         read_set: Vec::new(),
