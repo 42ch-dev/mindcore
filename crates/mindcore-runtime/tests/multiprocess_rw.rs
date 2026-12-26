@@ -19,9 +19,9 @@ use mindcore_runtime::minds::{self, CreateMind, ProfileInput};
 use mindcore_runtime::spoke::entry::batch::{BatchReceipt, BatchState, Family, Mode};
 use mindcore_runtime::spoke::entry::TenantRepos;
 use mindcore_runtime::{
-    activation, is_read_only_secondary, AccessMode, Capture, Deliberation, DocumentRef,
-    HostServices, KnowledgeEntry, Mind, MindStore, OpenMode, Principal, SpokeReject, SpokeResult,
-    TenantAuthorities, READ_ONLY_SECONDARY,
+    activation, is_read_only_secondary, journal_dir, AccessMode, Capture, Deliberation,
+    DocumentRef, HostServices, KnowledgeEntry, Mind, MindStore, OpenMode, Principal, Recall,
+    SpokeReject, SpokeRejectCode, SpokeResult, TenantAuthorities, READ_ONLY_SECONDARY,
 };
 use mindcore_runtime::{
     MemoryCandidatesDismissRequest, MemoryGrantsGrantRequest, MemoryGrantsRevokeRequest,
@@ -1640,4 +1640,659 @@ async fn read_only_secondary_write_receipt_semantics() {
         snapshot_tree(&git_dir),
         "read-only write_receipt lookups must perform zero Git writes"
     );
+}
+
+fn principal_for(id: &str) -> Principal {
+    serde_json::from_value(json!({
+        "principal_id": id,
+        "extensions": { "mindcore": { "tenant": TENANT } },
+    }))
+    .expect("valid principal")
+}
+
+fn capture_ext(key: &str, text: &str) -> serde_json::Value {
+    json!({
+        "mindcore": {
+            "source_id": format!("docs/{key}"),
+            "quote_span": { "start": 0, "end": text.len() },
+        }
+    })
+}
+
+async fn recalled_texts(mind: &Mind, subject: &str) -> Vec<String> {
+    let selection = json!({ "mode": "subject_all" });
+    let page = expect_ok(
+        mind.recall(&Recall {
+            subject,
+            selection: &selection,
+            max_items: 50,
+            max_bytes: None,
+            query: None,
+            cursor: None,
+        })
+        .await,
+        "recall",
+    );
+    let body = serde_json::to_value(&page).expect("serialize recall");
+    body["records"]
+        .as_array()
+        .expect("records array")
+        .iter()
+        .filter_map(|r| r["content"]["text"].as_str().map(str::to_owned))
+        .collect()
+}
+
+async fn recall_context_contains(mind: &Mind, subject: &str, needle: &str) -> bool {
+    let selection = json!({ "mode": "subject_all" });
+    let pack = expect_ok(
+        mind.recall_context(
+            &Recall {
+                subject,
+                selection: &selection,
+                max_items: 50,
+                max_bytes: None,
+                query: None,
+                cursor: None,
+            },
+            std::num::NonZeroUsize::new(4096).expect("nonzero budget"),
+        )
+        .await,
+        "recall_context",
+    );
+    pack.records.iter().any(|record| {
+        let rendered = serde_json::to_string(record).expect("serialize retained record");
+        rendered.contains(needle)
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cross_process_option2a_pure_sqlite_review_and_dismiss() {
+    match std::env::var("MINDCORE_OPT2A_ROLE").ok().as_deref() {
+        Some("proc_b") => {
+            run_option2a_proc_b().await;
+            return;
+        }
+        Some("proc_c") => {
+            run_option2a_proc_c().await;
+            return;
+        }
+        _ => {}
+    }
+
+    let temp = TempDir::new().expect("tempdir");
+    let root = temp.path().join("root");
+    let journal_root = temp.path().join("journal");
+    std::fs::create_dir_all(&journal_root).expect("create journal root");
+
+    // Process A (ReadWrite, NO journal_publisher).
+    let authorities = Arc::new(expect_ok(
+        TenantAuthorities::open(root.clone()).await,
+        "proc A open",
+    ));
+    let db = expect_ok(authorities.for_tenant(TENANT).await, "proc A tenant");
+    assert_eq!(db.access_mode(), AccessMode::ReadWrite);
+    let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
+    let store = MindStore::from_tenant(&db, HostServices::single_threaded());
+
+    let created = expect_ok(
+        minds::create(
+            &store,
+            &CreateMind {
+                mind_id: None,
+                display_name: Some("Option2a".to_owned()),
+                owner: CallerId::new(OWNER),
+            },
+        )
+        .await,
+        "create mind",
+    );
+    let mind_id = created.id.as_str().to_owned();
+    let mind_a = expect_ok(
+        Mind::open_authenticated(&store, principal(), &mind_id, &repos).await,
+        "open proc A mind without publisher",
+    );
+    let ensure_req: MemorySubjectsEnsureRequest = serde_json::from_value(json!({
+        "space_id": mind_id,
+        "subject_id": SUBJECT,
+    }))
+    .expect("ensure req");
+    expect_ok(mind_a.ensure_subject(&ensure_req).await, "ensure subject");
+
+    // Grant a non-review principal (capture + recall only) to test concealment on review/dismiss.
+    let grant_non_reviewer: MemoryGrantsGrantRequest = serde_json::from_value(json!({
+        "space_id": mind_id,
+        "principal_id": "caller_capturer",
+        "capabilities": ["capture", "recall"],
+        "context_ids": [],
+        "shared_access": true,
+        "idempotency_key": "grant-capturer-only",
+    }))
+    .expect("grant req");
+    expect_ok(
+        mind_a.issue_grant(&grant_non_reviewer).await,
+        "issue non-review grant",
+    );
+
+    // Grant a separate ungranted check is done with principal "caller_outsider" (no grants at all).
+
+    // Proc A captures two candidates (one for Proc B to promote, one for Proc B to dismiss).
+    let a_promote_text = "alpha promoted by proc B";
+    let a_promote_ext = capture_ext("opt2a-a-promote", a_promote_text);
+    let a_promote_cap = expect_ok(
+        mind_a
+            .capture(&Capture {
+                subject: SUBJECT,
+                context: None,
+                content: &json!({ "text": a_promote_text }),
+                occurred_at: None,
+                kind_hint: None,
+                idempotency_key: "opt2a-a-promote",
+                extensions: Some(&a_promote_ext),
+            })
+            .await,
+        "proc A capture promote candidate",
+    );
+    let a_promote_cid = serde_json::to_value(&a_promote_cap).expect("cap json")["result"]
+        ["candidate_ids"][0]
+        .as_str()
+        .expect("a_promote_cid")
+        .to_owned();
+
+    let a_dismiss_text = "alpha dismissed by proc B";
+    let a_dismiss_ext = capture_ext("opt2a-a-dismiss", a_dismiss_text);
+    let a_dismiss_cap = expect_ok(
+        mind_a
+            .capture(&Capture {
+                subject: SUBJECT,
+                context: None,
+                content: &json!({ "text": a_dismiss_text }),
+                occurred_at: None,
+                kind_hint: None,
+                idempotency_key: "opt2a-a-dismiss",
+                extensions: Some(&a_dismiss_ext),
+            })
+            .await,
+        "proc A capture dismiss candidate",
+    );
+    let a_dismiss_cid = serde_json::to_value(&a_dismiss_cap).expect("cap json")["result"]
+        ["candidate_ids"][0]
+        .as_str()
+        .expect("a_dismiss_cid")
+        .to_owned();
+
+    // Pending candidates MUST be invisible to recall and recall_context before review.
+    let initial_texts = recalled_texts(&mind_a, SUBJECT).await;
+    assert!(
+        initial_texts.is_empty(),
+        "pending candidates must be invisible to recall before review: {initial_texts:?}"
+    );
+    assert!(
+        !recall_context_contains(&mind_a, SUBJECT, a_promote_text).await,
+        "pending candidate must be invisible to recall_context before review"
+    );
+
+    // Spawn Proc C (SharedSqlite WITH journal_dir) — must still refuse READ_ONLY_SECONDARY.
+    let exe = std::env::current_exe().expect("current_exe");
+    let proc_c = Command::new(&exe)
+        .args([
+            "--exact",
+            "cross_process_option2a_pure_sqlite_review_and_dismiss",
+            "--nocapture",
+        ])
+        .env("MINDCORE_OPT2A_ROLE", "proc_c")
+        .env("MINDCORE_OPT2A_ROOT", &root)
+        .env("MINDCORE_OPT2A_JOURNAL", &journal_root)
+        .env("MINDCORE_OPT2A_MIND", &mind_id)
+        .env("MINDCORE_OPT2A_CID", &a_promote_cid)
+        .status()
+        .expect("run proc_c");
+    assert!(proc_c.success(), "proc_c failed: {proc_c}");
+
+    // Spawn Proc B (SharedSqlite, NO journal_dir).
+    let mut proc_b = Command::new(&exe)
+        .args([
+            "--exact",
+            "cross_process_option2a_pure_sqlite_review_and_dismiss",
+            "--nocapture",
+        ])
+        .env("MINDCORE_OPT2A_ROLE", "proc_b")
+        .env("MINDCORE_OPT2A_ROOT", &root)
+        .env("MINDCORE_OPT2A_MIND", &mind_id)
+        .env("MINDCORE_OPT2A_PROMOTE_CID", &a_promote_cid)
+        .env("MINDCORE_OPT2A_DISMISS_CID", &a_dismiss_cid)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn proc_b");
+
+    let mut b_out = BufReader::new(proc_b.stdout.take().expect("proc_b stdout"));
+    let mut b_in = proc_b.stdin.take().expect("proc_b stdin");
+
+    let mut line = String::new();
+    let mut b_promote_cid = String::new();
+    let mut b_dismiss_cid = String::new();
+    while b_out.read_line(&mut line).expect("read proc_b") > 0 {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("B_CIDS:") {
+            let mut parts = rest.split(',');
+            b_promote_cid = parts.next().expect("b_promote_cid").to_owned();
+            b_dismiss_cid = parts.next().expect("b_dismiss_cid").to_owned();
+            break;
+        }
+        line.clear();
+    }
+    assert!(!b_promote_cid.is_empty() && !b_dismiss_cid.is_empty());
+
+    // Proc A sees Proc B's promoted record immediately, does NOT see dismissed or pending records.
+    let texts_a = recalled_texts(&mind_a, SUBJECT).await;
+    assert!(
+        texts_a.iter().any(|t| t == a_promote_text),
+        "proc A must see record promoted by proc B: {texts_a:?}"
+    );
+    assert!(
+        !texts_a.iter().any(|t| t == a_dismiss_text),
+        "dismissed candidate must stay invisible: {texts_a:?}"
+    );
+    assert!(
+        !texts_a.iter().any(|t| t == "beta promoted by proc A"),
+        "proc B's pending candidate must stay invisible to proc A before review: {texts_a:?}"
+    );
+    assert!(
+        recall_context_contains(&mind_a, SUBJECT, a_promote_text).await,
+        "proc A recall_context must include record promoted by proc B"
+    );
+    assert!(
+        !recall_context_contains(&mind_a, SUBJECT, "beta promoted by proc A").await,
+        "proc A recall_context must not include proc B's pending candidate"
+    );
+
+    // Proc A (ReadWrite, no journal_dir) promotes and dismisses Proc B's candidates.
+    let promote: Decision = serde_json::from_value(json!({ "action": "promote" })).expect("dec");
+    let rev_a = expect_ok(
+        mind_a
+            .review(&b_promote_cid, &promote, "opt2a-rev-b-promote")
+            .await,
+        "proc A pure-SQLite review(promote) of proc B candidate",
+    );
+    assert_eq!(
+        serde_json::to_value(&rev_a).expect("rev_a json")["status"],
+        "committed"
+    );
+    let dis_req: MemoryCandidatesDismissRequest = serde_json::from_value(json!({
+        "space_id": mind_id,
+        "candidate_id": b_dismiss_cid,
+        "expected_revision": 1,
+        "idempotency_key": "opt2a-dis-b-dismiss",
+    }))
+    .expect("dismiss req");
+    let dis_a = expect_ok(
+        mind_a.dismiss_candidate(&dis_req).await,
+        "proc A pure-SQLite dismiss_candidate of proc B candidate",
+    );
+    assert_eq!(
+        serde_json::to_value(&dis_a).expect("dis_a json")["status"],
+        "committed"
+    );
+
+    // Tell Proc B to verify it recalls Proc A's promoted record immediately.
+    writeln!(b_in, "VERIFY").expect("send VERIFY");
+    b_in.flush().expect("flush");
+    drop(b_in);
+    let status = proc_b.wait().expect("wait proc_b");
+    assert!(status.success(), "proc_b failed: {status}");
+
+    // Zero pending journal intents remain in SQLite.
+    let pending_intents: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM memory_journal WHERE state = 'pending'")
+            .fetch_one(&mut *db.connection.acquire().await.expect("conn"))
+            .await
+            .expect("count pending intents");
+    assert_eq!(
+        pending_intents, 0,
+        "pure-SQLite review/dismiss must leave zero pending intents"
+    );
+
+    // Release writer lock and confirm OpenMode::ReadOnly (no journal_dir) still refuses.
+    drop(mind_a);
+    drop(store);
+    drop(repos);
+    db.connection.close().await.expect("close proc A db");
+    drop(authorities);
+
+    let ro_auth = Arc::new(expect_ok(
+        TenantAuthorities::open_with_mode(root, OpenMode::ReadOnly).await,
+        "ro open",
+    ));
+    let ro_db = expect_ok(ro_auth.for_tenant(TENANT).await, "ro tenant");
+    assert_eq!(ro_db.access_mode(), AccessMode::ReadOnly);
+    let ro_repos = Arc::new(TenantRepos::new(Arc::clone(&ro_auth)));
+    let ro_store = MindStore::from_tenant(&ro_db, HostServices::single_threaded());
+    let ro_mind = expect_ok(
+        Mind::open_authenticated(&ro_store, principal(), &mind_id, &ro_repos).await,
+        "ro open mind without publisher",
+    );
+    expect_ro_secondary(
+        ro_mind
+            .review(&a_promote_cid, &promote, "opt2a-ro-rev")
+            .await,
+        "ReadOnly review without publisher",
+    );
+    expect_ro_secondary(
+        ro_mind
+            .review_with_receipt(&a_promote_cid, &promote, "opt2a-ro-rev-rcpt")
+            .await,
+        "ReadOnly review_with_receipt without publisher",
+    );
+    let ro_dis_req: MemoryCandidatesDismissRequest = serde_json::from_value(json!({
+        "space_id": mind_id,
+        "candidate_id": a_dismiss_cid,
+        "expected_revision": 1,
+        "idempotency_key": "opt2a-ro-dis",
+    }))
+    .expect("ro dismiss req");
+    expect_ro_secondary(
+        ro_mind.dismiss_candidate(&ro_dis_req).await,
+        "ReadOnly dismiss_candidate without publisher",
+    );
+}
+
+async fn run_option2a_proc_c() {
+    let root = PathBuf::from(std::env::var("MINDCORE_OPT2A_ROOT").expect("root env"));
+    let journal_root = PathBuf::from(std::env::var("MINDCORE_OPT2A_JOURNAL").expect("journal env"));
+    let mind_id = std::env::var("MINDCORE_OPT2A_MIND").expect("mind env");
+    let cid = std::env::var("MINDCORE_OPT2A_CID").expect("cid env");
+
+    let authorities = Arc::new(expect_ok(
+        TenantAuthorities::open_with_mode(root, OpenMode::Auto).await,
+        "proc C auto open",
+    ));
+    let db = expect_ok(authorities.for_tenant(TENANT).await, "proc C tenant");
+    assert_eq!(db.access_mode(), AccessMode::SharedSqlite);
+    let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
+    let store = MindStore::from_tenant(&db, HostServices::single_threaded());
+
+    let mind_c = expect_ok(
+        Mind::open_authenticated(&store, principal(), &mind_id, &repos).await,
+        "proc C open mind",
+    )
+    .with_journal_publisher(journal_dir(journal_root));
+    assert_eq!(mind_c.access_mode(), AccessMode::SharedSqlite);
+
+    let promote: Decision = serde_json::from_value(json!({ "action": "promote" })).expect("dec");
+    expect_ro_secondary(
+        mind_c.review(&cid, &promote, "opt2a-c-rev").await,
+        "proc C SharedSqlite with journal_dir review",
+    );
+    expect_ro_secondary(
+        mind_c
+            .review_with_receipt(&cid, &promote, "opt2a-c-rev-rcpt")
+            .await,
+        "proc C SharedSqlite with journal_dir review_with_receipt",
+    );
+    let dis_req: MemoryCandidatesDismissRequest = serde_json::from_value(json!({
+        "space_id": mind_id,
+        "candidate_id": cid,
+        "expected_revision": 1,
+        "idempotency_key": "opt2a-c-dis",
+    }))
+    .expect("dismiss req");
+    expect_ro_secondary(
+        mind_c.dismiss_candidate(&dis_req).await,
+        "proc C SharedSqlite with journal_dir dismiss_candidate",
+    );
+}
+
+async fn run_option2a_proc_b() {
+    let root = PathBuf::from(std::env::var("MINDCORE_OPT2A_ROOT").expect("root env"));
+    let mind_id = std::env::var("MINDCORE_OPT2A_MIND").expect("mind env");
+    let a_promote_cid = std::env::var("MINDCORE_OPT2A_PROMOTE_CID").expect("promote cid");
+    let a_dismiss_cid = std::env::var("MINDCORE_OPT2A_DISMISS_CID").expect("dismiss cid");
+
+    let authorities = Arc::new(expect_ok(
+        TenantAuthorities::open_with_mode(root, OpenMode::Auto).await,
+        "proc B auto open",
+    ));
+    let db = expect_ok(authorities.for_tenant(TENANT).await, "proc B tenant");
+    assert_eq!(db.access_mode(), AccessMode::SharedSqlite);
+    let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
+    let store = MindStore::from_tenant(&db, HostServices::single_threaded());
+
+    // 1. Ungranted caller cannot open Mind (NOT_FOUND) and even a raw Mind::open cannot review.
+    let promote: Decision = serde_json::from_value(json!({ "action": "promote" })).expect("dec");
+    let ungranted_open =
+        Mind::open_authenticated(&store, principal_for("caller_outsider"), &mind_id, &repos).await;
+    assert!(
+        matches!(ungranted_open, SpokeResult::Reject(ref r) if r.code == SpokeRejectCode::NotFound),
+        "outsider without live grant must not open mind"
+    );
+
+    // 2. Live caller with only capture+recall (NO review grant) is refused on review & dismiss.
+    let capturer_mind = expect_ok(
+        Mind::open_authenticated(&store, principal_for("caller_capturer"), &mind_id, &repos).await,
+        "capturer open mind",
+    );
+    match capturer_mind
+        .review(&a_promote_cid, &promote, "opt2a-capturer-rev")
+        .await
+    {
+        SpokeResult::Reject(reject) => {
+            assert_eq!(
+                reject.code,
+                SpokeRejectCode::NotFound,
+                "caller without review grant must be concealed as NotFound: {reject:?}"
+            );
+        }
+        SpokeResult::Ok(_) => panic!("caller without review grant must not review"),
+    }
+    let capturer_dis: MemoryCandidatesDismissRequest = serde_json::from_value(json!({
+        "space_id": mind_id,
+        "candidate_id": a_dismiss_cid,
+        "expected_revision": 1,
+        "idempotency_key": "opt2a-capturer-dis",
+    }))
+    .expect("dismiss req");
+    match capturer_mind.dismiss_candidate(&capturer_dis).await {
+        SpokeResult::Reject(reject) => {
+            assert_eq!(
+                reject.code,
+                SpokeRejectCode::NotFound,
+                "caller without review grant must be concealed as NotFound on dismiss: {reject:?}"
+            );
+        }
+        SpokeResult::Ok(_) => panic!("caller without review grant must not dismiss"),
+    }
+
+    // 3. Authorized owner in Proc B (SharedSqlite, NO journal_dir).
+    let mind_b = expect_ok(
+        Mind::open_authenticated(&store, principal(), &mind_id, &repos).await,
+        "proc B open mind without publisher",
+    );
+    assert_eq!(mind_b.access_mode(), AccessMode::SharedSqlite);
+
+    // Pending candidates from Proc A are invisible before review.
+    let before = recalled_texts(&mind_b, SUBJECT).await;
+    assert!(
+        before.is_empty(),
+        "proc B must not recall pending candidates before review: {before:?}"
+    );
+    assert!(
+        !recall_context_contains(&mind_b, SUBJECT, "alpha promoted by proc B").await,
+        "proc B recall_context must not include pending candidate"
+    );
+
+    // Review(promote) + idempotent replay on pure SQLite under SharedSqlite.
+    let outcome = expect_ok(
+        mind_b
+            .review_with_receipt(&a_promote_cid, &promote, "opt2a-rev-a-promote")
+            .await,
+        "proc B pure-SQLite review_with_receipt",
+    );
+    assert!(!outcome.replayed, "first review must not report replayed");
+    assert_eq!(
+        serde_json::to_value(&outcome.response).expect("resp")["status"],
+        "committed"
+    );
+    let replay = expect_ok(
+        mind_b
+            .review_with_receipt(&a_promote_cid, &promote, "opt2a-rev-a-promote")
+            .await,
+        "proc B pure-SQLite review replay",
+    );
+    assert!(replay.replayed, "duplicate review key must replay");
+    assert_eq!(
+        replay.receipt.receipt_id, outcome.receipt.receipt_id,
+        "replay must return identical receipt"
+    );
+
+    // Dismiss Proc A's dismiss candidate on pure SQLite under SharedSqlite.
+    let dis_req: MemoryCandidatesDismissRequest = serde_json::from_value(json!({
+        "space_id": mind_id,
+        "candidate_id": a_dismiss_cid,
+        "expected_revision": 1,
+        "idempotency_key": "opt2a-dis-a-dismiss",
+    }))
+    .expect("dismiss req");
+    let dis_resp = expect_ok(
+        mind_b.dismiss_candidate(&dis_req).await,
+        "proc B pure-SQLite dismiss_candidate",
+    );
+    assert_eq!(
+        serde_json::to_value(&dis_resp).expect("dis json")["status"],
+        "committed"
+    );
+
+    // Capture two candidates in Proc B for Proc A to review/dismiss.
+    let b_promote_text = "beta promoted by proc A";
+    let b_promote_ext = capture_ext("opt2a-b-promote", b_promote_text);
+    let b_promote_cap = expect_ok(
+        mind_b
+            .capture(&Capture {
+                subject: SUBJECT,
+                context: None,
+                content: &json!({ "text": b_promote_text }),
+                occurred_at: None,
+                kind_hint: None,
+                idempotency_key: "opt2a-b-promote",
+                extensions: Some(&b_promote_ext),
+            })
+            .await,
+        "proc B capture promote candidate",
+    );
+    let b_promote_cid = serde_json::to_value(&b_promote_cap).expect("cap json")["result"]
+        ["candidate_ids"][0]
+        .as_str()
+        .expect("b_promote_cid")
+        .to_owned();
+
+    let b_dismiss_text = "beta dismissed by proc A";
+    let b_dismiss_ext = capture_ext("opt2a-b-dismiss", b_dismiss_text);
+    let b_dismiss_cap = expect_ok(
+        mind_b
+            .capture(&Capture {
+                subject: SUBJECT,
+                context: None,
+                content: &json!({ "text": b_dismiss_text }),
+                occurred_at: None,
+                kind_hint: None,
+                idempotency_key: "opt2a-b-dismiss",
+                extensions: Some(&b_dismiss_ext),
+            })
+            .await,
+        "proc B capture dismiss candidate",
+    );
+    let b_dismiss_cid = serde_json::to_value(&b_dismiss_cap).expect("cap json")["result"]
+        ["candidate_ids"][0]
+        .as_str()
+        .expect("b_dismiss_cid")
+        .to_owned();
+
+    println!("B_CIDS:{b_promote_cid},{b_dismiss_cid}");
+    std::io::stdout().flush().expect("flush B_CIDS");
+
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).expect("read VERIFY");
+    assert_eq!(line.trim(), "VERIFY");
+
+    let texts_b = recalled_texts(&mind_b, SUBJECT).await;
+    assert!(
+        texts_b.iter().any(|t| t == b_promote_text),
+        "proc B must immediately recall record promoted by proc A: {texts_b:?}"
+    );
+    assert!(
+        texts_b.iter().any(|t| t == "alpha promoted by proc B"),
+        "proc B must recall its own promoted record: {texts_b:?}"
+    );
+    assert!(
+        !texts_b.iter().any(|t| t == b_dismiss_text),
+        "dismissed candidate must stay invisible to proc B: {texts_b:?}"
+    );
+    assert!(
+        recall_context_contains(&mind_b, SUBJECT, b_promote_text).await,
+        "proc B recall_context must include record promoted by proc A"
+    );
+
+    // 4. Revoke a dedicated reviewer's grant and verify the ALREADY-OPEN handle refuses NOT_AUTHORIZED.
+    let grant_temp: MemoryGrantsGrantRequest = serde_json::from_value(json!({
+        "space_id": mind_id,
+        "principal_id": "caller_revoked_reviewer",
+        "capabilities": ["review", "records_write"],
+        "context_ids": [],
+        "shared_access": true,
+        "idempotency_key": "grant-temp-reviewer",
+    }))
+    .expect("grant temp");
+    let granted = expect_ok(mind_b.issue_grant(&grant_temp).await, "issue temp grant");
+    let grant_id = serde_json::to_value(&granted).expect("granted")["result"]["grant_id"]
+        .as_str()
+        .expect("grant_id")
+        .to_owned();
+    let temp_mind = expect_ok(
+        Mind::open_authenticated(
+            &store,
+            principal_for("caller_revoked_reviewer"),
+            &mind_id,
+            &repos,
+        )
+        .await,
+        "open temp reviewer handle",
+    );
+    let revoke_temp: MemoryGrantsRevokeRequest = serde_json::from_value(json!({
+        "space_id": mind_id,
+        "grant_id": grant_id,
+        "expected_revision": 1,
+        "idempotency_key": "revoke-temp-reviewer",
+    }))
+    .expect("revoke temp");
+    expect_ok(mind_b.revoke_grant(&revoke_temp).await, "revoke temp grant");
+
+    match temp_mind
+        .review(&a_promote_cid, &promote, "opt2a-revoked-rev")
+        .await
+    {
+        SpokeResult::Reject(reject) => {
+            assert_eq!(
+                reject.code,
+                SpokeRejectCode::NotAuthorized,
+                "revoked reviewer handle must refuse NOT_AUTHORIZED on review: {reject:?}"
+            );
+        }
+        SpokeResult::Ok(_) => panic!("revoked reviewer must not review"),
+    }
+    let revoked_dis: MemoryCandidatesDismissRequest = serde_json::from_value(json!({
+        "space_id": mind_id,
+        "candidate_id": a_dismiss_cid,
+        "expected_revision": 1,
+        "idempotency_key": "opt2a-revoked-dis",
+    }))
+    .expect("revoked dismiss req");
+    match temp_mind.dismiss_candidate(&revoked_dis).await {
+        SpokeResult::Reject(reject) => {
+            assert_eq!(
+                reject.code,
+                SpokeRejectCode::NotAuthorized,
+                "revoked reviewer handle must refuse NOT_AUTHORIZED on dismiss: {reject:?}"
+            );
+        }
+        SpokeResult::Ok(_) => panic!("revoked reviewer must not dismiss"),
+    }
 }

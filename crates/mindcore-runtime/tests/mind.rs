@@ -5528,7 +5528,7 @@ async fn dismiss_publishes_settles_and_replays_the_candidate_it_consumed() {
 }
 
 #[tokio::test]
-async fn a_dismissal_without_a_publisher_rolls_back_and_leaves_the_candidate_pending() {
+async fn a_dismissal_without_a_publisher_settles_atomically_in_sqlite() {
     let (_dir, store) = fixture().await;
     let owner = CallerId::new(OWNER);
     let created = ok(minds::create(&store, &request(OWNER)).await);
@@ -5537,22 +5537,20 @@ async fn a_dismissal_without_a_publisher_rolls_back_and_leaves_the_candidate_pen
     let handle = ok(Mind::open(&store, &owner, &created.id).await);
     let candidate = capture_candidate(&handle, "cap-unpublished", "the gate is shut").await;
 
-    let refused = reject_of(
-        handle
-            .dismiss_candidate(&candidates_dismiss(space, &candidate, 1, "dis-unpublished"))
-            .await,
-    );
-    assert_eq!(refused.code, SpokeRejectCode::InvalidInput);
+    let dismissed = ok(handle
+        .dismiss_candidate(&candidates_dismiss(space, &candidate, 1, "dis-unpublished"))
+        .await);
+    assert_eq!(value_of(&dismissed)["status"], "committed");
     assert_eq!(
-        count_intents(&store.connection()).await,
-        0,
-        "no staged intent survives the rollback"
+        intent_states(&store.connection()).await,
+        vec!["applied".to_string()],
+        "pure-SQLite dismissal settles its intent atomically in the same transaction"
     );
     let shell = value_of(&ok(handle
         .get_candidate(&candidates_get(space, &candidate))
         .await));
-    assert_eq!(shell["candidate"]["status"], "pending");
-    assert_eq!(shell["candidate"]["revision"], 1);
+    assert_eq!(shell["candidate"]["status"], "consumed");
+    assert_eq!(shell["candidate"]["revision"], 2);
 }
 
 /// Leave one dismissal's receipt retained and pending, as an interrupted recovery finds it: the

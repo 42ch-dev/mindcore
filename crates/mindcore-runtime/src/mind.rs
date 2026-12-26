@@ -606,10 +606,56 @@ struct PublishedStage {
     receipt: Option<Box<ReviewReceiptIr>>,
 }
 
+/// How [`Mind::settle_staged_with_receipt`] resolves a `JournalPending` stage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PublishMode {
+    /// An external projection publisher is required (record mutations, or any handle with a bound
+    /// publisher).
+    RequirePublisher,
+    /// Pure-SQLite atomic settlement for `review` / `dismiss_candidate` when no publisher is
+    /// bound: a fresh stage settles inside the same `BEGIN IMMEDIATE` transaction without writing
+    /// external projection files. Retained unsettled receipts (e.g. from a prior two-phase
+    /// `journal_dir` handle) keep returning `OUTCOME_UNCERTAIN`.
+    PureSqliteFresh,
+}
+
+/// The resolved publication policy inside one staging job, making `(Some(publisher),
+/// PureSqliteFresh)` unrepresentable.
+enum PublishPlan<'a> {
+    Publisher(&'a Arc<JournalPublisher>),
+    MissingPublisher,
+    PureSqliteFresh,
+}
+
+impl<'a> PublishPlan<'a> {
+    fn new(publisher: Option<&'a Arc<JournalPublisher>>, mode: PublishMode) -> Self {
+        match (publisher, mode) {
+            (Some(publisher), _) => Self::Publisher(publisher),
+            (None, PublishMode::PureSqliteFresh) => Self::PureSqliteFresh,
+            (None, PublishMode::RequirePublisher) => Self::MissingPublisher,
+        }
+    }
+}
+
+/// Metadata identifying one staged settlement call.
+struct StagedCall<'a> {
+    operation: &'a str,
+    begin_failure: &'a str,
+    idempotency_key: &'a str,
+    publish_mode: PublishMode,
+}
+
 /// The classification one accepted publication job reaches after its staging ran.
 enum StagedAnswer {
     /// The adapter's ready body: no receipt, nothing to publish.
     Ready(Value),
+    /// A fresh pure-SQLite stage settled atomically inside the staging transaction: no external
+    /// projection file was written, and the receipt is read inside the same transaction.
+    Settled {
+        receipt_id: String,
+        body: Value,
+        receipt: Box<ReviewReceiptIr>,
+    },
     /// A receipt is pending — `fresh` says this call staged it — and `published` is the publisher's
     /// own answer.
     Pending {
@@ -625,6 +671,7 @@ enum StagedAnswer {
 /// records it because the fence drops the answer it failed to end.
 enum StageTerminal {
     Ready,
+    Settled(String),
     Pending(String),
     Refused,
 }
@@ -633,6 +680,7 @@ impl StageTerminal {
     fn of(answer: &StagedAnswer) -> Self {
         match answer {
             StagedAnswer::Ready(_) => StageTerminal::Ready,
+            StagedAnswer::Settled { receipt_id, .. } => StageTerminal::Settled(receipt_id.clone()),
             // A receipt id is a short owned string; the refusals this names are terminal failures.
             StagedAnswer::Pending { receipt_id, .. } => StageTerminal::Pending(receipt_id.clone()),
             StagedAnswer::Rejected(_) => StageTerminal::Refused,
@@ -640,19 +688,23 @@ impl StageTerminal {
     }
 }
 
-/// The accepted publication job's synchronous body: stage, classify, read the durable intent and
-/// publish its targets, all on the fence's own transaction.
+/// The accepted publication job's synchronous body: stage, classify, and either settle a fresh
+/// pure-SQLite stage atomically in the same transaction (when `publish_mode` is
+/// [`PublishMode::PureSqliteFresh`] and no publisher is bound) or read the durable intent and
+/// publish its targets before staging commits.
 ///
 /// The ready/retained classification lives here because it is only knowable from the staging: an
 /// `OUTCOME_UNCERTAIN` refusal is a replay only when the repository still holds its receipt, and a
-/// fresh stage is one whose idempotency key is pending with the intent this job publishes.
+/// fresh stage is one whose idempotency key is pending with the intent this job settles or
+/// publishes.
 fn publish_staged(
     transaction: &mut Transaction<'_, Sqlite>,
+    adapter: &MemoryAdapter,
     staged: SpokeResult<MemoryStage>,
     operation: &str,
     key: &ReceiptKey,
     space: &SpaceId,
-    publisher: Option<&Arc<JournalPublisher>>,
+    plan: PublishPlan<'_>,
 ) -> StagedAnswer {
     let (receipt_id, fresh) = match staged {
         SpokeResult::Ok(MemoryStage::JournalPending { receipt_id, .. }) => (receipt_id, true),
@@ -683,21 +735,46 @@ fn publish_staged(
             uncertain_refusal(message)
         }
     };
-    let Some(publisher) = publisher else {
-        return StagedAnswer::Rejected(if fresh {
-            refusal(
-                SpokeRejectCode::InvalidInput,
-                format!(
-                    "this Mind handle has no journal publisher, so it cannot settle {operation}"
-                ),
-                "terminal",
-            )
-        } else {
-            uncertain_refusal(format!(
-                "this Mind handle has no journal publisher, so it cannot settle the durable \
-                 {operation} receipt {receipt_id}"
-            ))
-        });
+    let publisher = match plan {
+        PublishPlan::Publisher(publisher) => publisher,
+        PublishPlan::PureSqliteFresh if fresh => {
+            let body =
+                match LocalExecutor::run(adapter.settle_journal(transaction, space, &receipt_id)) {
+                    SpokeResult::Ok(body) => body,
+                    SpokeResult::Reject(reject) => return StagedAnswer::Rejected(reject),
+                };
+            let receipt = match LocalExecutor::run(
+                SqliteMemoryRepository.review_receipt(&mut *transaction, key),
+            ) {
+                Ok(Some(ReceiptRead::Retained(receipt))) => receipt,
+                _ => {
+                    return StagedAnswer::Rejected(retryable_refusal(format!(
+                        "settlement of receipt {receipt_id} did not retain its receipt"
+                    )))
+                }
+            };
+            return StagedAnswer::Settled {
+                receipt_id,
+                body,
+                receipt,
+            };
+        }
+        PublishPlan::MissingPublisher | PublishPlan::PureSqliteFresh => {
+            return StagedAnswer::Rejected(if fresh {
+                refusal(
+                    SpokeRejectCode::InvalidInput,
+                    format!(
+                        "this Mind handle has no journal publisher, so it cannot settle {operation}"
+                    ),
+                    "terminal",
+                )
+            } else {
+                uncertain_refusal(format!(
+                    "this Mind handle has no journal publisher, so it cannot settle the durable \
+                     {operation} receipt {receipt_id}"
+                ))
+            });
+        }
     };
     let intent = match LocalExecutor::run(SqliteMemoryRepository.journal_intent(
         &mut *transaction,
@@ -835,6 +912,17 @@ impl Mind {
         SpokeResult::Ok(())
     }
 
+    /// Guards `review`, `review_with_receipt`, and `dismiss_candidate`: when no external publisher
+    /// is bound, pure-SQLite atomic settlement runs under both `ReadWrite` and `SharedSqlite`; when
+    /// a publisher is bound, two-phase file projection stays exclusive `ReadWrite`-only.
+    fn ensure_review_writable(&self) -> (SpokeResult<()>, PublishMode) {
+        if self.publisher.is_none() {
+            (self.ensure_sqlite_writable(), PublishMode::PureSqliteFresh)
+        } else {
+            (self.ensure_writable(), PublishMode::RequirePublisher)
+        }
+    }
+
     /// Open the Mind `mind_id` for `caller`: one call to `minds::get` under the caller's live
     /// grants. A Mind the caller cannot see answers the registry's own `NotFound`; a frozen
     /// Mind opens.
@@ -970,10 +1058,11 @@ impl Mind {
     /// The closure returns `Ok(())` only after every target's exact bytes are durable. It runs
     /// while the handle holds the store's one connection, so it must not touch the store.
     ///
-    /// The publisher is required by every staged method — `review` and `dismiss_candidate` as much
-    /// as the four record mutations — whenever the call has journal work to publish, fresh or
-    /// recovered; without one such a call is refused and its staging rolls back. A `Ready` answer
-    /// (`capture` always, a no-op `promote_record`) publishes nothing and needs no publisher.
+    /// The publisher is required by the four record mutations and by multi-step `ingest`; without
+    /// one, `review`, `review_with_receipt` and `dismiss_candidate` settle fresh work atomically
+    /// inside SQLite (including under `SharedSqlite`), while retained unsettled receipts from a
+    /// prior publisher-bound run still refuse `OUTCOME_UNCERTAIN`. A `Ready` answer (`capture`
+    /// always, a no-op `promote_record`, or a replay) publishes nothing and needs no publisher.
     /// `journal_dir(root)` is the crate's own publisher; it honours each target's `prior` digest as
     /// a compare-and-swap, so a recovery cannot republish bytes a newer projection replaced.
     #[must_use]
@@ -1763,9 +1852,12 @@ impl Mind {
         let adapter = self.adapter.clone();
         let caller = principal(&self.caller);
         self.settle_staged(
-            "memory.records.create",
-            "the record creation transaction could not begin",
-            &key,
+            StagedCall {
+                operation: "memory.records.create",
+                begin_failure: "the record creation transaction could not begin",
+                idempotency_key: &key,
+                publish_mode: PublishMode::RequirePublisher,
+            },
             lease,
             deadline,
             move |transaction| {
@@ -1905,9 +1997,12 @@ impl Mind {
         let adapter = self.adapter.clone();
         let caller = principal(&self.caller);
         self.settle_staged(
-            "memory.records.update",
-            "the record update transaction could not begin",
-            &key,
+            StagedCall {
+                operation: "memory.records.update",
+                begin_failure: "the record update transaction could not begin",
+                idempotency_key: &key,
+                publish_mode: PublishMode::RequirePublisher,
+            },
             lease,
             deadline,
             move |transaction| {
@@ -1944,9 +2039,12 @@ impl Mind {
         let adapter = self.adapter.clone();
         let caller = principal(&self.caller);
         self.settle_staged(
-            "memory.records.promote",
-            "the record promotion transaction could not begin",
-            &key,
+            StagedCall {
+                operation: "memory.records.promote",
+                begin_failure: "the record promotion transaction could not begin",
+                idempotency_key: &key,
+                publish_mode: PublishMode::RequirePublisher,
+            },
             lease,
             deadline,
             move |transaction| {
@@ -1983,9 +2081,12 @@ impl Mind {
         let adapter = self.adapter.clone();
         let caller = principal(&self.caller);
         self.settle_staged(
-            "memory.records.delete",
-            "the record deletion transaction could not begin",
-            &key,
+            StagedCall {
+                operation: "memory.records.delete",
+                begin_failure: "the record deletion transaction could not begin",
+                idempotency_key: &key,
+                publish_mode: PublishMode::RequirePublisher,
+            },
             lease,
             deadline,
             move |transaction| {
@@ -3261,22 +3362,13 @@ impl Mind {
     /// because durable work may be outstanding.
     async fn settle_staged<T: serde::de::DeserializeOwned>(
         &self,
-        operation: &str,
-        begin_failure: &str,
-        idempotency_key: &str,
+        call: StagedCall<'_>,
         lease: ConnectionLease,
         deadline: std::time::Instant,
         stage: impl FnOnce(&mut Transaction<'_, Sqlite>) -> SpokeResult<MemoryStage> + Send + 'static,
     ) -> SpokeResult<T> {
         match self
-            .settle_staged_with_receipt(
-                operation,
-                begin_failure,
-                idempotency_key,
-                lease,
-                deadline,
-                stage,
-            )
+            .settle_staged_with_receipt(call, lease, deadline, stage)
             .await
         {
             SpokeResult::Ok((response, _, _)) => SpokeResult::Ok(response),
@@ -3291,15 +3383,20 @@ impl Mind {
     /// write can be followed by a refusal.
     async fn settle_staged_with_receipt<T: serde::de::DeserializeOwned>(
         &self,
-        operation: &str,
-        begin_failure: &str,
-        idempotency_key: &str,
+        call: StagedCall<'_>,
         lease: ConnectionLease,
         deadline: std::time::Instant,
         stage: impl FnOnce(&mut Transaction<'_, Sqlite>) -> SpokeResult<MemoryStage> + Send + 'static,
     ) -> SpokeResult<(T, MemoryWriteReceipt, bool)> {
+        let StagedCall {
+            operation,
+            begin_failure,
+            idempotency_key,
+            publish_mode,
+        } = call;
         let space = SpaceId::new(self.row.id.as_str());
         let job_space = space.clone();
+        let job_adapter = self.adapter.clone();
         let publisher = self.publisher.as_ref().map(Arc::clone);
         let key = ReceiptKey {
             space: space.clone(),
@@ -3338,11 +3435,12 @@ impl Mind {
                         }
                         publish_staged(
                             transaction,
+                            &job_adapter,
                             staged,
                             &operation_owned,
                             &job_key,
                             &job_space,
-                            publisher.as_ref(),
+                            PublishPlan::new(publisher.as_ref(), publish_mode),
                         )
                     },
                     |answer: &StagedAnswer| {
@@ -3350,7 +3448,9 @@ impl Mind {
                         committed = match answer {
                             // A ready body is the adapter's whole work: it commits unless the
                             // caller is already gone.
-                            StagedAnswer::Ready(_) => !cancelled.is_cancelled(),
+                            StagedAnswer::Ready(_) | StagedAnswer::Settled { .. } => {
+                                !cancelled.is_cancelled()
+                            }
                             StagedAnswer::Pending {
                                 fresh, published, ..
                             } => *fresh && published.is_ok() && !cancelled.is_cancelled(),
@@ -3373,6 +3473,10 @@ impl Mind {
                         Some(StageTerminal::Ready) => uncertain(format!(
                             "{operation_owned}'s ready transaction committed an unknown outcome: \
                              {error}"
+                        )),
+                        Some(StageTerminal::Settled(receipt_id)) => uncertain(format!(
+                            "{operation_owned}'s pure-SQLite transaction for receipt {receipt_id} \
+                             committed an unknown outcome: {error}"
                         )),
                         Some(StageTerminal::Pending(receipt_id)) => uncertain(format!(
                             "publication of receipt {receipt_id} could not complete its staging \
@@ -3432,6 +3536,26 @@ impl Mind {
                     }
                     Err(error) => retryable_internal(format!(
                         "the adapter's ready answer does not match its schema: {error}"
+                    )),
+                };
+            }
+            StagedAnswer::Settled {
+                receipt_id,
+                body,
+                receipt,
+            } => {
+                if !committed {
+                    return uncertain(format!(
+                        "{operation}'s pure-SQLite transaction for receipt {receipt_id} was rolled \
+                         back before it committed"
+                    ));
+                }
+                return match serde_json::from_value(body) {
+                    Ok(response) => {
+                        SpokeResult::Ok((response, MemoryWriteReceipt::of(*receipt), false))
+                    }
+                    Err(error) => uncertain(format!(
+                        "the settled receipt {receipt_id} does not match its schema: {error}"
                     )),
                 };
             }
@@ -3529,7 +3653,8 @@ impl Mind {
         &self,
         request: &MemoryCandidatesDismissRequest,
     ) -> SpokeResult<MemoryCandidatesDismissResponse> {
-        if let SpokeResult::Reject(reject) = self.ensure_writable() {
+        let (writable, publish_mode) = self.ensure_review_writable();
+        if let SpokeResult::Reject(reject) = writable {
             return SpokeResult::Reject(reject);
         }
         let idempotency_key = request.idempotency_key.as_str();
@@ -3546,9 +3671,12 @@ impl Mind {
         let adapter = self.adapter.clone();
         let caller = principal(&self.caller);
         self.settle_staged(
-            "memory.candidates.dismiss",
-            "the dismissal staging transaction could not begin",
-            idempotency_key,
+            StagedCall {
+                operation: "memory.candidates.dismiss",
+                begin_failure: "the dismissal staging transaction could not begin",
+                idempotency_key,
+                publish_mode,
+            },
             lease,
             deadline,
             move |transaction| {
@@ -3598,7 +3726,8 @@ impl Mind {
         decision: &Decision,
         idempotency_key: &str,
     ) -> SpokeResult<MemoryWriteOutcome<MemoryCandidatesReviewResponse>> {
-        if let SpokeResult::Reject(reject) = self.ensure_writable() {
+        let (writable, publish_mode) = self.ensure_review_writable();
+        if let SpokeResult::Reject(reject) = writable {
             return SpokeResult::Reject(reject);
         }
         if let SpokeResult::Reject(reject) = validate_idempotency_key(idempotency_key) {
@@ -3618,9 +3747,12 @@ impl Mind {
         };
         match self
             .settle_staged_with_receipt(
-                "memory.candidates.review",
-                "review staging transaction could not begin",
-                idempotency_key,
+                StagedCall {
+                    operation: "memory.candidates.review",
+                    begin_failure: "review staging transaction could not begin",
+                    idempotency_key,
+                    publish_mode,
+                },
                 lease,
                 deadline,
                 move |transaction| {
