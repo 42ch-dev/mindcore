@@ -54,7 +54,8 @@ const RRF_K: f64 = 60.0;
 /// those documents, so a hidden or unauthorized row is never materialized, its tokens never move
 /// the statistics and its vector is never loaded.
 const CANDIDATES: &str = "\
-SELECT s.entry_id, s.section_id, s.kind, s.byte_start, si.tokens, \
+SELECT s.entry_id, s.section_id, s.kind, s.byte_start, s.byte_end, s.span_digest, \
+       d.path, d.version, si.tokens, \
        v.provider, v.model, v.model_version, v.dimensions, \
        CASE WHEN ?2 THEN v.embedding END AS embedding \
 FROM sections s \
@@ -141,6 +142,10 @@ struct Candidate {
     section_id: String,
     /// The section's byte start, the position tie-break inside one document.
     position: i64,
+    byte_end: i64,
+    span_digest: String,
+    path: String,
+    version: Option<u64>,
     /// Term frequencies and the section's token count.
     terms: BTreeMap<String, usize>,
     length: usize,
@@ -260,6 +265,10 @@ async fn search(
             entry_id: entry_id.to_string(),
             section_id: section_id.to_string(),
             position: row.get("byte_start"),
+            byte_end: row.get("byte_end"),
+            span_digest: row.get("span_digest"),
+            path: row.get("path"),
+            version: u64::try_from(row.get::<i64, _>("version")).ok(),
             terms,
             length,
             lexical: 0.0,
@@ -314,11 +323,31 @@ async fn search(
 
     let candidates = order
         .into_iter()
-        .map(|index| RetrievalCandidate {
-            collection: candidates[index].collection.clone(),
-            entry_id: candidates[index].entry_id.clone(),
-            section_id: candidates[index].section_id.clone(),
-            score: fused[index],
+        .map(|index| {
+            let candidate = &candidates[index];
+            let source_id = (!candidate.path.is_empty()).then(|| candidate.path.clone());
+            let quote_span = match (
+                u64::try_from(candidate.position).ok(),
+                u64::try_from(candidate.byte_end).ok(),
+            ) {
+                (Some(byte_start), Some(byte_end)) if !candidate.span_digest.is_empty() => {
+                    Some(serde_json::json!({
+                        "byte_start": byte_start,
+                        "byte_end": byte_end,
+                        "span_digest": candidate.span_digest,
+                    }))
+                }
+                _ => None,
+            };
+            RetrievalCandidate {
+                collection: candidate.collection.clone(),
+                entry_id: candidate.entry_id.clone(),
+                section_id: candidate.section_id.clone(),
+                score: fused[index],
+                source_id,
+                quote_span,
+                version: candidate.version,
+            }
         })
         .collect();
     SpokeResult::Ok(RetrievalResponse {

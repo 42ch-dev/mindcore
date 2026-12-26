@@ -357,10 +357,40 @@ async fn only_admitted_sections_rank_and_a_hidden_one_moves_no_score_or_cap_slot
         &input(PROBE_QUERY, 10, 1, admitted),
     )
     .await;
+    let ranked_key = |c: &mindcore_spi::retrieval::RetrievalCandidate| {
+        (
+            c.collection.clone(),
+            c.entry_id.clone(),
+            c.section_id.clone(),
+            c.score.to_bits(),
+            c.source_id.clone(),
+            c.version,
+        )
+    };
     assert_eq!(
-        response.candidates, reference.candidates,
+        response
+            .candidates
+            .iter()
+            .map(ranked_key)
+            .collect::<Vec<_>>(),
+        reference
+            .candidates
+            .iter()
+            .map(ranked_key)
+            .collect::<Vec<_>>(),
         "a hidden section moves no score and takes no cap slot"
     );
+    assert_eq!(
+        response.candidates[0].source_id.as_deref(),
+        Some("docs/spec.a.md")
+    );
+    assert_eq!(response.candidates[0].version, Some(1));
+    assert!(response.candidates[0]
+        .quote_span
+        .as_ref()
+        .is_some_and(|span| span["byte_start"].is_u64()
+            && span["byte_end"].is_u64()
+            && span["span_digest"].is_string()));
     assert_eq!(response.readiness.truncated, reference.readiness.truncated);
     assert_eq!(order(&response), ["mind_a/spec.a/s2"]);
 }
@@ -406,7 +436,21 @@ async fn a_reserved_rule_section_never_enters_the_ranked_set_or_its_statistics()
         &input(PROBE_QUERY, 10, 8, all),
     )
     .await;
-    assert_eq!(plain, ranked);
+    let ranked_key = |c: &mindcore_spi::retrieval::RetrievalCandidate| {
+        (
+            c.collection.clone(),
+            c.entry_id.clone(),
+            c.section_id.clone(),
+            c.score.to_bits(),
+            c.source_id.clone(),
+            c.version,
+        )
+    };
+    assert_eq!(
+        plain.candidates.iter().map(ranked_key).collect::<Vec<_>>(),
+        ranked.candidates.iter().map(ranked_key).collect::<Vec<_>>(),
+    );
+    assert_eq!(plain.readiness, ranked.readiness);
     assert!(ranked
         .candidates
         .iter()

@@ -161,18 +161,37 @@ fn write_item(text: &mut String, item: &FrameItem) {
             collection,
             entry_id,
             section_id,
+            source_id,
+            quote_span,
+            version,
         } => {
-            writeln!(
-                text,
-                "{}",
-                json!({
-                    "collection": collection,
-                    "entry_id": entry_id,
-                    "section_id": section_id,
-                    "anchor_status": "unavailable",
-                })
-            )
-            .unwrap();
+            let anchor_status = if source_id.as_deref().is_some_and(|id| !id.is_empty())
+                && quote_span
+                    .as_ref()
+                    .is_some_and(serde_json::Value::is_object)
+                && version.is_some()
+            {
+                "present"
+            } else {
+                "unavailable"
+            };
+            let mut value = json!({
+                "collection": collection,
+                "entry_id": entry_id,
+                "section_id": section_id,
+                "anchor_status": anchor_status,
+            });
+            let object = value.as_object_mut().expect("object");
+            if let Some(source_id) = source_id.as_deref().filter(|id| !id.is_empty()) {
+                object.insert("source_id".to_owned(), json!(source_id));
+            }
+            if let Some(quote_span) = quote_span {
+                object.insert("quote_span".to_owned(), quote_span.clone());
+            }
+            if let Some(version) = version {
+                object.insert("version".to_owned(), json!(version));
+            }
+            writeln!(text, "{value}").unwrap();
         }
     }
 }

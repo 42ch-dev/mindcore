@@ -84,6 +84,7 @@ pub struct CompletenessFlags {
     pub overflow_budget: usize,
     pub conflict_pending: bool,
     pub conflict_ids: Vec<String>,
+    /// Suppressed section triples (JSON arrays) and suppressed or revoked-only fact entry ids.
     pub suppressed: Vec<String>,
     pub unanchored: Vec<String>,
     pub truncated: Vec<String>,
@@ -286,6 +287,7 @@ pub struct FrameContent {
     pub grant_snapshot: String,
     pub knowledge_rev: u64,
     pub projection: Vec<ProjectionWatermark>,
+    /// Suppressed section triples (JSON arrays) and suppressed or revoked-only fact entry ids.
     pub suppressed: Vec<String>,
     pub conflicts: Vec<String>,
     pub unanchored: Vec<String>,
@@ -332,6 +334,22 @@ pub trait FrameSnapshot: Send + Sync {
     /// production override is the runtime frame composition's admitted snapshot
     /// (`crates/mindcore-runtime/src/frame.rs`).
     async fn revalidate_release(&self) -> Result<(), SpiError> {
+        Err(release_refused())
+    }
+
+    /// The host-selection release checkpoint, run after `routed(...)` returns and before a
+    /// routed pack carrying caller-admitted host selections is released.
+    ///
+    /// Verifies that every selected host record is still live, still authorized for the session's
+    /// principal, and still at `selection.revision`. Callers skip this hook when `selections` is
+    /// empty.
+    ///
+    /// The default refuses, matching [`Self::revalidate_release`]: a `FrameSnapshot` implementer
+    /// that forgets this hook releases no host-named record.
+    async fn revalidate_host_selections(
+        &self,
+        _selections: &[crate::routing::HostSelection],
+    ) -> Result<(), SpiError> {
         Err(release_refused())
     }
 }
@@ -540,6 +558,7 @@ async fn revalidate(
     rules: &RuleSet,
     watermark: &Watermark,
     emitted_memory: Option<&[EmittedMemoryProof]>,
+    host_selections: &[crate::routing::HostSelection],
 ) -> Result<(), SpiError> {
     let current = session.admit(request.mind_id).await?;
     if current.content() != content {
@@ -606,7 +625,11 @@ async fn revalidate(
     if current.document_heads().await? != watermark.document_heads {
         return Err(moved_frame());
     }
-    current.revalidate_release().await
+    current.revalidate_release().await?;
+    if !host_selections.is_empty() {
+        current.revalidate_host_selections(host_selections).await?;
+    }
+    Ok(())
 }
 
 /// The one Memory anchor decision for a record: ask the verifier about **every** candidate anchor,
@@ -699,10 +722,22 @@ pub(crate) struct FrameRelease {
 impl FrameRelease {
     /// Re-ask live authority for this frame's admitted content, exactly as the
     /// assembly does before its own release.
+    #[allow(dead_code)]
     pub(crate) async fn revalidate(
         &self,
         session: &dyn FrameSession,
         request: &FrameRequest<'_>,
+    ) -> Result<(), SpiError> {
+        self.revalidate_with_hosts(session, request, &[]).await
+    }
+
+    /// Re-ask live authority for this frame's admitted content and, when non-empty, every
+    /// host-named record selected by the router.
+    pub(crate) async fn revalidate_with_hosts(
+        &self,
+        session: &dyn FrameSession,
+        request: &FrameRequest<'_>,
+        host_selections: &[crate::routing::HostSelection],
     ) -> Result<(), SpiError> {
         revalidate(
             session,
@@ -711,6 +746,7 @@ impl FrameRelease {
             &self.rules,
             &self.watermark,
             Some(&self.emitted_memory),
+            host_selections,
         )
         .await
     }
@@ -887,7 +923,16 @@ pub(crate) async fn assemble_session_releasing(
     if overflow {
         // A halted frame carries no soft Memory, so its release never asks the Memory verifier: a
         // soft-only source fault must not replace the hard-rule overflow result (F-301).
-        revalidate(session, request, content, &original_rules, &watermark, None).await?;
+        revalidate(
+            session,
+            request,
+            content,
+            &original_rules,
+            &watermark,
+            None,
+            &[],
+        )
+        .await?;
         let frame = MindFrame {
             m0: request.mind_id.to_owned(),
             m1,
@@ -1043,6 +1088,9 @@ pub(crate) async fn assemble_session_releasing(
         collection: item.collection,
         entry_id: item.entry_id,
         section_id: item.section_id,
+        source_id: item.source_id,
+        quote_span: item.quote_span,
+        version: item.version,
     });
     let mut memory = memory.into_iter();
     let mut m2 = Vec::new();
@@ -1095,6 +1143,7 @@ pub(crate) async fn assemble_session_releasing(
                     collection,
                     entry_id,
                     section_id,
+                    ..
                 } => serde_json::json!([collection, entry_id, section_id]).to_string(),
                 FrameItem::Memory { record_id, .. } => record_id.clone(),
             });
@@ -1116,6 +1165,7 @@ pub(crate) async fn assemble_session_releasing(
         &original_rules,
         &watermark,
         Some(&emitted_memory),
+        &[],
     )
     .await?;
     let frame = MindFrame {
@@ -1281,6 +1331,9 @@ mod tests {
                     entry_id: "spec.doc".into(),
                     section_id: "note".into(),
                     score: 1.0,
+                    source_id: None,
+                    quote_span: None,
+                    version: None,
                 }],
                 readiness: RetrievalReadiness {
                     lexical: ChannelReadiness::Served,

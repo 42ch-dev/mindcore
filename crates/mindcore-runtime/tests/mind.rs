@@ -3536,6 +3536,13 @@ mod frame_refusal {
         async fn revalidate_release(&self) -> Result<(), SpiError> {
             self.inner.revalidate_release().await
         }
+
+        async fn revalidate_host_selections(
+            &self,
+            selections: &[mindcore_spi::routing::HostSelection],
+        ) -> Result<(), SpiError> {
+            self.inner.revalidate_host_selections(selections).await
+        }
     }
 
     #[async_trait]
@@ -3673,6 +3680,13 @@ mod frame_refusal {
         async fn revalidate_release(&self) -> Result<(), SpiError> {
             self.inner.revalidate_release().await
         }
+
+        async fn revalidate_host_selections(
+            &self,
+            selections: &[mindcore_spi::routing::HostSelection],
+        ) -> Result<(), SpiError> {
+            self.inner.revalidate_host_selections(selections).await
+        }
     }
 
     /// Retires the frame document's disclosure after the release window's own admission, so the
@@ -3760,6 +3774,13 @@ mod frame_refusal {
 
         async fn revalidate_release(&self) -> Result<(), SpiError> {
             self.inner.revalidate_release().await
+        }
+
+        async fn revalidate_host_selections(
+            &self,
+            selections: &[mindcore_spi::routing::HostSelection],
+        ) -> Result<(), SpiError> {
+            self.inner.revalidate_host_selections(selections).await
         }
     }
 
@@ -3869,6 +3890,9 @@ mod frame_refusal {
                 collection: "foreign".into(),
                 entry_id: "foreign".into(),
                 section_id: "foreign".into(),
+                source_id: None,
+                quote_span: None,
+                version: None,
             }]
         }
     }

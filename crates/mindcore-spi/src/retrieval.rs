@@ -166,6 +166,12 @@ pub struct RetrievalCandidate {
     pub section_id: String,
     /// The fused reciprocal-rank score; a channel's own score is never exposed.
     pub score: f64,
+    /// The projected source document path, when available.
+    pub source_id: Option<String>,
+    /// The section's half-open byte range and digest in the projected source document.
+    pub quote_span: Option<serde_json::Value>,
+    /// The projected document version carrying this section.
+    pub version: Option<u64>,
 }
 
 /// Whether one channel served a query.

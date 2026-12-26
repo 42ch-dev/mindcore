@@ -36,8 +36,10 @@ nothing in it.
 
 **Evidence.** In `RoutedPack::delivery` order, so a host-named record the route placed first
 renders first. `Delivered::Ranked(i)` renders `frame.m2[i]`: a memory item by `record_id`, `body`,
-`source_id`, `quote_span`, `version` and `anchor_status`, a knowledge item by its identity triple
-and `anchor_status: "unavailable"`. `Delivered::Host(i)` renders the host selection by `prefix`,
+`source_id`, `quote_span`, `version` and `anchor_status`, a knowledge item by `collection`,
+`entry_id`, `section_id`, any present anchor fields (`source_id`, `quote_span`, `version`), and
+`anchor_status` (`"present"` when `source_id` is non-empty, `quote_span` is an object and `version`
+is present; `"unavailable"` otherwise). `Delivered::Host(i)` renders the host selection by `prefix`,
 `record_id`, `summary`, the caller-admitted `anchor`, `revision` and `subitems`. A dropped pack
 carries no delivery, so its un-routed candidates render in the frame's own order.
 
@@ -124,5 +126,6 @@ makes no router call; the deep path is one explicit `route_recall` call.
 - A new dependency in `crates/mindcore-reference/Cargo.toml` updates the pinned dependency gate; I/O,
   async, store, model or clock dependencies are refused.
 - A new kernel trigger/mode/key or prompt-text signature is out of scope and requires its own ADR.
-- Any change that renders host selections must keep the caller-admitted anchor/revision semantics and
-  I-000254's `anchor_status: "unavailable"` for unanchored knowledge.
+- Any change that renders host selections must keep the caller-admitted anchor/revision semantics,
+  and any change that renders knowledge items must emit `anchor_status: "present"` only when real
+  `source_id`, `quote_span` and `version` fields are present (`"unavailable"` otherwise).

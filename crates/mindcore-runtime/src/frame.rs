@@ -584,13 +584,15 @@ impl FrameComposition {
             let has_visible_successor = row
                 .get::<Option<String>, _>("superseded_by")
                 .is_some_and(|next| admitted_facts.contains_key(&next));
+            let is_revoked = row.get::<Option<String>, _>("revoked_at").is_some();
             if has_visible_successor {
                 suppressed_facts.push(id.clone());
             }
             if has_visible_successor || fact_conflicts.contains(id) {
                 continue;
             }
-            if row.get::<Option<String>, _>("revoked_at").is_some() {
+            if is_revoked {
+                suppressed_facts.push(id.clone());
                 continue;
             }
             if fact.source_anchor.is_none() {
@@ -1136,6 +1138,170 @@ impl mindcore_spi::frame::FrameSnapshot for AdmittedFrame<'_> {
             return Err(moved_frame());
         }
         Ok(())
+    }
+
+    /// Revalidate every host-named selection after routing: each record must still be live,
+    /// still authorized for this session's principal at the host clock, and still at
+    /// `selection.revision`. Empty `selections` returns immediately without acquiring a lease.
+    async fn revalidate_host_selections(
+        &self,
+        selections: &[mindcore_spi::routing::HostSelection],
+    ) -> Result<(), mindcore_spi::SpiError> {
+        use sqlx::Connection as _;
+
+        if selections.is_empty() {
+            return Ok(());
+        }
+        let now = self.session.clock.now();
+        let principal_id = self.session.principal.principal_id.as_str();
+        let space = SpaceId::new(self.mind.clone());
+        let scope = crate::base_scope(self.mind.clone());
+        let repo = mindcore_sqlite::SqliteMemoryRepository;
+
+        let mut lease = self
+            .session
+            .authority
+            .connection
+            .acquire()
+            .await
+            .map_err(|_| frame_spi_error())?;
+        let mut tx = lease
+            .begin_with("BEGIN")
+            .await
+            .map_err(|_| frame_spi_error())?;
+
+        let mut wire_grants: Option<Vec<spoke_schemas::MemoryGrant>> = None;
+        let result: Result<(), mindcore_spi::SpiError> = async {
+            for selection in selections {
+                let is_memory_hint = selection
+                    .anchor
+                    .get("kind")
+                    .and_then(serde_json::Value::as_str)
+                    == Some("memory_record");
+                let head = crate::spoke::admission::record_head(
+                    &repo,
+                    &mut tx,
+                    &space,
+                    &selection.record_id,
+                )
+                .await
+                .map_err(|reject| mindcore_spi::SpiError::Settlement(reject.into_spoke()))?;
+                if let Some(head) = head {
+                    let grants = match &wire_grants {
+                        Some(grants) => grants,
+                        None => {
+                            let rows = crate::spoke::admission::admit_mind_at(
+                                &mut tx,
+                                principal_id,
+                                &space,
+                                now,
+                            )
+                            .await
+                            .map_err(|reject| {
+                                mindcore_spi::SpiError::Settlement(reject.into_spoke())
+                            })?;
+                            let live = crate::spoke::admission::live_wire_grants(&rows, now)
+                                .map_err(|reject| {
+                                    mindcore_spi::SpiError::Settlement(reject.into_spoke())
+                                })?;
+                            wire_grants.insert(live)
+                        }
+                    };
+                    let subject_id = head.subject_id.as_str();
+                    let record_scope = crate::spoke::admission::Scope::from(&head.scope);
+                    let reads = crate::spoke::admission::covered(
+                        grants,
+                        principal_id,
+                        space.as_str(),
+                        now,
+                        &record_scope.requirement("records_read", subject_id),
+                    ) || crate::spoke::admission::covered(
+                        grants,
+                        principal_id,
+                        space.as_str(),
+                        now,
+                        &record_scope.requirement("recall", subject_id),
+                    );
+                    if !reads || head.tombstoned {
+                        return Err(moved_frame());
+                    }
+                    let Some(record) = crate::spoke::admission::record(
+                        &repo,
+                        &mut tx,
+                        &space,
+                        &selection.record_id,
+                    )
+                    .await
+                    .map_err(|reject| mindcore_spi::SpiError::Settlement(reject.into_spoke()))?
+                    else {
+                        return Err(moved_frame());
+                    };
+                    if record.revision.as_u64() != Some(selection.revision) {
+                        return Err(moved_frame());
+                    }
+                    continue;
+                }
+                if is_memory_hint {
+                    return Err(moved_frame());
+                }
+                let collection = selection
+                    .anchor
+                    .get("collection")
+                    .and_then(serde_json::Value::as_str)
+                    .or_else(|| {
+                        selection
+                            .anchor
+                            .pointer("/extensions/mindcore/document_ref/collection")
+                            .and_then(serde_json::Value::as_str)
+                    })
+                    .unwrap_or(self.content.collection.as_str());
+                let collection_admitted = collection == self.content.collection
+                    || self
+                        .content
+                        .read_set
+                        .iter()
+                        .any(|(admitted, _, _)| admitted == collection);
+                if !collection_admitted {
+                    return Err(moved_frame());
+                }
+                let row = sqlx::query(
+                    "SELECT revision, payload, superseded_by, revoked_at \
+                     FROM knowledge_entries \
+                     WHERE collection = ? AND entry_id = ?",
+                )
+                .bind(collection)
+                .bind(&selection.record_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|_| frame_spi_error())?;
+                let Some(row) = row else {
+                    return Err(moved_frame());
+                };
+                if row.get::<Option<String>, _>("superseded_by").is_some()
+                    || row.get::<Option<String>, _>("revoked_at").is_some()
+                {
+                    return Err(moved_frame());
+                }
+                let revision = row.get::<i64, _>("revision");
+                if u64::try_from(revision).ok() != Some(selection.revision) {
+                    return Err(moved_frame());
+                }
+                let payload: String = row.get("payload");
+                let entry: KnowledgeEntry =
+                    serde_json::from_str(&payload).map_err(|_| frame_spi_error())?;
+                match filter_knowledge_entries_by_scope(std::slice::from_ref(&entry), &scope) {
+                    SpokeResult::Ok(visible) if !visible.is_empty() => {}
+                    SpokeResult::Ok(_) => return Err(moved_frame()),
+                    SpokeResult::Reject(reject) => {
+                        return Err(mindcore_spi::SpiError::Settlement(reject));
+                    }
+                }
+            }
+            Ok(())
+        }
+        .await;
+        let _ = tx.rollback().await;
+        result
     }
 }
 
@@ -2252,9 +2418,27 @@ mod tests {
         assert_eq!(decision.fact_conflicts, ["cycle-a", "cycle-b"]);
         assert!(decision.suppressed_facts.contains(&"cycle-a".to_string()));
         assert!(decision.suppressed_facts.contains(&"cycle-b".to_string()));
+        assert!(
+            decision.suppressed_facts.contains(&"revoked".to_string()),
+            "revoked-only fact must appear in suppressed_facts"
+        );
+        assert!(
+            !decision.fact_conflicts.contains(&"revoked".to_string()),
+            "standalone revoked fact must not be treated as a conflict"
+        );
         assert!(!decision
             .suppressed_facts
             .contains(&"spec.rules".to_string()));
+        let admitted = mindcore_spi::frame::FrameSession::admit(&composition, mind.id.as_str())
+            .await
+            .expect("admit frame with revoked-only fact");
+        assert!(
+            admitted
+                .content()
+                .suppressed
+                .contains(&"revoked".to_string()),
+            "revoked-only fact must surface in FrameContent.suppressed"
+        );
         let fence = composition.rule_version_fence();
         let loaded = composition
             .read_rules(
@@ -2600,5 +2784,163 @@ mod tests {
             !verifier.verify(&foreign).unwrap(),
             "another collection's Fact never answers true"
         );
+    }
+
+    #[tokio::test]
+    async fn host_selection_revalidation_enforces_liveness_revision_and_grant() {
+        use mindcore_spi::frame::FrameSession;
+        use mindcore_spi::routing::HostSelection;
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let authorities = Arc::new(
+            match TenantAuthorities::open(temp.path().join("root")).await {
+                SpokeResult::Ok(value) => value,
+                SpokeResult::Reject(error) => panic!("{error:?}"),
+            },
+        );
+        let repos = Arc::new(TenantRepos::new(authorities));
+        let composition =
+            match FrameComposition::for_authenticated_principal(principal("acme"), &repos).await {
+                SpokeResult::Ok(value) => value,
+                SpokeResult::Reject(error) => panic!("{error:?}"),
+            };
+        let connection = &composition.authority.connection;
+        let mut lease = connection.acquire().await.unwrap();
+        let mut tx = lease.transaction().await.unwrap();
+        let mind = match mindcore_sqlite::minds::create(
+            &mut tx,
+            &mindcore_sqlite::minds::CreateMind {
+                mind_id: None,
+                display_name: None,
+                owner: mindcore_base::boundary::CallerId::new("test"),
+            },
+        )
+        .await
+        {
+            SpokeResult::Ok(value) => value,
+            SpokeResult::Reject(error) => panic!("{error:?}"),
+        };
+        tx.commit().await.unwrap();
+        drop(lease);
+
+        let collection = mindcore_sqlite::minds::knowledge_collection_of(&mind.id);
+        let template: String = sqlx::query_scalar(
+            "SELECT payload FROM knowledge_entries WHERE collection = ? AND entry_id = ?",
+        )
+        .bind(&collection)
+        .bind(&mind.carrier_entry_id)
+        .fetch_one(&mut *connection.acquire().await.unwrap())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO knowledge_entries (collection, entry_id, revision, payload, created_at, updated_at) \
+             VALUES (?, 'host.fact', 2, json_set(?, '$.entry_id', 'host.fact', '$.entry_type', 'rule'), \
+             '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z')",
+        )
+        .bind(&collection)
+        .bind(&template)
+        .execute(&mut *connection.acquire().await.unwrap())
+        .await
+        .unwrap();
+
+        let snapshot = FrameSession::admit(&composition, mind.id.as_str())
+            .await
+            .expect("admit snapshot");
+        assert!(snapshot.revalidate_host_selections(&[]).await.is_ok());
+
+        let fact_sel = HostSelection {
+            prefix: "H".into(),
+            record_id: "host.fact".into(),
+            revision: 2,
+            anchor: serde_json::json!({ "collection": collection }),
+            summary: "live fact".into(),
+            subitems: Vec::new(),
+        };
+        assert!(snapshot
+            .revalidate_host_selections(std::slice::from_ref(&fact_sel))
+            .await
+            .is_ok());
+
+        // Bumping revision refuses release.
+        let mut stale = fact_sel.clone();
+        stale.revision = 1;
+        assert!(matches!(
+            snapshot.revalidate_host_selections(&[stale]).await,
+            Err(mindcore_spi::SpiError::Settlement(SpokeReject {
+                code: SpokeRejectCode::RevisionConflict,
+                ..
+            }))
+        ));
+
+        // Revoking the knowledge entry refuses release.
+        sqlx::query(
+            "UPDATE knowledge_entries SET revoked_at = '2026-01-01T00:00:00Z' \
+             WHERE collection = ? AND entry_id = 'host.fact'",
+        )
+        .bind(&collection)
+        .execute(&mut *connection.acquire().await.unwrap())
+        .await
+        .unwrap();
+        assert!(matches!(
+            snapshot
+                .revalidate_host_selections(std::slice::from_ref(&fact_sel))
+                .await,
+            Err(mindcore_spi::SpiError::Settlement(SpokeReject {
+                code: SpokeRejectCode::RevisionConflict,
+                ..
+            }))
+        ));
+
+        // Memory record: live -> ok, revision mismatch -> refused, tombstoned -> refused.
+        sqlx::query(
+            "INSERT INTO memory_records \
+             (record_id, space_id, subject_id, kind, content_json, scope_visibility, scope_context_id, \
+              provenance_json, revision, created_at, updated_at) \
+             VALUES ('mem_host', ?, 'subj', 'note', '{\"text\":\"hi\"}', 'shared', NULL, \
+                     '{\"source_context_ids\":[],\"anchors\":[],\"captured_by\":\"test\",\"captured_at\":\"2026-01-01T00:00:00Z\"}', \
+                     3, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        )
+        .bind(mind.id.as_str())
+        .execute(&mut *connection.acquire().await.unwrap())
+        .await
+        .unwrap();
+        let mem_sel = HostSelection {
+            prefix: "H".into(),
+            record_id: "mem_host".into(),
+            revision: 3,
+            anchor: serde_json::json!({ "kind": "memory_record", "id": "mem_host" }),
+            summary: "live memory".into(),
+            subitems: Vec::new(),
+        };
+        snapshot
+            .revalidate_host_selections(std::slice::from_ref(&mem_sel))
+            .await
+            .expect("live memory record must pass revalidation");
+
+        let mut mem_stale = mem_sel.clone();
+        mem_stale.revision = 2;
+        assert!(matches!(
+            snapshot.revalidate_host_selections(&[mem_stale]).await,
+            Err(mindcore_spi::SpiError::Settlement(SpokeReject {
+                code: SpokeRejectCode::RevisionConflict,
+                ..
+            }))
+        ));
+
+        sqlx::query(
+            "UPDATE memory_records SET tombstone_json = '{\"reason\":\"retired\",\"tombstoned_at\":\"2026-01-02T00:00:00Z\"}' \
+             WHERE space_id = ? AND record_id = 'mem_host'",
+        )
+        .bind(mind.id.as_str())
+        .execute(&mut *connection.acquire().await.unwrap())
+        .await
+        .unwrap();
+        assert!(matches!(
+            snapshot.revalidate_host_selections(&[mem_sel]).await,
+            Err(mindcore_spi::SpiError::Settlement(SpokeReject {
+                code: SpokeRejectCode::RevisionConflict,
+                ..
+            }))
+        ));
     }
 }
