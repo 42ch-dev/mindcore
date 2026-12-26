@@ -1,5 +1,5 @@
 # ADR: Dual-speed recall is host policy over a declared probe — the kernel exposes no trigger, no mode and no decision-bearing host_ext
-Status: implemented — the delivered subset is the standing decision; unfinished acceptance remains in the same-name proposed record
+Status: implemented — sole standing record after proposed twin removal under 2026-12-26 scope pruning
 Date: 2026-12-02
 Related: `2026-12-02-active-recall-router-capability.md`, `2026-12-02-recall-envelope-short-id-validation.md`, `2026-12-02-mind-frame-deterministic-assembly.md`, `2026-12-02-mindframe-consumption-and-delivery-contract.md`, `2026-12-02-zero-mod-core-kernel-boundary.md`, `2026-12-02-host-profile-contract.md`, `2026-12-02-mod-lifecycle-and-data-sovereignty.md`, `2026-12-02-routing-trajectory-data-sovereignty.md`, `2026-12-02-router-model-selection-and-benchmark-program.md`, `2026-12-02-generic-core-and-consumer-boundary.md`
 
@@ -13,7 +13,7 @@ The signals do not exist where the probe is placed. PAD values are a `CognitiveM
 
 Dual-speed policy belongs to the host. The kernel exposes no trigger, dual-speed mode or force-deep host_ext key. The reference probe consumes declared host inputs and projected vitals only; a deep read is an explicit route_recall call, while the fast path and assembly make zero router calls and preserve their wire/output bytes.
 
-Measured trigger-rate and fast-path-share reports remain proposed.
+Measured trigger-rate and fast-path-share reports remain unshipped and are not marked complete here.
 
 ### Implementation evidence
 
@@ -37,4 +37,4 @@ Measured trigger-rate and fast-path-share reports remain proposed.
 - **Host-owned policy means three hosts diverge.** Kept: that is what a Profile is for; the kernel stays the same under all three.
 - **Lexical overlap is a weak signal for implicit turns.** Stated: it is the only signal Zero-Mod has; a richer probe waits on a `CognitiveMod` projection, default off.
 
-The same-name proposed record owns every unfinished acceptance criterion. This implemented record does not mark those criteria complete.
+The former proposed twin was deleted under `.agents/adr/implemented/process/2026-12-26-v03-scope-pruning-and-adr-cleanup.md`; unshipped criteria remain incomplete and are not marked done here.

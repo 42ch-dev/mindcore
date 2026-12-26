@@ -1,5 +1,5 @@
 # ADR: After the gate, M1 gains soft procedures under a reserved vocabulary and a bounded budget; hard rules keep the reserved slot and the halt
-Status: implemented — the delivered subset is the standing decision; unfinished acceptance remains in the same-name proposed record
+Status: implemented — sole standing record after proposed twin removal under 2026-12-26 scope pruning
 Date: 2026-12-02
 Related: `2026-12-02-mind-frame-deterministic-assembly.md`, `2026-12-02-mindframe-consumption-and-delivery-contract.md`, `2026-12-02-hard-constraint-reserve-and-rule-overflow.md`, `2026-12-02-zero-mod-core-kernel-boundary.md`, `2026-12-02-read-path-supersession-and-revocation.md`, `2026-12-02-provenance-anchors-across-kmc.md`, `2026-12-02-mod-lifecycle-and-data-sovereignty.md`, `2026-12-02-gated-knowledge-lifecycle-after-s5.md`, `2026-12-02-consumption-acceptance-and-evaluation.md`, `2026-11-27-layered-knowledge-retrieval.md`, `2026-11-27-canonical-knowledge-format.md`
 
@@ -15,7 +15,7 @@ It cannot land before the gate. The layered read (S6) is what carries outlines a
 
 M1 orders the hard part, procedures in document/section position, then Mod hints. Procedures have a separate B_proc budget, truncate with continuation rather than rule_overflow, and never enter ranked M2 or a RetrievalMod. Superseded, revoked and unanchored procedures are excluded and named. token_meter separates M1_hard and M1_proc, and the hard part remains byte-identical to the pre-procedure contract.
 
-The end-to-end descriptor-only hydration and continuation evidence remains proposed and is tracked as a follow-up issue.
+The end-to-end descriptor-only hydration and continuation evidence remains unshipped (not marked complete here) and is tracked as a follow-up issue.
 
 ### Implementation evidence
 
@@ -47,4 +47,4 @@ The end-to-end descriptor-only hydration and continuation evidence remains propo
 - **Consumers that assumed `M1` is all hard rules.** Mitigation: the hard part's position and halt are unchanged, `token_meter` splits the figures, and the read order is unchanged.
 - **Three parts in one slot blur the hard guarantee.** Mitigation: the parts are ordered and separately metered, and only the first can halt.
 
-The same-name proposed record owns every unfinished acceptance criterion. This implemented record does not mark those criteria complete.
+The former proposed twin was deleted under `.agents/adr/implemented/process/2026-12-26-v03-scope-pruning-and-adr-cleanup.md`; unshipped criteria remain incomplete and are not marked done here.

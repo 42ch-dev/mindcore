@@ -1,5 +1,5 @@
 # ADR: Every Knowledge, Memory and Cognition write carries a source anchor, and the frame refuses unanchored items
-Status: implemented — the delivered subset is the standing decision; unfinished acceptance remains in the same-name proposed record
+Status: implemented — sole standing record after proposed twin removal under 2026-12-26 scope pruning
 Date: 2026-12-02
 Related: `2026-12-02-zero-mod-core-kernel-boundary.md`, `2026-12-02-mind-frame-deterministic-assembly.md`, `2026-12-02-stage-1-paired-benchmark-and-stop-or-go-gate.md`, `2026-11-27-dual-store-knowledge-boundary.md`, `2026-11-21-knowledge-lifecycle.md`, `2026-11-27-stable-section-identity-and-drift.md`, `2026-11-27-spoke-knowledge-protocol-gaps.md`
 
@@ -13,7 +13,7 @@ Without a decision an anchor-less record packs silently, the first invariant can
 
 Fact writes require source_anchor.extensions.mindcore and Memory capture requires source_id and quote_span. Existing anchor-less records are reported through unanchored rather than packed. Hydrated quote spans verify their digest, tampering fails, and migrations do not rewrite existing payloads or provenance.
 
-Every packed item carrying its own version and complete provenance, and the Track U fixture result, remain proposed.
+Every packed item carrying its own version and complete provenance, and the Track U fixture result, remain unshipped and are not marked complete here.
 
 ### Implementation evidence
 
@@ -39,4 +39,4 @@ Every packed item carrying its own version and complete provenance, and the Trac
 - **The Memory and Fact carriers are a wire change for writers.** An old client that sends no anchor is refused by name; stated, with no compatibility layer, because the requirement is the refusal.
 - **Cognition enforcement rides proposal validation, not storage.** A record written by another path could bypass it; Phase 1A has one write path for Cognition, and a second one would owe the same check.
 
-The same-name proposed record owns every unfinished acceptance criterion. This implemented record does not mark those criteria complete.
+The former proposed twin was deleted under `.agents/adr/implemented/process/2026-12-26-v03-scope-pruning-and-adr-cleanup.md`; unshipped criteria remain incomplete and are not marked done here.

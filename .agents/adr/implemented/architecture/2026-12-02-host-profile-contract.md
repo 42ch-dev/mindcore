@@ -1,5 +1,5 @@
 # ADR: A Host Profile is a consumer-side bundle of verdict rule, human mechanism, admission and update modes, halt disposition and adoption tax — never a kernel switch
-Status: implemented — the delivered subset is the standing decision; unfinished acceptance remains in the same-name proposed record
+Status: implemented — sole standing record after proposed twin removal under 2026-12-26 scope pruning
 Date: 2026-12-02
 Related: `2026-12-02-generic-core-and-consumer-boundary.md`, `2026-12-02-zero-mod-core-kernel-boundary.md`, `2026-12-02-knowledge-production-and-admission.md`, `2026-12-02-mindframe-consumption-and-delivery-contract.md`, `2026-12-02-hard-constraint-reserve-and-rule-overflow.md`, `2026-12-02-stage-1-paired-benchmark-and-stop-or-go-gate.md`, `2026-12-02-stage-2-transfer-validation.md`, `2026-12-02-production-hardening-and-data-control.md`, `2026-12-02-egress-policy-and-late-result-revocation.md`, `2026-12-02-quarantined-restore-and-external-forgetting.md`, `2026-12-02-batch-production-and-capability-degrade.md`, `2026-12-02-mod-lifecycle-and-data-sovereignty.md`, `2026-12-02-end-to-end-knowledge-lifecycle.md`, `2026-12-02-consumption-acceptance-and-evaluation.md`, `2026-12-02-gated-knowledge-lifecycle-after-s5.md`, `2026-11-25-three-delivery-forms.md`, `2026-11-27-spoke-knowledge-protocol-gaps.md`, `2026-11-28-create-outcome-uncertain-after-commit.md`
 
@@ -17,7 +17,7 @@ And a halt: the kernel detects a hard-constraint overflow and halts, and never r
 
 A Host Profile remains consumer-side policy composed over the four generic contract items. The kernel exposes no Profile switch, consumer threshold or Phase 1B guard/waiver/egress mechanism. A halted frame supplies the rules, unfit ids, budget gap and watermark needed for host disposition, and no M2.
 
-The Profile-to-host mapping review, Stage 1 audit and Stage 2A AutoAdmit proof remain proposed.
+The Profile-to-host mapping review, Stage 1 audit and Stage 2A AutoAdmit proof remain unshipped and are not marked complete here.
 
 ### Implementation evidence
 
@@ -48,4 +48,4 @@ The Profile-to-host mapping review, Stage 1 audit and Stage 2A AutoAdmit proof r
 - **Branch A cancels two of the three columns.** Kept: that is what the gate is for; the record is written so the cancellation costs no kernel change.
 - **Three records share the first consumer's column** — this one, the hardening record and the egress and quarantine records. Mitigation: the split is by kind — this record is the mapping and the policy, the hardening record every Phase 1B mechanism, egress and quarantine their own mechanisms — and each cites the others by name.
 
-The same-name proposed record owns every unfinished acceptance criterion. This implemented record does not mark those criteria complete.
+The former proposed twin was deleted under `.agents/adr/implemented/process/2026-12-26-v03-scope-pruning-and-adr-cleanup.md`; unshipped criteria remain incomplete and are not marked done here.

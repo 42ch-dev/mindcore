@@ -1,5 +1,5 @@
 # ADR: The router model is selected and benchmarked by one independent programme — a general-model probe first, an in-house or a released benchmark, the deterministic baseline and the rendering lift, and stay-general, train or drop decided on the evidence
-Status: implemented — the delivered subset is the standing decision; unfinished acceptance remains in the same-name proposed record
+Status: implemented — sole standing record after proposed twin removal under 2026-12-26 scope pruning
 Date: 2026-12-02
 Related: `2026-12-02-active-recall-router-capability.md`, `2026-12-02-dual-speed-recall-orchestration.md`, `2026-12-02-recall-envelope-short-id-validation.md`, `2026-12-02-action-oriented-evidence-rendering.md`, `2026-12-02-routing-trajectory-data-sovereignty.md`, `2026-12-02-write-path-delta-sensor.md`, `2026-12-02-mod-lifecycle-and-data-sovereignty.md`, `2026-12-02-knowledge-production-and-admission.md`, `2026-12-02-hard-constraint-reserve-and-rule-overflow.md`, `2026-12-02-consumption-acceptance-and-evaluation.md`, `2026-12-02-stage-1-paired-benchmark-and-stop-or-go-gate.md`, `2026-12-02-stage-2-transfer-validation.md`, `2026-12-02-gated-knowledge-lifecycle-after-s5.md`, `2026-12-02-host-profile-contract.md`
 
@@ -15,7 +15,7 @@ The corpus has rules the inputs do not know. The acceptance matrix gives every r
 
 Router evaluation remains separate from Stage 1 and transfer evidence. No MemReal-Bench result is adopted before a dated release/licence fact, no model release threshold is a product acceptance row, and no training recipe, dataset budget, quantization target or schedule is adopted. Probe validity requires hard-part parity and zero router calls on overflow; under Branch A no programme row runs.
 
-The frozen probe, measured arms and dated model-selection decision remain proposed.
+The frozen probe, measured arms and dated model-selection decision remain unshipped and are not marked complete here.
 
 ### Implementation evidence
 
@@ -51,4 +51,4 @@ The frozen probe, measured arms and dated model-selection decision remain propos
 - **The three-way decision is contested after the fact.** Mitigation: it is a dated corpus action naming the probe's evidence; a re-opened decision is a new corpus action, not an argument.
 - **Under Branch A the programme never runs.** Kept: that is the gate's purpose.
 
-The same-name proposed record owns every unfinished acceptance criterion. This implemented record does not mark those criteria complete.
+The former proposed twin was deleted under `.agents/adr/implemented/process/2026-12-26-v03-scope-pruning-and-adr-cleanup.md`; unshipped criteria remain incomplete and are not marked done here.
