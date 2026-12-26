@@ -27,6 +27,7 @@ pub const TOOL_SEARCH: &str = "mind_search";
 pub const TOOL_KNOWLEDGE_LIST: &str = "mind_knowledge_list";
 pub const TOOL_KNOWLEDGE_GET: &str = "mind_knowledge_get";
 pub const TOOL_COGNITION_READ: &str = "mind_cognition_read";
+pub const TOOL_FRAME: &str = "mind_frame";
 pub const TOOL_READ_SOURCE: &str = "mind_read_source";
 pub const TOOL_SOURCE_PASSAGE: &str = "mind_source_passage";
 pub const TOOL_CAPTURE: &str = "mind_capture";
@@ -46,6 +47,7 @@ pub const DEFAULT_MCP_TOOLS: &[&str] = &[
     TOOL_KNOWLEDGE_LIST,
     TOOL_KNOWLEDGE_GET,
     TOOL_COGNITION_READ,
+    TOOL_FRAME,
     TOOL_READ_SOURCE,
     TOOL_SOURCE_PASSAGE,
     TOOL_CAPTURE,

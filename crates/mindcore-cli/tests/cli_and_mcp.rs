@@ -266,7 +266,7 @@ fn skill_flag_and_drift_guard() {
         .collect();
     assert_eq!(reg_default, DEFAULT_MCP_TOOLS);
     assert_eq!(reg_admin, ADMIN_MCP_TOOLS);
-    assert_eq!(reg_default.len(), 10);
+    assert_eq!(reg_default.len(), 11);
     assert_eq!(reg_admin.len(), 4);
     for spec in &registry {
         assert!(

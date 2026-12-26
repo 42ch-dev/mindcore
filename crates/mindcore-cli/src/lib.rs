@@ -13,11 +13,17 @@ use clap::Parser;
 use mindcore_runtime::{KnowledgeAdoptRequest, KnowledgeEntry, MemoryCandidatesReviewDecision};
 use serde_json::{json, Value};
 
-use crate::cli::{Cli, Command, KnowledgeCommand, SourceCommand};
-use crate::context::{block_on, open_mind, MindConfig};
+use crate::cli::{
+    CandidatesCommand, Cli, Command, GrantCommand, KnowledgeCommand, MindCommand, SourceCommand,
+    SubjectCommand,
+};
+use crate::context::{block_on, open_mind, open_store, MindConfig, TenantConfig};
 use crate::error::{CliError, EXIT_INVALID_INPUT};
-use crate::meta::SKILL_MD;
-use crate::ops::{CaptureParams, RecallContextParams, RecallParams, WriteReceiptParams};
+use crate::meta::{ENV_MIND_ID, SKILL_MD};
+use crate::ops::{
+    AutoPromoteContext, CandidatesListParams, CaptureParams, FrameParams, GrantIssueParams,
+    GrantListParams, RecallContextParams, RecallParams, WriteReceiptParams,
+};
 
 /// Execute the `mindcore` CLI against process arguments and return the process exit code.
 pub fn run() -> i32 {
@@ -108,13 +114,209 @@ fn execute_command(conn: &cli::ConnectionArgs, command: Command) -> Result<Value
         } if !conn.allow_admin_writes => {
             return Err(CliError::admin_writes_disabled("knowledge put"));
         }
+        Command::Grant {
+            command: GrantCommand::Issue { .. },
+        } if !conn.allow_admin_writes => {
+            return Err(CliError::admin_writes_disabled("grant issue"));
+        }
+        Command::Grant {
+            command: GrantCommand::Revoke { .. },
+        } if !conn.allow_admin_writes => {
+            return Err(CliError::admin_writes_disabled("grant revoke"));
+        }
+        Command::Capture {
+            auto_promote: true, ..
+        } if !conn.allow_admin_writes => {
+            return Err(CliError::admin_writes_disabled("capture --auto-promote"));
+        }
         _ => {}
+    }
+
+    // Tenant-level lifecycle commands do not require a pre-existing `--mind-id`.
+    if let Command::Mind { command: mind_cmd } = command {
+        let tenant_cfg = TenantConfig::from_args(conn)?;
+        return block_on(async {
+            let opened = open_store(&tenant_cfg).await?;
+            match mind_cmd {
+                MindCommand::Create { display_name } => {
+                    ops::mind_create(&opened, conn.mind_id.as_deref(), display_name.as_deref())
+                        .await
+                }
+                MindCommand::List => ops::mind_list(&opened).await,
+                MindCommand::Get => {
+                    let mind_id = conn.mind_id.as_deref().ok_or_else(|| {
+                        CliError::invalid_input(format!(
+                            "missing required --mind-id (or {ENV_MIND_ID})"
+                        ))
+                    })?;
+                    ops::mind_get(&opened, mind_id).await
+                }
+            }
+        });
     }
 
     let config = MindConfig::from_args(conn)?;
     block_on(async {
         let mind = open_mind(&config).await?;
         match command {
+            Command::Mind { .. } => unreachable!("handled above"),
+            Command::Subject { command } => match command {
+                SubjectCommand::Ensure {
+                    subject,
+                    kind_ns,
+                    kind_id,
+                } => {
+                    ops::subject_ensure(&mind, &subject, kind_ns.as_deref(), kind_id.as_deref())
+                        .await
+                }
+            },
+            Command::Grant { command } => match command {
+                GrantCommand::Issue {
+                    grantee,
+                    capabilities,
+                    subject,
+                    context_ids,
+                    shared_access,
+                    expires_at,
+                    idempotency_key,
+                } => {
+                    let expires_at = match expires_at.as_deref() {
+                        Some(raw) => Some(ops::parse_rfc3339(raw)?),
+                        None => None,
+                    };
+                    ops::grant_issue(
+                        &mind,
+                        config.allow_admin_writes,
+                        GrantIssueParams {
+                            grantee: &grantee,
+                            capabilities: &capabilities,
+                            subject: subject.as_deref(),
+                            context_ids: &context_ids,
+                            shared_access,
+                            expires_at,
+                            idempotency_key: &idempotency_key,
+                        },
+                    )
+                    .await
+                }
+                GrantCommand::Revoke {
+                    grant_id,
+                    expected_revision,
+                    idempotency_key,
+                } => {
+                    ops::grant_revoke(
+                        &mind,
+                        config.allow_admin_writes,
+                        &grant_id,
+                        expected_revision,
+                        &idempotency_key,
+                    )
+                    .await
+                }
+                GrantCommand::List {
+                    grantee,
+                    subject,
+                    limit,
+                    cursor,
+                } => {
+                    ops::grant_list(
+                        &mind,
+                        GrantListParams {
+                            grantee: grantee.as_deref(),
+                            subject: subject.as_deref(),
+                            limit,
+                            cursor: cursor.as_deref(),
+                        },
+                    )
+                    .await
+                }
+            },
+            Command::Candidates { command } => match command {
+                CandidatesCommand::List {
+                    subject,
+                    status,
+                    limit,
+                    cursor,
+                } => {
+                    ops::candidates_list(
+                        &mind,
+                        CandidatesListParams {
+                            subject: &subject,
+                            status,
+                            limit,
+                            cursor: cursor.as_deref(),
+                        },
+                    )
+                    .await
+                }
+            },
+            Command::Frame {
+                request_json,
+                file,
+                subject,
+                counterparty_id,
+                scene_ctx,
+                query,
+                selection,
+                max_items,
+                k,
+                per_document_cap,
+                budget,
+                min_reserve,
+                now,
+                host_ext_json,
+                watermark_json,
+            } => {
+                let arguments = if request_json.is_some() || file.is_some() {
+                    let raw = read_json_input(
+                        request_json.as_deref(),
+                        file.as_deref(),
+                        "--request-json / --file",
+                    )?;
+                    ops::parse_json_object(&raw, "--request-json / --file")?
+                } else {
+                    let subject = subject.ok_or_else(|| {
+                        CliError::invalid_input(
+                            "frame requires --subject (or pass --request-json / --file)",
+                        )
+                    })?;
+                    let selection_val = match selection.as_deref() {
+                        Some(raw) => ops::parse_json_object(raw, "--selection")?,
+                        None => json!({ "mode": "subject_all" }),
+                    };
+                    let now = match now.as_deref() {
+                        Some(raw) => Some(ops::parse_rfc3339(raw)?),
+                        None => None,
+                    };
+                    let host_ext = match host_ext_json.as_deref() {
+                        Some(raw) => Some(ops::parse_json_object(raw, "--host-ext-json")?),
+                        None => None,
+                    };
+                    let watermark = match watermark_json.as_deref() {
+                        Some(raw) => Some(ops::parse_json_object(raw, "--watermark-json")?),
+                        None => None,
+                    };
+                    ops::build_frame_arguments(
+                        &mind,
+                        FrameParams {
+                            subject: &subject,
+                            counterparty_id: counterparty_id.as_deref().unwrap_or(""),
+                            scene_ctx: scene_ctx.as_deref().unwrap_or(""),
+                            query: query.as_deref().unwrap_or(""),
+                            selection: selection_val,
+                            max_items: max_items.unwrap_or(20),
+                            k: k.unwrap_or(10),
+                            per_document_cap: per_document_cap.unwrap_or(5),
+                            budget: budget.unwrap_or(2048),
+                            min_reserve: min_reserve.unwrap_or(0),
+                            now,
+                            host_ext,
+                            watermark,
+                        },
+                    )?
+                };
+                ops::frame(&mind, arguments).await
+            }
             Command::Status => Ok(ops::status(&mind, &config)),
             Command::RecallContext {
                 subject,
@@ -221,6 +423,7 @@ fn execute_command(conn: &cli::ConnectionArgs, command: Command) -> Result<Value
                 source_id,
                 quote_span,
                 extensions_json,
+                auto_promote,
             } => {
                 let content_val = match (content, content_json) {
                     (Some(text), None) => json!({ "text": text }),
@@ -245,19 +448,29 @@ fn execute_command(conn: &cli::ConnectionArgs, command: Command) -> Result<Value
                     Some(raw) => Some(ops::parse_rfc3339(raw)?),
                     None => None,
                 };
-                ops::capture(
-                    &mind,
-                    CaptureParams {
-                        subject: &subject,
-                        content: content_val,
-                        context: context.as_deref(),
-                        kind_hint: kind_hint.as_deref(),
-                        occurred_at,
-                        idempotency_key: &idempotency_key,
-                        extensions,
-                    },
-                )
-                .await
+                let params = CaptureParams {
+                    subject: &subject,
+                    content: content_val,
+                    context: context.as_deref(),
+                    kind_hint: kind_hint.as_deref(),
+                    occurred_at,
+                    idempotency_key: &idempotency_key,
+                    extensions,
+                };
+                if auto_promote {
+                    ops::capture_auto_promote(
+                        &mind,
+                        params,
+                        AutoPromoteContext {
+                            allow_admin_writes: config.allow_admin_writes,
+                            principal_id: &config.principal_id,
+                            has_journal_dir: config.journal_dir.is_some(),
+                        },
+                    )
+                    .await
+                } else {
+                    ops::capture(&mind, params).await
+                }
             }
             Command::Review {
                 candidate_id,

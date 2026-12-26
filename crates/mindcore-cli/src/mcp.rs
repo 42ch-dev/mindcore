@@ -8,11 +8,14 @@ use crate::cli::{ConnectionArgs, ReceiptKind};
 use crate::context::{block_on, open_mind, MindConfig};
 use crate::error::CliError;
 use crate::meta::{
-    TOOL_ADOPT, TOOL_CAPTURE, TOOL_COGNITION_READ, TOOL_KNOWLEDGE_GET, TOOL_KNOWLEDGE_LIST,
-    TOOL_KNOWLEDGE_PUT, TOOL_READ_SOURCE, TOOL_RECALL, TOOL_RECALL_CONTEXT, TOOL_REVIEW,
-    TOOL_SEARCH, TOOL_SOURCE_PASSAGE, TOOL_STATUS, TOOL_WRITE_RECEIPT,
+    TOOL_ADOPT, TOOL_CAPTURE, TOOL_COGNITION_READ, TOOL_FRAME, TOOL_KNOWLEDGE_GET,
+    TOOL_KNOWLEDGE_LIST, TOOL_KNOWLEDGE_PUT, TOOL_READ_SOURCE, TOOL_RECALL, TOOL_RECALL_CONTEXT,
+    TOOL_REVIEW, TOOL_SEARCH, TOOL_SOURCE_PASSAGE, TOOL_STATUS, TOOL_WRITE_RECEIPT,
 };
-use crate::ops::{self, CaptureParams, RecallContextParams, RecallParams, WriteReceiptParams};
+use crate::ops::{
+    self, AutoPromoteContext, CaptureParams, FrameParams, RecallContextParams, RecallParams,
+    WriteReceiptParams,
+};
 
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
@@ -124,6 +127,30 @@ pub fn tool_registry() -> Vec<ToolSpec> {
             }),
         },
         ToolSpec {
+            name: TOOL_FRAME,
+            description: "Assemble a deterministic MindFrame via the authenticated frame composition (accepts either a complete `request` object or ergonomic fields starting with `subject`).",
+            admin_only: false,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "request": { "type": "object", "description": "Optional complete FrameArguments object passed directly to assemble_frame." },
+                    "subject": { "type": "string" },
+                    "counterparty_id": { "type": "string", "default": "" },
+                    "scene_ctx": { "type": "string", "default": "" },
+                    "query": { "type": "string", "default": "" },
+                    "selection": { "type": "object", "default": { "mode": "subject_all" } },
+                    "max_items": { "type": "integer", "minimum": 1, "default": 20 },
+                    "k": { "type": "integer", "minimum": 0, "default": 10 },
+                    "per_document_cap": { "type": "integer", "minimum": 0, "default": 5 },
+                    "budget": { "type": "integer", "minimum": 0, "default": 2048 },
+                    "min_reserve": { "type": "integer", "minimum": 0, "default": 0 },
+                    "now": { "type": "string", "description": "Optional RFC 3339 assembly timestamp." },
+                    "host_ext": { "type": "object" },
+                    "watermark": { "type": "object" }
+                }
+            }),
+        },
+        ToolSpec {
             name: TOOL_READ_SOURCE,
             description: "Read a source document (current authorized head or pinned version).",
             admin_only: false,
@@ -164,6 +191,11 @@ pub fn tool_registry() -> Vec<ToolSpec> {
                     "kind_hint": { "type": "string" },
                     "occurred_at": { "type": "string" },
                     "idempotency_key": { "type": "string" },
+                    "auto_promote": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Opt-in immediate promotion of captured candidate(s); requires --allow-admin-writes, live review + records_write grants, and no --journal-dir in shared_sqlite."
+                    },
                     "extensions": {
                         "type": "object",
                         "properties": {
@@ -456,6 +488,19 @@ fn handle_tool_call(req_id: Value, params: &Value, conn: &ConnectionArgs) -> Val
         return tool_error(req_id, &CliError::admin_writes_disabled(name));
     }
 
+    if name == TOOL_CAPTURE
+        && args
+            .get("auto_promote")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        && !conn.allow_admin_writes
+    {
+        return tool_error(
+            req_id,
+            &CliError::admin_writes_disabled("mind_capture auto_promote"),
+        );
+    }
+
     match dispatch_tool(name, &args, conn) {
         Ok(value) => tool_ok(req_id, &value),
         Err(err) => tool_error(req_id, &err),
@@ -560,6 +605,60 @@ fn dispatch_tool(name: &str, args: &Value, conn: &ConnectionArgs) -> Result<Valu
                 ops::knowledge_get(&mind, entry_id, revision).await
             }
             TOOL_COGNITION_READ => ops::cognition_read(&mind).await,
+            TOOL_FRAME => {
+                let arguments = if let Some(req_val) = args.get("request") {
+                    if !req_val.is_object() {
+                        return Err(CliError::invalid_input("request must be a JSON object"));
+                    }
+                    req_val.clone()
+                } else {
+                    let subject = req_str(args, "subject")?;
+                    let counterparty_id = opt_str(args, "counterparty_id")?.unwrap_or("");
+                    let scene_ctx = opt_str(args, "scene_ctx")?.unwrap_or("");
+                    let query = opt_str(args, "query")?.unwrap_or("");
+                    let selection = args
+                        .get("selection")
+                        .cloned()
+                        .unwrap_or_else(|| json!({ "mode": "subject_all" }));
+                    let max_items = opt_u64(args, "max_items")?.unwrap_or(20);
+                    let k = usize::try_from(opt_u64(args, "k")?.unwrap_or(10))
+                        .map_err(|_| CliError::invalid_input("k out of range"))?;
+                    let per_document_cap = usize::try_from(
+                        opt_u64(args, "per_document_cap")?.unwrap_or(5),
+                    )
+                    .map_err(|_| CliError::invalid_input("per_document_cap out of range"))?;
+                    let budget = usize::try_from(opt_u64(args, "budget")?.unwrap_or(2048))
+                        .map_err(|_| CliError::invalid_input("budget out of range"))?;
+                    let min_reserve =
+                        usize::try_from(opt_u64(args, "min_reserve")?.unwrap_or(0))
+                            .map_err(|_| CliError::invalid_input("min_reserve out of range"))?;
+                    let now = match opt_str(args, "now")? {
+                        Some(raw) => Some(ops::parse_rfc3339(raw)?),
+                        None => None,
+                    };
+                    let host_ext = args.get("host_ext").cloned();
+                    let watermark = args.get("watermark").cloned();
+                    ops::build_frame_arguments(
+                        &mind,
+                        FrameParams {
+                            subject,
+                            counterparty_id,
+                            scene_ctx,
+                            query,
+                            selection,
+                            max_items,
+                            k,
+                            per_document_cap,
+                            budget,
+                            min_reserve,
+                            now,
+                            host_ext,
+                            watermark,
+                        },
+                    )?
+                };
+                ops::frame(&mind, arguments).await
+            }
             TOOL_READ_SOURCE => {
                 let entry_id = req_str(args, "entry_id")?;
                 let version = opt_u64(args, "version")?;
@@ -598,19 +697,38 @@ fn dispatch_tool(name: &str, args: &Value, conn: &ConnectionArgs) -> Result<Valu
                     Some(s) => Some(ops::parse_rfc3339(s)?),
                     None => None,
                 };
-                ops::capture(
-                    &mind,
-                    CaptureParams {
-                        subject,
-                        content,
-                        context,
-                        kind_hint,
-                        occurred_at,
-                        idempotency_key,
-                        extensions,
-                    },
-                )
-                .await
+                let auto_promote = match args.get("auto_promote") {
+                    None | Some(Value::Null) => false,
+                    Some(Value::Bool(flag)) => *flag,
+                    Some(_) => {
+                        return Err(CliError::invalid_input(
+                            "field 'auto_promote' must be a boolean",
+                        ));
+                    }
+                };
+                let params = CaptureParams {
+                    subject,
+                    content,
+                    context,
+                    kind_hint,
+                    occurred_at,
+                    idempotency_key,
+                    extensions,
+                };
+                if auto_promote {
+                    ops::capture_auto_promote(
+                        &mind,
+                        params,
+                        AutoPromoteContext {
+                            allow_admin_writes: config.allow_admin_writes,
+                            principal_id: &config.principal_id,
+                            has_journal_dir: config.journal_dir.is_some(),
+                        },
+                    )
+                    .await
+                } else {
+                    ops::capture(&mind, params).await
+                }
             }
             TOOL_REVIEW => {
                 let candidate_id = req_str(args, "candidate_id")?;
