@@ -1,22 +1,44 @@
-// The reading column of one Mind: 记忆 / 知识 / 认知 over one list, the scope of a later run, and
-// a scroll of items whose passages open in place. Every load reads this Mind again; a result that
-// arrives after another Mind or family was chosen is dropped.
+// The reading column of one Mind: 记忆 / 知识 / 认知 over one list, the scope of a later run,
+// live search, toggleable Agent context preview, pending candidate review queue, and a scroll of
+// items whose passages open in place. Every load reads this Mind again; a result that arrives after
+// another Mind or family was chosen is dropped.
 import { computed, effect, linkedSignal, Scroll, signal, Text, untracked, View } from "nsh";
 import type { Signal } from "nsh";
 import { Tab, Tabs } from "nsh/base";
 import type { MindcoreClient } from "mindcore";
-import type { FamilyKind, FamilyView } from "../state/reading";
+import {
+  BLANK_SENTENCE,
+  isReadOnlySecondary,
+  READ_ONLY_WRITE_REFUSED,
+  type AccessMode,
+  type UseClient,
+} from "../state/minds";
 import {
   belongsToLatestRun,
+  countCrossTabHits,
   emptySentence,
   FAMILY_LABELS,
+  filterReadingItems,
   loadFamily,
   READING_FAILED,
+  type FamilyKind,
+  type FamilyView,
+  type ReadingItem,
 } from "../state/reading";
-import { BLANK_SENTENCE } from "../state/minds";
+import {
+  loadContextPreview,
+  loadPendingCandidates,
+  reviewCandidate,
+  type ContextBudgetPreset,
+  type ContextPreviewView,
+  type PendingCandidate,
+} from "../state/workbench";
+import { CandidateQueue } from "./CandidateQueue";
+import { ContextPreview } from "./ContextPreview";
 import { Item } from "./Item";
 import { ScopeRow } from "./ScopeRow";
 import type { ReadingScope } from "./ScopeRow";
+import { SearchBar } from "./SearchBar";
 import { focusRing, hoverWash, tokens } from "./Window";
 
 const KINDS: readonly FamilyKind[] = ["memory", "knowledge", "cognition"];
@@ -25,6 +47,22 @@ type LoadState =
   | { status: "loading" }
   | { status: "ready"; view: FamilyView }
   | { status: "failed" };
+
+type ContextLoadState =
+  | { status: "loading" }
+  | { status: "ready"; preview: ContextPreviewView }
+  | { status: "failed" };
+
+type CandidatesLoadState =
+  | { status: "loading" }
+  | { status: "ready"; items: PendingCandidate[]; restricted: boolean }
+  | { status: "failed" };
+
+interface WorkbenchNotice {
+  text: string;
+  actionLabel?: string;
+  onAction?: () => void;
+}
 
 /**
  * The reading column of `mindId`, mounted by the window under its header.
@@ -43,19 +81,87 @@ export function Families(props: {
   family?: Signal<FamilyKind>;
   /** Change only after a new settlement or a terminal transition of this run. */
   revision?: number;
+  /** Effective access mode for Option 2a candidate review gating. */
+  accessMode?: AccessMode;
+  /** Client runner carrying optional `.review` for pure-SQLite candidate review. */
+  reviewClient?: UseClient;
+  /** Optional callback invoked when a write hits `READ_ONLY_SECONDARY`. */
+  onWriteRefused?: (error: unknown) => void;
 }) {
   const kind = props.family ?? signal<FamilyKind>("memory");
+  const accessMode = computed<AccessMode>(() => props.accessMode ?? "read_write");
   const scope = linkedSignal<ReadingScope>(() => {
     props.mindId;
     props.latestRunId;
     return "current";
   });
+  const searchQuery = linkedSignal<string>(() => {
+    props.mindId;
+    return "";
+  });
+  const contextOpen = linkedSignal<boolean>(() => {
+    props.mindId;
+    return false;
+  });
+  const contextPreset = signal<ContextBudgetPreset>("standard");
+  const queueOpen = linkedSignal<boolean>(() => {
+    props.mindId;
+    return false;
+  });
+  const notice = linkedSignal<WorkbenchNotice | null>(() => {
+    props.mindId;
+    return null;
+  });
+  const candidateBusyId = signal<string | null>(null);
+  const workbenchRevision = signal(0);
+
   const viewEpoch = computed(() => ({ mindId: props.mindId, family: kind(), runId: props.latestRunId }));
   const settled = signal<{ epoch: object; state: LoadState } | null>(null);
   const loaded = computed<LoadState>(() => {
     const current = settled();
     return current !== null && current.epoch === viewEpoch() ? current.state : { status: "loading" };
   });
+
+  const candidatesEpoch = computed(() => ({
+    mindId: props.mindId,
+    revision: props.revision ?? 0,
+    workbench: workbenchRevision(),
+  }));
+  const candidatesSettled = signal<{ epoch: object; state: CandidatesLoadState } | null>(null);
+  const candidates = computed<CandidatesLoadState>(() => {
+    const current = candidatesSettled();
+    return current !== null && current.epoch === candidatesEpoch()
+      ? current.state
+      : { status: "loading" };
+  });
+
+  const contextEpoch = computed(() => ({
+    mindId: props.mindId,
+    query: searchQuery().trim(),
+    preset: contextPreset(),
+    revision: props.revision ?? 0,
+    workbench: workbenchRevision(),
+  }));
+  const contextSettled = signal<{ epoch: object; state: ContextLoadState } | null>(null);
+  const contextState = computed<ContextLoadState>(() => {
+    const current = contextSettled();
+    return current !== null && current.epoch === contextEpoch()
+      ? current.state
+      : { status: "loading" };
+  });
+
+  const crossEpoch = computed(() => ({
+    mindId: props.mindId,
+    runId: props.latestRunId,
+    runs: props.runs,
+    revision: props.revision ?? 0,
+    workbench: workbenchRevision(),
+  }));
+  const crossSettled = signal<{ epoch: object; byFamily: Partial<Record<FamilyKind, ReadingItem[]>> } | null>(null);
+
+  const trimmedQuery = computed(() => searchQuery().trim());
+  const hasSearch = computed(() => trimmedQuery().length > 0);
+
   const latestCompleted = computed(() => {
     const state = loaded();
     if (state.status !== "ready" || props.runs < 2 || props.latestRunId === null) return false;
@@ -72,6 +178,7 @@ export function Families(props: {
     const scoped = props.runs >= 2;
     const client = untracked(() => props.client);
     void props.revision;
+    void workbenchRevision();
     const epoch = viewEpoch();
     let active = true;
     void loadFamily(mindId, family, scoped ? runId : null, { client }).then(
@@ -85,7 +192,78 @@ export function Families(props: {
     return () => { active = false; };
   });
 
-  const visible = computed(() => {
+  // Load pending candidates count & queue whenever the Mind or revisions change.
+  effect(() => {
+    const mindId = props.mindId;
+    const client = untracked(() => props.client);
+    const epoch = candidatesEpoch();
+    let active = true;
+    void loadPendingCandidates(mindId, { client }).then(
+      (result) => {
+        if (active) {
+          candidatesSettled.set({
+            epoch,
+            state: { status: "ready", items: result.items, restricted: result.restricted },
+          });
+        }
+      },
+      () => {
+        if (active) {
+          candidatesSettled.set({ epoch, state: { status: "failed" } });
+        }
+      },
+    );
+    return () => { active = false; };
+  });
+
+  // Load Agent Context Preview only while the panel is open.
+  effect(() => {
+    if (!contextOpen()) return;
+    const mindId = props.mindId;
+    const client = untracked(() => props.client);
+    const epoch = contextEpoch();
+    let active = true;
+    void loadContextPreview(mindId, epoch.query, epoch.preset, { client }).then(
+      (preview) => {
+        if (active) contextSettled.set({ epoch, state: { status: "ready", preview } });
+      },
+      () => {
+        if (active) contextSettled.set({ epoch, state: { status: "failed" } });
+      },
+    );
+    return () => { active = false; };
+  });
+
+  // Load all three families once per data epoch when the user starts searching so cross-tab match
+  // hints show accurate counts across 记忆 / 知识 / 认知 without re-fetching on each keystroke.
+  effect(() => {
+    if (!hasSearch()) return;
+    const mindId = props.mindId;
+    const runId = props.latestRunId;
+    const scoped = props.runs >= 2;
+    const client = untracked(() => props.client);
+    const epoch = crossEpoch();
+    if (untracked(() => crossSettled())?.epoch === epoch) return;
+    let active = true;
+    void Promise.all(
+      KINDS.map((family) =>
+        loadFamily(mindId, family, scoped ? runId : null, { client }).then(
+          (view) => [family, view.items] as const,
+          () => [family, [] as ReadingItem[]] as const,
+        ),
+      ),
+    ).then((entries) => {
+      if (!active) return;
+      const byFamily: Partial<Record<FamilyKind, ReadingItem[]>> = {};
+      for (const [family, items] of entries) {
+        byFamily[family] = items;
+      }
+      crossSettled.set({ epoch, byFamily });
+    });
+    return () => { active = false; };
+  });
+
+  const scopedItems = computed(() => {
     const state = loaded();
     if (state.status !== "ready") return [];
     const { items } = state.view;
@@ -94,15 +272,89 @@ export function Families(props: {
       : items;
   });
 
+  const visible = computed(() => filterReadingItems(scopedItems(), searchQuery()));
+
+  const crossTabHits = computed(() => {
+    if (!hasSearch()) return [];
+    const activeItems = loaded().status === "ready" ? (loaded() as { status: "ready"; view: FamilyView }).view.items : [];
+    const cached = crossSettled();
+    const sameEpoch = cached !== null && cached.epoch === crossEpoch();
+    const byFamily: Record<FamilyKind, ReadingItem[]> = {
+      memory: kind() === "memory" ? activeItems : (sameEpoch ? (cached.byFamily.memory ?? []) : []),
+      knowledge: kind() === "knowledge" ? activeItems : (sameEpoch ? (cached.byFamily.knowledge ?? []) : []),
+      cognition: kind() === "cognition" ? activeItems : (sameEpoch ? (cached.byFamily.cognition ?? []) : []),
+    };
+    return countCrossTabHits(byFamily, kind(), searchQuery());
+  });
+
   const emptyMessage = computed(() => {
     const state = loaded();
-    if (state.status !== "ready" || visible().length) return null;
+    if (state.status !== "ready" || hasSearch() || visible().length) return null;
     const { kind: production, run } = state.view.production;
     if (production === "blank") return BLANK_SENTENCE;
     // Until the latest run is complete, only the run bar describes the outcome.
     if (production !== "readable" || run?.state !== "completed") return null;
     return emptySentence(kind(), props.name);
   });
+
+  const candidateButtonLabel = computed(() => {
+    const state = candidates();
+    if (state.status !== "ready" || state.restricted) return "待审候选";
+    return `待审候选 ${state.items.length}`;
+  });
+
+  function clearSearch() {
+    searchQuery.set("");
+  }
+
+  function handleReview(candidate: PendingCandidate, action: "adopt" | "dismiss") {
+    if (accessMode() === "read_only" || candidateBusyId() !== null) return;
+    candidateBusyId.set(candidate.id);
+    const access = props.client
+      ? { client: props.client }
+      : props.reviewClient
+        ? { useClient: props.reviewClient }
+        : {};
+    void reviewCandidate(props.mindId, candidate, action, access).then(
+      () => {
+        candidateBusyId.set(null);
+        workbenchRevision.set(workbenchRevision() + 1);
+        if (action === "adopt") {
+          notice.set({
+            text: "已采纳为记忆，检索与上下文预览已更新。",
+            actionLabel: "去查看",
+            onAction: () => {
+              queueOpen.set(false);
+              kind.set("memory");
+              notice.set(null);
+            },
+          });
+        } else {
+          notice.set({ text: "已忽略该候选。" });
+        }
+      },
+      (error: unknown) => {
+        candidateBusyId.set(null);
+        if (isReadOnlySecondary(error)) {
+          props.onWriteRefused?.(error);
+          notice.set({ text: READ_ONLY_WRITE_REFUSED });
+        } else {
+          notice.set({ text: "暂时无法处理该候选，请再试一次。" });
+        }
+      },
+    );
+  }
+
+  const toggleButtonStyle = (active: boolean) => ({
+    minHeight: 30,
+    paddingHorizontal: 10,
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: active ? tokens.accent : tokens.control,
+    backgroundColor: active ? tokens.accentBed : tokens.paper,
+    alignItems: "center",
+    justifyContent: "center",
+  } as const);
 
   return (
     <View testID="families" style={{ flex: 1, minHeight: 0, gap: 12 }}>
@@ -112,7 +364,7 @@ export function Families(props: {
           alignItems: "center",
           justifyContent: "space-between",
           flexWrap: "wrap",
-          gap: 12,
+          gap: 8,
         }}
       >
         <Tabs
@@ -134,8 +386,11 @@ export function Families(props: {
             {(family) => (
               <Tab
                 testID={`family-${family()}`}
-                selected={kind() === family()}
-                onPress={() => kind.set(family())}
+                selected={!queueOpen() && kind() === family()}
+                onPress={() => {
+                  queueOpen.set(false);
+                  kind.set(family());
+                }}
                 hoverStyle={hoverWash}
                 focusVisibleStyle={focusRing}
                 selectedStyle={{ backgroundColor: tokens.paper }}
@@ -152,8 +407,8 @@ export function Families(props: {
                   style={{
                     fontFamily: tokens.sans,
                     fontSize: 13.5,
-                    fontWeight: kind() === family() ? 600 : 500,
-                    color: kind() === family() ? tokens.ink : tokens.inkSecondary,
+                    fontWeight: !queueOpen() && kind() === family() ? 600 : 500,
+                    color: !queueOpen() && kind() === family() ? tokens.ink : tokens.inkSecondary,
                   }}
                 >
                   {FAMILY_LABELS[family()]}
@@ -162,11 +417,167 @@ export function Families(props: {
             )}
           </Each>
         </Tabs>
-        <If when={latestCompleted()}>
-          <ScopeRow scope={scope()} onScope={(next) => scope.set(next)} />
-        </If>
+
+        <View
+          style={{
+            flexDirection: "row",
+            flexWrap: "wrap",
+            alignItems: "center",
+            gap: 8,
+          }}
+        >
+          <View
+            testID="toggle-candidate-queue"
+            role="button"
+            accessibilityLabel={candidateButtonLabel()}
+            accessibilityState={{ pressed: queueOpen() }}
+            onPress={() => queueOpen.set(!queueOpen())}
+            hoverStyle={hoverWash}
+            focusVisibleStyle={focusRing}
+            style={toggleButtonStyle(queueOpen())}
+          >
+            <Text
+              style={{
+                fontFamily: tokens.sans,
+                fontSize: 12.5,
+                fontWeight: queueOpen() ? 600 : 500,
+                color: queueOpen() ? tokens.accent : tokens.ink,
+              }}
+            >
+              {candidateButtonLabel()}
+            </Text>
+          </View>
+          <View
+            testID="toggle-context-preview"
+            role="button"
+            accessibilityLabel="模拟 Agent 上下文"
+            accessibilityState={{ pressed: contextOpen() }}
+            onPress={() => contextOpen.set(!contextOpen())}
+            hoverStyle={hoverWash}
+            focusVisibleStyle={focusRing}
+            style={toggleButtonStyle(contextOpen())}
+          >
+            <Text
+              style={{
+                fontFamily: tokens.sans,
+                fontSize: 12.5,
+                fontWeight: contextOpen() ? 600 : 500,
+                color: contextOpen() ? tokens.accent : tokens.ink,
+              }}
+            >
+              模拟 Agent 上下文
+            </Text>
+          </View>
+          <If when={latestCompleted() && !queueOpen()}>
+            <ScopeRow scope={scope()} onScope={(next) => scope.set(next)} />
+          </If>
+        </View>
       </View>
-      <If when={loaded().status === "failed"}>
+
+      <SearchBar
+        query={searchQuery()}
+        onQueryChange={(next) => {
+          searchQuery.set(next);
+          if (queueOpen() && next.trim().length > 0) {
+            queueOpen.set(false);
+          }
+        }}
+        onClear={clearSearch}
+        matchCount={loaded().status === "ready" && !queueOpen() ? visible().length : null}
+      />
+
+      <If when={notice()}>
+        {(currentNotice) => (
+          <View
+            testID="workbench-notice"
+            role="status"
+            style={{
+              flexDirection: "row",
+              flexWrap: "wrap",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 8,
+              paddingHorizontal: 12,
+              paddingVertical: 8,
+              borderRadius: 8,
+              borderWidth: 1,
+              borderColor: tokens.separator,
+              backgroundColor: tokens.panel,
+            }}
+          >
+            <Text
+              accessibilityLiveRegion="polite"
+              style={{
+                flex: 1,
+                minWidth: 160,
+                fontFamily: tokens.sans,
+                fontSize: 13,
+                lineHeight: 20,
+                color: tokens.ink,
+              }}
+            >
+              {currentNotice().text}
+            </Text>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+              <If when={currentNotice().actionLabel && currentNotice().onAction}>
+                <View
+                  testID="workbench-notice-action"
+                  role="button"
+                  onPress={currentNotice().onAction}
+                  hoverStyle={{ backgroundColor: tokens.accentBed }}
+                  focusVisibleStyle={focusRing}
+                  style={{
+                    minHeight: 26,
+                    paddingHorizontal: 8,
+                    borderRadius: 6,
+                    alignItems: "center",
+                    justifyContent: "center",
+                  }}
+                >
+                  <Text
+                    style={{
+                      fontFamily: tokens.sans,
+                      fontSize: 12.5,
+                      fontWeight: 500,
+                      color: tokens.accent,
+                    }}
+                  >
+                    {currentNotice().actionLabel}
+                  </Text>
+                </View>
+              </If>
+              <View
+                testID="workbench-notice-close"
+                role="button"
+                accessibilityLabel="关闭"
+                onPress={() => notice.set(null)}
+                hoverStyle={hoverWash}
+                focusVisibleStyle={focusRing}
+                style={{
+                  minHeight: 26,
+                  paddingHorizontal: 8,
+                  borderRadius: 6,
+                  alignItems: "center",
+                  justifyContent: "center",
+                }}
+              >
+                <Text
+                  style={{
+                    fontFamily: tokens.sans,
+                    fontSize: 12.5,
+                    fontWeight: 500,
+                    color: tokens.inkSecondary,
+                  }}
+                >
+                  关闭
+                </Text>
+              </View>
+            </View>
+          </View>
+        )}
+      </If>
+
+      <If when={!queueOpen() && !contextOpen() && loaded().status === "failed"}>
         <Text
           testID="reading-failed"
           style={{ fontFamily: tokens.sans, fontSize: 14, lineHeight: 21.7, color: tokens.ink }}
@@ -174,38 +585,182 @@ export function Families(props: {
           {READING_FAILED}
         </Text>
       </If>
-      <If when={loaded().status === "ready"}>
+
+      <If when={queueOpen() || contextOpen() || loaded().status === "ready"}>
         <Scroll
           testID="family-list"
           role="list"
-          accessibilityLabel={FAMILY_LABELS[kind()]}
+          accessibilityLabel={queueOpen() ? "待审候选队列" : FAMILY_LABELS[kind()]}
           style={{ flex: 1, minHeight: 0 }}
-          contentStyle={{ gap: 6, paddingBottom: 8 }}
+          contentStyle={{ gap: 10, paddingBottom: 12 }}
         >
-          <If when={emptyMessage()}>
-            <Text
-              testID="family-empty"
-              style={{
-                fontFamily: tokens.sans,
-                fontSize: 14,
-                lineHeight: 21.7,
-                color: tokens.ink,
-              }}
-            >
-              {emptyMessage()}
-            </Text>
+          <If when={contextOpen()}>
+            <ContextPreview
+              preset={contextPreset()}
+              onPresetChange={(next) => contextPreset.set(next)}
+              onClose={() => contextOpen.set(false)}
+              loading={contextState().status === "loading"}
+              failed={contextState().status === "failed"}
+              preview={contextState().status === "ready" ? (contextState() as { status: "ready"; preview: ContextPreviewView }).preview : null}
+            />
           </If>
-          <Each of={visible()} key={(item) => item.id}>
-            {(item, index) => (
-              <Item
-                index={index()}
-                kind={kind()}
-                item={item()}
-                mindId={props.mindId}
-                client={props.client}
-              />
-            )}
-          </Each>
+
+          <If when={queueOpen()}>
+            <CandidateQueue
+              mindId={props.mindId}
+              client={props.client}
+              items={candidates().status === "ready" ? (candidates() as { status: "ready"; items: PendingCandidate[]; restricted: boolean }).items : []}
+              restricted={candidates().status === "ready" ? (candidates() as { status: "ready"; items: PendingCandidate[]; restricted: boolean }).restricted : false}
+              accessMode={accessMode()}
+              loading={candidates().status === "loading"}
+              failed={candidates().status === "failed"}
+              busyId={candidateBusyId()}
+              onAdopt={(candidate) => handleReview(candidate, "adopt")}
+              onDismiss={(candidate) => handleReview(candidate, "dismiss")}
+              onClose={() => queueOpen.set(false)}
+            />
+          </If>
+
+          <If when={!queueOpen()}>
+            <If when={loaded().status === "failed"}>
+              <Text
+                testID="reading-failed"
+                style={{ fontFamily: tokens.sans, fontSize: 14, lineHeight: 21.7, color: tokens.ink }}
+              >
+                {READING_FAILED}
+              </Text>
+            </If>
+
+            <If when={loaded().status === "ready"}>
+              <If when={emptyMessage()}>
+                <Text
+                  testID="family-empty"
+                  style={{
+                    fontFamily: tokens.sans,
+                    fontSize: 14,
+                    lineHeight: 21.7,
+                    color: tokens.ink,
+                  }}
+                >
+                  {emptyMessage()}
+                </Text>
+              </If>
+
+              <If when={hasSearch() && visible().length === 0}>
+                <View
+                  testID="search-empty"
+                  style={{
+                    backgroundColor: tokens.panel,
+                    borderWidth: 1,
+                    borderColor: tokens.separator,
+                    borderRadius: 8,
+                    padding: 16,
+                    gap: 10,
+                    alignItems: "flex-start",
+                  }}
+                >
+                  <Text
+                    style={{
+                      fontFamily: tokens.sans,
+                      fontSize: 14,
+                      lineHeight: 21.7,
+                      color: tokens.ink,
+                    }}
+                  >
+                    {`没有找到匹配「${trimmedQuery()}」的${FAMILY_LABELS[kind()]}。`}
+                  </Text>
+                  <If when={crossTabHits().length > 0}>
+                    <View
+                      testID="search-cross-tab"
+                      style={{
+                        flexDirection: "row",
+                        flexWrap: "wrap",
+                        alignItems: "center",
+                        gap: 8,
+                      }}
+                    >
+                      <Each of={crossTabHits()} key={(hit) => hit.family}>
+                        {(hit) => (
+                          <View
+                            testID={`search-cross-tab-${hit().family}`}
+                            role="button"
+                            onPress={() => {
+                              queueOpen.set(false);
+                              kind.set(hit().family);
+                            }}
+                            hoverStyle={{ backgroundColor: tokens.accentBed }}
+                            focusVisibleStyle={focusRing}
+                            style={{
+                              minHeight: 28,
+                              paddingHorizontal: 10,
+                              borderRadius: 8,
+                              borderWidth: 1,
+                              borderColor: tokens.control,
+                              backgroundColor: tokens.paper,
+                              alignItems: "center",
+                              justifyContent: "center",
+                            }}
+                          >
+                            <Text
+                              style={{
+                                fontFamily: tokens.sans,
+                                fontSize: 12.5,
+                                fontWeight: 500,
+                                color: tokens.accent,
+                              }}
+                            >
+                              {`「${hit().label}」中有 ${hit().count} 条匹配`}
+                            </Text>
+                          </View>
+                        )}
+                      </Each>
+                    </View>
+                  </If>
+                  <View
+                    testID="search-empty-clear"
+                    role="button"
+                    accessibilityLabel="清空搜索"
+                    onPress={clearSearch}
+                    hoverStyle={hoverWash}
+                    focusVisibleStyle={focusRing}
+                    style={{
+                      minHeight: 30,
+                      paddingHorizontal: 12,
+                      borderRadius: 8,
+                      borderWidth: 1,
+                      borderColor: tokens.control,
+                      backgroundColor: tokens.paper,
+                      alignItems: "center",
+                      justifyContent: "center",
+                    }}
+                  >
+                    <Text
+                      style={{
+                        fontFamily: tokens.sans,
+                        fontSize: 12.5,
+                        fontWeight: 500,
+                        color: tokens.ink,
+                      }}
+                    >
+                      清空搜索
+                    </Text>
+                  </View>
+                </View>
+              </If>
+
+              <Each of={visible()} key={(item) => item.id}>
+                {(item, index) => (
+                  <Item
+                    index={index()}
+                    kind={kind()}
+                    item={item()}
+                    mindId={props.mindId}
+                    client={props.client}
+                  />
+                )}
+              </Each>
+            </If>
+          </If>
         </Scroll>
       </If>
     </View>
