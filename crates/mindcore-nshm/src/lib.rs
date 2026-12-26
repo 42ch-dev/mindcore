@@ -47,9 +47,10 @@ pub use write::{
     AdoptWriteResult, CaptureWriteRequest, CaptureWriteResult, DocumentWriteRequest,
     EnsureSubjectInput, GrantIssueInput, GrantIssueResult, GrantRevokeInput, GrantRevokeResult,
     GrantView, GrantsListInput, GrantsListResult, KnowledgePutCarrierWriteRequest,
-    KnowledgePutWriteRequest, KnowledgePutWriteResult, ReviewWriteRequest, ReviewWriteResult,
-    SubjectInfo, WriteOperationKind, WriteProvenance, WriteReceipt, WriteReceiptQuery,
-    WriteReceiptState, WriteTargetOutcome,
+    KnowledgePutWriteRequest, KnowledgePutWriteResult, KnowledgeRetireWriteResult,
+    KnowledgeRevokeWriteRequest, KnowledgeSupersedeWriteRequest, ReviewWriteRequest,
+    ReviewWriteResult, SubjectInfo, WriteOperationKind, WriteProvenance, WriteReceipt,
+    WriteReceiptQuery, WriteReceiptState, WriteTargetOutcome,
 };
 
 /// `native` registers the module's classes: the single entry `"mindcore"`.

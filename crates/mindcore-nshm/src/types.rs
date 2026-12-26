@@ -41,8 +41,9 @@ use crate::write::{
     CaptureWriteRequest, CaptureWriteResult, DocumentWriteRequest, EnsureSubjectInput,
     GrantIssueInput, GrantIssueResult, GrantRevokeInput, GrantRevokeResult, GrantsListInput,
     GrantsListResult, KnowledgePutCarrierWriteRequest, KnowledgePutWriteRequest,
-    KnowledgePutWriteResult, ReviewWriteRequest, ReviewWriteResult, SubjectInfo, WriteReceipt,
-    WriteReceiptQuery,
+    KnowledgePutWriteResult, KnowledgeRetireWriteResult, KnowledgeRevokeWriteRequest,
+    KnowledgeSupersedeWriteRequest, ReviewWriteRequest, ReviewWriteResult, SubjectInfo,
+    WriteReceipt, WriteReceiptQuery,
 };
 
 /// How the host opens an owning client: one authority root, one tenant and the
@@ -89,8 +90,9 @@ pub enum AccessModeKind {
     #[prop(rename = "read_write")]
     ReadWrite,
     /// The client shares SQLite for single-transaction atomic writes (`capture`, `ensureSubject`,
-    /// `issueGrant`, `revokeGrant`) while bare-Git, 2-phase projection, and multi-step `ingest`
-    /// writes refuse with `READ_ONLY_SECONDARY`.
+    /// `issueGrant`, `revokeGrant`, and `review` when `journalDir` is omitted) while bare-Git,
+    /// journal-attached `review`, 2-phase projection, `supersedeKnowledge`, `revokeKnowledge`, and
+    /// multi-step `ingest` writes refuse with `READ_ONLY_SECONDARY`.
     #[prop(rename = "shared_sqlite")]
     SharedSqlite,
     /// The client is a read-only secondary and refuses writes with `READ_ONLY_SECONDARY`.
@@ -542,6 +544,7 @@ impl MindcoreClient {
             state.caller.as_str().to_owned(),
             Arc::clone(&state.store),
             Arc::clone(&state.writer_ready),
+            state.journal.is_some(),
             closed,
         ))
     }
@@ -617,6 +620,7 @@ impl MindcoreClient {
             principal_id,
             Arc::clone(&state.store),
             Arc::clone(&state.writer_ready),
+            state.journal.is_some(),
             closed,
         ))
     }
@@ -707,6 +711,8 @@ pub struct MindHandle {
     /// Shared with the owning client: `true` only once SQLite is `ReadWrite`, the writable
     /// `GitDocumentStore` is open, AND `activation::activate` has succeeded.
     writer_ready: Arc<AtomicBool>,
+    /// Whether this handle was opened with a client `journal_dir` publisher attached.
+    has_journal: bool,
     /// The owning client's flag: closing the client closes every handle it opened.
     client_closed: Arc<AtomicBool>,
     closed: bool,
@@ -1057,12 +1063,15 @@ impl MindHandle {
     /// Settles one pending candidate under a required caller key.
     ///
     /// A repeated key replays the decision's original outcome and record ids without creating a
-    /// second record; another request under the same key refuses `IDEMPOTENCY_CONFLICT`.
+    /// second record; another request under the same key refuses `IDEMPOTENCY_CONFLICT`. When
+    /// `journalDir` is omitted on the client, pure-SQLite settlement is permitted in
+    /// `"read_write"` and `"shared_sqlite"` modes (still gated by live `review` grants); when
+    /// `journalDir` is configured, two-phase journal projection stays `"read_write"`-only.
     pub async fn review(
         this: Instance<Self>,
         input: ReviewWriteRequest,
     ) -> Result<ReviewWriteResult, JsError> {
-        let (mind, principal_id, mind_id) = Self::writable_writer(&this)?;
+        let (mind, principal_id, mind_id) = Self::review_writer(&this)?;
         crate::write::review(&mind, &principal_id, &mind_id, input).await
     }
 
@@ -1119,6 +1128,39 @@ impl MindHandle {
     ) -> Result<KnowledgePutWriteResult, JsError> {
         let (mind, principal_id, mind_id) = Self::writable_writer(&this)?;
         crate::write::knowledge_put_carrier(&mind, &principal_id, &mind_id, input).await
+    }
+
+    /// Marks one Knowledge entry superseded by another live entry in this Mind's collection under
+    /// a required caller key.
+    ///
+    /// Live `knowledge_write` admission, optimistic-concurrency fencing on `expectedBaseRevision`,
+    /// the supersede update and the receipt share one transaction. A registered carrier, a
+    /// reserved `spec.` document entry, a self-supersede, a missing or already retired entry, a
+    /// revision mismatch (`STORED_REVISION_STALE`) or a mismatched idempotency digest
+    /// (`IDEMPOTENCY_CONFLICT`) is refused without writing. Exclusive `"read_write"` mode is
+    /// required.
+    pub async fn supersede_knowledge(
+        this: Instance<Self>,
+        input: KnowledgeSupersedeWriteRequest,
+    ) -> Result<KnowledgeRetireWriteResult, JsError> {
+        let (mind, principal_id, mind_id) = Self::writable_writer(&this)?;
+        crate::write::knowledge_supersede(&mind, &principal_id, &mind_id, input).await
+    }
+
+    /// Withdraws one Knowledge entry in this Mind's collection without naming a successor under a
+    /// required caller key.
+    ///
+    /// Live `knowledge_write` admission, optional `expectedBaseRevision` fencing, the revoke
+    /// update and the receipt share one transaction. A registered carrier, a reserved `spec.`
+    /// document entry, a missing or already retired entry, a stale `expectedBaseRevision`
+    /// (`STORED_REVISION_STALE`) or a mismatched idempotency digest (`IDEMPOTENCY_CONFLICT`) is
+    /// refused without writing. Exclusive `"read_write"` mode is required.
+    pub async fn revoke_knowledge(
+        this: Instance<Self>,
+        input: KnowledgeRevokeWriteRequest,
+    ) -> Result<KnowledgeRetireWriteResult, JsError> {
+        let (mind, principal_id, mind_id) = Self::writable_writer(&this)?;
+        crate::write::knowledge_revoke(&mind, &principal_id, &mind_id, input).await
     }
 
     /// Writes one `spec.` document through the document gate under a required caller key.
@@ -1220,6 +1262,27 @@ impl MindHandle {
         Ok((mind, principal_id, mind_id))
     }
 
+    /// The live Mind and identity for `review`: pure-SQLite settlement runs in `ReadWrite` and
+    /// `SharedSqlite` when no `journal_dir` publisher is configured (`ReadOnly` refuses
+    /// `READ_ONLY_SECONDARY`); with a `journal_dir` publisher, two-phase projection stays
+    /// exclusive `ReadWrite`-only.
+    fn review_writer(this: &Instance<Self>) -> Result<(Arc<Mind>, String, String), JsError> {
+        let (mind, principal_id, mind_id) = Self::writer(this)?;
+        let (store, writer_ready, has_journal) = this.with(|handle| {
+            (
+                Arc::clone(&handle.store),
+                Arc::clone(&handle.writer_ready),
+                handle.has_journal,
+            )
+        });
+        if has_journal {
+            ensure_store_writable(&store, &writer_ready)?;
+        } else {
+            ensure_sqlite_writable(&store)?;
+        }
+        Ok((mind, principal_id, mind_id))
+    }
+
     /// The live Mind for a mutating operation: refuses `READ_ONLY_SECONDARY` before touching
     /// SQLite or Git.
     fn writable_live(this: &Instance<Self>) -> Result<Arc<Mind>, JsError> {
@@ -1272,6 +1335,7 @@ impl MindHandle {
         principal_id: String,
         store: Arc<MindStore>,
         writer_ready: Arc<AtomicBool>,
+        has_journal: bool,
         client_closed: Arc<AtomicBool>,
     ) -> Self {
         Self {
@@ -1280,6 +1344,7 @@ impl MindHandle {
             mind: Some(Arc::new(mind)),
             store,
             writer_ready,
+            has_journal,
             client_closed,
             closed: false,
         }

@@ -2462,3 +2462,220 @@ test("listCandidates and assembleMindFrame work end-to-end and in read_only mode
     await ro.close();
   }
 });
+
+test("supersedeKnowledge and revokeKnowledge retire entries and keep receipts", async () => {
+  const options = ownerOptions();
+  const client = await MindcoreClient.open(options);
+  try {
+    const mind = await client.createMind({ mindId: "mind_retire_ts", displayName: "Retire" });
+    const handle = await client.openMind(mind.id);
+    try {
+      await handle.ensureSubject({ subjectId: "subject_one" });
+      const old = await handle.knowledgePut({
+        idempotencyKey: "kp-ts-old",
+        entry: knowledgeEntry("ke_ts_old", "alpha old entry"),
+      });
+      await handle.knowledgePut({
+        idempotencyKey: "kp-ts-new",
+        entry: knowledgeEntry("ke_ts_new", "beta successor entry"),
+      });
+      const rvkTarget = await handle.knowledgePut({
+        idempotencyKey: "kp-ts-rvk",
+        entry: knowledgeEntry("ke_ts_rvk", "gamma revoked entry"),
+      });
+
+      const oldRev = old.entry.revision ?? 1;
+      const rvkRev = rvkTarget.entry.revision ?? 1;
+
+      const sup = await handle.supersedeKnowledge({
+        idempotencyKey: "sup-ts-1",
+        entryId: "ke_ts_old",
+        expectedBaseRevision: oldRev,
+        supersedingEntryId: "ke_ts_new",
+      });
+      expect(sup.entryId).toBe("ke_ts_old");
+      expect(sup.revision).toBe(oldRev + 1);
+      expect(sup.supersededBy).toBe("ke_ts_new");
+      expect(sup.replayed).toBe(false);
+      expect(sup.receipt.provenance.operation).toBe("knowledge.supersede");
+      expect(sup.receipt.provenance.artifactIds).toEqual(["ke_ts_old"]);
+
+      const supReplay = await handle.supersedeKnowledge({
+        idempotencyKey: "sup-ts-1",
+        entryId: "ke_ts_old",
+        expectedBaseRevision: oldRev,
+        supersedingEntryId: "ke_ts_new",
+      });
+      expect(supReplay.replayed).toBe(true);
+      expect(supReplay.receipt.receiptId).toBe(sup.receipt.receiptId);
+
+      const stale = await refused(
+        handle.revokeKnowledge({
+          idempotencyKey: "rvk-ts-stale",
+          entryId: "ke_ts_rvk",
+          expectedBaseRevision: rvkRev + 5,
+        }),
+      );
+      expect(stale.code).toBe("STORED_REVISION_STALE");
+
+      const rvk = await handle.revokeKnowledge({
+        idempotencyKey: "rvk-ts-1",
+        entryId: "ke_ts_rvk",
+        expectedBaseRevision: rvkRev,
+      });
+      expect(rvk.entryId).toBe("ke_ts_rvk");
+      expect(rvk.revision).toBe(rvkRev + 1);
+      expect(rvk.supersededBy ?? null).toBeNull();
+      expect(rvk.replayed).toBe(false);
+      expect(rvk.receipt.provenance.operation).toBe("knowledge.revoke");
+
+      const page = await handle.knowledgeListPage({ limit: 50 });
+      const ids = page.entries.map((entry) => entry.entryId);
+      expect(ids).toContain("ke_ts_new");
+      expect(ids).not.toContain("ke_ts_old");
+      expect(ids).not.toContain("ke_ts_rvk");
+
+      const packed = await handle.recallContext({
+        recall: {
+          subject: "subject_one",
+          selection: { mode: "subject_all" },
+          maxItems: 10,
+        },
+        maxTokens: 4096,
+      });
+      const packedIds = packed.knowledge.map((entry) => entry.entryId);
+      expect(packedIds).toContain("ke_ts_new");
+      expect(packedIds).not.toContain("ke_ts_old");
+      expect(packedIds).not.toContain("ke_ts_rvk");
+
+      const frame = await handle.assembleMindFrame({
+        recall: {
+          subject: "subject_one",
+          selection: { mode: "subject_all" },
+          maxItems: 10,
+        },
+        counterpartyId: "cp_ret",
+        sceneCtx: "retire ts check",
+        retrieval: {
+          text: "alpha beta gamma entry",
+          k: 10,
+          perDocumentCap: 5,
+        },
+        budget: 4096,
+        now: "2026-12-26T12:00:00Z",
+      });
+      const m2Text = JSON.stringify(frame.m2);
+      expect(m2Text).not.toContain("ke_ts_old");
+      expect(m2Text).not.toContain("ke_ts_rvk");
+      const m1Text = JSON.stringify(frame.m1);
+      expect(m1Text).not.toContain("ke_ts_old");
+      expect(m1Text).not.toContain("ke_ts_rvk");
+      const wmText = JSON.stringify(frame.watermark);
+      expect(wmText).not.toContain("ke_ts_old");
+      expect(wmText).not.toContain("ke_ts_rvk");
+      expect(frame.completenessFlags.suppressed.some((id) => id === "ke_ts_new")).toBe(false);
+      expect(frame.completenessFlags.suppressed.some((id) => id.includes("ke_ts_old"))).toBe(true);
+      expect(frame.completenessFlags.suppressed.some((id) => id.includes("ke_ts_rvk"))).toBe(true);
+
+      const supReceipt = await handle.writeReceipt({
+        operation: "knowledge.supersede",
+        idempotencyKey: "sup-ts-1",
+      });
+      expect(supReceipt.state).toBe("committed");
+      expect(supReceipt.provenance.artifactIds).toEqual(["ke_ts_old"]);
+
+      const rvkReceipt = await handle.writeReceipt({
+        operation: "knowledge.revoke",
+        idempotencyKey: "rvk-ts-1",
+      });
+      expect(rvkReceipt.state).toBe("committed");
+      expect(rvkReceipt.provenance.artifactIds).toEqual(["ke_ts_rvk"]);
+    } finally {
+      handle.close();
+    }
+  } finally {
+    await client.close();
+  }
+});
+
+test("pure-SQLite review works without journalDir and refuses read_only", async () => {
+  const options = ownerOptions();
+  const client = await MindcoreClient.open({
+    authorityRoot: options.authorityRoot,
+    tenant: options.tenant,
+    principalId: options.principalId,
+  });
+  let mindId: string;
+  try {
+    const mind = await client.createMind({ mindId: "mind_opt2a_ts", displayName: "Opt2a" });
+    mindId = mind.id;
+    const handle = await client.openMind(mindId);
+    try {
+      await handle.ensureSubject({ subjectId: "subject_one" });
+      const captured = await handle.capture(captureBody("cap-opt2a-ts", "no journal review"));
+      const reviewed = await handle.review({
+        idempotencyKey: "rev-opt2a-ts",
+        candidateId: captured.candidateIds[0],
+        decision: { action: "promote" },
+      });
+      expect(reviewed.outcome).toBe("promoted");
+      expect(reviewed.recordIds.length).toBeGreaterThan(0);
+    } finally {
+      handle.close();
+    }
+  } finally {
+    await client.close();
+  }
+
+  const ro = await MindcoreClient.open({
+    authorityRoot: options.authorityRoot,
+    tenant: options.tenant,
+    principalId: options.principalId,
+    mode: "read_only",
+  });
+  try {
+    const handle = await ro.openMind(mindId);
+    try {
+      const denied = await refused(
+        handle.review({
+          idempotencyKey: "rev-opt2a-ro-ts",
+          candidateId: "cand_any",
+          decision: { action: "promote" },
+        }),
+      );
+      expect(denied.code).toBe("INTERNAL_ERROR");
+      expect(denied.details).toEqual({
+        reason: "READ_ONLY_SECONDARY",
+        retry_class: "retryable",
+      });
+
+      const supDenied = await refused(
+        handle.supersedeKnowledge({
+          idempotencyKey: "sup-ro-ts",
+          entryId: "ke_any",
+          expectedBaseRevision: 1,
+          supersedingEntryId: "ke_next",
+        }),
+      );
+      expect(supDenied.details).toEqual({
+        reason: "READ_ONLY_SECONDARY",
+        retry_class: "retryable",
+      });
+
+      const rvkDenied = await refused(
+        handle.revokeKnowledge({
+          idempotencyKey: "rvk-ro-ts",
+          entryId: "ke_any",
+        }),
+      );
+      expect(rvkDenied.details).toEqual({
+        reason: "READ_ONLY_SECONDARY",
+        retry_class: "retryable",
+      });
+    } finally {
+      handle.close();
+    }
+  } finally {
+    await ro.close();
+  }
+});

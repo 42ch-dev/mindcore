@@ -7,9 +7,9 @@ use std::process::{Command, Stdio};
 use mindcore_nshm::{
     AbsorbWriteRequest, AccessModeKind, AdoptWriteRequest, CaptureWriteRequest, CreateMindOptions,
     DocumentWriteRequest, EnsureSubjectInput, GrantIssueInput, GrantRevokeInput,
-    KnowledgePutWriteRequest, MindHandle, MindcoreClient, OpenClientOptions, OpenModeKind,
-    ProfileInput, RecallContextInput, RecallInput, RecordsListInput, ReviewWriteRequest,
-    StartIngestRequest,
+    KnowledgePutWriteRequest, KnowledgeRevokeWriteRequest, KnowledgeSupersedeWriteRequest,
+    MindHandle, MindcoreClient, OpenClientOptions, OpenModeKind, ProfileInput, RecallContextInput,
+    RecallInput, RecordsListInput, ReviewWriteRequest, StartIngestRequest,
 };
 use nsh_core::JsonValue;
 use nsh_core::element::{Instance, JsError};
@@ -219,6 +219,52 @@ async fn cross_process_auto_secondary_reads_refuses_writes_and_promotes_after_wr
         "READ_ONLY_SECONDARY",
         "retryable",
     );
+    assert_reason(
+        MindHandle::review(
+            ro_handle.clone(),
+            ReviewWriteRequest {
+                idempotency_key: "rev-ro-blocked".to_owned(),
+                candidate_id: "cand_ro".to_owned(),
+                decision: json!({ "action": "promote" }),
+            },
+        )
+        .await
+        .expect_err("read_only review refused"),
+        "INTERNAL_ERROR",
+        "READ_ONLY_SECONDARY",
+        "retryable",
+    );
+    assert_reason(
+        MindHandle::supersede_knowledge(
+            ro_handle.clone(),
+            KnowledgeSupersedeWriteRequest {
+                idempotency_key: "sup-ro-blocked".to_owned(),
+                entry_id: "note.from_writer".to_owned(),
+                expected_base_revision: 1,
+                superseding_entry_id: "note.next".to_owned(),
+            },
+        )
+        .await
+        .expect_err("read_only supersedeKnowledge refused"),
+        "INTERNAL_ERROR",
+        "READ_ONLY_SECONDARY",
+        "retryable",
+    );
+    assert_reason(
+        MindHandle::revoke_knowledge(
+            ro_handle.clone(),
+            KnowledgeRevokeWriteRequest {
+                idempotency_key: "rvk-ro-blocked".to_owned(),
+                entry_id: "note.from_writer".to_owned(),
+                expected_base_revision: None,
+            },
+        )
+        .await
+        .expect_err("read_only revokeKnowledge refused"),
+        "INTERNAL_ERROR",
+        "READ_ONLY_SECONDARY",
+        "retryable",
+    );
     MindcoreClient::close(ro_client)
         .await
         .expect("read_only client closes");
@@ -370,6 +416,37 @@ async fn cross_process_auto_secondary_reads_refuses_writes_and_promotes_after_wr
         )
         .await
         .expect_err("knowledge_put refused"),
+        "INTERNAL_ERROR",
+        "READ_ONLY_SECONDARY",
+        "retryable",
+    );
+    assert_reason(
+        MindHandle::supersede_knowledge(
+            handle.clone(),
+            KnowledgeSupersedeWriteRequest {
+                idempotency_key: "sup-blocked".to_owned(),
+                entry_id: "note.from_writer".to_owned(),
+                expected_base_revision: 1,
+                superseding_entry_id: "note.blocked".to_owned(),
+            },
+        )
+        .await
+        .expect_err("supersede_knowledge refused under shared_sqlite"),
+        "INTERNAL_ERROR",
+        "READ_ONLY_SECONDARY",
+        "retryable",
+    );
+    assert_reason(
+        MindHandle::revoke_knowledge(
+            handle.clone(),
+            KnowledgeRevokeWriteRequest {
+                idempotency_key: "rvk-blocked".to_owned(),
+                entry_id: "note.from_writer".to_owned(),
+                expected_base_revision: None,
+            },
+        )
+        .await
+        .expect_err("revoke_knowledge refused under shared_sqlite"),
         "INTERNAL_ERROR",
         "READ_ONLY_SECONDARY",
         "retryable",
@@ -803,4 +880,265 @@ async fn partial_failure_try_promote_writer_retries_instead_of_short_circuiting(
     MindcoreClient::close(secondary)
         .await
         .expect("secondary closes cleanly");
+}
+
+#[tokio::test]
+async fn shared_sqlite_without_journal_allows_grant_gated_review() {
+    if let Some("writer") = std::env::var("MINDCORE_NSHM_OPT2A_ROLE").ok().as_deref() {
+        let root = std::path::PathBuf::from(std::env::var(ROOT_ENV).expect("root env"));
+        let client = Instance::new(
+            MindcoreClient::open(opts(&root, None))
+                .await
+                .expect("writer opens"),
+        );
+        MindcoreClient::create_mind(
+            client.clone(),
+            Some(CreateMindOptions {
+                mind_id: Some("mind_opt2a".to_owned()),
+                display_name: Some("Option 2a".to_owned()),
+            }),
+        )
+        .await
+        .expect("writer creates mind_opt2a");
+        let handle = Instance::new(
+            MindcoreClient::open_mind(client.clone(), "mind_opt2a".to_owned())
+                .await
+                .expect("writer opens mind_opt2a"),
+        );
+        MindHandle::ensure_subject(
+            handle.clone(),
+            EnsureSubjectInput {
+                subject_id: "subj_opt2a".to_owned(),
+            },
+        )
+        .await
+        .expect("writer ensures subject");
+        MindHandle::issue_grant(
+            handle.clone(),
+            GrantIssueInput {
+                principal_id: "cell_no_review".to_owned(),
+                capabilities: vec!["capture".to_owned()],
+                context_ids: None,
+                shared_access: Some(true),
+                subject_id: Some("subj_opt2a".to_owned()),
+                expires_at: None,
+                idempotency_key: "grant-cell-no-review".to_owned(),
+            },
+        )
+        .await
+        .expect("writer grants capture-only cell");
+        MindHandle::issue_grant(
+            handle,
+            GrantIssueInput {
+                principal_id: "cell_reviewer".to_owned(),
+                capabilities: vec!["review".to_owned(), "records_write".to_owned()],
+                context_ids: None,
+                shared_access: Some(true),
+                subject_id: Some("subj_opt2a".to_owned()),
+                expires_at: None,
+                idempotency_key: "grant-cell-reviewer".to_owned(),
+            },
+        )
+        .await
+        .expect("writer grants reviewer cell");
+        println!("WRITER_READY");
+        std::io::stdout().flush().expect("flush WRITER_READY");
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line).expect("read command");
+        MindcoreClient::close(client).await.expect("writer closes");
+        return;
+    }
+
+    let dir = TempDir::new().expect("temp dir");
+    let root = dir.path().join("authority");
+    let exe = std::env::current_exe().expect("current exe");
+    let mut writer = Command::new(&exe)
+        .arg("--exact")
+        .arg("shared_sqlite_without_journal_allows_grant_gated_review")
+        .arg("--nocapture")
+        .env("MINDCORE_NSHM_OPT2A_ROLE", "writer")
+        .env(ROOT_ENV, &root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn writer");
+
+    let mut stdout = BufReader::new(writer.stdout.take().expect("writer stdout"));
+    let mut line = String::new();
+    while stdout.read_line(&mut line).expect("read") > 0 {
+        if line.trim() == "WRITER_READY" {
+            break;
+        }
+        line.clear();
+    }
+
+    // Open secondary in `auto` mode WITHOUT `journalDir` -> `shared_sqlite`.
+    let secondary = Instance::new(
+        MindcoreClient::open(opts(&root, Some(OpenModeKind::Auto)))
+            .await
+            .expect("secondary opens shared_sqlite without journalDir"),
+    );
+    assert_eq!(
+        secondary.with(|c| c.access_mode()).expect("accessMode"),
+        AccessModeKind::SharedSqlite
+    );
+    let owner_handle = Instance::new(
+        MindcoreClient::open_mind(secondary.clone(), "mind_opt2a".to_owned())
+            .await
+            .expect("owner opens mind_opt2a"),
+    );
+    let text = "Option 2a pure sqlite review";
+    let captured = MindHandle::capture(
+        owner_handle.clone(),
+        CaptureWriteRequest {
+            idempotency_key: "cap-opt2a-1".to_owned(),
+            subject: "subj_opt2a".to_owned(),
+            text: text.to_owned(),
+            context: None,
+            kind_hint: Some("fact".to_owned()),
+            extensions: Some(json!({
+                "mindcore": {
+                    "source_id": "docs/cap-opt2a-1",
+                    "quote_span": { "start": 0, "end": text.len() },
+                }
+            })),
+        },
+    )
+    .await
+    .expect("capture succeeds in shared_sqlite");
+    let candidate_id = captured.candidate_ids[0].clone();
+
+    // Cell without live `review` grant is concealed as NOT_FOUND.
+    let cell_handle = Instance::new(
+        MindcoreClient::open_mind_as(
+            secondary.clone(),
+            "mind_opt2a".to_owned(),
+            "cell_no_review".to_owned(),
+        )
+        .await
+        .expect("capture-only cell opens"),
+    );
+    let (code, _, _) = split_refusal(
+        MindHandle::review(
+            cell_handle,
+            ReviewWriteRequest {
+                idempotency_key: "rev-opt2a-no-grant".to_owned(),
+                candidate_id: candidate_id.clone(),
+                decision: json!({ "action": "promote" }),
+            },
+        )
+        .await
+        .expect_err("cell without review grant must be concealed"),
+    );
+    assert_eq!(code, "NOT_FOUND");
+
+    // Dedicated reviewer whose grant is revoked refuses NOT_AUTHORIZED on the already-open handle.
+    let reviewer_handle = Instance::new(
+        MindcoreClient::open_mind_as(
+            secondary.clone(),
+            "mind_opt2a".to_owned(),
+            "cell_reviewer".to_owned(),
+        )
+        .await
+        .expect("reviewer cell opens"),
+    );
+    let grants = MindHandle::list_grants(owner_handle.clone(), None)
+        .await
+        .expect("owner lists grants");
+    let reviewer_grant = grants
+        .grants
+        .iter()
+        .find(|g| g.principal_id == "cell_reviewer")
+        .expect("reviewer grant present");
+    MindHandle::revoke_grant(
+        owner_handle.clone(),
+        GrantRevokeInput {
+            grant_id: reviewer_grant.grant_id.clone(),
+            expected_revision: reviewer_grant.revision,
+            idempotency_key: "rvk-cell-reviewer".to_owned(),
+        },
+    )
+    .await
+    .expect("reviewer grant revokes in shared_sqlite");
+    let (code, _, _) = split_refusal(
+        MindHandle::review(
+            reviewer_handle,
+            ReviewWriteRequest {
+                idempotency_key: "rev-opt2a-revoked".to_owned(),
+                candidate_id: candidate_id.clone(),
+                decision: json!({ "action": "promote" }),
+            },
+        )
+        .await
+        .expect_err("revoked reviewer handle must refuse NOT_AUTHORIZED"),
+    );
+    assert_eq!(code, "NOT_AUTHORIZED");
+
+    // Owner with live `review` grant succeeds in `shared_sqlite` without `journalDir`.
+    let reviewed = MindHandle::review(
+        owner_handle.clone(),
+        ReviewWriteRequest {
+            idempotency_key: "rev-opt2a-ok".to_owned(),
+            candidate_id: candidate_id.clone(),
+            decision: json!({ "action": "promote" }),
+        },
+    )
+    .await
+    .expect("pure-sqlite review succeeds under shared_sqlite");
+    assert_eq!(reviewed.outcome, "promoted");
+    assert!(!reviewed.record_ids.is_empty());
+
+    // Replay returns the same receipt with `replayed: true`.
+    let replayed = MindHandle::review(
+        owner_handle,
+        ReviewWriteRequest {
+            idempotency_key: "rev-opt2a-ok".to_owned(),
+            candidate_id,
+            decision: json!({ "action": "promote" }),
+        },
+    )
+    .await
+    .expect("pure-sqlite review replays");
+    assert!(replayed.receipt.replayed);
+    assert_eq!(replayed.record_ids, reviewed.record_ids);
+
+    MindcoreClient::close(secondary)
+        .await
+        .expect("secondary closes");
+
+    // Strictly `read_only` without `journalDir` still refuses READ_ONLY_SECONDARY.
+    let ro = Instance::new(
+        MindcoreClient::open(opts(&root, Some(OpenModeKind::ReadOnly)))
+            .await
+            .expect("read_only opens"),
+    );
+    let ro_handle = Instance::new(
+        MindcoreClient::open_mind(ro.clone(), "mind_opt2a".to_owned())
+            .await
+            .expect("read_only handle opens"),
+    );
+    assert_reason(
+        MindHandle::review(
+            ro_handle,
+            ReviewWriteRequest {
+                idempotency_key: "rev-opt2a-ro".to_owned(),
+                candidate_id: "cand_any".to_owned(),
+                decision: json!({ "action": "promote" }),
+            },
+        )
+        .await
+        .expect_err("read_only review must refuse"),
+        "INTERNAL_ERROR",
+        "READ_ONLY_SECONDARY",
+        "retryable",
+    );
+    MindcoreClient::close(ro).await.expect("ro closes");
+
+    {
+        let mut stdin = writer.stdin.take().expect("writer stdin");
+        writeln!(stdin, "EXIT").expect("send EXIT");
+        stdin.flush().expect("flush");
+    }
+    assert!(writer.wait().expect("wait writer").success());
 }
