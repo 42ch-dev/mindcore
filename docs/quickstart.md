@@ -1,59 +1,48 @@
-# Quick start: one Mind in process
+# Quick start with one Mind in process
 
-This tutorial takes you from an empty directory to a Mind that has heard something, settled it
-into a record, recalled it, written one judgment and read the `MindState` derived from it. You
-operate the Mind through `mindcore_runtime::Mind`, the facade in `mindcore-runtime` — one of the
-four ways to reach a Mind: the In-process Rust form, the one a Rust host links into its own
-process. The [README](../README.md#four-ways-to-reach-one) names the other three — the SPOKE peer,
-the In-process TSX via `mindcore-nshm`, and the single-binary CLI / stdio MCP server via
-`mindcore-cli`; [Serving a peer](serving.md) covers the SPOKE-peer form and its
-[Native Shell form](serving.md#the-native-shell-form) section covers the in-process TypeScript-host
-form, while [CLI and stdio MCP](cli-mcp.md) covers `mindcore`.
+In this tutorial, you start in an empty directory and build a Mind that captures a memory, settles it into a record, recalls it, writes one judgment, and reads the derived `MindState`. You operate the Mind through `mindcore_runtime::Mind`, the facade in `mindcore-runtime`. That facade is the in-process Rust form that a Rust host links into its own process.
 
-It is a guided path, not a complete API reference. The record model is in
-[Concepts](concepts.md), and the facade's full contract is
-[`facade.md`](../.agents/specs/architecture/facade.md).
+[Four ways to reach one](../README.md#four-ways-to-reach-one) names the other three forms. They are the SPOKE peer, the in-process TSX form through `mindcore-nshm`, and the single-binary CLI and stdio MCP server through `mindcore-cli`. [Serving a peer](serving.md) covers the SPOKE peer form, and [The Native Shell form](serving.md#the-native-shell-form) covers the in-process TypeScript host form. [CLI and stdio MCP](cli-mcp.md) covers `mindcore`.
+
+This tutorial is a guided path, not a complete API reference. Read [Concepts](concepts.md) for the record model. Read [`facade.md`](../.agents/specs/architecture/facade.md) for the full contract of the facade.
 
 ## What you will do
 
-1. Create a Mind and open its handle.
-2. Capture a memory, review it and recall the settled record.
-3. Write the carrier with one cognition record and read the derived `MindState`.
-4. Import source documents, produce a Mind from them and resume an interrupted run.
-5. Drive the rest of the Memory lifecycle: subjects, candidates, records, grants and freeze.
-6. Adopt shared knowledge, write a document, search it and page a collection past 512 rows.
+Complete these steps in order:
+
+1. Create a Mind in a tenant authority database.
+2. Open the authenticated handle and attach a journal publisher.
+3. Capture a memory under a subject.
+4. Review the pending candidate into a record.
+5. Recall the settled record.
+6. Write the cognition carrier and read the derived `MindState`.
+7. Deliberate when your host supplies a reasoner.
+8. Import source documents, run production ingest, and resume an interrupted run.
+9. Drive the rest of the memory lifecycle for candidates, subjects, records, grants, and freeze.
+10. Adopt shared knowledge, write a document, search documents, and page past 512 rows.
 
 ## Prerequisites
 
-- A stable Rust toolchain that satisfies the edition declared in `Cargo.toml`. That manifest
-  owns any `rust-version` floor if one is introduced; this guide does not declare a separate one.
-- A C toolchain (`cc`) the build can run. The workspace's `sqlx` configuration enables bundled
-  SQLite, so SQLite is compiled from the source `libsqlite3-sys` vendors; no system SQLite library
-  is linked or needs to be installed.
-- Node.js with `node:fs` support, used by the configuration-reading helper below.
-- `sqlite3` CLI and `sqlx-cli` only if you also run the repository checks.
+Install these tools before you start:
+
+- A stable Rust toolchain that satisfies the edition declared in `Cargo.toml`. That manifest owns any future `rust-version` floor. This guide does not declare a separate floor.
+- A C toolchain (`cc`) that the build can run. The workspace `sqlx` configuration enables bundled SQLite, so `libsqlite3-sys` compiles SQLite from vendored source. You do not need a system SQLite library.
+- Node.js with `node:fs` support for the configuration helper below.
+- The `sqlite3` CLI and `sqlx-cli`, only if you also run the repository checks.
 
 ## Run the example first
 
-The shortest path is the documented example, run from a checkout of this repository:
+Run the documented example from a checkout of this repository:
 
 ```sh
 cargo run --locked -p mindcore-runtime --example mind_facade
 ```
 
-It prints the recalled record and the derived `MindState`, and its source
-([`crates/mindcore-runtime/examples/mind_facade.rs`](../crates/mindcore-runtime/examples/mind_facade.rs))
-is a complete, runnable version of the same record story. It opens the bare store with `Mind::open`,
-which is enough for the story it tells; the page's steps 1–2 build the tenant authority store and
-the authenticated, repositories-bound handle that every later step — the source import and
-production runs in step 8 included — reuses. Step 7 needs a provider the example does not
-construct; the rest of this page walks through every step.
+You should see the recalled record and the derived `MindState` printed to stdout. Its source is [`crates/mindcore-runtime/examples/mind_facade.rs`](../crates/mindcore-runtime/examples/mind_facade.rs). That example opens a bare store with `Mind::open`, which is enough for the record story it runs. Steps 1 and 2 build the tenant authority store and the authenticated, repository-bound handle that every later step reuses, including the source import and production runs in step 8. Step 7 needs a provider that the example does not construct.
 
 ## Add the dependency
 
-Let Cargo write the host manifest so dependency requirements stay machine-owned. Run this from
-the host crate, then use the same checkout's `crates/mindcore-runtime/Cargo.toml` and `Cargo.lock`
-to review what resolved:
+Run these commands from your host crate so Cargo writes the manifest and dependency requirements stay machine-owned:
 
 ```sh
 set -e
@@ -79,16 +68,13 @@ cargo add tokio --features macros,rt-multi-thread
 cargo add serde_json
 ```
 
-The first command keeps the Mindcore family on one Git revision. The helper reads the SPOKE
-requirements from the supplied checkout's `Cargo.toml`, so `cargo add` cannot choose a different
-cohort and this page carries no version pin. Tokio's features are stated because they are runtime
-behavior the example needs, not a version: `macros` supplies the entry-point macro and
-`rt-multi-thread` supplies the executor. Cargo selects versions; it does not infer the checkout's
-feature requirements.
+Review what Cargo resolved in that checkout's `crates/mindcore-runtime/Cargo.toml` and `Cargo.lock`.
 
-`mindcore-runtime`'s default features are `spoke` and `deliberation`: the `Mind` facade, the SPOKE
-protocol adapter and the reasoner-driven settlement leg, with no transport. A host that needs a
-subset selects it with `default-features = false`:
+- The first `cargo add` command keeps the Mindcore family on one Git revision.
+- The `workspace_dependency` helper reads the SPOKE requirements from the supplied checkout's `Cargo.toml`. That prevents `cargo add` from choosing a different cohort and keeps version pins out of this page.
+- The Tokio flags enable runtime behavior that the example needs, not versions. `macros` supplies the entry-point macro, and `rt-multi-thread` supplies the executor. Cargo selects versions, not feature requirements.
+
+By default, `mindcore-runtime` enables `spoke` and `deliberation`. Those features supply the `Mind` facade, the SPOKE protocol adapter, and the reasoner-driven settlement leg, with no transport. If your host needs a subset, disable default features and select one explicitly:
 
 ```sh
 # Document grammar, compiler and bare-Git store only; no SQLite and no SPOKE protocol adapter.
@@ -103,20 +89,19 @@ cargo add mindcore-runtime --git https://github.com/42ch-dev/mindcore \
   --no-default-features --features serving
 ```
 
-The feature table and the `mindcore-sqlite`, `mindcore-spi` and `mindcore-nshm` switches are in
-the [README](../README.md#additive-features).
+See [Additive features](../README.md#additive-features) for the full feature table and the `mindcore-sqlite`, `mindcore-spi`, and `mindcore-nshm` switches.
 
-`mindcore-base`, `mindcore-spi` and `mindcore-sqlite` have published registry implementations.
-The facade and its remaining public dependencies do not yet have a supported stable cohort;
-until `tooling/release/` publishes one, Git is the only source for the whole family. The
-checkout's `Cargo.toml` owns its preparation version, `Cargo.lock` owns the resolved revision,
-and [docs/releasing.md](releasing.md) describes the release authority. Mixing registry and Git
-members of either the Mindcore family or the SPOKE cohort would load two copies of the same types.
-A host does not need `mindcore-spi` directly unless its own code imports it; the knowledge, spoke
-and deliberation layers are additive features of `mindcore-runtime`. The complete runnable example
-remains `crates/mindcore-runtime/examples/mind_facade.rs`.
+Do not mix registry and Git members of either the Mindcore family or the SPOKE cohort. Mixing them loads two copies of the same types.
+
+- `mindcore-base`, `mindcore-spi`, and `mindcore-sqlite` have published registry implementations.
+- The facade and its remaining public dependencies do not yet have a supported stable cohort. Until `tooling/release/` publishes one, use Git for the whole family.
+- The checkout's `Cargo.toml` owns the preparation version, and `Cargo.lock` owns the resolved revision. Read [Releasing](releasing.md) for the release authority.
+- You do not need `mindcore-spi` directly unless your own code imports it. The `knowledge`, `spoke`, and `deliberation` layers are additive features of `mindcore-runtime`.
+- The complete runnable example remains [`crates/mindcore-runtime/examples/mind_facade.rs`](../crates/mindcore-runtime/examples/mind_facade.rs).
 
 ## 1. Create a Mind
+
+Open the tenant authority root, activate the tenant, and call `minds::create`:
 
 ```rust
 use std::sync::Arc;
@@ -161,12 +146,11 @@ let created = ok(
 );
 ```
 
-`create` writes the space, the cognition carrier, the registry row and the owner's default grant
-in one transaction, and a refusal leaves no row. `mind_id: None` asks the registry for a fresh id;
-a Mind's id is its space id, so the registry row, the space and the carrier cannot disagree.
-`CallerId` is the authenticated caller and every later operation re-checks its live grants.
+You should get `SpokeResult::Ok` with `created.id` set to the new Mind id. `minds::create` writes the space, the cognition carrier, the registry row, and the owner's default grant in one transaction. A refusal leaves no row. Passing `mind_id: None` asks the registry for a fresh id. A Mind's id equals its space id, so the registry row, the space, and the carrier cannot disagree. `CallerId` is the authenticated caller, and every later operation checks its live grants again.
 
 ## 2. Open the handle and give it a journal publisher
+
+The host owns the journal root, and `journal_dir` refuses a missing directory. Create the journal root and sync its parent directory before you attach the publisher:
 
 ```rust
 use mindcore_runtime::{journal_dir, Mind, Principal};
@@ -192,20 +176,13 @@ let mind = ok(
 .with_journal_publisher(journal_dir("journal"));
 ```
 
-`open_authenticated` resolves the principal's tenant, requires `store` to be that tenant's
-authority database, and binds the tenant's repositories to the handle; the registry read runs
-under the principal's id, so a Mind the caller cannot see answers the registry's own `NotFound`.
-This composition is what `import_documents`, `start_ingest` and `resume_ingest` require: an
-ordinary `Mind::open` handle refuses them before interpreting the request. The handle caches no
-grant and confers none: a frozen Mind opens, and every operation re-reads the live state on its
-own transaction. The journal publisher is the host's input — the facade never invents one — and
-`journal_dir` is the one publisher the crate offers. Creating the root writes an entry in its
-parent, and only the host can make that entry durable, so sync the parent exactly as above.
+You should get an authenticated `Mind` handle with `journal_dir("journal")` attached. `Mind::open_authenticated` resolves the principal's tenant, requires `store` to be that tenant's authority database, and binds the tenant's repositories to the handle. The registry read runs under the principal's id, so a Mind that the caller cannot see returns `NotFound`.
+
+`import_documents`, `start_ingest`, and `resume_ingest` require this authenticated composition. An ordinary `Mind::open` handle refuses them before it interprets the request. The handle does not cache or confer grants. A frozen Mind still opens, and every operation reads live state in its own transaction. The facade never invents a journal publisher, and `journal_dir` is the only publisher that `mindcore-runtime` provides.
 
 ## 3. Capture a memory
 
-Before a memory write, the subject it is written under must exist. `ensure_subject` registers the
-caller-named subject — the caller names it, never the facade:
+Before you write a memory, the subject that holds it must exist. Call `ensure_subject` with a caller-named subject id because the facade never invents one:
 
 ```rust
 use mindcore_runtime::MemorySubjectsEnsureRequest;
@@ -217,6 +194,8 @@ let subject: MemorySubjectsEnsureRequest = serde_json::from_value(serde_json::js
 .expect("an ensure request");
 ok(mind.ensure_subject(&subject).await, "ensure subject");
 ```
+
+Now capture one memory under that subject:
 
 ```rust
 use mindcore_runtime::Capture;
@@ -244,10 +223,11 @@ let candidate_id = serde_json::to_value(&captured).expect("the response serializ
     .to_string();
 ```
 
-`capture` takes the caller-named subject — never a default — and stages a **pending candidate**.
-The candidate is not recallable and is not a record.
+You should get a capture receipt with the new id in `result.candidate_ids[0]`. `capture` requires a caller-named subject and never uses a default. It stages a **pending candidate**. A pending candidate is not a record, and recall does not return it.
 
 ## 4. Review the candidate
+
+Review the pending candidate with a `promote` decision to settle it into a record:
 
 ```rust
 use spoke_schemas::memory_candidates_review_request::Decision;
@@ -265,12 +245,11 @@ let record_id = serde_json::to_value(&reviewed).expect("the response serializes"
     .to_string();
 ```
 
-`review` answers the settled receipt instead of a stage: the fold — staging, publication,
-settlement — is the handle's. `promote` retains one record, `fragment` several and `drop` none. A
-failed publication leaves no record and the same idempotency key can be repeated; a failure after
-durable staging answers `OUTCOME_UNCERTAIN`, and the caller repeats the same review to settle it.
+You should get a settled receipt with the new record id in `result.record_ids[0]`. `review` returns a settled receipt instead of an intermediate stage because the handle runs staging, publication, and settlement together. `promote` retains one record, `fragment` retains several records, and `drop` retains none. If publication fails, no record is stored and you can repeat the same idempotency key. If a failure happens after durable staging, `review` returns `OUTCOME_UNCERTAIN`. Repeat the same review call to settle it.
 
 ## 5. Recall the settled record
+
+Recall the live record under `subj_wren`:
 
 ```rust
 use mindcore_runtime::Recall;
@@ -287,14 +266,13 @@ let recall = Recall {
 let page = ok(mind.recall(&recall).await, "recall");
 ```
 
-Recall reads live records only. `max_items` is required because every recall the facade sends is a
-valid wire request; `selection` is the read-selection member exactly as the wire carries it.
+You should see a recall page containing the settled record from step 4. Recall reads live records only. `max_items` is required because every recall request that the facade sends is a valid wire request. `selection` uses the exact wire representation of the read-selection member.
 
 ## 6. Write the carrier and read the judgment
 
-The cognition carrier is an ordinary knowledge entry, and `knowledge_put_carrier` is its one
-validated boundary — the same gate `knowledge_put` uses, with the carrier's own rules. The entry id
-comes from the handle; a host never composes it.
+The cognition carrier is an ordinary knowledge entry. `knowledge_put_carrier` is its only validated write path, and it applies the carrier's rules on top of the `knowledge_put` gate. Always read the carrier entry id from `mind.carrier_entry_id()`. Never compose it yourself.
+
+Read the carrier, append one cognition record, and write it back with compare-and-swap:
 
 ```rust
 use mindcore_base::cognition::append_cognition_record;
@@ -353,12 +331,9 @@ let written = ok(
 );
 ```
 
-The expected revision makes the write a compare-and-swap: a row that has moved answers
-`StoredRevisionStale`, and the refusal leaves it untouched. The third argument is the caller's
-idempotency key, which these keyed writes require, and the answer carries the write's receipt:
-the same key carrying the same request replays the settled revision and that receipt instead of
-writing again, while the same key carrying other bytes answers `IDEMPOTENCY_CONFLICT`. The carrier,
-its validation boundary and the derived state are in [Concepts](concepts.md#cognition).
+You should get a write receipt for the updated carrier. Passing `Some(carrier_revision)` makes the write a compare-and-swap. If the stored row moved, the call returns `StoredRevisionStale` and leaves the row unchanged. The third argument is the required idempotency key. Repeating the same key with the same request replays the settled revision and receipt without writing again. Reusing the same key with different bytes returns `IDEMPOTENCY_CONFLICT`. Read [Cognition](concepts.md#cognition) for the carrier rules and derived state.
+
+Now read the derived `MindState`:
 
 ```rust
 let cognition = ok(mind.cognition_read().await, "cognition read")
@@ -366,17 +341,15 @@ let cognition = ok(mind.cognition_read().await, "cognition read")
 println!("{}", serde_json::to_string_pretty(&cognition.mind_state).expect("the state prints"));
 ```
 
-`cognition_read` answers the carrier's current-view records and the `MindState` derived from them.
-A fresh carrier answers `None` — a Mind without a judgment is a state, not an error. `MindState` is
-derived on every read, never stored a second time. `knowledge_list` sits on the same handle; it is
-bounded, and a collection over 512 live entries answers the store's own
-`COLLECTION_OVER_CAPACITY`. Step 10 covers the separate page path for a collection past that bound.
+You should see the JSON `MindState` printed from the carrier's current-view records. A fresh carrier returns `None` because a Mind without a judgment is a valid state, not an error. `MindState` is derived on every read and is never stored a second time.
 
-## 7. Deliberate, when the host supplies a reasoner
+`knowledge_list` sits on the same handle and is bounded. A collection with more than 512 live entries returns `COLLECTION_OVER_CAPACITY`. Step 10 shows `knowledge_list_page` for larger collections.
 
-`deliberate` is not in `mind_facade`: the example assembles no providers, and the call needs the
-host's `Reasoner` before it can complete. It takes a target and the evidence the verdict may rest
-on — no subject — and stamps the Mind's id as the assessment context:
+## 7. Deliberate when the host supplies a reasoner
+
+`mind_facade` does not call `deliberate` because the example builds no providers. `deliberate` requires a host-supplied `Reasoner`. It takes a target and the evidence that may support the verdict, takes no subject, and stamps the Mind's id as the assessment context.
+
+Attach your `Reasoner` and run `deliberate`:
 
 ```rust
 use std::time::Duration;
@@ -395,51 +368,30 @@ let deliberation = Deliberation {
 let outcome = ok(mind.deliberate(&deliberation).await, "deliberate");
 ```
 
-The providers are the host's, as on the served surface: without a reasoner, `deliberate` answers
-`InternalError` with `details.kind = "reasoner_unavailable"`. It settles only under a space-wide
-live `recall` grant, and an unsettled intent anywhere in the Mind withholds the commit.
+You should get a deliberation outcome. Providers belong to the host, just as when serving a SPOKE peer. Without a reasoner, `deliberate` returns `InternalError` with `details.kind = "reasoner_unavailable"`. It settles only under a space-wide live `recall` grant, and an unsettled intent anywhere in the Mind withholds the commit.
 
-`recall_context` and `absorb` are the other two workflow operations on the same handle and the same
-`MindProviders`. `recall_context` packs the recall page and the Mind's knowledge into a
-`ContextPack` under a token budget. Ranking follows the providers bound: without an embedder it
-keeps the existing lexical ranking; an embedder alone still vector-ranks the page and only skips
-the reasoner's rerank permutation; with both, the reasoner reranks. Its knowledge side does not go
-through the bounded `knowledge_list`: the snapshot pins the caller's admitted Knowledge set as one
-digest over the collection, the disclosure predicate, every admitted `(entry_id, revision)` pair
-and the covering `knowledge_read` grant revisions — the first 16 bytes of a BLAKE3 digest, written
-as 32 lowercase hex characters — and retains no entry, so a caller without knowledge admission
-still receives the pack with an empty knowledge slot and a larger collection no longer refuses the
-pack. The release then re-reads the Memory page, streams the admitted Knowledge sequence in
-`1..=512`-row keyset pages into the bytes the records left, verifies the digest and answers the
-pack; it retains one page of decoded entries plus the budget's entries, so what it holds is bounded
-by the page and the budget rather than by the collection. `recall_context` itself runs the default
-plan (page 512 from the first row); `recall_context_with_plan` takes a `KnowledgeReadPlan` whose
-`page_size` is `1..=512` — anything else is `InvalidInput` — and whose `cursor` is the opaque
-cursor a `knowledge_list_page` answered, so a page and a pack continue each other. An invalid,
-foreign or moved cursor answers `CursorInvalid`, and a bare handle, which has no admitted
-viewpoint, answers `NotAuthorized` for a cursor. `absorb` runs one capture through the injected
-reasoner and optional lens and answers `Settled`, `Pending` or `Dropped` for each candidate;
-without a reasoner every fresh candidate stays `Pending` and that decision is durable, so a later
-replay reports it. `absorb` commits its capture before any provider or policy work, so it promises
-a capture receipt, pending and replay rather than an engine deadline: a stalled provider leaves
-the durable capture to replay. Revalidation differs by workflow: `recall_context` refuses
-`RevisionConflict` when the page or knowledge set it planned over moved, while `absorb` rechecks
-the revisions its decision cites and its settlement's own admission/CAS — a change to an uncited
-record does not refuse it, and a cited record that lost admission refuses it with that admission's
-code. For `recall_context` that revalidation covers both slots: a Memory page that moved, or an
-admitted Knowledge row or covering `knowledge_read` grant that moved while providers ran, answers
-`RevisionConflict` rather than a partial or stale pack.
+Two other workflow operations share this handle and `MindProviders`:
 
-## 8. Import sources, produce a Mind and resume an interrupted run
+- **`recall_context`.** Packs the Memory recall page and the Mind's knowledge into a `ContextPack` under a token budget.
+  - Ranking depends on the attached providers. Without an embedder, ranking keeps the lexical order. With an embedder and no reasoner, ranking uses embedding vectors and skips the rerank permutation. With both an embedder and a reasoner, the reasoner reranks the results.
+  - Its knowledge slot does not use the bounded `knowledge_list`. A planning snapshot pins the caller's admitted Knowledge set as one digest covering the collection, the disclosure predicate, every admitted `(entry_id, revision)` pair, and the covering `knowledge_read` grant revisions. The digest is the first 16 bytes of a BLAKE3 digest written as 32 lowercase hex characters.
+  - Because the snapshot retains no entries, a caller without knowledge admission still receives a pack with an empty knowledge slot. A collection over 512 rows no longer refuses the pack.
+  - On release, `recall_context` re-reads the Memory page, streams the admitted Knowledge sequence in `1..=512`-row keyset pages into the bytes left by the records, verifies the digest, and returns the pack. It holds one page of decoded entries plus the budget's entries, so memory stays bounded by the page and the budget rather than the collection size.
+  - `recall_context` runs the default plan, which starts at the first row with page size 512. `recall_context_with_plan` accepts a `KnowledgeReadPlan`. Its `page_size` must be in `1..=512`, or the call returns `InvalidInput`. Its `cursor` takes the opaque cursor returned by `knowledge_list_page`, so a page walk and a pack continue each other.
+  - An invalid, foreign, or moved cursor returns `CursorInvalid`. A bare handle has no admitted viewpoint, so passing a cursor to it returns `NotAuthorized`.
+  - Revalidation covers both slots. If the Memory page, an admitted Knowledge row, or a covering `knowledge_read` grant moved while providers ran, `recall_context` returns `RevisionConflict` instead of a partial or stale pack.
+- **`absorb`.** Runs one capture through the injected reasoner and optional lens, and returns `Settled`, `Pending`, or `Dropped` for each candidate.
+  - Without a reasoner, every fresh candidate stays `Pending`. That decision is durable, so a later replay reports it.
+  - `absorb` commits its capture before any provider or policy work runs. It guarantees a capture receipt, pending state, and replay rather than an engine deadline. If a provider stalls, the durable capture remains for replay.
+  - On revalidation, `absorb` checks only the revisions cited by its decision and the admission and compare-and-swap state of its settlement. A change to an uncited record does not refuse it. If a cited record loses admission, `absorb` returns that admission refusal code.
 
-Source import and the run journal need the **authenticated composition** steps 1–2 opened, not a
-bare `Mind::open` handle: a bare handle answers `NOT_AUTHORIZED` before it interprets the request.
-That handle already points at the tenant's authority database and binds the tenant's document
-store, so this step reuses it. Bind its journal publisher before any run, then add the host's role
-collaborators below. The consumer tests
-([`crates/mindcore-consumer-tests/tests/source_ingest.rs`](../crates/mindcore-consumer-tests/tests/source_ingest.rs)
-and [`crates/mindcore-consumer-tests/tests/material_to_mind.rs`](../crates/mindcore-consumer-tests/tests/material_to_mind.rs))
-run the same composition end to end.
+## 8. Import sources, produce a Mind, and resume an interrupted run
+
+Source import and the run journal require the **authenticated composition** from steps 1 and 2. A bare `Mind::open` handle returns `NOT_AUTHORIZED` before it interprets the request. That handle already points at the tenant's authority database and binds the tenant's document store, so reuse it here.
+
+The consumer tests [`crates/mindcore-consumer-tests/tests/source_ingest.rs`](../crates/mindcore-consumer-tests/tests/source_ingest.rs) and [`crates/mindcore-consumer-tests/tests/material_to_mind.rs`](../crates/mindcore-consumer-tests/tests/material_to_mind.rs) run this composition end to end.
+
+A run settles accepted and revised claims through the memory and review paths, so attach the journal root before any run. If a handle binds providers without a publisher, it journals the run and then refuses before the first model call, leaving the journaled run unchanged. Bind the journal publisher as in step 2:
 
 ```rust
 std::fs::create_dir_all("journal").expect("create the journal root");
@@ -449,12 +401,7 @@ std::fs::File::open(".")
 let mind = mind.with_journal_publisher(journal_dir("journal"));
 ```
 
-A run settles accepted and revised claims through the memory and review boundaries, so this handle
-publishes too: bind the journal root before any run, exactly as step 2 did. A handle that binds
-providers but no publisher journals the run and then refuses it before the first model call, leaving
-the journaled run as it was.
-The import is create-only: a batch writes new ids, and `correction_round` changes the request
-identity rather than overwriting an occupied id.
+Import is create-only. Each batch writes new ids, and `correction_round` changes the request identity instead of overwriting an occupied id. Import a source document batch:
 
 ```rust
 use mindcore_runtime::ingest::{
@@ -473,22 +420,14 @@ let import = DocumentImport {
 let imported = ok(mind.import_documents(&import).await, "import");
 ```
 
-Four states need different host action:
+You should get an import receipt in one of four states. Take the matching action for each state:
 
-- **Committed** — every source reads back at its pinned version. Continue.
-- **Terminal incomplete** — the gate settled a receipt naming an unpublished target. The published
-  documents stay; the rest do not exist. Replaying the same identity republishes nothing.
-- **In-flight or uncertain** — a live attempt may still publish. Retry later under the same
-  identity.
-- **Committed but unreadable** — the receipt and the Git head exist, the disclosure row did not, so
-  `read_document` answers `NotFound`. Replaying the exact original `batch_id`, `correction_round`
-  and bytes is the repair; it republishes nothing. The repair is best-effort: the replay answers
-  the same `Committed` receipt even if the row write fails again, so read the pinned versions back
-  before continuing and stop if they stay unreadable.
+- **Committed.** Every source reads back at its pinned version. Continue to `start_ingest`.
+- **Terminal incomplete.** The gate settled a receipt naming an unpublished target. Published documents stay, and the remaining targets do not exist. Replaying the same identity republishes nothing.
+- **In-flight or uncertain.** A live attempt may still publish. Retry later under the same identity.
+- **Committed but unreadable.** The receipt and the Git head exist, but the disclosure row does not, so `read_document` returns `NotFound`. Replay the exact original `batch_id`, `correction_round`, and bytes to attempt repair without republishing. That repair is best-effort. The replay returns the same `Committed` receipt even if writing the row fails again, so read the pinned versions back before continuing and stop if they stay unreadable.
 
-Production runs the built-in `mindcore-source-memory-v1` methodology. Compose the handle with the
-host's collaborators before starting — the extractor and reviewer `Reasoner`s and a `PolicyHook`
-chosen by the `PolicyDescriptor` — and supply them with `with_ingest_providers`:
+Production runs the built-in `mindcore-source-memory-v1` methodology. Supply the extractor `Reasoner`, the reviewer `Reasoner`, and a `PolicyHook` chosen by `PolicyDescriptor` through `with_ingest_providers`:
 
 ```rust
 // `providers` is the host's `IngestProviders`; its trait types are re-exported by
@@ -500,8 +439,7 @@ chosen by the `PolicyDescriptor` — and supply them with `with_ingest_providers
 let mind = mind.with_ingest_providers(providers);
 ```
 
-`start_ingest` needs one wholly committed receipt and binds the run to that receipt's complete
-ordered committed outcomes:
+`start_ingest` requires one wholly committed receipt and binds the run to that receipt's complete, ordered committed outcomes. Start the run:
 
 ```rust
 let started = ok(mind.start_ingest(&StartIngest {
@@ -526,34 +464,23 @@ let started = ok(mind.start_ingest(&StartIngest {
 }).await, "start the run");
 ```
 
-A shortened or reordered projection of the same receipt refuses before any row is written, and so
-does a **terminal partial** import: a run cannot be seeded from a subset of a receipt, and two
-imports cannot be merged into one run.
+These invalid inputs fail before any row is written:
 
-The call extracts and reviews every chunk outside any storage transaction, settles accepted and
-revised claims through the same capture and review boundaries, and answers the journaled run with
-its persisted report. The report accounts for every proposal: committed record ids, the reviewer's
-decision and reason, or the rejected, pending or failed detail. A run is `completed` only when every
-chunk and proposal is terminal; mixed or unresolved work is `partial` or `failed`.
+- A shortened or reordered projection of the receipt.
+- A **terminal partial** import. You cannot seed a run from a subset of a receipt, and you cannot merge two imports into one run.
+- An unsupported methodology.
 
-Close and reopen the store, then call `resume_ingest(run_id)` to continue an interrupted run.
-Completed extractor and reviewer checkpoints are revalidated, never called again, and an uncertain
-settlement reuses its receipt identity, so no Memory is duplicated. Read the report with
-`ingest_status(run_id)` and consume the produced records through `recall` and record read.
-`cognition_read` is a separate Knowledge-carrier read: production does not project Memory into it.
+You should get the journaled run with its persisted report. `start_ingest` extracts and reviews every chunk outside any storage transaction, then settles accepted and revised claims through the capture and review paths. The report accounts for every proposal with committed record ids, the reviewer's decision and reason, or the rejected, pending, or failed detail. A run reaches `completed` only when every chunk and proposal is terminal. Mixed or unresolved work produces `partial` or `failed`.
+
+To continue an interrupted run, close and reopen the store, then call `resume_ingest(run_id)`. Completed extractor and reviewer checkpoints are revalidated and never called again. An uncertain settlement reuses its receipt identity, so no Memory is duplicated. Read the report with `ingest_status(run_id)`, and read the produced records through `recall` and record read. `cognition_read` reads the separate Knowledge carrier. Production does not project Memory into it.
 
 ## 9. Drive the rest of the memory lifecycle
 
-Steps 3–5 compose one write path; the same handle also carries the rest of a subject's lifecycle.
-This section continues on the step 2 `mind`, the step 1 `created` and the step 4 `record_id`.
-Step 8 reused that authenticated handle and added its ingest publisher/providers, so the lifecycle
-calls below keep using the same Mind and bindings.
-Each call takes an existing SPOKE request DTO re-exported by `mindcore-runtime`, and the handle
-forces its own id as `space_id`, so a request names only what it is about — a `space_id` naming
-another Mind refuses `InvalidInput` before a transaction opens.
+Continue on the step 2 `mind`, the step 1 `created`, and the step 4 `record_id`. Step 8 reused that authenticated handle and added its ingest publisher and providers, so these calls share the same Mind and bindings.
 
-A capture the caller does not want settled leaves a pending candidate; dismiss it under its
-revision:
+Each call takes a SPOKE request DTO re-exported by `mindcore-runtime`. The handle forces its own id as `space_id`. If a request passes a `space_id` naming another Mind, the call returns `InvalidInput` before a transaction opens.
+
+If you do not want to settle a capture, dismiss its pending candidate under its revision:
 
 ```rust
 use mindcore_runtime::MemoryCandidatesDismissRequest;
@@ -588,15 +515,9 @@ let dismiss: MemoryCandidatesDismissRequest = serde_json::from_value(serde_json:
 ok(mind.dismiss_candidate(&dismiss).await, "dismiss");
 ```
 
-`list_candidates` answers one page of the candidates the caller may review — both `pending` ones and
-ones a decision already `consumed` — and `get_candidate` reads one by id; add `"status": "pending"`
-to the list request when you want only the work still waiting on a decision. A page holds at most
-the adapter's `max_page_size`; when the response carries a `next_cursor`, pass it back as `cursor`
-with the same selection until it is absent, or you will leave pending work unreviewed. A dismissal
-consumes the candidate at revision 2, and repeating the same key replays the recorded receipt
-rather than consuming twice.
+You should see the candidate consumed at revision 2. Repeating the same key replays the recorded receipt instead of consuming twice. `list_candidates` returns one page of candidates that the caller may review, including `pending` and `consumed` rows. `get_candidate` reads one candidate by id. Add `"status": "pending"` to the list request to return only candidates still waiting on a decision. A page holds at most the adapter's `max_page_size` rows. If the response includes `next_cursor`, pass it back as `cursor` with the same selection until `next_cursor` is absent, or you will leave pending work unreviewed.
 
-A subject can be fenced and unfenced, and a fence refuses the next write under it:
+Fence and unfence `subj_wren`, then read its state. A fence refuses the next write under that subject:
 
 ```rust
 use mindcore_runtime::{MemorySubjectsFenceRequest, MemorySubjectsGetRequest};
@@ -637,11 +558,9 @@ let read: MemorySubjectsGetRequest = serde_json::from_value(serde_json::json!({
 ok(mind.get_subject(&read).await, "subject read");
 ```
 
-The `unfence` action on the revision the fence left restores `active`, and until it does the subject's
-write gate refuses every record mutation under it with `SubjectFenced` — so unfence before the record
-steps below. A `get_subject` carries the subject's status, revision and fenced contexts. Records are
-created, corrected, promoted and tombstoned through the same handle. A stale `expected_revision`
-refuses `RevisionConflict`, and repeating an idempotency key replays the recorded receipt:
+You should see the assertions pass and `get_subject` return the subject's status, revision, and fenced contexts. While fenced, the subject's write gate refuses every record mutation under it with `SubjectFenced`. Passing `unfence` with revision 2 restores `active`. Unfence before you run the record steps below.
+
+Correct and tombstone `record_id`. The same handle creates, corrects, promotes, and tombstones records. A stale `expected_revision` returns `RevisionConflict`, and repeating an idempotency key replays the recorded receipt:
 
 ```rust
 use mindcore_runtime::{MemoryRecordsDeleteRequest, MemoryRecordsUpdateRequest};
@@ -666,41 +585,25 @@ let tombstone: MemoryRecordsDeleteRequest = serde_json::from_value(serde_json::j
 ok(mind.delete_record(&tombstone).await, "delete");
 ```
 
-Deletion tombstones the row: the content empties, the record leaves a live list, and the row stays
-as its tombstone. Each way of looking at it refuses differently without the subject's `admin` grant,
-and the two read calls are not the same refusal:
+`delete_record` tombstones the row. Its content empties, the record leaves live lists, and the tombstone row remains. Without the subject's `admin` grant, each read path treats the tombstone differently:
 
-- `get_record` answers `NotFound`, the same answer an unknown record id gets.
-- A normal `list_records` omits the tombstone rather than refusing.
-- `include_tombstoned: true` refuses the whole request with `NotAuthorized`, because the flag asks
-  for rows the caller's admin grant does not cover.
+- `get_record` returns `NotFound`, matching an unknown record id.
+- A normal `list_records` omits the tombstone instead of refusing.
+- Setting `include_tombstoned: true` refuses the whole request with `NotAuthorized`, because that flag requests rows outside the caller's admin grant.
 
-With the subject's `admin` grant and the applicable `records_read` or `recall` coverage, `get_record`
-answers the tombstone and `include_tombstoned: true` lists it. A normal `list_records` still omits it:
-the flag, not the grant, asks for tombstoned rows, and only the explicit form widens the selection.
-The other calls in the set are `create_record`, `get_record` and `promote_record`, which moves a
-record to a context scope.
+With the subject's `admin` grant and matching `records_read` or `recall` coverage, `get_record` returns the tombstone and `include_tombstoned: true` lists it. A normal `list_records` still omits it, because only the explicit flag widens the selection. The other calls in this set are `create_record`, `get_record`, and `promote_record`. `promote_record` moves a record to a context scope.
 
-Sharing is a grant, and it is live: `issue_grant`, `list_grants` and `revoke_grant` take the same
-DTOs; an admin caller sees every grant while any other caller sees only its own; and `list_grants`
-answers one page, so pass `next_cursor` back as `cursor` until it is absent. Revocation removes the
-named grant only: the next operation re-reads the caller's live grants and refuses only when no
-remaining grant still covers it, so a caller holding a second covering grant keeps working on the
-open handle. `freeze` and `unfreeze` are the space's own transitions: a freeze refuses the next
-fresh freeze-gated mutation on every open handle, while the adapter's reads, its maintenance
-allowlist — `unfreeze`, a grant revocation, a committed replay — and its already-authorized
-maintenance work stay available. The whole journey, across a store reopen and without touching
-anything beneath `mindcore-runtime`, is
-[`crates/mindcore-consumer-tests/tests/memory_lifecycle.rs`](../crates/mindcore-consumer-tests/tests/memory_lifecycle.rs);
-this step's own snippets, assembled in one scope and run in the order above, are
-[`crates/mindcore-consumer-tests/tests/quickstart_sequence.rs`](../crates/mindcore-consumer-tests/tests/quickstart_sequence.rs).
+Manage live sharing and space freeze with the same DTO pattern:
 
-## 10. Adopt shared knowledge, write a document, search and page
+- `issue_grant`, `list_grants`, and `revoke_grant` manage grants. An admin caller sees every grant. Any other caller sees only its own grants. `list_grants` returns one page, so pass `next_cursor` back as `cursor` until it is absent.
+- `revoke_grant` removes only the named grant. The next operation re-reads the caller's live grants and refuses only when no remaining grant covers it. A caller holding a second covering grant continues working on the open handle.
+- `freeze` and `unfreeze` transition the space itself. After `freeze`, every open handle refuses the next fresh freeze-gated mutation. Reads, the adapter's maintenance allowlist (namely `unfreeze`, a grant revocation, and a committed replay), and already-authorized maintenance work remain available.
 
-The scoped store also carries the shared-source path. The host binds the adoption route when it
-builds the handle: the route names the host's shared collection and the wire id recorded in every
-copy's anchor, never a destination. A handle without a route refuses every adoption with the fixed
-`NotAuthorized` before any read.
+[`crates/mindcore-consumer-tests/tests/memory_lifecycle.rs`](../crates/mindcore-consumer-tests/tests/memory_lifecycle.rs) runs the full journey across a store reopen without touching anything beneath `mindcore-runtime`. [`crates/mindcore-consumer-tests/tests/quickstart_sequence.rs`](../crates/mindcore-consumer-tests/tests/quickstart_sequence.rs) runs this step's snippets in order in one scope.
+
+## 10. Adopt shared knowledge, write a document, search, and page
+
+Bind the adoption route when you build the handle. The route names the host's shared collection and the wire id recorded in every copy's anchor, never a destination. A handle without a route refuses every adoption with the fixed `NotAuthorized` before any read:
 
 ```rust
 use mindcore_runtime::{AdoptionRoute, KnowledgeScope};
@@ -711,9 +614,7 @@ let mind = mind.with_adoption_route(AdoptionRoute {
 });
 ```
 
-The source collection is the host's: it writes the shared row `ke_shared` at revision 1 through the
-store's own carrier write, and adoption then copies it into the opened Mind. That row belongs to the
-shared scope, not to the Mind, so the host configures it on the store before any adoption:
+Seed the shared row `ke_shared` at revision 1 into the shared scope through the store's own carrier write. That row belongs to the shared scope, not to the Mind:
 
 ```rust
 use mindcore_runtime::KnowledgeEntry;
@@ -743,6 +644,8 @@ ok(
 );
 ```
 
+Adopt `ke_shared` into the opened Mind:
+
 ```rust
 use mindcore_runtime::KnowledgeAdoptRequest;
 
@@ -757,19 +660,9 @@ let adoption: KnowledgeAdoptRequest = serde_json::from_value(serde_json::json!({
 let adopted = ok(mind.adopt(&adoption).await, "adopt");
 ```
 
-`adopt` requires the request's source and destination to equal the route's source and the opened
-Mind: any other value answers the fixed `NotAuthorized` — the direct port's `NotFound` for a
-mismatched source is collapsed here — before the port's one transaction admits the caller, resolves
-the destination, walks the retirement chain and writes the anchored copy. The request's
-`idempotency_key` is the write's key: the same key replays the recorded adoption, while a different
-key aimed at a copy that already exists answers `already_present` from the stored anchor.
-`write_document` is the same single-put gate an import reaches, for one source: the exact UTF-8 text
-travels in the canonical envelope, `req-1` is that write's idempotency key, and the answer carries
-`extensions.mindcore.write_receipt`.
+You should get the anchored copy in `adopted`. The request's source and destination must match the route's source and the opened Mind. Any other value returns the fixed `NotAuthorized` before admission runs, collapsing the direct port's `NotFound` for a mismatched source. In one transaction, the port admits the caller, resolves the destination, walks the retirement chain, and writes the anchored copy. Repeating the same `idempotency_key` replays the recorded adoption. A different key aimed at a copy that already exists returns `already_present` from the stored anchor.
 
-`SourceDocument` is already in scope from step 8's import, so this step reuses that binding and
-writes a document id of its own: create-only `write_document(None)` refuses an occupied id, and
-`spec.notes` is step 8's.
+Write one document with `write_document`, which uses the same single-put gate that import reaches. `SourceDocument` is already in scope from step 8, so this snippet uses a new document id. Create-only `write_document(None)` refuses an occupied id, and `spec.notes` belongs to step 8. The exact UTF-8 bytes travel in the canonical envelope, `req-1` is the idempotency key, and the response carries `extensions.mindcore.write_receipt`:
 
 ```rust
 let document = SourceDocument {
@@ -782,10 +675,7 @@ let written = ok(
 );
 ```
 
-A written document is not a knowledge row: neither `knowledge_list` nor `knowledge_list_page` carries
-it. `search` ranks the documents the caller is admitted to and re-authorizes every hit on live
-authority. A withheld document is simply not ranked, so the query may answer no hits; losing the
-caller's own grant refuses the search itself.
+A written document is not a knowledge row. Neither `knowledge_list` nor `knowledge_list_page` returns it. Search the documents that the caller may read:
 
 ```rust
 for hit in ok(mind.search("birch", 10).await, "search") {
@@ -793,19 +683,9 @@ for hit in ok(mind.search("birch", 10).await, "search") {
 }
 ```
 
-A collection past the bounded list's 512 live entries is walked with the keyset page: pass
-`next_cursor` back as `cursor` until it is absent. The bound is on the collection's live rows before
-disclosure, so a Mind over it answers `COLLECTION_OVER_CAPACITY` for every caller and the page is
-the only path. The page carries exactly the rows `knowledge_list` carries: the caller's own
-`owner-private` rows are disclosed under its own viewpoint, while another principal's
-`owner-private` row — or any row carrying another disclosure value — is absent from both. The cursor names the Mind, its collection, the caller and the predicate it was issued under
-together with the collection's snapshot and the live grants that covered the read — never the
-handle that read the page. A second handle opened on the same Mind and scope continues it, while a
-cursor presented under another Mind, collection or caller, or after a row, the predicate, a grant's
-revision or a covering grant's expiry moved the bound set, answers `CursorInvalid` rather than
-restarting or skipping. A page and a context pack continue each other: `next_cursor` is exactly
-what `recall_context_with_plan` takes as its plan's `cursor`, and a pack answers no cursor of its
-own because its Knowledge slot is budget-cut rather than paged.
+You should see `spec.knowledge-note` and its score printed. `search` re-authorizes every hit on live authority. A withheld document is omitted from ranking, so a query may return no hits. Losing the caller's own grant refuses the search call itself.
+
+Walk a collection past the bounded list's 512 live entries with `knowledge_list_page`. Pass `next_cursor` back as `cursor` until it is absent:
 
 ```rust
 use std::num::NonZeroU32;
@@ -827,33 +707,28 @@ loop {
 }
 ```
 
-The whole journey — the document, 513 ordinary rows written through `knowledge_put` (so 515 live
-rows with the carrier and the adopted copy), the search, the exact-once walk, the cursor refusals and
-a cold reopen — is
-[`crates/mindcore-consumer-tests/tests/knowledge_journey.rs`](../crates/mindcore-consumer-tests/tests/knowledge_journey.rs).
+You should see each admitted entry id printed once. Keep these paging rules in mind:
 
-The whole consumer MVP — registry, source corpus and persisted report, lifecycle, grants and
-freeze, adoption, search, `recall_context`/`absorb` and the existing consumption calls — runs as
-one journey after a cold reopen in
-[`crates/mindcore-consumer-tests/tests/consumer_mvp.rs`](../crates/mindcore-consumer-tests/tests/consumer_mvp.rs).
-`recall_context` runs after that journey's 513-row phase and packs the same admitted rows the page
-walked, so the workflow shares the page's set without inheriting the bounded list's ceiling; the
-Memory page and the Knowledge snapshot it planned over are revalidated together on release, and the
-bounded `knowledge_list` keeps its own 512-row refusal.
+- The 512-row bound on `knowledge_list` counts live rows before disclosure. Over that bound, `knowledge_list` returns `COLLECTION_OVER_CAPACITY` for every caller, and `knowledge_list_page` is the only path.
+- `knowledge_list_page` returns the same rows as `knowledge_list`. A caller sees its own `owner-private` rows under its own viewpoint. Another principal's `owner-private` row, or any row with another disclosure value, stays absent from both.
+- The cursor binds the Mind, its collection, the caller, the disclosure predicate, the collection snapshot, and the covering live grants. It never binds the handle that read the page, so a second handle opened on the same Mind and scope can continue it.
+- A cursor returns `CursorInvalid` instead of restarting or skipping rows if you use it under another Mind, collection, or caller. It also returns `CursorInvalid` if a row, the predicate, a grant revision, or a covering grant's expiry changes the bound set.
+- A page and a context pack continue each other. `next_cursor` is the exact value that `recall_context_with_plan` accepts as its plan's `cursor`. A pack returns no cursor because its Knowledge slot is budget-cut rather than paged.
+
+Two consumer tests exercise the full journey after a cold reopen:
+
+- [`crates/mindcore-consumer-tests/tests/knowledge_journey.rs`](../crates/mindcore-consumer-tests/tests/knowledge_journey.rs) runs the document write, 513 ordinary rows written through `knowledge_put`, search, the exact-once walk, cursor refusals, and a cold reopen. With the carrier and the adopted copy, that test holds 515 live rows.
+- [`crates/mindcore-consumer-tests/tests/consumer_mvp.rs`](../crates/mindcore-consumer-tests/tests/consumer_mvp.rs) runs the registry, source corpus and persisted report, lifecycle, grants and freeze, adoption, search, `recall_context`, `absorb`, and the existing consumption calls. `recall_context` runs after the 513-row phase and packs the same admitted rows that the page walked. It shares the page's set without hitting the bounded list ceiling, and it revalidates the Memory page and Knowledge snapshot together on release while `knowledge_list` keeps its 512-row refusal.
 
 ## The Native Shell form
 
-A Native Shell or TypeScript host reaches the same store in-process through `crates/mindcore-nshm`
-— the only in-process TypeScript-host form — which registers one nshm specifier, `"mindcore"`. TSX imports only that specifier and compiles against
-the declarations `nsh check` generates; the host chooses and owns both roots it names — the
-authority database directory and, when staged writes need one, the durable journal directory.
-`MindcoreClient.open` creates `<authorityRoot>/tenants/<tenant>/` (with any missing parents)
-beneath the host's root; the nshm never creates `journalDir`, and it reads no ambient credential.
-In Cargo terms `mindcore-nshm` has no default features and depends on `mindcore-runtime` with
-`default-features = false, features = ["spoke"]`, so its default closure links no transport and no
-reasoner leg; its optional `deliberation` feature forwards `mindcore-runtime/deliberation`.
-Its current contract is
-[`native-shell-module.md`](../.agents/specs/architecture/native-shell-module.md).
+`crates/mindcore-nshm` is the only in-process TypeScript-host form. It registers one nshm specifier, `"mindcore"`. TSX imports only that specifier and compiles against the declarations that `nsh check` generates.
+
+The host chooses and owns both roots. Those roots are the authority database directory and, when staged writes need one, the durable journal directory. `MindcoreClient.open` creates `<authorityRoot>/tenants/<tenant>/` and any missing parents beneath the host's root. The nshm never creates `journalDir` and reads no ambient credential.
+
+In Cargo, `mindcore-nshm` has no default features and depends on `mindcore-runtime` with `default-features = false, features = ["spoke"]`. Its default build links no transport and no reasoner leg. Its optional `deliberation` feature forwards `mindcore-runtime/deliberation`. Read [`native-shell-module.md`](../.agents/specs/architecture/native-shell-module.md) for the current contract.
+
+Open a client, create a Mind, open its handle, and close the client:
 
 ```tsx
 import { MindcoreClient } from "mindcore";
@@ -870,101 +745,52 @@ console.log(handle.carrierEntryId);
 await client.close();
 ```
 
-Every fallible call rejects with a structured refusal; `MindcoreClient.parseRefusal` returns its
-`code`, `message` and lossless `details` (the property is absent when the authority carried none),
-or `null` for a throw that is not one. Calls on a disposed object are the one exception: Native
-Shell's destructor contract makes them throw a `TypeError` instead, so `await client.close()` is
-what releases the database for a deterministic reopen. `handle.info()` answers the Mind row
-captured when the handle opened; `await client.getMind(mindId)` reads the current row. The module's
-default closure is persistence-only: it links neither the reasoner-driven `deliberation` feature
-nor the serving transport.
+You should see the carrier entry id logged, and `await client.close()` releases the database for a deterministic reopen.
 
-The default build is persistence-only and does not export `deliberate`. An application enables
-`deliberate` by building `mindcore-nshm` with its `deliberation` Cargo feature and injecting Rust
-providers through the Rust-only `MindcoreClient::set_providers(reasoner, policy, lens)` seam. That
-method is never exported to TypeScript and only affects handles opened afterwards (`openMind` and
-`openMindAs` snapshot the providers at open). With the feature on, TypeScript gets
-`handle.deliberate({ target, evidence, timeoutMs })` and its `DeliberateInput`,
-`DeliberateEvidenceInput`, `DeliberateOutcomeKind` and `DeliberateOutcomeView` declarations.
-Without an injected reasoner, `deliberate` rejects with `INTERNAL_ERROR` and
-`details.kind = "reasoner_unavailable"`.
+- **Refusals and object lifecycle.** Every fallible call rejects with a structured refusal. `MindcoreClient.parseRefusal` returns `code`, `message`, and lossless `details`, omitting `details` when the authority returned none. It returns `null` for any other thrown error. Calls on a disposed object are the only exception. Native Shell's destructor contract throws a `TypeError` instead. `handle.info()` returns the Mind row captured when the handle opened, and `await client.getMind(mindId)` reads the current row.
+- **Optional deliberation.** The default build is persistence-only. It links neither `deliberation` nor the serving transport, and it does not export `deliberate`. To enable `deliberate`, build `mindcore-nshm` with its `deliberation` Cargo feature and inject Rust providers through `MindcoreClient::set_providers(reasoner, policy, lens)`. That method is Rust-only and never exported to TypeScript. It affects only handles opened afterward, because `openMind` and `openMindAs` snapshot providers at open time. With the feature enabled, TypeScript exports `handle.deliberate({ target, evidence, timeoutMs })`, `DeliberateInput`, `DeliberateEvidenceInput`, `DeliberateOutcomeKind`, and `DeliberateOutcomeView`. Without an injected reasoner, `deliberate` rejects with `INTERNAL_ERROR` and `details.kind = "reasoner_unavailable"`.
+- **Deadlines and outcomes.** `timeoutMs` is a positive millisecond budget. Passing `0` rejects with `INVALID_INPUT`. `timeoutMs` passes straight to the workflow deadline without a fixed ceiling. Only the engine overflow-safety limit of 100 years applies. On expiry, in-flight provider work is dropped, no partial cognition record is written, and the call rejects with `code = "INTERNAL_ERROR"`, `details.kind = "deadline_exceeded"`, and `details.retry_class = "retryable"`. A successful call resolves to `outcome`. The `"settled"` outcome carries `record` and `mindStateVersion`. The `"needs_review"` outcome carries an uncommitted `draft` when policy holds it. The `"no_change"` outcome carries neither. Neither `"needs_review"` nor `"no_change"` writes anything.
+- **Typed reads and page bounds.** Handles expose `knowledgeGet`, `knowledgeListPage`, `cognitionRead`, `recall`, `recallContext`, and `recordsList`. Cursors are opaque `string | null` values whose grammar and bindings stay owned by the authority. A malformed, foreign, or moved cursor rejects with `CURSOR_INVALID`. Open bags cross as `unknown`, so no stored field is dropped or reinterpreted at the boundary. Memory reads require `recall.maxItems` and `recordsList.limit` in `1..=100`, matching the memory adapter's `max_page_size`. Knowledge reads require `knowledgeListPage.limit` and `knowledge.pageSize` in `1..=512`. Any value outside its own bound, including `0`, rejects with `INVALID_INPUT`. `knowledgeListPage` pages past the bounded list. `recallContext({ recall, maxTokens, knowledge?: { pageSize?, cursor? } })` builds the context pack. Its `knowledge.cursor` continues a `knowledgeListPage`, and `knowledge.pageSize` sets the Knowledge page step on release. `recordsList` defaults the subject to the handle's authenticated principal.
+- **Keyed writes and receipts.** `capture`, `review`, `absorb`, `adopt`, `knowledgePut`, `knowledgePutCarrier`, and `writeDocument` each require `idempotencyKey`. It must be 1 to 128 bytes long with no control characters. Each write returns a receipt containing `state` (which is `committed`, `incomplete`, `in_flight`, `unknown`, or `failed`), `replayed`, `requestDigest`, the per-target `outcomes` reported by document writes, and `provenance`. `provenance` names the principal, Mind, operation, artifact ids, committed revision, and timestamps. Repeating the same key with the same request replays the receipt without writing and sets `replayed` to `true`. Reusing the same key with another request rejects with `IDEMPOTENCY_CONFLICT` and `details.reason = "REQUEST_DIGEST_MISMATCH"`. `writeReceipt({ operation, idempotencyKey, requestDigest? })` reads a receipt back under the handle's own principal and Mind. A key that this principal never used, or another principal's key, returns `unknown` without disclosing the record or its digest. Every receipt lookup re-reads live grants, so a revoked grant refuses it.
+- **Adoption and cell handles.** `adopt` copies one shared entry only when the client was opened with `adoptionRoute: { scopeId, sourceCollection } | null`. Both `openMind` and `openMindAs` bind that route. The request names the source entry and revision, and the route supplies the source scope, so no call selects or overrides a source. Without a route, `adopt` keeps the fixed `NOT_AUTHORIZED`. An invalid or empty route rejects with `INVALID_INPUT` before touching the authority root. `ensureSubject` provisions a subject, and `createMind` and `openMind` open the owner's handles. `openMindAs(mindId, principalId)` opens a cell principal's handle over the same store. Its principal is fixed at open time with no caller switching. Without a live grant, `openMindAs` rejects with `NOT_FOUND`. `issueGrant`, `listGrants`, and `revokeGrant` administer those grants. No handle caches a grant, so a revocation rejects the next call on an already-open cell handle with `NOT_AUTHORIZED`.
 
-`timeoutMs` (a positive millisecond budget; `0` rejects `INVALID_INPUT`) bounds the whole call and
-is passed through to the workflow deadline without a fixed budget ceiling; only the engine's
-overflow-safety limit (100 years) applies. On expiry the in-flight provider work is dropped, no
-partial cognition record is written, and the call rejects with `code = "INTERNAL_ERROR"`,
-`details.kind = "deadline_exceeded"` and `details.retry_class = "retryable"`. A successful call
-resolves to `outcome` `"settled"` (with `record` and `mindStateVersion`), `"needs_review"` (with an
-uncommitted `draft` when policy holds it) or `"no_change"`; the last two write nothing.
+[`fixtures/native-shell-consumer/`](../fixtures/native-shell-consumer) is the headless consumer proof. `nsh check` type-checks it against the generated declarations, and `nsh test` runs it headless. Its only Mindcore import is `"mindcore"`. Both fixture commands resolve the Native Shell CLI and the crate versions configured in the repository's machine-owned manifests and CI workflow.
 
-A handle also answers typed reads: `knowledgeGet`, `knowledgeListPage`, `cognitionRead`, `recall`,
-`recallContext` and `recordsList`. Their cursors are opaque `string | null` values whose grammar
-and bindings stay the authority's, so a malformed, foreign or moved cursor rejects `CURSOR_INVALID`;
-open bags cross as `unknown`, so no stored field is dropped or reinterpreted at the boundary. Page
-bounds are the authority's own, one per family: Memory reads take `recall.maxItems` and
-`recordsList.limit` in `1..=100` — the memory adapter's `max_page_size` — while Knowledge reads
-take `knowledgeListPage.limit` and the context pack's `knowledge.pageSize` in `1..=512`. A value
-outside its own bound rejects `INVALID_INPUT`, and `0` is always outside. `knowledgeListPage` is
-the paged path past the bounded list, and
-`recallContext({ recall, maxTokens, knowledge?: { pageSize?, cursor? } })` is the context pack: its
-`knowledge.cursor` continues a `knowledgeListPage`, and its plan's `pageSize` is the release's
-Knowledge page step. `recordsList` defaults to the handle's own authenticated principal as the
-subject.
+The fixture runs this deterministic journey:
 
-Writes are explicit and keyed. `capture`, `review`, `absorb`, `adopt`, `knowledgePut`,
-`knowledgePutCarrier` and `writeDocument` each require `idempotencyKey` — `1` to `128` bytes, no
-control characters — and each answers a receipt: its `state` (`committed`, `incomplete`, `in_flight`,
-`unknown` or `failed`), `replayed`, `requestDigest`, the per-target `outcomes` a document write
-reports, and one `provenance` naming the principal, Mind, operation and artifact ids with the
-committed revision and timestamps. The same key carrying the same request replays that receipt and
-writes nothing (`replayed: true`); another request under the same key rejects `IDEMPOTENCY_CONFLICT`
-with `details.reason = "REQUEST_DIGEST_MISMATCH"`. `writeReceipt({ operation, idempotencyKey,
-requestDigest? })` reads one back under the handle's own principal and Mind — a key this principal
-never used, or another principal's, answers `unknown` without disclosing the record or its digest —
-and every receipt lookup re-reads the live grants, so a revoked grant refuses it too.
-
-`adopt` copies one shared entry only when the client was opened with the host's own
-`adoptionRoute: { scopeId, sourceCollection } | null`: `openMind` and `openMindAs` both bind it, the
-request names the source entry and revision, and the route supplies the source scope, so no call
-selects or overrides a source. A client opened without one keeps the fixed `NOT_AUTHORIZED`, and an
-invalid or empty route is `INVALID_INPUT` before the authority root is touched.
-
-`ensureSubject` provisions a subject, and `createMind` and `openMind` open the owner's handles.
-`openMindAs(mindId, principalId)` opens a cell principal's own handle over the same store, with a
-principal fixed at open and no caller switching: without a live grant it rejects `NOT_FOUND`, and
-`issueGrant`, `listGrants` and `revokeGrant` administer the grants it depends on. No handle caches a
-grant, so a revocation rejects the next call on an already-open cell handle with `NOT_AUTHORIZED`.
-
-The headless fixture in
-[`fixtures/native-shell-consumer/`](../fixtures/native-shell-consumer) is the consumer proof:
-`nsh check` type-checks it against the generated declarations and `nsh test` runs it headless, and
-`"mindcore"` is its only Mindcore import. It drives the complete deterministic journey: create and
-open a Mind, `ensureSubject`, `capture` with its replay, `review`, `recall`, `knowledgePut` with its
-replay and its digest conflict, 520 seeded rows walked exactly once through `knowledgeListPage` and
-packed by `recallContext`, an ungranted `openMindAs` refusal, an issued grant, the cell handle's own
-write and receipt, cross-principal `writeReceipt` answering `unknown` both ways, `listGrants`, a
-revocation that rejects the already-open cell handle, and a `cognitionRead` that is `null`. The
-page and plan bound refusals and a cursor outside the authority's grammar are in the same suite.
-Both fixture commands resolve the Native Shell CLI and the crate versions the repository's
-machine-owned manifests and CI workflow configure.
+- Create and open a Mind, then call `ensureSubject`.
+- Call `capture` with replay, `review`, and `recall`.
+- Call `knowledgePut` with replay and digest conflict.
+- Walk 520 seeded rows once through `knowledgeListPage` and pack them with `recallContext`.
+- Verify an ungranted `openMindAs` refusal, issue a grant, and run the cell handle's write and receipt.
+- Verify cross-principal `writeReceipt` returns `unknown` both ways.
+- Call `listGrants`, revoke the grant, and verify the already-open cell handle rejects the next call.
+- Confirm `cognitionRead` returns `null`.
+- Verify page and plan bound refusals and an out-of-grammar cursor.
 
 ## Run the full story
 
-The facade above is the product path. The workspace also asserts the whole record story — adoption,
-doubt, evidence, a shared change, a reopen and the refusals — as a runnable example:
+The facade above is the product path. The workspace also verifies the full record story as a runnable example covering adoption, doubt, evidence, a shared change, a reopen, and refusals:
 
 ```sh
 cargo run --locked -p mindcore-sqlite --example iteration_01
 ```
 
-It prints and asserts the S1–S8 scenario: a candidate is heard and recall stays empty; the catalog
-read is unchanged; a personal copy is anchored to the shared source at its revision; a belief with
-`Unknown` truth and testimony as its basis is recorded; perception replaces doubt; the source moves
-to revision 2 and the adopted copy stays at 1; reopening derives the same state; wrong-scope and
-stale writes leave both scopes unchanged.
+You should see scenarios S1 through S8 pass:
+
+- A candidate is heard, and recall stays empty.
+- The catalog read is unchanged.
+- A personal copy is anchored to the shared source at its revision.
+- A belief with `Unknown` truth and testimony as its basis is recorded.
+- Perception replaces doubt.
+- The source moves to revision 2, and the adopted copy stays at revision 1.
+- Reopening derives the same state.
+- Wrong-scope and stale writes leave both scopes unchanged.
 
 ## Next
 
-- [Concepts](concepts.md) — the record model behind these calls.
-- [Serving a peer](serving.md) — reach the same store over SPOKE Connect with `mindcore-daemon`.
-- [For agents](for-agents.md) — checks and repository conventions.
+Read these guides next:
+
+- [Concepts](concepts.md) explains the record model behind these calls.
+- [Serving a peer](serving.md) shows how to reach the same store over SPOKE Connect with `mindcore-daemon`.
+- [For agents](for-agents.md) lists repository checks and conventions.
