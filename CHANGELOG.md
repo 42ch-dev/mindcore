@@ -2,105 +2,26 @@
 
 ## [0.2.0-rc.2] - 2026-12-26
 
-- **Breaking — dependencies:** the SPOKE cohort moves from 0.19.1 to the `0.20` line (`>=0.20.0,
-  <0.21.0`, locked at 0.20.0): `spoke-schemas` and `spoke-operations` in `[workspace.dependencies]`
-  and `spoke-connect` for the SQLite tests. Under the pre-1.0 rule the SPOKE minor bump makes this a
-  Mindcore minor. Decision: `ADR 2026-12-05 SPOKE 0.20 serving cohort`.
+> **Prerelease (`0.2.0-rc.2`):** Git-only tag and GitHub Pre-release. No crates.io upload runs for a SemVer prerelease; the stable `v0.2.0` release remains Owner-manual via `.github/workflows/new-release.yml`.
 
-- **`mindcore-spoke` / `mindcore-sqlite`:** `HistoryPort` implements the 0.20-required
-  `list_history_revisions` and `diff_history_revisions` behind the existing `KNOWLEDGE_READ` grant.
-  The list pages an entry's retained revisions ascending from `history_floor_revision` to the live
-  revision with a cursor bound to the scope, entity and limit; the diff is a JSON patch (RFC 6902
-  `add`/`remove`/`replace` with RFC 8785 key order) between two retained revisions, and equal
-  endpoints answer an empty patch. A revision below the floor answers `HISTORY_TRUNCATED`, a
-  missing or hidden entry answers the same `NOT_FOUND` as replay, and a backwards range answers
-  `INVALID_INPUT`. No new table: both read the existing revision chain. A `HistoryPort`
-  implementor outside this workspace must add the two methods.
+### Highlights since `v0.2.0-rc.1`
 
-- **`mindcore-sqlite`: history replay preserves stored bytes.** A replayed snapshot is the stored
-  JSON with the requested revision substituted: `created_at` / `updated_at` spellings and the
-  presence of `modules` are no longer normalised. A dedicated cognition append advances the payload
-  as raw JSON, so replaying a revision earlier than the append reproduces what was stored. The new
-  append-only migration `0020_cognition_append_prior_shape.sql` widens
-  `cognition_records.append_prior_shape` to `(0,1,2,3)`; shape `3` records that `modules` was
-  present without a cognition module before the append (it may be empty or contain other
-  namespace members), where shape `1` records that it was absent. A database that
-  applied `0020` is refused by 0.1.0, so keep a pre-upgrade copy to roll back.
+- **Concurrent SQLite Route A-lite (`AccessMode::SharedSqlite`), migration `0027`, and `recallContext` 50/50 budget ([#269](https://github.com/42ch-dev/mindcore/pull/269), [#270](https://github.com/42ch-dev/mindcore/pull/270)):**
+  - Added `AccessMode::SharedSqlite` so `OpenMode::Auto` falls back to concurrent SQLite capture/read writes when another process holds the exclusive writer lock, while preserving full read-only browsing and explicit `try_promote_writer()` promotion.
+  - Appended migration `0027` to persist and round-trip memory `extensions` across SQLite, runtime, CLI/MCP, and Native Shell surfaces.
+  - Implemented a 50/50 bidirectional water-filling budget for `recallContext` with optional `knowledge_reserve` / `knowledgeReserve` tuning.
+  - Exposed `SharedSqlite` and `knowledgeReserve` in `mindcore-nshm`, aligned `apps/mind-viewer` secondary-mode gating and copy for `shared_sqlite`, and updated specs and ADRs.
 
-- **`mindcore-base`:** `SourceAnchor` admits the optional 0.20 members `source_snapshot`
-  (`revision` required, `system` optional) and `span_digest` (`algorithm: "sha256"`, 64 lowercase
-  hex). Malformed shapes and unknown keys are still refused, and anchors stored without the
-  members read and re-encode unchanged. Cognition projection and `validate_mind_state` take the
-  0.20 lineage record and slot-inventory signatures; stored cognition records without lineage
-  members are unchanged on the wire.
+- **Single-binary `mindcore` CLI, stdio MCP server, embedded `--skill`, and 6-crate release surface ([#268](https://github.com/42ch-dev/mindcore/pull/268)):**
+  - Added `crates/mindcore-cli` (`[[bin]] name = "mindcore"`) with zero-daemon CLI flags, `MINDCORE_*` env bindings, structured `--json` errors with stable exit codes, and `mindcore mcp` stdio JSON-RPC 2.0 (CRLF-safe, least-privilege default tools; admin writes opt-in via `--allow-admin-writes` and still grant-checked).
+  - Added `mindcore --skill` with an automated drift-guard test and a thin `.agents/skills/mindcore/SKILL.md` entry point.
+  - Wired `SharedSqlite`, `knowledge_reserve`, and `extensions` round-trip integration tests; expanded the publishable cohort to six crates ending with `mindcore-cli` in `tooling/semver/check.mjs` and `.github/workflows/release.yml` (prereleases still skip crates.io uploads); updated `docs/cli-mcp.md`, `docs/releasing.md`, `docs/quickstart.md`, `docs/semver.md`, and bilingual READMEs.
+  - Added the lightweight `windows-latest` CI lane (with `core.autocrlf=false` checkout, Windows `storage_identity`, `cfg(not(windows))` directory `sync_all`, and CRLF-safe MCP framing).
 
-- **`mindcore-runtime` / `mindcore-daemon`:** the 0.20 Connect responder requires an
-  `assemble_view_policy`. The daemon passes the product policy (`LastCommitted`, the one
-  `read_cognition` already uses) through the new `mindcore_runtime::assemble_view_policy()`. The
-  host still composes no baseline face, so served `assemble` is refused before the policy is
-  consulted; no new capability is advertised.
-
-### Added
-
-- **core:** Add AccessMode::SharedSqlite for concurrent SQLite writes (Route A-lite)
-
-- **sqlite,runtime:** Append migration 0027 and round-trip memory extensions
-
-- **spi:** Implement 50/50 bidirectional water-filling budget for recallContext
-
-- **nshm:** Expose SharedSqlite access mode and recallContext knowledgeReserve
-
-- **mind-viewer:** Align secondary gating and copy for shared_sqlite
-
-- **cli:** Add mindcore-cli binary with stdio MCP server and embedded skill
-
-- **cli:** Wire SharedSqlite, knowledge_reserve plan, and L1 integration tests
-
-- **viewer:** Upgrade agents-hub-nshm to 0.4.0-rc.1 and align for nsh 0.11.0
-
-### Changed
-
-- **sqlite:** Spawn shared_sqlite after reader initial count check
-
-- **ci:** Expect windows lane in rust aggregate job
-
-### Documentation
-
-- **specs,adr:** Document Route A-lite SharedSqlite, 0027 extensions and 50/50 recall budget
-
-- **nshm,runtime,viewer:** Address PR #270 may-fix comments and doc drift
-
-- **specs,storage:** Align Auto fallback and in-process ownership wording
-
-- **cli:** Add thin skill, CLI/MCP guide, 6-crate release notes, and bilingual READMEs
-
-- **cli:** Fix byte_end length in embedded SKILL.md capture example
-
-### Fixed
-
-- **sqlite:** Implement windows storage_identity and gate libc to unix
-
-- **runtime:** Update recall_context 50/50 expectations and preserve batch extensions
-
-- **runtime:** Gate directory sync_all with cfg(not(windows))
-
-- **cli:** Address QC findings on error mapping, bounded MCP stdio, docs, and CI
-
-- **cli:** Propagate stdout write errors, tighten skill guard, and align docs
-
-- **cli,ci:** Exclude line terminator from MCP frame limit and skip POSIX-only unlink test on Windows
-
-- **viewer:** Preserve promptDispatched delivery on concurrent cancel and refusals
-
-### Internal
-
-- **release:** Add mindcore-cli to 6-crate release surface and windows-latest lane
-
-- **windows:** Run mindcore-cli tests and red-line check before mindcore-sqlite
-
-- **windows:** Disable core.autocrlf before checkout to preserve SQL migration checksums
-
-- **nshm,ci:** Upgrade nsh-core to 0.11.0 and close Windows hygiene
+- **Native Shell `0.11.0`, `agents-hub-nshm` `0.4.0-rc.1`, and Windows hygiene ([#271](https://github.com/42ch-dev/mindcore/pull/271)):**
+  - Upgraded `nsh-core` in `crates/mindcore-nshm` and `apps/mind-viewer/ext/folder-source` (migrating to `file_dialog().open_folder()`) and updated CI's `nshm` job to `v0.11.0` with SHA-256 verification.
+  - Upgraded `apps/mind-viewer` to `agents-hub-nshm` `0.4.0-rc.1`: redacted `plan` frame text at the harness boundary, propagated `RefusalView.promptDispatched` honestly (including concurrent `cancel()` + `turn()` and preventing `DestinationChanged`/preflight refusals from downgrading dispatched turns to `"blocked"`), handled `ReclaimProofView` `cleanup: "not_needed"`, updated narrowed union / new boolean test fakes, and aligned Tier 2 `structured_shot` framing notes in `.agents/specs/applications/mind-viewer.md`.
+  - Added root `.gitattributes` pinning `*.sql text eol=lf` to preserve SQLite migration checksums on Windows checkouts (closes `I-000498`), and gated POSIX unlink-while-open test `multiprocess_rw::test_e_promote_after_external_delete_returns_not_initialized_without_recreating` with `#[cfg(unix)]` while removing the matching `--skip` from CI's Windows job (closes `I-000497`).
 
 ## [0.2.0-rc.1] - 2026-12-25
 
