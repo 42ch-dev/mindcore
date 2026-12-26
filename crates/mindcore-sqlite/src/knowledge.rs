@@ -6062,10 +6062,22 @@ mod tests {
         let entry = named_summary_entry("a_00", "item", "plain value", &["tagvalue"]);
         let terms = query_terms("summary tags");
         let has_single_cjk = terms.iter().any(|t| is_single_cjk_term(t));
-        assert_eq!(score_knowledge_entry(&entry, &terms, has_single_cjk), 0);
+        assert_eq!(
+            expect_ok(
+                score_knowledge_entry(&entry, &terms, has_single_cjk),
+                "score distractor terms"
+            ),
+            0
+        );
         let hit_terms = query_terms("plain tagvalue");
         let hit_cjk = hit_terms.iter().any(|t| is_single_cjk_term(t));
-        assert_eq!(score_knowledge_entry(&entry, &hit_terms, hit_cjk), 2);
+        assert_eq!(
+            expect_ok(
+                score_knowledge_entry(&entry, &hit_terms, hit_cjk),
+                "score matching terms"
+            ),
+            2
+        );
     }
 
     /// Mutating a row or covering grant between pin and ranked release changes `snapshot_digest`.
@@ -6998,7 +7010,8 @@ pub async fn knowledge_release(
         SpokeResult::Ok(digest) => digest,
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
     };
-    let terms = query.query.map(query_terms).unwrap_or_default();
+    let mut terms = query.query.map(query_terms).unwrap_or_default();
+    terms.truncate(mindcore_base::tokenize::MAX_QUERY_TERMS);
     if !terms.is_empty() && query.after_entry_id.is_none() {
         return knowledge_release_ranked(tx, query, &predicate, &terms).await;
     }
@@ -7100,7 +7113,10 @@ async fn knowledge_release_ranked(
             if base_size > query.budget {
                 return SpokeResult::Ok(());
             }
-            let score = score_knowledge_entry(entry, terms, has_single_cjk);
+            let score = match score_knowledge_entry(entry, terms, has_single_cjk) {
+                SpokeResult::Ok(score) => score,
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            };
             let candidate = RankedCandidate {
                 entry_id: entry_id.to_owned(),
                 score,
@@ -7264,9 +7280,15 @@ async fn pack_ranked_batch(
 
 /// Pure, deterministic lexical match count over an entry's identifier, canonical name, type,
 /// owner, and body string values (excluding JSON object keys to avoid matching schema field names).
-fn score_knowledge_entry(entry: &KnowledgeEntry, terms: &[String], has_single_cjk: bool) -> usize {
+///
+/// Propagates body serialization failures instead of silently scoring an entry without its body.
+fn score_knowledge_entry(
+    entry: &KnowledgeEntry,
+    terms: &[String],
+    has_single_cjk: bool,
+) -> SpokeResult<usize> {
     if terms.is_empty() {
-        return 0;
+        return SpokeResult::Ok(0);
     }
     let mut tokens = BTreeSet::new();
     let mut cjk_chars = BTreeSet::new();
@@ -7288,10 +7310,17 @@ fn score_knowledge_entry(entry: &KnowledgeEntry, terms: &[String], has_single_cj
     if let Some(owner) = &entry.owner {
         visit(owner);
     }
-    if let Ok(body_value) = serde_json::to_value(&entry.body) {
-        visit_json_strings(&body_value, &mut visit);
-    }
-    terms
+    let body_value = match serde_json::to_value(&entry.body) {
+        Ok(value) => value,
+        Err(error) => {
+            return internal(format!(
+                "knowledge entry {} body could not be serialized for scoring: {error}",
+                entry.entry_id
+            ));
+        }
+    };
+    visit_json_strings(&body_value, &mut visit);
+    let score = terms
         .iter()
         .filter(|term| {
             if is_single_cjk_term(term) {
@@ -7302,7 +7331,8 @@ fn score_knowledge_entry(entry: &KnowledgeEntry, terms: &[String], has_single_cj
                 tokens.contains(term.as_str())
             }
         })
-        .count()
+        .count();
+    SpokeResult::Ok(score)
 }
 
 fn visit_json_strings(value: &Value, visit: &mut impl FnMut(&str)) {

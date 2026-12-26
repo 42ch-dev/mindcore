@@ -7,10 +7,17 @@
 
 use std::collections::BTreeSet;
 
+/// Maximum number of deduplicated query terms scored per lexical ranking call.
+///
+/// Bounding query terms prevents adversarial or oversized queries from multiplying scoring work
+/// across every candidate row while preserving normal natural-language queries in full.
+pub const MAX_QUERY_TERMS: usize = 128;
+
 /// Returns `true` when `ch` is a CJK Unified or Compatibility Ideograph.
 ///
 /// Covers CJK Unified Ideographs (`U+4E00..=U+9FFF`), Extension A (`U+3400..=U+4DBF`),
 /// Extension B (`U+20000..=U+2A6DF`), and Compatibility Ideographs (`U+F900..=U+FAFF`).
+/// Rarer supplementary extensions (C–I) and CJK punctuation are intentionally excluded.
 #[must_use]
 pub fn is_cjk_ideograph(ch: char) -> bool {
     matches!(

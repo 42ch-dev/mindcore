@@ -67,6 +67,61 @@ fn anchored_knowledge_renders_present_anchor_fields() {
 }
 
 #[test]
+fn partial_or_malformed_knowledge_anchors_render_unavailable() {
+    let cases = [
+        // Empty source_id
+        json!({
+            "source": "knowledge",
+            "collection": "c",
+            "entry_id": "e",
+            "section_id": "s",
+            "source_id": "",
+            "quote_span": {"byte_start": 0, "byte_end": 4, "span_digest": "abcd"},
+            "version": 1
+        }),
+        // Non-object quote_span
+        json!({
+            "source": "knowledge",
+            "collection": "c",
+            "entry_id": "e",
+            "section_id": "s",
+            "source_id": "docs/e.md",
+            "quote_span": "not-an-object",
+            "version": 1
+        }),
+        // Missing version
+        json!({
+            "source": "knowledge",
+            "collection": "c",
+            "entry_id": "e",
+            "section_id": "s",
+            "source_id": "docs/e.md",
+            "quote_span": {"byte_start": 0, "byte_end": 4, "span_digest": "abcd"}
+        }),
+    ];
+    for case in cases {
+        let mut frame = frame();
+        frame.m2[1] = serde_json::from_value(case.clone()).unwrap();
+        let output = render(&frame);
+        let lines: Vec<_> = output.lines().collect();
+        let knowledge: Value = serde_json::from_str(lines[3]).unwrap();
+        assert_eq!(knowledge["anchor_status"], "unavailable", "case: {case}");
+        if case["quote_span"].is_string() {
+            assert!(
+                knowledge.get("quote_span").is_none(),
+                "non-object quote_span must be omitted: {knowledge}"
+            );
+        }
+        if case["source_id"] == "" {
+            assert!(
+                knowledge.get("source_id").is_none(),
+                "empty source_id must be omitted: {knowledge}"
+            );
+        }
+    }
+}
+
+#[test]
 fn procedures_render_after_the_hard_part_and_before_evidence() {
     let mut frame = frame();
     frame.m1_proc.push(

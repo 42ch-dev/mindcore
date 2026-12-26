@@ -430,14 +430,18 @@ fn ranked_records(frame: &MindFrame) -> Vec<RecallRecord> {
                 record_id: knowledge_id(collection, entry_id, section_id),
                 revision: version.unwrap_or(frame.watermark.knowledge_rev),
                 anchor: match (source_id, quote_span, version) {
-                    (Some(source_id), Some(quote_span), Some(version)) => serde_json::json!({
-                        "collection": collection,
-                        "entry_id": entry_id,
-                        "section_id": section_id,
-                        "source_id": source_id,
-                        "quote_span": quote_span,
-                        "version": version,
-                    }),
+                    (Some(source_id), Some(quote_span), Some(version))
+                        if !source_id.is_empty() && quote_span.is_object() =>
+                    {
+                        serde_json::json!({
+                            "collection": collection,
+                            "entry_id": entry_id,
+                            "section_id": section_id,
+                            "source_id": source_id,
+                            "quote_span": quote_span,
+                            "version": version,
+                        })
+                    }
                     _ => serde_json::json!([collection, entry_id, section_id]),
                 },
                 summary: KNOWLEDGE_SUMMARY.to_string(),
