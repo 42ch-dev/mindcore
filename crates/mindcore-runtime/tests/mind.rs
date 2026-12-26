@@ -4662,7 +4662,9 @@ mod frame_refusal {
             .truncated
             .iter()
             .any(|marker| marker == "unavailable:memory-anchor-enumeration"));
-        frame_request.budget = 1000;
+        // FrameItem::Knowledge carries real source_id/quote_span/version anchors, so M2 needs
+        // room beyond the original 1000-byte budget to pack both the knowledge note and memory.
+        frame_request.budget = 1200;
         assert!(matches!(
             failing.assemble_mind_frame(&owner, &frame_request, &deps, now, None).await,
             Err(SpiError::InvalidInput(message)) if message == "memory verifier failed"
@@ -4869,7 +4871,7 @@ mod frame_refusal {
             .unwrap();
         assert!(large_halted.completeness_flags.overflow_halt);
         assert_eq!(large_halted.m1, large.m1);
-        frame_request.budget = 1000;
+        frame_request.budget = 1200;
         sqlx::query(
             "DELETE FROM knowledge_entries WHERE collection = ? AND entry_id LIKE 'frame-soft-%'",
         )

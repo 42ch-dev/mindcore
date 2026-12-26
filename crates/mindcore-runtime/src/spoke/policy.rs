@@ -386,9 +386,12 @@ pub(crate) fn classify(text: &str, kind_hint: Option<&str>) -> Classification {
     }
 }
 
-/// §9.2 ranking hint terms: shared deterministic lowercase ASCII + CJK tokenizer, de-duplicated.
+/// §9.2 ranking hint terms: shared deterministic lowercase ASCII + CJK tokenizer, de-duplicated
+/// and capped at [`mindcore_base::tokenize::MAX_QUERY_TERMS`].
 pub(crate) fn query_terms(query: &str) -> Vec<String> {
-    mindcore_base::tokenize::query_terms(query)
+    let mut terms = mindcore_base::tokenize::query_terms(query);
+    terms.truncate(mindcore_base::tokenize::MAX_QUERY_TERMS);
+    terms
 }
 
 /// §9.2: how many distinct query terms occur in the record text.
@@ -449,5 +452,16 @@ mod tests {
         let unsealed =
             json!({"records": [{"record_id": "rec_a", "revision": 9_007_199_254_740_992.0}]});
         assert_eq!(local(&sealed, Some("chunk_digest")), upstream(&unsealed));
+    }
+
+    #[test]
+    fn query_terms_caps_at_max_query_terms() {
+        let query = (0..200)
+            .map(|i| format!("term{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let terms = query_terms(&query);
+        assert_eq!(terms.len(), mindcore_base::tokenize::MAX_QUERY_TERMS);
+        assert_eq!(terms.first().map(String::as_str), Some("term0"));
     }
 }

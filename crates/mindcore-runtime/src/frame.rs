@@ -3445,5 +3445,35 @@ mod tests {
             decision.suppressed_fact_reasons.get("pred"),
             Some(&mindcore_spi::frame::SuppressionReason::Superseded)
         );
+
+        // A fact with both a visible successor and `revoked_at` reports `SupersededAndRevoked`.
+        sqlx::query(
+            "INSERT INTO knowledge_entries (collection, entry_id, revision, payload, created_at, updated_at, superseded_by, revoked_at) \
+             VALUES (?, 'live-successor', 1, json_set(?, '$.entry_id', 'live-successor', '$.entry_type', 'rule'), \
+             '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z', NULL, NULL)",
+        )
+        .bind(&collection)
+        .bind(&template)
+        .execute(&mut *connection.acquire().await.unwrap())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO knowledge_entries (collection, entry_id, revision, payload, created_at, updated_at, superseded_by, revoked_at) \
+             VALUES (?, 'both', 1, json_set(?, '$.entry_id', 'both', '$.entry_type', 'rule'), \
+             '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z', 'live-successor', '2026-01-01T00:00:00Z')",
+        )
+        .bind(&collection)
+        .bind(&template)
+        .execute(&mut *connection.acquire().await.unwrap())
+        .await
+        .unwrap();
+        let decision = match composition.admit_frame_content(mind.id.as_str()).await {
+            SpokeResult::Ok(value) => value,
+            SpokeResult::Reject(error) => panic!("{error:?}"),
+        };
+        assert_eq!(
+            decision.suppressed_fact_reasons.get("both"),
+            Some(&mindcore_spi::frame::SuppressionReason::SupersededAndRevoked)
+        );
     }
 }
