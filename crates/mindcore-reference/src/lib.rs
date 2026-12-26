@@ -131,13 +131,14 @@ fn write_item(text: &mut String, item: &FrameItem) {
             version,
             anchor,
         } => {
+            let quote_span = anchor
+                .pointer("/extensions/mindcore/quote_span")
+                .filter(|span| span.is_object());
             let anchor_status = if anchor
                 .get("source_id")
                 .and_then(serde_json::Value::as_str)
                 .is_some_and(|source_id| !source_id.is_empty())
-                && anchor
-                    .pointer("/extensions/mindcore/quote_span")
-                    .is_some_and(serde_json::Value::is_object)
+                && quote_span.is_some()
             {
                 "present"
             } else {
@@ -150,7 +151,7 @@ fn write_item(text: &mut String, item: &FrameItem) {
                     "record_id": record_id,
                     "body": body,
                     "source_id": anchor.get("source_id"),
-                    "quote_span": anchor.pointer("/extensions/mindcore/quote_span"),
+                    "quote_span": quote_span,
                     "version": version,
                     "anchor_status": anchor_status,
                 })
@@ -161,18 +162,37 @@ fn write_item(text: &mut String, item: &FrameItem) {
             collection,
             entry_id,
             section_id,
+            source_id,
+            quote_span,
+            version,
         } => {
-            writeln!(
-                text,
-                "{}",
-                json!({
-                    "collection": collection,
-                    "entry_id": entry_id,
-                    "section_id": section_id,
-                    "anchor_status": "unavailable",
-                })
-            )
-            .unwrap();
+            let anchor_status = if source_id.as_deref().is_some_and(|id| !id.is_empty())
+                && quote_span
+                    .as_ref()
+                    .is_some_and(serde_json::Value::is_object)
+                && version.is_some()
+            {
+                "present"
+            } else {
+                "unavailable"
+            };
+            let mut value = json!({
+                "collection": collection,
+                "entry_id": entry_id,
+                "section_id": section_id,
+                "anchor_status": anchor_status,
+            });
+            let object = value.as_object_mut().expect("object");
+            if let Some(source_id) = source_id.as_deref().filter(|id| !id.is_empty()) {
+                object.insert("source_id".to_owned(), json!(source_id));
+            }
+            if let Some(quote_span) = quote_span.as_ref().filter(|span| span.is_object()) {
+                object.insert("quote_span".to_owned(), quote_span.clone());
+            }
+            if let Some(version) = version {
+                object.insert("version".to_owned(), json!(version));
+            }
+            writeln!(text, "{value}").unwrap();
         }
     }
 }

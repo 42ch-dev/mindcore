@@ -90,28 +90,28 @@
             "projection": [
               {
                 "collection": "mind:spc_parity_a",
-                "compiler_version": "canonical-knowledge/2",
+                "compiler_version": "canonical-knowledge/3",
                 "entry_id": "spec.delete",
                 "projected_commit": "<head:mind:spc_parity_a:spec.delete>",
                 "projected_version": 1
               },
               {
                 "collection": "mind:spc_parity_a",
-                "compiler_version": "canonical-knowledge/2",
+                "compiler_version": "canonical-knowledge/3",
                 "entry_id": "spec.p3",
                 "projected_commit": "<head:mind:spc_parity_a:spec.p3>",
                 "projected_version": 1
               },
               {
                 "collection": "mind:spc_parity_a",
-                "compiler_version": "canonical-knowledge/2",
+                "compiler_version": "canonical-knowledge/3",
                 "entry_id": "spec.parity",
                 "projected_commit": "<head:mind:spc_parity_a:spec.parity>",
                 "projected_version": 1
               },
               {
                 "collection": "mind:spc_parity_a",
-                "compiler_version": "canonical-knowledge/2",
+                "compiler_version": "canonical-knowledge/3",
                 "entry_id": "x",
                 "projected_commit": "<head:mind:spc_parity_a:x>",
                 "projected_version": 1
@@ -551,28 +551,28 @@
             "projection": [
               {
                 "collection": "mind:spc_parity_a",
-                "compiler_version": "canonical-knowledge/2",
+                "compiler_version": "canonical-knowledge/3",
                 "entry_id": "spec.delete",
                 "projected_commit": "<head:mind:spc_parity_a:spec.delete>",
                 "projected_version": 1
               },
               {
                 "collection": "mind:spc_parity_a",
-                "compiler_version": "canonical-knowledge/2",
+                "compiler_version": "canonical-knowledge/3",
                 "entry_id": "spec.p3",
                 "projected_commit": "<head:mind:spc_parity_a:spec.p3>",
                 "projected_version": 1
               },
               {
                 "collection": "mind:spc_parity_a",
-                "compiler_version": "canonical-knowledge/2",
+                "compiler_version": "canonical-knowledge/3",
                 "entry_id": "spec.parity",
                 "projected_commit": "<head:mind:spc_parity_a:spec.parity>",
                 "projected_version": 1
               },
               {
                 "collection": "mind:spc_parity_a",
-                "compiler_version": "canonical-knowledge/2",
+                "compiler_version": "canonical-knowledge/3",
                 "entry_id": "x",
                 "projected_commit": "<head:mind:spc_parity_a:x>",
                 "projected_version": 1
@@ -756,28 +756,28 @@
             "projection": [
               {
                 "collection": "mind:spc_parity_a",
-                "compiler_version": "canonical-knowledge/2",
+                "compiler_version": "canonical-knowledge/3",
                 "entry_id": "spec.delete",
                 "projected_commit": "<head:mind:spc_parity_a:spec.delete>",
                 "projected_version": 1
               },
               {
                 "collection": "mind:spc_parity_a",
-                "compiler_version": "canonical-knowledge/2",
+                "compiler_version": "canonical-knowledge/3",
                 "entry_id": "spec.p3",
                 "projected_commit": "<head:mind:spc_parity_a:spec.p3>",
                 "projected_version": 1
               },
               {
                 "collection": "mind:spc_parity_a",
-                "compiler_version": "canonical-knowledge/2",
+                "compiler_version": "canonical-knowledge/3",
                 "entry_id": "spec.parity",
                 "projected_commit": "<head:mind:spc_parity_a:spec.parity>",
                 "projected_version": 1
               },
               {
                 "collection": "mind:spc_parity_a",
-                "compiler_version": "canonical-knowledge/2",
+                "compiler_version": "canonical-knowledge/3",
                 "entry_id": "x",
                 "projected_commit": "<head:mind:spc_parity_a:x>",
                 "projected_version": 1

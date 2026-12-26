@@ -60,6 +60,9 @@ impl RetrievalChannel for Probes {
                 entry_id: "secret".into(),
                 section_id: "section".into(),
                 score: 1.0,
+                source_id: None,
+                quote_span: None,
+                version: None,
             }],
             readiness: RetrievalReadiness {
                 lexical: ChannelReadiness::Served,

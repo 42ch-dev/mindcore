@@ -446,13 +446,13 @@ fn read_container_view_output() -> Value {
             },
             "card": {
                 "type": "object",
-                "description": "The container's derived L0 card; never a fabricated container \
+                "description": "The container's derived L0 card, carrying node_kind \"collection\"; never a fabricated container \
                                 version or an authorization fingerprint."
             },
             "children": {
                 "type": "array",
                 "items": { "type": "object" },
-                "description": "Bounded direct children: id, canonical path, kind and version."
+                "description": "Bounded direct children: node_kind (\"collection\" or \"document\"), id, canonical path, kind and version."
             },
             "truncated": { "type": "boolean" },
             "omitted": { "type": "integer", "minimum": 0 },

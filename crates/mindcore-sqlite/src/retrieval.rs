@@ -54,7 +54,8 @@ const RRF_K: f64 = 60.0;
 /// those documents, so a hidden or unauthorized row is never materialized, its tokens never move
 /// the statistics and its vector is never loaded.
 const CANDIDATES: &str = "\
-SELECT s.entry_id, s.section_id, s.kind, s.byte_start, si.tokens, \
+SELECT s.entry_id, s.section_id, s.kind, s.byte_start, s.byte_end, s.span_digest, \
+       d.path, d.version, si.tokens, \
        v.provider, v.model, v.model_version, v.dimensions, \
        CASE WHEN ?2 THEN v.embedding END AS embedding \
 FROM sections s \
@@ -141,6 +142,10 @@ struct Candidate {
     section_id: String,
     /// The section's byte start, the position tie-break inside one document.
     position: i64,
+    byte_end: i64,
+    span_digest: String,
+    path: String,
+    version: Option<u64>,
     /// Term frequencies and the section's token count.
     terms: BTreeMap<String, usize>,
     length: usize,
@@ -260,6 +265,10 @@ async fn search(
             entry_id: entry_id.to_string(),
             section_id: section_id.to_string(),
             position: row.get("byte_start"),
+            byte_end: row.get("byte_end"),
+            span_digest: row.get("span_digest"),
+            path: row.get("path"),
+            version: u64::try_from(row.get::<i64, _>("version")).ok(),
             terms,
             length,
             lexical: 0.0,
@@ -314,11 +323,33 @@ async fn search(
 
     let candidates = order
         .into_iter()
-        .map(|index| RetrievalCandidate {
-            collection: candidates[index].collection.clone(),
-            entry_id: candidates[index].entry_id.clone(),
-            section_id: candidates[index].section_id.clone(),
-            score: fused[index],
+        .map(|index| {
+            let candidate = &candidates[index];
+            let source_id = (!candidate.path.is_empty()).then(|| candidate.path.clone());
+            let quote_span = match (
+                u64::try_from(candidate.position).ok(),
+                u64::try_from(candidate.byte_end).ok(),
+            ) {
+                (Some(byte_start), Some(byte_end))
+                    if byte_end >= byte_start && !candidate.span_digest.is_empty() =>
+                {
+                    Some(serde_json::json!({
+                        "byte_start": byte_start,
+                        "byte_end": byte_end,
+                        "span_digest": candidate.span_digest,
+                    }))
+                }
+                _ => None,
+            };
+            RetrievalCandidate {
+                collection: candidate.collection.clone(),
+                entry_id: candidate.entry_id.clone(),
+                section_id: candidate.section_id.clone(),
+                score: fused[index],
+                source_id,
+                quote_span,
+                version: candidate.version,
+            }
         })
         .collect();
     SpokeResult::Ok(RetrievalResponse {
@@ -378,7 +409,7 @@ fn vector_similarity(
 /// come from `candidates`, so no hidden row moves a visible score.
 fn lexical_scores(candidates: &mut [Candidate], terms: &[String]) {
     let count = candidates.len() as f64;
-    if count == 0.0 {
+    if count == 0.0 || terms.is_empty() {
         return;
     }
     let total: usize = candidates.iter().map(|candidate| candidate.length).sum();
@@ -386,21 +417,86 @@ fn lexical_scores(candidates: &mut [Candidate], terms: &[String]) {
     if average == 0.0 {
         return;
     }
+    let has_single_cjk = terms
+        .iter()
+        .any(|term| mindcore_base::tokenize::is_single_cjk_term(term));
+    let cjk_indices: Vec<Option<CjkCharCounts>> = candidates
+        .iter()
+        .map(|candidate| has_single_cjk.then(|| CjkCharCounts::from_terms(&candidate.terms)))
+        .collect();
     for term in terms {
-        let matching = candidates
+        let single_cjk = mindcore_base::tokenize::is_single_cjk_term(term)
+            .then(|| term.chars().next())
+            .flatten();
+        let frequencies: Vec<usize> = candidates
             .iter()
-            .filter(|candidate| candidate.terms.contains_key(term))
-            .count() as f64;
+            .zip(&cjk_indices)
+            .map(|(candidate, cjk)| match (single_cjk, cjk) {
+                (Some(ch), Some(index)) => index.frequency(ch),
+                _ => candidate.terms.get(term).copied().unwrap_or(0),
+            })
+            .collect();
+        let matching = frequencies.iter().filter(|&&freq| freq > 0).count() as f64;
         let idf = (1.0 + (count - matching + 0.5) / (matching + 0.5)).ln();
-        for candidate in candidates.iter_mut() {
-            let frequency = candidate.terms.get(term).copied().unwrap_or(0) as f64;
-            if frequency == 0.0 {
+        for (candidate, &frequency) in candidates.iter_mut().zip(&frequencies) {
+            if frequency == 0 {
                 continue;
             }
+            let frequency = frequency as f64;
             let length = candidate.length as f64;
             let denominator = frequency + BM25_K1 * (1.0 - BM25_B + BM25_B * length / average);
             candidate.lexical += idf * frequency * (BM25_K1 + 1.0) / denominator;
         }
+    }
+}
+
+/// Pre-aggregated single-character CJK counts built in one pass over a candidate's token map.
+struct CjkCharCounts {
+    exact: BTreeMap<char, usize>,
+    starts: BTreeMap<char, usize>,
+    ends: BTreeMap<char, usize>,
+}
+
+impl CjkCharCounts {
+    fn from_terms(terms: &BTreeMap<String, usize>) -> Self {
+        let mut exact = BTreeMap::new();
+        let mut starts = BTreeMap::new();
+        let mut ends = BTreeMap::new();
+        for (key, &count) in terms {
+            let mut chars = key.chars();
+            match (chars.next(), chars.next(), chars.next()) {
+                (Some(ch), None, None) if mindcore_base::tokenize::is_cjk_ideograph(ch) => {
+                    *exact.entry(ch).or_insert(0) += count;
+                }
+                (Some(first), Some(second), None) => {
+                    if mindcore_base::tokenize::is_cjk_ideograph(first) {
+                        *starts.entry(first).or_insert(0) += count;
+                    }
+                    if mindcore_base::tokenize::is_cjk_ideograph(second) {
+                        *ends.entry(second).or_insert(0) += count;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Self {
+            exact,
+            starts,
+            ends,
+        }
+    }
+
+    /// Conservative single-character CJK term frequency heuristic: `exact + max(starts, ends)`.
+    ///
+    /// Taking `max(starts, ends)` over bigrams avoids double-counting an interior character in a
+    /// contiguous bigram run while keeping the estimate bounded by the section's token length;
+    /// occurrences split across disjoint bigrams (one starting and one ending with `ch`) are
+    /// therefore counted conservatively rather than summed.
+    fn frequency(&self, ch: char) -> usize {
+        let exact = self.exact.get(&ch).copied().unwrap_or(0);
+        let starts = self.starts.get(&ch).copied().unwrap_or(0);
+        let ends = self.ends.get(&ch).copied().unwrap_or(0);
+        exact + starts.max(ends)
     }
 }
 
@@ -412,18 +508,11 @@ fn section_order(left: &Candidate, right: &Candidate) -> Ordering {
         .then_with(|| left.section_id.cmp(&right.section_id))
 }
 
-/// The query's terms, in first-seen order and lowercased — the token rule the projection applies.
+/// The query's terms, in first-seen order and lowercased — the token rule the projection applies,
+/// capped at [`mindcore_base::tokenize::MAX_QUERY_TERMS`].
 fn query_terms(query: &str) -> Vec<String> {
-    let mut terms: Vec<String> = Vec::new();
-    for term in query.split(|character: char| !character.is_alphanumeric()) {
-        if term.is_empty() {
-            continue;
-        }
-        let term = term.to_lowercase();
-        if !terms.contains(&term) {
-            terms.push(term);
-        }
-    }
+    let mut terms = mindcore_base::tokenize::query_terms(query);
+    terms.truncate(mindcore_base::tokenize::MAX_QUERY_TERMS);
     terms
 }
 
@@ -450,4 +539,37 @@ fn storage<T>(context: &str, error: &sqlx::Error) -> SpokeResult<T> {
         format!("{context}: {error}"),
         None,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cjk_char_counts_matches_conservative_tf_heuristic() {
+        let mut terms = BTreeMap::new();
+        terms.insert("中".to_owned(), 1);
+        terms.insert("中文".to_owned(), 2);
+        terms.insert("语中".to_owned(), 3);
+        terms.insert("人人".to_owned(), 2);
+        let counts = CjkCharCounts::from_terms(&terms);
+        // exact(1) + max(starts=2, ends=3) = 4
+        assert_eq!(counts.frequency('中'), 4);
+        // repeated identical ideograph in one bigram is counted once per occurrence, not doubled
+        assert_eq!(counts.frequency('人'), 2);
+        assert_eq!(counts.frequency('文'), 2);
+        assert_eq!(counts.frequency('语'), 3);
+        assert_eq!(counts.frequency('无'), 0);
+    }
+
+    #[test]
+    fn query_terms_caps_at_max_query_terms() {
+        let query = (0..200)
+            .map(|i| format!("term{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let terms = query_terms(&query);
+        assert_eq!(terms.len(), mindcore_base::tokenize::MAX_QUERY_TERMS);
+        assert_eq!(terms.first().map(String::as_str), Some("term0"));
+    }
 }

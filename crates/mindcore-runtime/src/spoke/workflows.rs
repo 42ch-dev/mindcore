@@ -888,6 +888,7 @@ impl MemoryWorkflowBinding {
                 page_size: plan.page_size.get(),
                 after_entry_id: expected.after_entry_id.as_deref(),
                 budget,
+                query: request.query.as_deref(),
             },
         )
         .await

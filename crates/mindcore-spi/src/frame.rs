@@ -74,6 +74,15 @@ pub struct TokenMeter {
     pub m2_remain: usize,
 }
 
+/// Why a fact entry was removed from a frame's admitted facts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SuppressionReason {
+    Superseded,
+    Revoked,
+    SupersededAndRevoked,
+}
+
 /// Decisions and omissions reported beside the slots.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompletenessFlags {
@@ -84,7 +93,12 @@ pub struct CompletenessFlags {
     pub overflow_budget: usize,
     pub conflict_pending: bool,
     pub conflict_ids: Vec<String>,
+    /// Suppressed section triples (JSON arrays) and suppressed or revoked-only fact entry ids.
     pub suppressed: Vec<String>,
+    /// Per-item suppression reasons keyed by suppressed fact entry id. Omitted on the wire when
+    /// empty so existing serialized frames stay byte-identical.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub suppressed_reasons: BTreeMap<String, SuppressionReason>,
     pub unanchored: Vec<String>,
     pub truncated: Vec<String>,
     pub token_meter: TokenMeter,
@@ -286,7 +300,10 @@ pub struct FrameContent {
     pub grant_snapshot: String,
     pub knowledge_rev: u64,
     pub projection: Vec<ProjectionWatermark>,
+    /// Suppressed section triples (JSON arrays) and suppressed or revoked-only fact entry ids.
     pub suppressed: Vec<String>,
+    /// Per-item suppression reasons keyed by suppressed fact entry id.
+    pub suppressed_reasons: BTreeMap<String, SuppressionReason>,
     pub conflicts: Vec<String>,
     pub unanchored: Vec<String>,
     /// The layered read set the frame was admitted with: the disclosed `(collection, entry_id,
@@ -332,6 +349,22 @@ pub trait FrameSnapshot: Send + Sync {
     /// production override is the runtime frame composition's admitted snapshot
     /// (`crates/mindcore-runtime/src/frame.rs`).
     async fn revalidate_release(&self) -> Result<(), SpiError> {
+        Err(release_refused())
+    }
+
+    /// The host-selection release checkpoint, run after `routed(...)` returns and before a
+    /// routed pack carrying caller-admitted host selections is released.
+    ///
+    /// Verifies that every selected host record is still live, still authorized for the session's
+    /// principal, and still at `selection.revision`. Callers skip this hook when `selections` is
+    /// empty.
+    ///
+    /// The default refuses, matching [`Self::revalidate_release`]: a `FrameSnapshot` implementer
+    /// that forgets this hook releases no host-named record.
+    async fn revalidate_host_selections(
+        &self,
+        _selections: &[crate::routing::HostSelection],
+    ) -> Result<(), SpiError> {
         Err(release_refused())
     }
 }
@@ -540,6 +573,7 @@ async fn revalidate(
     rules: &RuleSet,
     watermark: &Watermark,
     emitted_memory: Option<&[EmittedMemoryProof]>,
+    host_selections: &[crate::routing::HostSelection],
 ) -> Result<(), SpiError> {
     let current = session.admit(request.mind_id).await?;
     if current.content() != content {
@@ -606,7 +640,11 @@ async fn revalidate(
     if current.document_heads().await? != watermark.document_heads {
         return Err(moved_frame());
     }
-    current.revalidate_release().await
+    current.revalidate_release().await?;
+    if !host_selections.is_empty() {
+        current.revalidate_host_selections(host_selections).await?;
+    }
+    Ok(())
 }
 
 /// The one Memory anchor decision for a record: ask the verifier about **every** candidate anchor,
@@ -699,10 +737,22 @@ pub(crate) struct FrameRelease {
 impl FrameRelease {
     /// Re-ask live authority for this frame's admitted content, exactly as the
     /// assembly does before its own release.
+    #[allow(dead_code)]
     pub(crate) async fn revalidate(
         &self,
         session: &dyn FrameSession,
         request: &FrameRequest<'_>,
+    ) -> Result<(), SpiError> {
+        self.revalidate_with_hosts(session, request, &[]).await
+    }
+
+    /// Re-ask live authority for this frame's admitted content and, when non-empty, every
+    /// host-named record selected by the router.
+    pub(crate) async fn revalidate_with_hosts(
+        &self,
+        session: &dyn FrameSession,
+        request: &FrameRequest<'_>,
+        host_selections: &[crate::routing::HostSelection],
     ) -> Result<(), SpiError> {
         revalidate(
             session,
@@ -711,6 +761,7 @@ impl FrameRelease {
             &self.rules,
             &self.watermark,
             Some(&self.emitted_memory),
+            host_selections,
         )
         .await
     }
@@ -887,7 +938,16 @@ pub(crate) async fn assemble_session_releasing(
     if overflow {
         // A halted frame carries no soft Memory, so its release never asks the Memory verifier: a
         // soft-only source fault must not replace the hard-rule overflow result (F-301).
-        revalidate(session, request, content, &original_rules, &watermark, None).await?;
+        revalidate(
+            session,
+            request,
+            content,
+            &original_rules,
+            &watermark,
+            None,
+            &[],
+        )
+        .await?;
         let frame = MindFrame {
             m0: request.mind_id.to_owned(),
             m1,
@@ -904,6 +964,7 @@ pub(crate) async fn assemble_session_releasing(
                 conflict_pending: !conflict_ids.is_empty(),
                 conflict_ids,
                 suppressed: content.suppressed.clone(),
+                suppressed_reasons: content.suppressed_reasons.clone(),
                 unanchored,
                 token_meter: meter,
                 truncated: vec![
@@ -1043,6 +1104,9 @@ pub(crate) async fn assemble_session_releasing(
         collection: item.collection,
         entry_id: item.entry_id,
         section_id: item.section_id,
+        source_id: item.source_id,
+        quote_span: item.quote_span,
+        version: item.version,
     });
     let mut memory = memory.into_iter();
     let mut m2 = Vec::new();
@@ -1095,6 +1159,7 @@ pub(crate) async fn assemble_session_releasing(
                     collection,
                     entry_id,
                     section_id,
+                    ..
                 } => serde_json::json!([collection, entry_id, section_id]).to_string(),
                 FrameItem::Memory { record_id, .. } => record_id.clone(),
             });
@@ -1116,6 +1181,7 @@ pub(crate) async fn assemble_session_releasing(
         &original_rules,
         &watermark,
         Some(&emitted_memory),
+        &[],
     )
     .await?;
     let frame = MindFrame {
@@ -1129,6 +1195,7 @@ pub(crate) async fn assemble_session_releasing(
             conflict_pending: !conflict_ids.is_empty(),
             conflict_ids,
             suppressed: content.suppressed.clone(),
+            suppressed_reasons: content.suppressed_reasons.clone(),
             unanchored,
             truncated,
             token_meter: meter,
@@ -1164,6 +1231,7 @@ mod tests {
             knowledge_rev: 1,
             projection: Vec::new(),
             suppressed: Vec::new(),
+            suppressed_reasons: BTreeMap::new(),
             conflicts: Vec::new(),
             unanchored: Vec::new(),
             read_set: Vec::new(),
@@ -1232,6 +1300,7 @@ mod tests {
                     knowledge_rev: self.content.knowledge_rev,
                     projection: self.content.projection.clone(),
                     suppressed: self.content.suppressed.clone(),
+                    suppressed_reasons: self.content.suppressed_reasons.clone(),
                     conflicts: self.content.conflicts.clone(),
                     unanchored: self.content.unanchored.clone(),
                     read_set: self.content.read_set.clone(),
@@ -1281,6 +1350,9 @@ mod tests {
                     entry_id: "spec.doc".into(),
                     section_id: "note".into(),
                     score: 1.0,
+                    source_id: None,
+                    quote_span: None,
+                    version: None,
                 }],
                 readiness: RetrievalReadiness {
                     lexical: ChannelReadiness::Served,
@@ -1955,5 +2027,68 @@ mod tests {
         assert_eq!(*modifier.seen.lock().unwrap(), ["note"]);
         assert_eq!(frame.m1_proc[0].section_id, "first");
         assert_eq!(frame.mod_hints, ["recording"]);
+    }
+
+    #[tokio::test]
+    async fn suppressed_reasons_propagate_and_omit_when_empty() {
+        let empty = CompletenessFlags::default();
+        let empty_json = serde_json::to_value(&empty).unwrap();
+        assert!(
+            empty_json.get("suppressed_reasons").is_none(),
+            "empty suppressed_reasons must be omitted on the wire"
+        );
+
+        let mut content = content();
+        content.suppressed = vec!["revoked-id".into(), "old-id".into()];
+        content
+            .suppressed_reasons
+            .insert("revoked-id".into(), SuppressionReason::Revoked);
+        content
+            .suppressed_reasons
+            .insert("old-id".into(), SuppressionReason::Superseded);
+        content
+            .suppressed_reasons
+            .insert("both-id".into(), SuppressionReason::SupersededAndRevoked);
+        let session = Session {
+            principal: serde_json::from_value(json!({
+                "principal_id": "principal",
+                "extensions": {}
+            }))
+            .unwrap(),
+            snapshot: Snapshot {
+                content,
+                rules: ruleset(Vec::new(), Vec::new()),
+                fact_verifier: None,
+                memory_verifier: None,
+                records: Vec::new(),
+            },
+        };
+        let request = request(4096);
+        let now = chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, 1, 1, 0, 0, 0).unwrap();
+        let frame = assemble_session(&session, &request, now, None)
+            .await
+            .expect("the frame assembles");
+        assert_eq!(
+            frame
+                .completeness_flags
+                .suppressed_reasons
+                .get("revoked-id"),
+            Some(&SuppressionReason::Revoked)
+        );
+        assert_eq!(
+            frame.completeness_flags.suppressed_reasons.get("old-id"),
+            Some(&SuppressionReason::Superseded)
+        );
+        assert_eq!(
+            frame.completeness_flags.suppressed_reasons.get("both-id"),
+            Some(&SuppressionReason::SupersededAndRevoked)
+        );
+        let json = serde_json::to_value(&frame.completeness_flags).unwrap();
+        assert_eq!(json["suppressed_reasons"]["revoked-id"], "revoked");
+        assert_eq!(json["suppressed_reasons"]["old-id"], "superseded");
+        assert_eq!(
+            json["suppressed_reasons"]["both-id"],
+            "superseded_and_revoked"
+        );
     }
 }

@@ -44,6 +44,7 @@ fn content() -> FrameContent {
         knowledge_rev: 3,
         projection: Vec::new(),
         suppressed: Vec::new(),
+        suppressed_reasons: std::collections::BTreeMap::new(),
         conflicts: Vec::new(),
         unanchored: Vec::new(),
         read_set: Vec::new(),
@@ -73,6 +74,8 @@ struct Snapshot {
     rules: RuleSet,
     candidates: Vec<RetrievalCandidate>,
     revoke: Arc<AtomicBool>,
+    host_revoked: Arc<AtomicBool>,
+    host_checks: Arc<AtomicUsize>,
 }
 
 #[async_trait]
@@ -116,6 +119,17 @@ impl FrameSnapshot for Snapshot {
         }
         Ok(())
     }
+
+    async fn revalidate_host_selections(
+        &self,
+        _selections: &[HostSelection],
+    ) -> Result<(), SpiError> {
+        self.host_checks.fetch_add(1, Ordering::SeqCst);
+        if self.host_revoked.load(Ordering::SeqCst) {
+            return Err(release_refused());
+        }
+        Ok(())
+    }
 }
 
 struct Session {
@@ -123,6 +137,8 @@ struct Session {
     rules: RuleSet,
     candidates: Vec<RetrievalCandidate>,
     revoke: Arc<AtomicBool>,
+    host_revoked: Arc<AtomicBool>,
+    host_checks: Arc<AtomicUsize>,
 }
 
 #[async_trait]
@@ -137,6 +153,8 @@ impl FrameSession for Session {
             rules: self.rules.clone(),
             candidates: self.candidates.clone(),
             revoke: self.revoke.clone(),
+            host_revoked: self.host_revoked.clone(),
+            host_checks: self.host_checks.clone(),
         }))
     }
 }
@@ -251,6 +269,13 @@ fn candidate(entry_id: &str, section_id: &str) -> RetrievalCandidate {
         entry_id: entry_id.into(),
         section_id: section_id.into(),
         score: 1.0,
+        source_id: Some(format!("docs/{entry_id}.md")),
+        quote_span: Some(json!({
+            "byte_start": 0,
+            "byte_end": 12,
+            "span_digest": "0123456789abcdef0123456789abcdef",
+        })),
+        version: Some(1),
     }
 }
 
@@ -264,6 +289,8 @@ fn session_with(candidates: Vec<RetrievalCandidate>) -> Session {
         rules: empty_rules(),
         candidates,
         revoke: Arc::new(AtomicBool::new(false)),
+        host_revoked: Arc::new(AtomicBool::new(false)),
+        host_checks: Arc::new(AtomicUsize::new(0)),
     }
 }
 
@@ -910,4 +937,39 @@ async fn host_subitems_are_deduped_within_one_selection() {
 
     assert!(pack.route_degrade.is_none());
     assert_eq!(pack.host_selections[0].subitems, [1, 0]);
+}
+
+#[tokio::test]
+async fn a_host_record_revoked_during_the_router_call_refuses_release() {
+    let mut request = route_request(frame_request(100_000), Duration::from_secs(1));
+    request.routing.groups.push(host_group());
+    let session = session(2);
+    let host_revoked = session.host_revoked.clone();
+    let router =
+        CountingRouter::answering(decision("grounded", json!([]), json!([{ "id": "H0" }])))
+            .revoking_on_call(host_revoked);
+
+    let error = route_session(&session, &request, None, &router, bare_services())
+        .await
+        .expect_err("a host record revoked during routing must refuse release");
+
+    let SpiError::Settlement(reject) = error else {
+        panic!("expected settlement refusal, got {error:?}");
+    };
+    assert_eq!(reject.code, SpokeRejectCode::NotAuthorized);
+    assert_eq!(session.host_checks.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn empty_host_selections_skip_per_item_revalidation() {
+    let request = route_request(frame_request(100_000), Duration::from_secs(1));
+    let session = session(2);
+    session.host_revoked.store(true, Ordering::SeqCst);
+    let router =
+        CountingRouter::answering(decision("grounded", json!([]), json!([{ "id": "R0" }])));
+
+    let pack = unpack(&router, &session, &request).await;
+    assert!(pack.route.is_some());
+    assert!(pack.host_selections.is_empty());
+    assert_eq!(session.host_checks.load(Ordering::SeqCst), 0);
 }

@@ -69,6 +69,12 @@ pub enum FrameItem {
         collection: String,
         entry_id: String,
         section_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        quote_span: Option<Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        version: Option<u64>,
     },
     Memory {
         record_id: String,
