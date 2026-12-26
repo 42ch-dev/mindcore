@@ -91,9 +91,10 @@ See [Storage compatibility](storage-compatibility.md) for the full contract.
 When a database cannot be served, `open` returns one of these typed refusals and leaves its bytes intact, including any pending `-wal` file.
 
 - `schema_newer` requires a build that embeds every applied version.
-- `schema_divergent` (changed checksum) opens only under a build whose embedded file for that version matches the recorded checksum.
-- `schema_unrecognized` (gap) is refused by any build whose embedded set still names the missing version, including the producing build while it does.
-  It opens under a build whose embedded set begins with the observed applied versions and matches their checksums, or from a known-good copy.
+- `schema_divergent` covers both a changed checksum and a subset with a gap (matching `SchemaRefusalKind::DivergentSchema` in [Storage compatibility](storage-compatibility.md)).
+  A changed checksum opens only under a build whose embedded file for that version matches the recorded checksum.
+  A gap is refused by any build whose embedded set still names the missing version, including the producing build while it does; it opens under a build whose embedded set begins with the observed applied versions and matches their checksums, or from a known-good copy.
+- `schema_unrecognized` (a nonempty file with user tables and a missing or empty `_sqlx_migrations` table) requires a known-good copy or a diagnosed repair.
 - `schema_dirty` requires a known-good copy or a diagnosed repair.
 
 Keep a refused store or a copy with its sidecars.
