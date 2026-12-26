@@ -641,14 +641,9 @@ export function createFamiliesController(props: FamiliesProps) {
         : {};
     void reviewCandidate(initiatedMind, candidate, action, access).then(
       () => {
-        if (
-          props.mindId === initiatedMind &&
-          (epoch === reviewEpoch || candidateBusyId() === candidate.id)
-        ) {
-          candidateBusyId.set(null);
-          candidateBusyAction.set(null);
-        }
         if (isStale()) return;
+        candidateBusyId.set(null);
+        candidateBusyAction.set(null);
         workbenchRevision.set(workbenchRevision() + 1);
         if (action === "adopt") {
           notice.set({
@@ -665,14 +660,9 @@ export function createFamiliesController(props: FamiliesProps) {
         }
       },
       (error: unknown) => {
-        if (
-          props.mindId === initiatedMind &&
-          (epoch === reviewEpoch || candidateBusyId() === candidate.id)
-        ) {
-          candidateBusyId.set(null);
-          candidateBusyAction.set(null);
-        }
         if (isStale()) return;
+        candidateBusyId.set(null);
+        candidateBusyAction.set(null);
         if (isReadOnlySecondary(error)) {
           notice.set({ text: resolveWriteRefused(error) });
         } else {

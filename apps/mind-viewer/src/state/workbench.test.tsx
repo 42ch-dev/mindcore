@@ -633,11 +633,12 @@ test("PR #279: reviewEpoch stays decoupled from Knowledge modal mutationEpoch, c
 
   const sampleKnowledge: ReadingItem = {
     id: "ke_fact_sample",
-    family: "knowledge",
     text: KNOWLEDGE_TEXT,
     date: "10 月 22 日",
     path: "logs/october-station.md",
     evidence: [],
+    tag: null,
+    prior: null,
     revision: 1,
     entryType: "fact",
     canonicalName: "record",
@@ -743,5 +744,42 @@ test("PR #279: reviewEpoch stays decoupled from Knowledge modal mutationEpoch, c
   expect(controller.candidateBusyId()).toBeNull();
   expect(controller.candidateBusyAction()).toBeNull();
   expect(controller.workbenchRevision()).toBe(revBeforeSwitch + 1);
+  expect(controller.notice()?.text).toBe("已忽略该候选。");
+
+  // 3. A -> B -> A with a second review for the SAME candidate ID: when the stale first review
+  //    settles, it must NOT clear the newer review's busy state or post a stale refresh/notice.
+  activeMindId.set("mind-a");
+  await flushMicrotasks();
+  const revBeforeABA = controller.workbenchRevision();
+  const staleSameCand = deferred<{ outcome: string; recordIds: string[] }>();
+  pendingReview.set(staleSameCand);
+  controller.handleReview(candidateA, "adopt");
+  expect(controller.candidateBusyId()).toBe(candidateA.id);
+  expect(controller.candidateBusyAction()).toBe("adopt");
+
+  activeMindId.set("mind-b");
+  await flushMicrotasks();
+  activeMindId.set("mind-a");
+  await flushMicrotasks();
+  expect(controller.candidateBusyId()).toBeNull();
+
+  const freshSameCand = deferred<{ outcome: string; recordIds: string[] }>();
+  pendingReview.set(freshSameCand);
+  controller.handleReview(candidateA, "dismiss");
+  expect(controller.candidateBusyId()).toBe(candidateA.id);
+  expect(controller.candidateBusyAction()).toBe("dismiss");
+
+  staleSameCand.resolve({ outcome: "promoted", recordIds: ["rec_stale_aba"] });
+  await flushMicrotasks();
+  expect(controller.candidateBusyId()).toBe(candidateA.id);
+  expect(controller.candidateBusyAction()).toBe("dismiss");
+  expect(controller.workbenchRevision()).toBe(revBeforeABA);
+  expect(controller.notice()).toBeNull();
+
+  freshSameCand.resolve({ outcome: "dropped", recordIds: [] });
+  await flushMicrotasks();
+  expect(controller.candidateBusyId()).toBeNull();
+  expect(controller.candidateBusyAction()).toBeNull();
+  expect(controller.workbenchRevision()).toBe(revBeforeABA + 1);
   expect(controller.notice()?.text).toBe("已忽略该候选。");
 });
