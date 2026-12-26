@@ -67,6 +67,8 @@ pub fn decode_request<T: DeserializeOwned>(raw: &Value, what: &str) -> SpokeResu
 
 pub(crate) use mindcore_base::ids::mint;
 
+use std::sync::Arc;
+
 use chrono::Utc;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -209,20 +211,69 @@ pub struct ReflectionEffect {
     pub engine_policy_version: &'static str,
 }
 
+type CreateAdmissionPredicate = dyn Fn(&str, &str) -> bool + Send + Sync;
+
+/// Host-supplied admission policy for served `memory.spaces.create`.
+///
+/// The default policy is fail-closed ([`Self::DenyAll`]): every unreceipted served create returns
+/// the undetailed admission refusal before checking whether the target `space_id` exists, closing
+/// both the occupancy oracle and ungranted ID pre-emption (`I-000155`). In-process
+/// `mindcore_sqlite::minds::create` is unaffected.
+#[derive(Clone, Default)]
+pub enum CreateAdmission {
+    /// Refuse every unreceipted served create with the undetailed admission refusal.
+    #[default]
+    DenyAll,
+    /// Permit `(principal_id, space_id)` exactly when the host predicate returns `true`.
+    Policy(Arc<CreateAdmissionPredicate>),
+}
+
+impl CreateAdmission {
+    /// Build a policy from a host-supplied predicate `(principal_id, space_id) -> bool`.
+    #[must_use]
+    pub fn policy<F>(predicate: F) -> Self
+    where
+        F: Fn(&str, &str) -> bool + Send + Sync + 'static,
+    {
+        Self::Policy(Arc::new(predicate))
+    }
+
+    /// Evaluate whether `principal_id` is permitted to invoke `memory.spaces.create` for
+    /// `space_id`.
+    #[must_use]
+    pub fn allows(&self, principal_id: &str, space_id: &str) -> bool {
+        match self {
+            Self::DenyAll => false,
+            Self::Policy(predicate) => predicate(principal_id, space_id),
+        }
+    }
+}
+
+impl std::fmt::Debug for CreateAdmission {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::DenyAll => f.write_str("CreateAdmission::DenyAll"),
+            Self::Policy(_) => f.write_str("CreateAdmission::Policy(<fn>)"),
+        }
+    }
+}
+
 /// The in-process SPOKE memory adapter.
 pub struct MemoryAdapter {
     repository: SqliteMemoryRepository,
     reflections: bool,
+    create_admission: CreateAdmission,
 }
 
-/// The clone is allocation-free and connection-free: the repository is a unit value, so it is
-/// reconstructed rather than copied, and only the policy flag travels with it. A publication job
-/// can therefore capture its own adapter without a handle, an `Arc` or a second connection.
+/// The clone is connection-free: the repository is a unit value, so it is reconstructed rather
+/// than copied, and only the policy flag and create-admission handle travel with it. A publication
+/// job can therefore capture its own adapter without a handle or a second connection.
 impl Clone for MemoryAdapter {
     fn clone(&self) -> Self {
         Self {
             repository: SqliteMemoryRepository,
             reflections: self.reflections,
+            create_admission: self.create_admission.clone(),
         }
     }
 }
@@ -230,12 +281,24 @@ impl Clone for MemoryAdapter {
 impl MemoryAdapter {
     /// `reflections` is the instance's own policy switch: it decides both what
     /// `describe` advertises and whether §7.25–§7.27 are served.
+    ///
+    /// Served `memory.spaces.create` defaults to [`CreateAdmission::DenyAll`] (fail closed);
+    /// hosts that expose creation configure an explicit policy with
+    /// [`Self::with_create_admission`].
     #[must_use]
     pub fn new(reflections: bool) -> Self {
         Self {
             repository: SqliteMemoryRepository,
             reflections,
+            create_admission: CreateAdmission::DenyAll,
         }
+    }
+
+    /// Configure the host-supplied admission policy for served `memory.spaces.create`.
+    #[must_use]
+    pub fn with_create_admission(mut self, create_admission: CreateAdmission) -> Self {
+        self.create_admission = create_admission;
+        self
     }
 
     /// Validate and validate-again one rebuilt success body against its pinned

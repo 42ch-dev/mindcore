@@ -1,6 +1,6 @@
 # ADR: Stage 1 is a pre-registered paired four-arm benchmark with a binding Stop-or-Go gate
 
-Status: proposed — the pre-registration does not exist, the work-order history has not been inventoried against the experiment's needs, and no rule binds capital allocation until the gate's outcome is recorded
+Status: rejected — 2026-12-26 Owner scope pruning (v0.3 focuses on core closed-loop runtime; heavy Stage 1 paired four-arm Stop-or-Go gate frozen)
 Date: 2026-12-02
 Scope: What Step 1 freezes before any kernel code, the four arms and their configurations, the four red lines, the three metric tracks and what each may conclude, the interpretation the result may carry, and the Stop-or-Go fork that cancels or funds later work
 Related: `2026-12-02-zero-mod-core-kernel-boundary.md`, `2026-12-02-generic-core-and-consumer-boundary.md`, `2026-12-02-mind-frame-deterministic-assembly.md`, `2026-12-02-hard-constraint-reserve-and-rule-overflow.md`, `2026-12-02-gated-knowledge-lifecycle-after-s5.md`, `2026-12-02-batch-production-and-capability-degrade.md`, `2026-12-02-host-profile-contract.md`, `2026-12-02-stage-2-transfer-validation.md`, `2026-12-02-consumption-acceptance-and-evaluation.md`, `2026-11-27-hybrid-knowledge-index-strategy.md`

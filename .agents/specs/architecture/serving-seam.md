@@ -335,17 +335,18 @@ The memory face advertises `spoke-memory` whenever a service is attached, and `s
 
 **`memory.spaces.create`.** The adapter owns the operation: `MemoryAdapter::create_space` (`crates/mindcore-runtime/src/spoke/control.rs`) implements it and delegates the write to the library's `mindcore_sqlite::minds::create` on the caller's transaction rather than opening a second create path. Routing it is a host's job, not a family this crate binds: the operation is a non-transfer `memory.*` member, so a host's own `ServedMemory` implementation answers it on the same terms as every other non-transfer op — one transaction the service owns, `BEGIN IMMEDIATE`, commit only after `Ready`. This crate binds only `TransferService`, whose six operations do not include it, so on that service `memory.spaces.create` is `CAPABILITY_PORT_MISSING`. In this layer the one place the routing exists is this repository's signed loopback host (`crates/mindcore-runtime/tests/loopback.rs`, `CreateSpaceFace`), which wraps the adapter in exactly that transaction and proves the create over the wire; no shipped surface routes it yet.
 
-The request type makes `space_id` and `idempotency_key` required, and `deny_unknown_fields`; `display_name` is the only member that reaches the space row, and `extensions` is transport metadata that is not stored. `create_space` keeps the port contract's order (`ports.rs:333-339`), which differs from `space_status`'s authorize-probe-gate because a replay must still answer its receipt after a later freeze:
+The request type makes `space_id` and `idempotency_key` required, and `deny_unknown_fields`; `display_name` is the only member that reaches the space row, and `extensions` is transport metadata that is not stored. `create_space` checks the caller-scoped idempotency probe first (so a replay still answers its retained receipt after a later freeze or policy change), then enforces the host-supplied `CreateAdmission` policy before inspecting whether `space_id` exists:
 
 1. Decode, and project the op so the payload digest binds the request as sent.
-2. Idempotency probe first: a retained receipt replays; the same key with another digest is `IDEMPOTENCY_CONFLICT`; an evicted body is `RECEIPT_EXPIRED`.
-3. No space row is a new id and needs no grant — an authenticated principal creates. An existing row requires the caller's space-wide live `admin`; without it the answer is `NOT_AUTHORIZED` with no `details`, never the library's `MIND_ALREADY_EXISTS`.
-4. Freeze gate, existing space only: `SPACE_FROZEN`.
-5. New id: the library's `create` writes the space, the carrier, the registry row and the creator's one default grant row.
-6. Existing space under a fresh key: no write to space, grant or revision, and `{space_id, status, created: false, revision}`.
-7. The committed receipt on that same transaction, then the ready body.
+2. Idempotency probe first (scoped to `(space_id, principal_id, operation, idempotency_key)`): a retained receipt replays; the same key with another digest is `IDEMPOTENCY_CONFLICT`; an evicted body is `RECEIPT_EXPIRED`.
+3. Host-supplied create-admission policy (`MemoryAdapter::with_create_admission`, defaulting to `CreateAdmission::DenyAll`): unless the policy permits `(principal_id, space_id)`, return the fixed undetailed `NOT_AUTHORIZED` admission refusal **before** checking whether `space_id` exists.
+4. Existing space check: if a space row exists, require the caller's space-wide live `admin`; without it return the same undetailed `NOT_AUTHORIZED` admission refusal, never the library's `MIND_ALREADY_EXISTS`.
+5. Freeze gate, existing space only: `SPACE_FROZEN`.
+6. New id: the library's `create` writes the space, the carrier, the registry row and the creator's one default grant row.
+7. Existing space under a fresh key: no write to space, grant or revision, and `{space_id, status, created: false, revision}`.
+8. The committed receipt on that same transaction, then the ready body.
 
-**A create is an occupancy signal.** Step 3's two arms make the outcome of one create a report on the id: `created: true` means the id was free and this caller now holds its space-wide `admin` grant, while `NOT_AUTHORIZED` means an id the caller holds no `admin` in exists. The refusal itself leaks nothing — its code, message and absent `details` are the admission refusal — but which arm answers does, and any authenticated peer can send the call. The same caller can therefore claim a free id first and take its space-wide `admin` grant, after which the intended creator's create of that id answers the undetailed refusal. Both halves follow from two settled owner decisions, not from code: the caller names the `space_id` (a request-type member, stage 2's A3), and a new id needs no grant ("an authenticated principal creates"). Stage 1's unknown-equals-unadmitted invariant covers operations on an existing Mind; it does not cover id creation, because there is no row to admit against before the create writes one. A host that cannot accept this needs its own create admission — a peer-to-id policy in front of the operation — or a server-assigned id, so that no wire value decides which id is claimed. Nothing is decided here: the decision is tracked in `I-000155`, and this paragraph records the signal and its cause.
+**Fail-closed create admission (`I-000155`).** `MemoryAdapter::new` installs `CreateAdmission::DenyAll`, so served `memory.spaces.create` refuses every unreceipted `(principal_id, space_id)` with the exact same undetailed `NOT_AUTHORIZED` whether the target id exists or is free. That closes both the occupancy oracle and ungranted id pre-emption by default without changing in-process `mindcore_sqlite::minds::create`. A host that exposes served creation configures an explicit `CreateAdmission::policy` predicate mapping `(principal_id, space_id)` to a decision. For a pair the host policy *permits*, the two outcomes remain distinct as before (`created: true` for a free id, or `NOT_AUTHORIZED` for an existing id without space-wide `admin`), so a host policy must only permit pairs the caller is allowed to create or probe. Because receipts are scoped to `(space_id, principal_id, operation, idempotency_key)`, probing the caller's own receipt before the policy never leaks another principal's space.
 
 The service binds its own `MemoryAdapter::new(false)`: the transfer family reads no reflection policy, so the adapter's reflection flag serves only `describe` and the reflection operations, and no transfer op consults it. What the transferred bundle and chunks must satisfy is `data/transfer-bundle-chunking.md`.
 
@@ -558,21 +559,21 @@ another Mind reads, and a source scope equal to a Mind's id would let that Mind 
 destination. Refusals four and five see only the Minds that exist at assembly, which is why the
 call re-makes the same two decisions against the whole registry inside its transaction.
 
-**A claimable source id disables shared adoption, by design.** Mind creation accepts any
-authenticated peer claiming a free id (owner decision, `I-000155`), so a peer can register a Mind
-whose id is the configured source's `scope_id`. From that moment the call-time registry check
-refuses every fresh adoption execution — a copy execution entering the transaction — into every
-Mind, because the source is a registered Mind's id, which is exactly refusal five. A same-key
+**A colliding source id disables shared adoption, by design.** If a host's `CreateAdmission`
+policy allows a peer (or an in-process caller of `mindcore_sqlite::minds::create`) to register a
+Mind whose id is the configured source's `scope_id`, the call-time registry check refuses every
+fresh adoption execution — a copy execution entering the transaction — into every Mind, because the
+source is a registered Mind's id, which is exactly refusal five. A same-key
 same-digest reconnect that already holds a recorded outcome skips the port's in-transaction checks —
 this collision re-check and the grant check inside the transaction — and is answered the recorded
 result with `outcome` normalized to `already_present`: every other member of that result is served
 as it was recorded, and nothing is re-derived from the store. The admission's own grant read still
 runs, because Connect admits before it consults the dedup record, and that read is what refuses a
 revoked peer on every path, replay included. The failure is deliberate rather than a defect to
-narrow. Hosts that admit arbitrary peers must therefore treat a shared source's `scope_id` as
-reserved configuration: an id no peer can claim, and one they never hand out as a Mind id.
-`I-000155` owns the create semantics; this page owns only the consequence for a composed adoption
-face.
+narrow. Hosts must therefore keep every shared source's `scope_id` denied in their
+`CreateAdmission` policy and treat it as reserved configuration that no peer can claim and no
+in-process caller hands out as a Mind id. `I-000155` owns the served create-admission contract; this
+page owns only the consequence for a composed adoption face.
 
 **The call-time `NOT_FOUND` cases.** Three request or registry states answer the same generic
 `NOT_FOUND` with no `details`, so a peer cannot tell them apart:
@@ -673,7 +674,7 @@ The runtime serves a **protocol-shaped** store: the memory tables the workflows 
 - Ablation: peer admission plus scoped storage are both required. Connect authenticates the peer and bounds the list request; the store applies the admitted collection and entry rules before reading, revealing or mutating data.
 - An admitted scope is validated where the face is assembled and again in the store: neither Connect's list merge nor a caller-declared scope may drop or bypass an admitted constraint.
 - Every served knowledge operation is authorized on the caller the admitted scope carries, per operation: a read needs one live grant covering `knowledge_read`, a write one grant covering both `knowledge_write` and `knowledge_read`. The admission binds that caller into every scope it returns, so Connect's merge can only keep the admitted value; a scope with no binding, a caller with no live grant and a grant that does not cover the operation are one `NOT_AUTHORIZED` with no `details`, and the caller binding never appears in a wire answer — except a receipt's own `requester_principal_id` attribution, scoped exactly as the caller paragraph above states.
-- `memory.spaces.create` refuses in this order: dedup probe, then the existing-space `admin` requirement, then the freeze gate; a replay answers its retained receipt even after a later freeze, and an existing Mind without space-wide live `admin` answers `NOT_AUTHORIZED` and never a taken-id refusal. That refusal leaks nothing, but the operation's outcome distinguishes a taken id from a free one and a free id needs no grant, so the unknown-equals-unadmitted invariant is scoped to operations on an existing Mind and does not reach id creation; the signal, its cause and the two remedies a host may need are stated above and tracked in `I-000155`.
+- `memory.spaces.create` refuses in this order: caller-scoped dedup probe, host-supplied `CreateAdmission` policy (defaulting to `CreateAdmission::DenyAll`), the existing-space `admin` requirement, then the freeze gate. A replay answers its retained receipt even after a later freeze or policy change; an unpermitted `(principal_id, space_id)` receives the fixed undetailed `NOT_AUTHORIZED` admission refusal before any space lookup, closing both the occupancy oracle and ungranted id pre-emption for unpermitted callers (`I-000155`); and an existing Mind without space-wide live `admin` answers the same undetailed `NOT_AUTHORIZED` and never a taken-id refusal. In-process `mindcore_sqlite::minds::create` is unchanged.
 - A create writes the space, the carrier, the registry row, the creator's one default grant row and its committed receipt on the one transaction the host service opened; a repeat under a fresh key writes only its receipt, and nothing else changes.
 - History grants no access the knowledge face does not: both `history.*` ops admit through the knowledge face's two callbacks and the routed store's own `admit`, so a peer replays and prunes exactly the scope it reads and writes, and `MindHistoryPort` authorizes each op on the caller's own live grant by the rule above. The face is composed only with the knowledge face, never beside it; `face_capabilities` advertises `spoke-history` exactly when it is.
 - Every served `deliberate` response carries the judgment its own attempt produced, and every judgment it carries passed the released validator before the call returned; the identity rule [`mind-model.md`](mind-model.md) states holds on the wire, and `spoke-judgment` is advertised exactly with the tool.

@@ -767,10 +767,24 @@ pub(crate) async fn initialize_read_only(
     Ok((connection, open_lock, guard))
 }
 
-/// Opens `canonical` in [`AccessMode::SharedSqlite`] mode: validates the existing schema under
-/// `PRAGMA query_only = ON` without creating files, taking `.<db-file-name>.writer.lock`, running
-/// migrations, or changing journal mode, then switches `PRAGMA query_only = OFF` so atomic SQLite
-/// writes serialize through `BEGIN IMMEDIATE` + WAL + `busy_timeout(5s)`.
+/// Verifies the open store already uses WAL journaling without modifying the database header.
+async fn assert_wal_journal_mode(conn: &mut SqliteConnection) -> Result<(), StoreError> {
+    let mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+        .fetch_one(&mut *conn)
+        .await?;
+    if !mode.eq_ignore_ascii_case("wal") {
+        return Err(StoreError::Sqlx(sqlx::Error::Configuration(
+            format!("shared SQLite requires WAL journal mode, found {mode:?}").into(),
+        )));
+    }
+    Ok(())
+}
+
+/// Opens `canonical` in [`AccessMode::SharedSqlite`] mode: validates the existing schema and
+/// asserts `PRAGMA journal_mode == 'wal'` under `PRAGMA query_only = ON` without creating files,
+/// taking `.<db-file-name>.writer.lock`, running migrations, or changing journal mode, then
+/// switches `PRAGMA query_only = OFF` so atomic SQLite writes serialize through
+/// `BEGIN IMMEDIATE` + WAL + `busy_timeout(5s)`.
 pub(crate) async fn initialize_shared_sqlite(
     canonical: &Path,
 ) -> Result<(SqliteConnection, Option<OpenLock>, OwnerGuard), StoreError> {
@@ -786,6 +800,10 @@ pub(crate) async fn initialize_shared_sqlite(
         return Err(error);
     }
     if let Err(error) = preflight_read_only(canonical, &mut connection).await {
+        let _ = connection.close().await;
+        return Err(error);
+    }
+    if let Err(error) = assert_wal_journal_mode(&mut connection).await {
         let _ = connection.close().await;
         return Err(error);
     }
@@ -1367,5 +1385,109 @@ mod tests {
             refusal.applied.contains(&NEWER),
             "the applied set comes from the refused state, not from the earlier preflight"
         );
+    }
+
+    /// `initialize_shared_sqlite` refuses any database not already in WAL mode before clearing
+    /// `PRAGMA query_only`, leaving the database file and its journal mode untouched.
+    #[tokio::test]
+    async fn shared_sqlite_refuses_non_wal_journal_mode_before_clearing_query_only() {
+        let temp = tempfile::tempdir().expect("private temporary root");
+        let path = temp.path().join("mindcore.db");
+        MindStore::open(&path)
+            .await
+            .expect("create the store")
+            .close()
+            .await;
+        let canonical = canonical_database_path(&path).expect("canonical path");
+
+        // Switch the initialized store from WAL to DELETE journal mode.
+        let mut conn = SqliteConnection::connect_with(&base_options(&canonical))
+            .await
+            .expect("open direct connection");
+        let switched: String = sqlx::query_scalar("PRAGMA journal_mode = DELETE")
+            .fetch_one(&mut conn)
+            .await
+            .expect("switch journal mode");
+        assert!(
+            switched.eq_ignore_ascii_case("delete"),
+            "expected delete journal mode, got {switched:?}"
+        );
+        conn.close().await.expect("close direct connection");
+
+        // Direct `initialize_shared_sqlite` must refuse without changing journal mode.
+        let error = match initialize_shared_sqlite(&canonical).await {
+            Ok((connection, _lock, _guard)) => {
+                let _ = connection.close().await;
+                panic!("shared SQLite must refuse DELETE journal mode");
+            }
+            Err(error) => error,
+        };
+        match error {
+            StoreError::Sqlx(sqlx::Error::Configuration(message)) => {
+                let text = message.to_string();
+                assert!(
+                    text.contains("WAL") && text.to_ascii_lowercase().contains("delete"),
+                    "unexpected error message: {text}"
+                );
+            }
+            other => panic!("expected configuration error for non-WAL mode, got {other:?}"),
+        }
+
+        // `OpenMode::Auto` falling back to `SharedSqlite` when a writer lock is held must also refuse.
+        let writer_lock = WriterLock::try_acquire(&canonical).expect("hold writer lock");
+        let auto_err = match MindStore::open_with_mode(&path, OpenMode::Auto).await {
+            Ok(store) => {
+                store.close().await;
+                panic!("OpenMode::Auto fallback to SharedSqlite must refuse DELETE journal mode");
+            }
+            Err(error) => error,
+        };
+        drop(writer_lock);
+        assert!(
+            matches!(auto_err, StoreError::Sqlx(sqlx::Error::Configuration(_))),
+            "expected configuration error from Auto fallback, got {auto_err:?}"
+        );
+
+        // Verify the database journal mode was left untouched.
+        let mut check = SqliteConnection::connect_with(&read_only_options(&canonical))
+            .await
+            .expect("open read-only check connection");
+        let mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+            .fetch_one(&mut check)
+            .await
+            .expect("read journal mode");
+        check.close().await.expect("close check connection");
+        assert!(
+            mode.eq_ignore_ascii_case("delete"),
+            "shared SQLite refusal must not alter journal mode, found {mode:?}"
+        );
+    }
+
+    /// `initialize_shared_sqlite` accepts a WAL database and clears `PRAGMA query_only`.
+    #[tokio::test]
+    async fn shared_sqlite_accepts_wal_journal_mode_and_enables_writes() {
+        let temp = tempfile::tempdir().expect("private temporary root");
+        let path = temp.path().join("mindcore.db");
+        MindStore::open(&path)
+            .await
+            .expect("create the store")
+            .close()
+            .await;
+        let canonical = canonical_database_path(&path).expect("canonical path");
+
+        let (mut connection, _open_lock, _guard) = initialize_shared_sqlite(&canonical)
+            .await
+            .expect("shared SQLite must accept WAL database");
+        let mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+            .fetch_one(&mut connection)
+            .await
+            .expect("read journal mode");
+        let query_only: i64 = sqlx::query_scalar("PRAGMA query_only")
+            .fetch_one(&mut connection)
+            .await
+            .expect("read query_only");
+        connection.close().await.expect("close connection");
+        assert!(mode.eq_ignore_ascii_case("wal"));
+        assert_eq!(query_only, 0);
     }
 }

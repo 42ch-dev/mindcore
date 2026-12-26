@@ -73,8 +73,8 @@ pub use journal::journal_dir;
 pub use mind::Deliberation;
 #[cfg(feature = "spoke")]
 pub use mind::{
-    Capture, KnowledgePutOutcome, MemoryWriteOutcome, MemoryWriteReceipt, MemoryWriteReceiptState,
-    Mind, Recall,
+    Capture, KnowledgePutOutcome, KnowledgeRetireOutcome, MemoryWriteOutcome, MemoryWriteReceipt,
+    MemoryWriteReceiptState, Mind, Recall,
 };
 #[cfg(feature = "spoke")]
 pub use mindcore_base::boundary::CallerId;
