@@ -1,115 +1,98 @@
-# Releasing to crates.io
+# Release to crates.io
 
-A release is one flow, driven by two workflows:
+Releases run through two workflows, `.github/workflows/new-release.yml` and `.github/workflows/release.yml`.
 
-1. Dispatch `new-release.yml` (`workflow_dispatch`): it bumps the workspace
-   version, updates internal dependency pins, renders the changelog section and
-   opens the `release`-labelled bump pull request. It is the only release path,
-   including the same-core prerelease an agent prepares — see
-   [Anticipated versions and agent prereleases](#anticipated-versions-and-agent-prereleases).
+1. Dispatch `new-release.yml` (`workflow_dispatch`).
+   It bumps the workspace version, updates internal dependency pins, renders the changelog section, and opens a pull request labelled `release`.
+   This is the only release path, including same-core prereleases prepared by an agent.
+   See [Anticipated versions and agent prereleases](#anticipated-versions-and-agent-prereleases).
 2. Review and merge that pull request with the `release` label.
-3. `release.yml` runs on the merge. `prepare` resolves the version, validates the
-   `CHANGELOG.md` section and reconciles earlier release intents. `semver-gate`
-   then checks the merged commit's API diff and the migration lock, and `bind`
-   creates the `release-v<version>` intent tag on that merge commit only after
-   the gate passed — so a rejected gate leaves no current-version intent and no
-   stable tag (an older migration marker may already have been backfilled by the
-   reconciliation). The verify/publish chain defined by `.github/workflows/release.yml` uploads
-   the publishable cohort in dependency order (`tag-sqlite` marks the published migration set
-   right after the SQLite upload), and only after the whole cohort published does `finalize`
-   verify the source binding, create the annotated
-   `v<version>` tag on the merge commit and the GitHub Release from that version's
-   changelog section.
+3. Wait for `release.yml` to run on the merge commit.
+   `prepare` resolves the version, validates the `CHANGELOG.md` section, and reconciles earlier release intents.
+   `semver-gate` checks the merged commit's API diff and migration lock.
+   `bind` creates the `release-v<version>` intent tag on that merge commit only after `semver-gate` passes.
+   If the gate rejects the commit, no current-version intent tag and no stable tag are created, though reconciliation may already have backfilled an older migration marker.
+   The verify and publish chain in `.github/workflows/release.yml` uploads the publishable cohort in dependency order, and `tag-sqlite` marks the published migration set right after the SQLite upload.
+   Only after the whole cohort publishes does `finalize` verify the source binding, create the annotated `v<version>` tag on the merge commit, and create the GitHub Release from that version's changelog section.
 
-`semver-gate` is read-only (`contents: read`) and checks out the merge commit
-without persisted Git credentials: `cargo semver-checks` builds dependencies,
-and their build scripts must not run with a token that can write repository
-refs.
+`semver-gate` runs with `contents: read` and checks out the merge commit without persisted Git credentials.
+`cargo semver-checks` builds dependencies, and their build scripts must never run with a token that can write repository refs.
 
-Its baseline is the newest stable `v*` tag — the last release that completed.
-Prerelease tags never qualify: a prerelease is Git-only, so comparing against
-one would diff against a version the registry never had. With no stable tag yet
-(the first release, or a history of prereleases only) the API diff is skipped,
-and so is every crate the baseline tag itself kept private: that release never
-shipped it, so it owes no compatible API until its first upload.
+## Understand baselines and prereleases
 
-The automated diff therefore covers only the last complete stable cohort.
-Crates uploaded under a version that never got its `v<version>` tag are outside
-the baseline entirely: keeping a partial upload compatible is a maintainer
-review, not something the pipeline protects.
+`semver-gate` uses the newest stable `v*` tag as its baseline.
+Prerelease tags never qualify because they are Git-only and were never published to the registry.
+When no stable tag exists yet, the API diff is skipped.
+Any crate that the baseline tag kept private is also skipped, because it owes no compatible API until its first upload.
 
-There is no manual publish step: publishing is the last automated stage before
-the tag and starts by itself once the release pull request merged. Any SemVer
-prerelease — a version with a `-` suffix (`<core>-<identifier>`) — skips the API
-diff and the whole verify/publish chain, so a prerelease never reaches the
-registry and never claims a version there. It skips the API diff because it is
-not uploaded: there is no registry version to keep compatible. The
-migration-lock step still runs for it, because a tagged prerelease ships the
-same migration set a stable release would. A stable version is always gated.
+The automated diff covers only the last complete stable cohort.
+Crates uploaded under a version that never received a `v<version>` tag sit outside the baseline.
+Keeping a partial upload compatible is a maintainer review responsibility.
 
-The stable tag comes last: `finalize` creates `v<version>` only after the whole cohort published,
-so a failure mid-chain leaves some of the cohort on the registry and **no stable tag**. What a
-failed release may have left behind is bookkeeping, not a release:
+No manual publish step exists.
+Publishing starts automatically after the release pull request merges.
+Any SemVer prerelease (`<core>-<identifier>`) skips both the API diff and the verify and publish chain, so it never reaches crates.io or claims a version there.
+The migration-lock step still runs for prereleases, because a tagged prerelease ships the same migration set as a stable release.
+Stable versions are always gated.
+
+`finalize` creates `v<version>` only after the whole cohort publishes.
+If the chain fails mid-way, some crates stay on the registry with **no stable tag**.
+Any tags left behind are bookkeeping rather than a completed release.
 
 | Tag | Meaning |
 | --- | --- |
-| `release-v<version>` | intent — this version is bound to this merge commit (`bind`, after the gate) |
-| `migrations-v<version>` | the migration set that reached the registry (`tag-sqlite`, after the SQLite upload) |
-| `v<version>` | the release — created by `finalize`, only after the full cohort |
+| `release-v<version>` | Intent tag binding this version to this merge commit (`bind`, after the gate) |
+| `migrations-v<version>` | Migration set that reached the registry (`tag-sqlite`, after the SQLite upload) |
+| `v<version>` | Completed release tag (`finalize`, only after the full cohort) |
 
-An intent whose `mindcore-sqlite@<version>` is not on crates.io stays exactly that: an intent. The
-reconciliation in `prepare` logs it as unresolved and writes no tag, because a 404 answers only
-whether that one crate is missing — it is not proof that the rest of the cohort never shipped.
+An intent whose `mindcore-sqlite@<version>` is missing on crates.io stays an intent.
+`prepare` logs it as unresolved and writes no tag, because a `404` proves only that one crate is missing rather than that the rest of the cohort never shipped.
 
-Recovery is action-only. Stop when it is unclear whether anything reached the registry — a 404 for
-one crate's `<version>` is not proof that the rest of the cohort never shipped — and never hand-edit,
-delete or retag a release tag (`release-v<version>`, `migrations-v<version>`, `v<version>`). Continue
-through an action instead:
+## Recover from a failed release
 
-- **Zero-upload or partial-upload uncertainty**: stop and escalate to the owner. Do not delete the
-  intent tag or retry the same version from a corrected commit; the recovery is a new prerelease
-  dispatch (a new version) or the owner-authorized recovery action.
-- **Transient registry failure** (a 5xx, a timeout, a lost connection): re-run the failed
-  `verify-*`/`publish-*` pair on the same commit. Each pair is idempotent — every version already on
-  crates.io is skipped — so the rerun uploads only what is missing, and `finalize` then tags the
-  merge commit the chain started from.
-- **A defect in what was already published**: a merged release pull request is history — the merge,
-  the intent tag and every uploaded version stay as they are, and the pull request is neither
-  reopened nor rebased. A rerun cannot complete the cohort and a registry version is immutable, so
-  the next action is a new fix-forward release dispatch (a new prerelease) or the owner-authorized
-  recovery action. Because this release never created `v<version>`, the automated diff still
-  compares against the last complete cohort: keeping the partially uploaded versions compatible is a
-  maintainer review, and a replacement must not break them unless they are yanked or the change is
-  explicitly treated as breaking.
-- **Yank only versions that exist.** `cargo yank` is per version: yank the versions the chain
-  uploaded, and never a crate/version it never reached.
+Stop if you cannot tell whether anything reached the registry.
+A `404` for one crate version does not prove the rest of the cohort never shipped.
+Never hand-edit, delete, or retag `release-v<version>`, `migrations-v<version>`, or `v<version>`.
 
-Re-running the failed run (`gh run rerun`) replays the same merge commit end to end: uploads skip
-what exists, and `finalize` accepts a tag that already points at that commit and leaves an existing
-GitHub Release alone.
+Choose the recovery action that matches the failure.
+
+- **Zero-upload or partial-upload uncertainty.** Stop and escalate to the owner.
+  Do not delete the intent tag or retry the same version from a corrected commit.
+  Recover with a new prerelease dispatch at a new version or an owner-authorized recovery action.
+- **Transient registry failure (`5xx`, timeout, or lost connection).** Rerun the failed `verify-*` and `publish-*` pair on the same commit.
+  Each pair is idempotent and skips versions already on crates.io, so the rerun uploads only what is missing.
+  `finalize` then tags the original merge commit.
+- **Defect in already-published crates.** Treat the merged release pull request as history.
+  Leave the merge, intent tag, and uploaded versions in place, and do not reopen or rebase the pull request.
+  Because registry versions are immutable and a rerun cannot fix published code, dispatch a new fix-forward prerelease or wait for an owner-authorized recovery action.
+  Because no `v<version>` tag was created, the automated diff still compares against the last complete cohort.
+  Keep the partially uploaded versions compatible through maintainer review unless they are yanked or explicitly treated as breaking.
+- **Yanking.** `cargo yank` operates per version.
+  Yank only the versions that the chain uploaded, never a crate version it never reached.
+
+Running `gh run rerun` replays the same merge commit end to end.
+Uploads skip existing versions, and `finalize` accepts a tag that already points at that commit and leaves an existing GitHub Release alone.
 
 ## Anticipated versions and agent prereleases
 
-The released-version authority is crates.io and the `v*` tags, never the workspace number.
-`Cargo.toml` carries the current `[workspace.package] version`; `CHANGELOG.md` carries the sections
-prepared for it and for the version after — a section may sit in the tree ahead of the release it
-describes, ready to ship, which is not a claim that it shipped. What the registry holds and what is
-tagged is read from crates.io and the repository's
-[tags](https://github.com/42ch-dev/mindcore/tags); this page states neither. The workspace number
-grants no release authority, and a version already prepared on `main` is not re-cut as itself.
+crates.io and the `v*` tags are the released-version authority, never the workspace version.
+`Cargo.toml` holds the current `[workspace.package] version`.
+`CHANGELOG.md` holds sections prepared for it and for the next version.
+A prepared section does not prove that a version shipped.
+Check crates.io and the repository [tags](https://github.com/42ch-dev/mindcore/tags) for what actually shipped.
+A version already prepared on `main` is not re-cut as itself.
 
-Every release is cut by dispatching `new-release.yml` — its sole `version` input and the
-validation it runs are defined there; there is no `prerelease` checkbox, and no manual release
-branch, release pull request, tag or GitHub Release path.
+Cut every release by dispatching `new-release.yml` with its `version` input.
+There is no `prerelease` checkbox and no manual release branch, pull request, tag, or GitHub Release path.
 
-An agent-prepared release is a prerelease (`X.Y.Z-<identifier>`), dispatched against `main`.
-`next-version.mjs` and `bump-version.mjs` infer prerelease handling directly from the SemVer `-`
-suffix (while keeping the `--prerelease` CLI flag for strict same-core validation). A higher-core
-prerelease follows the forward-only rule; a same-core prerelease requires an untagged core
-(`v<core>`) matching the workspace's `major.minor.patch` — from a stable workspace any same-core
-prerelease is accepted, and from a prerelease workspace only a strictly higher same-core prerelease
-is accepted — and also refuses an already-tagged target (`v<version>`) before a release pull
-request can open. Take the target from the configuration, not from this page:
+An agent-prepared release is a prerelease (`X.Y.Z-<identifier>`) dispatched against `main`.
+`next-version.mjs` and `bump-version.mjs` infer prerelease handling from the SemVer `-` suffix, and keep the `--prerelease` flag for strict same-core validation.
+A higher-core prerelease follows the forward-only rule.
+A same-core prerelease requires an untagged core (`v<core>`) matching the workspace `major.minor.patch`, and refuses an already-tagged target (`v<version>`).
+From a stable workspace, any same-core prerelease is accepted.
+From a prerelease workspace, only a strictly higher same-core prerelease is accepted.
+
+Read the target core from workspace configuration before dispatching.
 
 ```bash
 set -e
@@ -123,178 +106,139 @@ node tooling/release/next-version.mjs "$target_version"
 gh workflow run new-release.yml --ref main -f version="$target_version"
 ```
 
-For any same-core prerelease target `X.Y.Z-<identifier>`, neither `vX.Y.Z` nor `v<target>` may be
-tagged, and when the workspace is already a prerelease the target must be strictly greater than the
-current workspace version — it refuses an equal or lower prerelease, a released core or target, and
-a shallow or unreadable clone, and never reads a missing answer as "untagged". The explicit
-`--prerelease` CLI flag applies that same rule while also refusing a blank input, a stable target,
-or a different core. The dispatch then bumps `[workspace.package]`, every member lock entry, every
-internal Cargo `version` pin, and internal workspace path dependencies in the Native Shell consumer
-manifests and lockfiles (`fixtures/native-shell-consumer/nsh.{json,lock}` and
-`apps/mind-viewer/nsh.{json,lock}`), leaving external registry dependencies untouched. It then
-renders the `## [<version>]` changelog section — copying the prepared stable core's `## [<core>]`
-notes into it (while that section stays in place) when cutting from that stable core (which strictly
-requires `## [<core>]` to exist) or when `## [<core>]` exists in `CHANGELOG.md`, and omitting `--core` otherwise so `git-cliff --unreleased`
-generates notes from commits after the previous tag — and opens the `release`-labelled pull
-request. A section already committed for the target version is preserved as reviewed: only generated
-entries it does not already carry are added. Review that section on the pull request — what merges
-is what gets tagged — then merge it: `release.yml` tags the merge commit from Git and uploads
-nothing.
+The same-core check refuses an equal or lower prerelease, a released core or target, and a shallow or unreadable clone.
+It never treats a missing answer as untagged.
+The explicit `--prerelease` flag applies the same rule and also refuses blank input, a stable target, or a different core.
 
-A stable version dispatched through `version` follows the forward-only rule: it must be greater than
-the current workspace version — equality is accepted only before any `v*` tag exists, where naming
-the current version is how the first release ships — and a blank dispatch still takes the next patch
-of a stable version (or the core of a prerelease).
+The dispatch updates `[workspace.package]`, every member lock entry, every internal Cargo `version` pin, and internal workspace path dependencies in `fixtures/native-shell-consumer/nsh.{json,lock}` and `apps/mind-viewer/nsh.{json,lock}`.
+It leaves external registry dependencies untouched.
 
-**The stable cut is the owner's, through the same dispatch.** After the prerelease, a blank dispatch
-resolves the current version to its core — a prerelease's default bump is its core. Cutting that
-stable version, and merging the release pull request it opens, is the owner's action; an agent must
-not dispatch it without the owner's authorization.
+Next, it renders the `## [<version>]` section in `CHANGELOG.md`.
 
-## Publish order
+- When cutting from a stable core (which requires `## [<core>]` to exist), or when `## [<core>]` already exists in `CHANGELOG.md`, it copies those prepared notes into `## [<version>]` and keeps `## [<core>]` in place.
+- Otherwise, it omits `--core` so `git-cliff --unreleased` generates notes from commits after the previous tag.
+- If a section for the target version is already committed, it preserves that reviewed text and adds only missing generated entries.
+
+Review the changelog section on the pull request, because what merges is what gets tagged.
+When you merge, `release.yml` tags the merge commit from Git and uploads nothing.
+
+A stable version passed in `version` follows the forward-only rule and must be greater than the current workspace version.
+Equality is accepted only before any `v*` tag exists, which lets the first release ship at the current version.
+A blank dispatch takes the next patch of a stable version or the core of a prerelease.
+
+**The stable cut belongs to the owner through the same dispatch.**
+After a prerelease, a blank dispatch resolves the current version to its core.
+An agent must not dispatch a stable cut or merge its release pull request without owner authorization.
+
+## Follow the publish order
 
 ```
 mindcore-base → mindcore-spi → mindcore-sqlite → mindcore-runtime → { mindcore-nshm, mindcore-cli }
 ```
 
-crates.io resolves a dependency only after it is already published, and each public crate pins the
-registry version of the crates it actually depends on. The order below is the topological order of
-those edges — not a claim that every crate depends on every earlier one:
+crates.io resolves a dependency only after that dependency is already published.
+Each public crate pins the registry version of the crates it actually depends on.
+This list matches the topological order of those edges.
 
 - `mindcore-base` has no internal dependency.
 - `mindcore-spi` depends on `mindcore-base`.
 - `mindcore-sqlite` depends on `mindcore-base` and `mindcore-spi`.
-- `mindcore-runtime` depends on `mindcore-base`, `mindcore-spi` and `mindcore-sqlite`; the
-  knowledge, SPOKE, deliberation and serving layers ship as its additive Cargo features, so no
-  separate crate is published for them.
-- `mindcore-nshm` is the fifth public crate and depends on `mindcore-base` and `mindcore-runtime`;
-  its `verify-nshm`/`publish-nshm` pair waits on `publish-runtime`.
-- `mindcore-cli` is the sixth public crate (shipping the `mindcore` binary) and depends on
-  `mindcore-base` and `mindcore-runtime`; its `verify-cli`/`publish-cli` pair also waits on
-  `publish-runtime`, and `PUBLISHABLE` in `tooling/semver/check.mjs` lists it last.
+- `mindcore-runtime` depends on `mindcore-base`, `mindcore-spi`, and `mindcore-sqlite`.
+  The knowledge, SPOKE, deliberation, and serving layers ship as additive Cargo features of `mindcore-runtime`, not as separate crates.
+- `mindcore-nshm` depends on `mindcore-base` and `mindcore-runtime`.
+  Its `verify-nshm` and `publish-nshm` jobs wait on `publish-runtime`.
+- `mindcore-cli` ships the `mindcore` binary and depends on `mindcore-base` and `mindcore-runtime`.
+  Its `verify-cli` and `publish-cli` jobs wait on `publish-runtime`, and `PUBLISHABLE` in `tooling/semver/check.mjs` lists it last.
 
-`finalize` waits for both `publish-nshm` and `publish-cli`. Up through `publish-runtime`, the
-`verify-*`/`publish-*` chain stops on the first failure so no later crate uploads. The two leaf
-pairs (`verify-nshm`/`publish-nshm` and `verify-cli`/`publish-cli`) both depend on
-`publish-runtime` and publish independently in parallel, so a failure in one leaf withholds
-`finalize` without stopping the other leaf from uploading.
+`finalize` waits for both `publish-nshm` and `publish-cli`.
+Through `publish-runtime`, the chain stops on the first failure so no later crate uploads.
+The two leaf pairs (`verify-nshm` with `publish-nshm`, and `verify-cli` with `publish-cli`) run independently in parallel after `publish-runtime`.
+A failure in one leaf withholds `finalize` without stopping the other leaf from uploading.
 
-Each pair is idempotent. `tooling/release/verify-crate.sh` runs `cargo publish --locked --dry-run`;
-`tooling/release/publish-crate.sh` reads the workspace version from `cargo metadata`, skips the
-crate when `https://crates.io/api/v1/crates/<crate>/<version>` already answers `200`, uploads with
-`cargo publish --locked --no-verify`, retries transient registry responses (502/503/504, timeouts)
-with backoff, and treats "already exists on crates.io" as success. Re-running the failed job
-therefore resumes from the first crate that is still missing — a version can never be uploaded
-twice.
+Each pair is idempotent.
 
-After an upload the script waits until the version is listed in the sparse index
-(`https://index.crates.io/<path>`) before its job finishes, up to 30 attempts ten seconds apart.
-That is the view `cargo` resolves through: the crates.io API answers earlier, so the API check alone
-would let `mindcore-spi` start while `mindcore-base` is still unresolvable. A version already listed
-there passes on the first check, so a resumed job does not wait.
+- `tooling/release/verify-crate.sh` runs `cargo publish --locked --dry-run`.
+- `tooling/release/publish-crate.sh` reads the workspace version from `cargo metadata`.
+- If `https://crates.io/api/v1/crates/<crate>/<version>` already returns `200`, the script skips the crate.
+- Otherwise, it uploads with `cargo publish --locked --no-verify`, retries transient registry errors (`502`, `503`, `504`, and timeouts) with backoff, and treats "already exists on crates.io" as success.
+- Rerunning a failed job resumes from the first missing crate and never uploads a version twice.
 
-The script does not run the SemVer check: `semver-gate` runs
-`node tooling/semver/check.mjs --blocking` on the merge commit before `bind`
-creates the version's intent tag and the first crate uploads. `--blocking` is required because
-HEAD is not yet a tag commit there, and checking before the tag means a rejected
-release leaves no tag behind — the next release then still diffs against the
-last version that actually shipped.
+After uploading, the script polls the sparse index (`https://index.crates.io/<path>`) up to 30 times, 10 seconds apart, until the version appears.
+Cargo resolves through the sparse index, whereas the crates.io API answers earlier.
+Waiting prevents `mindcore-spi` from starting while `mindcore-base` is still unresolvable.
+A version already listed passes on the first check.
 
-## Migration baseline
+The publish script does not run the SemVer check.
+`semver-gate` runs `node tooling/semver/check.mjs --blocking` on the merge commit before `bind` creates the intent tag and before the first crate uploads.
+`--blocking` is required because `HEAD` is not yet a tag commit there.
+Checking before tagging ensures a rejected release leaves no tag behind, so the next release still diffs against the last shipped version.
 
-`mindcore-sqlite` embeds the migration set and a consumer's database comes from that crate, so the
-set becomes the published one the moment `publish-sqlite` succeeds — not when the whole cohort
-finishes. `tag-sqlite` therefore pushes `migrations-v<version>` at the merge commit right after
-that upload, and every later job in the chain waits for it.
+## Maintain the migration baseline
 
-`tooling/migrations/check.mjs` compares the working tree against the newest `migrations-v*` tag,
-falling back to the newest stable `v*` release for history before that tag existed. `prepare`
-reconciles older intents first and `semver-gate` runs the lock check after that, before the first
-upload — so the baseline the check reads is already settled. The later `v<version>` tag records the
-full cohort; it is not the migration baseline, because the migrations reached consumers earlier.
+`mindcore-sqlite` embeds the migration set, so that set becomes published as soon as `publish-sqlite` succeeds.
+`tag-sqlite` pushes `migrations-v<version>` at the merge commit right after that upload, and every later job waits for it.
 
-A `404` for `mindcore-sqlite@<version>` answers only that one crate's absence. It says nothing
-about the other publishable crates, so the reconciliation records no "skipped" verdict from it:
-the intent stays unresolved and a maintainer decides what happened.
+`tooling/migrations/check.mjs` compares the working tree against the newest `migrations-v*` tag, falling back to the newest stable `v*` tag for earlier history.
+`prepare` reconciles older intents before `semver-gate` runs the lock check, so the baseline is settled before the first upload.
+The later `v<version>` tag records the full cohort, not the migration baseline.
 
-## Breaking changes
+A `404` for `mindcore-sqlite@<version>` confirms only that crate's absence.
+Reconciliation records no "skipped" verdict from it, leaves the intent unresolved, and defers to a maintainer.
 
-Land a breaking API change in ordinary pull requests — do not bump the
-workspace version outside the release PR. Off a tag commit
-`tooling/semver/check.mjs` reports the `cargo semver-checks` diff as
-non-blocking, so the PR merges; the release PR's minor bump is what makes the
-change releasable, and the `semver-gate` job then runs the same check with
-`--blocking` on the merged commit, verifying the new version against the
-previous release before the tag exists.
+## Land breaking changes
 
-## Preconditions
+Land breaking API changes in ordinary pull requests without bumping the workspace version.
+Off a tag commit, `tooling/semver/check.mjs` reports the `cargo semver-checks` diff as non-blocking, so ordinary pull requests merge.
+The release pull request's minor bump makes the change releasable.
+`semver-gate` then runs `tooling/semver/check.mjs --blocking` on the merged commit to verify the new version against the previous release before any tag exists.
 
-Check these before the first release; each one makes `cargo publish` fail rather than publish
-something wrong:
+## Check preconditions before the first release
 
-- Each publishable crate listed by `tooling/semver/check.mjs` is publishable: `publish` is unset
-  or lists `crates-io` (not `publish = false`).
-- Every internal dependency edge carries a `version` next to its `path`. The registry ignores
-  `path`, so a bare `{ path = "../mindcore-base" }` publishes a manifest nobody can resolve.
-- `mindcore-sqlite` ships its `sqlx` offline cache: `crates/mindcore-sqlite/.sqlx` is a symlink to
-  the workspace `.sqlx`, and the crate's `include` list carries `.sqlx/*.json`. The crate uses
-  compile-time `sqlx::query!` macros, so the packaged crate only builds when that cache is inside
-  it. A symlink that is missing after clone means the publish fails during Cargo's verification
-  build, not at the registry.
-- The workspace version in `Cargo.toml` is the version `release.yml` tagged: the script reads that
-  version, so the tag and the registry have to agree.
-- Every crate name is claimed on crates.io and carries this repository's trusted publisher (see
-  below); the repository stores no registry secret.
+Verify each precondition before releasing, because each one causes `cargo publish` to fail.
 
-## Name claims and Trusted Publishing
+- Every crate listed by `PUBLISHABLE` in `tooling/semver/check.mjs` allows publishing (`publish` is unset or lists `crates-io`, not `publish = false`).
+- Every internal dependency edge specifies `version` alongside `path`, because crates.io ignores `path`.
+- `mindcore-sqlite` ships its `sqlx` offline cache.
+  `crates/mindcore-sqlite/.sqlx` is a symlink to the workspace `.sqlx`, and the crate's `include` list contains `.sqlx/*.json`.
+  Because the crate uses compile-time `sqlx::query!` macros, a missing symlink fails Cargo's verification build.
+- The workspace version in `Cargo.toml` matches the version that `release.yml` tags.
+- Every crate name is claimed on crates.io and registers this repository as a trusted publisher. The repository stores no registry secret.
 
-Every name is claimed before its first release, so no crate is published by hand:
+## Claim crate names and configure Trusted Publishing
 
-- `mindcore-base`, `mindcore-spi` and `mindcore-sqlite` were claimed by a local publish from the
-  maintainer's machine before this workflow existed; what they carry is on crates.io.
-- `mindcore-runtime` is claimed by a minimal placeholder package published separately; that claim
-  is not part of this repository and is not repeated here. The two former sub-crates were removed
-  from the workspace and are no longer published — their registry placeholders were cleaned up —
-  and the layers they carried now ship as additive features of `mindcore-runtime`. `mindcore-nshm`
-  and `mindcore-cli` (which ships the `mindcore` binary) still await the Owner's crates.io claim
-  and Trusted Publishing registration. The crate is named `mindcore-cli` rather than `mindcore`
-  because `mindcore` is already occupied on crates.io by an unrelated third-party package, while
-  `mindcore-cli` is available; its `[[bin]]` target keeps the `mindcore` binary name.
+Claim each crate name before its first release so no crate requires manual publishing.
 
-Which versions the registry holds is read on crates.io and in the repository's
-[releases](https://github.com/42ch-dev/mindcore/releases) and
-[tags](https://github.com/42ch-dev/mindcore/tags) — this page pins none. `Cargo.toml` holds the
-current workspace version and `CHANGELOG.md` the sections prepared for it, shipped or not, and no
-workspace number grants release authority. A prerelease of a prepared core is that core's
-agent-prepared cut — dispatched through New release, tagged from Git and never uploaded — and the
-later stable cut of the same core stays the owner's action through the same dispatch.
-`tooling/release/bump-version.mjs` only moves forward for stable targets and higher-core
-prereleases, so a local recipe that lowers the version to another core or an older release is
-refused. For a same-core prerelease (inferred from the `-` suffix, or forced with `--prerelease`),
-with neither `v<core>` nor `v<target>` tagged, it allows moving an untagged stable workspace to a
-same-core prerelease (`X.Y.Z` -> `X.Y.Z-<identifier>`) or advancing a prerelease workspace to a
-strictly higher same-core prerelease (`X.Y.Z-<old>` -> `X.Y.Z-<new>`).
+- `mindcore-base`, `mindcore-spi`, and `mindcore-sqlite` were claimed by a local publish before this workflow existed.
+- `mindcore-runtime` was claimed by a minimal placeholder package published separately outside this repository.
+  Two former sub-crates were removed and their registry placeholders cleaned up.
+  Their layers now ship as additive features of `mindcore-runtime`.
+- `mindcore-nshm` and `mindcore-cli` still await the owner's crates.io claim and Trusted Publishing registration.
+  The CLI crate is named `mindcore-cli` because an unrelated third-party package already occupies `mindcore` on crates.io, while its `[[bin]]` target keeps the name `mindcore`.
 
-Trusted Publishing comes after the claim: for each publishable crate on crates.io, add this
-repository and `.github/workflows/release.yml` as a trusted publisher. From that point each
-`publish-*` job mints a short-lived OIDC token (`rust-lang/crates-io-auth-action`); the repository
-stores no registry secret and no secret has to be rotated. A crate whose trusted publisher is not
-registered yet makes its `publish-*` job fail before uploading, so register every publishable crate
-before the first release.
+Check crates.io and the repository [releases](https://github.com/42ch-dev/mindcore/releases) and [tags](https://github.com/42ch-dev/mindcore/tags) for shipped versions.
+`Cargo.toml` holds the current workspace version and `CHANGELOG.md` holds prepared sections, shipped or not, and neither grants release authority.
+A prerelease of a prepared core is dispatched through `new-release.yml`, tagged from Git, and never uploaded.
+The later stable cut remains the owner's action through the same dispatch.
 
-Verification and upload are separate jobs because verification needs a build and the upload needs
-a credential, and the two must never share a process. Unsetting `CARGO_REGISTRY_TOKEN` and the
-`ACTIONS_ID_TOKEN_REQUEST_*` variables with `env -u` is not enough: the step's parent shell still
-holds them, so a dependency's build script could read the token from the parent's environment or
-mint one from the OIDC request variables. Each `verify-*` job therefore runs `verify-crate.sh` with
-`contents: read` only, no `id-token` and `persist-credentials: false` — the job holds no publish
-credential at all. Each `publish-*` job has `contents: read` plus `id-token: write` (the only
-permissions it needs), receives the minted token only for its upload step, and publishes with
-`--no-verify`, so no dependency build script runs in a credential-bearing job.
+`tooling/release/bump-version.mjs` allows only forward moves for stable targets and higher-core prereleases.
+For a same-core prerelease (inferred from `-` or forced with `--prerelease`), neither `v<core>` nor `v<target>` may be tagged.
+Under that condition, it allows moving an untagged stable workspace from `X.Y.Z` to `X.Y.Z-<identifier>`.
+It also allows moving a prerelease workspace from `X.Y.Z-<old>` to a strictly higher `X.Y.Z-<new>`.
 
-## Verify
+After claiming a crate, add this repository and `.github/workflows/release.yml` as a trusted publisher on crates.io.
+Each `publish-*` job then mints a short-lived OIDC token with `rust-lang/crates-io-auth-action`.
+No registry secret is stored or rotated.
+If a crate lacks trusted publisher registration, its `publish-*` job fails before uploading.
 
-For each crate, in order:
+Verification and upload run in separate jobs so build scripts never share a process with publish credentials.
+Unsetting `CARGO_REGISTRY_TOKEN` and `ACTIONS_ID_TOKEN_REQUEST_*` with `env -u` is insufficient because the parent shell still holds them.
+
+- Each `verify-*` job runs `verify-crate.sh` with `contents: read`, no `id-token`, and `persist-credentials: false`.
+- Each `publish-*` job has `contents: read` and `id-token: write`, receives the minted token only for its upload step, and runs with `--no-verify` so no dependency build script executes with credentials.
+
+## Verify published crates
+
+Run these checks for each published crate in order.
 
 ```bash
 cargo search mindcore-base
@@ -302,27 +246,24 @@ cargo search mindcore-base
 curl -fsS -H 'User-Agent: mindcore-release-check' https://index.crates.io/mi/nd/mindcore-base
 ```
 
-`cargo search`, the crates.io web page and the API can answer a few seconds before `cargo`'s own
-index refresh sees a new version; confirm all published versions match the workspace version, then
-confirm docs.rs built each one.
+`cargo search`, the crates.io web page, and the API can lag or answer a few seconds before Cargo's local index refresh sees a new version.
+Confirm that every published version matches the workspace version, and confirm that docs.rs built each crate.
 
-## Rollback
+## Roll back a broken release
 
-`cargo yank --version <version> <crate>` (or the crates.io UI) marks a version unusable for new
-resolutions. It does not delete anything: the version stays downloadable for existing lock files,
-the name stays claimed, and the same version number cannot be published again. Yanking the versions
-that shipped is the rollback for a broken release — and only those, since a version a failed chain
-never uploaded does not exist to yank. To ship a fix, publish a new version.
+Run `cargo yank --version <version> <crate>` or use the crates.io UI to mark a broken version unusable for new resolutions.
+Yanking does not delete the crate.
+The version stays downloadable for existing lock files, the name stays claimed, and the same version number cannot be published again.
+Yank only versions that actually shipped, because versions never uploaded do not exist to yank.
+Ship the fix as a new version.
 
-## Not published
+## Review non-public crates
 
-`mindcore-daemon`, `mindcore-reference` and `mindcore-consumer-tests` are
-`publish = false`: they are the delivery surfaces of this repository — the peer host and the
-rendering reference — plus the external consumer test crate, not a supported public API,
-and the workflow has no job for them.
+`mindcore-daemon`, `mindcore-reference`, and `mindcore-consumer-tests` set `publish = false`.
+They are the peer host, the rendering reference, and the external consumer test crate rather than supported public APIs.
+The release workflow has no job for them.
 
-## Documentation
+## Check docs.rs builds
 
-docs.rs builds every published crate automatically from the upload; there is no documentation site
-to deploy. A failed docs.rs build shows on the crate's docs.rs page and does not affect the
-published version.
+docs.rs builds every published crate automatically from each upload, and there is no documentation site to deploy.
+A failed docs.rs build appears on that crate's docs.rs page and does not affect the published version.

@@ -1,105 +1,101 @@
-# Migrating from `tools.mindcore.adopt`
+# Migrate from `tools.mindcore.adopt`
 
-Adoption is served only as the published protocol operation `knowledge.adopt`, under the
-`spoke-knowledge-adoption` capability, and requires `spoke-knowledge`. The private product tool
-`tools.mindcore.adopt` is removed: the runtime drops that id from every host registration, so no
-manifest advertises it and no handler answers it.
+Adoption is served only as the published protocol operation `knowledge.adopt` under the `spoke-knowledge-adoption` capability, and it requires `spoke-knowledge`.
+The private product tool `tools.mindcore.adopt` is removed.
+The runtime drops that ID from every host registration, so no manifest advertises it and no handler answers it.
 
-## Field mapping
+## Update your request and response fields
 
-A caller moves as follows.
+Map callers from the removed product tool to `knowledge.adopt` as follows.
 
 | Product tool | Protocol operation |
 | --- | --- |
 | `entry_id` | `source_entry_id` |
-| positive integer `expected_source_revision` | positive integer `source_revision` |
-| — | `source_scope_id`, required: it must equal `ServeFaces.adoption`'s `AdoptionRoute.scope_id` |
-| — | `destination_scope_id`, required: the admitted Mind's scope id |
-| — | `idempotency_key`, required: 1–128 code points |
-| — | `destination_entry_id`, optional: absent, the copy takes the resolved terminal's entry id |
+| Positive integer `expected_source_revision` | Positive integer `source_revision` |
+| None | `source_scope_id`, required. Must equal `AdoptionRoute.scope_id` in `ServeFaces.adoption`. |
+| None | `destination_scope_id`, required. The admitted Mind's scope ID. |
+| None | `idempotency_key`, required. `1` to `128` code points. |
+| None | `destination_entry_id`, optional. If absent, the copy takes the resolved terminal entry ID. |
 | `outcome` `created` | `outcome` `adopted` |
-| `outcome` `already_present`, `entry` | unchanged |
+| `outcome` `already_present`, `entry` | Unchanged |
 
-## The destination moved
+## Target the admitted Mind collection
 
-The destination is no longer per-principal. `knowledge.adopt` writes the copy into the knowledge
-collection of the Mind the call is admitted against — the same collection that Mind's
-`knowledge.get`/`list` read — not into a collection selected for the adopting principal. A copy is
-therefore readable through the same `knowledge.get`/`list` that admitted the adoption.
+The destination is no longer per principal.
+`knowledge.adopt` writes the copy into the knowledge collection of the Mind that admitted the call, which is the same collection that Mind's `knowledge.get` and `knowledge.list` read.
+Any copy is therefore readable through the same `knowledge.get` and `knowledge.list` operations that admitted the adoption.
 
-No host field and no wire member picks that collection: `destination_scope_id` selects the Mind,
-and the Mind's registry row supplies the collection it serves.
+No host field and no wire member picks that collection.
+`destination_scope_id` selects the Mind, and the Mind's registry row supplies the collection it serves.
 
-The slot rules are per collection: it holds one slot per `destination_entry_id`, and the first
-adoption of a given id claims it. A repeat answers `already_present` with the stored copy only
-when its anchor names the same source revision. A copy adopted at another revision is
-`REVISION_CONFLICT` with `details.adopted_revision`, and a peer whose admitted selection hides the
-copy is answered the occupancy refusal, not the copy.
+Slot rules apply per collection.
 
-Adoption consults no workflow-facing setting: it needs one live grant in that Mind's space,
-covering both `knowledge_write` and `knowledge_read`. A principal holding that grant adopts
-normally.
+- Each collection holds one slot per `destination_entry_id`, and the first adoption claims that slot.
+- A repeat returns `already_present` with the stored copy only when its anchor names the same source revision.
+- Adopting at a different revision fails with `REVISION_CONFLICT` and `details.adopted_revision`.
+- A peer whose admitted selection hides the copy receives the occupancy refusal instead of the copy.
 
-## Breaking assembly change
+Adoption checks no workflow-facing setting.
+It requires one live grant in that Mind's space covering both `knowledge_write` and `knowledge_read`.
 
-A host that pointed the adoption source at a collection a Mind serves used to assemble, because
-the copy went to a collection selected per principal. Assembly now refuses that configuration
-(`InvalidInput`, "the adoption source <collection> is a registered Mind's knowledge collection"),
-and refuses a source scope id equal to a registered Mind's id the same way. Every registered Mind
-is a possible destination, so the collision is refused whatever Mind holds it; the port repeats
-both checks per call, because a Mind created after assembly can still take a colliding id or
-collection.
+## Fix breaking assembly changes
 
-Migrate by:
+Hosts that pointed the adoption source at a collection served by a Mind previously assembled, because the copy went to a per-principal collection.
+Assembly now refuses that configuration with `InvalidInput` and the message `"the adoption source <collection> is a registered Mind's knowledge collection"`.
+Assembly also refuses a source scope ID equal to any registered Mind's ID.
 
-1. naming a distinct adoption source collection — it must differ from every registered Mind's
-   knowledge collection, and its scope id from every registered Mind's id, and
-2. no longer expecting any configuration to name an adoption destination — the admitted Mind's
-   registry row is that destination.
+Because every registered Mind is a possible destination, any collision fails assembly.
+The port repeats both checks on each call, because a Mind created after assembly can still claim a colliding ID or collection.
 
-## Two behaviour changes
+Update your host configuration with these two steps.
 
-- **Knowledge adoption requires the knowledge grant as well.** Admission runs the Mind's admission
-  and then the operation's own grant, so a peer the knowledge face does not admit — or one whose
-  live grant there does not cover both `knowledge_write` and `knowledge_read` — answers
-  `NOT_AUTHORIZED` where the product tool served it. That includes a replayed adoption: the grant
-  is checked at admission, before Connect answers the recorded outcome.
-- **The source resolves through its retirement chain before the copy is written.** An adopted
-  entry's anchor names the live terminal rather than a retired hop. A chain that cannot resolve —
-  a cycle, an ambiguous merge, a missing hop, more than 32 edges — answers `SOURCE_RETIRED` with
-  `details.retirement_chain`.
+1. Name a distinct adoption source collection that differs from every registered Mind's knowledge collection, and choose a scope ID that differs from every registered Mind's ID.
+2. Remove any expectation that configuration names an adoption destination. The admitted Mind's registry row is the destination.
 
-## Refusal vocabulary
+## Account for behavior changes
 
-The local refusals are the protocol's:
+Two runtime behaviors changed from `tools.mindcore.adopt`.
+
+- **Knowledge grants are always required.** Admission runs the Mind admission and then checks the operation grant.
+  A peer that the knowledge admission rejects, or one whose live grant lacks both `knowledge_write` and `knowledge_read`, receives `NOT_AUTHORIZED`.
+  This check also applies to replayed adoptions, because admission runs before Connect returns the recorded outcome.
+- **Sources resolve through their retirement chain first.** An adopted entry anchor names the live terminal instead of a retired hop.
+  A chain that cannot resolve because of a cycle, an ambiguous merge, a missing hop, or more than 32 edges fails with `SOURCE_RETIRED` and `details.retirement_chain`.
+
+## Handle refusal codes
+
+Local refusals match the protocol refusal vocabulary.
 
 | Refusal | Meaning |
 | --- | --- |
-| `NOT_FOUND` | missing, private or out-of-scope source |
-| `REVISION_CONFLICT` | a copy already adopted at another revision (`details.adopted_revision`) |
-| `NOT_AUTHORIZED` | another destination scope |
-| `ADOPTION_ANCHOR_IMMUTABLE` | a put that would detach a stored anchor |
+| `NOT_FOUND` | Missing, private, or out-of-scope source |
+| `REVISION_CONFLICT` | Copy already adopted at another revision (`details.adopted_revision`) |
+| `NOT_AUTHORIZED` | Another destination scope |
+| `ADOPTION_ANCHOR_IMMUTABLE` | A put that would detach a stored anchor |
 
-The contract's `owner`/`disclosure` reset is not applied: a copy inherits the source's governance.
+The contract reset for `owner` and `disclosure` is not applied.
+A copy inherits the governance of its source.
 
-## Storage compatibility
+## Check storage compatibility
 
-The first upload to crates.io fixed the migration set: migration files are immutable from then on,
-and new schema arrives only as appended files. The set is locked in
-`tooling/migrations/migrations.lock.json`, written in the release PR and re-checked on the tagged
-commit. A database whose applied migrations still match the embedded set reopens normally and keeps
-its records; a pre-release checkout whose `0001_init.sql` differs from the locked file is refused.
-[Storage compatibility](storage-compatibility.md) is the full contract for what `open` accepts and
-refuses.
+The first upload to crates.io fixed the migration set.
+Existing migration files are immutable, and new schema arrives only as appended files.
+`tooling/migrations/migrations.lock.json` locks that set.
+It is written in the release pull request and re-checked on the tagged commit.
 
-`MindStore::open` takes the store root's open lock, classifies `_sqlx_migrations` on one connection
-and migrates forward from a known prefix. A database it cannot serve is refused by typed name —
-`schema_newer`, `schema_divergent`, `schema_unrecognized` or `schema_dirty` — and keeps its bytes,
-including a pending `-wal`. Keep a refused store (or a copy, with its sidecars). A newer store opens
-under a build that embeds every applied version; a changed checksum opens only under a build whose
-embedded file for that version has exactly the recorded checksum; a gap is refused by a build
-whose embedded set still names the missing version (the producing build included, while it does), and
-opens under a build whose embedded set begins with the observed applied versions and matches their
-checksums, or from a known-good copy; a dirty store needs a known-good copy or a diagnosed repair. Recreating it is never a recovery step, and a
-downgrade is not one either. [Storage compatibility](storage-compatibility.md) is the full contract,
-including recovery per refusal kind.
+A database whose applied migrations match the embedded set reopens normally and keeps its records.
+A pre-release checkout whose `0001_init.sql` differs from the locked file is refused.
+See [Storage compatibility](storage-compatibility.md) for the full contract.
+
+`MindStore::open` takes the store root open lock, classifies `_sqlx_migrations` on one connection, and migrates forward from a known prefix.
+When a database cannot be served, `open` returns one of these typed refusals and leaves its bytes intact, including any pending `-wal` file.
+
+- `schema_newer` requires a build that embeds every applied version.
+- `schema_divergent` (changed checksum) opens only under a build whose embedded file for that version matches the recorded checksum.
+- `schema_unrecognized` (gap) is refused by any build whose embedded set still names the missing version, including the producing build while it does.
+  It opens under a build whose embedded set begins with the observed applied versions and matches their checksums, or from a known-good copy.
+- `schema_dirty` requires a known-good copy or a diagnosed repair.
+
+Keep a refused store or a copy with its sidecars.
+Never treat recreating the store or downgrading as a recovery step.
+See [Storage compatibility](storage-compatibility.md) for full recovery rules per refusal kind.

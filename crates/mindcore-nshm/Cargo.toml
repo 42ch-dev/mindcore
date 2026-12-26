@@ -7,7 +7,8 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 description = "The typed `mindcore` Native Shell module: one authenticated client and its Mind handles"
-include = ["src/**/*.rs", "Cargo.toml", "LICENSE"]
+readme = "README.md"
+include = ["src/**/*.rs", "Cargo.toml", "LICENSE", "README.md"]
 keywords = ["nshm"]
 
 [features]
