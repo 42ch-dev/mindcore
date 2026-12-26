@@ -22,15 +22,19 @@ export function hostAuthorityRoot(): string | null {
 /** The effective access mode a `MindcoreClient` serves under. */
 export type AccessMode = "read_write" | "shared_sqlite" | "read_only";
 
-export async function openClient(authorityRoot: string | null): Promise<MindcoreClient> {
+export async function openClient(
+  authorityRoot: string | null,
+  options?: { withJournal?: boolean },
+): Promise<MindcoreClient> {
   if (!authorityRoot) {
     throw new Error("the host gave no authority root");
   }
+  const withJournal = options?.withJournal !== false;
   return MindcoreClient.open({
     authorityRoot,
     tenant: TENANT,
     principalId: PRINCIPAL,
-    journalDir: `${authorityRoot}/tenants/${TENANT}`,
+    ...(withJournal ? { journalDir: `${authorityRoot}/tenants/${TENANT}` } : {}),
     mode: "auto",
   });
 }
@@ -105,7 +109,7 @@ export const LOAD_FAILED = "现在无法读取 Mind 列表，请再试一次。"
 /** Quiet status sentence shown while the viewer opened as a read-only secondary. */
 export const READ_ONLY_STATUS = "只读模式：另一个进程正在写入。你可以继续浏览所有内容。";
 /** Quiet status sentence shown while the viewer shares SQLite alongside an exclusive writer. */
-export const SHARED_SQLITE_STATUS = "共享 SQLite 模式：支持并发 capture/SQLite 写入；资料导入与 bare-Git 写入暂为只读，你可以继续浏览所有内容。";
+export const SHARED_SQLITE_STATUS = "共享 SQLite 模式：可继续审核待审候选；资料导入与版本库写入暂为只读，你可以继续浏览所有内容。";
 /** Button label that asks the client to retry acquiring writer ownership. */
 export const READ_ONLY_PROMOTE_LABEL = "重试获取写入权限";
 /** Button label while a writer-promotion attempt is in flight. */
@@ -195,15 +199,54 @@ export function saveDefinition(client: MindcoreClient, mindId: string, draft: De
   return client.saveProfile(mindId, definitionOf(draft));
 }
 
-export type UseClient = <T>(work: (client: MindcoreClient) => Promise<T>) => Promise<T>;
+export interface UseClient {
+  <T>(work: (client: MindcoreClient) => Promise<T>): Promise<T>;
+  /** Optional journal-less client runner for pure-SQLite candidate review in `shared_sqlite` mode. */
+  review?: <T>(work: (client: MindcoreClient) => Promise<T>) => Promise<T>;
+}
 
-// A store has one owner. Overlapping reads and analysis borrow it until the last operation ends.
+/** Runs one pure-SQLite candidate review call without attaching `journalDir`. */
+export async function runCandidateReview<T>(
+  root: string | null,
+  work: (client: MindcoreClient) => Promise<T>,
+): Promise<T> {
+  const client = await openClient(root, { withJournal: false });
+  try {
+    return await work(client);
+  } finally {
+    await client.close();
+  }
+}
+
+// A store has one owner per process. Overlapping reads and analysis borrow the journaled client
+// until the last operation ends; pure-SQLite review drains active borrowers before swapping to a
+// journal-less client so `shared_sqlite` review succeeds without hitting `STORE_ALREADY_OPEN`.
 export function createSession(root: string | null): UseClient {
   let opening: Promise<MindcoreClient> | undefined;
   let closing: Promise<void> | undefined;
   let borrowers = 0;
-  return async (work) => {
-    if (closing) await closing;
+  let reviewPending = 0;
+  let idleWaiters: (() => void)[] = [];
+  let reviewQueue: Promise<void> = Promise.resolve();
+  let reviewGate: Promise<void> | undefined;
+  let releaseReviewGate: (() => void) | undefined;
+
+  function notifyIdle() {
+    if (borrowers !== 0 || idleWaiters.length === 0) return;
+    const waiters = idleWaiters;
+    idleWaiters = [];
+    for (const wake of waiters) wake();
+  }
+
+  function waitForIdle(): Promise<void> {
+    if (borrowers === 0) return Promise.resolve();
+    return new Promise((resolve) => idleWaiters.push(resolve));
+  }
+
+  async function runWithJournal<T>(work: (client: MindcoreClient) => Promise<T>): Promise<T> {
+    while (reviewGate || closing) {
+      await (reviewGate ?? closing);
+    }
     borrowers++;
     let client: MindcoreClient | undefined;
     try {
@@ -219,9 +262,49 @@ export function createSession(root: string | null): UseClient {
             closing = undefined;
           }
         }
+        notifyIdle();
       }
     }
-  };
+  }
+
+  function runReview<T>(work: (client: MindcoreClient) => Promise<T>): Promise<T> {
+    if (reviewPending === 0) {
+      reviewGate = new Promise((resolve) => {
+        releaseReviewGate = resolve;
+      });
+    }
+    reviewPending++;
+    const task = reviewQueue.then(async () => {
+      await waitForIdle();
+      if (closing) await closing;
+      let client: MindcoreClient | undefined;
+      try {
+        client = await openClient(root, { withJournal: false });
+        return await work(client);
+      } finally {
+        if (client) {
+          try {
+            await (closing = client.close());
+          } finally {
+            closing = undefined;
+          }
+        }
+        reviewPending--;
+        if (reviewPending === 0) {
+          const release = releaseReviewGate;
+          reviewGate = undefined;
+          releaseReviewGate = undefined;
+          release?.();
+        }
+      }
+    });
+    reviewQueue = task.then(() => undefined, () => undefined);
+    return task;
+  }
+
+  const session: UseClient = (work) => runWithJournal(work);
+  session.review = runReview;
+  return session;
 }
 
 /** Every Mind this caller may see, each read with its definition from MindCore. */

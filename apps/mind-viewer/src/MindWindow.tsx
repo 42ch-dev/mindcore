@@ -88,7 +88,8 @@ export function createViewer(useClient: UseClient, onFinishedChange?: (mind: Fin
       return await work(client);
     } catch (error) {
       if (isReadOnlySecondary(error)) {
-        const nextMode = mode === "shared_sqlite" ? "shared_sqlite" : "read_only";
+        const currentMode = normalizeAccessMode(client.accessMode());
+        const nextMode = currentMode === "shared_sqlite" ? "shared_sqlite" : "read_only";
         markReadOnly(
           nextMode === "shared_sqlite" ? SHARED_SQLITE_WRITE_REFUSED : READ_ONLY_WRITE_REFUSED,
           nextMode,

@@ -489,3 +489,67 @@ test("normalizeAccessMode and createViewer preserve shared_sqlite as a distinct 
     await held.close();
   }
 }, 60_000);
+
+test("I-000496: trackedUseClient re-reads accessMode after a mid-call downgrade to shared_sqlite", async () => {
+  const root = testRoot();
+  await seedStation(root);
+  const held = await MindcoreClient.open({
+    authorityRoot: root,
+    tenant: TENANT,
+    principalId: PRINCIPAL,
+    journalDir: `${root}/tenants/${TENANT}`,
+    mode: "read_only",
+  });
+  try {
+    let liveMode: "read_write" | "read_only" | "shared_sqlite" = "read_write";
+    const useTransition: UseClient = async (work) => {
+      const view = new Proxy(held, {
+        get(target, prop, receiver) {
+          if (prop === "accessMode") {
+            return () => liveMode;
+          }
+          const value = Reflect.get(target, prop, receiver);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+      return work(view);
+    };
+
+    const viewer = createViewer(useTransition);
+    await viewer.load();
+    expect(viewer.accessMode()).toBe("read_write");
+
+    // Client starts the call as read_write, transitions mid-call to shared_sqlite, then refuses.
+    let caught: unknown = null;
+    try {
+      await viewer.trackedUseClient(async () => {
+        liveMode = "shared_sqlite";
+        throw readOnlySecondaryError();
+      });
+    } catch (error) {
+      caught = error;
+    }
+    expect(isReadOnlySecondary(caught)).toBe(true);
+    expect(viewer.accessMode()).toBe("shared_sqlite");
+    expect(viewer.secondaryStatus()).toBe(SHARED_SQLITE_STATUS);
+    expect(viewer.promoteFeedback()).toBe(SHARED_SQLITE_WRITE_REFUSED);
+
+    // Also verify read_only -> shared_sqlite mid-call transition picks shared_sqlite copy.
+    liveMode = "read_only";
+    viewer.syncAccessMode("read_only");
+    caught = null;
+    try {
+      await viewer.trackedUseClient(async () => {
+        liveMode = "shared_sqlite";
+        throw readOnlySecondaryError();
+      });
+    } catch (error) {
+      caught = error;
+    }
+    expect(isReadOnlySecondary(caught)).toBe(true);
+    expect(viewer.accessMode()).toBe("shared_sqlite");
+    expect(viewer.promoteFeedback()).toBe(SHARED_SQLITE_WRITE_REFUSED);
+  } finally {
+    await held.close();
+  }
+}, 60_000);

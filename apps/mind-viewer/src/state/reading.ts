@@ -47,6 +47,15 @@ export interface PriorJudgment {
   evidence: EvidenceRef[];
 }
 
+/** One earlier version of a superseded Knowledge fact, stored under `extensions.mindcore.prior_versions`. */
+export interface PriorKnowledgeVersion {
+  text: string;
+  date: string | null;
+  path: string | null;
+  evidence: EvidenceRef[];
+  entryId?: string;
+}
+
 /** One item of a family as the column shows it. */
 export interface ReadingItem {
   /** The stored identity: a key and the run lookup, never shown on the reading path. */
@@ -62,6 +71,16 @@ export interface ReadingItem {
   tag: ItemTag | null;
   /** The judgment this one revises; only a current judgment carries one. */
   prior: PriorJudgment | null;
+  /** Optimistic-concurrency revision of a Knowledge entry; never rendered on the reading path. */
+  revision?: number | null;
+  /** Stored provenance anchor of a Knowledge entry, preserved across supersede. */
+  sourceAnchor?: unknown | null;
+  /** Stored entry type of a Knowledge entry (e.g. `"fact"`). */
+  entryType?: string;
+  /** Stored canonical name of a Knowledge entry. */
+  canonicalName?: string;
+  /** Earlier versions recorded when a Knowledge fact superseded previous ones. */
+  priorVersions?: PriorKnowledgeVersion[];
 }
 
 /** What one family read answered. */
@@ -132,13 +151,47 @@ export function attachReader(session: UseClient) {
   windowSession = session;
 }
 
+/** Case-insensitive trimmed multi-token AND match across statement text, path, and date. */
+export function matchesReadingQuery(item: ReadingItem, query: string): boolean {
+  const trimmed = query.trim().toLowerCase();
+  if (trimmed.length === 0) return true;
+  const tokens = trimmed.split(/\s+/).filter((token) => token.length > 0);
+  const haystack = [item.text, item.path ?? "", item.date ?? ""].join("\n").toLowerCase();
+  return tokens.every((token) => haystack.includes(token));
+}
+
+/** Filters items in one family with `matchesReadingQuery`. */
+export function filterReadingItems(items: ReadingItem[], query: string): ReadingItem[] {
+  if (query.trim().length === 0) return items;
+  return items.filter((item) => matchesReadingQuery(item, query));
+}
+
+/** Counts matching items in the other families while searching. */
+export function countCrossTabHits(
+  byFamily: Record<FamilyKind, ReadingItem[]>,
+  active: FamilyKind,
+  query: string,
+): { family: FamilyKind; label: string; count: number }[] {
+  if (query.trim().length === 0) return [];
+  const order: FamilyKind[] = ["memory", "knowledge", "cognition"];
+  const hits: { family: FamilyKind; label: string; count: number }[] = [];
+  for (const family of order) {
+    if (family === active) continue;
+    const count = filterReadingItems(byFamily[family] ?? [], query).length;
+    if (count > 0) {
+      hits.push({ family, label: FAMILY_LABELS[family], count });
+    }
+  }
+  return hits;
+}
+
 /**
  * Runs `work` on one handle of `mindId`.
  *
  * A client the caller already holds is reused, so a window whose analysis owns the store keeps
  * reading; without one, this call opens the client and closes it afterwards.
  */
-async function withMindHandle<T>(
+export async function withMindHandle<T>(
   mindId: string,
   work: (handle: MindHandle) => Promise<T>,
   access: ReadingAccess,
@@ -246,6 +299,11 @@ async function readKnowledge(
         evidence: entry.evidence ?? [],
         tag: contributions?.knowledgeEntryIds.includes(entry.entryId) ? "new" : null,
         prior: null,
+        revision: entry.revision ?? null,
+        sourceAnchor: entry.sourceAnchor ?? null,
+        entryType: entry.entryType,
+        canonicalName: entry.canonicalName,
+        priorVersions: priorVersionsOf(entry.extensions),
       });
     }
     cursor = page.nextCursor ?? null;
@@ -417,9 +475,36 @@ function quoteSpan(value: unknown): Record<string, unknown> | null {
 }
 
 /** The date settlement wrote into a record's reference set, if it carries one. */
-function quoteDate(value: unknown): string | null {
+export function quoteDate(value: unknown): string | null {
   const span = quoteSpan(value);
   return span === null ? null : textMember(span, "as_of");
+}
+
+/** Parses `extensions.mindcore.prior_versions` safely, ignoring malformed entries. */
+function priorVersionsOf(extensions: unknown): PriorKnowledgeVersion[] {
+  const raw = bag(bag(extensions)?.["mindcore"])?.["prior_versions"];
+  if (!Array.isArray(raw)) return [];
+  const versions: PriorKnowledgeVersion[] = [];
+  for (const item of raw) {
+    const object = bag(item);
+    const text = textMember(object, "text");
+    if (object === null || text === null) continue;
+    const entryId = textMember(object, "entryId") ?? undefined;
+    let evidence: EvidenceRef[] = [];
+    try {
+      evidence = evidenceOf(object["evidence"]);
+    } catch {
+      evidence = [];
+    }
+    versions.push({
+      text,
+      date: textMember(object, "date"),
+      path: textMember(object, "path"),
+      evidence,
+      ...(entryId !== undefined ? { entryId } : {}),
+    });
+  }
+  return versions;
 }
 
 /** A projected reference set, narrowed to its five members. */
