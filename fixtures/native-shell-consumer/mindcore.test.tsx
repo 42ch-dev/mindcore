@@ -2284,3 +2284,181 @@ test("client open mode, accessMode, READ_ONLY_SECONDARY refusal, and tryPromoteW
     await autoClient.close();
   }
 });
+
+test("listCandidates and assembleMindFrame work end-to-end and in read_only mode", async () => {
+  const options = ownerOptions();
+  const client = await MindcoreClient.open(options);
+  let mindId: string;
+  let recordId: string;
+  let capturedIds: string[];
+  try {
+    const mind = await client.createMind({ mindId: "mind_candidates_frame", displayName: "CF" });
+    mindId = mind.id;
+    const handle = await client.openMind(mindId);
+    try {
+      await handle.ensureSubject({ subjectId: "subject_one" });
+      const cap1 = await handle.capture(captureBody("cap-cf-1", "frame provenance rule one"));
+      const cap2 = await handle.capture(captureBody("cap-cf-2", "frame provenance rule two"));
+      capturedIds = [cap1.candidateIds[0], cap2.candidateIds[0]];
+
+      const pendingPage1 = await handle.listCandidates({
+        subjectId: "subject_one",
+        status: "pending",
+        limit: 1,
+      });
+      expect(pendingPage1.candidates).toHaveLength(1);
+      expect(pendingPage1.candidates[0].status).toBe("pending");
+      expect(pendingPage1.nextCursor).toBeDefined();
+
+      const pendingPage2 = await handle.listCandidates({
+        subjectId: "subject_one",
+        status: "pending",
+        limit: 1,
+        cursor: pendingPage1.nextCursor,
+      });
+      expect(pendingPage2.candidates).toHaveLength(1);
+      expect(pendingPage2.nextCursor ?? null).toBeNull();
+      expect(
+        [pendingPage1.candidates[0].candidateId, pendingPage2.candidates[0].candidateId].sort(),
+      ).toEqual([...capturedIds].sort());
+
+      const reviewed = await handle.review({
+        idempotencyKey: "rev-cf-1",
+        candidateId: capturedIds[0],
+        decision: { action: "promote" },
+      });
+      recordId = reviewed.recordIds[0];
+
+      const consumed = await handle.listCandidates({
+        subjectId: "subject_one",
+        status: "consumed",
+        limit: 10,
+      });
+      expect(consumed.candidates).toHaveLength(1);
+      expect(consumed.candidates[0].candidateId).toBe(capturedIds[0]);
+      expect(consumed.candidates[0].consumedBy).toBeDefined();
+
+      const frame = await handle.assembleMindFrame({
+        recall: {
+          subject: "subject_one",
+          selection: { mode: "subject_all" },
+          maxItems: 10,
+        },
+        counterpartyId: "cp_one",
+        sceneCtx: "scene one",
+        retrieval: {
+          text: "Visible frame note for provenance",
+          k: 10,
+          perDocumentCap: 5,
+        },
+        budget: 4096,
+        minReserve: 128,
+        now: "2026-12-26T12:00:00Z",
+        hostExt: { correlation_id: "corr-cf-1" },
+      });
+      const frameAgain = await handle.assembleMindFrame({
+        recall: {
+          subject: "subject_one",
+          selection: { mode: "subject_all" },
+          maxItems: 10,
+        },
+        counterpartyId: "cp_one",
+        sceneCtx: "scene one",
+        retrieval: {
+          text: "Visible frame note for provenance",
+          k: 10,
+          perDocumentCap: 5,
+        },
+        budget: 4096,
+        minReserve: 128,
+        now: "2026-12-26T12:00:00Z",
+        hostExt: { correlation_id: "corr-cf-1" },
+      });
+      expect(frame.mDelta).toBe("scene one");
+      expect(frame.hostExtKeys).toEqual(["correlation_id"]);
+      expect(frame.completenessFlags.tokenMeter.total).toBe(4096);
+      expect(frame.completenessFlags.tokenMeter.minReserve).toBe(128);
+      expect(frame.completenessFlags.unanchored).toContain(recordId);
+      expect(frame.watermark).toEqual(frameAgain.watermark);
+      expect(frame.m0).toBe(frameAgain.m0);
+      expect(frame.m2).toEqual(frameAgain.m2);
+
+      // Matching watermark succeeds.
+      const replayed = await handle.assembleMindFrame({
+        recall: {
+          subject: "subject_one",
+          selection: { mode: "subject_all" },
+          maxItems: 10,
+        },
+        counterpartyId: "cp_one",
+        sceneCtx: "scene one",
+        retrieval: {
+          text: "Visible frame note for provenance",
+          k: 10,
+          perDocumentCap: 5,
+        },
+        budget: 4096,
+        minReserve: 128,
+        now: "2026-12-26T12:00:00Z",
+        watermark: frame.watermark,
+      });
+      expect(replayed.watermark).toEqual(frame.watermark);
+
+      const badExt = await refused(
+        handle.assembleMindFrame({
+          recall: {
+            subject: "subject_one",
+            selection: { mode: "subject_all" },
+            maxItems: 10,
+          },
+          counterpartyId: "cp_one",
+          sceneCtx: "scene one",
+          retrieval: { text: "provenance", k: 10, perDocumentCap: 5 },
+          budget: 4096,
+          now: "2026-12-26T12:00:00Z",
+          hostExt: { policy_override: true },
+        }),
+      );
+      expect(badExt.code).toBe("INVALID_INPUT");
+    } finally {
+      handle.close();
+    }
+  } finally {
+    await client.close();
+  }
+
+  // Both listCandidates and assembleMindFrame stay available in read_only mode.
+  const ro = await MindcoreClient.open({ ...options, mode: "read_only" });
+  try {
+    const handle = await ro.openMind(mindId);
+    try {
+      const pending = await handle.listCandidates({
+        subjectId: "subject_one",
+        status: "pending",
+        limit: 10,
+      });
+      expect(pending.candidates).toHaveLength(1);
+      expect(pending.candidates[0].candidateId).toBe(capturedIds[1]);
+
+      const frame = await handle.assembleMindFrame({
+        recall: {
+          subject: "subject_one",
+          selection: { mode: "subject_all" },
+          maxItems: 10,
+        },
+        counterpartyId: "cp_one",
+        sceneCtx: "read only scene",
+        retrieval: { text: "provenance", k: 10, perDocumentCap: 5 },
+        budget: 4096,
+        minReserve: 64,
+        now: "2026-12-26T12:00:00Z",
+      });
+      expect(frame.mDelta).toBe("read only scene");
+      expect(frame.completenessFlags.tokenMeter.minReserve).toBe(64);
+    } finally {
+      handle.close();
+    }
+  } finally {
+    await ro.close();
+  }
+});

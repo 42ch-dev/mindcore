@@ -12,8 +12,9 @@ use std::num::NonZeroU32;
 
 use mindcore_runtime::ingest::perspective::MAX_FACTS_PER_CLAIM;
 use mindcore_runtime::{
-    Cognition, KnowledgeEntry, MemoryRecallResponse, MemoryRecordsGetResponse,
-    MemoryRecordsListRequest, MemoryRecordsListResponse, Mind, Recall,
+    Cognition, KnowledgeEntry, MemoryCandidatesListRequest, MemoryCandidatesListResponse,
+    MemoryRecallResponse, MemoryRecordsGetResponse, MemoryRecordsListRequest,
+    MemoryRecordsListResponse, Mind, Recall,
 };
 use nsh_core::JsonValue;
 use nsh_core::element::{JsError, JsObject, PropEnum};
@@ -237,6 +238,270 @@ pub struct MemoryRecordsPageView {
     pub next_cursor: Option<String>,
 }
 
+/// The lifecycle status of a Memory candidate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
+pub enum CandidateStatusKind {
+    /// Awaiting review or dismissal.
+    #[prop(rename = "pending")]
+    Pending,
+    /// Already settled by review or dismissal.
+    #[prop(rename = "consumed")]
+    Consumed,
+}
+
+/// One candidate list as the host supplies it.
+#[derive(Debug, Clone, JsObject)]
+#[prop(exact)]
+pub struct CandidatesListInput {
+    /// The subject listed; absent names the handle's own authenticated principal.
+    pub subject_id: Option<String>,
+    /// Whether to read the saved definition's primary subject instead of the authenticated
+    /// caller. `true` resolves it through this Mind's own authorized profile read; it is mutually
+    /// exclusive with `subjectId`, and a Mind without a saved definition refuses `PROFILE_ABSENT`.
+    /// Omitted, `null` or `false` keeps the caller-default subject.
+    pub profile_subject: Option<bool>,
+    /// Optional status filter (`"pending"` or `"consumed"`); absent lists both.
+    pub status: Option<CandidateStatusKind>,
+    /// Candidates per page, `1` to `100`; anything else is refused `INVALID_INPUT`.
+    pub limit: Option<u32>,
+    /// The opaque `nextCursor` of the previous page; absent starts at the first candidate.
+    pub cursor: Option<String>,
+}
+
+/// One Memory candidate as JS reads it.
+#[derive(Debug, Clone, JsObject)]
+pub struct MemoryCandidateView {
+    /// The candidate's provider-assigned id.
+    pub candidate_id: String,
+    /// The Mind that holds it.
+    pub space_id: String,
+    /// The subject it belongs to.
+    pub subject_id: String,
+    /// Its lifecycle status (`"pending"` or `"consumed"`).
+    pub status: CandidateStatusKind,
+    /// Its optimistic-concurrency revision.
+    pub revision: u64,
+    /// Its write placement, untouched.
+    pub capture_scope: JsonValue,
+    /// Its classification verdict and rationale codes, untouched.
+    pub classification: JsonValue,
+    /// Who captured it and when, untouched.
+    pub provenance: JsonValue,
+    /// The proposed record kind and content (when pending) or kind (when consumed), untouched.
+    pub proposed: Option<JsonValue>,
+    /// The consumption summary when `status` is `"consumed"`; absent while pending.
+    pub consumed_by: Option<JsonValue>,
+    /// The content digest recorded on consumption; absent while pending.
+    pub content_digest: Option<String>,
+    /// The RFC 3339 instant the event occurred at, when supplied.
+    pub occurred_at: Option<String>,
+    /// The RFC 3339 expiry instant of a pending candidate, when set.
+    pub expires_at: Option<String>,
+    /// The RFC 3339 timestamp it was captured at.
+    pub created_at: String,
+    /// Its product-namespace bag, untouched.
+    pub extensions: JsonValue,
+}
+
+/// One page of a subject's Memory candidates.
+#[derive(Debug, Clone, JsObject)]
+pub struct MemoryCandidatesPageView {
+    /// The page's candidates, in the authority's order.
+    pub candidates: Vec<MemoryCandidateView>,
+    /// The opaque cursor that continues the walk; absent means the list's end.
+    pub next_cursor: Option<String>,
+}
+
+/// Embedding identity attached to a frame retrieval vector query.
+#[derive(Debug, Clone, JsObject)]
+#[prop(exact)]
+pub struct FrameEmbeddingIdentity {
+    /// Embedding provider identifier.
+    pub provider_id: String,
+    /// Embedding model identifier.
+    pub model_id: String,
+    /// Embedding model version string.
+    pub model_version: String,
+    /// Expected vector dimensionality.
+    pub dim: u32,
+}
+
+/// Vector query supplied alongside lexical retrieval text for frame assembly.
+#[derive(Debug, Clone, JsObject)]
+#[prop(exact)]
+pub struct FrameVectorQuery {
+    /// Dense query embedding vector of finite numbers.
+    pub vector: Vec<f64>,
+    /// Embedding identity verifying vector compatibility.
+    pub identity: FrameEmbeddingIdentity,
+}
+
+/// Retrieval parameters for deterministic frame assembly.
+#[derive(Debug, Clone, JsObject)]
+#[prop(exact)]
+pub struct FrameRetrievalInput {
+    /// Lexical retrieval query text.
+    pub text: String,
+    /// Optional embedding vector query.
+    pub query: Option<FrameVectorQuery>,
+    /// Maximum retrieved sections to consider.
+    pub k: u32,
+    /// Maximum retrieved sections per document.
+    pub per_document_cap: u32,
+}
+
+/// Request parameters for assembling one deterministic `MindFrame`.
+#[derive(Debug, Clone, JsObject)]
+#[prop(exact)]
+pub struct AssembleMindFrameInput {
+    /// The Memory recall included in the frame.
+    pub recall: RecallInput,
+    /// The counterparty identifier for frame context.
+    pub counterparty_id: String,
+    /// The scene context metered into `mDelta`.
+    pub scene_ctx: String,
+    /// Retrieval parameters for document sections.
+    pub retrieval: FrameRetrievalInput,
+    /// Total frame token budget (canonical UTF-8 byte tokenizer).
+    pub budget: u32,
+    /// Optional reserve budget preserved during packing; defaults to `0`.
+    pub min_reserve: Option<u32>,
+    /// Explicit assembly time in RFC 3339 format.
+    pub now: String,
+    /// Optional host extension metadata (`correlation_id` and `timestamp` only).
+    pub host_ext: Option<JsonValue>,
+    /// Optional watermark returned from a previous frame to verify snapshot freshness.
+    pub watermark: Option<JsonValue>,
+}
+
+/// One hard rule admitted into `m1` of a `MindFrame`.
+#[derive(Debug, Clone, PartialEq, JsObject)]
+pub struct FrameRuleView {
+    /// The Knowledge collection holding the rule.
+    pub collection: String,
+    /// The entry id of the rule.
+    pub entry_id: String,
+    /// Optional section id for section-scoped rules.
+    pub section_id: Option<String>,
+    /// The rule kind.
+    pub kind: String,
+    /// The rule body payload, untouched.
+    pub body: JsonValue,
+}
+
+/// Pinned hydration handle for a soft-procedure section in `m1Proc`.
+#[derive(Debug, Clone, PartialEq, JsObject)]
+pub struct FrameProcedureHandleView {
+    /// The Knowledge collection holding the document.
+    pub collection: String,
+    /// The document entry id.
+    pub entry_id: String,
+    /// The pinned document version.
+    pub version: u64,
+    /// The section identifier within the document.
+    pub section_id: String,
+    /// Inclusive UTF-8 byte start offset in the pinned version.
+    pub byte_start: u64,
+    /// Exclusive UTF-8 byte end offset in the pinned version.
+    pub byte_end: u64,
+    /// The section span digest.
+    pub span_digest: String,
+}
+
+/// One soft-procedure section admitted into `m1Proc` of a `MindFrame`.
+#[derive(Debug, Clone, PartialEq, JsObject)]
+pub struct FrameProcedureView {
+    /// The Knowledge collection holding the document.
+    pub collection: String,
+    /// The document entry id.
+    pub entry_id: String,
+    /// The section identifier.
+    pub section_id: String,
+    /// The procedure kind.
+    pub kind: String,
+    /// Document byte position used for packing and continuation order.
+    pub position: u64,
+    /// Serialized byte size of the section.
+    pub byte_size: u64,
+    /// Whether the section exceeded the inline procedure budget.
+    pub oversized: bool,
+    /// Inline procedure body when not oversized; absent otherwise.
+    pub body: Option<JsonValue>,
+    /// Pinned hydration handle referencing the source section.
+    pub handle: FrameProcedureHandleView,
+}
+
+/// Token accounting reported in `completenessFlags.tokenMeter`.
+#[derive(Debug, Clone, PartialEq, JsObject)]
+pub struct FrameTokenMeterView {
+    /// Total frame token budget.
+    pub total: u64,
+    /// Configured minimum reserve budget.
+    pub min_reserve: u64,
+    /// Tokens charged to `m0`.
+    pub m0: u64,
+    /// Tokens charged to hard rules (`m1`).
+    pub m1_hard: u64,
+    /// Tokens charged to soft procedures (`m1Proc`).
+    pub m1_proc: u64,
+    /// Tokens charged to `m2` items.
+    pub m2: u64,
+    /// Tokens charged to `mDelta`.
+    pub m_delta: u64,
+    /// Remaining tokens available for `m2`.
+    pub m2_remain: u64,
+}
+
+/// Decisions, omissions, and token accounting reported beside a `MindFrame`.
+#[derive(Debug, Clone, PartialEq, JsObject)]
+pub struct FrameCompletenessFlagsView {
+    /// Whether hard rules exceeded the frame budget.
+    pub rule_overflow: bool,
+    /// Whether assembly halted due to hard-rule overflow.
+    pub overflow_halt: bool,
+    /// Rule ids that overflowed the budget.
+    pub overflowed_rule_ids: Vec<String>,
+    /// Tokens required by the overflowed rules.
+    pub overflow_needed_tokens: u64,
+    /// Budget available for hard rules when overflow occurred.
+    pub overflow_budget: u64,
+    /// Whether at least one rule section has an unresolved conflict.
+    pub conflict_pending: bool,
+    /// Conflicted section identifiers.
+    pub conflict_ids: Vec<String>,
+    /// Suppressed section identifiers.
+    pub suppressed: Vec<String>,
+    /// Applicable procedure sections that could not be pinned.
+    pub unanchored: Vec<String>,
+    /// Item identifiers truncated to fit the budget.
+    pub truncated: Vec<String>,
+    /// Per-slot token meter.
+    pub token_meter: FrameTokenMeterView,
+}
+
+/// One assembled deterministic `MindFrame`.
+#[derive(Debug, Clone, PartialEq, JsObject)]
+pub struct MindFrameView {
+    /// The Mind's identity slot.
+    pub m0: String,
+    /// Admitted hard rules.
+    pub m1: Vec<FrameRuleView>,
+    /// Admitted soft-procedure sections.
+    pub m1_proc: Vec<FrameProcedureView>,
+    /// Admitted `m2` evidence items with source-specific provenance, untouched.
+    pub m2: Vec<JsonValue>,
+    /// Metered scene context slot.
+    pub m_delta: String,
+    /// Pure retrieval-mod hints.
+    pub mod_hints: Vec<String>,
+    /// Completeness flags and token accounting.
+    pub completeness_flags: FrameCompletenessFlagsView,
+    /// Version-vector watermark for replay verification, untouched.
+    pub watermark: JsonValue,
+    /// Sorted `hostExt` keys admitted by the frame audit.
+    pub host_ext_keys: Vec<String>,
+}
+
 /// One entry of this Mind's collection, or its stored revision when `revision` names one.
 pub(crate) async fn knowledge_get(
     mind: &Mind,
@@ -401,38 +666,15 @@ pub(crate) async fn records_list(
         Some(limit) => Some(memory_page_size(limit, "limit")?.get()),
         None => None,
     };
-    let subject_id = match (input.profile_subject.unwrap_or(false), input.subject_id) {
-        (true, Some(_)) => {
-            return Err(invalid_input(
-                "SUBJECT_SELECTION_INVALID",
-                "`subjectId` and `profileSubject` are exclusive",
-            ));
-        }
-        (true, None) => {
-            let profile = resolve(
-                mindcore_runtime::minds::profile(
-                    store,
-                    caller,
-                    &mindcore_runtime::MindId::new(space_id.clone()),
-                )
-                .await,
-            )?;
-            match profile {
-                Some(profile) => profile.subject_id,
-                None => {
-                    return Err(invalid_input(
-                        "PROFILE_ABSENT",
-                        "the Mind has no saved definition to read a subject from",
-                    ));
-                }
-            }
-        }
-        (false, Some(subject)) => {
-            validate_text(&subject, "SUBJECT_INVALID", "the subject id")?;
-            subject
-        }
-        (false, None) => principal_id,
-    };
+    let subject_id = resolve_subject_id(
+        store,
+        caller,
+        &space_id,
+        principal_id,
+        input.profile_subject,
+        input.subject_id,
+    )
+    .await?;
     let selection = input
         .scope
         .unwrap_or_else(|| serde_json::json!({"mode": "subject_all"}));
@@ -465,6 +707,201 @@ pub(crate) async fn records_list(
         MemoryRecordsListResponse::Variant1 { .. } => Err(unexpected(
             "the authority's record list answer is an error envelope",
         )),
+    }
+}
+
+/// One page of one subject's Memory candidates.
+///
+/// The subject defaults to the handle's own principal unless `subjectId` or `profileSubject`
+/// selects another. Admission requires live `review` coverage over the subject and each
+/// candidate's placement.
+pub(crate) async fn list_candidates(
+    mind: &Mind,
+    store: &mindcore_runtime::MindStore,
+    caller: &mindcore_runtime::CallerId,
+    space_id: String,
+    principal_id: String,
+    input: CandidatesListInput,
+) -> Result<MemoryCandidatesPageView, JsError> {
+    let limit = match input.limit {
+        Some(limit) => Some(memory_page_size(limit, "limit")?.get()),
+        None => None,
+    };
+    let subject_id = resolve_subject_id(
+        store,
+        caller,
+        &space_id,
+        principal_id,
+        input.profile_subject,
+        input.subject_id,
+    )
+    .await?;
+    let mut raw = Map::new();
+    raw.insert("space_id".to_owned(), JsonValue::String(space_id));
+    raw.insert("subject_id".to_owned(), JsonValue::String(subject_id));
+    if let Some(status) = input.status {
+        raw.insert(
+            "status".to_owned(),
+            JsonValue::String(status.js_name().to_owned()),
+        );
+    }
+    if let Some(limit) = limit {
+        raw.insert("limit".to_owned(), serde_json::json!(limit));
+    }
+    if let Some(cursor) = input.cursor {
+        raw.insert("cursor".to_owned(), JsonValue::String(cursor));
+    }
+    let request: MemoryCandidatesListRequest = serde_json::from_value(JsonValue::Object(raw))
+        .map_err(|error| {
+            invalid_input(
+                "CANDIDATES_LIST_INVALID",
+                format!("the candidate list request does not decode: {error}"),
+            )
+        })?;
+    let response = resolve(mind.list_candidates(&request).await)?;
+    let mut fields = object(serde_json::to_value(&response))?;
+    match response {
+        MemoryCandidatesListResponse::Variant0 { .. } => {
+            let candidates = array(&mut fields, "candidates")?
+                .into_iter()
+                .map(|value| MemoryCandidateView::of(Ok(value)))
+                .collect::<Result<_, _>>()?;
+            Ok(MemoryCandidatesPageView {
+                candidates,
+                next_cursor: optional_text(&mut fields, "next_cursor"),
+            })
+        }
+        MemoryCandidatesListResponse::Variant1 { .. } => Err(unexpected(
+            "the authority's candidate list answer is an error envelope",
+        )),
+    }
+}
+
+/// Assembles one deterministic `MindFrame` through `Mind::assemble_frame`.
+///
+/// The handle fixes `mind_id` and `collection`; `visible` is omitted because the authenticated
+/// session always replaces it with its own admitted set.
+pub(crate) async fn assemble_mind_frame(
+    mind: &Mind,
+    mind_id: String,
+    collection: String,
+    input: AssembleMindFrameInput,
+) -> Result<MindFrameView, JsError> {
+    validate_text(&input.recall.subject, "SUBJECT_INVALID", "the subject")?;
+    validate_text(&input.now, "NOW_INVALID", "the assembly time")?;
+    let max_items = u64::from(memory_page_size(input.recall.max_items, "maxItems")?.get());
+    let mut recall_budget = Map::new();
+    recall_budget.insert("max_items".to_owned(), serde_json::json!(max_items));
+    if let Some(max_bytes) = input.recall.max_bytes {
+        recall_budget.insert("max_bytes".to_owned(), serde_json::json!(max_bytes));
+    }
+    let mut memory = serde_json::json!({
+        "space_id": mind_id,
+        "subject_id": input.recall.subject,
+        "selection": input.recall.selection,
+        "budget": JsonValue::Object(recall_budget),
+    });
+    let memory_obj = memory.as_object_mut().expect("object");
+    if let Some(query) = input.recall.query {
+        memory_obj.insert("query".to_owned(), JsonValue::String(query));
+    }
+    if let Some(cursor) = input.recall.cursor {
+        memory_obj.insert("cursor".to_owned(), JsonValue::String(cursor));
+    }
+    let query = match input.retrieval.query {
+        Some(q) => {
+            if q.vector.iter().any(|value| !value.is_finite()) {
+                return Err(invalid_input(
+                    "VECTOR_QUERY_INVALID",
+                    "frame retrieval vector values must be finite numbers",
+                ));
+            }
+            validate_text(
+                &q.identity.provider_id,
+                "VECTOR_QUERY_INVALID",
+                "the embedding provider id",
+            )?;
+            validate_text(
+                &q.identity.model_id,
+                "VECTOR_QUERY_INVALID",
+                "the embedding model id",
+            )?;
+            validate_text(
+                &q.identity.model_version,
+                "VECTOR_QUERY_INVALID",
+                "the embedding model version",
+            )?;
+            serde_json::json!({
+                "vector": q.vector,
+                "identity": {
+                    "provider_id": q.identity.provider_id,
+                    "model_id": q.identity.model_id,
+                    "model_version": q.identity.model_version,
+                    "dim": q.identity.dim,
+                }
+            })
+        }
+        None => JsonValue::Null,
+    };
+    let arguments = serde_json::json!({
+        "mind_id": mind_id,
+        "memory": memory,
+        "counterparty_id": input.counterparty_id,
+        "scene_ctx": input.scene_ctx,
+        "collection": collection,
+        "retrieval": {
+            "text": input.retrieval.text,
+            "query": query,
+            "k": input.retrieval.k,
+            "per_document_cap": input.retrieval.per_document_cap,
+        },
+        "budget": input.budget,
+        "min_reserve": input.min_reserve.unwrap_or(0),
+        "now": input.now,
+        "host_ext": input.host_ext.unwrap_or_else(|| serde_json::json!({})),
+        "watermark": input.watermark.unwrap_or(JsonValue::Null),
+    });
+    let value = resolve(mind.assemble_frame(arguments).await)?;
+    MindFrameView::of(value)
+}
+
+/// Resolves the target subject for list reads: exclusive `profileSubject` vs `subjectId`, falling
+/// back to the handle's own authenticated principal.
+async fn resolve_subject_id(
+    store: &mindcore_runtime::MindStore,
+    caller: &mindcore_runtime::CallerId,
+    space_id: &str,
+    principal_id: String,
+    profile_subject: Option<bool>,
+    subject_id: Option<String>,
+) -> Result<String, JsError> {
+    match (profile_subject.unwrap_or(false), subject_id) {
+        (true, Some(_)) => Err(invalid_input(
+            "SUBJECT_SELECTION_INVALID",
+            "`subjectId` and `profileSubject` are exclusive",
+        )),
+        (true, None) => {
+            let profile = resolve(
+                mindcore_runtime::minds::profile(
+                    store,
+                    caller,
+                    &mindcore_runtime::MindId::new(space_id.to_owned()),
+                )
+                .await,
+            )?;
+            match profile {
+                Some(profile) => Ok(profile.subject_id),
+                None => Err(invalid_input(
+                    "PROFILE_ABSENT",
+                    "the Mind has no saved definition to read a subject from",
+                )),
+            }
+        }
+        (false, Some(subject)) => {
+            validate_text(&subject, "SUBJECT_INVALID", "the subject id")?;
+            Ok(subject)
+        }
+        (false, None) => Ok(principal_id),
     }
 }
 
@@ -551,6 +988,158 @@ impl MemoryRecordView {
     }
 }
 
+impl MemoryCandidateView {
+    /// The boundary shape of one candidate: its typed identity and status, its bags untouched.
+    fn of(candidate: Result<JsonValue, serde_json::Error>) -> Result<Self, JsError> {
+        let mut fields = object(candidate)?;
+        let status = match text(&mut fields, "status")?.as_str() {
+            "pending" => CandidateStatusKind::Pending,
+            "consumed" => CandidateStatusKind::Consumed,
+            other => {
+                return Err(unexpected(format!(
+                    "the authority's candidate carries unexpected status `{other}`"
+                )));
+            }
+        };
+        let revision = req_uint(&mut fields, "revision")?;
+        Ok(Self {
+            candidate_id: text(&mut fields, "candidate_id")?,
+            space_id: text(&mut fields, "space_id")?,
+            subject_id: text(&mut fields, "subject_id")?,
+            status,
+            revision,
+            capture_scope: bag(&mut fields, "capture_scope"),
+            classification: bag(&mut fields, "classification"),
+            provenance: bag(&mut fields, "provenance"),
+            proposed: optional_bag(&mut fields, "proposed"),
+            consumed_by: optional_bag(&mut fields, "consumed_by"),
+            content_digest: optional_text(&mut fields, "content_digest"),
+            occurred_at: optional_text(&mut fields, "occurred_at"),
+            expires_at: optional_text(&mut fields, "expires_at"),
+            created_at: text(&mut fields, "created_at")?,
+            extensions: bag(&mut fields, "extensions"),
+        })
+    }
+}
+
+impl MindFrameView {
+    /// The boundary shape of one assembled `MindFrame`, keeping `m2` provenance and `watermark`
+    /// untouched.
+    fn of(value: JsonValue) -> Result<Self, JsError> {
+        let mut fields = object(Ok(value))?;
+        let m1 = array(&mut fields, "m1")?
+            .into_iter()
+            .map(FrameRuleView::of)
+            .collect::<Result<_, _>>()?;
+        let m1_proc = match fields.remove("m1_proc") {
+            Some(JsonValue::Array(items)) => items
+                .into_iter()
+                .map(FrameProcedureView::of)
+                .collect::<Result<_, _>>()?,
+            None | Some(JsonValue::Null) => Vec::new(),
+            Some(_) => return Err(unexpected("the authority's `m1_proc` is not an array")),
+        };
+        let m2 = array(&mut fields, "m2")?;
+        let mod_hints = string_array(&mut fields, "mod_hints")?;
+        let host_ext_keys = string_array(&mut fields, "host_ext_keys")?;
+        let completeness_flags = FrameCompletenessFlagsView::of(req_value(&mut fields, "completeness_flags")?)?;
+        let watermark = req_value(&mut fields, "watermark")?;
+        Ok(Self {
+            m0: text(&mut fields, "m0")?,
+            m1,
+            m1_proc,
+            m2,
+            m_delta: text(&mut fields, "m_delta")?,
+            mod_hints,
+            completeness_flags,
+            watermark,
+            host_ext_keys,
+        })
+    }
+}
+
+impl FrameRuleView {
+    fn of(value: JsonValue) -> Result<Self, JsError> {
+        let mut fields = object(Ok(value))?;
+        Ok(Self {
+            collection: text(&mut fields, "collection")?,
+            entry_id: text(&mut fields, "entry_id")?,
+            section_id: optional_text(&mut fields, "section_id"),
+            kind: text(&mut fields, "kind")?,
+            body: bag(&mut fields, "body"),
+        })
+    }
+}
+
+impl FrameProcedureView {
+    fn of(value: JsonValue) -> Result<Self, JsError> {
+        let mut fields = object(Ok(value))?;
+        let handle = FrameProcedureHandleView::of(req_value(&mut fields, "handle")?)?;
+        Ok(Self {
+            collection: text(&mut fields, "collection")?,
+            entry_id: text(&mut fields, "entry_id")?,
+            section_id: text(&mut fields, "section_id")?,
+            kind: text(&mut fields, "kind")?,
+            position: req_uint(&mut fields, "position")?,
+            byte_size: req_uint(&mut fields, "byte_size")?,
+            oversized: req_bool(&mut fields, "oversized")?,
+            body: optional_bag(&mut fields, "body"),
+            handle,
+        })
+    }
+}
+
+impl FrameProcedureHandleView {
+    fn of(value: JsonValue) -> Result<Self, JsError> {
+        let mut fields = object(Ok(value))?;
+        Ok(Self {
+            collection: text(&mut fields, "collection")?,
+            entry_id: text(&mut fields, "entry_id")?,
+            version: req_uint(&mut fields, "version")?,
+            section_id: text(&mut fields, "section_id")?,
+            byte_start: req_uint(&mut fields, "byte_start")?,
+            byte_end: req_uint(&mut fields, "byte_end")?,
+            span_digest: text(&mut fields, "span_digest")?,
+        })
+    }
+}
+
+impl FrameCompletenessFlagsView {
+    fn of(value: JsonValue) -> Result<Self, JsError> {
+        let mut fields = object(Ok(value))?;
+        let token_meter = FrameTokenMeterView::of(req_value(&mut fields, "token_meter")?)?;
+        Ok(Self {
+            rule_overflow: req_bool(&mut fields, "rule_overflow")?,
+            overflow_halt: req_bool(&mut fields, "overflow_halt")?,
+            overflowed_rule_ids: string_array(&mut fields, "overflowed_rule_ids")?,
+            overflow_needed_tokens: req_uint(&mut fields, "overflow_needed_tokens")?,
+            overflow_budget: req_uint(&mut fields, "overflow_budget")?,
+            conflict_pending: req_bool(&mut fields, "conflict_pending")?,
+            conflict_ids: string_array(&mut fields, "conflict_ids")?,
+            suppressed: string_array(&mut fields, "suppressed")?,
+            unanchored: string_array(&mut fields, "unanchored")?,
+            truncated: string_array(&mut fields, "truncated")?,
+            token_meter,
+        })
+    }
+}
+
+impl FrameTokenMeterView {
+    fn of(value: JsonValue) -> Result<Self, JsError> {
+        let mut fields = object(Ok(value))?;
+        Ok(Self {
+            total: req_uint(&mut fields, "total")?,
+            min_reserve: req_uint(&mut fields, "min_reserve")?,
+            m0: req_uint(&mut fields, "m0")?,
+            m1_hard: req_uint(&mut fields, "m1_hard")?,
+            m1_proc: opt_uint_or_zero(&mut fields, "m1_proc")?,
+            m2: req_uint(&mut fields, "m2")?,
+            m_delta: req_uint(&mut fields, "m_delta")?,
+            m2_remain: req_uint(&mut fields, "m2_remain")?,
+        })
+    }
+}
+
 /// One Knowledge page bound as the authority takes it: `1..=512`, anything else the caller's own
 /// refusal.
 fn page_size(value: u32, member: &str) -> Result<NonZeroU32, JsError> {
@@ -610,6 +1199,67 @@ fn uint(number: serde_json::Number, member: &str) -> Result<u64, JsError> {
             "the authority's `{member}` is not a whole non-negative number"
         ))
     })
+}
+
+/// One required non-negative integer member.
+fn req_uint(fields: &mut Map<String, JsonValue>, member: &str) -> Result<u64, JsError> {
+    match fields.remove(member) {
+        Some(JsonValue::Number(value)) => uint(value, member),
+        _ => Err(unexpected(format!(
+            "the authority's answer carries no `{member}`"
+        ))),
+    }
+}
+
+/// One optional non-negative integer member defaulting to `0` when absent.
+fn opt_uint_or_zero(fields: &mut Map<String, JsonValue>, member: &str) -> Result<u64, JsError> {
+    match fields.remove(member) {
+        None | Some(JsonValue::Null) => Ok(0),
+        Some(JsonValue::Number(value)) => uint(value, member),
+        _ => Err(unexpected(format!(
+            "the authority's `{member}` is not a whole non-negative number"
+        ))),
+    }
+}
+
+/// One required boolean member.
+fn req_bool(fields: &mut Map<String, JsonValue>, member: &str) -> Result<bool, JsError> {
+    match fields.remove(member) {
+        Some(JsonValue::Bool(value)) => Ok(value),
+        _ => Err(unexpected(format!(
+            "the authority's answer carries no boolean `{member}`"
+        ))),
+    }
+}
+
+/// One required array member.
+fn array(fields: &mut Map<String, JsonValue>, member: &str) -> Result<Vec<JsonValue>, JsError> {
+    match fields.remove(member) {
+        Some(JsonValue::Array(items)) => Ok(items),
+        _ => Err(unexpected(format!(
+            "the authority's answer carries no array `{member}`"
+        ))),
+    }
+}
+
+/// One required string-array member.
+fn string_array(fields: &mut Map<String, JsonValue>, member: &str) -> Result<Vec<String>, JsError> {
+    array(fields, member)?
+        .into_iter()
+        .map(|item| match item {
+            JsonValue::String(text) => Ok(text),
+            _ => Err(unexpected(format!(
+                "the authority's `{member}` contains a non-string entry"
+            ))),
+        })
+        .collect()
+}
+
+/// One required arbitrary JSON member.
+fn req_value(fields: &mut Map<String, JsonValue>, member: &str) -> Result<JsonValue, JsError> {
+    fields
+        .remove(member)
+        .ok_or_else(|| unexpected(format!("the authority's answer carries no `{member}`")))
 }
 
 /// One bag member, untouched; an absent bag is `null`.
@@ -844,4 +1494,161 @@ fn unexpected(message: impl Into<String>) -> JsError {
             "details",
             serde_json::json!({"reason": "RESPONSE_UNEXPECTED", "retry_class": "terminal"}),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn mind_frame_view_preserves_hard_rules_procedures_provenance_and_watermark() {
+        let watermark = json!({
+            "memory_snapshot": [["rec_1", 2]],
+            "memory_vectors": [],
+            "grant_snapshot": "gs_abc",
+            "knowledge_rev": 7,
+            "projection": [],
+            "document_heads": [["spec.frame", "v1"]],
+            "now": "2026-12-26T12:00:00Z"
+        });
+        let raw = json!({
+            "m0": "identity",
+            "m1": [{
+                "collection": "col_1",
+                "entry_id": "spec.frame",
+                "section_id": "rule",
+                "kind": "rule",
+                "body": { "text": "Keep provenance." }
+            }],
+            "m1_proc": [{
+                "collection": "col_1",
+                "entry_id": "spec.proc",
+                "section_id": "proc",
+                "kind": "procedure",
+                "position": 42,
+                "byte_size": 120,
+                "oversized": false,
+                "body": { "steps": ["one"] },
+                "handle": {
+                    "collection": "col_1",
+                    "entry_id": "spec.proc",
+                    "version": 3,
+                    "section_id": "proc",
+                    "byte_start": 42,
+                    "byte_end": 162,
+                    "span_digest": "deadbeef"
+                }
+            }],
+            "m2": [
+                {
+                    "source": "knowledge",
+                    "collection": "col_1",
+                    "entry_id": "spec.frame",
+                    "section_id": "note"
+                },
+                {
+                    "source": "memory",
+                    "record_id": "rec_1",
+                    "body": { "text": "anchored" },
+                    "version": 2,
+                    "anchor": { "source_id": "spec.frame" }
+                }
+            ],
+            "m_delta": "scene",
+            "mod_hints": ["hint_a"],
+            "completeness_flags": {
+                "rule_overflow": true,
+                "overflow_halt": true,
+                "overflowed_rule_ids": ["spec.frame#rule"],
+                "overflow_needed_tokens": 500,
+                "overflow_budget": 100,
+                "conflict_pending": false,
+                "conflict_ids": [],
+                "suppressed": ["spec.old#rule"],
+                "unanchored": ["rec_unanchored"],
+                "truncated": ["item_1"],
+                "token_meter": {
+                    "total": 4096,
+                    "min_reserve": 256,
+                    "m0": 8,
+                    "m1_hard": 32,
+                    "m1_proc": 120,
+                    "m2": 64,
+                    "m_delta": 5,
+                    "m2_remain": 3867
+                }
+            },
+            "watermark": watermark,
+            "host_ext_keys": ["correlation_id"]
+        });
+
+        let view = MindFrameView::of(raw).expect("projects MindFrameView");
+        assert_eq!(view.m0, "identity");
+        assert_eq!(view.m1.len(), 1);
+        assert_eq!(view.m1[0].entry_id, "spec.frame");
+        assert_eq!(view.m1[0].section_id.as_deref(), Some("rule"));
+        assert_eq!(view.m1[0].body["text"], "Keep provenance.");
+        assert_eq!(view.m1_proc.len(), 1);
+        assert_eq!(view.m1_proc[0].handle.version, 3);
+        assert_eq!(view.m1_proc[0].handle.span_digest, "deadbeef");
+        assert_eq!(view.m2.len(), 2);
+        assert_eq!(view.m2[0]["source"], "knowledge");
+        assert_eq!(view.m2[1]["source"], "memory");
+        assert_eq!(view.m2[1]["record_id"], "rec_1");
+        assert!(view.completeness_flags.rule_overflow);
+        assert!(view.completeness_flags.overflow_halt);
+        assert_eq!(view.completeness_flags.token_meter.min_reserve, 256);
+        assert_eq!(view.completeness_flags.token_meter.m1_hard, 32);
+        assert_eq!(view.completeness_flags.token_meter.m1_proc, 120);
+        assert_eq!(view.completeness_flags.unanchored, vec!["rec_unanchored"]);
+        assert_eq!(view.watermark, watermark);
+        assert_eq!(view.host_ext_keys, vec!["correlation_id"]);
+    }
+
+    #[test]
+    fn memory_candidate_view_projects_pending_and_consumed_losslessly() {
+        let pending = MemoryCandidateView::of(Ok(json!({
+            "candidate_id": "cand_1",
+            "space_id": "mn_1",
+            "subject_id": "sub_1",
+            "status": "pending",
+            "revision": 1,
+            "capture_scope": { "visibility": "shared" },
+            "classification": { "disposition": "promote", "rationale_codes": [] },
+            "provenance": { "anchors": [] },
+            "proposed": { "kind": "fact", "content": { "text": "hello" } },
+            "expires_at": "2027-01-01T00:00:00Z",
+            "created_at": "2026-12-26T12:00:00Z",
+            "extensions": {}
+        })))
+        .expect("projects pending candidate");
+        assert_eq!(pending.status, CandidateStatusKind::Pending);
+        assert!(pending.consumed_by.is_none());
+        assert_eq!(pending.proposed.as_ref().unwrap()["kind"], "fact");
+
+        let consumed = MemoryCandidateView::of(Ok(json!({
+            "candidate_id": "cand_2",
+            "space_id": "mn_1",
+            "subject_id": "sub_1",
+            "status": "consumed",
+            "revision": 2,
+            "capture_scope": { "visibility": "shared" },
+            "classification": { "disposition": "promote", "rationale_codes": [] },
+            "provenance": { "anchors": [] },
+            "consumed_by": {
+                "op": "memory.candidates.review",
+                "receipt_id": "rct_1",
+                "outcome": "promoted",
+                "record_ids": ["rec_1"]
+            },
+            "content_digest": "abc123",
+            "created_at": "2026-12-26T12:00:00Z",
+            "extensions": {}
+        })))
+        .expect("projects consumed candidate");
+        assert_eq!(consumed.status, CandidateStatusKind::Consumed);
+        assert_eq!(consumed.content_digest.as_deref(), Some("abc123"));
+        assert_eq!(consumed.consumed_by.as_ref().unwrap()["outcome"], "promoted");
+    }
 }

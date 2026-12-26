@@ -743,11 +743,13 @@ async fn partial_failure_try_promote_writer_retries_instead_of_short_circuiting(
         .await
         .expect_err("first tryPromoteWriter must fail on blocked knowledge.git");
     assert_eq!(split_refusal(err).0, "INTERNAL_ERROR");
+    // I-000495: even though SQLite holds the writer lock, bare-Git / activation has not completed
+    // (`writer_ready == false`), so `access_mode()` must NOT falsely report `read_write`.
     assert_eq!(
         secondary
             .with(|c| c.access_mode())
-            .expect("sqlite promoted"),
-        AccessModeKind::ReadWrite
+            .expect("half-promoted accessMode"),
+        AccessModeKind::SharedSqlite
     );
 
     // While half-promoted (SQLite ReadWrite, writer_ready == false), mutations must still refuse

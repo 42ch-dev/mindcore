@@ -29,8 +29,9 @@ It leaves out everything the module merely projects: the Rust facade's semantics
 - **No global registry and no ambient state.** No process-wide client table, no ambient
   `data_dir()`, no credential read, and no creation of the host's journal root.
 - **No application.** No `apps/` tree exists; the fixture is a headless consumer proof, not a UI.
-- **No parallel scoped frame/view export.** `assemble_frame` and the `knowledge_view*` surface stay
-  on the facade and SPOKE forms; this module adds no compatibility methods for them.
+- **No parallel scoped frame/view export.** `assemble_frame` (raw JSON) and the `knowledge_view*`
+  surface stay on the facade and SPOKE forms; the module exposes only the typed
+  `assembleMindFrame` method on `MindHandle` and adds no compatibility methods for `knowledge_view*`.
 
 ## Current state
 
@@ -65,12 +66,18 @@ knowledge through `repos.for_tenant_read_only` (`ReadOnlyStore::open_read_only`,
 and skips `activation::activate`. It never creates the journal root.
 
 `accessMode()` returns the client's effective mode (`"read_write"`, `"shared_sqlite"` or
-`"read_only"`). `OpenModeKind::Auto` (`"auto"`) attempts `"read_write"` first and falls back to
-`"shared_sqlite"` when another process (or in-process owner) holds exclusive writer ownership.
-`tryPromoteWriter()` attempts to promote a `"read_only"` or `"shared_sqlite"` secondary client to
-`"read_write"` in place: when already writable it resolves `"read_write"` immediately; otherwise it
-delegates to `repos.try_promote_writer(&tenant)` and runs `activation::activate` on success. If
-another process still holds the companion writer lock, it rejects with `STORE_WRITER_LOCKED`
+`"read_only"`), gated on `writer_ready` when SQLite holds `AccessMode::ReadWrite`: if SQLite is
+`ReadWrite` before bare-Git open or `activation::activate` succeeds, `accessMode()` reports
+`"shared_sqlite"` rather than `"read_write"` so callers observe the truthful effective capability
+while exclusive writes stay refused with `READ_ONLY_SECONDARY`. `OpenModeKind::Auto` (`"auto"`)
+attempts `"read_write"` first and falls back to `"shared_sqlite"` when another process (or
+in-process owner) holds exclusive writer ownership. `tryPromoteWriter()` attempts to promote a
+`"read_only"` or `"shared_sqlite"` secondary client to `"read_write"` in place: when already
+writable (`writer_ready` and `AccessMode::ReadWrite`) it resolves `"read_write"` immediately;
+otherwise it delegates to `repos.try_promote_writer(&tenant)` and runs `activation::activate` on
+success before flipping `writer_ready` to `true`. If `activation::activate` fails after SQLite
+promotion, `writer_ready` remains `false` and `accessMode()` continues reporting `"shared_sqlite"`.
+If another process still holds the companion writer lock, it rejects with `STORE_WRITER_LOCKED`
 (`retry_class: "retryable"`) and leaves the client usable in its prior mode.
 
 In `"shared_sqlite"` mode, `MindHandle` gates writes fail-closed:
@@ -131,15 +138,36 @@ knowledgeListPage(options: KnowledgeListPageOptions): Promise<KnowledgeEntryPage
 cognitionRead(): Promise<CognitionView | null>
 recall(input: RecallInput): Promise<MemoryRecallPageView>
 recordsList(input: RecordsListInput): Promise<MemoryRecordsPageView>
+listCandidates(input: CandidatesListInput): Promise<MemoryCandidatesPageView>
 recallContext(input: RecallContextInput): Promise<ContextPackView>
+assembleMindFrame(input: AssembleMindFrameInput): Promise<MindFrameView>
 ```
 
 - `KnowledgeListPageOptions` is `{ limit: number; cursor?: string | null }`; `limit` is `1..=512`.
   `KnowledgeEntryPageView` is `{ entries: KnowledgeEntryView[]; nextCursor?: string | null }`.
 - `RecallInput` carries `subject`, `selection`, `maxItems` (`1..=100`), optional `maxBytes`,
-  `query` and `cursor`; `RecordsListInput` carries optional `subjectId`, `scope`,
+  `query` and `cursor`; `RecordsListInput` carries optional `subjectId`, `profileSubject`, `scope`,
   `includeTombstoned`, `limit` (`1..=100`) and `cursor`. An absent `subjectId` names the handle's
   own principal, and an absent `scope` lists every record that subject holds.
+- `CandidatesListInput` carries optional `subjectId`, `profileSubject`, `status`
+  (`CandidateStatusKind`: `"pending" | "consumed"`), `limit` (`1..=100`) and `cursor`. It delegates
+  to `Mind::list_candidates`, checks live `review` grants over the subject and each candidate's
+  placement, works in `"read_only"` and `"shared_sqlite"` modes, and returns
+  `MemoryCandidatesPageView` (`{ candidates: MemoryCandidateView[]; nextCursor?: string | null }`).
+  Each `MemoryCandidateView` projects typed core fields (`candidateId`, `spaceId`, `subjectId`,
+  `status`, `revision`, `contentDigest`, `occurredAt`, `expiresAt`, `createdAt`) and keeps open
+  SPOKE bags (`captureScope`, `classification`, `provenance`, `proposed`, `consumedBy`,
+  `extensions`) untouched as `unknown`.
+- `AssembleMindFrameInput` carries `recall` (`RecallInput`), `counterpartyId`, `sceneCtx`,
+  `retrieval` (`FrameRetrievalInput`: `{ text, query?, k, perDocumentCap }`), `budget`, optional
+  `minReserve`, explicit RFC 3339 `now`, optional `hostExt` and optional `watermark`. The handle
+  binds `mindId` and `collection`, omits caller `visible` so the authenticated snapshot supplies
+  admission, delegates to `Mind::assemble_frame` (which runs `assemble_mind_frame` through the
+  handle's authenticated `FrameComposition`), and works in `"read_only"` and `"shared_sqlite"`
+  modes. `MindFrameView` projects `m0`, `m1` (`FrameRuleView[]`), `m1Proc` (`FrameProcedureView[]`
+  with pinned `FrameProcedureHandleView`), `m2` (source-tagged provenance items untouched), `mDelta`,
+  `modHints`, `completenessFlags` (`FrameCompletenessFlagsView` with `FrameTokenMeterView`),
+  `watermark` (opaque round-trip snapshot object) and `hostExtKeys`.
 - `RecallContextInput` is `{ recall: RecallInput; maxTokens: number; knowledge?: KnowledgeReadPlan
   | null; knowledgeReserve?: number | null }`, and `KnowledgeReadPlan` is `{ pageSize?: number |
   null; cursor?: string | null }` with `pageSize` in `1..=512` (default `512`). When both memory

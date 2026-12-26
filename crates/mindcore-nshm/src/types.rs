@@ -30,9 +30,10 @@ use crate::production::{
     StartIngestRequest,
 };
 use crate::reads::{
-    CognitionView, ContextPackView, KnowledgeEntryPageView, KnowledgeEntryView,
-    KnowledgeListPageOptions, MemoryRecallPageView, MemoryRecordsPageView, RecallContextInput,
-    RecallInput, RecordsListInput,
+    AssembleMindFrameInput, CandidatesListInput, CognitionView, ContextPackView,
+    KnowledgeEntryPageView, KnowledgeEntryView, KnowledgeListPageOptions, MemoryCandidatesPageView,
+    MemoryRecallPageView, MemoryRecordsPageView, MindFrameView, RecallContextInput, RecallInput,
+    RecordsListInput,
 };
 use crate::services::host_services;
 use crate::write::{
@@ -403,7 +404,10 @@ impl MindcoreClient {
         let Some(state) = &self.state else {
             return Err(handle_closed("the mindcore client"));
         };
-        Ok(access_mode_kind(state.tenant.access_mode()))
+        Ok(effective_access_mode_kind(
+            state.tenant.access_mode(),
+            state.writer_ready.load(Ordering::SeqCst),
+        ))
     }
 
     /// Attempts to promote a `"read_only"` or `"shared_sqlite"` secondary client to
@@ -426,7 +430,10 @@ impl MindcoreClient {
             resolve(activation::activate(&state.tenant.connection).await)?;
             state.writer_ready.store(true, Ordering::SeqCst);
         }
-        Ok(access_mode_kind(mode))
+        Ok(effective_access_mode_kind(
+            mode,
+            state.writer_ready.load(Ordering::SeqCst),
+        ))
     }
 
     /// Creates one Mind under this client's tenant.
@@ -977,6 +984,50 @@ impl MindHandle {
         crate::reads::records_list(&mind, &store, &caller, space_id, principal_id, input).await
     }
 
+    /// Lists one page of this Mind's Memory candidates.
+    ///
+    /// An absent `subjectId` names the handle's own authenticated principal as the subject, and an
+    /// absent `status` lists both pending and consumed candidates. `profileSubject: true` reads
+    /// the saved definition's subject through this Mind's own authorized profile read instead; it
+    /// is mutually exclusive with `subjectId` and refuses `PROFILE_ABSENT` for a Mind whose setup
+    /// is unfinished. Admission requires live `review` coverage over the subject and each
+    /// candidate's placement.
+    pub async fn list_candidates(
+        this: Instance<Self>,
+        input: CandidatesListInput,
+    ) -> Result<MemoryCandidatesPageView, JsError> {
+        let mind = Self::live(&this)?;
+        let (space_id, principal_id, store) = this.with(|handle| {
+            (
+                handle.info.id.clone(),
+                handle.principal_id.clone(),
+                Arc::clone(&handle.store),
+            )
+        });
+        let caller = CallerId::new(principal_id.clone());
+        crate::reads::list_candidates(&mind, &store, &caller, space_id, principal_id, input).await
+    }
+
+    /// Assembles one deterministic `MindFrame` for this Mind through its authenticated
+    /// composition.
+    ///
+    /// The handle supplies `mindId` and `collection`; `visible` is replaced by the authenticated
+    /// snapshot's own admitted set. `hostExt` admits `correlation_id` and `timestamp` only, and a
+    /// supplied `watermark` is revalidated against the current snapshot.
+    pub async fn assemble_mind_frame(
+        this: Instance<Self>,
+        input: AssembleMindFrameInput,
+    ) -> Result<MindFrameView, JsError> {
+        let mind = Self::live(&this)?;
+        let (mind_id, collection) = this.with(|handle| {
+            (
+                handle.info.id.clone(),
+                handle.info.knowledge_collection.clone(),
+            )
+        });
+        crate::reads::assemble_mind_frame(&mind, mind_id, collection, input).await
+    }
+
     /// Registers one subject in this Mind's space.
     ///
     /// `subjectId` names the subject; an existing one answers its current status and revision with
@@ -1244,9 +1295,14 @@ fn open_mode_of(mode: Option<OpenModeKind>) -> OpenMode {
     }
 }
 
-/// Converts an effective [`AccessMode`] into its typed JS enum value.
-fn access_mode_kind(mode: AccessMode) -> AccessModeKind {
+/// Converts an effective [`AccessMode`] and `writer_ready` state into the client's public mode.
+fn effective_access_mode_kind(mode: AccessMode, writer_ready: bool) -> AccessModeKind {
     match mode {
+        // If SQLite holds the writer lock but bare-Git open or `activation::activate` has not
+        // completed, single-transaction SQLite atomic writes stay allowed while exclusive writes
+        // refuse with `READ_ONLY_SECONDARY` via `ensure_store_writable`. Report `shared_sqlite`
+        // rather than `read_write` so callers observe the truthful effective capability.
+        AccessMode::ReadWrite if !writer_ready => AccessModeKind::SharedSqlite,
         AccessMode::ReadWrite => AccessModeKind::ReadWrite,
         AccessMode::SharedSqlite => AccessModeKind::SharedSqlite,
         AccessMode::ReadOnly => AccessModeKind::ReadOnly,
@@ -1388,5 +1444,98 @@ fn validate_tenant(tenant: &str) -> Result<(), JsError> {
             "TENANT_INVALID",
             "the tenant must be a lowercase token of at most 63 characters",
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn effective_access_mode_never_reports_read_write_when_writer_not_ready() {
+        assert_eq!(
+            effective_access_mode_kind(AccessMode::ReadWrite, false),
+            AccessModeKind::SharedSqlite
+        );
+        assert_eq!(
+            effective_access_mode_kind(AccessMode::ReadWrite, true),
+            AccessModeKind::ReadWrite
+        );
+        assert_eq!(
+            effective_access_mode_kind(AccessMode::SharedSqlite, false),
+            AccessModeKind::SharedSqlite
+        );
+        assert_eq!(
+            effective_access_mode_kind(AccessMode::SharedSqlite, true),
+            AccessModeKind::SharedSqlite
+        );
+        assert_eq!(
+            effective_access_mode_kind(AccessMode::ReadOnly, false),
+            AccessModeKind::ReadOnly
+        );
+        assert_eq!(
+            effective_access_mode_kind(AccessMode::ReadOnly, true),
+            AccessModeKind::ReadOnly
+        );
+    }
+
+    #[tokio::test]
+    async fn access_mode_gates_read_write_on_writer_ready() {
+        let dir = TempDir::new().expect("temp dir");
+        let client = Instance::new(
+            MindcoreClient::open(OpenClientOptions {
+                authority_root: dir.path().join("authority").display().to_string(),
+                tenant: "tenant_one".to_owned(),
+                principal_id: "owner_one".to_owned(),
+                journal_dir: None,
+                adoption_route: None,
+                mode: Some(OpenModeKind::ReadWrite),
+            })
+            .await
+            .expect("client opens"),
+        );
+        assert_eq!(
+            client.with(|c| c.access_mode()).expect("accessMode"),
+            AccessModeKind::ReadWrite
+        );
+
+        // Simulate SQLite promoted while bare-Git open or `activation::activate` failed.
+        let writer_ready = client.with(|c| {
+            let state = c.state.as_ref().expect("live state");
+            assert_eq!(state.tenant.access_mode(), AccessMode::ReadWrite);
+            Arc::clone(&state.writer_ready)
+        });
+        writer_ready.store(false, Ordering::SeqCst);
+
+        assert_eq!(
+            client.with(|c| c.access_mode()).expect("accessMode"),
+            AccessModeKind::SharedSqlite
+        );
+        let refused = client.with(|c| {
+            let state = c.state.as_ref().expect("live state");
+            ensure_store_writable(&state.store, &state.writer_ready).expect_err("must refuse")
+        });
+        let JsError::Fields(fields) = refused else {
+            panic!("expected structured refusal, got {refused:?}");
+        };
+        assert_eq!(
+            fields.field("details").and_then(|d| d.get("reason")),
+            Some(&JsonValue::String("READ_ONLY_SECONDARY".to_owned()))
+        );
+
+        // Retrying `try_promote_writer` re-runs activation and flips `writer_ready` back on.
+        let promoted = MindcoreClient::try_promote_writer(client.clone())
+            .await
+            .expect("retry promotion succeeds");
+        assert_eq!(promoted, AccessModeKind::ReadWrite);
+        assert_eq!(
+            client.with(|c| c.access_mode()).expect("accessMode"),
+            AccessModeKind::ReadWrite
+        );
+
+        MindcoreClient::close(client)
+            .await
+            .expect("client closes");
     }
 }
