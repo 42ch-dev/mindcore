@@ -1,6 +1,6 @@
 # ADR: A routing trajectory is an outbound egress under a data-sovereignty rule — default off, consented, isolated per consumer, retained, forgotten, never learned from at rank time
 
-Status: proposed — no sink exists, the egress grant and the forgetting list it depends on are Phase 1B, and the inputs specify a shared cross-consumer log this record refuses
+Status: rejected — 2026-12-26 Owner scope pruning (v0.3 focuses on core closed-loop runtime; Active Recall Router & trajectory flywheel frozen)
 Date: 2026-12-02
 Scope: What a routing trajectory is and where it is not stored; who consents and under which grant; per-consumer isolation; retention; forgetting of logs and of trained weights; the rule that the kernel never learns from an outcome; and why nothing of it exists before Phase 1B
 Related: `2026-12-02-active-recall-router-capability.md`, `2026-12-02-recall-envelope-short-id-validation.md`, `2026-12-02-egress-policy-and-late-result-revocation.md`, `2026-12-02-quarantined-restore-and-external-forgetting.md`, `2026-12-02-mod-lifecycle-and-data-sovereignty.md`, `2026-12-02-knowledge-production-and-admission.md`, `2026-12-02-generic-core-and-consumer-boundary.md`, `2026-12-02-end-to-end-knowledge-lifecycle.md`, `2026-12-02-host-profile-contract.md`, `2026-12-02-router-model-selection-and-benchmark-program.md`

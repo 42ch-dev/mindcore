@@ -1181,8 +1181,12 @@ impl mindcore_spi::frame::FrameSnapshot for AdmittedFrame<'_> {
         let mut admitted_collections: Option<Vec<String>> = None;
         let result: Result<(), mindcore_spi::SpiError> = async {
             for selection in selections {
-                let target = classify_host_selection(&selection.anchor, space.as_str())
-                    .ok_or_else(moved_frame)?;
+                let target = classify_host_selection(
+                    &selection.anchor,
+                    &selection.record_id,
+                    space.as_str(),
+                )
+                .ok_or_else(moved_frame)?;
                 match target {
                     HostTarget::Memory => {
                         let Some(head) = crate::spoke::admission::record_head(
@@ -1241,7 +1245,10 @@ impl mindcore_spi::frame::FrameSnapshot for AdmittedFrame<'_> {
                             return Err(moved_frame());
                         }
                     }
-                    HostTarget::Knowledge { collection } => {
+                    HostTarget::Knowledge {
+                        collection,
+                        entry_id,
+                    } => {
                         let grants =
                             match &wire_grants {
                                 Some(grants) => grants,
@@ -1298,7 +1305,7 @@ impl mindcore_spi::frame::FrameSnapshot for AdmittedFrame<'_> {
                              WHERE collection = ? AND entry_id = ?",
                         )
                         .bind(collection)
-                        .bind(&selection.record_id)
+                        .bind(entry_id.as_ref())
                         .fetch_optional(&mut *tx)
                         .await
                         .map_err(|_| frame_spi_error())?;
@@ -1340,15 +1347,56 @@ impl mindcore_spi::frame::FrameSnapshot for AdmittedFrame<'_> {
 
 enum HostTarget<'a> {
     Memory,
-    Knowledge { collection: &'a str },
+    Knowledge {
+        collection: &'a str,
+        entry_id: std::borrow::Cow<'a, str>,
+    },
 }
 
-/// Classify a [`mindcore_spi::routing::HostSelection`] anchor strictly by its explicit target
-/// discriminant. Returns `None` for missing, malformed, conflicting, or cross-space anchors.
+fn non_blank_str(value: &serde_json::Value) -> Option<&str> {
+    value.as_str().filter(|s| !s.trim().is_empty())
+}
+
+fn matches_knowledge_triple(
+    record_id: &str,
+    collection: &str,
+    entry_id: &str,
+    section_id: &str,
+) -> bool {
+    serde_json::to_string(&[collection, entry_id, section_id])
+        .is_ok_and(|triple| triple == record_id)
+}
+
+/// Classify a [`mindcore_spi::routing::HostSelection`] anchor and `record_id` strictly by its
+/// explicit target discriminant. Returns `None` for missing, malformed, conflicting, or
+/// cross-space anchors and identities.
 fn classify_host_selection<'a>(
     anchor: &'a serde_json::Value,
+    record_id: &'a str,
     expected_space: &str,
 ) -> Option<HostTarget<'a>> {
+    if record_id.trim().is_empty() {
+        return None;
+    }
+    // Unanchored knowledge emitted by `mindcore_spi::routing::route::ranked_records`:
+    // `[collection, entry_id, section_id]`.
+    if let Some(items) = anchor.as_array() {
+        let [col, entry, section] = items.as_slice() else {
+            return None;
+        };
+        let collection = non_blank_str(col)?;
+        let entry_id = non_blank_str(entry)?;
+        let section_id = non_blank_str(section)?;
+        if record_id != entry_id
+            && !matches_knowledge_triple(record_id, collection, entry_id, section_id)
+        {
+            return None;
+        }
+        return Some(HostTarget::Knowledge {
+            collection,
+            entry_id: std::borrow::Cow::Borrowed(entry_id),
+        });
+    }
     let object = anchor.as_object()?;
     if let Some(space_id) = object.get("space_id") {
         if space_id.as_str() != Some(expected_space) {
@@ -1362,23 +1410,11 @@ fn classify_host_selection<'a>(
     }
     let top_collection = match object.get("collection") {
         None => None,
-        Some(value) => {
-            let col = value.as_str()?;
-            if col.trim().is_empty() {
-                return None;
-            }
-            Some(col)
-        }
+        Some(value) => Some(non_blank_str(value)?),
     };
     let ext_collection = match anchor.pointer("/extensions/mindcore/document_ref/collection") {
         None => None,
-        Some(value) => {
-            let col = value.as_str()?;
-            if col.trim().is_empty() {
-                return None;
-            }
-            Some(col)
-        }
+        Some(value) => Some(non_blank_str(value)?),
     };
     let collection = match (top_collection, ext_collection) {
         (Some(top), Some(ext)) if top != ext => return None,
@@ -1393,7 +1429,62 @@ fn classify_host_selection<'a>(
                 None
             }
         }
-        None => collection.map(|collection| HostTarget::Knowledge { collection }),
+        None => {
+            let collection = collection?;
+            let top_entry_id = match object.get("entry_id") {
+                None => None,
+                Some(value) => Some(non_blank_str(value)?),
+            };
+            let ext_entry_id = match anchor.pointer("/extensions/mindcore/document_ref/entry_id") {
+                None => None,
+                Some(value) => Some(non_blank_str(value)?),
+            };
+            let anchor_entry_id = match (top_entry_id, ext_entry_id) {
+                (Some(top), Some(ext)) if top != ext => return None,
+                (Some(id), _) | (_, Some(id)) => Some(id),
+                (None, None) => None,
+            };
+            let section_id = match object.get("section_id") {
+                None => None,
+                Some(value) => Some(non_blank_str(value)?),
+            };
+            let entry_id = match anchor_entry_id {
+                Some(entry_id) => {
+                    let exact_id = record_id == entry_id;
+                    let exact_triple = section_id.is_some_and(|section_id| {
+                        matches_knowledge_triple(record_id, collection, entry_id, section_id)
+                    });
+                    if !exact_id && !exact_triple {
+                        return None;
+                    }
+                    std::borrow::Cow::Borrowed(entry_id)
+                }
+                None => {
+                    if record_id.trim_start().starts_with('[') {
+                        let parsed: serde_json::Value = serde_json::from_str(record_id).ok()?;
+                        let [col, entry, section] = parsed.as_array()?.as_slice() else {
+                            return None;
+                        };
+                        let col = non_blank_str(col)?;
+                        let entry = non_blank_str(entry)?;
+                        let section = non_blank_str(section)?;
+                        if col != collection
+                            || section_id.is_some_and(|expected| expected != section)
+                            || !matches_knowledge_triple(record_id, col, entry, section)
+                        {
+                            return None;
+                        }
+                        std::borrow::Cow::Owned(entry.to_owned())
+                    } else {
+                        std::borrow::Cow::Borrowed(record_id)
+                    }
+                }
+            };
+            Some(HostTarget::Knowledge {
+                collection,
+                entry_id,
+            })
+        }
     }
 }
 
@@ -3292,8 +3383,44 @@ mod tests {
             ),
             ("empty object anchor", serde_json::json!({})),
             (
-                "array anchor",
-                serde_json::json!([collection, "collide_b", "s"]),
+                "short array anchor",
+                serde_json::json!([collection, "collide_b"]),
+            ),
+            (
+                "long array anchor",
+                serde_json::json!([collection, "collide_b", "s", "extra"]),
+            ),
+            (
+                "array anchor with blank element",
+                serde_json::json!([collection, "collide_b", "   "]),
+            ),
+            (
+                "array anchor with non-string element",
+                serde_json::json!([collection, "collide_b", 7]),
+            ),
+            (
+                "mismatched array anchor",
+                serde_json::json!([collection, "other_entry", "s"]),
+            ),
+            (
+                "non-string entry_id",
+                serde_json::json!({ "collection": collection, "entry_id": 42 }),
+            ),
+            (
+                "blank entry_id",
+                serde_json::json!({ "collection": collection, "entry_id": " " }),
+            ),
+            (
+                "blank section_id",
+                serde_json::json!({ "collection": collection, "entry_id": "collide_b", "section_id": "" }),
+            ),
+            (
+                "conflicting top and extension entry_id",
+                serde_json::json!({
+                    "collection": collection,
+                    "entry_id": "collide_b",
+                    "extensions": { "mindcore": { "document_ref": { "entry_id": "other_entry" } } }
+                }),
             ),
         ] {
             let bad = HostSelection {
@@ -3346,6 +3473,246 @@ mod tests {
                 .revalidate_host_selections(&[collide_b_knowledge])
                 .await,
             "revoked knowledge_read grant",
+        );
+    }
+
+    #[tokio::test]
+    async fn host_selection_revalidation_accepts_route_knowledge_identities_and_rejects_conflicts()
+    {
+        use mindcore_spi::frame::FrameSession;
+        use mindcore_spi::routing::HostSelection;
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let authorities = Arc::new(
+            match TenantAuthorities::open(temp.path().join("root")).await {
+                SpokeResult::Ok(value) => value,
+                SpokeResult::Reject(error) => panic!("{error:?}"),
+            },
+        );
+        let repos = Arc::new(TenantRepos::new(authorities));
+        let composition =
+            match FrameComposition::for_authenticated_principal(principal("acme"), &repos).await {
+                SpokeResult::Ok(value) => value,
+                SpokeResult::Reject(error) => panic!("{error:?}"),
+            };
+        let connection = &composition.authority.connection;
+        let mut lease = connection.acquire().await.unwrap();
+        let mut tx = lease.transaction().await.unwrap();
+        let mind = match mindcore_sqlite::minds::create(
+            &mut tx,
+            &mindcore_sqlite::minds::CreateMind {
+                mind_id: None,
+                display_name: None,
+                owner: mindcore_base::boundary::CallerId::new("test"),
+            },
+        )
+        .await
+        {
+            SpokeResult::Ok(value) => value,
+            SpokeResult::Reject(error) => panic!("{error:?}"),
+        };
+        tx.commit().await.unwrap();
+        drop(lease);
+
+        let collection = mindcore_sqlite::minds::knowledge_collection_of(&mind.id);
+        let template: String = sqlx::query_scalar(
+            "SELECT payload FROM knowledge_entries WHERE collection = ? AND entry_id = ?",
+        )
+        .bind(&collection)
+        .bind(&mind.carrier_entry_id)
+        .fetch_one(&mut *connection.acquire().await.unwrap())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO knowledge_entries (collection, entry_id, revision, payload, created_at, updated_at) \
+             VALUES (?, 'doc.route', 2, json_set(?, '$.entry_id', 'doc.route', '$.entry_type', 'rule'), \
+             '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z')",
+        )
+        .bind(&collection)
+        .bind(&template)
+        .execute(&mut *connection.acquire().await.unwrap())
+        .await
+        .unwrap();
+
+        let snapshot = FrameSession::admit(&composition, mind.id.as_str())
+            .await
+            .expect("admit snapshot");
+
+        let triple_id = serde_json::json!([collection, "doc.route", "sec_1"]).to_string();
+
+        // Exact shapes emitted by `mindcore_spi::routing::route::ranked_records`:
+        // 1. Anchored object form with `collection`, `entry_id`, `section_id`, `source_id`, `quote_span`, `version`.
+        let anchored_obj = HostSelection {
+            prefix: "R".into(),
+            record_id: triple_id.clone(),
+            revision: 2,
+            anchor: serde_json::json!({
+                "collection": collection,
+                "entry_id": "doc.route",
+                "section_id": "sec_1",
+                "source_id": "src_1",
+                "quote_span": { "start": 0, "end": 5 },
+                "version": 2,
+            }),
+            summary: "an admitted knowledge section".into(),
+            subitems: Vec::new(),
+        };
+        snapshot
+            .revalidate_host_selections(std::slice::from_ref(&anchored_obj))
+            .await
+            .expect("anchored object knowledge selection from ranked_records must pass");
+
+        // Anchored object form with plain `record_id = entry_id`.
+        let mut anchored_plain = anchored_obj.clone();
+        anchored_plain.record_id = "doc.route".into();
+        snapshot
+            .revalidate_host_selections(&[anchored_plain])
+            .await
+            .expect("anchored object with plain entry_id record_id must pass");
+
+        // Object anchor without `entry_id` with canonical triple matching `collection`.
+        let col_only_triple = HostSelection {
+            prefix: "H".into(),
+            record_id: triple_id.clone(),
+            revision: 2,
+            anchor: serde_json::json!({ "collection": collection }),
+            summary: "col-only triple".into(),
+            subitems: Vec::new(),
+        };
+        snapshot
+            .revalidate_host_selections(&[col_only_triple])
+            .await
+            .expect("collection-only object anchor with matching canonical triple must pass");
+
+        // 2. Unanchored 3-element array form `[collection, entry_id, section_id]`.
+        let unanchored_arr = HostSelection {
+            prefix: "R".into(),
+            record_id: triple_id.clone(),
+            revision: 2,
+            anchor: serde_json::json!([collection, "doc.route", "sec_1"]),
+            summary: "an admitted knowledge section".into(),
+            subitems: Vec::new(),
+        };
+        snapshot
+            .revalidate_host_selections(std::slice::from_ref(&unanchored_arr))
+            .await
+            .expect("unanchored array knowledge selection from ranked_records must pass");
+
+        // Unanchored array form with plain `record_id = entry_id`.
+        let mut unanchored_plain = unanchored_arr.clone();
+        unanchored_plain.record_id = "doc.route".into();
+        snapshot
+            .revalidate_host_selections(&[unanchored_plain])
+            .await
+            .expect("unanchored array with plain entry_id record_id must pass");
+
+        // Fail-closed conflicts between `record_id` and `anchor`.
+        let assert_refused = |res: Result<(), mindcore_spi::SpiError>, label: &str| {
+            assert!(
+                matches!(
+                    res,
+                    Err(mindcore_spi::SpiError::Settlement(SpokeReject {
+                        code: SpokeRejectCode::RevisionConflict,
+                        ..
+                    }))
+                ),
+                "{label} must be refused with RevisionConflict, got {res:?}"
+            );
+        };
+        for (label, record_id, anchor) in [
+            (
+                "object entry_id vs conflicting plain record_id",
+                "other.entry".to_string(),
+                anchored_obj.anchor.clone(),
+            ),
+            (
+                "object entry_id vs conflicting triple entry_id",
+                serde_json::json!([collection, "other.entry", "sec_1"]).to_string(),
+                anchored_obj.anchor.clone(),
+            ),
+            (
+                "object entry_id vs conflicting triple section_id",
+                serde_json::json!([collection, "doc.route", "sec_other"]).to_string(),
+                anchored_obj.anchor.clone(),
+            ),
+            (
+                "object entry_id vs conflicting triple collection",
+                serde_json::json!(["other_col", "doc.route", "sec_1"]).to_string(),
+                anchored_obj.anchor.clone(),
+            ),
+            (
+                "object entry_id without section_id vs triple record_id",
+                triple_id.clone(),
+                serde_json::json!({ "collection": collection, "entry_id": "doc.route" }),
+            ),
+            (
+                "object without entry_id vs triple with wrong collection",
+                serde_json::json!(["other_col", "doc.route", "sec_1"]).to_string(),
+                serde_json::json!({ "collection": collection }),
+            ),
+            (
+                "object without entry_id vs triple with conflicting section_id",
+                serde_json::json!([collection, "doc.route", "sec_2"]).to_string(),
+                serde_json::json!({ "collection": collection, "section_id": "sec_1" }),
+            ),
+            (
+                "object without entry_id vs malformed JSON array record_id",
+                "[not-json".to_string(),
+                serde_json::json!({ "collection": collection }),
+            ),
+            (
+                "object without entry_id vs non-canonical padded triple",
+                format!(r#"["{collection}", "doc.route", "sec_1"]"#),
+                serde_json::json!({ "collection": collection }),
+            ),
+            (
+                "array anchor vs conflicting triple section_id",
+                serde_json::json!([collection, "doc.route", "sec_other"]).to_string(),
+                serde_json::json!([collection, "doc.route", "sec_1"]),
+            ),
+            (
+                "array anchor vs conflicting triple collection",
+                serde_json::json!(["other_col", "doc.route", "sec_1"]).to_string(),
+                serde_json::json!([collection, "doc.route", "sec_1"]),
+            ),
+            (
+                "array anchor vs conflicting plain record_id",
+                "other.entry".to_string(),
+                serde_json::json!([collection, "doc.route", "sec_1"]),
+            ),
+            (
+                "array anchor vs empty record_id",
+                "   ".to_string(),
+                serde_json::json!([collection, "doc.route", "sec_1"]),
+            ),
+        ] {
+            let bad = HostSelection {
+                prefix: "R".into(),
+                record_id,
+                revision: 2,
+                anchor,
+                summary: label.into(),
+                subitems: Vec::new(),
+            };
+            assert_refused(snapshot.revalidate_host_selections(&[bad]).await, label);
+        }
+
+        // Revoking the row refuses both anchored object and unanchored array selections.
+        sqlx::query(
+            "UPDATE knowledge_entries SET revoked_at = '2026-01-01T00:00:00Z' \
+             WHERE collection = ? AND entry_id = 'doc.route'",
+        )
+        .bind(&collection)
+        .execute(&mut *connection.acquire().await.unwrap())
+        .await
+        .unwrap();
+        assert_refused(
+            snapshot.revalidate_host_selections(&[anchored_obj]).await,
+            "revoked anchored object",
+        );
+        assert_refused(
+            snapshot.revalidate_host_selections(&[unanchored_arr]).await,
+            "revoked unanchored array",
         );
     }
 
