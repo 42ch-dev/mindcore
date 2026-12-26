@@ -52,10 +52,11 @@ export interface RoleFrameRequest {
   payload: string;
 }
 
-/** A streamed frame reduced to safe display facts; thought, tool input and tool output stay inside the kernel. */
+/** A streamed frame reduced to safe display facts; thought, plan text, tool input and tool output stay inside the kernel. */
 export type SafeFrame =
   | { kind: "text"; seq: number; delta: string }
   | { kind: "thought"; seq: number }
+  | { kind: "plan"; seq: number }
   | { kind: "tool_call"; seq: number; name: string }
   | { kind: "tool_call_update"; seq: number }
   | { kind: "status"; seq: number; message: string }
@@ -132,9 +133,13 @@ const UNOBSERVED_PURE: PureReasoningSupportView = {
 const UNOBSERVED_STRUCTURED: StructuredShotSupportView = { outputSchema: "unobserved" };
 
 /** Decodes a harness refusal through the generated boundary, without throwing on other values. */
-export function parseRefusal(error: unknown): { code: string; message: string } | null {
+export function parseRefusal(
+  error: unknown,
+): { code: string; message: string; promptDispatched: boolean } | null {
   const parsed = AgentsHub.parseRefusal(error);
-  return parsed === null ? null : { code: parsed.code, message: parsed.message };
+  return parsed === null
+    ? null
+    : { code: parsed.code, message: parsed.message, promptDispatched: parsed.promptDispatched };
 }
 
 /** Maps any thrown value into a typed refusal when the kernel marked one. */
@@ -144,10 +149,11 @@ export function hubError(error: unknown): Error {
   if (refusal === null) {
     return error instanceof Error ? error : new Error(String(error));
   }
-  if (refusal.code === "DESTINATION_CHANGED" || refusal.code === "UPSTREAM_CHANGED") {
-    return new DestinationChanged(refusal.code, refusal.message);
-  }
-  return new HubRefusal(refusal.code, refusal.message);
+  const mapped = refusal.code === "DESTINATION_CHANGED" || refusal.code === "UPSTREAM_CHANGED"
+    ? new DestinationChanged(refusal.code, refusal.message)
+    : new HubRefusal(refusal.code, refusal.message);
+  if (refusal.promptDispatched) mapped.delivery = "sent";
+  return mapped;
 }
 
 // Refusals raised before any prompt byte is written; anything else is a turn failure the library retries.
@@ -426,6 +432,8 @@ function safeFrame(frame: FrameView): SafeFrame {
       return { kind: "text", seq: frame.seq, delta: frame.delta };
     case "thought":
       return { kind: "thought", seq: frame.seq };
+    case "plan":
+      return { kind: "plan", seq: frame.seq };
     case "tool_call":
       return { kind: "tool_call", seq: frame.seq, name: frame.name };
     case "tool_call_update":
@@ -442,7 +450,7 @@ function safeFrame(frame: FrameView): SafeFrame {
 export interface HubTurnInput {
   prompt: string;
   outputSchema?: unknown;
-  /** Caller-supplied instructions; meaningful for pure_reasoning only. */
+  /** Caller-supplied instructions; Mind Viewer forwards them for pure_reasoning only. */
   instructions?: string;
   /** Required for a pure-reasoning turn; the kernel checks the seal against it. */
   consent?: ResolvedDestination;
@@ -551,7 +559,10 @@ export class HubSession {
       });
     } catch (error) {
       const mapped = hubError(error);
-      if (mapped instanceof HubRefusal) mapped.delivery = this.currentDelivery;
+      if (mapped instanceof HubRefusal) {
+        if (mapped.delivery === "sent") markSent();
+        mapped.delivery = this.currentDelivery;
+      }
       throw mapped;
     }
     markSent();
@@ -572,7 +583,10 @@ export class HubSession {
       await this.raw.cancel();
     } catch (error) {
       const mapped = hubError(error);
-      if (mapped instanceof HubRefusal) mapped.delivery = this.currentDelivery;
+      if (mapped instanceof HubRefusal) {
+        if (mapped.delivery === "sent") this.currentDelivery = "sent";
+        mapped.delivery = this.currentDelivery;
+      }
       throw mapped;
     }
   }

@@ -87,6 +87,8 @@ function binding(overrides: Partial<ProfileBindingView> = {}): ProfileBindingVie
     },
     supportsModelSelection: false,
     supportsModelProvider: false,
+    supportsReasoningEffort: false,
+    supportsServiceTier: false,
     support: support(),
     pureReasoningSupport: { zeroToolSeal: "supported", destinationAttestation: "supported" },
     structuredShotSupport: { outputSchema: "supported" },
@@ -132,8 +134,11 @@ const CATALOG: ModelCatalogView = {
   droppedCount: 0,
 };
 
-function refusalError(code: string, message = "refused"): Error {
-  return Object.assign(new Error(message), { code });
+function refusalError(code: string, message = "refused", promptDispatched?: boolean): Error {
+  return Object.assign(
+    new Error(message),
+    promptDispatched === undefined ? { code } : { code, promptDispatched },
+  );
 }
 
 function proof(overrides: Partial<ReclaimProofView> = {}): ReclaimProofView {
@@ -223,14 +228,22 @@ test("parseRefusal decodes stable kernel codes through AgentsHub", () => {
   expect(parseRefusal(refusalError("DESTINATION_CHANGED", "changed"))).toEqual({
     code: "DESTINATION_CHANGED",
     message: "changed",
+    promptDispatched: false,
   });
   expect(parseRefusal(refusalError("UNTRUSTED_FILE", "untrusted"))).toEqual({
     code: "UNTRUSTED_FILE",
     message: "untrusted",
+    promptDispatched: false,
   });
   expect(parseRefusal(refusalError("HOST_AUTH_UNAVAILABLE", "auth"))).toEqual({
     code: "HOST_AUTH_UNAVAILABLE",
     message: "auth",
+    promptDispatched: false,
+  });
+  expect(parseRefusal(refusalError("TIMEOUT", "timed out", true))).toEqual({
+    code: "TIMEOUT",
+    message: "timed out",
+    promptDispatched: true,
   });
   expect(parseRefusal(new Error("plain"))).toBeNull();
   expect(parseRefusal("not an error")).toBeNull();
@@ -352,10 +365,11 @@ test("HubSession streams text, reduces non-text frames and records accepted deli
   raw.frames = [
     { kind: "text", seq: 1, delta: '{"answer":' },
     { kind: "thought", seq: 2, delta: "private reasoning" },
-    { kind: "tool_call", seq: 3, id: "call-1", name: "read", input: { path: "/Users/private" } },
-    { kind: "tool_call_update", seq: 4, id: "call-1", output: "private output" },
-    { kind: "status", seq: 5, message: "running" },
-    { kind: "text", seq: 6, delta: '"ok"}' },
+    { kind: "plan", seq: 3, text: "private plan" },
+    { kind: "tool_call", seq: 4, id: "call-1", name: "read", input: { path: "/Users/private" } },
+    { kind: "tool_call_update", seq: 5, id: "call-1", output: "private output" },
+    { kind: "status", seq: 6, message: "running" },
+    { kind: "text", seq: 7, delta: '"ok"}' },
   ];
   const session = new HubSession(raw, "pure_reasoning");
   const seen: SafeFrame[] = [];
@@ -373,12 +387,14 @@ test("HubSession streams text, reduces non-text frames and records accepted deli
   expect(result.frames.map((frame) => frame.kind)).toEqual([
     "text",
     "thought",
+    "plan",
     "tool_call",
     "tool_call_update",
     "status",
     "text",
   ]);
-  expect(result.frames[2]).toEqual({ kind: "tool_call", seq: 3, name: "read" });
+  expect(result.frames[2]).toEqual({ kind: "plan", seq: 3 });
+  expect(result.frames[3]).toEqual({ kind: "tool_call", seq: 4, name: "read" });
   expect(JSON.stringify(result.frames)).not.toContain("private");
   expect(JSON.stringify(seen)).not.toContain("private");
   expect(written).toBe(1);
@@ -468,6 +484,26 @@ test("a refusal after a streamed frame keeps delivery sent and notifies once", a
   expect(written).toBe(1);
 });
 
+test("a refusal marked promptDispatched before any frame records delivery sent", async () => {
+  const raw = new FakeRaw();
+  raw.failure = refusalError("TIMEOUT", "timed out", true);
+  const session = new HubSession(raw, "pure_reasoning");
+  let written = 0;
+  let caught: unknown;
+  try {
+    await session.turn({ prompt: '{"a":1}', consent: DESTINATION }, undefined, () => {
+      written += 1;
+    });
+  } catch (error) {
+    caught = error;
+  }
+  expect(caught instanceof HubRefusal).toBe(true);
+  expect((caught as HubRefusal).code).toBe("TIMEOUT");
+  expect((caught as HubRefusal).delivery).toBe("sent");
+  expect(session.delivery).toBe("sent");
+  expect(written).toBe(1);
+});
+
 test("a pure-reasoning turn refuses an incomplete consent before calling the hub", async () => {
   const raw = new FakeRaw();
   const session = new HubSession(raw, "pure_reasoning");
@@ -521,6 +557,12 @@ test("close validates the reclaim proof and fails on survivors or a missing proo
   expect(first.survivors).toBe(0);
   await session.close();
   expect(raw.closes).toBe(1);
+
+  const unspawned = new FakeRaw();
+  unspawned.closeProof = proof({ leaderExit: "not_observed", cleanup: "not_needed", survivors: 0 });
+  const unspawnedProof = await new HubSession(unspawned, "pure_reasoning").close();
+  expect(unspawnedProof.cleanup).toBe("not_needed");
+  expect(unspawnedProof.survivors).toBe(0);
 
   const survivors = new FakeRaw();
   survivors.closeProof = proof({ survivors: 2, class: "descendants_alive" });
