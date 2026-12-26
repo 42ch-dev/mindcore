@@ -60,7 +60,7 @@ workspace_dependency() {
   ' "$1" "$2"
 }
 
-cargo add mindcore-base mindcore-sqlite mindcore-runtime \
+cargo add mindcore-runtime mindcore-base \
   --git https://github.com/42ch-dev/mindcore
 cargo add spoke-operations@"$(workspace_dependency "$MIND_CORE_CHECKOUT/Cargo.toml" spoke-operations)" \
   spoke-schemas@"$(workspace_dependency "$MIND_CORE_CHECKOUT/Cargo.toml" spoke-schemas)"
@@ -70,7 +70,7 @@ cargo add serde_json
 
 Review what Cargo resolved in that checkout's `crates/mindcore-runtime/Cargo.toml` and `Cargo.lock`.
 
-- The first `cargo add` command keeps the Mindcore family on one Git revision.
+- The first `cargo add` command keeps the Mindcore family on one Git revision. Hosts that use `Mind::deliberate` or other facade methods need only `mindcore-runtime`. Add `mindcore-base` only for Step 6's low-level `mindcore_base::cognition::append_cognition_record` helper.
 - The `workspace_dependency` helper reads the SPOKE requirements from the supplied checkout's `Cargo.toml`. That prevents `cargo add` from choosing a different cohort and keeps version pins out of this page.
 - The Tokio flags enable runtime behavior that the example needs, not versions. `macros` supplies the entry-point macro, and `rt-multi-thread` supplies the executor. Cargo selects versions, not feature requirements.
 
@@ -106,10 +106,10 @@ Open the tenant authority root, activate the tenant, and call `minds::create`:
 ```rust
 use std::sync::Arc;
 
-use mindcore_base::boundary::CallerId;
 use mindcore_runtime::minds::{self, CreateMind};
-use mindcore_runtime::{activation, authority_database, TenantAuthorities, TenantRepos};
-use mindcore_sqlite::MindStore;
+use mindcore_runtime::{
+    activation, authority_database, CallerId, MindStore, TenantAuthorities, TenantRepos,
+};
 use spoke_operations::SpokeResult;
 
 // Every facade call answers a `SpokeResult`: unwrap yours the way your host handles refusals.
@@ -271,6 +271,8 @@ You should see a recall page containing the settled record from step 4. Recall r
 ## 6. Write the carrier and read the judgment
 
 The cognition carrier is an ordinary knowledge entry. `knowledge_put_carrier` is its only validated write path, and it applies the carrier's rules on top of the `knowledge_put` gate. Always read the carrier entry id from `mind.carrier_entry_id()`. Never compose it yourself.
+
+This step imports `mindcore_base::cognition::append_cognition_record`, which `mindcore-runtime` does not re-export. That helper is the only reason the `cargo add` command above includes `mindcore-base`.
 
 Read the carrier, append one cognition record, and write it back with compare-and-swap:
 

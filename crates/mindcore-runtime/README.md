@@ -1,26 +1,35 @@
 # mindcore-runtime
 
-`mindcore-runtime` is the single recommended Rust entry-point crate for Mindcore: it provides the `Mind` facade, the in-process `minds::{create, list, get}` entry points, and re-exports the storage, boundary, and SPI types Rust hosts need (`MindStore`, `TenantDb`, `TenantAuthorities`, `OpenMode`, `AccessMode::SharedSqlite`, `CallerId`, `MindId`, `KnowledgeScope`, `SpokeResult`, and the workflow/provider traits). Most Rust hosts only need to depend on `mindcore-runtime`.
+`mindcore-runtime` is the single recommended Rust entry-point crate for Mindcore. It provides the `Mind` facade and the in-process `minds::{create, list, get}` entry points. Most Rust hosts only need to depend on `mindcore-runtime`.
+
+It re-exports the storage, boundary, and service provider interface types that Rust hosts need:
+
+- `MindStore`, `TenantDb`, and `TenantAuthorities`
+- `OpenMode` and `AccessMode::SharedSqlite`
+- `CallerId`, `MindId`, and `KnowledgeScope`
+- `SpokeResult` and the workflow and provider traits
 
 ## Single-source rule
 
-Take the whole Mindcore crate family from one source: use the registry only when a supported family release exists, otherwise use one Git revision (`{ git = "https://github.com/42ch-dev/mindcore" }`). Do not mix registry crates and Git crates across the family, or your build can load two incompatible copies of the same types.
+Take the whole Mindcore crate family from one source. Use the registry only when a supported family release exists. Otherwise, pin one Git revision with `{ git = "https://github.com/42ch-dev/mindcore" }`. Do not mix registry crates and Git crates across the family, or your build can load two incompatible copies of the same types.
 
 ## Cargo features
 
-`default = ["spoke", "deliberation"]` (transport-free). Narrow or expand the build with `default-features = false`:
+The default feature set is `default = ["spoke", "deliberation"]` and has no transport. Narrow or expand the build by setting `default-features = false`:
 
 | Feature | What it enables |
 | --- | --- |
-| `knowledge` | Document grammar, compiler, and bare-Git store only — no SQLite and no SPOKE protocol adapter. |
-| `spoke` | Implies `knowledge`; adds the `Mind` facade, SPOKE protocol adapter, and in-process entry points (transport-free). |
-| `deliberation` | Implies `spoke`; adds the reasoner-driven settlement leg (`Mind::deliberate`) and forwards `mindcore-spi/deliberation`. |
-| `serving` | Opt-in Connect serving surface; implies `deliberation` and `spoke`, enables `mindcore-sqlite/serving`, and adds `spoke-connect` (with `remote-adapter`) plus `tokio-completion`. |
-| `tokio-completion` | Host-selected async executor adapter (off by default). |
+| `knowledge` | Document grammar, compiler, and bare-Git store only. Omits SQLite and the SPOKE protocol adapter. |
+| `spoke` | Implies `knowledge`. Adds the `Mind` facade, the SPOKE protocol adapter, and the in-process entry points without transport. |
+| `deliberation` | Implies `spoke`. Adds the reasoner-driven settlement step `Mind::deliberate` and forwards `mindcore-spi/deliberation`. |
+| `serving` | Opt-in Connect serving support. Implies `deliberation` and `spoke`, enables `mindcore-sqlite/serving`, adds `tokio-completion`, and adds `spoke-connect` with `remote-adapter`. |
+| `tokio-completion` | Host-selected async executor adapter, off by default. |
 
-`test-gates` is a dev-dependency-only fault-injection seam and must never be enabled by hosts.
+`test-gates` is a dev-dependency fault-injection feature. Hosts must never enable it.
 
 ## Quick usage
+
+This example opens a store, creates a Mind, and opens a `Mind` handle:
 
 ```rust
 use mindcore_runtime::minds::{self, CreateMind};
@@ -47,9 +56,9 @@ async fn open_and_create(db_path: &std::path::Path) -> SpokeResult<Mind> {
 }
 ```
 
-For multi-process access, use `MindStore::open_with_mode` with `OpenMode::{ReadWrite, ReadOnly, Auto}` (for example, `MindStore::open_with_mode(db_path, OpenMode::Auto)` — under `OpenMode::Auto`, a secondary process may open in `AccessMode::SharedSqlite` when another process holds the companion writer lock).
+For multi-process access, call `MindStore::open_with_mode` with `OpenMode::{ReadWrite, ReadOnly, Auto}`, such as `MindStore::open_with_mode(db_path, OpenMode::Auto)`. Under `OpenMode::Auto`, a secondary process may open in `AccessMode::SharedSqlite` when another process holds the companion writer lock.
 
-For a complete runnable program, run `cargo run --locked -p mindcore-runtime --example mind_facade` from the repository checkout.
+To run a complete program, execute `cargo run --locked -p mindcore-runtime --example mind_facade` from the repository checkout.
 
 ## Documentation
 
@@ -57,4 +66,4 @@ For a complete runnable program, run `cargo run --locked -p mindcore-runtime --e
 - [Concepts and record model](https://github.com/42ch-dev/mindcore/blob/main/docs/concepts.md)
 - [Serving a peer](https://github.com/42ch-dev/mindcore/blob/main/docs/serving.md)
 - [SemVer and compatibility policy](https://github.com/42ch-dev/mindcore/blob/main/docs/semver.md)
-- [License (Apache-2.0)](https://github.com/42ch-dev/mindcore/blob/main/LICENSE)
+- [Apache-2.0 license](https://github.com/42ch-dev/mindcore/blob/main/LICENSE)
