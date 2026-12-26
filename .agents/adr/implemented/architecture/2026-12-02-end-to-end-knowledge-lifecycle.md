@@ -1,5 +1,5 @@
 # ADR: Knowledge moves one way — production, storage, projection, consumption, feedback, reproduction — with revocation propagating forward and replay bounded per document
-Status: implemented — the delivered subset is the standing decision; unfinished acceptance remains in the same-name proposed record
+Status: implemented — sole standing record after proposed twin removal under 2026-12-26 scope pruning
 Date: 2026-12-02
 Related: `2026-12-02-generic-core-and-consumer-boundary.md`, `2026-12-02-knowledge-production-and-admission.md`, `2026-12-02-batch-production-and-capability-degrade.md`, `2026-12-02-read-path-supersession-and-revocation.md`, `2026-12-02-provenance-anchors-across-kmc.md`, `2026-12-02-mind-frame-deterministic-assembly.md`, `2026-12-02-mindframe-consumption-and-delivery-contract.md`, `2026-12-02-soft-procedure-slot.md`, `2026-12-02-host-profile-contract.md`, `2026-12-02-mod-lifecycle-and-data-sovereignty.md`, `2026-12-02-production-hardening-and-data-control.md`, `2026-12-02-egress-policy-and-late-result-revocation.md`, `2026-12-02-quarantined-restore-and-external-forgetting.md`, `2026-12-02-stage-2-transfer-validation.md`, `2026-12-02-consumption-acceptance-and-evaluation.md`, `2026-12-02-gated-knowledge-lifecycle-after-s5.md`, `2026-11-27-dual-store-knowledge-boundary.md`, `2026-11-27-per-document-versioning.md`, `2026-11-21-knowledge-lifecycle.md`, `2026-11-22-knowledge-history-floor.md`, `2026-11-27-derived-knowledge-indexes.md`, `2026-12-02-active-recall-router-capability.md`, `2026-12-02-routing-trajectory-data-sovereignty.md`
 
@@ -17,7 +17,7 @@ Feedback closes the loop: a consumer learns an outcome and writes it back. Witho
 
 Knowledge lifecycle stages flow from production through storage, projection, consumption and feedback without writing backwards. Revocation is applied before reads and rechecked at frame release; a moved watermark is refused and an unchanged one replays deterministically. Rebuilding projections preserves the frame, and each document carries its own version in a mixed-version read.
 
-The Phase 1B validity and source-shielding obligations remain proposed.
+The Phase 1B validity and source-shielding obligations remain unshipped and are not marked complete here.
 
 ### Implementation evidence
 
@@ -49,4 +49,4 @@ The Phase 1B validity and source-shielding obligations remain proposed.
 - **Phase 1B adds four pieces to this loop after the gate.** Kept: each has its own record and position; this record fixes where each enters and shapes none of them.
 - **A second caller of stage 4's substrate can drift from the frame.** Mitigation: the substrate is the pure part the assembly record already splits from its provider legs, and the hard-part parity row is asserted on every router probe.
 
-The same-name proposed record owns every unfinished acceptance criterion. This implemented record does not mark those criteria complete.
+The former proposed twin was deleted under `.agents/adr/implemented/process/2026-12-26-v03-scope-pruning-and-adr-cleanup.md`; unshipped criteria remain incomplete and are not marked done here.

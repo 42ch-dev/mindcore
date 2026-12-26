@@ -1,5 +1,5 @@
 # ADR: Batch production runs over the delivered batch gate per family, answers one receipt, and degrades explicitly when Batch is unavailable; the Stage 1 fixture producer is Phase 1A harness work, the product batch path is post-gate and the long-context engine is Phase 2
-Status: implemented — the delivered subset is the standing decision; unfinished acceptance remains in the same-name proposed record
+Status: implemented — sole standing record after proposed twin removal under 2026-12-26 scope pruning
 Date: 2026-12-02
 Related: `2026-12-08-methodology-driven-mind-production.md`, `2026-12-02-generic-core-and-consumer-boundary.md`, `2026-12-02-zero-mod-core-kernel-boundary.md`, `2026-12-02-knowledge-production-and-admission.md`, `2026-12-02-provenance-anchors-across-kmc.md`, `2026-12-02-production-hardening-and-data-control.md`, `2026-12-02-egress-policy-and-late-result-revocation.md`, `2026-12-02-stage-1-paired-benchmark-and-stop-or-go-gate.md`, `2026-12-02-gated-knowledge-lifecycle-after-s5.md`, `2026-12-02-end-to-end-knowledge-lifecycle.md`, `2026-12-02-consumption-acceptance-and-evaluation.md`, `2026-11-27-machine-owned-knowledge-writes.md`, `2026-11-27-per-document-versioning.md`, `2026-11-27-storage-agnostic-knowledge-seams.md`, `2026-11-27-dual-store-knowledge-boundary.md`, `2026-11-27-canonical-knowledge-format.md`, `2026-11-21-absorb-decision-log.md`, `2026-12-02-read-path-supersession-and-revocation.md`
 
@@ -63,4 +63,4 @@ This supersedes the proposal’s Phase 1A exclusion for implementation purposes;
 - **A one-connection tenant pool serialises a large batch against every other write.** Stated: it is the delivered pool policy; the gated lifecycle already measures index backfill in batches of 100, and a batch's cost is reported there.
 - **The recovered engine method may be stale against the then-current substrate.** Stated: it is Phase 2; its plan re-derives each stage before building, and its Phase 1B dependencies are named.
 
-The same-name proposed record owns every unfinished acceptance criterion. This implemented record does not mark those criteria complete.
+The former proposed twin was deleted under `.agents/adr/implemented/process/2026-12-26-v03-scope-pruning-and-adr-cleanup.md`; unshipped criteria remain incomplete and are not marked done here.

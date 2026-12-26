@@ -45,10 +45,17 @@ impl FrameStore {
     }
 }
 
+/// Returns `true` when `authority` is not writable or its host has not yet marked writer
+/// promotion complete (`writer_ready == false`), keeping reads on the read-only fallback.
+fn use_read_only(authority: &TenantDb, repos: &TenantRepos) -> bool {
+    authority.access_mode() != mindcore_sqlite::AccessMode::ReadWrite || !repos.is_writer_ready()
+}
+
 /// Resolves the tenant's live `DocumentStore` dynamically from `TenantRepos` based on the
-/// authority's current [`mindcore_sqlite::AccessMode`], so an already-open `FrameComposition`
-/// immediately observes both post-promotion writable stores and `knowledge.git` repositories
-/// created after secondary open.
+/// authority's current [`mindcore_sqlite::AccessMode`] and [`TenantRepos::is_writer_ready`], so
+/// an already-open `FrameComposition` stays on the read-only fallback for half-promoted
+/// authorities and immediately observes both post-promotion writable stores and `knowledge.git`
+/// repositories created after secondary open.
 struct DynamicDocumentStore {
     authority: Arc<TenantDb>,
     repos: Arc<TenantRepos>,
@@ -57,7 +64,7 @@ struct DynamicDocumentStore {
 impl DynamicDocumentStore {
     async fn resolve(&self) -> Result<Arc<dyn DocumentStore>, KnowledgeError> {
         let tenant = self.authority.tenant.as_str();
-        if self.authority.access_mode() != mindcore_sqlite::AccessMode::ReadWrite {
+        if use_read_only(&self.authority, &self.repos) {
             match self.repos.for_tenant_read_only(tenant).await {
                 SpokeResult::Ok(view) => Ok(Arc::new(
                     crate::spoke::entry::authority::ReadOnlyDocumentAdapter::new(
@@ -85,7 +92,7 @@ impl DynamicDocumentStore {
 #[async_trait::async_trait]
 impl DocumentStore for DynamicDocumentStore {
     fn capabilities(&self) -> mindcore_spi::knowledge::StoreCapabilities {
-        if self.authority.access_mode() != mindcore_sqlite::AccessMode::ReadWrite {
+        if use_read_only(&self.authority, &self.repos) {
             mindcore_spi::knowledge::StoreCapabilities {
                 atomic_multi_publish: false,
             }
@@ -245,7 +252,7 @@ impl FrameComposition {
         let services = repos.services().clone();
         // Preserve open-time error semantics (e.g. symlink/corrupt repository refusal) without
         // permanently pinning the resulting store handle.
-        if db.access_mode() != mindcore_sqlite::AccessMode::ReadWrite {
+        if use_read_only(&db, repos) {
             if let SpokeResult::Reject(reject) = repos.for_tenant_read_only(tenant).await {
                 return SpokeResult::Reject(reject);
             }
@@ -269,7 +276,8 @@ impl FrameComposition {
     }
 
     /// Resolves the tenant's current document store snapshot dynamically from `repos` so an
-    /// already-open composition observes promotions and repositories created after open.
+    /// already-open composition stays read-only while `writer_ready` is false on a half-promoted
+    /// authority and observes promotions and repositories created after open.
     async fn current_store(&self) -> SpokeResult<FrameStore> {
         if let Some(store) = self.fixed_writable.as_ref() {
             return SpokeResult::Ok(FrameStore::Writable(Arc::clone(store)));
@@ -278,7 +286,7 @@ impl FrameComposition {
             return frame_storage_error();
         };
         let tenant = self.authority.tenant.as_str();
-        if self.authority.access_mode() != mindcore_sqlite::AccessMode::ReadWrite {
+        if use_read_only(&self.authority, repos) {
             match repos.for_tenant_read_only(tenant).await {
                 SpokeResult::Ok(view) => SpokeResult::Ok(FrameStore::ReadOnly(view)),
                 SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
@@ -3841,6 +3849,109 @@ mod tests {
         assert_eq!(
             decision.suppressed_fact_reasons.get("both"),
             Some(&mindcore_spi::frame::SuppressionReason::SupersededAndRevoked)
+        );
+    }
+
+    #[tokio::test]
+    async fn half_promoted_authority_uses_read_only_without_poisoning_cache() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let authorities = Arc::new(
+            match TenantAuthorities::open(temp.path().join("root")).await {
+                SpokeResult::Ok(value) => value,
+                SpokeResult::Reject(error) => panic!("{error:?}"),
+            },
+        );
+        let db = match authorities.for_tenant("acme").await {
+            SpokeResult::Ok(value) => value,
+            SpokeResult::Reject(error) => panic!("{error:?}"),
+        };
+        assert_eq!(db.access_mode(), mindcore_sqlite::AccessMode::ReadWrite);
+        let repo_path = db
+            .directory
+            .join(crate::spoke::entry::authority::REPOSITORY);
+        assert!(!repo_path.exists());
+
+        let writer_ready = Arc::new(AtomicBool::new(false));
+        let repos = Arc::new(
+            TenantRepos::new(Arc::clone(&authorities)).with_writer_ready(Arc::clone(&writer_ready)),
+        );
+
+        // Opening a frame composition on a half-promoted authority must not open or create the
+        // writable Git repository.
+        let composition =
+            match FrameComposition::for_authenticated_principal(principal("acme"), &repos).await {
+                SpokeResult::Ok(value) => value,
+                SpokeResult::Reject(error) => panic!("{error:?}"),
+            };
+        assert!(repos.cached_writable("acme").is_none());
+        assert!(!repos.has_cached_read_only("acme"));
+        assert!(!repo_path.exists());
+
+        match composition.current_store().await {
+            SpokeResult::Ok(FrameStore::ReadOnly(None)) => {}
+            SpokeResult::Ok(FrameStore::ReadOnly(Some(_))) => {
+                panic!("expected absent read-only view before knowledge.git exists")
+            }
+            SpokeResult::Ok(FrameStore::Writable(_)) => {
+                panic!("expected read-only store while writer_ready is false")
+            }
+            SpokeResult::Reject(error) => panic!("{error:?}"),
+        }
+        assert_eq!(
+            composition.documents().capabilities(),
+            mindcore_spi::knowledge::StoreCapabilities {
+                atomic_multi_publish: false,
+            }
+        );
+
+        match composition.documents().begin_attempt().await {
+            Err(KnowledgeError::HostBlockingFailed { details, .. }) => {
+                assert_eq!(
+                    details.get("reason").and_then(serde_json::Value::as_str),
+                    Some(crate::spoke::reject::READ_ONLY_SECONDARY)
+                );
+            }
+            other => panic!("expected READ_ONLY_SECONDARY refusal, got {other:?}"),
+        }
+
+        // Create `knowledge.git` directly via a separate `GitDocumentStore::init` so we can
+        // prove `for_tenant_read_only` opens it without poisoning `read_only.views` on a
+        // `ReadWrite && !writer_ready` authority.
+        let _ = crate::knowledge::store::GitDocumentStore::init(&repo_path)
+            .expect("init bare knowledge repo");
+        assert!(repo_path.exists());
+        match composition.current_store().await {
+            SpokeResult::Ok(FrameStore::ReadOnly(Some(_))) => {}
+            SpokeResult::Ok(FrameStore::ReadOnly(None)) => {
+                panic!("expected existing knowledge.git to be visible read-only")
+            }
+            SpokeResult::Ok(FrameStore::Writable(_)) => {
+                panic!("expected read-only store while writer_ready is false")
+            }
+            SpokeResult::Reject(error) => panic!("{error:?}"),
+        }
+        assert!(
+            !repos.has_cached_read_only("acme"),
+            "half-promoted ReadWrite authority must not cache read-only views"
+        );
+        assert!(repos.cached_writable("acme").is_none());
+
+        // Flipping `writer_ready` to `true` immediately promotes `current_store()` and
+        // `documents().capabilities()` to the writable store.
+        writer_ready.store(true, Ordering::SeqCst);
+        let writable = match composition.current_store().await {
+            SpokeResult::Ok(FrameStore::Writable(store)) => store,
+            SpokeResult::Ok(FrameStore::ReadOnly(_)) => {
+                panic!("expected writable store after writer_ready becomes true")
+            }
+            SpokeResult::Reject(error) => panic!("{error:?}"),
+        };
+        assert!(repos.cached_writable("acme").is_some());
+        assert_eq!(
+            composition.documents().capabilities(),
+            writable.capabilities()
         );
     }
 }

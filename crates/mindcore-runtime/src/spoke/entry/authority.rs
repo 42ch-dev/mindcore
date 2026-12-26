@@ -10,6 +10,7 @@
 
 use std::collections::BTreeMap;
 use std::future::poll_fn;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::task::{Poll, Waker};
 
@@ -172,6 +173,9 @@ pub struct TenantRepos {
     services: HostServices,
     /// The host's drain registry: startup/rebuild mutations stay registered through cleanup.
     mutating_work: Option<Arc<dyn mindcore_spi::MutatingWorkRegistry>>,
+    /// Shared host readiness bit: `false` while SQLite is `ReadWrite` but writable Git store
+    /// open or activation has not finished, keeping frame reads on the read-only fallback.
+    writer_ready: Arc<AtomicBool>,
 }
 
 /// The one open of a tenant that has not ended yet.
@@ -380,7 +384,21 @@ impl TenantRepos {
             opening: Arc::default(),
             services: HostServices::single_threaded(),
             mutating_work: None,
+            writer_ready: Arc::new(AtomicBool::new(true)),
         }
+    }
+
+    /// Share the host's writer-readiness flag so a half-promoted authority (`ReadWrite` SQLite
+    /// before writable repository open and activation finish) stays read-only on frame reads.
+    #[must_use]
+    pub fn with_writer_ready(mut self, ready: Arc<AtomicBool>) -> Self {
+        self.writer_ready = ready;
+        self
+    }
+
+    /// Whether the host has marked this tenant's writer fully ready.
+    pub fn is_writer_ready(&self) -> bool {
+        self.writer_ready.load(Ordering::SeqCst)
     }
 
     /// Install the host's execution seams: every store this cache opens runs its recovery there.
@@ -458,6 +476,16 @@ impl TenantRepos {
             .expect("the document cache")
             .get(tenant)
             .cloned()
+    }
+
+    /// Returns whether a read-only view for `tenant` is currently cached.
+    #[cfg(test)]
+    pub(crate) fn has_cached_read_only(&self, tenant: &str) -> bool {
+        self.read_only
+            .lock()
+            .expect("the read-only cache")
+            .views
+            .contains_key(tenant)
     }
 
     /// Invalidates any cached read-only view for `tenant` and bumps its generation so any

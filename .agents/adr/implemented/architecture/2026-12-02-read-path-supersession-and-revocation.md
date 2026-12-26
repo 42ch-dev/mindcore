@@ -1,5 +1,5 @@
 # ADR: Superseded and revoked Knowledge is hidden on the read path: Facts keep the forward marker, documents gain a Supersedes lineage, revocation is a separate marker
-Status: implemented — the delivered subset is the standing decision; unfinished acceptance remains in the same-name proposed record
+Status: implemented — sole standing record after proposed twin removal under 2026-12-26 scope pruning
 Date: 2026-12-02
 Related: `2026-12-02-zero-mod-core-kernel-boundary.md`, `2026-12-02-mind-frame-deterministic-assembly.md`, `2026-12-02-hard-constraint-reserve-and-rule-overflow.md`, `2026-12-02-production-hardening-and-data-control.md`, `2026-12-02-stage-1-paired-benchmark-and-stop-or-go-gate.md`, `2026-11-27-hybrid-knowledge-index-strategy.md`, `2026-11-21-knowledge-lifecycle.md`, `2026-11-27-per-document-versioning.md`, `2026-11-28-registered-carrier-cannot-be-superseded.md`
 
@@ -15,7 +15,7 @@ The product direction stores a backward pointer, `supersedes_ref`, on the active
 
 Supersession and revocation are separate markers. Suppressed items are omitted and named, undecidable suppression sets conflict_pending and packs neither side, and a Fact may be revoked without a successor. Document versions retain pinned historical bytes. Live predicates and their index include revoked_at, registered carriers cannot be revoked, out-of-scope successors do not suppress owned sources, and malformed Supersedes bindings are refused.
 
-The Stage 1 Track U fixture result remains proposed.
+The Stage 1 Track U fixture result remains unshipped and is not marked complete here.
 
 ### Implementation evidence
 
@@ -45,4 +45,4 @@ The Stage 1 Track U fixture result remains proposed.
 - **Structural conflicts may be rare on clean data.** Mitigation: the dirty asset set must include each structural case; a clean set makes the criterion vacuous.
 - **Contradictory live items with no pointer between them are both packed.** Stated plainly: this record promises pointer-decided suppression, not semantic consistency.
 
-The same-name proposed record owns every unfinished acceptance criterion. This implemented record does not mark those criteria complete.
+The former proposed twin was deleted under `.agents/adr/implemented/process/2026-12-26-v03-scope-pruning-and-adr-cleanup.md`; unshipped criteria remain incomplete and are not marked done here.

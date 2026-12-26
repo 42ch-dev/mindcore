@@ -1,5 +1,5 @@
 # ADR: Every Knowledge, Memory and Cognition write enters through one admitted boundary, answers a receipt, and feedback is an ordinary write
-Status: implemented — the delivered subset is the standing decision; unfinished acceptance remains in the same-name proposed record
+Status: implemented — sole standing record after proposed twin removal under 2026-12-26 scope pruning
 Date: 2026-12-02
 Related: `2026-12-02-generic-core-and-consumer-boundary.md`, `2026-12-02-zero-mod-core-kernel-boundary.md`, `2026-12-02-provenance-anchors-across-kmc.md`, `2026-12-02-read-path-supersession-and-revocation.md`, `2026-12-02-batch-production-and-capability-degrade.md`, `2026-12-02-host-profile-contract.md`, `2026-12-02-mod-lifecycle-and-data-sovereignty.md`, `2026-12-02-production-hardening-and-data-control.md`, `2026-12-02-end-to-end-knowledge-lifecycle.md`, `2026-12-02-consumption-acceptance-and-evaluation.md`, `2026-12-02-gated-knowledge-lifecycle-after-s5.md`, `2026-11-27-machine-owned-knowledge-writes.md`, `2026-11-27-dual-store-knowledge-boundary.md`, `2026-11-27-per-document-versioning.md`, `2026-11-21-knowledge-lifecycle.md`, `2026-11-19-cognition-carrier.md`, `2026-11-21-absorb-decision-log.md`, `2026-12-02-active-recall-router-capability.md`, `2026-12-02-write-path-delta-sensor.md`, `2026-12-02-routing-trajectory-data-sovereignty.md`
 
@@ -17,7 +17,7 @@ The earlier design input adds a three-state gate, `Captured → Adopted → Acti
 
 Knowledge, Memory and Cognition production enters through the document gate, write_entry, capture/review and append_cognition behind deliberate. Successful writes answer committed identities, uncertain outcomes remain uncertain, and anchor-less writes are refused. Live admission precedes reads; pending candidates never enter a frame; payloads cannot set retirement markers; feedback and DistillationMod output use ordinary attributed writes. No write accepts routing intent or trajectory data.
 
-The stream-release timing proof and complete acceptance-matrix ownership remain proposed.
+The stream-release timing proof and complete acceptance-matrix ownership remain unshipped and are not marked complete here.
 
 ### Implementation evidence
 
@@ -54,4 +54,4 @@ The stream-release timing proof and complete acceptance-matrix ownership remain 
 - **The three-state gate may be what a consumer actually needs.** Stated: the preview-only state is Phase 1B in the hardening record; nothing here precludes it, and nothing here pretends it exists.
 - **Two more proposal sources point at the four boundaries.** Kept: a sensor rides `absorb`'s chain and a trajectory rides no boundary at all; neither widens the production surface, and each owes its own record's acceptance rows.
 
-The same-name proposed record owns every unfinished acceptance criterion. This implemented record does not mark those criteria complete.
+The former proposed twin was deleted under `.agents/adr/implemented/process/2026-12-26-v03-scope-pruning-and-adr-cleanup.md`; unshipped criteria remain incomplete and are not marked done here.

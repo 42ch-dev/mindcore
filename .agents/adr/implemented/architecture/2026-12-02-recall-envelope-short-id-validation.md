@@ -1,5 +1,5 @@
 # ADR: The router speaks a consumer-neutral envelope with ephemeral short IDs, and a kernel validator refuses every decision that steps outside it
-Status: implemented — the delivered subset is the standing decision; unfinished acceptance remains in the same-name proposed record
+Status: implemented — sole standing record after proposed twin removal under 2026-12-26 scope pruning
 Date: 2026-12-02
 Related: `2026-12-02-active-recall-router-capability.md`, `2026-12-02-generic-core-and-consumer-boundary.md`, `2026-12-02-zero-mod-core-kernel-boundary.md`, `2026-12-02-mod-lifecycle-and-data-sovereignty.md`, `2026-12-02-router-model-selection-and-benchmark-program.md`, `2026-12-02-routing-trajectory-data-sovereignty.md`, `2026-12-02-action-oriented-evidence-rendering.md`, `2026-12-02-hard-constraint-reserve-and-rule-overflow.md`, `2026-12-02-mindframe-consumption-and-delivery-contract.md`, `2026-11-20-spi-capability-boundary.md`
 
@@ -15,7 +15,7 @@ Input B sends real ids to the model, as the delivered `reasoner_permutation` doe
 
 Route is a consumer-neutral task kind. The router speaks an ephemeral short-ID envelope: stable ids and hard rules do not cross the boundary, handles are call-local, schema and budget violations refuse the decision, and each validator refusal maps to one degrade reason. RouterIdentity and RouterCapabilities carry neutral identities and limits, with no profile key.
 
-The authorization proof for every invisible host-named record remains proposed.
+The authorization proof for every invisible host-named record remains unshipped and is not marked complete here.
 
 ### Implementation evidence
 
@@ -48,4 +48,4 @@ The authorization proof for every invisible host-named record remains proposed.
 - **Vitals keys are consumer-chosen and the kernel must never read them.** Mitigation: the anti-corruption grep covers the kernel crates, and the envelope treats the list as opaque pairs.
 - **The input disagreements this record resolves** — field names, the sub-item cap, abstention spelling, the `L*` collision, where hints travel — are resolved by rule here; a later reconciliation of the two inputs into one source does not change this record without a revision.
 
-The same-name proposed record owns every unfinished acceptance criterion. This implemented record does not mark those criteria complete.
+The former proposed twin was deleted under `.agents/adr/implemented/process/2026-12-26-v03-scope-pruning-and-adr-cleanup.md`; unshipped criteria remain incomplete and are not marked done here.

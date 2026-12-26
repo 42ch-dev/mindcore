@@ -1,5 +1,5 @@
 # ADR: An active recall router is an optional provider capability behind a new workflow operation — never a frame stage, never the Phase 1A RetrievalMod
-Status: implemented — the delivered subset is the standing decision; unfinished acceptance remains in the same-name proposed record
+Status: implemented — sole standing record after proposed twin removal under 2026-12-26 scope pruning
 Date: 2026-12-02
 Related: `2026-12-02-zero-mod-core-kernel-boundary.md`, `2026-12-02-mind-frame-deterministic-assembly.md`, `2026-12-02-hard-constraint-reserve-and-rule-overflow.md`, `2026-12-02-mindframe-consumption-and-delivery-contract.md`, `2026-12-02-mod-lifecycle-and-data-sovereignty.md`, `2026-12-02-generic-core-and-consumer-boundary.md`, `2026-12-02-egress-policy-and-late-result-revocation.md`, `2026-12-02-stage-1-paired-benchmark-and-stop-or-go-gate.md`, `2026-12-02-recall-envelope-short-id-validation.md`, `2026-12-02-dual-speed-recall-orchestration.md`, `2026-12-02-router-model-selection-and-benchmark-program.md`, `2026-11-20-spi-capability-boundary.md`
 
@@ -51,4 +51,4 @@ The delivered route path has no egress revision and does not yet implement the P
 - **The contract digest re-ablates the router on every prompt, schema or validator edit.** Kept: a router measured under one contract is not the router served under another; the alternative is an ablation that silently outlives its contract.
 - **Hard-part parity is a byte-equality claim across two operations.** Mitigation: both run the same loader under the same reserve constant and the same `now`; the benchmark programme record asserts the parity as a row on every probe.
 
-The same-name proposed record owns every unfinished acceptance criterion. This implemented record does not mark those criteria complete.
+The former proposed twin was deleted under `.agents/adr/implemented/process/2026-12-26-v03-scope-pruning-and-adr-cleanup.md`; unshipped criteria remain incomplete and are not marked done here.

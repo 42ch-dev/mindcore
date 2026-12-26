@@ -1,5 +1,5 @@
 # ADR: MindFrame is assembled by a zero-provider deterministic kernel path, separate from recall_context
-Status: implemented — the delivered subset is the standing decision; unfinished acceptance remains in the same-name proposed record
+Status: implemented — sole standing record after proposed twin removal under 2026-12-26 scope pruning
 Date: 2026-12-02
 Related: `2026-12-02-generic-core-and-consumer-boundary.md`, `2026-12-02-zero-mod-core-kernel-boundary.md`, `2026-12-02-mindframe-consumption-and-delivery-contract.md`, `2026-12-02-soft-procedure-slot.md`, `2026-12-02-host-profile-contract.md`, `2026-12-02-mod-lifecycle-and-data-sovereignty.md`, `2026-12-02-end-to-end-knowledge-lifecycle.md`, `2026-12-02-consumption-acceptance-and-evaluation.md`, `2026-12-02-knowledge-production-and-admission.md`, `2026-12-02-batch-production-and-capability-degrade.md`, `2026-12-02-hard-constraint-reserve-and-rule-overflow.md`, `2026-12-02-read-path-supersession-and-revocation.md`, `2026-12-02-provenance-anchors-across-kmc.md`, `2026-12-02-stage-1-paired-benchmark-and-stop-or-go-gate.md`, `2026-12-02-gated-knowledge-lifecycle-after-s5.md`, `2026-12-02-production-hardening-and-data-control.md`, `2026-11-27-hybrid-knowledge-index-strategy.md`, `2026-11-27-dual-store-knowledge-boundary.md`, `2026-11-25-three-delivery-forms.md`, `2026-11-27-per-document-versioning.md`, `2026-12-02-active-recall-router-capability.md`, `2026-12-02-recall-envelope-short-id-validation.md`, `2026-12-02-dual-speed-recall-orchestration.md`
 
@@ -13,7 +13,7 @@ The product direction needs a different object: a frame with fixed slots, a repr
 
 MindFrame assembly is a zero-provider deterministic path with one optional RetrievalMod. Identical inputs and watermark replay byte-identically; host_ext is allowlisted and decision-bearing keys are refused; mod_hints and sub-list validation are enforced. Unanchored and suppressed items are named rather than packed, hard-rule overflow halts before M2, and grant or snapshot movement between admission and release refuses the frame.
 
-The revision tail and Track U1–U5 conditions/results remain proposed.
+The revision tail and Track U1–U5 conditions/results remain unshipped and are not marked complete here.
 
 ### Implementation evidence
 
@@ -51,4 +51,4 @@ The revision tail and Track U1–U5 conditions/results remain proposed.
 - **The watermark grows with the documents read.** Mitigation: it lists only documents the frame actually read.
 - **The seam is one optional parameter today and the obvious place to add a second.** Mitigation: the static signature check and the sub-list check; a second slot kind needs its own record.
 
-The same-name proposed record owns every unfinished acceptance criterion. This implemented record does not mark those criteria complete.
+The former proposed twin was deleted under `.agents/adr/implemented/process/2026-12-26-v03-scope-pruning-and-adr-cleanup.md`; unshipped criteria remain incomplete and are not marked done here.

@@ -324,13 +324,19 @@ impl MindcoreClient {
         )?;
         let tenant_db = resolve(authorities.for_tenant(&tenant).await)?;
         let store = MindStore::from_tenant(&tenant_db, services.clone());
-        let repos = Arc::new(TenantRepos::new(Arc::new(authorities)).with_host_services(services));
+        let writer_ready = Arc::new(AtomicBool::new(false));
+        let repos = Arc::new(
+            TenantRepos::new(Arc::new(authorities))
+                .with_host_services(services)
+                .with_writer_ready(Arc::clone(&writer_ready)),
+        );
         let refused = async {
             if tenant_db.access_mode() != AccessMode::ReadWrite {
                 resolve(repos.for_tenant_read_only(&tenant).await)?;
             } else {
                 resolve(repos.for_tenant(&tenant).await)?;
                 resolve(activation::activate(&tenant_db.connection).await)?;
+                writer_ready.store(true, Ordering::SeqCst);
             }
             Ok::<(), JsError>(())
         }
@@ -340,7 +346,6 @@ impl MindcoreClient {
             return Err(error);
         }
 
-        let writer_ready = tenant_db.access_mode() == AccessMode::ReadWrite;
         Ok(Self {
             principal_id,
             tenant,
@@ -353,7 +358,7 @@ impl MindcoreClient {
                 caller,
                 journal,
                 adoption,
-                writer_ready: Arc::new(AtomicBool::new(writer_ready)),
+                writer_ready,
             })),
             #[cfg(feature = "deliberation")]
             providers: MindProviders::default(),
@@ -1564,11 +1569,26 @@ mod tests {
             client.with(|c| c.access_mode()).expect("accessMode"),
             AccessModeKind::ReadWrite
         );
+        let mind_info = MindcoreClient::create_mind(
+            client.clone(),
+            Some(CreateMindOptions {
+                mind_id: Some("mind_ready".to_owned()),
+                display_name: None,
+            }),
+        )
+        .await
+        .expect("create mind while writer ready");
+        let mind_handle = Instance::new(
+            MindcoreClient::open_mind(client.clone(), mind_info.id.clone())
+                .await
+                .expect("open mind"),
+        );
 
         // Simulate SQLite promoted while bare-Git open or `activation::activate` failed.
         let writer_ready = client.with(|c| {
             let state = c.state.as_ref().expect("live state");
             assert_eq!(state.tenant.access_mode(), AccessMode::ReadWrite);
+            assert!(state.repos.is_writer_ready());
             Arc::clone(&state.writer_ready)
         });
         writer_ready.store(false, Ordering::SeqCst);
@@ -1577,6 +1597,41 @@ mod tests {
             client.with(|c| c.access_mode()).expect("accessMode"),
             AccessModeKind::SharedSqlite
         );
+        client.with(|c| {
+            let state = c.state.as_ref().expect("live state");
+            assert!(!state.repos.is_writer_ready());
+        });
+        // Frame assembly falls back to read-only while `writer_ready` is false.
+        let frame = MindHandle::assemble_mind_frame(
+            mind_handle.clone(),
+            crate::reads::AssembleMindFrameInput {
+                recall: crate::reads::RecallInput {
+                    subject: "subject_one".to_owned(),
+                    selection: serde_json::json!({ "mode": "subject_all" }),
+                    max_items: 10,
+                    max_bytes: None,
+                    query: None,
+                    cursor: None,
+                },
+                counterparty_id: "counterparty_one".to_owned(),
+                scene_ctx: "scene".to_owned(),
+                retrieval: crate::reads::FrameRetrievalInput {
+                    text: "scene".to_owned(),
+                    query: None,
+                    k: 4,
+                    per_document_cap: 2,
+                },
+                budget: 2048,
+                min_reserve: Some(0),
+                now: "2026-01-01T00:00:00Z".to_owned(),
+                host_ext: None,
+                watermark: None,
+            },
+        )
+        .await
+        .expect("frame assembly succeeds via read-only fallback");
+        assert_eq!(frame.completeness_flags.token_meter.total, 2048);
+
         let refused = client.with(|c| {
             let state = c.state.as_ref().expect("live state");
             ensure_store_writable(&state.store, &state.writer_ready).expect_err("must refuse")
@@ -1598,6 +1653,10 @@ mod tests {
             client.with(|c| c.access_mode()).expect("accessMode"),
             AccessModeKind::ReadWrite
         );
+        client.with(|c| {
+            let state = c.state.as_ref().expect("live state");
+            assert!(state.repos.is_writer_ready());
+        });
 
         MindcoreClient::close(client).await.expect("client closes");
     }

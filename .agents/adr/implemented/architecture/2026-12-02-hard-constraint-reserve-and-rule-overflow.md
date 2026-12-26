@@ -1,5 +1,5 @@
 # ADR: Hard constraints are a reserved vocabulary loaded whole before ranking, and an overflow halts the frame
-Status: implemented — the delivered subset is the standing decision; unfinished acceptance remains in the same-name proposed record
+Status: implemented — sole standing record after proposed twin removal under 2026-12-26 scope pruning
 Date: 2026-12-02
 Related: `2026-12-02-zero-mod-core-kernel-boundary.md`, `2026-12-02-mind-frame-deterministic-assembly.md`, `2026-12-02-read-path-supersession-and-revocation.md`, `2026-12-02-stage-1-paired-benchmark-and-stop-or-go-gate.md`, `2026-12-02-gated-knowledge-lifecycle-after-s5.md`, `2026-11-27-layered-knowledge-retrieval.md`, `2026-11-27-canonical-knowledge-format.md`, `2026-11-27-derived-knowledge-indexes.md`, `2026-12-02-active-recall-router-capability.md`, `2026-12-02-recall-envelope-short-id-validation.md`, `2026-12-02-action-oriented-evidence-rendering.md`
 
@@ -13,7 +13,7 @@ Without a decision three failures recur. A burst of strongly matching memory dis
 
 Hard rules load whole before soft ranking into one reserve. An over-budget set returns rule_overflow and overflow_halt with the complete rules, unfit ids and budget gap, and produces no M2. Release revalidates the grant and snapshot. Retired, revoked and undecidably suppressed rules are not loaded, and recall_context’s wire shape is unchanged.
 
-The reserve size remains request-supplied rather than a frozen kernel constant; the collision freeze and Track U fixture result remain proposed.
+The reserve size remains request-supplied rather than a frozen kernel constant; the collision freeze and Track U fixture result remain unshipped and are not marked complete here.
 
 ### Implementation evidence
 
@@ -44,4 +44,4 @@ The reserve size remains request-supplied rather than a frozen kernel constant; 
 - **Before S6 the admitted candidate set is the primary collection only**, so a rule in a shared collection is not loaded before the gate. Stated as a Phase 1A limit; the admitted read set is post-gate work.
 - **A halted frame is not a decision input.** A host that ignores `overflow_halt` proceeds on the rules alone; the flag is named so a host cannot mistake it for a completeness note.
 
-The same-name proposed record owns every unfinished acceptance criterion. This implemented record does not mark those criteria complete.
+The former proposed twin was deleted under `.agents/adr/implemented/process/2026-12-26-v03-scope-pruning-and-adr-cleanup.md`; unshipped criteria remain incomplete and are not marked done here.

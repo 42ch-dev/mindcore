@@ -1,5 +1,5 @@
 # ADR: The kernel is the Zero-Mod Core: five candidate invariants, everything else is a Mod or a Host Profile
-Status: implemented — the delivered subset is the standing decision; unfinished acceptance remains in the same-name proposed record
+Status: implemented — sole standing record after proposed twin removal under 2026-12-26 scope pruning
 Date: 2026-12-02
 Related: `2026-12-02-generic-core-and-consumer-boundary.md`, `2026-12-02-mind-frame-deterministic-assembly.md`, `2026-12-02-mindframe-consumption-and-delivery-contract.md`, `2026-12-02-hard-constraint-reserve-and-rule-overflow.md`, `2026-12-02-read-path-supersession-and-revocation.md`, `2026-12-02-provenance-anchors-across-kmc.md`, `2026-12-02-knowledge-production-and-admission.md`, `2026-12-02-host-profile-contract.md`, `2026-12-02-mod-lifecycle-and-data-sovereignty.md`, `2026-12-02-batch-production-and-capability-degrade.md`, `2026-12-02-end-to-end-knowledge-lifecycle.md`, `2026-12-02-production-hardening-and-data-control.md`, `2026-12-02-egress-policy-and-late-result-revocation.md`, `2026-12-02-quarantined-restore-and-external-forgetting.md`, `2026-12-02-consumption-acceptance-and-evaluation.md`, `2026-12-02-stage-1-paired-benchmark-and-stop-or-go-gate.md`, `2026-12-02-gated-knowledge-lifecycle-after-s5.md`, `2026-11-27-hybrid-knowledge-index-strategy.md`, `2026-11-27-dual-store-knowledge-boundary.md`, `2026-11-25-three-delivery-forms.md`, `2026-12-02-active-recall-router-capability.md`, `2026-12-02-recall-envelope-short-id-validation.md`, `2026-12-02-write-path-delta-sensor.md`, `2026-12-02-routing-trajectory-data-sovereignty.md`, `2026-12-02-dual-speed-recall-orchestration.md`, `2026-12-02-action-oriented-evidence-rendering.md`, `2026-12-02-router-model-selection-and-benchmark-program.md`
 
@@ -15,7 +15,7 @@ Nothing stops the three leaks that confounded earlier rounds. A learning rule pl
 
 The delivered kernel exposes assemble_mind_frame with exactly one optional RetrievalMod parameter and no general callback. recall_context retains its wire shape; a Mod cannot inject outside its input or change the visible-candidate set, M1 or suppressed set. host_ext records allowed keys and refuses decision-bearing keys.
 
-The Phase 1A build boundary, per-item version guarantee, frozen Arm 3 identity, Track U result and in-process-only frame timing remain proposed.
+The Phase 1A build boundary, per-item version guarantee, frozen Arm 3 identity, Track U result and in-process-only frame timing remain unshipped and are not marked complete here.
 
 ### Implementation evidence
 
@@ -49,4 +49,4 @@ The Phase 1A build boundary, per-item version guarantee, frozen Arm 3 identity, 
 - **Phase 1A reads as a reduced scope.** It is an ordering, not a reduction: every waiting stage keeps its scope behind the gate (`2026-12-02-gated-knowledge-lifecycle-after-s5.md`).
 - **"Every record carries an anchor" is not true today** for adopted copies or existing memory rows. Mitigation: the frame refuses unanchored items and names them; no legacy row is migrated.
 
-The same-name proposed record owns every unfinished acceptance criterion. This implemented record does not mark those criteria complete.
+The former proposed twin was deleted under `.agents/adr/implemented/process/2026-12-26-v03-scope-pruning-and-adr-cleanup.md`; unshipped criteria remain incomplete and are not marked done here.

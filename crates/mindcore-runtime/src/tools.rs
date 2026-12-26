@@ -67,7 +67,9 @@ pub const KNOWLEDGE_BATCH_IDENTITY: &str = "tools.mindcore.knowledge_batch_ident
 /// The stable capability id of the frame carrier.
 pub const ASSEMBLE_MIND_FRAME: &str = crate::frame_tool::ASSEMBLE_MIND_FRAME;
 
-/// The Mind workflow tools: three registrations plus the thin serving path they share.
+/// The Mind workflow tools: base registrations (`recall_context`, `absorb`, `read_cognition`),
+/// plus `deliberate` when compiled with the `deliberation` feature, and the thin serving path
+/// they share.
 ///
 /// Hosts never build this: they assemble [`crate::MindcoreServe::surface`], and the surface
 /// installs these registrations. Its descriptor and dispatch surface stay crate-internal, because
