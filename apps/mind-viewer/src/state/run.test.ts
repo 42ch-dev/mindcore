@@ -277,17 +277,50 @@ test("a long completed sentence stays readable above the close button at 470px",
 });
 
 test("a terminal failure credits settled work but offers no impossible continuation", async () => {
-  // Without the host's journal the Memory write fails; Knowledge can still settle.
+  // Option 2a permits pure-SQLite settlement even when `journalDir` is omitted, so a journal-less
+  // authority now completes normally. Settle document A for real against MindcoreClient, then wrap
+  // the handle to report a terminal failure on document B so runBarOf credits the settled work
+  // without offering a continuation.
   const client = await MindcoreClient.open({ ...owner(), journalDir: null });
   try {
     const { handle } = await create(client);
-    const failed = await finish(handle, "failed", await start(handle, "failed", [A, B]));
+    let step = await start(handle, "failed", [A, B]);
+    for (let i = 0; i < 10; i++) {
+      const request = step.request;
+      if (!request) throw new Error("expected work for the first document");
+      step = await handle.ingestAnswer({ runId: "failed", callId: request.callId, reply: answer(request) });
+      if ((await handle.ingestStatus("failed")).settledDocuments === 1) break;
+    }
+    const partial = await handle.ingestStatus("failed");
+    expect(partial.settledDocuments).toBe(1);
+    expect(partial.documents[0].state).toBe("settled");
+
+    const terminalStatus = {
+      ...partial,
+      state: "failed" as const,
+      documents: partial.documents.map((doc, index) =>
+        index === 1 ? { ...doc, state: "failed" as const } : doc,
+      ),
+    };
+    const wrapped = new Proxy(handle, {
+      get(target, prop, receiver) {
+        if (prop === "ingestStatus") {
+          return async (runId: string) =>
+            runId === "failed" ? terminalStatus : target.ingestStatus(runId);
+        }
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+
+    const failed = await readRun(wrapped, "failed");
     expect(failed.status.state).toBe("failed");
+    expect(failed.contributions).toBe(null);
     const model = runBarOf(failed, NAME, { live: true });
     expect(model.title).toBe("分析未能完成，已计入 1/2 份文档。");
     expect(model.actions.map((action) => action.label)).toEqual(["关闭"]);
-    expect(runBarOf(await readRun(handle, "failed"), NAME, { live: false })).toEqual(model);
-    await expect(readRun(handle, "unknown")).rejects.toThrow();
+    expect(runBarOf(await readRun(wrapped, "failed"), NAME, { live: false })).toEqual(model);
+    await expect(readRun(wrapped, "unknown")).rejects.toThrow();
   } finally {
     await client.close();
   }

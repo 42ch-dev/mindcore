@@ -3,6 +3,7 @@
 import { cleanup, reduceMotion, signal, Text, View } from "nsh";
 import type { ViewRef } from "nsh";
 import type { MindcoreClient } from "mindcore";
+import type { AccessMode } from "../state/minds";
 import type { FamilyKind, Passage, ReadingItem } from "../state/reading";
 import { evidenceCount, loadPassages, READING_FAILED } from "../state/reading";
 import { PassageCard } from "./Passage";
@@ -60,14 +61,31 @@ export function Item(props: {
   item: ReadingItem;
   mindId: string;
   client?: MindcoreClient | null;
+  accessMode?: AccessMode;
+  onSupersede?: (item: ReadingItem) => void;
+  onRevoke?: (item: ReadingItem) => void;
 }) {
   const open = signal(false);
   const priorOpen = signal(false);
-  const expandable = props.item.evidence.length > 0;
+  const priorVersionsOpen = signal(false);
+  const hasKnowledgeActions = props.kind === "knowledge" && (!!props.onSupersede || !!props.onRevoke);
+  const priorVersions = () => props.kind === "knowledge" ? (props.item.priorVersions ?? []) : [];
+  const expandable =
+    props.item.evidence.length > 0 ||
+    hasKnowledgeActions ||
+    priorVersions().length > 0;
   const count = evidenceCount(props.kind, props.item);
   const judgment = props.kind === "cognition";
+  const writable = () => (props.accessMode ?? "read_write") === "read_write";
+  const readOnlyHint = () => {
+    const mode = props.accessMode ?? "read_write";
+    if (mode === "shared_sqlite") return "共享 SQLite 模式下知识替代与撤回暂为只读。";
+    if (mode === "read_only") return "只读模式下知识替代与撤回暂不可用。";
+    return null;
+  };
   let row: ViewRef;
   let history: ViewRef;
+  let versionHistory: ViewRef;
   return (
     <View
       style={{
@@ -86,6 +104,7 @@ export function Item(props: {
           row.focus();
           open.set(!open());
           priorOpen.set(false);
+          priorVersionsOpen.set(false);
         } : undefined}
         accessibilityState={expandable ? { expanded: open() } : undefined}
         hoverStyle={expandable ? hoverWash : undefined}
@@ -158,12 +177,106 @@ export function Item(props: {
           testID={`passages-${props.index}`}
           style={{ paddingHorizontal: 12, paddingBottom: 12, gap: 8 }}
         >
-          <PassageList
-            testID={`item-passages-${props.index}`}
-            mindId={props.mindId}
-            client={props.client}
-            evidence={props.item.evidence}
-          />
+          <If when={props.item.evidence.length > 0}>
+            <PassageList
+              testID={`item-passages-${props.index}`}
+              mindId={props.mindId}
+              client={props.client}
+              evidence={props.item.evidence}
+            />
+          </If>
+          <If when={priorVersions().length > 0}>
+            <View
+              testID={`prior-versions-toggle-${props.index}`}
+              role="button"
+              ref={(node) => { versionHistory = node; }}
+              onPress={() => {
+                versionHistory.focus();
+                priorVersionsOpen.set(!priorVersionsOpen());
+              }}
+              accessibilityState={{ expanded: priorVersionsOpen() }}
+              hoverStyle={hoverWash}
+              focusVisibleStyle={focusRing}
+              style={{
+                alignSelf: "flex-start",
+                paddingHorizontal: 6,
+                paddingVertical: 4,
+                borderRadius: 6,
+              }}
+            >
+              <Text
+                style={{
+                  fontFamily: tokens.sans,
+                  fontSize: 12.5,
+                  lineHeight: 18.75,
+                  color: tokens.accent,
+                }}
+              >
+                {priorVersions().length > 1
+                  ? `此前的版本（${priorVersions().length}）`
+                  : (priorVersions()[0].date
+                    ? `此前的版本 · ${priorVersions()[0].date}`
+                    : "此前的版本")}
+              </Text>
+            </View>
+          </If>
+          <If when={priorVersionsOpen() && priorVersions().length > 0}>
+            <View testID={`prior-versions-body-${props.index}`} style={{ gap: 8 }}>
+              <Each of={priorVersions()} key={(pv, idx) => pv.entryId ?? idx}>
+                {(pv, idx) => (
+                  <View
+                    style={{
+                      backgroundColor: tokens.paper,
+                      borderWidth: 1,
+                      borderColor: tokens.separator,
+                      borderRadius: 8,
+                      padding: 10,
+                      gap: 6,
+                    }}
+                  >
+                    <Text
+                      style={{
+                        fontFamily: tokens.sans,
+                        fontSize: 14.5,
+                        lineHeight: 23.2,
+                        color: tokens.ink,
+                      }}
+                    >
+                      {pv().text}
+                    </Text>
+                    <If when={pv().date || pv().path}>
+                      <View
+                        style={{
+                          flexDirection: "row",
+                          flexWrap: "wrap",
+                          alignItems: "center",
+                          columnGap: 8,
+                          rowGap: 2,
+                        }}
+                      >
+                        <If when={pv().date}>
+                          {(date) => <Text style={statusStyle}>{date()}</Text>}
+                        </If>
+                        <If when={pv().path}>
+                          {(path) => (
+                            <Text style={{ ...statusStyle, fontFamily: mono }}>{path()}</Text>
+                          )}
+                        </If>
+                      </View>
+                    </If>
+                    <If when={pv().evidence.length > 0}>
+                      <PassageList
+                        testID={`prior-version-passages-${props.index}-${idx()}`}
+                        mindId={props.mindId}
+                        client={props.client}
+                        evidence={pv().evidence}
+                      />
+                    </If>
+                  </View>
+                )}
+              </Each>
+            </View>
+          </If>
           <If when={props.item.prior}>
             {(prior) => (
               <View
@@ -211,6 +324,102 @@ export function Item(props: {
                 />
               </View>
             )}
+          </If>
+          <If when={hasKnowledgeActions}>
+            <View
+              testID={`item-actions-${props.index}`}
+              style={{
+                flexDirection: "row",
+                flexWrap: "wrap",
+                alignItems: "center",
+                gap: 8,
+                paddingTop: 4,
+              }}
+            >
+              <If when={props.onSupersede}>
+                <View
+                  testID={`item-supersede-${props.index}`}
+                  role="button"
+                  disabled={!writable()}
+                  accessibilityLabel="以新内容替代"
+                  accessibilityState={{ disabled: !writable() }}
+                  onPress={writable() ? () => props.onSupersede?.(props.item) : undefined}
+                  hoverStyle={writable() ? { backgroundColor: tokens.accentBed } : undefined}
+                  focusVisibleStyle={focusRing}
+                  style={{
+                    minHeight: 30,
+                    paddingHorizontal: 12,
+                    borderRadius: 8,
+                    borderWidth: 1,
+                    borderColor: tokens.control,
+                    backgroundColor: tokens.paper,
+                    alignItems: "center",
+                    justifyContent: "center",
+                    opacity: writable() ? 1 : 0.5,
+                  }}
+                >
+                  <Text
+                    style={{
+                      fontFamily: tokens.sans,
+                      fontSize: 12.5,
+                      fontWeight: 500,
+                      color: writable() ? tokens.accent : tokens.inkSecondary,
+                    }}
+                  >
+                    以新内容替代
+                  </Text>
+                </View>
+              </If>
+              <If when={props.onRevoke}>
+                <View
+                  testID={`item-revoke-${props.index}`}
+                  role="button"
+                  disabled={!writable()}
+                  accessibilityLabel="撤回此条"
+                  accessibilityState={{ disabled: !writable() }}
+                  onPress={writable() ? () => props.onRevoke?.(props.item) : undefined}
+                  hoverStyle={writable() ? hoverWash : undefined}
+                  focusVisibleStyle={focusRing}
+                  style={{
+                    minHeight: 30,
+                    paddingHorizontal: 12,
+                    borderRadius: 8,
+                    borderWidth: 1,
+                    borderColor: tokens.control,
+                    backgroundColor: tokens.paper,
+                    alignItems: "center",
+                    justifyContent: "center",
+                    opacity: writable() ? 1 : 0.5,
+                  }}
+                >
+                  <Text
+                    style={{
+                      fontFamily: tokens.sans,
+                      fontSize: 12.5,
+                      fontWeight: 500,
+                      color: tokens.inkSecondary,
+                    }}
+                  >
+                    撤回此条
+                  </Text>
+                </View>
+              </If>
+              <If when={readOnlyHint()}>
+                {(hint) => (
+                  <Text
+                    testID={`item-actions-hint-${props.index}`}
+                    style={{
+                      fontFamily: tokens.sans,
+                      fontSize: 12.5,
+                      lineHeight: 18.75,
+                      color: tokens.inkSecondary,
+                    }}
+                  >
+                    {hint()}
+                  </Text>
+                )}
+              </If>
+            </View>
           </If>
         </View>
       </If>

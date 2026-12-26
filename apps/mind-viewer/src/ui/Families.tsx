@@ -5,7 +5,7 @@
 import { computed, effect, linkedSignal, Scroll, signal, Text, untracked, View } from "nsh";
 import type { Signal } from "nsh";
 import { Tab, Tabs } from "nsh/base";
-import type { MindcoreClient } from "mindcore";
+import { MindcoreClient } from "mindcore";
 import {
   BLANK_SENTENCE,
   isReadOnlySecondary,
@@ -26,22 +26,42 @@ import {
   type ReadingItem,
 } from "../state/reading";
 import {
+  isRevisionConflict,
   loadContextPreview,
   loadPendingCandidates,
+  loadWithdrawnKnowledge,
   reviewCandidate,
+  revokeKnowledgeItem,
+  supersedeKnowledgeItem,
   type ContextBudgetPreset,
   type ContextPreviewView,
   type PendingCandidate,
+  type WithdrawnKnowledgeItem,
 } from "../state/workbench";
 import { CandidateQueue } from "./CandidateQueue";
 import { ContextPreview } from "./ContextPreview";
 import { Item } from "./Item";
+import { RevokeKnowledgeDialog, SupersedeKnowledgeDialog } from "./KnowledgeModals";
 import { ScopeRow } from "./ScopeRow";
 import type { ReadingScope } from "./ScopeRow";
 import { SearchBar } from "./SearchBar";
 import { focusRing, hoverWash, tokens } from "./Window";
 
 const KINDS: readonly FamilyKind[] = ["memory", "knowledge", "cognition"];
+
+// `supersede_entry_in` / `revoke_entry_in` check `superseded_by` / `revoked_at` before
+// `expected_base_revision`, so concurrent supersede/revoke returns `INVALID_INPUT`
+// ("already superseded" / "already revoked") alongside `STORED_REVISION_STALE`.
+function isKnowledgeConflict(error: unknown): boolean {
+  if (isRevisionConflict(error)) return true;
+  const refusal = MindcoreClient.parseRefusal(error);
+  if (!refusal) return false;
+  const message = refusal.message.toLowerCase();
+  return (
+    refusal.code === "INVALID_INPUT" &&
+    (message.includes("already superseded") || message.includes("already revoked"))
+  );
+}
 
 type LoadState =
   | { status: "loading" }
@@ -114,6 +134,27 @@ export function Families(props: {
   });
   const candidateBusyId = signal<string | null>(null);
   const workbenchRevision = signal(0);
+  const supersedeTarget = linkedSignal<ReadingItem | null>(() => {
+    props.mindId;
+    return null;
+  });
+  const supersedeDraft = signal("");
+  const supersedeError = signal<string | null>(null);
+  const supersedeConflict = signal(false);
+  const supersedeBusy = signal(false);
+  const revokeTarget = linkedSignal<ReadingItem | null>(() => {
+    props.mindId;
+    return null;
+  });
+  const revokeError = signal<string | null>(null);
+  const revokeConflict = signal(false);
+  const revokeBusy = signal(false);
+  const modalRefreshing = signal(false);
+  const withdrawnOpen = linkedSignal<boolean>(() => {
+    props.mindId;
+    return false;
+  });
+  const withdrawnItems = signal<WithdrawnKnowledgeItem[]>([]);
 
   const viewEpoch = computed(() => ({ mindId: props.mindId, family: kind(), runId: props.latestRunId }));
   const settled = signal<{ epoch: object; state: LoadState } | null>(null);
@@ -216,6 +257,23 @@ export function Families(props: {
     return () => { active = false; };
   });
 
+  // Load withdrawn Knowledge disclosure ledger whenever Mind or revisions change.
+  effect(() => {
+    const mindId = props.mindId;
+    void props.revision;
+    void workbenchRevision();
+    let active = true;
+    void loadWithdrawnKnowledge(mindId).then(
+      (items) => {
+        if (active) withdrawnItems.set(items);
+      },
+      () => {
+        if (active) withdrawnItems.set([]);
+      },
+    );
+    return () => { active = false; };
+  });
+
   // Load Agent Context Preview only while the panel is open.
   effect(() => {
     if (!contextOpen()) return;
@@ -305,6 +363,148 @@ export function Families(props: {
 
   function clearSearch() {
     searchQuery.set("");
+  }
+
+  function openSupersede(item: ReadingItem) {
+    if (accessMode() !== "read_write") return;
+    supersedeTarget.set(item);
+    supersedeDraft.set(item.text);
+    supersedeError.set(null);
+    supersedeConflict.set(false);
+    supersedeBusy.set(false);
+  }
+
+  function closeSupersede() {
+    supersedeTarget.set(null);
+    supersedeDraft.set("");
+    supersedeError.set(null);
+    supersedeConflict.set(false);
+    supersedeBusy.set(false);
+  }
+
+  function openRevoke(item: ReadingItem) {
+    if (accessMode() !== "read_write") return;
+    revokeTarget.set(item);
+    revokeError.set(null);
+    revokeConflict.set(false);
+    revokeBusy.set(false);
+  }
+
+  function closeRevoke() {
+    revokeTarget.set(null);
+    revokeError.set(null);
+    revokeConflict.set(false);
+    revokeBusy.set(false);
+  }
+
+  function handleSupersedeConfirm() {
+    const target = supersedeTarget();
+    if (!target || supersedeBusy()) return;
+    if (supersedeDraft().trim().length === 0) {
+      supersedeError.set("请先填写新内容。");
+      return;
+    }
+    supersedeBusy.set(true);
+    supersedeError.set(null);
+    void supersedeKnowledgeItem(
+      props.mindId,
+      target,
+      supersedeDraft(),
+      { client: props.client },
+    ).then(
+      () => {
+        closeSupersede();
+        workbenchRevision.set(workbenchRevision() + 1);
+        notice.set({ text: "已以新内容替代，旧内容保留在「此前的版本」中。" });
+      },
+      (error: unknown) => {
+        supersedeBusy.set(false);
+        if (isKnowledgeConflict(error)) {
+          supersedeConflict.set(true);
+          supersedeError.set(null);
+        } else if (isReadOnlySecondary(error)) {
+          props.onWriteRefused?.(error);
+          supersedeError.set(READ_ONLY_WRITE_REFUSED);
+        } else {
+          supersedeError.set("暂时无法替代这条知识，请再试一次。");
+        }
+      },
+    );
+  }
+
+  function handleRevokeConfirm() {
+    const target = revokeTarget();
+    if (!target || revokeBusy()) return;
+    revokeBusy.set(true);
+    revokeError.set(null);
+    void revokeKnowledgeItem(
+      props.mindId,
+      target,
+      { client: props.client },
+    ).then(
+      () => {
+        closeRevoke();
+        workbenchRevision.set(workbenchRevision() + 1);
+        notice.set({ text: "已撤回该条知识，检索与上下文预览中已移除。" });
+      },
+      (error: unknown) => {
+        revokeBusy.set(false);
+        if (isKnowledgeConflict(error)) {
+          revokeConflict.set(true);
+          revokeError.set(null);
+        } else if (isReadOnlySecondary(error)) {
+          props.onWriteRefused?.(error);
+          revokeError.set(READ_ONLY_WRITE_REFUSED);
+        } else {
+          revokeError.set("暂时无法撤回这条知识，请再试一次。");
+        }
+      },
+    );
+  }
+
+  function handleRefreshConflict(mode: "supersede" | "revoke") {
+    const target = mode === "supersede" ? supersedeTarget() : revokeTarget();
+    if (!target || modalRefreshing()) return;
+    modalRefreshing.set(true);
+    const scopedRun = props.runs >= 2 ? props.latestRunId : null;
+    void loadFamily(props.mindId, "knowledge", scopedRun, { client: props.client }).then(
+      (view) => {
+        modalRefreshing.set(false);
+        const fresh =
+          view.items.find((entry) => entry.id === target.id) ??
+          view.items.find((entry) =>
+            entry.priorVersions?.some((pv) => pv.entryId === target.id),
+          ) ??
+          null;
+        workbenchRevision.set(workbenchRevision() + 1);
+        if (mode === "supersede") {
+          supersedeConflict.set(false);
+          if (fresh) {
+            // Preserve the user's edited draft intact while updating target revision & snapshot.
+            supersedeTarget.set(fresh);
+            supersedeError.set(null);
+          } else {
+            supersedeError.set("这条知识已被其他进程撤回，你的草稿仍保留在此。");
+          }
+        } else {
+          revokeConflict.set(false);
+          if (fresh) {
+            revokeTarget.set(fresh);
+            revokeError.set(null);
+          } else {
+            revokeError.set("这条知识已被其他进程撤回。");
+          }
+        }
+      },
+      () => {
+        modalRefreshing.set(false);
+        if (mode === "supersede") {
+          supersedeError.set("暂时无法刷新最新内容，请再试一次。");
+        } else {
+          revokeError.set("暂时无法刷新最新内容，请再试一次。");
+        }
+      },
+    );
   }
 
   function handleReview(candidate: PendingCandidate, action: "adopt" | "dismiss") {
@@ -756,13 +956,175 @@ export function Families(props: {
                     item={item()}
                     mindId={props.mindId}
                     client={props.client}
+                    accessMode={accessMode()}
+                    onSupersede={kind() === "knowledge" ? openSupersede : undefined}
+                    onRevoke={kind() === "knowledge" ? openRevoke : undefined}
                   />
                 )}
               </Each>
+
+              <If when={kind() === "knowledge" && withdrawnItems().length > 0}>
+                <View style={{ gap: 8, paddingTop: 8 }}>
+                  <View
+                    testID="withdrawn-toggle"
+                    role="button"
+                    accessibilityLabel={
+                      withdrawnOpen()
+                        ? `收起已撤回（${withdrawnItems().length}）`
+                        : `查看已撤回（${withdrawnItems().length}）`
+                    }
+                    accessibilityState={{ expanded: withdrawnOpen() }}
+                    onPress={() => withdrawnOpen.set(!withdrawnOpen())}
+                    hoverStyle={hoverWash}
+                    focusVisibleStyle={focusRing}
+                    style={{
+                      alignSelf: "flex-start",
+                      minHeight: 30,
+                      paddingHorizontal: 10,
+                      borderRadius: 6,
+                      alignItems: "center",
+                      justifyContent: "center",
+                    }}
+                  >
+                    <Text
+                      style={{
+                        fontFamily: tokens.sans,
+                        fontSize: 12.5,
+                        fontWeight: 500,
+                        color: tokens.inkSecondary,
+                      }}
+                    >
+                      {withdrawnOpen()
+                        ? `收起已撤回（${withdrawnItems().length}）`
+                        : `查看已撤回（${withdrawnItems().length}）`}
+                    </Text>
+                  </View>
+                  <If when={withdrawnOpen()}>
+                    <View testID="withdrawn-list" style={{ gap: 8 }}>
+                      <Text
+                        style={{
+                          fontFamily: tokens.sans,
+                          fontSize: 12.5,
+                          lineHeight: 18.75,
+                          color: tokens.inkSecondary,
+                        }}
+                      >
+                        已撤回的条目不会出现在上方列表、检索结果或 Agent 上下文预览中。
+                      </Text>
+                      <Each of={withdrawnItems()} key={(item) => item.entryId}>
+                        {(item) => (
+                          <View
+                            style={{
+                              backgroundColor: tokens.panel,
+                              borderWidth: 1,
+                              borderColor: tokens.separator,
+                              borderRadius: 8,
+                              paddingHorizontal: 12,
+                              paddingVertical: 10,
+                              gap: 4,
+                            }}
+                          >
+                            <Text
+                              style={{
+                                fontFamily: tokens.sans,
+                                fontSize: 14.5,
+                                lineHeight: 23.2,
+                                color: tokens.inkSecondary,
+                              }}
+                            >
+                              {item().text}
+                            </Text>
+                            <View
+                              style={{
+                                flexDirection: "row",
+                                flexWrap: "wrap",
+                                alignItems: "center",
+                                columnGap: 8,
+                                rowGap: 2,
+                              }}
+                            >
+                              <Text
+                                style={{
+                                  fontFamily: tokens.sans,
+                                  fontSize: 11.5,
+                                  lineHeight: 18,
+                                  color: tokens.inkSecondary,
+                                  backgroundColor: tokens.paper,
+                                  borderWidth: 1,
+                                  borderColor: tokens.separator,
+                                  paddingHorizontal: 6,
+                                  borderRadius: 9999,
+                                }}
+                              >
+                                已撤回
+                              </Text>
+                              <If when={item().date}>
+                                {(date) => (
+                                  <Text
+                                    style={{
+                                      fontFamily: tokens.sans,
+                                      fontSize: 12.5,
+                                      lineHeight: 18.75,
+                                      color: tokens.inkLabel,
+                                    }}
+                                  >
+                                    {date()}
+                                  </Text>
+                                )}
+                              </If>
+                              <If when={item().path}>
+                                {(path) => (
+                                  <Text
+                                    style={{
+                                      fontFamily: 'ui-monospace, "SF Mono", Menlo, Consolas, monospace',
+                                      fontSize: 12.5,
+                                      lineHeight: 18.75,
+                                      color: tokens.inkLabel,
+                                    }}
+                                  >
+                                    {path()}
+                                  </Text>
+                                )}
+                              </If>
+                            </View>
+                          </View>
+                        )}
+                      </Each>
+                    </View>
+                  </If>
+                </View>
+              </If>
             </If>
           </If>
         </Scroll>
       </If>
+
+      <SupersedeKnowledgeDialog
+        target={supersedeTarget()}
+        draft={supersedeDraft()}
+        error={supersedeError()}
+        conflict={supersedeConflict()}
+        busy={supersedeBusy()}
+        refreshing={modalRefreshing()}
+        onDraftChange={(value) => {
+          supersedeDraft.set(value);
+          if (supersedeError()) supersedeError.set(null);
+        }}
+        onRefresh={() => handleRefreshConflict("supersede")}
+        onConfirm={handleSupersedeConfirm}
+        onCancel={closeSupersede}
+      />
+
+      <RevokeKnowledgeDialog
+        target={revokeTarget()}
+        error={revokeError()}
+        conflict={revokeConflict()}
+        busy={revokeBusy()}
+        refreshing={modalRefreshing()}
+        onRefresh={() => handleRefreshConflict("revoke")}
+        onConfirm={handleRevokeConfirm}
+        onCancel={closeRevoke}
+      />
     </View>
   );
 }
