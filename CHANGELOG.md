@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.2.0-rc.2] - 2026-12-26
+
+> **Prerelease (`0.2.0-rc.2`):** Git-only tag and GitHub Pre-release. No crates.io upload runs for a SemVer prerelease; the stable `v0.2.0` release remains Owner-manual via `.github/workflows/new-release.yml`.
+
+### Highlights since `v0.2.0-rc.1`
+
+- **Concurrent SQLite Route A-lite (`AccessMode::SharedSqlite`), migration `0027`, and `recallContext` 50/50 budget ([#269](https://github.com/42ch-dev/mindcore/pull/269), [#270](https://github.com/42ch-dev/mindcore/pull/270)):**
+  - Added `AccessMode::SharedSqlite` so `OpenMode::Auto` falls back to concurrent SQLite capture/read writes when another process holds the exclusive writer lock, while preserving full read-only browsing and explicit `try_promote_writer()` promotion.
+  - Appended migration `0027` to persist and round-trip memory `extensions` across SQLite, runtime, CLI/MCP, and Native Shell surfaces.
+  - Implemented a 50/50 bidirectional water-filling budget for `recallContext` with optional `knowledge_reserve` / `knowledgeReserve` tuning.
+  - Exposed `SharedSqlite` and `knowledgeReserve` in `mindcore-nshm`, aligned `apps/mind-viewer` secondary-mode gating and copy for `shared_sqlite`, and updated specs and ADRs.
+
+- **Single-binary `mindcore` CLI, stdio MCP server, embedded `--skill`, and 6-crate release surface ([#268](https://github.com/42ch-dev/mindcore/pull/268)):**
+  - Added `crates/mindcore-cli` (`[[bin]] name = "mindcore"`) with zero-daemon CLI flags, `MINDCORE_*` env bindings, structured `--json` errors with stable exit codes, and `mindcore mcp` stdio JSON-RPC 2.0 (CRLF-safe, least-privilege default tools; admin writes opt-in via `--allow-admin-writes` and still grant-checked).
+  - Added `mindcore --skill` with an automated drift-guard test and a thin `.agents/skills/mindcore/SKILL.md` entry point.
+  - Wired `SharedSqlite`, `knowledge_reserve`, and `extensions` round-trip integration tests; expanded the publishable cohort to six crates ending with `mindcore-cli` in `tooling/semver/check.mjs` and `.github/workflows/release.yml` (prereleases still skip crates.io uploads); updated `docs/cli-mcp.md`, `docs/releasing.md`, `docs/quickstart.md`, `docs/semver.md`, and bilingual READMEs.
+  - Added the lightweight `windows-latest` CI lane (with `core.autocrlf=false` checkout, Windows `storage_identity`, `cfg(not(windows))` directory `sync_all`, and CRLF-safe MCP framing).
+
+- **Native Shell `0.11.0`, `agents-hub-nshm` `0.4.0-rc.1`, and Windows hygiene ([#271](https://github.com/42ch-dev/mindcore/pull/271)):**
+  - Upgraded `nsh-core` in `crates/mindcore-nshm` and `apps/mind-viewer/ext/folder-source` (migrating to `file_dialog().open_folder()`) and updated CI's `nshm` job to `v0.11.0` with SHA-256 verification.
+  - Upgraded `apps/mind-viewer` to `agents-hub-nshm` `0.4.0-rc.1`: redacted `plan` frame text at the harness boundary, propagated `RefusalView.promptDispatched` honestly (including concurrent `cancel()` + `turn()` and preventing `DestinationChanged`/preflight refusals from downgrading dispatched turns to `"blocked"`), handled `ReclaimProofView` `cleanup: "not_needed"`, updated narrowed union / new boolean test fakes, and aligned Tier 2 `structured_shot` framing notes in `.agents/specs/applications/mind-viewer.md`.
+  - Added root `.gitattributes` pinning `*.sql text eol=lf` to preserve SQLite migration checksums on Windows checkouts (closes `I-000498`), and gated POSIX unlink-while-open test `multiprocess_rw::test_e_promote_after_external_delete_returns_not_initialized_without_recreating` with `#[cfg(unix)]` while removing the matching `--skip` from CI's Windows job (closes `I-000497`).
+
 ## [0.2.0-rc.1] - 2026-12-25
 
 > **Prerelease (`0.2.0-rc.1`):** Git-only tag and GitHub Pre-release. No crates.io upload runs for a SemVer prerelease; the stable `v0.2.0` release remains Owner-manual via `.github/workflows/new-release.yml`.
