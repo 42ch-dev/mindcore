@@ -18,8 +18,8 @@ path = "src/main.rs"
 chrono.workspace = true
 clap = { version = "4", features = ["derive", "env"] }
 futures-executor.workspace = true
-mindcore-base = { path = "../mindcore-base", version = "0.2.0-rc.2" }
-mindcore-runtime = { path = "../mindcore-runtime", version = "0.2.0-rc.2", default-features = false, features = ["spoke"] }
+mindcore-base = { path = "../mindcore-base", version = "0.2.0" }
+mindcore-runtime = { path = "../mindcore-runtime", version = "0.2.0", default-features = false, features = ["spoke"] }
 serde.workspace = true
 serde_json.workspace = true
 
