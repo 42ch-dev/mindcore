@@ -35,6 +35,8 @@ pub const TOOL_CAPTURE: &str = "mind_capture";
 /// Admin write MCP tool names (hidden and refused unless `--allow-admin-writes` is passed).
 pub const TOOL_REVIEW: &str = "mind_review";
 pub const TOOL_KNOWLEDGE_PUT: &str = "mind_knowledge_put";
+pub const TOOL_KNOWLEDGE_SUPERSEDE: &str = "mind_knowledge_supersede";
+pub const TOOL_KNOWLEDGE_REVOKE: &str = "mind_knowledge_revoke";
 pub const TOOL_ADOPT: &str = "mind_adopt";
 pub const TOOL_WRITE_RECEIPT: &str = "mind_write_receipt";
 
@@ -57,6 +59,8 @@ pub const DEFAULT_MCP_TOOLS: &[&str] = &[
 pub const ADMIN_MCP_TOOLS: &[&str] = &[
     TOOL_REVIEW,
     TOOL_KNOWLEDGE_PUT,
+    TOOL_KNOWLEDGE_SUPERSEDE,
+    TOOL_KNOWLEDGE_REVOKE,
     TOOL_ADOPT,
     TOOL_WRITE_RECEIPT,
 ];

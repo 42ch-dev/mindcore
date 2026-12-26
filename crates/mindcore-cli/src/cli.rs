@@ -408,6 +408,40 @@ pub enum KnowledgeCommand {
         #[arg(long)]
         idempotency_key: String,
     },
+
+    /// Admin write: supersede a knowledge entry with another live entry (requires `--allow-admin-writes`).
+    Supersede {
+        /// Knowledge entry identifier to supersede.
+        #[arg(long)]
+        entry_id: String,
+
+        /// Optimistic concurrency base revision of the entry being superseded.
+        #[arg(long)]
+        expected_base_revision: u64,
+
+        /// Identifier of the live replacement knowledge entry.
+        #[arg(long)]
+        superseding_entry_id: String,
+
+        /// Mandatory idempotency key (1..=128 bytes, no control characters).
+        #[arg(long)]
+        idempotency_key: String,
+    },
+
+    /// Admin write: revoke a knowledge entry without a successor (requires `--allow-admin-writes`).
+    Revoke {
+        /// Knowledge entry identifier to revoke.
+        #[arg(long)]
+        entry_id: String,
+
+        /// Optional optimistic concurrency base revision.
+        #[arg(long)]
+        expected_base_revision: Option<u64>,
+
+        /// Mandatory idempotency key (1..=128 bytes, no control characters).
+        #[arg(long)]
+        idempotency_key: String,
+    },
 }
 
 #[derive(Clone, Debug, Subcommand)]

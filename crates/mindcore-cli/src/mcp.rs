@@ -9,8 +9,9 @@ use crate::context::{block_on, open_mind, MindConfig};
 use crate::error::CliError;
 use crate::meta::{
     TOOL_ADOPT, TOOL_CAPTURE, TOOL_COGNITION_READ, TOOL_FRAME, TOOL_KNOWLEDGE_GET,
-    TOOL_KNOWLEDGE_LIST, TOOL_KNOWLEDGE_PUT, TOOL_READ_SOURCE, TOOL_RECALL, TOOL_RECALL_CONTEXT,
-    TOOL_REVIEW, TOOL_SEARCH, TOOL_SOURCE_PASSAGE, TOOL_STATUS, TOOL_WRITE_RECEIPT,
+    TOOL_KNOWLEDGE_LIST, TOOL_KNOWLEDGE_PUT, TOOL_KNOWLEDGE_REVOKE, TOOL_KNOWLEDGE_SUPERSEDE,
+    TOOL_READ_SOURCE, TOOL_RECALL, TOOL_RECALL_CONTEXT, TOOL_REVIEW, TOOL_SEARCH,
+    TOOL_SOURCE_PASSAGE, TOOL_STATUS, TOOL_WRITE_RECEIPT,
 };
 use crate::ops::{
     self, AutoPromoteContext, CaptureParams, FrameParams, RecallContextParams, RecallParams,
@@ -240,6 +241,35 @@ pub fn tool_registry() -> Vec<ToolSpec> {
                     "idempotency_key": { "type": "string" }
                 },
                 "required": ["entry", "idempotency_key"]
+            }),
+        },
+        ToolSpec {
+            name: TOOL_KNOWLEDGE_SUPERSEDE,
+            description: "Admin write: supersede a live knowledge entry with another live entry (requires --allow-admin-writes).",
+            admin_only: true,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "entry_id": { "type": "string" },
+                    "expected_base_revision": { "type": "integer", "minimum": 1 },
+                    "superseding_entry_id": { "type": "string" },
+                    "idempotency_key": { "type": "string" }
+                },
+                "required": ["entry_id", "expected_base_revision", "superseding_entry_id", "idempotency_key"]
+            }),
+        },
+        ToolSpec {
+            name: TOOL_KNOWLEDGE_REVOKE,
+            description: "Admin write: revoke a live knowledge entry without a successor (requires --allow-admin-writes).",
+            admin_only: true,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "entry_id": { "type": "string" },
+                    "expected_base_revision": { "type": "integer", "minimum": 1 },
+                    "idempotency_key": { "type": "string" }
+                },
+                "required": ["entry_id", "idempotency_key"]
             }),
         },
         ToolSpec {
@@ -764,6 +794,34 @@ fn dispatch_tool(name: &str, args: &Value, conn: &ConnectionArgs) -> Result<Valu
                     &mind,
                     config.allow_admin_writes,
                     entry,
+                    expected_base_revision,
+                    idempotency_key,
+                )
+                .await
+            }
+            TOOL_KNOWLEDGE_SUPERSEDE => {
+                let entry_id = req_str(args, "entry_id")?;
+                let expected_base_revision = req_u64(args, "expected_base_revision")?;
+                let superseding_entry_id = req_str(args, "superseding_entry_id")?;
+                let idempotency_key = req_str(args, "idempotency_key")?;
+                ops::knowledge_supersede(
+                    &mind,
+                    config.allow_admin_writes,
+                    entry_id,
+                    expected_base_revision,
+                    superseding_entry_id,
+                    idempotency_key,
+                )
+                .await
+            }
+            TOOL_KNOWLEDGE_REVOKE => {
+                let entry_id = req_str(args, "entry_id")?;
+                let expected_base_revision = opt_u64(args, "expected_base_revision")?;
+                let idempotency_key = req_str(args, "idempotency_key")?;
+                ops::knowledge_revoke(
+                    &mind,
+                    config.allow_admin_writes,
+                    entry_id,
                     expected_base_revision,
                     idempotency_key,
                 )

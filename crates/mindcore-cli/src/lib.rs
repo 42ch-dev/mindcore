@@ -114,6 +114,16 @@ fn execute_command(conn: &cli::ConnectionArgs, command: Command) -> Result<Value
         } if !conn.allow_admin_writes => {
             return Err(CliError::admin_writes_disabled("knowledge put"));
         }
+        Command::Knowledge {
+            command: KnowledgeCommand::Supersede { .. },
+        } if !conn.allow_admin_writes => {
+            return Err(CliError::admin_writes_disabled("knowledge supersede"));
+        }
+        Command::Knowledge {
+            command: KnowledgeCommand::Revoke { .. },
+        } if !conn.allow_admin_writes => {
+            return Err(CliError::admin_writes_disabled("knowledge revoke"));
+        }
         Command::Grant {
             command: GrantCommand::Issue { .. },
         } if !conn.allow_admin_writes => {
@@ -394,6 +404,36 @@ fn execute_command(conn: &cli::ConnectionArgs, command: Command) -> Result<Value
                         &mind,
                         config.allow_admin_writes,
                         entry,
+                        expected_base_revision,
+                        &idempotency_key,
+                    )
+                    .await
+                }
+                KnowledgeCommand::Supersede {
+                    entry_id,
+                    expected_base_revision,
+                    superseding_entry_id,
+                    idempotency_key,
+                } => {
+                    ops::knowledge_supersede(
+                        &mind,
+                        config.allow_admin_writes,
+                        &entry_id,
+                        expected_base_revision,
+                        &superseding_entry_id,
+                        &idempotency_key,
+                    )
+                    .await
+                }
+                KnowledgeCommand::Revoke {
+                    entry_id,
+                    expected_base_revision,
+                    idempotency_key,
+                } => {
+                    ops::knowledge_revoke(
+                        &mind,
+                        config.allow_admin_writes,
+                        &entry_id,
                         expected_base_revision,
                         &idempotency_key,
                     )

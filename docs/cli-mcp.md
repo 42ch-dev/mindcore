@@ -57,9 +57,10 @@ The `--mode` flag and `MINDCORE_MODE` variable map directly to `mindcore_runtime
 - `auto` (default) opens `read_write` when uncontended.
   If another process holds the companion writer lock, it falls back to `shared_sqlite` (`AccessMode::SharedSqlite`).
   Under `shared_sqlite`, single-transaction SQLite atomic writes still run concurrently, including `capture`, `capture_with_receipt`, `ensure_subject`, `fence_subject`, `issue_grant`, and `revoke_grant`.
+  Pure-SQLite `review`, `capture --auto-promote`, and `mind_capture` with `auto_promote: true` also run concurrently under `shared_sqlite` when `--journal-dir` is omitted (gated by live `review` grant; `capture --auto-promote` also requires live `records_write`).
   Read-only receipt lookups via `write-receipt` and `mind_write_receipt` also work without `ensure_writable()`.
   Operations that require `read_write` fail with `READ_ONLY_SECONDARY` (exit `3`).
-  Those operations are `mind create`, the `review` family (two-phase journal projection), `capture --auto-promote` / `mind_capture` with `auto_promote: true` (always refused when `--journal-dir` is attached in `shared_sqlite`), two-phase settlement of unsettled write receipts, `knowledge put`, `adopt`, and all bare-Git and `ingest` operations.
+  Those operations are `mind create`, `review` / `capture --auto-promote` / `mind_capture` with `auto_promote: true` when `--journal-dir` is attached (two-phase file projection), two-phase settlement of unsettled write receipts, `knowledge put`, `knowledge supersede`, `knowledge revoke`, `adopt`, and all bare-Git and `ingest` operations.
 - `read_only` (alias `read-only`) sets `PRAGMA query_only = ON` and performs no SQLite or Git writes.
   It never creates directories or files when a root or tenant is missing, and fails with `NOT_INITIALIZED` (exit `4`).
 - `read_write` (alias `read-write`) requires the exclusive companion writer lock.
@@ -94,7 +95,7 @@ These subcommands run under default least-privilege settings.
 | `cognition` | Read derived cognition records and `MindState`. | Global flags only. |
 | `source read` | Read a source document at the authorized head or a pinned version. | `--entry-id`, `--version`. |
 | `source passage` | Cut a UTF-8 byte-range passage from a pinned source document version. | `--entry-id`, `--version`, `--byte-start`, `--byte-end`. |
-| `capture` | Capture one memory with a mandatory idempotency key and source provenance. Stays pending by default. | `--subject`, `--content` or `--content-json`, `--context`, `--kind-hint`, `--occurred-at` (RFC 3339), `--idempotency-key` (`1..=128` bytes, no control characters), provenance via `--source-id` plus `--quote-span` (JSON object) or `--extensions-json` supplying `extensions.mindcore.{source_id, quote_span}`, and opt-in `--auto-promote` (requires `--allow-admin-writes`, pre-checks live `review` + `records_write` grants before capturing so authorization failure leaves no pending candidate, and refuses in `shared_sqlite` when `--journal-dir` is attached or in non-`read_write` modes). |
+| `capture` | Capture one memory with a mandatory idempotency key and source provenance. Stays pending by default. | `--subject`, `--content` or `--content-json`, `--context`, `--kind-hint`, `--occurred-at` (RFC 3339), `--idempotency-key` (`1..=128` bytes, no control characters), provenance via `--source-id` plus `--quote-span` (JSON object) or `--extensions-json` supplying `extensions.mindcore.{source_id, quote_span}`, and opt-in `--auto-promote` (requires `--allow-admin-writes`, pre-checks live `review` + `records_write` grants before capturing so authorization failure leaves no pending candidate, runs in `read_write` and pure-SQLite `shared_sqlite` when `--journal-dir` is omitted, and refuses `READ_ONLY_SECONDARY` in `read_only` or when `--journal-dir` is attached in `shared_sqlite`). |
 
 ### Administrative writes
 
@@ -106,8 +107,10 @@ Even with the flag set, every call is checked against live SQLite grants.
 | --- | --- | --- |
 | `grant issue` | Issue a grant in the target Mind. | `--grantee`, `--capability` (repeatable or comma-separated), optional `--subject`, `--context-id`, `--shared-access`, `--expires-at` (RFC 3339), `--idempotency-key`. |
 | `grant revoke` | Revoke an existing grant with optimistic concurrency check. | `--grant-id`, `--expected-revision`, `--idempotency-key`. |
-| `review` | Settle a pending memory candidate. | `--candidate-id`, `--decision-json` or `--file`, and `--idempotency-key` (requires `--journal-dir` when publishing file projections). |
+| `review` | Settle a pending memory candidate. | `--candidate-id`, `--decision-json` or `--file`, and `--idempotency-key` (pure-SQLite in `shared_sqlite` when `--journal-dir` is omitted; attaching `--journal-dir` in `shared_sqlite` refuses `READ_ONLY_SECONDARY`). |
 | `knowledge put` | Write a knowledge entry with an optional optimistic concurrency check. | `--entry-json` or `--file`, `--expected-base-revision`, `--idempotency-key`. |
+| `knowledge supersede` | Mark a live knowledge entry superseded by another live entry. | `--entry-id`, `--expected-base-revision`, `--superseding-entry-id`, `--idempotency-key`. |
+| `knowledge revoke` | Withdraw a live knowledge entry without a successor. | `--entry-id`, optional `--expected-base-revision`, `--idempotency-key`. |
 | `adopt` | Adopt a shared knowledge entry from a `KnowledgeAdoptRequest`. | `--request-json` or `--file`. |
 | `write-receipt` | Resolve a write receipt in the `memory`, `document`, or `knowledge` namespace. | `--kind memory\|document\|knowledge`, `--operation`, `--idempotency-key`, `--request-id`, `--digest`. |
 
@@ -157,7 +160,7 @@ These tools are always exposed in `tools/list`.
 8. `mind_frame`
 9. `mind_read_source`
 10. `mind_source_passage`
-11. `mind_capture`, which requires `subject`, `content`, `idempotency_key`, and `extensions.mindcore.{source_id, quote_span}`; optional `auto_promote` boolean (default `false`) requires `--allow-admin-writes`, live `review` + `records_write` grants, and refuses with `--journal-dir` in `shared_sqlite` or in non-`read_write` modes
+11. `mind_capture`, which requires `subject`, `content`, `idempotency_key`, and `extensions.mindcore.{source_id, quote_span}`; optional `auto_promote` boolean (default `false`) requires `--allow-admin-writes`, live `review` + `records_write` grants, runs in `read_write` or pure-SQLite `shared_sqlite` when `--journal-dir` is omitted, and refuses `READ_ONLY_SECONDARY` in `read_only` or when `--journal-dir` is attached in `shared_sqlite`
 
 ### Opt-in administrative write tools
 
@@ -166,8 +169,10 @@ Every call is still checked against live SQLite grants inside Mindcore.
 
 1. `mind_review`
 2. `mind_knowledge_put`
-3. `mind_adopt`
-4. `mind_write_receipt`
+3. `mind_knowledge_supersede`
+4. `mind_knowledge_revoke`
+5. `mind_adopt`
+6. `mind_write_receipt`
 
 ### Configure an MCP client
 

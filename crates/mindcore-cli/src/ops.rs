@@ -628,6 +628,64 @@ pub async fn knowledge_put(
     }
 }
 
+pub async fn knowledge_supersede(
+    mind: &Mind,
+    allow_admin_writes: bool,
+    entry_id: &str,
+    expected_base_revision: u64,
+    superseding_entry_id: &str,
+    idempotency_key: &str,
+) -> Result<Value, CliError> {
+    if !allow_admin_writes {
+        return Err(CliError::admin_writes_disabled("knowledge supersede"));
+    }
+    validate_idempotency_key(idempotency_key)?;
+    match mind
+        .knowledge_supersede(
+            entry_id,
+            expected_base_revision,
+            superseding_entry_id,
+            idempotency_key,
+        )
+        .await
+    {
+        SpokeResult::Ok(outcome) => Ok(json!({
+            "entry_id": outcome.entry_id,
+            "revision": outcome.revision,
+            "superseded_by": outcome.superseded_by,
+            "receipt": receipt_to_json(&outcome.receipt),
+            "replayed": outcome.replayed,
+        })),
+        SpokeResult::Reject(reject) => Err(CliError::from_reject(reject)),
+    }
+}
+
+pub async fn knowledge_revoke(
+    mind: &Mind,
+    allow_admin_writes: bool,
+    entry_id: &str,
+    expected_base_revision: Option<u64>,
+    idempotency_key: &str,
+) -> Result<Value, CliError> {
+    if !allow_admin_writes {
+        return Err(CliError::admin_writes_disabled("knowledge revoke"));
+    }
+    validate_idempotency_key(idempotency_key)?;
+    match mind
+        .knowledge_revoke(entry_id, expected_base_revision, idempotency_key)
+        .await
+    {
+        SpokeResult::Ok(outcome) => Ok(json!({
+            "entry_id": outcome.entry_id,
+            "revision": outcome.revision,
+            "superseded_by": outcome.superseded_by,
+            "receipt": receipt_to_json(&outcome.receipt),
+            "replayed": outcome.replayed,
+        })),
+        SpokeResult::Reject(reject) => Err(CliError::from_reject(reject)),
+    }
+}
+
 pub async fn cognition_read(mind: &Mind) -> Result<Value, CliError> {
     match mind.cognition_read().await {
         SpokeResult::Ok(Some(cognition)) => Ok(cognition_to_json(cognition)),
@@ -743,23 +801,18 @@ pub async fn capture_auto_promote(
                 EXIT_NOT_AUTHORIZED,
             ));
         }
-        // Phase A (pre-Track 1): mindcore-runtime `review_with_receipt` requires `ReadWrite`.
-        // Phase B will relax non-journal_dir SharedSqlite once pure-SQLite review merges.
-        AccessMode::SharedSqlite | AccessMode::ReadOnly => {
+        AccessMode::ReadOnly => {
             return Err(CliError::new(
                 "READ_ONLY_SECONDARY",
-                format!(
-                    "capture --auto-promote requires read_write access mode (got {})",
-                    access_mode_str(mind.access_mode())
-                ),
+                "capture --auto-promote is refused in read_only mode",
                 Some(json!({
                     "reason": "READ_ONLY_SECONDARY",
-                    "access_mode": access_mode_str(mind.access_mode()),
+                    "access_mode": "read_only",
                 })),
                 EXIT_NOT_AUTHORIZED,
             ));
         }
-        AccessMode::ReadWrite => {}
+        AccessMode::SharedSqlite | AccessMode::ReadWrite => {}
     }
 
     ensure_live_auto_promote_grants(mind, ctx.principal_id, params.subject, params.context).await?;
