@@ -182,20 +182,22 @@ pub(crate) fn placement_wire(scope: &Scope) -> Value {
     project::placement_body(&scope.ir())
 }
 
-fn extensions_wire(object: &Map<String, Value>) -> Value {
+fn extensions_wire(object: &Map<String, Value>) -> AResult<Value> {
     match object.get("extensions") {
-        Some(Value::Object(map)) => Value::Object(map.clone()),
-        _ => Value::Object(Map::new()),
+        None | Some(Value::Null) => Ok(Value::Object(Map::new())),
+        Some(Value::Object(map)) => Ok(Value::Object(map.clone())),
+        Some(_) => Err(Reject::invalid("extensions must be an object")),
     }
 }
 
 /// Request-level extensions forwarded to every staged batch candidate, without duplicating the
 /// `mindcore.batch` envelope across each candidate. If removing `batch` empties the `mindcore`
 /// namespace, that empty namespace object is omitted.
-fn batch_extensions_wire(object: &Map<String, Value>) -> Value {
+fn batch_extensions_wire(object: &Map<String, Value>) -> AResult<Value> {
     let mut extensions = match object.get("extensions") {
+        None | Some(Value::Null) => return Ok(Value::Object(Map::new())),
         Some(Value::Object(map)) => map.clone(),
-        _ => return Value::Object(Map::new()),
+        Some(_) => return Err(Reject::invalid("extensions must be an object")),
     };
     let remove_namespace = match extensions.get_mut(ANCHOR_NAMESPACE) {
         Some(Value::Object(namespace)) => {
@@ -206,7 +208,7 @@ fn batch_extensions_wire(object: &Map<String, Value>) -> Value {
     if remove_namespace {
         extensions.remove(ANCHOR_NAMESPACE);
     }
-    Value::Object(extensions)
+    Ok(Value::Object(extensions))
 }
 
 fn record_from_wire(wire_value: Value) -> AResult<MemoryRecordIr> {
@@ -425,7 +427,7 @@ impl MemoryAdapter {
                 "proposed": { "kind": kind, "content": content },
                 "created_at": policy::timestamp(op.now),
                 "revision": 1,
-                "extensions": extensions_wire(object),
+                "extensions": extensions_wire(object)?,
             });
             if let Some(occurred_at) = object.get("occurred_at").and_then(Value::as_str) {
                 candidate_wire
@@ -783,7 +785,7 @@ impl MemoryAdapter {
             "created_at": policy::timestamp(op.now),
             "updated_at": policy::timestamp(op.now),
             "revision": 1,
-            "extensions": extensions_wire(object),
+            "extensions": extensions_wire(object)?,
         });
         if let Some(occurred_at) = object.get("occurred_at").and_then(Value::as_str) {
             record_wire
@@ -2401,7 +2403,21 @@ pub(crate) fn batch_item_disposition(
     // Validate the candidate shape once, with the item's own content and classification, so a
     // conversion failure is this item's refusal rather than the batch's abort and a replay can
     // reproduce it from the same pure inputs.
-    let extensions = batch_extensions_wire(request);
+    let extensions = match batch_extensions_wire(request) {
+        Ok(extensions) => extensions,
+        Err(reject) => {
+            let reason = reject
+                .details
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or_else(|| reject.message.clone());
+            return BatchItemDisposition::Refused {
+                code: reject.code.as_str().to_owned(),
+                reason,
+            };
+        }
+    };
     let probe_wire = candidate_wire(
         &content,
         kind_hint.as_deref(),
@@ -2606,5 +2622,107 @@ impl MemoryAdapter {
         let receipt = admission::committed_receipt(op, &mint("rct"), result);
         self.repository.insert_receipt(tx, &receipt, None).await?;
         Self::ready::<MemoryCaptureResponse>(project::receipt_body(&receipt))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn obj(value: Value) -> Map<String, Value> {
+        value.as_object().expect("object").clone()
+    }
+
+    fn ok(result: AResult<Value>, label: &str) -> Value {
+        match result {
+            Ok(value) => value,
+            Err(reject) => panic!(
+                "{label}: unexpected reject {:?}: {}",
+                reject.code, reject.message
+            ),
+        }
+    }
+
+    fn err(result: AResult<Value>, label: &str) -> Reject {
+        match result {
+            Ok(value) => panic!("{label}: expected reject, got {value}"),
+            Err(reject) => reject,
+        }
+    }
+
+    #[test]
+    fn extensions_wire_accepts_absent_null_and_object_and_rejects_other_json_types() {
+        assert_eq!(ok(extensions_wire(&obj(json!({}))), "absent"), json!({}));
+        assert_eq!(
+            ok(extensions_wire(&obj(json!({ "extensions": null }))), "null"),
+            json!({})
+        );
+        assert_eq!(
+            ok(
+                extensions_wire(&obj(json!({ "extensions": { "ns": { "k": "v" } } }))),
+                "object"
+            ),
+            json!({ "ns": { "k": "v" } })
+        );
+
+        for bad in [
+            json!([]),
+            json!("text"),
+            json!(42),
+            json!(true),
+            json!(false),
+        ] {
+            let reject = err(
+                extensions_wire(&obj(json!({ "extensions": bad }))),
+                "non-object extensions must be rejected",
+            );
+            assert_eq!(
+                reject.code,
+                SpokeRejectCode::InvalidInput,
+                "bad extensions {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn batch_extensions_wire_accepts_absent_null_and_object_and_rejects_other_json_types() {
+        assert_eq!(
+            ok(batch_extensions_wire(&obj(json!({}))), "absent"),
+            json!({})
+        );
+        assert_eq!(
+            ok(
+                batch_extensions_wire(&obj(json!({ "extensions": null }))),
+                "null"
+            ),
+            json!({})
+        );
+        assert_eq!(
+            ok(
+                batch_extensions_wire(&obj(json!({
+                    "extensions": { "mindcore": { "batch": {} }, "other": { "a": 1 } }
+                }))),
+                "object"
+            ),
+            json!({ "other": { "a": 1 } })
+        );
+
+        for bad in [
+            json!([]),
+            json!("text"),
+            json!(42),
+            json!(true),
+            json!(false),
+        ] {
+            let reject = err(
+                batch_extensions_wire(&obj(json!({ "extensions": bad }))),
+                "non-object batch extensions must be rejected",
+            );
+            assert_eq!(
+                reject.code,
+                SpokeRejectCode::InvalidInput,
+                "bad batch extensions {bad:?}"
+            );
+        }
     }
 }

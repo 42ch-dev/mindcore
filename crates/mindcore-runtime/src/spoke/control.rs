@@ -191,11 +191,16 @@ impl MemoryAdapter {
         settle(self.create_space_body(tx, principal, request).await)
     }
 
-    /// `memory.spaces.create` in the port's order (`ports.rs:333-339`), which differs from
-    /// [`Self::space_status`]: the dedup probe answers before any grant or freeze check, so a
-    /// replay still answers its retained receipt after a later freeze. A new id needs no grant —
-    /// an authenticated principal creates — while an existing id requires the caller's space-wide
-    /// live `admin`. That refusal never names the id the library's `MIND_ALREADY_EXISTS` names.
+    /// `memory.spaces.create` in the port's order, which differs from [`Self::space_status`]: the
+    /// caller-scoped dedup probe answers before policy, grant or freeze checks so a replay still
+    /// answers its retained receipt after a later freeze or policy change (receipts are scoped to
+    /// `(space_id, principal_id, operation, idempotency_key)`, so probing never leaks another
+    /// principal's space). The host-supplied [`CreateAdmission`](crate::spoke::CreateAdmission)
+    /// policy then runs before reading whether `space_id` exists, failing closed with
+    /// [`Reject::admission_refusal`] by default so unpermitted callers cannot distinguish an
+    /// existing id from a free id or pre-empt an ungranted id (`I-000155`). For a permitted
+    /// `(principal_id, space_id)`, an existing id still requires the caller's space-wide live
+    /// `admin`, and its refusal uses the same undetailed [`Reject::admission_refusal`].
     ///
     /// The create itself is the library's [`minds::create`] on this same transaction, so the space
     /// row, the carrier, the registry row and the creator's one default grant row are the
@@ -220,6 +225,9 @@ impl MemoryAdapter {
         )?;
         if let Some(receipt) = admission::probe(&self.repository, tx, &op).await? {
             return Self::replay::<MemorySpacesCreateResponse>(&receipt);
+        }
+        if !self.create_admission.allows(principal_id, space_id) {
+            return Err(Reject::admission_refusal());
         }
         let existing = self.repository.space(tx, &op.space).await?;
         let (created, row) = match existing {
