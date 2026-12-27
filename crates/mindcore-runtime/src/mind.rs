@@ -3433,24 +3433,15 @@ impl Mind {
                 SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
             },
         };
-        let ranked = match vector {
-            Some(vector) => {
-                layered
-                    .search_with_vector(
-                        Some(&layered.scope(&collection)),
-                        query,
-                        Some(&vector),
-                        limit,
-                    )
-                    .await
-            }
-            None => {
-                layered
-                    .reader()
-                    .search(Some(&layered.scope(&collection)), query, limit)
-                    .await
-            }
-        };
+        let ranked = layered
+            .reader()
+            .search_with_vector(
+                Some(&layered.scope(&collection)),
+                query,
+                vector.as_ref(),
+                limit,
+            )
+            .await;
         match ranked {
             Ok(hits) => SpokeResult::Ok(hits),
             Err(error) => crate::spoke::layer_refusal(error, &collection),

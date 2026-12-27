@@ -635,6 +635,24 @@ pub(crate) struct EmittedMemoryProof {
     revision: u64,
 }
 
+/// Whether a Memory anchor classifies as a typed non-file attribution anchor
+/// (`conversation_ref`/`manual_note`) through the shared provenance classifier. Every other
+/// anchor — including an unrecognized `provenance_kind` — is a document proof when it carries an
+/// object `quote_span`, so anchor selection and proof extraction never disagree.
+fn attribution_provenance_kind(
+    namespace: Option<&serde_json::Map<String, Value>>,
+    has_span: bool,
+) -> Option<MemoryProvenanceKind> {
+    namespace
+        .and_then(|namespace| memory_provenance_kind(namespace, has_span))
+        .filter(|kind| {
+            matches!(
+                kind,
+                MemoryProvenanceKind::ConversationRef | MemoryProvenanceKind::ManualNote
+            )
+        })
+}
+
 /// The release proof one packed Memory item carries, or `None` when the item carries no usable
 /// anchor (`verified_memory_anchor` only selected anchors that classified, so such an item was
 /// never packed). Read from the item itself, never from a later recall.
@@ -653,9 +671,13 @@ fn emitted_memory_proof(item: &FrameItem) -> Option<EmittedMemoryProof> {
         return None;
     }
     let namespace = anchor.get("extensions")?.get("mindcore")?.as_object()?;
-    let kind = memory_provenance_kind(namespace, anchor.get("span").is_some())?;
-    let kind = match kind {
-        MemoryProvenanceKind::DocumentSpan => {
+    let kind =
+        if attribution_provenance_kind(Some(namespace), anchor.get("span").is_some()).is_some() {
+            EmittedMemoryProofKind::Attribution {
+                record_id: record_id.clone(),
+                anchor: anchor.clone(),
+            }
+        } else {
             let quote_span = namespace
                 .get("quote_span")
                 .filter(|span| span.is_object())?
@@ -664,14 +686,7 @@ fn emitted_memory_proof(item: &FrameItem) -> Option<EmittedMemoryProof> {
                 source_id: source_id.to_owned(),
                 quote_span,
             }
-        }
-        MemoryProvenanceKind::ConversationRef | MemoryProvenanceKind::ManualNote => {
-            EmittedMemoryProofKind::Attribution {
-                record_id: record_id.clone(),
-                anchor: anchor.clone(),
-            }
-        }
-    };
+        };
     Some(EmittedMemoryProof {
         kind,
         body: body.get("text")?.as_str()?.to_owned(),
@@ -798,9 +813,7 @@ fn verified_memory_anchor(
             .iter()
             .find(|(namespace, _)| namespace.as_str() == "mindcore")
             .map(|(_, member)| member);
-        if let Some(MemoryProvenanceKind::ConversationRef | MemoryProvenanceKind::ManualNote) =
-            namespace.and_then(|namespace| memory_provenance_kind(namespace, anchor.span.is_some()))
-        {
+        if attribution_provenance_kind(namespace, anchor.span.is_some()).is_some() {
             // Typed attribution anchors name no file bytes: there is no document span to
             // verify, so they never reach the host's file anchor verifier.
             proven.get_or_insert(index);
@@ -1954,6 +1967,74 @@ mod tests {
             .expect("the Memory record"),
             vector: None,
         }
+    }
+
+    /// One live Memory record carrying an unrecognized `provenance_kind` beside a valid
+    /// document-backed `quote_span`.
+    fn unrecognized_kind_record(record_id: &str) -> crate::PageVector {
+        let mut record = anchored_record(record_id);
+        let mut value = serde_json::to_value(&record.record).expect("record json");
+        value["provenance"]["anchors"][0]["extensions"]["mindcore"]["provenance_kind"] =
+            json!("unrecognized_kind");
+        record.record = serde_json::from_value(value).expect("the Memory record");
+        record
+    }
+
+    /// The shared release proof predicate: an unrecognized `provenance_kind` beside a valid
+    /// `quote_span` packs through the file verifier and its emitted proof is re-asked at release,
+    /// so a rejecting verifier refuses instead of releasing without proof.
+    #[tokio::test]
+    async fn an_unrecognized_provenance_kind_with_a_quote_span_is_reverified_at_release() {
+        let principal = || -> Principal {
+            serde_json::from_value(json!({
+                "principal_id": "principal",
+                "extensions": {}
+            }))
+            .unwrap()
+        };
+        let now = chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, 1, 1, 0, 0, 0).unwrap();
+        let request = request(4096);
+        let records = vec![unrecognized_kind_record("rec_unknown")];
+        let accepting = Session {
+            principal: principal(),
+            snapshot: Snapshot {
+                content: content(),
+                rules: ruleset(Vec::new(), Vec::new()),
+                fact_verifier: None,
+                memory_verifier: Some(MemoryVerifier(true)),
+                records: records.clone(),
+                cognition: None,
+                fact_knowledge: Vec::new(),
+            },
+        };
+        let (frame, release) = assemble_session_releasing(&accepting, &request, now, None)
+            .await
+            .expect("a valid quote_span proves the record under the file verifier");
+        assert!(
+            frame.m2.iter().any(|item| matches!(
+                item,
+                FrameItem::Memory { record_id, .. } if record_id == "rec_unknown"
+            )),
+            "the unrecognized kind still packs as a document proof"
+        );
+        let rejecting = Session {
+            principal: principal(),
+            snapshot: Snapshot {
+                memory_verifier: Some(MemoryVerifier(false)),
+                ..accepting.snapshot.clone()
+            },
+        };
+        match release.revalidate(&rejecting, &request).await {
+            Err(SpiError::Settlement(refusal)) => {
+                assert_eq!(refusal.code, SpokeRejectCode::RevisionConflict);
+                assert_eq!(refusal.message, "frame snapshot moved; retry assembly");
+            }
+            other => panic!("release must re-ask the file verifier and refuse: {other:?}"),
+        }
+        release
+            .revalidate(&accepting, &request)
+            .await
+            .expect("the proved record still releases under the accepting verifier");
     }
 
     /// One live Memory record carrying a typed non-file attribution anchor namespace.

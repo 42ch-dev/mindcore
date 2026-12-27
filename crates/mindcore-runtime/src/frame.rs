@@ -12,7 +12,9 @@ use crate::spoke::{
     SqliteReadAdmission,
 };
 use mindcore_base::ids::SpaceId;
-use mindcore_spi::frame::{FrameAdmission, RuleReader, RuleSet, SectionKey};
+use mindcore_spi::frame::{
+    memory_provenance_kind, FrameAdmission, MemoryProvenanceKind, RuleReader, RuleSet, SectionKey,
+};
 use mindcore_spi::frame_binding::FrameItem;
 use mindcore_spi::knowledge::{
     AdmittedReadBinding, DocumentVersion, KnowledgeError, ReadScope, ReadTarget,
@@ -1805,11 +1807,12 @@ impl AdmittedFrame<'_> {
                     .map(|(_, member)| member);
                 // `conversation_ref` and `manual_note` name no file bytes: only a `document_span`
                 // is a file anchor whose span is verified against its source document.
-                if namespace
-                    .and_then(|member| member.get("provenance_kind"))
-                    .and_then(serde_json::Value::as_str)
-                    .is_some_and(|kind| kind == "conversation_ref" || kind == "manual_note")
-                {
+                if matches!(
+                    namespace.and_then(|member| {
+                        memory_provenance_kind(member, anchor.span.is_some())
+                    }),
+                    Some(MemoryProvenanceKind::ConversationRef | MemoryProvenanceKind::ManualNote)
+                ) {
                     continue;
                 }
                 let Some(span) = namespace.and_then(|member| member.get("quote_span")) else {

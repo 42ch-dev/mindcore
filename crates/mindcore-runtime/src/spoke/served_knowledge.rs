@@ -1551,6 +1551,17 @@ impl ReadBinding for ProjectionReadBinding {
         self.admitted_search(candidates, query, None, limit).await
     }
 
+    async fn search_with_vector(
+        &self,
+        _scope: &ReadScope,
+        candidates: &[DocumentVersion],
+        query: &str,
+        vector: Option<&VectorQuery>,
+        limit: usize,
+    ) -> Result<Vec<SearchHit>, KnowledgeError> {
+        self.admitted_search(candidates, query, vector, limit).await
+    }
+
     async fn hydrate(
         &self,
         scope: &ReadScope,
@@ -1941,11 +1952,9 @@ impl ServedLayeredRead {
         }
     }
 
-    /// The admitted search with an optional query embedding: the same discovery, pinned candidate
-    /// set, ranking and per-hit re-authorization as [`Self::reader`]'s search, with the vector
-    /// channel active when `vector` is `Some` and lexical-only when it is `None`. A vector row
-    /// under another identity, a section outside the visible set or a projection moved under
-    /// ranking keeps the same refusal as the lexical path.
+    /// The admitted search with an optional query embedding, through the shared
+    /// [`AdmittedReadBinding::search_with_vector`] path: the same discovery, pinned candidate
+    /// set, ranking and per-hit re-authorization as [`Self::reader`]'s search.
     pub async fn search_with_vector(
         &self,
         scope: Option<&ReadScope>,
@@ -1953,41 +1962,9 @@ impl ServedLayeredRead {
         vector: Option<&VectorQuery>,
         limit: usize,
     ) -> Result<Vec<SearchHit>, KnowledgeError> {
-        let scope =
-            scope.ok_or_else(|| KnowledgeError::InvalidDocument("missing read scope".into()))?;
-        self.admission.admit(scope, ReadTarget::Discovery).await?;
-        let candidates = self.admission.candidates(scope).await?;
-        let hits = self
-            .binding
-            .admitted_search(&candidates, query, vector, limit)
-            .await?;
-        // The ranking boundary re-derives the complete candidate set on live authority; a moved
-        // set refuses the page rather than answering one shaped by a deauthorized candidate.
-        if self.admission.candidates(scope).await? != candidates {
-            return Err(KnowledgeError::ViewStale);
-        }
-        let mut visible = Vec::new();
-        for hit in hits {
-            let target = DocumentVersion {
-                document: hit.handle.document.clone(),
-                version: hit.handle.version,
-            };
-            if !candidates.contains(&target) {
-                return Err(KnowledgeError::ProviderFailed(
-                    "search returned an unadmitted candidate".into(),
-                ));
-            }
-            match self
-                .admission
-                .admit(scope, ReadTarget::Version(&target))
-                .await
-            {
-                Ok(()) => visible.push(hit),
-                Err(KnowledgeError::NotFound(_)) => {}
-                Err(error) => return Err(error),
-            }
-        }
-        Ok(visible)
+        self.reader()
+            .search_with_vector(scope, query, vector, limit)
+            .await
     }
 
     /// The Mind's registered knowledge collection: the one collection a layer view addresses.
