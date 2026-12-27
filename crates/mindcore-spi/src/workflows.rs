@@ -2831,9 +2831,10 @@ fn record_text(record: &RetainedRecord) -> &str {
     }
 }
 
-/// Whether the record carries the capture anchor contract: a `source_id` and, in the `mindcore`
-/// extension namespace, the `quote_span` every capture persists. A record captured without the
-/// anchor extension never has one, so a judgment resting on it is refused by proposal validation.
+/// Whether the record carries the capture anchor contract: a non-empty `source_id` and a
+/// `mindcore` extension namespace that classifies as one of the typed provenance kinds
+/// (`document_span`, `conversation_ref` or `manual_note`). A record captured without a valid
+/// anchor never has one, so a judgment resting on it is refused by proposal validation.
 #[cfg(feature = "deliberation")]
 fn record_carries_anchor(record: &RetainedRecord) -> bool {
     let provenance = match record {
@@ -2844,7 +2845,7 @@ fn record_carries_anchor(record: &RetainedRecord) -> bool {
         !anchor.source_id.is_empty()
             && anchor.extensions.0.iter().any(|(namespace, member)| {
                 namespace.as_str() == "mindcore"
-                    && member.get("quote_span").is_some_and(Value::is_object)
+                    && crate::frame::memory_provenance_kind(member, anchor.span.is_some()).is_some()
             })
     })
 }
@@ -3377,5 +3378,100 @@ mod tests {
         let scores = bm25_scores(&["关于发布策略的说明", "完全无关的内容"], "发布策略");
         assert!(scores[0] > scores[1]);
         assert_eq!(scores[1], 0.0);
+    }
+
+    #[cfg(feature = "deliberation")]
+    fn anchored_record_for_gate(anchors: Value) -> RetainedRecord {
+        serde_json::from_value(json!({
+            "schema_version": 1,
+            "record_id": "rec_1",
+            "space_id": "space",
+            "subject_id": "subject",
+            "kind": "fact",
+            "content": { "text": "remembered" },
+            "scope": { "visibility": "shared" },
+            "provenance": {
+                "source_context_ids": [],
+                "anchors": anchors,
+                "captured_by": "principal",
+                "captured_at": "2026-01-01T00:00:00Z",
+            },
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z",
+            "revision": 1,
+            "extensions": {},
+        }))
+        .expect("the record")
+    }
+
+    /// The deliberation proposal gate accepts all three typed provenance kinds and still refuses
+    /// an anchor-less or malformed record, so typed attribution never loosens the gate.
+    #[cfg(feature = "deliberation")]
+    #[test]
+    fn record_carries_anchor_accepts_typed_kinds_and_refuses_anchorless_records() {
+        for namespace in [
+            json!({ "quote_span": { "start": 0, "end": 5 } })
+                .as_object()
+                .cloned()
+                .expect("object"),
+            json!({
+                "provenance_kind": "conversation_ref",
+                "conversation_id": "conv_42",
+                "turn_id": "turn_7",
+                "message_id": "msg_3",
+            })
+            .as_object()
+            .cloned()
+            .expect("object"),
+            json!({
+                "provenance_kind": "manual_note",
+                "author_id": "operator_7",
+                "note": "kept",
+            })
+            .as_object()
+            .cloned()
+            .expect("object"),
+        ] {
+            let record = anchored_record_for_gate(json!([{
+                "schema_version": 1,
+                "source_id": "docs/one",
+                "extensions": { "mindcore": namespace },
+            }]));
+            assert!(record_carries_anchor(&record), "typed anchor must carry");
+        }
+
+        for anchors in [
+            json!([]),
+            json!([{
+                "schema_version": 1,
+                "source_id": "docs/one",
+                "extensions": { "mindcore": {} },
+            }]),
+            json!([{
+                "schema_version": 1,
+                "source_id": "docs/one",
+                "extensions": { "mindcore": {
+                    "provenance_kind": "conversation_ref",
+                    "conversation_id": "conv_42",
+                } },
+            }]),
+            json!([{
+                "schema_version": 1,
+                "source_id": "docs/one",
+                "extensions": { "mindcore": {
+                    "provenance_kind": "manual_note",
+                    "author_id": "operator_7",
+                    "note": "kept",
+                    "byte_start": 0,
+                    "byte_end": 4,
+                } },
+            }]),
+        ] {
+            let record = anchored_record_for_gate(anchors);
+            assert!(
+                !record_carries_anchor(&record),
+                "an anchor-less or malformed record must stay refused"
+            );
+        }
     }
 }

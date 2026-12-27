@@ -237,6 +237,35 @@ that disagrees with the stored one is the same `IdempotencyConflict`. The Native
 `operation`, `artifactIds`, the committed revision and the authority's timestamps — so a caller reads
 the same fields whichever store holds the row.
 
+### Typed provenance on capture
+
+`Capture.extensions` carries the capture anchor under `extensions.mindcore`, typed by an optional
+`provenance_kind` (`document_span` when absent, `conversation_ref` or `manual_note`). The capture
+path validates it before staging any candidate and refuses `InvalidInput`:
+
+- `document_span`: non-empty `source_id` plus an object `quote_span` with `{start, end}` or
+  `{byte_start, byte_end}` unsigned integer coordinates and `start <= end`. Extra members ride
+  beside the coordinates (a full document anchor's `document_ref`, `version`, `section_id` and
+  `span_digest`, an ingest claim's `as_of` and `facts`), while `{}` or any object without a valid
+  coordinate pair is refused with `details.reason = "PROVENANCE_INVALID"`; a missing anchor keeps
+  `details.reason = "SOURCE_ANCHOR_REQUIRED"`. The stored anchor is the existing
+  `{schema_version, source_id, span, extensions.mindcore.quote_span}` shape with `span` derived
+  from the coordinate pair, so earlier document captures stay byte-identical.
+- `conversation_ref`: non-empty `conversation_id`, `turn_id` and `message_id`, stored under
+  `source_id` `conversation:<conversation_id>` with those three members under
+  `extensions.mindcore` and no `span` or byte coordinates.
+- `manual_note`: non-empty `author_id` and `note`, stored under `source_id` `manual:<author_id>`
+  with those two members under `extensions.mindcore` and no `span` or byte coordinates.
+
+A non-document kind that also names `source_id`, `quote_span`, `start`, `end`, `byte_start` or
+`byte_end` in the namespace is refused `InvalidInput`. Batch capture items keep their item-level
+`source_id` and `quote_span` and validate the same coordinate pair. Frame anchor verification
+treats only `document_span` as a file anchor: `conversation_ref` and `manual_note` records pack
+without a source-document read or verifier call, and release revalidation checks their recalled
+body, revision and anchor rather than asking a file verifier. The deliberation proposal gate
+accepts all three typed kinds as carrying an anchor and still refuses anchor-less or malformed
+records.
+
 ### Adoption and document write
 
 `adopt` is composition over the served adoption port, not a second copy path. The handle requires
