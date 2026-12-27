@@ -1,8 +1,11 @@
 //! Library-first composition, truthful capability advertisement, and standalone CLI/MCP gap
 //! closure (`init`, `source write`/`source import`, `mind_source_write`, `mind_candidates_list`).
 
+use std::any::Any;
+use std::future::Future;
 use std::num::NonZeroUsize;
 use std::path::Path;
+use std::pin::Pin;
 use std::process::{Command as ProcessCommand, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -13,10 +16,15 @@ use mindcore_cli::context::{open_mind_with, MindConfig, RuntimeComposition};
 use mindcore_cli::meta::{ADMIN_MCP_TOOLS, DEFAULT_MCP_TOOLS};
 use mindcore_cli::ops::{self, InitParams};
 use mindcore_cli::{CustomTool, MindcoreApp, MindcoreCliBuilder};
+use mindcore_runtime::ingest::{
+    IngestProviders, PolicyBinding, PolicyDescriptor, ProviderBinding, RoleBindingDescriptor,
+};
 use mindcore_runtime::{
-    Capture, CognitiveTaskKind, ContextPack, Embedder, EmbeddingIdentity,
-    MemoryCandidatesReviewDecision, MindProviders, PolicyDecision, PolicyHook, Reasoner, Recall,
-    RetainedRecord, SettlementDraft, SpiError, SpokeResult, StructuredReasonRequest,
+    AdoptionRoute, BlockingJoin, Capture, CognitiveTaskKind, Completion, ContextPack, Embedder,
+    EmbeddingIdentity, HostServices, KnowledgeEntry, KnowledgeScope,
+    MemoryCandidatesReviewDecision, MindProviders, MindStore, PolicyDecision, PolicyHook, Reasoner,
+    Recall, RetainedRecord, SettlementDraft, SpiError, SpokeResult, StructuredReasonRequest,
+    TenantAuthorities,
 };
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -26,6 +34,9 @@ const OWNER: &str = "agent_pm";
 const SUBJECT: &str = "subj_project";
 const DOC_ID: &str = "spec.policy";
 const DOC_TEXT: &str = "# Policy\n\nConcurrent WAL reads stay lock-free.\n";
+const SHARED_SCOPE: &str = "spc_shared";
+const SHARED_COLLECTION: &str = "shared";
+const SHARED_ENTRY: &str = "ke_shared";
 
 fn bin() -> ProcessCommand {
     ProcessCommand::new(env!("CARGO_BIN_EXE_mindcore"))
@@ -1047,6 +1058,177 @@ fn library_composition_advertises_installed_capabilities_and_custom_tools() {
     assert!(admin_names.contains(&"acme_admin".to_owned()));
     assert!(admin_names.contains(&"mind_source_write".to_owned()));
     assert_eq!(tool_payload(&admin_mcp[1]), json!({"admin": true}));
+}
+
+struct PassThroughCompletion;
+
+impl Completion for PassThroughCompletion {
+    fn complete(
+        &self,
+        task: Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
+    ) -> Result<(), BlockingJoin> {
+        futures_executor::block_on(task);
+        Ok(())
+    }
+
+    fn complete_erased(
+        &self,
+        task: Pin<Box<dyn Future<Output = Box<dyn Any + Send>> + Send + 'static>>,
+    ) -> Result<Box<dyn Any + Send>, BlockingJoin> {
+        Ok(futures_executor::block_on(task))
+    }
+
+    fn abandon(&self, cleanup: Box<dyn FnOnce() + Send + 'static>) {
+        cleanup();
+    }
+}
+
+fn shared_row(entry_id: &str) -> KnowledgeEntry {
+    serde_json::from_value(json!({
+        "schema_version": 1,
+        "entry_id": entry_id,
+        "entry_type": "character",
+        "canonical_name": format!("row {entry_id}"),
+        "status": "confirmed",
+        "body": {},
+        "extensions": {},
+        "revision": 1,
+        "source_anchor": {
+            "schema_version": 1,
+            "source_id": format!("docs/{entry_id}"),
+            "extensions": {"mindcore": {}},
+        },
+    }))
+    .expect("valid knowledge row")
+}
+
+#[test]
+fn library_composition_wires_ingest_adoption_and_host_services() {
+    let temp = TempDir::new().expect("tempdir");
+    let root = temp.path().join("authority");
+    seed(&root);
+
+    // The host's shared source row the adoption route names.
+    futures_executor::block_on(async {
+        let authorities = match TenantAuthorities::open(root.clone()).await {
+            SpokeResult::Ok(authorities) => authorities,
+            SpokeResult::Reject(reject) => panic!("open authorities: {reject:?}"),
+        };
+        let tenant = match authorities.for_tenant(TENANT).await {
+            SpokeResult::Ok(tenant) => tenant,
+            SpokeResult::Reject(reject) => panic!("tenant: {reject:?}"),
+        };
+        let store = MindStore::from_tenant(&tenant, HostServices::single_threaded());
+        let written = store
+            .knowledge(KnowledgeScope::new(SHARED_COLLECTION))
+            .write_carrier_entry(shared_row(SHARED_ENTRY), None)
+            .await;
+        assert!(
+            matches!(written, SpokeResult::Ok(_)),
+            "seed shared source row: {written:?}"
+        );
+        store.close().await;
+        authorities.close_all().await;
+    });
+
+    let ingest = IngestProviders {
+        extractor: ProviderBinding {
+            descriptor: RoleBindingDescriptor {
+                binding_id: "extractor.v1".to_owned(),
+                implementation: "test-extractor".to_owned(),
+            },
+            reasoner: Arc::new(TestReasoner),
+        },
+        reviewer: ProviderBinding {
+            descriptor: RoleBindingDescriptor {
+                binding_id: "reviewer.v1".to_owned(),
+                implementation: "test-reviewer".to_owned(),
+            },
+            reasoner: Arc::new(TestReasoner),
+        },
+        policy: PolicyBinding {
+            descriptor: PolicyDescriptor {
+                policy_id: "policy.v1".to_owned(),
+                mode: "auto".to_owned(),
+            },
+            hook: Arc::new(AutoPolicy),
+        },
+    };
+    let host_services =
+        HostServices::single_threaded().with_completion(Arc::new(PassThroughCompletion));
+    let composed = MindcoreCliBuilder::new()
+        .ingest_providers(ingest)
+        .adoption_route(AdoptionRoute {
+            scope_id: SHARED_SCOPE.to_owned(),
+            source: KnowledgeScope::new(SHARED_COLLECTION),
+        })
+        .host_services(host_services.clone())
+        .build();
+
+    let runtime = composed.runtime();
+    let wired_ingest = runtime.ingest_providers.as_ref().expect("ingest wired");
+    assert_eq!(wired_ingest.extractor.descriptor.binding_id, "extractor.v1");
+    assert_eq!(wired_ingest.reviewer.descriptor.binding_id, "reviewer.v1");
+    assert_eq!(wired_ingest.policy.descriptor.policy_id, "policy.v1");
+    assert_eq!(
+        runtime
+            .adoption_route
+            .as_ref()
+            .expect("route wired")
+            .scope_id,
+        SHARED_SCOPE
+    );
+    assert!(runtime
+        .host_services
+        .as_ref()
+        .expect("host services wired")
+        .same_composition(&host_services));
+
+    // Opening a Mind through the composed runtime installs the injected host services on the
+    // repository cache.
+    let conn = conn_args(&root, true);
+    let config = MindConfig::from_args(&conn).expect("mind config");
+    let opened = futures_executor::block_on(open_mind_with(&config, runtime)).expect("open mind");
+    assert!(opened
+        .tenant
+        .repos
+        .services()
+        .same_composition(&host_services));
+    futures_executor::block_on(opened.close());
+
+    let request_json = json!({
+        "source_scope_id": SHARED_SCOPE,
+        "source_entry_id": SHARED_ENTRY,
+        "source_revision": 1,
+        "destination_scope_id": MIND_ID,
+        "idempotency_key": "adopt-shared-1",
+    })
+    .to_string();
+
+    // Without a bound route the same adopt is the fixed NOT_AUTHORIZED refusal.
+    let bare = MindcoreCliBuilder::new().build();
+    let bare_err = bare
+        .execute(
+            &conn_args(&root, true),
+            CliCommand::Adopt {
+                request_json: Some(request_json.clone()),
+                file: None,
+            },
+        )
+        .expect_err("bare adopt must refuse");
+    assert_eq!(bare_err.code, "NOT_AUTHORIZED");
+
+    // With the configured route the adopt reaches the adoption port and writes the copy.
+    let adopted = composed
+        .execute(
+            &conn,
+            CliCommand::Adopt {
+                request_json: Some(request_json),
+                file: None,
+            },
+        )
+        .expect("composed adopt");
+    assert_eq!(adopted["response"]["outcome"], "adopted");
 }
 
 #[test]
