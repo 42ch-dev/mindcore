@@ -313,7 +313,8 @@ pub struct MemoryCandidatesPageView {
     pub next_cursor: Option<String>,
 }
 
-/// Embedding identity attached to a frame retrieval vector query.
+/// Embedding identity attached to a frame retrieval vector query, matching
+/// `mindcore_spi::EmbeddingIdentity`.
 #[derive(Debug, Clone, JsObject)]
 #[prop(exact)]
 pub struct FrameEmbeddingIdentity {
@@ -337,14 +338,30 @@ pub struct FrameVectorQuery {
     pub identity: FrameEmbeddingIdentity,
 }
 
+/// Query embedding and identity matching `mindcore_spi::VectorQuery`.
+#[derive(Debug, Clone, JsObject)]
+#[prop(exact)]
+pub struct VectorQueryInput {
+    /// Dense query embedding vector of finite numbers.
+    pub vector: Vec<f32>,
+    /// Embedding identity verifying vector compatibility, matching
+    /// `mindcore_spi::EmbeddingIdentity`.
+    pub identity: FrameEmbeddingIdentity,
+}
+
 /// Retrieval parameters for deterministic frame assembly.
 #[derive(Debug, Clone, JsObject)]
 #[prop(exact)]
 pub struct FrameRetrievalInput {
     /// Lexical retrieval query text.
     pub text: String,
-    /// Optional embedding vector query.
+    /// Optional embedding vector query. Supplying both `query` and `queryVector` is refused
+    /// `INVALID_INPUT` with `details.reason = "VECTOR_QUERY_CONFLICT"`; neither silently wins.
     pub query: Option<FrameVectorQuery>,
+    /// Optional embedding vector query matching `mindcore_spi::VectorQuery`. Supplying both
+    /// `query` and `queryVector` is refused `INVALID_INPUT` with
+    /// `details.reason = "VECTOR_QUERY_CONFLICT"`; neither silently wins.
+    pub query_vector: Option<VectorQueryInput>,
     /// Maximum retrieved sections to consider.
     pub k: u32,
     /// Maximum retrieved sections per document.
@@ -809,41 +826,7 @@ pub(crate) async fn assemble_mind_frame(
     if let Some(cursor) = input.recall.cursor {
         memory_obj.insert("cursor".to_owned(), JsonValue::String(cursor));
     }
-    let query = match input.retrieval.query {
-        Some(q) => {
-            if q.vector.iter().any(|value| !value.is_finite()) {
-                return Err(invalid_input(
-                    "VECTOR_QUERY_INVALID",
-                    "frame retrieval vector values must be finite numbers",
-                ));
-            }
-            validate_text(
-                &q.identity.provider_id,
-                "VECTOR_QUERY_INVALID",
-                "the embedding provider id",
-            )?;
-            validate_text(
-                &q.identity.model_id,
-                "VECTOR_QUERY_INVALID",
-                "the embedding model id",
-            )?;
-            validate_text(
-                &q.identity.model_version,
-                "VECTOR_QUERY_INVALID",
-                "the embedding model version",
-            )?;
-            serde_json::json!({
-                "vector": q.vector,
-                "identity": {
-                    "provider_id": q.identity.provider_id,
-                    "model_id": q.identity.model_id,
-                    "model_version": q.identity.model_version,
-                    "dim": q.identity.dim,
-                }
-            })
-        }
-        None => JsonValue::Null,
-    };
+    let query = retrieval_vector_query(&input.retrieval)?;
     let arguments = serde_json::json!({
         "mind_id": mind_id,
         "memory": memory,
@@ -864,6 +847,66 @@ pub(crate) async fn assemble_mind_frame(
     });
     let value = resolve(mind.assemble_frame(arguments).await)?;
     MindFrameView::of(value)
+}
+
+/// The vector query one retrieval input names, as the wire object the frame session decodes into
+/// `mindcore_spi::VectorQuery`.
+///
+/// `queryVector` and the legacy `query` are mutually exclusive: supplying both refuses
+/// `INVALID_INPUT` with `details.reason = "VECTOR_QUERY_CONFLICT"` rather than silently
+/// preferring one.
+fn retrieval_vector_query(retrieval: &FrameRetrievalInput) -> Result<JsonValue, JsError> {
+    let (vector, identity) = match (&retrieval.query, &retrieval.query_vector) {
+        (Some(_), Some(_)) => {
+            return Err(invalid_input(
+                "VECTOR_QUERY_CONFLICT",
+                "frame retrieval supplies both `query` and `queryVector`",
+            ));
+        }
+        (Some(query), None) => {
+            if query.vector.iter().any(|value| !value.is_finite()) {
+                return Err(invalid_input(
+                    "VECTOR_QUERY_INVALID",
+                    "frame retrieval vector values must be finite numbers",
+                ));
+            }
+            (serde_json::json!(query.vector), &query.identity)
+        }
+        (None, Some(query)) => {
+            if query.vector.iter().any(|value| !value.is_finite()) {
+                return Err(invalid_input(
+                    "VECTOR_QUERY_INVALID",
+                    "frame retrieval vector values must be finite numbers",
+                ));
+            }
+            (serde_json::json!(query.vector), &query.identity)
+        }
+        (None, None) => return Ok(JsonValue::Null),
+    };
+    validate_text(
+        &identity.provider_id,
+        "VECTOR_QUERY_INVALID",
+        "the embedding provider id",
+    )?;
+    validate_text(
+        &identity.model_id,
+        "VECTOR_QUERY_INVALID",
+        "the embedding model id",
+    )?;
+    validate_text(
+        &identity.model_version,
+        "VECTOR_QUERY_INVALID",
+        "the embedding model version",
+    )?;
+    Ok(serde_json::json!({
+        "vector": vector,
+        "identity": {
+            "provider_id": identity.provider_id,
+            "model_id": identity.model_id,
+            "model_version": identity.model_version,
+            "dim": identity.dim,
+        }
+    }))
 }
 
 /// Resolves the target subject for list reads: exclusive `profileSubject` vs `subjectId`, falling
@@ -1606,6 +1649,132 @@ mod tests {
         assert_eq!(view.completeness_flags.unanchored, vec!["rec_unanchored"]);
         assert_eq!(view.watermark, watermark);
         assert_eq!(view.host_ext_keys, vec!["correlation_id"]);
+    }
+
+    fn refusal_reason(error: JsError) -> (String, String) {
+        let JsError::Fields(fields) = error else {
+            panic!("expected a structured refusal, got {error:?}");
+        };
+        let code = fields
+            .field("code")
+            .and_then(JsonValue::as_str)
+            .expect("a refusal code")
+            .to_owned();
+        let reason = fields
+            .field("details")
+            .and_then(|details| details.get("reason"))
+            .and_then(JsonValue::as_str)
+            .expect("a refusal reason")
+            .to_owned();
+        (code, reason)
+    }
+
+    fn query_vector_input(vector: &[f32]) -> VectorQueryInput {
+        VectorQueryInput {
+            vector: vector.to_vec(),
+            identity: FrameEmbeddingIdentity {
+                provider_id: "provider_a".to_owned(),
+                model_id: "model_a".to_owned(),
+                model_version: "v1".to_owned(),
+                dim: 2,
+            },
+        }
+    }
+
+    #[test]
+    fn query_vector_decodes_from_camel_case_and_maps_to_the_spi_vector_query_shape() {
+        let input: FrameRetrievalInput = nsh_core::element::from_json(&json!({
+            "text": "provenance",
+            "queryVector": {
+                "vector": [0.5, -1.25],
+                "identity": {
+                    "providerId": "provider_a",
+                    "modelId": "model_a",
+                    "modelVersion": "v1",
+                    "dim": 2
+                }
+            },
+            "k": 4,
+            "perDocumentCap": 2
+        }))
+        .expect("camelCase queryVector decodes");
+        let query_vector = input.query_vector.as_ref().expect("queryVector decoded");
+        assert_eq!(query_vector.vector, vec![0.5_f32, -1.25_f32]);
+        assert_eq!(query_vector.identity.provider_id, "provider_a");
+        assert_eq!(query_vector.identity.dim, 2);
+        assert_eq!(
+            retrieval_vector_query(&input).expect("queryVector maps"),
+            json!({
+                "vector": [0.5, -1.25],
+                "identity": {
+                    "provider_id": "provider_a",
+                    "model_id": "model_a",
+                    "model_version": "v1",
+                    "dim": 2
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn legacy_query_still_maps_and_query_plus_query_vector_is_refused() {
+        let legacy: FrameRetrievalInput = nsh_core::element::from_json(&json!({
+            "text": "legacy",
+            "query": {
+                "vector": [0.25],
+                "identity": {
+                    "providerId": "provider_old",
+                    "modelId": "model_old",
+                    "modelVersion": "v0",
+                    "dim": 1
+                }
+            },
+            "k": 1,
+            "perDocumentCap": 1
+        }))
+        .expect("legacy query decodes");
+        assert_eq!(
+            retrieval_vector_query(&legacy).expect("legacy query maps"),
+            json!({
+                "vector": [0.25],
+                "identity": {
+                    "provider_id": "provider_old",
+                    "model_id": "model_old",
+                    "model_version": "v0",
+                    "dim": 1
+                }
+            })
+        );
+
+        let both = FrameRetrievalInput {
+            text: "conflict".to_owned(),
+            query: legacy.query.clone(),
+            query_vector: Some(query_vector_input(&[0.5, -1.25])),
+            k: 1,
+            per_document_cap: 1,
+        };
+        assert_eq!(
+            refusal_reason(retrieval_vector_query(&both).expect_err("both queries refuse")),
+            (
+                "INVALID_INPUT".to_owned(),
+                "VECTOR_QUERY_CONFLICT".to_owned()
+            )
+        );
+
+        let non_finite = FrameRetrievalInput {
+            text: "non-finite".to_owned(),
+            query: None,
+            query_vector: Some(query_vector_input(&[f32::NAN])),
+            k: 1,
+            per_document_cap: 1,
+        };
+        assert_eq!(
+            refusal_reason(retrieval_vector_query(&non_finite).expect_err("NaN refuses")),
+            (
+                "INVALID_INPUT".to_owned(),
+                "VECTOR_QUERY_INVALID".to_owned()
+            )
+        );
     }
 
     #[test]

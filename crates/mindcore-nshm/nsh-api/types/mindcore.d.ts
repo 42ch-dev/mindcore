@@ -304,7 +304,7 @@ export interface FrameCompletenessFlagsView {
   tokenMeter: FrameTokenMeterView;
 }
 
-/** Embedding identity attached to a frame retrieval vector query. */
+/** Embedding identity attached to a frame retrieval vector query, matching `mindcore_spi::EmbeddingIdentity`. */
 export interface FrameEmbeddingIdentity {
   /** Embedding provider identifier. */
   providerId: string;
@@ -360,8 +360,10 @@ export interface FrameProcedureView {
 export interface FrameRetrievalInput {
   /** Lexical retrieval query text. */
   text: string;
-  /** Optional embedding vector query. */
+  /** Optional embedding vector query. Supplying both `query` and `queryVector` is refused `INVALID_INPUT` with `details.reason = "VECTOR_QUERY_CONFLICT"`; neither silently wins. */
   query?: FrameVectorQuery | null;
+  /** Optional embedding vector query matching `mindcore_spi::VectorQuery`. Supplying both `query` and `queryVector` is refused `INVALID_INPUT` with `details.reason = "VECTOR_QUERY_CONFLICT"`; neither silently wins. */
+  queryVector?: VectorQueryInput | null;
   /** Maximum retrieved sections to consider. */
   k: number;
   /** Maximum retrieved sections per document. */
@@ -1077,6 +1079,14 @@ export interface SubjectInfo {
   revision: number;
   /** Whether this call created it. */
   created: boolean;
+}
+
+/** Query embedding and identity matching `mindcore_spi::VectorQuery`. */
+export interface VectorQueryInput {
+  /** Dense query embedding vector of finite numbers. */
+  vector: (number)[];
+  /** Embedding identity verifying vector compatibility, matching `mindcore_spi::EmbeddingIdentity`. */
+  identity: FrameEmbeddingIdentity;
 }
 
 /** The operation a write receipt belongs to. */

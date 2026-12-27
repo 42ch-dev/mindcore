@@ -13,7 +13,8 @@ use mindcore_runtime::{
     minds, storage_leaf, tenant_database,
 };
 #[cfg(feature = "deliberation")]
-use mindcore_runtime::{DomainLens, MindProviders, PolicyHook, Reasoner};
+use mindcore_runtime::{DomainLens, PolicyHook, Reasoner};
+use mindcore_runtime::{Embedder, MindProviders};
 use nsh_core::JsonValue;
 use nsh_core::element::{Instance, JsError, JsObject, PropEnum, class};
 
@@ -220,7 +221,6 @@ pub struct MindcoreClient {
     /// retry can await the release that never arrived.
     state: Option<Arc<ClientState>>,
     /// The providers every handle this client opens from now on deliberates with.
-    #[cfg(feature = "deliberation")]
     providers: MindProviders,
 }
 
@@ -366,7 +366,6 @@ impl MindcoreClient {
                 adoption,
                 writer_ready,
             })),
-            #[cfg(feature = "deliberation")]
             providers: MindProviders::default(),
         })
     }
@@ -542,10 +541,7 @@ impl MindcoreClient {
         if let Some(route) = &state.adoption {
             mind = mind.with_adoption_route(route.clone());
         }
-        #[cfg(feature = "deliberation")]
-        {
-            mind = mind.with_providers(this.with(|client| client.providers.clone()));
-        }
+        mind = mind.with_providers(this.with(|client| client.providers.clone()));
         let production =
             crate::production::production_state(&state.store, &state.caller, &mind_id, &mind)
                 .await?;
@@ -617,10 +613,7 @@ impl MindcoreClient {
         if let Some(route) = &state.adoption {
             mind = mind.with_adoption_route(route.clone());
         }
-        #[cfg(feature = "deliberation")]
-        {
-            mind = mind.with_providers(this.with(|client| client.providers.clone()));
-        }
+        mind = mind.with_providers(this.with(|client| client.providers.clone()));
         // The cell's own operations and its summary are both read as the cell principal, so a
         // capture-only cell never loses the open and never sees the owning client's count or run.
         let production =
@@ -688,24 +681,32 @@ impl MindcoreClient {
     }
 }
 
+impl MindcoreClient {
+    /// Installs the Rust embedder that handles opened from now on rank Memory pages with.
+    ///
+    /// Handles already open keep the providers snapshot they were opened with; `None` leaves a
+    /// capability absent and never invents one.
+    pub fn set_embedder(&mut self, embedder: Option<Arc<dyn Embedder>>) {
+        self.providers.embedder = embedder;
+    }
+}
+
 #[cfg(feature = "deliberation")]
 impl MindcoreClient {
     /// Installs the Rust providers that handles opened from now on deliberate with.
     ///
     /// Handles already open keep the providers snapshot they were opened with; `None` leaves a
-    /// capability absent and never invents one.
+    /// capability absent and never invents one. An embedder installed by `set_embedder` stays
+    /// installed.
     pub fn set_providers(
         &mut self,
         reasoner: Option<Arc<dyn Reasoner>>,
         policy: Option<Arc<dyn PolicyHook>>,
         lens: Option<Arc<dyn DomainLens>>,
     ) {
-        self.providers = MindProviders {
-            embedder: None,
-            reasoner,
-            policy_hook: policy,
-            lens,
-        };
+        self.providers.reasoner = reasoner;
+        self.providers.policy_hook = policy;
+        self.providers.lens = lens;
     }
 }
 
@@ -1624,6 +1625,7 @@ mod tests {
                 retrieval: crate::reads::FrameRetrievalInput {
                     text: "scene".to_owned(),
                     query: None,
+                    query_vector: None,
                     k: 4,
                     per_document_cap: 2,
                 },

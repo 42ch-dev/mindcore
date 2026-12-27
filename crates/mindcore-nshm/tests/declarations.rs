@@ -437,6 +437,22 @@ fn the_deliberation_surface_is_declared() {
     );
 }
 
+#[test]
+fn the_rust_only_embedder_seam_never_crosses_into_typescript() {
+    let dts = declarations().declarations;
+    let shipped = include_str!("../nsh-api/types/mindcore.d.ts");
+    for surface in ["setEmbedder", "set_embedder"] {
+        assert!(
+            !dts.contains(surface),
+            "generated declarations must omit `{surface}`:\n{dts}"
+        );
+        assert!(
+            !shipped.contains(surface),
+            "shipped mindcore.d.ts must omit `{surface}`"
+        );
+    }
+}
+
 #[cfg(not(feature = "deliberation"))]
 #[test]
 fn the_default_surface_omits_deliberation() {
@@ -450,6 +466,8 @@ fn the_default_surface_omits_deliberation() {
         "DeliberateOutcomeView",
         "DeliberateOutcomeKind",
         "setProviders",
+        "setEmbedder",
+        "set_embedder",
     ] {
         assert!(
             !dts.contains(absent),
@@ -470,6 +488,7 @@ fn the_candidate_list_and_mind_frame_surfaces_are_declared() {
         "export interface MemoryCandidatesPageView",
         "export interface FrameEmbeddingIdentity",
         "export interface FrameVectorQuery",
+        "export interface VectorQueryInput",
         "export interface FrameRetrievalInput",
         "export interface AssembleMindFrameInput",
         "export interface FrameRuleView",
@@ -511,8 +530,14 @@ fn the_candidate_list_and_mind_frame_surfaces_are_declared() {
              hostExt?: unknown | null; watermark?: unknown | null;",
         ),
         (
+            "VectorQueryInput",
+            "vector: (number)[]; identity: FrameEmbeddingIdentity;",
+        ),
+        (
             "FrameRetrievalInput",
-            "text: string; query?: FrameVectorQuery | null; k: number; perDocumentCap: number;",
+            "text: string; query?: FrameVectorQuery | null;
+             queryVector?: VectorQueryInput | null;
+             k: number; perDocumentCap: number;",
         ),
         (
             "MindFrameView",
