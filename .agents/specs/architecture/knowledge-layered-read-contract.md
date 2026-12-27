@@ -90,7 +90,9 @@ There is no pipeline object, event bus, seventh stage or new shared-collection c
   when empty); `FrameItem::Knowledge` carries optional provenance anchors (`source_id`,
   `quote_span`, `version`). Changing either updates `crates/mindcore-spi/src/frame.rs` and
   `crates/mindcore-spi/src/frame_binding.rs` together.
-- No change may alter `recall_context` public bytes; the masked golden is the guard.
+- No layered-read change may alter `recall_context` public bytes; the only allowed contract
+  change is the registered cognition carrier's exclusion from the Knowledge slot, and the masked
+  golden is the guard.
 - A new provider capability updates `ReadCapabilities` and the refusal tests; capabilities never confer
   authority.
 - Supersession, revocation or replay changes follow

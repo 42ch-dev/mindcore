@@ -128,6 +128,11 @@ impl Seeded {
         ids.sort();
         ids
     }
+
+    /// Every row `recall_context` packs: the written rows, without the registered carrier.
+    fn expected_recall(&self) -> Vec<String> {
+        (0..ROWS).map(|index| format!("ke_{index:04}")).collect()
+    }
 }
 
 /// One confirmed row with a source anchor, the shape a public fact put carries.
@@ -1536,8 +1541,8 @@ async fn a_context_pack_serves_every_row_past_the_bound_and_follows_its_cursor()
         .expect("a collection past the bound packs without refusing");
     assert_eq!(
         packed(&pack),
-        seeded.expected(),
-        "every admitted row exactly once, in entry-id order"
+        seeded.expected_recall(),
+        "every admitted row except the registered carrier exactly once, in entry-id order"
     );
     assert_eq!(pack.records.len(), 1, "the Memory page takes its own bound");
     assert!(pack.tokens_used > 0, "the pack reports what it charged");
@@ -1573,7 +1578,7 @@ async fn a_context_pack_serves_every_row_past_the_bound_and_follows_its_cursor()
     assert_eq!(
         packed(&continued),
         seeded
-            .expected()
+            .expected_recall()
             .into_iter()
             .filter(|entry_id| entry_id > &after)
             .collect::<Vec<_>>(),

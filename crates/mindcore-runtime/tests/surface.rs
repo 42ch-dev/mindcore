@@ -19,6 +19,7 @@ use mindcore_runtime::tools::{
     ABSORB, DELIBERATE, READ_COGNITION, READ_CONTAINER_VIEW, RECALL_CONTEXT,
 };
 use mindcore_runtime::{AdoptionRoute, MindProviders, MindcoreServe, ServeFaces, ToolRegistration};
+use mindcore_spi::{Reasoner, SpiError, StructuredReasonRequest};
 use mindcore_sqlite::{MindStore, TenantAuthorities};
 use spoke_connect::core::CAPABILITY_SPOKE_JUDGMENT;
 use spoke_connect::remote::{
@@ -183,6 +184,20 @@ impl ServedMemory for FourOfFive {
     }
 }
 
+/// A reasoner the surface tests never call: its only role is the installed provider slot that
+/// earns `tools.mindcore.deliberate` and `spoke-judgment`.
+struct InstalledReasoner;
+
+#[async_trait]
+impl Reasoner for InstalledReasoner {
+    async fn reason_structured(
+        &self,
+        _request: StructuredReasonRequest<'_>,
+    ) -> Result<Value, SpiError> {
+        Err(SpiError::ReasonerUnavailable)
+    }
+}
+
 fn faces(manifest: HostCapabilityManifest) -> ServeFaces {
     ServeFaces {
         manifest,
@@ -192,7 +207,10 @@ fn faces(manifest: HostCapabilityManifest) -> ServeFaces {
         adoption: None,
         principals: principals(),
         principal_tenants: Arc::new(std::collections::BTreeMap::new()),
-        providers: MindProviders::default(),
+        providers: MindProviders {
+            reasoner: Some(Arc::new(InstalledReasoner)),
+            ..MindProviders::default()
+        },
         tools: Vec::new(),
     }
 }
@@ -335,6 +353,68 @@ async fn manifest_follows_the_composed_faces() {
             .as_memory()
             .is_none(),
         "no memory service was attached"
+    );
+}
+
+/// The judgment family follows the installed reasoner: without one the deliberate tool and
+/// `spoke-judgment` are absent from both the manifest capabilities and its tools.
+#[tokio::test]
+async fn deliberate_and_judgment_are_advertised_only_with_a_reasoner() {
+    let serve = Fixture::open().await.serve();
+    let absent = expect_ok(
+        serve
+            .surface(ServeFaces {
+                providers: MindProviders::default(),
+                ..faces(metadata("runtime"))
+            })
+            .await,
+        "assemble a reasoner-free surface",
+    );
+    assert_eq!(
+        capabilities(&absent),
+        [RECALL_CONTEXT, ABSORB, READ_COGNITION],
+        "no reasoner installs neither deliberate nor its family"
+    );
+    assert!(
+        !absent
+            .manifest
+            .tools
+            .iter()
+            .any(|tool| tool.capability_id.as_str() == DELIBERATE),
+        "no reasoner advertises no deliberate tool: {:?}",
+        absent.manifest.tools
+    );
+    expect_ok(
+        validate_manifest_tools(&absent.manifest),
+        "derived manifest is self-consistent",
+    );
+
+    let present = expect_ok(
+        serve.surface(faces(metadata("runtime"))).await,
+        "assemble a reasoner-installed surface",
+    );
+    assert_eq!(
+        capabilities(&present),
+        [
+            CAPABILITY_SPOKE_JUDGMENT,
+            RECALL_CONTEXT,
+            ABSORB,
+            DELIBERATE,
+            READ_COGNITION
+        ]
+    );
+    assert!(
+        present
+            .manifest
+            .tools
+            .iter()
+            .any(|tool| tool.capability_id.as_str() == DELIBERATE),
+        "a reasoner advertises the deliberate tool: {:?}",
+        present.manifest.tools
+    );
+    expect_ok(
+        validate_manifest_tools(&present.manifest),
+        "derived manifest is self-consistent",
     );
 }
 

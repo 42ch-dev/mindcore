@@ -11,8 +11,8 @@ use spoke_schemas::{MemoryRecallRequest, Principal};
 
 use crate::frame_binding::{FrameItem, FrameRule, HostExt};
 use crate::{
-    DocumentStore, RetrievalChannel, RetrievalInput, RuleSuppression, RuleVersionFence, SpiError,
-    Suppression,
+    DocumentStore, RetrievalChannel, RetrievalInput, RetrievalReadiness, RuleSuppression,
+    RuleVersionFence, SpiError, Suppression,
 };
 
 /// The version vector associated with a frame.
@@ -42,7 +42,9 @@ pub struct ProjectionWatermark {
 /// `m1` is the hard part and is byte-identical to Phase 1A; `m1_proc` is the soft-procedure part
 /// that follows it (SPS). The `M1` Mod part — a cognitive-mod projection into the frame — has no
 /// producer: the one shipped Mod seam, [`RetrievalMod`], filters or re-orders `M2` and never
-/// contributes to `M1`.
+/// contributes to `M1`. `cognition` carries the registered carrier's derived `MindState` JSON and
+/// `fact_knowledge` the admitted non-carrier, non-spec Knowledge entries; both are soft fields
+/// omitted on the wire when empty.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MindFrame {
     pub m0: String,
@@ -54,6 +56,8 @@ pub struct MindFrame {
     pub completeness_flags: CompletenessFlags,
     pub watermark: Watermark,
     pub host_ext_keys: Vec<String>,
+    pub cognition: Option<Value>,
+    pub fact_knowledge: Vec<FrameItem>,
 }
 
 /// Token accounting under the request's explicit tokenizer and reserve.
@@ -102,6 +106,9 @@ pub struct CompletenessFlags {
     pub unanchored: Vec<String>,
     pub truncated: Vec<String>,
     pub token_meter: TokenMeter,
+    /// Retrieval channel readiness for this frame's search; omitted on the wire when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retrieval_readiness: Option<RetrievalReadiness>,
 }
 
 /// The soft-procedure budget: tokenised serialized procedure bytes admitted into `M1` before
@@ -338,6 +345,18 @@ pub trait FrameSnapshot: Send + Sync {
         request: &MemoryRecallRequest,
         query: Option<&crate::VectorQuery>,
     ) -> Result<crate::PageVectors, SpiError>;
+
+    /// Derived `MindState` JSON for this admission's registered cognition carrier, or `None`
+    /// when the carrier holds no current-view judgment. The default has none.
+    async fn cognition(&self) -> Result<Option<Value>, SpiError> {
+        Ok(None)
+    }
+
+    /// Admitted `fact` Knowledge entries of this admission's collection (non-carrier, non-spec),
+    /// before assembly applies the request budget. The default admits none.
+    async fn fact_knowledge(&self) -> Result<Vec<FrameItem>, SpiError> {
+        Ok(Vec::new())
+    }
 
     /// The release checkpoint, run after content, rules, memory and document heads: a snapshot
     /// that carries a layered read re-asks live authority for its admitted set here, so a grant
@@ -707,6 +726,19 @@ fn section_identity(conflict: &RuleConflict) -> String {
     serde_json::json!([conflict.collection, conflict.entry_id, conflict.section_id]).to_string()
 }
 
+/// How a budget-omitted evidence item is named in `completeness_flags.truncated`.
+fn truncated_item_name(item: &FrameItem) -> String {
+    match item {
+        FrameItem::Knowledge {
+            collection,
+            entry_id,
+            section_id,
+            ..
+        } => serde_json::json!([collection, entry_id, section_id]).to_string(),
+        FrameItem::Memory { record_id, .. } => record_id.clone(),
+    }
+}
+
 /// A truncated procedure: named with its pinned handle and the document position its continuation
 /// resumes from, so an omitted procedure stays hydratable (SPS).
 fn procedure_continuation(procedure: &FrameProcedure) -> String {
@@ -973,9 +1005,12 @@ pub(crate) async fn assemble_session_releasing(
                     "unavailable:source-bytes".into(),
                     "unavailable:memory-anchor-enumeration".into(),
                 ],
+                retrieval_readiness: None,
             },
             watermark: watermark.clone(),
             host_ext_keys: request.host_ext.keys().cloned().collect(),
+            cognition: None,
+            fact_knowledge: Vec::new(),
         };
         return Ok((
             frame,
@@ -1070,7 +1105,11 @@ pub(crate) async fn assemble_session_releasing(
     }
     unanchored.sort();
     unanchored.dedup();
-    let knowledge = admitted.search(input).await?.candidates;
+    let response = admitted.search(input).await?;
+    let retrieval_readiness = response.readiness;
+    let knowledge = response.candidates;
+    let cognition = admitted.cognition().await?;
+    let fact_candidates = admitted.fact_knowledge().await?;
     verified_memory
         .sort_by(|left, right| left.0.record_id.as_str().cmp(right.0.record_id.as_str()));
     let (live, vectors): (Vec<_>, Vec<_>) = verified_memory
@@ -1154,19 +1193,37 @@ pub(crate) async fn assemble_session_releasing(
             .map_err(|error| SpiError::InvalidInput(error.to_string()))?;
         let size = (request.tokenizer)(&serialized);
         if size > remaining {
-            truncated.push(match &item {
-                FrameItem::Knowledge {
-                    collection,
-                    entry_id,
-                    section_id,
-                    ..
-                } => serde_json::json!([collection, entry_id, section_id]).to_string(),
-                FrameItem::Memory { record_id, .. } => record_id.clone(),
-            });
+            truncated.push(truncated_item_name(&item));
         } else {
             remaining -= size;
             meter.m2 += size;
             packed.push(item);
+        }
+    }
+    // The new soft layers share the request's remaining allowance after M2: an item that does not
+    // fit is named in `truncated` rather than cut, and nothing emitted exceeds the budget.
+    let mut cognition = cognition;
+    if let Some(value) = cognition.take() {
+        let serialized = serde_json::to_string(&value)
+            .map_err(|error| SpiError::InvalidInput(error.to_string()))?;
+        let size = (request.tokenizer)(&serialized);
+        if size <= remaining {
+            remaining -= size;
+            cognition = Some(value);
+        } else {
+            truncated.push("cognition".into());
+        }
+    }
+    let mut fact_knowledge = Vec::new();
+    for item in fact_candidates {
+        let serialized = serde_json::to_string(&item)
+            .map_err(|error| SpiError::InvalidInput(error.to_string()))?;
+        let size = (request.tokenizer)(&serialized);
+        if size > remaining {
+            truncated.push(truncated_item_name(&item));
+        } else {
+            remaining -= size;
+            fact_knowledge.push(item);
         }
     }
     // The proofs this release must still be able to prove: read from the items actually packed,
@@ -1199,10 +1256,13 @@ pub(crate) async fn assemble_session_releasing(
             unanchored,
             truncated,
             token_meter: meter,
+            retrieval_readiness: Some(retrieval_readiness),
             ..CompletenessFlags::default()
         },
         watermark: watermark.clone(),
         host_ext_keys: request.host_ext.keys().cloned().collect(),
+        cognition,
+        fact_knowledge,
     };
     Ok((
         frame,
@@ -1289,6 +1349,8 @@ mod tests {
         fact_verifier: Option<SourceVerifier>,
         memory_verifier: Option<MemoryVerifier>,
         records: Vec<crate::PageVector>,
+        cognition: Option<Value>,
+        fact_knowledge: Vec<FrameItem>,
     }
 
     impl Clone for Snapshot {
@@ -1309,6 +1371,8 @@ mod tests {
                 fact_verifier: self.fact_verifier,
                 memory_verifier: self.memory_verifier,
                 records: self.records.clone(),
+                cognition: self.cognition.clone(),
+                fact_knowledge: self.fact_knowledge.clone(),
             }
         }
     }
@@ -1343,7 +1407,11 @@ mod tests {
             &self,
             input: &RetrievalInput,
         ) -> Result<crate::RetrievalResponse, SpiError> {
-            let _ = input;
+            let vector = if input.query.is_some() {
+                ChannelReadiness::Served
+            } else {
+                ChannelReadiness::Unavailable
+            };
             Ok(RetrievalResponse {
                 candidates: vec![RetrievalCandidate {
                     collection: "collection".into(),
@@ -1356,7 +1424,7 @@ mod tests {
                 }],
                 readiness: RetrievalReadiness {
                     lexical: ChannelReadiness::Served,
-                    vector: ChannelReadiness::Unavailable,
+                    vector,
                     truncated: 0,
                 },
             })
@@ -1368,6 +1436,14 @@ mod tests {
             _: Option<&crate::VectorQuery>,
         ) -> Result<crate::PageVectors, SpiError> {
             Ok(self.records.clone())
+        }
+
+        async fn cognition(&self) -> Result<Option<Value>, SpiError> {
+            Ok(self.cognition.clone())
+        }
+
+        async fn fact_knowledge(&self) -> Result<Vec<FrameItem>, SpiError> {
+            Ok(self.fact_knowledge.clone())
         }
 
         /// This fixture carries no served read, so it opts in to the release checkpoint: the
@@ -1543,6 +1619,8 @@ mod tests {
                 fact_verifier,
                 memory_verifier,
                 records,
+                cognition: None,
+                fact_knowledge: Vec::new(),
             },
         };
         let request = request(budget);
@@ -1781,6 +1859,8 @@ mod tests {
                 fact_verifier: None,
                 memory_verifier: None,
                 records: Vec::new(),
+                cognition: None,
+                fact_knowledge: Vec::new(),
             },
         };
         let request = request(1000);
@@ -2013,6 +2093,8 @@ mod tests {
                 fact_verifier: None,
                 memory_verifier: None,
                 records: Vec::new(),
+                cognition: None,
+                fact_knowledge: Vec::new(),
             },
         };
         let modifier = RecordingMod {
@@ -2061,6 +2143,8 @@ mod tests {
                 fact_verifier: None,
                 memory_verifier: None,
                 records: Vec::new(),
+                cognition: None,
+                fact_knowledge: Vec::new(),
             },
         };
         let request = request(4096);
@@ -2090,5 +2174,198 @@ mod tests {
             json["suppressed_reasons"]["both-id"],
             "superseded_and_revoked"
         );
+    }
+
+    async fn try_assemble_soft(
+        cognition: Option<Value>,
+        fact_knowledge: Vec<FrameItem>,
+        query: Option<crate::VectorQuery>,
+        budget: usize,
+    ) -> Result<MindFrame, SpiError> {
+        let session = Session {
+            principal: serde_json::from_value(json!({
+                "principal_id": "principal",
+                "extensions": {}
+            }))
+            .unwrap(),
+            snapshot: Snapshot {
+                content: content(),
+                rules: ruleset(Vec::new(), Vec::new()),
+                fact_verifier: None,
+                memory_verifier: None,
+                records: Vec::new(),
+                cognition,
+                fact_knowledge,
+            },
+        };
+        let mut request = request(budget);
+        request.retrieval.query = query;
+        let now = chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, 1, 1, 0, 0, 0).unwrap();
+        assemble_session(&session, &request, now, None).await
+    }
+
+    fn fact_item(entry_id: &str) -> FrameItem {
+        FrameItem::Knowledge {
+            collection: "collection".into(),
+            entry_id: entry_id.into(),
+            section_id: String::new(),
+            source_id: Some("docs/fact.md".into()),
+            quote_span: Some(
+                json!({"byte_start": 0, "byte_end": 4, "span_digest": "0".repeat(32)}),
+            ),
+            version: Some(1),
+        }
+    }
+
+    fn embedding_query() -> crate::VectorQuery {
+        crate::VectorQuery {
+            vector: vec![1.0, 0.0],
+            identity: crate::EmbeddingIdentity {
+                provider_id: "local".into(),
+                model_id: "axes".into(),
+                model_version: "1".into(),
+                dim: 2,
+            },
+        }
+    }
+
+    /// AC-1.2: an old serialized frame decodes into the new `MindFrame`, and a frame whose new
+    /// optional fields are `None`/empty serializes byte-identically to the old format.
+    #[test]
+    fn unified_frame_fields_are_optional_and_wire_compatible() {
+        let legacy = r#"{"m0":"mind","m1":[],"m1_proc":[],"m2":[],"m_delta":"","mod_hints":[],"completeness_flags":{"rule_overflow":false,"overflow_halt":false,"overflowed_rule_ids":[],"overflow_needed_tokens":0,"overflow_budget":0,"conflict_pending":false,"conflict_ids":[],"suppressed":[],"unanchored":[],"truncated":[],"token_meter":{"total":0,"min_reserve":0,"m0":0,"m1_hard":0,"m1_proc":0,"m2":0,"m_delta":0,"m2_remain":0}},"watermark":{"memory_snapshot":[],"memory_vectors":[],"grant_snapshot":"g","knowledge_rev":0,"projection":[],"document_heads":[],"now":"2026-01-01T00:00:00Z"},"host_ext_keys":[]}"#;
+        let frame: MindFrame = serde_json::from_str(legacy).expect("the old frame decodes");
+        assert_eq!(frame.cognition, None);
+        assert!(frame.fact_knowledge.is_empty());
+        assert_eq!(frame.completeness_flags.retrieval_readiness, None);
+        assert_eq!(serde_json::to_string(&frame).unwrap(), legacy);
+
+        let readiness = RetrievalReadiness {
+            lexical: ChannelReadiness::Served,
+            vector: ChannelReadiness::Unavailable,
+            truncated: 2,
+        };
+        assert_eq!(
+            serde_json::to_value(&readiness).unwrap(),
+            json!({"lexical": "served", "vector": "unavailable", "truncated": 2})
+        );
+        let mut enriched = frame.clone();
+        enriched.cognition = Some(json!({"mind_state_id": "mind"}));
+        enriched.fact_knowledge = vec![fact_item("fact.a")];
+        enriched.completeness_flags.retrieval_readiness = Some(readiness);
+        let value = serde_json::to_value(&enriched).unwrap();
+        assert_eq!(value["cognition"]["mind_state_id"], "mind");
+        assert_eq!(value["fact_knowledge"][0]["entry_id"], "fact.a");
+        assert_eq!(
+            value["completeness_flags"]["retrieval_readiness"],
+            json!({"lexical": "served", "vector": "unavailable", "truncated": 2})
+        );
+        assert_eq!(
+            serde_json::from_value::<MindFrame>(value).unwrap(),
+            enriched
+        );
+    }
+
+    /// AC-1.2: the unified frame carries carrier cognition, admitted fact knowledge and lexical
+    /// retrieval readiness alongside the hard part.
+    #[tokio::test]
+    async fn assembly_populates_cognition_fact_knowledge_and_readiness() {
+        let cognition = Some(json!({"mind_state_id": "mind", "holder_entry_id": "ke_carrier"}));
+        let frame = try_assemble_soft(
+            cognition.clone(),
+            vec![fact_item("fact.a"), fact_item("fact.b")],
+            None,
+            4096,
+        )
+        .await
+        .expect("the unified frame assembles");
+        assert_eq!(frame.cognition, cognition);
+        assert_eq!(
+            frame.fact_knowledge,
+            vec![fact_item("fact.a"), fact_item("fact.b")]
+        );
+        assert_eq!(
+            frame.completeness_flags.retrieval_readiness,
+            Some(RetrievalReadiness {
+                lexical: ChannelReadiness::Served,
+                vector: ChannelReadiness::Unavailable,
+                truncated: 0,
+            })
+        );
+        assert!(frame
+            .completeness_flags
+            .truncated
+            .iter()
+            .all(|entry| entry != "cognition" && !entry.contains("fact.")));
+    }
+
+    /// AC-1.2: a query vector present in the search input reports the vector channel served.
+    #[tokio::test]
+    async fn hybrid_readiness_reports_the_vector_channel_served() {
+        let frame = try_assemble_soft(None, Vec::new(), Some(embedding_query()), 4096)
+            .await
+            .expect("the hybrid frame assembles");
+        assert_eq!(
+            frame.completeness_flags.retrieval_readiness,
+            Some(RetrievalReadiness {
+                lexical: ChannelReadiness::Served,
+                vector: ChannelReadiness::Served,
+                truncated: 0,
+            })
+        );
+    }
+
+    /// AC-1.2: over-budget soft fields are omitted and named in `truncated`, and a halted frame
+    /// keeps them empty instead of reading soft content.
+    #[tokio::test]
+    async fn over_budget_unified_fields_are_truncated_and_halt_keeps_them_empty() {
+        let big_cognition = Some(json!({"text": "x".repeat(200)}));
+        let frame = try_assemble_soft(big_cognition.clone(), vec![fact_item("fact.a")], None, 40)
+            .await
+            .expect("a tight budget truncates instead of refusing");
+        assert_eq!(frame.cognition, None);
+        assert!(frame.fact_knowledge.is_empty());
+        assert!(
+            frame
+                .completeness_flags
+                .truncated
+                .contains(&"cognition".to_string()),
+            "{:?}",
+            frame.completeness_flags.truncated
+        );
+        assert!(
+            frame
+                .completeness_flags
+                .truncated
+                .contains(&json!(["collection", "fact.a", ""]).to_string()),
+            "{:?}",
+            frame.completeness_flags.truncated
+        );
+
+        let session = Session {
+            principal: serde_json::from_value(json!({
+                "principal_id": "principal",
+                "extensions": {}
+            }))
+            .unwrap(),
+            snapshot: Snapshot {
+                content: content(),
+                rules: ruleset(vec![rule("keep", "Keep thirty days.")], Vec::new()),
+                fact_verifier: None,
+                memory_verifier: None,
+                records: Vec::new(),
+                cognition: big_cognition,
+                fact_knowledge: vec![fact_item("fact.a")],
+            },
+        };
+        let request = request(1);
+        let now = chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, 1, 1, 0, 0, 0).unwrap();
+        let halted = assemble_session(&session, &request, now, None)
+            .await
+            .expect("the halted frame assembles");
+        assert!(halted.completeness_flags.overflow_halt);
+        assert_eq!(halted.cognition, None);
+        assert!(halted.fact_knowledge.is_empty());
+        assert_eq!(halted.completeness_flags.retrieval_readiness, None);
     }
 }

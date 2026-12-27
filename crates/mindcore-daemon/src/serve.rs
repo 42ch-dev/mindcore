@@ -1976,17 +1976,16 @@ mod tests {
         capabilities
     }
 
-    /// The always-composed families: the three knowledge flags, `spoke-judgment` (the `deliberate`
-    /// tool carries it) and the five tools the runtime registers itself.
+    /// The always-composed families: the three knowledge flags and the tools the runtime
+    /// registers without a provider. The daemon installs no `Reasoner`, so neither
+    /// `tools.mindcore.deliberate` nor `spoke-judgment` is advertised.
     fn default_capabilities() -> Vec<String> {
         let mut expected = vec![
-            "spoke-judgment".to_string(),
             "spoke-knowledge".to_string(),
             "spoke-knowledge-scoped".to_string(),
             "spoke-knowledge-view".to_string(),
             "tools.mindcore.absorb".to_string(),
             "tools.mindcore.assemble_mind_frame".to_string(),
-            "tools.mindcore.deliberate".to_string(),
             "tools.mindcore.delete_knowledge_document".to_string(),
             "tools.mindcore.knowledge_history_get".to_string(),
             "tools.mindcore.knowledge_batch_identity".to_string(),
@@ -2011,8 +2010,53 @@ mod tests {
         );
         assert_eq!(capabilities(&surface.manifest), default_capabilities());
         assert!(
+            !surface
+                .manifest
+                .capabilities
+                .iter()
+                .any(|capability| capability == "spoke-judgment"),
+            "no reasoner means no judgment capability: {:?}",
+            surface.manifest.capabilities
+        );
+        assert!(
+            !surface
+                .manifest
+                .tools
+                .iter()
+                .any(|tool| tool.capability_id.as_str() == "tools.mindcore.deliberate"),
+            "no reasoner means no deliberate tool: {:?}",
+            surface.manifest.tools
+        );
+        assert!(
             surface.memory_ports.as_memory().is_none(),
             "the daemon composes no memory face"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_installed_reasoner_adds_the_deliberation_tool_and_judgment_capability() {
+        let fixture = Fixture::open().await;
+        let config = fixture.config.clone();
+        let served = fixture.serve();
+        let mut options = faces(&config);
+        options.providers.reasoner = Some(Arc::new(HungReasoner));
+        let surface = expect_ok(
+            served.surface(options).await,
+            "assemble a surface with a reasoner",
+        );
+        let mut expected = default_capabilities();
+        expected.push("spoke-judgment".to_string());
+        expected.push("tools.mindcore.deliberate".to_string());
+        expected.sort();
+        assert_eq!(capabilities(&surface.manifest), expected);
+        assert!(
+            surface
+                .manifest
+                .tools
+                .iter()
+                .any(|tool| tool.capability_id.as_str() == "tools.mindcore.deliberate"),
+            "a reasoner installs the deliberate tool: {:?}",
+            surface.manifest.tools
         );
     }
 
@@ -2165,7 +2209,13 @@ mod tests {
                 surface.surface(faces(&config)).await,
                 "assemble every configured surface",
             );
-            for absent in ["spoke-memory", "spoke-memory-transfer", "ke-ownership"] {
+            for absent in [
+                "spoke-memory",
+                "spoke-memory-transfer",
+                "ke-ownership",
+                "spoke-judgment",
+                "tools.mindcore.deliberate",
+            ] {
                 assert!(
                     !composed
                         .manifest

@@ -68,8 +68,8 @@ pub const KNOWLEDGE_BATCH_IDENTITY: &str = "tools.mindcore.knowledge_batch_ident
 pub const ASSEMBLE_MIND_FRAME: &str = crate::frame_tool::ASSEMBLE_MIND_FRAME;
 
 /// The Mind workflow tools: base registrations (`recall_context`, `absorb`, `read_cognition`),
-/// plus `deliberate` when compiled with the `deliberation` feature, and the thin serving path
-/// they share.
+/// plus `deliberate` when compiled with the `deliberation` feature and the surface installs a
+/// `Reasoner`, and the thin serving path they share.
 ///
 /// Hosts never build this: they assemble [`crate::MindcoreServe::surface`], and the surface
 /// installs these registrations. Its descriptor and dispatch surface stay crate-internal, because
@@ -105,7 +105,7 @@ impl WorkflowTools {
 
     /// The served tools, advertised and installable.
     pub fn registrations(&self) -> Vec<ToolRegistration> {
-        Self::advertised()
+        self.advertised()
             .into_iter()
             .map(|(capability_id, description, input, output)| {
                 self.install(
@@ -120,7 +120,7 @@ impl WorkflowTools {
     /// installation both come from [`Self::registrations`].
     #[cfg(test)]
     pub(crate) fn descriptors(&self) -> Vec<ToolDescriptor> {
-        Self::advertised()
+        self.advertised()
             .into_iter()
             .map(|(capability_id, description, input, output)| {
                 descriptor(capability_id, &description, input(), output())
@@ -128,18 +128,25 @@ impl WorkflowTools {
             .collect()
     }
 
-    /// The id column of [`Self::advertised`], for the surface's reserved-id filter: the runtime's
-    /// own registrations are the source, never a second list.
+    /// The id column of the runtime's own workflow tools, for the surface's reserved-id filter:
+    /// every id the runtime owns, whether or not one surface advertises it.
     pub(crate) fn advertised_ids() -> Vec<&'static str> {
-        Self::advertised()
+        Self::catalog(true)
             .into_iter()
             .map(|(capability_id, _, _, _)| capability_id)
             .collect()
     }
 
+    /// The tools this surface serves: `deliberate` is omitted when no `Reasoner` is installed,
+    /// so the manifest never advertises a tool its provider set cannot answer.
+    #[allow(clippy::type_complexity)]
+    fn advertised(&self) -> Vec<(&'static str, String, fn() -> Value, fn() -> Value)> {
+        Self::catalog(self.providers.reasoner.is_some())
+    }
+
     /// The one list both advertisement and installation read.
     #[allow(clippy::type_complexity)]
-    fn advertised() -> Vec<(&'static str, String, fn() -> Value, fn() -> Value)> {
+    fn catalog(with_reasoner: bool) -> Vec<(&'static str, String, fn() -> Value, fn() -> Value)> {
         // The entries are fn items, which never unify with each other: only the element type
         // makes every slot the same `fn() -> Value` pointer.
         let mut tools: Vec<(&'static str, String, fn() -> Value, fn() -> Value)> = vec![
@@ -157,19 +164,21 @@ impl WorkflowTools {
             ),
         ];
         #[cfg(feature = "deliberation")]
-        tools.insert(
-            2,
-            (
-                DELIBERATE,
-                format!(
-                    "Derive a validated verdict over supplied evidence. `timeout_ms` is the \
+        if with_reasoner {
+            tools.insert(
+                2,
+                (
+                    DELIBERATE,
+                    format!(
+                        "Derive a validated verdict over supplied evidence. `timeout_ms` is the \
                      budget the admitted pre-check and the workflow share, clamped to \
                      {MAX_DELIBERATE_BUDGET_MS} ms."
+                    ),
+                    deliberate_input,
+                    deliberate_output,
                 ),
-                deliberate_input,
-                deliberate_output,
-            ),
-        );
+            );
+        }
         tools.push((
             READ_COGNITION,
             "Read a Mind's current judgment and its derived mind state.".to_string(),

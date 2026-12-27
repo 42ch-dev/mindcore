@@ -24,9 +24,11 @@ decision validator, and the router benchmark that reports the measured trigger r
 
 ### The rendered layout
 
-`render(&MindFrame)` emits part 1, then the frame's `M2` evidence in the frame's own order.
-`render_pack(&RoutedPack)` emits the same part 1, then the pack's evidence and host selections in
-`delivery` order, then the route's two parts.
+`render(&MindFrame)` emits part 1, then the optional `cognition` and `fact_knowledge` layers when
+present, then the frame's `M2` evidence in the frame's own order. `render_pack(&RoutedPack)`
+emits the same part 1 and optional layers, then the pack's evidence and host selections in
+`delivery` order, then the route's two parts. Empty optional layers emit nothing, so a frame or
+pack without them renders byte-identically to the earlier layout.
 
 **Part 1 — `[Confirmed Evidence & Hard Boundaries]`.** Every `M1` hard rule and `m1_proc`
 procedure as one JSON line each, whole and unmodified. Part 1 is exactly those lines: it carries
@@ -42,6 +44,13 @@ renders first. `Delivered::Ranked(i)` renders `frame.m2[i]`: a memory item by `r
 is present; `"unavailable"` otherwise). `Delivered::Host(i)` renders the host selection by `prefix`,
 `record_id`, `summary`, the caller-admitted `anchor`, `revision` and `subitems`. A dropped pack
 carries no delivery, so its un-routed candidates render in the frame's own order.
+
+**Optional layers.** After part 1, a frame whose `cognition` is `Some` emits the
+`[Cognition]` heading and one compact JSON line carrying that value. A frame whose
+`fact_knowledge` is non-empty then emits the `[Admitted Fact Knowledge]` heading and each item on
+its own line in the same field layout as a knowledge `M2` item (`collection`, `entry_id`,
+`section_id`, any present anchor fields and `anchor_status`). Both layers are a pure function of
+the frame's own fields and are omitted when empty.
 
 **Part 2 — `[Active Action Directives]`.** Each directive in decision order, prefixed with the
 route's epistemic label, then one line stating that the hard boundaries above take precedence over
@@ -100,7 +109,10 @@ makes no router call; the deep path is one explicit `route_recall` call.
 ## Invariants
 
 - Part 1 is the rules-and-procedures block (`hard_part`) both renderers start with; `render` then
-  appends the frame's `M2` evidence, which part 1 does not include.
+  appends the optional cognition and fact-knowledge layers (only when present) and then the
+  frame's `M2` evidence, which part 1 does not include.
+- Empty `cognition`/`fact_knowledge` emit no headings or items; a halted frame renders part 1
+  alone regardless of soft layers.
 - Evidence follows `RoutedPack::delivery` order; host selections carry their admitted anchor/revision/
   subitems; a halted frame renders part 1 alone; a drop/abstain renders no parts 2–3.
 - Intent and directives are one line each; the intent carries the fixed `Intent: ` prefix, so it can
@@ -121,8 +133,8 @@ makes no router call; the deep path is one explicit `route_recall` call.
 
 ## Change obligations
 
-- A change to the rendered layout, the `Intent: ` prefix or the delivery ordering updates this spec
-  and its tests together.
+- A change to the rendered layout (including the optional cognition and fact-knowledge layers),
+  the `Intent: ` prefix or the delivery ordering updates this spec and its tests together.
 - A new dependency in `crates/mindcore-reference/Cargo.toml` updates the pinned dependency gate; I/O,
   async, store, model or clock dependencies are refused.
 - A new kernel trigger/mode/key or prompt-text signature is out of scope and requires its own ADR.

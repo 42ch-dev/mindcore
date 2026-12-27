@@ -12,6 +12,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 use spoke_operations::SpokeResult;
 
 use crate::EmbeddingIdentity;
@@ -175,7 +176,8 @@ pub struct RetrievalCandidate {
 }
 
 /// Whether one channel served a query.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ChannelReadiness {
     /// The channel ranked the visible candidate set.
     Served,
@@ -185,7 +187,7 @@ pub enum ChannelReadiness {
 }
 
 /// What a query reports beside its candidates.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RetrievalReadiness {
     pub lexical: ChannelReadiness,
     pub vector: ChannelReadiness,

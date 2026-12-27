@@ -170,6 +170,97 @@ fn halt_renders_only_hard_part_even_with_evidence_present() {
 }
 
 #[test]
+fn empty_unified_fields_keep_the_existing_golden_output() {
+    let legacy = serde_json::to_value(frame()).unwrap();
+    assert!(legacy.get("cognition").is_none());
+    assert!(legacy.get("fact_knowledge").is_none());
+    assert!(legacy["completeness_flags"]
+        .get("retrieval_readiness")
+        .is_none());
+    assert_eq!(
+        render(&frame()),
+        concat!(
+            "[Confirmed Evidence & Hard Boundaries]\n",
+            "{\"body\":{\"text\":\"whole hard rule\"},\"collection\":\"rules\",\"entry_id\":\"r\",\"kind\":\"hard\",\"section_id\":\"s\"}\n",
+            "{\"anchor_status\":\"present\",\"body\":{\"text\":\"evidence\"},\"quote_span\":{\"end\":5,\"start\":1},\"record_id\":\"m\",\"source_id\":\"origin\",\"version\":7}\n",
+            "{\"anchor_status\":\"unavailable\",\"collection\":\"c\",\"entry_id\":\"e\",\"section_id\":\"s\"}\n",
+        )
+    );
+}
+
+#[test]
+fn cognition_and_fact_knowledge_render_deterministically_when_present() {
+    let mut frame = frame();
+    frame.cognition = Some(json!({
+        "mind_state_id": "identity",
+        "holder_entry_id": "carrier"
+    }));
+    frame.fact_knowledge = vec![serde_json::from_value(json!({
+        "source": "knowledge",
+        "collection": "c",
+        "entry_id": "fact.a",
+        "section_id": "",
+        "source_id": "docs/fact.md",
+        "quote_span": {"byte_start": 0, "byte_end": 4, "span_digest": "0"},
+        "version": 2
+    }))
+    .unwrap()];
+
+    let output = render(&frame);
+    assert_eq!(render(&frame), output, "rendering is deterministic");
+    let lines: Vec<_> = output.lines().collect();
+    let cognition = lines
+        .iter()
+        .position(|line| *line == "[Cognition]")
+        .unwrap();
+    assert_eq!(
+        lines[cognition + 1],
+        "{\"holder_entry_id\":\"carrier\",\"mind_state_id\":\"identity\"}"
+    );
+    let facts = lines
+        .iter()
+        .position(|line| *line == "[Admitted Fact Knowledge]")
+        .unwrap();
+    let fact: Value = serde_json::from_str(lines[facts + 1]).unwrap();
+    assert_eq!(fact["entry_id"], "fact.a");
+    assert_eq!(fact["anchor_status"], "present");
+    let evidence = lines
+        .iter()
+        .position(|line| line.contains("evidence"))
+        .unwrap();
+    assert!(cognition < facts && facts + 1 < evidence);
+
+    let pack = RoutedPack {
+        frame: frame.clone(),
+        route: Some(route(Epistemic::Tentative)),
+        host_selections: vec![host_selection()],
+        delivery: vec![
+            Delivered::Host(0),
+            Delivered::Ranked(1),
+            Delivered::Ranked(0),
+        ],
+        route_degrade: None,
+    };
+    let packed = render_pack(&pack);
+    assert_eq!(render_pack(&pack), packed);
+    assert!(packed.contains("[Cognition]"));
+    assert!(packed.contains("[Admitted Fact Knowledge]"));
+
+    frame.completeness_flags.overflow_halt = true;
+    let halted = render(&frame);
+    assert_eq!(
+        halted,
+        concat!(
+            "[Confirmed Evidence & Hard Boundaries]\n",
+            "{\"body\":{\"text\":\"whole hard rule\"},\"collection\":\"rules\",\"entry_id\":\"r\",\"kind\":\"hard\",\"section_id\":\"s\"}\n",
+        )
+    );
+    assert!(!halted.contains("[Cognition]"));
+    assert!(!halted.contains("[Admitted Fact Knowledge]"));
+    assert!(!halted.contains("fact.a"));
+}
+
+#[test]
 fn process_fixture() {
     if std::env::var_os("MINDCORE_RENDER_CHILD").is_some() {
         println!(
