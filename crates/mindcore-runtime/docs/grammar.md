@@ -288,7 +288,7 @@ pub struct Section {
 }
 ```
 
-`CanonicalCompiler::version()` returns `canonical-knowledge/2`. A grammar change that alters
+`CanonicalCompiler::version()` returns `compiler::VERSION`. A grammar change that alters
 any accepted or refused byte sequence increments the trailing integer in the same change;
 the derivation cache key is `(blob, compiler version)`.
 

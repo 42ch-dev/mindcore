@@ -21,7 +21,6 @@ tags:
 related_components:
   - mindcore-spi
   - mindcore-runtime
-  - mindcore-runtime
 ---
 
 # Admission-bound anchor verification
