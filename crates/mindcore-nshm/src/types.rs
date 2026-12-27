@@ -1625,7 +1625,6 @@ mod tests {
                 retrieval: crate::reads::FrameRetrievalInput {
                     text: "scene".to_owned(),
                     query: None,
-                    query_vector: None,
                     k: 4,
                     per_document_cap: 2,
                 },

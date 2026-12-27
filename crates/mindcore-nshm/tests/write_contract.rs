@@ -2691,7 +2691,6 @@ async fn supersede_and_revoke_knowledge_enforce_receipts_cas_carrier_and_grants(
             retrieval: FrameRetrievalInput {
                 text: "alpha beta gamma note".to_owned(),
                 query: None,
-                query_vector: None,
                 k: 10,
                 per_document_cap: 5,
             },

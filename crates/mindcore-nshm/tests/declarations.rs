@@ -488,7 +488,6 @@ fn the_candidate_list_and_mind_frame_surfaces_are_declared() {
         "export interface MemoryCandidatesPageView",
         "export interface FrameEmbeddingIdentity",
         "export interface FrameVectorQuery",
-        "export interface VectorQueryInput",
         "export interface FrameRetrievalInput",
         "export interface AssembleMindFrameInput",
         "export interface FrameRuleView",
@@ -530,14 +529,8 @@ fn the_candidate_list_and_mind_frame_surfaces_are_declared() {
              hostExt?: unknown | null; watermark?: unknown | null;",
         ),
         (
-            "VectorQueryInput",
-            "vector: (number)[]; identity: FrameEmbeddingIdentity;",
-        ),
-        (
             "FrameRetrievalInput",
-            "text: string; query?: FrameVectorQuery | null;
-             queryVector?: VectorQueryInput | null;
-             k: number; perDocumentCap: number;",
+            "text: string; query?: FrameVectorQuery | null; k: number; perDocumentCap: number;",
         ),
         (
             "MindFrameView",

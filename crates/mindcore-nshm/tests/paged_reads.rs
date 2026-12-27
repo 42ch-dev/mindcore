@@ -15,7 +15,6 @@ use mindcore_nshm::{
     FrameVectorQuery, GrantRevokeInput, KnowledgeEntryPageView, KnowledgeListPageOptions,
     KnowledgePutWriteRequest, KnowledgeReadPlan, MindHandle, MindcoreClient, OpenClientOptions,
     OpenModeKind, RecallContextInput, RecallInput, RecordsListInput, ReviewWriteRequest,
-    VectorQueryInput,
 };
 use mindcore_runtime::minds::{self, CreateMind, ProfileInput};
 use mindcore_runtime::{
@@ -2495,7 +2494,6 @@ async fn assemble_mind_frame_is_deterministic_preserves_reserve_provenance_and_r
             retrieval: FrameRetrievalInput {
                 text: "provenance".to_owned(),
                 query: None,
-                query_vector: None,
                 k: 10,
                 per_document_cap: 5,
             },
@@ -2580,50 +2578,6 @@ async fn assemble_mind_frame_is_deterministic_preserves_reserve_provenance_and_r
             .is_err(),
         "stale watermark must refuse"
     );
-
-    // A valid queryVector reaches the frame session's VectorQuery path and assembles.
-    let mut with_query_vector = make_input(4096, None, None);
-    with_query_vector.retrieval.query_vector = Some(VectorQueryInput {
-        vector: vec![0.5, 0.25],
-        identity: FrameEmbeddingIdentity {
-            provider_id: "provider_a".to_owned(),
-            model_id: "model_a".to_owned(),
-            model_version: "v1".to_owned(),
-            dim: 2,
-        },
-    });
-    let vector_frame = MindHandle::assemble_mind_frame(handle.clone(), with_query_vector)
-        .await
-        .expect("queryVector assembles");
-    assert_eq!(vector_frame.completeness_flags.token_meter.total, 4096);
-
-    // Supplying both query and queryVector refuses rather than silently preferring one.
-    let mut conflicting = make_input(4096, None, None);
-    conflicting.retrieval.query = Some(FrameVectorQuery {
-        vector: vec![0.5],
-        identity: FrameEmbeddingIdentity {
-            provider_id: "provider_a".to_owned(),
-            model_id: "model_a".to_owned(),
-            model_version: "v1".to_owned(),
-            dim: 1,
-        },
-    });
-    conflicting.retrieval.query_vector = Some(VectorQueryInput {
-        vector: vec![0.5, 0.25],
-        identity: FrameEmbeddingIdentity {
-            provider_id: "provider_a".to_owned(),
-            model_id: "model_a".to_owned(),
-            model_version: "v1".to_owned(),
-            dim: 2,
-        },
-    });
-    let (err_code, _, details) = refusal(
-        MindHandle::assemble_mind_frame(handle.clone(), conflicting)
-            .await
-            .expect_err("both queries must refuse"),
-    );
-    assert_eq!(err_code, "INVALID_INPUT");
-    assert_eq!(details["reason"], "VECTOR_QUERY_CONFLICT");
 
     // Non-finite vector query refuses before calling the runtime.
     let mut bad_vec = make_input(4096, None, None);

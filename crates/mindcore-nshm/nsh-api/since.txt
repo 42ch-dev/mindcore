@@ -154,7 +154,6 @@ mindcore.d.ts: FrameRetrievalInput 0.2.0
 mindcore.d.ts: FrameRetrievalInput.k 0.2.0
 mindcore.d.ts: FrameRetrievalInput.perDocumentCap 0.2.0
 mindcore.d.ts: FrameRetrievalInput.query 0.2.0
-mindcore.d.ts: FrameRetrievalInput.queryVector 0.3.0
 mindcore.d.ts: FrameRetrievalInput.text 0.2.0
 mindcore.d.ts: FrameRuleView 0.2.0
 mindcore.d.ts: FrameRuleView.body 0.2.0
@@ -517,9 +516,6 @@ mindcore.d.ts: SubjectInfo.created 0.2.0
 mindcore.d.ts: SubjectInfo.revision 0.2.0
 mindcore.d.ts: SubjectInfo.status 0.2.0
 mindcore.d.ts: SubjectInfo.subjectId 0.2.0
-mindcore.d.ts: VectorQueryInput 0.3.0
-mindcore.d.ts: VectorQueryInput.identity 0.3.0
-mindcore.d.ts: VectorQueryInput.vector 0.3.0
 mindcore.d.ts: WriteOperationKind 0.2.0
 mindcore.d.ts: WriteProvenance 0.2.0
 mindcore.d.ts: WriteProvenance.artifactIds 0.2.0

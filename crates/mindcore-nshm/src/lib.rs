@@ -36,7 +36,7 @@ pub use reads::{
     FrameTokenMeterView, FrameVectorQuery, KnowledgeEntryPageView, KnowledgeEntryView,
     KnowledgeListPageOptions, KnowledgeReadPlan, MemoryCandidateView, MemoryCandidatesPageView,
     MemoryRecallPageView, MemoryRecordView, MemoryRecordsPageView, MindFrameView,
-    RecallContextInput, RecallInput, RecordsListInput, VectorQueryInput,
+    RecallContextInput, RecallInput, RecordsListInput,
 };
 pub use types::{
     AccessModeKind, AdoptionRouteOptions, CreateMindOptions, MindHandle, MindInfo, MindStatusKind,
