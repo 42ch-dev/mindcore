@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.3.0] - 2026-12-27
+
+### Documentation
+
+- **adr:** Align ADR corpus with v0.3 and add three implemented ADRs ([#286](https://github.com/42ch-dev/mindcore/issues/286))
+
+- Align user docs, bilingual READMEs, diagram, and nshm doc-comments with v0.3 ([#284](https://github.com/42ch-dev/mindcore/issues/284))
+
+- **specs,knowledge:** Align specs, knowledge, DESIGN.md, and clear markdown lint for v0.3 ([#285](https://github.com/42ch-dev/mindcore/issues/285))
+
 ## [0.3.0-rc.2] - 2026-12-27
 
 > **Prerelease (`0.3.0-rc.2`):** Git-only tag and GitHub Pre-release. No crates.io upload runs for a SemVer prerelease; the stable `v0.3.0` release remains Owner-manual via `.github/workflows/new-release.yml`.
