@@ -370,9 +370,127 @@ pub fn output() -> Value {
             "m2": { "type": "array", "items": { "type": "object" } },
             "m_delta": { "type": "string" },
             "mod_hints": { "type": "array", "items": { "type": "string" } },
-            "completeness_flags": { "type": "object" },
+            "completeness_flags": {
+                "type": "object",
+                "properties": {
+                    "retrieval_readiness": {
+                        "type": "object",
+                        "description": "Retrieval channel readiness; absent when the frame halted before search."
+                    }
+                },
+                "additionalProperties": true
+            },
             "watermark": { "type": "object" },
-            "host_ext_keys": { "type": "array", "items": { "type": "string" } }
+            "host_ext_keys": { "type": "array", "items": { "type": "string" } },
+            "cognition": {
+                "description": "Derived MindState JSON for the registered cognition carrier; absent when no judgment exists."
+            },
+            "fact_knowledge": {
+                "type": "array",
+                "items": { "type": "object" },
+                "description": "Admitted non-carrier, non-spec Knowledge entries; absent when empty."
+            }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn accepts(schema: &Value, value: &Value) -> bool {
+        match schema.get("type").and_then(Value::as_str) {
+            Some("object") => {
+                let Some(object) = value.as_object() else {
+                    return false;
+                };
+                let properties = schema.get("properties").and_then(Value::as_object);
+                for name in schema
+                    .get("required")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                {
+                    if !object.contains_key(name) {
+                        return false;
+                    }
+                }
+                object.iter().all(|(name, member)| {
+                    match properties.and_then(|properties| properties.get(name)) {
+                        Some(property) => accepts(property, member),
+                        None => schema.get("additionalProperties") != Some(&Value::Bool(false)),
+                    }
+                })
+            }
+            Some("array") => value
+                .as_array()
+                .is_some_and(|items| items.iter().all(|item| accepts(&schema["items"], item))),
+            Some("string") => value.is_string(),
+            Some(_) => false,
+            None => true,
+        }
+    }
+
+    fn legacy_frame() -> Value {
+        json!({
+            "m0": "mind",
+            "m1": [],
+            "m1_proc": [],
+            "m2": [],
+            "m_delta": "",
+            "mod_hints": [],
+            "completeness_flags": {
+                "rule_overflow": false,
+                "overflow_halt": false,
+                "overflowed_rule_ids": [],
+                "overflow_needed_tokens": 0,
+                "overflow_budget": 0,
+                "conflict_pending": false,
+                "conflict_ids": [],
+                "suppressed": [],
+                "unanchored": [],
+                "truncated": [],
+                "token_meter": {
+                    "total": 0, "min_reserve": 0, "m0": 0, "m1_hard": 0, "m1_proc": 0,
+                    "m2": 0, "m_delta": 0, "m2_remain": 0
+                }
+            },
+            "watermark": {
+                "memory_snapshot": [], "memory_vectors": [], "grant_snapshot": "g",
+                "knowledge_rev": 0, "projection": [], "document_heads": [],
+                "now": "2026-01-01T00:00:00Z"
+            },
+            "host_ext_keys": []
+        })
+    }
+
+    #[test]
+    fn frame_output_schema_accepts_optional_unified_fields() {
+        let schema = output();
+        assert_eq!(schema["additionalProperties"], json!(false));
+        assert_eq!(
+            schema["required"],
+            json!([
+                "m0",
+                "m1",
+                "m2",
+                "m_delta",
+                "mod_hints",
+                "completeness_flags",
+                "watermark",
+                "host_ext_keys"
+            ])
+        );
+        assert!(accepts(&schema, &legacy_frame()), "an old frame validates");
+        let mut unified = legacy_frame();
+        unified["cognition"] = json!({"mind_state_id": "mind"});
+        unified["fact_knowledge"] = json!([{"source": "knowledge", "entry_id": "fact.a"}]);
+        unified["completeness_flags"]["retrieval_readiness"] =
+            json!({"lexical": "served", "vector": "unavailable", "truncated": 0});
+        assert!(
+            accepts(&schema, &unified),
+            "a frame with the optional unified fields validates"
+        );
+    }
 }
