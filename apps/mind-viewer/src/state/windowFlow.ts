@@ -17,7 +17,9 @@ import {
   completeDestination,
   DestinationChanged,
   HubRefusal,
+  isDiscoveryFailureReason,
   openHub,
+  type DiscoveryFailureReason,
   type HubLike,
   type ResolvedDestination,
 } from "../reasoning/hub";
@@ -47,6 +49,7 @@ export interface HostChoice extends ConsentChoice {
 export interface HostDiscovery {
   choices: readonly HostChoice[];
   failure?: string | null;
+  failureReason?: DiscoveryFailureReason | null;
 }
 
 export type WindowDiscovery = ResolvedDestination | HostDiscovery | null;
@@ -94,7 +97,11 @@ export function createWindowHost(options: WindowHostOptions): WindowHost {
       hub = await connect(options.cwd);
       const found = await discoverTargets(hub);
       if (found.targets.length === 0) {
-        return { choices: [], failure: found.refusal?.code ?? "REFUSED" };
+        return {
+          choices: [],
+          failure: found.refusal?.code ?? "REFUSED",
+          ...(found.refusal?.reason === undefined ? {} : { failureReason: found.refusal.reason }),
+        };
       }
       return {
         choices: found.targets.map(({ entry, tier, target, destination }) => ({
@@ -235,8 +242,11 @@ function normalizeDiscovery(discovery: WindowDiscovery, host: WindowHost): Norma
   if ("choices" in discovery) {
     const choices: ConsentChoice[] = [];
     const rawFailure = discovery.failure ?? null;
+    const rawReason = discovery.failureReason ?? null;
+    const failureReason = isDiscoveryFailureReason(rawReason) ? rawReason : null;
     const failure = rawFailure === "HOST_AUTH_UNAVAILABLE" || rawFailure === "UNTRUSTED_FILE" ||
-        rawFailure === "DESTINATION_CHANGED" || rawFailure === "UPSTREAM_CHANGED"
+        rawFailure === "DESTINATION_CHANGED" || rawFailure === "UPSTREAM_CHANGED" ||
+        rawFailure === "PROBE_FAILED"
       ? rawFailure
       : rawFailure === null ? null : "REFUSED";
     for (const raw of discovery.choices ?? []) {
@@ -268,7 +278,14 @@ function normalizeDiscovery(discovery: WindowDiscovery, host: WindowHost): Norma
       choices.push(choice);
     }
     if (choices.length === 0) {
-      return { offer: { choices: [], failure: failure ?? "UNSUPPORTED" }, launch };
+      return {
+        offer: {
+          choices: [],
+          failure: failure ?? "UNSUPPORTED",
+          ...(failureReason === null ? {} : { failureReason }),
+        },
+        launch,
+      };
     }
     return { offer: { choices, failure: null }, launch };
   }
@@ -581,7 +598,7 @@ export function windowFlow(
     if (turn !== intent || approvalTurn !== approvalToken) return;
     const normalized = normalizeDiscovery(discovered, host);
     if (normalized.offer?.failure) {
-      present({ sentence: failureSentence(normalized.offer.failure) });
+      present({ sentence: failureSentence(normalized.offer.failure, normalized.offer.failureReason) });
       return;
     }
     const selector = selectorOf(normalized.offer?.choices ?? [], selectedKey());
@@ -711,9 +728,11 @@ export function windowFlow(
     if (outcome?.kind === "finished") {
       interruptions.delete(runId);
     } else if (!beforeFirstStep || approved.plan.kind === "resume") {
-      const timedOut = outcome?.kind === "interrupted" && outcome.timedOut;
+      const cause = outcome?.kind === "interrupted"
+        ? (outcome.cause ?? (outcome.timedOut ? "timeout" : "request"))
+        : "request";
       interruptions.set(runId, {
-        cause: timedOut ? "timeout" : "request",
+        cause,
         delivery: outcome?.kind === "interrupted"
           ? (outcome.written || outcome.delivery === "sent" ? "sent" : undefined)
           : outcome?.kind === "unknown_destination" || outcome?.kind === "needs_consent" || outcome?.kind === "refused"

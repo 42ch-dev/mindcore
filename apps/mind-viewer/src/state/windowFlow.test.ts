@@ -99,7 +99,9 @@ function windowDiscovery(
     runtimes: entries.map((entry) => entry.runtime),
     notInstalled: [],
     probeFailed: [],
+    probeFailedReasons: [],
     untrusted: [],
+    untrustedReasons: [],
     adaptations: entries.map((entry) => ({
       entry: entry.runtime.entry,
       status: "ready",
@@ -1812,3 +1814,43 @@ test("I-000462 final preflight failures after a prior send are never labelled se
     expect(flow.notice()?.sentence).not.toContain("没有发送任何内容");
   }
 }, 30_000);
+
+test("discovery propagates sanitized failureReason categories without leaking raw details", async () => {
+  const session = createSession(database());
+  const [station] = await session(async (client) => {
+    const info = await client.createMind({ displayName: NAME });
+    await client.saveProfile(info.id, { name: NAME, tags: [], aliases: [], description: null });
+    return readMinds(client);
+  });
+  if (!station.definition) throw new Error("Expected a definition");
+  let reported: { failure: string; failureReason?: unknown } = {
+    failure: "PROBE_FAILED",
+    failureReason: "probe_timeout",
+  };
+  const flow = windowFlow(session, {
+    async discover() {
+      return { choices: [], ...(reported as { failure: string; failureReason?: never }) };
+    },
+    async pick() {
+      return null;
+    },
+  }, () => {});
+  flow.select({ ...station, definition: station.definition });
+  await flow.startHarnessDiscovery();
+  expect(flow.destination()).toEqual({
+    choices: [],
+    failure: "PROBE_FAILED",
+    failureReason: "probe_timeout",
+  });
+  const view = harnessViewOf(false, flow.destination(), null);
+  expect(view.status).toBe("unavailable");
+  expect(view.sentence).toContain("超时");
+  expect(view.sentence).not.toContain("probe_timeout");
+  expect(view.sentence).not.toContain("PROBE_FAILED");
+
+  reported = { failure: "PROBE_FAILED", failureReason: "/Users/private?token=secret" };
+  await flow.refreshHarnessDiscovery();
+  expect(flow.destination()).toEqual({ choices: [], failure: "PROBE_FAILED" });
+  expect(JSON.stringify(flow.destination())).not.toContain("private");
+  expect(JSON.stringify(harnessViewOf(false, flow.destination(), null))).not.toContain("private");
+});

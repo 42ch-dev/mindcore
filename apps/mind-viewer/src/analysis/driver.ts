@@ -23,7 +23,7 @@ import type {
   StartIngestRequest,
 } from "mindcore";
 
-import { DestinationChanged, HubRefusal, type Delivery } from "../reasoning/hub";
+import { DestinationChanged, HubRefusal, type Delivery, type TurnFailureCause } from "../reasoning/hub";
 import {
   batchDigest,
   bindConsent,
@@ -127,7 +127,15 @@ export type RunOutcome =
   /** The destination, definition or batch changed: ask again before sending. */
   | { kind: "needs_consent"; reason: string; code?: "DESTINATION_CHANGED" | "UPSTREAM_CHANGED"; status: IngestStatusView | null; delivery?: Delivery }
   /** 分析中断: settled documents stay, 继续分析 asks only for the rest. */
-  | { kind: "interrupted"; reason: string; status: IngestStatusView; written: boolean; timedOut: boolean; delivery: Delivery };
+  | {
+      kind: "interrupted";
+      reason: string;
+      status: IngestStatusView;
+      written: boolean;
+      timedOut: boolean;
+      cause?: TurnFailureCause;
+      delivery: Delivery;
+    };
 
 /**
  * Drives one run from the agreed documents to its terminal state.
@@ -434,6 +442,7 @@ async function advance(
         kind: "interrupted",
         written: answered.written === true,
         timedOut: answered.timedOut === true,
+        cause: answered.cause ?? (answered.timedOut === true ? "timeout" : "request"),
         delivery: answered.delivery,
         reason: answered.reply.detail ?? "the role call failed",
         status: await mind.ingestStatus(runId),

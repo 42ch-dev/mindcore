@@ -415,6 +415,23 @@ test("sanitized refusal codes become fixed sentences and never leak host paths o
     expect(confirmBatch(plan)).toBe(null);
   }
   expect(failureSentence("/private/host token=secret")).toBe(DEFAULT_REFUSAL);
+  for (const reason of [
+    "probe_batches_failed",
+    "probe_timeout",
+    "probe_exited",
+    "probe_output_limit",
+    "probe_spawn_failed",
+    "probe_failed",
+  ] as const) {
+    const sentence = failureSentence("PROBE_FAILED", reason);
+    expect(sentence).toContain("没有发出");
+    expect(sentence).not.toContain(reason);
+    expect(sentence).not.toContain("PROBE_FAILED");
+  }
+  const untrustedExec = failureSentence("UNTRUSTED_FILE", "untrusted_executable");
+  expect(untrustedExec).toContain("信任校验");
+  expect(untrustedExec).not.toContain("untrusted_executable");
+  expect(failureSentence("PROBE_FAILED", "/private/path" as never)).not.toContain("/private/path");
   const raw = consentPlan({
     name: "白湖科考站", preview,
     offer: { choices: [], failure: "token=secret /private/path" },

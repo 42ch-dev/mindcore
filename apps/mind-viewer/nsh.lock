@@ -3,10 +3,10 @@
   "packages": [
     {
       "name": "agents-hub-nshm",
-      "version": "0.4.0",
+      "version": "0.5.0",
       "source": "crates.io",
-      "checksum": "sha256-af33397b073dc447d90e83be4f46f84450c0e69bc8aba6ac0b88deda5fd4ac30",
-      "dir": "agents-hub-nshm/0.4.0",
+      "checksum": "sha256-847842d021df7caa87ac887b6a852da640c52597788d23ed244430d346d89ea5",
+      "dir": "agents-hub-nshm/0.5.0",
       "module": "agents-hub"
     },
     {

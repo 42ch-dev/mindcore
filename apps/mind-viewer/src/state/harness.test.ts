@@ -91,6 +91,13 @@ test("harness view renders discovering and sanitized unavailable/auth-missing st
   expect(unknown.sentence).not.toContain("token=");
   expect(harnessSentence("UNTRUSTED_FILE")).toBe(HARNESS_UNTRUSTED);
   expect(harnessSentence(null)).toBe(HARNESS_UNAVAILABLE);
+  expect(harnessSentence("PROBE_FAILED", "probe_timeout")).toContain("超时");
+  expect(harnessSentence("PROBE_FAILED", "probe_timeout")).not.toContain("probe_timeout");
+  expect(harnessSentence("PROBE_FAILED", "/private/path" as never)).not.toContain("/private");
+  const timedOut = harnessViewOf(false, { choices: [], failure: "PROBE_FAILED", failureReason: "probe_timeout" }, null);
+  expect(timedOut.status).toBe("unavailable");
+  expect(timedOut.sentence).toContain("超时");
+  expect(timedOut.sentence).not.toContain("PROBE_FAILED");
 });
 
 test("the persisted preference key round-trips through a preference store", async () => {

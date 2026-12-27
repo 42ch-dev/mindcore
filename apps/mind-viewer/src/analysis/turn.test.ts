@@ -269,6 +269,7 @@ test("a turn that times out after acceptance stays retryable and writes nothing 
     reply: { kind: "failed", value: null, detail: "the role call timed out" },
     written: true,
     timedOut: true,
+    cause: "timeout",
     delivery: "sent",
   });
 }, 30_000);
@@ -280,12 +281,47 @@ test("a non-preflight refusal before acceptance is blocked and retryable", async
   const result = await answerRequest(host, REQUEST);
   expect(result).toEqual({
     kind: "reply",
-    reply: { kind: "failed", value: null, detail: "the role call failed" },
+    reply: { kind: "failed", value: null, detail: "the role call failed with a protocol error" },
     written: false,
     timedOut: false,
+    cause: "protocol_error",
     delivery: "blocked",
   });
   expect(JSON.stringify(result).includes("private")).toBe(false);
+  expect(JSON.stringify(result).includes("PROTOCOL_ERROR")).toBe(false);
+}, 30_000);
+
+test("all five actionable refusal codes map to typed causes and honest delivery", async () => {
+  const cases = [
+    ["RATE_LIMITED", "rate_limited", "the role call was rate limited"],
+    ["QUOTA_EXCEEDED", "quota_exceeded", "the role call exceeded quota"],
+    ["MODEL_NOT_FOUND", "model_not_found", "the requested model was not found"],
+    ["CONTEXT_OVERFLOW", "context_overflow", "the role call exceeded the context window"],
+    ["PROTOCOL_ERROR", "protocol_error", "the role call failed with a protocol error"],
+  ] as const;
+
+  for (const [code, cause, detail] of cases) {
+    for (const delivery of ["blocked", "sent"] as const) {
+      const host = hostOf(async () => {
+        const error = new HubRefusal(code, `Bearer secret /Users/private/${code}`);
+        error.delivery = delivery;
+        throw error;
+      });
+      const result = await answerRequest(host, REQUEST);
+      expect(result).toEqual({
+        kind: "reply",
+        reply: { kind: "failed", value: null, detail },
+        written: delivery === "sent",
+        timedOut: false,
+        cause,
+        delivery,
+      });
+      const serialized = JSON.stringify(result);
+      expect(serialized.includes(code)).toBe(false);
+      expect(serialized.includes("secret")).toBe(false);
+      expect(serialized.includes("/Users/")).toBe(false);
+    }
+  }
 }, 30_000);
 
 test("a call that never answers hits the deadline and is retryable", async () => {

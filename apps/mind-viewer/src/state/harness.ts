@@ -1,6 +1,7 @@
 // Shared, read-only harness discovery and the one persisted model preference.
 // Selecting here is a preference only: it never discloses data or sends a prompt.
 import { Storage } from "nsh";
+import { isDiscoveryFailureReason, type DiscoveryFailureReason } from "../reasoning/hub";
 import { DISCOVERING_SENTENCE, selectorOf, type ConsentOffer, type SelectorView } from "./consent";
 
 export const SELECTED_KEY_STORAGE = "selectedKey";
@@ -9,9 +10,34 @@ export const HARNESS_UNTRUSTED = "本机的 harness 文件未通过信任校验�
 export const HARNESS_UNAVAILABLE = "没有可用的本机 harness，请检查本机 harness 后再试。";
 
 /** The sanitized sentence shown for an unavailable or auth-missing harness state. */
-export function harnessSentence(failure: string | null | undefined): string {
+export function harnessSentence(
+  failure: string | null | undefined,
+  failureReason?: DiscoveryFailureReason | null,
+): string {
   if (failure === "HOST_AUTH_UNAVAILABLE") return HARNESS_AUTH_MISSING;
-  if (failure === "UNTRUSTED_FILE") return HARNESS_UNTRUSTED;
+  if (failure === "UNTRUSTED_FILE") {
+    return failureReason === "untrusted_executable"
+      ? "本机的 harness 可执行文件未通过信任校验，因而没有使用它。"
+      : HARNESS_UNTRUSTED;
+  }
+  if (failure === "PROBE_FAILED" || (failureReason != null && isDiscoveryFailureReason(failureReason))) {
+    switch (failureReason) {
+      case "probe_timeout":
+        return "检测本机 harness 超时，请稍后重新检测。";
+      case "probe_output_limit":
+        return "本机 harness 返回的探测信息超出上限，请检查本机 harness 后再试。";
+      case "probe_spawn_failed":
+        return "无法启动本机 harness 进行检测，请检查本机 harness 后再试。";
+      case "probe_exited":
+        return "检测本机 harness 时进程异常退出，请检查本机 harness 后再试。";
+      case "probe_batches_failed":
+        return "本机 harness 探测未能完成，请检查本机 harness 后再试。";
+      case "untrusted_executable":
+        return "本机的 harness 可执行文件未通过信任校验，因而没有使用它。";
+      default:
+        return "本机 harness 探测失败，请检查本机 harness 后再试。";
+    }
+  }
   return HARNESS_UNAVAILABLE;
 }
 
@@ -61,7 +87,7 @@ export function harnessViewOf(
   }
   if (selector.choice === null) {
     return {
-      status: "unavailable", sentence: harnessSentence(offer?.failure), selector,
+      status: "unavailable", sentence: harnessSentence(offer?.failure, offer?.failureReason), selector,
       activeHarness: null, activeModel: null,
     };
   }

@@ -25,12 +25,14 @@ import {
   HubSession,
   closeHub,
   discoverHarnesses,
+  isPreflightRefusalCode,
   mapDiscovery,
   mapModelCatalog,
   openHub,
   openSession,
   parseRefusal,
   selectDestination,
+  turnFailureCause,
   type HubLike,
   type RawSession,
   type ResolvedDestination,
@@ -102,7 +104,9 @@ function discovery(overrides: Partial<DiscoveryView> = {}): DiscoveryView {
     runtimes: [OMP],
     notInstalled: [],
     probeFailed: [],
+    probeFailedReasons: [],
     untrusted: [],
+    untrustedReasons: [],
     adaptations: [
       {
         entry: "omp",
@@ -744,4 +748,174 @@ test("openSession always passes denyAll and a positive timeout", async () => {
     expect(caught instanceof HubRefusal).toBe(true);
   }
   expect(hub.contracts.length).toBe(1);
+});
+
+test("discovery defensively copies and sanitizes probeFailedReasons and untrustedReasons", () => {
+  const probeFailedReasons: DiscoveryView["probeFailedReasons"] = [{ entry: "codex", reason: "probe_timeout" }];
+  const untrustedReasons: DiscoveryView["untrustedReasons"] = [{ entry: "omp", reason: "untrusted_executable" }];
+  const view = discovery({
+    runtimes: [],
+    adaptations: [],
+    probeFailed: ["codex"],
+    probeFailedReasons,
+    untrusted: ["omp"],
+    untrustedReasons,
+  });
+  const mapped = mapDiscovery(view, (_runtime, profile) => binding({ profile }));
+  expect(mapped.probeFailedReasons).toEqual([{ entry: "codex", reason: "probe_timeout" }]);
+  expect(mapped.untrustedReasons).toEqual([{ entry: "omp", reason: "untrusted_executable" }]);
+  // Mutating the caller's discovery arrays or row objects must not affect the mapped snapshot.
+  probeFailedReasons[0].entry = "mutated";
+  probeFailedReasons.push({ entry: "extra", reason: "probe_exited" });
+  untrustedReasons[0].entry = "mutated";
+  expect(mapped.probeFailedReasons).toEqual([{ entry: "codex", reason: "probe_timeout" }]);
+  expect(mapped.untrustedReasons).toEqual([{ entry: "omp", reason: "untrusted_executable" }]);
+
+  // Unknown reasons collapse to safe fallback categories.
+  const bad = discovery({
+    runtimes: [],
+    adaptations: [],
+    probeFailed: ["codex"],
+    probeFailedReasons: [{ entry: "codex", reason: "/Users/private?token=secret" as never }],
+    untrusted: ["omp"],
+    untrustedReasons: [{ entry: "omp", reason: "/Users/private?token=secret" as never }],
+  });
+  const sanitized = mapDiscovery(bad, (_runtime, profile) => binding({ profile }));
+  expect(sanitized.probeFailedReasons).toEqual([{ entry: "codex", reason: "probe_failed" }]);
+  expect(sanitized.untrustedReasons).toEqual([{ entry: "omp", reason: "untrusted_executable" }]);
+  expect(JSON.stringify(sanitized)).not.toContain("private");
+});
+
+test("new actionable refusal codes are turn causes, not preflight refusals, and preserve promptDispatched honesty", async () => {
+  const cases = [
+    ["RATE_LIMITED", "rate_limited"],
+    ["QUOTA_EXCEEDED", "quota_exceeded"],
+    ["MODEL_NOT_FOUND", "model_not_found"],
+    ["CONTEXT_OVERFLOW", "context_overflow"],
+    ["PROTOCOL_ERROR", "protocol_error"],
+  ] as const;
+
+  for (const [code, expectedCause] of cases) {
+    expect(isPreflightRefusalCode(code)).toBe(false);
+    expect(turnFailureCause(code)).toBe(expectedCause);
+
+    for (const dispatched of [false, true]) {
+      const raw = new FakeRaw();
+      raw.failure = refusalError(code, "private /Users/secret", dispatched);
+      const session = new HubSession(raw, "pure_reasoning");
+      let written = 0;
+      let caught: unknown;
+      try {
+        await session.turn({ prompt: '{"a":1}', consent: DESTINATION }, undefined, () => {
+          written += 1;
+        });
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught instanceof HubRefusal).toBe(true);
+      expect((caught as HubRefusal).code).toBe(code);
+      expect((caught as HubRefusal).delivery).toBe(dispatched ? "sent" : "blocked");
+      expect(session.delivery).toBe(dispatched ? "sent" : "blocked");
+      expect(written).toBe(dispatched ? 1 : 0);
+    }
+  }
+});
+
+test("safeFrame strips tool_call_update metadata fields and plan text", async () => {
+  const raw = new FakeRaw();
+  raw.frames = [
+    {
+      kind: "tool_call_update",
+      seq: 1,
+      id: "call-1",
+      output: "secret-output",
+      status: "failed",
+      isError: true,
+      exitCode: 137,
+      diff: "--- secret-diff",
+    },
+    { kind: "plan", seq: 2, text: "secret-plan-body" },
+    { kind: "text", seq: 3, delta: '{"ok":true}' },
+  ];
+  const session = new HubSession(raw, "pure_reasoning");
+  const seen: SafeFrame[] = [];
+  const result = await session.turn(
+    { prompt: '{"a":1}', outputSchema: { type: "object" }, consent: DESTINATION },
+    (frame) => seen.push(frame),
+  );
+  expect(result.frames).toEqual([
+    { kind: "tool_call_update", seq: 1 },
+    { kind: "plan", seq: 2 },
+    { kind: "text", seq: 3, delta: '{"ok":true}' },
+  ]);
+  const serialized = JSON.stringify([result.frames, seen]);
+  for (const leaked of [
+    "secret-output",
+    "secret-diff",
+    "secret-plan-body",
+    "status",
+    "isError",
+    "exitCode",
+    "diff",
+    "137",
+  ]) {
+    expect(serialized).not.toContain(leaked);
+  }
+});
+
+test("UsageView optional fields pass through cleanly and ReclaimProofView variants validate", async () => {
+  const raw = new FakeRaw();
+  const usage = {
+    inputTokens: 120,
+    outputTokens: 45,
+    cacheReadTokens: 80,
+    cacheWriteTokens: 20,
+    reasoningTokens: 15,
+    costUsd: 0.0042,
+    contextWindowUsed: 165,
+    contextWindowSize: 200_000,
+  };
+  raw.outcome = { stop: { reason: "end_turn" }, usage };
+  raw.closeProof = proof({ abort: "requested", cleanup: "done", survivors: 0 });
+  const session = new HubSession(raw, "pure_reasoning");
+  const result = await session.turn({ prompt: '{"a":1}', consent: DESTINATION });
+  expect(result.usage).toEqual(usage);
+  const closed = await session.close();
+  expect(closed.cleanup).toBe("done");
+  expect(closed.abort).toBe("requested");
+  expect(closed.survivors).toBe(0);
+
+  const notNeeded = new FakeRaw();
+  notNeeded.closeProof = proof({ abort: "not_requested", cleanup: "not_needed", survivors: 0 });
+  const closedNotNeeded = await new HubSession(notNeeded, "pure_reasoning").close();
+  expect(closedNotNeeded.cleanup).toBe("not_needed");
+  expect(closedNotNeeded.abort).toBe("not_requested");
+  expect(closedNotNeeded.survivors).toBe(0);
+});
+
+test("openSession fails closed on non-denyAll permission modes and exposes zero agentic options", async () => {
+  const hub = new FakeHub();
+  for (const mode of ["interactive", "allowAll", "default"]) {
+    let caught: unknown;
+    try {
+      await openSession(hub, OMP, {
+        profile: "pure_reasoning",
+        permissionMode: mode as unknown as "denyAll",
+      });
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught instanceof HubRefusal).toBe(true);
+    expect((caught as HubRefusal).code).toBe("INVALID_INPUT");
+  }
+  expect(hub.contracts.length).toBe(0);
+
+  const session = await openSession(hub, OMP, { profile: "pure_reasoning", permissionMode: "denyAll" });
+  const contract = hub.contracts[0].contract;
+  for (const forbidden of ["sandboxPolicy", "maxTurns", "env", "resume", "mcpServers", "instructions"]) {
+    expect(forbidden in contract).toBe(false);
+  }
+  for (const forbidden of ["resumeToken", "steer", "onApproval", "attachments"]) {
+    expect(forbidden in session).toBe(false);
+  }
 });

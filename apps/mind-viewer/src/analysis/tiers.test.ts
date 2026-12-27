@@ -177,7 +177,9 @@ function mapped(
     runtimes: [runtime],
     notInstalled: [],
     probeFailed: [],
+    probeFailedReasons: [],
     untrusted: [],
+    untrustedReasons: [],
     adaptations: [
       {
         entry: runtime.entry,
@@ -204,7 +206,9 @@ function emptyDiscovery(extras: Partial<DiscoveryView> = {}): HarnessDiscovery {
       runtimes: [],
       notInstalled: [],
       probeFailed: [],
+      probeFailedReasons: [],
       untrusted: [],
+      untrustedReasons: [],
       adaptations: [],
       spellings: [],
       ...extras,
@@ -288,7 +292,9 @@ function withDiscovery(
     runtimes: entries.map((entry) => entry.runtime),
     notInstalled: [],
     probeFailed: [],
+    probeFailedReasons: [],
     untrusted: [],
+    untrustedReasons: [],
     adaptations: entries.map((entry) => ({
       entry: entry.runtime.entry,
       status: "ready",
@@ -984,7 +990,9 @@ test("resolveTier reads discovery once and selects without sending", async () =>
     runtimes: [OMP],
     notInstalled: [],
     probeFailed: [],
+    probeFailedReasons: [],
     untrusted: [],
+    untrustedReasons: [],
     adaptations: [
       {
         entry: "omp",
@@ -1005,4 +1013,52 @@ test("resolveTier reads discovery once and selects without sending", async () =>
   expect(choice.kind).toBe("selected");
   expect(report.candidates.length).toBe(1);
   expect(hub.contracts.length).toBe(0);
+});
+
+test("omp pure_reasoning with unobserved hostAuth selects Tier 1 cleanly", async () => {
+  const report = mapped(OMP, ["pure_reasoning"], { hostAuth: "unobserved" });
+  expect(report.candidates[0].hostAuth).toBe("unobserved");
+  const choice = await selectTier(new FakeHub({ omp: ONE_EXACT }), report);
+  expect(choice.kind).toBe("selected");
+  if (choice.kind === "selected") {
+    expect(choice.plan.tier).toBe("pure_reasoning");
+    expect(choice.plan.candidate.harness).toBe("omp");
+    expect(choice.plan.candidate.hostAuth).toBe("unobserved");
+  }
+});
+
+test("selectTier preserves sanitized DiscoveryFailureReason on untrusted and probeFailed refusals", async () => {
+  const untrusted = emptyDiscovery({
+    untrusted: ["omp"],
+    untrustedReasons: [{ entry: "omp", reason: "untrusted_executable" }],
+  });
+  expect(await selectTier(new FakeHub(), untrusted, { harness: "omp" })).toEqual({
+    kind: "refused",
+    code: "UNTRUSTED_FILE",
+    message: "the harness file is not trusted",
+    reason: "untrusted_executable",
+  });
+  expect(await selectTier(new FakeHub(), untrusted)).toEqual({
+    kind: "refused",
+    code: "UNTRUSTED_FILE",
+    message: "a discovered harness file is not trusted",
+    reason: "untrusted_executable",
+  });
+
+  const timedOut = emptyDiscovery({
+    probeFailed: ["codex"],
+    probeFailedReasons: [{ entry: "codex", reason: "probe_timeout" }],
+  });
+  expect(await selectTier(new FakeHub(), timedOut, { harness: "codex" })).toEqual({
+    kind: "refused",
+    code: "PROBE_FAILED",
+    message: "the harness runtime probe failed",
+    reason: "probe_timeout",
+  });
+  expect(await selectTier(new FakeHub(), timedOut)).toEqual({
+    kind: "refused",
+    code: "PROBE_FAILED",
+    message: "no harness runtime probe succeeded",
+    reason: "probe_timeout",
+  });
 });
