@@ -45,10 +45,12 @@ use mindcore_spi::{
 use mindcore_spi::{DeliberateOutcome, DeliberateRequest};
 use mindcore_sqlite::minds::Mind as MindRow;
 use mindcore_sqlite::{
-    bind_caller, knowledge_entry_page, list_entries_in, principal_tenant, read_entry,
-    read_entry_at_revision, revoke_entry_in, supersede_entry_in, validate_admission_scope,
-    write_entry, ConnectionHandle, ConnectionLease, KnowledgeEntryPage, KnowledgePageQuery,
-    LocalExecutor, MindStore, RoutedKnowledgeStore, SqliteMemoryRepository, TransactionGuard,
+    bind_caller, knowledge_entry_page, knowledge_history_chain, knowledge_list_retired,
+    list_entries_in, principal_tenant, read_entry, read_entry_at_revision, revoke_entry_in,
+    supersede_entry_in, validate_admission_scope, write_entry, ConnectionHandle, ConnectionLease,
+    KnowledgeEntryPage, KnowledgeHistoryChain, KnowledgeHistoryChainQuery, KnowledgePageQuery,
+    KnowledgeRetiredPage, KnowledgeRetiredPageQuery, LocalExecutor, MindStore,
+    RoutedKnowledgeStore, SqliteMemoryRepository, TransactionGuard,
 };
 use spoke_operations::{jcs_sha256_hex, SpokeReject, SpokeRejectCode, SpokeResult};
 #[cfg(feature = "deliberation")]
@@ -336,6 +338,37 @@ fn not_authorized<T>() -> SpokeResult<T> {
         message: "knowledge scope not authorized".into(),
         details: None,
     })
+}
+
+/// Validate a caller-supplied query vector against its identity before any read: the same
+/// dimension and component rules the retrieval channel applies.
+fn validate_query_vector(vector: &mindcore_spi::VectorQuery) -> SpokeResult<()> {
+    if vector.identity.dim == 0 || vector.identity.dim != vector.vector.len() {
+        return reject(
+            SpokeRejectCode::InvalidInput,
+            format!(
+                "the query vector has {} components under a {}-dimension identity",
+                vector.vector.len(),
+                vector.identity.dim
+            ),
+            "terminal",
+        );
+    }
+    if vector.vector.iter().any(|value| !value.is_finite()) {
+        return reject(
+            SpokeRejectCode::InvalidInput,
+            "the query vector has a non-finite component",
+            "terminal",
+        );
+    }
+    if vector.vector.iter().all(|value| *value == 0.0) {
+        return reject(
+            SpokeRejectCode::InvalidInput,
+            "the query vector is all zero",
+            "terminal",
+        );
+    }
+    SpokeResult::Ok(())
 }
 
 /// The authenticated caller rendered as the adapter's wire `Principal`; the id is the
@@ -753,13 +786,14 @@ struct PublishedStage {
 /// How [`Mind::settle_staged_with_receipt`] resolves a `JournalPending` stage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PublishMode {
-    /// An external projection publisher is required (record mutations, or any handle with a bound
-    /// publisher).
+    /// An external projection publisher is required: any handle with a bound publisher, and the
+    /// publisher-only operations (`create_record`, `promote_record`, multi-step `ingest`).
     RequirePublisher,
-    /// Pure-SQLite atomic settlement for `review` / `dismiss_candidate` when no publisher is
-    /// bound: a fresh stage settles inside the same `BEGIN IMMEDIATE` transaction without writing
-    /// external projection files. Retained unsettled receipts (e.g. from a prior two-phase
-    /// `journal_dir` handle) keep returning `OUTCOME_UNCERTAIN`.
+    /// Pure-SQLite atomic settlement for staged record/candidate mutations (`review`,
+    /// `dismiss_candidate`, `update_record`, `delete_record`) when no publisher is bound: a fresh
+    /// stage settles inside the same `BEGIN IMMEDIATE` transaction without writing external
+    /// projection files. Retained unsettled receipts (e.g. from a prior two-phase `journal_dir`
+    /// handle) keep returning `OUTCOME_UNCERTAIN`.
     PureSqliteFresh,
 }
 
@@ -1056,10 +1090,11 @@ impl Mind {
         SpokeResult::Ok(())
     }
 
-    /// Guards `review`, `review_with_receipt`, and `dismiss_candidate`: when no external publisher
-    /// is bound, pure-SQLite atomic settlement runs under both `ReadWrite` and `SharedSqlite`; when
+    /// Guards every staged-settlement mutation (`review`, `review_with_receipt`,
+    /// `dismiss_candidate`, `update_record`, `delete_record`): when no external publisher is
+    /// bound, pure-SQLite atomic settlement runs under both `ReadWrite` and `SharedSqlite`; when
     /// a publisher is bound, two-phase file projection stays exclusive `ReadWrite`-only.
-    fn ensure_review_writable(&self) -> (SpokeResult<()>, PublishMode) {
+    fn ensure_settle_writable(&self) -> (SpokeResult<()>, PublishMode) {
         if self.publisher.is_none() {
             (self.ensure_sqlite_writable(), PublishMode::PureSqliteFresh)
         } else {
@@ -1202,11 +1237,12 @@ impl Mind {
     /// The closure returns `Ok(())` only after every target's exact bytes are durable. It runs
     /// while the handle holds the store's one connection, so it must not touch the store.
     ///
-    /// The publisher is required by the four record mutations and by multi-step `ingest`; without
-    /// one, `review`, `review_with_receipt` and `dismiss_candidate` settle fresh work atomically
-    /// inside SQLite (including under `SharedSqlite`), while retained unsettled receipts from a
-    /// prior publisher-bound run still refuse `OUTCOME_UNCERTAIN`. A `Ready` answer (`capture`
-    /// always, a no-op `promote_record`, or a replay) publishes nothing and needs no publisher.
+    /// The publisher is required by `create_record`, `promote_record` and multi-step `ingest`;
+    /// without one, `review`, `review_with_receipt`, `dismiss_candidate`, `update_record` and
+    /// `delete_record` settle fresh work atomically inside SQLite (including under
+    /// `SharedSqlite`), while retained unsettled receipts from a prior publisher-bound run still
+    /// refuse `OUTCOME_UNCERTAIN`. A `Ready` answer (`capture` always, a no-op `promote_record`,
+    /// or a replay) publishes nothing and needs no publisher.
     /// `journal_dir(root)` is the crate's own publisher; it honours each target's `prior` digest as
     /// a compare-and-swap, so a recovery cannot republish bytes a newer projection replaced.
     #[must_use]
@@ -2115,13 +2151,17 @@ impl Mind {
     }
 
     /// Update one record's content: the adapter's staged `update_record`, settled by the one fold.
+    /// When no journal publisher is bound, fresh updates settle atomically in a single
+    /// `BEGIN IMMEDIATE` transaction under both `ReadWrite` and `SharedSqlite` (`ReadOnly`
+    /// refuses `READ_ONLY_SECONDARY`); a publisher-bound handle stays exclusive `ReadWrite`-only.
     /// A stale `expected_revision` refuses `RevisionConflict` and a repeated key replays the
     /// adapter's recorded receipt.
     pub async fn update_record(
         &self,
         request: &MemoryRecordsUpdateRequest,
     ) -> SpokeResult<MemoryRecordsUpdateResponse> {
-        if let SpokeResult::Reject(reject) = self.ensure_writable() {
+        let (writable, publish_mode) = self.ensure_settle_writable();
+        if let SpokeResult::Reject(reject) = writable {
             return SpokeResult::Reject(reject);
         }
         let body = match self.forced_request(request) {
@@ -2145,7 +2185,7 @@ impl Mind {
                 operation: "memory.records.update",
                 begin_failure: "the record update transaction could not begin",
                 idempotency_key: &key,
-                publish_mode: PublishMode::RequirePublisher,
+                publish_mode,
             },
             lease,
             deadline,
@@ -2198,14 +2238,18 @@ impl Mind {
         .await
     }
 
-    /// Tombstone one record: the adapter's staged `delete_record`, settled by the one fold. The
-    /// content is emptied and the tombstone retained; a stale revision refuses and a repeated key
-    /// replays the adapter's recorded receipt.
+    /// Tombstone one record: the adapter's staged `delete_record`, settled by the one fold. When
+    /// no journal publisher is bound, fresh deletions settle atomically in a single
+    /// `BEGIN IMMEDIATE` transaction under both `ReadWrite` and `SharedSqlite` (`ReadOnly`
+    /// refuses `READ_ONLY_SECONDARY`); a publisher-bound handle stays exclusive `ReadWrite`-only.
+    /// The content is emptied and the tombstone retained; a stale revision refuses and a repeated
+    /// key replays the adapter's recorded receipt.
     pub async fn delete_record(
         &self,
         request: &MemoryRecordsDeleteRequest,
     ) -> SpokeResult<MemoryRecordsDeleteResponse> {
-        if let SpokeResult::Reject(reject) = self.ensure_writable() {
+        let (writable, publish_mode) = self.ensure_settle_writable();
+        if let SpokeResult::Reject(reject) = writable {
             return SpokeResult::Reject(reject);
         }
         let body = match self.forced_request(request) {
@@ -2229,7 +2273,7 @@ impl Mind {
                 operation: "memory.records.delete",
                 begin_failure: "the record deletion transaction could not begin",
                 idempotency_key: &key,
-                publish_mode: PublishMode::RequirePublisher,
+                publish_mode,
             },
             lease,
             deadline,
@@ -3172,16 +3216,189 @@ impl Mind {
         page
     }
 
+    /// One keyset page of this Mind's retired (superseded or revoked) non-document rows, in
+    /// `entry_id ASC` order: live `knowledge_read` admitted on one read transaction at one sampled
+    /// instant, then the store's retired-page helper on it, rolled back after the read.
+    ///
+    /// Each row carries its stored `entry_id`, `revision`, `superseded_by`, `revoked_at` and
+    /// decoded payload. A cursor is opaque (`kr1.`) and binds the caller, the Mind, its collection,
+    /// the admitted disclosure predicate and the retired snapshot with the live covering grant
+    /// revisions; tampering or continuing after the retired set or a covering grant moved answers
+    /// `CURSOR_INVALID`. A page is `1..=512` rows; the read writes nothing and is safe under
+    /// `AccessMode::ReadOnly` and `AccessMode::SharedSqlite`.
+    pub async fn knowledge_list_retired(
+        &self,
+        limit: std::num::NonZeroU32,
+        cursor: Option<&str>,
+    ) -> SpokeResult<KnowledgeRetiredPage> {
+        let scope = if self.frame.is_none() {
+            crate::base_scope(self.row.id.as_str().to_string())
+        } else {
+            match self.disclosure_scope() {
+                SpokeResult::Ok(scope) => scope,
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            }
+        };
+        let mut lease = match self.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return retryable_internal("mind storage is unavailable"),
+        };
+        let mut guard = match TransactionGuard::begin(&mut lease, "BEGIN DEFERRED").await {
+            Ok(guard) => guard,
+            Err(error) => {
+                return retryable_internal(format!(
+                    "knowledge retired list transaction could not begin: {error}"
+                ))
+            }
+        };
+        let now = Utc::now();
+        if let Err(error) = self
+            .adapter
+            .require_space_grants_at(
+                &mut guard,
+                &principal(&self.caller),
+                self.row.id.as_str(),
+                &["knowledge_read"],
+                now,
+            )
+            .await
+        {
+            let _ = guard.rollback().await;
+            return match error {
+                SpiError::Settlement(reject) => SpokeResult::Reject(reject),
+                other => retryable_internal(format!("knowledge admission failed: {other}")),
+            };
+        }
+        let grant_revisions = match self
+            .adapter
+            .covering_grant_revisions(
+                &mut guard,
+                &principal(&self.caller),
+                self.row.id.as_str(),
+                "knowledge_read",
+                now,
+            )
+            .await
+        {
+            Ok(revisions) => revisions,
+            Err(SpiError::Settlement(reject)) => {
+                let _ = guard.rollback().await;
+                return SpokeResult::Reject(reject);
+            }
+            Err(_) => {
+                let _ = guard.rollback().await;
+                return retryable_internal("the covering grant set could not be read");
+            }
+        };
+        let page = knowledge_list_retired(
+            &mut guard,
+            &KnowledgeRetiredPageQuery {
+                collection: &self.row.knowledge.collection,
+                principal_id: self.caller.as_str(),
+                space_id: self.row.id.as_str(),
+                scope: &scope,
+                limit: limit.get() as usize,
+                after: cursor,
+                grant_revisions: &grant_revisions,
+            },
+        )
+        .await;
+        let _ = guard.rollback().await;
+        page
+    }
+
+    /// Walk one entry's persisted supersession lineage and retained revision checkpoints:
+    /// `knowledge_read` admitted on one read transaction, then the store's history-chain helper
+    /// on it, rolled back after the read.
+    ///
+    /// The chain starts from the requested entry and follows reverse `superseded_by` links to its
+    /// predecessors, then `superseded_by` links to its successors, ordered oldest first. Each node
+    /// carries the stored row's `entry_id`, `revision`, `superseded_by`, `revoked_at`, decoded
+    /// payload and retained revision checkpoints. At most 32 edges are followed from the requested
+    /// entry; a repeated id sets `cycle` and a walk stopped at the bound with an edge remaining
+    /// sets `truncated`. A missing or hidden entry answers `KNOWLEDGE_ENTRY_NOT_FOUND`. The read
+    /// writes nothing and is safe under `AccessMode::ReadOnly` and `AccessMode::SharedSqlite`.
+    pub async fn knowledge_history_chain(
+        &self,
+        entry_id: &str,
+    ) -> SpokeResult<KnowledgeHistoryChain> {
+        let scope = if self.frame.is_none() {
+            crate::base_scope(self.row.id.as_str().to_string())
+        } else {
+            match self.disclosure_scope() {
+                SpokeResult::Ok(scope) => scope,
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            }
+        };
+        let mut lease = match self.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return retryable_internal("mind storage is unavailable"),
+        };
+        let mut guard = match TransactionGuard::begin(&mut lease, "BEGIN DEFERRED").await {
+            Ok(guard) => guard,
+            Err(error) => {
+                return retryable_internal(format!(
+                    "knowledge history transaction could not begin: {error}"
+                ))
+            }
+        };
+        if let Err(reject) = self.admit_knowledge_read(&mut guard).await {
+            let _ = guard.rollback().await;
+            return SpokeResult::Reject(reject);
+        }
+        let chain = knowledge_history_chain(
+            &mut guard,
+            &KnowledgeHistoryChainQuery {
+                collection: &self.row.knowledge.collection,
+                entry_id,
+                scope: &scope,
+            },
+        )
+        .await;
+        let _ = guard.rollback().await;
+        chain
+    }
+
     /// Rank the documents this caller is currently admitted to and return the highest-scoring
     /// sections.
     ///
     /// The handle resolves its registered collection and delegates to the served layered read's
     /// own admitted search: discovery and every hit are re-authorized on live authority, the
     /// candidate set is pinned before ranking and re-derived at the ranking boundary, and only
-    /// admitted sections are ranked. The facade adds no lexical or vector implementation. A
-    /// revoked grant, an unregistered Mind, a moved projection and a lagging document keep the
-    /// underlying read refusals.
+    /// admitted sections are ranked. When the host bound an embedder with a serving identity, the
+    /// query text is embedded through it and the served read ranks lexically plus by vector under
+    /// that identity; without an embedder, without an identity, or when the embedder answers
+    /// unavailable, the read falls back to the existing lexical path unchanged. A revoked grant,
+    /// an unregistered Mind, a moved projection and a lagging document keep the underlying read
+    /// refusals.
     pub async fn search(&self, query: &str, limit: usize) -> SpokeResult<Vec<SearchHit>> {
+        self.search_admitted(query, None, limit).await
+    }
+
+    /// [`Self::search`] with a caller-supplied query embedding and identity: the vector channel
+    /// ranks alongside the lexical channel under that identity, without calling the host
+    /// embedder. The admitted set, live grants, projection digest revalidation, deterministic
+    /// order and `SearchHit` semantics are the same as [`Self::search`].
+    pub async fn search_with_vector(
+        &self,
+        query: &str,
+        vector: mindcore_spi::VectorQuery,
+        limit: usize,
+    ) -> SpokeResult<Vec<SearchHit>> {
+        if let SpokeResult::Reject(reject) = validate_query_vector(&vector) {
+            return SpokeResult::Reject(reject);
+        }
+        self.search_admitted(query, Some(vector), limit).await
+    }
+
+    /// The shared admitted search behind [`Self::search`] and [`Self::search_with_vector`]: an
+    /// embedded query when none is supplied, lexical when the embedder is absent or unavailable.
+    async fn search_admitted(
+        &self,
+        query: &str,
+        vector: Option<mindcore_spi::VectorQuery>,
+        limit: usize,
+    ) -> SpokeResult<Vec<SearchHit>> {
         if limit == 0 {
             return reject(
                 SpokeRejectCode::InvalidInput,
@@ -3209,14 +3426,75 @@ impl Mind {
         if let SpokeResult::Reject(reject) = port.ensure(&scope, &collection).await {
             return SpokeResult::Reject(reject);
         }
-        match layered
-            .reader()
-            .search(Some(&layered.scope(&collection)), query, limit)
-            .await
-        {
+        let vector = match vector {
+            Some(vector) => Some(vector),
+            None => match self.query_vector(query).await {
+                SpokeResult::Ok(vector) => vector,
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            },
+        };
+        let ranked = match vector {
+            Some(vector) => {
+                layered
+                    .search_with_vector(
+                        Some(&layered.scope(&collection)),
+                        query,
+                        Some(&vector),
+                        limit,
+                    )
+                    .await
+            }
+            None => {
+                layered
+                    .reader()
+                    .search(Some(&layered.scope(&collection)), query, limit)
+                    .await
+            }
+        };
+        match ranked {
             Ok(hits) => SpokeResult::Ok(hits),
             Err(error) => crate::spoke::layer_refusal(error, &collection),
         }
+    }
+
+    /// Embed one query under the host-bound embedder's serving identity; `None` when no embedder
+    /// or identity is configured, or the embedder reports embeddings unavailable.
+    async fn query_vector(&self, query: &str) -> SpokeResult<Option<mindcore_spi::VectorQuery>> {
+        let Some(embedder) = self.providers.embedder.as_deref() else {
+            return SpokeResult::Ok(None);
+        };
+        let Some(identity) = embedder.identity() else {
+            return SpokeResult::Ok(None);
+        };
+        let vectors = match embedder.embed_batch(&[query.to_owned()]).await {
+            Ok(vectors) => vectors,
+            Err(SpiError::EmbeddingsUnavailable) => return SpokeResult::Ok(None),
+            Err(error) => return SpokeResult::Reject(workflow_reject(error)),
+        };
+        if vectors.len() != 1 {
+            return SpokeResult::Reject(workflow_reject(SpiError::EmbeddingFailed(format!(
+                "provider returned {} vectors for 1 text",
+                vectors.len()
+            ))));
+        }
+        let vector = vectors.into_iter().next().expect("one vector");
+        if identity.dim == 0 || vector.len() != identity.dim {
+            return SpokeResult::Reject(workflow_reject(SpiError::EmbeddingFailed(format!(
+                "provider returned dimension {} for a {}-dimension identity",
+                vector.len(),
+                identity.dim
+            ))));
+        }
+        if vector.iter().any(|value| !value.is_finite()) || vector.iter().all(|value| *value == 0.0)
+        {
+            return SpokeResult::Reject(workflow_reject(SpiError::EmbeddingFailed(
+                "provider returned an unusable vector".to_string(),
+            )));
+        }
+        SpokeResult::Ok(Some(mindcore_spi::VectorQuery {
+            vector,
+            identity: identity.clone(),
+        }))
     }
 
     /// The standard view of one primary-collection entry named by its opaque v1 id. The Mind is
@@ -4018,7 +4296,7 @@ impl Mind {
         &self,
         request: &MemoryCandidatesDismissRequest,
     ) -> SpokeResult<MemoryCandidatesDismissResponse> {
-        let (writable, publish_mode) = self.ensure_review_writable();
+        let (writable, publish_mode) = self.ensure_settle_writable();
         if let SpokeResult::Reject(reject) = writable {
             return SpokeResult::Reject(reject);
         }
@@ -4101,7 +4379,7 @@ impl Mind {
         decision: &Decision,
         idempotency_key: &str,
     ) -> SpokeResult<MemoryWriteOutcome<MemoryCandidatesReviewResponse>> {
-        let (writable, publish_mode) = self.ensure_review_writable();
+        let (writable, publish_mode) = self.ensure_settle_writable();
         if let SpokeResult::Reject(reject) = writable {
             return SpokeResult::Reject(reject);
         }
@@ -4339,5 +4617,1005 @@ impl Mind {
             Ok(outcome) => SpokeResult::Ok(outcome),
             Err(error) => SpokeResult::Reject(workflow_reject(error)),
         }
+    }
+}
+
+/// Retired/history read tests: live grant gating, cursor binding, visibility after
+/// supersede/revoke and read-only operation under `ReadOnly` and `SharedSqlite`.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ingest::SourceDocument;
+    use crate::spoke::entry::activation;
+    use crate::{Embedder, EmbeddingIdentity, MindProviders};
+    use mindcore_base::ir::MemoryGrantRow;
+    use mindcore_spi::VectorQuery;
+    use mindcore_sqlite::vectors::encode_vector;
+    use mindcore_sqlite::{AccessMode, OpenMode, TenantAuthorities};
+    use serde_json::Number;
+    use spoke_schemas::data::knowledge_entry::{KnowledgeEntryBody, KnowledgeEntryCanonicalName};
+    use std::num::{NonZeroU32, NonZeroU64};
+    use std::path::Path;
+    use tempfile::TempDir;
+
+    const SEARCH_TENANT: &str = "acme";
+    const SEARCH_BODY: &str = "Silver birch bark under snow\n银桦树的树皮在雪下\n";
+    const VECTOR_QUERY: &str = "zebraquasar";
+
+    fn search_identity() -> EmbeddingIdentity {
+        EmbeddingIdentity {
+            provider_id: "test".to_owned(),
+            model_id: "scripted".to_owned(),
+            model_version: "1".to_owned(),
+            dim: 2,
+        }
+    }
+
+    struct ScriptedEmbedder {
+        identity: Option<EmbeddingIdentity>,
+    }
+
+    #[async_trait::async_trait]
+    impl Embedder for ScriptedEmbedder {
+        fn identity(&self) -> Option<&EmbeddingIdentity> {
+            self.identity.as_ref()
+        }
+
+        async fn embed_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, SpiError> {
+            Ok(texts
+                .iter()
+                .map(|text| {
+                    if text == VECTOR_QUERY {
+                        vec![1.0, 0.0]
+                    } else {
+                        vec![0.0, 1.0]
+                    }
+                })
+                .collect())
+        }
+    }
+
+    struct SearchFixture {
+        _dir: TempDir,
+        store: MindStore,
+        repos: Arc<crate::spoke::entry::TenantRepos>,
+        principal: Principal,
+        mind: String,
+        collection: String,
+    }
+
+    async fn search_fixture() -> SearchFixture {
+        let dir = TempDir::new().expect("temporary root");
+        let authorities = Arc::new(ok(
+            TenantAuthorities::open(dir.path().join("authority")).await
+        ));
+        let repos = Arc::new(crate::spoke::entry::TenantRepos::new(Arc::clone(
+            &authorities,
+        )));
+        let authority = ok(authorities.for_tenant(SEARCH_TENANT).await);
+        ok(activation::activate(&authority.connection).await);
+        ok(repos.for_tenant(SEARCH_TENANT).await);
+        let store = MindStore::from_tenant(&authority, HostServices::single_threaded());
+        let created = ok(crate::minds::create(&store, &request(OWNER)).await);
+        let principal: Principal = serde_json::from_value(json!({
+            "principal_id": OWNER,
+            "extensions": {"mindcore": {"tenant": SEARCH_TENANT}},
+        }))
+        .expect("the host principal");
+        let mind = created.id.as_str().to_owned();
+        let collection = mindcore_sqlite::minds::knowledge_collection_of(&created.id);
+        SearchFixture {
+            _dir: dir,
+            store,
+            repos,
+            principal,
+            mind,
+            collection,
+        }
+    }
+
+    impl SearchFixture {
+        async fn handle_with(&self, providers: MindProviders) -> Mind {
+            ok(Mind::open_authenticated(
+                &self.store,
+                self.principal.clone(),
+                &self.mind,
+                &self.repos,
+            )
+            .await)
+            .with_providers(providers)
+        }
+
+        async fn handle(&self) -> Mind {
+            self.handle_with(MindProviders::default()).await
+        }
+    }
+
+    async fn write_search_document(handle: &Mind, entry_id: &str, body: &str) {
+        ok(handle
+            .write_document(
+                &SourceDocument {
+                    entry_id: entry_id.to_owned(),
+                    bytes: body.to_owned(),
+                },
+                None,
+                &format!("req-{entry_id}"),
+            )
+            .await);
+        // Ensure the published head is projected before the test plants its vector row.
+        let _ = ok(handle.search("projection-warmup-absent", 1).await);
+    }
+
+    async fn store_section_vector(fixture: &SearchFixture, entry_id: &str, vector: &[f32]) {
+        let identity = search_identity();
+        let mut lease = fixture.store.connection().acquire().await.expect("conn");
+        let section_id: String = sqlx::query_scalar(
+            "SELECT section_id FROM sections \
+             WHERE collection = ?1 AND entry_id = ?2 \
+               AND kind NOT IN ('rule', 'rule.waivable', 'procedure') \
+             ORDER BY byte_start, section_id LIMIT 1",
+        )
+        .bind(&fixture.collection)
+        .bind(entry_id)
+        .fetch_one(&mut *lease)
+        .await
+        .expect("a non-reserved projected section");
+        sqlx::query(
+            "INSERT INTO vectors (collection, entry_id, section_id, provider, model, \
+             model_version, dimensions, embedding) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        )
+        .bind(&fixture.collection)
+        .bind(entry_id)
+        .bind(&section_id)
+        .bind(&identity.provider_id)
+        .bind(&identity.model_id)
+        .bind(&identity.model_version)
+        .bind(identity.dim as i64)
+        .bind(ok(encode_vector(vector)))
+        .execute(&mut *lease)
+        .await
+        .expect("the vector row");
+    }
+
+    #[tokio::test]
+    async fn search_uses_embedder_hybrid_and_falls_back_to_lexical() {
+        let fixture = search_fixture().await;
+        let hybrid_handle = fixture
+            .handle_with(MindProviders {
+                embedder: Some(Arc::new(ScriptedEmbedder {
+                    identity: Some(search_identity()),
+                })),
+                ..MindProviders::default()
+            })
+            .await;
+        let lexical_handle = fixture.handle().await;
+        let no_identity_handle = fixture
+            .handle_with(MindProviders {
+                embedder: Some(Arc::new(ScriptedEmbedder { identity: None })),
+                ..MindProviders::default()
+            })
+            .await;
+
+        write_search_document(&hybrid_handle, "spec.notes", SEARCH_BODY).await;
+        store_section_vector(&fixture, "spec.notes", &[1.0, 0.0]).await;
+
+        let hybrid = ok(hybrid_handle.search(VECTOR_QUERY, 10).await);
+        assert!(
+            hybrid.iter().any(|hit| {
+                hit.handle.document.entry_id == "spec.notes"
+                    && hit.handle.document.collection == fixture.collection
+            }),
+            "the embedder path reaches a candidate only the vector channel ranks: {hybrid:?}"
+        );
+
+        assert!(
+            ok(lexical_handle.search(VECTOR_QUERY, 10).await).is_empty(),
+            "without an embedder the same query has no lexical match"
+        );
+        let lexical = ok(lexical_handle.search("birch", 10).await);
+        assert_eq!(
+            lexical,
+            ok(no_identity_handle.search("birch", 10).await),
+            "missing identity falls back to the lexical path unchanged"
+        );
+        assert!(lexical
+            .iter()
+            .any(|hit| hit.handle.document.entry_id == "spec.notes"));
+        assert!(
+            ok(no_identity_handle.search(VECTOR_QUERY, 10).await).is_empty(),
+            "an embedder without a serving identity ranks lexically only"
+        );
+    }
+
+    #[tokio::test]
+    async fn search_with_vector_ranks_the_explicit_query_vector() {
+        let fixture = search_fixture().await;
+        let handle = fixture.handle().await;
+        write_search_document(&handle, "spec.notes", SEARCH_BODY).await;
+        store_section_vector(&fixture, "spec.notes", &[1.0, 0.0]).await;
+
+        let hits = ok(handle
+            .search_with_vector(
+                VECTOR_QUERY,
+                VectorQuery {
+                    vector: vec![1.0, 0.0],
+                    identity: search_identity(),
+                },
+                10,
+            )
+            .await);
+        assert!(hits
+            .iter()
+            .any(|hit| hit.handle.document.entry_id == "spec.notes"));
+        assert!(
+            ok(handle.search(VECTOR_QUERY, 10).await).is_empty(),
+            "the explicit path is not the default embedder path"
+        );
+
+        let mut other_identity = search_identity();
+        other_identity.model_version = "2".to_owned();
+        assert!(
+            ok(handle
+                .search_with_vector(
+                    VECTOR_QUERY,
+                    VectorQuery {
+                        vector: vec![1.0, 0.0],
+                        identity: other_identity,
+                    },
+                    10,
+                )
+                .await)
+            .is_empty(),
+            "a vector under another identity never matches the stored row"
+        );
+
+        assert_eq!(
+            code(
+                handle
+                    .search_with_vector(
+                        VECTOR_QUERY,
+                        VectorQuery {
+                            vector: vec![1.0],
+                            identity: search_identity(),
+                        },
+                        10,
+                    )
+                    .await
+            ),
+            SpokeRejectCode::InvalidInput,
+            "a vector that disagrees with its identity dimension is invalid input"
+        );
+    }
+
+    #[tokio::test]
+    async fn search_and_search_with_vector_refuse_after_grant_revocation() {
+        let fixture = search_fixture().await;
+        let handle = fixture
+            .handle_with(MindProviders {
+                embedder: Some(Arc::new(ScriptedEmbedder {
+                    identity: Some(search_identity()),
+                })),
+                ..MindProviders::default()
+            })
+            .await;
+        write_search_document(&handle, "spec.notes", SEARCH_BODY).await;
+        store_section_vector(&fixture, "spec.notes", &[1.0, 0.0]).await;
+        ok(handle.search("birch", 10).await);
+
+        sqlx::query(
+            "UPDATE memory_grants SET revoked_at = ? \
+             WHERE space_id = ? AND principal_id = ? AND revoked_at IS NULL",
+        )
+        .bind(Utc::now().to_rfc3339())
+        .bind(&fixture.mind)
+        .bind(OWNER)
+        .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
+        .await
+        .expect("revoke the owner's grants");
+
+        for result in [
+            handle.search("birch", 10).await,
+            handle
+                .search_with_vector(
+                    VECTOR_QUERY,
+                    VectorQuery {
+                        vector: vec![1.0, 0.0],
+                        identity: search_identity(),
+                    },
+                    10,
+                )
+                .await,
+        ] {
+            let refused = match result {
+                SpokeResult::Reject(reject) => reject,
+                SpokeResult::Ok(_) => panic!("a revoked grant must refuse search"),
+            };
+            assert_eq!(refused.code, SpokeRejectCode::NotAuthorized);
+            assert!(refused.details.is_none(), "{refused:?}");
+        }
+    }
+
+    const OWNER: &str = "caller_owner";
+    const READER: &str = "caller_reader";
+    const WRITER: &str = "caller_writer";
+
+    fn request(owner: &str) -> crate::minds::CreateMind {
+        crate::minds::CreateMind {
+            mind_id: None,
+            display_name: Some("Wren".to_string()),
+            owner: CallerId::new(owner),
+        }
+    }
+
+    fn ok<T>(result: SpokeResult<T>) -> T {
+        match result {
+            SpokeResult::Ok(value) => value,
+            SpokeResult::Reject(reject) => panic!("expected success, got {reject:?}"),
+        }
+    }
+
+    fn code<T>(result: SpokeResult<T>) -> SpokeRejectCode {
+        match result {
+            SpokeResult::Reject(reject) => reject.code,
+            SpokeResult::Ok(_) => panic!("expected a refusal"),
+        }
+    }
+
+    fn entry(entry_id: &str, name: &str) -> KnowledgeEntry {
+        KnowledgeEntry {
+            adoption_anchor: None,
+            body: KnowledgeEntryBody::default(),
+            canonical_name: KnowledgeEntryCanonicalName::try_from(name.to_string())
+                .expect("a valid canonical name"),
+            created_at: None,
+            disclosure: None,
+            entry_id: entry_id.to_string(),
+            entry_type: "character".to_string(),
+            extensions: std::collections::HashMap::new(),
+            modules: std::collections::HashMap::new(),
+            owner: None,
+            revision: Some(1),
+            schema_version: NonZeroU64::new(1).expect("a non-zero schema version"),
+            source_anchor: Some(
+                serde_json::from_value(json!({
+                    "schema_version": 1,
+                    "source_id": format!("docs/{entry_id}"),
+                    "extensions": {"mindcore": {}},
+                }))
+                .expect("a valid Fact source anchor"),
+            ),
+            status: "confirmed".to_string(),
+            updated_at: None,
+        }
+    }
+
+    async fn grant(store: &MindStore, space_id: &str, principal: &str, capabilities: &[&str]) {
+        let row = MemoryGrantRow {
+            grant_id: mint("grt"),
+            space_id: SpaceId::new(space_id),
+            subject_id: None,
+            principal_id: CallerId::new(principal),
+            capabilities: capabilities
+                .iter()
+                .map(|capability| capability.to_string())
+                .collect(),
+            context_ids: Vec::new(),
+            shared_access: false,
+            expires_at: None,
+            revoked_at: None,
+            revision: Number::from(1),
+            created_at: Utc::now().to_rfc3339(),
+            extensions: Map::new(),
+        };
+        let mut lease = store.connection().acquire().await.expect("conn");
+        let mut tx = lease.transaction().await.expect("begin the grant write");
+        SqliteMemoryRepository
+            .insert_grant(&mut tx, &row)
+            .await
+            .expect("insert the grant");
+        tx.commit().await.expect("commit the grant");
+    }
+
+    fn page_limit(limit: u32) -> NonZeroU32 {
+        NonZeroU32::new(limit).expect("a positive page limit")
+    }
+
+    async fn seeded(path: &Path) -> (MindStore, MindId, Mind) {
+        let store = MindStore::open(path).await.expect("open store");
+        let created = ok(crate::minds::create(&store, &request(OWNER)).await);
+        let owner = CallerId::new(OWNER);
+        let handle = ok(Mind::open(&store, &owner, &created.id).await);
+        for (entry_id, name) in [("ke_a", "alpha"), ("ke_b", "beta"), ("ke_c", "gamma")] {
+            ok(handle
+                .knowledge_put(entry(entry_id, name), None, &format!("put-{entry_id}"))
+                .await);
+        }
+        ok(handle
+            .knowledge_supersede("ke_a", 1, "ke_b", "supersede-ke-a")
+            .await);
+        ok(handle
+            .knowledge_revoke("ke_c", Some(1), "revoke-ke-c")
+            .await);
+        (store, created.id, handle)
+    }
+
+    #[tokio::test]
+    async fn knowledge_retired_list_and_history_chain_show_supersede_and_revoke() {
+        let dir = TempDir::new().expect("temp dir");
+        let (store, mind_id, handle) = seeded(&dir.path().join("minds.db")).await;
+
+        let page = ok(handle.knowledge_list_retired(page_limit(10), None).await);
+        let ids: Vec<&str> = page
+            .entries
+            .iter()
+            .map(|row| row.entry_id.as_str())
+            .collect();
+        assert_eq!(ids, ["ke_a", "ke_c"]);
+        let superseded = &page.entries[0];
+        assert_eq!(superseded.revision, 2);
+        assert_eq!(superseded.superseded_by.as_deref(), Some("ke_b"));
+        assert_eq!(superseded.revoked_at, None);
+        assert_eq!(superseded.entry.canonical_name.as_str(), "alpha");
+        let revoked = &page.entries[1];
+        assert_eq!(revoked.revision, 2);
+        assert_eq!(revoked.superseded_by, None);
+        assert!(revoked.revoked_at.is_some());
+        assert_eq!(revoked.entry.canonical_name.as_str(), "gamma");
+        assert!(page.next_cursor.is_none());
+
+        let first = ok(handle.knowledge_list_retired(page_limit(1), None).await);
+        assert_eq!(first.entries.len(), 1);
+        let cursor = first
+            .next_cursor
+            .clone()
+            .expect("the retired page continues");
+        let second = ok(handle
+            .knowledge_list_retired(page_limit(1), Some(&cursor))
+            .await);
+        assert_eq!(second.entries.len(), 1);
+        assert_eq!(second.entries[0].entry_id, "ke_c");
+        assert!(second.next_cursor.is_none());
+
+        grant(&store, mind_id.as_str(), READER, &["knowledge_read"]).await;
+        let reader = CallerId::new(READER);
+        let reader_handle = ok(Mind::open(&store, &reader, &mind_id).await);
+        assert_eq!(
+            code(
+                reader_handle
+                    .knowledge_list_retired(page_limit(1), Some(&cursor))
+                    .await
+            ),
+            SpokeRejectCode::CursorInvalid,
+            "a cursor is bound to the principal that was issued it"
+        );
+        assert_eq!(
+            code(
+                handle
+                    .knowledge_list_retired(page_limit(1), Some("kr1.not-json"))
+                    .await
+            ),
+            SpokeRejectCode::CursorInvalid
+        );
+
+        let chain = ok(handle.knowledge_history_chain("ke_a").await);
+        let chain_ids: Vec<&str> = chain
+            .nodes
+            .iter()
+            .map(|node| node.entry_id.as_str())
+            .collect();
+        assert_eq!(chain_ids, ["ke_a", "ke_b"]);
+        assert!(!chain.cycle && !chain.truncated);
+        assert_eq!(chain.nodes[0].revision, 2);
+        assert_eq!(chain.nodes[0].superseded_by.as_deref(), Some("ke_b"));
+        assert_eq!(chain.nodes[0].revisions, vec![1, 2]);
+        assert_eq!(chain.nodes[0].entry.canonical_name.as_str(), "alpha");
+        assert_eq!(chain.nodes[1].revision, 1);
+        assert_eq!(chain.nodes[1].superseded_by, None);
+
+        let from_live = ok(handle.knowledge_history_chain("ke_b").await);
+        let live_ids: Vec<&str> = from_live
+            .nodes
+            .iter()
+            .map(|node| node.entry_id.as_str())
+            .collect();
+        assert_eq!(
+            live_ids,
+            ["ke_a", "ke_b"],
+            "the walk reaches predecessors too"
+        );
+        let revoked_chain = ok(handle.knowledge_history_chain("ke_c").await);
+        assert_eq!(revoked_chain.nodes.len(), 1);
+        assert!(revoked_chain.nodes[0].revoked_at.is_some());
+        assert_eq!(
+            code(handle.knowledge_history_chain("ke_missing").await),
+            SpokeRejectCode::KnowledgeEntryNotFound
+        );
+    }
+
+    #[tokio::test]
+    async fn knowledge_retired_reads_require_live_knowledge_read_grant() {
+        let dir = TempDir::new().expect("temp dir");
+        let (store, mind_id, handle) = seeded(&dir.path().join("minds.db")).await;
+
+        grant(&store, mind_id.as_str(), WRITER, &["knowledge_write"]).await;
+        let writer = CallerId::new(WRITER);
+        let writer_handle = ok(Mind::open(&store, &writer, &mind_id).await);
+        assert_eq!(
+            code(
+                writer_handle
+                    .knowledge_list_retired(page_limit(10), None)
+                    .await
+            ),
+            SpokeRejectCode::NotAuthorized,
+            "the retired list needs knowledge_read"
+        );
+        assert_eq!(
+            code(writer_handle.knowledge_history_chain("ke_a").await),
+            SpokeRejectCode::NotAuthorized,
+            "the history chain needs knowledge_read"
+        );
+
+        grant(&store, mind_id.as_str(), READER, &["knowledge_read"]).await;
+        let reader = CallerId::new(READER);
+        let reader_handle = ok(Mind::open(&store, &reader, &mind_id).await);
+        ok(reader_handle
+            .knowledge_list_retired(page_limit(10), None)
+            .await);
+        ok(reader_handle.knowledge_history_chain("ke_a").await);
+
+        sqlx::query(
+            "UPDATE memory_grants SET revoked_at = ? \
+                 WHERE space_id = ? AND principal_id = ? AND revoked_at IS NULL",
+        )
+        .bind(Utc::now().to_rfc3339())
+        .bind(mind_id.as_str())
+        .bind(READER)
+        .execute(&mut *store.connection().acquire().await.expect("conn"))
+        .await
+        .expect("revoke the reader's grant");
+        assert_eq!(
+            code(
+                reader_handle
+                    .knowledge_list_retired(page_limit(10), None)
+                    .await
+            ),
+            SpokeRejectCode::NotAuthorized,
+            "a revoked grant refuses the next retired list on the open handle"
+        );
+        assert_eq!(
+            code(reader_handle.knowledge_history_chain("ke_a").await),
+            SpokeRejectCode::NotAuthorized,
+            "a revoked grant refuses the next history chain on the open handle"
+        );
+        ok(handle.knowledge_list_retired(page_limit(10), None).await);
+    }
+
+    const SUBJECT: &str = "subj_wren";
+
+    fn subject_ensure(space: &str) -> MemorySubjectsEnsureRequest {
+        serde_json::from_value(json!({ "space_id": space, "subject_id": SUBJECT }))
+            .expect("a subject ensure request")
+    }
+
+    fn record_create(space: &str, key: &str, text: &str) -> MemoryRecordsCreateRequest {
+        serde_json::from_value(json!({
+            "space_id": space,
+            "subject_id": SUBJECT,
+            "kind": "fact",
+            "content": { "text": text },
+            "scope": { "visibility": "shared" },
+            "idempotency_key": key,
+        }))
+        .expect("a record creation request")
+    }
+
+    fn record_update(
+        space: &str,
+        record_id: &str,
+        expected_revision: u64,
+        text: &str,
+        key: &str,
+    ) -> MemoryRecordsUpdateRequest {
+        serde_json::from_value(json!({
+            "space_id": space,
+            "record_id": record_id,
+            "content": { "text": text },
+            "expected_revision": expected_revision,
+            "idempotency_key": key,
+        }))
+        .expect("a record update request")
+    }
+
+    fn record_delete(
+        space: &str,
+        record_id: &str,
+        expected_revision: u64,
+        key: &str,
+    ) -> MemoryRecordsDeleteRequest {
+        serde_json::from_value(json!({
+            "space_id": space,
+            "record_id": record_id,
+            "expected_revision": expected_revision,
+            "idempotency_key": key,
+        }))
+        .expect("a record deletion request")
+    }
+
+    fn record_get(space: &str, record_id: &str) -> MemoryRecordsGetRequest {
+        serde_json::from_value(json!({ "space_id": space, "record_id": record_id }))
+            .expect("a record read request")
+    }
+
+    fn value_of<T: serde::Serialize>(value: &T) -> Value {
+        serde_json::to_value(value).expect("a serializable response")
+    }
+
+    async fn publisher_handle(store: &MindStore, mind_id: &MindId, journal: &Path) -> Mind {
+        std::fs::create_dir_all(journal).expect("create the journal root");
+        let owner = CallerId::new(OWNER);
+        let handle = ok(Mind::open(store, &owner, mind_id).await)
+            .with_journal_publisher(crate::journal_dir(journal));
+        ok(handle
+            .ensure_subject(&subject_ensure(mind_id.as_str()))
+            .await);
+        handle
+    }
+
+    async fn create_seed_record(handle: &Mind, space: &str, key: &str) -> String {
+        value_of(&ok(handle
+            .create_record(&record_create(space, key, "the first text"))
+            .await))["result"]["record_id"]
+            .as_str()
+            .expect("a record id")
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn record_mutations_without_publisher_work_under_read_write_and_shared_sqlite() {
+        let dir = TempDir::new().expect("temp dir");
+        let path = dir.path().join("minds.db");
+        let store = MindStore::open(&path).await.expect("open store");
+        let created = ok(crate::minds::create(&store, &request(OWNER)).await);
+        let space = created.id.as_str().to_string();
+        let journal = dir.path().join("journal");
+        let publisher = publisher_handle(&store, &created.id, &journal).await;
+        let updated_id = create_seed_record(&publisher, &space, "seed-update").await;
+        let deleted_id = create_seed_record(&publisher, &space, "seed-delete").await;
+        let shared_id = create_seed_record(&publisher, &space, "seed-shared").await;
+        drop(publisher);
+
+        let owner = CallerId::new(OWNER);
+        let handle = ok(Mind::open(&store, &owner, &created.id).await);
+        assert_eq!(handle.access_mode(), AccessMode::ReadWrite);
+        let updated = value_of(&ok(handle
+            .update_record(&record_update(
+                &space,
+                &updated_id,
+                1,
+                "the corrected text",
+                "rw-update",
+            ))
+            .await));
+        assert_eq!(updated["status"], "committed");
+        assert_eq!(updated["result"]["revision"], 2);
+        let replayed = value_of(&ok(handle
+            .update_record(&record_update(
+                &space,
+                &updated_id,
+                1,
+                "the corrected text",
+                "rw-update",
+            ))
+            .await));
+        assert_eq!(
+            replayed["receipt_id"], updated["receipt_id"],
+            "the same key replays the update receipt"
+        );
+        assert_eq!(
+            code(
+                handle
+                    .update_record(&record_update(
+                        &space,
+                        &updated_id,
+                        1,
+                        "stale text",
+                        "rw-stale",
+                    ))
+                    .await
+            ),
+            SpokeRejectCode::RevisionConflict,
+            "a stale expected_revision refuses"
+        );
+        let deleted = value_of(&ok(handle
+            .delete_record(&record_delete(&space, &deleted_id, 1, "rw-delete"))
+            .await));
+        assert_eq!(deleted["status"], "committed");
+        assert_eq!(deleted["result"]["tombstoned"], true);
+        let deleted_replay = value_of(&ok(handle
+            .delete_record(&record_delete(&space, &deleted_id, 1, "rw-delete"))
+            .await));
+        assert_eq!(
+            deleted_replay["receipt_id"], deleted["receipt_id"],
+            "the same key replays the deletion receipt"
+        );
+
+        // A pure-SQLite settlement completes inside the staging transaction: the intent is applied
+        // with its targets scrubbed and nothing is left pending.
+        let (state, targets): (String, String) = sqlx::query_as(
+            "SELECT state, targets_json FROM memory_journal \
+             WHERE op = 'memory.records.update' AND idempotency_key = ?",
+        )
+        .bind("rw-update")
+        .fetch_one(&mut *store.connection().acquire().await.expect("conn"))
+        .await
+        .expect("the update intent");
+        assert_eq!(state, "applied");
+        assert_eq!(targets, "[]");
+        let pending: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM memory_journal WHERE state = 'pending'")
+                .fetch_one(&mut *store.connection().acquire().await.expect("conn"))
+                .await
+                .expect("the pending intent count");
+        assert_eq!(pending, 0, "no record mutation leaves an unsettled intent");
+
+        // No publisher under SharedSqlite: updates and deletions settle atomically too.
+        let shared = MindStore::open_with_mode(&path, OpenMode::Auto)
+            .await
+            .expect("open shared-sqlite store");
+        assert_eq!(shared.access_mode(), AccessMode::SharedSqlite);
+        let shared_handle = ok(Mind::open(&shared, &owner, &created.id).await);
+        let shared_update = value_of(&ok(shared_handle
+            .update_record(&record_update(
+                &space,
+                &updated_id,
+                2,
+                "the shared correction",
+                "shared-update",
+            ))
+            .await));
+        assert_eq!(shared_update["result"]["revision"], 3);
+        let shared_delete = value_of(&ok(shared_handle
+            .delete_record(&record_delete(&space, &shared_id, 1, "shared-delete"))
+            .await));
+        assert_eq!(shared_delete["result"]["tombstoned"], true);
+        let shared_replay = value_of(&ok(shared_handle
+            .delete_record(&record_delete(&space, &shared_id, 1, "shared-delete"))
+            .await));
+        assert_eq!(shared_replay["receipt_id"], shared_delete["receipt_id"]);
+        assert_eq!(
+            store.access_mode(),
+            AccessMode::ReadWrite,
+            "the writer keeps exclusive ownership"
+        );
+    }
+
+    #[tokio::test]
+    async fn record_mutations_without_publisher_refuse_read_only_mode() {
+        let dir = TempDir::new().expect("temp dir");
+        let path = dir.path().join("minds.db");
+        let store = MindStore::open(&path).await.expect("open store");
+        let created = ok(crate::minds::create(&store, &request(OWNER)).await);
+        let space = created.id.as_str().to_string();
+        let journal = dir.path().join("journal");
+        let publisher = publisher_handle(&store, &created.id, &journal).await;
+        let record_id = create_seed_record(&publisher, &space, "seed-read-only").await;
+        drop(publisher);
+        store.close().await;
+
+        let read_only = MindStore::open_read_only(&path)
+            .await
+            .expect("open read-only store");
+        assert_eq!(read_only.access_mode(), AccessMode::ReadOnly);
+        let owner = CallerId::new(OWNER);
+        let handle = ok(Mind::open(&read_only, &owner, &created.id).await);
+        let update = handle
+            .update_record(&record_update(
+                &space,
+                &record_id,
+                1,
+                "never written",
+                "ro-update",
+            ))
+            .await;
+        assert!(
+            matches!(&update, SpokeResult::Reject(reject) if crate::is_read_only_secondary(reject)),
+            "an update in ReadOnly answers READ_ONLY_SECONDARY: {update:?}"
+        );
+        let delete = handle
+            .delete_record(&record_delete(&space, &record_id, 1, "ro-delete"))
+            .await;
+        assert!(
+            matches!(&delete, SpokeResult::Reject(reject) if crate::is_read_only_secondary(reject)),
+            "a deletion in ReadOnly answers READ_ONLY_SECONDARY: {delete:?}"
+        );
+        let record = value_of(&ok(handle
+            .get_record(&record_get(&space, &record_id))
+            .await));
+        assert_eq!(record["record"]["revision"], 1);
+    }
+
+    #[tokio::test]
+    async fn publisher_bound_record_mutations_refuse_shared_sqlite() {
+        let dir = TempDir::new().expect("temp dir");
+        let path = dir.path().join("minds.db");
+        let store = MindStore::open(&path).await.expect("open store");
+        let created = ok(crate::minds::create(&store, &request(OWNER)).await);
+        let space = created.id.as_str().to_string();
+        let journal = dir.path().join("journal");
+        let publisher = publisher_handle(&store, &created.id, &journal).await;
+        let record_id = create_seed_record(&publisher, &space, "seed-publisher-shared").await;
+        drop(publisher);
+
+        let shared = MindStore::open_with_mode(&path, OpenMode::Auto)
+            .await
+            .expect("open shared-sqlite store");
+        assert_eq!(shared.access_mode(), AccessMode::SharedSqlite);
+        let owner = CallerId::new(OWNER);
+        let publisher_handle = ok(Mind::open(&shared, &owner, &created.id).await)
+            .with_journal_publisher(crate::journal_dir(&journal));
+        let update = publisher_handle
+            .update_record(&record_update(
+                &space,
+                &record_id,
+                1,
+                "blocked update",
+                "publisher-shared-update",
+            ))
+            .await;
+        assert!(
+            matches!(&update, SpokeResult::Reject(reject) if crate::is_read_only_secondary(reject)),
+            "a publisher-bound update under SharedSqlite answers READ_ONLY_SECONDARY: {update:?}"
+        );
+        let delete = publisher_handle
+            .delete_record(&record_delete(
+                &space,
+                &record_id,
+                1,
+                "publisher-shared-delete",
+            ))
+            .await;
+        assert!(
+            matches!(&delete, SpokeResult::Reject(reject) if crate::is_read_only_secondary(reject)),
+            "a publisher-bound deletion under SharedSqlite answers READ_ONLY_SECONDARY: {delete:?}"
+        );
+
+        let writer = ok(Mind::open(&store, &owner, &created.id).await);
+        let record = value_of(&ok(writer
+            .get_record(&record_get(&space, &record_id))
+            .await));
+        assert_eq!(record["record"]["revision"], 1);
+    }
+
+    #[tokio::test]
+    async fn record_mutations_require_live_records_write_grant() {
+        let dir = TempDir::new().expect("temp dir");
+        let path = dir.path().join("minds.db");
+        let store = MindStore::open(&path).await.expect("open store");
+        let created = ok(crate::minds::create(&store, &request(OWNER)).await);
+        let mind_id = created.id;
+        let space = mind_id.as_str().to_string();
+        let journal = dir.path().join("journal");
+        let publisher = publisher_handle(&store, &mind_id, &journal).await;
+        let record_id = create_seed_record(&publisher, &space, "seed-grant").await;
+        drop(publisher);
+
+        grant(&store, mind_id.as_str(), WRITER, &["capture"]).await;
+        let writer = CallerId::new(WRITER);
+        let writer_handle = ok(Mind::open(&store, &writer, &mind_id).await);
+        let missing = writer_handle
+            .update_record(&record_update(
+                &space,
+                &record_id,
+                1,
+                "denied update",
+                "grant-missing-update",
+            ))
+            .await;
+        assert_eq!(
+            code(missing),
+            SpokeRejectCode::NotFound,
+            "a caller lacking live records_write is concealed"
+        );
+        assert_eq!(
+            code(
+                writer_handle
+                    .delete_record(&record_delete(
+                        &space,
+                        &record_id,
+                        1,
+                        "grant-missing-delete"
+                    ))
+                    .await
+            ),
+            SpokeRejectCode::NotFound,
+            "a caller lacking live records_write cannot delete either"
+        );
+
+        grant(
+            &store,
+            mind_id.as_str(),
+            WRITER,
+            &["capture", "records_write"],
+        )
+        .await;
+        let granted_handle = ok(Mind::open(&store, &writer, &mind_id).await);
+        let updated = value_of(&ok(granted_handle
+            .update_record(&record_update(
+                &space,
+                &record_id,
+                1,
+                "allowed update",
+                "grant-update",
+            ))
+            .await));
+        assert_eq!(updated["result"]["revision"], 2);
+
+        sqlx::query(
+            "UPDATE memory_grants SET revoked_at = ? \
+             WHERE space_id = ? AND principal_id = ? AND revoked_at IS NULL",
+        )
+        .bind(Utc::now().to_rfc3339())
+        .bind(&space)
+        .bind(WRITER)
+        .execute(&mut *store.connection().acquire().await.expect("conn"))
+        .await
+        .expect("revoke the writer's grants");
+        assert_eq!(
+            code(
+                granted_handle
+                    .delete_record(&record_delete(
+                        &space,
+                        &record_id,
+                        2,
+                        "grant-revoked-delete"
+                    ))
+                    .await
+            ),
+            SpokeRejectCode::NotAuthorized,
+            "a revoked grant refuses the next mutation on the open handle"
+        );
+    }
+
+    #[tokio::test]
+    async fn knowledge_retired_reads_work_read_only_and_shared_sqlite() {
+        let dir = TempDir::new().expect("temp dir");
+        let path = dir.path().join("minds.db");
+        let (store, mind_id, handle) = seeded(&path).await;
+        drop(handle);
+        store.close().await;
+
+        let owner = CallerId::new(OWNER);
+        let read_only = MindStore::open_read_only(&path)
+            .await
+            .expect("open read-only store");
+        assert_eq!(read_only.access_mode(), AccessMode::ReadOnly);
+        let ro_handle = ok(Mind::open(&read_only, &owner, &mind_id).await);
+        let retired = ok(ro_handle.knowledge_list_retired(page_limit(1), None).await);
+        assert_eq!(retired.entries.len(), 1);
+        assert!(retired.next_cursor.is_some());
+        let chain = ok(ro_handle.knowledge_history_chain("ke_a").await);
+        assert_eq!(chain.nodes.len(), 2);
+
+        let writer = MindStore::open(&path)
+            .await
+            .expect("reopen the writer store");
+        assert_eq!(writer.access_mode(), AccessMode::ReadWrite);
+        let shared = MindStore::open_with_mode(&path, OpenMode::Auto)
+            .await
+            .expect("open shared-sqlite store");
+        assert_eq!(shared.access_mode(), AccessMode::SharedSqlite);
+        let shared_handle = ok(Mind::open(&shared, &owner, &mind_id).await);
+        let retired = ok(shared_handle
+            .knowledge_list_retired(page_limit(10), None)
+            .await);
+        assert_eq!(retired.entries.len(), 2);
+        let chain = ok(shared_handle.knowledge_history_chain("ke_a").await);
+        assert_eq!(chain.nodes.len(), 2);
+        assert_eq!(chain.nodes[0].superseded_by.as_deref(), Some("ke_b"));
+        assert_eq!(
+            writer.access_mode(),
+            AccessMode::ReadWrite,
+            "the writer keeps exclusive ownership"
+        );
     }
 }

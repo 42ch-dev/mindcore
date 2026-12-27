@@ -40,11 +40,11 @@ Two inputs are the host's and the handle never invents them, as on the served su
 publisher record mutations and multi-step `ingest` settle through, supplied with
 `with_journal_publisher` (`journal_dir(root)` is the one publisher the crate offers), and the
 providers `recall_context`, `absorb` and `deliberate` work with, supplied with `with_providers`.
-When no publisher is attached, `review`, `review_with_receipt` and `dismiss_candidate` run in
-pure-SQLite mode (below) and settle fresh work atomically inside one SQLite transaction;
-`create_record`, `update_record`, `promote_record`, `delete_record` and multi-step `ingest` still
-require a publisher, and `deliberate` without a reasoner is refused with the workflow's own
-refusal, while `recall_context` and `absorb` degrade instead (below).
+When no publisher is attached, `review`, `review_with_receipt`, `dismiss_candidate`,
+`update_record` and `delete_record` run in pure-SQLite mode (below) and settle fresh work
+atomically inside one SQLite transaction; `create_record`, `promote_record` and multi-step
+`ingest` still require a publisher, and `deliberate` without a reasoner is refused with the
+workflow's own refusal, while `recall_context` and `absorb` degrade instead (below).
 
 A third is the production run's collaborator set, supplied with `with_ingest_providers`: the
 extractor and reviewer `Reasoner`s and the settlement `PolicyHook`. Their trait and request types
@@ -72,7 +72,8 @@ destination are the host's and the Mind's, never request-selected.
 | `ensure_subject` / `get_subject` / `fence_subject` | the memory adapter's `ensure_subject`, `get_subject` and `fence_subject` with the Mind's id as `space_id` | the writes one `BEGIN IMMEDIATE`, committed; the read one transaction, rolled back | the adapter's own live space and subject grant, fence and freeze gates |
 | `list_candidates` / `get_candidate` | the memory adapter's reads | one read transaction, rolled back | the adapter's own, over the caller-named subject |
 | `dismiss_candidate` | the adapter's staged `dismiss_candidate`, then the same fold: with a bound publisher, intent read on the staging transaction, publication before it commits, and `settle_journal` on a second transaction; without a publisher, pure-SQLite atomic settlement inside the same `BEGIN IMMEDIATE` (permitted under both `ReadWrite` and `SharedSqlite`) | one `BEGIN IMMEDIATE` (plus a settlement transaction when a publisher is bound); publisher-bound handles stay exclusive `ReadWrite`-only (`READ_ONLY_SECONDARY` under `SharedSqlite`) | the adapter's own: `review` over the candidate |
-| `create_record` / `update_record` / `promote_record` / `delete_record` | the adapter's staged operation, then the same one fold | one `BEGIN IMMEDIATE`, then the settlement transaction; a no-op promotion answers `Ready` and commits its own transaction | the adapter's own live grant, subject, placement, freeze and revision gates |
+| `update_record` / `delete_record` | the adapter's staged operation, then the same one fold: with a bound publisher, the staged intent read on it, publication off the async worker before the staging commits, and `settle_journal` on a second transaction; without a publisher, pure-SQLite atomic settlement inside the same `BEGIN IMMEDIATE` (permitted under both `ReadWrite` and `SharedSqlite`) | one `BEGIN IMMEDIATE` (plus a settlement transaction when a publisher is bound); publisher-bound handles stay exclusive `ReadWrite`-only (`READ_ONLY_SECONDARY` under `SharedSqlite`) | the adapter's own live `records_write` grant, subject, placement, freeze and revision gates; a stale `expected_revision` refuses `RevisionConflict` and a repeated key replays the recorded receipt |
+| `create_record` / `promote_record` | the adapter's staged operation, then the same one fold | one `BEGIN IMMEDIATE`, then the settlement transaction; a no-op promotion answers `Ready` and commits its own transaction | the adapter's own live grant, subject, placement, freeze and revision gates |
 | `get_record` / `list_records` | the memory adapter's reads; a record list's `limit` is that adapter's own page bound (`max_page_size`, `1..=100`) | one read transaction, rolled back | the adapter's own live grant and placement selection, tombstone visibility included |
 | `issue_grant` / `revoke_grant` | the memory adapter's `grant` and `revoke_grant` | one `BEGIN IMMEDIATE`, committed | the adapter's live space `admin`, and for issuance its non-amplification rule |
 | `list_grants` | the memory adapter's `list_grants` | one read transaction, rolled back | the adapter's live grants: an admin caller sees every grant, any other caller only its own |
@@ -84,9 +85,12 @@ destination are the host's and the Mind's, never request-selected.
 | `knowledge_revoke(entry_id, expected_base_revision, key)` | the gated revoke path on the row's collection: `ensure_writable()`, key validation, live admission, the receipt probe under the caller's key, reserved-document refusal, `revoke_entry_in` (carrier, missing/already-retired and optional `StoredRevisionStale` checks) and the committed receipt, returning `KnowledgeRetireOutcome` | one `BEGIN IMMEDIATE`, committed (exclusive `ReadWrite`-only; `READ_ONLY_SECONDARY` under `SharedSqlite` and `ReadOnly`) | live space-wide `knowledge_write` admission on that transaction, before the key's receipt is probed |
 | `knowledge_list()` | `list_entries_in` on the row's collection — the bounded list: over 512 live entries the store's `COLLECTION_OVER_CAPACITY` answers, and `knowledge_list_page` is the separate path past that bound | one read transaction, rolled back | space-wide `knowledge_read` |
 | `knowledge_list_page(limit, cursor)` | the store's `knowledge_entry_page` keyset helper on the row's collection — the same live, non-document predicate and `entry_id ASC` order as `knowledge_list`, `1..=512` rows per page | one read transaction, rolled back | space-wide `knowledge_read` |
+| `knowledge_list_retired(limit, cursor)` | the store's `knowledge_list_retired` keyset helper on the row's collection — retired (superseded or revoked) non-document rows with `entry_id`, `revision`, `superseded_by`, `revoked_at` and decoded payload, `1..=512` rows per page in `entry_id ASC` order | one read transaction, rolled back (safe under `ReadOnly` and `SharedSqlite`) | space-wide `knowledge_read` |
+| `knowledge_history_chain(entry_id)` | the store's `knowledge_history_chain` walk over the row's collection — persisted `superseded_by` / predecessor lineage and retained revision checkpoints per node, bounded at 32 edges with `cycle`/`truncated` flags | one read transaction, rolled back (safe under `ReadOnly` and `SharedSqlite`) | space-wide `knowledge_read` |
 | `knowledge_get_many(entry_ids)` | `read_entry` per id on the row's collection, all on one transaction, answering aligned slots: an absent row answers `None`, any other refusal the call's | one read transaction, rolled back; an empty set opens no transaction | space-wide `knowledge_read`, admitted once for a non-empty set; an empty set performs no admission |
 | `get_records(record_ids)` | the memory adapter's `get_records` per id on one transaction, under one Mind admission and one live grant projection, answering aligned slots: a record the single read conceals answers `None`, any other refusal the call's | one read transaction, rolled back; an empty set opens no transaction | the adapter's live grant and placement selection per record, against the admission read once for a non-empty set; an empty set performs no admission |
-| `search(query, limit)` | the retained port's `layered_read` and `ensure` over the Mind's registered collection, then the served reader's own `search` under the handle-bound scope: discovery admits the candidates, ranking admits every section, and every hit is re-authorized; the facade adds no lexical or vector implementation | the served reader's own read path; the facade opens no transaction of its own | the port's `layered_read`/`ensure` admission on the registered collection, then the served reader's per-candidate and per-hit live re-authorization |
+| `search(query, limit)` | the retained port's `layered_read` and `ensure` over the Mind's registered collection, then the served read's admitted search under the handle-bound scope: discovery admits the candidates, ranking admits every section, and every hit is re-authorized. With a host-bound embedder whose `identity()` is `Some`, the query text is embedded via `embed_batch` and the vector channel ranks alongside lexical under that identity; without an embedder, without an identity, or on `EmbeddingsUnavailable`, the read falls back to lexical unchanged. The facade adds no ranking implementation | the served read's own read path and the embedder call outside any transaction; the facade opens no transaction of its own | the port's `layered_read`/`ensure` admission on the registered collection, then the served reader's per-candidate and per-hit live re-authorization |
+| `search_with_vector(query, vector, limit)` | the same `layered_read`/`ensure` and admitted search as `search`, with a caller-supplied `mindcore_spi::VectorQuery` ranked alongside lexical without calling the host embedder | the served read's own read path; the facade opens no transaction of its own | the port's `layered_read`/`ensure` admission on the registered collection, then the served reader's per-candidate and per-hit live re-authorization |
 | `cognition_read()` | the carrier `read_entry` on the row's collection, derived in the facade; nothing persisted | one read transaction, rolled back | space-wide `knowledge_read` |
 | `import_documents(&DocumentImport)` | `entry::batch::documents_with_request_digest` — the existing document gate, which also returns the request digest it bound — over the split the authenticated port already holds, one batch per call; each source travels as its canonical source envelope | the gate's own, after `batch_context` commits its grant read | the port's `batch_context` (`knowledge_write` and `knowledge_read`) live grant read, before any request byte is interpreted |
 | `adopt(&KnowledgeAdoptRequest)` | the existing `AdoptionService` over the host-bound `AdoptionRoute`: one immediate-write transaction covering the grant check, the request key's receipt probe, the registry destination, the retirement terminal, the destination read and the create-only copy | the adoption port's one `BEGIN IMMEDIATE`: every fresh key commits it, `already_present` included, because that answer inserts the `memory_receipts` row the key now holds; only a same-key replay, which wrote nothing, rolls it back | the adoption port's `knowledge_write` and `knowledge_read` on that transaction, after the facade has compared the request's source and destination for equality with the bound route and the opened Mind |
@@ -235,6 +239,35 @@ that disagrees with the stored one is the same `IdempotencyConflict`. The Native
 `operation`, `artifactIds`, the committed revision and the authority's timestamps — so a caller reads
 the same fields whichever store holds the row.
 
+### Typed provenance on capture
+
+`Capture.extensions` carries the capture anchor under `extensions.mindcore`, typed by an optional
+`provenance_kind` (`document_span` when absent, `conversation_ref` or `manual_note`). The capture
+path validates it before staging any candidate and refuses `InvalidInput`:
+
+- `document_span`: non-empty `source_id` plus an object `quote_span` with `{start, end}` or
+  `{byte_start, byte_end}` unsigned integer coordinates and `start <= end`. Extra members ride
+  beside the coordinates (a full document anchor's `document_ref`, `version`, `section_id` and
+  `span_digest`, an ingest claim's `as_of` and `facts`), while `{}` or any object without a valid
+  coordinate pair is refused with `details.reason = "PROVENANCE_INVALID"`; a missing anchor keeps
+  `details.reason = "SOURCE_ANCHOR_REQUIRED"`. The stored anchor is the existing
+  `{schema_version, source_id, span, extensions.mindcore.quote_span}` shape with `span` derived
+  from the coordinate pair, so earlier document captures stay byte-identical.
+- `conversation_ref`: non-empty `conversation_id`, `turn_id` and `message_id`, stored under
+  `source_id` `conversation:<conversation_id>` with those three members under
+  `extensions.mindcore` and no `span` or byte coordinates.
+- `manual_note`: non-empty `author_id` and `note`, stored under `source_id` `manual:<author_id>`
+  with those two members under `extensions.mindcore` and no `span` or byte coordinates.
+
+A non-document kind that also names `source_id`, `quote_span`, `start`, `end`, `byte_start` or
+`byte_end` in the namespace is refused `InvalidInput`. Batch capture items keep their item-level
+`source_id` and `quote_span` and validate the same coordinate pair. Frame anchor verification
+treats only `document_span` as a file anchor: `conversation_ref` and `manual_note` records pack
+without a source-document read or verifier call, and release revalidation checks their recalled
+body, revision and anchor rather than asking a file verifier. The deliberation proposal gate
+accepts all three typed kinds as carrying an anchor and still refuses anchor-less or malformed
+records.
+
 ### Adoption and document write
 
 `adopt` is composition over the served adoption port, not a second copy path. The handle requires
@@ -269,15 +302,37 @@ contract and does not carry it.
 
 ### Admitted search and keyset pagination
 
-`search(query, limit)` adds no lexical or vector implementation. The handle takes the retained
-port's `layered_read`, resolves the Mind's registered collection, runs the port's `ensure` — the
-published heads are adopted and every lagging document is brought current before anything ranks it
-— and calls the served reader's own `search` under the handle-bound scope. Discovery admits the
-candidate set, the set is pinned before ranking, only admitted sections are ranked, and every hit
-is re-derived and re-authorized. Loss of the caller's own grant, a moved projection or a lagging
-document keeps the underlying read's own refusal; an already-withheld document is never admitted,
-so it is omitted from ranking and the query may answer no hits. A zero limit is the caller's
-`INVALID_INPUT` before any read; the facade invents no hit.
+The public search signatures are:
+
+```rust
+pub async fn Mind::search(&self, query: &str, limit: usize) -> SpokeResult<Vec<SearchHit>>
+pub async fn Mind::search_with_vector(
+    &self,
+    query: &str,
+    vector: mindcore_spi::VectorQuery,
+    limit: usize,
+) -> SpokeResult<Vec<SearchHit>>
+```
+
+`search(query, limit)` adds no ranking implementation. The handle takes the retained port's
+`layered_read`, resolves the Mind's registered collection, runs the port's `ensure` — the published
+heads are adopted and every lagging document is brought current before anything ranks it — and
+calls the served read's admitted search under the handle-bound scope. When the handle's
+`MindProviders.embedder` is configured and its `identity()` returns `Some`, the query text is
+embedded through `embed_batch(&[query.to_owned()])`; the returned vector must be exactly one
+vector matching the identity's declared dimension and finite/non-zero components, and the pair
+`VectorQuery { vector, identity }` activates the lexical plus vector hybrid ranking. When no
+embedder is configured, `identity()` is `None`, or the embedder answers `EmbeddingsUnavailable`,
+the same call uses the existing lexical path unchanged; a malformed or failed embedding with a
+declared identity refuses as an internal provider failure. `search_with_vector(query, vector,
+limit)` supplies the `VectorQuery` explicitly without calling the embedder; a vector whose length,
+identity dimension, or components violate the retrieval channel's rules is `INVALID_INPUT`.
+
+Discovery admits the candidate set, the set is pinned before ranking, only admitted sections are
+ranked, and every hit is re-derived and re-authorized. Loss of the caller's own grant, a moved
+projection or a lagging document keeps the underlying read's own refusal; an already-withheld
+document is never admitted, so it is omitted from ranking and the query may answer no hits. A zero
+limit is the caller's `INVALID_INPUT` before any read; the facade invents no hit.
 
 Memory pages carry the memory adapter's own bound, not a page size shared with Knowledge: every
 memory read's page member — `recall`'s `max_items`, a record list's `limit`, a candidate or grant
@@ -311,6 +366,42 @@ restart or a skipped row. The snapshot digest is retained for exactly that: an e
 cannot see inserts, deletes or revisions between pages, and a covering grant that expires leaves the
 live selection even though its stored row and revision stay put. Document cards are not rows; they
 reach search and the view surface, and neither the list nor its page silently adds them.
+
+### Retired rows and supersession history
+
+`knowledge_list_retired(limit, cursor)` pages this Mind's retired non-document rows — rows whose
+stored `superseded_by` or `revoked_at` marker is set — in `entry_id ASC` order through the store's
+`knowledge_list_retired` helper on one read transaction. Each row carries `entry_id`, `revision`,
+`superseded_by`, `revoked_at` and the decoded payload. The predicate is the same caller-bound
+disclosure set the live list applies, so a withheld retired row is absent, and a `spec` row is
+never listed. `limit` is `1..=512` and outside it is `INVALID_INPUT`. Its opaque cursor is `kr1.`
+and names `{ principal_id, space_id, collection, predicate_digest, after_entry_id,
+snapshot_digest }`: the caller, the Mind, its collection, the JCS SHA-256 of the admitted `Scope`,
+and a BLAKE3 snapshot digest folding the admitted retired `(entry_id, revision)` pairs and the
+live covering `knowledge_read` grant revisions. Continuing another caller's, Mind's, collection's
+or predicate's page, tampering with the cursor, or continuing after a retired row or covering
+grant moved answers `CURSOR_INVALID` — never a restart or skip. Admission is live `knowledge_read`
+at the read instant; the transaction writes nothing and is safe under `AccessMode::ReadOnly` and
+`AccessMode::SharedSqlite`.
+
+`knowledge_history_chain(entry_id)` walks the persisted lineage of one entry over one read
+transaction: reverse `superseded_by` links to its predecessors, then `superseded_by` links to its
+successors, oldest first. Each node carries the stored row's `entry_id`, `revision`,
+`superseded_by`, `revoked_at`, decoded payload and its retained revision checkpoints (ascending,
+with the live revision). At most 32 edges are followed from the requested entry, backward and
+forward sharing the one budget; a repeated id sets `cycle` and a walk stopped at the bound with
+another edge remaining sets `truncated`. A missing or hidden entry answers
+`KNOWLEDGE_ENTRY_NOT_FOUND` and a hidden hop never enters the chain. When several predecessors
+point at one entry the walk follows the smallest `entry_id`. Admission is live `knowledge_read`;
+the transaction writes nothing and is safe under `AccessMode::ReadOnly` and
+`AccessMode::SharedSqlite`.
+
+These are kernel-native in-process reads. The SPOKE wire `HistoryPort` (`history.revisions.get`,
+`list`, `diff`) still refuses every superseded or revoked entry row as `NOT_FOUND` and exposes no
+retired-list or lineage operation, and `knowledge_list_retired` excludes `spec` document rows;
+document deletion tombstones remain reachable only through the document history and
+delete-document paths. Tombstone replay parity on the SPOKE wire is therefore documented as
+unsupported rather than claimed.
 
 ### Pinned knowledge in a context pack
 
@@ -389,16 +480,18 @@ receipt first and applies every fresh-work gate on its own, and a replay is dige
 so either path only rebuilds the original `expected_revision`.
 
 When a handle carries **no** journal publisher (`with_journal_publisher` was never called),
-`review`, `review_with_receipt` and `dismiss_candidate` run in pure-SQLite mode:
+`review`, `review_with_receipt`, `dismiss_candidate`, `update_record` and `delete_record` run in
+pure-SQLite mode:
 
 - Access-mode gating uses `ensure_sqlite_writable()` instead of `ensure_writable()`, so fresh
-  review and dismissal execute under both `AccessMode::ReadWrite` and `AccessMode::SharedSqlite`
+  review, dismissal, record update and record deletion execute under both `AccessMode::ReadWrite`
+  and `AccessMode::SharedSqlite`
   (serialized through SQLite WAL, `BEGIN IMMEDIATE` and `busy_timeout`), while
   `AccessMode::ReadOnly` still refuses `READ_ONLY_SECONDARY`. On the connection handles
   themselves, `ConnectionLease::ensure_writable` and `ConnectionHandle::ensure_writable` delegate
   to `ensure_exclusive_writer` and admit only exclusive `AccessMode::ReadWrite`;
   `ensure_sqlite_writable` keeps admitting `ReadWrite` and `SharedSqlite` and refuses `ReadOnly`.
-- When a handle **does** carry a journal publisher (such as `journal_dir(root)`), all three
+- When a handle **does** carry a journal publisher (such as `journal_dir(root)`), all five
   methods keep `ensure_writable()` and refuse `READ_ONLY_SECONDARY` under `SharedSqlite` and
   `ReadOnly`.
 - Inside the single `BEGIN IMMEDIATE` transaction, a fresh `JournalPending` stage settles
@@ -409,15 +502,17 @@ When a handle carries **no** journal publisher (`with_journal_publisher` was nev
 - A retained unsettled receipt (for example, one left `deferred` or pending by an earlier
   publisher-bound run) is **never** silently settled without a publisher: it continues to answer
   `OUTCOME_UNCERTAIN` until a publisher-bound `ReadWrite` handle recovers it.
-- Record mutations (`create_record`, `update_record`, `promote_record`, `delete_record`) and
-  multi-step `ingest` stay exclusive `ReadWrite`-only and still require a bound publisher.
+- `create_record`, `promote_record` and multi-step `ingest` stay exclusive `ReadWrite`-only and
+  still require a bound publisher. `update_record` and `delete_record` settle fresh work in one
+  `BEGIN IMMEDIATE` transaction under live `records_write` admission, preserving
+  `expected_revision` (`RevisionConflict` on a stale revision) and idempotent receipt replay.
 - Admission is unchanged: a caller with no live grant in the Mind is refused `NOT_AUTHORIZED`; a
   live caller lacking `review` (or `review` + `records_write` for `review`) is concealed as
   `NotFound` on `Coverage::Candidate`; a revoked handle refuses the next call immediately.
-- Mixing pure-SQLite `review(promote)` with a later publisher-bound `update_record`,
-  `promote_record` or `delete_record` on that same record hits `journal_dir`'s predecessor
-  compare-and-swap check, because no on-disk `records/<id>.md` was created by the pure-SQLite
-  promotion.
+- Mixing pure-SQLite `review(promote)`, `update_record` or `delete_record` with a later
+  publisher-bound `update_record`, `promote_record` or `delete_record` on that same record hits
+  `journal_dir`'s predecessor compare-and-swap check, because no on-disk `records/<id>.md` was
+  created by the pure-SQLite write.
 
 The fold reads the staged intent on the same transaction and publishes the owed targets off
 the async worker — the publisher writes and fsyncs synchronously, so it runs on the blocking
@@ -667,11 +762,13 @@ host that needs it embeds the adapter or the served surface directly.
   revocation and the replay of an already-committed key — stays available under it.
 - Record mutations and candidate dismissal settle through the one fold; a `Ready` answer commits
   its own transaction, so a no-op promotion's receipt is durable before it answers.
-- `review`, `review_with_receipt` and `dismiss_candidate` allow `AccessMode::SharedSqlite` (via
-  `ensure_sqlite_writable()`) if and only if no journal publisher is attached, settling fresh work
-  atomically inside one `BEGIN IMMEDIATE` transaction under live `review` admission (`review` +
-  `records_write` for `review`). When a publisher is attached they keep `ensure_writable()` and
-  refuse `READ_ONLY_SECONDARY` under `SharedSqlite`; `AccessMode::ReadOnly` refuses in both cases.
+- `review`, `review_with_receipt`, `dismiss_candidate`, `update_record` and `delete_record` allow
+  `AccessMode::SharedSqlite` (via `ensure_sqlite_writable()`) if and only if no journal publisher
+  is attached, settling fresh work atomically inside one `BEGIN IMMEDIATE` transaction under live
+  `review` admission (`review` + `records_write` for `review`) or live `records_write` admission
+  for record mutation, preserving `expected_revision` (`RevisionConflict` on a stale revision) and
+  idempotent receipt replay. When a publisher is attached they keep `ensure_writable()` and refuse
+  `READ_ONLY_SECONDARY` under `SharedSqlite`; `AccessMode::ReadOnly` refuses in both cases.
   Retained unsettled receipts from a prior publisher-bound run still refuse `OUTCOME_UNCERTAIN`
   without a publisher. Pending candidates remain invisible to `recall` and `recall_context` until
   reviewed.
@@ -710,7 +807,10 @@ host that needs it embeds the adapter or the served surface directly.
 - `write_document` reaches the same single-put gate an import does; it adds no writer, moves no
   validation point and preserves the gate's receipt extension.
 - `search` ranks only the caller's currently admitted documents and adds no ranking
-  implementation; every candidate set and every hit is re-authorized on live authority.
+  implementation; every candidate set and every hit is re-authorized on live authority. With an
+  embedder and serving identity it ranks lexically plus by vector under that identity; without
+  them, or on embedding unavailability, it falls back to lexical unchanged. `search_with_vector`
+  is the explicit-vector form of the same admitted search and preserves the same refusals.
 - `recall_context`'s Knowledge slot is read under one `KnowledgeReadPlan`: the snapshot retains no
   entry, the release retains at most one plan page plus the budget's entries, and a moved admitted
   row or covering `knowledge_read` grant answers `RevisionConflict` rather than a partial pack.
@@ -730,6 +830,14 @@ host that needs it embeds the adapter or the served surface directly.
   in `entry_id` order. A cursor is bound to the Mind, its collection, the caller and the predicate
   it was issued under, and a moved snapshot refuses it `CURSOR_INVALID` rather than restarting or
   skipping; the bounded `knowledge_list` keeps its own 512-row contract and refusal.
+- `knowledge_list_retired` visits every admitted retired (superseded or revoked) non-document row
+  of an unchanged collection exactly once in `entry_id` order; its `kr1.` cursor binds the same
+  caller, Mind, collection and predicate plus the retired-row and covering-grant snapshot, and a
+  moved retired set refuses `CURSOR_INVALID`. `knowledge_history_chain` follows at most 32
+  supersession edges sharing one budget across predecessor and successor walks, reports a cycle or
+  truncation instead of looping, and returns each node's retained revisions. Both reads admit live
+  `knowledge_read`, write nothing and work under `ReadOnly` and `SharedSqlite`; the SPOKE wire
+  `HistoryPort` keeps its own `NOT_FOUND` refusal for retired entries and exposes neither read.
 - An adopted copy keeps the port's anchor, retirement terminal and repeat rules; the facade
   re-derives none of them.
 - A subjectless `deliberate` settles only on space-level admission and writes its record with the
@@ -794,8 +902,11 @@ host that needs it embeds the adapter or the served surface directly.
 
   `cargo run --locked -p mindcore-runtime --example mind_facade`.
 - Tests: `crates/mindcore-runtime/tests/mind.rs`,
-  `crates/mindcore-runtime/tests/multiprocess_rw.rs` (cross-process `ReadWrite` / `SharedSqlite` /
-  `ReadOnly` coexistence including pure-SQLite `review` and `dismiss_candidate`), and
+  `crates/mindcore-runtime/src/mind.rs` unit tests (the record-mutation access-mode matrix for
+  pure-SQLite and publisher-bound handles and the embedder-aware search, lexical fallback and
+  explicit-vector tests), `crates/mindcore-runtime/tests/multiprocess_rw.rs`
+  (cross-process `ReadWrite` / `SharedSqlite` / `ReadOnly` coexistence including pure-SQLite
+  `review` and `dismiss_candidate`), and
   `crates/mindcore-nshm/tests/write_contract.rs` for the boundary's key, replay, provenance and
   principal-scoped receipt contract.
 - `fixtures/native-shell-consumer/mindcore.test.tsx` — the headless Native Shell journey over the

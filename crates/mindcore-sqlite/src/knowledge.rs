@@ -25,7 +25,7 @@ use spoke_operations::{
     spoke_reject, validate_cognition_module, validate_cognition_record, HistoryCursorBinding,
     HistoryPort, HistoryPruneResult, HistoryRevisionDiff, HistoryRevisionEntry,
     HistoryRevisionList, KnowledgeEntryPort, RetirementChainEntry, ScopedKnowledgePort,
-    SpokeReject, SpokeRejectCode, SpokeResult,
+    SpokeReject, SpokeRejectCode, SpokeResult, RETIREMENT_CHAIN_MAX_EDGES,
 };
 use spoke_schemas::data::revision_snapshot::{RevisionSnapshotSnapshot, Shared2};
 use spoke_schemas::knowledge_entry::{
@@ -7026,6 +7026,852 @@ mod tests {
             "the last page continues nowhere"
         );
     }
+
+    // ── Retired and supersession-history reads ──
+
+    async fn retired_page(
+        store: &MindStore,
+        scope: &Scope,
+        principal: &str,
+        space: &str,
+        collection: &str,
+        limit: usize,
+        after: Option<&str>,
+    ) -> SpokeResult<KnowledgeRetiredPage> {
+        let mut lease = hold(store).await;
+        let mut tx = lease.begin().await.expect("begin");
+        let page = knowledge_list_retired(
+            &mut tx,
+            &KnowledgeRetiredPageQuery {
+                collection,
+                principal_id: principal,
+                space_id: space,
+                scope,
+                limit,
+                after,
+                grant_revisions: &[],
+            },
+        )
+        .await;
+        let _ = tx.rollback().await;
+        page
+    }
+
+    async fn history_chain(
+        store: &MindStore,
+        scope: &Scope,
+        collection: &str,
+        entry_id: &str,
+    ) -> SpokeResult<KnowledgeHistoryChain> {
+        let mut lease = hold(store).await;
+        let mut tx = lease.begin().await.expect("begin");
+        let chain = knowledge_history_chain(
+            &mut tx,
+            &KnowledgeHistoryChainQuery {
+                collection,
+                entry_id,
+                scope,
+            },
+        )
+        .await;
+        let _ = tx.rollback().await;
+        chain
+    }
+
+    /// Five rows of `wren`: `ke_a` superseded by `ke_b`, `ke_b` superseded by live `ke_c`,
+    /// `ke_d` revoked and `ke_e` live.
+    async fn retired_fixture() -> (TempDir, MindStore) {
+        let temp = TempDir::new().expect("temp dir");
+        let store = MindStore::open(&temp.path().join("retired.db"))
+            .await
+            .expect("open store");
+        let mut lease = hold(&store).await;
+        let mut tx = lease.begin().await.expect("begin");
+        for entry_id in ["ke_a", "ke_b", "ke_c", "ke_d", "ke_e"] {
+            expect_ok(
+                write_entry(&mut tx, "wren", plain_carrier(entry_id), None).await,
+                "seed a retired fixture row",
+            );
+        }
+        expect_ok(
+            supersede_entry_in(&mut tx, "wren", "ke_a", 1, "ke_b").await,
+            "supersede ke_a by ke_b",
+        );
+        expect_ok(
+            supersede_entry_in(&mut tx, "wren", "ke_b", 1, "ke_c").await,
+            "supersede ke_b by ke_c",
+        );
+        expect_ok(
+            revoke_entry_in(&mut tx, "wren", "ke_d", Some(1)).await,
+            "revoke ke_d",
+        );
+        tx.commit().await.expect("commit");
+        (temp, store)
+    }
+
+    #[tokio::test]
+    async fn knowledge_list_retired_pages_superseded_and_revoked_rows_and_binds_cursor() {
+        let (_temp, store) = retired_fixture().await;
+        let scope = scope_of("wren");
+        let first = expect_ok(
+            retired_page(&store, &scope, "p_wren", "spc_wren", "wren", 2, None).await,
+            "first retired page",
+        );
+        let ids: Vec<&str> = first
+            .entries
+            .iter()
+            .map(|row| row.entry_id.as_str())
+            .collect();
+        assert_eq!(ids, ["ke_a", "ke_b"], "retired rows in entry_id order");
+        let cursor = first
+            .next_cursor
+            .clone()
+            .expect("the retired page continues");
+        assert_eq!(first.entries[0].revision, 2);
+        assert_eq!(first.entries[0].superseded_by.as_deref(), Some("ke_b"));
+        assert_eq!(first.entries[0].revoked_at, None);
+        assert_eq!(first.entries[0].entry.canonical_name.as_str(), "ke_a name");
+        assert_eq!(first.entries[1].superseded_by.as_deref(), Some("ke_c"));
+
+        let second = expect_ok(
+            retired_page(
+                &store,
+                &scope,
+                "p_wren",
+                "spc_wren",
+                "wren",
+                2,
+                Some(&cursor),
+            )
+            .await,
+            "second retired page",
+        );
+        assert_eq!(second.entries.len(), 1);
+        assert_eq!(second.entries[0].entry_id, "ke_d");
+        assert_eq!(second.entries[0].revision, 2);
+        assert_eq!(second.entries[0].superseded_by, None);
+        assert!(
+            second.entries[0].revoked_at.is_some(),
+            "a revoked row has revoked_at"
+        );
+        assert!(second.next_cursor.is_none(), "the retired walk ends");
+
+        let all = expect_ok(
+            retired_page(&store, &scope, "p_wren", "spc_wren", "wren", 10, None).await,
+            "the whole retired set",
+        );
+        assert!(
+            !all.entries
+                .iter()
+                .any(|row| row.entry_id == "ke_c" || row.entry_id == "ke_e"),
+            "live rows are never listed as retired"
+        );
+
+        for limit in [0usize, SERVED_KNOWLEDGE_LIST_LIMIT + 1] {
+            match retired_page(&store, &scope, "p_wren", "spc_wren", "wren", limit, None).await {
+                SpokeResult::Reject(reject) => {
+                    assert_eq!(reject.code, SpokeRejectCode::InvalidInput)
+                }
+                SpokeResult::Ok(_) => panic!("limit {limit} must refuse"),
+            }
+        }
+        for (label, collection, principal, space) in [
+            ("another collection", "other", "p_wren", "spc_wren"),
+            ("another caller", "wren", "p_other", "spc_wren"),
+            ("another mind", "wren", "p_wren", "spc_other"),
+        ] {
+            match retired_page(
+                &store,
+                &scope,
+                principal,
+                space,
+                collection,
+                2,
+                Some(&cursor),
+            )
+            .await
+            {
+                SpokeResult::Reject(reject) => assert_eq!(
+                    reject.code,
+                    SpokeRejectCode::CursorInvalid,
+                    "{label}: the cursor is bound to another read"
+                ),
+                SpokeResult::Ok(_) => panic!("{label} must refuse the cursor"),
+            }
+        }
+        let refined: Scope = serde_json::from_value(json!({
+            "scope_id": "spc_wren",
+            "entry_types": ["character"],
+        }))
+        .expect("the refined predicate");
+        match retired_page(
+            &store,
+            &refined,
+            "p_wren",
+            "spc_wren",
+            "wren",
+            2,
+            Some(&cursor),
+        )
+        .await
+        {
+            SpokeResult::Reject(reject) => assert_eq!(
+                reject.code,
+                SpokeRejectCode::CursorInvalid,
+                "another predicate refuses the cursor"
+            ),
+            SpokeResult::Ok(_) => panic!("another predicate must refuse the cursor"),
+        }
+        for (label, raw) in [
+            ("another face's cursor", "kp1.not-json"),
+            ("not JSON", "kr1.not-json"),
+            ("a tampered cursor", &cursor[..cursor.len() - 4]),
+        ] {
+            match retired_page(&store, &scope, "p_wren", "spc_wren", "wren", 2, Some(raw)).await {
+                SpokeResult::Reject(reject) => assert_eq!(
+                    reject.code,
+                    SpokeRejectCode::CursorInvalid,
+                    "{label}: refused as a cursor"
+                ),
+                SpokeResult::Ok(_) => panic!("{label} must refuse the cursor"),
+            }
+        }
+
+        // A row retired after the cursor was issued moves the snapshot and refuses continuation.
+        let first = expect_ok(
+            retired_page(&store, &scope, "p_wren", "spc_wren", "wren", 1, None).await,
+            "first retired page before the snapshot moves",
+        );
+        let cursor = first
+            .next_cursor
+            .clone()
+            .expect("the retired page continues");
+        {
+            let mut lease = hold(&store).await;
+            let mut tx = lease.begin().await.expect("begin");
+            expect_ok(
+                revoke_entry_in(&mut tx, "wren", "ke_e", None).await,
+                "retire ke_e",
+            );
+            tx.commit().await.expect("commit");
+        }
+        match retired_page(
+            &store,
+            &scope,
+            "p_wren",
+            "spc_wren",
+            "wren",
+            1,
+            Some(&cursor),
+        )
+        .await
+        {
+            SpokeResult::Reject(reject) => {
+                assert_eq!(reject.code, SpokeRejectCode::CursorInvalid)
+            }
+            SpokeResult::Ok(_) => panic!("a newly retired row moves the snapshot"),
+        }
+    }
+
+    #[tokio::test]
+    async fn knowledge_history_chain_walks_lineage_and_retained_revisions() {
+        let (_temp, store) = retired_fixture().await;
+        let scope = scope_of("wren");
+        for start in ["ke_a", "ke_b", "ke_c"] {
+            let chain = expect_ok(
+                history_chain(&store, &scope, "wren", start).await,
+                "the lineage chain",
+            );
+            assert_eq!(chain.entry_id, start);
+            let ids: Vec<&str> = chain
+                .nodes
+                .iter()
+                .map(|node| node.entry_id.as_str())
+                .collect();
+            assert_eq!(ids, ["ke_a", "ke_b", "ke_c"], "lineage from {start}");
+            assert!(!chain.cycle && !chain.truncated);
+            assert_eq!(chain.nodes[0].superseded_by.as_deref(), Some("ke_b"));
+            assert_eq!(chain.nodes[1].superseded_by.as_deref(), Some("ke_c"));
+            assert_eq!(chain.nodes[2].superseded_by, None);
+            assert_eq!(chain.nodes[0].revision, 2);
+            assert_eq!(
+                chain.nodes[0].revisions,
+                vec![1, 2],
+                "the checkpoint and live revision"
+            );
+            assert_eq!(chain.nodes[1].revisions, vec![1, 2]);
+            assert_eq!(chain.nodes[2].revisions, vec![1]);
+            assert_eq!(chain.nodes[0].entry.canonical_name.as_str(), "ke_a name");
+        }
+        let revoked = expect_ok(
+            history_chain(&store, &scope, "wren", "ke_d").await,
+            "a revoked entry's chain",
+        );
+        assert_eq!(revoked.nodes.len(), 1);
+        assert!(revoked.nodes[0].revoked_at.is_some());
+        match history_chain(&store, &scope, "wren", "ke_missing").await {
+            SpokeResult::Reject(reject) => {
+                assert_eq!(reject.code, SpokeRejectCode::KnowledgeEntryNotFound)
+            }
+            SpokeResult::Ok(_) => panic!("a missing entry has no chain"),
+        }
+    }
+
+    #[tokio::test]
+    async fn knowledge_history_chain_terminates_on_cycles_and_at_the_edge_bound() {
+        let temp = TempDir::new().expect("temp dir");
+        let store = MindStore::open(&temp.path().join("cycle.db"))
+            .await
+            .expect("open store");
+        {
+            let mut lease = hold(&store).await;
+            let mut tx = lease.begin().await.expect("begin");
+            expect_ok(
+                write_entry(&mut tx, "wren", plain_carrier("ke_x"), None).await,
+                "seed cycle x",
+            );
+            expect_ok(
+                write_entry(&mut tx, "wren", plain_carrier("ke_y"), None).await,
+                "seed cycle y",
+            );
+            for (from, to) in [("ke_x", "ke_y"), ("ke_y", "ke_x")] {
+                sqlx::query(
+                    "UPDATE knowledge_entries SET superseded_by = ? \
+                     WHERE collection = 'wren' AND entry_id = ?",
+                )
+                .bind(to)
+                .bind(from)
+                .execute(&mut *tx)
+                .await
+                .expect("close the cycle");
+            }
+            tx.commit().await.expect("commit cycle");
+        }
+        let scope = scope_of("wren");
+        for start in ["ke_x", "ke_y"] {
+            let chain = expect_ok(
+                history_chain(&store, &scope, "wren", start).await,
+                "the cycle chain terminates",
+            );
+            assert!(chain.cycle, "a repeated entry id is reported as a cycle");
+            assert!(chain.nodes.len() <= 2, "a cycle never repeats a node");
+        }
+
+        // 33 edges: the 32-edge bound admits the first 32 edges and flags the 33rd.
+        let temp = TempDir::new().expect("temp dir");
+        let store = MindStore::open(&temp.path().join("edges.db"))
+            .await
+            .expect("open store");
+        {
+            let mut lease = hold(&store).await;
+            let mut tx = lease.begin().await.expect("begin");
+            for index in 0..34 {
+                let entry_id = format!("ke_{index:02}");
+                expect_ok(
+                    write_entry(&mut tx, "wren", plain_carrier(&entry_id), None).await,
+                    "seed bound row",
+                );
+            }
+            for index in 0..33 {
+                let from = format!("ke_{index:02}");
+                let to = format!("ke_{:02}", index + 1);
+                sqlx::query(
+                    "UPDATE knowledge_entries SET superseded_by = ? \
+                     WHERE collection = 'wren' AND entry_id = ?",
+                )
+                .bind(&to)
+                .bind(&from)
+                .execute(&mut *tx)
+                .await
+                .expect("link the edge chain");
+            }
+            tx.commit().await.expect("commit edge chain");
+        }
+        let head = expect_ok(
+            history_chain(&store, &scope, "wren", "ke_00").await,
+            "the head of the chain",
+        );
+        assert_eq!(head.nodes.len(), 33, "32 edges follow 33 nodes");
+        assert_eq!(
+            head.nodes.first().map(|n| n.entry_id.as_str()),
+            Some("ke_00")
+        );
+        assert_eq!(
+            head.nodes.last().map(|n| n.entry_id.as_str()),
+            Some("ke_32")
+        );
+        assert!(head.truncated, "a 33rd edge is beyond the bound");
+        assert!(!head.cycle);
+
+        let one_in = expect_ok(
+            history_chain(&store, &scope, "wren", "ke_01").await,
+            "a non-root shares the one edge budget",
+        );
+        assert_eq!(one_in.nodes.len(), 33);
+        assert_eq!(
+            one_in.nodes.first().map(|n| n.entry_id.as_str()),
+            Some("ke_00"),
+            "the predecessor walk reaches the root first"
+        );
+        assert_eq!(
+            one_in.nodes.last().map(|n| n.entry_id.as_str()),
+            Some("ke_32")
+        );
+        assert!(
+            one_in.truncated,
+            "the remaining edges exceed the one shared budget"
+        );
+
+        let tail = expect_ok(
+            history_chain(&store, &scope, "wren", "ke_33").await,
+            "the tail walks predecessors within the bound",
+        );
+        assert_eq!(tail.nodes.len(), 33);
+        assert_eq!(
+            tail.nodes.first().map(|n| n.entry_id.as_str()),
+            Some("ke_01")
+        );
+        assert!(
+            tail.truncated,
+            "the predecessor before the bound is reported"
+        );
+
+        let middle = expect_ok(
+            history_chain(&store, &scope, "wren", "ke_16").await,
+            "the middle shares one edge budget",
+        );
+        assert_eq!(middle.nodes.len(), 33);
+        assert!(middle.truncated);
+        assert!(!middle.cycle);
+
+        // Exactly 32 edges (33 nodes) fit the bound without truncation.
+        let temp = TempDir::new().expect("temp dir");
+        let store = MindStore::open(&temp.path().join("exact_edges.db"))
+            .await
+            .expect("open store");
+        {
+            let mut lease = hold(&store).await;
+            let mut tx = lease.begin().await.expect("begin");
+            for index in 0..33 {
+                let entry_id = format!("ke_{index:02}");
+                expect_ok(
+                    write_entry(&mut tx, "wren", plain_carrier(&entry_id), None).await,
+                    "seed exact-bound row",
+                );
+            }
+            for index in 0..32 {
+                let from = format!("ke_{index:02}");
+                let to = format!("ke_{:02}", index + 1);
+                sqlx::query(
+                    "UPDATE knowledge_entries SET superseded_by = ? \
+                     WHERE collection = 'wren' AND entry_id = ?",
+                )
+                .bind(&to)
+                .bind(&from)
+                .execute(&mut *tx)
+                .await
+                .expect("link the exact-bound chain");
+            }
+            tx.commit().await.expect("commit exact-bound chain");
+        }
+        let exact_head = expect_ok(
+            history_chain(&store, &scope, "wren", "ke_00").await,
+            "32 edges exactly",
+        );
+        assert_eq!(exact_head.nodes.len(), 33);
+        assert_eq!(
+            exact_head.nodes.last().map(|n| n.entry_id.as_str()),
+            Some("ke_32")
+        );
+        assert!(
+            !exact_head.truncated,
+            "32 edges without a 33rd are not truncated"
+        );
+        let exact_tail = expect_ok(
+            history_chain(&store, &scope, "wren", "ke_32").await,
+            "32 predecessor edges exactly",
+        );
+        assert_eq!(exact_tail.nodes.len(), 33);
+        assert_eq!(
+            exact_tail.nodes.first().map(|n| n.entry_id.as_str()),
+            Some("ke_00")
+        );
+        assert!(!exact_tail.truncated);
+    }
+}
+
+// ── Retired rows and supersession history ──
+
+/// One retired row of a collection: a superseded or revoked entry with its stored lifecycle
+/// markers and decoded payload.
+#[derive(Debug)]
+pub struct KnowledgeRetiredEntry {
+    pub entry_id: String,
+    pub revision: u64,
+    pub superseded_by: Option<String>,
+    pub revoked_at: Option<String>,
+    pub entry: KnowledgeEntry,
+}
+
+/// One keyset page of a collection's retired non-document rows and the cursor that continues it.
+#[derive(Debug)]
+pub struct KnowledgeRetiredPage {
+    pub entries: Vec<KnowledgeRetiredEntry>,
+    /// `None` when this page reached the retired set's end.
+    pub next_cursor: Option<String>,
+}
+
+/// The retired-list read: the caller, Mind, collection, read predicate, cursor and covering grants.
+pub struct KnowledgeRetiredPageQuery<'a> {
+    pub collection: &'a str,
+    pub principal_id: &'a str,
+    pub space_id: &'a str,
+    /// The caller-bound disclosure predicate the cursor binds; the same rule the live page applies.
+    pub scope: &'a Scope,
+    pub limit: usize,
+    pub after: Option<&'a str>,
+    pub grant_revisions: &'a [(String, i64)],
+}
+
+/// One node of a persisted supersession history chain: its stored row and retained revision
+/// checkpoints in ascending order.
+#[derive(Debug)]
+pub struct KnowledgeHistoryNode {
+    pub entry_id: String,
+    pub revision: u64,
+    pub superseded_by: Option<String>,
+    pub revoked_at: Option<String>,
+    pub entry: KnowledgeEntry,
+    pub revisions: Vec<u64>,
+}
+
+/// The persisted supersession lineage of one requested entry, ordered oldest predecessor first.
+#[derive(Debug)]
+pub struct KnowledgeHistoryChain {
+    pub entry_id: String,
+    pub nodes: Vec<KnowledgeHistoryNode>,
+    /// `true` when the walk stopped because a supersession edge would revisit an entry id.
+    pub cycle: bool,
+    /// `true` when the walk stopped at the 32-edge bound while another edge remained.
+    pub truncated: bool,
+}
+
+/// The history-chain read: the collection, requested entry and admitted disclosure predicate.
+pub struct KnowledgeHistoryChainQuery<'a> {
+    pub collection: &'a str,
+    pub entry_id: &'a str,
+    pub scope: &'a Scope,
+}
+
+/// One bounded keyset page of `collection`'s retired (superseded or revoked) non-document rows,
+/// under `query.scope`.
+///
+/// The walk is one read transaction over the collection's retired rows in `entry_id ASC` order.
+/// Each payload is decoded to apply the same disclosure predicate the live page applies, and the
+/// admitted `(entry_id, revision)` pairs plus the live covering grant revisions fold into a BLAKE3
+/// snapshot digest. A `kr1.` cursor binds the caller, the Mind, the collection, the predicate
+/// digest and that snapshot; tampering, a foreign read or a moved retired set answers
+/// `CursorInvalid` instead of restarting or skipping.
+pub async fn knowledge_list_retired(
+    tx: &mut Transaction<'_, Sqlite>,
+    query: &KnowledgeRetiredPageQuery<'_>,
+) -> SpokeResult<KnowledgeRetiredPage> {
+    if query.limit == 0 || query.limit > SERVED_KNOWLEDGE_LIST_LIMIT {
+        return invalid_input(format!(
+            "a page limit is 1 to {SERVED_KNOWLEDGE_LIST_LIMIT} rows"
+        ));
+    }
+    let predicate = match predicate_digest(query.scope) {
+        SpokeResult::Ok(digest) => digest,
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    let cursor = match query.after {
+        Some(raw) => match decode_page_cursor_with(RETIRED_PAGE_CURSOR_PREFIX, raw) {
+            SpokeResult::Ok(cursor) => {
+                if cursor.principal_id != query.principal_id
+                    || cursor.space_id != query.space_id
+                    || cursor.collection != query.collection
+                    || cursor.predicate_digest != predicate
+                {
+                    return cursor_invalid("cursor was issued for another read");
+                }
+                Some(cursor)
+            }
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        },
+        None => None,
+    };
+    let after = cursor.as_ref().map(|c| c.after_entry_id.clone());
+
+    let mut digest = KnowledgeDigest::new(query.collection, &predicate);
+    let mut after_seen = after.is_none();
+    let mut has_more = false;
+    let mut last_id: Option<String> = None;
+    let mut page: Vec<KnowledgeRetiredEntry> = Vec::with_capacity(query.limit);
+    {
+        let mut rows = sqlx::query_as::<_, (String, i64, String, Option<String>, Option<String>)>(
+            "SELECT entry_id, revision, payload, superseded_by, revoked_at \
+             FROM knowledge_entries \
+             WHERE collection = ? AND (superseded_by IS NOT NULL OR revoked_at IS NOT NULL) \
+               AND COALESCE(json_extract(payload, '$.entry_type'), '') <> 'spec' \
+             ORDER BY entry_id ASC",
+        )
+        .bind(query.collection)
+        .fetch(&mut **tx);
+        while let Some(row) = poll_fn(|cx| rows.as_mut().poll_next(cx)).await {
+            let (entry_id, revision, payload, superseded_by, revoked_at) = match row {
+                Ok(row) => row,
+                Err(error) => return internal_error_string(&error),
+            };
+            let entry = match decode(&payload) {
+                SpokeResult::Ok(entry) => entry,
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            };
+            match visible(&entry, query.scope) {
+                SpokeResult::Ok(true) => {}
+                SpokeResult::Ok(false) => continue,
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            }
+            digest.admit(&entry_id, revision);
+            if !after_seen {
+                after_seen = Some(entry_id.as_str()) == after.as_deref();
+                continue;
+            }
+            if page.len() == query.limit {
+                has_more = true;
+                continue;
+            }
+            let Ok(revision) = u64::try_from(revision) else {
+                return internal(format!(
+                    "knowledge entry {entry_id} revision is not a positive integer"
+                ));
+            };
+            last_id = Some(entry_id.clone());
+            page.push(KnowledgeRetiredEntry {
+                entry_id,
+                revision,
+                superseded_by,
+                revoked_at,
+                entry,
+            });
+        }
+    }
+    if !after_seen {
+        return cursor_invalid("cursor no longer names a row in this read");
+    }
+    digest.grants(query.grant_revisions);
+    let snapshot_digest = digest.finish();
+    if let Some(cursor) = &cursor {
+        if cursor.snapshot_digest != snapshot_digest {
+            return cursor_invalid("the authorized set changed since the cursor was issued");
+        }
+    }
+    let next_cursor = match last_id {
+        Some(after_entry_id) if has_more => {
+            match encode_page_cursor_with(
+                RETIRED_PAGE_CURSOR_PREFIX,
+                &PageCursor {
+                    principal_id: query.principal_id.to_owned(),
+                    space_id: query.space_id.to_owned(),
+                    collection: query.collection.to_owned(),
+                    predicate_digest: predicate,
+                    after_entry_id,
+                    snapshot_digest,
+                },
+            ) {
+                SpokeResult::Ok(encoded) => Some(encoded),
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            }
+        }
+        _ => None,
+    };
+    SpokeResult::Ok(KnowledgeRetiredPage {
+        entries: page,
+        next_cursor,
+    })
+}
+
+/// One stored history node of `collection`, or `None` when it is missing or hidden from `scope`.
+async fn load_history_node(
+    tx: &mut Transaction<'_, Sqlite>,
+    collection: &str,
+    entry_id: &str,
+    scope: &Scope,
+) -> SpokeResult<Option<KnowledgeHistoryNode>> {
+    let stored: Result<Option<StoredRowColumns>, sqlx::Error> = sqlx::query_as(
+        "SELECT revision, payload, superseded_by, revoked_at FROM knowledge_entries \
+         WHERE collection = ? AND entry_id = ?",
+    )
+    .bind(collection)
+    .bind(entry_id)
+    .fetch_optional(&mut **tx)
+    .await;
+    let (revision, payload, superseded_by, revoked_at) = match stored {
+        Ok(Some(stored)) => stored,
+        Ok(None) => return SpokeResult::Ok(None),
+        Err(error) => {
+            return internal(format!("knowledge history node could not be read: {error}"))
+        }
+    };
+    let entry = match decode(&payload) {
+        SpokeResult::Ok(entry) => entry,
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    match visible(&entry, scope) {
+        SpokeResult::Ok(true) => {}
+        SpokeResult::Ok(false) => return SpokeResult::Ok(None),
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    }
+    let Ok(revision) = u64::try_from(revision) else {
+        return internal(format!(
+            "knowledge entry {entry_id} revision is not a positive integer"
+        ));
+    };
+    let checkpoints: Result<Vec<i64>, sqlx::Error> = sqlx::query_scalar(
+        "SELECT revision FROM knowledge_entry_revisions \
+         WHERE collection = ? AND entry_id = ? ORDER BY revision ASC",
+    )
+    .bind(collection)
+    .bind(entry_id)
+    .fetch_all(&mut **tx)
+    .await;
+    let checkpoints = match checkpoints {
+        Ok(checkpoints) => checkpoints,
+        Err(error) => {
+            return internal(format!(
+                "knowledge history revisions could not be read: {error}"
+            ))
+        }
+    };
+    let mut revisions: Vec<u64> = checkpoints
+        .into_iter()
+        .filter_map(|revision| u64::try_from(revision).ok())
+        .collect();
+    if revisions.last().copied() != Some(revision) {
+        revisions.push(revision);
+    }
+    SpokeResult::Ok(Some(KnowledgeHistoryNode {
+        entry_id: entry_id.to_owned(),
+        revision,
+        superseded_by,
+        revoked_at,
+        entry,
+        revisions,
+    }))
+}
+
+/// Walk the persisted supersession lineage of `query.entry_id` over one read transaction: the
+/// predecessor chain through reverse `superseded_by` links, then the successor chain forward
+/// through `superseded_by`, each node carrying its retained revision checkpoints.
+///
+/// At most [`RETIREMENT_CHAIN_MAX_EDGES`] (32) edges are followed from the requested entry,
+/// backward and forward sharing the one budget; a walk that would repeat a visited entry id sets
+/// `cycle` and a walk that stops at the bound with another edge remaining sets `truncated`. A
+/// missing or hidden requested entry answers `KnowledgeEntryNotFound`; a hidden hop never enters
+/// the chain. When several predecessors point at one entry, the walk follows the smallest
+/// `entry_id`.
+pub async fn knowledge_history_chain(
+    tx: &mut Transaction<'_, Sqlite>,
+    query: &KnowledgeHistoryChainQuery<'_>,
+) -> SpokeResult<KnowledgeHistoryChain> {
+    let requested = match load_history_node(tx, query.collection, query.entry_id, query.scope).await
+    {
+        SpokeResult::Ok(Some(node)) => node,
+        SpokeResult::Ok(None) => return entry_not_found(query.collection, query.entry_id),
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    let max_edges = RETIREMENT_CHAIN_MAX_EDGES;
+    let mut older: Vec<KnowledgeHistoryNode> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::from([query.entry_id.to_owned()]);
+    let mut edges = 0usize;
+    let mut cycle = false;
+    let mut truncated = false;
+
+    let mut current = query.entry_id.to_owned();
+    loop {
+        let predecessors: Result<Vec<String>, sqlx::Error> = sqlx::query_scalar(
+            "SELECT entry_id FROM knowledge_entries \
+             WHERE collection = ? AND superseded_by = ? ORDER BY entry_id ASC",
+        )
+        .bind(query.collection)
+        .bind(&current)
+        .fetch_all(&mut **tx)
+        .await;
+        let predecessors = match predecessors {
+            Ok(predecessors) => predecessors,
+            Err(error) => {
+                return internal(format!(
+                    "knowledge history predecessors could not be read: {error}"
+                ))
+            }
+        };
+        let mut next: Option<KnowledgeHistoryNode> = None;
+        let mut repeated = false;
+        for predecessor in predecessors {
+            if seen.contains(&predecessor) {
+                repeated = true;
+                continue;
+            }
+            match load_history_node(tx, query.collection, &predecessor, query.scope).await {
+                SpokeResult::Ok(Some(node)) => {
+                    next = Some(node);
+                    break;
+                }
+                SpokeResult::Ok(None) => continue,
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            }
+        }
+        let Some(node) = next else {
+            if repeated {
+                cycle = true;
+            }
+            break;
+        };
+        if edges >= max_edges {
+            truncated = true;
+            break;
+        }
+        edges += 1;
+        seen.insert(node.entry_id.clone());
+        current = node.entry_id.clone();
+        older.push(node);
+    }
+
+    let mut newest: Vec<KnowledgeHistoryNode> = Vec::new();
+    let mut pending = requested.superseded_by.clone();
+    while let Some(successor_id) = pending {
+        if seen.contains(&successor_id) {
+            cycle = true;
+            break;
+        }
+        if edges >= max_edges {
+            truncated = true;
+            break;
+        }
+        match load_history_node(tx, query.collection, &successor_id, query.scope).await {
+            SpokeResult::Ok(Some(node)) => {
+                edges += 1;
+                seen.insert(successor_id);
+                pending = node.superseded_by.clone();
+                newest.push(node);
+            }
+            SpokeResult::Ok(None) => break,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        }
+    }
+
+    let nodes = older
+        .into_iter()
+        .rev()
+        .chain(std::iter::once(requested))
+        .chain(newest)
+        .collect();
+    SpokeResult::Ok(KnowledgeHistoryChain {
+        entry_id: query.entry_id.to_owned(),
+        nodes,
+        cycle,
+        truncated,
+    })
 }
 
 // ── Keyset pagination and snapshot binding ──
@@ -7040,6 +7886,9 @@ pub struct KnowledgeEntryPage {
 
 /// The keyset cursor's prefix, so a cursor never decodes as another face's cursor.
 const PAGE_CURSOR_PREFIX: &str = "kp1.";
+
+/// The retired-list cursor's prefix, kept apart from the live page's `kp1.` grammar.
+const RETIRED_PAGE_CURSOR_PREFIX: &str = "kr1.";
 
 /// The cursor object's exact member set, in the JCS order the encoder writes.
 const PAGE_CURSOR_KEYS: [&str; 6] = [
@@ -7122,8 +7971,13 @@ fn cursor_invalid<T>(message: impl Into<String>) -> SpokeResult<T> {
     spoke_reject(SpokeRejectCode::CursorInvalid, message, None)
 }
 
-/// Encode `cursor` as the canonical cursor string, refusing one over 4096 bytes.
+/// Encode `cursor` as the canonical live-page cursor string, refusing one over 4096 bytes.
 fn encode_page_cursor(cursor: &PageCursor) -> SpokeResult<String> {
+    encode_page_cursor_with(PAGE_CURSOR_PREFIX, cursor)
+}
+
+/// Encode `cursor` under `prefix` as the canonical cursor string, refusing one over 4096 bytes.
+fn encode_page_cursor_with(prefix: &str, cursor: &PageCursor) -> SpokeResult<String> {
     let payload = serde_json::json!({
         "after_entry_id": cursor.after_entry_id,
         "collection": cursor.collection,
@@ -7138,19 +7992,25 @@ fn encode_page_cursor(cursor: &PageCursor) -> SpokeResult<String> {
             return invalid_input(format!("cursor is not canonicalizable (RFC 8785): {error}"))
         }
     };
-    let encoded = format!("{PAGE_CURSOR_PREFIX}{body}");
+    let encoded = format!("{prefix}{body}");
     if encoded.len() > 4096 {
         return invalid_input("cursor exceeds 4096 UTF-8 bytes");
     }
     SpokeResult::Ok(encoded)
 }
 
-/// Decode a cursor, refusing `CursorInvalid` unless it is the canonical encoding of exactly the
-/// six bound members. Nothing here compares the binding: the caller does, so a cursor that is
-/// well-formed but names another read is still refused by the same code.
+/// Decode a live-page cursor, refusing `CursorInvalid` unless it is the canonical encoding of
+/// exactly the six bound members.
 fn decode_page_cursor(raw: &str) -> SpokeResult<PageCursor> {
-    let Some(body) = raw.strip_prefix(PAGE_CURSOR_PREFIX) else {
-        return cursor_invalid("cursor prefix is not kp1.");
+    decode_page_cursor_with(PAGE_CURSOR_PREFIX, raw)
+}
+
+/// Decode a cursor under `prefix`, refusing `CursorInvalid` unless it is the canonical encoding of
+/// exactly the six bound members. Nothing here compares the binding: the caller does, so a cursor
+/// that is well-formed but names another read is still refused by the same code.
+fn decode_page_cursor_with(prefix: &str, raw: &str) -> SpokeResult<PageCursor> {
+    let Some(body) = raw.strip_prefix(prefix) else {
+        return cursor_invalid(format!("cursor prefix is not {prefix}"));
     };
     if raw.len() > 4096 {
         return cursor_invalid("cursor exceeds 4096 UTF-8 bytes");

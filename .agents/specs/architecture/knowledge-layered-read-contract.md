@@ -14,6 +14,28 @@ Post-filtering alone cannot protect ranking or limits from hidden candidates. Th
 
 The host's authority requires a live `knowledge_read` grant for the named Mind and admits the Mind's own collection plus only its explicitly authorized shared collections. Each requested item and version passes disclosure — collection membership, the document's own entry-level disclosure, and the projected head at or ahead of the pinned version — before ranking, at hydration, and again when a version set is released. A hidden item is indistinguishable from an absent one; no scope is inferred from a shared collection. History, log and diff are the separate cold path: keyed by document and version, read only on request, and answered from the version chain rather than the projection, so no historical blob is indexed or ranked. Every cold read is qualified by the request scope's Mind and each endpoint's own document reference — the collection in that Mind's admitted read set and the document's own disclosure record — and a diff admits both endpoints before either is read, so a hidden side answers the one absence and never discloses the visible one. The served path installs the boundary on every read and exposes three served surfaces beyond search and hydration, each admitted through the same port and read from the projection only, never carrying body prose: the L0 document cards (`node_kind: "document"`, document kind, canonical path, title, tags, summary, id, version, section count and size), ranked from the document-level index rather than row order; the container L1 answer — the container's own derived card (`node_kind: "collection"`, path, parent, name, depth, the agreed `kind`, the child count and a summary of that count, bounded independently of the corpus) plus its one-level direct children (each carrying `node_kind`, currently `"document"`) from the existing path derivation, in `(canonical_path, entry_id)` order — bounded by `B_L1` with a continuation carrying both ordering fields; and the document L1 outline, in position order, each entry carrying its complete pinned handle and byte size, bounded by `B_L1` with an omitted count and a continuation position, and answering the fixed oversized descriptor (entry id, kind, byte size, `oversized`, handle) plus a continuation past the skipped entry when a first entry alone cannot fit. A caller's budget is clamped to `B_L1` and charges the whole serialized page — envelope, flags, omitted count, continuation and entries — so no answer exceeds the declared budget, and a page whose envelope cannot fit refuses even when no entry remains. No page reports truncation without a continuation: one that cannot carry its first child refuses the same way, because a container child is navigation with no body to hydrate and no descriptor to emit. The fit is incremental: each entry is encoded once and only the small envelope is re-encoded per candidate count. A layer card is served only from a ready projection: an admitted document whose cursor is missing, not ready, or naming another version, commit or compiler refuses the read (`ViewStale`) instead of serving the migration's defaults, and the owning catch-up reindexes it before the caller retries. A budget below even the descriptor refuses as the caller's budget, never as the document's size. The served path also exposes two re-admission primitives, one for a frame's complete version set and one for a releasing frame's read set. The release checkpoint is `FrameSnapshot::revalidate_release`, which `mindcore_spi::frame::revalidate` runs after content, rules, memory and document heads and before assembly returns. The runtime's `FrameSnapshot` implementation reaches the served admission port, which re-derives the Mind's admitted collections and re-checks the `knowledge_read` grant at the host clock in one transaction; a grant revoked, expired or narrowed between admission and release refuses the frame with no rule body. The default `FrameSnapshot` refuses, so a second `FrameSnapshot` implementer cannot inherit an accept; only a snapshot that overrides the checkpoint releases a frame.
 
+The served read exposes the vector-aware admitted search beside the existing lexical
+`reader().search`, with the exact public signature:
+
+```rust
+pub async fn ServedLayeredRead::search_with_vector(
+    &self,
+    scope: Option<&ReadScope>,
+    query: &str,
+    vector: Option<&mindcore_spi::VectorQuery>,
+    limit: usize,
+) -> Result<Vec<SearchHit>, KnowledgeError>
+```
+
+It performs the same discovery admission, candidate derivation, per-collection pinned ranking,
+candidate-set re-derivation and per-hit re-authorization as `AdmittedReadBinding::search`.
+`ProjectionReadBinding`'s admitted search accepts the optional `VectorQuery` and sets
+`RetrievalInput.query = vector.cloned()` for `SqliteRetrieval::search_admitted`, so the lexical and
+vector channels fuse only over the admitted visible set and pinned `(entry, version)` pairs.
+`vector = None` preserves the lexical ranking unchanged. A vector row under another identity never
+matches; a grant revocation, withheld document, moved projection or deauthorized candidate keeps
+the same refusal as the lexical path.
+
 ## Invariants
 
 - Every read is admitted before bytes are served; a caller without `knowledge_read` reaches neither
@@ -24,6 +46,13 @@ The host's authority requires a live `knowledge_read` grant for the named Mind a
 - Post-filtering of an already-ranked result is not a substitute for an authorized candidate set.
 - History is a cold path: a historical version never enters the lexical or vector index, never takes a
   rank slot, and answers only under the admitted read set and the document's own disclosure.
+- Superseded and revoked entry rows never enter layered search, list, page or cold history reads.
+  They are reachable only through the kernel-native retired reads (`Mind::knowledge_list_retired`
+  and `Mind::knowledge_history_chain`), which admit live `knowledge_read`, apply the same
+  disclosure predicate, bound lineage walks at 32 edges with cycle/truncation reporting, and drive
+  read-only transactions that are safe under `ReadOnly` and `SharedSqlite`. The SPOKE wire
+  `HistoryPort` continues to answer `NOT_FOUND` for retired rows and exposes neither retired-read
+  operation.
 - The LKR `SectionHandle` always carries document, version, section id, byte range and span digest.
   `ReadScope` is an admission input and provider capabilities are declared by the binding, not held
   on the handle; a provider that cannot supply a required field refuses.
@@ -45,8 +74,15 @@ The host's authority requires a live `knowledge_read` grant for the named Mind a
 - `crates/mindcore-spi/tests/knowledge_contract/` — contract and admission/version-binding tests.
 - `crates/mindcore-sqlite/src/knowledge.rs` — the admitted read set and its candidate versions.
 - `crates/mindcore-runtime/src/spoke/served_knowledge.rs` — the SQLite admission port, the projection-backed
-  binding, the served layered read (`search`, `hydrate`, the `l0` cards, the bounded `container` L1
-  child navigation, the bounded document `outline`) and its release transaction.
+  binding, the served layered read (`search`, `search_with_vector`, `hydrate`, the `l0` cards, the
+  bounded `container` L1 child navigation, the bounded document `outline`) and its release
+  transaction. `Mind::search` in `crates/mindcore-runtime/src/mind.rs` embeds the query when an
+  embedder with serving identity is configured and routes the resulting `VectorQuery` through
+  `search_with_vector`; `Mind::search_with_vector` supplies the vector explicitly. Both keep the
+  admitted set, live grant, digest revalidation and `SearchHit` ordering semantics.
+- `crates/mindcore-sqlite/src/knowledge.rs` (`knowledge_list_retired`, `knowledge_history_chain`) and
+  `crates/mindcore-runtime/src/mind.rs` (`Mind::knowledge_list_retired`,
+  `Mind::knowledge_history_chain`) — the kernel-native retired-row and supersession-history reads.
 - `crates/mindcore-runtime/src/spoke/served_history.rs` — the served cold path's document history, log and
   diff (`MindHistoryReads`) beside the grant-checking `HistoryPort`; `crates/mindcore-sqlite/src/knowledge.rs`
   holds its admission (`history_document_admitted_in`).
@@ -69,7 +105,7 @@ A revocation committed before admission excludes the item. One committed between
 
 ## Interfaces
 
-The provider is a trusted internal seam; only the admitted wrapper is suitable for a host-facing path. A versioned handle is not a capability and does not resolve to a newer version. `ViewStale` belongs to current views, not pinned hydration. Provider capabilities do not confer authority. The served read declares `search` and `hydrate` as its provider operations: anchor and drift surfaces refuse by name (`CapabilityUnavailable`), never an empty answer, and no refusal carries a table, cursor or authorization fingerprint. The layer views are served-face methods over the projection and body-free. Both L1 answers are bounded by `B_L1` over the whole serialized page, with a continuation; L0 is the single unpaged document-card surface (canonical path, title, kind, tags, summary, id, version, section count and size), read in one answer with no budget or continuation. A container's own card is separate — the child count and the agreed declaration, never a per-child list — and travels with its container L1 answer. The budget-and-continuation rule is L1's, not every view's. A container named as a leaf section is absent-like, and a listed outline entry hydrates from its own handle without another read.
+The provider is a trusted internal seam; only the admitted wrapper is suitable for a host-facing path. A versioned handle is not a capability and does not resolve to a newer version. `ViewStale` belongs to current views, not pinned hydration. Provider capabilities do not confer authority. The served read declares `search` and `hydrate` as its provider operations, and exposes `ServedLayeredRead::search_with_vector` as an inherent method on the served read rather than a `ReadBinding` operation or `ReadCapabilities` field: anchor and drift surfaces refuse by name (`CapabilityUnavailable`), never an empty answer, and no refusal carries a table, cursor or authorization fingerprint. The vector-aware search accepts an optional `VectorQuery` and keeps lexical behavior when it is absent. The layer views are served-face methods over the projection and body-free. Both L1 answers are bounded by `B_L1` over the whole serialized page, with a continuation; L0 is the single unpaged document-card surface (canonical path, title, kind, tags, summary, id, version, section count and size), read in one answer with no budget or continuation. A container's own card is separate — the child count and the agreed declaration, never a per-child list — and travels with its container L1 answer. The budget-and-continuation rule is L1's, not every view's. A container named as a leaf section is absent-like, and a listed outline entry hydrates from its own handle without another read.
 
 ## Constraints
 
