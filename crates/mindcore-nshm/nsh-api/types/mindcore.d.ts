@@ -146,6 +146,9 @@ export interface CaptureWriteResult {
   receipt: WriteReceipt;
 }
 
+/** Whether one retrieval channel served a frame query. */
+export type ChannelReadinessKind = "served" | "unavailable";
+
 /** This Mind's committed cognition. */
 export interface CognitionView {
   /** The carrier revision the read served. */
@@ -172,6 +175,28 @@ export interface CreateMindOptions {
   mindId?: string | null;
   /** The display label to give it. */
   displayName?: string | null;
+}
+
+/** One Memory record deletion to write: the record and the revision it expects. */
+export interface DeleteRecordWriteRequest {
+  /** The caller key; `1` to `128` bytes and no control characters. */
+  idempotencyKey: string;
+  /** The record to tombstone. */
+  recordId: string;
+  /** The revision the caller expects; a moved revision refuses `REVISION_CONFLICT`. */
+  expectedRevision: number;
+  /** An optional human-readable reason recorded on the tombstone. */
+  reason?: string | null;
+}
+
+/** One record deletion's answer: the tombstoned record and its receipt. */
+export interface DeleteRecordWriteResult {
+  /** The tombstoned record id. */
+  recordId: string;
+  /** Whether the record is tombstoned. */
+  tombstoned: boolean;
+  /** The receipt the deletion settled under the caller's key. */
+  receipt: RecordWriteReceipt;
 }
 
 /** One piece of supplied evidence as the host provides it. */
@@ -302,6 +327,8 @@ export interface FrameCompletenessFlagsView {
   truncated: (string)[];
   /** Per-slot token meter. */
   tokenMeter: FrameTokenMeterView;
+  /** Retrieval channel readiness for this frame's search; absent when the authority omitted it. */
+  retrievalReadiness?: RetrievalReadinessView | null;
 }
 
 /** Embedding identity attached to a frame retrieval vector query. */
@@ -594,6 +621,34 @@ export interface KnowledgeEntryView {
   evidence?: (EvidenceRef)[] | null;
 }
 
+/** One entry's persisted supersession history chain, oldest predecessor first. */
+export interface KnowledgeHistoryChainView {
+  /** The entry id the caller asked about. */
+  entryId: string;
+  /** The chain nodes, oldest predecessor first. */
+  nodes: (KnowledgeHistoryNodeView)[];
+  /** Whether the walk stopped because a supersession edge would revisit an entry id. */
+  cycle: boolean;
+  /** Whether the walk stopped at the 32-edge bound while another edge remained. */
+  truncated: boolean;
+}
+
+/** One node of a persisted supersession history chain. */
+export interface KnowledgeHistoryNodeView {
+  /** The node entry's stable id. */
+  entryId: string;
+  /** The node entry's stored revision. */
+  revision: number;
+  /** The live successor that superseded it, when it was superseded. */
+  supersededBy?: string | null;
+  /** The RFC 3339 instant it was revoked at, when it was revoked. */
+  revokedAt?: string | null;
+  /** The node entry as this Mind holds it. */
+  entry: KnowledgeEntryView;
+  /** The retained revision checkpoints of this node, in ascending order. */
+  revisions: (number)[];
+}
+
 /** How the host asks for one page of a Mind's Knowledge collection. */
 export interface KnowledgeListPageOptions {
   /** Rows per page, `1` to `512`; anything else is refused `INVALID_INPUT`. */
@@ -650,6 +705,28 @@ export interface KnowledgeRetireWriteResult {
   receipt: WriteReceipt;
   /** Whether this call replayed a previously persisted receipt without writing. */
   replayed: boolean;
+}
+
+/** One retired (superseded or revoked) Knowledge entry as JS reads it. */
+export interface KnowledgeRetiredEntryView {
+  /** The entry's stable id. */
+  entryId: string;
+  /** The stored revision that carries the retirement. */
+  revision: number;
+  /** The live successor that superseded it, when it was superseded. */
+  supersededBy?: string | null;
+  /** The RFC 3339 instant it was revoked at, when it was revoked. */
+  revokedAt?: string | null;
+  /** The retired entry as this Mind holds it. */
+  entry: KnowledgeEntryView;
+}
+
+/** One page of a Mind's retired Knowledge entries. */
+export interface KnowledgeRetiredPageView {
+  /** The page's retired rows, in ascending entry-id order. */
+  entries: (KnowledgeRetiredEntryView)[];
+  /** The opaque cursor that continues the walk; absent means the retired set's end. */
+  nextCursor?: string | null;
 }
 
 /** One Knowledge entry to revoke without naming a successor. */
@@ -784,6 +861,10 @@ export interface MindFrameView {
   watermark: unknown;
   /** Sorted `hostExt` keys admitted by the frame audit. */
   hostExtKeys: (string)[];
+  /** Derived cognition carrier wire value, when the frame carries one. */
+  cognition?: unknown | null;
+  /** Admitted fact Knowledge items, untouched; empty when the frame carries none. */
+  facts: (unknown)[];
 }
 
 /** One Mind as the authority holds it. */
@@ -925,6 +1006,28 @@ export interface RecallInput {
   cursor?: string | null;
 }
 
+/** The receipt fields one record update or deletion answers with. */
+export interface RecordWriteReceipt {
+  /** The `memory_receipts` receipt id. */
+  receiptId: string;
+  /** The caller key the write ran under. */
+  idempotencyKey: string;
+  /** The request digest the receipt binds. */
+  requestDigest: string;
+  /** The operation wire name (`"memory.records.update"` or `"memory.records.delete"`). */
+  operation: string;
+  /** The state the receipt reports. */
+  state: WriteReceiptState;
+  /** The authenticated principal the receipt names. */
+  principalId: string;
+  /** The Mind that owns the record. */
+  mindId: string;
+  /** The RFC 3339 instant the receipt was created at. */
+  createdAt: string;
+  /** The RFC 3339 instant the write settled. */
+  completedAt: string;
+}
+
 /** One record list as the host supplies it. */
 export interface RecordsListInput {
   /** The subject listed; absent names the handle's own authenticated principal. */
@@ -939,6 +1042,16 @@ export interface RecordsListInput {
   limit?: number | null;
   /** The opaque `nextCursor` of the previous page; absent starts at the first record. */
   cursor?: string | null;
+}
+
+/** Retrieval channel readiness reported in `completenessFlags.retrievalReadiness`. */
+export interface RetrievalReadinessView {
+  /** Whether the lexical channel served the query. */
+  lexical: ChannelReadinessKind;
+  /** Whether the vector channel served the query. */
+  vector: ChannelReadinessKind;
+  /** How many admitted candidates the per-document cap removed before scoring. */
+  truncated: number;
 }
 
 /** One candidate decision to write. */
@@ -1079,6 +1192,28 @@ export interface SubjectInfo {
   created: boolean;
 }
 
+/** One Memory record update to write: the record, the revision it expects and the new content. */
+export interface UpdateRecordWriteRequest {
+  /** The caller key; `1` to `128` bytes and no control characters. */
+  idempotencyKey: string;
+  /** The record to update. */
+  recordId: string;
+  /** The revision the caller expects; a moved revision refuses `REVISION_CONFLICT`. */
+  expectedRevision: number;
+  /** The new content, exactly as the wire carries it. */
+  content: unknown;
+}
+
+/** One record update's answer: the record and revision it assigned, and its receipt. */
+export interface UpdateRecordWriteResult {
+  /** The updated record id. */
+  recordId: string;
+  /** The revision the update assigned. */
+  revision: number;
+  /** The receipt the update settled under the caller's key. */
+  receipt: RecordWriteReceipt;
+}
+
 /** The operation a write receipt belongs to. */
 export type WriteOperationKind = "memory.capture" | "memory.candidates.review" | "memory.absorb" | "knowledge.put" | "knowledge.put_carrier" | "knowledge.supersede" | "knowledge.revoke" | "knowledge.adopt" | "knowledge.document.write";
 
@@ -1189,6 +1324,10 @@ export declare class MindHandle {
   knowledgeGet(entryId: string, revision?: number | null): Promise<KnowledgeEntryView>;
   /** Reads one bounded page of this Mind's Knowledge collection. The page enumerates the same admitted rows the bounded list does, `limit` at a time: `limit` is `1` to `512` and the cursor is the opaque `nextCursor` of the previous page. A cursor bound to another Mind, another caller, another predicate or another collection snapshot refuses `CURSOR_INVALID` instead of restarting or skipping. */
   knowledgeListPage(options: KnowledgeListPageOptions): Promise<KnowledgeEntryPageView>;
+  /** Lists one bounded page of this Mind's retired (superseded or revoked) Knowledge entries. `limit` is `1` to `512` and the cursor is the opaque `nextCursor` of the previous page. A cursor bound to another Mind, another caller, another predicate or a moved retired snapshot refuses `CURSOR_INVALID`. Works in every access mode, including `"read_only"`. */
+  listRetiredKnowledge(limit: number, cursor?: string | null): Promise<KnowledgeRetiredPageView>;
+  /** Walks one entry's persisted supersession history, oldest predecessor first. Each node carries its entry payload, lifecycle markers and retained revision checkpoints. At most 32 edges are followed (`truncated: true` when another edge remains); a repeated id stops the walk with `cycle: true`. Works in every access mode, including `"read_only"`. */
+  knowledgeHistory(entryId: string): Promise<KnowledgeHistoryChainView>;
   /** Deliberates one cognition target over the supplied evidence under `timeoutMs`. The handle's injected Rust providers reason and decide; a refusal reaches JS with the workflow's own code and details, and nothing is written unless the verdict settles. */
   deliberate(input: DeliberateInput): Promise<DeliberateOutcomeView>;
   /** Reads this Mind's committed cognition, or `null` for a Mind that has judged nothing. */
@@ -1209,6 +1348,10 @@ export declare class MindHandle {
   capture(input: CaptureWriteRequest): Promise<CaptureWriteResult>;
   /** Settles one pending candidate under a required caller key. A repeated key replays the decision's original outcome and record ids without creating a second record; another request under the same key refuses `IDEMPOTENCY_CONFLICT`. When `journalDir` is omitted on the client, pure-SQLite settlement is permitted in `"read_write"` and `"shared_sqlite"` modes (still gated by live `review` grants); when `journalDir` is configured, two-phase journal projection stays `"read_write"`-only. */
   review(input: ReviewWriteRequest): Promise<ReviewWriteResult>;
+  /** Updates one Memory record's content under a required caller key. `expectedRevision` is the optimistic-concurrency precondition: a moved revision refuses `REVISION_CONFLICT`. The same key carrying the same request replays its original receipt; the same key carrying another request refuses `IDEMPOTENCY_CONFLICT`. Permitted in `"read_write"` and, when `journalDir` is omitted, pure-SQLite `"shared_sqlite"`; a journal-bound `"shared_sqlite"` and `"read_only"` refuse `READ_ONLY_SECONDARY`. */
+  updateRecord(input: UpdateRecordWriteRequest): Promise<UpdateRecordWriteResult>;
+  /** Tombstones one Memory record under a required caller key. `expectedRevision` is the optimistic-concurrency precondition: a moved revision refuses `REVISION_CONFLICT`, and an already-tombstoned record refuses `INVALID_STATUS_TRANSITION`. The same key carrying the same request replays its original receipt; another request under that key refuses `IDEMPOTENCY_CONFLICT`. `reason`, when given, is recorded on the tombstone. Permitted in `"read_write"` and, when `journalDir` is omitted, pure-SQLite `"shared_sqlite"`; a journal-bound `"shared_sqlite"` and `"read_only"` refuse `READ_ONLY_SECONDARY`. */
+  deleteRecord(input: DeleteRecordWriteRequest): Promise<DeleteRecordWriteResult>;
   /** Captures and settles one subject's text under a required caller key. Absorb shares the capture receipt, so a key that captured and then absorbs replays that one record set under either call. */
   absorb(input: AbsorbWriteRequest): Promise<AbsorbWriteResult>;
   /** Copies one shared entry into this Mind under a required caller key. It needs the client's own `adoptionRoute`: the request names the source entry, and the source scope and collection are the host's configuration, so a revoked handle or a client opened without one answers the fixed `NOT_AUTHORIZED` before any request field — the caller key included — is judged. A repeated key replays the original adoption answer; a distinct key aimed at a copy that already exists answers `already_present` instead of writing a second one. */

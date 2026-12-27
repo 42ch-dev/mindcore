@@ -32,18 +32,20 @@ use crate::production::{
 };
 use crate::reads::{
     AssembleMindFrameInput, CandidatesListInput, CognitionView, ContextPackView,
-    KnowledgeEntryPageView, KnowledgeEntryView, KnowledgeListPageOptions, MemoryCandidatesPageView,
+    KnowledgeEntryPageView, KnowledgeEntryView, KnowledgeHistoryChainView,
+    KnowledgeListPageOptions, KnowledgeRetiredPageView, MemoryCandidatesPageView,
     MemoryRecallPageView, MemoryRecordsPageView, MindFrameView, RecallContextInput, RecallInput,
     RecordsListInput,
 };
 use crate::services::host_services;
 use crate::write::{
     AbsorbWriteRequest, AbsorbWriteResult, AdoptWriteRequest, AdoptWriteResult,
-    CaptureWriteRequest, CaptureWriteResult, DocumentWriteRequest, EnsureSubjectInput,
-    GrantIssueInput, GrantIssueResult, GrantRevokeInput, GrantRevokeResult, GrantsListInput,
-    GrantsListResult, KnowledgePutCarrierWriteRequest, KnowledgePutWriteRequest,
-    KnowledgePutWriteResult, KnowledgeRetireWriteResult, KnowledgeRevokeWriteRequest,
-    KnowledgeSupersedeWriteRequest, ReviewWriteRequest, ReviewWriteResult, SubjectInfo,
+    CaptureWriteRequest, CaptureWriteResult, DeleteRecordWriteRequest, DeleteRecordWriteResult,
+    DocumentWriteRequest, EnsureSubjectInput, GrantIssueInput, GrantIssueResult, GrantRevokeInput,
+    GrantRevokeResult, GrantsListInput, GrantsListResult, KnowledgePutCarrierWriteRequest,
+    KnowledgePutWriteRequest, KnowledgePutWriteResult, KnowledgeRetireWriteResult,
+    KnowledgeRevokeWriteRequest, KnowledgeSupersedeWriteRequest, ReviewWriteRequest,
+    ReviewWriteResult, SubjectInfo, UpdateRecordWriteRequest, UpdateRecordWriteResult,
     WriteReceipt, WriteReceiptQuery,
 };
 
@@ -91,8 +93,9 @@ pub enum AccessModeKind {
     #[prop(rename = "read_write")]
     ReadWrite,
     /// The client shares SQLite for single-transaction atomic writes (`capture`, `ensureSubject`,
-    /// `issueGrant`, `revokeGrant`, and `review` when `journalDir` is omitted) while bare-Git,
-    /// journal-attached `review`, 2-phase projection, `supersedeKnowledge`, `revokeKnowledge`, and
+    /// `issueGrant`, `revokeGrant`, and `review`, `updateRecord` and `deleteRecord` when
+    /// `journalDir` is omitted) while bare-Git, journal-attached `review`/`updateRecord`/
+    /// `deleteRecord`, 2-phase projection, `supersedeKnowledge`, `revokeKnowledge`, and
     /// multi-step `ingest` writes refuse with `READ_ONLY_SECONDARY`.
     #[prop(rename = "shared_sqlite")]
     SharedSqlite,
@@ -933,6 +936,33 @@ impl MindHandle {
         crate::reads::knowledge_list_page(&mind, options).await
     }
 
+    /// Lists one bounded page of this Mind's retired (superseded or revoked) Knowledge entries.
+    ///
+    /// `limit` is `1` to `512` and the cursor is the opaque `nextCursor` of the previous page. A
+    /// cursor bound to another Mind, another caller, another predicate or a moved retired snapshot
+    /// refuses `CURSOR_INVALID`. Works in every access mode, including `"read_only"`.
+    pub async fn list_retired_knowledge(
+        this: Instance<Self>,
+        limit: u32,
+        cursor: Option<String>,
+    ) -> Result<KnowledgeRetiredPageView, JsError> {
+        let mind = Self::live(&this)?;
+        crate::reads::knowledge_list_retired(&mind, limit, cursor).await
+    }
+
+    /// Walks one entry's persisted supersession history, oldest predecessor first.
+    ///
+    /// Each node carries its entry payload, lifecycle markers and retained revision checkpoints.
+    /// At most 32 edges are followed (`truncated: true` when another edge remains); a repeated id
+    /// stops the walk with `cycle: true`. Works in every access mode, including `"read_only"`.
+    pub async fn knowledge_history(
+        this: Instance<Self>,
+        entry_id: String,
+    ) -> Result<KnowledgeHistoryChainView, JsError> {
+        let mind = Self::live(&this)?;
+        crate::reads::knowledge_history(&mind, entry_id).await
+    }
+
     /// Deliberates one cognition target over the supplied evidence under `timeoutMs`.
     ///
     /// The handle's injected Rust providers reason and decide; a refusal reaches JS with the
@@ -1083,8 +1113,39 @@ impl MindHandle {
         this: Instance<Self>,
         input: ReviewWriteRequest,
     ) -> Result<ReviewWriteResult, JsError> {
-        let (mind, principal_id, mind_id) = Self::review_writer(&this)?;
+        let (mind, principal_id, mind_id) = Self::settle_writer(&this)?;
         crate::write::review(&mind, &principal_id, &mind_id, input).await
+    }
+
+    /// Updates one Memory record's content under a required caller key.
+    ///
+    /// `expectedRevision` is the optimistic-concurrency precondition: a moved revision refuses
+    /// `REVISION_CONFLICT`. The same key carrying the same request replays its original receipt;
+    /// the same key carrying another request refuses `IDEMPOTENCY_CONFLICT`. Permitted in
+    /// `"read_write"` and, when `journalDir` is omitted, pure-SQLite `"shared_sqlite"`; a
+    /// journal-bound `"shared_sqlite"` and `"read_only"` refuse `READ_ONLY_SECONDARY`.
+    pub async fn update_record(
+        this: Instance<Self>,
+        input: UpdateRecordWriteRequest,
+    ) -> Result<UpdateRecordWriteResult, JsError> {
+        let (mind, _, mind_id) = Self::settle_writer(&this)?;
+        crate::write::update_record(&mind, &mind_id, input).await
+    }
+
+    /// Tombstones one Memory record under a required caller key.
+    ///
+    /// `expectedRevision` is the optimistic-concurrency precondition: a moved revision refuses
+    /// `REVISION_CONFLICT`, and an already-tombstoned record refuses `INVALID_STATUS_TRANSITION`.
+    /// The same key carrying the same request replays its original receipt; another request under
+    /// that key refuses `IDEMPOTENCY_CONFLICT`. `reason`, when given, is recorded on the tombstone.
+    /// Permitted in `"read_write"` and, when `journalDir` is omitted, pure-SQLite `"shared_sqlite"`;
+    /// a journal-bound `"shared_sqlite"` and `"read_only"` refuse `READ_ONLY_SECONDARY`.
+    pub async fn delete_record(
+        this: Instance<Self>,
+        input: DeleteRecordWriteRequest,
+    ) -> Result<DeleteRecordWriteResult, JsError> {
+        let (mind, _, mind_id) = Self::settle_writer(&this)?;
+        crate::write::delete_record(&mind, &mind_id, input).await
     }
 
     /// Captures and settles one subject's text under a required caller key.
@@ -1274,11 +1335,11 @@ impl MindHandle {
         Ok((mind, principal_id, mind_id))
     }
 
-    /// The live Mind and identity for `review`: pure-SQLite settlement runs in `ReadWrite` and
-    /// `SharedSqlite` when no `journal_dir` publisher is configured (`ReadOnly` refuses
-    /// `READ_ONLY_SECONDARY`); with a `journal_dir` publisher, two-phase projection stays
-    /// exclusive `ReadWrite`-only.
-    fn review_writer(this: &Instance<Self>) -> Result<(Arc<Mind>, String, String), JsError> {
+    /// The live Mind and identity for a staged-settlement write (`review`, `updateRecord`,
+    /// `deleteRecord`): pure-SQLite settlement runs in `ReadWrite` and `SharedSqlite` when no
+    /// `journal_dir` publisher is configured (`ReadOnly` refuses `READ_ONLY_SECONDARY`); with a
+    /// `journal_dir` publisher, two-phase projection stays exclusive `ReadWrite`-only.
+    fn settle_writer(this: &Instance<Self>) -> Result<(Arc<Mind>, String, String), JsError> {
         let (mind, principal_id, mind_id) = Self::writer(this)?;
         let (store, writer_ready, has_journal) = this.with(|handle| {
             (

@@ -9,11 +9,12 @@ use std::path::{Path, PathBuf};
 
 use mindcore_nshm::{
     AbsorbWriteRequest, AdoptWriteRequest, AssembleMindFrameInput, CaptureWriteRequest,
-    CaptureWriteResult, DocumentWriteRequest, EnsureSubjectInput, FrameRetrievalInput,
-    GrantIssueInput, GrantRevokeInput, KnowledgeListPageOptions, KnowledgePutCarrierWriteRequest,
-    KnowledgePutWriteRequest, KnowledgeRevokeWriteRequest, KnowledgeSupersedeWriteRequest,
-    MindHandle, MindcoreClient, OpenClientOptions, RecallContextInput, RecallInput,
-    ReviewWriteRequest, SubjectInfo, WriteOperationKind, WriteReceipt, WriteReceiptQuery,
+    CaptureWriteResult, ChannelReadinessKind, DeleteRecordWriteRequest, DocumentWriteRequest,
+    EnsureSubjectInput, FrameRetrievalInput, GrantIssueInput, GrantRevokeInput,
+    KnowledgeListPageOptions, KnowledgePutCarrierWriteRequest, KnowledgePutWriteRequest,
+    KnowledgeRevokeWriteRequest, KnowledgeSupersedeWriteRequest, MindHandle, MindcoreClient,
+    OpenClientOptions, RecallContextInput, RecallInput, ReviewWriteRequest, SubjectInfo,
+    UpdateRecordWriteRequest, WriteOperationKind, WriteReceipt, WriteReceiptQuery,
     WriteReceiptState,
 };
 use mindcore_runtime::{HostServices, KnowledgeScope, MindStore, SpokeResult, TenantAuthorities};
@@ -2748,6 +2749,348 @@ async fn supersede_and_revoke_knowledge_enforce_receipts_cas_carrier_and_grants(
             .any(|id| id.contains("ke_ret_rvk")),
         "revoked entry recorded as suppressed: {:?}",
         frame.completeness_flags.suppressed
+    );
+    let readiness = frame
+        .completeness_flags
+        .retrieval_readiness
+        .as_ref()
+        .expect("the frame reports lexical retrieval readiness");
+    assert_eq!(readiness.lexical, ChannelReadinessKind::Served);
+    assert_eq!(readiness.vector, ChannelReadinessKind::Unavailable);
+    assert!(
+        frame.cognition.is_none(),
+        "a Mind that judged nothing exposes no cognition"
+    );
+    assert!(
+        frame
+            .facts
+            .iter()
+            .any(|item| item.get("entry_id").and_then(JsonValue::as_str) == Some("ke_ret_new")),
+        "the live successor is admitted as a fact: {:?}",
+        frame.facts
+    );
+    assert!(
+        frame
+            .facts
+            .iter()
+            .all(|item| item.get("entry_id").and_then(JsonValue::as_str) != Some("ke_ret_old")),
+        "retired entries are absent from frame facts"
+    );
+
+    // The retired page lists both retired rows in entry-id order and paginates on its cursor.
+    let first_retired = MindHandle::list_retired_knowledge(host.handle.clone(), 1, None)
+        .await
+        .expect("the retired page reads");
+    assert_eq!(first_retired.entries.len(), 1);
+    assert_eq!(first_retired.entries[0].entry_id, "ke_ret_old");
+    assert_eq!(first_retired.entries[0].revision, old_rev + 1);
+    assert_eq!(
+        first_retired.entries[0].superseded_by.as_deref(),
+        Some("ke_ret_new")
+    );
+    assert_eq!(first_retired.entries[0].revoked_at, None);
+    assert_eq!(first_retired.entries[0].entry.entry_id, "ke_ret_old");
+    assert_eq!(first_retired.entries[0].entry.revision, Some(old_rev + 1));
+    let retired_cursor = first_retired
+        .next_cursor
+        .clone()
+        .expect("the retired page continues");
+    let second_retired =
+        MindHandle::list_retired_knowledge(host.handle.clone(), 1, Some(retired_cursor))
+            .await
+            .expect("the second retired page reads");
+    assert_eq!(second_retired.entries.len(), 1);
+    assert_eq!(second_retired.entries[0].entry_id, "ke_ret_rvk");
+    assert_eq!(second_retired.entries[0].superseded_by, None);
+    assert!(second_retired.entries[0].revoked_at.is_some());
+    assert!(
+        second_retired.next_cursor.is_none(),
+        "the retired walk ends"
+    );
+
+    // Bounds and malformed cursors are this boundary's own refusals.
+    let (code, details) = refused(
+        MindHandle::list_retired_knowledge(host.handle.clone(), 0, None)
+            .await
+            .expect_err("limit 0 refuses"),
+    );
+    assert_eq!(code, "INVALID_INPUT");
+    assert_eq!(details["reason"], "PAGE_LIMIT_INVALID");
+    let (code, _) = refused(
+        MindHandle::list_retired_knowledge(host.handle.clone(), 513, None)
+            .await
+            .expect_err("limit 513 refuses"),
+    );
+    assert_eq!(code, "INVALID_INPUT");
+    let (code, _) = refused(
+        MindHandle::list_retired_knowledge(
+            host.handle.clone(),
+            10,
+            Some("kr1.not-json".to_owned()),
+        )
+        .await
+        .expect_err("a malformed cursor refuses"),
+    );
+    assert_eq!(code, "CURSOR_INVALID");
+
+    // Supersession history walks the lineage oldest first with retained revision checkpoints.
+    let history = MindHandle::knowledge_history(host.handle.clone(), "ke_ret_old".to_owned())
+        .await
+        .expect("the history reads");
+    assert_eq!(history.entry_id, "ke_ret_old");
+    assert_eq!(history.nodes.len(), 2);
+    assert!(!history.cycle);
+    assert!(!history.truncated);
+    assert_eq!(history.nodes[0].entry_id, "ke_ret_old");
+    assert_eq!(history.nodes[0].revision, old_rev + 1);
+    assert_eq!(
+        history.nodes[0].superseded_by.as_deref(),
+        Some("ke_ret_new")
+    );
+    assert_eq!(history.nodes[0].revoked_at, None);
+    assert_eq!(history.nodes[0].entry.entry_id, "ke_ret_old");
+    assert_eq!(history.nodes[0].revisions.first(), Some(&1));
+    assert_eq!(history.nodes[0].revisions.last(), Some(&(old_rev + 1)));
+    assert_eq!(history.nodes[1].entry_id, "ke_ret_new");
+    assert_eq!(history.nodes[1].revision, 1);
+    assert_eq!(history.nodes[1].superseded_by, None);
+    assert_eq!(history.nodes[1].entry.entry_id, "ke_ret_new");
+    assert_eq!(history.nodes[1].revisions, vec![1]);
+
+    let revoked_history =
+        MindHandle::knowledge_history(host.handle.clone(), "ke_ret_rvk".to_owned())
+            .await
+            .expect("the revoked entry history reads");
+    assert_eq!(revoked_history.nodes.len(), 1);
+    assert_eq!(revoked_history.nodes[0].entry_id, "ke_ret_rvk");
+    assert!(revoked_history.nodes[0].revoked_at.is_some());
+    let (code, _) = refused(
+        MindHandle::knowledge_history(host.handle.clone(), "ke_ret_missing".to_owned())
+            .await
+            .expect_err("a missing entry has no history"),
+    );
+    assert_eq!(code, "KNOWLEDGE_ENTRY_NOT_FOUND");
+    let (code, details) = refused(
+        MindHandle::knowledge_history(host.handle.clone(), String::new())
+            .await
+            .expect_err("an empty entry id refuses"),
+    );
+    assert_eq!(code, "INVALID_INPUT");
+    assert_eq!(details["reason"], "ENTRY_ID_INVALID");
+
+    host.shutdown().await;
+}
+
+#[tokio::test]
+async fn update_and_delete_record_settle_with_receipts_cas_and_grants() {
+    let host = host().await;
+    registered(&host).await;
+
+    // Seed one record through the ordinary keyed write path.
+    let captured = capture(&host, "cap-rec-update", "record before update").await;
+    let reviewed = MindHandle::review(
+        host.handle.clone(),
+        review_input("rev-rec-update", &captured.candidate_ids[0]),
+    )
+    .await
+    .expect("the candidate promotes");
+    let record_id = reviewed.record_ids[0].clone();
+
+    // Invalid key and record id refuse before the store.
+    let (code, details) = refused(
+        MindHandle::update_record(
+            host.handle.clone(),
+            UpdateRecordWriteRequest {
+                idempotency_key: String::new(),
+                record_id: record_id.clone(),
+                expected_revision: 1,
+                content: json!({ "text": "never" }),
+            },
+        )
+        .await
+        .expect_err("an empty key refuses"),
+    );
+    assert_eq!(code, "INVALID_INPUT");
+    assert_eq!(details["reason"], "IDEMPOTENCY_KEY_INVALID");
+    let (code, details) = refused(
+        MindHandle::delete_record(
+            host.handle.clone(),
+            DeleteRecordWriteRequest {
+                idempotency_key: "del-rec-empty-id".to_owned(),
+                record_id: String::new(),
+                expected_revision: 1,
+                reason: None,
+            },
+        )
+        .await
+        .expect_err("an empty record id refuses"),
+    );
+    assert_eq!(code, "INVALID_INPUT");
+    assert_eq!(details["reason"], "RECORD_ID_INVALID");
+
+    // Update succeeds, answers the assigned revision and receipt, and replays under the same key.
+    let updated = MindHandle::update_record(
+        host.handle.clone(),
+        UpdateRecordWriteRequest {
+            idempotency_key: "upd-rec-1".to_owned(),
+            record_id: record_id.clone(),
+            expected_revision: 1,
+            content: json!({ "text": "record after update" }),
+        },
+    )
+    .await
+    .expect("the record update settles");
+    assert_eq!(updated.record_id, record_id);
+    assert_eq!(updated.revision, 2);
+    assert_eq!(updated.receipt.idempotency_key, "upd-rec-1");
+    assert_eq!(updated.receipt.operation, "memory.records.update");
+    assert_eq!(updated.receipt.state, WriteReceiptState::Committed);
+    assert_eq!(updated.receipt.principal_id, OWNER);
+    assert_eq!(updated.receipt.mind_id, MIND);
+    assert_eq!(updated.receipt.request_digest.len(), 64);
+    assert!(!updated.receipt.receipt_id.is_empty());
+    assert!(!updated.receipt.created_at.is_empty());
+    assert!(!updated.receipt.completed_at.is_empty());
+
+    let replayed = MindHandle::update_record(
+        host.handle.clone(),
+        UpdateRecordWriteRequest {
+            idempotency_key: "upd-rec-1".to_owned(),
+            record_id: record_id.clone(),
+            expected_revision: 1,
+            content: json!({ "text": "record after update" }),
+        },
+    )
+    .await
+    .expect("the record update replays");
+    assert_eq!(replayed.revision, updated.revision);
+    assert_eq!(replayed.receipt.receipt_id, updated.receipt.receipt_id);
+
+    let (code, _) = refused(
+        MindHandle::update_record(
+            host.handle.clone(),
+            UpdateRecordWriteRequest {
+                idempotency_key: "upd-rec-1".to_owned(),
+                record_id: record_id.clone(),
+                expected_revision: 1,
+                content: json!({ "text": "a different payload" }),
+            },
+        )
+        .await
+        .expect_err("a changed payload under the same key conflicts"),
+    );
+    assert_eq!(code, "IDEMPOTENCY_CONFLICT");
+
+    let (code, _) = refused(
+        MindHandle::update_record(
+            host.handle.clone(),
+            UpdateRecordWriteRequest {
+                idempotency_key: "upd-rec-stale".to_owned(),
+                record_id: record_id.clone(),
+                expected_revision: 99,
+                content: json!({ "text": "stale update" }),
+            },
+        )
+        .await
+        .expect_err("a stale revision refuses"),
+    );
+    assert_eq!(code, "REVISION_CONFLICT");
+
+    // A grant lacking `records_write` coverage conceals the record as NOT_FOUND.
+    MindHandle::issue_grant(
+        host.handle.clone(),
+        grant_input(CELL, &["recall"], "g-cell-no-records-write"),
+    )
+    .await
+    .expect("grant issues");
+    let cell = open_as(&host, CELL).await;
+    let (code, _) = refused(
+        MindHandle::update_record(
+            cell,
+            UpdateRecordWriteRequest {
+                idempotency_key: "upd-rec-no-grant".to_owned(),
+                record_id: record_id.clone(),
+                expected_revision: 2,
+                content: json!({ "text": "not allowed" }),
+            },
+        )
+        .await
+        .expect_err("a cell without records_write refuses"),
+    );
+    assert_eq!(code, "NOT_FOUND");
+
+    // Delete tombstones the record, records the reason, replays and refuses a second delete.
+    let deleted = MindHandle::delete_record(
+        host.handle.clone(),
+        DeleteRecordWriteRequest {
+            idempotency_key: "del-rec-1".to_owned(),
+            record_id: record_id.clone(),
+            expected_revision: 2,
+            reason: Some("superseded by a later capture".to_owned()),
+        },
+    )
+    .await
+    .expect("the record deletion settles");
+    assert_eq!(deleted.record_id, record_id);
+    assert!(deleted.tombstoned);
+    assert_eq!(deleted.receipt.idempotency_key, "del-rec-1");
+    assert_eq!(deleted.receipt.operation, "memory.records.delete");
+    assert_eq!(deleted.receipt.state, WriteReceiptState::Committed);
+    assert_eq!(deleted.receipt.principal_id, OWNER);
+    assert_eq!(deleted.receipt.mind_id, MIND);
+
+    let delete_replay = MindHandle::delete_record(
+        host.handle.clone(),
+        DeleteRecordWriteRequest {
+            idempotency_key: "del-rec-1".to_owned(),
+            record_id: record_id.clone(),
+            expected_revision: 2,
+            reason: Some("superseded by a later capture".to_owned()),
+        },
+    )
+    .await
+    .expect("the record deletion replays");
+    assert_eq!(delete_replay.receipt.receipt_id, deleted.receipt.receipt_id);
+
+    let (code, _) = refused(
+        MindHandle::delete_record(
+            host.handle.clone(),
+            DeleteRecordWriteRequest {
+                idempotency_key: "del-rec-again".to_owned(),
+                record_id: record_id.clone(),
+                expected_revision: 3,
+                reason: None,
+            },
+        )
+        .await
+        .expect_err("an already tombstoned record refuses"),
+    );
+    assert_eq!(code, "INVALID_STATUS_TRANSITION");
+
+    // The tombstoned record reads back emptied with its tombstone.
+    let read = MindHandle::records_list(
+        host.handle.clone(),
+        mindcore_nshm::RecordsListInput {
+            subject_id: Some(SUBJECT.to_owned()),
+            profile_subject: None,
+            scope: None,
+            include_tombstoned: Some(true),
+            limit: None,
+            cursor: None,
+        },
+    )
+    .await
+    .expect("the tombstoned record lists");
+    let tombstoned = read
+        .records
+        .iter()
+        .find(|record| record.record_id == record_id)
+        .expect("the tombstoned record is listed");
+    assert_eq!(tombstoned.revision, 3);
+    assert_eq!(tombstoned.content["text"], "");
+    assert_eq!(
+        tombstoned.tombstone.as_ref().unwrap()["reason"],
+        "superseded by a later capture"
     );
 
     host.shutdown().await;
