@@ -62,27 +62,27 @@ The criteria below are what the shipped code and its tests hold;
 keep them as the acceptance evidence for this decision.
 
 
-- A schema and repository check will show no document blob in a SQLite payload column and no Fact, Memory, Cognition or `MindState` row in the file store.
-- A read that requests both domains will return each item tagged with its domain and its own version; a test will assert that no item appears in both domains and that no item carries a merged identity.
-- A seeded `spec.` Fact will be read, written and replayed from SQLite before and after activation; a document create under its id in the same collection will be refused, while a document with the same id in another collection may exist and will be reachable only through its qualified address.
-- An id whose only claim is a live reservation will read as absent, will route no read to the file store, and will answer a retryable conflict to a second create; after the reservation can no longer publish it will be released, and one root will then exist.
-- A head that exists while its claim is still `reserved` will be served by a by-id read and the claim repaired to `published`, before any collection search or sweeper runs; no read will hide the document and no release will occur while the head exists.
-- A shared document will be readable by two admitted Minds in the same tenant with one history and no per-Mind copy; an unadmitted Mind in that tenant and any request from another tenant will answer as absent, and no cross-tenant read will be implicit.
-- Admission will select the tenant's SQLite authority database and Git repository before any Mind, collection, grant, claim, receipt, projection or history lookup. A principal selecting Mind `X` in tenants A and B will see independent grants, reads, writes, searches, history and receipts, with no cross-tenant collision.
-- Two admitted Minds will resolve the same shared version through search, get, hydration and the qualified history tool from their admitted read set; an unadmitted Mind will receive absent-like results.
+- A schema and repository check shows no document blob in a SQLite payload column and no Fact, Memory, Cognition or `MindState` row in the file store.
+- A read that requests both domains returns each item tagged with its domain and its own version; a test asserts that no item appears in both domains and that no item carries a merged identity.
+- A seeded `spec.` Fact is read, written and replayed from SQLite before and after activation; a document create under its id in the same collection is refused, while a document with the same id in another collection may exist and is reachable only through its qualified address.
+- An id whose only claim is a live reservation reads as absent, routes no read to the file store, and answers a retryable conflict to a second create; after the reservation can no longer publish it is released, and one root then exists.
+- A head that exists while its claim is still `reserved` is served by a by-id read and the claim repaired to `published`, before any collection search or sweeper runs; no read hides the document and no release occurs while the head exists.
+- A shared document is readable by two admitted Minds in the same tenant with one history and no per-Mind copy; an unadmitted Mind in that tenant and any request from another tenant answers as absent, and no cross-tenant read is implicit.
+- Admission selects the tenant's SQLite authority database and Git repository before any Mind, collection, grant, claim, receipt, projection or history lookup. A principal selecting Mind `X` in tenants A and B sees independent grants, reads, writes, searches, history and receipts, with no cross-tenant collision.
+- Two admitted Minds resolve the same shared version through search, get, hydration and the qualified history tool from their admitted read set; an unadmitted Mind receives absent-like results.
 - With a pre-existing `spec.policy` Fact in the primary Mind and a shared document of the same id, the shared document may be created in its own collection; an unqualified read returns the Fact, a qualified `document_ref` returns the shared document, both histories survive, and only a duplicate inside one collection is refused.
-- A shared update or delete by qualified `document_ref` will change only the shared document; the primary Mind's same-id entry and history stay unchanged. A missing shared write grant is refused, and an unqualified write cannot target the shared collection.
-- Admission will derive the tenant from the authenticated caller/session; a caller-supplied extension value cannot change it. An ambiguous or foreign tenant will be refused, and the same-named Mind id in two tenants will not resolve into one shared history.
-- Listing the entries anchored to a section will omit an entry the caller may not see, without changing the count or revealing its existence.
-- A static check will show no call path from a Memory or Cognition write to a document write, and no path from a document write to a dynamic knowledge write other than a refusal of the reserved namespace.
-- A Fact anchored to a section whose drift fingerprint changed will gain a drift finding while its payload stays byte-identical.
-- A document whose content is a list of discrete claims will still be accepted if it satisfies the format, and no rule will convert those claims into Facts: the boundary will be enforced by reviews and by the format's required section structure, not by content inspection.
-- The boundary table above will appear in the specs entry point for Knowledge, so a reviewer of a new datum type has one question to answer.
+- A shared update or delete by qualified `document_ref` changes only the shared document; the primary Mind's same-id entry and history stay unchanged. A missing shared write grant is refused, and an unqualified write cannot target the shared collection.
+- Admission derives the tenant from the authenticated caller/session; a caller-supplied extension value cannot change it. An ambiguous or foreign tenant is refused, and the same-named Mind id in two tenants does not resolve into one shared history.
+- Listing the entries anchored to a section omits an entry the caller may not see, without changing the count or revealing its existence.
+- A static check shows no call path from a Memory or Cognition write to a document write, and no path from a document write to a dynamic knowledge write other than a refusal of the reserved namespace.
+- A Fact anchored to a section whose drift fingerprint changed gains a drift finding while its payload stays byte-identical.
+- A document whose content is a list of discrete claims is still accepted if it satisfies the format, and no rule converts those claims into Facts: the boundary is enforced by reviews and by the format's required section structure, not by content inspection.
+- The boundary table above appears in the specs entry point for Knowledge, so a reviewer of a new datum type has one question to answer.
 
 ### Risks and mitigations
 
-- **Two read paths cost more than one.** A composition that wants documents and Facts will make two reads. Mitigation: the layered read returns a token-priced pack from both, and the cost gate of the delivery record measures the combination, not each read alone.
-- **Operators will expect a join.** Someone will ask for "all documents mentioning this Fact". Mitigation: no joined view will be exposed; the answer is an explicit read of each domain, and the boundary rule says a cross-domain reference is a pointer, not a foreign key.
+- **Two read paths cost more than one.** A composition that wants documents and Facts makes two reads. Mitigation: the layered read returns a token-priced pack from both, and the cost gate of the delivery record measures the combination, not each read alone.
+- **Operators may expect a join.** Someone may ask for "all documents mentioning this Fact". Mitigation: no joined view is exposed; the answer is an explicit read of each domain, and the boundary rule says a cross-domain reference is a pointer, not a foreign key.
 - **The boundary erodes under convenience.** A future feature will be tempted to store a document summary as a Fact. Mitigation: the derived indexes own summaries; a Fact that merely repeats a document is refused at review, and the format requires each document to declare the constraint blocks that make it more than a summary.
 - **Two backup and restore regimes.** SQLite and the file store will have separate recovery points, and no joint restore is promised. Mitigation: each domain documents its own recovery, and the delivery record makes file-store backup a first-class stage rather than an afterthought.
 - **Anchors create a third kind of staleness.** A Fact can now be stale with respect to a document version. Mitigation: staleness is a finding with a severity and a review flow, never an automatic rewrite.

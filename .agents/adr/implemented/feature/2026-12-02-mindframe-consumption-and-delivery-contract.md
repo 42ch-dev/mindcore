@@ -7,7 +7,7 @@ Related: `2026-12-02-generic-core-and-consumer-boundary.md`, `2026-12-02-mind-fr
 
 The assembly record fixes how the frame is built. A consumer needs a different thing: what it may rely on, what it must check before it reads a slot, how long a frame stays valid, and what every error looks like from every delivery form. Without that, the first consumer encodes assumptions the assembly never promised, and the second consumer on another form encodes different ones.
 
-Three delivery forms reach one kernel, so one authorization rule holds for each (`2026-11-25-three-delivery-forms.md`). Today one tool, `tools.mindcore.recall_context`, is the only SPOKE surface for a context pack (`.agents/specs/architecture/serving-seam.md`); the facade `Mind` exposes `recall`, not a frame (`crates/mindcore-runtime/src/mind.rs`). The frame before the gate is in-process only. Parity between forms is a debt the moment a second form ships, and nothing names it as one.
+Three delivery forms reach one kernel, so one authorization rule holds for each (`2026-11-25-three-delivery-forms.md`). MindFrame assembly now ships across multiple surfaces (`assemble_mind_frame` in `mindcore-runtime`, `assembleMindFrame` in `mindcore-nshm`, `frame` and `mind_frame` in `mindcore-cli`, and `ContextPreview` in `apps/mind-viewer`), alongside `tools.mindcore.recall_context` (`.agents/specs/architecture/serving-seam.md`). Parity between forms and flags stays explicit as remaining criteria close.
 
 A frame is valid for one watermark. A consumer that caches it past a revocation serves a withdrawn item. The assembly record defines zero-lag revocation from the kernel's side; the consumer's side — when to re-present a watermark, when to re-assemble, when a held frame has expired — is unwritten.
 

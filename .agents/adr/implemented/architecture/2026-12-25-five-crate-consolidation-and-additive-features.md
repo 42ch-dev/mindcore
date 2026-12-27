@@ -176,5 +176,3 @@ published contract (`docs/semver.md`).
   public crates before a stable cut. Mitigation: `docs/releasing.md` records the claim state and
   `PUBLISHABLE` in `tooling/semver/check.mjs` owns the public cohort, so no release job or
   API-diff baseline covers the deleted names.
-
-(Note: Risks above are retained inside Consequences as of `2026-12-27` hygiene alignment.)

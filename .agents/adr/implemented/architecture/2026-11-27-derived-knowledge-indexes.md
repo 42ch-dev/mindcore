@@ -48,26 +48,26 @@ Each tenant has one SQLite authority database, selected before any Mind or colle
 
 ## Consequences
 
-- A commit followed by a read of that document will return the committed version, with the projection advanced by catch-up.
-- Applying the same `(version, commit)` twice will write once; a different commit at the same version will be refused as a desync.
-- Dropping the named derived set and replaying the heads will reproduce the same section, outline and index inputs per document for the same compiler version.
-- Dismissing and accepting findings, then dropping and rebuilding the derived set, will preserve both decisions, with no reopened finding and no duplicate review item.
-- A first head published with no cursor row will be found by the next collection search and projected from its root; the discovery cost is measured per search and reported separately from replay cost.
-- A cross-document lineage target that publishes late will refresh the source finding's evidence without recompiling the source document; a finding read of the source and the target's own projection will each produce the same successor.
-- After every staging and batch ref is removed and a garbage collection runs, a rebuild will resolve the same successor from the source commit's `Lineage-Op` and its retained lineage record.
-- A source caught up before its target, then the target's publication, will update the source finding on the next target projection or source finding read, while the source document's section, outline and index rows stay byte-identical.
-- Holding the document history fixed, adding, removing or re-anchoring a Fact or a Belief will change the evidence set to follow the valid owners, while every decision on a surviving key remains; a decision whose owner is gone will be retained as orphaned.
-- A crash injected after the head move and before the projection will require no manual step; a crash inside the projection will leave no partial document rows.
-- A search over a collection with one lagging document will catch that document up before ranking, and no response will contain a section from an older version under the current version.
-- A folder's navigation will change when a child moves or changes version, without creating a folder commit or collection sequence; its cache key will name the visible child set and versions, the path-derived metadata, the authorization fingerprint and the compiler version.
-- Admission will select the tenant's SQLite authority database before any Mind, collection, grant, claim, receipt, projection or history lookup; a principal selecting Mind `X` in tenants A and B will get independent reads, writes, searches, history and receipts.
-- Two admitted Minds will resolve the same shared version through search, get, hydration and the qualified history tool from their admitted read set, without a per-Mind projection; an unadmitted Mind will receive absent-like results.
+- A commit followed by a read of that document returns the committed version, with the projection advanced by catch-up.
+- Applying the same `(version, commit)` twice writes once; a different commit at the same version is refused as a desync.
+- Dropping the named derived set and replaying the heads reproduces the same section, outline and index inputs per document for the same compiler version.
+- Dismissing and accepting findings, then dropping and rebuilding the derived set, preserves both decisions, with no reopened finding and no duplicate review item.
+- A first head published with no cursor row is found by the next collection search and projected from its root; the discovery cost is measured per search and reported separately from replay cost.
+- A cross-document lineage target that publishes late refreshes the source finding's evidence without recompiling the source document; a finding read of the source and the target's own projection each produce the same successor.
+- After every staging and batch ref is removed and a garbage collection runs, a rebuild resolves the same successor from the source commit's `Lineage-Op` and its retained lineage record.
+- A source caught up before its target, then the target's publication, updates the source finding on the next target projection or source finding read, while the source document's section, outline and index rows stay byte-identical.
+- Holding the document history fixed, adding, removing or re-anchoring a Fact or a Belief changes the evidence set to follow the valid owners, while every decision on a surviving key remains; a decision whose owner is gone is retained as orphaned.
+- A crash injected after the head move and before the projection requires no manual step; a crash inside the projection leaves no partial document rows.
+- A search over a collection with one lagging document catches that document up before ranking, and no response contains a section from an older version under the current version.
+- A folder's navigation changes when a child moves or changes version, without creating a folder commit or collection sequence; its cache key names the visible child set and versions, the path-derived metadata, the authorization fingerprint and the compiler version.
+- Admission selects the tenant's SQLite authority database before any Mind, collection, grant, claim, receipt, projection or history lookup; a principal selecting Mind `X` in tenants A and B gets independent reads, writes, searches, history and receipts.
+- Two admitted Minds resolve the same shared version through search, get, hydration and the qualified history tool from their admitted read set, without a per-Mind projection; an unadmitted Mind receives absent-like results.
 - With a pre-existing `spec.policy` Fact and a shared document of the same id, both may exist in their own collections; the unqualified read resolves the Fact and the qualified `document_ref` resolves the shared document, both histories remain, and only a duplicate inside one collection is refused.
-- Prewarming a container cache at high privilege and reading at lower privilege will leave the lower-privilege path, count, summary, constraints and abstract unchanged when high-only children are added or removed; the cache identity will include the visible child set and authorization fingerprint.
-- Moving a folder whose children declare constraints and then dropping the projection will rebuild the same path and constraints from document heads and canonical paths, with no folder descriptor to recreate.
-- An optional container abstract will carry model, prompt and input digest, and its absence will leave deterministic child navigation and summaries.
-- A compiler-version change will rebuild a document before any new step, and no row will carry two compiler versions.
-- No database transaction will be open while a file-store operation runs.
+- Prewarming a container cache at high privilege and reading at lower privilege leaves the lower-privilege path, count, summary, constraints and abstract unchanged when high-only children are added or removed; the cache identity includes the visible child set and authorization fingerprint.
+- Moving a folder whose children declare constraints and then dropping the projection rebuilds the same path and constraints from document heads and canonical paths, with no folder descriptor to recreate.
+- An optional container abstract carries model, prompt and input digest, and its absence leaves deterministic child navigation and summaries.
+- A compiler-version change rebuilds a document before any new step, and no row carries two compiler versions.
+- No database transaction is open while a file-store operation runs.
 
 ### Risks and mitigations
 

@@ -17,7 +17,7 @@ Packed items carry provenance fields under `I-000254` (`FrameItem::Knowledge` an
 
 ### Implementation evidence
 
-- `crates/mindcore-sqlite/src/knowledge.rs::source_anchor_required`
+- `crates/mindcore-base/src/knowledge.rs::source_anchor_required`
 - `crates/mindcore-runtime/src/spoke/content.rs::capture_anchor`
 - `crates/mindcore-spi/src/frame.rs` (`FrameItem::Knowledge`) and `crates/mindcore-spi/src/retrieval.rs` (`RetrievalCandidate`)
 - `crates/mindcore-reference/src/lib.rs` (`anchor_status`)

@@ -11,7 +11,7 @@ The first draft listed those gaps but did not close the receiver: it did not say
 
 Some of the original gaps are no longer gaps. The write entry carries `entry.extensions.mindcore.{document_ref, request_id, dependencies, document}` and answers `write_receipt` (`crates/mindcore-runtime/src/spoke/entry/split.rs`, `2026-11-27-machine-owned-knowledge-writes.md`); a put whose `document` is absent appends a tombstone (`split.rs`, `entry/gate.rs`). Tenant is derived by admission and selects the tenant's repository and authority database before any lookup (`.agents/specs/architecture/knowledge-tenant-authority.md`, `2026-11-27-dual-store-knowledge-boundary.md`). S5 delivered the projection rows and the container derivation with its cache identity (`2026-11-27-derived-knowledge-indexes.md`). The standardisation cohort proposal already lives in `2026-12-06-spoke-standardisation-cohort.md`. What remains open here is raw-metadata admin-read isolation and execution of upstream SPOKE standardisation.
 
-One gap is new. The deterministic frame assembly (`2026-12-02-mind-frame-deterministic-assembly.md`) is an in-process kernel path before the gate; Stage 1 runs in-process on purpose, because a peer round trip would add channel variance and invite `host_ext` leakage. A peer still needs the frame after the gate, and no operation carries it.
+Deterministic frame assembly (`2026-12-02-mind-frame-deterministic-assembly.md`) originally ran in-process only; it now ships across `mindcore-runtime` (`assemble_mind_frame`), `mindcore-nshm` (`assembleMindFrame`), `mindcore-cli` (`frame` and `mind_frame`), and Mind Viewer (`ContextPreview`), alongside the peer frame tool (`crates/mindcore-runtime/src/frame_tool.rs`).
 
 These are absences in the library and protocol surface, not a demand signal. A consumer cannot ask for a carrier that does not exist, so deferring the work until two consumers appear leaves the target read model unexpressible on the wire and invites each product to invent its own field.
 
@@ -32,7 +32,7 @@ The standing decision and implementation evidence for the delivered subset are i
 - **Give the delete tool its own write path.** Rejected: the gate is the only head-moving path; a second writer would need its own fences, receipts and lineage and would drift from the put.
 - **Reuse domain timeline events or forks for document history.** Rejected: document history is text authored against a document version, while a timeline event or fork is domain narrative; mixing them would make one concept answer two questions.
 - **Serve layered views only through product tools.** Rejected: a peer would need Mindcore-specific knowledge to read a document, which is the private-contract failure with extra steps.
-- **Ship the frame tool before the Stage 1 gate.** Rejected: Stage 1 runs in-process on purpose; a peer path adds channel variance and an opening for `host_ext` leakage into the benchmark.
+- **Ship the frame tool before the Stage 1 gate.** Historical rationale from before `2026-12-02-stage-1-paired-benchmark-and-stop-or-go-gate.md` (rejected): the peer frame tool has since shipped (`crates/mindcore-runtime/src/frame_tool.rs`).
 - **Keep the delivered rows as proposals.** Rejected: a proposed record that proposes what already ships misleads a reader about what is open and hides the delivered record that owns the fact.
 
 ## Acceptance criteria

@@ -1,13 +1,13 @@
-# ADR: Production hardening — the composite watermark cache, the Pre-Execution Guard, pinning and waivers, source freshness and reconnect, take-over and exit, pause learning — is Phase 1B and never a Stage 1 prerequisite
+# ADR: Production hardening (composite watermark cache, Pre-Execution Guard, pinning and waivers, freshness, take-over and exit, pause learning) is deferred post-`v0.3`
 Status: proposed — evidence-gated post-`v0.3`; the delivered subset is recorded in the same-name implemented record, and unfinished hardening remains here
 Date: 2026-12-02
 Related: `2026-12-02-generic-core-and-consumer-boundary.md`, `2026-12-02-zero-mod-core-kernel-boundary.md`, `2026-12-02-host-profile-contract.md`, `2026-12-02-egress-policy-and-late-result-revocation.md`, `2026-12-02-quarantined-restore-and-external-forgetting.md`, `2026-12-02-stage-2-transfer-validation.md` (rejected), `2026-12-02-stage-1-paired-benchmark-and-stop-or-go-gate.md` (rejected), `2026-12-02-gated-knowledge-lifecycle-after-s5.md` (rejected), `2026-12-02-mind-frame-deterministic-assembly.md`, `2026-12-02-mindframe-consumption-and-delivery-contract.md`, `2026-12-02-hard-constraint-reserve-and-rule-overflow.md`, `2026-12-02-read-path-supersession-and-revocation.md`, `2026-12-02-knowledge-production-and-admission.md`, `2026-12-02-batch-production-and-capability-degrade.md`, `2026-12-02-mod-lifecycle-and-data-sovereignty.md`, `2026-12-02-end-to-end-knowledge-lifecycle.md`, `2026-12-02-consumption-acceptance-and-evaluation.md` (rejected), `2026-11-21-knowledge-lifecycle.md`, `2026-11-25-mind-is-one-memory-space.md`, `2026-11-28-create-outcome-uncertain-after-commit.md`
 
 ## Problem
 
-The product direction draws one line and forbids crossing it. Phase 1A builds only what makes Stage 1 runnable; Phase 1B — the guard, pinning and waivers, the composite watermark cache, the full hardening set — is built only once Stage 1 shows a net increment. Its revision list names the earlier failure: hardening built before the premise was tested thickened a layer that might be cancelled.
+The core runtime draws one line: keep the closed-loop core small and defer production hardening (the Pre-Execution Guard, pinning and waivers, the composite watermark cache, freshness/reconnect, take-over/exit, pause learning) until post-`v0.3` evidence justifies each mechanism. Earlier drafts framed this boundary around `2026-12-02-stage-1-paired-benchmark-and-stop-or-go-gate.md` (rejected); that gate is rejected, and the remaining mechanisms stay evidence-gated post-`v0.3`.
 
-The mechanisms live in the earlier design input — the composite watermark tuple and its cache key, the guard's live checks, the waiver tokens, the settlement id's one-reversal rule, the seventeen pilot journeys — and nowhere tracked. Recovered, not delivered. Without a record, three failures follow. A Phase 1A change "needs just one" of them and the line moves. The Stage 1 harness is asked to pass a Phase 1B gate. Or the Branch B plan rebuilds them from memory and loses the conditions that made each one safe.
+The mechanisms live in the earlier design input — the composite watermark tuple and its cache key, the guard's live checks, the waiver tokens, the settlement id's one-reversal rule, the seventeen pilot journeys — and nowhere tracked. Recovered, not delivered. Without a record, three failures follow: a core change pulls in one mechanism ad hoc, acceptance drifts toward unbuilt hardening, or a later plan rebuilds a mechanism from memory and loses the conditions that made it safe.
 
 The kernel boundary record lists the excluded items as a grep-able list and names no home for any of them; the gated lifecycle says they are "recorded by its own decisions". Egress and quarantine restore now have theirs; the rest — the guard, pinning, the cache, freshness, take-over and exit, pause, the pilot — had none.
 
@@ -56,7 +56,7 @@ The standing decision and implementation evidence for the delivered subset are i
 
 ## Risks
 
-- **A Phase 1A need will appear to require one of these.** Mitigation: the rule comes first; such a need is a reported blocker, and the pre-registration is frozen by digest before any Phase 1A commit so the scope cannot drift silently.
+- **A core change appears to require one of these mechanisms.** Mitigation: keep the boundary explicit; introducing any deferred mechanism requires its own decision and evidence rather than drifting silently into core scope.
 - **Recovered input may be wrong or stale.** Stated: every mechanism names its source; the Phase 1B plan re-derives each against the then-current substrate before building.
 - **The validity record is a new table in an appended migration.** Mitigation: it is optional and sparse — a record with no row is unbounded — and it is read only inside the candidate predicate, one keyed row per candidate.
 - **The composite cache reintroduces the cache-revocation hazard.** Mitigation: the tuple carries `auth_seq`, `tombstone_seq` and `invalidation_rev`, and "a hit is impossible after a revocation" is an acceptance row.

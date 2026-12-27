@@ -65,36 +65,36 @@ The criteria below are what the shipped code and its tests hold;
 keep them as the acceptance evidence for this decision.
 
 
-- A host will provide no writable checkout of the Knowledge store; a test will assert that opening the store never creates a working tree or index file.
-- A write that violates one format rule, one duplicate section id, one invalid lineage declaration, or names a dependency already moved at the post-staging check will each be refused with the rule name and the offending byte range, and no head ref will move; an undeclared rename will not be refused, because it is classified as a deletion and an addition.
-- A write that passes will publish exactly the named documents; a related-document write with one failed validation or a dependency already moved before the post-staging check will leave every named document at its previous version.
-- A dependency that moves during staging will be caught by the post-staging check and refuse the write with `DEPENDENCY_MOVED`; a dependency that moves after that check will not refuse it, the write will publish and record the declared versions, and a finding will name them.
-- A related-document write that fails after its decision point will report exactly the unpublished documents, and every other named document will be at its new version; no document will be reported committed before its head moved.
-- A batch will answer `committed` only when every named target is published; otherwise it will answer `incomplete` with each document listed as `published` and its version and commit, or `unpublished` and retryable on its own.
-- A target published and then superseded by a later legitimate version will stay listed as `published` at its version and commit, will not be offered for retry, and will not by itself make a partially published batch `committed`.
-- An attempt whose staging ref was deleted before its publication will fail whole and will move no head, whether or not a new attempt exists.
-- A head published before its claim was updated will be served by a by-id read, which will reconcile the claim to `published`; no read will hide the document and no release will occur while the head exists.
-- A blank-line-only change outside a fence will pass; a trailing-whitespace document, a duplicate id, a reused id and an invalid lineage target will each be refused with the rule and byte range, and the same list will be asserted in the section-identity record's tests.
-- Dropping a single-document response after the commit will be resolved by the receipt lookup as `committed` without replaying the put; a dropped related-document response will be resolved per its batch status, which is never `committed` while a target is unpublished. Another principal's request for that id will answer as unknown.
-- A two-document batch will take one batch decision and publish both documents; the decision will consume no per-document credential, and a crash after it will resume the remaining documents while their staging refs and the live attempt marker exist.
-- A decided batch will not be abandoned by credential expiry: a target whose parent is unchanged will still publish at recovery, and the batch will settle once as `committed` or `incomplete`.
-- A receipt for a decided but unsettled batch will answer `in_flight`; after settlement it will answer `committed` or `incomplete`, never both, and a restart will answer the persisted outcome.
-- A cross-document operation will persist its lineage record before the batch decision ref; a failed record write will leave no batch ref and no head move, and the attempt will take the undecided refusal path.
-- After the decision ref exists, a crash and recovery will reconstruct every binding from the durable batch and lineage records without the original request, and will publish or settle the batch.
-- A released attempt will be unable to create its first attempt ref, create a staging ref or publish; the revocation marker will be written before its staging refs are deleted, and no new attempt is needed for that.
-- A stage or batch decision under a revoked attempt will answer as revoked and move nothing; a per-document publish will consume only its own staging ref.
-- A create that crashes before staging, and one that crashes after staging but before publication, will both be retryable once the old attempt can no longer publish; the retry will produce exactly one root, and the old attempt will not create a credential or publish afterwards.
-- After activation, a seeded `spec.` dynamic row will still be read, written and replayed from SQLite, while a document create under its id is refused; before activation, a document write is refused.
-- Every committed document will expose principal, session, request id, request digest and compiler version from the commit alone.
-- An export of a version will be byte-identical to the blob and will name the version, commit and section digests; no operation will accept exported bytes as a write without going through the gate.
-- A grep of the repository will find one write entry: no other module will move a document head ref.
+- A host provides no writable checkout of the Knowledge store; a test asserts that opening the store never creates a working tree or index file.
+- A write that violates one format rule, one duplicate section id, one invalid lineage declaration, or names a dependency already moved at the post-staging check is refused with the rule name and the offending byte range, and no head ref moves; an undeclared rename is not refused, because it is classified as a deletion and an addition.
+- A write that passes publishes exactly the named documents; a related-document write with one failed validation or a dependency already moved before the post-staging check leaves every named document at its previous version.
+- A dependency that moves during staging is caught by the post-staging check and refuses the write with `DEPENDENCY_MOVED`; a dependency that moves after that check does not refuse it, the write publishes and records the declared versions, and a finding names them.
+- A related-document write that fails after its decision point reports exactly the unpublished documents, and every other named document is at its new version; no document is reported committed before its head moves.
+- A batch answers `committed` only when every named target is published; otherwise it answers `incomplete` with each document listed as `published` and its version and commit, or `unpublished` and retryable on its own.
+- A target published and then superseded by a later legitimate version stays listed as `published` at its version and commit, is not offered for retry, and does not by itself make a partially published batch `committed`.
+- An attempt whose staging ref was deleted before its publication fails whole and moves no head, whether or not a new attempt exists.
+- A head published before its claim was updated is served by a by-id read, which reconciles the claim to `published`; no read hides the document and no release occurs while the head exists.
+- A blank-line-only change outside a fence passes; a trailing-whitespace document, a duplicate id, a reused id and an invalid lineage target are each refused with the rule and byte range, and the same list is asserted in the section-identity record's tests.
+- Dropping a single-document response after the commit is resolved by the receipt lookup as `committed` without replaying the put; a dropped related-document response is resolved per its batch status, which is never `committed` while a target is unpublished. Another principal's request for that id answers as unknown.
+- A two-document batch takes one batch decision and publishes both documents; the decision consumes no per-document credential, and a crash after it resumes the remaining documents while their staging refs and the live attempt marker exist.
+- A decided batch is not abandoned by credential expiry: a target whose parent is unchanged still publishes at recovery, and the batch settles once as `committed` or `incomplete`.
+- A receipt for a decided but unsettled batch answers `in_flight`; after settlement it answers `committed` or `incomplete`, never both, and a restart answers the persisted outcome.
+- A cross-document operation persists its lineage record before the batch decision ref; a failed record write leaves no batch ref and no head move, and the attempt takes the undecided refusal path.
+- After the decision ref exists, a crash and recovery reconstructs every binding from the durable batch and lineage records without the original request, and publishes or settles the batch.
+- A released attempt is unable to create its first attempt ref, create a staging ref or publish; the revocation marker is written before its staging refs are deleted, and no new attempt is needed for that.
+- A stage or batch decision under a revoked attempt answers as revoked and moves nothing; a per-document publish consumes only its own staging ref.
+- A create that crashes before staging, and one that crashes after staging but before publication, are both retryable once the old attempt can no longer publish; the retry produces exactly one root, and the old attempt does not create a credential or publish afterwards.
+- After activation, a seeded `spec.` dynamic row is still read, written and replayed from SQLite, while a document create under its id is refused; before activation, a document write is refused.
+- Every committed document exposes principal, session, request id, request digest and compiler version from the commit alone.
+- An export of a version is byte-identical to the blob and names the version, commit and section digests; no operation accepts exported bytes as a write without going through the gate.
+- A grep of the repository finds one write entry: no other module moves a document head ref.
 
 ### Risks and mitigations
 
 - **No hand fix in an outage.** The gate is the only repair path, and a broken gate blocks repairs. Mitigation: the gate is pure and testable, an operator can still submit a corrected document, and the store's own maintenance does not require a document write.
 - **Attribution depends on the admitted identity.** A host that admits a caller under a borrowed principal produces a true but unhelpful trailer. Mitigation: the trailer names both principal and tool identity, and the protocol's grant binding remains the authority for who could write.
 - **Strictness will block legitimate content.** A writer will produce a document the grammar refuses. Mitigation: rejections are actionable (rule plus byte range), and the format is changed by an ADR, not by a gate exception.
-- **Export pressures a re-import shortcut.** Someone will ask to "apply these reviewed bytes". Mitigation: the reviewed bytes are the write's content argument to the gate; there will be no path that skips validation.
+- **Export pressures a re-import shortcut.** Someone will ask to "apply these reviewed bytes". Mitigation: the reviewed bytes are the write's content argument to the gate; there is no path that skips validation.
 - **A dependency can move between the decision-point check and the publication.** Mitigation: the check is the last read before the write, the declared versions are recorded, and the after-publication finding covers the window; closing it would need the forbidden lock.
 - **A released claim could race a late attempt.** Mitigation: the attempt's staging ref is deleted in the store before the claim is released, so a late compare-and-swap fails and cannot publish; the retry's create then sees either a released claim or the retry's own root, never two.
 - **A related-document write can leave a mix visible.** Mitigation: per-document outcomes, the batch id, roll-forward, and a strict capability for callers that require all-or-none (`2026-11-27-per-document-versioning.md`).

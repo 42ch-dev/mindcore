@@ -33,7 +33,7 @@ The earlier design names the answer — forgetting is also written to a host-lev
 
 **Cloud copies.** The entry's receipt records whether an external copy — a provider cache, a shared rich prefix, an export — was deleted or retained. A retained copy is named in the replay report so the owner can decide before unseal; the kernel cannot delete what it does not hold, and it says so rather than implying otherwise.
 
-**Phase 1A: nothing.** No external list and no quarantine. Stage 1 restores nothing; its asset set is loaded by the Stage 1 fixture producer (`2026-12-02-batch-production-and-capability-degrade.md`) and compared by digest.
+**Current scope: deferred post-`v0.3`.** No external list and no restore quarantine exist in `v0.3`. Earlier drafts deferred this outside the fixture-loaded Stage 1 flow (`2026-12-02-batch-production-and-capability-degrade.md`, `2026-12-02-stage-1-paired-benchmark-and-stop-or-go-gate.md` (rejected)); quarantine remains evidence-gated post-`v0.3` work.
 
 ## Alternatives considered
 
@@ -44,7 +44,7 @@ The earlier design names the answer — forgetting is also written to a host-lev
 - **Quarantine per Mind.** Smaller blast radius. Rejected: a restore is instance-wide; a per-Mind quarantine would let a restored Mind serve while the rest of its tenant's store is unverified.
 - **Trust that the backup is newer than every forget.** Assume order. Rejected: unverifiable from inside the backup, which is the only thing a restore has.
 - **Rely on the cloud provider's deletion as the forget.** One place. Rejected: the local store still holds the content and a restore re-exposes it.
-- **Make the S12 drill the quarantine.** One restore test. Rejected: the gated lifecycle keeps S12 a plain restore; quarantine is a state around it and needs the Phase 1B list.
+- **Conflate a plain backup restore drill with quarantine.** One restore test. Rejected: a plain backup restore proves the restore mechanics independently; quarantine is a state around restore that needs the post-`v0.3` external forgetting list (historical note: earlier drafts tied the plain drill to `2026-12-02-gated-knowledge-lifecycle-after-s5.md` (rejected)).
 - **Prune the list once entries age.** Bounded size. Rejected: an old backup restored years later needs every entry; the list is small and append-only.
 - **Write the list entry only after the marker.** Marker first. Rejected: a crash between the two with the original store lost leaves neither surviving authority — a pre-forget backup, or a list without the entry — knowing of the forget, and the restore resurrects the content; the write-ahead intent is the rule.
 - **A kernel-side forget that also purges derived views and Mod state.** One operation. Rejected: the derived side is the invalidation marker of the hardening record and the Mod lifecycle record; a purge is a delete by another name.
