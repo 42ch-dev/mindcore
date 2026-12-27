@@ -1,5 +1,45 @@
 # Changelog
 
+## [0.3.0-rc.1] - 2026-12-27
+
+### Added
+
+- **core:** Share deterministic CJK+ASCII tokenizer and bump compiler version
+
+- **recall:** Rank Knowledge entries by query in recall_context
+
+- **frame:** Add typed SuppressionReason map and share tokenizer in workflows
+
+- **runtime:** Allow pure-SQLite review and dismiss under SharedSqlite
+
+- **runtime:** Expose Mind::knowledge_supersede and Mind::knowledge_revoke
+
+- **nshm,cli:** Zero-glue lifecycle bootstrap, frame, supersede/revoke, Option 2a review, and nsh-api ([#278](https://github.com/42ch-dev/mindcore/issues/278))
+
+- **mind-viewer:** Living workbench (search, context preview, candidate queue, supersede/revoke), agents-hub-nshm stable bump, and I-000496 ([#279](https://github.com/42ch-dev/mindcore/issues/279))
+
+### Documentation
+
+- Align post-release docs, fix schema/serving refs, and prune proposed ADRs ([#275](https://github.com/42ch-dev/mindcore/issues/275))
+
+### Fixed
+
+- **frame:** Close I-000241, I-000254, I-000243, and I-000256
+
+- **frame:** Address L1 QC findings in host revalidation and CJK scoring
+
+- **runtime:** Update serving parity compiler_version, fix m2 test, cap policy query_terms
+
+- **core:** Close I-000155, I-000489, and I-000491
+
+- **core:** Accept route knowledge identities in host revalidation and bound ranked candidates
+
+- **runtime:** Check anchor section_id when decoding triple record_id without entry_id
+
+- **runtime:** Guard document entries on knowledge retire and update facade docs
+
+- **runtime,nshm,adr:** Gate frame readiness on writer_ready, refresh doc-comments, and update 16 ADR headers ([#280](https://github.com/42ch-dev/mindcore/issues/280))
+
 ## [0.2.0] - 2026-12-26
 
 ### Highlights since `v0.1.0`
