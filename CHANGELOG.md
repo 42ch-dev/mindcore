@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.3.0-rc.2] - 2026-12-27
+
+### Added
+
+- **mind-viewer:** Upgrade agents-hub-nshm to 0.5.0 and adapt diagnostics/refusals ([#282](https://github.com/42ch-dev/mindcore/issues/282))
+
 ## [0.3.0-rc.1] - 2026-12-27
 
 > **Prerelease (`0.3.0-rc.1`):** Git-only tag and GitHub Pre-release. No crates.io upload runs for a SemVer prerelease; the stable `v0.3.0` release remains Owner-manual via `.github/workflows/new-release.yml`.
