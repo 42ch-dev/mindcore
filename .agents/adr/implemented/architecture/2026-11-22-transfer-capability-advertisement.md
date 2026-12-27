@@ -11,7 +11,7 @@ Which `memory.*` operations the bound memory service serves was unknowable. `spo
 
 ## Decision
 
-The served operations are carried by a type this crate owns. `pub trait ServedMemory: RemoteMemoryService` adds `fn operations(&self) -> &'static [&'static str]`, defaulting to `&[]` (`crates/mindcore-spoke/src/serve.rs:35`). `TransferService` returns the five transfer constants plus §7.28 receipt polling from its own static (`crates/mindcore-spoke/src/serve.rs:20`), and `invoke` dispatches those same constants. `face_capabilities` advertises `spoke-memory-transfer` exactly when every op in `TRANSFER_OPERATIONS` — `transfer::OPERATIONS`, the five constants (`crates/mindcore-spoke/src/transfer/mod.rs:33`) — is reported (`crates/mindcore-runtime/src/lib.rs:342`). A bare upstream service takes the default and advertises nothing extra; a partial reporter advertises no transfer family.
+The served operations are carried by a type this crate owns. `pub trait ServedMemory: RemoteMemoryService` adds `fn operations(&self) -> &'static [&'static str]`, defaulting to `&[]` (`crates/mindcore-runtime/src/spoke/serve.rs`). `TransferService` returns the five transfer constants plus §7.28 receipt polling from its own static (`crates/mindcore-runtime/src/spoke/serve.rs`), and `invoke` dispatches those same constants. `face_capabilities` advertises `spoke-memory-transfer` exactly when every op in `TRANSFER_OPERATIONS` — `transfer::OPERATIONS`, the five constants (`crates/mindcore-runtime/src/spoke/transfer/mod.rs`) — is reported (`crates/mindcore-runtime/src/lib.rs`). A bare upstream service takes the default and advertises nothing extra; a partial reporter advertises no transfer family.
 
 ## Alternatives considered
 
@@ -21,10 +21,10 @@ The served operations are carried by a type this crate owns. `pub trait ServedMe
 
 ## Consequences
 
-- A surface with this crate's service advertises `spoke-memory-transfer` and serves the five operations over one loopback session; a surface with a bare `RemoteMemoryService` advertises `spoke-memory` only; a service reporting four of five advertises no transfer family (`crates/mindcore-runtime/tests/loopback.rs:1296,1331`; `crates/mindcore-runtime/tests/surface.rs:503-543`).
-- The manifest derivation, the service's `operations()`, and the dispatcher all read the five `transfer::OPERATIONS` constants; no advertised op string is spelled a second time (`crates/mindcore-spoke/src/transfer/mod.rs:33`, `crates/mindcore-spoke/src/serve.rs:20`, `crates/mindcore-runtime/src/lib.rs:342`).
-- Receipt polling rides the same service, so an unacknowledged transfer commit answers `OUTCOME_UNCERTAIN` with the settled receipt id in `details` and the client resolves it through `memory.receipts.get` (`crates/mindcore-spoke/src/serve.rs:145`).
+- A surface with this crate's service advertises `spoke-memory-transfer` and serves the five operations over one loopback session; a surface with a bare `RemoteMemoryService` advertises `spoke-memory` only; a service reporting four of five advertises no transfer family (`crates/mindcore-runtime/tests/loopback.rs`; `crates/mindcore-runtime/tests/surface.rs`).
+- The manifest derivation, the service's `operations()`, and the dispatcher all read the five `transfer::OPERATIONS` constants; no advertised op string is spelled a second time (`crates/mindcore-runtime/src/spoke/transfer/mod.rs`, `crates/mindcore-runtime/src/spoke/serve.rs`, `crates/mindcore-runtime/src/lib.rs`).
+- Receipt polling rides the same service, so an unacknowledged transfer commit answers `OUTCOME_UNCERTAIN` with the settled receipt id in `details` and the client resolves it through `memory.receipts.get` (`crates/mindcore-runtime/src/spoke/serve.rs`).
 - A new transfer operation joins two adjacent crate-owned lists: `transfer::OPERATIONS` is the
-  advertisement gate, and `SERVED` (`crates/mindcore-spoke/src/serve.rs:20`) is what the service
+  advertisement gate, and `SERVED` (`crates/mindcore-runtime/src/spoke/serve.rs`) is what the service
   reports it dispatches, so the second list is not derived from the first and must be edited with
   it. Neither is a manifest edit.

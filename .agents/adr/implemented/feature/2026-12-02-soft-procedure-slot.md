@@ -1,7 +1,7 @@
 # ADR: After the gate, M1 gains soft procedures under a reserved vocabulary and a bounded budget; hard rules keep the reserved slot and the halt
 Status: implemented — sole standing record after proposed twin removal under 2026-12-26 scope pruning
 Date: 2026-12-02
-Related: `2026-12-02-mind-frame-deterministic-assembly.md`, `2026-12-02-mindframe-consumption-and-delivery-contract.md`, `2026-12-02-hard-constraint-reserve-and-rule-overflow.md`, `2026-12-02-zero-mod-core-kernel-boundary.md`, `2026-12-02-read-path-supersession-and-revocation.md`, `2026-12-02-provenance-anchors-across-kmc.md`, `2026-12-02-mod-lifecycle-and-data-sovereignty.md`, `2026-12-02-gated-knowledge-lifecycle-after-s5.md`, `2026-12-02-consumption-acceptance-and-evaluation.md`, `2026-11-27-layered-knowledge-retrieval.md`, `2026-11-27-canonical-knowledge-format.md`
+Related: `2026-12-02-mind-frame-deterministic-assembly.md`, `2026-12-02-mindframe-consumption-and-delivery-contract.md`, `2026-12-02-hard-constraint-reserve-and-rule-overflow.md`, `2026-12-02-zero-mod-core-kernel-boundary.md`, `2026-12-02-read-path-supersession-and-revocation.md`, `2026-12-02-provenance-anchors-across-kmc.md`, `2026-12-02-mod-lifecycle-and-data-sovereignty.md`, `2026-12-02-gated-knowledge-lifecycle-after-s5.md` (rejected), `2026-12-02-consumption-acceptance-and-evaluation.md` (rejected), `2026-11-27-layered-knowledge-retrieval.md`, `2026-11-27-canonical-knowledge-format.md`
 
 ## Problem
 
@@ -21,7 +21,7 @@ The end-to-end descriptor-only hydration and continuation evidence remains unshi
 
 - `.agents/specs/testing/soft-procedure-slot-pre-registration.md`
 - `crates/mindcore-spi/src/{retrieval.rs,frame.rs}`
-- `crates/mindcore-spoke/src/frame_reader.rs`
+- `crates/mindcore-runtime/src/spoke/frame_reader.rs`
 
 ## Alternatives considered
 

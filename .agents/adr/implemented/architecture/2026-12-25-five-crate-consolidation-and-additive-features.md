@@ -1,8 +1,9 @@
 # ADR: Consolidate the public surface into five crates and ship the knowledge, SPOKE and deliberation layers as additive Cargo features
-Status: implemented — the public cohort is five crates (`mindcore-base`, `mindcore-spi`, `mindcore-sqlite`, `mindcore-runtime`, `mindcore-nshm`); `mindcore-knowledge` and `mindcore-spoke` are merged into `mindcore-runtime` and their layers ship as additive Cargo features
+Status: implemented — `mindcore-knowledge` and `mindcore-spoke` are merged into `mindcore-runtime` and their layers ship as additive Cargo features; the five-crate cohort list is superseded by `2026-12-27-cli-mcp-and-six-crate-cohort.md` (with `tooling/semver/check.mjs` owning the live cohort)
 Date: 2026-12-25
-Related: `2026-12-05-public-crate-release-boundary.md`, `2026-12-08-mind-access-as-an-nshm.md`, `2026-11-20-storage-ir-layering.md`, `2026-11-27-machine-owned-knowledge-writes.md`, `2026-12-02-generic-core-and-consumer-boundary.md`
-Supersedes: `2026-12-05-public-crate-release-boundary.md` (the seven-crate public cohort and the separate `mindcore-knowledge` and `mindcore-spoke` crates: the public cohort is five crates and those two layers are additive Cargo features of `mindcore-runtime`; the public/private boundary for the daemon, reference and consumer-tests, and the release policy, still stand)
+Related: `2026-12-05-public-crate-release-boundary.md`, `2026-12-08-mind-access-as-an-nshm.md`, `2026-11-20-storage-ir-layering.md`, `2026-11-27-machine-owned-knowledge-writes.md`, `2026-12-02-generic-core-and-consumer-boundary.md`, `2026-12-27-cli-mcp-and-six-crate-cohort.md`
+Supersedes: `2026-12-05-public-crate-release-boundary.md` (the seven-crate public cohort and the separate `mindcore-knowledge` and `mindcore-spoke` crates: those two layers are additive Cargo features of `mindcore-runtime`; the public/private boundary for the daemon, reference and consumer-tests, and the release policy, still stand)
+Amended-by: `2026-12-27-cli-mcp-and-six-crate-cohort.md` (`mindcore-cli` joins `PUBLISHABLE` in `tooling/semver/check.mjs`)
 
 ## Problem
 
@@ -148,9 +149,7 @@ published contract (`docs/semver.md`).
 
 ## Consequences
 
-- **The public cohort is five crates.** `node tooling/semver/check.mjs` enumerates five crates in
-  `PUBLISHABLE` and the API diff covers those five; the release workflow publishes five in
-  topological order and no job names the deleted crates.
+- **The public cohort is owned by `tooling/semver/check.mjs`.** This decision removed `mindcore-knowledge` and `mindcore-spoke` from `PUBLISHABLE` (reducing the cohort from seven crates to five at the time). `2026-12-27-cli-mcp-and-six-crate-cohort.md` subsequently adds `mindcore-cli`; `tooling/semver/check.mjs` and `.github/workflows/release.yml` remain the single authority for cohort membership and release job order.
 - **Callers of the deleted crates must migrate.** A host that named `mindcore_knowledge::` or
   `mindcore_spoke::` imports `mindcore_runtime::knowledge::` or `mindcore_runtime::spoke::`, and a
   manifest that depended on either crate depends on `mindcore-runtime` with the feature it uses.
@@ -163,34 +162,17 @@ published contract (`docs/semver.md`).
   SPOKE protocol adapter, the `spoke` selection links no transport, and the nshm default closure
   links no transport and no deliberation leg; the CI feature matrix asserts these with `cargo tree`.
 - **The crates.io surface shrinks.** `mindcore-knowledge` and `mindcore-spoke` are no longer
-  published and their placeholders are cleaned up; `mindcore-nshm` still awaits the owner's name
-  claim and Trusted Publishing registration (`docs/releasing.md`). The release policy is unchanged:
-  releases are cut only by dispatching `.github/workflows/new-release.yml`, and crates.io and the
-  release tags remain the released-version authority.
+  published and their placeholders are cleaned up; `2026-12-27-cli-mcp-and-six-crate-cohort.md`
+  adds `mindcore-cli` to the public cohort. `docs/releasing.md` tracks registry claim state. The
+  release policy is unchanged: releases are cut only by dispatching
+  `.github/workflows/new-release.yml`, and crates.io and the release tags remain the
+  released-version authority.
 - **Specs and diagrams name the merged layout.** Specs reference
   `crates/mindcore-runtime/src/knowledge/...` and `crates/mindcore-runtime/src/spoke/...`, and the
   generated architecture asset describes the `spoke` layer as a module of `mindcore-runtime`.
 
-## Risks
-
-- **Feature unification widens the closure.** In a workspace where one member selects `knowledge`
-  and another selects `serving`, Cargo compiles the union of the selected features. Mitigation: the
-  closure assertions run against an isolated selection (`cargo tree -p mindcore-runtime
-  --no-default-features --features <layer>`) rather than a shared workspace build.
-- **Changing a default feature set is breaking.** Removing a module from the default closure or
-  adding a default that links a transport is a breaking change for default consumers and follows
-  the pre-stable minor-bump rule. Mitigation: the feature contract is stated in `docs/semver.md`
-  and the nshm pins its own selection explicitly.
-- **`knowledge` still links `mindcore-spi` transitively.** `mindcore-base`, `spoke-schemas` and
-  `spoke-operations` remain in the `knowledge` closure through `mindcore-spi`; the contract
-  accepts that transitive path and forbids a direct edge from `mindcore-runtime`. Mitigation: the
-  feature matrix asserts the depth-one closure contains none of the three, and the forbidden
-  dependencies stay absent.
-- **One larger public crate.** `mindcore-runtime` now carries two modules and their APIs under one
-  SemVer surface; an API change in either module is a change to that crate. Mitigation: the API diff
-  covers the merged crate, and the module boundaries keep the compile path separable.
 - **Release claims for the removed names.** A name that was once published must stay absent; the
   owner cleans up the registry placeholders and registers Trusted Publishing for the remaining
   public crates before a stable cut. Mitigation: `docs/releasing.md` records the claim state and
-  `PUBLISHABLE` in `tooling/semver/check.mjs` names only the five public crates, so no release job
-  or API-diff baseline covers the deleted names.
+  `PUBLISHABLE` in `tooling/semver/check.mjs` owns the public cohort, so no release job or
+  API-diff baseline covers the deleted names.

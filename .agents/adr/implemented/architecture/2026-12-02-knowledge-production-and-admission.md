@@ -1,7 +1,7 @@
 # ADR: Every Knowledge, Memory and Cognition write enters through one admitted boundary, answers a receipt, and feedback is an ordinary write
 Status: implemented — sole standing record after proposed twin removal under 2026-12-26 scope pruning
 Date: 2026-12-02
-Related: `2026-12-02-generic-core-and-consumer-boundary.md`, `2026-12-02-zero-mod-core-kernel-boundary.md`, `2026-12-02-provenance-anchors-across-kmc.md`, `2026-12-02-read-path-supersession-and-revocation.md`, `2026-12-02-batch-production-and-capability-degrade.md`, `2026-12-02-host-profile-contract.md`, `2026-12-02-mod-lifecycle-and-data-sovereignty.md`, `2026-12-02-production-hardening-and-data-control.md`, `2026-12-02-end-to-end-knowledge-lifecycle.md`, `2026-12-02-consumption-acceptance-and-evaluation.md`, `2026-12-02-gated-knowledge-lifecycle-after-s5.md`, `2026-11-27-machine-owned-knowledge-writes.md`, `2026-11-27-dual-store-knowledge-boundary.md`, `2026-11-27-per-document-versioning.md`, `2026-11-21-knowledge-lifecycle.md`, `2026-11-19-cognition-carrier.md`, `2026-11-21-absorb-decision-log.md`, `2026-12-02-active-recall-router-capability.md`, `2026-12-02-write-path-delta-sensor.md`, `2026-12-02-routing-trajectory-data-sovereignty.md`
+Related: `2026-12-02-generic-core-and-consumer-boundary.md`, `2026-12-02-zero-mod-core-kernel-boundary.md`, `2026-12-02-provenance-anchors-across-kmc.md`, `2026-12-02-read-path-supersession-and-revocation.md`, `2026-12-02-batch-production-and-capability-degrade.md`, `2026-12-02-host-profile-contract.md`, `2026-12-02-mod-lifecycle-and-data-sovereignty.md`, `2026-12-02-production-hardening-and-data-control.md`, `2026-12-02-end-to-end-knowledge-lifecycle.md`, `2026-12-02-consumption-acceptance-and-evaluation.md` (rejected), `2026-12-02-gated-knowledge-lifecycle-after-s5.md` (rejected), `2026-11-27-machine-owned-knowledge-writes.md`, `2026-11-27-dual-store-knowledge-boundary.md`, `2026-11-27-per-document-versioning.md`, `2026-11-21-knowledge-lifecycle.md`, `2026-11-19-cognition-carrier.md`, `2026-11-21-absorb-decision-log.md`, `2026-12-02-active-recall-router-capability.md`, `2026-12-02-write-path-delta-sensor.md` (rejected), `2026-12-02-routing-trajectory-data-sovereignty.md` (rejected)
 
 ## Problem
 
@@ -23,8 +23,8 @@ The stream-release timing proof and complete acceptance-matrix ownership remain 
 
 - `crates/mindcore-sqlite/src/knowledge.rs`
 - `crates/mindcore-runtime/src/mind.rs`
-- `crates/mindcore-spoke/src/content.rs::capture_anchor`
-- `crates/mindcore-spoke/tests/boundary.rs`
+- `crates/mindcore-runtime/src/spoke/content.rs::capture_anchor`
+- `crates/mindcore-runtime/tests/boundary.rs`
 
 ## Alternatives considered
 

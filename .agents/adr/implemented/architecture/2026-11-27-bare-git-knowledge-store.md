@@ -1,6 +1,6 @@
 # ADR: One bare content-addressed repository per tenant, with one head ref per document
 
-Status: implemented — `crates/mindcore-knowledge/src/store/` is `GitDocumentStore`: one bare `gix` repository per tenant path, no working tree or index, head/attempt/staging/batch/lineage/settled refs under `refs/mindcore/`, and the twelve async `DocumentStore` methods plus `capabilities()` over the frozen seam in `crates/mindcore-spi/src/knowledge/`
+Status: implemented — `crates/mindcore-runtime/src/knowledge/store/` is `GitDocumentStore`: one bare `gix` repository per tenant path, no working tree or index, head/attempt/staging/batch/lineage/settled refs under `refs/mindcore/`, and the twelve async `DocumentStore` methods plus `capabilities()` over the frozen seam in `crates/mindcore-spi/src/knowledge/`
 Date: 2026-11-27
 Class: architecture
 Scope: Physical and logical layout of the Knowledge file store: objects, refs, the publication decision point, staging, compare-and-swap, library choice, maintenance
@@ -29,14 +29,14 @@ The Knowledge store is one bare repository **per tenant**, never one per Mind an
 - **Batch settlement.** A batch settles when every named target is published — its commit is the document's head or an ancestor of it — or is explicitly failed. It has exactly two terminal states: `committed` when every target is published, and `incomplete` when any target is failed. A decided batch does not expire, is not abandoned and is not revoked before settlement; its credential TTL does not apply, because credentials are retained until settlement. Settlement persists the settled per-document outcome in the retained `settled/<op_id>` record, writes the attempt's revoked marker, sweeps the staging refs and deletes the batch ref last, in that order.
 - **Inventory.** The authoritative discovery path for documents is head-ref enumeration per collection. A head with no projection cursor is adopted as a root and replayed from its chain (`2026-11-27-derived-knowledge-indexes.md`), whose cost that record states.
 - **Library.** `gix` is the recommended provider: pure-object-database read and write without a working tree, per-ref compare-and-swap, and a repository handle that can be shared across threads, at the cost of a large pure-Rust dependency tree and a recent minimum Rust version. `git2` is genuinely viable (bare init, blob and tree builders, matching-reference update) but its repository handle is `Send` and not `Sync` and its build needs a C toolchain. Neither is relied on for an atomic multi-ref publish.
-- **Maintenance.** A maintenance job packs reachable objects, settles decided batches and deletes their batch refs, runs integrity checks, and verifies the backup. It never prunes a live ref, so a retained staging ref of an unsettled batch and a retained lineage record stay reachable. The file store is the authority, so a backup that has never been restore-tested is a single point of loss (`2026-11-27-full-lifecycle-delivery-and-evaluation.md`).
+- **Maintenance.** A maintenance job packs reachable objects, settles decided batches and deletes their batch refs, runs integrity checks, and verifies the backup. It never prunes a live ref, so a retained staging ref of an unsettled batch and a retained lineage record stay reachable. The file store is the authority, so a backup that has never been restore-tested is a single point of loss (the prior evaluation proposal `2026-11-27-full-lifecycle-delivery-and-evaluation.md` is rejected).
 - **Validation is not the store's job.** The store accepts bytes from the gate and moves refs; format and lineage rules belong to `2026-11-27-canonical-knowledge-format.md` and `2026-11-27-stable-section-identity-and-drift.md`.
 
 `GitDocumentStore` implements this layout: `gix` initialises and opens the repository bare, `store/refs.rs` owns the total ref encoding above, `store/objects.rs` the blob, tree and commit shapes including the `Document-State` trailer, `store/stage.rs` the attempt and staging lifecycle, `store/publish.rs` the per-document compare-and-swap, `store/batch.rs` and `store/recovery.rs` the batch decision, settlement and roll-forward, `store/history.rs` the chain reads, and `store/lineage.rs` the retained record. No module performs a multi-ref edit.
 
 ### Verification
 
-The criteria this record accepted; the repository, ref, staging, batch and recovery checks are what `crates/mindcore-knowledge/` ships today, and the tenant-admission, authority-database and grant clauses below take effect in the S4 serve and authority layer that supplies the repository path.
+The criteria this record accepted; the repository, ref, staging, batch and recovery checks are what `crates/mindcore-runtime/src/knowledge/` ships today, and the tenant-admission, authority-database and grant clauses below take effect in the S4 serve and authority layer that supplies the repository path.
 
 - Opening the store creates no working tree and no index file; a test asserts the repository directory contents after init and after a write.
 - The store creates exactly one bare repository for a tenant, and a second Mind in that tenant adds no repository; a second tenant creates a second repository.
@@ -94,10 +94,10 @@ The criteria this record accepted; the repository, ref, staging, batch and recov
 
 ## References
 
-- `crates/mindcore-knowledge/src/store/` — `GitDocumentStore` and its `refs`, `objects`, `stage`, `publish`, `batch`, `recovery`, `history` and `lineage` modules
+- `crates/mindcore-runtime/src/knowledge/store/` — `GitDocumentStore` and its `refs`, `objects`, `stage`, `publish`, `batch`, `recovery`, `history` and `lineage` modules
 - `crates/mindcore-spi/src/knowledge/mod.rs` — the `DocumentStore` seam, `KnowledgeError` and the DTOs the provider returns
-- `specs/architecture/git-store-layout.md` — the iteration 018 provider contract (control checkout): ref encoding, commit shape, crash windows, recovery order
-- `specs/architecture/lineage-validator.md` — the lineage rules the store does not implement
+- `.agents/specs/architecture/git-store-layout.md` — the iteration 018 provider contract (control checkout): ref encoding, commit shape, crash windows, recovery order
+- `.agents/specs/architecture/lineage-validator.md` — the lineage rules the store does not implement
 - `2026-11-27-per-document-versioning.md` — per-document chains, the batch decision and the guarantees
 - `2026-11-27-stable-section-identity-and-drift.md` — the retained lineage record's content and resolution
 - `2026-11-27-storage-agnostic-knowledge-seams.md` — the frozen seam every ref and record above serves

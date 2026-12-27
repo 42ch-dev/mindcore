@@ -1,11 +1,11 @@
 # ADR: Every Knowledge, Memory and Cognition write carries a source anchor, and the frame refuses unanchored items
 Status: implemented — sole standing record after proposed twin removal under 2026-12-26 scope pruning
 Date: 2026-12-02
-Related: `2026-12-02-zero-mod-core-kernel-boundary.md`, `2026-12-02-mind-frame-deterministic-assembly.md`, `2026-12-02-stage-1-paired-benchmark-and-stop-or-go-gate.md`, `2026-11-27-dual-store-knowledge-boundary.md`, `2026-11-21-knowledge-lifecycle.md`, `2026-11-27-stable-section-identity-and-drift.md`, `2026-11-27-spoke-knowledge-protocol-gaps.md`
+Related: `2026-12-02-zero-mod-core-kernel-boundary.md`, `2026-12-02-mind-frame-deterministic-assembly.md`, `2026-12-02-stage-1-paired-benchmark-and-stop-or-go-gate.md` (rejected), `2026-11-27-dual-store-knowledge-boundary.md`, `2026-11-21-knowledge-lifecycle.md`, `2026-11-27-stable-section-identity-and-drift.md`, `2026-11-27-spoke-knowledge-protocol-gaps.md`
 
 ## Problem
 
-A frame item a model relies on must be checkable against the bytes it came from. The delivered substrate separates the three record families physically and on a composed read (`2026-11-27-dual-store-knowledge-boundary.md`), ties drift findings to a document section and version, and gives adoption one anchor builder and one reader. It does not make an anchor a requirement. A document is served as a card with `source_anchor: None` (`served_document`, `crates/mindcore-spoke/src/served_knowledge.rs`). A Fact's `source_anchor` is optional. A memory record's `provenance_json` is free-form text (`crates/mindcore-sqlite/migrations/0001_init.sql`). A Cognition record cites memory records by id and revision (`Judgment.evidence[]`, `crates/mindcore-spi/src/lib.rs`) — a pointer, not a quote. And `SectionHandle` names a section without its byte range, although the range and digest exist in `Section.span` and in the delivered `sections` rows.
+A frame item a model relies on must be checkable against the bytes it came from. The delivered storage layers separate the three record families physically and on a composed read (`2026-11-27-dual-store-knowledge-boundary.md`), tie drift findings to a document section and version, and give adoption one anchor builder and one reader. Originally, a document was served as a card with `source_anchor: None` (`served_document`, `crates/mindcore-runtime/src/spoke/served_knowledge.rs`), a Fact's `source_anchor` was optional, a memory record's `provenance_json` was free-form text (`crates/mindcore-sqlite/migrations/0001_init.sql`), a Cognition record cited memory records by id and revision (`Judgment.evidence[]`, `crates/mindcore-spi/src/lib.rs`), and `SectionHandle` named a section without its byte range.
 
 Without a decision an anchor-less record packs silently, the first invariant cannot be tested at the frame level, and each record family grows its own notion of provenance. If automatic extraction is ever enabled, a second failure follows: knowledge discarded at extraction time disappears with no record that it was ever there.
 
@@ -13,12 +13,14 @@ Without a decision an anchor-less record packs silently, the first invariant can
 
 Fact writes require source_anchor.extensions.mindcore and Memory capture requires source_id and quote_span. Existing anchor-less records are reported through unanchored rather than packed. Hydrated quote spans verify their digest, tampering fails, and migrations do not rewrite existing payloads or provenance.
 
-Every packed item carrying its own version and complete provenance, and the Track U fixture result, remain unshipped and are not marked complete here.
+Packed items carry provenance fields under `I-000254` (`FrameItem::Knowledge` and `RetrievalCandidate`, with `mindcore-reference` reporting truthful `anchor_status`). Only the frozen Track U fixture result remains unshipped and is not marked complete here.
 
 ### Implementation evidence
 
-- `crates/mindcore-sqlite/src/knowledge.rs::source_anchor_required`
-- `crates/mindcore-spoke/src/content.rs::capture_anchor`
+- `crates/mindcore-base/src/knowledge.rs::source_anchor_required`
+- `crates/mindcore-runtime/src/spoke/content.rs::capture_anchor`
+- `crates/mindcore-spi/src/frame.rs` (`FrameItem::Knowledge`) and `crates/mindcore-spi/src/retrieval.rs` (`RetrievalCandidate`)
+- `crates/mindcore-reference/src/lib.rs` (`anchor_status`)
 - `crates/mindcore-runtime/tests/frame_anchor_verifiers.rs`
 
 ## Alternatives considered

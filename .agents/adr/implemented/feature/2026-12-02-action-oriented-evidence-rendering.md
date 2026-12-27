@@ -31,7 +31,7 @@ The reverse grounding check is a convention, not an enforcement. Part 3 carries 
 
 No restraint compilation occurs. A Profile may compile its own framework host-side, before or instead of the reference renderer. The reference renderer compiles nothing: it emits what the frame and route carry.
 
-The renderer ships with the post-gate router path. Its realization improvement remains unmeasured; this decision promises deterministic structure and rendering, not a measured utility lift.
+The renderer ships with the post-gate router path. Under `I-000254`, `crates/mindcore-reference/src/lib.rs` reports truthful `anchor_status` (`present` or `unavailable`) for rendered items. Its realization improvement remains unmeasured; this decision promises deterministic structure and rendering, not a measured utility lift.
 
 ## Alternatives considered
 

@@ -17,7 +17,7 @@ A peer can put the same extensions namespace in its own request scope. Only Conn
 
 The caller travels in the `Scope` the admission returns, under this workspace's own extensions namespace: `mindcore_caller` / `principal`, a name the generated `ExtensionKey` pattern `^[a-z][a-z0-9_-]*$` admits. `mindcore_sqlite::bind_caller` is the shape's single writer and `bound_caller` its single reader; `validate_admission_scope` admits that one namespace and still refuses every other extension selection.
 
-`mindcore_spoke::MindKnowledgePort` is the one `ScopedKnowledgePort` a served knowledge face installs. Each of its three methods runs one order — the scope's shape, then the caller's own live grant, then the wrapped store:
+`mindcore_runtime::spoke::MindKnowledgePort` is the one `ScopedKnowledgePort` a served knowledge face installs. Each of its three methods runs one order — the scope's shape, then the caller's own live grant, then the wrapped store:
 
 - `get_scoped_knowledge_entry` and `list_scoped_knowledge_entries` require one live grant of that principal in the Mind's space covering `knowledge_read`.
 - `put_scoped_knowledge_entry` requires one live grant covering **both** `knowledge_write` and `knowledge_read`.
@@ -34,7 +34,7 @@ The cognition append stays. It is guarded, not removed: a caller holding such a 
 
 ### What each layer delivers
 
-Layer 1 implemented the port, the two binding helpers and the guard, and proved them directly: `crates/mindcore-spoke/tests/served_knowledge.rs` calls `MindKnowledgePort` with scopes the test binds and shows each refusal before any record is written, and `crates/mindcore-sqlite/src/knowledge.rs`'s tests pin the binding's round trip and `validate_admission_scope`'s narrowing.
+Layer 1 implemented the port, the two binding helpers and the guard, and proved them directly: `crates/mindcore-runtime/tests/served_knowledge.rs` calls `MindKnowledgePort` with scopes the test binds and shows each refusal before any record is written, and `crates/mindcore-sqlite/src/knowledge.rs`'s tests pin the binding's round trip and `validate_admission_scope`'s narrowing.
 
 Layer 2 delivered the face: `ServeFaces.knowledge` installs `RemoteScopedKnowledgeFace { store: MindKnowledgePort over RoutedKnowledgeStore, admission }`, and the admission resolves the authenticated peer, admits the request's Mind through `admitted_mind`, then binds and validates the scope it returns. `crates/mindcore-runtime/tests/loopback.rs` proves it over a signed session, including `a_peer_supplied_caller_namespace_does_not_override_the_admitted_caller` and `no_wire_response_carries_the_caller`. Layer 2 does not re-claim `I-000137`; it claims this per-operation authorization on the composed face.
 

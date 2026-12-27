@@ -1,5 +1,5 @@
-# ADR: A registered cognition carrier cannot be superseded
-Status: implemented — the supersede path refuses a carrier named by any Mind's registry row.
+# ADR: A registered cognition carrier cannot be superseded or revoked
+Status: implemented — both supersede and revoke paths refuse a carrier named by any Mind's registry row.
 Date: 2026-11-28
 
 ## Problem
@@ -11,10 +11,7 @@ cognition read, far from the supersede that caused it.
 
 ## Decision
 
-`knowledge supersede` refuses an entry that is the registered carrier of any Mind in this store,
-matching on both `knowledge_collection` and `carrier_entry_id`. The same entry id in another
-collection, and ordinary entries of a Mind's own collection, keep the ordinary retirement
-behaviour.
+`knowledge supersede` and `knowledge revoke` (`Mind::knowledge_supersede`, `Mind::knowledge_revoke`) refuse an entry that is the registered carrier of any Mind in this store (`carrier_cannot_be_revoked` in `crates/mindcore-sqlite/src/minds.rs`), matching on both `knowledge_collection` and `carrier_entry_id`. Both paths also refuse reserved document entries (a `spec.` id prefix or `spec` entry type). The same entry id in another collection, and ordinary entries of a Mind's own collection, keep the ordinary retirement behaviour.
 
 ## Alternatives considered
 

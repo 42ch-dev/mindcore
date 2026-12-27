@@ -1,9 +1,9 @@
 # ADR: One machine-first knowledge grammar with a deterministic compiler
 
-Status: implemented — `crates/mindcore-knowledge/src/` ships the one dialect (`grammar.rs`), the deterministic `CanonicalCompiler` at version `canonical-knowledge/2` (`compiler.rs`), the metadata and digest derivation (`metadata.rs`, `digest.rs`) and the reject-never-repair write gate (`validator.rs`); `crates/mindcore-spi/src/knowledge/` declares the `Compiler` DTOs it produces
+Status: implemented — `crates/mindcore-runtime/src/knowledge/` ships the one dialect (`grammar.rs`), the deterministic `CanonicalCompiler` (`compiler::VERSION` in `compiler.rs`), the metadata and digest derivation (`metadata.rs`, `digest.rs`) and the reject-never-repair write gate (`validator.rs`); `crates/mindcore-spi/src/knowledge/` declares the `Compiler` DTOs it produces
 Date: 2026-11-27
 Scope: The accepted document syntax, the determinism of outline compilation, the parser choice, and what the write gate refuses
-Related: `2026-11-27-machine-owned-knowledge-writes.md`, `2026-11-27-stable-section-identity-and-drift.md`, `2026-11-27-derived-knowledge-indexes.md`, `2026-11-27-layered-knowledge-retrieval.md`
+Related: `2026-11-27-machine-owned-knowledge-writes.md`, `2026-11-27-stable-section-identity-and-drift.md`, `2026-11-27-derived-knowledge-indexes.md`, `2026-11-27-layered-knowledge-retrieval.md`, `2026-12-27-cjk-tokenizer-and-query-ranked-recall.md`
 
 ## Problem
 
@@ -30,7 +30,7 @@ The Knowledge domain accepts exactly one Markdown dialect, machine-first and mac
 
 ### Verification
 
-The criteria this record accepted; the deterministic compile and gate path is what `crates/mindcore-knowledge/` ships today, and the enhancement and embedding clauses below take effect with the projection and retrieval stages.
+The criteria this record accepted; the deterministic compile and gate path is what `crates/mindcore-runtime/src/knowledge/` ships today, and the enhancement and embedding clauses below take effect with the projection and retrieval stages.
 
 - A positive fixture bundle compiles with its byte ranges, both section digests and an outline asserted exactly, from bytes written in the test.
 - Each grammar rule has at least one negative fixture refused with the rule name and the offending byte range.
@@ -59,7 +59,7 @@ The criteria this record accepted; the deterministic compile and gate path is wh
 ## Consequences
 
 - One dialect, one compiler version and one set of digest rules now stand between a writer and the store: `CanonicalCompiler` produces the metadata card, sections, outline and document digest the seam declares, and `validator::validate_write` adds the rules a single compilation cannot see before any byte reaches storage.
-- The store receives bytes only after this gate; format rules are not the store's job (`2026-11-27-bare-git-knowledge-store.md`). A grammar or compiler change is a new record plus a `canonical-knowledge/N` version, never a gate exception, because the cache key `(blob, compiler version)` identifies exactly one byte-to-output interpretation.
+- The store receives bytes only after this gate; format rules are not the store's job (`2026-11-27-bare-git-knowledge-store.md`). A grammar or compiler change is a new record plus a `compiler::VERSION` bump, never a gate exception, because the cache key `(blob, compiler version)` identifies exactly one byte-to-output interpretation. The subsequent tokenizer bump lives in `2026-12-27-cjk-tokenizer-and-query-ranked-recall.md`.
 - The model-enhancement and embedding-identity clauses are not built in this crate: the projection and retrieval stages own them, and until they exist the deterministic L0/L1 view is the whole answer.
 - **Strictness blocks writers.** A writer that emits near-Markdown is refused. Mitigation: rejections name the rule and the byte range, writer tooling targets the grammar, and a grammar change is a new ADR with a compiler version, not a gate exception.
 - **Grammar and compiler versions must move together.** A grammar change without a version change would reinterpret stored documents silently. Mitigation: grammar and compiler versions are recorded on the commit and in the cache key; a change triggers rebuild, not reuse.
@@ -70,14 +70,15 @@ The criteria this record accepted; the deterministic compile and gate path is wh
 
 ## References
 
-- `crates/mindcore-knowledge/src/compiler.rs`, `grammar.rs`, `metadata.rs`, `digest.rs` — the dialect, the deterministic compiler and its digests
-- `crates/mindcore-knowledge/src/validator.rs`, `lineage.rs` — the write gate and the manifest DTOs it validates
+- `crates/mindcore-runtime/src/knowledge/compiler.rs`, `grammar.rs`, `metadata.rs`, `digest.rs` — the dialect, the deterministic compiler and its digests
+- `crates/mindcore-runtime/src/knowledge/validator.rs`, `lineage.rs` — the write gate and the manifest DTOs it validates
 - `crates/mindcore-spi/src/knowledge/mod.rs` — `Compiler`, `Compilation`, `MetadataCard`, `Section`
-- `crates/mindcore-knowledge/docs/grammar.md` — the grammar page
-- `specs/architecture/knowledge-grammar.md` — the iteration 018 compiler contract (control checkout)
+- `crates/mindcore-runtime/docs/grammar.md` — the grammar page
+- `.agents/specs/architecture/knowledge-grammar.md` — the iteration 018 compiler contract (control checkout)
 - `2026-11-27-stable-section-identity-and-drift.md` — section identity, the two proofs and drift
 - `2026-11-27-bare-git-knowledge-store.md` — the store that receives the gated bytes
 - `2026-11-27-storage-agnostic-knowledge-seams.md` — the frozen `Compiler` contract this record's output satisfies
+- `2026-12-27-cjk-tokenizer-and-query-ranked-recall.md` — the later compiler version bump for shared CJK and ASCII tokenization
 
 ## Revisions
 

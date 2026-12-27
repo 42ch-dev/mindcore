@@ -1,6 +1,6 @@
 # ADR: Versions are per document, never per Mind
 
-Status: implemented — `crates/mindcore-knowledge/src/store/` publishes each document as its own chain behind one head ref and derives version `n` from that chain alone; `store/batch.rs` and `store/recovery.rs` take one batch decision ref per related operation, roll forward per document and settle a retained `settled/<op_id>` record before the ref is removed, over the `DocumentVersion`/`BatchOutcome` seam in `crates/mindcore-spi/src/knowledge/`
+Status: implemented — `crates/mindcore-runtime/src/knowledge/store/` publishes each document as its own chain behind one head ref and derives version `n` from that chain alone; `store/batch.rs` and `store/recovery.rs` take one batch decision ref per related operation, roll forward per document and settle a retained `settled/<op_id>` record before the ref is removed, over the `DocumentVersion`/`BatchOutcome` seam in `crates/mindcore-spi/src/knowledge/`
 Date: 2026-11-27
 Scope: Revision semantics for Knowledge documents, their root, deletion and recreation, conflict detection, and what a related-document operation does and does not guarantee
 Related: `2026-11-27-bare-git-knowledge-store.md`, `2026-11-27-derived-knowledge-indexes.md`, `2026-11-27-spoke-knowledge-protocol-gaps.md`, `2026-11-27-machine-owned-knowledge-writes.md`
@@ -46,7 +46,7 @@ A read during or after a failed operation may therefore see one named document a
 
 ### Verification
 
-The criteria this record accepted; the chain, fence, decision and settlement checks are what `crates/mindcore-knowledge/` ships today, and the projection-rebuild and write-intent clauses below take effect where the derived index and the S4 write intent land.
+The criteria this record accepted; the chain, fence, decision and settlement checks are what `crates/mindcore-runtime/src/knowledge/` ships today, and the projection-rebuild and write-intent clauses below take effect where the derived index and the S4 write intent land.
 
 - A create on an absent id produces version 1 with no parent; a create on an existing id, live or tombstoned, is refused and leaves the head unchanged.
 - Two concurrent creates of one id produce exactly one root; the other is refused as an existing entry.
@@ -90,9 +90,9 @@ The criteria this record accepted; the chain, fence, decision and settlement che
 
 ## References
 
-- `crates/mindcore-knowledge/src/store/publish.rs`, `history.rs`, `batch.rs`, `recovery.rs` — the per-document compare-and-swap, chain reads, batch decision, settlement and roll-forward
+- `crates/mindcore-runtime/src/knowledge/store/publish.rs`, `history.rs`, `batch.rs`, `recovery.rs` — the per-document compare-and-swap, chain reads, batch decision, settlement and roll-forward
 - `crates/mindcore-spi/src/knowledge/mod.rs` — `DocumentVersion`, `BatchOutcome`, `DocumentHead`, `PublishOutcome`
-- `specs/architecture/git-store-layout.md` — the write-path state machine, crash windows and recovery order (control checkout)
+- `.agents/specs/architecture/git-store-layout.md` — the write-path state machine, crash windows and recovery order (control checkout)
 - `2026-11-27-bare-git-knowledge-store.md` — the ref layout, batch ref lifetime and the audit records
 - `2026-11-27-stable-section-identity-and-drift.md` — the rename that is a new identity rather than a reused one
 - `2026-11-27-storage-agnostic-knowledge-seams.md` — the frozen seam whose `require_atomic` capability bounds what is promised

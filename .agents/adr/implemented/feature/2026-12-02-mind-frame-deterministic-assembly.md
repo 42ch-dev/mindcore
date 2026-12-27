@@ -1,7 +1,7 @@
 # ADR: MindFrame is assembled by a zero-provider deterministic kernel path, separate from recall_context
 Status: implemented — sole standing record after proposed twin removal under 2026-12-26 scope pruning
 Date: 2026-12-02
-Related: `2026-12-02-generic-core-and-consumer-boundary.md`, `2026-12-02-zero-mod-core-kernel-boundary.md`, `2026-12-02-mindframe-consumption-and-delivery-contract.md`, `2026-12-02-soft-procedure-slot.md`, `2026-12-02-host-profile-contract.md`, `2026-12-02-mod-lifecycle-and-data-sovereignty.md`, `2026-12-02-end-to-end-knowledge-lifecycle.md`, `2026-12-02-consumption-acceptance-and-evaluation.md`, `2026-12-02-knowledge-production-and-admission.md`, `2026-12-02-batch-production-and-capability-degrade.md`, `2026-12-02-hard-constraint-reserve-and-rule-overflow.md`, `2026-12-02-read-path-supersession-and-revocation.md`, `2026-12-02-provenance-anchors-across-kmc.md`, `2026-12-02-stage-1-paired-benchmark-and-stop-or-go-gate.md`, `2026-12-02-gated-knowledge-lifecycle-after-s5.md`, `2026-12-02-production-hardening-and-data-control.md`, `2026-11-27-hybrid-knowledge-index-strategy.md`, `2026-11-27-dual-store-knowledge-boundary.md`, `2026-11-25-three-delivery-forms.md`, `2026-11-27-per-document-versioning.md`, `2026-12-02-active-recall-router-capability.md`, `2026-12-02-recall-envelope-short-id-validation.md`, `2026-12-02-dual-speed-recall-orchestration.md`
+Related: `2026-12-02-generic-core-and-consumer-boundary.md`, `2026-12-02-zero-mod-core-kernel-boundary.md`, `2026-12-02-mindframe-consumption-and-delivery-contract.md`, `2026-12-02-soft-procedure-slot.md`, `2026-12-02-host-profile-contract.md`, `2026-12-02-mod-lifecycle-and-data-sovereignty.md`, `2026-12-02-end-to-end-knowledge-lifecycle.md`, `2026-12-02-consumption-acceptance-and-evaluation.md` (rejected), `2026-12-02-knowledge-production-and-admission.md`, `2026-12-02-batch-production-and-capability-degrade.md`, `2026-12-02-hard-constraint-reserve-and-rule-overflow.md`, `2026-12-02-read-path-supersession-and-revocation.md`, `2026-12-02-provenance-anchors-across-kmc.md`, `2026-12-02-stage-1-paired-benchmark-and-stop-or-go-gate.md` (rejected), `2026-12-02-gated-knowledge-lifecycle-after-s5.md` (rejected), `2026-12-02-production-hardening-and-data-control.md`, `2026-11-27-hybrid-knowledge-index-strategy.md`, `2026-11-27-dual-store-knowledge-boundary.md`, `2026-11-25-three-delivery-forms.md`, `2026-11-27-per-document-versioning.md`, `2026-12-02-active-recall-router-capability.md`, `2026-12-02-recall-envelope-short-id-validation.md`, `2026-12-02-dual-speed-recall-orchestration.md`
 
 ## Problem
 
@@ -11,7 +11,7 @@ The product direction needs a different object: a frame with fixed slots, a repr
 
 ## Decision
 
-MindFrame assembly is a zero-provider deterministic path with one optional RetrievalMod. Identical inputs and watermark replay byte-identically; host_ext is allowlisted and decision-bearing keys are refused; mod_hints and sub-list validation are enforced. Unanchored and suppressed items are named rather than packed, hard-rule overflow halts before M2, and grant or snapshot movement between admission and release refuses the frame.
+MindFrame assembly is a zero-provider deterministic path with one optional `RetrievalMod`, delivered across `mindcore-runtime` (`assemble_mind_frame`), `mindcore-nshm` (`assembleMindFrame`), `mindcore-cli` (`frame` and `mind_frame`), and Mind Viewer (`ContextPreview`). While `writer_ready` is false on a half-promoted store (`I-000503`), frame assembly stays on the read-only fallback. Identical inputs and watermark replay byte-identically; `host_ext` is allowlisted and decision-bearing keys are refused; `mod_hints` and sub-list validation are enforced. Unanchored and suppressed items are named rather than packed, hard-rule overflow halts before `M2`, and grant or snapshot movement between admission and release refuses the frame.
 
 The revision tail and Track U1–U5 conditions/results remain unshipped and are not marked complete here.
 
@@ -45,7 +45,7 @@ The revision tail and Track U1–U5 conditions/results remain unshipped and are 
 ## Consequences
 
 - **The latency figure depends on S5's catch-up-on-read discipline.** Mitigation: U5 measures with a current projection and catch-up outside the window, and says so; a cold figure is reported beside it.
-- **Two assembly paths coexist** until the post-gate convergence decision. Mitigation: one scoring function serves both; `recall_context` is frozen as shipped.
+- **Two assembly paths coexist** until a future convergence decision. Mitigation: shared scoring helpers serve both; `recall_context` evolves independently (see `2026-12-27-cjk-tokenizer-and-query-ranked-recall.md` for query-ranked Knowledge packing and 50/50 water-filling).
 - **A call without `query_vec` ranks lexically only** and may recall less. Mitigation: it is a declared input, readiness flags say which channel served, and Stage 1 pins the vector channel on for every arm.
 - **`M1` holds hard rules only.** It reads narrower than "active procedures"; a soft-procedure slot is a later grammar decision, not an omission.
 - **The watermark grows with the documents read.** Mitigation: it lists only documents the frame actually read.

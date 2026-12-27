@@ -66,7 +66,7 @@ selected by the owner's release action; the cohort does not select a release.
   refuses the whole new L1 request with `SESSION_ISSUANCE_BUDGET`, publishes
   nothing from it and never evicts old pins.
 - **One implementation beneath every form.** `ScopedKnowledge` is the shared
-  entry for SPOKE handlers, the `Mind` facade and the native binding. The binding
+  entry for SPOKE handlers, the `Mind` facade and `mindcore-nshm`. The nshm
   adds no principal, scope, grant check or v1 parser.
 - **Upstream change rule.** A later upstream change requires an explicit reason,
   a proposal naming the exact schema or seam, capability and version cohort, and
@@ -82,7 +82,7 @@ selected by the owner's release action; the cohort does not select a release.
 - SPG 64 (tenant authorization and repository boundary) is delivered host-side
   and has no knowledge-cohort carrier.
 - SPG 65 (multi-language and FFI parity) is delivered by the shared scoped facade,
-  native binding and three-form parity harness; it is not a carrier.
+  `mindcore-nshm` and three-form parity harness; it is not a carrier.
 - No delivered row is listed as open, and no retained row is described as
   delivered.
 
@@ -119,7 +119,7 @@ selected by the owner's release action; the cohort does not select a release.
 - Retained rows depend on upstream ordering: U2 precedes U1, U3 and U7; U9 lands
   after U1 and U5–U8 settle. The cohort names no SPOKE version for those items.
 - V8–V17 and V34 goldens are tracked under
-  `crates/mindcore-spoke/tests/fixtures/m25/conformance/`. Recorder provenance is
+  `crates/mindcore-runtime/tests/fixtures/m25/conformance/`. Recorder provenance is
   process evidence, not shipped source.
 - V12 is two ordered requests because the read set is per Mind. V13 carries both
   `request_id` and `digest`. V34 compares signed raw answer envelopes and removes

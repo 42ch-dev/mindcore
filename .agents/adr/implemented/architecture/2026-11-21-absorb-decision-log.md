@@ -67,6 +67,6 @@ outcome.
 
 - `.agents/specs/architecture/serving-seam.md` (`tools.mindcore.absorb` is the capability that reports `pending`)
 - `.agents/specs/data/store-schema.md` (`memory_journal`, the table the marker lives in)
-- `crates/mindcore-spoke/src/workflows.rs` (`ABSORB_DECISION_OP`, `absorb_decision`, `record_absorb_pending`)
+- `crates/mindcore-runtime/src/spoke/workflows.rs` (`ABSORB_DECISION_OP`, `absorb_decision`, `record_absorb_pending`)
 - `crates/mindcore-spi/src/workflows.rs` (`CandidateLifecycle`, the `absorb` replay path)
 - `.agents/knowledge/architecture-patterns/replay-must-record-its-own-decision.md`

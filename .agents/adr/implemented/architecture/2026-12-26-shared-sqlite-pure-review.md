@@ -1,5 +1,5 @@
 # ADR: Pure-SQLite `review` and `dismiss_candidate` under `AccessMode::SharedSqlite`
-Status: implemented — shipped in `mindcore-runtime`
+Status: implemented — shipped across `mindcore-runtime`, `mindcore-nshm`, `mindcore-cli`, and `apps/mind-viewer`
 Date: 2026-12-26
 Related: `2026-12-25-concurrent-sqlite-route-a-lite.md`, `2026-12-25-multiprocess-single-writer-readers.md`, `../../../specs/architecture/facade.md`
 Builds-on: `2026-12-25-concurrent-sqlite-route-a-lite.md` (Route A-lite `AccessMode::SharedSqlite` and `ensure_sqlite_writable()`)

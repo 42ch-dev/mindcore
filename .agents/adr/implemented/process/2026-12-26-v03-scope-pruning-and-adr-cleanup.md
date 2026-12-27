@@ -59,7 +59,7 @@ Mindcore prunes `.agents/adr/proposed/` strictly using the three existing lifecy
 
 This cleanup leaves two paths outside its scope untouched:
 
-- `.agents/specs/testing/eval-contract.md` cites `.agents/adr/proposed/process/2026-12-02-gated-knowledge-lifecycle-after-s5.md`, which now lives at `.agents/adr/rejected/process/2026-12-02-gated-knowledge-lifecycle-after-s5.md`. Update that spec link in a separate spec commit.
+- `.agents/specs/testing/eval-contract.md` originally cited `.agents/adr/proposed/process/2026-12-02-gated-knowledge-lifecycle-after-s5.md`, which moved to `.agents/adr/rejected/process/2026-12-02-gated-knowledge-lifecycle-after-s5.md`. That spec link was fixed in `#280`.
 - `.agents/adr/implemented/architecture/2026-12-06-spoke-standardisation-cohort.md` cites `.agents/adr/proposed/architecture/2026-11-27-spoke-knowledge-protocol-gaps.md`, which remains in `proposed/` and stays valid.
 
 ## Alternatives considered
@@ -75,4 +75,4 @@ This cleanup leaves two paths outside its scope untouched:
 - The 16 same-name `implemented/` records stand as the sole authority for shipped behavior without competing `proposed/` twins.
 - The 6 frozen proposals remain discoverable under `.agents/adr/rejected/` with explicit 2026-12-26 scope-pruning status headers.
 - Reopening any rejected direction requires a new ADR or explicit lifecycle decision backed by fresh evidence.
-- `.agents/specs/testing/eval-contract.md` carries a stale path to `2026-12-02-gated-knowledge-lifecycle-after-s5.md` until a follow-up spec edit updates it to `rejected/process/`.
+- The stale path in `.agents/specs/testing/eval-contract.md` to `2026-12-02-gated-knowledge-lifecycle-after-s5.md` was updated to `rejected/process/` in `#280`.

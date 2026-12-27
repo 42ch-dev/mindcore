@@ -4,6 +4,7 @@ Status: implemented — `crates/mindcore-sqlite/src/store.rs` opens one local fi
 Date: 2026-11-20
 Class: architecture
 Related: `2026-11-20-borrowed-transaction-seam.md`
+Amended-by: `2026-12-08-base-runs-on-the-host-executor.md` (host-injected timer/worker and runtime-free owned connection), `2026-12-25-multiprocess-single-writer-readers.md` (companion OS writer lock and `OpenMode` single-writer with unlimited readers), `2026-12-25-concurrent-sqlite-route-a-lite.md` (`AccessMode::SharedSqlite` for single-transaction SQLite writes)
 
 ## Problem
 

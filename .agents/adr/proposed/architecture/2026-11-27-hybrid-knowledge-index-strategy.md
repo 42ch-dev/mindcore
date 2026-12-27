@@ -1,7 +1,7 @@
 # ADR: Lexical and vector retrieval over one visible candidate set, fused by rank
 Status: proposed — the delivered subset is recorded in the same-name implemented record; unfinished acceptance remains here
 Date: 2026-11-27
-Related: `2026-11-27-derived-knowledge-indexes.md`, `2026-11-27-layered-knowledge-retrieval.md`, `2026-12-02-gated-knowledge-lifecycle-after-s5.md`, `2026-12-02-mind-frame-deterministic-assembly.md`, `2026-12-02-hard-constraint-reserve-and-rule-overflow.md`, `2026-12-02-read-path-supersession-and-revocation.md`, `2026-12-02-zero-mod-core-kernel-boundary.md`, `2026-12-02-active-recall-router-capability.md`, `2026-12-02-mod-lifecycle-and-data-sovereignty.md`
+Related: `2026-11-27-derived-knowledge-indexes.md`, `2026-11-27-layered-knowledge-retrieval.md`, `2026-12-02-gated-knowledge-lifecycle-after-s5.md` (rejected), `2026-12-02-mind-frame-deterministic-assembly.md`, `2026-12-02-hard-constraint-reserve-and-rule-overflow.md`, `2026-12-02-read-path-supersession-and-revocation.md`, `2026-12-02-zero-mod-core-kernel-boundary.md`, `2026-12-02-active-recall-router-capability.md`, `2026-12-02-mod-lifecycle-and-data-sovereignty.md`
 
 ## Problem
 
@@ -29,22 +29,15 @@ The standing decision and implementation evidence for the delivered subset are i
 - **Pool term statistics across Minds for better BM25.** Rejected: it makes one Mind's corpus a ranking input to another's, which is an isolation breach that access checks cannot see.
 - **Vector optional per deployment.** The earlier wording. Rejected: a deployment-level switch lets a whole surface silently serve weaker ranking; making the vector an optional per-call input keeps each frame's ranking explainable from its own inputs.
 - **Let a RetrievalMod filter hard constraints.** Rejected: hard constraints are a reserve the frame loads whole; a Mod that could drop them would be a bypass of the reserve.
-- **A third retrieval channel for linked evidence (the router inputs).** One funnel. Rejected: a third channel is a new decision, not a degrade; and the linked-evidence walk itself is rejected — no reverse edge is written — so there is nothing to rank beside the two channels (`2026-12-02-linked-evidence-hydration.md`).
+- **A third retrieval channel for linked evidence (the router inputs).** One funnel. Rejected: a third channel is a new decision, not a degrade; and the linked-evidence walk itself is rejected — no reverse edge is written — so there is nothing to rank beside the two channels (`2026-12-02-linked-evidence-hydration.md` (rejected)).
 - **Deliver "FTS5 + `sqlite-vec` + ACT-R" as the retrieval tier (the router inputs).** Three mechanisms as one. Rejected: an FTS table and a partitioned vector index are accelerator forms behind their measured gates, and ACT-R is a default-off Mod behind its own ablation; none is delivered and none is a channel (`2026-12-02-mod-lifecycle-and-data-sovereignty.md`).
 - **A model-backed router as a `RetrievalMod`, or as a third channel.** Reuse the seam. Rejected: the seam is pure and calls no model; the router is a separate post-gate operation over the ranked soft candidates and never changes the visible-candidate set (`2026-12-02-active-recall-router-capability.md`).
 
 ## Acceptance criteria
 
-- Before the gate the candidate set is the admitted scope's primary collection only: a document in a shared collection is not a candidate, and no result carries `document_ref`; both arrive with S6 and the extension carriers.
-- Updating or deleting a shared document by qualified `document_ref` will change only that document's bytes, vectors and history; the Mind's same-id document, vectors and history stay unchanged. Scores and ranks will be recomputed from the new visible candidate set. An unqualified write cannot target the shared collection, and a missing shared write grant is refused.
-- A query whose terms match no section lexically but whose vector is near a section will return that section; a query naming an exact identifier will return the section that contains it.
-- L0 will be ranked from the document-level index: a document whose summary matches strongly will enter L0 even while a longer document supplies most section hits; a section search will return only sections of the documents L0/L1 selected, capped per document.
-- Every search result will carry `document_ref {collection, entry_id}`; with a pre-existing `spec.policy` Fact and a shared document of the same id, each result will be distinguishable and addressable, and no result will be ambiguous.
-- A model-enhanced input will carry its model, prompt and input digest in its projection-mode identity; with that artifact absent or failing, the fallback will produce the same deterministic input and ranking as before the enhancement under the same active embedding identity.
-- Enabling model enhancement will keep the baseline projection and its vectors; invalidating or failing the artifact will restore the exact pre-enhancement deterministic ranking under the same active embedding identity, without a model call or reindex. Retired non-baseline identities may be removed by maintenance, never the baseline.
-- Post-gate (S6 consumer): a route never changes the visible-candidate set; an ACT-R ordering, if loaded, changes the order of soft `M2` candidates only and is recorded as a Mod's ablation, never as a channel.
-- No partitioned index will exist before a recorded measurement shows the scalar form missing its gate.
-- Document Recall@5 ≥ 0.85, MRR@10 ≥ 0.75 and Section Recall@10 ≥ 0.70 on the labelled question set, measured by the lifecycle evaluation (`2026-12-02-gated-knowledge-lifecycle-after-s5.md`).
+- Two-stage L0-to-section scoping will return only sections of the documents L0/L1 selected, capped per document.
+- An optional model-enhanced projection input will carry its model, prompt and input digest in its projection-mode identity; when absent or failing, the fallback will produce the same deterministic baseline input and ranking under the same active embedding identity, retaining baseline vectors without reindexing or calling a model.
+- No partitioned vector index will exist before a recorded measurement shows the scalar form missing its latency or recall gate.
 
 ## Risks
 
