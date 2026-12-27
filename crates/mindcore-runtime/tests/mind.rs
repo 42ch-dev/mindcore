@@ -7974,6 +7974,128 @@ async fn knowledge_list_and_page_agree_on_the_admitted_set() {
     );
 }
 
+/// AC-1.1: the registered cognition carrier is excluded from `recall_context`'s Knowledge slot
+/// even with a large payload and a tight budget: the fact entries pack in full, the carrier stays
+/// readable through `knowledge_get`, and `cognition_read` is unaffected.
+#[tokio::test]
+async fn recall_context_excludes_the_registered_carrier_from_knowledge_packing() {
+    let fixture = knowledge_fixture().await;
+    ensure_subject(&fixture.store, &fixture.mind).await;
+    let handle = fixture.handle().await;
+    let carrier_id = handle.carrier_entry_id().to_owned();
+
+    let carrier = ok(handle.knowledge_get(&carrier_id, None).await);
+    let revision = carrier.revision.expect("the carrier holds a revision");
+    let record = json!({
+        "kind": "belief",
+        "order": 1,
+        "record_id": "cog_carrier",
+        "holder": {
+            "kind": "knowledge_entry",
+            "namespace": "mindcore",
+            "id": carrier_id,
+        },
+        "target": {
+            "carrier": {
+                "kind": "knowledge_entry",
+                "namespace": "mindcore",
+                "id": carrier_id,
+            },
+            "target_id": "prop_north_gate",
+            "kind": "proposition",
+        },
+        "assessor": {
+            "kind": "principal",
+            "namespace": "mindcore",
+            "id": OWNER,
+        },
+        "assessor_role": "holder_self_report",
+        "basis": {
+            "kind": "evidence",
+            "evidence": [{ "kind": "memory_record", "namespace": "mindcore", "id": "rec_gate" }],
+        },
+        "assessment_context": { "context_id": fixture.mind.as_str() },
+        "assessed_at": "2026-11-20T09:00:00Z",
+        "effective_at": "2026-11-20T09:00:00Z",
+        "view": "current",
+        "q": {
+            "value": 0.8,
+            "assertion": "belief_attribution",
+            "method": "two_witness_reports",
+            "calibration": "uncalibrated",
+        },
+        "extensions": {},
+    });
+    let mut next = mindcore_base::cognition::append_cognition_record(&carrier, record)
+        .expect("one valid record appends to the carrier");
+    next.body.summary = Some("c".repeat(20_000));
+    ok(fixture
+        .store
+        .knowledge(handle.row().knowledge.clone())
+        .write_carrier_entry(next, Some(revision))
+        .await);
+
+    let collection =
+        mindcore_sqlite::minds::knowledge_collection_of(&MindId::new(fixture.mind.as_str()));
+    let mut lease = fixture.store.connection().acquire().await.expect("conn");
+    let mut tx = lease.transaction().await.expect("begin seed");
+    for index in 0..3 {
+        let mut row = entry(
+            &format!("ke_fact_{index:02}"),
+            &format!("canary fact {index}"),
+        );
+        row.body.summary = Some(format!("canary deployment fact number {index}"));
+        ok(mindcore_sqlite::write_entry(&mut tx, &collection, row, None).await);
+    }
+    tx.commit().await.expect("commit seed");
+    drop(lease);
+
+    let selection = json!({ "mode": "subject_all" });
+    let tight = NonZeroUsize::new(4_000).expect("tight budget");
+    let pack = ok(handle
+        .recall_context(
+            &Recall {
+                subject: SUBJECT,
+                selection: &selection,
+                max_items: 10,
+                max_bytes: None,
+                query: Some("canary"),
+                cursor: None,
+            },
+            tight,
+        )
+        .await);
+    let packed: Vec<&str> = pack
+        .knowledge
+        .iter()
+        .map(|row| row.entry_id.as_str())
+        .collect();
+    assert!(
+        !packed.contains(&carrier_id.as_str()),
+        "the carrier never enters the Knowledge slot: {packed:?}"
+    );
+    for index in 0..3 {
+        let id = format!("ke_fact_{index:02}");
+        assert!(
+            packed.contains(&id.as_str()),
+            "the tight budget still packs fact {id} in full: {packed:?}"
+        );
+    }
+    assert!(
+        pack.tokens_used <= tight.get(),
+        "the pack stays within budget: {}",
+        pack.tokens_used
+    );
+    assert_eq!(
+        ok(handle.knowledge_get(&carrier_id, None).await).entry_id,
+        carrier_id,
+        "the carrier stays readable through knowledge_get"
+    );
+    let cognition = ok(handle.cognition_read().await).expect("the carrier judgment is readable");
+    assert_eq!(cognition.records.len(), 1);
+    assert_eq!(cognition.records[0]["record_id"], json!("cog_carrier"));
+}
+
 /// The Knowledge slot of a context pack reads what `knowledge_list_page` reads: the authenticated
 /// handle's own viewpoint admits the caller's `owner-private` rows, the bare handle's viewpoint-free
 /// read withholds them, and a `kp1.` cursor minted by the page continues the pack.
@@ -8006,9 +8128,14 @@ async fn recall_context_shares_the_page_viewpoint_and_its_cursor() {
         .iter()
         .map(|entry| entry.entry_id.clone())
         .collect();
+    let expected_packed: Vec<String> = listed
+        .iter()
+        .filter(|entry_id| entry_id.as_str() != "ke_carrier")
+        .cloned()
+        .collect();
     assert_eq!(
-        packed, listed,
-        "the pack discloses exactly the rows the page discloses"
+        packed, expected_packed,
+        "the pack discloses exactly the page's rows minus the registered carrier"
     );
     assert!(
         packed.iter().any(|entry_id| entry_id == "ke_0000"),
@@ -8073,8 +8200,8 @@ async fn recall_context_shares_the_page_viewpoint_and_its_cursor() {
         "the viewpoint-free pack withholds every owner-private row: {bare_ids:?}"
     );
     assert!(
-        bare_ids.contains(&"ke_carrier"),
-        "the viewpoint-free pack still serves the public collection"
+        !bare_ids.contains(&"ke_carrier"),
+        "the viewpoint-free pack excludes the registered carrier too"
     );
     assert_eq!(
         reject_of(
@@ -9038,10 +9165,11 @@ async fn workflow_recall_context_packs_the_open_minds_page_and_carrier_collectio
         pack.tokens_used
     );
     assert!(
-        pack.knowledge
+        !pack
+            .knowledge
             .iter()
             .any(|entry| entry.entry_id.as_str() == handle.carrier_entry_id()),
-        "the binding serves the handle's carrier collection: {:?}",
+        "the Knowledge slot excludes the registered carrier: {:?}",
         pack.knowledge
             .iter()
             .map(|entry| entry.entry_id.as_str())
@@ -9085,10 +9213,11 @@ async fn workflow_recall_context_without_providers_keeps_the_lexical_path() {
         "without an embedder or reasoner the workflow keeps the adapter's lexical order"
     );
     assert!(
-        pack.knowledge
+        !pack
+            .knowledge
             .iter()
             .any(|entry| entry.entry_id.as_str() == handle.carrier_entry_id()),
-        "the knowledge slot is served without providers too"
+        "the knowledge slot excludes the carrier without providers too"
     );
 }
 

@@ -646,16 +646,32 @@ impl MemoryWorkflowBinding {
         tx: &mut Tx<'_>,
         space_id: &str,
     ) -> Result<Option<String>, SpiError> {
-        if let Some((bound_space, collection, _)) = &self.carrier_binding {
+        Ok(self
+            .carrier_location(tx, space_id)
+            .await?
+            .map(|(collection, _)| collection))
+    }
+
+    /// The collection `space_id`'s knowledge lives in and the carrier entry the registry row
+    /// names: the bound Mind's own pair first, otherwise the registry row read on the caller's
+    /// transaction. Both the recall pack and the carrier writes resolve through this one read.
+    async fn carrier_location(
+        &self,
+        tx: &mut Tx<'_>,
+        space_id: &str,
+    ) -> Result<Option<(String, String)>, SpiError> {
+        if let Some((bound_space, collection, carrier_entry_id)) = &self.carrier_binding {
             if bound_space == space_id {
-                return Ok(Some(collection.clone()));
+                return Ok(Some((collection.clone(), carrier_entry_id.clone())));
             }
         }
-        sqlx::query_scalar::<_, String>("SELECT knowledge_collection FROM minds WHERE space_id = ?")
-            .bind(space_id)
-            .fetch_optional(&mut **tx)
-            .await
-            .map_err(|error| internal(format!("the mind registry could not be read: {error}")))
+        sqlx::query_as::<_, (String, String)>(
+            "SELECT knowledge_collection, carrier_entry_id FROM minds WHERE space_id = ?",
+        )
+        .bind(space_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(|error| internal(format!("the mind registry could not be read: {error}")))
     }
 
     /// A bound carrier is the only carrier this binding serves in its space: a
@@ -746,10 +762,9 @@ impl MemoryWorkflowBinding {
         tx: &mut Tx<'_>,
         principal: &Principal,
         request: &MemoryRecallRequest,
-    ) -> Result<Option<(String, Scope, Vec<(String, i64)>)>, SpiError> {
-        let Some(collection) = self
-            .carrier_collection(tx, request.space_id.as_str())
-            .await?
+    ) -> Result<Option<(String, String, Scope, Vec<(String, i64)>)>, SpiError> {
+        let Some((collection, carrier_entry_id)) =
+            self.carrier_location(tx, request.space_id.as_str()).await?
         else {
             return Ok(None);
         };
@@ -794,7 +809,7 @@ impl MemoryWorkflowBinding {
                 }
             },
         };
-        Ok(Some((collection, scope, revisions)))
+        Ok(Some((collection, carrier_entry_id, scope, revisions)))
     }
 
     /// Pin the admitted Knowledge sequence's snapshot digest, retaining no entry: the digest a
@@ -821,7 +836,7 @@ impl MemoryWorkflowBinding {
                 "a knowledge cursor needs an authenticated handle".to_string(),
             ));
         }
-        let Some((collection, scope, revisions)) =
+        let Some((collection, carrier_entry_id, scope, revisions)) =
             self.knowledge_read(tx, principal, request).await?
         else {
             if plan.cursor.is_some() {
@@ -840,6 +855,7 @@ impl MemoryWorkflowBinding {
                 scope: &scope,
                 cursor: plan.cursor.as_deref(),
                 grant_revisions: &revisions,
+                exclude_entry_id: Some(carrier_entry_id.as_str()),
             },
         )
         .await
@@ -864,7 +880,7 @@ impl MemoryWorkflowBinding {
         plan: &KnowledgeReadPlan,
         budget: usize,
     ) -> Result<KnowledgePack, SpiError> {
-        let Some((collection, scope, revisions)) =
+        let Some((collection, carrier_entry_id, scope, revisions)) =
             self.knowledge_read(tx, principal, request).await?
         else {
             return match expected.snapshot_digest {
@@ -889,6 +905,7 @@ impl MemoryWorkflowBinding {
                 after_entry_id: expected.after_entry_id.as_deref(),
                 budget,
                 query: request.query.as_deref(),
+                exclude_entry_id: Some(carrier_entry_id.as_str()),
             },
         )
         .await

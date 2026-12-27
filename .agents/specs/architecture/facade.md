@@ -323,6 +323,15 @@ independent of how large the collection is. The `ContextPack`'s bytes, its packi
 items, one token per UTF-8 byte, a non-fitting item skipped, never cut) and its provider-free
 ranking are unchanged; only the slot's source moves off the bounded list.
 
+The registered cognition carrier (`minds.carrier_entry_id`) is excluded from the Knowledge slot on
+every path — plain, cursor, ranked and their follow-up passes — so its bytes never enter
+`KnowledgeSlot.entries` or `tokens_used` and never force a consumer to filter non-fact rows. The
+exclusion does not change the snapshot digest: the pin and both release paths still fold every
+admitted live non-document row including the carrier, so a `knowledge_list_page` cursor keeps
+continuing a pack in both directions and `RevisionConflict` detection stays exact. The carrier
+remains readable through `knowledge_get(carrier_entry_id)` and `cognition_read`, and
+`knowledge_put_carrier` is unchanged.
+
 `KnowledgeReadPlan { page_size, cursor, knowledge_reserve }` is that read's plan. `page_size` is
 the release's page step and is `1..=512`; a size outside the bound is the caller's `InvalidInput`,
 refused before any ranking or release — by a binding that takes the plan, at its own boundary, or
@@ -342,14 +351,15 @@ release re-reads the whole sequence. A page cursor continues a pack after its ro
 budget-cut `ContextPack`, not a page, and issues no cursor of its own. The pack's Memory leg keeps
 `recall`'s own `max_items` bound (`1..=100`); only the Knowledge page step is `1..=512`.
 
-The plan's cursor is `knowledge_list_page`'s, in both directions: the two reads share one admitted
-set, one predicate digest and one codec, so a page's `nextCursor` continues a pack and a pack's
-cursor is one a page issued. Its bindings and refusals are therefore the page's too — another
-Mind's, another caller's, another collection's or a malformed cursor, a changed predicate, or a
-snapshot whose rows or covering grants moved answers `CURSOR_INVALID`, never a silent restart or a
-skipped row. A handle opened without the authenticated composition has no admitted viewpoint: with
-a cursor it answers `NOT_AUTHORIZED`, as its page read does, and without one it packs the
-viewpoint-free collection, withholding every `owner-private` row.
+The plan's cursor is `knowledge_list_page`'s, in both directions: the two reads share one snapshot
+digest, one predicate digest and one codec — the page lists the carrier while the pack excludes it
+from packing — so a page's `nextCursor` continues a pack and a pack's cursor is one a page issued.
+Its bindings and refusals are therefore the page's too — another Mind's, another caller's, another
+collection's or a malformed cursor, a changed predicate, or a snapshot whose rows or covering
+grants moved answers `CURSOR_INVALID`, never a silent restart or a skipped row. A handle opened
+without the authenticated composition has no admitted viewpoint: with a cursor it answers
+`NOT_AUTHORIZED`, as its page read does, and without one it packs the viewpoint-free collection,
+withholding every `owner-private` row.
 
 Release revalidation is the release's, not the provider's, and it covers the Memory page as well:
 the pinned `(entry_id, revision)` page facts and the Knowledge pin are compared on the release
@@ -698,6 +708,7 @@ host that needs it embeds the adapter or the served surface directly.
 - `recall_context`'s Knowledge slot is read under one `KnowledgeReadPlan`: the snapshot retains no
   entry, the release retains at most one plan page plus the budget's entries, and a moved admitted
   row or covering `knowledge_read` grant answers `RevisionConflict` rather than a partial pack.
+  The registered cognition carrier is never packed into its entries or charged to `tokens_used`.
   A `1..=512` Knowledge page size is the only accepted one, and the plan's cursor is the page's
   own; the pack's Memory leg stays on the adapter's `1..=100` bound.
 - `knowledge_list_page` visits every live non-document row of an unchanged collection exactly once

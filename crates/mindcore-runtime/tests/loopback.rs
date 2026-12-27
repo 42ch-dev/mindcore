@@ -327,6 +327,41 @@ impl Fixture {
         .await;
     }
 
+    /// One ordinary live knowledge row in `collection`, distinct from the registered carrier.
+    async fn seed_entry(
+        &self,
+        collection: &str,
+        entry_id: &str,
+        canonical_name: &str,
+        summary: &str,
+    ) {
+        sqlx::query(
+            "INSERT INTO knowledge_entries \
+             (collection, entry_id, revision, payload, created_at, updated_at) \
+             VALUES (?, ?, 1, ?, ?, ?)",
+        )
+        .bind(collection)
+        .bind(entry_id)
+        .bind(
+            json!({
+                "schema_version": 1,
+                "entry_id": entry_id,
+                "entry_type": "note",
+                "canonical_name": canonical_name,
+                "status": "confirmed",
+                "revision": 1,
+                "body": { "summary": summary },
+                "extensions": {},
+            })
+            .to_string(),
+        )
+        .bind(NOW)
+        .bind(NOW)
+        .execute(&mut *self.store.connection().acquire().await.expect("conn"))
+        .await
+        .expect("seed a knowledge entry");
+    }
+
     /// One space-wide grant for `principal` over the second Mind's space.
     async fn grant_in_second(&self, grant_id: &str, principal: &str, capabilities: &[&str]) {
         sqlx::query(
@@ -1586,6 +1621,14 @@ async fn tenantless_principal_uses_existing_tools_without_opening_frame_reposito
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn remote_consumer_recalls_context_through_the_composed_surface() {
     let fixture = Fixture::open().await;
+    fixture
+        .seed_entry(
+            COLLECTION,
+            "ke_gate",
+            "the gate fact",
+            "what this holder currently holds",
+        )
+        .await;
     let (_dir, serve) = fixture.serve();
     let surface = surface(
         &serve,
@@ -1641,11 +1684,15 @@ async fn remote_consumer_recalls_context_through_the_composed_surface() {
     assert_eq!(
         knowledge.len(),
         1,
-        "default 50/50 water-filling reserves room for the carrier entry: {result}"
+        "the slot packs the ordinary fact and excludes the registered carrier: {result}"
     );
     assert_eq!(
-        knowledge[0]["entry_id"], CARRIER,
-        "the pack includes the Mind's carrier entry under default 50/50 water-filling: {result}"
+        knowledge[0]["entry_id"], "ke_gate",
+        "the pack includes the Mind's ordinary fact entry: {result}"
+    );
+    assert!(
+        knowledge.iter().all(|entry| entry["entry_id"] != CARRIER),
+        "the registered carrier is never packed: {result}"
     );
 }
 
@@ -1655,6 +1702,14 @@ async fn remote_consumer_recalls_context_through_the_composed_surface() {
 async fn another_admitted_mind_recalls_its_own_knowledge_slot() {
     let fixture = Fixture::open().await;
     fixture.seed_second_mind().await;
+    fixture
+        .seed_entry(
+            COLLECTION_TWO,
+            "ke_second_fact",
+            "the second mind's fact",
+            "the knowledge of the second mind, not the first",
+        )
+        .await;
     fixture
         .grant_in_second("grt_recall_peer_two", PEER_TWO_PRINCIPAL, &["recall"])
         .await;
@@ -1684,11 +1739,11 @@ async fn another_admitted_mind_recalls_its_own_knowledge_slot() {
     );
     assert_eq!(
         packed_knowledge_ids(&result),
-        [CARRIER_TWO],
-        "the peer's own knowledge_read grant fills the slot from its own Mind: {result}"
+        ["ke_second_fact"],
+        "the peer's own knowledge_read grant fills the slot from its own Mind, never its carrier: {result}"
     );
     assert_eq!(
-        result["knowledge"][0]["canonical_name"], "the second mind's carrier",
+        result["knowledge"][0]["canonical_name"], "the second mind's fact",
         "the slot carries the second Mind's own content: {result}"
     );
     assert_eq!(
@@ -2184,6 +2239,22 @@ async fn two_minds_settle_onto_their_own_carriers() {
     let fixture = Fixture::open().await;
     anchor_record(&fixture.store.connection(), "rec_north_gate").await;
     fixture.seed_second_mind().await;
+    fixture
+        .seed_entry(
+            COLLECTION,
+            "ke_first_fact",
+            "the first mind's fact",
+            "the knowledge of the first mind",
+        )
+        .await;
+    fixture
+        .seed_entry(
+            COLLECTION_TWO,
+            "ke_second_fact",
+            "the second mind's fact",
+            "the knowledge of the second mind, not the first",
+        )
+        .await;
     anchor_record(&fixture.store.connection(), "rec_north_gate_two").await;
     fixture
         .grant_in_second(
@@ -2300,11 +2371,11 @@ async fn two_minds_settle_onto_their_own_carriers() {
     );
     assert_eq!(
         packed_knowledge_ids(&first_pack),
-        [CARRIER],
-        "the first principal's slot lists only its own routed collection: {first_pack}"
+        ["ke_first_fact"],
+        "the first principal's slot lists only its own routed collection, excluding its carrier: {first_pack}"
     );
     assert_eq!(
-        first_pack["knowledge"][0]["canonical_name"], "ke_carrier's carrier",
+        first_pack["knowledge"][0]["canonical_name"], "the first mind's fact",
         "the first slot is the first Mind's entry: {first_pack}"
     );
     let mut second_recall = recall_arguments_in(SPACE_TWO);
@@ -2323,11 +2394,11 @@ async fn two_minds_settle_onto_their_own_carriers() {
     );
     assert_eq!(
         packed_knowledge_ids(&second_pack),
-        [CARRIER_TWO],
-        "the second Mind's slot names its own carrier entry — the regression that the carrier id          comes from the registry row, not the production constant: {second_pack}"
+        ["ke_second_fact"],
+        "the second Mind's slot lists its own collection and excludes its registered carrier: {second_pack}"
     );
     assert_eq!(
-        second_pack["knowledge"][0]["canonical_name"], "the second mind's carrier",
+        second_pack["knowledge"][0]["canonical_name"], "the second mind's fact",
         "the second slot carries the second Mind's entry, never the first's: {second_pack}"
     );
     assert_eq!(
@@ -2340,7 +2411,7 @@ async fn two_minds_settle_onto_their_own_carriers() {
         .expect("first knowledge")
         .iter()
         .filter_map(|entry| entry["entry_id"].as_str())
-        .filter(|id| *id == CARRIER_TWO)
+        .filter(|id| *id == "ke_second_fact")
         .collect();
     assert!(
         contamination.is_empty(),
@@ -2489,8 +2560,8 @@ async fn a_frozen_mind_serves_reads_and_refuses_a_freeze_gated_write() {
     );
     assert_eq!(
         packed_knowledge_ids(&pack),
-        [CARRIER],
-        "the frozen Mind's knowledge slot is served too: {pack}"
+        Vec::<&str>::new(),
+        "the frozen Mind's slot serves no carrier and this fixture seeds no fact rows: {pack}"
     );
 
     let read = expect_ok(
@@ -2843,23 +2914,39 @@ async fn one_principal_recalls_each_mind_by_its_own_space_id() {
     fixture
         .grant_in_second("grt_shared_peer", PRINCIPAL, &["recall", "knowledge_read"])
         .await;
+    fixture
+        .seed_entry(
+            COLLECTION,
+            "ke_first_fact",
+            "the first mind's fact",
+            "what the first mind currently holds",
+        )
+        .await;
+    fixture
+        .seed_entry(
+            COLLECTION_TWO,
+            "ke_second_fact",
+            "the second mind's fact",
+            "the knowledge of the second mind, not the first",
+        )
+        .await;
     let (_dir, serve) = fixture.serve();
     let mut faces = faces(hello("runtime", &[]), None, MindProviders::default());
     faces.principals = principal_admission();
     let surface = surface(&serve, faces).await;
 
     let session = connect(&surface, &[RECALL_CONTEXT]).await;
-    for (space, carrier, name, summary) in [
+    for (space, entry_id, name, summary) in [
         (
             SPACE,
-            CARRIER,
-            "ke_carrier's carrier",
-            "what this holder currently holds",
+            "ke_first_fact",
+            "the first mind's fact",
+            "what the first mind currently holds",
         ),
         (
             SPACE_TWO,
-            CARRIER_TWO,
-            "the second mind's carrier",
+            "ke_second_fact",
+            "the second mind's fact",
             "the knowledge of the second mind, not the first",
         ),
     ] {
@@ -2871,8 +2958,8 @@ async fn one_principal_recalls_each_mind_by_its_own_space_id() {
         );
         assert_eq!(
             packed_knowledge_ids(&pack),
-            [carrier],
-            "{space}: the slot names this Mind's carrier"
+            [entry_id],
+            "{space}: the slot names this Mind's fact and excludes its carrier"
         );
         assert_eq!(
             pack["knowledge"][0]["canonical_name"], name,
@@ -2896,7 +2983,7 @@ async fn one_principal_recalls_each_mind_by_its_own_space_id() {
             .as_array()
             .expect("first knowledge")
             .iter()
-            .any(|entry| entry["entry_id"] == CARRIER_TWO),
+            .any(|entry| entry["entry_id"] == "ke_second_fact"),
         "the first Mind's recall never carries the second Mind's entry: {first_pack}"
     );
 }
