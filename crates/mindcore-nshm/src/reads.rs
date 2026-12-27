@@ -12,9 +12,9 @@ use std::num::NonZeroU32;
 
 use mindcore_runtime::ingest::perspective::MAX_FACTS_PER_CLAIM;
 use mindcore_runtime::{
-    Cognition, KnowledgeEntry, MemoryCandidatesListRequest, MemoryCandidatesListResponse,
-    MemoryRecallResponse, MemoryRecordsGetResponse, MemoryRecordsListRequest,
-    MemoryRecordsListResponse, Mind, Recall,
+    Cognition, KnowledgeEntry, KnowledgeHistoryNode, KnowledgeRetiredEntry,
+    MemoryCandidatesListRequest, MemoryCandidatesListResponse, MemoryRecallResponse,
+    MemoryRecordsGetResponse, MemoryRecordsListRequest, MemoryRecordsListResponse, Mind, Recall,
 };
 use nsh_core::JsonValue;
 use nsh_core::element::{JsError, JsObject, PropEnum};
@@ -96,6 +96,60 @@ pub struct KnowledgeEntryPageView {
     pub entries: Vec<KnowledgeEntryView>,
     /// The opaque cursor that continues the walk; absent means the collection's end.
     pub next_cursor: Option<String>,
+}
+
+/// One retired (superseded or revoked) Knowledge entry as JS reads it.
+#[derive(Debug, Clone, JsObject)]
+pub struct KnowledgeRetiredEntryView {
+    /// The entry's stable id.
+    pub entry_id: String,
+    /// The stored revision that carries the retirement.
+    pub revision: u64,
+    /// The live successor that superseded it, when it was superseded.
+    pub superseded_by: Option<String>,
+    /// The RFC 3339 instant it was revoked at, when it was revoked.
+    pub revoked_at: Option<String>,
+    /// The retired entry as this Mind holds it.
+    pub entry: KnowledgeEntryView,
+}
+
+/// One page of a Mind's retired Knowledge entries.
+#[derive(Debug, Clone, JsObject)]
+pub struct KnowledgeRetiredPageView {
+    /// The page's retired rows, in ascending entry-id order.
+    pub entries: Vec<KnowledgeRetiredEntryView>,
+    /// The opaque cursor that continues the walk; absent means the retired set's end.
+    pub next_cursor: Option<String>,
+}
+
+/// One node of a persisted supersession history chain.
+#[derive(Debug, Clone, JsObject)]
+pub struct KnowledgeHistoryNodeView {
+    /// The node entry's stable id.
+    pub entry_id: String,
+    /// The node entry's stored revision.
+    pub revision: u64,
+    /// The live successor that superseded it, when it was superseded.
+    pub superseded_by: Option<String>,
+    /// The RFC 3339 instant it was revoked at, when it was revoked.
+    pub revoked_at: Option<String>,
+    /// The node entry as this Mind holds it.
+    pub entry: KnowledgeEntryView,
+    /// The retained revision checkpoints of this node, in ascending order.
+    pub revisions: Vec<u64>,
+}
+
+/// One entry's persisted supersession history chain, oldest predecessor first.
+#[derive(Debug, Clone, JsObject)]
+pub struct KnowledgeHistoryChainView {
+    /// The entry id the caller asked about.
+    pub entry_id: String,
+    /// The chain nodes, oldest predecessor first.
+    pub nodes: Vec<KnowledgeHistoryNodeView>,
+    /// Whether the walk stopped because a supersession edge would revisit an entry id.
+    pub cycle: bool,
+    /// Whether the walk stopped at the 32-edge bound while another edge remained.
+    pub truncated: bool,
 }
 
 /// This Mind's committed cognition.
@@ -432,6 +486,28 @@ pub struct FrameProcedureView {
     pub handle: FrameProcedureHandleView,
 }
 
+/// Whether one retrieval channel served a frame query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
+pub enum ChannelReadinessKind {
+    /// The channel ranked the visible candidate set.
+    #[prop(rename = "served")]
+    Served,
+    /// The channel had nothing to rank for this query.
+    #[prop(rename = "unavailable")]
+    Unavailable,
+}
+
+/// Retrieval channel readiness reported in `completenessFlags.retrievalReadiness`.
+#[derive(Debug, Clone, PartialEq, JsObject)]
+pub struct RetrievalReadinessView {
+    /// Whether the lexical channel served the query.
+    pub lexical: ChannelReadinessKind,
+    /// Whether the vector channel served the query.
+    pub vector: ChannelReadinessKind,
+    /// How many admitted candidates the per-document cap removed before scoring.
+    pub truncated: u64,
+}
+
 /// Token accounting reported in `completenessFlags.tokenMeter`.
 #[derive(Debug, Clone, PartialEq, JsObject)]
 pub struct FrameTokenMeterView {
@@ -478,6 +554,8 @@ pub struct FrameCompletenessFlagsView {
     pub truncated: Vec<String>,
     /// Per-slot token meter.
     pub token_meter: FrameTokenMeterView,
+    /// Retrieval channel readiness for this frame's search; absent when the authority omitted it.
+    pub retrieval_readiness: Option<RetrievalReadinessView>,
 }
 
 /// One assembled deterministic `MindFrame`.
@@ -501,6 +579,10 @@ pub struct MindFrameView {
     pub watermark: JsonValue,
     /// Sorted `hostExt` keys admitted by the frame audit.
     pub host_ext_keys: Vec<String>,
+    /// Derived cognition carrier wire value, when the frame carries one.
+    pub cognition: Option<JsonValue>,
+    /// Admitted fact Knowledge items, untouched; empty when the frame carries none.
+    pub facts: Vec<JsonValue>,
 }
 
 /// One entry of this Mind's collection, or its stored revision when `revision` names one.
@@ -531,6 +613,43 @@ pub(crate) async fn knowledge_list_page(
             .map(KnowledgeEntryView::of)
             .collect::<Result<_, _>>()?,
         next_cursor: page.next_cursor,
+    })
+}
+
+/// One keyset page of this Mind's retired (superseded or revoked) non-document rows.
+pub(crate) async fn knowledge_list_retired(
+    mind: &Mind,
+    limit: u32,
+    cursor: Option<String>,
+) -> Result<KnowledgeRetiredPageView, JsError> {
+    let limit = page_size(limit, "limit")?;
+    let page = resolve(mind.knowledge_list_retired(limit, cursor.as_deref()).await)?;
+    Ok(KnowledgeRetiredPageView {
+        entries: page
+            .entries
+            .into_iter()
+            .map(KnowledgeRetiredEntryView::of)
+            .collect::<Result<_, _>>()?,
+        next_cursor: page.next_cursor,
+    })
+}
+
+/// One entry's persisted supersession lineage and retained revision checkpoints.
+pub(crate) async fn knowledge_history(
+    mind: &Mind,
+    entry_id: String,
+) -> Result<KnowledgeHistoryChainView, JsError> {
+    validate_text(&entry_id, "ENTRY_ID_INVALID", "the entry id")?;
+    let chain = resolve(mind.knowledge_history_chain(&entry_id).await)?;
+    Ok(KnowledgeHistoryChainView {
+        entry_id: chain.entry_id,
+        nodes: chain
+            .nodes
+            .into_iter()
+            .map(KnowledgeHistoryNodeView::of)
+            .collect::<Result<_, _>>()?,
+        cycle: chain.cycle,
+        truncated: chain.truncated,
     })
 }
 
@@ -957,6 +1076,33 @@ impl KnowledgeEntryView {
     }
 }
 
+impl KnowledgeRetiredEntryView {
+    /// The boundary shape of one retired entry row.
+    fn of(entry: KnowledgeRetiredEntry) -> Result<Self, JsError> {
+        Ok(Self {
+            entry_id: entry.entry_id,
+            revision: entry.revision,
+            superseded_by: entry.superseded_by,
+            revoked_at: entry.revoked_at,
+            entry: KnowledgeEntryView::of(entry.entry)?,
+        })
+    }
+}
+
+impl KnowledgeHistoryNodeView {
+    /// The boundary shape of one history chain node.
+    fn of(node: KnowledgeHistoryNode) -> Result<Self, JsError> {
+        Ok(Self {
+            entry_id: node.entry_id,
+            revision: node.revision,
+            superseded_by: node.superseded_by,
+            revoked_at: node.revoked_at,
+            entry: KnowledgeEntryView::of(node.entry)?,
+            revisions: node.revisions,
+        })
+    }
+}
+
 impl MemoryRecordView {
     /// The boundary shape of one record: its typed identity, its bags untouched.
     ///
@@ -1041,6 +1187,19 @@ impl MindFrameView {
             Some(_) => return Err(unexpected("the authority's `m1_proc` is not an array")),
         };
         let m2 = array(&mut fields, "m2")?;
+        let cognition = match fields.remove("cognition") {
+            None | Some(JsonValue::Null) => None,
+            Some(value) => Some(value),
+        };
+        let facts = match fields.remove("fact_knowledge") {
+            None | Some(JsonValue::Null) => Vec::new(),
+            Some(JsonValue::Array(items)) => items,
+            Some(_) => {
+                return Err(unexpected(
+                    "the authority's `fact_knowledge` is not an array",
+                ));
+            }
+        };
         let mod_hints = string_array(&mut fields, "mod_hints")?;
         let host_ext_keys = string_array(&mut fields, "host_ext_keys")?;
         let completeness_flags =
@@ -1056,6 +1215,8 @@ impl MindFrameView {
             completeness_flags,
             watermark,
             host_ext_keys,
+            cognition,
+            facts,
         })
     }
 }
@@ -1110,6 +1271,10 @@ impl FrameCompletenessFlagsView {
     fn of(value: JsonValue) -> Result<Self, JsError> {
         let mut fields = object(Ok(value))?;
         let token_meter = FrameTokenMeterView::of(req_value(&mut fields, "token_meter")?)?;
+        let retrieval_readiness = match fields.remove("retrieval_readiness") {
+            None | Some(JsonValue::Null) => None,
+            Some(value) => Some(RetrievalReadinessView::of(value)?),
+        };
         Ok(Self {
             rule_overflow: req_bool(&mut fields, "rule_overflow")?,
             overflow_halt: req_bool(&mut fields, "overflow_halt")?,
@@ -1122,7 +1287,35 @@ impl FrameCompletenessFlagsView {
             unanchored: string_array(&mut fields, "unanchored")?,
             truncated: string_array(&mut fields, "truncated")?,
             token_meter,
+            retrieval_readiness,
         })
+    }
+}
+
+impl RetrievalReadinessView {
+    fn of(value: JsonValue) -> Result<Self, JsError> {
+        let mut fields = object(Ok(value))?;
+        Ok(Self {
+            lexical: channel_readiness(&mut fields, "lexical")?,
+            vector: channel_readiness(&mut fields, "vector")?,
+            truncated: req_uint(&mut fields, "truncated")?,
+        })
+    }
+}
+
+/// One required channel-readiness member, mapped from its wire name.
+fn channel_readiness(
+    fields: &mut Map<String, JsonValue>,
+    member: &str,
+) -> Result<ChannelReadinessKind, JsError> {
+    match fields.remove(member) {
+        Some(JsonValue::String(value)) if value == "served" => Ok(ChannelReadinessKind::Served),
+        Some(JsonValue::String(value)) if value == "unavailable" => {
+            Ok(ChannelReadinessKind::Unavailable)
+        }
+        _ => Err(unexpected(format!(
+            "the authority's `{member}` is not a retrieval channel readiness"
+        ))),
     }
 }
 
@@ -1606,6 +1799,89 @@ mod tests {
         assert_eq!(view.completeness_flags.unanchored, vec!["rec_unanchored"]);
         assert_eq!(view.watermark, watermark);
         assert_eq!(view.host_ext_keys, vec!["correlation_id"]);
+        assert!(
+            view.cognition.is_none(),
+            "an omitted cognition projects as null"
+        );
+        assert!(
+            view.facts.is_empty(),
+            "an omitted fact_knowledge projects as []"
+        );
+        assert!(
+            view.completeness_flags.retrieval_readiness.is_none(),
+            "an omitted retrieval_readiness projects as null"
+        );
+    }
+
+    #[test]
+    fn mind_frame_view_projects_cognition_facts_and_retrieval_readiness() {
+        let raw = json!({
+            "m0": "identity",
+            "m1": [],
+            "m1_proc": [],
+            "m2": [{
+                "source": "memory",
+                "record_id": "rec_1",
+                "body": { "text": "anchored" },
+                "version": 1,
+                "anchor": {}
+            }],
+            "m_delta": "scene",
+            "mod_hints": [],
+            "completeness_flags": {
+                "rule_overflow": false,
+                "overflow_halt": false,
+                "overflowed_rule_ids": [],
+                "overflow_needed_tokens": 0,
+                "overflow_budget": 0,
+                "conflict_pending": false,
+                "conflict_ids": [],
+                "suppressed": [],
+                "unanchored": [],
+                "truncated": ["cognition"],
+                "token_meter": {
+                    "total": 4096,
+                    "min_reserve": 0,
+                    "m0": 8,
+                    "m1_hard": 0,
+                    "m1_proc": 0,
+                    "m2": 10,
+                    "m_delta": 5,
+                    "m2_remain": 4073
+                },
+                "retrieval_readiness": {
+                    "lexical": "served",
+                    "vector": "unavailable",
+                    "truncated": 4
+                }
+            },
+            "watermark": {},
+            "host_ext_keys": [],
+            "cognition": {
+                "schema_version": 1,
+                "mind_state_id": "mn_1",
+                "cognition": { "records": [] }
+            },
+            "fact_knowledge": [{
+                "source": "knowledge",
+                "collection": "col_1",
+                "entry_id": "fact.a",
+                "section_id": "",
+                "version": 2
+            }]
+        });
+
+        let view = MindFrameView::of(raw).expect("projects a complete frame");
+        assert_eq!(view.cognition.as_ref().unwrap()["mind_state_id"], "mn_1");
+        assert_eq!(view.facts.len(), 1);
+        assert_eq!(view.facts[0]["entry_id"], "fact.a");
+        let readiness = view
+            .completeness_flags
+            .retrieval_readiness
+            .expect("retrieval readiness projects");
+        assert_eq!(readiness.lexical, ChannelReadinessKind::Served);
+        assert_eq!(readiness.vector, ChannelReadinessKind::Unavailable);
+        assert_eq!(readiness.truncated, 4);
     }
 
     #[test]
