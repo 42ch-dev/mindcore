@@ -266,8 +266,8 @@ fn skill_flag_and_drift_guard() {
         .collect();
     assert_eq!(reg_default, DEFAULT_MCP_TOOLS);
     assert_eq!(reg_admin, ADMIN_MCP_TOOLS);
-    assert_eq!(reg_default.len(), 11);
-    assert_eq!(reg_admin.len(), 6);
+    assert_eq!(reg_default.len(), 12);
+    assert_eq!(reg_admin.len(), 7);
     for spec in &registry {
         assert!(
             skill.contains(spec.name),
@@ -275,6 +275,13 @@ fn skill_flag_and_drift_guard() {
             spec.name
         );
     }
+    // Capability-gated tools are documented as host-composed only, never in the default registry.
+    assert!(skill.contains("mind_absorb"));
+    assert!(skill.contains("mind_deliberate"));
+    assert!(!reg_default.contains(&"mind_absorb"));
+    assert!(!reg_default.contains(&"mind_deliberate"));
+    assert!(!reg_admin.contains(&"mind_absorb"));
+    assert!(!reg_admin.contains(&"mind_deliberate"));
     assert!(
         !skill.contains("0.2.0-rc."),
         "SKILL.md must not contain scalar release version pins"

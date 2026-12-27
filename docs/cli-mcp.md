@@ -4,8 +4,9 @@ Use `mindcore` (built by the `mindcore-cli` crate) to access a Mindcore tenant a
 The single binary runs a CLI, a stdio JSON-RPC 2.0 MCP server, and an embedded agent skill.
 
 It needs no sidecar daemon, Unix socket, TCP port, or Node runtime.
-It links neither `libp2p` nor `spoke-connect`, because it depends on `mindcore-base` and `mindcore-runtime` with `default-features = false, features = ["spoke"]` and polls on a single-threaded executor without Tokio.
+It links neither `libp2p`, `spoke-connect`, any HTTP client, nor Tokio, because it depends on `mindcore-base` and `mindcore-runtime` with `default-features = false, features = ["spoke"]` and polls on a single-threaded executor.
 The binary runs on macOS, Linux, and Windows.
+The same crate is a composable Rust library: downstream consumers build their own CLI and stdio MCP binary with `MindcoreCliBuilder` / `MindcoreApp` and inject providers, server identity, a skill addendum, and custom MCP tools (see [Compose your own CLI and MCP binary](#compose-your-own-cli-and-mcp-binary)).
 
 To print the verbatim contract embedded in the binary, run `mindcore --skill` (source in [`crates/mindcore-cli/SKILL.md`](../crates/mindcore-cli/SKILL.md)).
 Package metadata and resolved dependencies live in [`Cargo.toml`](../Cargo.toml), [`crates/mindcore-cli/Cargo.toml`](../crates/mindcore-cli/Cargo.toml), and [`Cargo.lock`](../Cargo.lock).
@@ -39,7 +40,7 @@ Pass connection parameters as global flags (before or after the subcommand) or s
 | `--authority-root <PATH>` | `MINDCORE_AUTHORITY_ROOT` | Yes (except with `--skill` or `--version`) | Root directory containing `tenants/<tenant>/authority.sqlite3`. |
 | `--journal-dir <PATH>` | `MINDCORE_JOURNAL_DIR` | No | Durable journal directory used when settling staged writes such as `review`. |
 | `--tenant <TOKEN>` | `MINDCORE_TENANT` | Yes (except with `--skill` or `--version`) | Tenant token matching `^[a-z0-9][a-z0-9_-]{0,62}$`. |
-| `--mind-id <ID>` | `MINDCORE_MIND_ID` | Yes (except `mind create`, `mind list`, `--skill`, or `--version`) | Target Mind identifier (non-empty, no control characters). |
+| `--mind-id <ID>` | `MINDCORE_MIND_ID` | Yes (except `mind create`, `mind list`, `--skill`, or `--version`) | Target Mind identifier (non-empty, no control characters). `init` requires it. |
 | `--principal-id <ID>` | `MINDCORE_PRINCIPAL_ID` | Yes (except with `--skill` or `--version`) | Authenticated principal checked against live SQLite grants (non-empty, no control characters). |
 | `--mode <MODE>` | `MINDCORE_MODE` | No (default `auto`) | SQLite open mode, set to `auto`, `read_only` (alias `read-only`), or `read_write` (alias `read-write`). |
 | `--json` | None | No | Emit structured JSON on stdout and a single JSON error line on stderr. |
@@ -76,10 +77,12 @@ Choose a subcommand based on whether the task reads data, captures provenance-ba
 ### Lifecycle bootstrap, inspection, recall, and provenance-backed capture
 
 These subcommands run under default least-privilege settings.
-`mind create` and `mind list` operate at the tenant authority level and do not require a pre-existing `--mind-id`.
+`init`, `mind create`, and `mind list` operate at the tenant authority level.
+`init` requires `--mind-id`; `mind create` uses the global `--mind-id` when provided and generates one otherwise.
 
 | Subcommand | Purpose | Key flags |
 | --- | --- | --- |
+| `init` | Idempotently create the authority root, tenant, Mind, and default subject, then print a copy-ready credential-free MCP client configuration (`mcp_config`). Re-running reports `mind_created: false` with the same config. | Required global `--mind-id`; `--subject` (default `default`), optional `--display-name`. |
 | `mind create` | Create a new Mind in the tenant authority and activate the tenant idempotently (requires `read_write`). | Optional global `--mind-id`, optional `--display-name`. |
 | `mind list` | List Minds visible to `--principal-id`. | Global flags (no `--mind-id` required). |
 | `mind get` | Read metadata for a single Mind. | Global `--mind-id`. |
@@ -96,6 +99,8 @@ These subcommands run under default least-privilege settings.
 | `cognition` | Read derived cognition records and `MindState`. | Global flags only. |
 | `source read` | Read a source document at the authorized head or a pinned version. | `--entry-id`, `--version`. |
 | `source passage` | Cut a UTF-8 byte-range passage from a pinned source document version. | `--entry-id`, `--version`, `--byte-start`, `--byte-end`. |
+| `absorb` | Settle one capture through a host-injected `Reasoner` (host-composed binaries only; never advertised by the default binary). | Same flags as `capture` without `--auto-promote`; settlement publishes through `--journal-dir` / `MINDCORE_JOURNAL_DIR`. |
+| `deliberate` | Deliberate one cognition target over explicit evidence (host-composed binaries with the `deliberation` Cargo feature and an injected `Reasoner`; never advertised by the default binary). | `--target-json` or `--file`, optional `--evidence-json` (JSON array of `{"id","text"}`, default `[]`), optional `--timeout-ms` (default `30000`); settlement publishes through `--journal-dir` / `MINDCORE_JOURNAL_DIR`. |
 | `capture` | Capture one memory with a mandatory idempotency key and source provenance. Stays pending by default. | `--subject`, `--content` or `--content-json`, `--context`, `--kind-hint`, `--occurred-at` (RFC 3339), `--idempotency-key` (`1..=128` bytes, no control characters), provenance via `--source-id` plus `--quote-span` (JSON object) or `--extensions-json` supplying `extensions.mindcore.{source_id, quote_span}`, and opt-in `--auto-promote` (requires `--allow-admin-writes`, pre-checks live `review` + `records_write` grants before capturing so authorization failure leaves no pending candidate, runs in `read_write` and pure-SQLite `shared_sqlite` when `--journal-dir` is omitted, and refuses `READ_ONLY_SECONDARY` in `read_only` or when `--journal-dir` is attached in `shared_sqlite`). |
 
 ### Administrative writes
@@ -114,6 +119,8 @@ Even with the flag set, every call is checked against live SQLite grants.
 | `knowledge revoke` | Withdraw a live knowledge entry without a successor. | `--entry-id`, optional `--expected-base-revision`, `--idempotency-key`. |
 | `adopt` | Adopt a shared knowledge entry from a `KnowledgeAdoptRequest`. | `--request-json` or `--file`. |
 | `write-receipt` | Resolve a write receipt in the `memory`, `document`, or `knowledge` namespace. | `--kind memory\|document\|knowledge`, `--operation`, `--idempotency-key`, `--request-id`, `--digest`. |
+| `source write` | Write one bare-Git source document (`spec.*`) searchable by `search` and readable via `source read` / `source passage`. | `--entry-id`, `--text` or `--file`, optional `--expected-base-revision`, `--request-id`. |
+| `source import` | Import one or more UTF-8 source files as a create-only batch. | `--batch-id`, repeatable `--file`. |
 
 ### Server
 
@@ -149,7 +156,7 @@ When you pass `--json`, failures print one JSON line to `stderr` and leave `stdo
 
 ### Default least-privilege tools
 
-These tools are always exposed in `tools/list`.
+These tools are exposed in `tools/list` for the default provider-free binary.
 
 1. `mind_status`
 2. `mind_recall_context`
@@ -162,6 +169,7 @@ These tools are always exposed in `tools/list`.
 9. `mind_read_source`
 10. `mind_source_passage`
 11. `mind_capture`, which requires `subject`, `content`, `idempotency_key`, and `extensions.mindcore.{source_id, quote_span}`; optional `auto_promote` boolean (default `false`) requires `--allow-admin-writes`, live `review` + `records_write` grants, runs in `read_write` or pure-SQLite `shared_sqlite` when `--journal-dir` is omitted, and refuses `READ_ONLY_SECONDARY` in `read_only` or when `--journal-dir` is attached in `shared_sqlite`
+12. `mind_candidates_list`, which mirrors CLI `candidates list` (`subject`, optional `status` `pending|consumed`, `limit`, `cursor`; requires a live `review` grant)
 
 ### Opt-in administrative write tools
 
@@ -174,6 +182,18 @@ Every call is still checked against live SQLite grants inside Mindcore.
 4. `mind_knowledge_revoke`
 5. `mind_adopt`
 6. `mind_write_receipt`
+7. `mind_source_write`, which writes one bare-Git source document (`entry_id` starting `spec.`, exact UTF-8 `content`, `request_id`, optional `expected_base_revision`)
+
+### Capability-gated tools (host-composed binaries only)
+
+The default `mindcore` binary never advertises these tools.
+A binary composed with `MindcoreCliBuilder` exposes them only when the matching provider is installed:
+
+- `mind_absorb` appears when a `Reasoner` is injected and settles one capture through it.
+- `mind_deliberate` appears when a `Reasoner` is injected and the `deliberation` Cargo feature is enabled; its arguments are `target`, optional `evidence` (array of `{"id","text"}`), and optional `timeout_ms`.
+
+Reasoner-backed settlements publish through the journal, so configure `MINDCORE_JOURNAL_DIR` (or `--journal-dir`) on a composed binary that settles through `mind_absorb` / `mind_deliberate`.
+Live SQLite grants still govern every call.
 
 ### Configure an MCP client
 
@@ -197,9 +217,43 @@ Add a server entry like this example to your MCP client configuration.
 }
 ```
 
+## Compose your own CLI and MCP binary
+
+`mindcore-cli` exposes `MindcoreCliBuilder` and `MindcoreApp` so a downstream consumer can build its own binary around the same CLI, stdio MCP server, and agent skill:
+
+```rust
+let app = MindcoreCliBuilder::new()
+    .providers(MindProviders { embedder, reasoner, policy_hook, lens: None })
+    .ingest_providers(ingest_providers)
+    .adoption_route(adoption_route)
+    .host_services(host_services)
+    .server_name("acme-mind")
+    .server_version("acme-cli")
+    .skill_addendum("Acme addendum shown by `--skill`.")
+    .custom_tool(CustomTool::new(
+        "acme_ping",
+        "Reply with pong.",
+        json!({"type": "object", "properties": {}}),
+        |_| Ok(json!({"pong": true})),
+    ))
+    .build();
+std::process::exit(app.run());
+```
+
+`MindcoreCliBuilder` accepts the full `MindProviders` bundle (`embedder`, `reasoner`, `policy_hook`, `lens`), optional `IngestProviders`, `AdoptionRoute`, and `HostServices`, custom server name/version, a skill addendum, and any number of `CustomTool` handlers (each may be marked `.admin_only(true)`).
+The runnable example is [`crates/mindcore-cli/examples/custom_provider_cli.rs`](../crates/mindcore-cli/examples/custom_provider_cli.rs), built with `cargo build -p mindcore-cli --examples --features deliberation`.
+
+Capabilities are advertised truthfully (`advertise-only-what-is-installed`):
+
+- The default `mindcore` binary injects no providers and never advertises `absorb` or `deliberate` in CLI help or MCP `tools/list`; invoking them fails with `CAPABILITY_UNAVAILABLE` (CLI) or `Unknown tool` (MCP).
+- Injecting a `Reasoner` unlocks `absorb` and `mind_absorb`.
+- Injecting a `Reasoner` with the opt-in `deliberation` Cargo feature unlocks `deliberate` and `mind_deliberate`. The feature forwards `mindcore-runtime/deliberation` and keeps every build 100% network-free (no HTTP client, no Tokio).
+- Injecting an `Embedder` makes `recall-context` hybrid-rank memory (embedder plus optional reasoner permutation) and makes `frame` embed its retrieval text into the runtime retrieval channel as the query vector. `search` remains the facade's lexical admitted document search.
+- Reasoner-backed settlements (`absorb`, `deliberate`, `mind_absorb`, `mind_deliberate`) publish through a journal; configure `--journal-dir` or `MINDCORE_JOURNAL_DIR`.
+
 ## Run a quick workflow
 
-Export your connection variables, then inspect status, recall context, and capture a memory with provenance.
+Export your connection variables, initialize if needed, then inspect status, recall context, and capture a memory with provenance.
 
 ```sh
 export MINDCORE_AUTHORITY_ROOT=/path/to/authority
@@ -207,6 +261,7 @@ export MINDCORE_TENANT=acme
 export MINDCORE_MIND_ID=mind_project
 export MINDCORE_PRINCIPAL_ID=agent_worker
 
+mindcore init --json
 mindcore status --json
 mindcore recall-context --subject subj_project --query "release policy" --max-tokens 2048 --json
 mindcore capture \
@@ -218,7 +273,17 @@ mindcore capture \
   --json
 ```
 
+`mindcore init --json` prints a `mcp_config` object with the same server entry as above, populated from your flags and containing zero credentials.
+Write source documents that `search`, `source read`, and `source passage` serve with admin writes:
+
+```sh
+mindcore --allow-admin-writes source write \
+  --entry-id spec.policy \
+  --text "# Policy\n\nConcurrent WAL reads stay lock-free.\n" \
+  --request-id src-write-1 --json
+```
+
 ## Find the agent skill
 
 - `.agents/skills/mindcore/SKILL.md` is a thin repository entry point that tells agents to run `mindcore --skill`, so instructions never drift from the installed binary.
-- [`crates/mindcore-cli/SKILL.md`](../crates/mindcore-cli/SKILL.md) is the embedded source returned verbatim by `mindcore --skill`, guarded by automated drift tests in `crates/mindcore-cli`.
+- [`crates/mindcore-cli/SKILL.md`](../crates/mindcore-cli/SKILL.md) is the embedded source returned by `mindcore --skill` (the default binary prints it verbatim; a composed binary may append its `skill_addendum`), guarded by automated drift tests in `crates/mindcore-cli`.

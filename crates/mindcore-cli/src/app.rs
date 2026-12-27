@@ -1,0 +1,398 @@
+//! Library-first composition: build your own CLI and stdio MCP binary by injecting providers.
+//!
+//! The default `mindcore` binary runs [`crate::run`], which is
+//! `MindcoreCliBuilder::new().build().run()`: a lightweight, network-free, provider-free build that
+//! advertises only persistence, retrieval, document, and lifecycle capabilities.
+//!
+//! A consumer composes its own binary with [`MindcoreCliBuilder`]:
+//!
+//! ```ignore
+//! let app = MindcoreCliBuilder::new()
+//!     .providers(MindProviders {
+//!         embedder: Some(my_embedder),
+//!         reasoner: Some(my_reasoner),
+//!         ..MindProviders::default()
+//!     })
+//!     .ingest_providers(my_ingest)
+//!     .adoption_route(my_route)
+//!     .server_name("acme-mind")
+//!     .skill_addendum("Acme note: verify sources before capture.")
+//!     .custom_tool(CustomTool::new("acme_ping", "Reply pong.", json!({"type": "object"}), |_| Ok(json!({"pong": true}))))
+//!     .build();
+//! std::process::exit(app.run());
+//! ```
+//!
+//! Capabilities are advertised truthfully (`advertise-only-what-is-installed`):
+//!
+//! - `absorb` / `mind_absorb` are advertised only when a `Reasoner` is installed.
+//! - `deliberate` / `mind_deliberate` are advertised only when a `Reasoner` is installed and the
+//!   `deliberation` Cargo feature is enabled.
+//! - A consumer-injected `Embedder` enables hybrid memory ranking in `recall-context` and hybrid
+//!   query-vector retrieval in `frame`. The facade's document `search` stays lexical.
+
+use std::io::{self, BufRead, Write};
+use std::sync::Arc;
+
+use clap::error::ErrorKind;
+use clap::{CommandFactory, FromArgMatches};
+use mindcore_runtime::ingest::IngestProviders;
+use mindcore_runtime::{
+    AdoptionRoute, DomainLens, Embedder, HostServices, MindProviders, PolicyHook, Reasoner,
+};
+use serde_json::Value;
+
+use crate::cli::{Cli, Command, ConnectionArgs};
+use crate::context::RuntimeComposition;
+use crate::error::{CliError, EXIT_INTERNAL, EXIT_INVALID_INPUT};
+use crate::mcp::{self, ToolDescriptor};
+use crate::meta::SKILL_MD;
+
+/// Handler invoked for a consumer-supplied custom MCP tool.
+pub type CustomToolHandler = Arc<dyn Fn(&Value) -> Result<Value, CliError> + Send + Sync>;
+
+/// One consumer-supplied MCP tool: descriptor plus handler.
+///
+/// The handler receives the JSON `arguments` object and returns a JSON result value, or a
+/// structured [`CliError`] that the server renders as `isError: true` with the same error
+/// envelope as built-in tools.
+#[derive(Clone)]
+pub struct CustomTool {
+    pub name: String,
+    pub description: String,
+    pub input_schema: Value,
+    /// When `true`, the tool is hidden from `tools/list` and refused unless
+    /// `--allow-admin-writes` is passed, matching the built-in admin tools.
+    pub admin_only: bool,
+    pub handler: CustomToolHandler,
+}
+
+impl CustomTool {
+    pub fn new(
+        name: impl Into<String>,
+        description: impl Into<String>,
+        input_schema: Value,
+        handler: impl Fn(&Value) -> Result<Value, CliError> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            description: description.into(),
+            input_schema,
+            admin_only: false,
+            handler: Arc::new(handler),
+        }
+    }
+
+    pub fn admin_only(mut self, admin_only: bool) -> Self {
+        self.admin_only = admin_only;
+        self
+    }
+}
+
+/// Builder for a composed [`MindcoreApp`].
+#[derive(Clone)]
+pub struct MindcoreCliBuilder {
+    runtime: RuntimeComposition,
+    server_name: String,
+    server_version: String,
+    skill_addendum: Option<String>,
+    custom_tools: Vec<CustomTool>,
+}
+
+impl Default for MindcoreCliBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MindcoreCliBuilder {
+    pub fn new() -> Self {
+        Self {
+            runtime: RuntimeComposition::default(),
+            server_name: "mindcore".to_owned(),
+            server_version: env!("CARGO_PKG_VERSION").to_owned(),
+            skill_addendum: None,
+            custom_tools: Vec::new(),
+        }
+    }
+
+    /// Inject the full runtime provider bundle (`embedder`, `reasoner`, `policy_hook`, `lens`).
+    pub fn providers(mut self, providers: MindProviders) -> Self {
+        self.runtime.providers = providers;
+        self
+    }
+
+    /// Inject an `Embedder` (hybrid `recall-context` ranking and `frame` query vectors).
+    pub fn embedder(mut self, embedder: Arc<dyn Embedder>) -> Self {
+        self.runtime.providers.embedder = Some(embedder);
+        self
+    }
+
+    /// Inject a `Reasoner` (unlocks `absorb` and, with the `deliberation` feature, `deliberate`).
+    pub fn reasoner(mut self, reasoner: Arc<dyn Reasoner>) -> Self {
+        self.runtime.providers.reasoner = Some(reasoner);
+        self
+    }
+
+    /// Inject a settlement `PolicyHook`.
+    pub fn policy_hook(mut self, policy_hook: Arc<dyn PolicyHook>) -> Self {
+        self.runtime.providers.policy_hook = Some(policy_hook);
+        self
+    }
+
+    /// Inject a domain `DomainLens`.
+    pub fn lens(mut self, lens: Arc<dyn DomainLens>) -> Self {
+        self.runtime.providers.lens = Some(lens);
+        self
+    }
+
+    /// Inject the collaborator bundle a production ingest run binds.
+    pub fn ingest_providers(mut self, ingest_providers: IngestProviders) -> Self {
+        self.runtime.ingest_providers = Some(ingest_providers);
+        self
+    }
+
+    /// Bind the shared adoption source route for `adopt`.
+    pub fn adoption_route(mut self, adoption_route: AdoptionRoute) -> Self {
+        self.runtime.adoption_route = Some(adoption_route);
+        self
+    }
+
+    /// Compose the host execution seams (timer and worker) for every opened store and Mind.
+    pub fn host_services(mut self, host_services: HostServices) -> Self {
+        self.runtime.host_services = Some(host_services);
+        self
+    }
+
+    /// Override the MCP `serverInfo.name` and the `init` MCP config server key.
+    pub fn server_name(mut self, server_name: impl Into<String>) -> Self {
+        self.server_name = server_name.into();
+        self
+    }
+
+    /// Override the MCP `serverInfo.version`.
+    pub fn server_version(mut self, server_version: impl Into<String>) -> Self {
+        self.server_version = server_version.into();
+        self
+    }
+
+    /// Append host-specific text to the embedded skill printed by `--skill`.
+    pub fn skill_addendum(mut self, skill_addendum: impl Into<String>) -> Self {
+        self.skill_addendum = Some(skill_addendum.into());
+        self
+    }
+
+    /// Register a custom MCP tool handler.
+    pub fn custom_tool(mut self, tool: CustomTool) -> Self {
+        self.custom_tools.push(tool);
+        self
+    }
+
+    pub fn build(self) -> MindcoreApp {
+        MindcoreApp {
+            runtime: self.runtime,
+            server_name: self.server_name,
+            server_version: self.server_version,
+            skill_addendum: self.skill_addendum,
+            custom_tools: self.custom_tools,
+        }
+    }
+}
+
+/// A composed Mindcore CLI + stdio MCP application.
+#[derive(Clone)]
+pub struct MindcoreApp {
+    runtime: RuntimeComposition,
+    server_name: String,
+    server_version: String,
+    skill_addendum: Option<String>,
+    custom_tools: Vec<CustomTool>,
+}
+
+impl MindcoreApp {
+    /// The default provider-free application (the `mindcore` binary).
+    pub fn default_app() -> Self {
+        MindcoreCliBuilder::new().build()
+    }
+
+    pub fn runtime(&self) -> &RuntimeComposition {
+        &self.runtime
+    }
+
+    pub fn providers(&self) -> &MindProviders {
+        &self.runtime.providers
+    }
+
+    pub fn server_name(&self) -> &str {
+        &self.server_name
+    }
+
+    pub fn server_version(&self) -> &str {
+        &self.server_version
+    }
+
+    /// Whether a `Reasoner` is installed (advertises `absorb` / `mind_absorb`).
+    pub fn installed_absorb(&self) -> bool {
+        self.runtime.providers.reasoner.is_some()
+    }
+
+    /// Whether `deliberate` / `mind_deliberate` is installed (a `Reasoner` plus the `deliberation`
+    /// feature).
+    pub fn installed_deliberate(&self) -> bool {
+        cfg!(feature = "deliberation") && self.installed_absorb()
+    }
+
+    pub fn custom_tools(&self) -> &[CustomTool] {
+        &self.custom_tools
+    }
+
+    /// The advertised MCP tool registry for this composition: built-in tools filtered by installed
+    /// capabilities, plus custom tools.
+    pub fn tool_registry(&self) -> Vec<ToolDescriptor> {
+        let mut specs: Vec<ToolDescriptor> =
+            mcp::tool_registry_for(self.installed_absorb(), self.installed_deliberate())
+                .into_iter()
+                .map(ToolDescriptor::from)
+                .collect();
+        specs.extend(self.custom_tools.iter().map(|tool| ToolDescriptor {
+            name: tool.name.clone(),
+            description: tool.description.clone(),
+            admin_only: tool.admin_only,
+            input_schema: tool.input_schema.clone(),
+        }));
+        specs
+    }
+
+    pub(crate) fn custom_tool_handler(&self, name: &str) -> Option<&CustomToolHandler> {
+        self.custom_tools
+            .iter()
+            .find(|tool| tool.name == name)
+            .map(|tool| &tool.handler)
+    }
+
+    /// The embedded skill text, with the optional consumer addendum appended.
+    pub fn skill_text(&self) -> String {
+        match &self.skill_addendum {
+            Some(addendum) => format!("{SKILL_MD}\n\n{addendum}\n"),
+            None => SKILL_MD.to_owned(),
+        }
+    }
+
+    /// Execute one parsed CLI command against this composition.
+    pub fn execute(&self, conn: &ConnectionArgs, command: Command) -> Result<Value, CliError> {
+        crate::execute_command_with(conn, command, self)
+    }
+
+    /// Run the stdio JSON-RPC 2.0 MCP server with the default line-size limit.
+    pub fn serve_stdio<R: BufRead, W: Write>(
+        &self,
+        reader: &mut R,
+        writer: &mut W,
+        conn: &ConnectionArgs,
+    ) -> io::Result<()> {
+        mcp::serve_app(reader, writer, conn, self)
+    }
+
+    /// Run the stdio JSON-RPC 2.0 MCP server with an explicit maximum byte length per line.
+    pub fn serve_stdio_with_limit<R: BufRead, W: Write>(
+        &self,
+        reader: &mut R,
+        writer: &mut W,
+        conn: &ConnectionArgs,
+        max_line_bytes: usize,
+    ) -> io::Result<()> {
+        mcp::serve_app_with_limit(reader, writer, conn, self, max_line_bytes)
+    }
+
+    /// Execute this application against the process arguments and return the exit code.
+    pub fn run(self) -> i32 {
+        let raw_args: Vec<String> = std::env::args().collect();
+        self.run_from(raw_args)
+    }
+
+    /// Execute this application against explicit arguments (excluding the program name? no —
+    /// same shape as `std::env::args`, the first element is the program name).
+    pub fn run_from(self, raw_args: Vec<String>) -> i32 {
+        let wants_json = raw_args.iter().any(|a| a == "--json");
+
+        let cli = match self.parse_cli(&raw_args) {
+            Ok(cli) => cli,
+            Err(err) => {
+                return match err.kind() {
+                    ErrorKind::DisplayHelp | ErrorKind::DisplayVersion => {
+                        let _ = err.print();
+                        0
+                    }
+                    _ => {
+                        let cli_err = CliError::new(
+                            "INVALID_INPUT",
+                            err.to_string().trim().to_owned(),
+                            None,
+                            EXIT_INVALID_INPUT,
+                        );
+                        crate::emit_error(&cli_err, wants_json);
+                        cli_err.exit_code
+                    }
+                };
+            }
+        };
+
+        if cli.skill {
+            let mut out = io::stdout().lock();
+            let text = self.skill_text();
+            if out.write_all(text.as_bytes()).is_err() || out.flush().is_err() {
+                return EXIT_INTERNAL;
+            }
+            return 0;
+        }
+
+        let Some(command) = cli.command else {
+            let err = CliError::invalid_input("missing subcommand; run with --help or --skill");
+            crate::emit_error(&err, cli.conn.json);
+            return err.exit_code;
+        };
+
+        if matches!(command, Command::Mcp) {
+            let stdin = io::stdin();
+            let stdout = io::stdout();
+            let mut reader = stdin.lock();
+            let mut writer = stdout.lock();
+            return match self.serve_stdio(&mut reader, &mut writer, &cli.conn) {
+                Ok(()) => 0,
+                Err(err) => {
+                    let cli_err = CliError::internal(format!("MCP stdio I/O error: {err}"));
+                    crate::emit_error(&cli_err, true);
+                    cli_err.exit_code
+                }
+            };
+        }
+
+        match self.execute(&cli.conn, command) {
+            Ok(value) => {
+                if let Err(io_err) = crate::emit_success(&value, cli.conn.json) {
+                    let err =
+                        CliError::internal(format!("failed to write output to stdout: {io_err}"));
+                    crate::emit_error(&err, cli.conn.json);
+                    return err.exit_code;
+                }
+                0
+            }
+            Err(err) => {
+                crate::emit_error(&err, cli.conn.json);
+                err.exit_code
+            }
+        }
+    }
+
+    fn parse_cli(&self, raw_args: &[String]) -> Result<Cli, clap::Error> {
+        let mut cmd = Cli::command();
+        if !self.installed_absorb() {
+            cmd = cmd.mut_subcommand("absorb", |sub| sub.hide(true));
+        }
+        #[cfg(feature = "deliberation")]
+        if !self.installed_deliberate() {
+            cmd = cmd.mut_subcommand("deliberate", |sub| sub.hide(true));
+        }
+        let matches = cmd.try_get_matches_from(raw_args)?;
+        Cli::from_arg_matches(&matches)
+    }
+}

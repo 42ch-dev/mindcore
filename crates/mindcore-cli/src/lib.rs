@@ -1,3 +1,4 @@
+pub mod app;
 pub mod cli;
 pub mod context;
 pub mod error;
@@ -5,101 +6,51 @@ pub mod mcp;
 pub mod meta;
 pub mod ops;
 
+pub use app::{CustomTool, CustomToolHandler, MindcoreApp, MindcoreCliBuilder};
+pub use context::RuntimeComposition;
+
 use std::io::{self, Write};
 use std::path::Path;
 
-use clap::error::ErrorKind;
-use clap::Parser;
 use mindcore_runtime::{KnowledgeAdoptRequest, KnowledgeEntry, MemoryCandidatesReviewDecision};
 use serde_json::{json, Value};
 
 use crate::cli::{
-    CandidatesCommand, Cli, Command, GrantCommand, KnowledgeCommand, MindCommand, SourceCommand,
+    CandidatesCommand, Command, GrantCommand, KnowledgeCommand, MindCommand, SourceCommand,
     SubjectCommand,
 };
-use crate::context::{block_on, open_mind, open_store, MindConfig, TenantConfig};
-use crate::error::{CliError, EXIT_INVALID_INPUT};
-use crate::meta::{ENV_MIND_ID, SKILL_MD};
+use crate::context::{block_on, open_mind_with, open_store_with, MindConfig, TenantConfig};
+use crate::error::CliError;
+use crate::meta::ENV_MIND_ID;
 use crate::ops::{
     AutoPromoteContext, CandidatesListParams, CaptureParams, FrameParams, GrantIssueParams,
-    GrantListParams, RecallContextParams, RecallParams, WriteReceiptParams,
+    GrantListParams, InitParams, RecallContextParams, RecallParams, SourceWriteParams,
+    WriteReceiptParams,
 };
 
-/// Execute the `mindcore` CLI against process arguments and return the process exit code.
+/// Execute the default provider-free `mindcore` CLI against process arguments and return the
+/// process exit code.
+///
+/// For a composed binary, use [`MindcoreCliBuilder`] / [`MindcoreApp`].
 pub fn run() -> i32 {
-    let raw_args: Vec<String> = std::env::args().collect();
-    let wants_json = raw_args.iter().any(|a| a == "--json");
-
-    let cli = match Cli::try_parse_from(&raw_args) {
-        Ok(cli) => cli,
-        Err(err) => {
-            return match err.kind() {
-                ErrorKind::DisplayHelp | ErrorKind::DisplayVersion => {
-                    let _ = err.print();
-                    0
-                }
-                _ => {
-                    let cli_err = CliError::new(
-                        "INVALID_INPUT",
-                        err.to_string().trim().to_owned(),
-                        None,
-                        EXIT_INVALID_INPUT,
-                    );
-                    emit_error(&cli_err, wants_json);
-                    cli_err.exit_code
-                }
-            };
-        }
-    };
-
-    if cli.skill {
-        let mut out = io::stdout().lock();
-        if out.write_all(SKILL_MD.as_bytes()).is_err() || out.flush().is_err() {
-            return error::EXIT_INTERNAL;
-        }
-        return 0;
-    }
-
-    let Some(command) = cli.command else {
-        let err = CliError::invalid_input("missing subcommand; run with --help or --skill");
-        emit_error(&err, cli.conn.json);
-        return err.exit_code;
-    };
-
-    if matches!(command, Command::Mcp) {
-        let stdin = io::stdin();
-        let stdout = io::stdout();
-        let mut reader = stdin.lock();
-        let mut writer = stdout.lock();
-        return match mcp::serve_stdio(&mut reader, &mut writer, &cli.conn) {
-            Ok(()) => 0,
-            Err(err) => {
-                let cli_err = CliError::internal(format!("MCP stdio I/O error: {err}"));
-                emit_error(&cli_err, true);
-                cli_err.exit_code
-            }
-        };
-    }
-
-    match execute_command(&cli.conn, command) {
-        Ok(value) => {
-            if let Err(io_err) = emit_success(&value, cli.conn.json) {
-                let err = CliError::internal(format!("failed to write output to stdout: {io_err}"));
-                emit_error(&err, cli.conn.json);
-                return err.exit_code;
-            }
-            0
-        }
-        Err(err) => {
-            emit_error(&err, cli.conn.json);
-            err.exit_code
-        }
-    }
+    MindcoreCliBuilder::new().build().run()
 }
 
-fn execute_command(conn: &cli::ConnectionArgs, command: Command) -> Result<Value, CliError> {
-    // Enforce --allow-admin-writes before opening the authority so unprivileged calls fail fast.
+pub(crate) fn execute_command_with(
+    conn: &cli::ConnectionArgs,
+    command: Command,
+    app: &MindcoreApp,
+) -> Result<Value, CliError> {
+    // Enforce --allow-admin-writes and installed capabilities before opening the authority so
+    // unprivileged or uninstalled calls fail fast.
     match &command {
+        Command::Absorb { .. } if !app.installed_absorb() => {
+            return Err(CliError::capability_unavailable("absorb"));
+        }
+        #[cfg(feature = "deliberation")]
+        Command::Deliberate { .. } if !app.installed_deliberate() => {
+            return Err(CliError::capability_unavailable("deliberate"));
+        }
         Command::Review { .. } if !conn.allow_admin_writes => {
             return Err(CliError::admin_writes_disabled("review"));
         }
@@ -124,6 +75,16 @@ fn execute_command(conn: &cli::ConnectionArgs, command: Command) -> Result<Value
         } if !conn.allow_admin_writes => {
             return Err(CliError::admin_writes_disabled("knowledge revoke"));
         }
+        Command::Source {
+            command: SourceCommand::Write { .. },
+        } if !conn.allow_admin_writes => {
+            return Err(CliError::admin_writes_disabled("source write"));
+        }
+        Command::Source {
+            command: SourceCommand::Import { .. },
+        } if !conn.allow_admin_writes => {
+            return Err(CliError::admin_writes_disabled("source import"));
+        }
         Command::Grant {
             command: GrantCommand::Issue { .. },
         } if !conn.allow_admin_writes => {
@@ -142,11 +103,29 @@ fn execute_command(conn: &cli::ConnectionArgs, command: Command) -> Result<Value
         _ => {}
     }
 
+    // Bootstrap does not require a pre-existing authority, Mind, or subject.
+    if let Command::Init {
+        display_name,
+        subject,
+    } = command
+    {
+        return block_on(ops::init(
+            conn,
+            app.runtime(),
+            InitParams {
+                display_name: display_name.as_deref(),
+                subject: &subject,
+                mode: conn.mode.as_str(),
+                server_name: app.server_name(),
+            },
+        ));
+    }
+
     // Tenant-level lifecycle commands do not require a pre-existing `--mind-id`.
     if let Command::Mind { command: mind_cmd } = command {
         let tenant_cfg = TenantConfig::from_args(conn)?;
         return block_on(async {
-            let opened = open_store(&tenant_cfg).await?;
+            let opened = open_store_with(&tenant_cfg, app.runtime()).await?;
             let result = async {
                 match mind_cmd {
                     MindCommand::Create { display_name } => {
@@ -172,10 +151,11 @@ fn execute_command(conn: &cli::ConnectionArgs, command: Command) -> Result<Value
 
     let config = MindConfig::from_args(conn)?;
     block_on(async {
-        let opened = open_mind(&config).await?;
+        let opened = open_mind_with(&config, app.runtime()).await?;
         let mind = &opened.mind;
         let result = async {
             match command {
+                Command::Init { .. } => unreachable!("handled above"),
                 Command::Mind { .. } => unreachable!("handled above"),
                 Command::Subject { command } => match command {
                     SubjectCommand::Ensure {
@@ -332,7 +312,7 @@ fn execute_command(conn: &cli::ConnectionArgs, command: Command) -> Result<Value
                             },
                         )?
                     };
-                    ops::frame(mind, arguments).await
+                    ops::frame(mind, arguments, app.providers()).await
                 }
                 Command::Status => Ok(ops::status(mind, &config)),
                 Command::RecallContext {
@@ -458,6 +438,73 @@ fn execute_command(conn: &cli::ConnectionArgs, command: Command) -> Result<Value
                         byte_start,
                         byte_end,
                     } => ops::source_passage(mind, &entry_id, version, byte_start, byte_end).await,
+                    SourceCommand::Write {
+                        entry_id,
+                        text,
+                        file,
+                        expected_base_revision,
+                        request_id,
+                    } => {
+                        let content = match (text, file) {
+                            (Some(text), None) => text,
+                            (None, Some(path)) => {
+                                std::fs::read_to_string(&path).map_err(|err| {
+                                    CliError::invalid_input(format!(
+                                        "failed to read {}: {err}",
+                                        path.display()
+                                    ))
+                                })?
+                            }
+                            (None, None) => {
+                                return Err(CliError::invalid_input(
+                                    "source write requires --text or --file",
+                                ));
+                            }
+                            (Some(_), Some(_)) => {
+                                return Err(CliError::invalid_input(
+                                    "--text and --file are mutually exclusive",
+                                ));
+                            }
+                        };
+                        ops::source_write(
+                            mind,
+                            config.allow_admin_writes,
+                            SourceWriteParams {
+                                entry_id: &entry_id,
+                                content: &content,
+                                expected_base_revision,
+                                request_id: &request_id,
+                            },
+                        )
+                        .await
+                    }
+                    SourceCommand::Import { batch_id, files } => {
+                        let mut documents = Vec::with_capacity(files.len());
+                        for path in &files {
+                            let bytes = std::fs::read_to_string(path).map_err(|err| {
+                                CliError::invalid_input(format!(
+                                    "failed to read {}: {err}",
+                                    path.display()
+                                ))
+                            })?;
+                            let display = path.to_string_lossy().replace('\\', "/");
+                            let path_field = if mindcore_base::knowledge::validate_display_path(
+                                &display,
+                            )
+                            .is_ok()
+                            {
+                                Some(display)
+                            } else {
+                                None
+                            };
+                            documents.push(mindcore_runtime::ingest::SourceDocumentInput {
+                                bytes,
+                                path: path_field,
+                            });
+                        }
+                        ops::source_import(mind, config.allow_admin_writes, &batch_id, &documents)
+                            .await
+                    }
                 },
                 Command::Capture {
                     subject,
@@ -518,6 +565,81 @@ fn execute_command(conn: &cli::ConnectionArgs, command: Command) -> Result<Value
                     } else {
                         ops::capture(mind, params).await
                     }
+                }
+                Command::Absorb {
+                    subject,
+                    content,
+                    content_json,
+                    context,
+                    kind_hint,
+                    occurred_at,
+                    idempotency_key,
+                    source_id,
+                    quote_span,
+                    extensions_json,
+                } => {
+                    if !app.installed_absorb() {
+                        return Err(CliError::capability_unavailable("absorb"));
+                    }
+                    let content_val = match (content, content_json) {
+                        (Some(text), None) => json!({ "text": text }),
+                        (None, Some(raw)) => ops::parse_json_object(&raw, "--content-json")?,
+                        (None, None) => {
+                            return Err(CliError::invalid_input(
+                                "absorb requires either --content or --content-json",
+                            ));
+                        }
+                        (Some(_), Some(_)) => {
+                            return Err(CliError::invalid_input(
+                                "--content and --content-json are mutually exclusive",
+                            ));
+                        }
+                    };
+                    let extensions = ops::build_capture_extensions(
+                        extensions_json.as_deref(),
+                        source_id.as_deref(),
+                        quote_span.as_deref(),
+                    )?;
+                    let occurred_at = match occurred_at.as_deref() {
+                        Some(raw) => Some(ops::parse_rfc3339(raw, "occurred_at")?),
+                        None => None,
+                    };
+                    ops::absorb(
+                        mind,
+                        CaptureParams {
+                            subject: &subject,
+                            content: content_val,
+                            context: context.as_deref(),
+                            kind_hint: kind_hint.as_deref(),
+                            occurred_at,
+                            idempotency_key: &idempotency_key,
+                            extensions,
+                        },
+                    )
+                    .await
+                }
+                #[cfg(feature = "deliberation")]
+                Command::Deliberate {
+                    target_json,
+                    file,
+                    evidence_json,
+                    timeout_ms,
+                } => {
+                    if !app.installed_deliberate() {
+                        return Err(CliError::capability_unavailable("deliberate"));
+                    }
+                    let target = read_json_input(
+                        target_json.as_deref(),
+                        file.as_deref(),
+                        "--target-json / --file",
+                    )?;
+                    ops::deliberate(
+                        mind,
+                        &target,
+                        evidence_json.as_deref().unwrap_or("[]"),
+                        timeout_ms.unwrap_or(30_000),
+                    )
+                    .await
                 }
                 Command::Review {
                     candidate_id,
@@ -603,7 +725,7 @@ fn read_json_input(
     }
 }
 
-fn emit_success(value: &Value, as_json: bool) -> io::Result<()> {
+pub(crate) fn emit_success(value: &Value, as_json: bool) -> io::Result<()> {
     let mut out = io::stdout().lock();
     let rendered = if as_json {
         serde_json::to_string(value).unwrap_or_else(|_| "{}".to_owned())
@@ -614,7 +736,7 @@ fn emit_success(value: &Value, as_json: bool) -> io::Result<()> {
     out.flush()
 }
 
-fn emit_error(error: &CliError, as_json: bool) {
+pub(crate) fn emit_error(error: &CliError, as_json: bool) {
     let mut err = io::stderr().lock();
     if as_json {
         let _ = writeln!(err, "{}", error.render_json());

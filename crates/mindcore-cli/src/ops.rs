@@ -1,20 +1,28 @@
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 
 use chrono::{DateTime, Utc};
+use mindcore_runtime::ingest::{SourceDocument, SourceDocumentInput};
 use mindcore_runtime::minds::{self, CreateMind, Mind as MindRecord, MindStatus};
 use mindcore_runtime::scoped_read::write_receipt_value;
 use mindcore_runtime::{
-    activation, AccessMode, Capture, Cognition, ContextPack, KnowledgeAdoptRequest, KnowledgeEntry,
-    KnowledgeReadPlan, MemoryCandidatesListRequest, MemoryCandidatesReviewDecision,
-    MemoryGrantsGrantRequest, MemoryGrantsListRequest, MemoryGrantsRevokeRequest,
-    MemorySubjectsEnsureRequest, MemoryWriteReceipt, MemoryWriteReceiptState, Mind, MindId, Recall,
-    SearchHit, SpokeResult,
+    activation, AbsorbCandidateOutcome, AccessMode, Capture, Cognition, ContextPack,
+    KnowledgeAdoptRequest, KnowledgeEntry, KnowledgeReadPlan, MemoryCandidatesListRequest,
+    MemoryCandidatesReviewDecision, MemoryGrantsGrantRequest, MemoryGrantsListRequest,
+    MemoryGrantsRevokeRequest, MemorySubjectsEnsureRequest, MemoryWriteReceipt,
+    MemoryWriteReceiptState, Mind, MindId, MindProviders, Recall, SearchHit, SpiError,
+    SpokeRejectCode, SpokeResult,
 };
+#[cfg(feature = "deliberation")]
+use mindcore_runtime::{CognitionTarget, DeliberateOutcome, Deliberation, Evidence};
 use serde_json::{json, Map, Value};
 
-use crate::cli::{CandidateStatusArg, ReceiptKind};
-use crate::context::{access_mode_str, validate_mind_id, MindConfig, OpenedTenant};
-use crate::error::{CliError, EXIT_NOT_AUTHORIZED};
+use crate::cli::{CandidateStatusArg, ConnectionArgs, ReceiptKind};
+use crate::context::{
+    access_mode_str, open_mind_with, open_store_with, validate_mind_id, MindConfig, OpenedTenant,
+    RuntimeComposition, TenantConfig,
+};
+use crate::error::{CliError, EXIT_INTERNAL, EXIT_NOT_AUTHORIZED};
+use crate::meta::{ENV_AUTHORITY_ROOT, ENV_MIND_ID, ENV_PRINCIPAL_ID, ENV_TENANT};
 
 const MAX_KEY_BYTES: usize = 128;
 
@@ -95,6 +103,20 @@ pub struct AutoPromoteContext<'a> {
     pub allow_admin_writes: bool,
     pub principal_id: &'a str,
     pub has_journal_dir: bool,
+}
+
+pub struct InitParams<'a> {
+    pub display_name: Option<&'a str>,
+    pub subject: &'a str,
+    pub mode: &'a str,
+    pub server_name: &'a str,
+}
+
+pub struct SourceWriteParams<'a> {
+    pub entry_id: &'a str,
+    pub content: &'a str,
+    pub expected_base_revision: Option<u64>,
+    pub request_id: &'a str,
 }
 
 /// Validate a caller idempotency key (`1..=128` bytes, no control characters).
@@ -269,6 +291,99 @@ pub async fn mind_get(opened: &OpenedTenant, mind_id: &str) -> Result<Value, Cli
         SpokeResult::Ok(mind) => Ok(mind_to_json(&mind)),
         SpokeResult::Reject(reject) => Err(CliError::from_reject(reject)),
     }
+}
+
+/// Idempotently bootstrap authority root, tenant, Mind, and a default subject, then return a
+/// copy-ready credential-free MCP client configuration.
+pub async fn init(
+    conn: &ConnectionArgs,
+    runtime: &RuntimeComposition,
+    params: InitParams<'_>,
+) -> Result<Value, CliError> {
+    let tenant_cfg = TenantConfig::from_args(conn)?;
+    let mind_id_raw = conn.mind_id.clone().ok_or_else(|| {
+        CliError::invalid_input(format!(
+            "missing required --mind-id (or {ENV_MIND_ID}) for init"
+        ))
+    })?;
+    validate_mind_id(&mind_id_raw)?;
+    if params.subject.is_empty() || params.subject.chars().any(char::is_control) {
+        return Err(CliError::invalid_input(
+            "invalid --subject: must be non-empty with no control characters",
+        ));
+    }
+
+    let opened = open_store_with(&tenant_cfg, runtime).await?;
+    let tenant_result = async {
+        if let SpokeResult::Reject(reject) = activation::activate(&opened.db.connection).await {
+            return Err(CliError::from_reject(reject));
+        }
+        let id = MindId::new(&mind_id_raw);
+        match minds::get(&opened.store, &opened.caller, &id).await {
+            SpokeResult::Ok(existing) => Ok((false, existing)),
+            SpokeResult::Reject(reject) if matches!(reject.code, SpokeRejectCode::NotFound) => {
+                let created = match minds::create(
+                    &opened.store,
+                    &CreateMind {
+                        mind_id: Some(id),
+                        display_name: params.display_name.map(str::to_owned),
+                        owner: opened.caller.clone(),
+                    },
+                )
+                .await
+                {
+                    SpokeResult::Ok(created) => created,
+                    SpokeResult::Reject(reject) => return Err(CliError::from_reject(reject)),
+                };
+                Ok((true, created))
+            }
+            SpokeResult::Reject(reject) => Err(CliError::from_reject(reject)),
+        }
+    }
+    .await;
+    opened.close().await;
+    let (mind_created, mind_record) = tenant_result?;
+
+    let mind_config = MindConfig {
+        authority_root: tenant_cfg.authority_root.clone(),
+        journal_dir: tenant_cfg.journal_dir.clone(),
+        tenant: tenant_cfg.tenant.clone(),
+        mind_id: mind_id_raw.clone(),
+        principal_id: tenant_cfg.principal_id.clone(),
+        mode: tenant_cfg.mode,
+        allow_admin_writes: tenant_cfg.allow_admin_writes,
+    };
+    let opened = open_mind_with(&mind_config, runtime).await?;
+    let subject_result = subject_ensure(&opened.mind, params.subject, None, None).await;
+    opened.close().await;
+    subject_result?;
+
+    let mut env = Map::new();
+    env.insert(
+        ENV_AUTHORITY_ROOT.to_owned(),
+        json!(tenant_cfg.authority_root.display().to_string()),
+    );
+    env.insert(ENV_TENANT.to_owned(), json!(tenant_cfg.tenant));
+    env.insert(ENV_MIND_ID.to_owned(), json!(mind_id_raw));
+    env.insert(ENV_PRINCIPAL_ID.to_owned(), json!(tenant_cfg.principal_id));
+    let mut server = Map::new();
+    server.insert("command".to_owned(), json!(params.server_name));
+    server.insert("args".to_owned(), json!(["mcp"]));
+    server.insert("env".to_owned(), Value::Object(env));
+    let mut servers = Map::new();
+    servers.insert(params.server_name.to_owned(), Value::Object(server));
+
+    Ok(json!({
+        "authority_root": tenant_cfg.authority_root.display().to_string(),
+        "tenant": tenant_cfg.tenant,
+        "mind_id": mind_config.mind_id,
+        "principal_id": mind_config.principal_id,
+        "subject": params.subject,
+        "mode": params.mode,
+        "mind_created": mind_created,
+        "mind": mind_to_json(&mind_record),
+        "mcp_config": { "mcpServers": Value::Object(servers) },
+    }))
 }
 
 pub async fn subject_ensure(
@@ -481,11 +596,107 @@ pub fn build_frame_arguments(mind: &Mind, params: FrameParams<'_>) -> Result<Val
     Ok(args)
 }
 
-pub async fn frame(mind: &Mind, arguments: Value) -> Result<Value, CliError> {
+pub async fn frame(
+    mind: &Mind,
+    arguments: Value,
+    providers: &MindProviders,
+) -> Result<Value, CliError> {
+    let arguments = attach_frame_query_vector(arguments, providers).await?;
     match mind.assemble_frame(arguments).await {
         SpokeResult::Ok(frame) => Ok(frame),
         SpokeResult::Reject(reject) => Err(CliError::from_reject(reject)),
     }
+}
+
+/// When an `Embedder` with a serving identity is injected, embed the frame's `retrieval.text` and
+/// attach it as `retrieval.query` so the runtime retrieval channel fuses lexical and vector
+/// rankings. An embedder without an identity, or `EmbeddingsUnavailable`, keeps the lexical-only
+/// request, matching the runtime workflow contract.
+async fn attach_frame_query_vector(
+    mut arguments: Value,
+    providers: &MindProviders,
+) -> Result<Value, CliError> {
+    let Some(embedder) = providers.embedder.as_deref() else {
+        return Ok(arguments);
+    };
+    let Some(identity) = embedder.identity() else {
+        return Ok(arguments);
+    };
+    let text = {
+        let Some(retrieval) = arguments.get("retrieval").and_then(Value::as_object) else {
+            return Ok(arguments);
+        };
+        if retrieval.get("query").is_some_and(|query| !query.is_null()) {
+            return Ok(arguments);
+        }
+        retrieval
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned()
+    };
+    if text.is_empty() {
+        return Ok(arguments);
+    }
+    let mut vectors = match embedder.embed_batch(std::slice::from_ref(&text)).await {
+        Ok(vectors) => vectors,
+        Err(SpiError::EmbeddingsUnavailable) => return Ok(arguments),
+        Err(error) => {
+            return Err(CliError::new(
+                "EMBEDDING_FAILED",
+                format!("embedder failed to embed the frame query: {error}"),
+                None,
+                EXIT_INTERNAL,
+            ));
+        }
+    };
+    if vectors.len() != 1 {
+        return Err(CliError::new(
+            "EMBEDDING_FAILED",
+            format!(
+                "embedder returned {} vectors for 1 frame query",
+                vectors.len()
+            ),
+            None,
+            EXIT_INTERNAL,
+        ));
+    }
+    let vector = vectors.pop().expect("checked one vector");
+    if vector.len() != identity.dim
+        || vector.iter().any(|value| !value.is_finite())
+        || vector.iter().all(|value| *value == 0.0)
+    {
+        return Err(CliError::new(
+            "EMBEDDING_FAILED",
+            format!(
+                "embedder returned an invalid {}-dimension vector for identity dim {}",
+                vector.len(),
+                identity.dim
+            ),
+            None,
+            EXIT_INTERNAL,
+        ));
+    }
+    let Some(retrieval) = arguments
+        .get_mut("retrieval")
+        .and_then(Value::as_object_mut)
+    else {
+        return Ok(arguments);
+    };
+    retrieval.insert(
+        "query".to_owned(),
+        json!({
+            "vector": vector,
+            "identity": {
+                "provider_id": identity.provider_id,
+                "model_id": identity.model_id,
+                "model_version": identity.model_version,
+                "dim": identity.dim,
+            }
+        }),
+    );
+    Ok(arguments)
 }
 
 pub fn status(mind: &Mind, config: &MindConfig) -> Value {
@@ -738,6 +949,214 @@ pub async fn source_passage(
         "byte_end": byte_end,
         "text": text,
     }))
+}
+
+/// Write one admin-gated bare-Git source document (`spec.*`) through the runtime document gate.
+pub async fn source_write(
+    mind: &Mind,
+    allow_admin_writes: bool,
+    params: SourceWriteParams<'_>,
+) -> Result<Value, CliError> {
+    if !allow_admin_writes {
+        return Err(CliError::admin_writes_disabled("source write"));
+    }
+    validate_idempotency_key(params.request_id)?;
+    let document = SourceDocument {
+        entry_id: params.entry_id.to_owned(),
+        bytes: params.content.to_owned(),
+    };
+    match mind
+        .write_document_with_receipt(&document, params.expected_base_revision, params.request_id)
+        .await
+    {
+        SpokeResult::Ok((entry, replayed)) => Ok(json!({
+            "entry": entry,
+            "replayed": replayed,
+        })),
+        SpokeResult::Reject(reject) => Err(CliError::from_reject(reject)),
+    }
+}
+
+/// Import one admin-gated batch of path-carrying source documents through the same gate.
+pub async fn source_import(
+    mind: &Mind,
+    allow_admin_writes: bool,
+    batch_id: &str,
+    documents: &[SourceDocumentInput],
+) -> Result<Value, CliError> {
+    if !allow_admin_writes {
+        return Err(CliError::admin_writes_disabled("source import"));
+    }
+    validate_idempotency_key(batch_id)?;
+    match mind.import_source_documents(batch_id, documents).await {
+        SpokeResult::Ok(result) => serde_json::to_value(result).map_err(|err| {
+            CliError::internal(format!("failed to serialize source import result: {err}"))
+        }),
+        SpokeResult::Reject(reject) => Err(CliError::from_reject(reject)),
+    }
+}
+
+/// Decide and settle one capture through the injected reasoner (`Mind::absorb`), returning the
+/// candidate outcomes, receipt, and replay flag.
+pub async fn absorb(mind: &Mind, params: CaptureParams<'_>) -> Result<Value, CliError> {
+    validate_idempotency_key(params.idempotency_key)?;
+    if !params.content.is_object() {
+        return Err(CliError::invalid_input(
+            "absorb content must be a JSON object (e.g. {\"text\":\"...\"})",
+        ));
+    }
+    validate_capture_extensions(&params.extensions)?;
+    let request = Capture {
+        subject: params.subject,
+        context: params.context,
+        content: &params.content,
+        occurred_at: params.occurred_at,
+        kind_hint: params.kind_hint,
+        idempotency_key: params.idempotency_key,
+        extensions: Some(&params.extensions),
+    };
+    match mind.absorb_with_receipt(&request).await {
+        SpokeResult::Ok(outcome) => Ok(json!({
+            "response": absorb_outcomes_to_json(&outcome.response),
+            "receipt": receipt_to_json(&outcome.receipt),
+            "replayed": outcome.replayed,
+        })),
+        SpokeResult::Reject(reject) => Err(CliError::from_reject(reject)),
+    }
+}
+
+fn absorb_outcomes_to_json(outcomes: &[AbsorbCandidateOutcome]) -> Value {
+    Value::Array(
+        outcomes
+            .iter()
+            .map(|outcome| match outcome {
+                AbsorbCandidateOutcome::Settled {
+                    candidate_id,
+                    record_ids,
+                } => json!({
+                    "status": "settled",
+                    "candidate_id": candidate_id,
+                    "record_ids": record_ids,
+                }),
+                AbsorbCandidateOutcome::Pending { candidate_id } => json!({
+                    "status": "pending",
+                    "candidate_id": candidate_id,
+                }),
+                AbsorbCandidateOutcome::Dropped { candidate_id } => json!({
+                    "status": "dropped",
+                    "candidate_id": candidate_id,
+                }),
+            })
+            .collect(),
+    )
+}
+
+/// Deliberate one cognition target over explicit evidence through the runtime's
+/// `deliberation` leg (`Mind::deliberate`).
+#[cfg(feature = "deliberation")]
+pub async fn deliberate(
+    mind: &Mind,
+    target_json: &str,
+    evidence_json: &str,
+    timeout_ms: u64,
+) -> Result<Value, CliError> {
+    let target: CognitionTarget = serde_json::from_str(target_json)
+        .map_err(|err| CliError::invalid_input(format!("invalid CognitionTarget JSON: {err}")))?;
+    let parsed_evidence: Value = serde_json::from_str(evidence_json)
+        .map_err(|err| CliError::invalid_input(format!("invalid evidence JSON: {err}")))?;
+    let items = match parsed_evidence {
+        Value::Null => Vec::new(),
+        Value::Array(items) => items,
+        _ => {
+            return Err(CliError::invalid_input(
+                "evidence must be a JSON array of {\"id\": string, \"text\": string} objects",
+            ));
+        }
+    };
+    let mut owned: Vec<(String, String)> = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(object) = item.as_object() else {
+            return Err(CliError::invalid_input(
+                "each evidence entry must be a JSON object with string id and text",
+            ));
+        };
+        let Some(id) = object.get("id").and_then(Value::as_str) else {
+            return Err(CliError::invalid_input(
+                "each evidence entry requires a string id",
+            ));
+        };
+        let Some(text) = object.get("text").and_then(Value::as_str) else {
+            return Err(CliError::invalid_input(
+                "each evidence entry requires a string text",
+            ));
+        };
+        owned.push((id.to_owned(), text.to_owned()));
+    }
+    let evidence: Vec<Evidence<'_>> = owned
+        .iter()
+        .map(|(id, text)| Evidence {
+            id: id.as_str(),
+            text: text.as_str(),
+        })
+        .collect();
+    if timeout_ms == 0 {
+        return Err(CliError::invalid_input("timeout_ms must be greater than 0"));
+    }
+    let outcome = match mind
+        .deliberate(&Deliberation {
+            target: &target,
+            evidence: &evidence,
+            timeout: std::time::Duration::from_millis(timeout_ms),
+        })
+        .await
+    {
+        SpokeResult::Ok(outcome) => outcome,
+        SpokeResult::Reject(reject) => return Err(CliError::from_reject(reject)),
+    };
+    deliberate_outcome_to_json(outcome)
+}
+
+#[cfg(feature = "deliberation")]
+fn deliberate_outcome_to_json(outcome: DeliberateOutcome) -> Result<Value, CliError> {
+    match outcome {
+        DeliberateOutcome::Settled {
+            verdict,
+            record,
+            mind_state_version,
+            judgment,
+        } => Ok(json!({
+            "status": "settled",
+            "verdict": verdict,
+            "record": serde_json::to_value(&record).map_err(|err| {
+                CliError::internal(format!("failed to serialize cognition record: {err}"))
+            })?,
+            "mind_state_version": mind_state_version,
+            "judgment": serde_json::to_value(&judgment).map_err(|err| {
+                CliError::internal(format!("failed to serialize judgment: {err}"))
+            })?,
+        })),
+        DeliberateOutcome::NeedsReview {
+            verdict,
+            draft,
+            judgment,
+        } => Ok(json!({
+            "status": "needs_review",
+            "verdict": verdict,
+            "draft": serde_json::to_value(&draft).map_err(|err| {
+                CliError::internal(format!("failed to serialize cognition draft: {err}"))
+            })?,
+            "judgment": serde_json::to_value(&judgment).map_err(|err| {
+                CliError::internal(format!("failed to serialize judgment: {err}"))
+            })?,
+        })),
+        DeliberateOutcome::NoChange { verdict, judgment } => Ok(json!({
+            "status": "no_change",
+            "verdict": verdict,
+            "judgment": serde_json::to_value(&judgment).map_err(|err| {
+                CliError::internal(format!("failed to serialize judgment: {err}"))
+            })?,
+        })),
+    }
 }
 
 pub async fn capture(mind: &Mind, params: CaptureParams<'_>) -> Result<Value, CliError> {

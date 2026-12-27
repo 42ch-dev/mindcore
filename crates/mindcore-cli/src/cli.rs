@@ -18,6 +18,16 @@ pub enum ModeArg {
     ReadWrite,
 }
 
+impl ModeArg {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ModeArg::Auto => "auto",
+            ModeArg::ReadOnly => "read_only",
+            ModeArg::ReadWrite => "read_write",
+        }
+    }
+}
+
 impl From<ModeArg> for OpenMode {
     fn from(value: ModeArg) -> Self {
         match value {
@@ -82,6 +92,18 @@ pub struct Cli {
 
 #[derive(Clone, Debug, Subcommand)]
 pub enum Command {
+    /// Idempotently create the authority root, tenant, Mind, and default subject, and emit a
+    /// copy-ready credential-free MCP client configuration.
+    Init {
+        /// Optional human-readable display name for a newly created Mind.
+        #[arg(long)]
+        display_name: Option<String>,
+
+        /// Default subject to ensure idempotently (default: `default`).
+        #[arg(long, default_value = "default")]
+        subject: String,
+    },
+
     /// Manage Minds in the tenant authority (create, list, get).
     Mind {
         #[command(subcommand)]
@@ -308,6 +330,70 @@ pub enum Command {
         auto_promote: bool,
     },
 
+    /// Settle one capture through a host-injected Reasoner (advertised only when one is installed).
+    Absorb {
+        /// Subject identifier this capture belongs to.
+        #[arg(long)]
+        subject: String,
+
+        /// Plain-text capture content (wrapped as `{"text": "..."}`).
+        #[arg(long, conflicts_with = "content_json")]
+        content: Option<String>,
+
+        /// Raw JSON object capture content (must include `text` as required by SPOKE).
+        #[arg(long, conflicts_with = "content")]
+        content_json: Option<String>,
+
+        /// Optional context placement identifier (defaults to shared).
+        #[arg(long)]
+        context: Option<String>,
+
+        /// Optional kind hint passed through to SPOKE capture.
+        #[arg(long)]
+        kind_hint: Option<String>,
+
+        /// Optional RFC 3339 occurrence timestamp.
+        #[arg(long)]
+        occurred_at: Option<String>,
+
+        /// Mandatory idempotency key (1..=128 bytes, no control characters).
+        #[arg(long)]
+        idempotency_key: String,
+
+        /// Source identifier stored at `extensions.mindcore.source_id`.
+        #[arg(long)]
+        source_id: Option<String>,
+
+        /// Quote span JSON object stored at `extensions.mindcore.quote_span`.
+        #[arg(long)]
+        quote_span: Option<String>,
+
+        /// Optional JSON object merged into wire `extensions`.
+        #[arg(long)]
+        extensions_json: Option<String>,
+    },
+
+    /// Deliberate one cognition target over explicit evidence (requires a host-injected Reasoner
+    /// and the `deliberation` feature).
+    #[cfg(feature = "deliberation")]
+    Deliberate {
+        /// `CognitionTarget` JSON string.
+        #[arg(long, conflicts_with = "file")]
+        target_json: Option<String>,
+
+        /// Path to a JSON file containing a `CognitionTarget`.
+        #[arg(long, conflicts_with = "target_json")]
+        file: Option<PathBuf>,
+
+        /// Evidence JSON array of `{"id": string, "text": string}` objects (default: `[]`).
+        #[arg(long)]
+        evidence_json: Option<String>,
+
+        /// Elapsed-time budget in milliseconds (default: 30000).
+        #[arg(long)]
+        timeout_ms: Option<u64>,
+    },
+
     /// Admin write: review a pending memory candidate (requires `--allow-admin-writes`).
     Review {
         /// Pending candidate identifier.
@@ -474,6 +560,40 @@ pub enum SourceCommand {
         /// Exclusive end byte offset.
         #[arg(long)]
         byte_end: u64,
+    },
+
+    /// Admin write: write one bare-Git source document (`spec.*`) (requires `--allow-admin-writes`).
+    Write {
+        /// Reserved source document entry identifier (must start with `spec.`).
+        #[arg(long)]
+        entry_id: String,
+
+        /// Exact UTF-8 source text (wrapped as a source envelope).
+        #[arg(long, conflicts_with = "file")]
+        text: Option<String>,
+
+        /// Path to a UTF-8 source file (wrapped as a source envelope).
+        #[arg(long, conflicts_with = "text")]
+        file: Option<PathBuf>,
+
+        /// Optional optimistic concurrency base revision of an existing document.
+        #[arg(long)]
+        expected_base_revision: Option<u64>,
+
+        /// Mandatory request id / idempotency key (1..=128 bytes, no control characters).
+        #[arg(long)]
+        request_id: String,
+    },
+
+    /// Admin write: import UTF-8 source files as a create-only batch (requires `--allow-admin-writes`).
+    Import {
+        /// Mandatory batch id / idempotency key (1..=128 bytes, no control characters).
+        #[arg(long)]
+        batch_id: String,
+
+        /// One or more UTF-8 source files to import.
+        #[arg(long = "file", required = true)]
+        files: Vec<PathBuf>,
     },
 }
 
