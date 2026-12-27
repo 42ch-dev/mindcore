@@ -11,8 +11,8 @@ Signed Rust SPOKE sessions over a host-supplied transport: the Memory face, the 
 The knowledge face is composed when `ServeFaces.knowledge` is true: `MindcoreServe::surface`
 installs one `RemoteScopedKnowledgeFace { store, admission }` and `MindPorts::as_scoped_knowledge`
 answers it, so `port.knowledge.get`, `port.knowledge.put` and
-`port.scope.list_knowledge_entries` are served per Mind. The same flag advertises
-`spoke-knowledge` and `spoke-knowledge-scoped` together, and with it false the three ops keep the
+`port.scope.list_knowledge_entries` are served per Mind. The same flag advertises `spoke-knowledge`, `spoke-knowledge-scoped`, and `spoke-knowledge-view`
+together, and with it false the three ops keep the
 dispatch-deny answer — raw wire `op_unsupported`, which the Rust dialer surfaces as
 `CapabilityPortMissing` with `details.wire_code`.
 
@@ -327,7 +327,10 @@ Adoption keeps the released in-memory default and its own restart exposure. Adop
 
 ### Workflow tools
 
-`MindcoreServe` derives served capability ids and tool descriptors from installed faces and handlers; the host supplies identity, transport, allowed peers and non-capability manifest metadata. The runtime's own `MindPorts` answers `as_memory`, `as_scoped_knowledge` when `ServeFaces.knowledge` composes the knowledge face, and `as_history` when `ServeFaces.history` composes the history face over the same routed store; it takes the trait's default `None` for the adoption family, so a host cannot configure a second adoption face beside it. The Memory service consumes a trusted peer-to-principal mapping and implements the advertised family contract; the runtime does not create fake baseline, reflection or transfer providers. For each accepted transport, register handlers before releasing inbound traffic; `connect_responder` starts its own SPOKE receive task and does not install handlers from the manifest.
+`MindcoreServe` derives served capability ids and tool descriptors from installed faces and handlers; the host supplies identity, transport, allowed peers and non-capability manifest metadata. The runtime's own `MindPorts` / `SessionPorts` answers `as_memory`, `as_scoped_knowledge` when
+`ServeFaces.knowledge` composes the knowledge face, `as_knowledge_view` and `as_hydration` for the
+standard `spoke-knowledge-view` faces, `as_history` when `ServeFaces.history` composes the history
+face over the same routed store, and `as_adoption` when `ServeFaces.adoption` is configured. The Memory service consumes a trusted peer-to-principal mapping and implements the advertised family contract; the runtime does not create fake baseline, reflection or transfer providers. For each accepted transport, register handlers before releasing inbound traffic; `connect_responder` starts its own SPOKE receive task and does not install handlers from the manifest.
 
 The memory face advertises `spoke-memory` whenever a service is attached, and `spoke-memory-transfer` only when that service reports all five §7.29–§7.33 operations through `mindcore_runtime::spoke::ServedMemory::operations`. `RemoteMemoryService` exposes one `invoke` seam and names no operation, so the service itself carries the answer: `ServedMemory` extends it with an operation list whose default is empty, and a bare `RemoteMemoryService` therefore never claims the transfer family. The derivation is the only advertisement list: `face_capabilities` compares [`TRANSFER_OPERATIONS`] against what the service reports, so no host-supplied string can claim a family the bound service cannot show it dispatches.
 
@@ -359,9 +362,9 @@ The host's peer resolver supplies the `Principal` from the authenticated respond
 The authenticated frame session factory selects tenant authority and document storage from one
 repository cache after principal resolution. A session binds the authenticated principal and
 provides admitted rule reads, scoped retrieval and authorized memory recall, not a document store.
-The workflow ignores caller-supplied frame dependencies when a session is bound. `MindcoreServe::surface` holds
-no frame session, existing workflow tools do not construct one, and no SPOKE frame carrier is
-advertised.
+The workflow ignores caller-supplied frame dependencies when a session is bound.
+`tools.mindcore.assemble_mind_frame` is registered, advertised, and dispatched when the frame
+composition is wired; it returns the typed frame assembly for the authenticated session.
 Frames carry a sorted memory revision snapshot and the presence and digest of ranking vectors, a
 digest of the caller's grant rows, the Knowledge revision, projection cursors and the supplied time.
 An optional watermark requests replay and a moved watermark is refused. Before
@@ -390,6 +393,13 @@ Connect owns the signed `{ "arguments": {…} }` request and `{ "result": … }`
 | `tools.mindcore.absorb` | `request` (`MemoryCaptureRequest`) | Array of `{status, candidate_id}` with `status` = `pending`, `dropped`, or `settled` (adds `record_ids`) |
 | `tools.mindcore.deliberate` | `space_id`, `subject_id`, `target`, `evidence` (`[{id, text}]`), positive integer `timeout_ms` | `{status, verdict, judgment}` with `status` = `no_change`, `needs_review` (adds `draft`), or `settled` (adds `record`, `mind_state_version`) |
 | `tools.mindcore.read_cognition` | `space_id` | `{carrier_revision, records, mind_state}`; a Mind that has judged nothing answers `records: []` and a null `mind_state` |
+| `tools.mindcore.assemble_mind_frame` | Complete `FrameArguments` (`request` / `watermark` / session-bound inputs) | Typed assembled frame payload |
+| `tools.mindcore.read_container_view` | `scope_id`, container path and layer arguments | Container view payload |
+| `tools.mindcore.knowledge_write_receipt` | `scope_id`, `request_id`, optional `digest` | Write-receipt decider result |
+| `tools.mindcore.delete_knowledge_document` | `scope_id`, `document_ref`, `request_id` | Tombstone / replay outcome |
+| `tools.mindcore.knowledge_history_get` | `scope_id`, document and revision selectors | Scoped history revision payload |
+| `tools.mindcore.knowledge_publish_batch` | `scope_id`, `batch_id`, `family: documents`, `correction_round`, items | Batch publish outcome |
+| `tools.mindcore.knowledge_batch_identity` | Same batch identity and item list without derived fields | Canonical batch identity digest |
 | `knowledge.adopt` (capability `spoke-knowledge-adoption`, which requires `spoke-knowledge`; composed when `ServeFaces.adoption` is configured) | `source_scope_id`, `source_entry_id`, positive integer `source_revision`, `destination_scope_id`, optional `destination_entry_id`, `idempotency_key`, optional `extensions` | `{outcome, entry}` with `outcome` = `adopted` or `already_present`; `entry` is the stored copy either way |
 
 `deliberate` takes no `holder`: the Mind's registry row names the carrier, and a peer that still
@@ -421,12 +431,12 @@ and response are the resolved `KnowledgeAdoptRequest` / `KnowledgeAdoptResponse`
 `spoke-schemas` — no product request or response type exists. The retired private product adoption
 tool is removed rather than kept as a second authority: assembly drops its reserved
 `tools.mindcore.*` id from every host registration in both adoption configurations
-(`crates/mindcore-runtime/src/lib.rs:165`), so no manifest carries it and no handler answers it even
+(`crates/mindcore-runtime/src/serving.rs`, `RETIRED_ADOPT_TOOL`), so no manifest carries it and no handler answers it even
 when a host registers the id.
 
 The adoption face is composed when `ServeFaces.adoption` is `Some(route)`, and advertised as `spoke-knowledge-adoption` together with its required `spoke-knowledge` co-capability. It is one composition for every Mind: the route describes the **source side only** — the one collection every admitted Mind adopts from, plus the host-owned `scope_id` naming it on the wire and recorded in every copy's anchor — and nothing in it names a destination. The destination is resolved on every actual copy execution, inside that execution's transaction, from the registry row of the Mind the caller was admitted to, so no collection is fixed for a principal or for the surface and a Mind created after assembly adopts from its first call. A copy is therefore readable back through the admitting Mind's own knowledge face whenever the peer's admitted selection admits it.
 
-`crates/mindcore-runtime/src/adoption.rs`'s `AdoptionService` is that transaction, and `crates/mindcore-runtime/src/lib.rs` installs it as the face. The identity comparisons on a caller-supplied target run before any transaction opens — `source_scope_id` against the configured source, the configured source id against the admitted scope id, and `destination_scope_id` against the admitted scope — so a refusal there holds no statement and no snapshot. A zero `source_revision` is request interpretation, not target identity, so it is decided after the grant: inside the transaction and only for an admitted caller. One `BEGIN IMMEDIATE` transaction then covers everything that reads or writes a row: the grant check, the zero-revision check, the destination resolution, the source's collision re-check, the retirement-chain resolution, the destination slot read, the create-only write, the anchor and inherited-governance rules and the typed response. It commits only for `adopted` and rolls back for `already_present` and for every refusal, so no caller observes a source read without its destination write and a refused response leaves no copy. Connect's `AdoptionPortService` wraps it with its wire decode and its dedup envelope; that envelope carries no transactional guarantee of its own.
+`crates/mindcore-runtime/src/adoption.rs`'s `AdoptionService` is that transaction, and `crates/mindcore-runtime/src/serving.rs` installs it as the face. The identity comparisons on a caller-supplied target run before any transaction opens — `source_scope_id` against the configured source, the configured source id against the admitted scope id, and `destination_scope_id` against the admitted scope — so a refusal there holds no statement and no snapshot. A zero `source_revision` is request interpretation, not target identity, so it is decided after the grant: inside the transaction and only for an admitted caller. One `BEGIN IMMEDIATE` transaction then covers everything that reads or writes a row: the grant check, the zero-revision check, the destination resolution, the source's collision re-check, the retirement-chain resolution, the destination slot read, the create-only write, the anchor and inherited-governance rules and the typed response. It commits only for `adopted` and rolls back for `already_present` and for every refusal, so no caller observes a source read without its destination write and a refused response leaves no copy. Connect's `AdoptionPortService` wraps it with its wire decode and its dedup envelope; that envelope carries no transactional guarantee of its own.
 
 **Admission is the admitting Mind's knowledge-face admission**, composed as
 `(principals(peer)?, knowledge_admission(peer)?)` like the history family's: a peer the knowledge
@@ -572,7 +582,7 @@ runs, because Connect admits before it consults the dedup record, and that read 
 revoked peer on every path, replay included. The failure is deliberate rather than a defect to
 narrow. Hosts must therefore keep every shared source's `scope_id` denied in their
 `CreateAdmission` policy and treat it as reserved configuration that no peer can claim and no
-in-process caller hands out as a Mind id. `I-000155` owns the served create-admission contract; this
+in-process caller hands out as a Mind id. `I-000155` (closed by fail-closed `CreateAdmission::DenyAll`) defines the served create-admission contract; this
 page owns only the consequence for a composed adoption face.
 
 **The call-time `NOT_FOUND` cases.** Three request or registry states answer the same generic

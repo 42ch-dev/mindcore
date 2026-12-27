@@ -19,7 +19,6 @@ tags:
   - wire-conformance
 related_components:
   - mindcore-runtime
-  - mindcore-spoke
   - mindcore-daemon
 ---
 

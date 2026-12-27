@@ -1,57 +1,50 @@
 ---
-module: mindcore-binding
+module: mindcore-nshm
 date: 2026-11-27
+last_updated: 2026-12-27
 problem_type: architecture_pattern
 category: architecture-patterns
 severity: medium
 applies_when:
-  - A Rust addon exposes asynchronous exports to JavaScript through napi-rs.
-  - TypeScript declarations describe wire objects that cross the native boundary.
-  - A JS wrapper turns native results into resolved values or typed errors.
+  - A Rust Native Shell module exposes asynchronous methods to TypeScript through `mindcore-nshm`.
+  - Generated TypeScript declarations describe values and refusals that cross the native boundary.
+  - A caller turns native rejections into typed structured refusals.
 tags:
-  - binding
-  - napi-rs
+  - nshm
   - typescript-declarations
   - error-handling
+  - refusals
 related_components:
-  - bindings-node
+  - mindcore-nshm
 ---
 
-# A native addon needs one failure channel and declarations written against the wire
+# A native module needs one failure channel and generated declarations
 
-**Proposed.** `2026-12-08-mind-access-as-an-nshm.md` would retire the addon this pattern describes; the pattern stands while the addon does.
+## Problem
 
-**Problem.** Two things decide whether a JavaScript caller can use a Rust addon: how failures cross
-the boundary, and whether the `.d.ts` describes the objects that actually arrive. Both are easy to
-get subtly wrong in ways no Rust test sees.
+Two things decide whether a TypeScript caller can use a Rust Native Shell module safely: how
+refusals cross the boundary, and whether the `.d.ts` declarations describe the objects that actually
+arrive.
 
-**One failure channel.** An exported `async fn` in napi-rs rejects only with `napi::Error`, which
-carries a message and neither the facade's error code nor its structured details. Two channels —
-a thrown `Error` for some paths and a result object for others — force every caller (and the one
-JS wrapper that turns results into values or errors) to handle both shapes. Answer **one** result
-object for every asynchronous export:
+## Pattern
 
-```text
-{ ok: true, value }                     the wrapper resolves with value
-{ ok: false, code, message, details? }  the wrapper rejects with a typed error
-```
+1. **One failure channel.** `mindcore-nshm` returns `Result<T, JsError>` from exported async
+   methods and encodes structured refusals (`code`, `message`, and optional `details`) in the
+   error payload. Callers decode refusals through `MindcoreClient.parseRefusal`, so there is one
+   rejection path and no parallel `{ ok, value }` envelope for callers to juggle.
+2. **Generate declarations from Rust.** `crates/mindcore-nshm/nsh-api/types/mindcore.d.ts` is
+   generated from the Rust `#[native_module("mindcore")]` exports and guarded by
+   `crates/mindcore-nshm/tests/declarations.rs` plus `nsh compat check`. Do not hand-maintain a
+   second `.d.ts` beside it, and never alias wire shapes to bare `object`.
+3. **Factory-only handles.** `MindcoreClient.open` opens an owning client and `openMind` /
+   `openMindAs` open independent `MindHandle` instances. Constructors stay private/unexposed so
+   TypeScript cannot advertise an uninitialized handle.
+4. **Feature-complete API recording.** When Cargo features gate exported items or behavior, record
+   and check `nsh-api/` across all relevant features so no feature-gated export drifts silently.
 
-Keep a code reserved for the binding's own defects (`BINDING_DEFECT` for a value that cannot be
-serialized), so a caller can never mistake a binding bug for a legitimate refusal. A handle cannot
-travel inside `serde_json::Value`; a handle-returning export builds the same object with the handle
-in `value`.
+## References
 
-**Declarations must name the fields, not `object`.** Aliasing every wire type to `object` type-checks
-and is useless: `capture(...).result.candidate_ids` fails to compile, so a TypeScript caller cannot
-read the data the flow exists to produce. Derive each declaration from the Rust struct (`serde`
-renames, `skip_serializing_if` → optional), and say in a comment which struct it mirrors. Verify with
-a strict `tsc` run over a consumer that reads every field the flow needs, plus a negative control
-that must fail — otherwise the declarations can silently be `any` in disguise.
-
-**Handle construction is factory-only.** Declare `private constructor(handle: object)` on wrapper
-classes; without a declared constructor TypeScript accepts `new MindcoreClient()` while the JS
-constructor requires a native handle, so the type system advertises a call that always throws.
-
-**Evidence.** `crates/mindcore-binding/src/lib.rs`, `bindings/node/index.d.ts`,
-`bindings/node/index.js`; tests `an_answer_that_does_not_serialize_is_a_binding_defect` and the
-`node --test` suite in `bindings/node/test.mjs`.
+- `crates/mindcore-nshm/src/lib.rs`, `crates/mindcore-nshm/src/error.rs`
+- `crates/mindcore-nshm/nsh-api/types/mindcore.d.ts`
+- `crates/mindcore-nshm/tests/declarations.rs`
+- `.agents/specs/architecture/native-shell-module.md`

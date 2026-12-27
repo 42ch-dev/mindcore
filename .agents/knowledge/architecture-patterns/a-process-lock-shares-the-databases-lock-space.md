@@ -1,6 +1,7 @@
 ---
 module: mindcore-daemon
 date: 2026-11-27
+last_updated: 2026-12-27
 problem_type: architecture_pattern
 category: architecture-patterns
 severity: high
@@ -38,9 +39,11 @@ each target, and do not let a comment claim neutral behaviour for an unmeasured 
 **What works.** A lock of your own, outside both SQLite's lock space and any path the process does
 not own:
 
-- Name the lock file from the **resolved** store identity and keep it in a directory the daemon
-  controls (`<store dir>/<resolved name>.lock`), never a temp directory — `TMPDIR` differs per
-  process, and a cleaner can unlink a held lock file, both of which split the lock.
+- Keep lock files separate from SQLite database files and inside a directory the process controls:
+  the daemon takes an exclusive lock at `<canonical root>/lock` for the authority root directory,
+  while per-database exclusive writers take `<store-dir>/.<db-file-name>.writer.lock`. Never place
+  these locks in a temp directory — `TMPDIR` differs per process, and a cleaner can unlink a held
+  lock file, both of which split the lock.
 - Resolve the configured path **once** and use that same resolved `PathBuf` for the lock file and for
   `MindStore::open`. A second resolution lets a symlink be re-pointed between the two calls, so the
   lock guards one inode and the database opens another.

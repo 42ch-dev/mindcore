@@ -1,6 +1,7 @@
 ---
 module: mindcore-sqlite
 date: 2026-11-20
+last_updated: 2026-12-27
 problem_type: architecture_pattern
 category: architecture-patterns
 severity: medium
@@ -27,12 +28,18 @@ tags:
 1. **Zero-sized repository, borrowed handle.** `SqliteMemoryRepository` holds no state; every method takes `&mut sqlx::Transaction<'_, Sqlite>` from the caller and may only reborrow (`&mut **tx`) for statement helpers. No pool, no `begin/commit/rollback`, no lifetime-bound wrapper. The caller alone owns admission, migrations, commit and rollback — the repository is inert outside a caller-held transaction.
 2. **Adopt the shared physical schema, no views, no data migration.** Mapping (not translating) onto Nexus's table/column names makes guarded parity selectors run unmodified against the real caller-migrated database. Record the collisions and deviations explicitly; inline ALTER-added columns in the DDL fixture rather than replaying migrations.
 3. **Columns carry wire-shaped JSON.** Row-to-IR codecs reuse the wire codec shapes, so a column stores what the wire member carries; rows that fail to decode are `InvalidRow`, never panics (`Row::try_get` everywhere), never silently widened.
-4. **What the shared schema cannot persist, reconstruct at the codec boundary.** Per-record `extensions` are not stored: write-side drops non-empty maps (read-side rebuilds empty). The wire-IR round-trip stays faithful because the codec treats extensions as transient. Do NOT add columns the upstream DDL lacks — SQLx prepares green against a local fixture and then fails at runtime on the real database.
+4. **Separate persisted extensions from transient wire metadata.** Memory candidates and retained
+   records persist opaque caller and application `extensions` JSON objects in `extensions_json`
+   (`0027_memory_extensions.sql`, decoded strictly so non-object values are rejected, `I-000491`).
+   `memory_receipts` has no `extensions_json` column, so receipt `extensions` remain transient and
+   reconstruct empty at the codec boundary. Never add ad-hoc columns to a local test fixture that
+   the shipped migration set lacks — SQLx prepares green against a local fixture and then fails at
+   runtime on the real database.
 5. **CAS updates are predicates, not increments.** Updates take the replacement row plus the observed revision (or observed state + owner, with `owner_id IS ?` NULL handling, plus `space_id` in every predicate) and store the replacement's revision verbatim. Increment-on-write silently rewrites the caller's intended version.
 
 ## Why it works
 
-The guarded writer keeps its effect boundary; the repository stays a pure row-language over borrowed state; parity selectors execute unchanged on both sides of the seam. Codec-only concerns (extensions) never leak into DDL, so schema evolution stays owned by the upstream provider.
+The guarded writer keeps its effect boundary; the repository stays a pure row-language over borrowed state; parity selectors execute unchanged on both sides of the seam. Candidate and record `extensions` persist in `extensions_json` (`0027_memory_extensions.sql`, decoded strictly per `I-000491`), while `memory_receipts` keeps `extensions` transient at the codec boundary until a migration adds a column.
 
 ## Traps
 

@@ -3,7 +3,8 @@
 ## Scope
 
 `crates/mindcore-daemon`: the packaged host that carries the SPOKE-peer delivery form — one
-process, one store file, one Unix socket, serving a `ConnectResponder` to every admitted peer.
+process, one authority root directory (`store_path`), one Unix socket, serving a `ConnectResponder`
+to every admitted peer.
 This page covers the process contract (config keys, exit codes, the single-instance lock), the
 socket framing the daemon owns, the lifecycle order, the rules for which socket names the daemon
 removes, and the accept loop.
@@ -37,12 +38,16 @@ Each follows from the three-delivery-forms decision.
 
 ### The process contract
 
-The binary is `mindcore-daemon --config <path>`. The config is TOML and is read once at start; it
-is never re-read, and a running daemon is reconfigured only by restarting it.
+The binary is `mindcore-daemon --config <path>`, with two one-shot maintenance subcommands:
+`mindcore-daemon export --config <path> --tenant <id> --collection <collection> --entry <id> --version <n> --out <dir>`
+(writes one version's `document.md` and `manifest.json` read-only without taking the daemon lock or
+running recovery) and `mindcore-daemon rebuild --config <path> --tenant <id>` (drops the tenant's
+derived projection and replays every head, then exits). The config is TOML and is read once at
+start; it is never re-read, and a running daemon is reconfigured only by restarting it.
 
 | Key | Type | Required | Meaning |
 |---|---|---|---|
-| `store_path` | path | yes | the one SQLite file the daemon serves |
+| `store_path` | path | yes | the authority root directory (`<root>/lock`, host database, and `tenants/<tenant>/`) |
 | `socket_path` | path | yes | the Unix socket the listener binds |
 | `host_id` | string | yes, non-empty | `HostCapabilityManifest.host_id` in the signed hello |
 | `history` | bool | no, default `false` | composes the per-Mind history face |
@@ -50,6 +55,7 @@ is never re-read, and a running daemon is reconfigured only by restarting it.
 | `identity.seed_file` | path | yes | file holding the responder's Ed25519 seed as 64 hex digits. Two faults, two messages: a group/other bit (read, write or execute) is refused naming the path and the observed mode; a malformed seed is refused naming the key and the observed length, never the bytes |
 | `peers.<peer_id>.public_key` | string | yes, per peer | the peer's Ed25519 public key as 64 hex digits |
 | `peers.<peer_id>.principal` | string | yes, per peer, non-empty | the `Principal.principal_id` the authenticated peer maps to |
+| `peers.<peer_id>.tenant` | string | yes, per peer, non-empty | the tenant token (`^[a-z0-9][a-z0-9_-]{0,62}$`) whose authority database and document repository the peer's knowledge operations run on; one principal belongs to exactly one tenant |
 | `journal.dir` | path | yes | the journal root `journal_dir` publishes under |
 | `adoption.scope_id` | string | with `[adoption]`, non-empty | the host-owned id naming the adoption source on the wire |
 | `adoption.source.collection` | string | with `[adoption]`, non-empty | the one collection every admitted Mind adopts from |
@@ -90,43 +96,42 @@ write to; the refusal then names the leftover path (see Lifecycle order).
 
 ### The single-instance lock
 
-One daemon per store file per host. `store_path` is **resolved once**, in `main`, by
+One daemon per authority root per host. `store_path` is **resolved once**, in `main`, by
 `lock::canonical_store_path`, and the same `PathBuf` is handed both to `StoreLock::acquire` and to
-`MindStore::open`. The lock, the database and its `-wal` and `-shm` sidecars therefore all name one
-file. Resolving twice would let a symlink re-pointed between the two calls open a file the lock
-never named.
+`serve::run`. The root directory holds `<root>/lock`, the host memory database
+(`lock::host_database`), and one directory per tenant under `tenants/<tenant>/`. Resolving twice
+would let a symlink re-pointed between the two calls open a directory the lock never named.
 
-`StoreLock::acquire` takes one exclusive advisory lock (`File::try_lock()`) on
-`<canonical store>.lock`, a file of its own beside the store. Because it is a separate file it sits
-outside SQLite's lock space, and the store opens and serves while it is held.
+`StoreLock::acquire` creates the authority root if absent (refusing any existing non-directory),
+refuses a host database with more than one hard link, and takes one exclusive advisory lock
+(`File::try_lock()`) on `<canonical root>/lock`, a file of its own inside the authority root.
+Because it is a separate file it sits outside SQLite's lock space, and the host and tenant
+databases open and serve while it is held.
 
-- The lock is taken **before** `MindStore::open`. A second instance therefore exits 2 before it
-  opens the database, runs a migration or creates its socket.
-- Resolution is `canonicalize` when the store exists, and a dangling final symlink followed by hand,
-  so that every spelling of one store lands on one path. A parent that does not resolve, or a chain
-  of more than 16 symlink hops, is a config failure with exit 1, and nothing is created.
-- `acquire` creates the store as an empty file when it does not exist yet. SQLite then initializes
-  that file on open.
-- A held lock is `DaemonError::LockHeld`, exit 2, naming the canonical path. A store or lock file
-  that cannot be created or opened is a start failure with exit 1.
+- The lock is taken **before** the host database or any tenant authority opens. A second instance
+  therefore exits 2 before it opens a database, runs a migration or creates its socket.
+- Resolution is `canonicalize` when the root exists, and a dangling final symlink followed by hand,
+  so that every spelling of one authority root lands on one path. A parent that does not resolve,
+  or a chain of more than 16 symlink hops, is a config failure with exit 1, and nothing is created.
+- `acquire` creates the authority root directory when it does not exist yet (owner-only). SQLite
+  then initializes the host database and per-tenant databases on open.
+- A held lock is `DaemonError::LockHeld`, exit 2, naming the canonical path. A root, host database,
+  or lock file that cannot be created or opened is a start failure with exit 1.
 - The guard is dropped last on every exit path, after the store's connections are closed. A daemon
   that dies any other way releases the lock when the kernel closes its descriptors.
 - The lock file is never removed. Removing it would open a window in which one daemon holds the
   lock on a file nobody else can name while a third daemon locks its replacement.
-- The lock binds only processes that take it. An embedding host that opens the same file through
-  `MindStore::open` is not detected: `MindStore::open` is unchanged.
-- The socket is only an address. Two daemons may not share a store; a socket name left behind by a
-  crashed daemon is reused (see Lifecycle order).
+- The lock binds only processes that take it. An embedding host that opens a database inside the
+  root directly is not detected by `StoreLock`.
+- The socket is only an address. Two daemons may not share an authority root; a socket name left
+  behind by a crashed daemon is reused (see Lifecycle order).
 
-The guarantee is one daemon per store file. Every name of one store answers one lock: the path
+The guarantee is one daemon per authority root. Every name of one root answers one lock: the path
 itself and any symlink to it, including a dangling one, whose creation lands on the target's name.
-**Every hard link is refused.** A store whose link count is above one does not start, from either
-name and in either directory: `store_path <path>: N hard links; a store must have exactly one
-name`, exit 1. The link count belongs to the file and not to a directory, so a hard link in another
-directory is not possible by construction. The refusal is the mechanism, and it is also what keeps
-SQLite's write-ahead log whole: the `-wal` and `-shm` files are named for the path and not the
-inode, so a second name would write a log beside itself that a restart through the other name
-never reads.
+**A host database with a second hard link is refused.** A host database whose link count is above
+one does not start, because SQLite's `-wal` and `-shm` files are named for the path and not the
+inode, so a second name would write a log beside itself that a restart through the other name never
+reads. Each tenant leaf is judged by its `(device, inode)` in `mindcore_sqlite::TenantAuthorities`.
 
 ### Framing
 
@@ -169,9 +174,9 @@ daemon adds no variant to `spoke-connect`.
 ```text
 config   read and validate --config                    exit 1 on failure
 resolve  store_path, once, to one canonical path       exit 1 on failure
-lock     create the store if absent, one name only,    exit 2 when held
-         try_lock on <canonical store>.lock
-store    MindStore::open(that same path)               exit 1 on failure
+lock     create the authority root if absent,            exit 2 when held
+         try_lock on <canonical root>/lock
+store    open host database and tenant authorities       exit 1 on failure
 journal  create journal.dir one level at a time,       exit 1 on failure
          sync every level's parent, on every start
 surface  MindcoreServe::surface(faces)                 exit 1 on refusal
@@ -259,9 +264,11 @@ The runtime replaces the manifest's `capabilities` and `tools` with what the com
 and adds the `mindcore` namespace. The daemon states no capability, so the signed hello follows
 the composed faces exactly:
 
-- always `spoke-knowledge`, `spoke-knowledge-scoped`, the four `tools.mindcore.*` tools
-  (`recall_context`, `absorb`, `deliberate`, `read_cognition`) and, with the `deliberate` tool,
-  `spoke-judgment`;
+- always `spoke-knowledge`, `spoke-knowledge-scoped`, `spoke-knowledge-view`, the 11
+  `tools.mindcore.*` tools (`absorb`, `assemble_mind_frame`, `deliberate`,
+  `delete_knowledge_document`, `knowledge_history_get`, `knowledge_batch_identity`,
+  `knowledge_publish_batch`, `knowledge_write_receipt`, `read_cognition`, `read_container_view`,
+  `recall_context`), and, with the `deliberate` tool, `spoke-judgment`;
 - `spoke-history` exactly when `history` is `true`;
 - `spoke-knowledge-adoption` exactly when `[adoption]` is configured, and never otherwise, because
   the manifest derivation receives `faces.adoption.is_some()`;
@@ -292,11 +299,14 @@ loop
   spawn one connection task, owned by the set
     transport = UnixSocketTransport::from_stream(stream)
     gated = GatedTransport::new(transport)       the gate starts closed
+    session_gate = SessionInvokeGate::new()      gates invokes until registration finishes
+    session_ports = surface.ports_for_session(session_id).await
     responder = connect_responder(ConnectResponderOptions {
       transport: gated, identity: RemoteIdentity { seed }, manifest: surface.manifest.clone(),
-      allowlist, peer_keys, ports: Some(surface.ports.clone()), invoke_timeout_ms })
+      allowlist, peer_keys, ports: Some(session_ports), invoke_timeout_ms })
     track the responder                            before the task yields
     surface.register(&responder)                   before the task yields
+    session_gate.open()                            only after register has succeeded
     gated.open()                                   only once register has succeeded
     hold (responder, transport) until the transport closes
     drop the responder and untrack it
@@ -428,10 +438,10 @@ signals, and one dial completes against the listen backlog before the accept loo
 
 ## Invariants
 
-- One daemon per store file per host: `store_path` is resolved once, and the same path names the
-  lock, the database and its sidecars. The lock is held before the store opens, is released last
-  and is never removed; every name of the store answers one lock, and a store with a second hard
-  link is refused.
+- One daemon per authority root per host: `store_path` is resolved once, and the same path names the
+  authority root holding `<canonical root>/lock`, the host database, and `tenants/<tenant>/`. The
+  lock is held before any database under the root opens, is released last, and is never removed;
+  every name of the root answers one lock, and a host database with a second hard link is refused.
 - A failed start leaves no socket name behind; when the socket directory cannot be written to, the
   refusal names the leftover.
 - The daemon removes only a socket established to be dead at `listen`, and only the socket it
@@ -460,8 +470,10 @@ signals, and one dial completes against the listen backlog before the accept loo
 - `crates/mindcore-daemon/src/lib.rs` — `pub mod config, lock, transport, serve`, and
   `DaemonError`, whose variants are `Config`, `Store`, `Journal`, `Surface`, `Socket`, `Signal` and
   `LockHeld`; `exit_code` is 2 for `LockHeld` and 1 for every other.
-- `crates/mindcore-daemon/src/main.rs` — the binary: `--config` parsing and its unit tests, the
-  one resolution of `store_path`, the phase sequence and the exit-code mapping.
+- `crates/mindcore-daemon/src/main.rs` — the binary: `--config`, `export`, and `rebuild`
+  parsing and their unit tests, the one resolution of `store_path`, the phase sequence, and the
+  exit-code mapping.
+- `crates/mindcore-daemon/src/rebuild.rs` — the `rebuild` subcommand implementation.
 - `crates/mindcore-daemon/src/config.rs` — `DaemonConfig`: the table above, its TOML loading and
   its validation.
 - `crates/mindcore-daemon/src/lock.rs` — `StoreLock` and `canonical_store_path`: the lock file

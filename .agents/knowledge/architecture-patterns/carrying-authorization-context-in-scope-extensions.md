@@ -15,7 +15,7 @@ tags:
   - fail-closed
   - spoke
 related_components:
-  - mindcore-spoke
+  - mindcore-runtime
   - mindcore-base
 ---
 

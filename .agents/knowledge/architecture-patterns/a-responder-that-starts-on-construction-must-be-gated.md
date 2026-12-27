@@ -14,7 +14,7 @@ tags:
   - transport
   - race
 related_components:
-  - mindcore-spoke
+  - mindcore-runtime
 ---
 
 # A responder that starts on construction must be gated, not raced

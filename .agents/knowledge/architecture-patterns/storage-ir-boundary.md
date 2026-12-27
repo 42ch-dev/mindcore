@@ -29,7 +29,7 @@ Three layers, with the protocol adapter written once:
 
 1. **IR (record model)** — storage-independent record types (`MemoryCandidateIr`, `MemoryRecordIr`, `ReviewReceiptIr`, `KnowledgeEntryIr`). No SQL, no connection handle, no wire version constant. Wire-version knowledge stays at the boundary.
 2. **Repository boundary** — a trait the storage backend implements. It states its transaction expectation explicitly: the *caller's* already-open transaction is borrowed; the repository never opens, migrates or commits. Express this without naming `sqlx`, so the trait stays backend-agnostic.
-3. **Protocol adapter (one)** — converts wire types to IR and back, owns reject mapping, idempotency probing, revision CAS and grant evaluation, and is the only place those rules exist. A future `mindcore-spoke` crate is that layer; providers below it stay thin.
+3. **Protocol adapter (one)** — converts wire types to IR and back, owns reject mapping, idempotency probing, revision CAS and grant evaluation, and is the only place those rules exist. `crates/mindcore-runtime/src/spoke/` is that layer; providers below it stay thin.
 
 ## Fidelity rule for wire interconversion
 

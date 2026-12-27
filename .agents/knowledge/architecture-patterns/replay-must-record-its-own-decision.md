@@ -1,5 +1,5 @@
 ---
-module: mindcore-spoke
+module: mindcore-runtime
 date: 2026-11-21
 problem_type: architecture_pattern
 category: architecture-patterns
@@ -83,6 +83,6 @@ candidate that run had already settled.
 
 ## References
 
-- `crates/mindcore-spoke/src/workflows.rs` (absorb coordinator, decision read/write)
+- `crates/mindcore-runtime/src/spoke/workflows.rs` (absorb coordinator, decision read/write)
 - `crates/mindcore-spi/src/workflows.rs` (`CandidateLifecycle`, `stamp_cognition_record`)
 - `.agents/knowledge/architecture-patterns/protocol-adapter-two-phase-pattern.md`

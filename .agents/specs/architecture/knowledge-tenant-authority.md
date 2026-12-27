@@ -10,7 +10,6 @@ Implemented in `crates/mindcore-runtime/src/spoke/entry/{gate,split,routing,expo
 
 ## Invariants
 
-Plan: `knowledge-write-admission` (iteration `019-knowledge-write-entry`)
 Status: implemented
 Promoted to: `.agents/specs/architecture/knowledge-tenant-authority.md`
 
@@ -18,7 +17,7 @@ This spec is the normative rule text for the admission half of the write entry. 
 from `2026-11-27-dual-store-knowledge-boundary.md`; the write-path order from
 `2026-11-27-machine-owned-knowledge-writes.md`. This spec fixes the wiring shapes those ADRs leave
 open. The intent/receipt/claims/activation schema, the receipt decider, the trailer set, the
-dependency check and the sweeper are fixed in `write-entry-orchestration.md`; this page names the
+dependency check and the sweeper are fixed in `knowledge-write-entry.md`; this page names the
 transactions it defines (I1, I1′, I2, I3) and does not restate the DDL.
 
 #### 1. Tenant derivation and authority selection
@@ -36,10 +35,9 @@ The tenant travels in the admission binding the host already writes into the `Sc
 }
 ```
 
-`crates/mindcore-sqlite/src/knowledge.rs:36-68` declares the namespace and writes it
-(`bind_caller`); `:70-79` reads it back (`bound_caller`); `:107-129`
-(`is_exact_caller_binding`) is the shape rule, and this iteration widens it from one member to
-exactly these three. `bind_caller` takes the three values and writes all three: a scope leaves the
+`crates/mindcore-sqlite/src/knowledge.rs` declares the namespace and writes it
+(`bind_caller`), reads it back (`bound_caller`), and enforces its exact three-member shape
+(`is_exact_caller_binding`). `bind_caller` takes the three values and writes all three: a scope leaves the
 knowledge admission either fully bound or not bound at all, so no reader ever sees a document write
 with a principal and no tenant.
 
@@ -47,14 +45,14 @@ with a principal and no tenant.
 
 | member | source | written by |
 |--------|--------|-----------|
-| `principal` | the daemon's peer table `[peers.<peer>]`, member `principal` (`crates/mindcore-daemon/src/serve.rs:953-966`) | admission callback |
-| `tenant` | the same peer row, new member `tenant` of that `[peers.<peer>]` table, carried on the `Principal` the mapping answers (`Principal.extensions.mindcore.tenant`, built at `serve.rs:965-975`) | admission callback |
+| `principal` | the daemon's peer table `[peers.<peer>]`, member `principal` (`crates/mindcore-daemon/src/serve.rs`) | admission callback |
+| `tenant` | the same peer row, member `tenant` of that `[peers.<peer>]` table, carried on the `Principal` the mapping answers (`Principal.extensions.mindcore.tenant`, built in `serve.rs`) | admission callback |
 | `session` | the host session minted once per accepted connection (`## 1.6`) | admission callback |
 
 Putting the tenant on the `Principal` rather than in a second mapping closure keeps one
 authenticated identity per peer: the peer row is the only place that names who a peer is, and the
 principal object is the one value that crosses every face's admission (`MemoryAdmission`,
-imported from `spoke_connect` by `crates/mindcore-runtime/src/serving.rs:47`).
+imported from `spoke_connect` by `crates/mindcore-runtime/src/serving.rs`).
 
 #### 1.3 Injection point
 
@@ -83,7 +81,7 @@ admitted namespace is inserted over it). Three properties together make the tena
 1. **Same-namespace overwrite.** A request that declares `mindcore_caller` has that namespace
    replaced by the admitted one; the value the store reads is the host's.
 2. **No other namespace survives.** A request's extra namespaces stay in the merged map, and
-   `validate_admission_scope` (`knowledge.rs:81-105`) refuses any namespace besides
+   `validate_admission_scope` (`crates/mindcore-sqlite/src/knowledge.rs`) refuses any namespace besides
    `mindcore_caller` and any member besides the three, so a smuggled `mindcore_tenant` is an
    `INVALID_INPUT` before any statement.
 3. **The tenant is not in the payload.** No wire member names a tenant; `document_ref`, the request
@@ -97,7 +95,7 @@ the guarantee, and the store re-applies the shape rule to whatever scope it rece
 #### 1.5 Layout, opening and connection policy
 
 The authority root is the daemon's `store_path` (a directory; today's single-file path becomes the
-root and no file is migrated — compass D4):
+root and no file is migrated):
 
 ```
 <root>/lock                                  the daemon's single-instance lock
@@ -108,7 +106,7 @@ root and no file is migrated — compass D4):
 `tenant` is a validated token, `^[a-z0-9][a-z0-9_-]{0,62}$`, checked at config load so a directory
 component can contain no `/`, no `.` and no `..`. A peer row whose tenant token is invalid is a
 start failure naming the file and the key, like every other config refusal
-(`crates/mindcore-daemon/src/config.rs:1-16`).
+(`crates/mindcore-daemon/src/config.rs`).
 
 `crates/mindcore-sqlite/src/tenants.rs`:
 
@@ -158,7 +156,7 @@ depends on both stores; the SQLite crate keeps the connections and the path layo
 
 #### 1.6 Session mint
 
-`serve_connection` (`crates/mindcore-daemon/src/serve.rs:1367-1395`) mints one session id per
+`serve_connection` (`crates/mindcore-daemon/src/serve.rs`) mints one session id per
 accepted connection: `<unix nanos>-<connection ordinal>`, the mint shape `begin_attempt` already
 uses (`crates/mindcore-runtime/src/knowledge/store/stage.rs`), so no dependency is added. The id is
 bound into the knowledge face's admission binding for every knowledge request of that connection,
@@ -169,7 +167,7 @@ The daemon composes the session's ports once, with
 `host.surface.ports_for_session(&session).await`, and passes the resulting `Arc<SessionPorts>` as
 `Arc<dyn RemoteServePorts + Send + Sync>` to `ConnectResponderOptions`. `MindcoreSurface` retains
 only the memory face's process-wide ports (`pub memory_ports`, at
-`crates/mindcore-runtime/src/serving.rs:975`). The knowledge, history, adoption, view and
+`crates/mindcore-runtime/src/serving.rs`). The knowledge, history, adoption, view and
 hydration faces are composed per connection, but only the scoped-knowledge admission carries the
 minted session:
 
@@ -177,11 +175,11 @@ minted session:
 pub async fn ports_for_session(&self, session: &str) -> SessionPorts;
 ```
 
-The definition is at `crates/mindcore-runtime/src/serving.rs:1019`. It passes `session` only to
-`scoped_knowledge`, whose admission calls `bind_caller` (`serving.rs:420-451`), so two live
+`ports_for_session` is defined in `crates/mindcore-runtime/src/serving.rs`. It passes `session` only to
+`scoped_knowledge`, whose admission calls `bind_caller` (`serving.rs`), so two live
 connections of one peer keep distinct attribution on the knowledge path. The history and adoption
 admissions run the same tenant and Mind admission but return `base_scope(scope_id)` with no caller
-binding (`serving.rs:466-513` and `525-556`): history compares the request scope byte-for-byte, and
+binding (`serving.rs`): history compares the request scope byte-for-byte, and
 adoption compares the request destination, so a caller binding there would refuse every scoped
 request. The view and hydration admissions are session-agnostic as well.
 
@@ -193,7 +191,7 @@ field would therefore be incorrect.
 #### 1.7 Startup warm
 
 `serve::run` calls `TenantAuthorities::open_all` before the surface is composed and before the socket
-is bound (`serve.rs:264-330`), and each open runs the migration and the activation transaction. A
+is bound (`serve.rs`), and each open runs the migration and the activation transaction. A
 peer therefore never pays for a first-use open, and no document write can race its tenant's
 activation.
 
@@ -202,7 +200,7 @@ activation.
 #### 2.1 Steps, space and durable effect
 
 Seven ADR steps, with the intent write that the ADR places before the first staging credential
-(`write-entry-orchestration.md` §1) as step 1b, and the metadata row a publish ensures after I2 as
+(`knowledge-write-entry.md`) as step 1b, and the metadata row a publish ensures after I2 as
 step 8:
 
 | # | Step | Space | Durable effect |
@@ -380,7 +378,7 @@ document's content lives in the file store, and the intent row is where its requ
 
 **Addressing.** A labelled write without `document_ref` targets the Mind's registered
 `knowledge_collection` (the route `registered_collection` already resolves,
-`crates/mindcore-sqlite/src/minds.rs:522`). A labelled write naming `document_ref.collection`
+`crates/mindcore-sqlite/src/minds.rs`). A labelled write naming `document_ref.collection`
 targets that exact collection; a collection other than the Mind's own requires a write grant on it,
 and the pre-read, the fence, the publish target and the receipt all use it. `ref.entry_id` and
 `entry.entry_id` must be identical before any pre-read, else
@@ -448,7 +446,7 @@ agree only by accident (the earlier shape let serving accept a contained link th
 #### 3.4 The receipt on replay
 
 **For a request that reaches the gate**, a labelled write whose `(principal, request_id)` already has
-an intent row does not stage: the gate runs the decider (`write-entry-orchestration.md` §2.2) and
+an intent row does not stage: the gate runs the decider (`knowledge-write-entry.md`) and
 answers it as the put response's `entry.extensions.mindcore.write_receipt`. Which requests reach the
 gate on the wire is the table below, not this paragraph:
 
@@ -474,7 +472,7 @@ offers.
 
 The ADR rejects "treat a replayed put as the receipt" because, without a write intent record, a repeated
 create is refused before the store runs and the caller cannot tell its own replay from a competing
-writer's win. Compass D3 removes that premise: the intent row is keyed by the caller's own id and is
+writer's win. Durable write intents remove that premise: the intent row is keyed by the caller's own id and is
 read before any fence **inside the gate** (the responder's own CAS runs before the gate is reached on
 the wire, which is why the table above lists the two refusals it can answer first), so the replay is
 distinguishable, and the answer names the caller's own
@@ -491,8 +489,8 @@ a base-less labelled create over an occupied id is answered `REVISION_CONFLICT`,
 update/delete retry whose base is now stale is answered `STORED_REVISION_STALE`. One pre-read answer
 cannot serve plain reads, admit a labelled create over an occupied slot, and admit a stale-base retry
 at once, so the receipt cannot be delivered on that surface. This is the ADR's own conclusion
-(`2026-11-27-spoke-knowledge-protocol-gaps.md` line 78 rejects "treat a replayed put as the
-receipt" for exactly this reason; line 60 routes a lost response to a negotiated verb that bypasses
+(`.agents/adr/implemented/architecture/2026-11-27-spoke-knowledge-protocol-gaps.md` rejects "treat a replayed put as the
+receipt" for exactly this reason and routes a lost response to a negotiated verb that bypasses
 the put CAS). Therefore:
 
 | surface | replay answer | caller recovery |
@@ -533,7 +531,7 @@ is recorded as a known side effect rather than a gate defect.
 The claim read is the first statement of `MindKnowledgePort`'s get path, on the tenant connection the
 binding selected, before the wrapped store is called. Recovery direction is head first, claim second,
 always in that direction, and a claim is never released while a head exists
-(`write-entry-orchestration.md` §5.3).
+(`knowledge-write-entry.md`).
 
 The list operation is unchanged: it serves the registered collection's SQLite rows, a document is not
 a row, and a `published` claim cannot coincide with a live row because a claimed id never holds both.
@@ -572,7 +570,7 @@ caller must recover.
   "version": 3,
   "commit": "5f1c2d9e07ab34c8d61e0b9a7f3c48e2d5107b6a",
   "deleted": false,
-  "compiler_version": "canonical-knowledge/2",
+  "compiler_version": "<compiler::VERSION>",
   "sections": [
     {"id": "retention", "span": [120, 480],
      "span_digest": "8c1f4e2a9b70d365c14a8e02fd7b93c5",
@@ -584,18 +582,18 @@ caller must recover.
     "request_id": "6b0f0d1e-4a3c-4f6e-9a52-0d7f2c1b8e44",
     "digest": "3f9a1c07d8b2e45f60a1c3d95e7b284f0a6c1d3e9b42f7a8c05d61e2b9f04a37",
     "tool": "knowledge-port",
-    "compiler": "canonical-knowledge/2"
+    "compiler": "<compiler::VERSION>"
   },
   "dependencies": [{"collection": "mind_wren", "entry_id": "spec.escalation", "version": 7}]
 }
 ```
 
 `sections` are the compiled sections of the exported bytes: `span`, `span_digest` and `fingerprint`
-come from `Compiler::compile` unchanged (`crates/mindcore-spi/src/knowledge/mod.rs:220-253`; the two
+come from `Compiler::compile` unchanged (`crates/mindcore-spi/src/knowledge/mod.rs`; the two
 digests are BLAKE3-128 as `crates/mindcore-runtime/src/knowledge/digest.rs` defines them), so a reader can
 prove it holds the bytes the digests name. `attribution` and `dependencies` are
 `objects::read_attribution` over the version's commit; a version staged without attribution (the
-trait-`stage` path, `write-entry-orchestration.md` §3.3) omits `attribution` rather than inventing
+trait-`stage` path, `knowledge-write-entry.md`) omits `attribution` rather than inventing
 one. The commit id is the content address, so the manifest names no separate blob digest.
 
 `manifest.json` is written with `serde_json::to_vec_pretty` and one trailing newline.
@@ -618,10 +616,10 @@ greps for a reader of `manifest.json` and `document.md` and finds none outside t
 
 Activation is a **startup step**, not a property of opening a handle. `serve::run` warms every
 configured tenant directory and runs the activation transaction for each before it binds (`## 1.7`),
-which is the activation point compass D5 names. `TenantAuthorities::for_tenant` opens the database and
+which is the startup activation point. `TenantAuthorities::for_tenant` opens the database and
 does **not** activate: a tenant that was never activated therefore answers the gate's step-1 refusal
 (`ACTIVATION_REQUIRED`) on every labelled write until a start activates it, and a tenant added to the
-configuration at runtime needs a restart (R5, no hot reload). `write-entry-orchestration.md` §6.3
+configuration at runtime needs a restart (no hot reload). `knowledge-write-entry.md`
 fixes the transaction's contents, not its trigger.
 
 Before the marker exists every labelled write is refused (§3.3), so no document can exist in a tenant
@@ -631,7 +629,7 @@ write under that id is refused at step 1.
 
 ## Where it lives
 
-`entry/gate.rs`, `entry/split.rs`, `entry/routing.rs`, `entry/export.rs`, `entry/authority.rs`, `served_knowledge.rs`, `mindcore-sqlite/src/tenants.rs`, `mindcore-daemon/src/serve.rs`. Compass decisions D44–D45 and the ADR `dual-store-knowledge-boundary`.
+`entry/gate.rs`, `entry/split.rs`, `entry/routing.rs`, `entry/export.rs`, `entry/authority.rs`, `served_knowledge.rs`, `mindcore-sqlite/src/tenants.rs`, `mindcore-daemon/src/serve.rs`. See the ADR `dual-store-knowledge-boundary`.
 
 ## Change obligations
 

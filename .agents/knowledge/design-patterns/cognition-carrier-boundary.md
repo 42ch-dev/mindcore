@@ -1,6 +1,7 @@
 ---
 module: mindcore-base
 date: 2026-11-19
+last_updated: 2026-12-27
 problem_type: design_pattern
 category: design-patterns
 severity: medium
@@ -29,6 +30,9 @@ Current judgment lives on the holder's `KnowledgeEntry` under the SPOKE `modules
 - **Compare story time to story time.** Persisted `recorded_at` is the store clock. A fixed fictional assessment time compared against it becomes a time bomb that fails once real time passes the story. Assert `assessed_at >= observed_at` between story events, and keep wall-clock comparisons out of scenario assertions.
 - **Append must not rewrite history.** After appending a second record, compare the complete earlier record against its pre-append value; id and order assertions alone miss content rewrites that then become the baseline for later snapshots.
 
-## Known limit
+## Storage layout
 
-A single carrier entry rewrites the whole record list inside the write transaction, so cost grows with history. Acceptable for a first slice with a documented residual; a bounded history or per-record rows is the upgrade path.
+Judgment records are stored as individual rows in `cognition_records` keyed by
+`(collection, entry_id, append_seq)`, and `knowledge_entries.cognition_head_seq` points to the
+current head row. Appending a new judgment inserts one row and advances the head pointer without
+rewriting previously committed records (see `.agents/specs/data/cognition-record-storage.md`).

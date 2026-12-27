@@ -2,7 +2,7 @@
 
 ## Scope
 
-This page covers the served SPOKE 0.20 knowledge view and hydration surface, the
+This page covers the served SPOKE knowledge view and hydration surface (version declared in `Cargo.toml`), the
 v1 entry identity, request-scoped compact issuance, retained M24 extension
 carriers, old-client compatibility and the conformance corpus.
 

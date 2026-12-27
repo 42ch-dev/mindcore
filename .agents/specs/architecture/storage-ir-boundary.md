@@ -31,13 +31,22 @@ with Route A-lite `AccessMode::SharedSqlite` (`docs/storage-compatibility.md`,
     multi-step `ingest` and bare-Git write.
   - `SharedSqlite` (the `OpenMode::Auto` fallback when another owner holds exclusive writes)
     preflights schema compatibility under `PRAGMA query_only = ON` and
-    `OpenLock::acquire_shared_if_exists` with zero file creation or migrations, then switches
+    `OpenLock::acquire_shared_if_exists` with zero file creation or migrations, verifies WAL mode
+    with `assert_wal_journal_mode` (`I-000489`) before clearing `query_only`, and then switches
     `PRAGMA query_only = OFF` so single-transaction pure SQLite atomic writes (`capture`,
-    `ensure_subject`, `fence_subject`, `issue_grant`, `revoke_grant`) serialize via
-    `BEGIN IMMEDIATE` + WAL + `busy_timeout`. Bare-Git, 2-phase projection (`review`), unsettled
-    `write_receipt` walks, multi-step `ingest`, `absorb`, `adopt`, `knowledge_put`, `create_mind`,
-    `save_profile` and `freeze`/`unfreeze` stay `ReadWrite`-only (`READ_ONLY_SECONDARY`).
+    `ensure_subject`, `fence_subject`, `issue_grant`, `revoke_grant`, and Option 2a publisher-less
+    `review` / `dismiss_candidate`) serialize via `BEGIN IMMEDIATE` + WAL + `busy_timeout`.
+    Bare-Git, publisher-bound 2-phase projection (`review` / `dismiss_candidate` with a bound
+    publisher), unsettled `write_receipt` walks, multi-step `ingest`, `absorb`, `adopt`,
+    `knowledge_put`, `knowledge_supersede`, `knowledge_revoke`, `create_mind`, `save_profile` and
+    `freeze`/`unfreeze` stay `ReadWrite`-only (`READ_ONLY_SECONDARY`).
   - `ReadOnly` keeps `PRAGMA query_only = ON` and rejects every write, including raw SQL.
+- **Half-promoted authority safety (`I-000503`).** `TenantRepos::with_writer_ready` gates write
+  paths while promotion completes so a half-promoted authority falls back cleanly to read-only
+  `FrameComposition` without poisoning `read_only.views`.
+- **Strict wire extension decoding (`I-000491`).** `extensions_wire` and `batch_extensions_wire`
+  in `crates/mindcore-runtime/src/spoke/content.rs` accept absent, `null`, or JSON objects and
+  reject any other JSON type instead of silently dropping or coercing it.
 - **Unified in-process `OwnerRegistry` and `MindStore::from_tenant`.** One static `OwnerRegistry` in
   `crates/mindcore-sqlite/src/open_lock.rs` tracks both `MindStore` and `TenantDb` opens,
   distinguishing exclusive `ReadWrite` writers from shared `SharedSqlite` and `ReadOnly` handles.

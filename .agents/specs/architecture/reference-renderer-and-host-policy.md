@@ -90,7 +90,7 @@ makes no router call; the deep path is one explicit `route_recall` call.
 
 | Check | Where |
 | --- | --- |
-| No kernel crate returns prompt text for a frame or a pack | `tests/boundary.rs`, signature scan of the eight kernel crates |
+| No kernel crate returns prompt text for a frame or a pack | `tests/boundary.rs`, signature scan of the kernel crates listed in `KERNEL_CRATES` |
 | No kernel dual-speed trigger, mode or `always_active` read | `tests/boundary.rs`, identifier scan of the same crates |
 | No store, model, clock, network, process, thread, environment or async client term in this module; no forged or duplicate route line | `tests/boundary.rs` token scan of `src/`, `tests/behavior.rs` `intent_cannot_forge_a_directive_line` and `intent_equal_to_a_heading_does_not_duplicate_it` |
 | The crate's `[dependencies]` stay `mindcore-spi` and `serde_json` | `tests/boundary.rs` `crate_dependencies_are_the_two_declared_ones` |

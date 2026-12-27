@@ -1,16 +1,12 @@
 # Projection engine — cursor, idempotent apply, catch-up, compiler stamp, adoption
 
-Status: active — promoted from iteration 021 at its close
-Plan: `knowledge-projection-core`
-Compass: `delivery-compass.md` D1–D17
-
 ## Scope
 
 This spec is the normative rule text for the core half of S5. It fixes the projection's disposable
 rows, the per-document cursor and its fence, the apply classification, catch-up over a document's own
 chain, the compiler stamp, head-inventory adoption, the read discipline and the rebuild path. The
 container derivation, evidence and review tables and the inbound lineage index are fixed in
-`derived-views-and-review.md`; this page names the shared tables it reads and writes and does not
+`knowledge-derived-views.md`; this page names the shared tables it reads and writes and does not
 restate that DDL.
 Boundary rules come from
 `.agents/adr/implemented/architecture/2026-11-27-derived-knowledge-indexes.md`. The file store is the
@@ -45,7 +41,8 @@ projection rows are keyed by `(collection, entry)` at a document version, not by
 Fact state, and the live predicate is read by the knowledge face and the narrow rule-Fact reader
 (their pages), never by this engine. `0008`'s one projection-adjacent contribution is
 `supersedes_index`, derived state in `DERIVED_SET` rebuilt from the retained lineage records like
-every other derived row.
+every other derived row. Its read path is landed in `crates/mindcore-runtime/src/frame.rs`.
+Query-time ranking uses `mindcore_base::tokenize` (CJK and ASCII, capped at `MAX_QUERY_TERMS = 128`).
 
 Frame section admission uses the same collection catch-up and lineage refresh before inventorying
 projected sections. An applicable hard rule additionally requires cursor agreement and the
@@ -73,7 +70,7 @@ another document's cursor.
 
 An apply step writes the derived rows for one `(version, commit)` and advances the cursor with a
 conditional update fenced on the predecessor's exact triple
-`(projected_version, projected_commit, compiler_version)` (compass D12). All three fields are in the
+`(projected_version, projected_commit, compiler_version)`. All three fields are in the
 compare set: version alone would let a same-version different-commit writer through, and a set
 without `compiler_version` would let a rebuild and an apply overwrite each other at one version
 without being noticed.
@@ -149,15 +146,15 @@ connection, and a store read inside a transaction that holds it would deadlock t
 than merely slow it.
 
 The store handle is the tenant's warmed `GitDocumentStore` behind `TenantRepos::for_tenant`
-(`crates/mindcore-runtime/src/spoke/entry/authority.rs`; compass D11): it already exposes the chain
+(`crates/mindcore-runtime/src/spoke/entry/authority.rs`): it already exposes the chain
 read (`changes`), the blob read, the lineage read and the collection head listing (`heads`,
 `crates/mindcore-runtime/src/knowledge/store/mod.rs`). The read-only export view is not used — it offers
-`head` and `version` only (`mod.rs:984`, `mod.rs:1013`) — and an absent repository leaf is never
+`head` and `version` only (`crates/mindcore-runtime/src/knowledge/store/mod.rs`) — and an absent repository leaf is never
 opened for a catch-up: the calling read has already found no head and stops before naming a repo.
 
 ### 3.2 Compiler stamp
 
-A compiler mismatch is a **precondition** of the walk, not its first step (compass D13). Before the
+A compiler mismatch is a **precondition** of the walk, not its first step. Before the
 chain walk begins, a document whose `cursor.compiler_version` differs from the active compiler version
 is rebuilt at its cursor: the cursor version's blob is read and compiled outside any transaction, its
 derived rows are replaced in one transaction, and the cursor's compiler version is advanced through
@@ -228,15 +225,15 @@ of unchanged documents, not the enumeration.
 
 A read that names a document ensures that document is projected to its head before answering. A
 finding read additionally ensures every target document its bindings name
-(`derived-views-and-review.md` §5.2).
+(`knowledge-derived-views.md`).
 
 The by-id read that triggers the discipline is `MindKnowledgePort::read`
 (`crates/mindcore-runtime/src/spoke/served_knowledge.rs`): after the claim routes to the file store and
 the head is read, it calls the catch-up seam with the head it already holds, so the catch-up names a
 repository only when a head exists. The answer itself still comes from the head's bytes; the
 catch-up is there so the projection agrees with what was served. `MindKnowledgePort` therefore holds
-the tenant repository cache beside its authorities (compass D11) — today it holds only the latter
-(`served_knowledge.rs:113-116`) and reads heads through the read-only export view.
+the tenant repository cache beside its authorities
+(`served_knowledge.rs`) and reads heads through the read-only export view.
 
 ### 5.1a What a served read does with a failed projection
 
@@ -270,7 +267,7 @@ core names (`documents`, `sections`, `document_index`, `section_index`, `vectors
 refresh obligations and `0008` for the `Supersedes` index — thirteen names in all. The drop
 enumerates `sqlite_master` and takes the intersection with the constant, so the list may name a
 table the database does not hold yet and the rebuild is safe on a tenant that has `0005` without a
-later file (compass D17).
+later file.
 
 Authoritative tables (`finding_review_decisions`, `write_intents`, receipts, claims) are excluded by
 construction and never appear in the constant.
@@ -315,17 +312,16 @@ explicit.
 ## Where it lives
 
 - Migrations: `crates/mindcore-sqlite/migrations/0005_projection.sql`, applied by the embedded
-  migrator (`crates/mindcore-sqlite/src/store.rs:11`) to every tenant authority database.
+  migrator (`crates/mindcore-sqlite/src/store.rs`) to every tenant authority database.
 - Statements, the cursor CAS and the `DERIVED_SET` constant: `crates/mindcore-sqlite/src/projection.rs`
-  (a new module beside `entry.rs`; `lib.rs:3-11` declares none of this name today, and `entry.rs`
+  (declared in `crates/mindcore-sqlite/src/lib.rs` beside `entry.rs`; `entry.rs`
   keeps the write-entry rows).
 - The `Supersedes` index writer: `crates/mindcore-sqlite/src/derived_views.rs`
   (`replace_supersedes` replaces `supersedes_index` with the rest of the derived set). The
-  source-first **read** path is not landed yet — it is new work named by the read-path
-  supersession record (`RPS:78`). Migration:
+  source-first read path is landed in `crates/mindcore-runtime/src/frame.rs`. Migration:
   `crates/mindcore-sqlite/migrations/0008_revocation_and_supersedes.sql`.
-- Catch-up planning and the apply step: `crates/mindcore-runtime/src/knowledge/projection/` (a new module;
-  declared by `knowledge/mod.rs` as `pub mod projection`). It is outside the six-module purity list and
+- Catch-up planning and the apply step: `crates/mindcore-runtime/src/knowledge/projection/`
+  (declared by `knowledge/mod.rs` as `pub mod projection`). It is outside the six-module purity list and
   still names neither the clock nor a connection.
 - Read discipline seam: `crates/mindcore-runtime/src/spoke/entry/catchup.rs` (declared by
   `entry/mod.rs`). Its store reads go through `TenantRepos` (`entry/authority.rs`), the handle
@@ -338,7 +334,7 @@ No new crate. The `knowledge` module stays free of the clock and the connection:
 content and returns rows, and the caller owns the transaction. The catch-up seam returns what it
 advanced — `CatchUpOutcome::Applied { advanced: Vec<(DocumentRef, u64)> }` — and calls nothing in
 the derived-views plan; that plan's refresh hangs off the outcome at the call site
-(`derived-views-and-review.md` §5.2, compass D16).
+(`knowledge-derived-views.md`).
 
 ## Change obligations
 
