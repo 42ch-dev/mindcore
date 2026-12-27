@@ -53,7 +53,7 @@ The crate has an additive opt-in `deliberation` Cargo feature (`default = []`, f
 
 Capability advertisement follows `advertise-only-what-is-installed`:
 
-- The default `mindcore` binary injects no providers and never advertises `absorb` or `deliberate` (`--help` and `--skill` hide them; invoking them returns `CAPABILITY_UNAVAILABLE`; MCP `tools/list` excludes `mind_absorb`/`mind_deliberate` and calling them is `Unknown tool`).
+- The default `mindcore` binary injects no providers and never advertises `absorb` or `deliberate` (`--help` and `--skill` hide them; invoking `absorb` returns `CAPABILITY_UNAVAILABLE`, while `deliberate` is an unrecognized subcommand returning `INVALID_INPUT` unless the binary is built with the `deliberation` feature, where without a `Reasoner` it returns `CAPABILITY_UNAVAILABLE`; MCP `tools/list` excludes `mind_absorb`/`mind_deliberate` and calling them is `Unknown tool`).
 - A composed binary with an injected `Reasoner` advertises `absorb` and `mind_absorb` (and appends the `SKILL_REASONER.md` section to `--skill`); with the `deliberation` feature it also advertises `deliberate` and `mind_deliberate` (and appends `SKILL_DELIBERATION.md`).
 - An injected `Embedder` makes `recall-context` hybrid-rank memory, makes `frame` inject the embedded query vector into the runtime retrieval channel, and makes `search` rank hybrid; without an embedder, `search` returns lexical hits with no embedder calls.
 

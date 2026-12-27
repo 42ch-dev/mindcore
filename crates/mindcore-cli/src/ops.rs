@@ -1,4 +1,6 @@
+use std::future::Future;
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
+use std::pin::Pin;
 
 use chrono::{DateTime, Utc};
 use mindcore_runtime::ingest::{SourceDocument, SourceDocumentInput};
@@ -1252,48 +1254,60 @@ pub async fn source_passage(
 }
 
 /// Write one admin-gated bare-Git source document (`spec.*`) through the runtime document gate.
-pub async fn source_write(
-    mind: &Mind,
+///
+/// Boxed so debug builds of the runtime document gate stay off the caller's stack.
+pub fn source_write<'a>(
+    mind: &'a Mind,
     allow_admin_writes: bool,
-    params: SourceWriteParams<'_>,
-) -> Result<Value, CliError> {
-    if !allow_admin_writes {
-        return Err(CliError::admin_writes_disabled("source write"));
-    }
-    validate_idempotency_key(params.request_id)?;
-    let document = SourceDocument {
-        entry_id: params.entry_id.to_owned(),
-        bytes: params.content.to_owned(),
-    };
-    match mind
-        .write_document_with_receipt(&document, params.expected_base_revision, params.request_id)
-        .await
-    {
-        SpokeResult::Ok((entry, replayed)) => Ok(json!({
-            "entry": entry,
-            "replayed": replayed,
-        })),
-        SpokeResult::Reject(reject) => Err(CliError::from_reject(reject)),
-    }
+    params: SourceWriteParams<'a>,
+) -> Pin<Box<dyn Future<Output = Result<Value, CliError>> + 'a>> {
+    Box::pin(async move {
+        if !allow_admin_writes {
+            return Err(CliError::admin_writes_disabled("source write"));
+        }
+        validate_idempotency_key(params.request_id)?;
+        let document = SourceDocument {
+            entry_id: params.entry_id.to_owned(),
+            bytes: params.content.to_owned(),
+        };
+        match mind
+            .write_document_with_receipt(
+                &document,
+                params.expected_base_revision,
+                params.request_id,
+            )
+            .await
+        {
+            SpokeResult::Ok((entry, replayed)) => Ok(json!({
+                "entry": entry,
+                "replayed": replayed,
+            })),
+            SpokeResult::Reject(reject) => Err(CliError::from_reject(reject)),
+        }
+    })
 }
 
 /// Import one admin-gated batch of path-carrying source documents through the same gate.
-pub async fn source_import(
-    mind: &Mind,
+///
+/// Boxed so debug builds of the runtime document gate stay off the caller's stack.
+pub fn source_import<'a>(
+    mind: &'a Mind,
     allow_admin_writes: bool,
-    batch_id: &str,
-    documents: &[SourceDocumentInput],
-) -> Result<Value, CliError> {
-    if !allow_admin_writes {
-        return Err(CliError::admin_writes_disabled("source import"));
-    }
-    validate_idempotency_key(batch_id)?;
-    match mind.import_source_documents(batch_id, documents).await {
-        SpokeResult::Ok(result) => serde_json::to_value(result).map_err(|err| {
-            CliError::internal(format!("failed to serialize source import result: {err}"))
-        }),
-        SpokeResult::Reject(reject) => Err(CliError::from_reject(reject)),
-    }
+    batch_id: &'a str,
+    documents: &'a [SourceDocumentInput],
+) -> Pin<Box<dyn Future<Output = Result<Value, CliError>> + 'a>> {
+    Box::pin(async move {
+        if !allow_admin_writes {
+            return Err(CliError::admin_writes_disabled("source import"));
+        }
+        validate_idempotency_key(batch_id)?;
+        match mind.import_source_documents(batch_id, documents).await {
+            SpokeResult::Ok(result) => serde_json::to_value(result).map_err(|err| {
+                CliError::internal(format!("failed to serialize source import result: {err}"))
+            }),
+            SpokeResult::Reject(reject) => Err(CliError::from_reject(reject)),
+        }
+    })
 }
 
 /// Decide and settle one capture through the injected reasoner (`Mind::absorb`), returning the

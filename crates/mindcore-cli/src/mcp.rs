@@ -775,7 +775,7 @@ fn dispatch_tool(
     app: &MindcoreApp,
 ) -> Result<Value, CliError> {
     let config = MindConfig::from_args(conn)?;
-    block_on(async {
+    block_on(Box::pin(async {
         let opened = open_mind_with(&config, app.runtime()).await?;
         let mind = &opened.mind;
         let result = async {
@@ -1325,7 +1325,7 @@ fn dispatch_tool(
         .await;
         opened.close().await;
         result
-    })
+    }))
 }
 
 fn req_str<'a>(args: &'a Value, field: &str) -> Result<&'a str, CliError> {

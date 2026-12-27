@@ -254,7 +254,7 @@ The runnable example is [`crates/mindcore-cli/examples/custom_provider_cli.rs`](
 
 Capabilities are advertised truthfully (`advertise-only-what-is-installed`):
 
-- The default `mindcore` binary injects no providers and never advertises `absorb` or `deliberate` in CLI help, `--skill`, or MCP `tools/list`; invoking them fails with `CAPABILITY_UNAVAILABLE` (CLI) or `Unknown tool` (MCP).
+- The default `mindcore` binary injects no providers and never advertises `absorb` or `deliberate` in CLI help, `--skill`, or MCP `tools/list`; invoking `absorb` fails with `CAPABILITY_UNAVAILABLE` (CLI) or `Unknown tool` (MCP). On a default build without the `deliberation` Cargo feature, `deliberate` is an unrecognized subcommand (`INVALID_INPUT`, exit `2`); a build with the `deliberation` feature but no installed `Reasoner` hides it from `--help` and returns `CAPABILITY_UNAVAILABLE`.
 - A composed binary's `--skill` output appends only the capability sections for installed providers (`SKILL_REASONER.md`, and `SKILL_DELIBERATION.md` with the `deliberation` feature) plus the consumer `skill_addendum`.
 - Injecting a `Reasoner` unlocks `absorb` and `mind_absorb`.
 - Injecting a `Reasoner` with the opt-in `deliberation` Cargo feature unlocks `deliberate` and `mind_deliberate`. The feature forwards `mindcore-runtime/deliberation` and keeps every build 100% network-free (no HTTP client, no Tokio).

@@ -120,7 +120,7 @@ pub(crate) fn execute_command_with(
         subject,
     } = command
     {
-        return block_on(ops::init(
+        return block_on(Box::pin(ops::init(
             conn,
             app.runtime(),
             InitParams {
@@ -130,13 +130,13 @@ pub(crate) fn execute_command_with(
                 server_name: app.server_name(),
                 command: app.mcp_command(),
             },
-        ));
+        )));
     }
 
     // Tenant-level lifecycle commands do not require a pre-existing `--mind-id`.
     if let Command::Mind { command: mind_cmd } = command {
         let tenant_cfg = TenantConfig::from_args(conn)?;
-        return block_on(async {
+        return block_on(Box::pin(async {
             let opened = open_store_with(&tenant_cfg, app.runtime()).await?;
             let result = async {
                 match mind_cmd {
@@ -158,11 +158,11 @@ pub(crate) fn execute_command_with(
             .await;
             opened.close().await;
             result
-        });
+        }));
     }
 
     let config = MindConfig::from_args(conn)?;
-    block_on(async {
+    block_on(Box::pin(async {
         let opened = open_mind_with(&config, app.runtime()).await?;
         let mind = &opened.mind;
         let result = async {
@@ -771,7 +771,7 @@ pub(crate) fn execute_command_with(
         .await;
         opened.close().await;
         result
-    })
+    }))
 }
 
 /// Derive the public relative display path for one `source import --file` argument.
@@ -831,6 +831,16 @@ pub(crate) fn emit_success(value: &Value, as_json: bool) -> io::Result<()> {
     out.flush()
 }
 
+pub(crate) fn emit_error(error: &CliError, as_json: bool) {
+    let mut err = io::stderr().lock();
+    if as_json {
+        let _ = writeln!(err, "{}", error.render_json());
+    } else {
+        let _ = writeln!(err, "{error}");
+    }
+    let _ = err.flush();
+}
+
 #[cfg(test)]
 mod tests {
     use super::source_import_display_path;
@@ -861,14 +871,4 @@ mod tests {
             assert_eq!(err.code, "INVALID_INPUT");
         }
     }
-}
-
-pub(crate) fn emit_error(error: &CliError, as_json: bool) {
-    let mut err = io::stderr().lock();
-    if as_json {
-        let _ = writeln!(err, "{}", error.render_json());
-    } else {
-        let _ = writeln!(err, "{error}");
-    }
-    let _ = err.flush();
 }
