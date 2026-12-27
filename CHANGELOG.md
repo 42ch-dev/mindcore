@@ -2,43 +2,42 @@
 
 ## [0.3.0-rc.1] - 2026-12-27
 
-### Added
+> **Prerelease (`0.3.0-rc.1`):** Git-only tag and GitHub Pre-release. No crates.io upload runs for a SemVer prerelease; the stable `v0.3.0` release remains Owner-manual via `.github/workflows/new-release.yml`.
 
-- **core:** Share deterministic CJK+ASCII tokenizer and bump compiler version
+### Highlights since `v0.2.0`
 
-- **recall:** Rank Knowledge entries by query in recall_context
+- **Shared CJK+ASCII tokenizer, query-ranked `recall_context`, and `MindFrame` fixes ([#276](https://github.com/42ch-dev/mindcore/pull/276)):**
+  - Added zero-dependency `mindcore_base::tokenize` (`is_cjk_ideograph`, `is_single_cjk_term`, `tokenize`, `query_terms`, `MAX_QUERY_TERMS = 128`), wired across `mindcore-runtime` (`spoke/policy.rs`, `spoke/entry/catchup.rs`, `spoke/served_knowledge.rs`), `mindcore-sqlite` (`retrieval.rs`), and `mindcore-spi` (`workflows.rs`), and bumped projection `compiler::VERSION` to `"canonical-knowledge/3"`.
+  - Passed `request.query` into `release_knowledge` / `knowledge_release` via `KnowledgeReleaseQuery.query`, ranking matching entries by `(score DESC, entry_id ASC)` while keeping strict `entry_id ASC` digest folding, `query.budget`-bounded candidate retention, and the 50/50 bidirectional water-filling budget.
+  - Closed `I-000241` (included revoked-only and conflict-chain revoked Facts in `suppressed_facts` / `FrameContent.suppressed` / `CompletenessFlags.suppressed`, keeping `Vec<String>` compatibility, and added typed `SuppressionReason::{Superseded, Revoked, SupersededAndRevoked}` in additive `suppressed_reasons` / `suppressed_fact_reasons` `BTreeMap` fields omitted when empty).
+  - Closed `I-000254` (serde-defaulted `source_id`, `quote_span`, and `version` provenance fields on `FrameItem::Knowledge` and `RetrievalCandidate`, with truthful `anchor_status` in `mindcore-reference`), `I-000243` (`tools.rs` `read_container_view_output()` schema descriptions and layered-read spec aligned to `node_kind` `"collection"` / `"document"`), and `I-000256` (fail-closed `FrameSnapshot::revalidate_host_selections` with strict `HostTarget::{Memory, Knowledge { collection }}` routing, live same-transaction checks, and triple `record_id` `section_id` validation).
 
-- **frame:** Add typed SuppressionReason map and share tokenizer in workflows
+- **Option 2a pure-SQLite review, `knowledge_supersede` / `knowledge_revoke`, and safety fixes ([#277](https://github.com/42ch-dev/mindcore/pull/277)):**
+  - Added `Mind::ensure_review_writable()` and `PublishPlan::PureSqliteFresh` so fresh `review`, `review_with_receipt`, and `dismiss_candidate` run atomically under `AccessMode::SharedSqlite` when no `journal_dir` publisher is attached (strictly gated by live `review` grant; `ReadOnly` still refuses `READ_ONLY_SECONDARY`, unsettled receipts from a prior publisher-bound handle still refuse `OUTCOME_UNCERTAIN`, and attached publishers remain `ReadWrite`-only). Pending candidates remain invisible to `recall` / `recall_context` until reviewed.
+  - Exposed `Mind::knowledge_supersede`, `Mind::knowledge_revoke`, and `KnowledgeRetireOutcome` (re-exported under `#[cfg(feature = "spoke")]`) backed by `mindcore_sqlite::{supersede_entry_in, revoke_entry_in}` in one `BEGIN IMMEDIATE` transaction with live `knowledge_write` grant checks, JCS SHA-256 idempotency receipts, `StoredRevisionStale` CAS guards, registered-carrier / self-supersede / reserved document-entry refusals, and hiding across all five read surfaces (`knowledge_get`, `knowledge_list`, `knowledge_list_page`, `recall_context`, `assemble_mind_frame`).
+  - Closed `I-000155` (host-supplied `CreateAdmission` policy defaulting to `DenyAll` via `MemoryAdapter::with_create_admission(...)`, enforced before `self.repository.space(...)` so unauthorized peers receive identical undetailed `NOT_AUTHORIZED` for served `memory.spaces.create`), `I-000489` (`assert_wal_journal_mode` in `initialize_shared_sqlite` before `PRAGMA query_only = OFF`), and `I-000491` (`extensions_wire` and `batch_extensions_wire` reject non-object, non-null JSON values with `INVALID_INPUT`).
 
-- **runtime:** Allow pure-SQLite review and dismiss under SharedSqlite
+- **Zero-glue `mindcore-nshm` and `mindcore-cli` lifecycle closure ([#278](https://github.com/42ch-dev/mindcore/pull/278)):**
+  - `mindcore-nshm`: added `listCandidates`, `assembleMindFrame`, `supersedeKnowledge`, `revokeKnowledge`, and Option 2a pure-SQLite `review` when `journalDir` is omitted; gated `MindcoreClient::access_mode()` and `try_promote_writer()` on `writer_ready` via `effective_access_mode_kind` (closes `I-000495`); recorded and packaged `nsh-api/` compatibility snapshots so downstream `nsh check` sees an API record.
+  - `mindcore-cli`: added `mind create`/`list`/`get` (tenant-level `create`/`list` require no `--mind-id`), `subject ensure`, `grant issue`/`revoke`/`list`, `candidates list`, `frame` CLI subcommand and default `mind_frame` MCP tool, `knowledge supersede`/`revoke` CLI subcommands and `--allow-admin-writes`-gated `mind_knowledge_supersede` / `mind_knowledge_revoke` MCP tools, and opt-in `capture --auto-promote` / `mind_capture.auto_promote` (default `false`, pre-checks live `review` + `records_write` grants and supports Option 2a under `shared_sqlite` without `--journal-dir`).
+  - Closed the MCP connection (`opened.close().await`) before sending the reply so consecutive writes release the writer lock promptly, and updated embedded `crates/mindcore-cli/SKILL.md` and `docs/cli-mcp.md`.
 
-- **runtime:** Expose Mind::knowledge_supersede and Mind::knowledge_revoke
+- **`Mind Viewer` living workbench, `agents-hub-nshm` stable bump, and `I-000496` ([#279](https://github.com/42ch-dev/mindcore/pull/279)):**
+  - Added an EN/ZH multi-token AND search bar with cross-tab hit jumps (`SearchBar.tsx`), an in-flow `模拟 Agent 上下文` preview backed by `assembleMindFrame` and `recallContext` (`ContextPreview.tsx`), and an expandable Option 2a `待审候选` review queue (`CandidateQueue.tsx`) wired to `listCandidates` / `review` via journal-less `runCandidateReview` in `shared_sqlite` while keeping import, bare-Git, and knowledge-retire writes disabled outside `read_write`.
+  - Added Knowledge `以新内容替代` and `撤回此条` actions (`Item.tsx`, `KnowledgeModals.tsx`) with `sourceAnchor` preservation, `extensions.mindcore.prior_versions` chaining, authority-and-Mind-scoped withdrawn history (`查看已撤回`), best-effort orphan rollback on failure, and calm inline conflict notices (`刷新最新内容`) that disable stale double-submit while keeping the edited draft intact.
+  - Bumped `agents-hub-nshm` from `0.4.0-rc.1` to stable `0.4.0` in `apps/mind-viewer/nsh.{json,lock}`, synced `apps/mind-viewer/DESIGN.md` and `.agents/specs/applications/mind-viewer.md`, and re-read live `normalizeAccessMode(client.accessMode())` inside `runWithTracking` (closes `I-000496`).
 
-- **nshm,cli:** Zero-glue lifecycle bootstrap, frame, supersede/revoke, Option 2a review, and nsh-api ([#278](https://github.com/42ch-dev/mindcore/issues/278))
+- **Post-`v0.2.0` docs alignment, ADR cleanup, and `v0.3` residuals ([#275](https://github.com/42ch-dev/mindcore/pull/275), [#280](https://github.com/42ch-dev/mindcore/pull/280)):**
+  - Aligned bilingual `README.md` and `README.zh-CN.md` (removed stale `Status: alpha` badge, updated Route B / Route A-lite storage status and crates.io OIDC Trusted Publishing guidance), fixed `docs/migrating-from-tools-adopt.md` schema classification (`schema_divergent` vs. `schema_unrecognized`, closes `I-000499`), refreshed `docs/serving.md` against runtime/daemon code (closes `I-000313`), and updated `docs/releasing.md` to reflect that all six public crates are claimed on crates.io with Trusted Publishing active.
+  - Pruned `.agents/adr/proposed/` from 29 to 7 ADRs (6 moved to `rejected/`, 16 partial-promotion twins removed in favor of their surviving `implemented/` records) with a complete disposition table in `.agents/adr/implemented/process/2026-12-26-v03-scope-pruning-and-adr-cleanup.md`.
+  - Shared the `writer_ready` readiness predicate across `TenantRepos`, `FrameComposition`, and `DynamicDocumentStore` so half-promoted clients serve read-only without poisoning the read-only cache (closes `I-000503`), updated `Status:` headers and removed stale `proposed/` twin pointers across all 16 surviving sole-authority `implemented/` ADRs plus `.agents/specs/testing/eval-contract.md` (closes `I-000501`), and refreshed doc-comments in `crates/mindcore-runtime/src/{serving,tools}.rs` (closes `I-000502`).
 
-- **mind-viewer:** Living workbench (search, context preview, candidate queue, supersede/revoke), agents-hub-nshm stable bump, and I-000496 ([#279](https://github.com/42ch-dev/mindcore/issues/279))
+### Upgrade & compatibility notes
 
-### Documentation
-
-- Align post-release docs, fix schema/serving refs, and prune proposed ADRs ([#275](https://github.com/42ch-dev/mindcore/issues/275))
-
-### Fixed
-
-- **frame:** Close I-000241, I-000254, I-000243, and I-000256
-
-- **frame:** Address L1 QC findings in host revalidation and CJK scoring
-
-- **runtime:** Update serving parity compiler_version, fix m2 test, cap policy query_terms
-
-- **core:** Close I-000155, I-000489, and I-000491
-
-- **core:** Accept route knowledge identities in host revalidation and bound ranked candidates
-
-- **runtime:** Check anchor section_id when decoding triple record_id without entry_id
-
-- **runtime:** Guard document entries on knowledge retire and update facade docs
-
-- **runtime,nshm,adr:** Gate frame readiness on writer_ready, refresh doc-comments, and update 16 ADR headers ([#280](https://github.com/42ch-dev/mindcore/issues/280))
+- **No new SQLite migrations:** Schema migrations `0001`–`0027` are unchanged since `v0.2.0`.
+- **Projection compiler version:** `compiler::VERSION` is bumped to `"canonical-knowledge/3"` ([#276](https://github.com/42ch-dev/mindcore/pull/276)) alongside the shared CJK+ASCII tokenizer.
+- **Fail-closed serving and input validation:** Served `memory.spaces.create` defaults to `CreateAdmission::DenyAll` unless hosts configure `MemoryAdapter::with_create_admission(...)` (`I-000155`); `extensions_wire` and `batch_extensions_wire` reject non-object, non-null JSON values (`I-000491`); and `initialize_shared_sqlite` asserts WAL journal mode before clearing `query_only` (`I-000489`) ([#277](https://github.com/42ch-dev/mindcore/pull/277)).
+- **`mindcore-nshm` API record:** `crates/mindcore-nshm` now ships `nsh-api/` compatibility records for downstream `nsh check` ([#278](https://github.com/42ch-dev/mindcore/pull/278)).
 
 ## [0.2.0] - 2026-12-26
 
