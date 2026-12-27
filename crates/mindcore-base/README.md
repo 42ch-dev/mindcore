@@ -16,6 +16,7 @@ This crate holds the storage-agnostic domain core and performs no input or outpu
 - `ir` defines intermediate representations, wire conversions, and borrowed-transaction repository traits.
 - `knowledge` defines scoped knowledge entry rules, provenance anchors, and the adoption write port.
 - `memory` defines scoped recall query types.
+- `tokenize` defines deterministic CJK and ASCII lexical tokenization used by Memory and Knowledge ranking.
 
 ## Documentation
 

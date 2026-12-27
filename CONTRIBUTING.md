@@ -31,12 +31,13 @@ authority. ADRs record the decision and its rationale, not a second dependency d
 
 ## CI
 
-`.github/workflows/ci.yml` runs three independent lanes on every pull request, merge-queue entry
-and push to `main` — `lint` (fmt, SQLx offline-cache freshness, the SemVer and migration checkers,
-clippy), `tooling` (the Node/tooling, docs-only classifier, affected-package selector and
-test-supervisor tests) and `tests` — together with the `corpus` job (specs/ADR lint and the
-release tooling) and the `rust` aggregate, which fails unless every lane succeeded or every lane
-was skipped behind a proven documentation-only verdict. `.github/workflows/codeql.yml` runs the
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs five independent lanes on every pull request, merge-queue entry,
+and push to `main`: `lint` (fmt, SQLx offline-cache freshness, the SemVer and migration checkers,
+and clippy), `tooling` (the Node/tooling, docs-only classifier, affected-package selector,
+test-supervisor, and Viewer import-boundary tests), `tests` (workspace tests), `nshm` (the Native
+Shell consumer fixture), and `windows` (Windows checks). Alongside those five lanes, the `corpus`
+job lints specs, ADRs, and release tooling, and the `rust` aggregate fails unless every lane
+succeeded or all five lanes were skipped behind a proven documentation-only verdict. `.github/workflows/codeql.yml` runs the
 advanced CodeQL analyses on a push to `main`, on a merge-queue entry, on a weekly schedule and by
 manual dispatch; a pull request runs no CodeQL. A push to any other branch runs neither: its pull
 request runs CI against the merge of its head into its base, not the pushed head commit alone.
@@ -56,9 +57,9 @@ merge base against the head. A base commit older than this gate has no gate to r
 definition applies the same allowlist itself; no file from the head's tree is ever executed. The gate
 fails closed — an empty change, an unreadable base, an unobtainable head commit, a missing or invalid
 SHA, or a detector failure runs every job. Only a documentation-only pull request or merge-queue
-entry skips the `lint`, `tooling` and `tests` lanes — the `rust` aggregate then passes without them —
-and skips the CodeQL analysis of that merge-queue entry; `corpus` still runs, so a malformed spec or
-ADR fails before merge. A main push always runs the full suite: it has no base to compare against.
+entry skips the `lint`, `tooling`, `tests`, `nshm`, and `windows` lanes (the `rust` aggregate then
+passes without them) and skips the CodeQL analysis of that merge-queue entry. `corpus` always runs,
+so a malformed spec or ADR fails before merge. A main push always runs the full suite: it has no base to compare against.
 
 Workspace tests run under `tooling/ci/test-supervisor.sh`. It preserves the command's output and
 exit status, applies the documented credential masking, and on its deadline retains process/thread
@@ -101,9 +102,8 @@ feature set and default features. Feature names, implication chains and default 
 the published contract ([`docs/semver.md`](docs/semver.md)), and `.github/workflows/ci.yml`
 checks the feature matrix.
 
-The TypeScript-host delivery form is the single typed `"mindcore"` Native Shell module in
-`crates/mindcore-nshm`; the retired Node addon and its separate bindings package are no longer
-part of the workspace. See `README.md`, `docs/semver.md` and `docs/releasing.md` for the delivery
+The sole in-process TypeScript-host delivery form is the typed `"mindcore"` Native Shell module in
+`crates/mindcore-nshm`. See `README.md`, `docs/semver.md` and `docs/releasing.md` for the delivery
 forms and release contract.
 
 ## Decisions

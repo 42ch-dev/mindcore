@@ -33,53 +33,9 @@ SPOKE Connect is the cross-process contract, and no HTTP endpoint exists.
 ## The Native Shell form
 
 `crates/mindcore-nshm` is not a served API and carries no transport.
-It is the only in-process TypeScript-host form.
-A Native Shell engine links this module, which exports the typed `"mindcore"` specifier that TSX imports and nothing beneath it.
-
-The host owns the authority root and the durable journal root when a staged write needs one.
-The host supplies the tenant and authenticated principal, and it calls `await client.close()`.
-The module opens no socket, reads no ambient credential, and keeps no global registry.
-See [`native-shell-module.md`](../.agents/specs/architecture/native-shell-module.md) for the current contract.
-
-Its writes match the facade and require an `idempotencyKey` of `1` to `128` control-free bytes.
-The keyed writes are `capture`, `review`, `absorb`, `adopt`, `knowledgePut`, `knowledgePutCarrier`, and `writeDocument`.
-Each write runs the same validated admission and gate as the Rust handle.
-Each write returns one receipt with `state`, `replayed`, `requestDigest`, and per-target `outcomes`.
-The receipt also includes `provenance` naming the principal, Mind, operation, artifact IDs, committed revision, and timestamps.
-
-`adopt` works only when the host configures a source route.
-
-- `OpenClientOptions.adoptionRoute` (`{ scopeId, sourceCollection }`) is the one shared source for both `openMind` and `openMindAs`.
-- Without `adoptionRoute`, `adopt` returns the fixed refusal `NOT_AUTHORIZED`.
-- An invalid or empty route returns `INVALID_INPUT` before creating any authority directory.
-
-Idempotency and grant checks follow these rules.
-
-- Repeating a key with the same request replays one record and its receipt (`replayed: true`).
-- Reusing a key with a different request fails with `IDEMPOTENCY_CONFLICT`.
-- `writeReceipt` resolves a key only under the handle's own principal and Mind.
-  Another principal reads `unknown` without learning whether the key exists or which digest it binds.
-- A cell principal opens its own granted handle through `openMindAs`.
-  Its principal is fixed at open with no caller switching.
-- `issueGrant`, `listGrants`, and `revokeGrant` manage the grants behind `openMindAs`.
-  No grant is cached, so revoking a grant rejects the next call on an already-open handle.
-
-None of these operations are served.
-The module opens no listener and changes no wire operation.
-
-The default dependency closure of `mindcore-nshm` is persistence-only.
-It enables no default features, no `deliberation` feature, and no `serving` transport.
-It links neither `spoke-connect` nor `libp2p`.
-It depends on `mindcore-runtime` with `default-features = false, features = ["spoke"]`.
-Its own `deliberation` feature forwards `mindcore-runtime/deliberation` and exports `deliberate`.
-
-The Rust assertions in [`crates/mindcore-consumer-tests/tests/serving_feature.rs`](../crates/mindcore-consumer-tests/tests/serving_feature.rs) and `cargo tree -p mindcore-nshm` both enforce this closure.
-The fixture in [`fixtures/native-shell-consumer/`](../fixtures/native-shell-consumer) compiles the module headless.
-Run `nsh check` against the declarations Native Shell generates, then run `nsh test` to execute the deterministic test journey.
-That journey covers client and handle lifecycles, keyed writes with replays, conflicts, and receipts, cell-principal grants with live revocation, paged reads past the 512-row limit, and context packs.
-
+It is the only in-process TypeScript-host form, exporting the typed `"mindcore"` module for Native Shell engines.
+See [The Native Shell form](quickstart.md#the-native-shell-form) for the usage guide and API summary, and [`native-shell-module.md`](../.agents/specs/architecture/native-shell-module.md) for the normative contract.
 To serve peers, assemble `MindcoreServe` or run `mindcore-daemon`.
-`mindcore-nshm` never opens a listener.
 
 ## Run the reference host
 
@@ -208,8 +164,19 @@ To enable semantic ranking, reasoning, or a policy hook, assemble your own `Mind
 An embedding host reaches `recall_context`, `absorb`, and `deliberate` in process through the `Mind` handle with its own bound providers.
 Neither the daemon nor `mindcore-runtime` supplies defaults, so absent providers behave the same way there.
 
+Lexical ranking uses `mindcore_base::tokenize` (CJK and ASCII tokenization) for both Memory and Knowledge.
+`tools.mindcore.recall_context` ranks Knowledge entries by query when `query` is supplied, and compiles documents with `canonical-knowledge/3` (`compiler::VERSION`).
+`tools.mindcore.assemble_mind_frame` reports typed `suppressed_reasons` (`SuppressionReason`) alongside the frame completeness flags.
+
 The manifest sets `host_id` from the config file and sets `roles` to `["data-store"]`.
 Capabilities and tools are derived from what is served, and the daemon adds no capability string of its own.
+
+### Gate served space creation with `CreateAdmission`
+
+Served `memory.spaces.create` defaults to `CreateAdmission::DenyAll`, so unreceipted create calls fail closed with the undetailed admission refusal.
+Hosts that expose served creation configure an explicit predicate with `MemoryAdapter::with_create_admission(CreateAdmission::policy(...))`.
+Caller-scoped idempotency deduplication (`admission::probe`) runs before the policy check, so a replay of an already-committed create returns its recorded receipt even if the predicate changes later.
+Hosts that also configure an `AdoptionRoute` must deny shared adoption `scope_id` values inside their `CreateAdmission` predicate so peers cannot create a Mind colliding with the shared source.
 
 ## Assemble a custom host with `mindcore-runtime`
 
@@ -271,7 +238,7 @@ Populate every field that `mindcore-runtime` cannot invent.
 | `principals` | Mapping from peer ID to `Principal` | Used for workflow tools and every composed operation. Never read from the wire. |
 | `principal_tenants` | Mapping from principal ID to tenant ID | History prune deduplication sees only Connect's retry key, which carries a principal and no session, so it selects the tenant from this map. No `Default` exists. Supply the same correspondence as `principals`. |
 | `providers` | Embedder, reasoner, policy hook, and domain lens | Injected into each workflow call. Absent providers degrade except for `deliberate`. |
-| `tools` | Extra host tools | Runtime-reserved IDs are dropped. Those twelve IDs are the four workflow tools, `read_container_view`, the six extension tools, and retired `tools.mindcore.adopt`. |
+| `tools` | Extra host tools | Runtime-reserved IDs are dropped: the workflow tools, `read_container_view`, the extension tools, and retired `tools.mindcore.adopt`. |
 
 There is no route map.
 A served call names a Mind on the wire with `space_id` or the knowledge scope's `scope_id`.
@@ -415,7 +382,7 @@ The manifest reflects composed operations and registrations, never a host-suppli
 - `spoke-knowledge-adoption` appears when an adoption source is configured.
 - `spoke-judgment` appears when `tools.mindcore.deliberate` is registered.
   One capability ID is added per registered tool.
-  When knowledge operations are composed, the runtime registers eleven tool IDs (the four workflow tools, `read_container_view`, and the six extension tools), plus any host tools that pass the reserved-ID filter.
+  When knowledge operations are composed, the runtime registers the workflow tools, `read_container_view`, and the extension tools, plus any host tools that pass the reserved-ID filter.
   The `mindcore` namespace appears when at least one tool is registered.
 - The retired tool `tools.mindcore.adopt` is dropped from every registration.
   No manifest advertises it, and no handler answers it.

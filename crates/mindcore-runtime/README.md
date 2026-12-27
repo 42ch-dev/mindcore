@@ -7,11 +7,12 @@ It re-exports the storage, boundary, and service provider interface types that R
 - `MindStore`, `TenantDb`, and `TenantAuthorities`
 - `OpenMode` and `AccessMode::SharedSqlite`
 - `CallerId`, `MindId`, and `KnowledgeScope`
+- `KnowledgeRetireOutcome` (returned by `Mind::knowledge_supersede` and `Mind::knowledge_revoke`)
 - `SpokeResult` and the workflow and provider traits
 
 ## Single-source rule
 
-Take the whole Mindcore crate family from one source. Use the registry only when a supported family release exists. Otherwise, pin one Git revision with `{ git = "https://github.com/42ch-dev/mindcore" }`. Do not mix registry crates and Git crates across the family, or your build can load two incompatible copies of the same types.
+Take the whole Mindcore crate family from one source: use matching published crates.io versions for stable builds, or pin one Git revision with `{ git = "https://github.com/42ch-dev/mindcore" }` for unreleased or prerelease changes. Do not mix registry crates and Git crates across the family, or your build can load two incompatible copies of the same types.
 
 ## Cargo features
 
@@ -56,7 +57,7 @@ async fn open_and_create(db_path: &std::path::Path) -> SpokeResult<Mind> {
 }
 ```
 
-For multi-process access, call `MindStore::open_with_mode` with `OpenMode::{ReadWrite, ReadOnly, Auto}`, such as `MindStore::open_with_mode(db_path, OpenMode::Auto)`. Under `OpenMode::Auto`, a secondary process may open in `AccessMode::SharedSqlite` when another process holds the companion writer lock.
+For multi-process access, call `MindStore::open_with_mode` with `OpenMode::{ReadWrite, ReadOnly, Auto}`, such as `MindStore::open_with_mode(db_path, OpenMode::Auto)`. Under `OpenMode::Auto`, a secondary process may open in `AccessMode::SharedSqlite` when another process holds the companion writer lock. In `SharedSqlite` mode, journal-less `review`, `review_with_receipt`, and `dismiss_candidate` also run concurrently (gated by live `review` grants); attaching a `journal_dir` publisher keeps two-phase projection `ReadWrite`-only. `Mind::knowledge_supersede` and `Mind::knowledge_revoke` retire live Knowledge entries with `KnowledgeRetireOutcome` and require exclusive `ReadWrite` ownership.
 
 To run a complete program, execute `cargo run --locked -p mindcore-runtime --example mind_facade` from the repository checkout.
 

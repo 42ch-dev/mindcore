@@ -11,7 +11,8 @@
 This crate provides a SQLite Write-Ahead Logging storage adapter over one local database file. It implements Mindcore's record, knowledge, cognition, grant, receipt, and memory embedding persistence:
 
 - One writer and unlimited readers share the database across processes. Writers hold a companion operating system lock file at `<store-dir>/.<db-file-name>.writer.lock`, and readers open with `PRAGMA query_only = ON`.
-- `MindStore::open_with_mode` accepts `OpenMode::{ReadWrite, ReadOnly, Auto}`, and `MindStore::open` defaults to `OpenMode::ReadWrite`. `AccessMode::SharedSqlite` supports single-transaction atomic writes when another process owns exclusive writes.
+- `MindStore::open_with_mode` accepts `OpenMode::{ReadWrite, ReadOnly, Auto}`, and `MindStore::open` defaults to `OpenMode::ReadWrite`. `AccessMode::SharedSqlite` supports single-transaction atomic writes and journal-less pure-SQLite `review` and `dismiss_candidate` when another process owns exclusive writes.
+- Knowledge release in `recall_context` ranks admitted entries with deterministic CJK and ASCII lexical scoring from `mindcore_base::tokenize` when a query is supplied.
 - The crate ships immutable, append-only embedded migrations and an offline `.sqlx` query cache so consumers compile without `DATABASE_URL`.
 
 ## Cargo features

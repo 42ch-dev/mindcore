@@ -29,7 +29,7 @@ Review consumes a candidate exactly once, with one of four outcomes:
 - `drop` projects no records.
 - `dismiss` consumes the candidate without creating a record.
 
-A retained record keeps the candidate's placement (`space`, `subject`, and context) and the caller's attribution. Recall reads live records only, ordered by `created_at DESC, record_id`.
+A retained record keeps the candidate's placement (`space`, `subject`, and context) and the caller's attribution. Recall reads live records only. When `query` is supplied, recall ranks records by deterministic CJK and ASCII lexical score descending (using `mindcore_base::tokenize`), with `created_at DESC, record_id ASC` tie-breaking. When `query` is omitted, recall uses `created_at DESC, record_id ASC`.
 
 ### Idempotency and replay
 
@@ -62,7 +62,7 @@ A create passes `expected_base_revision = None` and succeeds only when the entry
 
 `history_floor_revision` is the persisted replay floor. It names the first revision above the newest deleted preimage and defaults to `1`, so a fresh row reports that nothing has been pruned. Replay checks that floor before selecting a checkpoint, so a pruned preimage never returns current content. Any positive request below the floor fails with `HISTORY_TRUNCATED`.
 
-Retirement is a marker, not a deletion. A retired entry resolves to its live terminal through the retirement chain, bounded at 32 edges. When a chain cannot resolve (because of a cycle, an ambiguous merge, a missing hop, or too many edges), the call refuses with `SOURCE_RETIRED` and `details.retirement_chain`.
+Retirement is a marker, not a deletion. `knowledge_supersede` marks a live entry superseded by another live entry, and `knowledge_revoke` withdraws a live entry without a successor (both return `KnowledgeRetireOutcome`). Both refuse registered carriers and reserved `spec.` document entries, and they enforce `expected_base_revision` when provided. A retired entry resolves to its live terminal through the retirement chain, bounded at 32 edges. When a chain cannot resolve (because of a cycle, an ambiguous merge, a missing hop, or too many edges), the call refuses with `SOURCE_RETIRED` and `details.retirement_chain`.
 
 ### Adoption and provenance
 

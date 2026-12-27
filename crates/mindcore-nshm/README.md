@@ -18,7 +18,7 @@ The module exports two classes, `MindcoreClient` and `MindHandle`.
 
 Open a client with `MindcoreClient.open(options: OpenClientOptions)`. Pass `authorityRoot`, `tenant`, and `principalId`, plus optional `journalDir`, `adoptionRoute`, and `mode`. The `mode` option uses `OpenModeKind` with values `"read_write"`, `"read_only"`, or `"auto"`.
 
-- `accessMode()` returns `AccessModeKind` with values `"read_write"`, `"shared_sqlite"`, or `"read_only"`, and `tryPromoteWriter()` attempts writer promotion.
+- `accessMode()` returns `AccessModeKind` with values `"read_write"`, `"shared_sqlite"`, or `"read_only"` (gated by `writer_ready` so `"read_write"` is reported only after writer setup finishes), and `tryPromoteWriter()` attempts writer promotion in place.
 - `createMind`, `listMinds`, `getMind`, and `openMind` manage Mind lifecycles, and `openMindAs(mindId, principalId)` opens a cell principal's granted handle.
 - `MindcoreClient.parseRefusal(error)` returns `MindcoreRefusal | null` and keeps both `code` and `details`.
 
@@ -26,10 +26,12 @@ Open a client with `MindcoreClient.open(options: OpenClientOptions)`. Pass `auth
 
 A `MindHandle` provides these operations:
 
-- Typed reads cover single and paged Knowledge, `cognitionRead`, `recall`, `recordsList`, and `recallContext` with optional `knowledgeReserve`.
-- Keyed writes return provenance-backed receipts.
+- Typed reads cover single and paged Knowledge, `cognitionRead`, `recall`, `recordsList`, `listCandidates`, `assembleMindFrame`, and `recallContext` with optional `knowledgeReserve`.
+- Keyed writes return provenance-backed receipts, including `supersedeKnowledge`, `revokeKnowledge`, and `review`. When `journalDir` is omitted, `review` runs pure-SQLite settlement in both `"read_write"` and `"shared_sqlite"` modes (gated by live `review` grants); configuring `journalDir` keeps two-phase projection `"read_write"`-only.
 - Grant helpers manage access grants.
 - `deliberate` is available when you enable the `deliberation` feature.
+
+The crate bundles its checked API compatibility manifest under `nsh-api/` (maintained with `nsh compat record` and verified by `nsh compat check`).
 
 ## Cargo features
 
@@ -40,7 +42,7 @@ The crate defines these Cargo features:
 
 ## Documentation
 
-- [The Native Shell form](https://github.com/42ch-dev/mindcore/blob/main/docs/serving.md#the-native-shell-form)
+- [The Native Shell form](https://github.com/42ch-dev/mindcore/blob/main/docs/quickstart.md#the-native-shell-form)
 - [Native Shell module specification](https://github.com/42ch-dev/mindcore/blob/main/.agents/specs/architecture/native-shell-module.md)
 - [SemVer and compatibility policy](https://github.com/42ch-dev/mindcore/blob/main/docs/semver.md)
 - [Apache-2.0 license](https://github.com/42ch-dev/mindcore/blob/main/LICENSE)

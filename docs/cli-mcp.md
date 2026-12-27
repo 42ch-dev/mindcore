@@ -38,16 +38,17 @@ Pass connection parameters as global flags (before or after the subcommand) or s
 | --- | --- | --- | --- |
 | `--authority-root <PATH>` | `MINDCORE_AUTHORITY_ROOT` | Yes (except with `--skill` or `--version`) | Root directory containing `tenants/<tenant>/authority.sqlite3`. |
 | `--journal-dir <PATH>` | `MINDCORE_JOURNAL_DIR` | No | Durable journal directory used when settling staged writes such as `review`. |
-| `--tenant <TOKEN>` | `MINDCORE_TENANT` | Yes | Tenant token matching `^[a-z0-9][a-z0-9_-]{0,62}$`. |
+| `--tenant <TOKEN>` | `MINDCORE_TENANT` | Yes (except with `--skill` or `--version`) | Tenant token matching `^[a-z0-9][a-z0-9_-]{0,62}$`. |
 | `--mind-id <ID>` | `MINDCORE_MIND_ID` | Yes (except `mind create`, `mind list`, `--skill`, or `--version`) | Target Mind identifier (non-empty, no control characters). |
-| `--principal-id <ID>` | `MINDCORE_PRINCIPAL_ID` | Yes | Authenticated principal checked against live SQLite grants (non-empty, no control characters). |
+| `--principal-id <ID>` | `MINDCORE_PRINCIPAL_ID` | Yes (except with `--skill` or `--version`) | Authenticated principal checked against live SQLite grants (non-empty, no control characters). |
 | `--mode <MODE>` | `MINDCORE_MODE` | No (default `auto`) | SQLite open mode, set to `auto`, `read_only` (alias `read-only`), or `read_write` (alias `read-write`). |
 | `--json` | None | No | Emit structured JSON on stdout and a single JSON error line on stderr. |
 | `--allow-admin-writes` | None | No | **Flag-only.** Enables administrative write subcommands and MCP admin tools. Never read from environment variables. |
 | `--skill` | None | No | Print the embedded [`crates/mindcore-cli/SKILL.md`](../crates/mindcore-cli/SKILL.md) to stdout and exit `0`. |
 | `--version` | None | No | Print the binary version and exit `0`. |
 
-Each CLI invocation and each MCP tool call opens the tenant authority and Mind handle with `Mind::open_authenticated`.
+Each Mind-scoped CLI subcommand and MCP tool call opens the tenant authority and Mind handle with `Mind::open_authenticated`.
+Tenant-level `mind create`, `mind list`, and `mind get` operate directly via `minds::{create, list, get}`.
 Grants are never cached, so live SQLite grants govern every operation.
 
 ## Choose a multi-process access mode
@@ -58,7 +59,7 @@ The `--mode` flag and `MINDCORE_MODE` variable map directly to `mindcore_runtime
   If another process holds the companion writer lock, it falls back to `shared_sqlite` (`AccessMode::SharedSqlite`).
   Under `shared_sqlite`, single-transaction SQLite atomic writes still run concurrently, including `capture`, `capture_with_receipt`, `ensure_subject`, `fence_subject`, `issue_grant`, and `revoke_grant`.
   Pure-SQLite `review`, `capture --auto-promote`, and `mind_capture` with `auto_promote: true` also run concurrently under `shared_sqlite` when `--journal-dir` is omitted (gated by live `review` grant; `capture --auto-promote` also requires live `records_write`).
-  Read-only receipt lookups via `write-receipt` and `mind_write_receipt` also work without `ensure_writable()`.
+  Read-only receipt lookups via `write-receipt` and `mind_write_receipt` also work in `shared_sqlite` and `read_only` modes without exclusive `read_write` ownership (still requiring `--allow-admin-writes` and live grants).
   Operations that require `read_write` fail with `READ_ONLY_SECONDARY` (exit `3`).
   Those operations are `mind create`, `review` / `capture --auto-promote` / `mind_capture` with `auto_promote: true` when `--journal-dir` is attached (two-phase file projection), two-phase settlement of unsettled write receipts, `knowledge put`, `knowledge supersede`, `knowledge revoke`, `adopt`, and all bare-Git and `ingest` operations.
 - `read_only` (alias `read-only`) sets `PRAGMA query_only = ON` and performs no SQLite or Git writes.
@@ -90,7 +91,7 @@ These subcommands run under default least-privilege settings.
 | `recall-context` | Pack a budgeted `ContextPack` of memory records and knowledge entries. | `--subject`, `--selection` (default `{"mode":"subject_all"}`, with modes `subject_all`, `shared_only`, and `selected_contexts`), `--max-items` (default `20`), `--max-bytes`, `--query`, `--cursor`, `--max-tokens` (default `2048`), and optional `--knowledge-reserve` (byte reserve clamped to `--max-tokens`. Defaults to an equal bidirectional water-filling split, half to memory and half to Knowledge, when both exist, and unused bytes flow back to memory). |
 | `recall` | Recall live memory records for a subject. | `--subject`, `--selection` (default `{"mode":"subject_all"}`), `--max-items` (default `20`), `--max-bytes`, `--query`, `--cursor`. |
 | `search` | Rank admitted document sections matching a query. | `--query`, `--limit` (default `10`). |
-| `knowledge list` | List admitted knowledge entries, with keyset pagination when `--limit` or `--cursor` is supplied. | `--limit`, `--cursor`. |
+| `knowledge list` | List admitted knowledge entries, with keyset pagination when `--limit` or `--cursor` is supplied (`--cursor` without `--limit` defaults page size to `50`). | `--limit`, `--cursor`. |
 | `knowledge get` | Fetch one knowledge entry, optionally at a pinned revision. | `--entry-id`, `--revision`. |
 | `cognition` | Read derived cognition records and `MindState`. | Global flags only. |
 | `source read` | Read a source document at the authorized head or a pinned version. | `--entry-id`, `--version`. |
@@ -105,7 +106,7 @@ Even with the flag set, every call is checked against live SQLite grants.
 
 | Subcommand | Purpose | Key flags |
 | --- | --- | --- |
-| `grant issue` | Issue a grant in the target Mind. | `--grantee`, `--capability` (repeatable or comma-separated), optional `--subject`, `--context-id`, `--shared-access`, `--expires-at` (RFC 3339), `--idempotency-key`. |
+| `grant issue` | Issue a grant in the target Mind. | `--grantee`, `--capability` (repeatable or comma-separated), optional `--subject`, `--context-id` (repeatable or comma-separated), `--shared-access` (requires at least one `--context-id`), `--expires-at` (RFC 3339), `--idempotency-key`. |
 | `grant revoke` | Revoke an existing grant with optimistic concurrency check. | `--grant-id`, `--expected-revision`, `--idempotency-key`. |
 | `review` | Settle a pending memory candidate. | `--candidate-id`, `--decision-json` or `--file`, and `--idempotency-key` (pure-SQLite in `shared_sqlite` when `--journal-dir` is omitted; attaching `--journal-dir` in `shared_sqlite` refuses `READ_ONLY_SECONDARY`). |
 | `knowledge put` | Write a knowledge entry with an optional optimistic concurrency check. | `--entry-json` or `--file`, `--expected-base-revision`, `--idempotency-key`. |
@@ -157,7 +158,7 @@ These tools are always exposed in `tools/list`.
 5. `mind_knowledge_list`
 6. `mind_knowledge_get`
 7. `mind_cognition_read`
-8. `mind_frame`
+8. `mind_frame`, which accepts either a complete `request` object or ergonomic fields starting with `subject`
 9. `mind_read_source`
 10. `mind_source_passage`
 11. `mind_capture`, which requires `subject`, `content`, `idempotency_key`, and `extensions.mindcore.{source_id, quote_span}`; optional `auto_promote` boolean (default `false`) requires `--allow-admin-writes`, live `review` + `records_write` grants, runs in `read_write` or pure-SQLite `shared_sqlite` when `--journal-dir` is omitted, and refuses `READ_ONLY_SECONDARY` in `read_only` or when `--journal-dir` is attached in `shared_sqlite`
@@ -210,10 +211,10 @@ mindcore status --json
 mindcore recall-context --subject subj_project --query "release policy" --max-tokens 2048 --json
 mindcore capture \
   --subject subj_project \
-  --content "Track 2 CLI shipped with CRLF-safe stdio MCP framing." \
+  --content "Mindcore CLI uses CRLF-safe stdio MCP framing." \
   --idempotency-key cap-001 \
   --source-id docs/cli-mcp \
-  --quote-span '{"byte_start":0,"byte_end":53}' \
+  --quote-span '{"byte_start":0,"byte_end":46}' \
   --json
 ```
 

@@ -8,31 +8,57 @@
     "output": "docs/assets/architecture.html",
     "repository": {
       "url": "https://github.com/42ch-dev/mindcore.git",
-      "revision": "3d91e41b7f15863ae4e16113d0f3f04a95111687",
+      "revision": "4ffe0fb031dc8f919be616f84244f65cc568bfe9",
       "provider": "github",
       "link_mode": "web"
     }
   },
   "components": [
     {
-      "id": "host",
+      "id": "daemon",
       "type": "external",
-      "label": "Host application",
-      "sublabel": "transport, identity, admission",
-      "pos": [
-        330,
-        40
-      ],
-      "size": [
-        200,
-        68
-      ],
+      "label": "mindcore-daemon",
+      "sublabel": "SPOKE Connect · Unix socket",
+      "pos": [50, 40],
+      "size": [200, 64],
       "sources": [
         {
-          "path": "crates/mindcore-runtime/src/lib.rs",
+          "path": "crates/mindcore-daemon/src/main.rs",
+          "line": 8,
+          "end_line": 15,
+          "label": "daemon entrypoint"
+        }
+      ]
+    },
+    {
+      "id": "nshm",
+      "type": "external",
+      "label": "mindcore-nshm",
+      "sublabel": "Native Shell \"mindcore\" module",
+      "pos": [330, 40],
+      "size": [200, 64],
+      "sources": [
+        {
+          "path": "crates/mindcore-nshm/src/lib.rs",
+          "line": 8,
+          "end_line": 15,
+          "label": "nshm module"
+        }
+      ]
+    },
+    {
+      "id": "cli",
+      "type": "external",
+      "label": "mindcore-cli",
+      "sublabel": "CLI · stdio MCP · --skill",
+      "pos": [610, 40],
+      "size": [200, 64],
+      "sources": [
+        {
+          "path": "crates/mindcore-cli/src/main.rs",
           "line": 1,
-          "end_line": 8,
-          "label": "host contract"
+          "end_line": 4,
+          "label": "cli entrypoint"
         }
       ]
     },
@@ -40,26 +66,26 @@
       "id": "runtime",
       "type": "backend",
       "label": "mindcore-runtime",
-      "sublabel": "MindcoreServe \u00b7 ServeFaces",
-      "pos": [
-        320,
-        160
-      ],
-      "size": [
-        220,
-        70
-      ],
+      "sublabel": "Mind facade · MindcoreServe · ServeFaces",
+      "pos": [315, 168],
+      "size": [230, 70],
       "sources": [
         {
           "path": "crates/mindcore-runtime/src/lib.rs",
-          "line": 56,
-          "end_line": 65,
+          "line": 14,
+          "end_line": 30,
+          "label": "runtime modules"
+        },
+        {
+          "path": "crates/mindcore-runtime/src/serving.rs",
+          "line": 121,
+          "end_line": 130,
           "label": "serve handle"
         },
         {
-          "path": "crates/mindcore-runtime/src/lib.rs",
-          "line": 128,
-          "end_line": 140,
+          "path": "crates/mindcore-runtime/src/serving.rs",
+          "line": 257,
+          "end_line": 274,
           "label": "surface assembly"
         }
       ]
@@ -68,20 +94,14 @@
       "id": "spi",
       "type": "backend",
       "label": "mindcore-spi",
-      "sublabel": "recall \u00b7 absorb \u00b7 deliberate",
-      "pos": [
-        80,
-        300
-      ],
-      "size": [
-        220,
-        64
-      ],
+      "sublabel": "recall · absorb · deliberate · frame",
+      "pos": [70, 304],
+      "size": [220, 64],
       "sources": [
         {
           "path": "crates/mindcore-spi/src/lib.rs",
-          "line": 1,
-          "end_line": 13,
+          "line": 15,
+          "end_line": 26,
           "label": "workflow contracts"
         }
       ]
@@ -91,19 +111,13 @@
       "type": "backend",
       "label": "mindcore-runtime::spoke",
       "sublabel": "SPOKE memory adapter",
-      "pos": [
-        560,
-        300
-      ],
-      "size": [
-        220,
-        64
-      ],
+      "pos": [570, 304],
+      "size": [220, 64],
       "sources": [
         {
           "path": "crates/mindcore-runtime/src/spoke/mod.rs",
-          "line": 1,
-          "end_line": 10,
+          "line": 11,
+          "end_line": 25,
           "label": "adapter boundary"
         }
       ]
@@ -112,26 +126,20 @@
       "id": "sqlite",
       "type": "database",
       "label": "mindcore-sqlite",
-      "sublabel": "MindStore \u00b7 WAL \u00b7 one migration",
-      "pos": [
-        320,
-        440
-      ],
-      "size": [
-        220,
-        64
-      ],
+      "sublabel": "MindStore · WAL · append-only migrations",
+      "pos": [315, 440],
+      "size": [230, 64],
       "sources": [
         {
           "path": "crates/mindcore-sqlite/src/lib.rs",
           "line": 1,
-          "end_line": 19,
+          "end_line": 20,
           "label": "backend surface"
         },
         {
           "path": "crates/mindcore-sqlite/src/store.rs",
-          "line": 72,
-          "end_line": 104,
+          "line": 1096,
+          "end_line": 1128,
           "label": "open and migrate"
         }
       ]
@@ -140,20 +148,14 @@
       "id": "base",
       "type": "backend",
       "label": "mindcore-base",
-      "sublabel": "records \u00b7 IR \u00b7 MindState",
-      "pos": [
-        320,
-        580
-      ],
-      "size": [
-        220,
-        64
-      ],
+      "sublabel": "records · IR · tokenize · MindState",
+      "pos": [315, 576],
+      "size": [230, 64],
       "sources": [
         {
           "path": "crates/mindcore-base/src/lib.rs",
-          "line": 1,
-          "end_line": 7,
+          "line": 9,
+          "end_line": 15,
           "label": "storage-agnostic core"
         }
       ]
@@ -174,13 +176,33 @@
   ],
   "connections": [
     {
-      "id": "host-to-runtime",
-      "from": "host",
+      "id": "daemon-to-runtime",
+      "from": "daemon",
       "to": "runtime",
-      "label": "Connect responder",
+      "label": "Connect serving",
+      "variant": "emphasis",
+      "fromSide": "bottom",
+      "toSide": "left",
+      "via": [[150, 203]]
+    },
+    {
+      "id": "nshm-to-runtime",
+      "from": "nshm",
+      "to": "runtime",
+      "label": "in-process facade",
       "variant": "emphasis",
       "fromSide": "bottom",
       "toSide": "top"
+    },
+    {
+      "id": "cli-to-runtime",
+      "from": "cli",
+      "to": "runtime",
+      "label": "spoke feature",
+      "variant": "emphasis",
+      "fromSide": "bottom",
+      "toSide": "right",
+      "via": [[710, 203]]
     },
     {
       "id": "runtime-to-spi",
@@ -188,28 +210,18 @@
       "to": "spi",
       "label": "workflow calls",
       "variant": "emphasis",
-      "fromSide": "left",
+      "fromSide": "bottom",
       "toSide": "top",
-      "via": [
-        [
-          190,
-          195
-        ]
-      ]
+      "via": [[430, 264], [180, 264]]
     },
     {
       "id": "runtime-to-spoke",
       "from": "runtime",
       "to": "spoke",
       "label": "memory workflow binding",
-      "fromSide": "right",
+      "fromSide": "bottom",
       "toSide": "top",
-      "via": [
-        [
-          670,
-          195
-        ]
-      ]
+      "via": [[430, 264], [680, 264]]
     },
     {
       "id": "runtime-to-sqlite",
@@ -226,12 +238,7 @@
       "label": "borrowed transaction",
       "fromSide": "bottom",
       "toSide": "right",
-      "via": [
-        [
-          670,
-          472
-        ]
-      ]
+      "via": [[680, 472]]
     },
     {
       "id": "sqlite-to-base",
@@ -249,7 +256,7 @@
       "title": "Memory",
       "items": [
         "capture stages a pending candidate; review projects records or none",
-        "recall reads live records only and pages by a byte or item budget",
+        "recall reads live records only and ranks with CJK+ASCII tokens",
         "an idempotency key replays the recorded outcome, never the effect"
       ]
     },
@@ -259,7 +266,7 @@
       "items": [
         "a port is bound to one collection when it is built",
         "expected_base_revision makes every update compare-and-swap",
-        "adoption anchors resolve the source retirement chain before the write"
+        "knowledge_supersede and knowledge_revoke retire live entries"
       ]
     },
     {

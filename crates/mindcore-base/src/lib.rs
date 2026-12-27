@@ -2,9 +2,9 @@
 //!
 //! [`ir`] defines records and the borrowed-transaction repository boundary without choosing a
 //! backend. [`ir::wire`] converts raw SPOKE JSON without normalizing member presence. The
-//! `mindcore-spoke` crate sits above that boundary: it owns protocol admission and delegates
-//! storage to an implementation of [`ir::MemoryRepository`]. [`memory`] carries the scoped recall
-//! query that boundary takes.
+//! `mindcore-runtime`'s `spoke` feature sits above that boundary: it owns protocol admission and
+//! delegates storage to an implementation of [`ir::MemoryRepository`]. [`memory`] carries the
+//! scoped recall query that boundary takes.
 
 pub mod boundary;
 pub mod cognition;

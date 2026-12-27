@@ -265,10 +265,16 @@ fn request_close(close: impl Future) {
 impl MindcoreClient {
     /// Opens one owning client over `options`.
     ///
-    /// The options are validated before any file is touched. Opening creates
-    /// `<authorityRoot>/tenants/<tenant>/` below the host-owned root and never the journal root.
-    /// One client owns one physical authority database per process: a second open against the
-    /// same database is refused.
+    /// The options are validated before any file is touched. In the default `read_write` mode,
+    /// opening creates `<authorityRoot>/tenants/<tenant>/` and the authority database below the
+    /// host-owned root and never creates the journal root. In `read_only` mode, opening runs strict
+    /// zero-write containment without creating missing directories or files. In `auto` mode,
+    /// pre-open containment checks write nothing, and `TenantAuthorities::open_with_mode` adopts
+    /// existing directories unchanged while creating missing `<authorityRoot>/tenants/<tenant>/`
+    /// directories and the authority database when uncontended; if another writer holds the
+    /// companion lock, it falls back to `shared_sqlite` without creating or migrating. One client
+    /// owns one physical authority database per process: a second exclusive `read_write` open
+    /// against the same database is refused.
     pub async fn open(options: OpenClientOptions) -> Result<MindcoreClient, JsError> {
         let OpenClientOptions {
             authority_root,
