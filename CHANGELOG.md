@@ -2,9 +2,21 @@
 
 ## [0.3.0-rc.2] - 2026-12-27
 
-### Added
+> **Prerelease (`0.3.0-rc.2`):** Git-only tag and GitHub Pre-release. No crates.io upload runs for a SemVer prerelease; the stable `v0.3.0` release remains Owner-manual via `.github/workflows/new-release.yml`.
 
-- **mind-viewer:** Upgrade agents-hub-nshm to 0.5.0 and adapt diagnostics/refusals ([#282](https://github.com/42ch-dev/mindcore/issues/282))
+### Highlights since `v0.3.0-rc.1`
+
+- **`Mind Viewer` `agents-hub-nshm` `0.5.0` upgrade and diagnostics/refusal adaptation ([#282](https://github.com/42ch-dev/mindcore/pull/282)):**
+  - Upgraded `agents-hub-nshm` from `0.4.0` to `0.5.0` in `apps/mind-viewer/nsh.{json,lock}` (`nsh-core` unchanged at `0.11.0`).
+  - Defensively copied and allowlist-validated sanitized `DiscoveryView` failure reasons (`probeFailedReasons` and `untrustedReasons`) against `DiscoveryFailureReason` across `src/reasoning/hub.ts`, `src/analysis/tiers.ts`, `src/state/consent.ts`, `src/state/harness.ts`, and `src/state/windowFlow.ts`, mapping each category (including `untrusted_executable` and `probe_timeout`) to fixed Chinese UI copy without exposing raw codes, paths, or credentials.
+  - Added `TurnFailureCause` classification for actionable turn/provider interruption codes (`RATE_LIMITED`, `QUOTA_EXCEEDED`, `MODEL_NOT_FOUND`, `CONTEXT_OVERFLOW`, `PROTOCOL_ERROR`) alongside `TIMEOUT` with calm Chinese `RunBar` copy while keeping `promptDispatched` delivery tracking honest across `hub.ts`, `turn.ts`, `driver.ts`, `run.ts`, and `windowFlow.ts`.
+  - Added contract and regression test coverage for `safeFrame` stripping of `tool_call_update` metadata and `plan` text, fail-closed `permissionMode: "denyAll"` session checks, and `UsageView` / `ReclaimProofView` compatibility, and updated `.agents/specs/applications/mind-viewer.md`.
+  - Carries forward the full `v0.3.0-rc.1` baseline (`#275`–`#280`).
+
+### Upgrade & compatibility notes
+
+- **No new SQLite migrations:** Schema migrations `0001`–`0027` are unchanged since `v0.2.0` (`tooling/migrations/migrations.lock.json` unchanged).
+- **Native Shell pins:** `apps/mind-viewer/nsh.{json,lock}` pins `agents-hub-nshm` at `0.5.0`, while all internal `mindcore-*` / `mind-viewer-folder-source` pins align to `0.3.0-rc.2` (`^0.3.0-rc.2`).
 
 ## [0.3.0-rc.1] - 2026-12-27
 
