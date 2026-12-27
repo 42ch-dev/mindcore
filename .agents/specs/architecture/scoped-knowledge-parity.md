@@ -46,7 +46,7 @@ The three current delivery forms over one kernel are:
 - **nshm:** `crates/mindcore-nshm`, the single typed `"mindcore"` Native Shell module
   and the only in-process TypeScript-host form. `MindcoreClient.open` opens an
   authority-owned client for a host-supplied tenant and principal; `openMind` and
-  `openMind` and `openMindAs` open `MindHandle`s. Its exported scoped-adjacent reads are
+  `openMindAs` open `MindHandle`s. Its exported scoped-adjacent reads are
   `knowledgeGet`, `knowledgeListPage`, `listCandidates`, `assembleMindFrame`, and `cognitionRead`
   (plus Memory `recall`, `recordsList`, and `recallContext`), and its writes are the keyed write
   methods including `supersedeKnowledge` and `revokeKnowledge`. Raw-JSON `assemble_frame` and the

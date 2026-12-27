@@ -39,7 +39,7 @@ tags:
 
 ## Why it works
 
-The guarded writer keeps its effect boundary; the repository stays a pure row-language over borrowed state; parity selectors execute unchanged on both sides of the seam. Codec-only concerns (extensions) never leak into DDL, so schema evolution stays owned by the upstream provider.
+The guarded writer keeps its effect boundary; the repository stays a pure row-language over borrowed state; parity selectors execute unchanged on both sides of the seam. Candidate and record `extensions` persist in `extensions_json` (`0027_memory_extensions.sql`, decoded strictly per `I-000491`), while `memory_receipts` keeps `extensions` transient at the codec boundary until a migration adds a column.
 
 ## Traps
 

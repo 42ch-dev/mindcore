@@ -41,9 +41,8 @@ projection rows are keyed by `(collection, entry)` at a document version, not by
 Fact state, and the live predicate is read by the knowledge face and the narrow rule-Fact reader
 (their pages), never by this engine. `0008`'s one projection-adjacent contribution is
 `supersedes_index`, derived state in `DERIVED_SET` rebuilt from the retained lineage records like
-the rest of the projection. Its read path is landed in `crates/mindcore-runtime/src/frame.rs`.
+every other derived row. Its read path is landed in `crates/mindcore-runtime/src/frame.rs`.
 Query-time ranking uses `mindcore_base::tokenize` (CJK and ASCII, capped at `MAX_QUERY_TERMS = 128`).
-every other derived row.
 
 Frame section admission uses the same collection catch-up and lineage refresh before inventorying
 projected sections. An applicable hard rule additionally requires cursor agreement and the
@@ -319,11 +318,10 @@ explicit.
   keeps the write-entry rows).
 - The `Supersedes` index writer: `crates/mindcore-sqlite/src/derived_views.rs`
   (`replace_supersedes` replaces `supersedes_index` with the rest of the derived set). The
-  source-first **read** path is not landed yet — it is new work named by the read-path
-  supersession record (`RPS:78`). Migration:
+  source-first read path is landed in `crates/mindcore-runtime/src/frame.rs`. Migration:
   `crates/mindcore-sqlite/migrations/0008_revocation_and_supersedes.sql`.
-- Catch-up planning and the apply step: `crates/mindcore-runtime/src/knowledge/projection/` (a new module;
-  declared by `knowledge/mod.rs` as `pub mod projection`). It is outside the six-module purity list and
+- Catch-up planning and the apply step: `crates/mindcore-runtime/src/knowledge/projection/`
+  (declared by `knowledge/mod.rs` as `pub mod projection`). It is outside the six-module purity list and
   still names neither the clock nor a connection.
 - Read discipline seam: `crates/mindcore-runtime/src/spoke/entry/catchup.rs` (declared by
   `entry/mod.rs`). Its store reads go through `TenantRepos` (`entry/authority.rs`), the handle

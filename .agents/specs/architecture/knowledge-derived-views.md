@@ -358,14 +358,14 @@ binding does not depend on a ref that publication cleans up.
 - Migrations: `crates/mindcore-sqlite/migrations/0006_derived_views.sql`, a separate migration from
   the projection schema (`0005_projection.sql`).
 - Statements: `crates/mindcore-sqlite/src/derived_views.rs` (declared in `crates/mindcore-sqlite/src/lib.rs`).
-  none today). The scoped put's body is `knowledge.rs::write_served_entry`, run by
+  The scoped put's body is `knowledge.rs::write_served_entry`, run by
   `RoutedKnowledgeStore::served_put_guarded` inside the transaction it opens; the review face reaches
   it through the store's `ScopedKnowledgePortInTx` implementation and supplies `ReanchorGuard`, and
   the ordinary put reaches the same method with `NoGuard`. A `HEAD_MOVED` refusal is a pre-commit
   rollback of that one transaction, not a later write that undoes an earlier one.
 - Container derivation and cache identity: `crates/mindcore-runtime/src/spoke/entry/container.rs`
   (declared by `entry/mod.rs`).
-- Evidence computation and successor refresh: `crates/mindcore-runtime/src/spoke/entry/evidence.rs` (new).
+- Evidence computation and successor refresh: `crates/mindcore-runtime/src/spoke/entry/evidence.rs`.
 - The refresh call site: one line appended to `crates/mindcore-runtime/src/spoke/entry/catchup.rs` after the
   core plan has landed it.
 - The rebuild drop list: three names appended to `DERIVED_SET` in

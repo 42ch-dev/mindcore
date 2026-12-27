@@ -174,9 +174,9 @@ daemon adds no variant to `spoke-connect`.
 ```text
 config   read and validate --config                    exit 1 on failure
 resolve  store_path, once, to one canonical path       exit 1 on failure
-lock     create the store if absent, one name only,    exit 2 when held
-         try_lock on <canonical store>.lock
-store    MindStore::open(that same path)               exit 1 on failure
+lock     create the authority root if absent,            exit 2 when held
+         try_lock on <canonical root>/lock
+store    open host database and tenant authorities       exit 1 on failure
 journal  create journal.dir one level at a time,       exit 1 on failure
          sync every level's parent, on every start
 surface  MindcoreServe::surface(faces)                 exit 1 on refusal
@@ -438,10 +438,10 @@ signals, and one dial completes against the listen backlog before the accept loo
 
 ## Invariants
 
-- One daemon per store file per host: `store_path` is resolved once, and the same path names the
-  lock, the database and its sidecars. The lock is held before the store opens, is released last
-  and is never removed; every name of the store answers one lock, and a store with a second hard
-  link is refused.
+- One daemon per authority root per host: `store_path` is resolved once, and the same path names the
+  authority root holding `<canonical root>/lock`, the host database, and `tenants/<tenant>/`. The
+  lock is held before any database under the root opens, is released last, and is never removed;
+  every name of the root answers one lock, and a host database with a second hard link is refused.
 - A failed start leaves no socket name behind; when the socket directory cannot be written to, the
   refusal names the leftover.
 - The daemon removes only a socket established to be dead at `listen`, and only the socket it

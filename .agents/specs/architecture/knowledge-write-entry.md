@@ -830,7 +830,7 @@ does not depend on, so no store or entry symbol can become a compile input.
 
 ## Where it lives
 
-`entry/gate.rs`, `entry/intent.rs`, `entry/receipt.rs`, `entry/deps.rs`, `entry/sweep.rs`, `entry/activation.rs`, `mindcore-sqlite/src/entry.rs`, migrations 0003 and 0004. Compass decisions D19–D43 record the tradeoffs; the ADRs `machine-owned-knowledge-writes` and `per-document-versioning` carry the constraints.
+`entry/gate.rs`, `entry/intent.rs`, `entry/receipt.rs`, `entry/deps.rs`, `entry/sweep.rs`, `entry/activation.rs`, `mindcore-sqlite/src/entry.rs`, migrations 0003 and 0004. The ADRs `machine-owned-knowledge-writes` and `per-document-versioning` carry the constraints.
 
 ## Change obligations
 

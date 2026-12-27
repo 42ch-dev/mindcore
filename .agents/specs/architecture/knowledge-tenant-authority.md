@@ -36,9 +36,8 @@ The tenant travels in the admission binding the host already writes into the `Sc
 ```
 
 `crates/mindcore-sqlite/src/knowledge.rs` declares the namespace and writes it
-(`bind_caller`); `:70-79` reads it back (`bound_caller`); `:107-129`
-(`is_exact_caller_binding`) is the shape rule, and this iteration widens it from one member to
-exactly these three. `bind_caller` takes the three values and writes all three: a scope leaves the
+(`bind_caller`), reads it back (`bound_caller`), and enforces its exact three-member shape
+(`is_exact_caller_binding`). `bind_caller` takes the three values and writes all three: a scope leaves the
 knowledge admission either fully bound or not bound at all, so no reader ever sees a document write
 with a principal and no tenant.
 
@@ -473,7 +472,7 @@ offers.
 
 The ADR rejects "treat a replayed put as the receipt" because, without a write intent record, a repeated
 create is refused before the store runs and the caller cannot tell its own replay from a competing
-writer's win. Compass D3 removes that premise: the intent row is keyed by the caller's own id and is
+writer's win. Durable write intents remove that premise: the intent row is keyed by the caller's own id and is
 read before any fence **inside the gate** (the responder's own CAS runs before the gate is reached on
 the wire, which is why the table above lists the two refusals it can answer first), so the replay is
 distinguishable, and the answer names the caller's own
@@ -630,7 +629,7 @@ write under that id is refused at step 1.
 
 ## Where it lives
 
-`entry/gate.rs`, `entry/split.rs`, `entry/routing.rs`, `entry/export.rs`, `entry/authority.rs`, `served_knowledge.rs`, `mindcore-sqlite/src/tenants.rs`, `mindcore-daemon/src/serve.rs`. Compass decisions D44–D45 and the ADR `dual-store-knowledge-boundary`.
+`entry/gate.rs`, `entry/split.rs`, `entry/routing.rs`, `entry/export.rs`, `entry/authority.rs`, `served_knowledge.rs`, `mindcore-sqlite/src/tenants.rs`, `mindcore-daemon/src/serve.rs`. See the ADR `dual-store-knowledge-boundary`.
 
 ## Change obligations
 

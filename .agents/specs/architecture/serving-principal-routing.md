@@ -294,7 +294,6 @@ in-memory default.
 Changing admission, route resolution, reachability or collection isolation updates this page, the
 served tool table in [`serving-seam.md`](serving-seam.md) and the loopback assertions in the same
 change, and keeps the invariants above true. A new served operation states here which collection it
-reads and which it writes, and how it refuses a caller with no admission to the named Mind. The
-knowledge page `.agents/knowledge/architecture-patterns/serving-principal-routing.md` still
-describes the retired principal route map; it is stale against this page and is rewritten with that
-corpus, not here.
+reads and which it writes, and how it refuses a caller with no admission to the named Mind. See also
+`.agents/knowledge/architecture-patterns/serving-principal-routing.md` for the Mind-registry routing
+pattern.

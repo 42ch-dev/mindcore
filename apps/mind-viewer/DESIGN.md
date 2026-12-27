@@ -369,7 +369,7 @@ The default rules apply, with one override. These are this application's own sta
 ## Do's and Don'ts
 
 - Use `gray-1000` for a sentence, `gray-900` for a status line or a passage, and `gray-800` for a label or a source path.
-- Keep green for the five primary actions, the current judgment, the context preview's hard-constraint edge, the tags, the completed marker and the focus ring; keep workbench secondary controls paper-filled or on the tag bed without adding green-filled buttons.
+- Keep green for the six primary actions, the current judgment, the context preview's hard-constraint edge, the tags, the completed marker and the focus ring; keep workbench secondary controls paper-filled or on the tag bed without adding green-filled buttons.
 - Keep a dismissal or a reading action quiet: ghost, secondary or accent text, never a green fill.
 - Show the focus ring for keyboard focus on every control.
 - Take every size, color and radius from the frontmatter; never set one by hand.

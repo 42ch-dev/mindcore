@@ -29,7 +29,9 @@ bytes pleasant to read.
 
 ### Dialect
 
-One dialect, machine-first. `pulldown-cmark` 0.13 parses it with exactly two options set:
+One dialect, machine-first. `pulldown-cmark` (version declared in
+`crates/mindcore-runtime/Cargo.toml` and resolved in `Cargo.lock`) parses it with exactly two
+options set:
 
 ```rust
 let options = pulldown_cmark::Options::ENABLE_YAML_STYLE_METADATA_BLOCKS
