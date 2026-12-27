@@ -17,6 +17,8 @@ pub use readonly::ReadOnlyDocumentStore;
 
 use async_trait::async_trait;
 
+use crate::retrieval::VectorQuery;
+
 /// Closed Knowledge seam taxonomy. Maps to protocol codes at the boundary.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum KnowledgeError {
@@ -597,6 +599,20 @@ pub trait ReadBinding: Send + Sync {
         limit: usize,
     ) -> Result<Vec<SearchHit>, KnowledgeError>;
 
+    /// Rank only the admitted versions with an optional query embedding: `Some` ranks lexically
+    /// plus by vector under that identity and `None` ranks lexically alone. A binding with no
+    /// vector channel keeps the lexical ranking.
+    async fn search_with_vector(
+        &self,
+        scope: &ReadScope,
+        candidates: &[DocumentVersion],
+        query: &str,
+        _vector: Option<&VectorQuery>,
+        limit: usize,
+    ) -> Result<Vec<SearchHit>, KnowledgeError> {
+        self.search(scope, candidates, query, limit).await
+    }
+
     /// Hydrate a span by pinned handle. Never answers `ViewStale`.
     async fn hydrate(
         &self,
@@ -685,11 +701,24 @@ impl AdmittedReadBinding<'_> {
         query: &str,
         limit: usize,
     ) -> Result<Vec<SearchHit>, KnowledgeError> {
+        self.search_with_vector(scope, query, None, limit).await
+    }
+
+    /// The admitted search with an optional query embedding: the same discovery, pinned candidate
+    /// set, ranking and per-hit re-authorization as [`Self::search`], with the vector channel
+    /// active when `vector` is `Some` and lexical-only when it is `None`.
+    pub async fn search_with_vector(
+        &self,
+        scope: Option<&ReadScope>,
+        query: &str,
+        vector: Option<&VectorQuery>,
+        limit: usize,
+    ) -> Result<Vec<SearchHit>, KnowledgeError> {
         let scope = self.admit(scope, ReadTarget::Discovery).await?;
         let candidates = self.admission.candidates(scope).await?;
         let hits = self
             .binding
-            .search(scope, &candidates, query, limit)
+            .search_with_vector(scope, &candidates, query, vector, limit)
             .await?;
         // The ranking boundary re-derives the complete candidate set on live authority. A
         // candidate that lost its grant, collection or disclosure after the set was built may

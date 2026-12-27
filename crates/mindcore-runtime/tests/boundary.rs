@@ -869,6 +869,10 @@ fn four_write_boundaries_are_present() {
                 "disclosed_entries_in",
                 // M23 wp1 cold-path admission helper.
                 "history_document_admitted_in",
+                // Kernel-native retired/history reads (AC-1.4): read-only boundary queries over
+                // the caller's admitted retired and supersession-chain rows; they write nothing.
+                "knowledge_list_retired",
+                "knowledge_history_chain",
                 // The page continues the admitted-set read: it decodes the same live/non-`spec`
                 // rows the caller's disclosure covers and writes nothing.
                 "knowledge_entry_page",

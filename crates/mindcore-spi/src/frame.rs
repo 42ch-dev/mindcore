@@ -524,6 +524,74 @@ pub fn valid_fact_anchor(anchor: Option<&Value>) -> bool {
             })
 }
 
+/// The typed provenance kind one Memory provenance anchor declares under `extensions.mindcore`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemoryProvenanceKind {
+    DocumentSpan,
+    ConversationRef,
+    ManualNote,
+}
+
+/// Classify one persisted Memory anchor's `mindcore` namespace by its typed `provenance_kind`.
+///
+/// A namespace with no `provenance_kind` classifies as `document_span` only when it carries a
+/// `quote_span` object, so captures written before the typed kinds stay shape-valid. A typed
+/// `conversation_ref` requires non-empty `conversation_id`, `turn_id` and `message_id`; a typed
+/// `manual_note` requires non-empty `author_id` and `note`. Both non-document kinds refuse file
+/// byte-span members and a wire `span` (`has_span`), and an unknown or malformed kind classifies
+/// as `None` so verification stays fail-closed.
+pub fn memory_provenance_kind(
+    namespace: &serde_json::Map<String, Value>,
+    has_span: bool,
+) -> Option<MemoryProvenanceKind> {
+    let non_empty = |field: &str| {
+        namespace
+            .get(field)
+            .and_then(Value::as_str)
+            .is_some_and(|value| !value.trim().is_empty())
+    };
+    let kind = match namespace.get("provenance_kind") {
+        None => {
+            return namespace
+                .get("quote_span")
+                .filter(|span| span.is_object())
+                .map(|_| MemoryProvenanceKind::DocumentSpan)
+        }
+        Some(Value::String(kind)) => kind.as_str(),
+        Some(_) => return None,
+    };
+    let no_file_span = !has_span
+        && ["quote_span", "byte_start", "byte_end", "start", "end"]
+            .iter()
+            .all(|field| !namespace.contains_key(*field));
+    match kind {
+        "document_span" => namespace
+            .get("quote_span")
+            .filter(|span| span.is_object())
+            .map(|_| MemoryProvenanceKind::DocumentSpan),
+        "conversation_ref"
+            if no_file_span
+                && ["conversation_id", "turn_id", "message_id"]
+                    .iter()
+                    .all(|field| non_empty(field)) =>
+        {
+            Some(MemoryProvenanceKind::ConversationRef)
+        }
+        "manual_note"
+            if no_file_span && ["author_id", "note"].iter().all(|field| non_empty(field)) =>
+        {
+            Some(MemoryProvenanceKind::ManualNote)
+        }
+        _ => None,
+    }
+}
+
+/// `memory_provenance_kind` over a serialized provenance anchor value.
+pub fn memory_anchor_provenance_kind(anchor: &Value) -> Option<MemoryProvenanceKind> {
+    let namespace = anchor.pointer("/extensions/mindcore")?.as_object()?;
+    memory_provenance_kind(namespace, anchor.get("span").is_some())
+}
+
 fn vector_snapshot(records: &[crate::PageVector]) -> Vec<(String, Option<String>)> {
     let mut vectors: Vec<_> = records
         .iter()
@@ -544,42 +612,83 @@ fn vector_snapshot(records: &[crate::PageVector]) -> Vec<(String, Option<String>
     vectors
 }
 
-/// One Memory proof a frame emits: the exact tuple its `FrameItem::Memory` anchor and body carry,
-/// so release revalidation asks the verifier about what was published rather than about a freshly
+/// The release proof one packed Memory item carries: the exact tuple its `FrameItem::Memory`
+/// anchor and body carry, so release revalidation proves what was published rather than a freshly
 /// recalled record that merely shares the id.
 #[derive(Clone, PartialEq, Eq)]
+enum EmittedMemoryProofKind {
+    /// A `document_span` proof re-asks the host verifier about `(source_id, quote_span, body,
+    /// revision)`.
+    Document {
+        source_id: String,
+        quote_span: Value,
+    },
+    /// A `conversation_ref`/`manual_note` attribution anchor names no file bytes; release checks
+    /// the recalled record still carries the same body, revision and anchor.
+    Attribution { record_id: String, anchor: Value },
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct EmittedMemoryProof {
-    source_id: String,
-    quote_span: Value,
+    kind: EmittedMemoryProofKind,
     body: String,
     revision: u64,
 }
 
+/// Whether a Memory anchor classifies as a typed non-file attribution anchor
+/// (`conversation_ref`/`manual_note`) through the shared provenance classifier. Every other
+/// anchor — including an unrecognized `provenance_kind` — is a document proof when it carries an
+/// object `quote_span`, so anchor selection and proof extraction never disagree.
+fn attribution_provenance_kind(
+    namespace: Option<&serde_json::Map<String, Value>>,
+    has_span: bool,
+) -> Option<MemoryProvenanceKind> {
+    namespace
+        .and_then(|namespace| memory_provenance_kind(namespace, has_span))
+        .filter(|kind| {
+            matches!(
+                kind,
+                MemoryProvenanceKind::ConversationRef | MemoryProvenanceKind::ManualNote
+            )
+        })
+}
+
 /// The release proof one packed Memory item carries, or `None` when the item carries no usable
-/// anchor (`verified_memory_anchor` only asks anchors with a typed `quote_span`, so such an item
-/// was never selected). Read from the item itself, never from a later recall.
+/// anchor (`verified_memory_anchor` only selected anchors that classified, so such an item was
+/// never packed). Read from the item itself, never from a later recall.
 fn emitted_memory_proof(item: &FrameItem) -> Option<EmittedMemoryProof> {
     let FrameItem::Memory {
+        record_id,
         body,
         version,
         anchor,
-        ..
     } = item
     else {
         return None;
     };
-    let quote_span = anchor
-        .get("extensions")?
-        .get("mindcore")?
-        .get("quote_span")
-        .filter(|span| span.is_object())?;
     let source_id = anchor.get("source_id")?.as_str()?;
     if source_id.is_empty() {
         return None;
     }
+    let namespace = anchor.get("extensions")?.get("mindcore")?.as_object()?;
+    let kind =
+        if attribution_provenance_kind(Some(namespace), anchor.get("span").is_some()).is_some() {
+            EmittedMemoryProofKind::Attribution {
+                record_id: record_id.clone(),
+                anchor: anchor.clone(),
+            }
+        } else {
+            let quote_span = namespace
+                .get("quote_span")
+                .filter(|span| span.is_object())?
+                .clone();
+            EmittedMemoryProofKind::Document {
+                source_id: source_id.to_owned(),
+                quote_span,
+            }
+        };
     Some(EmittedMemoryProof {
-        source_id: source_id.to_owned(),
-        quote_span: quote_span.clone(),
+        kind,
         body: body.get("text")?.as_str()?.to_owned(),
         revision: *version,
     })
@@ -629,15 +738,33 @@ async fn revalidate(
     // budget is not emitted, so it is not asked. A halted frame carries no soft Memory, so its
     // release asks nothing (F-301).
     if let Some(emitted) = emitted_memory.filter(|emitted| !emitted.is_empty()) {
-        let verifier = current.memory_anchor_verifier().ok_or_else(moved_frame)?;
         for proof in emitted {
-            if !verifier.verify(
-                &proof.source_id,
-                &proof.quote_span,
-                &proof.body,
-                proof.revision,
-            )? {
-                return Err(moved_frame());
+            match &proof.kind {
+                EmittedMemoryProofKind::Document {
+                    source_id,
+                    quote_span,
+                } => {
+                    let verifier = current.memory_anchor_verifier().ok_or_else(moved_frame)?;
+                    if !verifier.verify(source_id, quote_span, &proof.body, proof.revision)? {
+                        return Err(moved_frame());
+                    }
+                }
+                EmittedMemoryProofKind::Attribution { record_id, anchor } => {
+                    let still_emitted = records.iter().any(|row| match &row.record {
+                        spoke_schemas::RetainedRecord::LiveRecord(record) => {
+                            record.record_id.as_str() == record_id.as_str()
+                                && record.revision.get() == proof.revision
+                                && record.content.text.as_str() == proof.body.as_str()
+                                && record.provenance.anchors.iter().any(|candidate| {
+                                    serde_json::to_value(candidate).ok().as_ref() == Some(anchor)
+                                })
+                        }
+                        spoke_schemas::RetainedRecord::TombstonedRecord(_) => false,
+                    });
+                    if !still_emitted {
+                        return Err(moved_frame());
+                    }
+                }
             }
         }
     }
@@ -672,24 +799,32 @@ async fn revalidate(
 ///
 /// Returns the first anchor index that carries a proof, or `None` when none does.
 fn verified_memory_anchor(
-    verifier: &dyn MemoryAnchorVerifier,
+    verifier: Option<&dyn MemoryAnchorVerifier>,
     record: &spoke_schemas::data::retained_record::LiveRecord,
 ) -> Result<Option<usize>, SpiError> {
     let mut proven = None;
     for (index, anchor) in record.provenance.anchors.iter().enumerate() {
-        let span = anchor
+        if anchor.source_id.is_empty() {
+            continue;
+        }
+        let namespace = anchor
             .extensions
             .0
             .iter()
             .find(|(namespace, _)| namespace.as_str() == "mindcore")
-            .and_then(|(_, member)| member.get("quote_span"))
-            .filter(|span| span.is_object());
-        let Some(span) = span else {
-            continue;
-        };
-        if anchor.source_id.is_empty() {
+            .map(|(_, member)| member);
+        if attribution_provenance_kind(namespace, anchor.span.is_some()).is_some() {
+            // Typed attribution anchors name no file bytes: there is no document span to
+            // verify, so they never reach the host's file anchor verifier.
+            proven.get_or_insert(index);
             continue;
         }
+        let span = namespace
+            .and_then(|member| member.get("quote_span"))
+            .filter(|span| span.is_object());
+        let (Some(span), Some(verifier)) = (span, verifier) else {
+            continue;
+        };
         if !verifier.verify(
             &anchor.source_id,
             span,
@@ -1092,10 +1227,7 @@ pub(crate) async fn assemble_session_releasing(
     let mut verified_memory = Vec::new();
     for row in records {
         if let spoke_schemas::RetainedRecord::LiveRecord(record) = row.record {
-            let verified = match verifier {
-                Some(verifier) => verified_memory_anchor(verifier, &record)?,
-                None => None,
-            };
+            let verified = verified_memory_anchor(verifier, &record)?;
             if let Some(index) = verified {
                 verified_memory.push((record, row.vector, index));
             } else {
@@ -1835,6 +1967,290 @@ mod tests {
             .expect("the Memory record"),
             vector: None,
         }
+    }
+
+    /// One live Memory record carrying an unrecognized `provenance_kind` beside a valid
+    /// document-backed `quote_span`.
+    fn unrecognized_kind_record(record_id: &str) -> crate::PageVector {
+        let mut record = anchored_record(record_id);
+        let mut value = serde_json::to_value(&record.record).expect("record json");
+        value["provenance"]["anchors"][0]["extensions"]["mindcore"]["provenance_kind"] =
+            json!("unrecognized_kind");
+        record.record = serde_json::from_value(value).expect("the Memory record");
+        record
+    }
+
+    /// The shared release proof predicate: an unrecognized `provenance_kind` beside a valid
+    /// `quote_span` packs through the file verifier and its emitted proof is re-asked at release,
+    /// so a rejecting verifier refuses instead of releasing without proof.
+    #[tokio::test]
+    async fn an_unrecognized_provenance_kind_with_a_quote_span_is_reverified_at_release() {
+        let principal = || -> Principal {
+            serde_json::from_value(json!({
+                "principal_id": "principal",
+                "extensions": {}
+            }))
+            .unwrap()
+        };
+        let now = chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, 1, 1, 0, 0, 0).unwrap();
+        let request = request(4096);
+        let records = vec![unrecognized_kind_record("rec_unknown")];
+        let accepting = Session {
+            principal: principal(),
+            snapshot: Snapshot {
+                content: content(),
+                rules: ruleset(Vec::new(), Vec::new()),
+                fact_verifier: None,
+                memory_verifier: Some(MemoryVerifier(true)),
+                records: records.clone(),
+                cognition: None,
+                fact_knowledge: Vec::new(),
+            },
+        };
+        let (frame, release) = assemble_session_releasing(&accepting, &request, now, None)
+            .await
+            .expect("a valid quote_span proves the record under the file verifier");
+        assert!(
+            frame.m2.iter().any(|item| matches!(
+                item,
+                FrameItem::Memory { record_id, .. } if record_id == "rec_unknown"
+            )),
+            "the unrecognized kind still packs as a document proof"
+        );
+        let rejecting = Session {
+            principal: principal(),
+            snapshot: Snapshot {
+                memory_verifier: Some(MemoryVerifier(false)),
+                ..accepting.snapshot.clone()
+            },
+        };
+        match release.revalidate(&rejecting, &request).await {
+            Err(SpiError::Settlement(refusal)) => {
+                assert_eq!(refusal.code, SpokeRejectCode::RevisionConflict);
+                assert_eq!(refusal.message, "frame snapshot moved; retry assembly");
+            }
+            other => panic!("release must re-ask the file verifier and refuse: {other:?}"),
+        }
+        release
+            .revalidate(&accepting, &request)
+            .await
+            .expect("the proved record still releases under the accepting verifier");
+    }
+
+    /// One live Memory record carrying a typed non-file attribution anchor namespace.
+    fn attribution_record(record_id: &str, namespace: Value) -> crate::PageVector {
+        crate::PageVector {
+            record: serde_json::from_value(json!({
+                "schema_version": 1,
+                "record_id": record_id,
+                "space_id": "space",
+                "subject_id": "subject",
+                "kind": "fact",
+                "content": { "text": "remembered" },
+                "scope": { "visibility": "shared" },
+                "provenance": {
+                    "source_context_ids": [],
+                    "anchors": [{
+                        "schema_version": 1,
+                        "source_id": "attribution",
+                        "extensions": {"mindcore": namespace},
+                    }],
+                    "captured_by": "principal",
+                    "captured_at": "2026-01-01T00:00:00Z",
+                },
+                "created_at": "2026-01-01T00:00:00Z",
+                "updated_at": "2026-01-01T00:00:00Z",
+                "revision": 1,
+                "extensions": {},
+            }))
+            .expect("the Memory record"),
+            vector: None,
+        }
+    }
+
+    #[test]
+    fn memory_provenance_kind_classifies_typed_and_legacy_anchors() {
+        let conversation = attribution_record(
+            "rec_conversation",
+            json!({
+                "provenance_kind": "conversation_ref",
+                "conversation_id": "conv_42",
+                "turn_id": "turn_7",
+                "message_id": "msg_3",
+            }),
+        );
+        let manual = attribution_record(
+            "rec_manual",
+            json!({
+                "provenance_kind": "manual_note",
+                "author_id": "operator_7",
+                "note": "kept",
+            }),
+        );
+        for (record, expected) in [
+            (&conversation, MemoryProvenanceKind::ConversationRef),
+            (&manual, MemoryProvenanceKind::ManualNote),
+        ] {
+            let spoke_schemas::RetainedRecord::LiveRecord(live) = &record.record else {
+                panic!("the fixture is a live record");
+            };
+            let anchor = &live.provenance.anchors[0];
+            let namespace = anchor
+                .extensions
+                .0
+                .iter()
+                .find(|(namespace, _)| namespace.as_str() == "mindcore")
+                .map(|(_, member)| member)
+                .expect("the mindcore namespace");
+            assert_eq!(
+                memory_provenance_kind(namespace, anchor.span.is_some()),
+                Some(expected)
+            );
+        }
+
+        let legacy = anchored_record("rec_legacy");
+        let spoke_schemas::RetainedRecord::LiveRecord(live) = &legacy.record else {
+            panic!("the fixture is a live record");
+        };
+        let anchor = &live.provenance.anchors[0];
+        let namespace = anchor
+            .extensions
+            .0
+            .iter()
+            .find(|(namespace, _)| namespace.as_str() == "mindcore")
+            .map(|(_, member)| member)
+            .expect("the mindcore namespace");
+        assert_eq!(
+            memory_provenance_kind(namespace, anchor.span.is_some()),
+            Some(MemoryProvenanceKind::DocumentSpan)
+        );
+
+        for malformed in [
+            json!({ "provenance_kind": "conversation_ref", "conversation_id": "conv_42" }),
+            json!({
+                "provenance_kind": "conversation_ref",
+                "conversation_id": "conv_42",
+                "turn_id": "turn_7",
+                "message_id": "msg_3",
+                "byte_start": 0,
+                "byte_end": 4,
+            }),
+            json!({ "provenance_kind": "manual_note", "author_id": "operator_7" }),
+            json!({ "provenance_kind": "manual_note", "author_id": "operator_7", "note": " " }),
+            json!({ "provenance_kind": "unknown" }),
+            json!({}),
+        ] {
+            assert_eq!(
+                memory_provenance_kind(malformed.as_object().expect("an object"), false),
+                None,
+                "malformed namespace {malformed}"
+            );
+        }
+    }
+
+    /// Typed attribution anchors need no file verifier and pack with their fields intact; a
+    /// document anchor still refuses without its verifier, so only attribution skips file proof.
+    #[tokio::test]
+    async fn attribution_anchors_pack_without_file_verification() {
+        let records = vec![
+            attribution_record(
+                "rec_conversation",
+                json!({
+                    "provenance_kind": "conversation_ref",
+                    "conversation_id": "conv_42",
+                    "turn_id": "turn_7",
+                    "message_id": "msg_3",
+                }),
+            ),
+            attribution_record(
+                "rec_manual",
+                json!({
+                    "provenance_kind": "manual_note",
+                    "author_id": "operator_7",
+                    "note": "kept",
+                }),
+            ),
+        ];
+        let rules = ruleset(Vec::new(), Vec::new());
+        let frame = try_assemble_records(rules, None, None, records.clone(), 4096)
+            .await
+            .expect("attribution anchors need no file verifier");
+        for (record_id, kind) in [
+            ("rec_conversation", "conversation_ref"),
+            ("rec_manual", "manual_note"),
+        ] {
+            let item = frame
+                .m2
+                .iter()
+                .find(|item| matches!(item, FrameItem::Memory { record_id: id, .. } if id == record_id))
+                .unwrap_or_else(|| panic!("{record_id} must be packed"));
+            let FrameItem::Memory { anchor, .. } = item else {
+                unreachable!()
+            };
+            assert_eq!(
+                anchor["extensions"]["mindcore"]["provenance_kind"],
+                json!(kind)
+            );
+            assert!(anchor.get("span").is_none(), "{anchor}");
+            assert!(anchor.pointer("/extensions/mindcore/quote_span").is_none());
+            assert!(anchor.pointer("/extensions/mindcore/byte_start").is_none());
+            assert!(anchor.pointer("/extensions/mindcore/byte_end").is_none());
+            assert!(
+                !frame
+                    .completeness_flags
+                    .unanchored
+                    .contains(&record_id.to_owned()),
+                "{:?}",
+                frame.completeness_flags.unanchored
+            );
+        }
+
+        let rules = ruleset(Vec::new(), Vec::new());
+        let frame = try_assemble_records(
+            rules,
+            None,
+            Some(MemoryVerifier(false)),
+            vec![anchored_record("rec_document")],
+            4096,
+        )
+        .await
+        .expect("a rejected document anchor excludes instead of refusing");
+        assert!(!frame
+            .m2
+            .iter()
+            .any(|item| matches!(item, FrameItem::Memory { .. })));
+        assert!(frame
+            .completeness_flags
+            .unanchored
+            .contains(&"rec_document".to_owned()));
+
+        let rules = ruleset(Vec::new(), Vec::new());
+        let frame = try_assemble_records(
+            rules,
+            None,
+            Some(MemoryVerifier(true)),
+            vec![attribution_record(
+                "rec_forged",
+                json!({
+                    "provenance_kind": "manual_note",
+                    "author_id": "operator_7",
+                    "note": "kept",
+                    "byte_start": 0,
+                    "byte_end": 4,
+                }),
+            )],
+            4096,
+        )
+        .await
+        .expect("a malformed attribution anchor excludes instead of refusing");
+        assert!(!frame
+            .m2
+            .iter()
+            .any(|item| matches!(item, FrameItem::Memory { .. })));
+        assert!(frame
+            .completeness_flags
+            .unanchored
+            .contains(&"rec_forged".to_owned()));
     }
 
     /// The release checkpoint's default is a refusal, not an accept: a snapshot that does not

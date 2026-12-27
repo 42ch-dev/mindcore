@@ -100,7 +100,8 @@ pub use crate::spoke::reject::{
 #[cfg(feature = "spoke")]
 pub use mindcore_sqlite::{
     directory_leaf, is_tenant_token, regular_file_leaf, storage_leaf, AccessMode,
-    KnowledgeEntryPage, MindStore, OpenMode, TenantAuthorities, TenantDb,
+    KnowledgeEntryPage, KnowledgeHistoryChain, KnowledgeHistoryNode, KnowledgeRetiredEntry,
+    KnowledgeRetiredPage, MindStore, OpenMode, TenantAuthorities, TenantDb,
 };
 #[cfg(feature = "spoke")]
 pub use mindcore_sqlite::{SchemaRefusal, SchemaRefusalKind, StoreError};
@@ -175,6 +176,13 @@ pub use mindcore_spi::{
     PageVector, PageVectors, RecallSnapshot, RecordFill, SettledRecord, SettledRevision,
     SnapshotFact, SpiMindWorkflows, WorkflowBinding,
 };
+// The frame vocabulary a Track 2 consumer reads without naming `mindcore-spi` directly.
+#[cfg(feature = "spoke")]
+pub use mindcore_spi::frame::CompletenessFlags;
+#[cfg(feature = "spoke")]
+pub use mindcore_spi::frame_binding::FrameItem;
+#[cfg(feature = "spoke")]
+pub use mindcore_spi::{ChannelReadiness, MindFrame, RetrievalReadiness, VectorQuery};
 #[cfg(feature = "deliberation")]
 pub use mindcore_spi::{DeliberateRequest, DeliberateSnapshot};
 // The record vocabulary a context pack and a validated proposal expose: a consumer reads a

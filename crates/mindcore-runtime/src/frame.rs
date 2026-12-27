@@ -12,7 +12,9 @@ use crate::spoke::{
     SqliteReadAdmission,
 };
 use mindcore_base::ids::SpaceId;
-use mindcore_spi::frame::{FrameAdmission, RuleReader, RuleSet, SectionKey};
+use mindcore_spi::frame::{
+    memory_provenance_kind, FrameAdmission, MemoryProvenanceKind, RuleReader, RuleSet, SectionKey,
+};
 use mindcore_spi::frame_binding::FrameItem;
 use mindcore_spi::knowledge::{
     AdmittedReadBinding, DocumentVersion, KnowledgeError, ReadScope, ReadTarget,
@@ -1797,13 +1799,23 @@ impl AdmittedFrame<'_> {
             // compares metadata rather than re-asking the verifier.
             let mut outcomes: Vec<(MemoryAnchorKey, Option<bool>)> = Vec::new();
             for anchor in &record.provenance.anchors {
-                let Some(span) = anchor
+                let namespace = anchor
                     .extensions
                     .0
                     .iter()
                     .find(|(namespace, _)| namespace.as_str() == "mindcore")
-                    .and_then(|(_, member)| member.get("quote_span"))
-                else {
+                    .map(|(_, member)| member);
+                // `conversation_ref` and `manual_note` name no file bytes: only a `document_span`
+                // is a file anchor whose span is verified against its source document.
+                if matches!(
+                    namespace.and_then(|member| {
+                        memory_provenance_kind(member, anchor.span.is_some())
+                    }),
+                    Some(MemoryProvenanceKind::ConversationRef | MemoryProvenanceKind::ManualNote)
+                ) {
+                    continue;
+                }
+                let Some(span) = namespace.and_then(|member| member.get("quote_span")) else {
                     continue;
                 };
                 let key = MemoryAnchorKey::new(&anchor.source_id, span, body, revision);
@@ -4857,6 +4869,167 @@ mod tests {
             .truncated
             .iter()
             .all(|entry| { entry != "cognition" && !entry.contains("fact.frame") }));
+    }
+
+    /// AC-1.5: `conversation_ref` and `manual_note` captures pack their typed attribution anchors
+    /// without a file byte span or a file-anchor verifier call, while the document-span capture
+    /// still verifies through the host verifier.
+    #[tokio::test]
+    async fn typed_attribution_anchors_pack_without_file_anchor_verification() {
+        use mindcore_spi::{MindWorkflows, SpiMindWorkflows};
+
+        let fixture = unified_fixture().await;
+        let composition = Arc::new(expect_ok(
+            FrameComposition::for_authenticated_principal_with_clock(
+                fixture.owner.clone(),
+                &fixture.repos,
+                fixture.clock.clone(),
+            )
+            .await,
+            "frame composition",
+        ));
+        let workflows = SpiMindWorkflows::new(crate::spoke::MemoryWorkflowBinding::new(
+            fixture.store.connection(),
+            false,
+        ))
+        .with_frame_session(Arc::new(AcceptingSession {
+            inner: Arc::clone(&composition) as Arc<dyn mindcore_spi::frame::FrameSession>,
+        }));
+        let admission = FrameAdmission::default();
+        let documents = mindcore_spi::knowledge::memory::MemoryDocumentStore::default();
+        let deps = FrameDeps {
+            retrieval: &UnusedFrameDep,
+            rule_reader: &UnusedFrameDep,
+            admission: &admission,
+            freshness: &UnusedFrameDep,
+            documents: &documents,
+        };
+
+        let handle = expect_ok(
+            crate::mind::Mind::open_authenticated_with_clock(
+                &fixture.store,
+                fixture.owner.clone(),
+                &fixture.mind_id,
+                &fixture.repos,
+                fixture.clock.clone(),
+            )
+            .await,
+            "open mind",
+        )
+        .with_journal_publisher(crate::journal_dir(fixture._dir.path()));
+        for (key, extensions) in [
+            (
+                "frame-capture-conversation",
+                json!({
+                    "mindcore": {
+                        "provenance_kind": "conversation_ref",
+                        "conversation_id": "conv_42",
+                        "turn_id": "turn_7",
+                        "message_id": "msg_3"
+                    }
+                }),
+            ),
+            (
+                "frame-capture-manual",
+                json!({
+                    "mindcore": {
+                        "provenance_kind": "manual_note",
+                        "author_id": "operator_7",
+                        "note": "recorded during review"
+                    }
+                }),
+            ),
+        ] {
+            let text = format!("typed memory {key}");
+            let content = json!({ "text": text });
+            let capture = crate::mind::Capture {
+                subject: "subj_frame",
+                context: None,
+                content: &content,
+                occurred_at: None,
+                kind_hint: None,
+                idempotency_key: key,
+                extensions: Some(&extensions),
+            };
+            let captured = serde_json::to_value(expect_ok(
+                handle.capture(&capture).await,
+                "capture typed memory",
+            ))
+            .expect("capture json");
+            let candidate_id = captured["result"]["candidate_ids"][0]
+                .as_str()
+                .expect("candidate id")
+                .to_owned();
+            let decision: spoke_schemas::memory_candidates_review_request::Decision =
+                serde_json::from_value(json!({ "action": "promote" })).unwrap();
+            expect_ok(
+                handle
+                    .review(&candidate_id, &decision, &format!("review-{key}"))
+                    .await,
+                "review typed memory",
+            );
+        }
+
+        let request = frame_request(&fixture.mind_id, &fixture.collection, None);
+        let frame = match MindWorkflows::assemble_mind_frame(
+            &workflows,
+            &fixture.owner,
+            &request,
+            &deps,
+            fixture.now,
+            None,
+        )
+        .await
+        {
+            Ok(frame) => frame,
+            Err(error) => panic!("typed provenance frame: {error:?}"),
+        };
+        for kind in ["conversation_ref", "manual_note"] {
+            let anchor = frame
+                .m2
+                .iter()
+                .find_map(|item| match item {
+                    FrameItem::Memory { anchor, .. }
+                        if anchor["extensions"]["mindcore"]["provenance_kind"] == json!(kind) =>
+                    {
+                        Some(anchor)
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{kind} memory must enter the frame"));
+            assert!(anchor.get("span").is_none(), "{anchor}");
+            assert!(anchor.pointer("/extensions/mindcore/quote_span").is_none());
+            assert!(anchor.pointer("/extensions/mindcore/byte_start").is_none());
+            assert!(anchor.pointer("/extensions/mindcore/byte_end").is_none());
+        }
+        assert!(frame.m2.iter().any(|item| matches!(
+            item,
+            FrameItem::Memory { anchor, .. } if anchor["source_id"] == "docs/frame-capture"
+        )));
+        let memory_items: Vec<(&str, &Value)> = frame
+            .m2
+            .iter()
+            .filter_map(|item| match item {
+                FrameItem::Memory {
+                    record_id, anchor, ..
+                } => Some((record_id.as_str(), anchor)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            memory_items.len(),
+            3,
+            "document and both attribution records pack"
+        );
+        for (record_id, _) in &memory_items {
+            assert!(
+                !frame
+                    .completeness_flags
+                    .unanchored
+                    .contains(&record_id.to_string()),
+                "{record_id} must not be listed unanchored"
+            );
+        }
     }
 
     /// AC-1.2: revoking `knowledge_read` before release revalidation refuses the frame even

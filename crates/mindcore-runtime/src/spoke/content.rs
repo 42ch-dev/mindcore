@@ -122,42 +122,132 @@ fn provenance_value(
 /// The `mindcore` extension namespace a capture's anchor rides in.
 const ANCHOR_NAMESPACE: &str = "mindcore";
 
-/// The anchor a capture must declare: `extensions.mindcore.source_id` and
-/// `extensions.mindcore.quote_span`.
+/// The typed provenance kinds a capture anchor declares under `extensions.mindcore`.
+const DOCUMENT_SPAN: &str = "document_span";
+const CONVERSATION_REF: &str = "conversation_ref";
+const MANUAL_NOTE: &str = "manual_note";
+
+fn anchor_required() -> Reject {
+    Reject::invalid(
+        "memory.capture request carries no source anchor: \
+         extensions.mindcore.source_id and quote_span are required",
+    )
+    .detail("reason", Value::String(SOURCE_ANCHOR_REQUIRED.to_string()))
+}
+
+fn provenance_invalid(message: impl Into<String>) -> Reject {
+    Reject::invalid(message).detail("reason", Value::String("PROVENANCE_INVALID".to_string()))
+}
+
+/// The byte range a `document_span` quote span declares: `{start, end}` or
+/// `{byte_start, byte_end}` with unsigned integer coordinates and `start <= end`. Extra members
+/// (a full document anchor's `document_ref`/`version`/`section_id`/`span_digest`, or an ingest
+/// claim's `as_of`/`facts`) ride beside the coordinates; an object with no valid coordinate pair
+/// is refused rather than stored as a quotation.
+fn quote_span_coordinates(quote_span: &Value) -> Option<(u64, u64)> {
+    let object = quote_span.as_object()?;
+    let (start, end) = if object.contains_key("byte_start") || object.contains_key("byte_end") {
+        (
+            object.get("byte_start").and_then(Value::as_u64)?,
+            object.get("byte_end").and_then(Value::as_u64)?,
+        )
+    } else {
+        (
+            object.get("start").and_then(Value::as_u64)?,
+            object.get("end").and_then(Value::as_u64)?,
+        )
+    };
+    (start <= end).then_some((start, end))
+}
+
+/// A non-empty string member a typed provenance kind requires.
+fn provenance_field<'a>(
+    namespace: &'a Map<String, Value>,
+    kind: &str,
+    field: &str,
+) -> AResult<&'a str> {
+    namespace
+        .get(field)
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| {
+            provenance_invalid(format!(
+                "extensions.mindcore.{field} must be a non-empty string for provenance_kind {kind}"
+            ))
+        })
+}
+
+/// Refuse file byte-span members on a non-document provenance kind: a `conversation_ref` or
+/// `manual_note` anchor names no file bytes and never fabricates a `byte_start`/`byte_end`.
+fn refuse_file_span(namespace: &Map<String, Value>, kind: &str) -> AResult<()> {
+    for field in [
+        "source_id",
+        "quote_span",
+        "byte_start",
+        "byte_end",
+        "start",
+        "end",
+    ] {
+        if namespace.contains_key(field) {
+            return Err(provenance_invalid(format!(
+                "extensions.mindcore.{field} is not allowed for provenance_kind {kind}: it names no file byte span"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The anchor a capture must declare, typed by `extensions.mindcore.provenance_kind`:
 ///
-/// The capture stores it in the record's `provenance.anchors`, which is the carrier the cognition
-/// proposal check reads; a capture that names either key nowhere is refused by name and stores
-/// nothing. The closed anchor type spells the byte range `span`, so the promised `quote_span` key
-/// rides beside it in the same `mindcore` extension namespace the request supplied — a consumer
-/// reads the persisted `source_id` and `quote_span` without knowing a second spelling.
+/// - `document_span` (the default when the kind is absent): `source_id` and a structured
+///   `quote_span` with coordinates. The closed anchor type spells the byte range `span`, so the
+///   promised `quote_span` key rides beside it in the `mindcore` namespace — a consumer reads the
+///   persisted `source_id` and `quote_span` without knowing a second spelling.
+/// - `conversation_ref`: `conversation_id`, `turn_id` and `message_id`, stored under
+///   `source_id` `conversation:<conversation_id>` with no file byte span.
+/// - `manual_note`: `author_id` and `note`, stored under `source_id` `manual:<author_id>` with no
+///   file byte span.
+///
+/// The capture stores the anchor in the record's `provenance.anchors`, which is the carrier the
+/// cognition proposal check reads; a capture missing or misdeclaring its anchor is refused and
+/// stores nothing.
 fn capture_anchor<K>(extensions: Option<&HashMap<K, Map<String, Value>>>) -> AResult<Value>
 where
     K: std::hash::Hash + Eq + std::ops::Deref<Target = String>,
 {
-    let namespace = extensions.and_then(|extensions| {
+    let Some(namespace) = extensions.and_then(|extensions| {
         extensions
             .iter()
             .find(|(key, _)| key.as_str() == ANCHOR_NAMESPACE)
             .map(|(_, member)| member)
-    });
-    let source_id = namespace
-        .and_then(|member| member.get("source_id"))
-        .and_then(Value::as_str)
-        .filter(|id| !id.is_empty());
-    let quote_span = namespace
-        .and_then(|member| member.get("quote_span"))
-        .filter(|span| span.is_object());
-    match (source_id, quote_span) {
-        (Some(source_id), Some(quote_span)) => {
-            // The closed wire `span` is `{start, end}`. A full document quote span names its byte
-            // range as `byte_start`/`byte_end`; a legacy minimal span already is `{start, end}`.
-            let span = match (
-                quote_span.get("byte_start").and_then(Value::as_u64),
-                quote_span.get("byte_end").and_then(Value::as_u64),
-            ) {
-                (Some(start), Some(end)) => json!({ "start": start, "end": end }),
-                _ => quote_span.clone(),
-            };
+    }) else {
+        return Err(anchor_required());
+    };
+    let kind = match namespace.get("provenance_kind") {
+        None => DOCUMENT_SPAN,
+        Some(Value::String(kind)) => kind.as_str(),
+        Some(_) => {
+            return Err(provenance_invalid(
+                "extensions.mindcore.provenance_kind must be a string: document_span, conversation_ref or manual_note",
+            ))
+        }
+    };
+    match kind {
+        DOCUMENT_SPAN => {
+            let source_id = namespace
+                .get("source_id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .ok_or_else(anchor_required)?;
+            let quote_span = namespace
+                .get("quote_span")
+                .filter(|span| span.is_object())
+                .ok_or_else(anchor_required)?;
+            let (start, end) = quote_span_coordinates(quote_span).ok_or_else(|| {
+                provenance_invalid(
+                    "extensions.mindcore.quote_span must declare a byte range: start/end or byte_start/byte_end with start <= end",
+                )
+            })?;
             let mut extensions = Map::new();
             extensions.insert(
                 ANCHOR_NAMESPACE.to_string(),
@@ -166,15 +256,44 @@ where
             Ok(json!({
                 "schema_version": 1,
                 "source_id": source_id,
-                "span": span,
+                "span": { "start": start, "end": end },
                 "extensions": extensions,
             }))
         }
-        _ => Err(Reject::invalid(
-            "memory.capture request carries no source anchor: \
-             extensions.mindcore.source_id and quote_span are required",
-        )
-        .detail("reason", Value::String(SOURCE_ANCHOR_REQUIRED.to_string()))),
+        CONVERSATION_REF => {
+            refuse_file_span(namespace, CONVERSATION_REF)?;
+            let conversation_id =
+                provenance_field(namespace, CONVERSATION_REF, "conversation_id")?;
+            let turn_id = provenance_field(namespace, CONVERSATION_REF, "turn_id")?;
+            let message_id = provenance_field(namespace, CONVERSATION_REF, "message_id")?;
+            Ok(json!({
+                "schema_version": 1,
+                "source_id": format!("conversation:{conversation_id}"),
+                "extensions": { ANCHOR_NAMESPACE: {
+                    "provenance_kind": CONVERSATION_REF,
+                    "conversation_id": conversation_id,
+                    "turn_id": turn_id,
+                    "message_id": message_id,
+                }},
+            }))
+        }
+        MANUAL_NOTE => {
+            refuse_file_span(namespace, MANUAL_NOTE)?;
+            let author_id = provenance_field(namespace, MANUAL_NOTE, "author_id")?;
+            let note = provenance_field(namespace, MANUAL_NOTE, "note")?;
+            Ok(json!({
+                "schema_version": 1,
+                "source_id": format!("manual:{author_id}"),
+                "extensions": { ANCHOR_NAMESPACE: {
+                    "provenance_kind": MANUAL_NOTE,
+                    "author_id": author_id,
+                    "note": note,
+                }},
+            }))
+        }
+        other => Err(provenance_invalid(format!(
+            "extensions.mindcore.provenance_kind {other:?} is not supported: expected document_span, conversation_ref or manual_note"
+        ))),
     }
 }
 
@@ -2310,6 +2429,9 @@ pub(crate) fn batch_item_disposition(
     let (Some(source_id), Some(span)) = (source_id, span) else {
         return refused(SpokeRejectCode::InvalidInput, SOURCE_ANCHOR_REQUIRED);
     };
+    let Some((start, end)) = quote_span_coordinates(span) else {
+        return refused(SpokeRejectCode::InvalidInput, "SOURCE_ANCHOR_INVALID");
+    };
     let Some(raw_content) = item.get("content").and_then(Value::as_object) else {
         return refused(SpokeRejectCode::InvalidInput, "CONTENT_REQUIRED");
     };
@@ -2380,7 +2502,7 @@ pub(crate) fn batch_item_disposition(
     let anchor = json!({
         "schema_version": 1,
         "source_id": source_id,
-        "span": span,
+        "span": { "start": start, "end": end },
         "extensions": { ANCHOR_NAMESPACE: { "quote_span": span } },
     });
     // The request's own provenance, exactly as the single-item path builds it: the request-level
@@ -2722,6 +2844,254 @@ mod tests {
                 reject.code,
                 SpokeRejectCode::InvalidInput,
                 "bad batch extensions {bad:?}"
+            );
+        }
+    }
+
+    #[derive(Hash, PartialEq, Eq)]
+    struct AnchorKey(String);
+
+    impl std::ops::Deref for AnchorKey {
+        type Target = String;
+
+        fn deref(&self) -> &String {
+            &self.0
+        }
+    }
+
+    fn anchor_extensions(namespace: Value) -> HashMap<AnchorKey, Map<String, Value>> {
+        let mut extensions = HashMap::new();
+        extensions.insert(AnchorKey(ANCHOR_NAMESPACE.to_string()), obj(namespace));
+        extensions
+    }
+
+    fn capture_anchor_of(namespace: Value) -> AResult<Value> {
+        let extensions = anchor_extensions(namespace);
+        capture_anchor(Some(&extensions))
+    }
+
+    #[test]
+    fn capture_anchor_keeps_legacy_and_full_document_spans_unchanged() {
+        use mindcore_base::ir::wire::validate_anchor;
+
+        let legacy = ok(
+            capture_anchor_of(json!({
+                "source_id": "docs/one",
+                "quote_span": { "start": 0, "end": 5 }
+            })),
+            "legacy document span",
+        );
+        assert_eq!(
+            legacy,
+            json!({
+                "schema_version": 1,
+                "source_id": "docs/one",
+                "span": { "start": 0, "end": 5 },
+                "extensions": { "mindcore": { "quote_span": { "start": 0, "end": 5 } } }
+            })
+        );
+        validate_anchor(&legacy).expect("legacy anchor stays wire-valid");
+
+        let full_span = json!({
+            "document_ref": { "collection": "mind:spc_wren", "entry_id": "spec.rules" },
+            "version": 2,
+            "section_id": "note",
+            "byte_start": 10,
+            "byte_end": 40,
+            "span_digest": "0123456789abcdef0123456789abcdef"
+        });
+        let full = ok(
+            capture_anchor_of(json!({
+                "provenance_kind": "document_span",
+                "source_id": "docs/spec.rules",
+                "quote_span": full_span.clone()
+            })),
+            "full document span",
+        );
+        assert_eq!(
+            full,
+            json!({
+                "schema_version": 1,
+                "source_id": "docs/spec.rules",
+                "span": { "start": 10, "end": 40 },
+                "extensions": { "mindcore": { "quote_span": full_span } }
+            })
+        );
+
+        let ingest = ok(
+            capture_anchor_of(json!({
+                "source_id": "docs/claim",
+                "quote_span": {
+                    "byte_start": 4,
+                    "byte_end": 9,
+                    "as_of": "2026-12-27",
+                    "facts": []
+                }
+            })),
+            "ingest claim span",
+        );
+        assert_eq!(ingest["span"], json!({ "start": 4, "end": 9 }));
+        assert_eq!(
+            ingest["extensions"]["mindcore"]["quote_span"]["as_of"],
+            json!("2026-12-27")
+        );
+    }
+
+    #[test]
+    fn capture_anchor_refuses_empty_or_non_coordinate_quote_spans() {
+        for bad in [
+            json!({}),
+            json!({ "as_of": "2026-12-27", "facts": [] }),
+            json!({ "start": 5, "end": 2 }),
+            json!({ "start": 0 }),
+            json!({ "byte_start": "0", "byte_end": 4 }),
+            json!({ "start": -1, "end": 4 }),
+            json!({ "start": 1.5, "end": 4 }),
+        ] {
+            let reject = err(
+                capture_anchor_of(json!({
+                    "source_id": "docs/one",
+                    "quote_span": bad.clone()
+                })),
+                "invalid document quote span",
+            );
+            assert_eq!(
+                reject.code,
+                SpokeRejectCode::InvalidInput,
+                "bad quote span {bad}"
+            );
+        }
+        let missing = err(
+            capture_anchor_of(json!({ "source_id": "docs/one" })),
+            "missing quote span",
+        );
+        assert_eq!(missing.code, SpokeRejectCode::InvalidInput);
+        assert_eq!(
+            missing.details.get("reason").and_then(Value::as_str),
+            Some(SOURCE_ANCHOR_REQUIRED)
+        );
+        let unknown = err(
+            capture_anchor_of(json!({
+                "provenance_kind": "arbitrary",
+                "source_id": "docs/one",
+                "quote_span": { "start": 0, "end": 4 }
+            })),
+            "unknown provenance kind",
+        );
+        assert_eq!(unknown.code, SpokeRejectCode::InvalidInput);
+    }
+
+    #[test]
+    fn capture_anchor_accepts_conversation_ref_without_byte_spans() {
+        use mindcore_base::ir::wire::validate_anchor;
+
+        let anchor = ok(
+            capture_anchor_of(json!({
+                "provenance_kind": "conversation_ref",
+                "conversation_id": "conv_42",
+                "turn_id": "turn_7",
+                "message_id": "msg_3"
+            })),
+            "conversation_ref",
+        );
+        assert_eq!(
+            anchor,
+            json!({
+                "schema_version": 1,
+                "source_id": "conversation:conv_42",
+                "extensions": { "mindcore": {
+                    "provenance_kind": "conversation_ref",
+                    "conversation_id": "conv_42",
+                    "turn_id": "turn_7",
+                    "message_id": "msg_3"
+                }}
+            })
+        );
+        assert!(anchor.get("span").is_none());
+        validate_anchor(&anchor).expect("conversation_ref anchor is wire-valid");
+
+        for bad in [
+            json!({ "provenance_kind": "conversation_ref", "conversation_id": "conv_42", "turn_id": "turn_7" }),
+            json!({
+                "provenance_kind": "conversation_ref",
+                "conversation_id": "conv_42",
+                "turn_id": " ",
+                "message_id": "msg_3"
+            }),
+            json!({
+                "provenance_kind": "conversation_ref",
+                "conversation_id": "conv_42",
+                "turn_id": "turn_7",
+                "message_id": "msg_3",
+                "byte_start": 0,
+                "byte_end": 4
+            }),
+            json!({
+                "provenance_kind": "conversation_ref",
+                "conversation_id": "conv_42",
+                "turn_id": "turn_7",
+                "message_id": "msg_3",
+                "quote_span": { "start": 0, "end": 4 }
+            }),
+        ] {
+            let reject = err(capture_anchor_of(bad.clone()), "invalid conversation_ref");
+            assert_eq!(
+                reject.code,
+                SpokeRejectCode::InvalidInput,
+                "bad conversation_ref {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn capture_anchor_accepts_manual_note_without_byte_spans() {
+        use mindcore_base::ir::wire::validate_anchor;
+
+        let anchor = ok(
+            capture_anchor_of(json!({
+                "provenance_kind": "manual_note",
+                "author_id": "operator_7",
+                "note": "recorded from the morning review"
+            })),
+            "manual_note",
+        );
+        assert_eq!(
+            anchor,
+            json!({
+                "schema_version": 1,
+                "source_id": "manual:operator_7",
+                "extensions": { "mindcore": {
+                    "provenance_kind": "manual_note",
+                    "author_id": "operator_7",
+                    "note": "recorded from the morning review"
+                }}
+            })
+        );
+        assert!(anchor.get("span").is_none());
+        validate_anchor(&anchor).expect("manual_note anchor is wire-valid");
+
+        for bad in [
+            json!({ "provenance_kind": "manual_note", "author_id": "operator_7" }),
+            json!({ "provenance_kind": "manual_note", "author_id": "operator_7", "note": "" }),
+            json!({
+                "provenance_kind": "manual_note",
+                "author_id": "operator_7",
+                "note": "kept",
+                "byte_start": 0,
+                "byte_end": 5
+            }),
+            json!({
+                "provenance_kind": "manual_note",
+                "author_id": "operator_7",
+                "note": "kept",
+                "source_id": "docs/one"
+            }),
+        ] {
+            let reject = err(capture_anchor_of(bad.clone()), "invalid manual_note");
+            assert_eq!(
+                reject.code,
+                SpokeRejectCode::InvalidInput,
+                "bad manual_note {bad}"
             );
         }
     }

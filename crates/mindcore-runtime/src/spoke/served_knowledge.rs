@@ -35,7 +35,7 @@ use mindcore_spi::knowledge::{
     ReadCapabilities, ReadScope, ReadTarget, SearchHit, SectionHandle,
 };
 use mindcore_spi::{off_caller, HostServices, SpiError};
-use mindcore_spi::{RetrievalChannel, RetrievalInput, RetrievalResponse, VisibleSet};
+use mindcore_spi::{RetrievalChannel, RetrievalInput, RetrievalResponse, VectorQuery, VisibleSet};
 use mindcore_sqlite::entry::{read_claim, read_intent_in, Claim, ClaimTarget};
 use mindcore_sqlite::retrieval::SqliteRetrieval;
 use mindcore_sqlite::{
@@ -1354,6 +1354,7 @@ impl ProjectionReadBinding {
         &self,
         candidates: &[DocumentVersion],
         query: &str,
+        vector: Option<&VectorQuery>,
         limit: usize,
     ) -> Result<Vec<SearchHit>, KnowledgeError> {
         // One query per collection, not one per pinned document, and each statement binds only
@@ -1388,7 +1389,7 @@ impl ProjectionReadBinding {
         for (collection, sections) in &sets {
             let input = RetrievalInput {
                 text: query.to_owned(),
-                query: None,
+                query: vector.cloned(),
                 // The caller's limit is the provider's cap; nothing outside the admitted set is
                 // ranked first, so post-filtering never rescues a hidden candidate.
                 k: limit,
@@ -1547,7 +1548,18 @@ impl ReadBinding for ProjectionReadBinding {
         query: &str,
         limit: usize,
     ) -> Result<Vec<SearchHit>, KnowledgeError> {
-        self.admitted_search(candidates, query, limit).await
+        self.admitted_search(candidates, query, None, limit).await
+    }
+
+    async fn search_with_vector(
+        &self,
+        _scope: &ReadScope,
+        candidates: &[DocumentVersion],
+        query: &str,
+        vector: Option<&VectorQuery>,
+        limit: usize,
+    ) -> Result<Vec<SearchHit>, KnowledgeError> {
+        self.admitted_search(candidates, query, vector, limit).await
     }
 
     async fn hydrate(
@@ -1938,6 +1950,21 @@ impl ServedLayeredRead {
             mind: self.mind.clone(),
             collection: collection.to_owned(),
         }
+    }
+
+    /// The admitted search with an optional query embedding, through the shared
+    /// [`AdmittedReadBinding::search_with_vector`] path: the same discovery, pinned candidate
+    /// set, ranking and per-hit re-authorization as [`Self::reader`]'s search.
+    pub async fn search_with_vector(
+        &self,
+        scope: Option<&ReadScope>,
+        query: &str,
+        vector: Option<&VectorQuery>,
+        limit: usize,
+    ) -> Result<Vec<SearchHit>, KnowledgeError> {
+        self.reader()
+            .search_with_vector(scope, query, vector, limit)
+            .await
     }
 
     /// The Mind's registered knowledge collection: the one collection a layer view addresses.
@@ -5668,6 +5695,114 @@ mod tests {
             counting.reads.load(Ordering::SeqCst),
             1,
             "one pinned read for the whole document"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn vector_search_ranks_only_the_admitted_pinned_set() {
+        let (_dir, _database, store, binding, connection, collection) =
+            admitted_ranking_fixture().await;
+        let identity = mindcore_spi::EmbeddingIdentity {
+            provider_id: "test".to_owned(),
+            model_id: "scripted".to_owned(),
+            model_version: "1".to_owned(),
+            dim: 2,
+        };
+        let section_id: String = sqlx::query_scalar(
+            "SELECT section_id FROM sections \
+             WHERE collection = ?1 AND entry_id = 'spec.first' \
+               AND kind NOT IN ('rule', 'rule.waivable', 'procedure') \
+             ORDER BY byte_start, section_id LIMIT 1",
+        )
+        .bind(&collection)
+        .fetch_one(&mut *connection.acquire().await.expect("conn"))
+        .await
+        .expect("the fixture's ranked section");
+        let embedding = match mindcore_sqlite::vectors::encode_vector(&[1.0, 0.0]) {
+            SpokeResult::Ok(bytes) => bytes,
+            SpokeResult::Reject(reject) => panic!("the fixture vector: {reject:?}"),
+        };
+        sqlx::query(
+            "INSERT INTO vectors (collection, entry_id, section_id, provider, model, \
+             model_version, dimensions, embedding) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        )
+        .bind(&collection)
+        .bind("spec.first")
+        .bind(&section_id)
+        .bind(&identity.provider_id)
+        .bind(&identity.model_id)
+        .bind(&identity.model_version)
+        .bind(identity.dim as i64)
+        .bind(embedding)
+        .execute(&mut *connection.acquire().await.expect("conn"))
+        .await
+        .expect("the vector row");
+
+        let served = ServedLayeredRead {
+            binding,
+            admission: SqliteReadAdmission::new(connection.clone(), "p_reader"),
+            mind: "spc_wren".to_owned(),
+            documents: store.clone() as Arc<dyn DocumentStore>,
+            services: HostServices::single_threaded(),
+        };
+        let scope = served.scope(&collection);
+        let vector = VectorQuery {
+            vector: vec![1.0, 0.0],
+            identity,
+        };
+        let hits = served
+            .search_with_vector(Some(&scope), "zebraquasar", Some(&vector), 10)
+            .await
+            .expect("the vector search");
+        assert!(
+            !hits.is_empty(),
+            "the vector channel ranks the pinned section"
+        );
+        assert!(
+            hits.iter()
+                .all(|hit| hit.handle.document.entry_id == "spec.first"),
+            "only the pinned document under the matching identity ranks: {hits:?}"
+        );
+        assert_eq!(
+            hits,
+            served
+                .search_with_vector(Some(&scope), "zebraquasar", Some(&vector), 10)
+                .await
+                .expect("the repeated vector search"),
+            "the ranking order is deterministic"
+        );
+
+        assert!(
+            served
+                .search_with_vector(Some(&scope), "zebraquasar", None, 10)
+                .await
+                .expect("the lexical search")
+                .is_empty(),
+            "without a vector the same query has no lexical match"
+        );
+        let lexical = served
+            .reader()
+            .search(Some(&scope), "keep", 10)
+            .await
+            .expect("the lexical path");
+        assert!(
+            lexical
+                .iter()
+                .any(|hit| hit.handle.document.entry_id == "spec.first")
+                && lexical
+                    .iter()
+                    .any(|hit| hit.handle.document.entry_id == "spec.second"),
+            "the existing lexical callers keep ranking both pinned documents: {lexical:?}"
+        );
+
+        revoke_disclosure(&connection, &collection, "spec.first").await;
+        assert!(
+            served
+                .search_with_vector(Some(&scope), "zebraquasar", Some(&vector), 10)
+                .await
+                .expect("the search after revocation")
+                .is_empty(),
+            "a withheld document is outside the visible set even under vector similarity"
         );
     }
 }
