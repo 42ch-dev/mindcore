@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use mindcore_cli::cli::{Command as CliCommand, ConnectionArgs, ModeArg};
+use mindcore_cli::cli::{Command as CliCommand, ConnectionArgs, ModeArg, SourceKindArg};
 use mindcore_cli::context::{open_mind_with, MindConfig, RuntimeComposition};
 use mindcore_cli::meta::{ADMIN_MCP_TOOLS, DEFAULT_MCP_TOOLS};
 use mindcore_cli::ops::{self, InitParams};
@@ -1081,6 +1081,8 @@ fn composed_reasoner_unlocks_absorb_and_deliberate_cli_and_mcp() {
                 idempotency_key: "abs-cli-1".to_owned(),
                 source_id: Some(DOC_ID.to_owned()),
                 quote_span: Some(r#"{"byte_start":0,"byte_end":12}"#.to_owned()),
+                source_kind: SourceKindArg::DocumentSpan,
+                source_ref: None,
                 extensions_json: None,
             },
         )
@@ -1191,7 +1193,7 @@ fn composed_reasoner_unlocks_absorb_and_deliberate_cli_and_mcp() {
 }
 
 #[test]
-fn composed_embedder_wires_hybrid_recall_context_and_frame_but_search_stays_lexical() {
+fn composed_embedder_wires_hybrid_recall_frame_and_search_with_lexical_fallback() {
     let temp = TempDir::new().expect("tempdir");
     let root = temp.path().join("authority");
     let conn = seed(&root);
@@ -1282,8 +1284,8 @@ fn composed_embedder_wires_hybrid_recall_context_and_frame_but_search_stays_lexi
         "provider-free frame must carry no record vectors: {bare_vectors:?}"
     );
 
-    // Search stays the facade's lexical admitted search: the embedder is not called and a lexical
-    // match is still returned.
+    // Search is embedder-aware: with the injected embedder the query is embedded and the matching
+    // hit is returned.
     let admin_conn = conn_args(&root, true);
     app.execute(
         &admin_conn,
@@ -1308,10 +1310,9 @@ fn composed_embedder_wires_hybrid_recall_context_and_frame_but_search_stays_lexi
             },
         )
         .expect("search");
-    assert_eq!(
-        calls.load(Ordering::SeqCst),
-        calls_before_search,
-        "search must not call the embedder"
+    assert!(
+        calls.load(Ordering::SeqCst) > calls_before_search,
+        "hybrid search must call the embedder"
     );
     assert!(
         search["hits"]
@@ -1319,7 +1320,32 @@ fn composed_embedder_wires_hybrid_recall_context_and_frame_but_search_stays_lexi
             .expect("hits")
             .iter()
             .any(|hit| hit["handle"]["document"]["entry_id"] == DOC_ID),
-        "lexical search returns the matching document: {search}"
+        "hybrid search returns the matching document: {search}"
+    );
+
+    // Without an embedder, lexical fallback returns the matching hit without embedder calls.
+    let calls_after_hybrid = calls.load(Ordering::SeqCst);
+    let bare_search = bare
+        .execute(
+            &conn,
+            CliCommand::Search {
+                query: "Concurrent".to_owned(),
+                limit: 5,
+            },
+        )
+        .expect("bare search");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        calls_after_hybrid,
+        "lexical fallback must not call the embedder"
+    );
+    assert!(
+        bare_search["hits"]
+            .as_array()
+            .expect("hits")
+            .iter()
+            .any(|hit| hit["handle"]["document"]["entry_id"] == DOC_ID),
+        "lexical fallback returns the matching document: {bare_search}"
     );
 }
 

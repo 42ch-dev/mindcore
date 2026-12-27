@@ -16,8 +16,8 @@ use mindcore_runtime::{KnowledgeAdoptRequest, KnowledgeEntry, MemoryCandidatesRe
 use serde_json::{json, Value};
 
 use crate::cli::{
-    CandidatesCommand, Command, GrantCommand, KnowledgeCommand, MindCommand, SourceCommand,
-    SubjectCommand,
+    CandidatesCommand, Command, GrantCommand, KnowledgeCommand, MemoryCommand, MindCommand,
+    SourceCommand, SubjectCommand,
 };
 use crate::context::{block_on, open_mind_with, open_store_with, MindConfig, TenantConfig};
 use crate::error::CliError;
@@ -75,6 +75,16 @@ pub(crate) fn execute_command_with(
             command: KnowledgeCommand::Revoke { .. },
         } if !conn.allow_admin_writes => {
             return Err(CliError::admin_writes_disabled("knowledge revoke"));
+        }
+        Command::Memory {
+            command: MemoryCommand::Update { .. },
+        } if !conn.allow_admin_writes => {
+            return Err(CliError::admin_writes_disabled("memory update"));
+        }
+        Command::Memory {
+            command: MemoryCommand::Delete { .. },
+        } if !conn.allow_admin_writes => {
+            return Err(CliError::admin_writes_disabled("memory delete"));
         }
         Command::Source {
             command: SourceCommand::Write { .. },
@@ -245,6 +255,47 @@ pub(crate) fn execute_command_with(
                                 limit,
                                 cursor: cursor.as_deref(),
                             },
+                        )
+                        .await
+                    }
+                },
+                Command::Memory { command } => match command {
+                    MemoryCommand::Update {
+                        record_id,
+                        expected_revision,
+                        idempotency_key,
+                        content_json,
+                        file,
+                    } => {
+                        let raw = read_json_input(
+                            content_json.as_deref(),
+                            file.as_deref(),
+                            "--content-json / --file",
+                        )?;
+                        let content = ops::parse_json_object(&raw, "--content-json / --file")?;
+                        ops::memory_update(
+                            mind,
+                            config.allow_admin_writes,
+                            &record_id,
+                            expected_revision,
+                            &idempotency_key,
+                            content,
+                        )
+                        .await
+                    }
+                    MemoryCommand::Delete {
+                        record_id,
+                        expected_revision,
+                        idempotency_key,
+                        reason,
+                    } => {
+                        ops::memory_delete(
+                            mind,
+                            config.allow_admin_writes,
+                            &record_id,
+                            expected_revision,
+                            &idempotency_key,
+                            reason.as_deref(),
                         )
                         .await
                     }
@@ -428,6 +479,12 @@ pub(crate) fn execute_command_with(
                         )
                         .await
                     }
+                    KnowledgeCommand::Retired { limit, cursor } => {
+                        ops::knowledge_list_retired(mind, limit, cursor.as_deref()).await
+                    }
+                    KnowledgeCommand::History { entry_id } => {
+                        ops::knowledge_history(mind, &entry_id).await
+                    }
                 },
                 Command::Cognition => ops::cognition_read(mind).await,
                 Command::Source { command } => match command {
@@ -509,6 +566,8 @@ pub(crate) fn execute_command_with(
                     idempotency_key,
                     source_id,
                     quote_span,
+                    source_kind,
+                    source_ref,
                     extensions_json,
                     auto_promote,
                 } => {
@@ -526,8 +585,14 @@ pub(crate) fn execute_command_with(
                             ));
                         }
                     };
+                    let extensions_value = match extensions_json.as_deref() {
+                        Some(raw) => Some(ops::parse_json_object(raw, "--extensions-json")?),
+                        None => None,
+                    };
                     let extensions = ops::build_capture_extensions(
-                        extensions_json.as_deref(),
+                        extensions_value,
+                        source_kind,
+                        source_ref.as_deref(),
                         source_id.as_deref(),
                         quote_span.as_deref(),
                     )?;
@@ -569,6 +634,8 @@ pub(crate) fn execute_command_with(
                     idempotency_key,
                     source_id,
                     quote_span,
+                    source_kind,
+                    source_ref,
                     extensions_json,
                 } => {
                     if !app.installed_absorb() {
@@ -588,8 +655,14 @@ pub(crate) fn execute_command_with(
                             ));
                         }
                     };
+                    let extensions_value = match extensions_json.as_deref() {
+                        Some(raw) => Some(ops::parse_json_object(raw, "--extensions-json")?),
+                        None => None,
+                    };
                     let extensions = ops::build_capture_extensions(
-                        extensions_json.as_deref(),
+                        extensions_value,
+                        source_kind,
+                        source_ref.as_deref(),
                         source_id.as_deref(),
                         quote_span.as_deref(),
                     )?;

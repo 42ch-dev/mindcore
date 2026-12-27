@@ -5,15 +5,16 @@ use mindcore_runtime::{KnowledgeAdoptRequest, KnowledgeEntry, MemoryCandidatesRe
 use serde_json::{json, Value};
 
 use crate::app::MindcoreApp;
-use crate::cli::{CandidateStatusArg, ConnectionArgs, ReceiptKind};
+use crate::cli::{CandidateStatusArg, ConnectionArgs, ReceiptKind, SourceKindArg};
 use crate::context::{block_on, open_mind_with, MindConfig};
 use crate::error::CliError;
 use crate::meta::{
     TOOL_ABSORB, TOOL_ADOPT, TOOL_CANDIDATES_LIST, TOOL_CAPTURE, TOOL_COGNITION_READ,
-    TOOL_DELIBERATE, TOOL_FRAME, TOOL_KNOWLEDGE_GET, TOOL_KNOWLEDGE_LIST, TOOL_KNOWLEDGE_PUT,
-    TOOL_KNOWLEDGE_REVOKE, TOOL_KNOWLEDGE_SUPERSEDE, TOOL_READ_SOURCE, TOOL_RECALL,
-    TOOL_RECALL_CONTEXT, TOOL_REVIEW, TOOL_SEARCH, TOOL_SOURCE_PASSAGE, TOOL_SOURCE_WRITE,
-    TOOL_STATUS, TOOL_WRITE_RECEIPT,
+    TOOL_DELIBERATE, TOOL_FRAME, TOOL_KNOWLEDGE_GET, TOOL_KNOWLEDGE_HISTORY, TOOL_KNOWLEDGE_LIST,
+    TOOL_KNOWLEDGE_PUT, TOOL_KNOWLEDGE_RETIRED, TOOL_KNOWLEDGE_REVOKE, TOOL_KNOWLEDGE_SUPERSEDE,
+    TOOL_MEMORY_DELETE, TOOL_MEMORY_UPDATE, TOOL_READ_SOURCE, TOOL_RECALL, TOOL_RECALL_CONTEXT,
+    TOOL_REVIEW, TOOL_SEARCH, TOOL_SOURCE_PASSAGE, TOOL_SOURCE_WRITE, TOOL_STATUS,
+    TOOL_WRITE_RECEIPT,
 };
 use crate::ops::{
     self, AutoPromoteContext, CaptureParams, FrameParams, RecallContextParams, RecallParams,
@@ -77,22 +78,21 @@ pub(crate) fn tool_registry_for(absorb: bool, deliberate: bool) -> Vec<ToolSpec>
                     "kind_hint": { "type": "string" },
                     "occurred_at": { "type": "string" },
                     "idempotency_key": { "type": "string" },
+                    "source_kind": {
+                        "type": "string",
+                        "enum": ["document_span", "conversation_ref", "manual_note"],
+                        "default": "document_span"
+                    },
+                    "source_ref": {
+                        "type": "string",
+                        "description": "conversation_id:turn_id:message_id (or JSON object) for conversation_ref; author_id:note (or JSON object) for manual_note."
+                    },
                     "extensions": {
                         "type": "object",
-                        "properties": {
-                            "mindcore": {
-                                "type": "object",
-                                "properties": {
-                                    "source_id": { "type": "string" },
-                                    "quote_span": { "type": "object" }
-                                },
-                                "required": ["source_id", "quote_span"]
-                            }
-                        },
-                        "required": ["mindcore"]
+                        "description": "Extension bag; document_span requires mindcore.source_id and mindcore.quote_span, or a typed provenance declaration."
                     }
                 },
-                "required": ["subject", "content", "idempotency_key", "extensions"]
+                "required": ["subject", "content", "idempotency_key"]
             }),
         });
     }
@@ -212,6 +212,30 @@ fn base_tool_registry() -> Vec<ToolSpec> {
             }),
         },
         ToolSpec {
+            name: TOOL_KNOWLEDGE_RETIRED,
+            description: "List retired (superseded or revoked) knowledge entries.",
+            admin_only: false,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 512, "default": 50 },
+                    "cursor": { "type": "string" }
+                }
+            }),
+        },
+        ToolSpec {
+            name: TOOL_KNOWLEDGE_HISTORY,
+            description: "Walk one knowledge entry's persisted supersession history chain.",
+            admin_only: false,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "entry_id": { "type": "string" }
+                },
+                "required": ["entry_id"]
+            }),
+        },
+        ToolSpec {
             name: TOOL_COGNITION_READ,
             description: "Read the Mind's derived cognition records and MindState.",
             admin_only: false,
@@ -275,7 +299,7 @@ fn base_tool_registry() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: TOOL_CAPTURE,
-            description: "Capture one memory with mandatory idempotency_key and extensions.mindcore.{source_id, quote_span}.",
+            description: "Capture one memory with mandatory idempotency_key and typed provenance (source_kind/source_ref or extensions.mindcore).",
             admin_only: false,
             input_schema: json!({
                 "type": "object",
@@ -286,6 +310,15 @@ fn base_tool_registry() -> Vec<ToolSpec> {
                     "kind_hint": { "type": "string" },
                     "occurred_at": { "type": "string" },
                     "idempotency_key": { "type": "string" },
+                    "source_kind": {
+                        "type": "string",
+                        "enum": ["document_span", "conversation_ref", "manual_note"],
+                        "default": "document_span"
+                    },
+                    "source_ref": {
+                        "type": "string",
+                        "description": "conversation_id:turn_id:message_id (or JSON object) for conversation_ref; author_id:note (or JSON object) for manual_note."
+                    },
                     "auto_promote": {
                         "type": "boolean",
                         "default": false,
@@ -293,20 +326,10 @@ fn base_tool_registry() -> Vec<ToolSpec> {
                     },
                     "extensions": {
                         "type": "object",
-                        "properties": {
-                            "mindcore": {
-                                "type": "object",
-                                "properties": {
-                                    "source_id": { "type": "string" },
-                                    "quote_span": { "type": "object" }
-                                },
-                                "required": ["source_id", "quote_span"]
-                            }
-                        },
-                        "required": ["mindcore"]
+                        "description": "Extension bag; document_span requires mindcore.source_id and mindcore.quote_span, or a typed provenance declaration."
                     }
                 },
-                "required": ["subject", "content", "idempotency_key", "extensions"]
+                "required": ["subject", "content", "idempotency_key"]
             }),
         },
         ToolSpec {
@@ -422,6 +445,36 @@ fn base_tool_registry() -> Vec<ToolSpec> {
                     "request_id": { "type": "string" }
                 },
                 "required": ["entry_id", "content", "request_id"]
+            }),
+        },
+        ToolSpec {
+            name: TOOL_MEMORY_UPDATE,
+            description: "Admin write: update one live memory record's content (requires --allow-admin-writes).",
+            admin_only: true,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "record_id": { "type": "string" },
+                    "expected_revision": { "type": "integer", "minimum": 1 },
+                    "idempotency_key": { "type": "string" },
+                    "content": { "type": "object", "description": "Replacement content JSON object (e.g. {\"text\":\"...\"})." }
+                },
+                "required": ["record_id", "expected_revision", "idempotency_key", "content"]
+            }),
+        },
+        ToolSpec {
+            name: TOOL_MEMORY_DELETE,
+            description: "Admin write: tombstone one live memory record (requires --allow-admin-writes).",
+            admin_only: true,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "record_id": { "type": "string" },
+                    "expected_revision": { "type": "integer", "minimum": 1 },
+                    "idempotency_key": { "type": "string" },
+                    "reason": { "type": "string" }
+                },
+                "required": ["record_id", "expected_revision", "idempotency_key"]
             }),
         },
     ]
@@ -819,6 +872,17 @@ fn dispatch_tool(
                 let revision = opt_u64(args, "revision")?;
                 ops::knowledge_get(mind, entry_id, revision).await
             }
+            TOOL_KNOWLEDGE_RETIRED => {
+                let limit_raw = opt_u64(args, "limit")?.unwrap_or(50);
+                let limit = u32::try_from(limit_raw)
+                    .map_err(|_| CliError::invalid_input("limit out of range"))?;
+                let cursor = opt_str(args, "cursor")?;
+                ops::knowledge_list_retired(mind, limit, cursor).await
+            }
+            TOOL_KNOWLEDGE_HISTORY => {
+                let entry_id = req_str(args, "entry_id")?;
+                ops::knowledge_history(mind, entry_id).await
+            }
             TOOL_COGNITION_READ => ops::cognition_read(mind).await,
             TOOL_FRAME => {
                 let request_arg = match args.get("request") {
@@ -925,14 +989,29 @@ fn dispatch_tool(
                         ));
                     }
                 };
-                let extensions = args
-                    .get("extensions")
-                    .cloned()
-                    .ok_or_else(|| {
-                        CliError::invalid_input(
+                let source_kind = opt_source_kind(args)?;
+                let source_ref = opt_str(args, "source_ref")?;
+                let extensions_arg = match args.get("extensions") {
+                    None | Some(Value::Null) => None,
+                    Some(value) if value.is_object() => Some(value.clone()),
+                    Some(_) => {
+                        return Err(CliError::invalid_input("extensions must be a JSON object"));
+                    }
+                };
+                let extensions = match extensions_arg {
+                    None if source_kind == SourceKindArg::DocumentSpan => {
+                        return Err(CliError::invalid_input(
                             "capture requires extensions.mindcore.source_id and extensions.mindcore.quote_span",
-                        )
-                    })?;
+                        ));
+                    }
+                    other => ops::build_capture_extensions(
+                        other,
+                        source_kind,
+                        source_ref,
+                        None,
+                        None,
+                    )?,
+                };
                 let context = opt_str(args, "context")?;
                 let kind_hint = opt_str(args, "kind_hint")?;
                 let occurred_at = match opt_str(args, "occurred_at")? {
@@ -1020,6 +1099,44 @@ fn dispatch_tool(
                 )
                 .await
             }
+            TOOL_MEMORY_UPDATE => {
+                let record_id = req_str(args, "record_id")?;
+                let expected_revision = req_nonzero_u64(args, "expected_revision")?;
+                let idempotency_key = req_str(args, "idempotency_key")?;
+                let content = args
+                    .get("content")
+                    .cloned()
+                    .ok_or_else(|| CliError::invalid_input("missing required field 'content'"))?;
+                if !content.is_object() {
+                    return Err(CliError::invalid_input(
+                        "field 'content' must be a JSON object",
+                    ));
+                }
+                ops::memory_update(
+                    mind,
+                    config.allow_admin_writes,
+                    record_id,
+                    expected_revision,
+                    idempotency_key,
+                    content,
+                )
+                .await
+            }
+            TOOL_MEMORY_DELETE => {
+                let record_id = req_str(args, "record_id")?;
+                let expected_revision = req_nonzero_u64(args, "expected_revision")?;
+                let idempotency_key = req_str(args, "idempotency_key")?;
+                let reason = opt_str(args, "reason")?;
+                ops::memory_delete(
+                    mind,
+                    config.allow_admin_writes,
+                    record_id,
+                    expected_revision,
+                    idempotency_key,
+                    reason,
+                )
+                .await
+            }
             TOOL_ABSORB => {
                 let subject = req_str(args, "subject")?;
                 let idempotency_key = req_str(args, "idempotency_key")?;
@@ -1032,11 +1149,29 @@ fn dispatch_tool(
                         ));
                     }
                 };
-                let extensions = args.get("extensions").cloned().ok_or_else(|| {
-                    CliError::invalid_input(
-                        "absorb requires extensions.mindcore.source_id and extensions.mindcore.quote_span",
-                    )
-                })?;
+                let source_kind = opt_source_kind(args)?;
+                let source_ref = opt_str(args, "source_ref")?;
+                let extensions_arg = match args.get("extensions") {
+                    None | Some(Value::Null) => None,
+                    Some(value) if value.is_object() => Some(value.clone()),
+                    Some(_) => {
+                        return Err(CliError::invalid_input("extensions must be a JSON object"));
+                    }
+                };
+                let extensions = match extensions_arg {
+                    None if source_kind == SourceKindArg::DocumentSpan => {
+                        return Err(CliError::invalid_input(
+                            "absorb requires extensions.mindcore.source_id and extensions.mindcore.quote_span",
+                        ));
+                    }
+                    other => ops::build_capture_extensions(
+                        other,
+                        source_kind,
+                        source_ref,
+                        None,
+                        None,
+                    )?,
+                };
                 let context = opt_str(args, "context")?;
                 let kind_hint = opt_str(args, "kind_hint")?;
                 let occurred_at = match opt_str(args, "occurred_at")? {
@@ -1213,6 +1348,23 @@ fn req_u64(args: &Value, field: &str) -> Result<u64, CliError> {
     args.get(field)
         .and_then(Value::as_u64)
         .ok_or_else(|| CliError::invalid_input(format!("missing required integer field '{field}'")))
+}
+
+fn req_nonzero_u64(args: &Value, field: &str) -> Result<NonZeroU64, CliError> {
+    let value = req_u64(args, field)?;
+    NonZeroU64::new(value)
+        .ok_or_else(|| CliError::invalid_input(format!("field '{field}' must be greater than 0")))
+}
+
+fn opt_source_kind(args: &Value) -> Result<SourceKindArg, CliError> {
+    match opt_str(args, "source_kind")? {
+        None => Ok(SourceKindArg::DocumentSpan),
+        Some(raw) => SourceKindArg::parse(raw).ok_or_else(|| {
+            CliError::invalid_input(format!(
+                "invalid source_kind '{raw}': expected document_span, conversation_ref, or manual_note"
+            ))
+        }),
+    }
 }
 
 fn opt_u64(args: &Value, field: &str) -> Result<Option<u64>, CliError> {

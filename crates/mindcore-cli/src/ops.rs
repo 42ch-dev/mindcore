@@ -8,15 +8,15 @@ use mindcore_runtime::{
     activation, AbsorbCandidateOutcome, AccessMode, Capture, Cognition, ContextPack,
     KnowledgeAdoptRequest, KnowledgeEntry, KnowledgeReadPlan, MemoryCandidatesListRequest,
     MemoryCandidatesReviewDecision, MemoryGrantsGrantRequest, MemoryGrantsListRequest,
-    MemoryGrantsRevokeRequest, MemorySubjectsEnsureRequest, MemoryWriteReceipt,
-    MemoryWriteReceiptState, Mind, MindId, MindProviders, Recall, SearchHit, SpiError,
-    SpokeRejectCode, SpokeResult,
+    MemoryGrantsRevokeRequest, MemoryRecordsDeleteRequest, MemoryRecordsUpdateRequest,
+    MemorySubjectsEnsureRequest, MemoryWriteReceipt, MemoryWriteReceiptState, Mind, MindId,
+    MindProviders, Recall, SearchHit, SpiError, SpokeRejectCode, SpokeResult,
 };
 #[cfg(feature = "deliberation")]
 use mindcore_runtime::{CognitionTarget, DeliberateOutcome, Deliberation, Evidence};
 use serde_json::{json, Map, Value};
 
-use crate::cli::{CandidateStatusArg, ConnectionArgs, ReceiptKind};
+use crate::cli::{CandidateStatusArg, ConnectionArgs, ReceiptKind, SourceKindArg};
 use crate::context::{
     access_mode_str, open_mind_with, open_store_with, validate_mind_id, MindConfig, OpenedTenant,
     RuntimeComposition, TenantConfig,
@@ -134,25 +134,20 @@ pub fn validate_idempotency_key(key: &str) -> Result<(), CliError> {
     }
 }
 
-/// Build and strictly validate `extensions` carrying `mindcore.source_id` and `mindcore.quote_span`.
+/// Build and validate `extensions` carrying typed provenance under `extensions.mindcore`.
 pub fn build_capture_extensions(
-    extensions_json: Option<&str>,
+    extensions: Option<Value>,
+    source_kind: SourceKindArg,
+    source_ref: Option<&str>,
     source_id: Option<&str>,
     quote_span_json: Option<&str>,
 ) -> Result<Value, CliError> {
-    let mut root = match extensions_json {
-        Some(raw) => {
-            let parsed: Value = serde_json::from_str(raw).map_err(|err| {
-                CliError::invalid_input(format!("invalid --extensions-json: {err}"))
-            })?;
-            match parsed {
-                Value::Object(map) => map,
-                _ => {
-                    return Err(CliError::invalid_input(
-                        "--extensions-json must be a JSON object",
-                    ));
-                }
-            }
+    let mut root = match extensions {
+        Some(Value::Object(map)) => map,
+        Some(_) => {
+            return Err(CliError::invalid_input(
+                "--extensions-json must be a JSON object",
+            ));
         }
         None => Map::new(),
     };
@@ -167,18 +162,50 @@ pub fn build_capture_extensions(
         None => Map::new(),
     };
 
-    if let Some(sid) = source_id {
-        mindcore_ns.insert("source_id".to_owned(), Value::String(sid.to_owned()));
-    }
-    if let Some(raw_span) = quote_span_json {
-        let parsed: Value = serde_json::from_str(raw_span)
-            .map_err(|err| CliError::invalid_input(format!("invalid --quote-span JSON: {err}")))?;
-        if !parsed.is_object() {
-            return Err(CliError::invalid_input(
-                "--quote-span must be a JSON object (e.g. {\"byte_start\":0,\"byte_end\":12})",
-            ));
+    match source_kind {
+        SourceKindArg::DocumentSpan => {
+            if source_ref.is_some() {
+                return Err(CliError::invalid_input(
+                    "--source-ref requires --source-kind conversation_ref or manual_note",
+                ));
+            }
+            if let Some(sid) = source_id {
+                mindcore_ns.insert("source_id".to_owned(), Value::String(sid.to_owned()));
+            }
+            if let Some(raw_span) = quote_span_json {
+                let parsed: Value = serde_json::from_str(raw_span).map_err(|err| {
+                    CliError::invalid_input(format!("invalid --quote-span JSON: {err}"))
+                })?;
+                if !parsed.is_object() {
+                    return Err(CliError::invalid_input(
+                        "--quote-span must be a JSON object (e.g. {\"byte_start\":0,\"byte_end\":12})",
+                    ));
+                }
+                mindcore_ns.insert("quote_span".to_owned(), parsed);
+            }
         }
-        mindcore_ns.insert("quote_span".to_owned(), parsed);
+        SourceKindArg::ConversationRef | SourceKindArg::ManualNote => {
+            let kind = source_kind.as_str();
+            if source_id.is_some() || quote_span_json.is_some() {
+                return Err(CliError::invalid_input(format!(
+                    "--source-id and --quote-span are not allowed for provenance_kind {kind}: it names no file byte span"
+                )));
+            }
+            let raw_ref = source_ref.ok_or_else(|| {
+                CliError::invalid_input(format!("--source-kind {kind} requires --source-ref"))
+            })?;
+            mindcore_ns.insert("provenance_kind".to_owned(), Value::String(kind.to_owned()));
+            if source_kind == SourceKindArg::ConversationRef {
+                let (conversation_id, turn_id, message_id) = parse_conversation_ref(raw_ref)?;
+                mindcore_ns.insert("conversation_id".to_owned(), Value::String(conversation_id));
+                mindcore_ns.insert("turn_id".to_owned(), Value::String(turn_id));
+                mindcore_ns.insert("message_id".to_owned(), Value::String(message_id));
+            } else {
+                let (author_id, note) = parse_manual_note(raw_ref)?;
+                mindcore_ns.insert("author_id".to_owned(), Value::String(author_id));
+                mindcore_ns.insert("note".to_owned(), Value::String(note));
+            }
+        }
     }
 
     root.insert("mindcore".to_owned(), Value::Object(mindcore_ns));
@@ -187,27 +214,164 @@ pub fn build_capture_extensions(
     Ok(value)
 }
 
-/// Strictly require `extensions.mindcore.source_id` (non-empty string) and
-/// `extensions.mindcore.quote_span` (JSON object).
+fn require_non_empty_field(
+    object: &Map<String, Value>,
+    field: &str,
+    label: &str,
+) -> Result<String, CliError> {
+    object
+        .get(field)
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            CliError::invalid_input(format!("{label} requires non-empty string field '{field}'"))
+        })
+}
+
+fn parse_conversation_ref(raw: &str) -> Result<(String, String, String), CliError> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('{') {
+        let parsed: Value = serde_json::from_str(trimmed)
+            .map_err(|err| CliError::invalid_input(format!("invalid --source-ref JSON: {err}")))?;
+        let object = parsed
+            .as_object()
+            .ok_or_else(|| CliError::invalid_input("--source-ref JSON must be an object"))?;
+        let label = "--source-ref conversation_ref";
+        return Ok((
+            require_non_empty_field(object, "conversation_id", label)?,
+            require_non_empty_field(object, "turn_id", label)?,
+            require_non_empty_field(object, "message_id", label)?,
+        ));
+    }
+    let parts: Vec<&str> = trimmed.split(':').collect();
+    if parts.len() == 3 && parts.iter().all(|part| !part.trim().is_empty()) {
+        return Ok((
+            parts[0].to_owned(),
+            parts[1].to_owned(),
+            parts[2].to_owned(),
+        ));
+    }
+    Err(CliError::invalid_input(
+        "--source-ref for conversation_ref must be conversation_id:turn_id:message_id or a JSON object with non-empty conversation_id, turn_id, and message_id",
+    ))
+}
+
+fn parse_manual_note(raw: &str) -> Result<(String, String), CliError> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('{') {
+        let parsed: Value = serde_json::from_str(trimmed)
+            .map_err(|err| CliError::invalid_input(format!("invalid --source-ref JSON: {err}")))?;
+        let object = parsed
+            .as_object()
+            .ok_or_else(|| CliError::invalid_input("--source-ref JSON must be an object"))?;
+        let label = "--source-ref manual_note";
+        return Ok((
+            require_non_empty_field(object, "author_id", label)?,
+            require_non_empty_field(object, "note", label)?,
+        ));
+    }
+    let Some((author_id, note)) = trimmed.split_once(':') else {
+        return Err(CliError::invalid_input(
+            "--source-ref for manual_note must be author_id:note or a JSON object with non-empty author_id and note",
+        ));
+    };
+    if author_id.trim().is_empty() || note.trim().is_empty() {
+        return Err(CliError::invalid_input(
+            "--source-ref for manual_note must carry non-empty author_id and note",
+        ));
+    }
+    Ok((author_id.to_owned(), note.to_owned()))
+}
+
+fn refuse_non_document_byte_members(ns: &Map<String, Value>, kind: &str) -> Result<(), CliError> {
+    for field in [
+        "source_id",
+        "quote_span",
+        "byte_start",
+        "byte_end",
+        "start",
+        "end",
+    ] {
+        if ns.contains_key(field) {
+            return Err(CliError::invalid_input(format!(
+                "extensions.mindcore.{field} is not allowed for provenance_kind {kind}: it names no file byte span"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn require_provenance_field(
+    ns: &Map<String, Value>,
+    kind: &str,
+    field: &str,
+) -> Result<(), CliError> {
+    ns.get(field)
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .map(|_| ())
+        .ok_or_else(|| {
+            CliError::invalid_input(format!(
+                "extensions.mindcore.{field} must be a non-empty string for provenance_kind {kind}"
+            ))
+        })
+}
+
+/// Validate typed provenance under `extensions.mindcore`: strict `document_span`
+/// (`source_id` + object `quote_span`), or `conversation_ref` / `manual_note` with required
+/// members and no file byte-span fields.
 pub fn validate_capture_extensions(extensions: &Value) -> Result<(), CliError> {
     let ns = extensions
         .as_object()
         .and_then(|obj| obj.get("mindcore"))
-        .and_then(Value::as_object);
+        .and_then(Value::as_object)
+        .ok_or_else(|| {
+            CliError::invalid_input(
+                "capture requires non-empty extensions.mindcore.source_id and object extensions.mindcore.quote_span",
+            )
+        })?;
 
-    let source_id_ok = ns
-        .and_then(|m| m.get("source_id"))
-        .and_then(Value::as_str)
-        .is_some_and(|s| !s.is_empty());
+    let kind = match ns.get("provenance_kind") {
+        None => "document_span",
+        Some(Value::String(kind)) => kind.as_str(),
+        Some(_) => {
+            return Err(CliError::invalid_input(
+                "extensions.mindcore.provenance_kind must be a string: document_span, conversation_ref or manual_note",
+            ));
+        }
+    };
 
-    let quote_span_ok = ns
-        .and_then(|m| m.get("quote_span"))
-        .is_some_and(Value::is_object);
-
-    if !source_id_ok || !quote_span_ok {
-        return Err(CliError::invalid_input(
-            "capture requires non-empty extensions.mindcore.source_id and object extensions.mindcore.quote_span",
-        ));
+    match kind {
+        "document_span" => {
+            let source_id_ok = ns
+                .get("source_id")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty());
+            let quote_span_ok = ns.get("quote_span").is_some_and(Value::is_object);
+            if !source_id_ok || !quote_span_ok {
+                return Err(CliError::invalid_input(
+                    "capture requires non-empty extensions.mindcore.source_id and object extensions.mindcore.quote_span",
+                ));
+            }
+        }
+        "conversation_ref" => {
+            refuse_non_document_byte_members(ns, kind)?;
+            for field in ["conversation_id", "turn_id", "message_id"] {
+                require_provenance_field(ns, kind, field)?;
+            }
+        }
+        "manual_note" => {
+            refuse_non_document_byte_members(ns, kind)?;
+            for field in ["author_id", "note"] {
+                require_provenance_field(ns, kind, field)?;
+            }
+        }
+        other => {
+            return Err(CliError::invalid_input(format!(
+                "extensions.mindcore.provenance_kind {other:?} is not supported: expected document_span, conversation_ref or manual_note"
+            )));
+        }
     }
     Ok(())
 }
@@ -821,6 +985,116 @@ pub async fn knowledge_get(
     match mind.knowledge_get(entry_id, revision).await {
         SpokeResult::Ok(entry) => serde_json::to_value(entry).map_err(|err| {
             CliError::internal(format!("failed to serialize knowledge entry: {err}"))
+        }),
+        SpokeResult::Reject(reject) => Err(CliError::from_reject(reject)),
+    }
+}
+
+pub async fn knowledge_list_retired(
+    mind: &Mind,
+    limit: u32,
+    cursor: Option<&str>,
+) -> Result<Value, CliError> {
+    if !(1..=512).contains(&limit) {
+        return Err(CliError::invalid_input("limit must be between 1 and 512"));
+    }
+    let page_limit = NonZeroU32::new(limit).expect("checked nonzero");
+    match mind.knowledge_list_retired(page_limit, cursor).await {
+        SpokeResult::Ok(page) => Ok(json!({
+            "entries": page.entries.iter().map(|entry| json!({
+                "entry_id": entry.entry_id,
+                "revision": entry.revision,
+                "superseded_by": entry.superseded_by,
+                "revoked_at": entry.revoked_at,
+                "entry": entry.entry,
+            })).collect::<Vec<_>>(),
+            "next_cursor": page.next_cursor,
+        })),
+        SpokeResult::Reject(reject) => Err(CliError::from_reject(reject)),
+    }
+}
+
+pub async fn knowledge_history(mind: &Mind, entry_id: &str) -> Result<Value, CliError> {
+    match mind.knowledge_history_chain(entry_id).await {
+        SpokeResult::Ok(chain) => Ok(json!({
+            "entry_id": chain.entry_id,
+            "nodes": chain.nodes.iter().map(|node| json!({
+                "entry_id": node.entry_id,
+                "revision": node.revision,
+                "superseded_by": node.superseded_by,
+                "revoked_at": node.revoked_at,
+                "entry": node.entry,
+                "revisions": node.revisions,
+            })).collect::<Vec<_>>(),
+            "cycle": chain.cycle,
+            "truncated": chain.truncated,
+        })),
+        SpokeResult::Reject(reject) => Err(CliError::from_reject(reject)),
+    }
+}
+
+pub async fn memory_update(
+    mind: &Mind,
+    allow_admin_writes: bool,
+    record_id: &str,
+    expected_revision: NonZeroU64,
+    idempotency_key: &str,
+    content: Value,
+) -> Result<Value, CliError> {
+    if !allow_admin_writes {
+        return Err(CliError::admin_writes_disabled("memory update"));
+    }
+    validate_idempotency_key(idempotency_key)?;
+    if !content.is_object() {
+        return Err(CliError::invalid_input(
+            "memory update content must be a JSON object (e.g. {\"text\":\"...\"})",
+        ));
+    }
+    let body = json!({
+        "space_id": mind.row().id.as_str(),
+        "record_id": record_id,
+        "content": content,
+        "expected_revision": expected_revision.get(),
+        "idempotency_key": idempotency_key,
+    });
+    let request: MemoryRecordsUpdateRequest = serde_json::from_value(body).map_err(|err| {
+        CliError::invalid_input(format!("invalid memory update parameters: {err}"))
+    })?;
+    match mind.update_record(&request).await {
+        SpokeResult::Ok(response) => serde_json::to_value(response).map_err(|err| {
+            CliError::internal(format!("failed to serialize memory update response: {err}"))
+        }),
+        SpokeResult::Reject(reject) => Err(CliError::from_reject(reject)),
+    }
+}
+
+pub async fn memory_delete(
+    mind: &Mind,
+    allow_admin_writes: bool,
+    record_id: &str,
+    expected_revision: NonZeroU64,
+    idempotency_key: &str,
+    reason: Option<&str>,
+) -> Result<Value, CliError> {
+    if !allow_admin_writes {
+        return Err(CliError::admin_writes_disabled("memory delete"));
+    }
+    validate_idempotency_key(idempotency_key)?;
+    let mut body = json!({
+        "space_id": mind.row().id.as_str(),
+        "record_id": record_id,
+        "expected_revision": expected_revision.get(),
+        "idempotency_key": idempotency_key,
+    });
+    if let Some(reason) = reason {
+        body["reason"] = Value::String(reason.to_owned());
+    }
+    let request: MemoryRecordsDeleteRequest = serde_json::from_value(body).map_err(|err| {
+        CliError::invalid_input(format!("invalid memory delete parameters: {err}"))
+    })?;
+    match mind.delete_record(&request).await {
+        SpokeResult::Ok(response) => serde_json::to_value(response).map_err(|err| {
+            CliError::internal(format!("failed to serialize memory delete response: {err}"))
         }),
         SpokeResult::Reject(reject) => Err(CliError::from_reject(reject)),
     }

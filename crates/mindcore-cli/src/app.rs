@@ -27,8 +27,9 @@
 //! - `absorb` / `mind_absorb` are advertised only when a `Reasoner` is installed.
 //! - `deliberate` / `mind_deliberate` are advertised only when a `Reasoner` is installed and the
 //!   `deliberation` Cargo feature is enabled.
-//! - A consumer-injected `Embedder` enables hybrid memory ranking in `recall-context` and hybrid
-//!   query-vector retrieval in `frame`. The facade's document `search` stays lexical.
+//! - A consumer-injected `Embedder` enables hybrid memory ranking in `recall-context`, hybrid
+//!   query-vector retrieval in `frame`, and hybrid admitted document `search`; without one,
+//!   `search` falls back to lexical ranking.
 
 use std::io::{self, BufRead, Write};
 use std::sync::Arc;
@@ -123,7 +124,7 @@ impl MindcoreCliBuilder {
         self
     }
 
-    /// Inject an `Embedder` (hybrid `recall-context` ranking and `frame` query vectors).
+    /// Inject an `Embedder` (hybrid `recall-context` ranking, `frame` query vectors, and `search`).
     pub fn embedder(mut self, embedder: Arc<dyn Embedder>) -> Self {
         self.runtime.providers.embedder = Some(embedder);
         self

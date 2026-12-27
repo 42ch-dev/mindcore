@@ -36,6 +36,8 @@ pub const TOOL_RECALL: &str = "mind_recall";
 pub const TOOL_SEARCH: &str = "mind_search";
 pub const TOOL_KNOWLEDGE_LIST: &str = "mind_knowledge_list";
 pub const TOOL_KNOWLEDGE_GET: &str = "mind_knowledge_get";
+pub const TOOL_KNOWLEDGE_RETIRED: &str = "mind_knowledge_retired";
+pub const TOOL_KNOWLEDGE_HISTORY: &str = "mind_knowledge_history";
 pub const TOOL_COGNITION_READ: &str = "mind_cognition_read";
 pub const TOOL_FRAME: &str = "mind_frame";
 pub const TOOL_READ_SOURCE: &str = "mind_read_source";
@@ -51,6 +53,8 @@ pub const TOOL_KNOWLEDGE_REVOKE: &str = "mind_knowledge_revoke";
 pub const TOOL_ADOPT: &str = "mind_adopt";
 pub const TOOL_WRITE_RECEIPT: &str = "mind_write_receipt";
 pub const TOOL_SOURCE_WRITE: &str = "mind_source_write";
+pub const TOOL_MEMORY_UPDATE: &str = "mind_memory_update";
+pub const TOOL_MEMORY_DELETE: &str = "mind_memory_delete";
 
 /// Capability-gated MCP tool names: advertised only when the composed binary installs the
 /// matching provider (a `Reasoner`; `mind_deliberate` also requires the `deliberation` feature).
@@ -65,6 +69,8 @@ pub const DEFAULT_MCP_TOOLS: &[&str] = &[
     TOOL_SEARCH,
     TOOL_KNOWLEDGE_LIST,
     TOOL_KNOWLEDGE_GET,
+    TOOL_KNOWLEDGE_RETIRED,
+    TOOL_KNOWLEDGE_HISTORY,
     TOOL_COGNITION_READ,
     TOOL_FRAME,
     TOOL_READ_SOURCE,
@@ -82,4 +88,6 @@ pub const ADMIN_MCP_TOOLS: &[&str] = &[
     TOOL_ADOPT,
     TOOL_WRITE_RECEIPT,
     TOOL_SOURCE_WRITE,
+    TOOL_MEMORY_UPDATE,
+    TOOL_MEMORY_DELETE,
 ];

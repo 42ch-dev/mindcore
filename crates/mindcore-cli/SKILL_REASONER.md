@@ -4,7 +4,7 @@ This composed binary installs a `Reasoner`, so the following capabilities are av
 
 ### CLI Subcommands
 
-- `absorb` — settle one capture through the installed `Reasoner`: `--subject`, `--content` or `--content-json`, `--context`, `--kind-hint`, `--occurred-at`, `--idempotency-key`, provenance via `--source-id` + `--quote-span` or `--extensions-json`.
+- `absorb` — settle one capture through the installed `Reasoner`: `--subject`, `--content` or `--content-json`, `--context`, `--kind-hint`, `--occurred-at`, `--idempotency-key`, and typed provenance via `--source-kind`/`--source-ref` (or `--source-id` + `--quote-span` / `--extensions-json`).
 
 ### MCP Tools
 
