@@ -49,14 +49,17 @@ fn ok<T>(result: mindcore_runtime::SpokeResult<T>) -> T {
 }
 
 /// One activated tenant, its authority store, one Mind and a journal root.
+///
+/// `_dir` is declared last so its drop runs only after every handle onto the authority store has
+/// been released.
 struct Host {
-    _dir: TempDir,
     store: MindStore,
     repos: Arc<TenantRepos>,
     principal: Principal,
     mind: String,
     journal: PathBuf,
     database: PathBuf,
+    _dir: TempDir,
 }
 
 async fn host() -> Host {
@@ -86,17 +89,26 @@ async fn host() -> Host {
     let journal = dir.path().join("journal");
     std::fs::create_dir_all(&journal).expect("journal root");
     Host {
-        _dir: dir,
         store,
         repos,
         principal,
         mind: created.id.as_str().to_owned(),
         journal,
         database,
+        _dir: dir,
     }
 }
 
 impl Host {
+    /// Closes the shared authority connection and awaits the worker's teardown.
+    ///
+    /// The worker releases the process owner claim (including the file's inode identity) before
+    /// `close` resolves; without awaiting it, the next host's freshly created database could reuse
+    /// the deleted file's inode while the old claim is still registered and fail with `AlreadyOpen`.
+    /// Callers drop every `Mind` handle before awaiting this.
+    async fn close(self) {
+        self.store.close().await;
+    }
     async fn handle_with(&self, providers: MindProviders) -> Mind {
         ok(
             Mind::open_authenticated(&self.store, self.principal.clone(), &self.mind, &self.repos)
@@ -900,6 +912,9 @@ async fn run_retrieval_category(
              lexical_top={lexical_top:?} hybrid_top={hybrid_top:?}",
             name = case.name
         );
+        drop(hybrid);
+        drop(lexical);
+        host.close().await;
     }
 
     let total = cases.len();
@@ -1147,6 +1162,8 @@ async fn run_unified_assembly_category() -> usize {
         cases.len(),
         cases.len()
     );
+    drop(handle);
+    host.close().await;
     passed
 }
 
@@ -1633,6 +1650,9 @@ async fn run_zero_recurrence_category() -> (usize, usize, usize, usize) {
          recurrence_rate={recurrence_rate:.2}% lexical_occurrences={lexical_occurrences} \
          hybrid_occurrences={hybrid_occurrences} baseline_present={baseline_present}/{cases}"
     );
+    drop(hybrid);
+    drop(lexical);
+    host.close().await;
     (
         cases,
         baseline_present,
