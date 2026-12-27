@@ -1,7 +1,7 @@
 # ADR: An active recall router is an optional provider capability behind a new workflow operation — never a frame stage, never the Phase 1A RetrievalMod
 Status: implemented — sole standing record after proposed twin removal under 2026-12-26 scope pruning
 Date: 2026-12-02
-Related: `2026-12-02-zero-mod-core-kernel-boundary.md`, `2026-12-02-mind-frame-deterministic-assembly.md`, `2026-12-02-hard-constraint-reserve-and-rule-overflow.md`, `2026-12-02-mindframe-consumption-and-delivery-contract.md`, `2026-12-02-mod-lifecycle-and-data-sovereignty.md`, `2026-12-02-generic-core-and-consumer-boundary.md`, `2026-12-02-egress-policy-and-late-result-revocation.md`, `2026-12-02-stage-1-paired-benchmark-and-stop-or-go-gate.md`, `2026-12-02-recall-envelope-short-id-validation.md`, `2026-12-02-dual-speed-recall-orchestration.md`, `2026-12-02-router-model-selection-and-benchmark-program.md`, `2026-11-20-spi-capability-boundary.md`
+Related: `2026-12-02-zero-mod-core-kernel-boundary.md`, `2026-12-02-mind-frame-deterministic-assembly.md`, `2026-12-02-hard-constraint-reserve-and-rule-overflow.md`, `2026-12-02-mindframe-consumption-and-delivery-contract.md`, `2026-12-02-mod-lifecycle-and-data-sovereignty.md`, `2026-12-02-generic-core-and-consumer-boundary.md`, `2026-12-02-egress-policy-and-late-result-revocation.md`, `2026-12-02-stage-1-paired-benchmark-and-stop-or-go-gate.md` (rejected), `2026-12-02-recall-envelope-short-id-validation.md`, `2026-12-02-dual-speed-recall-orchestration.md`, `2026-12-02-router-model-selection-and-benchmark-program.md`, `2026-11-20-spi-capability-boundary.md`
 
 ## Problem
 

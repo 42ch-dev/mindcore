@@ -3,6 +3,7 @@ Status: implemented — shipped across `mindcore-sqlite`, `mindcore-spi`, `mindc
 Date: 2026-12-25
 Related: `2026-12-25-multiprocess-single-writer-readers.md`, `2026-11-20-embedded-sqlite-storage.md`, `2026-11-27-bare-git-knowledge-store.md`, `2026-12-08-mind-access-as-an-nshm.md`, `../../../../docs/storage-compatibility.md`
 Builds-on: `2026-12-25-multiprocess-single-writer-readers.md` (Route B companion writer lock and unified `OwnerRegistry`)
+Amended-by: `2026-12-26-shared-sqlite-pure-review.md` (publisher-less pure-SQLite `review` / `dismiss_candidate` allowed in `SharedSqlite`)
 
 ## Problem
 
@@ -36,9 +37,10 @@ water-filling recall budget alongside it.
 - `OpenMode::Auto` tries `ReadWrite` first; when another in-process or cross-process owner holds
   exclusive writes (`AlreadyOpen` or `WriterLocked`), it falls back to `AccessMode::SharedSqlite`.
 - `initialize_shared_sqlite` validates symlinks, hard links (`nlink() > 1`) and schema compatibility
-  under `OpenLock::acquire_shared_if_exists` and `PRAGMA query_only = ON` — with zero file creation,
-  zero migrations and zero journal-mode changes — then switches `PRAGMA query_only = OFF` so atomic
-  SQLite writes serialize through SQLite WAL + `BEGIN IMMEDIATE` + `busy_timeout`.
+  under `OpenLock::acquire_shared_if_exists` and `PRAGMA query_only = ON` (zero file creation,
+  zero migrations and zero journal-mode changes), runs the `assert_wal_journal_mode` preflight
+  (`I-000489`) to confirm WAL mode before enabling writes, then switches `PRAGMA query_only = OFF`
+  so atomic SQLite writes serialize through SQLite WAL + `BEGIN IMMEDIATE` + `busy_timeout`.
 - `try_promote_writer()` promotes either `ReadOnly` or `SharedSqlite` in place with
   `create_if_missing(false)` once the companion writer lock is released.
 
@@ -49,9 +51,11 @@ In `SharedSqlite`, only single-transaction pure SQLite atomic writes are permitt
 
 - **Allowed in `ReadWrite` and `SharedSqlite`:** `capture`, `ensure_subject`, `fence_subject`,
   `issue_grant` and `revoke_grant` (exposed on `mindcore-nshm` as `capture`, `ensureSubject`,
-  `issueGrant` and `revokeGrant`).
+  `issueGrant` and `revokeGrant`), plus publisher-less Option 2a `review`, `review_with_receipt`
+  and `dismiss_candidate` when no `journal_dir` publisher is attached
+  (`2026-12-26-shared-sqlite-pure-review.md`).
 - **Kept `ReadWrite`-only (fail-closed with retryable `READ_ONLY_SECONDARY`):**
-  - the 2-phase `journal_dir` projection `review` family;
+  - the publisher-bound 2-phase `journal_dir` projection `review` family;
   - unsettled `write_receipt` evidence walks and read-repair (persisted terminal receipts still
     answer directly with zero writes);
   - bare-Git and multi-step `ingest`, `absorb`, `knowledge_put`, `adopt`, `create_mind` and

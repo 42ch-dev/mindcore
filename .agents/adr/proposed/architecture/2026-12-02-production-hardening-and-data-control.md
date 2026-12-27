@@ -1,7 +1,7 @@
 # ADR: Production hardening — the composite watermark cache, the Pre-Execution Guard, pinning and waivers, source freshness and reconnect, take-over and exit, pause learning — is Phase 1B and never a Stage 1 prerequisite
-Status: proposed — the delivered subset is recorded in the same-name implemented record; unfinished acceptance remains here
+Status: proposed — evidence-gated post-`v0.3`; the delivered subset is recorded in the same-name implemented record, and unfinished hardening remains here
 Date: 2026-12-02
-Related: `2026-12-02-generic-core-and-consumer-boundary.md`, `2026-12-02-zero-mod-core-kernel-boundary.md`, `2026-12-02-host-profile-contract.md`, `2026-12-02-egress-policy-and-late-result-revocation.md`, `2026-12-02-quarantined-restore-and-external-forgetting.md`, `2026-12-02-stage-2-transfer-validation.md`, `2026-12-02-stage-1-paired-benchmark-and-stop-or-go-gate.md`, `2026-12-02-gated-knowledge-lifecycle-after-s5.md`, `2026-12-02-mind-frame-deterministic-assembly.md`, `2026-12-02-mindframe-consumption-and-delivery-contract.md`, `2026-12-02-hard-constraint-reserve-and-rule-overflow.md`, `2026-12-02-read-path-supersession-and-revocation.md`, `2026-12-02-knowledge-production-and-admission.md`, `2026-12-02-batch-production-and-capability-degrade.md`, `2026-12-02-mod-lifecycle-and-data-sovereignty.md`, `2026-12-02-end-to-end-knowledge-lifecycle.md`, `2026-12-02-consumption-acceptance-and-evaluation.md`, `2026-11-21-knowledge-lifecycle.md`, `2026-11-25-mind-is-one-memory-space.md`, `2026-11-28-create-outcome-uncertain-after-commit.md`
+Related: `2026-12-02-generic-core-and-consumer-boundary.md`, `2026-12-02-zero-mod-core-kernel-boundary.md`, `2026-12-02-host-profile-contract.md`, `2026-12-02-egress-policy-and-late-result-revocation.md`, `2026-12-02-quarantined-restore-and-external-forgetting.md`, `2026-12-02-stage-2-transfer-validation.md` (rejected), `2026-12-02-stage-1-paired-benchmark-and-stop-or-go-gate.md` (rejected), `2026-12-02-gated-knowledge-lifecycle-after-s5.md` (rejected), `2026-12-02-mind-frame-deterministic-assembly.md`, `2026-12-02-mindframe-consumption-and-delivery-contract.md`, `2026-12-02-hard-constraint-reserve-and-rule-overflow.md`, `2026-12-02-read-path-supersession-and-revocation.md`, `2026-12-02-knowledge-production-and-admission.md`, `2026-12-02-batch-production-and-capability-degrade.md`, `2026-12-02-mod-lifecycle-and-data-sovereignty.md`, `2026-12-02-end-to-end-knowledge-lifecycle.md`, `2026-12-02-consumption-acceptance-and-evaluation.md` (rejected), `2026-11-21-knowledge-lifecycle.md`, `2026-11-25-mind-is-one-memory-space.md`, `2026-11-28-create-outcome-uncertain-after-commit.md`
 
 ## Problem
 
@@ -51,8 +51,8 @@ The standing decision and implementation evidence for the delivered subset are i
 - A correction past its term is excluded from the frame by the predicate; inside it, it rides `M_delta`; revoked, it carries the ordinary marker; a validity row never sets `CONFLICT_PENDING`, and a superseded chain with no live end suppresses its record.
 - A Mind exited by its feature flag serves through the base path with its human-adopted assets intact and its derived state disabled.
 - The pilot's seventeen journeys pass before autonomy level 2 opens on a real work order, once the owner confirms the list; journey 15 passes on the Phase 1B manual preview and correction with no Phase 2 engine loaded.
-- No pin, waiver or egress value appears in `host_ext`: the audit log of a Phase 1B run carries only `correlation_id` and `timestamp`, and a frame acted on after its pin moved is refused at the host seam.
-- These rows appear in the acceptance matrix of `2026-12-02-consumption-acceptance-and-evaluation.md` with this record as owner, at position Phase 1B.
+- No pin, waiver or egress value appears in `host_ext`: the audit log carries only `correlation_id` and `timestamp`, and a frame acted on after its pin moved is refused at the host seam.
+- These criteria are evidence-gated post-`v0.3` and carry no dependency on the rejected Stage 1 or acceptance-matrix records.
 
 ## Risks
 

@@ -1,7 +1,7 @@
 # ADR: Lexical and vector retrieval over one visible candidate set, fused by rank
 Status: implemented — the delivered subset is the standing decision; unfinished acceptance remains in the same-name proposed record
 Date: 2026-11-27
-Related: `2026-11-27-derived-knowledge-indexes.md`, `2026-11-27-layered-knowledge-retrieval.md`, `2026-12-02-gated-knowledge-lifecycle-after-s5.md`, `2026-12-02-mind-frame-deterministic-assembly.md`, `2026-12-02-hard-constraint-reserve-and-rule-overflow.md`, `2026-12-02-read-path-supersession-and-revocation.md`, `2026-12-02-zero-mod-core-kernel-boundary.md`, `2026-12-02-active-recall-router-capability.md`, `2026-12-02-mod-lifecycle-and-data-sovereignty.md`
+Related: `2026-11-27-derived-knowledge-indexes.md`, `2026-11-27-layered-knowledge-retrieval.md`, `2026-12-02-gated-knowledge-lifecycle-after-s5.md` (rejected), `2026-12-02-mind-frame-deterministic-assembly.md`, `2026-12-02-hard-constraint-reserve-and-rule-overflow.md`, `2026-12-02-read-path-supersession-and-revocation.md`, `2026-12-02-zero-mod-core-kernel-boundary.md`, `2026-12-02-active-recall-router-capability.md`, `2026-12-02-mod-lifecycle-and-data-sovereignty.md`
 
 ## Problem
 
@@ -15,14 +15,15 @@ Before this decision, S5 had delivered the per-tenant projection rows — `docum
 
 ## Decision
 
-Lexical and vector retrieval share one visible candidate set and fuse their rankings with RRF. Visibility is the read path’s predicate, hidden and retired rows affect neither candidates nor statistics, hard rules stay outside ranking, and repeated queries are deterministic. Vector writes verify the embedding identity and embedded-text digest. A RetrievalMod may reorder only soft candidates.
+Lexical and vector retrieval share one visible candidate set and fuse their rankings with RRF. Visibility is the read path's predicate, hidden and retired rows affect neither candidates nor statistics, hard rules stay outside ranking, and repeated queries are deterministic. Vector writes verify the embedding identity and embedded-text digest. Search results carry `DocumentRef` (`document_ref {collection, entry_id}`) across primary and shared collections, and lexical plus vector section recall operate over the admitted set. A `RetrievalMod` may reorder only soft candidates.
 
-The delivered mechanism is collection-local and does not yet establish the post-gate document/section retrieval and evaluation contract.
+Two-stage L0-to-section scoping, optional model-enhanced projection fallback, and the measured gate for partitioned vector indexes remain proposed in the same-name `proposed/` record.
 
 ### Implementation evidence
 
 - `crates/mindcore-sqlite/src/retrieval.rs::search`
 - `crates/mindcore-sqlite/tests/retrieval.rs`
+- `crates/mindcore-runtime/tests/layered_read.rs` (`DocumentRef` / shared-collection qualified reads and `l0_cards_carry_declared_metadata_and_rank_from_document_rows`)
 - `crates/mindcore-spi/src/frame.rs::RetrievalMod`
 
 ## Alternatives considered
@@ -36,7 +37,7 @@ The delivered mechanism is collection-local and does not yet establish the post-
 - **Pool term statistics across Minds for better BM25.** Rejected: it makes one Mind's corpus a ranking input to another's, which is an isolation breach that access checks cannot see.
 - **Vector optional per deployment.** The earlier wording. Rejected: a deployment-level switch lets a whole surface silently serve weaker ranking; making the vector an optional per-call input keeps each frame's ranking explainable from its own inputs.
 - **Let a RetrievalMod filter hard constraints.** Rejected: hard constraints are a reserve the frame loads whole; a Mod that could drop them would be a bypass of the reserve.
-- **A third retrieval channel for linked evidence (the router inputs).** One funnel. Rejected: a third channel is a new decision, not a degrade; and the linked-evidence walk itself is rejected — no reverse edge is written — so there is nothing to rank beside the two channels (`2026-12-02-linked-evidence-hydration.md`).
+- **A third retrieval channel for linked evidence (the router inputs).** One funnel. Rejected: a third channel is a new decision, not a degrade; and the linked-evidence walk itself is rejected — no reverse edge is written — so there is nothing to rank beside the two channels (`2026-12-02-linked-evidence-hydration.md` (rejected)).
 - **Deliver "FTS5 + `sqlite-vec` + ACT-R" as the retrieval tier (the router inputs).** Three mechanisms as one. Rejected: an FTS table and a partitioned vector index are accelerator forms behind their measured gates, and ACT-R is a default-off Mod behind its own ablation; none is delivered and none is a channel (`2026-12-02-mod-lifecycle-and-data-sovereignty.md`).
 - **A model-backed router as a `RetrievalMod`, or as a third channel.** Reuse the seam. Rejected: the seam is pure and calls no model; the router is a separate post-gate operation over the ranked soft candidates and never changes the visible-candidate set (`2026-12-02-active-recall-router-capability.md`).
 

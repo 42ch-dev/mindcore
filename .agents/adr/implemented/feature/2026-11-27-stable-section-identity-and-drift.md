@@ -1,6 +1,6 @@
 # ADR: Stable section ids with declared lineage, and drift as a fingerprint
 
-Status: implemented — `crates/mindcore-knowledge/src/digest.rs` gives each section a `span_digest` and a drift `fingerprint`, `validator.rs` classifies retained/replaced/removed/added ids and refuses the gate list against a declared manifest, and `crates/mindcore-knowledge/src/store/lineage.rs` retains the cross-document binding record at `refs/mindcore/lineage/<op_id>`
+Status: implemented — `crates/mindcore-runtime/src/knowledge/digest.rs` gives each section a `span_digest` and a drift `fingerprint`, `validator.rs` classifies retained/replaced/removed/added ids and refuses the gate list against a declared manifest, and `crates/mindcore-runtime/src/knowledge/store/lineage.rs` retains the cross-document binding record at `refs/mindcore/lineage/<op_id>`
 Date: 2026-11-27
 Scope: How a section is identified across versions, which edits need declared lineage, how validated lineage is persisted, and how drift between a document version and an anchored Fact is detected
 Related: `2026-11-27-canonical-knowledge-format.md`, `2026-11-27-per-document-versioning.md`, `2026-11-27-derived-knowledge-indexes.md`, `2026-11-27-layered-knowledge-retrieval.md`, `2026-11-27-machine-owned-knowledge-writes.md`
@@ -51,11 +51,11 @@ Two rules make the table deterministic. A `move` requires an equal fingerprint i
 - **Findings separate evidence from review state.** The classification above is recomputable evidence. A human dismiss, accept or acknowledgement is authoritative SQLite state keyed by a stable association, and survives a rebuild (`2026-11-27-derived-knowledge-indexes.md`). Nothing re-anchors automatically.
 - **One rule set for gate and classification.** The gate rejects exactly: a duplicate id, a reused id, a lineage entry whose `from` is not old-only or whose target is not new-only, a section named twice, a split outside its bound, a move with an unequal fingerprint, a target in a document the operation did not name, a missing or malformed id attribute, and trailing whitespace outside a fence. A retained id with changed heading text or position is accepted without lineage. `2026-11-27-machine-owned-knowledge-writes.md` uses this same list.
 
-The proof and classification mechanics are `crates/mindcore-knowledge/src/digest.rs` (both digests and the normaliser), `validator.rs` (`classify` and `validate_write` over the manifest DTOs in `lineage.rs`), and `store/lineage.rs` for the retained record and its publication-order-independent reads. The seam carries the result as `Section.span_digest` and `Section.fingerprint` in `crates/mindcore-spi/src/knowledge/mod.rs`.
+The proof and classification mechanics are `crates/mindcore-runtime/src/knowledge/digest.rs` (both digests and the normaliser), `validator.rs` (`classify` and `validate_write` over the manifest DTOs in `lineage.rs`), and `store/lineage.rs` for the retained record and its publication-order-independent reads. The seam carries the result as `Section.span_digest` and `Section.fingerprint` in `crates/mindcore-spi/src/knowledge/mod.rs`.
 
 ### Verification
 
-The criteria this record accepted; the digest, classification, gate and retained-record path is what `crates/mindcore-knowledge/` ships today, and the finding/projection clauses below take effect where the derived index and projection land.
+The criteria this record accepted; the digest, classification, gate and retained-record path is what `crates/mindcore-runtime/src/knowledge/` ships today, and the finding/projection clauses below take effect where the derived index and projection land.
 
 - A retained id with changed heading text, level or position, and an equal fingerprint, produces no finding and needs no lineage.
 - A retained id with a changed body produces one `section_modified` per anchored owner.
@@ -90,7 +90,7 @@ The criteria this record accepted; the digest, classification, gate and retained
 ## Consequences
 
 - Section identity is now the declared id alone: a heading edit, a level change or a move within the document changes nothing for an anchor, and a body edit is `section_modified` against the fingerprint. The two proofs stay separate — `span_digest` for hydration, `fingerprint` for drift — so a heading edit is detected by hydration without drifting the section.
-- The gate and the classification share one list, implemented in `crates/mindcore-knowledge/src/validator.rs`: a candidate is refused or classified by the same rules, and a declared manifest is persisted with the commit so a rebuild reproduces the classification instead of guessing.
+- The gate and the classification share one list, implemented in `crates/mindcore-runtime/src/knowledge/validator.rs`: a candidate is refused or classified by the same rules, and a declared manifest is persisted with the commit so a rebuild reproduces the classification instead of guessing.
 - Cross-document lineage survives independently of staging and batch refs: the retained record at `refs/mindcore/lineage/<op_id>` is a commit on a real ref, so collection cannot prune it, and resolution reads the target's chain rather than any publication order.
 - Findings, their keys, the inbound-binding index, the refresh on projection and the SQLite review state are not in this crate: the derived-index record and the projection stage own them, and the store supplies the chains and records they read.
 - **Undeclared restructures are noisy.** Every replaced id without a manifest becomes a deletion and an addition. Mitigation: `auto_repairable` and successor fields make the mechanical cases cheap to review, and writer tooling proposes a manifest that the writer must still declare.
@@ -106,13 +106,13 @@ The criteria this record accepted; the digest, classification, gate and retained
 
 ## References
 
-- `crates/mindcore-knowledge/src/digest.rs` — `span_digest`, `fingerprint`, the document digest and the drift normaliser
-- `crates/mindcore-knowledge/src/validator.rs`, `lineage.rs` — `classify`, `validate_write` and the manifest DTOs
-- `crates/mindcore-knowledge/src/store/lineage.rs` — the retained record at `refs/mindcore/lineage/<op_id>`
+- `crates/mindcore-runtime/src/knowledge/digest.rs` — `span_digest`, `fingerprint`, the document digest and the drift normaliser
+- `crates/mindcore-runtime/src/knowledge/validator.rs`, `lineage.rs` — `classify`, `validate_write` and the manifest DTOs
+- `crates/mindcore-runtime/src/knowledge/store/lineage.rs` — the retained record at `refs/mindcore/lineage/<op_id>`
 - `crates/mindcore-spi/src/knowledge/mod.rs` — `Section.span_digest`, `Section.fingerprint`, `LineageRecord`
-- `specs/architecture/lineage-validator.md` — the iteration 018 lineage contract (control checkout)
-- `specs/architecture/knowledge-grammar.md` — the sibling grammar contract
-- `specs/architecture/git-store-layout.md` — ref namespaces and the retained records
+- `.agents/specs/architecture/lineage-validator.md` — the iteration 018 lineage contract (control checkout)
+- `.agents/specs/architecture/knowledge-grammar.md` — the sibling grammar contract
+- `.agents/specs/architecture/git-store-layout.md` — ref namespaces and the retained records
 - `2026-11-27-canonical-knowledge-format.md` — the grammar whose gate enforces the rule list
 - `2026-11-27-per-document-versioning.md` — per-document chains, the batch decision and settlement
 - `2026-11-27-bare-git-knowledge-store.md` — the store that holds the lineage and settled records

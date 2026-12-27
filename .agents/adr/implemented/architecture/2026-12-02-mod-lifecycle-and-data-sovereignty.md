@@ -1,7 +1,7 @@
 # ADR: A Mod owns only mod_state[mod_id]: manifest, load, unload, replace, ablation and core-asset isolation
 Status: implemented — sole standing record after proposed twin removal under 2026-12-26 scope pruning
 Date: 2026-12-02
-Related: `2026-12-02-generic-core-and-consumer-boundary.md`, `2026-12-02-zero-mod-core-kernel-boundary.md`, `2026-12-02-mind-frame-deterministic-assembly.md`, `2026-12-02-stage-1-paired-benchmark-and-stop-or-go-gate.md`, `2026-12-02-knowledge-production-and-admission.md`, `2026-12-02-host-profile-contract.md`, `2026-12-02-batch-production-and-capability-degrade.md`, `2026-12-02-production-hardening-and-data-control.md`, `2026-12-02-read-path-supersession-and-revocation.md`, `2026-12-02-end-to-end-knowledge-lifecycle.md`, `2026-12-02-consumption-acceptance-and-evaluation.md`, `2026-12-02-gated-knowledge-lifecycle-after-s5.md`, `2026-11-27-dual-store-knowledge-boundary.md`, `2026-11-19-cognition-carrier.md`, `2026-11-27-canonical-knowledge-format.md`, `2026-12-02-active-recall-router-capability.md`, `2026-12-02-recall-envelope-short-id-validation.md`, `2026-12-02-routing-trajectory-data-sovereignty.md`, `2026-12-02-write-path-delta-sensor.md`, `2026-12-02-router-model-selection-and-benchmark-program.md`
+Related: `2026-12-02-generic-core-and-consumer-boundary.md`, `2026-12-02-zero-mod-core-kernel-boundary.md`, `2026-12-02-mind-frame-deterministic-assembly.md`, `2026-12-02-stage-1-paired-benchmark-and-stop-or-go-gate.md` (rejected), `2026-12-02-knowledge-production-and-admission.md`, `2026-12-02-host-profile-contract.md`, `2026-12-02-batch-production-and-capability-degrade.md`, `2026-12-02-production-hardening-and-data-control.md`, `2026-12-02-read-path-supersession-and-revocation.md`, `2026-12-02-end-to-end-knowledge-lifecycle.md`, `2026-12-02-consumption-acceptance-and-evaluation.md` (rejected), `2026-12-02-gated-knowledge-lifecycle-after-s5.md` (rejected), `2026-11-27-dual-store-knowledge-boundary.md`, `2026-11-19-cognition-carrier.md`, `2026-11-27-canonical-knowledge-format.md`, `2026-12-02-active-recall-router-capability.md`, `2026-12-02-recall-envelope-short-id-validation.md`, `2026-12-02-routing-trajectory-data-sovereignty.md` (rejected), `2026-12-02-write-path-delta-sensor.md` (rejected), `2026-12-02-router-model-selection-and-benchmark-program.md`
 
 ## Problem
 
@@ -23,7 +23,7 @@ Manifest load/unload/replace, persistent mod_state, lifecycle byte comparisons a
 
 - `crates/mindcore-spi/src/frame.rs::RetrievalMod`
 - `crates/mindcore-runtime/tests/mind.rs`
-- `crates/mindcore-spoke/tests/boundary.rs`
+- `crates/mindcore-runtime/tests/boundary.rs`
 
 ## Alternatives considered
 

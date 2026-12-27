@@ -1,7 +1,7 @@
 # ADR: Superseded and revoked Knowledge is hidden on the read path: Facts keep the forward marker, documents gain a Supersedes lineage, revocation is a separate marker
 Status: implemented — sole standing record after proposed twin removal under 2026-12-26 scope pruning
 Date: 2026-12-02
-Related: `2026-12-02-zero-mod-core-kernel-boundary.md`, `2026-12-02-mind-frame-deterministic-assembly.md`, `2026-12-02-hard-constraint-reserve-and-rule-overflow.md`, `2026-12-02-production-hardening-and-data-control.md`, `2026-12-02-stage-1-paired-benchmark-and-stop-or-go-gate.md`, `2026-11-27-hybrid-knowledge-index-strategy.md`, `2026-11-21-knowledge-lifecycle.md`, `2026-11-27-per-document-versioning.md`, `2026-11-28-registered-carrier-cannot-be-superseded.md`
+Related: `2026-12-02-zero-mod-core-kernel-boundary.md`, `2026-12-02-mind-frame-deterministic-assembly.md`, `2026-12-02-hard-constraint-reserve-and-rule-overflow.md`, `2026-12-02-production-hardening-and-data-control.md`, `2026-12-02-stage-1-paired-benchmark-and-stop-or-go-gate.md` (rejected), `2026-11-27-hybrid-knowledge-index-strategy.md`, `2026-11-21-knowledge-lifecycle.md`, `2026-11-27-per-document-versioning.md`, `2026-11-28-registered-carrier-cannot-be-superseded.md`
 
 ## Problem
 
@@ -13,15 +13,18 @@ The product direction stores a backward pointer, `supersedes_ref`, on the active
 
 ## Decision
 
-Supersession and revocation are separate markers. Suppressed items are omitted and named, undecidable suppression sets conflict_pending and packs neither side, and a Fact may be revoked without a successor. Document versions retain pinned historical bytes. Live predicates and their index include revoked_at, registered carriers cannot be revoked, out-of-scope successors do not suppress owned sources, and malformed Supersedes bindings are refused.
+Supersession and revocation are separate markers. Suppressed items are omitted and named via `SuppressionReason::{Superseded, Revoked, SupersededAndRevoked}` in `suppressed_reasons` (`I-000241`), undecidable suppression sets `conflict_pending` and packs neither side, and a Fact may be revoked without a successor. `Mind::knowledge_supersede` and `Mind::knowledge_revoke` return `KnowledgeRetireOutcome`, guard registered carriers (`carrier_cannot_be_revoked`), and refuse reserved document entries (`spec.` id prefix or `spec` type). Document versions retain pinned historical bytes. Live predicates and their index include `revoked_at`, out-of-scope successors do not suppress owned sources, and malformed `Supersedes` bindings are refused.
 
 The Stage 1 Track U fixture result remains unshipped and is not marked complete here.
 
 ### Implementation evidence
 
 - `crates/mindcore-sqlite/src/knowledge.rs::{supersede_entry,revoke_entry}`
-- `crates/mindcore-knowledge/src/store/lineage.rs`
-- `crates/mindcore-spoke/tests/frame_reader.rs`
+- `crates/mindcore-sqlite/src/minds.rs::carrier_cannot_be_revoked`
+- `crates/mindcore-runtime/src/mind.rs::{knowledge_supersede,knowledge_revoke,KnowledgeRetireOutcome}`
+- `crates/mindcore-spi/src/frame.rs::{SuppressionReason,suppressed_reasons}`
+- `crates/mindcore-runtime/src/knowledge/store/lineage.rs`
+- `crates/mindcore-runtime/tests/frame_reader.rs`
 
 ## Alternatives considered
 
@@ -40,7 +43,7 @@ The Stage 1 Track U fixture result remains unshipped and is not marked complete 
 
 - **Lineage-based suppression across shared collections can leak existence.** Mitigation: the same-read-set rule — a target the caller cannot see suppresses nothing.
 - **The revocation marker is missed by one live-predicate site.** The predicate appears in the SQLite knowledge and cognition readers, the write entry's evidence queries and the partial index. Mitigation: the grep-level check is an acceptance criterion and a hidden-row test covers a revoked entry.
-- **A new `LineageKind` touches every match on the kind.** `as_str`, `parse`, the validator's shape rules and the drift classification in `crates/mindcore-spoke/src/entry/evidence.rs` all match exhaustively; the compiler finds each site, and the store, batch and recovery writers must accept the retained spelling.
+- **A new `LineageKind` touches every match on the kind.** `as_str`, `parse`, the validator's shape rules and the drift classification in `crates/mindcore-runtime/src/spoke/entry/evidence.rs` all match exhaustively; the compiler finds each site, and the store, batch and recovery writers must accept the retained spelling.
 - **A source-first index for `Supersedes` bindings is new work** on the read path. Kept: without it the suppression check scans by target and cannot be bounded.
 - **Structural conflicts may be rare on clean data.** Mitigation: the dirty asset set must include each structural case; a clean set makes the criterion vacuous.
 - **Contradictory live items with no pointer between them are both packed.** Stated plainly: this record promises pointer-decided suppression, not semantic consistency.

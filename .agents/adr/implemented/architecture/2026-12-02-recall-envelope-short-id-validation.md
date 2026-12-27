@@ -1,7 +1,7 @@
 # ADR: The router speaks a consumer-neutral envelope with ephemeral short IDs, and a kernel validator refuses every decision that steps outside it
 Status: implemented — sole standing record after proposed twin removal under 2026-12-26 scope pruning
 Date: 2026-12-02
-Related: `2026-12-02-active-recall-router-capability.md`, `2026-12-02-generic-core-and-consumer-boundary.md`, `2026-12-02-zero-mod-core-kernel-boundary.md`, `2026-12-02-mod-lifecycle-and-data-sovereignty.md`, `2026-12-02-router-model-selection-and-benchmark-program.md`, `2026-12-02-routing-trajectory-data-sovereignty.md`, `2026-12-02-action-oriented-evidence-rendering.md`, `2026-12-02-hard-constraint-reserve-and-rule-overflow.md`, `2026-12-02-mindframe-consumption-and-delivery-contract.md`, `2026-11-20-spi-capability-boundary.md`
+Related: `2026-12-02-active-recall-router-capability.md`, `2026-12-02-generic-core-and-consumer-boundary.md`, `2026-12-02-zero-mod-core-kernel-boundary.md`, `2026-12-02-mod-lifecycle-and-data-sovereignty.md`, `2026-12-02-router-model-selection-and-benchmark-program.md`, `2026-12-02-routing-trajectory-data-sovereignty.md` (rejected), `2026-12-02-action-oriented-evidence-rendering.md`, `2026-12-02-hard-constraint-reserve-and-rule-overflow.md`, `2026-12-02-mindframe-consumption-and-delivery-contract.md`, `2026-11-20-spi-capability-boundary.md`
 
 ## Problem
 
@@ -15,11 +15,13 @@ Input B sends real ids to the model, as the delivered `reasoner_permutation` doe
 
 Route is a consumer-neutral task kind. The router speaks an ephemeral short-ID envelope: stable ids and hard rules do not cross the boundary, handles are call-local, schema and budget violations refuse the decision, and each validator refusal maps to one degrade reason. RouterIdentity and RouterCapabilities carry neutral identities and limits, with no profile key.
 
-The authorization proof for every invisible host-named record remains unshipped and is not marked complete here.
+`I-000256` closes the authorization revalidation check for invisible host-named records: `FrameSnapshot::revalidate_host_selections` runs fail-closed revalidation inside `route_session` before any selection leaves the kernel.
 
 ### Implementation evidence
 
 - `crates/mindcore-spi/src/routing/{codec,validator}.rs`
+- `crates/mindcore-spi/src/frame.rs` (`FrameSnapshot::revalidate_host_selections`, `route_session`)
+- `crates/mindcore-runtime/src/frame.rs` (`revalidate_host_selections`)
 - `crates/mindcore-spi/src/routing/tests.rs`
 - `crates/mindcore-spi/src/routing/route/tests.rs`
 

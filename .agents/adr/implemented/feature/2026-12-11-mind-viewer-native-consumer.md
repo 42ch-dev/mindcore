@@ -4,6 +4,7 @@ Status: implemented — the application and production consumer prove the single
 Date: 2026-12-11
 
 Related: `2026-12-08-mind-access-as-an-nshm.md`, `2026-12-08-base-runs-on-the-host-executor.md`, `2026-11-25-three-delivery-forms.md`, `2026-12-02-generic-core-and-consumer-boundary.md`, `2026-12-02-zero-mod-core-kernel-boundary.md`, `2026-12-02-host-profile-contract.md`, `2026-11-20-embedded-sqlite-storage.md`, `2026-11-21-principal-routing.md`, `2026-11-25-mind-is-one-memory-space.md`, `2026-11-25-one-surface-serves-many-minds.md`, `2026-11-27-machine-owned-knowledge-writes.md`, `2026-11-28-grants-list-admin-scope-and-cursor.md`, `2026-11-25-create-default-grant-set.md`, `2026-12-05-public-crate-release-boundary.md`
+Amended-by: `2026-12-24-mind-viewer-agents-hub.md` (delegates harness discovery and execution to `agents-hub`), `2026-12-25-concurrent-sqlite-route-a-lite.md` (`mode: "auto"` with `shared_sqlite` support), `2026-12-27-mind-viewer-living-workbench.md` (evolves from import-and-read inspector into a living workbench)
 
 ## Problem
 

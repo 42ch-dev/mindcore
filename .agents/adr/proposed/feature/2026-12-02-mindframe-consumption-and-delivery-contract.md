@@ -1,13 +1,13 @@
 # ADR: The MindFrame consumer contract: slot admission, ordering, budgets, watermark use, capability degrade, degrade flags and three-form parity
 Status: proposed — the delivered subset is recorded in the same-name implemented record; unfinished acceptance remains here
 Date: 2026-12-02
-Related: `2026-12-02-generic-core-and-consumer-boundary.md`, `2026-12-02-mind-frame-deterministic-assembly.md`, `2026-12-02-hard-constraint-reserve-and-rule-overflow.md`, `2026-12-02-read-path-supersession-and-revocation.md`, `2026-12-02-provenance-anchors-across-kmc.md`, `2026-12-02-soft-procedure-slot.md`, `2026-12-02-host-profile-contract.md`, `2026-12-02-batch-production-and-capability-degrade.md`, `2026-12-02-production-hardening-and-data-control.md`, `2026-12-02-quarantined-restore-and-external-forgetting.md`, `2026-12-02-end-to-end-knowledge-lifecycle.md`, `2026-12-02-consumption-acceptance-and-evaluation.md`, `2026-12-02-gated-knowledge-lifecycle-after-s5.md`, `2026-11-27-spoke-knowledge-protocol-gaps.md`, `2026-11-27-per-document-versioning.md`, `2026-11-25-three-delivery-forms.md`, `2026-11-27-hybrid-knowledge-index-strategy.md`, `2026-12-02-active-recall-router-capability.md`, `2026-12-02-recall-envelope-short-id-validation.md`, `2026-12-02-dual-speed-recall-orchestration.md`, `2026-12-02-action-oriented-evidence-rendering.md`
+Related: `2026-12-02-generic-core-and-consumer-boundary.md`, `2026-12-02-mind-frame-deterministic-assembly.md`, `2026-12-02-hard-constraint-reserve-and-rule-overflow.md`, `2026-12-02-read-path-supersession-and-revocation.md`, `2026-12-02-provenance-anchors-across-kmc.md`, `2026-12-02-soft-procedure-slot.md`, `2026-12-02-host-profile-contract.md`, `2026-12-02-batch-production-and-capability-degrade.md`, `2026-12-02-production-hardening-and-data-control.md`, `2026-12-02-quarantined-restore-and-external-forgetting.md`, `2026-12-02-end-to-end-knowledge-lifecycle.md`, `2026-12-02-consumption-acceptance-and-evaluation.md` (rejected), `2026-12-02-gated-knowledge-lifecycle-after-s5.md` (rejected), `2026-11-27-spoke-knowledge-protocol-gaps.md`, `2026-11-27-per-document-versioning.md`, `2026-11-25-three-delivery-forms.md`, `2026-11-27-hybrid-knowledge-index-strategy.md`, `2026-12-02-active-recall-router-capability.md`, `2026-12-02-recall-envelope-short-id-validation.md`, `2026-12-02-dual-speed-recall-orchestration.md`, `2026-12-02-action-oriented-evidence-rendering.md`
 
 ## Problem
 
 The assembly record fixes how the frame is built. A consumer needs a different thing: what it may rely on, what it must check before it reads a slot, how long a frame stays valid, and what every error looks like from every delivery form. Without that, the first consumer encodes assumptions the assembly never promised, and the second consumer on another form encodes different ones.
 
-Three delivery forms reach one kernel, so one authorization rule holds for each (`2026-11-25-three-delivery-forms.md`). Today one tool, `tools.mindcore.recall_context`, is the only SPOKE surface for a context pack (`.agents/specs/architecture/serving-seam.md`); the facade `Mind` exposes `recall`, not a frame (`crates/mindcore-runtime/src/mind.rs`). The frame before the gate is in-process only. Parity between forms is a debt the moment a second form ships, and nothing names it as one.
+Three delivery forms reach one kernel, so one authorization rule holds for each (`2026-11-25-three-delivery-forms.md`). MindFrame assembly now ships across multiple surfaces (`assemble_mind_frame` in `mindcore-runtime`, `assembleMindFrame` in `mindcore-nshm`, `frame` and `mind_frame` in `mindcore-cli`, and `ContextPreview` in `apps/mind-viewer`), alongside `tools.mindcore.recall_context` (`.agents/specs/architecture/serving-seam.md`). Parity between forms and flags stays explicit as remaining criteria close.
 
 A frame is valid for one watermark. A consumer that caches it past a revocation serves a withdrawn item. The assembly record defines zero-lag revocation from the kernel's side; the consumer's side — when to re-present a watermark, when to re-assemble, when a held frame has expired — is unwritten.
 
@@ -37,9 +37,8 @@ The standing decision and implementation evidence for the delivered subset are i
 
 ## Acceptance criteria
 
-- A memory record past its term is absent from the frame by the predicate; no consumer-side term check exists (Phase 1B).
-- With no `Embedder` or `query_vec` `None`, the readiness flag says lexical only; with a vector it does not; `recall_context` without a `Reasoner` skips its rerank leg and the frame is unchanged either way.
-- These rows appear in the acceptance matrix of `2026-12-02-consumption-acceptance-and-evaluation.md` with this record as owner.
+- A memory record past its term is absent from the frame by the predicate; no consumer-side term check exists (evidence-gated post-`v0.3`).
+- `RetrievalResponse.readiness` already reports lexical-only vs vector readiness on retrieval calls; exposing that readiness flag on `CompletenessFlags` for frames without an `Embedder` or `query_vec` remains open. `recall_context` without a `Reasoner` skips its rerank leg and leaves the frame unchanged.
 
 ## Risks
 

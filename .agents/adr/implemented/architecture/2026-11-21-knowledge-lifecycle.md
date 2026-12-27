@@ -1,4 +1,4 @@
-# Knowledge lifecycle: preimage by trigger, retirement by marker
+# ADR: Knowledge lifecycle: preimage by trigger, retirement by marker
 
 Status: implemented — a trigger keeps the preimage without breaking the cost contract, and a marker retires an entry without dangling its anchors
 Date: 2026-11-21

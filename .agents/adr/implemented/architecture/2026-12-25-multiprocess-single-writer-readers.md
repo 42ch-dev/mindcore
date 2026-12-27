@@ -3,6 +3,7 @@ Status: implemented — Route B is shipped across `mindcore-sqlite`, `mindcore-r
 Date: 2026-12-25
 Related: `2026-11-20-embedded-sqlite-storage.md`, `2026-12-08-mind-access-as-an-nshm.md`, `2026-11-27-bare-git-knowledge-store.md`, `../../../../docs/storage-compatibility.md`, `../../../knowledge/architecture-patterns/a-process-lock-shares-the-databases-lock-space.md`
 Supersedes: the temporary full-exclusive cross-process framing (`I-000405`, which treated any second process against one database file as unsupported)
+Amended-by: `2026-12-25-concurrent-sqlite-route-a-lite.md` (`OpenMode::Auto` falls back to `AccessMode::SharedSqlite` for single-transaction SQLite writes), `2026-12-26-shared-sqlite-pure-review.md` (publisher-less pure-SQLite `review` / `dismiss_candidate` in `SharedSqlite`)
 
 ## Problem
 

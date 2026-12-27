@@ -1,11 +1,11 @@
 # ADR: Knowledge is read in three layers, with history as a separate cold path
 Status: proposed — the delivered subset is recorded in the same-name implemented record; unfinished acceptance remains here
 Date: 2026-11-27
-Related: `2026-11-27-derived-knowledge-indexes.md`, `2026-11-27-hybrid-knowledge-index-strategy.md`, `2026-11-27-stable-section-identity-and-drift.md`, `2026-11-27-spoke-knowledge-protocol-gaps.md`, `2026-12-02-gated-knowledge-lifecycle-after-s5.md`, `2026-12-02-mind-frame-deterministic-assembly.md`, `2026-12-02-hard-constraint-reserve-and-rule-overflow.md`, `2026-12-02-provenance-anchors-across-kmc.md`, `2026-12-02-soft-procedure-slot.md`
+Related: `2026-11-27-derived-knowledge-indexes.md`, `2026-11-27-hybrid-knowledge-index-strategy.md`, `2026-11-27-stable-section-identity-and-drift.md`, `2026-11-27-spoke-knowledge-protocol-gaps.md`, `2026-12-02-gated-knowledge-lifecycle-after-s5.md` (rejected), `2026-12-02-mind-frame-deterministic-assembly.md`, `2026-12-02-hard-constraint-reserve-and-rule-overflow.md`, `2026-12-02-provenance-anchors-across-kmc.md`, `2026-12-02-soft-procedure-slot.md`, `2026-12-27-cjk-tokenizer-and-query-ranked-recall.md`
 
 ## Problem
 
-Knowledge entries enter the context pack whole today, in stored order, cut at a token budget (`recall_context`, `crates/mindcore-sqlite/src/knowledge.rs`). That is affordable while documents are small and the collection is short. It stops being affordable when a Mind holds hundreds of dense documents: the pack either carries documents the task does not need or overflows the budget and truncates the one it does, and a whole document spends most of its tokens on text that no decision depends on.
+Originally, knowledge entries entered the context pack whole, cut at a token budget (`recall_context`, `crates/mindcore-sqlite/src/knowledge.rs`; query-ranked packing now ships under `2026-12-27-cjk-tokenizer-and-query-ranked-recall.md`). That is affordable while documents are small and the collection is short. It stops being affordable when a Mind holds hundreds of dense documents: the pack either carries documents the task does not need or overflows the budget and truncates the one it does, and a whole document spends most of its tokens on text that no decision depends on.
 
 Shrinking documents into fixed chunks trades one failure for another: BM25 statistics on short chunks are unreliable — the current implementation computes IDF over one authorised page — and a chunk has no outline, so the reader cannot see whether the document as a whole contradicts it.
 
@@ -33,9 +33,8 @@ The standing decision and implementation evidence for the delivered subset are i
 
 ## Acceptance criteria
 
-- L0 will be ranked from document-level rows; a long document whose sections dominate a section search will not prevent a document with a matching summary from entering L0; a section search will return sections only from the documents L0/L1 selected, capped per document.
-- L0 and L1 for the same bytes will be byte-identical across processes and hosts.
-- No L0 card, L1 outline, hydration handle or container view will be built before the Stage 1 gate; L1 first-pass closure is measured by the lifecycle evaluation after it, never as a Stage 1 gate.
+- Two-stage L0-to-section scoping will return sections only from the documents L0/L1 selected, capped per document.
+- L0 and L1 for the same bytes will be byte-identical across distinct hosts (cross-process equality on one host is already proved and recorded in the `implemented/` twin).
 
 ## Risks
 

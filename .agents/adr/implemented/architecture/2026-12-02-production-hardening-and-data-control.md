@@ -1,7 +1,7 @@
 # ADR: Production hardening — the composite watermark cache, the Pre-Execution Guard, pinning and waivers, source freshness and reconnect, take-over and exit, pause learning — is Phase 1B and never a Stage 1 prerequisite
 Status: implemented — the delivered subset is the standing decision; unfinished acceptance remains in the same-name proposed record
 Date: 2026-12-02
-Related: `2026-12-02-generic-core-and-consumer-boundary.md`, `2026-12-02-zero-mod-core-kernel-boundary.md`, `2026-12-02-host-profile-contract.md`, `2026-12-02-egress-policy-and-late-result-revocation.md`, `2026-12-02-quarantined-restore-and-external-forgetting.md`, `2026-12-02-stage-2-transfer-validation.md`, `2026-12-02-stage-1-paired-benchmark-and-stop-or-go-gate.md`, `2026-12-02-gated-knowledge-lifecycle-after-s5.md`, `2026-12-02-mind-frame-deterministic-assembly.md`, `2026-12-02-mindframe-consumption-and-delivery-contract.md`, `2026-12-02-hard-constraint-reserve-and-rule-overflow.md`, `2026-12-02-read-path-supersession-and-revocation.md`, `2026-12-02-knowledge-production-and-admission.md`, `2026-12-02-batch-production-and-capability-degrade.md`, `2026-12-02-mod-lifecycle-and-data-sovereignty.md`, `2026-12-02-end-to-end-knowledge-lifecycle.md`, `2026-12-02-consumption-acceptance-and-evaluation.md`, `2026-11-21-knowledge-lifecycle.md`, `2026-11-25-mind-is-one-memory-space.md`, `2026-11-28-create-outcome-uncertain-after-commit.md`
+Related: `2026-12-02-generic-core-and-consumer-boundary.md`, `2026-12-02-zero-mod-core-kernel-boundary.md`, `2026-12-02-host-profile-contract.md`, `2026-12-02-egress-policy-and-late-result-revocation.md`, `2026-12-02-quarantined-restore-and-external-forgetting.md`, `2026-12-02-stage-2-transfer-validation.md` (rejected), `2026-12-02-stage-1-paired-benchmark-and-stop-or-go-gate.md` (rejected), `2026-12-02-gated-knowledge-lifecycle-after-s5.md` (rejected), `2026-12-02-mind-frame-deterministic-assembly.md`, `2026-12-02-mindframe-consumption-and-delivery-contract.md`, `2026-12-02-hard-constraint-reserve-and-rule-overflow.md`, `2026-12-02-read-path-supersession-and-revocation.md`, `2026-12-02-knowledge-production-and-admission.md`, `2026-12-02-batch-production-and-capability-degrade.md`, `2026-12-02-mod-lifecycle-and-data-sovereignty.md`, `2026-12-02-end-to-end-knowledge-lifecycle.md`, `2026-12-02-consumption-acceptance-and-evaluation.md` (rejected), `2026-11-21-knowledge-lifecycle.md`, `2026-11-25-mind-is-one-memory-space.md`, `2026-11-28-create-outcome-uncertain-after-commit.md`
 
 ## Problem
 
@@ -19,7 +19,7 @@ The remaining production guard, cache, freshness, settlement and pilot obligatio
 
 ### Implementation evidence
 
-- `crates/mindcore-spoke/tests/boundary.rs::kernel_identifiers_and_phase_1a_exclusions`
+- `crates/mindcore-runtime/tests/boundary.rs::kernel_identifiers_and_phase_1a_exclusions`
 - `crates/mindcore-sqlite/src/knowledge.rs`
 
 ## Alternatives considered

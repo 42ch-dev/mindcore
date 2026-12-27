@@ -1,11 +1,11 @@
 # ADR: Knowledge is read in three layers, with history as a separate cold path
 Status: implemented — the delivered subset is the standing decision; unfinished acceptance remains in the same-name proposed record
 Date: 2026-11-27
-Related: `2026-11-27-derived-knowledge-indexes.md`, `2026-11-27-hybrid-knowledge-index-strategy.md`, `2026-11-27-stable-section-identity-and-drift.md`, `2026-11-27-spoke-knowledge-protocol-gaps.md`, `2026-12-02-gated-knowledge-lifecycle-after-s5.md`, `2026-12-02-mind-frame-deterministic-assembly.md`, `2026-12-02-hard-constraint-reserve-and-rule-overflow.md`, `2026-12-02-provenance-anchors-across-kmc.md`, `2026-12-02-soft-procedure-slot.md`
+Related: `2026-11-27-derived-knowledge-indexes.md`, `2026-11-27-hybrid-knowledge-index-strategy.md`, `2026-11-27-stable-section-identity-and-drift.md`, `2026-11-27-spoke-knowledge-protocol-gaps.md`, `2026-12-02-gated-knowledge-lifecycle-after-s5.md` (rejected), `2026-12-02-mind-frame-deterministic-assembly.md`, `2026-12-02-hard-constraint-reserve-and-rule-overflow.md`, `2026-12-02-provenance-anchors-across-kmc.md`, `2026-12-02-soft-procedure-slot.md`, `2026-12-27-cjk-tokenizer-and-query-ranked-recall.md`
 
 ## Problem
 
-Knowledge entries enter the context pack whole today, in stored order, cut at a token budget (`recall_context`, `crates/mindcore-sqlite/src/knowledge.rs`). That is affordable while documents are small and the collection is short. It stops being affordable when a Mind holds hundreds of dense documents: the pack either carries documents the task does not need or overflows the budget and truncates the one it does, and a whole document spends most of its tokens on text that no decision depends on.
+Originally, knowledge entries entered the context pack whole, cut at a token budget (`recall_context`, `crates/mindcore-sqlite/src/knowledge.rs`; query-ranked packing now ships under `2026-12-27-cjk-tokenizer-and-query-ranked-recall.md`). That is affordable while documents are small and the collection is short. It stops being affordable when a Mind holds hundreds of dense documents: the pack either carries documents the task does not need or overflows the budget and truncates the one it does, and a whole document spends most of its tokens on text that no decision depends on.
 
 Shrinking documents into fixed chunks trades one failure for another: BM25 statistics on short chunks are unreliable — the current implementation computes IDF over one authorised page — and a chunk has no outline, so the reader cannot see whether the document as a whole contradicts it.
 
@@ -15,14 +15,14 @@ The three layers are a fixed core of the refactor, not an open question. What is
 
 ## Decision
 
-Knowledge reads expose L0 cards, bounded L1 navigation/outlines and pinned L2 spans. Container navigation derives from canonical child versions without a container commit; scope admission limits shared children; hydration verifies digests and never changes a pinned handle into ViewStale. History is a separate cold path with collection-qualified reads and hidden-side suppression.
+Knowledge reads expose L0 cards, bounded L1 navigation/outlines and pinned L2 spans. L0 cards carry declared metadata and rank from document-level rows, and L0 and L1 bytes are identical across two processes (`crates/mindcore-runtime/tests/layered_read.rs`). Container navigation derives from canonical child versions without a container commit; scope admission limits shared children; hydration verifies digests and never changes a pinned handle into `ViewStale`. History is a separate cold path with collection-qualified reads and hidden-side suppression.
 
-Cross-host byte equality, document-level L0 ranking and lifecycle evaluation remain proposed.
+Two-stage L0-to-section scoping and cross-host byte equality remain proposed in the same-name `proposed/` record.
 
 ### Implementation evidence
 
-- `crates/mindcore-spoke/src/{served_knowledge.rs,served_history.rs}`
-- `crates/mindcore-spoke/tests/{layered_read.rs,history_cold_path.rs}`
+- `crates/mindcore-runtime/src/spoke/{served_knowledge.rs,served_history.rs}`
+- `crates/mindcore-runtime/tests/{layered_read.rs,history_cold_path.rs}` (`l0_cards_carry_declared_metadata_and_rank_from_document_rows`, `l0_and_l1_bytes_are_identical_across_two_processes`)
 
 ## Alternatives considered
 

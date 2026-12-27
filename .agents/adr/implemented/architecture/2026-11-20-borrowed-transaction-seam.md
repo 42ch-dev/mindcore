@@ -4,6 +4,7 @@ Status: implemented — `SqliteMemoryRepository` borrows the caller's transactio
 Date: 2026-11-20
 Class: architecture
 Supersedes: the pool-owning `MindStore::open` write path (v02 provably incompatible with guarded embedding)
+Amended-by: `2026-12-25-concurrent-sqlite-route-a-lite.md` (`0027_memory_extensions.sql` persists `extensions_json` on `memory_candidates` and `memory_records`)
 
 ## Problem
 
@@ -28,9 +29,9 @@ The seam is what breaks again if it is re-opened. Any repository method that ope
 ## Consequences
 
 - Parity evidence runs unchanged on both sides of the seam (iteration iter003-settle: 47-row matrix, 43 pass / 4 decision-classified).
-- Repository APIs thread a transaction handle; `MindStore` exposes `open`, `close` and `pool`, but no pool-owning convenience entry point for memory settlement (`crates/mindcore-sqlite/src/store.rs:83,102,107`).
-- The wire codec preserves per-record `extensions` on a wire round trip (`crates/mindcore-base/src/ir/wire/memory.rs:289,307`). The SQLite record projection drops them on write because `memory_records` has no column for them; row decoding reconstructs an empty map (`crates/mindcore-sqlite/src/repository.rs:167,477,489-510,634`, `crates/mindcore-sqlite/migrations/0001_init.sql:95`). Reflections are the exception: SQLite persists `memory_reflections.extensions_json` and decodes it on read (`crates/mindcore-sqlite/migrations/0001_init.sql:221`, `crates/mindcore-sqlite/src/repository.rs:879`). The embedded schema belongs to the hosting database; a local-only column would let SQLx prepare pass against the fixture but make statements using that column fail against the real host database (`.agents/knowledge/architecture-patterns/borrowed-transaction-sqlite-repository.md:30,35`).
-- Withheld-read isolation for unsettled journal intents (spec §5.2/D-10) is implemented on this seam: while any of a subject's journal intents in a space is in a non-`applied` state, the adapter refuses that subject's content reads after authorization and before any content is selected or projected, on the same borrowed transaction. `I-000043` tracked that work and is closed (`.agents/specs/architecture/storage-ir-boundary.md:40`).
+- Repository APIs thread a transaction handle; `MindStore` exposes `open`, `close` and `pool`, but no pool-owning convenience entry point for memory settlement (`crates/mindcore-sqlite/src/store.rs`).
+- The wire codec preserves per-record `extensions` on a wire round trip (`crates/mindcore-base/src/ir/wire/memory.rs`). Originally, the SQLite record projection dropped them on write because `memory_records` had no column for them; append-only migration `crates/mindcore-sqlite/migrations/0027_memory_extensions.sql` now persists `extensions_json` on both `memory_candidates` and `memory_records` (defaulting legacy rows to `'{}'` with a JSON-object `CHECK` constraint), alongside `memory_reflections.extensions_json` (`crates/mindcore-sqlite/migrations/0001_init.sql`, `crates/mindcore-sqlite/src/repository.rs`).
+- Withheld-read isolation for unsettled journal intents (spec §5.2/D-10) is implemented on this seam: while any of a subject's journal intents in a space is in a non-`applied` state, the adapter refuses that subject's content reads after authorization and before any content is selected or projected, on the same borrowed transaction. `I-000043` tracked that work and is closed (`.agents/specs/architecture/storage-ir-boundary.md`).
 
 ## References
 

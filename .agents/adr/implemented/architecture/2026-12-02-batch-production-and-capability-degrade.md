@@ -1,7 +1,7 @@
 # ADR: Batch production runs over the delivered batch gate per family, answers one receipt, and degrades explicitly when Batch is unavailable; the Stage 1 fixture producer is Phase 1A harness work, the product batch path is post-gate and the long-context engine is Phase 2
 Status: implemented — sole standing record after proposed twin removal under 2026-12-26 scope pruning
 Date: 2026-12-02
-Related: `2026-12-08-methodology-driven-mind-production.md`, `2026-12-02-generic-core-and-consumer-boundary.md`, `2026-12-02-zero-mod-core-kernel-boundary.md`, `2026-12-02-knowledge-production-and-admission.md`, `2026-12-02-provenance-anchors-across-kmc.md`, `2026-12-02-production-hardening-and-data-control.md`, `2026-12-02-egress-policy-and-late-result-revocation.md`, `2026-12-02-stage-1-paired-benchmark-and-stop-or-go-gate.md`, `2026-12-02-gated-knowledge-lifecycle-after-s5.md`, `2026-12-02-end-to-end-knowledge-lifecycle.md`, `2026-12-02-consumption-acceptance-and-evaluation.md`, `2026-11-27-machine-owned-knowledge-writes.md`, `2026-11-27-per-document-versioning.md`, `2026-11-27-storage-agnostic-knowledge-seams.md`, `2026-11-27-dual-store-knowledge-boundary.md`, `2026-11-27-canonical-knowledge-format.md`, `2026-11-21-absorb-decision-log.md`, `2026-12-02-read-path-supersession-and-revocation.md`
+Related: `2026-12-08-methodology-driven-mind-production.md`, `2026-12-02-generic-core-and-consumer-boundary.md`, `2026-12-02-zero-mod-core-kernel-boundary.md`, `2026-12-02-knowledge-production-and-admission.md`, `2026-12-02-provenance-anchors-across-kmc.md`, `2026-12-02-production-hardening-and-data-control.md`, `2026-12-02-egress-policy-and-late-result-revocation.md`, `2026-12-02-stage-1-paired-benchmark-and-stop-or-go-gate.md` (rejected), `2026-12-02-gated-knowledge-lifecycle-after-s5.md` (rejected), `2026-12-02-end-to-end-knowledge-lifecycle.md`, `2026-12-02-consumption-acceptance-and-evaluation.md` (rejected), `2026-11-27-machine-owned-knowledge-writes.md`, `2026-11-27-per-document-versioning.md`, `2026-11-27-storage-agnostic-knowledge-seams.md`, `2026-11-27-dual-store-knowledge-boundary.md`, `2026-11-27-canonical-knowledge-format.md`, `2026-11-21-absorb-decision-log.md`, `2026-12-02-read-path-supersession-and-revocation.md`
 
 ## Problem
 
@@ -23,8 +23,8 @@ This supersedes the proposal’s Phase 1A exclusion for implementation purposes;
 
 ### Implementation evidence
 
-- `crates/mindcore-spoke/src/entry/batch.rs`
-- `crates/mindcore-spoke/tests/batch.rs`
+- `crates/mindcore-runtime/src/spoke/entry/batch.rs`
+- `crates/mindcore-runtime/tests/batch.rs`
 - `crates/mindcore-runtime/src/ingest.rs`
 
 ## Alternatives considered

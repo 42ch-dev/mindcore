@@ -1,7 +1,8 @@
 # ADR: Publish the runtime closure, keep the delivery surfaces private
 
-Status: implemented — the release surface names seven public crates including mindcore-nshm after retirement of the native binding, superseded in part by `2026-12-25-five-crate-consolidation-and-additive-features.md` which consolidates the public cohort to five crates with additive features; the daemon/reference/consumer-tests privacy boundary and release policy still stand
+Status: implemented — the public/private boundary and release policy stand; the public cohort membership and order are owned by `tooling/semver/check.mjs` (`2026-12-25-five-crate-consolidation-and-additive-features.md` consolidated knowledge/spoke into runtime, and `2026-12-27-cli-mcp-and-six-crate-cohort.md` added `mindcore-cli`)
 Date: 2026-12-05
+Amended-by: `2026-12-08-mind-access-as-an-nshm.md`, `2026-12-25-five-crate-consolidation-and-additive-features.md`, `2026-12-27-cli-mcp-and-six-crate-cohort.md`
 
 ## Problem
 
@@ -69,7 +70,7 @@ published manifest, so `mindcore-runtime`'s dependency on `mindcore-spoke` becom
 requirement; a private spoke makes that requirement unresolvable, and the runtime crate unpackageable.
 
 It is also not an implementation detail of the runtime. The runtime's public surface names spoke
-types directly — `pub use mindcore_spoke::Cognition`, and `MindcoreServe` / `ServeFaces` /
+types directly — `pub use mindcore_runtime::spoke::Cognition`, and `MindcoreServe` / `ServeFaces` /
 `MindcoreSurface` are assembled from spoke ports (`MemoryWorkflowBinding`, `MindKnowledgePort`,
 `ScopedKnowledgeBoundary`, `ServedMemory`, `TenantRepos`). A host that assembles its own responder
 names those types, so they are part of the contract either way.
@@ -99,42 +100,32 @@ published spoke needs published knowledge.
 
 The boundary holds, and is observable, as follows:
 
-- `node tooling/semver/check.mjs` enumerates the seven public crates (`PUBLISHABLE`, ending with
-  `mindcore-nshm`) and exits 0.
+- `node tooling/semver/check.mjs` validates the public cohort owned by `PUBLISHABLE` and exits 0 (see `2026-12-25-five-crate-consolidation-and-additive-features.md` and `2026-12-27-cli-mcp-and-six-crate-cohort.md` for later cohort changes).
 - `cargo publish -p <crate> --dry-run` succeeds for each public crate in `PUBLISHABLE`, and refuses
   each of the three `publish = false` crates.
-- `.github/workflows/release.yml` publishes in the order above (including the `verify-nshm`/
-  `publish-nshm` pair after `publish-runtime`), one `verify-*`/`publish-*` pair per crate,
+- `.github/workflows/release.yml` publishes `PUBLISHABLE` in topological order, one `verify-*`/`publish-*` pair per crate,
   `id-token: write` only on the `publish-*` jobs, and no job names a private crate.
 - `README.md`, `README.zh-CN.md`, `docs/semver.md`, `docs/releasing.md` and `docs/quickstart.md`
-  state the same public/private boundary and publish order.
+  state the same public/private boundary and defer exact cohort order to `tooling/semver/check.mjs`.
 
 **The release policy is the owner's.** Releases are cut only by dispatching
 `.github/workflows/new-release.yml`; no manual release branch, release pull request, tag or GitHub
-Release is a release path. crates.io is the released-version authority — the version published on
-crates.io is released and the workspace's `[workspace.package] version` in `Cargo.toml` is
-prepared-but-unreleased metadata that grants no authority. An agent-prepared release is a same-core
-prerelease of that workspace version, cut by passing that prerelease as `version` together with
-`-f prerelease=true` to `.github/workflows/new-release.yml`: the dispatch validates the move against
-the matching `v<version>` tag, bumps the manifests, renders the changelog and opens the
-`release`-labelled pull request, which is tagged from Git and never uploaded. The stable cut of the
-workspace version remains owner-manual through the same dispatch.
+Release is a release path. crates.io and release tags are the released-version authority; the
+workspace's `[workspace.package] version` in `Cargo.toml` is prepared-but-unreleased metadata that
+grants no authority. An agent-prepared release is a prerelease inferred from the SemVer `-` suffix
+in the `version` input passed to `.github/workflows/new-release.yml` (there is no `prerelease`
+workflow input): the dispatch validates the move against existing `v*` tags, bumps the manifests
+and `nsh.{json,lock}` files, renders the changelog, and opens the `release`-labelled pull request,
+which is tagged from Git and never uploaded. The stable cut remains owner-manual through the same
+dispatch.
 
-## Risks
-
-- **A wider SemVer promise.** Spoke, the runtime and the nshm are public API: an exported item can leave
-  only on a minor bump while pre-1.0. Mitigation: that is the same pre-1.0 rule the published
-  crates already follow, and the API diff covers every crate in `PUBLISHABLE`.
-- **The nshm promotion superseded the six-crate boundary.** `2026-12-08-mind-access-as-an-nshm.md` (implemented) adds `mindcore-nshm` as a public crate and removes `mindcore-binding`; that record owns the TypeScript-host surface and this record's other public/private rules continue to apply.
-- **Three placeholder claims.** `mindcore-knowledge`, `mindcore-spoke` and `mindcore-runtime` are
-  already claimed on crates.io by minimal placeholder packages. A placeholder reserves a
-  name; it is not a supported implementation, and nothing should depend on it. The first supported
-  version of the public cohort is the stable release cut by the workflow from `Cargo.toml`; until then
-  Git remains the recommended source. Republishing a placeholder is a separate authorization, and this change publishes nothing.
-- **First packaging.** These three have never been packaged, so a missing `include` entry or an
-  unpackageable path can only show up in the `verify-*` job. Mitigation: verification runs before
-  every upload and a failed verify leaves the later crates unpublished rather than half released.
-- **The pin becomes bump-sensitive.** Every internal edge now carries a workspace version, so a
+- **A wider SemVer promise.** The public cohort crates carry a public API: an exported item can leave
+  only on a minor bump while the project is pre-stable. Mitigation: the API diff covers every crate in `PUBLISHABLE`.
+- **Subsequent cohort changes.** `2026-12-08-mind-access-as-an-nshm.md` added `mindcore-nshm` and retired `mindcore-binding`; `2026-12-25-five-crate-consolidation-and-additive-features.md` consolidated `mindcore-knowledge` and `mindcore-spoke` into `mindcore-runtime`; `2026-12-27-cli-mcp-and-six-crate-cohort.md` added `mindcore-cli`. `tooling/semver/check.mjs` is the live cohort authority.
+- **Registry claims.** `docs/releasing.md` tracks crates.io claim and Trusted Publishing status for the public cohort.
+- **First packaging.** Each public crate is packaged and verified before upload: verification runs before
+  every upload and a failed verify leaves later crates unpublished rather than half released.
+- **The pin becomes bump-sensitive.** Every internal edge carries a workspace version, so a
   version bump must rewrite the member manifests' internal pins. `tooling/release/bump-version.mjs`
-  rewrites the inline version of every internal path dependency between workspace members, so the
-  bump stays one step.
+  rewrites the inline version of every internal path dependency between workspace members (plus
+  `nsh.{json,lock}` manifests and locks), so the bump stays one step.
