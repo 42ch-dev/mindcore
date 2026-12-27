@@ -25,10 +25,11 @@ Each follows from the three-delivery-forms decision.
   runtime's Mind admission decides every call from that caller's live grants.
 - **No memory face.** `ServeFaces.memory` is `None`: the daemon composes no `ServedMemory`
   service, so the `spoke-memory` family is neither served nor advertised.
-- **No configurable workflow providers.** `ServeFaces.providers` is `MindProviders::default()`.
-  The providers are Rust trait objects an embedding host injects, and a TOML file cannot stand for
-  one; consequently `tools.mindcore.deliberate` is advertised (the tool is registered) and is
-  answered with the workflow's own unavailability refusal.
+- **No configurable workflow providers.** `ServeFaces.providers` is `MindProviders::default()`, so
+  no `Reasoner` is installed. The providers are Rust trait objects an embedding host injects, and
+  a TOML file cannot stand for one; consequently the daemon advertises neither
+  `tools.mindcore.deliberate` nor `spoke-judgment`. The runtime advertises both only when the
+  supplied `MindProviders` carry a `Reasoner`; the daemon's provider-free surface omits them.
 - **No listener in a library crate.** `mindcore-runtime` and `mindcore-sqlite` stay libraries; the
   transport, the listener and the accept loop live in this crate alone. The Connect seam those
   crates expose is behind the opt-in `serving` Cargo feature, which this crate enables on both;
@@ -253,7 +254,7 @@ One `MindcoreSurface` is assembled once, at `surface`, and shared by every conne
 | `ServeFaces.history` | `history` from config |
 | `ServeFaces.adoption` | `Some(AdoptionRoute { scope_id, source: KnowledgeScope::new(collection) })` when `[adoption]` is configured, else `None` |
 | `ServeFaces.principals` | the peer-to-principal mapping of `[peers]`, answering `NotAuthorized` for an authenticated peer with no entry |
-| `ServeFaces.providers` | `MindProviders::default()` |
+| `ServeFaces.providers` | `MindProviders::default()` (no `Reasoner`, so no deliberate tool or judgment capability) |
 | `ServeFaces.tools` | empty |
 
 The responder's `allowlist` is the set of `[peers]` keys and its `peer_keys` maps each key to the
@@ -264,11 +265,13 @@ The runtime replaces the manifest's `capabilities` and `tools` with what the com
 and adds the `mindcore` namespace. The daemon states no capability, so the signed hello follows
 the composed faces exactly:
 
-- always `spoke-knowledge`, `spoke-knowledge-scoped`, `spoke-knowledge-view`, the 11
-  `tools.mindcore.*` tools (`absorb`, `assemble_mind_frame`, `deliberate`,
+- always `spoke-knowledge`, `spoke-knowledge-scoped`, `spoke-knowledge-view` and the 10
+  provider-free `tools.mindcore.*` tools (`absorb`, `assemble_mind_frame`,
   `delete_knowledge_document`, `knowledge_history_get`, `knowledge_batch_identity`,
   `knowledge_publish_batch`, `knowledge_write_receipt`, `read_cognition`, `read_container_view`,
-  `recall_context`), and, with the `deliberate` tool, `spoke-judgment`;
+  `recall_context`);
+- never `tools.mindcore.deliberate` or `spoke-judgment`: a host-supplied `Reasoner` earns both,
+  and the daemon supplies none;
 - `spoke-history` exactly when `history` is `true`;
 - `spoke-knowledge-adoption` exactly when `[adoption]` is configured, and never otherwise, because
   the manifest derivation receives `faces.adoption.is_some()`;

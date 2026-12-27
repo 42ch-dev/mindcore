@@ -108,8 +108,10 @@ embedder makes `recall_context` rank lexically, an absent reasoner leaves `absor
 candidates pending with a durable decision marker, and only `deliberate` refuses a missing provider.
 A production ingest run with work left is the separate provider-dependent path: it refuses without
 the `with_ingest_providers` collaborators. The served surface advertises the same two workflows as
-`tools.mindcore.recall_context` and `tools.mindcore.absorb` under the same rule. Neither the runtime
-nor the daemon supplies a provider default, and the reference daemon sets
+`tools.mindcore.recall_context` and `tools.mindcore.absorb` under the same rule, and advertises
+`tools.mindcore.deliberate` with the `spoke-judgment` capability only when `ServeFaces.providers`
+carries a `Reasoner`; without one the tool and capability are absent from the manifest. Neither the
+runtime nor the daemon supplies a provider default, and the reference daemon sets
 `MindProviders::default()`; a host that assembles its own surface may set `ServeFaces.providers`, so
 only that reference daemon defaults them absent.
 
@@ -392,7 +394,10 @@ When a handle carries **no** journal publisher (`with_journal_publisher` was nev
 - Access-mode gating uses `ensure_sqlite_writable()` instead of `ensure_writable()`, so fresh
   review and dismissal execute under both `AccessMode::ReadWrite` and `AccessMode::SharedSqlite`
   (serialized through SQLite WAL, `BEGIN IMMEDIATE` and `busy_timeout`), while
-  `AccessMode::ReadOnly` still refuses `READ_ONLY_SECONDARY`.
+  `AccessMode::ReadOnly` still refuses `READ_ONLY_SECONDARY`. On the connection handles
+  themselves, `ConnectionLease::ensure_writable` and `ConnectionHandle::ensure_writable` delegate
+  to `ensure_exclusive_writer` and admit only exclusive `AccessMode::ReadWrite`;
+  `ensure_sqlite_writable` keeps admitting `ReadWrite` and `SharedSqlite` and refuses `ReadOnly`.
 - When a handle **does** carry a journal publisher (such as `journal_dir(root)`), all three
   methods keep `ensure_writable()` and refuse `READ_ONLY_SECONDARY` under `SharedSqlite` and
   `ReadOnly`.
@@ -710,8 +715,11 @@ host that needs it embeds the adapter or the served surface directly.
   entry, the release retains at most one plan page plus the budget's entries, and a moved admitted
   row or covering `knowledge_read` grant answers `RevisionConflict` rather than a partial pack.
   The registered cognition carrier is never packed into its entries or charged to `tokens_used`.
-  A `1..=512` Knowledge page size is the only accepted one, and the plan's cursor is the page's
-  own; the pack's Memory leg stays on the adapter's `1..=100` bound.
+  A settlement whose `tokens_used` exceeds the Knowledge budget it was granted is refused with an
+  internal settlement error, and the pack total (`record_tokens + knowledge.tokens_used`) is
+  computed with checked addition so an overflow can only refuse, never wrap. A `1..=512` Knowledge
+  page size is the only accepted one, and the plan's cursor is the page's own; the pack's Memory
+  leg stays on the adapter's `1..=100` bound.
 - A frame's carrier cognition and admitted fact Knowledge are read under live `knowledge_read`
   admission on the trusted host clock; a grant revoked before release revalidation refuses the
   frame `NOT_AUTHORIZED`. Over-budget soft content is named in `completeness_flags.truncated`

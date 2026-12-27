@@ -1642,14 +1642,8 @@ async fn remote_consumer_recalls_context_through_the_composed_surface() {
 
     assert_eq!(
         capabilities(&surface),
-        [
-            "spoke-judgment",
-            RECALL_CONTEXT,
-            ABSORB,
-            DELIBERATE,
-            READ_COGNITION
-        ],
-        "the manifest advertises the judgment family and every workflow tool"
+        [RECALL_CONTEXT, ABSORB, READ_COGNITION],
+        "the manifest advertises the workflow tools a reasoner-free surface installs"
     );
     assert_eq!(
         surface
@@ -1658,8 +1652,8 @@ async fn remote_consumer_recalls_context_through_the_composed_surface() {
             .iter()
             .map(|tool| tool.capability_id.as_str())
             .collect::<Vec<_>>(),
-        [RECALL_CONTEXT, ABSORB, DELIBERATE, READ_COGNITION],
-        "the registry row routes every Mind, so the deliberation tool is always installed"
+        [RECALL_CONTEXT, ABSORB, READ_COGNITION],
+        "no reasoner is installed, so deliberate and its judgment family are not advertised"
     );
 
     let session = connect(&surface, &[RECALL_CONTEXT]).await;
@@ -1767,8 +1761,8 @@ async fn the_route_caller_without_knowledge_read_recalls_with_an_empty_slot() {
     )
     .await;
     assert!(
-        capabilities(&surface).contains(&DELIBERATE),
-        "the carrier route is wired: {:?}",
+        capabilities(&surface).contains(&RECALL_CONTEXT),
+        "recall is advertised: {:?}",
         capabilities(&surface)
     );
 
@@ -2595,14 +2589,21 @@ async fn a_frozen_mind_serves_reads_and_refuses_a_freeze_gated_write() {
 
 /// Existence privacy: a peer admitted to nothing — no grant in either space — cannot tell an
 /// existing Mind from an absent one. Both `space_id` variations are answered with the same
-/// refusal, byte-equal, and neither call reaches the reasoner: the reasoner is absent entirely
-/// here, so a call that escaped the admission gate would surface `ReasonerUnavailable` instead.
+/// refusal, byte-equal, and neither call reaches the reasoner: it is installed so the tool is
+/// advertised, and its evidence assertions would fail if the admission gate let a call through.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn deliberate_cannot_distinguish_an_absent_mind_from_an_ungranted_one() {
     let fixture = Fixture::open().await;
     fixture.seed_second_mind().await;
     let (_dir, serve) = fixture.serve();
-    let mut faces = faces(hello("runtime", &[]), None, MindProviders::default());
+    let mut faces = faces(
+        hello("runtime", &[]),
+        None,
+        MindProviders {
+            reasoner: Some(Arc::new(NoChangeReasoner)),
+            ..MindProviders::default()
+        },
+    );
     faces.principals = two_principal_admission();
     let surface = surface(&serve, faces).await;
 
@@ -2652,7 +2653,14 @@ async fn a_strangers_malformed_grant_row_cannot_leak_the_minds_existence() {
     .await
     .expect("seed the stranger's malformed grant");
     let (_dir, serve) = fixture.serve();
-    let mut faces = faces(hello("runtime", &[]), None, MindProviders::default());
+    let mut faces = faces(
+        hello("runtime", &[]),
+        None,
+        MindProviders {
+            reasoner: Some(Arc::new(NoChangeReasoner)),
+            ..MindProviders::default()
+        },
+    );
     faces.principals = two_principal_admission();
     let surface = surface(&serve, faces).await;
 
