@@ -76,7 +76,8 @@ Its `document_ref` is two strings and nothing else:
 - `collection` is the corpus directory name: `specs`, `knowledge`, `adr` or `docs`.
 - `entry_id` is the repository-relative path below that directory without the `.md` suffix,
   `/`-separated. `.agents/specs/architecture/facade.md` is `{specs, architecture/facade}`;
-  `docs/specs/cli/overview.md` is `{docs, specs/cli/overview}`.
+  an illustrative path such as `docs/specs/cli/overview.md` in an external corpus (for example,
+  `spoke`) maps to `{docs, specs/cli/overview}`.
 
 When two source repositories would produce the same `(collection, entry_id)`, each one's `entry_id`
 becomes `<repo>/<entry_id>`. The rule is a property of the pinned sources, not of a bucket, so a
@@ -401,27 +402,27 @@ the same run as the treatment. It has three parts:
 
 Neither read takes a collection: `knowledge_get` and `knowledge_list` both answer on the collection
 of the Mind that serves them, fixed when that Mind is created
-(`.agents/specs/architecture/facade.md:41`; `crates/mindcore-runtime/src/mind.rs:297-304,396-402,427`).
+(`.agents/specs/architecture/facade.md`; `crates/mindcore-runtime/src/mind.rs`).
 A bucket spans up to five collections and repeats `entry_id` values across them, so the baseline
 routes by collection:
 
 - **One Mind per bucket collection.** For each collection `c` of the bucket the runner creates one
   baseline Mind `m_c` and loads that collection's documents into it with `knowledge_put`
-  (`crates/mindcore-runtime/src/mind.rs:348`), one entry per document, carrying the document's
+  (`crates/mindcore-runtime/src/mind.rs`), one entry per document, carrying the document's
   `entry_id`. A Mind's collection is `mind:<mind_id>`, derived from its id and not chosen by the
-  caller (`crates/mindcore-sqlite/src/minds.rs:82-84`), so the runner records the pair `(c, m_c)`
+  caller (`crates/mindcore-sqlite/src/minds.rs`), so the runner records the pair `(c, m_c)`
   and serves `c` through `m_c` alone. Filling the Minds is setup: it happens once per bucket,
   outside every per-question cost triple.
 - **A qualified ref resolves collection first.** A `document_ref {collection, entry_id}` selects
   `m_collection`, then asks that Mind for `entry_id` — `knowledge_get(entry_id, revision)`. An
   `entry_id` alone is never resolved, because it names a document in no particular collection.
 - **Every candidate's ref is composed from its route.** An entry carries no collection: the store
-  row owns it, beside the entry (`write_entry` at
-  `crates/mindcore-sqlite/src/knowledge.rs:1703-1708`). The runner composes each candidate's
+  row owns it, beside the entry (`write_entry` in
+  `crates/mindcore-sqlite/src/knowledge.rs`). The runner composes each candidate's
   `document_ref` as `(c, entry_id)` from the Mind it listed, so a ref compared against
   `answer_documents` is always the bucket pair, never the Mind's `mind:<mind_id>`.
 - **The carrier is not a candidate.** Creating a Mind writes its carrier entry `ke_carrier` into
-  the same collection (`crates/mindcore-sqlite/src/minds.rs:68`), so the list returns it beside the
+  the same collection (`crates/mindcore-sqlite/src/minds.rs`), so the list returns it beside the
   corpus. The runner drops `ke_carrier` before scoring.
 
 ##### Total order and tokenizer
@@ -429,7 +430,7 @@ routes by collection:
 **Order.** Scored candidates from every collection merge into one list, ordered by score
 descending, then by `(collection, entry_id)` ascending. That key is a total order over a bucket's
 documents: `DocumentRef` orders on `collection` then `entry_id` and derives `Ord`
-(`crates/mindcore-spi/src/knowledge/mod.rs:67-71`), and no two documents of a bucket share a pair
+(`crates/mindcore-spi/src/knowledge/mod.rs`), and no two documents of a bucket share a pair
 (invariant I2). The repeated `README` pairs therefore order deterministically — `mindcore/README`
 in `adr` before `specs`, `nexus/README` in `adr` before `knowledge`, `spoke/README` in `knowledge`
 before `specs`.

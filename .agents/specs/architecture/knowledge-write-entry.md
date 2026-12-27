@@ -12,27 +12,25 @@ fence) and the boot warm-before-accept, which opens each tenant's store before t
 
 ## Invariants
 
-Plan: `knowledge-write-intent` (iteration `019-knowledge-write-entry`)
 Status: implemented
 Promoted to: `.agents/specs/architecture/knowledge-write-entry.md`
 
 This spec is the normative rule text for the orchestration half of the write entry. The write path's
 step order and refusal semantics come from `2026-11-27-machine-owned-knowledge-writes.md`; this spec
 fixes the durable shapes that ADR leaves open. The admission half (tenant selection, wire split,
-claims *read* routing, export, startup activation) is `tenant-authority.md`; the schema below is the
+claims *read* routing, export, startup activation) is `knowledge-tenant-authority.md`; the schema below is the
 one both halves use.
 
-Placement (compass D10; `## 7` below): the state machines, gate, sweeper and export live in
+Placement: the state machines, gate, sweeper and export live in
 `crates/mindcore-runtime/src/spoke/entry/`; the SQL and the embedded migration live in
 `crates/mindcore-sqlite/src/entry.rs` and `crates/mindcore-sqlite/migrations/0003_write_entry.sql`;
 commit composition and trailer parsing live in `crates/mindcore-runtime/src/knowledge/store/`. The frozen
-`DocumentStore` seam is not revised (compass D2).
+`DocumentStore` seam is not revised.
 
 #### 1. Write intent record
 
 Every write carries a caller-supplied request id. Before the first staging ref exists, the
-orchestrator records the authoritative write intent in the tenant SQLite authority database
-(compass D3).
+orchestrator records the authoritative write intent in the tenant SQLite authority database.
 
 #### 1.1 Request id domain
 
@@ -110,7 +108,7 @@ carries one target; `json_array_length(targets) > 1` is the related-write discri
 `publish`/`publish_batch` choice is decidable from the row alone.
 
 **The tenant key is the database file, not a column.** Migration 0003 runs on each tenant's own
-authority database (`tenant-authority.md` §1.5), so `write_intents`, `knowledge_claims` and
+authority database (`knowledge-tenant-authority.md`), so `write_intents`, `knowledge_claims` and
 `knowledge_write_findings` carry no tenant column, no composite key mixes tenants, and a handle that
 names one tenant cannot reach another's rows. That is the same shape `knowledge_entries` and
 `minds` already have in the single-file store: the file is the boundary.
@@ -121,7 +119,7 @@ kept as JSON for the intent's value-object shape.
 
 `tool` is the calling surface's own name (`"knowledge-port"` for the served face); it is not
 caller-supplied. `compiler` is `Compiler::version()` of the compiler instance the gate validated
-with (`canonical-knowledge/2` today, `crates/mindcore-runtime/src/knowledge/compiler.rs`).
+with (`compiler::VERSION`, `crates/mindcore-runtime/src/knowledge/compiler.rs`).
 
 #### 1.3 Request digest
 
@@ -133,7 +131,7 @@ request_digest = sha256_hex(jcs(request))          // 64 lowercase hex
 `payload_digest` (`crates/mindcore-runtime/src/spoke/policy.rs`: RFC 8785 canonical form via
 `spoke_operations::jcs_sha256_hex`, no wrapper member, no DTO re-serialization). Reusing that
 function keeps one canonicalization for replay detection across the memory and knowledge faces, and
-it keeps the endpoint-integer respelling rule (`policy.rs:98-116`) in one place.
+it keeps the endpoint-integer respelling rule (`policy.rs`) in one place.
 
 Two different payloads therefore never share a digest, and a replayed request id whose bytes differ
 is detectable at step 1b without comparing payloads.
@@ -202,7 +200,7 @@ equals or descends from (§2.2, "The publication witness is staged, then proved 
 An unattributed head is not proof; the witness is. Claim repair through `publish_claim` is invoked
 only with that proof in hand — intent membership alone never authorizes treating a published claim
 as this request's success, because a released request's target can have been republished by a later
-one. Both repairs write the durable receipt (transaction I2, `tenant-authority.md` §2.1) so the next
+one. Both repairs write the durable receipt (transaction I2, `knowledge-tenant-authority.md`) so the next
 read answers from the row. A repair never changes a state an earlier read asserted, and a repaired
 row answers identically after a restart.
 
@@ -310,7 +308,7 @@ would have covered.
 
 `published: false` carries `version: null`, `commit: null` and `reason` one of `head_moved`,
 `not_found`, `ref_busy` — the store's own `UnpublishedReason` vocabulary
-(`crates/mindcore-spi/src/knowledge/mod.rs:132-144`). A caller branches on `reason`; it never parses
+(`crates/mindcore-spi/src/knowledge/mod.rs`). A caller branches on `reason`; it never parses
 prose. `in_flight` carries no outcomes; `unknown` carries none.
 
 #### 2.4 Retry
@@ -331,7 +329,7 @@ same request. The loser re-reads and re-decides from row 2 of `## 2.2`.
 
 A write whose `(collection, principal_id, request_id)` resolves to `in_flight`, `committed` or
 `incomplete`
-does not stage: the answer is the receipt (`tenant-authority.md` §3, the put replay branch). An
+does not stage: the answer is the receipt (`knowledge-tenant-authority.md`, the put replay branch). An
 `in_flight` answer that came from row 4 of `## 2.2` — a decided batch without a settled record — is
 settled first: the replay branch runs `entry::sweep::settle_tenant` once — the same fenced entry a
 sweeper pass uses (`## 2.6`) — and re-runs the decider, so a caller's own replay completes its batch
@@ -398,7 +396,7 @@ Opening a tenant's store runs recovery, which also moves refs. That is the boot 
 path: `serve::run` calls `activate_tenants` (`crates/mindcore-daemon/src/serve.rs`) before the
 surface exists and before the socket is bound, and that function opens every configured tenant and
 every tenant the authority root already registers through `TenantRepos::for_tenant` — the call that
-runs this recovery (`serve.rs:307`, `serve.rs:504-543`). The per-tenant cache then opens each store
+runs this recovery (`crates/mindcore-daemon/src/serve.rs`). The per-tenant cache then opens each store
 once, so recovery has no concurrent guarded write to interleave with: a tenant created after startup
 has no decisions to recover, and a tenant that could have one was warmed. A caller that opens a known
 tenant's store lazily while it already serves writes is outside this contract.
@@ -459,12 +457,12 @@ is in grammar by construction, so the refusal names a deployment fault rather th
 
 #### 3.3 Composition and reading
 
-`objects::write_document` (`store/objects.rs:136-178`) composes the message: the subject line
+`objects::write_document` (`store/objects.rs`) composes the message: the subject line
 `mindcore document v<n>`, a blank line, then the trailers in the order above. The store owns the
 composition, so a caller-supplied trailer string never reaches the commit.
 
 The attribution reaches the store through a concrete-provider entry point, not through the frozen
-seam (compass D9):
+seam:
 
 ```rust
 // crates/mindcore-runtime/src/knowledge/store/mod.rs, inherent on GitDocumentStore
@@ -479,8 +477,8 @@ pub async fn stage_attributed(
 `DocumentStore::stage` delegates with `Attribution::none()`, which composes no `Write-*` line. This
 follows the pattern the provider already uses for concerns the seam deliberately omits — `open`,
 `settle_pending`, `heads` and `settled_outcome` are inherent methods on the same type
-(`store/mod.rs:415-476`) — and keeps `StageRequest` byte-identical to its 017 shape
-(`crates/mindcore-spi/src/knowledge/mod.rs:91-99`).
+(`store/mod.rs`) — and keeps `StageRequest` unchanged
+(`crates/mindcore-spi/src/knowledge/mod.rs`).
 
 `objects::read_attribution(commit)` reads the six scalars and the dependency list back. It refuses a
 commit carrying a partial set (`ProviderFailed`), and it accepts a commit with none (the
@@ -490,18 +488,18 @@ trait-`stage` path), so the two readers stay separable: `read_trailers` proves a
 #### 3.4 Non-collision and round-trip
 
 - The three existing keys are `Document-Version: `, `Document-State: ` and `Document-Address: `
-  (`store/objects.rs:33-40`). `Write-*` shares no prefix with any of them, so no value can be read
+  (`store/objects.rs`). `Write-*` shares no prefix with any of them, so no value can be read
   as another key.
-- `trailers_of` (`store/objects.rs:311-354`) strips the three exact `Document-*` prefixes, ignores
+- `trailers_of` (`store/objects.rs`) strips the three exact `Document-*` prefixes, ignores
   every other line, and requires all three; an added trailer line therefore changes no existing
   parse and cannot make a document commit read as a record commit.
 - `publish` compares only `Document-Version` and `Document-Address` against the staged record
-  (`store/publish.rs:24-110`, `store/batch.rs:279-290`), so an attributed candidate satisfies the
+  (`store/publish.rs`, `store/batch.rs`), so an attributed candidate satisfies the
   existing staged-record binding unchanged.
 - `new_commit_as` writes the message bytes verbatim and `message_raw` returns them
-  (`store/objects.rs:161-176`, `store/objects.rs:303-308`); with CR, LF and NUL excluded from every
+  (`store/objects.rs`); with CR, LF and NUL excluded from every
   value the line set round-trips byte-exactly, which the `Document-Address` binding already
-  demonstrates in fixtures (`store/batch.rs:1642-1643`).
+  demonstrates in fixtures (`store/batch.rs`).
 
 #### 3.5 The caller proof
 
@@ -522,7 +520,7 @@ The writer names the versions it read, as `(collection, entry_id, version)` trip
 
 - wire: `entry.extensions.mindcore.dependencies`, an array of
   `{"collection": string, "entry_id": string, "version": integer >= 1}`, at most 64 entries
-  (`tenant-authority.md` §3 fixes the extension namespace).
+  (`knowledge-tenant-authority.md` fixes the extension namespace).
 - storage: `write_intents.dependencies`, canonical JSON — entries sorted by
   `(collection, entry_id)`, members in the order `collection`, `entry_id`, `version`, no whitespace.
   The value is rebuilt from the parsed request, never copied from the request bytes.
@@ -586,7 +584,7 @@ stage (S5) consumes the rows; this iteration only records them.
 
 #### 4.4 The dependency set never enters the seam
 
-`StageRequest` gains no dependency member (compass D2, `## 7`): enforcement is orchestrator-side, and
+`StageRequest` gains no dependency member: enforcement is orchestrator-side, and
 the declared set reaches the commit as a trailer instead of as a stage parameter.
 
 #### 5. Sweeper
@@ -684,8 +682,8 @@ retried `has_batch` decides which.
 #### 5.4 Daemon integration
 
 The daemon has one supervisor loop and no periodic task today: `serve::run` waits on `accept()` and
-two signal streams (`crates/mindcore-daemon/src/serve.rs:311-330`), and `accept` selects over the
-listener and a `JoinSet` (`serve.rs:671-706`). The sweeper is one task:
+two signal streams (`crates/mindcore-daemon/src/serve.rs`), and `accept` selects over the
+listener and a `JoinSet` (`serve.rs`). The sweeper is one task:
 
 - started in `serve::run` after `prepare()` returns and before `accept()` starts, so a started
   daemon sweeps;
@@ -748,7 +746,7 @@ CREATE INDEX idx_knowledge_claims_reserved
 | `published` → anything | never | none | none |
 
 Crash windows: a crash between the head compare-and-swap and I2 leaves `reserved` with a head, which
-the by-id read repairs (`tenant-authority.md` §4) and the receipt repairs (`## 2.2` row 5); a crash
+the by-id read repairs (`knowledge-tenant-authority.md`) and the receipt repairs; a crash
 between R1 and I3 leaves `reserved` with a revoked attempt and no head, which I3 or the next release
 pass completes and which the read routes as absent.
 
@@ -758,7 +756,7 @@ shadow a live citation, which the ADR forbids.
 A claim also decides the one row exception under the reserved prefix: while it is `published`,
 `write_entry` admits the document's own metadata row (entry type `spec`) — the disclosure record
 review admission reads, written by `entry::review::write_document_metadata` — and `legacy_occupied`
-keeps admitting the seeded row (`tenant-authority.md` §3.3). The row writes no claim and no head: every transition above, and the
+keeps admitting the seeded row (`knowledge-tenant-authority.md`). The row writes no claim and no head: every transition above, and the
 gate's sole authorship of head moves, are unchanged.
 
 #### 6.3 Activation
@@ -771,10 +769,10 @@ One transaction, idempotent, per tenant:
 3. `INSERT INTO memory_provider_meta (key, value, updated_at) VALUES ('knowledge.activation', 'active', ?1)`.
 
 The marker reuses the provider-owned scalar metadata table
-(`migrations/0001_init.sql:302-307`) instead of adding a one-row table. Steps 1 and 3 run inside one
+(`migrations/0001_init.sql`) instead of adding a one-row table. Steps 1 and 3 run inside one
 `BEGIN IMMEDIATE`, so two processes cannot both activate: the single writer serializes them and the
 second reads the marker. Before the marker exists every document write is refused
-(`tenant-authority.md` §3) and every prefixed id stays a dynamic row.
+(`knowledge-tenant-authority.md`) and every prefixed id stays a dynamic row.
 
 Ablation: a dedicated `knowledge_activation` table — no requirement reads a second column, and the
 provider metadata table exists for exactly one provider-owned scalar per key; the marker is one such
@@ -800,7 +798,7 @@ Why not the `knowledge` module: it is a dependency-light provider (the `knowledg
 connection and a wall clock. Adding them would put two clock owners in the module whose purity note
 exists to keep the clock out of the compile path. Why not a new crate: the protocol adapter is the
 ADR-designated owner of replay and compare-and-swap rules
-(`2026-11-20-storage-ir-layering.md:18`), the request digest already lives there
+(`.agents/adr/implemented/architecture/2026-11-20-storage-ir-layering.md`), the request digest already lives there
 (`crates/mindcore-runtime/src/spoke/policy.rs`), the receipt shape already lives there
 (`crates/mindcore-runtime/src/spoke/content.rs`), and no consumer outside the daemon and the
 knowledge face exists. Ablation: an extracted `knowledge-entry` crate would separate the gate from the
@@ -828,7 +826,7 @@ does not depend on, so no store or entry symbol can become a compile input.
 | receipt, intent, claim, finding rows | the gate (SQL in `mindcore-sqlite`) | the store |
 | lease expiry and release ordering | the gate's `Sweeper` and retry path | the store (no clock in the seam) |
 | validation rules | `CanonicalCompiler` + `validator` | the gate |
-| tenant selection | admission (`tenant-authority.md` §1) | the gate |
+| tenant selection | admission (`knowledge-tenant-authority.md`) | the gate |
 
 ## Where it lives
 

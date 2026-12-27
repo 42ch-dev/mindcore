@@ -46,12 +46,12 @@ The three current delivery forms over one kernel are:
 - **nshm:** `crates/mindcore-nshm`, the single typed `"mindcore"` Native Shell module
   and the only in-process TypeScript-host form. `MindcoreClient.open` opens an
   authority-owned client for a host-supplied tenant and principal; `openMind` and
-  `openMindAs` open `MindHandle`s. Its exported scoped-adjacent reads are
-  `knowledgeGet`, `knowledgeListPage` and `cognitionRead` (plus Memory `recall`,
-  `recordsList` and `recallContext`), and its writes are the keyed write methods.
-  It does not export `assemble_frame` or the `knowledge_view*` methods; those stay
-  on the facade and SPOKE forms. Refusals cross the nshm boundary as structured
-  errors carrying `code`, `message` and optional `details`, read back by
+  `openMind` and `openMindAs` open `MindHandle`s. Its exported scoped-adjacent reads are
+  `knowledgeGet`, `knowledgeListPage`, `listCandidates`, `assembleMindFrame`, and `cognitionRead`
+  (plus Memory `recall`, `recordsList`, and `recallContext`), and its writes are the keyed write
+  methods including `supersedeKnowledge` and `revokeKnowledge`. Raw-JSON `assemble_frame` and the
+  `knowledge_view*` methods stay on the facade and SPOKE forms. Refusals cross the nshm boundary as
+  structured errors carrying `code`, `message` and optional `details`, read back by
   `MindcoreClient.parseRefusal` (`native-shell-module.md`).
 
 ### Parity oracle and fixtures

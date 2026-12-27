@@ -15,7 +15,7 @@ tags:
   - call-time
   - registry
 related_components:
-  - mindcore-spoke
+  - mindcore-runtime
 ---
 
 # Recheck a shared resource against the whole registry at call time

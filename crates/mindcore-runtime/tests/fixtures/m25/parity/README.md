@@ -212,7 +212,7 @@ messages.
 | P6 | `knowledge_view` l0+l1 | The view bytes and handles. |
 | P7 | `knowledge_hydrate` | P6's beta handle hydrates to its own text. |
 | P8 | `knowledge_hydrate` | A valid never-issued handle answers `{ spans: [] }`. |
-| P9 | `knowledge_view` l2 | `INVALID_INPUT`, details `{ reason: "unsupported_view_layer", layer: "l2" }`. The pinned `spoke-operations` 0.20.0 validator supplies exactly those two members; the cohort spec is corrected to the same pinned shape, and Mindcore implements no layer logic of its own. |
+| P9 | `knowledge_view` l2 | `INVALID_INPUT`, details `{ reason: "unsupported_view_layer", layer: "l2" }`. The pinned `spoke-operations` dependency declared in `Cargo.toml` (resolved in `Cargo.lock`) supplies those two members; the cohort spec uses the same shape, and Mindcore implements no layer logic of its own. |
 | P10 | `knowledge_container_view` | The container page bytes. |
 | P11 | `knowledge_container_view` l2 | `INVALID_INPUT`, no page. |
 | P12 | `knowledge_history_get` | The shared collection's copy, not the primary's. |

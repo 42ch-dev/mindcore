@@ -1,16 +1,12 @@
 # Derived views and review — container derivation, evidence, decisions, lineage refresh
 
-Status: active — promoted from iteration 021 at its close
-Plan: `knowledge-projection-derived`
-Compass: `delivery-compass.md` D1–D17
-
 ## Scope
 
 This spec is the normative rule text for the views half of S5. It fixes how a container view is
 derived without an independent identity, what its cache identity names, how finding evidence and a
 human review decision are kept apart and joined, and how an inbound lineage index keeps a source
 finding current when its target publishes late. The cursor, apply, catch-up and rebuild path are fixed
-in `projection-engine.md`; this page names the derived set it shares and does not restate it.
+in `knowledge-projection-engine.md`; this page names the derived set it shares and does not restate it.
 
 ## Current state
 
@@ -26,7 +22,7 @@ Evidence is a function of the document history at a compiler version, the retain
 the anchors currently carried by those authoritative rows. A review decision is not a function of any
 bytes: a human dismissed or accepted it, and no rebuild may reopen it.
 
-`projection-engine.md` §5.3 lists the derived set. `finding_review_decisions` is not in it.
+`knowledge-projection-engine.md` lists the derived set. `finding_review_decisions` is not in it.
 
 ### 2. Container derivation
 
@@ -67,10 +63,10 @@ identity contains the visible child set and the fingerprint, a cache populated a
 cannot serve a view computed at lower privilege: the identities differ, and a view computed for one
 privilege is not reused for another.
 
-The composition lives in the protocol adapter, not in the `ReadBinding` seam (compass D15). The seam
+The composition lives in the protocol adapter, not in the `ReadBinding` seam. The seam
 is frozen for this stage, and it could not compose the identity anyway: `ReadScope` carries a Mind and
 a collection and is "not a proof of admission"
-(`crates/mindcore-spi/src/knowledge/mod.rs:322-328`), so it names no caller and has nothing to
+(`crates/mindcore-spi/src/knowledge/mod.rs`), so it names no caller and has nothing to
 fingerprint. The caller's binding — tenant, principal and the live grant set the read was authorized
 under — is produced by `MindKnowledgePort::admit`
 (`crates/mindcore-runtime/src/spoke/served_knowledge.rs`) and exists nowhere else. `entry/container.rs`
@@ -94,7 +90,7 @@ Evidence is computed from:
 An anchor that omits `section` is a document-level anchor and produces `document_modified` when the
 whole-document digest differs. This kind is not in the drift ADR's table, which classifies sections
 only: a whole-document anchor still has to name what changed, and the join key's section member is the
-empty string for it (compass D22). A consumer that switches on finding kind must accept it.
+empty string for it. A consumer that switches on finding kind must accept it.
 
 ### 3.3 Owner following
 
@@ -116,9 +112,9 @@ Evidence and a decision meet on one join key:
 The key is total: every finding this repository produces maps to exactly one row of it.
 
 - `document identity` is the source document the finding is about, `(collection, entry_id)` — the
-  two-field `DocumentRef` identity (`crates/mindcore-spi/src/knowledge/mod.rs:68-71`), never a joined
+  two-field `DocumentRef` identity (`crates/mindcore-spi/src/knowledge/mod.rs`), never a joined
   spelling, because `entry_id` may contain `/`.
-- `section id` is the compiled `Section.id` (`mod.rs:226-259`). A document-level finding carries the
+- `section id` is the compiled `Section.id` (`crates/mindcore-spi/src/knowledge/mod.rs`). A document-level finding carries the
   empty string, not NULL: SQL NULL never equals another NULL, so a nullable member would let the
   composite primary key of `finding_review_decisions` admit duplicate rows and would make the join
   miss every document-level decision.
@@ -130,20 +126,20 @@ The key is total: every finding this repository produces maps to exactly one row
   document's.
 - `owner kind` and `owner identity` name the anchor's owner. Each owner kind present in this
   repository has one fixed identity shape, encoded as a JSON array column so the shapes stay
-  comparable without a separator (compass D14):
+  comparable without a separator:
 
 | owner kind | authoritative row | owner identity |
 |---|---|---|
 | `document` | the projected document itself (a document-level finding) | `["collection", "entry_id"]` |
-| `fact` | `knowledge_entries` (`migrations/0001_init.sql:340`), no adoption anchor | `["collection", "entry_id"]` |
-| `adopted_copy` | `knowledge_entries`, with an adoption anchor (`crates/mindcore-base/src/knowledge.rs:79-86`) | `["collection", "entry_id"]` |
-| `cognition_record` | `cognition_records` (`0001_init.sql:377`), which holds every Belief and every carrier record | `["collection", "entry_id", "record_id"]` |
+| `fact` | `knowledge_entries` (`migrations/0001_init.sql`), no adoption anchor | `["collection", "entry_id"]` |
+| `adopted_copy` | `knowledge_entries`, with an adoption anchor (`crates/mindcore-base/src/knowledge.rs`) | `["collection", "entry_id"]` |
+| `cognition_record` | `cognition_records` (`0001_init.sql`), which holds every Belief and every carrier record | `["collection", "entry_id", "record_id"]` |
 
 A Fact and an adopted copy share a table and an identity shape and differ only in kind; a Belief is a
 `cognition_record` whose payload carries `kind: "belief"`. `world_facts` have no row of their own —
 they are members of the carrier entry's `knowledge_entries` payload
-(`crates/mindcore-base/src/ir.rs:208-211`) — so their owner is that entry under `fact`. The
-`cognition_records` uniqueness `(collection, entry_id, record_id)` (`0001_init.sql:385`) is what makes
+(`crates/mindcore-base/src/ir.rs`) — so their owner is that entry under `fact`. The
+`cognition_records` uniqueness `(collection, entry_id, record_id)` (`0001_init.sql`) is what makes
 the three-element shape stable.
 
 A new document version produces a new key and therefore a new review item; a dismissed item stays
@@ -293,7 +289,7 @@ binding yields several findings of several kinds — a move's `section_deleted` 
 `lineage_target_unpublished`, a split's `section_split` — and a retained record carries neither the
 anchor owner nor a version, so a single key column would be either invented or lossy. The refresh
 recomputes each affected source's findings from the record, which is what §5.2 requires anyway, and
-then joins the same review decisions on the recomputed keys (compass D24).
+then joins the same review decisions on the recomputed keys.
 
 **Discovery deviates from the ADR, deliberately and on the record.** The ADR names the records through
 each source commit's `Lineage-Op` trailer. No such trailer exists: the write gate composes exactly
@@ -305,7 +301,7 @@ for `Lineage-Op`. The records themselves do exist and are durable — one JSON b
 The projection therefore discovers records by enumerating that ref namespace, not by reading a
 trailer. The two carry the same bindings; the record is the copy that survives reference surgery and
 garbage collection, which is the property the ADR's acceptance row actually depends on. Adding the
-trailer later is a write-entry change that neither this plan nor its tasks may make (compass D20).
+trailer later is a separate write-entry change outside this contract.
 
 ### 5.2 Refresh
 
@@ -329,7 +325,7 @@ same review decision. A source caught up before its target, followed by the targ
 therefore updates the source finding while the source document's section, outline and index rows stay
 byte-identical.
 
-The first path is owned by this plan, not by the core plan (compass D16). The core catch-up seam
+The first path lives in derived-views refresh. The core catch-up seam
 (`crates/mindcore-runtime/src/spoke/entry/catchup.rs`) knows nothing of lineage or evidence: it returns
 `CatchUpOutcome`, and `Applied` carries every `(document, version)` it advanced. This plan adds the
 one call that turns that list into a refresh — `evidence::refresh(pool, repo, &advanced)` — at the
@@ -360,8 +356,8 @@ binding does not depend on a ref that publication cleans up.
 ## Where it lives
 
 - Migrations: `crates/mindcore-sqlite/migrations/0006_derived_views.sql`, a separate migration from
-  the core plan's `0005` (compass D17).
-- Statements: `crates/mindcore-sqlite/src/derived_views.rs` (a new module; `lib.rs:3-11` declares
+  the projection schema (`0005_projection.sql`).
+- Statements: `crates/mindcore-sqlite/src/derived_views.rs` (declared in `crates/mindcore-sqlite/src/lib.rs`).
   none today). The scoped put's body is `knowledge.rs::write_served_entry`, run by
   `RoutedKnowledgeStore::served_put_guarded` inside the transaction it opens; the review face reaches
   it through the store's `ScopedKnowledgePortInTx` implementation and supplies `ReanchorGuard`, and
@@ -382,7 +378,7 @@ binding does not depend on a ref that publication cleans up.
   `finding_reanchor_operations`, the re-anchor's own write record, authoritative beside the
   decisions and absent from the drop list. It ships as its final shape — `pending` and `written`
   only, the operation's `generation`, and the owner-shape `CHECK`s per kind — because no release
-  carries the earlier intermediate columns; `0017` and `0018` never ship.
+  carries the earlier intermediate columns.
   **Pre-release API decision (owner, M23 wp2).** The statement API's `Writing` state, its
   `claim_token`, `attempted_at`, `claim_reanchor`, the token argument of `finish_reanchor`, and the
   review face's lease/takeover refusals were removed outright. They were unreachable — the boundary
@@ -399,18 +395,17 @@ binding does not depend on a ref that publication cleans up.
 
 The two migrations stay separable. `0006` references no projection row by foreign key and names a
 document only by `(collection, entry_id, version)`; the tenant pool opens with `foreign_keys(true)`
-(`crates/mindcore-sqlite/src/store.rs:23`), so a foreign key into `0005`'s tables would make `0006`
+(`crates/mindcore-sqlite/src/store.rs`), so a foreign key into `0005`'s tables would make `0006`
 fail to apply on a database that has not run `0005` yet. The migrator applies by version number and
-does not require the sequence to be contiguous (`store.rs:11`). The derived plan still merges after
-the core plan (compass `## Plans`) because its refresh call site and its three drop-list names land
-in files the core plan creates — a file-order dependency, not a schema one.
+does not require the sequence to be contiguous (`store.rs`). The derived refresh call site and its
+three drop-list names live in files the projection engine owns — a file-order dependency, not a schema one.
 
 ## Change obligations
 
 - Changing the join key changes every stored decision's meaning: a key change is a migration, not an
   edit, and it must state how existing decisions are re-keyed or reported orphaned.
 - Adding a table to the derived set means appending its name to `DERIVED_SET`
-  (`projection-engine.md` §5.3) in the same change; a derived table outside that list is a leak.
+  (`knowledge-projection-engine.md`) in the same change; a derived table outside that list is a leak.
 - Adding an authoritative table means proving it is absent from the drop list and that a rebuild
   leaves it byte-identical.
 - Changing the cache identity composition requires re-proving privilege separation: a high-privilege

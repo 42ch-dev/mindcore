@@ -28,10 +28,14 @@ It leaves out everything the module merely projects: the Rust facade's semantics
   never exported to TypeScript.
 - **No global registry and no ambient state.** No process-wide client table, no ambient
   `data_dir()`, no credential read, and no creation of the host's journal root.
-- **No application.** No `apps/` tree exists; the fixture is a headless consumer proof, not a UI.
+- **No application in this crate.** The desktop/viewer application lives separately in
+  `apps/mind-viewer/`; `fixtures/native-shell-consumer` is a headless consumer proof, not a UI.
 - **No parallel scoped frame/view export.** `assemble_frame` (raw JSON) and the `knowledge_view*`
   surface stay on the facade and SPOKE forms; the module exposes only the typed
   `assembleMindFrame` method on `MindHandle` and adds no compatibility methods for `knowledge_view*`.
+- **Half-promoted authority read-only fallback (`I-000503`).** `TenantRepos::with_writer_ready`
+  gates write paths while promotion runs so a half-promoted `FrameComposition` falls back to
+  read-only without poisoning `read_only.views`.
 
 ## Current state
 

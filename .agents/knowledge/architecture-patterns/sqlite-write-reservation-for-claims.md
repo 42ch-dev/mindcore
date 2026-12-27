@@ -1,6 +1,7 @@
 ---
 module: mindcore-sqlite
 date: 2026-11-19
+last_updated: 2026-12-27
 problem_type: architecture_pattern
 category: architecture-patterns
 severity: medium
@@ -47,6 +48,9 @@ Whichever you choose, the failure mode to avoid is the same: an assertion whose 
 
 ## Pitfalls
 
-- `max_connections(1)` serializes one pool, not all handles to the same file.
+- `max_connections(1)` serializes one pool, not all handles to the same file. In-process opens share
+  one `ConnectionHandle` tracked by the static `OwnerRegistry`
+  (`crates/mindcore-sqlite/src/open_lock.rs`), while cross-process writers coordinate through the
+  per-database companion `.writer.lock` and `AccessMode::SharedSqlite`.
 - A strict RFC 3339 parser rejects expanded years (`+10000-…`) that the writer can emit; validate readability by round-tripping the stored text before insert, or a committed row can become unreadable and unrecoverable.
 - Variable-width fractional seconds break lexicographic ordering of `TEXT` timestamps; format with a fixed nine-digit fraction.

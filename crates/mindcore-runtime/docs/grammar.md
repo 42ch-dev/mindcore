@@ -14,8 +14,9 @@ projection. Both sibling specs live in the repository's iteration control checko
 (`.mstar/iterations/018-knowledge-write-store/specs/architecture/`), not in this crate's
 `docs/` tree, until S3/S4 promote them to durable normative locations.
 
-The compiler version `canonical-knowledge/2` is valid only in combination with the pinned
-parser release (`pulldown-cmark =0.13.6`, exact). The pin is part of the version contract:
+The compiler version `compiler::VERSION` is valid only in combination with the exact
+`pulldown-cmark` pin declared in `crates/mindcore-runtime/Cargo.toml` (resolved in
+`Cargo.lock`). The pin is part of the version contract:
 a parser upgrade that changes any compiler output — a digest, a span, an acceptance
 decision — requires a compiler version bump, because the cache key `(blob, compiler
 version)` must identify one reproducible byte-to-output interpretation across every

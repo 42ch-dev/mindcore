@@ -78,13 +78,25 @@ There is no pipeline object, event bus, seventh stage or new shared-collection c
 ## Change obligations
 
 - A change to admission, the authorized candidate set, the LKR handle fields or refusal codes updates
-  this spec and the owning ADR together — `2026-11-27-layered-knowledge-retrieval.md` for the layer
-  contract, `2026-12-02-read-path-supersession-and-revocation.md` for suppression and revocation,
-  and `2026-12-02-soft-procedure-slot.md` for the procedure part — and adds a contract test for
-  every binding.
+  this spec and the owning ADR together —
+  [`.agents/adr/implemented/feature/2026-11-27-layered-knowledge-retrieval.md`](../../adr/implemented/feature/2026-11-27-layered-knowledge-retrieval.md)
+  for the layer contract,
+  [`.agents/adr/implemented/architecture/2026-12-02-read-path-supersession-and-revocation.md`](../../adr/implemented/architecture/2026-12-02-read-path-supersession-and-revocation.md)
+  for suppression and revocation, and
+  [`.agents/adr/implemented/feature/2026-12-02-soft-procedure-slot.md`](../../adr/implemented/feature/2026-12-02-soft-procedure-slot.md)
+  for the procedure part — and adds a contract test for every binding.
+- `CompletenessFlags.suppressed_reasons` records typed per-item `SuppressionReason` values
+  (`Superseded`, `Revoked`, `SupersededAndRevoked`, serialized `snake_case` and omitted on the wire
+  when empty); `FrameItem::Knowledge` carries optional provenance anchors (`source_id`,
+  `quote_span`, `version`). Changing either updates `crates/mindcore-spi/src/frame.rs` and
+  `crates/mindcore-spi/src/frame_binding.rs` together.
 - No change may alter `recall_context` public bytes; the masked golden is the guard.
 - A new provider capability updates `ReadCapabilities` and the refusal tests; capabilities never confer
   authority.
 - Supersession, revocation or replay changes follow
-  `2026-12-02-read-path-supersession-and-revocation.md` and require its contract and replay tests.
-- The SPI contract owns the release checkpoint's shape (`FrameSnapshot::revalidate_release`, which `revalidate` runs last and which refuses by default, so a second `FrameSnapshot` implementer cannot inherit an accept); the served-read owner owns its live-authority implementation and must override it. A change to either updates both.
+  [`.agents/adr/implemented/architecture/2026-12-02-read-path-supersession-and-revocation.md`](../../adr/implemented/architecture/2026-12-02-read-path-supersession-and-revocation.md)
+  and require its contract and replay tests.
+- The SPI contract owns the release checkpoint's shape (`FrameSnapshot::revalidate_release`, which
+  `revalidate` runs last and refuses by default, and `FrameSnapshot::revalidate_host_selections` for
+  host-selected item revalidation); the served-read owner owns its live-authority implementation and
+  must override it. A change to either updates both.

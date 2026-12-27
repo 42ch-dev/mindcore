@@ -89,7 +89,7 @@ An unassigned revision, revision 0, a value above the representable range, a rev
   the adoption idempotency check, goes through that one reader, so a shape it cannot read back is a
   defect in the builder. The builder answers `None` for an empty scope id, an empty entry id or a
   zero revision.
-- The source scope id a host serves is `AdoptionRoute.scope_id` (`crates/mindcore-runtime/src/lib.rs`),
+- The source scope id a host serves is `AdoptionRoute.scope_id` (`crates/mindcore-runtime/src/adoption.rs`),
   the id naming the configured source on the wire; assembly refuses an empty one, and it is the
   value every copy of that source records. It is a separate identifier from
   `AdoptionRoute.source.collection`, the collection the source port actually reads.
@@ -122,7 +122,7 @@ An unassigned revision, revision 0, a value above the representable range, a rev
   byte-identical. The store distinguishes "this slot holds a superseded entry" from a genuine
   validation failure by a structured refusal detail, never by matching a message.
 - A create-only put can meet the occupancy after the empty read: a local destination refuses it as
-  `KNOWLEDGE_ENTRY_ALREADY_EXISTS`, while a 0.18 remote destination refuses the caller-OCC fence
+  `KNOWLEDGE_ENTRY_ALREADY_EXISTS`, while a remote destination refuses the caller-OCC fence
   before the provider as `REVISION_CONFLICT`. Either refusal re-reads the slot and answers by the
   anchor rule above, so the same-triple winner returns `AlreadyPresent` and a copy at another
   revision returns `REVISION_CONFLICT` with `details.adopted_revision`; the refusal code a
@@ -244,18 +244,22 @@ Only one writer can hold the reservation, and an acquisition that cannot obtain 
   seam judges after the stored row is read — the served store, the sqlite port and the runtime
   facade alike — so a payload alone never decides, and Mind carrier creates write through
   `write_entry` where no such rule applies.
-- The Mind's **own carrier** has a third path: `Mind::knowledge_put_carrier` (the
-  `mind_knowledge_put_carrier` binding, routed by the Node `MindView.knowledgePut` only when
-  `entry.entry_id === carrierEntryId`). It refuses any other entry id, an anchored payload, or a
-  changed `entry_type`, performs the same `knowledge_write` admission and `write_entry`
-  transaction, and does not apply the Fact anchor gate; the carrier's `source_anchor` stays
-  `None`. `write_entry` itself holds the same two invariants for every route — it consults the
+- The Mind's **own carrier** has a third path: `Mind::knowledge_put_carrier` (exposed in
+  `crates/mindcore-nshm` as `MindHandle.knowledgePutCarrier`). It refuses any other entry id, an
+  anchored payload, or a changed `entry_type`, performs the same `knowledge_write` admission and
+  `write_entry` transaction, and does not apply the Fact anchor gate; the carrier's `source_anchor`
+  stays `None`. `write_entry` itself holds the same two invariants for every route — it consults the
   `minds` registry and refuses any write to the registered carrier id that carries a
   `source_anchor` or changes the stored `entry_type` — so the ordinary public put cannot anchor or
   relabel the carrier even with a valid anchor and the current revision. An arbitrary public put —
   including `entry_type = "character"` — still goes through the stored-row-aware Fact rule and
   cannot use this seam.
 - The CAS compares the stored revision **column** against the caller's expectation; the marking path additionally refuses a column/payload disagreement before writing, while the full put decodes the stored payload for the anchor gate but never compares that payload's revision with the revision column, so it cannot detect that drift.
+- Direct retirement helpers `supersede_entry_in` and `revoke_entry_in`
+  (`crates/mindcore-sqlite/src/knowledge.rs`) execute inside the caller's transaction behind the
+  gated facade methods `Mind::knowledge_supersede` and `Mind::knowledge_revoke` (returning
+  `KnowledgeRetireOutcome`, `crates/mindcore-runtime/src/mind.rs`). Both refuse reserved `spec.`
+  document entries as well as the Mind's registered carrier.
 
 ## Where it lives
 
@@ -274,16 +278,16 @@ Only one writer can hold the reservation, and an acquisition that cannot obtain 
 - The served half — scope comparison, the source's per-call collision re-check, retirement-chain
   resolution, the one transaction and the refusal hygiene: `crates/mindcore-runtime/src/adoption.rs`
   (`AdoptionService`, `AdoptionRoute`); its face wiring is `MindcoreServe::served_adoption` in
-  `crates/mindcore-runtime/src/lib.rs`, and its wire contract is
+  `crates/mindcore-runtime/src/serving.rs`, and its wire contract is
   `.agents/specs/architecture/serving-seam.md`.
 - End-to-end evidence: `crates/mindcore-sqlite/tests/knowledge_lifecycle.rs`.
 - Served write guard and caller binding: `crates/mindcore-runtime/src/spoke/served_knowledge.rs`
   (`MindKnowledgePort`, `authorize_knowledge`) and `crates/mindcore-sqlite/src/knowledge.rs`
   (`bind_caller`, `bound_caller`, `validate_admission_scope`); evidence in
   `crates/mindcore-runtime/tests/served_knowledge.rs`. The composed face that installs the port, its
-  admission callback and the signed-session evidence are `crates/mindcore-runtime/src/lib.rs`
+  admission callback and the signed-session evidence are `crates/mindcore-runtime/src/serving.rs`
   (`MindcoreServe::scoped_knowledge`) and `crates/mindcore-runtime/tests/loopback.rs`.
-- Served history: the `HistoryPort` impl and `RevisionSnapshot` projection in `crates/mindcore-sqlite/src/knowledge.rs` (`admit_history`); the composed face, its admission and the `spoke-history` flag in `crates/mindcore-runtime/src/lib.rs` (`MindcoreServe::served_history`); the grant-checking port in `crates/mindcore-runtime/src/spoke/served_history.rs` (`MindHistoryPort`); the prune dedup record in `crates/mindcore-runtime/src/history_dedup.rs`; over-the-wire evidence in `crates/mindcore-runtime/tests/loopback.rs`. The wire contract is `.agents/specs/architecture/serving-seam.md` § History.
+- Served history: the `HistoryPort` impl and `RevisionSnapshot` projection in `crates/mindcore-sqlite/src/knowledge.rs` (`admit_history`); the composed face, its admission and the `spoke-history` flag in `crates/mindcore-runtime/src/serving.rs` (`MindcoreServe::served_history`); the grant-checking port in `crates/mindcore-runtime/src/spoke/served_history.rs` (`MindHistoryPort`); the prune dedup record in `crates/mindcore-runtime/src/history_dedup.rs`; over-the-wire evidence in `crates/mindcore-runtime/tests/loopback.rs`. The wire contract is `.agents/specs/architecture/serving-seam.md` § History.
 
 ## Served failure messages
 

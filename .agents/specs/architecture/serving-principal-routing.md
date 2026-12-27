@@ -99,20 +99,17 @@ registry row is not listed even under a live grant. The wire shape, cursor and m
   operation, and the route is persisted rather than configured
   (`crates/mindcore-runtime/src/spoke/control.rs`, `create_space`).
 - The order is the port's: dedup probe, then the existing-space `admin` requirement, then the freeze
-  gate. Only an existing row is admitted and gated; a new id needs no grant, because an
-  authenticated principal creates.
+  gate. For a new id, `MemoryAdapter` defaults to fail-closed `CreateAdmission::DenyAll` (`I-000155`
+  closed), refusing unapproved creation with `NOT_AUTHORIZED`. A host that permits served space
+  creation supplies an explicit policy through `MemoryAdapter::with_create_admission`.
 - An existing Mind the caller holds no space-wide live `admin` in answers the same target-free
   `NOT_AUTHORIZED` every other Mind-level path answers — never the library's taken-id refusal,
   which names the id.
-- That refusal is target-free, but the call's outcome is not: success means the id was free, that
-  refusal means it is taken. Since the request names the id and a new id needs no grant, an
-  authenticated peer can probe an id and claim a free one first, taking its space-wide `admin`.
-  Both inputs are settled decisions (the caller names the `space_id`; an authenticated principal
-  creates), so this is the shape rather than a defect here.
-- The invariant below therefore covers operations on an existing Mind and stops at id creation,
-  where there is no row to admit against before the create writes one. A host that cannot accept
-  the signal needs its own create admission or a server-assigned id. The decision is tracked in
-  `I-000155`; the served contract states the signal in [`serving-seam.md`](serving-seam.md).
+- Because `CreateAdmission::DenyAll` refuses new ids by default, an authenticated peer cannot probe
+  or claim free ids unless the host explicitly opens creation via
+  `MemoryAdapter::with_create_admission`. A host that enables creation accepts the ownership policy
+  its admission callback enforces; the served contract states this in
+  [`serving-seam.md`](serving-seam.md).
 
 ### The knowledge face
 
@@ -266,7 +263,7 @@ configurations are refused the same way.
   on a signed session.
 - `crates/mindcore-runtime/src/tools.rs` — the served `deliberate` and `read_cognition` argument
   objects and their handler entry.
-- `crates/mindcore-runtime/src/lib.rs` — `ServeFaces.knowledge`, `ServeFaces.history` and
+- `crates/mindcore-runtime/src/serving.rs` — `ServeFaces.knowledge`, `ServeFaces.history` and
   `ServeFaces.adoption`, `MindcoreServe::scoped_knowledge`, `MindcoreServe::served_history` and
   `MindcoreServe::served_adoption` (the composed faces and their admission callbacks, over one
   shared `admit_peer`), `adoption_assembly`, `MindPorts`, the retired-id filter and

@@ -14,7 +14,7 @@ tags:
   - settlement
   - fault-channel
 related_components:
-  - mindcore-spoke
+  - mindcore-runtime
 ---
 
 # Never answer success before the outcome is durable

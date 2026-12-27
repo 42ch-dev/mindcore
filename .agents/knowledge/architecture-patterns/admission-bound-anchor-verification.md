@@ -20,7 +20,7 @@ tags:
   - overflow
 related_components:
   - mindcore-spi
-  - mindcore-spoke
+  - mindcore-runtime
   - mindcore-runtime
 ---
 

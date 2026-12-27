@@ -94,7 +94,9 @@ destination are the host's and the Mind's, never request-selected.
 | `start_ingest(&StartIngest)` | `write_receipt` on the import's request, one ordered comparison against the receipt's complete committed outcome list, `read_document` per pinned source with a digest check, `ingest::start` journaling the run and its chunks, then one executed pass: extract and review each unfinished chunk, settle accepted and revised claims through capture and review, and persist the report in the statement that marks the run terminal | the receipt and each pinned source are read outside it; the replay read resolves an existing run with no transaction; a new run and all its chunks are written in one `BEGIN IMMEDIATE`; role calls run outside any transaction, and settlement uses the capture/review boundaries' own transactions; the report is written in the terminal statement | the port's `batch_context` (`knowledge_write` and `knowledge_read`), then each settlement's own capture/review admission |
 | `ingest_status(run_id)` | `ingest_authority` — the port's `batch_context` grant read — then `ingest::status`: `read_run` selecting this requester's run row and then its chunks and persisted report on one connection lease | an admission transaction, committed by `batch_context`; then two plain reads on that lease, no explicit transaction and nothing rolled back | the port's `batch_context` (`knowledge_write` and `knowledge_read`) |
 | `resume_ingest(run_id)` | `ingest_authority`, the same `ingest::status` journal read, the manifest's `write_receipt` re-read, which authorizes again on its own transaction before it looks the intent up, then the same executed pass from its durable checkpoints: a completed role checkpoint is revalidated, never called again | an admission transaction, committed; the journal's two reads with no explicit transaction and nothing rolled back; then the receipt call's own admission transaction, committed, before its lease's reads; role calls outside any transaction and settlement on the boundaries' own | the port's `batch_context` (`knowledge_write` and `knowledge_read`), re-checked by `write_receipt`, then each settlement's own admission |
-| `deliberate(&Deliberation)` | `SpiMindWorkflows::deliberate` with no subject, the row's carrier as holder and the Mind's id as assessment context | the workflow's own | space-wide `recall`, with the space-level withhold |
+| `deliberate(&Deliberation)` | `SpiMindWorkflows::deliberate` with no subject, the row's carrier as holder and the Mind's id as assessment context (requires `#[cfg(feature = "deliberation")]`) | the workflow's own | space-wide `recall`, with the space-level withhold |
+| `assemble_mind_frame(&FrameRequest)` / `assemble_frame(Value)` | the authenticated `FrameComposition` opened with the handle (including its trusted clock); `assemble_mind_frame` returns the typed frame view and `assemble_frame` returns the canonical raw JSON frame | the frame composition's read path (with release revalidation) | admitted rule reads, scoped retrieval, and authorized memory recall |
+| `knowledge_view` / `knowledge_view_list` / `knowledge_hydrate` / `knowledge_container_view` / `knowledge_history_get` / `knowledge_delete_document` / `knowledge_write_receipt` | `ScopedKnowledge` over the Mind's own scope (`scoped-knowledge-parity.md`) | per-operation read or write-gate transaction | scoped `knowledge_read` / `knowledge_write` re-admitted per call |
 
 `recall_context` and `absorb` are the workflow operations the facade adds over `recall` and
 `capture`: each renders the same request the adapter call renders, so the two entry points cannot
@@ -321,10 +323,17 @@ independent of how large the collection is. The `ContextPack`'s bytes, its packi
 items, one token per UTF-8 byte, a non-fitting item skipped, never cut) and its provider-free
 ranking are unchanged; only the slot's source moves off the bounded list.
 
-`KnowledgeReadPlan { page_size, cursor }` is that read's plan. `page_size` is the release's page
-step and is `1..=512`; a size outside the bound is the caller's `InvalidInput`, refused before any
-ranking or release — by a binding that takes the plan, at its own boundary, or by the pin that opens
-the snapshot. `cursor` is the opaque cursor a previous `knowledge_list_page` answered;
+`KnowledgeReadPlan { page_size, cursor, knowledge_reserve }` is that read's plan. `page_size` is
+the release's page step and is `1..=512`; a size outside the bound is the caller's `InvalidInput`,
+refused before any ranking or release — by a binding that takes the plan, at its own boundary, or
+by the pin that opens the snapshot. `knowledge_reserve` is an optional byte reserve for Knowledge
+(`Option<usize>`, clamped to `max_tokens`): when omitted, the pack allocates a 50/50 split with
+bidirectional water-filling so unused bytes on either the Memory or Knowledge side flow back to
+the other side. When a non-empty `query` is supplied, Knowledge release tokenizes it with
+`mindcore_base::tokenize` (CJK and ASCII, capped at `MAX_QUERY_TERMS = 128`) and selects candidates
+with `BoundedRankedSet`, ordered by `(score DESC, entry_id ASC)` for packing; the pin digest always
+folds every admitted row in strict `entry_id ASC` order so digest equality stays invariant across
+queries. `cursor` is the opaque cursor a previous `knowledge_list_page` answered;
 a plan without one starts at the first admitted row, and a plan without a size reads the maximum.
 `Mind::recall_context(&Recall, max_tokens)` keeps its signature and runs that default plan;
 `Mind::recall_context_with_plan` is the same read under an explicit one. A cursor chooses where
@@ -593,7 +602,7 @@ second run reproduces the same chunk identities.
 
 - The served surface and its many-Mind routing; the wire contract is unchanged — no operation is
   added, removed or renamed and no argument changes.
-- The native binding, which will wrap this facade; the daemon; releases that predate the scoped-knowledge contract.
+- The Native Shell module (`native-shell-module.md`), which wraps this facade; the daemon; releases that predate the scoped-knowledge contract.
 - Space-level capabilities as a public facade surface; they stay available through the existing
   APIs.
 - A second write path, a moved validation point, or any grant widening.

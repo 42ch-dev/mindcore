@@ -1,5 +1,5 @@
 ---
-module: mindcore-spoke
+module: mindcore-runtime
 date: 2026-11-20
 last_updated: 2026-12-13
 problem_type: architecture_pattern
