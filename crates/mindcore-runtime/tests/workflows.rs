@@ -1011,7 +1011,11 @@ async fn knowledge_slot_reads_only_the_bound_collection() {
         .iter()
         .map(|entry| entry.entry_id.as_str())
         .collect();
-    assert_eq!(entries, ["ke_gate", "ke_market", "ke_wren"]);
+    assert_eq!(
+        entries,
+        ["ke_gate", "ke_market"],
+        "the bound collection excludes the registered carrier ke_wren"
+    );
     assert_eq!(pack.knowledge[0].revision, Some(1));
     assert_eq!(
         pack.knowledge[0].body.summary.as_deref(),
@@ -1032,7 +1036,7 @@ async fn knowledge_slot_serves_a_collection_past_the_served_bound() {
             .entry("wren", &format!("ke_{index:04}"), "paged entry")
             .await;
     }
-    let total = SERVED_KNOWLEDGE_LIST_LIMIT + 1;
+    let total = SERVED_KNOWLEDGE_LIST_LIMIT;
     let (workflows, embedder) = harness.binding(SideEffect::None);
     let capabilities = MindCapabilities {
         services: bare_services(),
@@ -1050,15 +1054,13 @@ async fn knowledge_slot_serves_a_collection_past_the_served_bound() {
         .iter()
         .map(|entry| entry.entry_id.as_str())
         .collect();
-    let mut expected: Vec<String> = (0..SERVED_KNOWLEDGE_LIST_LIMIT)
+    let expected: Vec<String> = (0..SERVED_KNOWLEDGE_LIST_LIMIT)
         .map(|index| format!("ke_{index:04}"))
         .collect();
-    expected.push("ke_wren".to_owned());
-    expected.sort();
     assert_eq!(entries.len(), total, "every admitted row reaches the pack");
     assert_eq!(
         entries, expected,
-        "the slot carries the whole collection in entry-id order"
+        "the slot carries the whole collection in entry-id order, excluding the carrier"
     );
 
     let again = workflows
@@ -1135,8 +1137,8 @@ async fn knowledge_slot_hides_owner_private_entries() {
         .collect();
     assert_eq!(
         entries,
-        ["ke_gate", "ke_wren"],
-        "an owner-private entry must not reach a pack with no admitted viewpoint"
+        ["ke_gate"],
+        "an owner-private entry and the carrier must not reach a pack with no admitted viewpoint"
     );
 }
 
@@ -1188,8 +1190,8 @@ async fn knowledge_slot_omits_a_superseded_entry() {
         .collect();
     assert_eq!(
         entries,
-        ["ke_gate", "ke_wren"],
-        "a superseded entry never reaches the pack, and the private one stays withheld"
+        ["ke_gate"],
+        "a superseded entry and the carrier never reach the pack, and the private one stays withheld"
     );
 }
 

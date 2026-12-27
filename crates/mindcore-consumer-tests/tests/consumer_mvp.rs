@@ -1478,10 +1478,11 @@ async fn the_whole_consumer_mvp_survives_a_reopen() {
         "the pack serves this Mind's produced records"
     );
     assert!(
-        pack.knowledge
+        !pack
+            .knowledge
             .iter()
             .any(|entry| entry.entry_id == handle.carrier_entry_id()),
-        "the pack carries the handle's carrier collection"
+        "the pack excludes the handle's registered carrier"
     );
     assert_eq!(rerank_calls.load(Ordering::SeqCst), 1);
     let bare = ok(Mind::open(&host.store, &owner, &host.mind_id()).await);

@@ -44,6 +44,10 @@ struct MindFrameDto {
     completeness_flags: CompletenessFlags,
     watermark: Watermark,
     host_ext_keys: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cognition: Option<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    fact_knowledge: Vec<FrameItem>,
 }
 
 impl Serialize for MindFrame {

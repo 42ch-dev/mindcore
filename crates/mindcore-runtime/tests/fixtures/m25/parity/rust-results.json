@@ -11,6 +11,11 @@
             "overflow_halt": false,
             "overflow_needed_tokens": 0,
             "overflowed_rule_ids": [],
+            "retrieval_readiness": {
+              "lexical": "served",
+              "truncated": 0,
+              "vector": "unavailable"
+            },
             "rule_overflow": false,
             "suppressed": [],
             "token_meter": {
@@ -472,6 +477,11 @@
             "overflow_halt": false,
             "overflow_needed_tokens": 0,
             "overflowed_rule_ids": [],
+            "retrieval_readiness": {
+              "lexical": "served",
+              "truncated": 0,
+              "vector": "unavailable"
+            },
             "rule_overflow": false,
             "suppressed": [],
             "token_meter": {
@@ -674,6 +684,11 @@
             "overflow_halt": false,
             "overflow_needed_tokens": 0,
             "overflowed_rule_ids": [],
+            "retrieval_readiness": {
+              "lexical": "served",
+              "truncated": 0,
+              "vector": "unavailable"
+            },
             "rule_overflow": false,
             "suppressed": [],
             "token_meter": {

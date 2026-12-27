@@ -13,15 +13,19 @@ use crate::spoke::{
 };
 use mindcore_base::ids::SpaceId;
 use mindcore_spi::frame::{FrameAdmission, RuleReader, RuleSet, SectionKey};
+use mindcore_spi::frame_binding::FrameItem;
 use mindcore_spi::knowledge::{
     AdmittedReadBinding, DocumentVersion, KnowledgeError, ReadScope, ReadTarget,
 };
 use mindcore_spi::retrieval::{is_reserved_kind, HARD_RULE_KINDS};
 use mindcore_spi::DocumentStore;
 use mindcore_spi::{Suppression, VisibleSet};
-use mindcore_sqlite::{principal_tenant, retrieval::SqliteRetrieval, TenantDb, TransactionGuard};
+use mindcore_sqlite::{
+    principal_tenant, read_entry, retrieval::SqliteRetrieval, TenantDb, TransactionGuard,
+};
 use spoke_operations::{
-    filter_knowledge_entries_by_scope, SpokeReject, SpokeRejectCode, SpokeResult,
+    filter_knowledge_entries_by_scope, knowledge_entry_visible_to_viewpoint, SpokeReject,
+    SpokeRejectCode, SpokeResult,
 };
 use spoke_schemas::{KnowledgeEntry, Principal};
 use sqlx::Row;
@@ -217,6 +221,8 @@ pub(crate) struct FrameAdmissionDecision {
     pub(crate) suppressed_fact_reasons: BTreeMap<String, mindcore_spi::frame::SuppressionReason>,
     pub(crate) unanchored_facts: Vec<String>,
     pub(crate) fact_conflicts: Vec<String>,
+    /// Admitted non-carrier, non-spec Knowledge entries, ordered by entry id.
+    pub(crate) fact_knowledge: Vec<FrameItem>,
 }
 
 impl FrameComposition {
@@ -590,6 +596,7 @@ impl FrameComposition {
         let mut suppressed_facts = Vec::new();
         let mut suppressed_fact_reasons = BTreeMap::new();
         let mut unanchored_facts = Vec::new();
+        let mut fact_knowledge = Vec::new();
         for (id, (row, fact, payload)) in &admitted_facts {
             let has_visible_successor = row
                 .get::<Option<String>, _>("superseded_by")
@@ -611,6 +618,12 @@ impl FrameComposition {
             if fact.source_anchor.is_none() {
                 unanchored_facts.push(id.clone());
             }
+            if id != &mind.carrier_entry_id
+                && fact.entry_type != "spec"
+                && !fact.entry_id.starts_with("spec.")
+            {
+                fact_knowledge.push(fact_knowledge_item(&mind.collection, id, fact));
+            }
             if fact.entry_type == "rule" {
                 admission.facts.insert(
                     (mind.collection.clone(), id.clone()),
@@ -630,7 +643,35 @@ impl FrameComposition {
             suppressed_fact_reasons,
             unanchored_facts,
             fact_conflicts: fact_conflicts.into_iter().collect(),
+            fact_knowledge,
         })
+    }
+}
+
+/// One admitted non-carrier, non-spec Knowledge entry as the unified frame surfaces it.
+fn fact_knowledge_item(collection: &str, entry_id: &str, entry: &KnowledgeEntry) -> FrameItem {
+    let anchor = SourceAnchorCarrier::from_entry(entry);
+    let source_id = entry
+        .source_anchor
+        .as_ref()
+        .map(|anchor| anchor.source_id.as_str().to_owned())
+        .filter(|source| !source.is_empty());
+    FrameItem::Knowledge {
+        collection: collection.to_owned(),
+        entry_id: entry_id.to_owned(),
+        section_id: anchor
+            .as_ref()
+            .map(|anchor| anchor.section_id.clone())
+            .unwrap_or_default(),
+        source_id,
+        quote_span: anchor.as_ref().map(|anchor| {
+            serde_json::json!({
+                "byte_start": anchor.byte_start,
+                "byte_end": anchor.byte_end,
+                "span_digest": anchor.span_digest,
+            })
+        }),
+        version: entry.revision,
     }
 }
 
@@ -668,6 +709,7 @@ struct AdmittedFrame<'a> {
     decision: FrameAdmissionDecision,
     content: mindcore_spi::frame::FrameContent,
     mind: String,
+    carrier_entry_id: String,
     facts: AdmittedFactVerifier,
     memory: AdmittedMemoryVerifier,
 }
@@ -814,7 +856,7 @@ impl mindcore_spi::frame::FrameSession for FrameComposition {
         // The admitted layered read set, before the decision and again after it: a disclosure
         // retired in between moves it, and the frame refuses instead of admitting content the
         // caller may no longer see. The scope's collection is the Mind's registered one.
-        let collection = match admitted_mind_at(
+        let admitted_mind = match admitted_mind_at(
             &self.authority.connection,
             self.principal.principal_id.as_str(),
             mind_id,
@@ -822,9 +864,11 @@ impl mindcore_spi::frame::FrameSession for FrameComposition {
         )
         .await
         {
-            Ok(mind) => mind.collection,
+            Ok(mind) => mind,
             Err(reject) => return Err(mindcore_spi::SpiError::Settlement(reject)),
         };
+        let collection = admitted_mind.collection.clone();
+        let carrier_entry_id = admitted_mind.carrier_entry_id;
         // The caller's `knowledge_read` grant is verified before the catch-up attempt: a catch-up
         // is a write. The check and the write are separate transactions, so a revocation in
         // between can still race; the release checkpoint catches it. The decision re-runs the check.
@@ -984,6 +1028,7 @@ impl mindcore_spi::frame::FrameSession for FrameComposition {
             decision,
             content,
             mind: mind_id.to_owned(),
+            carrier_entry_id,
             facts,
             memory: AdmittedMemoryVerifier::new(),
         }))
@@ -1119,6 +1164,93 @@ impl mindcore_spi::frame::FrameSnapshot for AdmittedFrame<'_> {
                 })
                 .collect())
         }
+    }
+
+    /// The registered carrier's derived `MindState`, read under a live `knowledge_read` grant on
+    /// the trusted host clock: a fresh carrier or one without current-view records answers `None`.
+    async fn cognition(&self) -> Result<Option<serde_json::Value>, mindcore_spi::SpiError> {
+        let now = self.session.clock.now();
+        let mut lease = self
+            .session
+            .authority
+            .connection
+            .acquire()
+            .await
+            .map_err(|_| frame_spi_error())?;
+        let mut tx = TransactionGuard::begin(&mut lease, "BEGIN DEFERRED")
+            .await
+            .map_err(|_| frame_spi_error())?;
+        let result: Result<Option<serde_json::Value>, mindcore_spi::SpiError> = async {
+            let space = SpaceId::new(self.mind.clone());
+            if let SpokeResult::Reject(reject) = authorize_knowledge_at(
+                &mut tx,
+                self.session.principal.principal_id.as_str(),
+                &space,
+                &["knowledge_read"],
+                now,
+            )
+            .await
+            {
+                return Err(mindcore_spi::SpiError::Settlement(reject));
+            }
+            let carrier =
+                match read_entry(&mut tx, &self.content.collection, &self.carrier_entry_id).await {
+                    SpokeResult::Ok(carrier) => carrier,
+                    SpokeResult::Reject(reject)
+                        if reject.code == SpokeRejectCode::KnowledgeEntryNotFound =>
+                    {
+                        return Ok(None)
+                    }
+                    SpokeResult::Reject(reject) => {
+                        return Err(mindcore_spi::SpiError::Settlement(reject))
+                    }
+                };
+            if !knowledge_entry_visible_to_viewpoint(&carrier, None) {
+                return Ok(None);
+            }
+            let view = match mindcore_base::cognition::derive_mind_state(&carrier) {
+                Ok(view) => view,
+                Err(mindcore_base::cognition::MindError::NoRecords) => return Ok(None),
+                Err(_) => return Err(frame_spi_error()),
+            };
+            match mindcore_base::cognition::mind_state_value(&view, self.mind.as_str()) {
+                Ok(value) => Ok(Some(value)),
+                Err(_) => Err(frame_spi_error()),
+            }
+        }
+        .await;
+        let _ = tx.rollback().await;
+        result
+    }
+
+    /// The admitted non-carrier, non-spec Knowledge entries of this collection, returned only
+    /// while a live `knowledge_read` grant still covers the Mind at the trusted host clock.
+    async fn fact_knowledge(&self) -> Result<Vec<FrameItem>, mindcore_spi::SpiError> {
+        let now = self.session.clock.now();
+        let mut lease = self
+            .session
+            .authority
+            .connection
+            .acquire()
+            .await
+            .map_err(|_| frame_spi_error())?;
+        let mut tx = TransactionGuard::begin(&mut lease, "BEGIN")
+            .await
+            .map_err(|_| frame_spi_error())?;
+        let space = SpaceId::new(self.mind.clone());
+        let checked = authorize_knowledge_at(
+            &mut tx,
+            self.session.principal.principal_id.as_str(),
+            &space,
+            &["knowledge_read"],
+            now,
+        )
+        .await;
+        let _ = tx.rollback().await;
+        if let SpokeResult::Reject(reject) = checked {
+            return Err(mindcore_spi::SpiError::Settlement(reject));
+        }
+        Ok(self.decision.fact_knowledge.clone())
     }
 
     /// The release checkpoint over the served read's live authority: the admission port re-derives
@@ -1848,14 +1980,16 @@ fn admission_probe() -> Option<AdmissionProbe> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mindcore_spi::frame::FactAnchorVerifier;
+    use chrono::Utc;
+    use mindcore_spi::frame::{FactAnchorVerifier, FrameDeps, FrameRequest};
     use mindcore_spi::knowledge::{DocumentRef, StageRequest};
-    use mindcore_spi::{RetrievalChannel, RetrievalInput, VisibleSet};
+    use mindcore_spi::{RetrievalChannel, RetrievalInput, SpiError, VisibleSet};
     use mindcore_sqlite::projection::{
         replace_document, DocumentIndexRow, DocumentRow, ProjectionRows, SectionIndexRow,
         SectionRow,
     };
     use mindcore_sqlite::TenantAuthorities;
+    use serde_json::{json, Value};
 
     #[cfg(feature = "serving")]
     fn ok<T>(answer: SpokeResult<T>) -> T {
@@ -2105,6 +2239,7 @@ mod tests {
                 suppressed_fact_reasons: BTreeMap::new(),
                 unanchored_facts: Vec::new(),
                 fact_conflicts: Vec::new(),
+                fact_knowledge: Vec::new(),
             },
             content: mindcore_spi::frame::FrameContent {
                 collection: collection.to_string(),
@@ -2118,6 +2253,7 @@ mod tests {
                 read_set: Vec::new(),
             },
             mind: "m".to_string(),
+            carrier_entry_id: "ke_carrier".to_string(),
             facts: AdmittedFactVerifier::new(collection.to_string()),
             memory: AdmittedMemoryVerifier::new(),
         }
@@ -3953,5 +4089,828 @@ mod tests {
             composition.documents().capabilities(),
             writable.capabilities()
         );
+    }
+
+    struct FixedInstant(chrono::DateTime<Utc>);
+    impl mindcore_spi::frame::FrameClock for FixedInstant {
+        fn now(&self) -> chrono::DateTime<Utc> {
+            self.0
+        }
+    }
+
+    struct AcceptingMemory;
+    impl mindcore_spi::frame::MemoryAnchorVerifier for AcceptingMemory {
+        fn verify(
+            &self,
+            source_id: &str,
+            span: &Value,
+            body: &str,
+            _revision: u64,
+        ) -> Result<bool, SpiError> {
+            Ok(
+                source_id == "docs/frame-capture"
+                    && span == &json!({"start": 0, "end": body.len()}),
+            )
+        }
+    }
+
+    struct AcceptingSession {
+        inner: Arc<dyn mindcore_spi::frame::FrameSession>,
+    }
+
+    #[async_trait::async_trait]
+    impl mindcore_spi::frame::FrameSession for AcceptingSession {
+        fn principal(&self) -> &Principal {
+            self.inner.principal()
+        }
+
+        async fn admit(
+            &self,
+            mind_id: &str,
+        ) -> Result<Box<dyn mindcore_spi::frame::FrameSnapshot + '_>, SpiError> {
+            Ok(Box::new(AcceptingSnapshot {
+                inner: self.inner.admit(mind_id).await?,
+                verifier: AcceptingMemory,
+            }))
+        }
+    }
+
+    struct AcceptingSnapshot<'a> {
+        inner: Box<dyn mindcore_spi::frame::FrameSnapshot + 'a>,
+        verifier: AcceptingMemory,
+    }
+
+    #[async_trait::async_trait]
+    impl mindcore_spi::frame::FrameSnapshot for AcceptingSnapshot<'_> {
+        fn content(&self) -> &mindcore_spi::frame::FrameContent {
+            self.inner.content()
+        }
+
+        fn fact_anchor_verifier(&self) -> Option<&dyn mindcore_spi::frame::FactAnchorVerifier> {
+            self.inner.fact_anchor_verifier()
+        }
+
+        fn memory_anchor_verifier(&self) -> Option<&dyn mindcore_spi::frame::MemoryAnchorVerifier> {
+            Some(&self.verifier)
+        }
+
+        async fn read_rules(&self) -> Result<RuleSet, SpiError> {
+            self.inner.read_rules().await
+        }
+
+        async fn document_heads(&self) -> Result<Vec<(String, String)>, SpiError> {
+            self.inner.document_heads().await
+        }
+
+        async fn search(
+            &self,
+            input: &mindcore_spi::RetrievalInput,
+        ) -> Result<mindcore_spi::RetrievalResponse, SpiError> {
+            self.inner.search(input).await
+        }
+
+        async fn recall(
+            &self,
+            request: &spoke_schemas::MemoryRecallRequest,
+            query: Option<&mindcore_spi::VectorQuery>,
+        ) -> Result<mindcore_spi::PageVectors, SpiError> {
+            self.inner.recall(request, query).await
+        }
+
+        async fn cognition(&self) -> Result<Option<Value>, SpiError> {
+            self.inner.cognition().await
+        }
+
+        async fn fact_knowledge(&self) -> Result<Vec<FrameItem>, SpiError> {
+            self.inner.fact_knowledge().await
+        }
+
+        async fn revalidate_release(&self) -> Result<(), SpiError> {
+            self.inner.revalidate_release().await
+        }
+
+        async fn revalidate_host_selections(
+            &self,
+            selections: &[mindcore_spi::routing::HostSelection],
+        ) -> Result<(), SpiError> {
+            self.inner.revalidate_host_selections(selections).await
+        }
+    }
+
+    struct RevokingSession {
+        inner: Arc<dyn mindcore_spi::frame::FrameSession>,
+        connection: mindcore_sqlite::ConnectionHandle,
+        admissions: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl mindcore_spi::frame::FrameSession for RevokingSession {
+        fn principal(&self) -> &Principal {
+            self.inner.principal()
+        }
+
+        async fn admit(
+            &self,
+            mind_id: &str,
+        ) -> Result<Box<dyn mindcore_spi::frame::FrameSnapshot + '_>, SpiError> {
+            let snapshot = self.inner.admit(mind_id).await?;
+            if self
+                .admissions
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                == 1
+            {
+                return Ok(Box::new(RevokingSnapshot {
+                    inner: snapshot,
+                    connection: &self.connection,
+                    mind: mind_id.to_owned(),
+                }));
+            }
+            Ok(snapshot)
+        }
+    }
+
+    struct RevokingSnapshot<'a> {
+        inner: Box<dyn mindcore_spi::frame::FrameSnapshot + 'a>,
+        connection: &'a mindcore_sqlite::ConnectionHandle,
+        mind: String,
+    }
+
+    #[async_trait::async_trait]
+    impl mindcore_spi::frame::FrameSnapshot for RevokingSnapshot<'_> {
+        fn content(&self) -> &mindcore_spi::frame::FrameContent {
+            self.inner.content()
+        }
+
+        fn fact_anchor_verifier(&self) -> Option<&dyn mindcore_spi::frame::FactAnchorVerifier> {
+            self.inner.fact_anchor_verifier()
+        }
+
+        fn memory_anchor_verifier(&self) -> Option<&dyn mindcore_spi::frame::MemoryAnchorVerifier> {
+            self.inner.memory_anchor_verifier()
+        }
+
+        async fn read_rules(&self) -> Result<RuleSet, SpiError> {
+            self.inner.read_rules().await
+        }
+
+        async fn document_heads(&self) -> Result<Vec<(String, String)>, SpiError> {
+            self.inner.document_heads().await
+        }
+
+        async fn search(
+            &self,
+            input: &mindcore_spi::RetrievalInput,
+        ) -> Result<mindcore_spi::RetrievalResponse, SpiError> {
+            self.inner.search(input).await
+        }
+
+        async fn recall(
+            &self,
+            request: &spoke_schemas::MemoryRecallRequest,
+            query: Option<&mindcore_spi::VectorQuery>,
+        ) -> Result<mindcore_spi::PageVectors, SpiError> {
+            self.inner.recall(request, query).await
+        }
+
+        async fn cognition(&self) -> Result<Option<Value>, SpiError> {
+            self.inner.cognition().await
+        }
+
+        async fn fact_knowledge(&self) -> Result<Vec<FrameItem>, SpiError> {
+            self.inner.fact_knowledge().await
+        }
+
+        async fn revalidate_release(&self) -> Result<(), SpiError> {
+            sqlx::query(
+                "UPDATE memory_grants SET revoked_at = '2020-01-01T00:00:00Z' \
+                 WHERE space_id = ? AND principal_id = 'test' \
+                   AND capabilities_json LIKE '%knowledge_read%'",
+            )
+            .bind(&self.mind)
+            .execute(&mut *self.connection.acquire().await.expect("conn"))
+            .await
+            .unwrap();
+            self.inner.revalidate_release().await
+        }
+
+        async fn revalidate_host_selections(
+            &self,
+            selections: &[mindcore_spi::routing::HostSelection],
+        ) -> Result<(), SpiError> {
+            self.inner.revalidate_host_selections(selections).await
+        }
+    }
+
+    struct UnusedFrameDep;
+
+    #[async_trait::async_trait]
+    impl mindcore_spi::RetrievalChannel for UnusedFrameDep {
+        async fn search(
+            &self,
+            _: &str,
+            _: &mindcore_spi::RetrievalInput,
+        ) -> SpokeResult<mindcore_spi::RetrievalResponse> {
+            unreachable!("session-backed frame assembly uses FrameComposition")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl RuleReader for UnusedFrameDep {
+        async fn read_rules(
+            &self,
+            _: &dyn DocumentStore,
+            _: &str,
+            _: &FrameAdmission,
+            _: &dyn mindcore_spi::RuleVersionFence,
+        ) -> SpokeResult<RuleSet> {
+            unreachable!("session-backed frame assembly uses FrameComposition")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl mindcore_spi::RuleVersionFence for UnusedFrameDep {
+        async fn head(&self, _: &str, _: &str) -> SpokeResult<Option<mindcore_spi::RuleHead>> {
+            unreachable!("session-backed frame assembly uses FrameComposition")
+        }
+    }
+
+    fn expect_ok<T>(result: SpokeResult<T>, what: &str) -> T {
+        match result {
+            SpokeResult::Ok(value) => value,
+            SpokeResult::Reject(reject) => panic!("{what}: {reject:?}"),
+        }
+    }
+
+    struct UnifiedFixture {
+        _dir: tempfile::TempDir,
+        repos: Arc<TenantRepos>,
+        store: mindcore_sqlite::MindStore,
+        connection: mindcore_sqlite::ConnectionHandle,
+        owner: Principal,
+        clock: Arc<FixedInstant>,
+        now: chrono::DateTime<Utc>,
+        mind_id: String,
+        fresh_mind_id: String,
+        carrier_entry_id: String,
+        collection: String,
+        cognition_read: Value,
+    }
+
+    async fn unified_fixture() -> UnifiedFixture {
+        use mindcore_base::boundary::CallerId;
+        use mindcore_base::ids::MindId;
+        use mindcore_spi::{DocumentStore, HostServices};
+        use spoke_schemas::data::knowledge_entry::{
+            KnowledgeEntryBody, KnowledgeEntryCanonicalName,
+        };
+        use spoke_schemas::KnowledgeEntry;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let authorities = Arc::new(expect_ok(
+            TenantAuthorities::open(dir.path().join("root")).await,
+            "open tenant authorities",
+        ));
+        let authority = expect_ok(authorities.for_tenant("acme").await, "tenant db");
+        let store =
+            mindcore_sqlite::MindStore::from_tenant(&authority, HostServices::single_threaded());
+        let created = expect_ok(
+            crate::minds::create(
+                &store,
+                &crate::minds::CreateMind {
+                    mind_id: Some(MindId::new("mind")),
+                    display_name: None,
+                    owner: CallerId::new("test"),
+                },
+            )
+            .await,
+            "create mind",
+        );
+        expect_ok(
+            crate::minds::create(
+                &store,
+                &crate::minds::CreateMind {
+                    mind_id: Some(MindId::new("mind_fresh")),
+                    display_name: None,
+                    owner: CallerId::new("test"),
+                },
+            )
+            .await,
+            "create fresh mind",
+        );
+        let mind_id = created.id.as_str().to_owned();
+        let carrier_entry_id = created.carrier_entry_id.clone();
+        let collection = mindcore_sqlite::minds::knowledge_collection_of(&created.id);
+        let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
+        let owner = principal("acme");
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-04T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let clock = Arc::new(FixedInstant(now));
+
+        // Register the subject and promote one anchored Memory record.
+        let adapter = crate::spoke::MemoryAdapter::new(false);
+        let bare: Principal = serde_json::from_value(json!({
+            "principal_id": "test",
+            "extensions": {}
+        }))
+        .unwrap();
+        let mut lease = store.connection().acquire().await.unwrap();
+        let mut tx = lease.transaction().await.unwrap();
+        assert!(adapter
+            .ensure_subject(
+                &mut tx,
+                &bare,
+                json!({ "space_id": &mind_id, "subject_id": "subj_frame" }),
+            )
+            .await
+            .is_ok());
+        tx.commit().await.unwrap();
+        drop(lease);
+
+        let handle = expect_ok(
+            crate::mind::Mind::open_authenticated_with_clock(
+                &store,
+                owner.clone(),
+                &mind_id,
+                &repos,
+                clock.clone(),
+            )
+            .await,
+            "open mind",
+        )
+        .with_journal_publisher(crate::journal_dir(dir.path()));
+        let text = "visible frame memory";
+        let content = json!({ "text": text });
+        let extensions = json!({
+            "mindcore": {
+                "source_id": "docs/frame-capture",
+                "quote_span": { "start": 0, "end": text.len() }
+            }
+        });
+        let capture = crate::mind::Capture {
+            subject: "subj_frame",
+            context: None,
+            content: &content,
+            occurred_at: None,
+            kind_hint: None,
+            idempotency_key: "frame-capture",
+            extensions: Some(&extensions),
+        };
+        let captured = expect_ok(handle.capture(&capture).await, "capture memory");
+        let captured = serde_json::to_value(&captured).unwrap();
+        let candidate_id = captured["result"]["candidate_ids"][0]
+            .as_str()
+            .expect("candidate id")
+            .to_owned();
+        let decision: spoke_schemas::memory_candidates_review_request::Decision =
+            serde_json::from_value(json!({ "action": "promote" })).unwrap();
+        expect_ok(
+            handle
+                .review(&candidate_id, &decision, "frame-review")
+                .await,
+            "review memory",
+        );
+
+        // Publish one projected document with a hard rule and a visible note.
+        let documents = expect_ok(repos.for_tenant("acme").await, "tenant documents");
+        let document = DocumentRef {
+            collection: collection.clone(),
+            entry_id: "frame.doc".into(),
+        };
+        let attempt = documents.begin_attempt().await.unwrap();
+        let staged = documents
+            .stage(StageRequest {
+                document: &document,
+                path: "docs/frame.md",
+                bytes: b"---\ncanonical_path: docs/frame.md\nsummary: Frame\n---\n\n# Frame\n\n## Rule {#rule kind=rule}\n\nKeep this.\n\n## Note {#note kind=note}\n\nvisible frame knowledge\n",
+                expected_base: None,
+                attempt: &attempt,
+            })
+            .await
+            .unwrap();
+        documents.publish(&attempt, &staged).await.unwrap();
+
+        let disclosure = KnowledgeEntry {
+            adoption_anchor: None,
+            body: KnowledgeEntryBody::default(),
+            canonical_name: KnowledgeEntryCanonicalName::try_from("frame.doc".to_owned())
+                .expect("canonical name"),
+            created_at: None,
+            disclosure: None,
+            entry_id: "frame.doc".to_owned(),
+            entry_type: "spec".to_owned(),
+            extensions: Default::default(),
+            modules: Default::default(),
+            owner: None,
+            revision: None,
+            schema_version: std::num::NonZeroU64::new(1).expect("schema baseline"),
+            source_anchor: None,
+            status: "confirmed".to_owned(),
+            updated_at: None,
+        };
+        let fact = KnowledgeEntry {
+            adoption_anchor: None,
+            body: KnowledgeEntryBody::default(),
+            canonical_name: KnowledgeEntryCanonicalName::try_from("fact.frame".to_owned())
+                .expect("canonical name"),
+            created_at: None,
+            disclosure: None,
+            entry_id: "fact.frame".to_owned(),
+            entry_type: "fact".to_owned(),
+            extensions: Default::default(),
+            modules: Default::default(),
+            owner: None,
+            revision: None,
+            schema_version: std::num::NonZeroU64::new(1).expect("schema baseline"),
+            source_anchor: Some(
+                serde_json::from_value(json!({
+                    "schema_version": 1,
+                    "source_id": "docs/frame.md",
+                    "extensions": {
+                        "mindcore": {
+                            "document_ref": { "collection": &collection, "entry_id": "frame.doc" },
+                            "version": 1,
+                            "section_id": "note",
+                            "byte_start": 0,
+                            "byte_end": 4,
+                            "span_digest": "0".repeat(32)
+                        }
+                    }
+                }))
+                .unwrap(),
+            ),
+            status: "confirmed".to_owned(),
+            updated_at: None,
+        };
+        // A revoked fact is admitted to suppression, never to `fact_knowledge`.
+        let revoked = {
+            let mut row = fact.clone();
+            row.entry_id = "fact.revoked".to_owned();
+            row
+        };
+
+        let mut lease = authority.connection.acquire().await.unwrap();
+        let mut tx = lease.transaction().await.unwrap();
+        expect_ok(
+            mindcore_sqlite::write_entry(&mut tx, &collection, disclosure, None).await,
+            "write disclosure",
+        );
+        expect_ok(
+            mindcore_sqlite::write_entry(&mut tx, &collection, fact, None).await,
+            "write fact",
+        );
+        expect_ok(
+            mindcore_sqlite::write_entry(&mut tx, &collection, revoked, None).await,
+            "write revoked fact",
+        );
+        sqlx::query(
+            "UPDATE knowledge_entries SET revoked_at = '2020-01-01T00:00:00Z' \
+             WHERE collection = ? AND entry_id = 'fact.revoked'",
+        )
+        .bind(&collection)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        drop(lease);
+
+        // Append one current-view cognition record to the registered carrier.
+        let mut lease = authority.connection.acquire().await.unwrap();
+        let mut tx = lease.transaction().await.unwrap();
+        let carrier = expect_ok(
+            read_entry(&mut tx, &collection, &carrier_entry_id).await,
+            "read carrier",
+        );
+        let revision = carrier.revision.expect("carrier revision");
+        let record = json!({
+            "kind": "belief",
+            "order": 1,
+            "record_id": "cog_frame",
+            "holder": {
+                "kind": "knowledge_entry",
+                "namespace": "mindcore",
+                "id": carrier_entry_id,
+            },
+            "target": {
+                "carrier": {
+                    "kind": "knowledge_entry",
+                    "namespace": "mindcore",
+                    "id": carrier_entry_id,
+                },
+                "target_id": "prop_frame",
+                "kind": "proposition",
+            },
+            "assessor": {
+                "kind": "principal",
+                "namespace": "mindcore",
+                "id": "test",
+            },
+            "assessor_role": "holder_self_report",
+            "basis": {
+                "kind": "evidence",
+                "evidence": [{ "kind": "memory_record", "namespace": "mindcore", "id": "rec_frame" }],
+            },
+            "assessment_context": { "context_id": mind_id },
+            "assessed_at": "2026-11-20T09:00:00Z",
+            "effective_at": "2026-11-20T09:00:00Z",
+            "view": "current",
+            "q": {
+                "value": 0.8,
+                "assertion": "belief_attribution",
+                "method": "two_witness_reports",
+                "calibration": "uncalibrated",
+            },
+            "extensions": {},
+        });
+        expect_ok(
+            mindcore_sqlite::append_cognition(
+                &mut tx,
+                &collection,
+                &carrier_entry_id,
+                revision,
+                &record,
+            )
+            .await,
+            "append cognition",
+        );
+        tx.commit().await.unwrap();
+        drop(lease);
+
+        let cognition_read = expect_ok(handle.cognition_read().await, "read cognition")
+            .expect("one judgment")
+            .mind_state;
+
+        UnifiedFixture {
+            _dir: dir,
+            repos,
+            store,
+            connection: authority.connection.clone(),
+            owner,
+            clock,
+            now,
+            mind_id,
+            fresh_mind_id: "mind_fresh".to_owned(),
+            carrier_entry_id,
+            collection,
+            cognition_read,
+        }
+    }
+
+    fn frame_request<'a>(
+        mind_id: &'a str,
+        collection: &'a str,
+        query: Option<mindcore_spi::VectorQuery>,
+    ) -> FrameRequest<'a> {
+        FrameRequest {
+            mind_id,
+            memory: serde_json::from_value(json!({
+                "space_id": mind_id,
+                "subject_id": "subj_frame",
+                "selection": { "mode": "subject_all" },
+                "budget": { "max_items": 10 }
+            }))
+            .unwrap(),
+            counterparty_id: "other",
+            scene_ctx: "scene",
+            collection,
+            retrieval: mindcore_spi::RetrievalInput {
+                text: "visible frame".into(),
+                query,
+                k: 10,
+                per_document_cap: 10,
+                visible: mindcore_spi::VisibleSet::new(),
+            },
+            budget: 8192,
+            min_reserve: 0,
+            tokenizer: str::len,
+            host_ext: Default::default(),
+            watermark: None,
+        }
+    }
+
+    /// AC-1.2: one frame carries hard rules, carrier cognition, admitted fact knowledge, memory
+    /// and lexical-only retrieval readiness; a vector row flips the readiness to hybrid.
+    #[tokio::test]
+    async fn unified_frame_assembles_hard_rules_cognition_fact_knowledge_and_memory() {
+        use mindcore_spi::{MindWorkflows, SpiMindWorkflows};
+
+        let fixture = unified_fixture().await;
+        let composition = Arc::new(expect_ok(
+            FrameComposition::for_authenticated_principal_with_clock(
+                fixture.owner.clone(),
+                &fixture.repos,
+                fixture.clock.clone(),
+            )
+            .await,
+            "frame composition",
+        ));
+        let fresh =
+            mindcore_spi::frame::FrameSession::admit(composition.as_ref(), &fixture.fresh_mind_id)
+                .await
+                .expect("admit fresh mind");
+        assert_eq!(fresh.cognition().await.unwrap(), None);
+        assert!(fresh.fact_knowledge().await.unwrap().is_empty());
+
+        let workflows = SpiMindWorkflows::new(crate::spoke::MemoryWorkflowBinding::new(
+            fixture.store.connection(),
+            false,
+        ))
+        .with_frame_session(Arc::new(AcceptingSession {
+            inner: Arc::clone(&composition) as Arc<dyn mindcore_spi::frame::FrameSession>,
+        }));
+        let admission = FrameAdmission::default();
+        let documents = mindcore_spi::knowledge::memory::MemoryDocumentStore::default();
+        let deps = FrameDeps {
+            retrieval: &UnusedFrameDep,
+            rule_reader: &UnusedFrameDep,
+            admission: &admission,
+            freshness: &UnusedFrameDep,
+            documents: &documents,
+        };
+        let request = frame_request(&fixture.mind_id, &fixture.collection, None);
+        let frame = match MindWorkflows::assemble_mind_frame(
+            &workflows,
+            &fixture.owner,
+            &request,
+            &deps,
+            fixture.now,
+            None,
+        )
+        .await
+        {
+            Ok(frame) => frame,
+            Err(error) => panic!("unified frame: {error:?}"),
+        };
+
+        assert!(frame
+            .m1
+            .iter()
+            .any(|rule| rule.section_id.as_deref() == Some("rule")));
+        assert_eq!(frame.cognition.as_ref(), Some(&fixture.cognition_read));
+        assert_eq!(
+            frame.cognition.as_ref().unwrap()["holder_entry_id"],
+            json!(fixture.carrier_entry_id)
+        );
+        assert_eq!(
+            frame.cognition.as_ref().unwrap()["mind_state_id"],
+            json!(fixture.mind_id)
+        );
+        let fact_ids: Vec<&str> = frame
+            .fact_knowledge
+            .iter()
+            .map(|item| match item {
+                FrameItem::Knowledge { entry_id, .. } => entry_id.as_str(),
+                FrameItem::Memory { .. } => panic!("fact_knowledge holds knowledge items only"),
+            })
+            .collect();
+        assert_eq!(fact_ids, ["fact.frame"]);
+        let FrameItem::Knowledge {
+            collection,
+            section_id,
+            source_id,
+            quote_span,
+            version,
+            ..
+        } = &frame.fact_knowledge[0]
+        else {
+            unreachable!()
+        };
+        assert_eq!(collection, &fixture.collection);
+        assert_eq!(section_id, "note");
+        assert_eq!(source_id.as_deref(), Some("docs/frame.md"));
+        assert_eq!(
+            quote_span,
+            &Some(json!({
+                "byte_start": 0,
+                "byte_end": 4,
+                "span_digest": "0".repeat(32)
+            }))
+        );
+        assert_eq!(*version, Some(1));
+        assert!(frame.m2.iter().any(|item| matches!(
+            item,
+            FrameItem::Knowledge { section_id, .. } if section_id == "note"
+        )));
+        assert!(frame.m2.iter().any(|item| matches!(
+            item,
+            FrameItem::Memory { body, anchor, .. }
+                if body["text"] == "visible frame memory"
+                    && anchor["source_id"] == "docs/frame-capture"
+        )));
+        assert_eq!(
+            frame.completeness_flags.retrieval_readiness,
+            Some(mindcore_spi::RetrievalReadiness {
+                lexical: mindcore_spi::ChannelReadiness::Served,
+                vector: mindcore_spi::ChannelReadiness::Unavailable,
+                truncated: 0,
+            })
+        );
+
+        // A stored vector under the query's identity flips retrieval readiness to hybrid.
+        let embedding = [1.0f32, 0.0f32]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect::<Vec<_>>();
+        sqlx::query(
+            "INSERT OR REPLACE INTO vectors \
+             (collection, entry_id, section_id, provider, model, model_version, dimensions, embedding) \
+             VALUES (?, 'frame.doc', 'note', 'local', 'axes', '1', 2, ?)",
+        )
+        .bind(&fixture.collection)
+        .bind(embedding)
+        .execute(&mut *fixture.connection.acquire().await.unwrap())
+        .await
+        .unwrap();
+        let query = mindcore_spi::VectorQuery {
+            vector: vec![1.0, 0.0],
+            identity: mindcore_spi::EmbeddingIdentity {
+                provider_id: "local".into(),
+                model_id: "axes".into(),
+                model_version: "1".into(),
+                dim: 2,
+            },
+        };
+        let hybrid_request = frame_request(&fixture.mind_id, &fixture.collection, Some(query));
+        let hybrid = match MindWorkflows::assemble_mind_frame(
+            &workflows,
+            &fixture.owner,
+            &hybrid_request,
+            &deps,
+            fixture.now,
+            None,
+        )
+        .await
+        {
+            Ok(frame) => frame,
+            Err(error) => panic!("hybrid frame: {error:?}"),
+        };
+        assert_eq!(
+            hybrid.completeness_flags.retrieval_readiness,
+            Some(mindcore_spi::RetrievalReadiness {
+                lexical: mindcore_spi::ChannelReadiness::Served,
+                vector: mindcore_spi::ChannelReadiness::Served,
+                truncated: 0,
+            })
+        );
+        assert!(hybrid
+            .completeness_flags
+            .truncated
+            .iter()
+            .all(|entry| { entry != "cognition" && !entry.contains("fact.frame") }));
+    }
+
+    /// AC-1.2: revoking `knowledge_read` before release revalidation refuses the frame even
+    /// though carrier cognition and fact knowledge were admitted for assembly.
+    #[tokio::test]
+    async fn revoked_knowledge_read_grant_refuses_release_with_unified_content() {
+        use mindcore_spi::{MindWorkflows, SpiMindWorkflows};
+
+        let fixture = unified_fixture().await;
+        let composition = Arc::new(expect_ok(
+            FrameComposition::for_authenticated_principal_with_clock(
+                fixture.owner.clone(),
+                &fixture.repos,
+                fixture.clock.clone(),
+            )
+            .await,
+            "frame composition",
+        ));
+        let revoking = RevokingSession {
+            inner: Arc::new(AcceptingSession {
+                inner: Arc::clone(&composition) as Arc<dyn mindcore_spi::frame::FrameSession>,
+            }),
+            connection: fixture.connection.clone(),
+            admissions: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let workflows = SpiMindWorkflows::new(crate::spoke::MemoryWorkflowBinding::new(
+            fixture.store.connection(),
+            false,
+        ))
+        .with_frame_session(Arc::new(revoking));
+        let admission = FrameAdmission::default();
+        let documents = mindcore_spi::knowledge::memory::MemoryDocumentStore::default();
+        let deps = FrameDeps {
+            retrieval: &UnusedFrameDep,
+            rule_reader: &UnusedFrameDep,
+            admission: &admission,
+            freshness: &UnusedFrameDep,
+            documents: &documents,
+        };
+        let request = frame_request(&fixture.mind_id, &fixture.collection, None);
+        match MindWorkflows::assemble_mind_frame(
+            &workflows,
+            &fixture.owner,
+            &request,
+            &deps,
+            fixture.now,
+            None,
+        )
+        .await
+        {
+            Err(SpiError::Settlement(refusal)) => {
+                assert_eq!(refusal.code, SpokeRejectCode::NotAuthorized);
+            }
+            other => panic!("a revoked knowledge_read grant must refuse release: {other:?}"),
+        }
     }
 }

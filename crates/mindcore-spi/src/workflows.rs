@@ -753,12 +753,31 @@ impl SpiMindWorkflows {
                 knowledge_budget,
             )
             .await?;
+        if knowledge.tokens_used > knowledge_budget {
+            return Err(SpiError::Settlement(SpokeReject {
+                code: SpokeRejectCode::InternalError,
+                message: format!(
+                    "the recall settlement used {} knowledge tokens, above its {} token budget",
+                    knowledge.tokens_used, knowledge_budget
+                ),
+                details: None,
+            }));
+        }
         if has_knowledge && !ranked.is_empty() {
             let remaining_for_memory = total.saturating_sub(knowledge.tokens_used);
             if remaining_for_memory > initial_memory_budget {
                 (selected, record_tokens) = select_records(&sizes, remaining_for_memory);
             }
         }
+        let tokens_used = record_tokens
+            .checked_add(knowledge.tokens_used)
+            .ok_or_else(|| {
+                SpiError::Settlement(SpokeReject {
+                    code: SpokeRejectCode::InternalError,
+                    message: "the recall token total overflowed".to_string(),
+                    details: None,
+                })
+            })?;
         let packed_records = collect_selected(ranked, selected);
         if let Some(slot) = query {
             self.install_query(slot);
@@ -766,7 +785,7 @@ impl SpiMindWorkflows {
         Ok(ContextPack {
             records: packed_records,
             knowledge: knowledge.entries,
-            tokens_used: record_tokens + knowledge.tokens_used,
+            tokens_used,
         })
     }
 
@@ -3009,6 +3028,245 @@ mod tests {
         ) -> Result<u64, SpiError> {
             unreachable!("this double serves recall only")
         }
+    }
+
+    /// A binding whose recall snapshot and settlement are fixed, for testing a settlement that
+    /// breaks the workflow's token-budget contract.
+    struct FixedSettlementBinding {
+        records: Vec<RetainedRecord>,
+        tokens_used: usize,
+    }
+
+    fn recall_record() -> RetainedRecord {
+        serde_json::from_value(json!({
+            "schema_version": 1,
+            "record_id": "rec_1",
+            "space_id": "spc_1",
+            "subject_id": "subj_1",
+            "kind": "fact",
+            "content": { "text": "the north gate is closed at dusk" },
+            "scope": { "visibility": "shared" },
+            "provenance": {
+                "source_context_ids": ["ctx_a"],
+                "anchors": [],
+                "captured_by": "prn_driver",
+                "captured_at": "2026-11-20T09:00:00Z"
+            },
+            "created_at": "2026-11-20T09:00:00Z",
+            "updated_at": "2026-11-20T09:00:00Z",
+            "revision": 1,
+            "extensions": {}
+        }))
+        .expect("record JSON matches the schema")
+    }
+
+    #[async_trait]
+    impl WorkflowBinding for FixedSettlementBinding {
+        async fn recall_snapshot(
+            &self,
+            _principal: &Principal,
+            _request: &MemoryRecallRequest,
+            _plan: &KnowledgeReadPlan,
+        ) -> Result<RecallSnapshot, SpiError> {
+            Ok(RecallSnapshot {
+                records: self.records.clone(),
+                knowledge: KnowledgePin {
+                    snapshot_digest: Some("0123456789abcdef0123456789abcdef".to_string()),
+                    after_entry_id: None,
+                },
+            })
+        }
+
+        async fn recall_vectors(
+            &self,
+            _principal: &Principal,
+            _request: &MemoryRecallRequest,
+            _identity: &EmbeddingIdentity,
+            _expected: &[PageFact],
+        ) -> Result<PageVectors, SpiError> {
+            unreachable!("a lexical recall never reads vectors")
+        }
+
+        async fn settle_recall(
+            &self,
+            _principal: &Principal,
+            _request: &MemoryRecallRequest,
+            _identity: Option<&EmbeddingIdentity>,
+            _expected: &SnapshotFact,
+            _fills: &[RecordFill],
+            _plan: &KnowledgeReadPlan,
+            _knowledge_budget: usize,
+        ) -> Result<KnowledgePack, SpiError> {
+            Ok(KnowledgePack {
+                entries: Vec::new(),
+                tokens_used: self.tokens_used,
+            })
+        }
+
+        async fn capture(
+            &self,
+            _principal: &Principal,
+            _request: &MemoryCaptureRequest,
+            _body: &Value,
+        ) -> Result<CaptureOutcome, SpiError> {
+            unreachable!("this double serves recall only")
+        }
+
+        async fn record_absorb_pending(
+            &self,
+            _principal: &Principal,
+            _request: &MemoryCaptureRequest,
+            _body: &Value,
+            _pending_candidate_ids: &[&str],
+        ) -> Result<(), SpiError> {
+            unreachable!("this double serves recall only")
+        }
+
+        async fn absorb_snapshot(
+            &self,
+            _principal: &Principal,
+            _space_id: &str,
+            _candidate_id: &str,
+            _max_items: u64,
+        ) -> Result<AbsorbSnapshot, SpiError> {
+            unreachable!("this double serves recall only")
+        }
+
+        async fn review_candidate(
+            &self,
+            _principal: &Principal,
+            _request: &MemoryCandidatesReviewRequest,
+            _cited: &[CitedRecord],
+        ) -> Result<Vec<SettledRevision>, SpiError> {
+            unreachable!("this double serves recall only")
+        }
+
+        async fn update_candidate(
+            &self,
+            _principal: &Principal,
+            _space_id: &str,
+            _update: &MemoryRecordsUpdateRequest,
+            _dismiss: &MemoryCandidatesDismissRequest,
+            _cited: &[CitedRecord],
+        ) -> Result<Vec<SettledRevision>, SpiError> {
+            unreachable!("this double serves recall only")
+        }
+
+        async fn settled_record(
+            &self,
+            _principal: &Principal,
+            _space_id: &str,
+            _record_id: &str,
+        ) -> Result<Option<SettledRecord>, SpiError> {
+            unreachable!("this double serves recall only")
+        }
+
+        async fn fill_record_vectors(
+            &self,
+            _principal: &Principal,
+            _space_id: &str,
+            _identity: &EmbeddingIdentity,
+            _fills: &[RecordFill],
+        ) -> Result<(), SpiError> {
+            unreachable!("a lexical recall never warms vectors")
+        }
+
+        async fn recorded_update(
+            &self,
+            _principal: &Principal,
+            _space_id: &str,
+            _idempotency_key: &str,
+        ) -> Result<Option<String>, SpiError> {
+            unreachable!("this double serves recall only")
+        }
+
+        #[cfg(feature = "deliberation")]
+        async fn deliberate_snapshot(
+            &self,
+            _principal: &Principal,
+            _space_id: &str,
+            _subject_id: Option<&str>,
+            _holder: &CognitionReference,
+            _max_items: u64,
+        ) -> Result<DeliberateSnapshot, SpiError> {
+            unreachable!("this double serves recall only")
+        }
+
+        #[cfg(feature = "deliberation")]
+        async fn commit_cognition(
+            &self,
+            _principal: &Principal,
+            _space_id: &str,
+            _subject_id: Option<&str>,
+            _holder: &CognitionReference,
+            _expected_carrier_revision: u64,
+            _record: Value,
+            _cited: &[CitedRecord],
+            _deadline: Instant,
+        ) -> Result<u64, SpiError> {
+            unreachable!("this double serves recall only")
+        }
+    }
+
+    fn recall_inputs() -> (Principal, MemoryRecallRequest, MindCapabilities<'static>) {
+        let principal: Principal =
+            serde_json::from_value(json!({ "principal_id": "prn_1", "extensions": {} }))
+                .expect("principal");
+        let request: MemoryRecallRequest = serde_json::from_value(json!({
+            "space_id": "spc_1",
+            "subject_id": "subj_1",
+            "selection": { "mode": "shared_only" },
+            "budget": { "max_items": 10 },
+        }))
+        .expect("recall request");
+        (principal, request, bare_caps())
+    }
+
+    /// A settlement that spends more than its Knowledge budget is refused, never packed.
+    #[tokio::test]
+    async fn recall_rejects_a_settlement_over_its_knowledge_budget() {
+        let workflows = SpiMindWorkflows::new(FixedSettlementBinding {
+            records: Vec::new(),
+            tokens_used: 65,
+        });
+        let (principal, request, caps) = recall_inputs();
+        let error = workflows
+            .recall_context(
+                &principal,
+                &request,
+                NonZeroUsize::new(64).expect("budget"),
+                &caps,
+            )
+            .await
+            .expect_err("a settlement over the knowledge budget must be refused");
+        let SpiError::Settlement(reject) = error else {
+            panic!("expected a settlement refusal, got {error:?}");
+        };
+        assert_eq!(reject.code, SpokeRejectCode::InternalError);
+    }
+
+    /// A settlement reporting `usize::MAX` tokens cannot wrap the pack's total, even beside a
+    /// selected record: it is refused by the budget check before the addition runs.
+    #[tokio::test]
+    async fn recall_rejects_a_settlement_whose_tokens_would_overflow_the_pack() {
+        let workflows = SpiMindWorkflows::new(FixedSettlementBinding {
+            records: vec![recall_record()],
+            tokens_used: usize::MAX,
+        });
+        let (principal, request, caps) = recall_inputs();
+        let error = workflows
+            .recall_context(
+                &principal,
+                &request,
+                NonZeroUsize::new(4096).expect("budget"),
+                &caps,
+            )
+            .await
+            .expect_err("an overflowing settlement must be refused");
+        let SpiError::Settlement(reject) = error else {
+            panic!("expected a settlement refusal, got {error:?}");
+        };
+        assert_eq!(reject.code, SpokeRejectCode::InternalError);
     }
 
     struct StubEmbedder(EmbeddingIdentity);

@@ -21,6 +21,10 @@ const EVIDENCE_HEADING: &str = "[Confirmed Evidence & Hard Boundaries]";
 const DIRECTIVES_HEADING: &str = "[Active Action Directives]";
 /// Part 3: the route's reading of the turn and the check that qualifies it.
 const INTENT_HEADING: &str = "[Tentative Intent / Thinking Brief]";
+/// The registered carrier's derived cognition, rendered only when present.
+const COGNITION_HEADING: &str = "[Cognition]";
+/// Admitted fact Knowledge entries, rendered only when present.
+const FACT_KNOWLEDGE_HEADING: &str = "[Admitted Fact Knowledge]";
 /// The one line stating that a directive never overrides part 1.
 const PRECEDENCE: &str = "The hard boundaries above take precedence over every directive and over the tentative reading below.";
 /// The reverse grounding check: prompt text, enforceable only at generation.
@@ -32,6 +36,7 @@ pub fn render(frame: &MindFrame) -> String {
     if frame.completeness_flags.overflow_halt {
         return text;
     }
+    write_soft_layers(&mut text, frame);
     for item in &frame.m2 {
         write_item(&mut text, item);
     }
@@ -49,6 +54,7 @@ pub fn render_pack(pack: &RoutedPack) -> String {
     if pack.frame.completeness_flags.overflow_halt {
         return text;
     }
+    write_soft_layers(&mut text, &pack.frame);
     if pack.delivery.is_empty() {
         for item in &pack.frame.m2 {
             write_item(&mut text, item);
@@ -108,6 +114,21 @@ fn one_line(text: &str) -> Cow<'_, str> {
         )
     } else {
         Cow::Borrowed(text)
+    }
+}
+
+/// Render the optional cognition and admitted fact Knowledge layers; empty layers emit nothing,
+/// so a frame with neither renders exactly as before.
+fn write_soft_layers(text: &mut String, frame: &MindFrame) {
+    if let Some(cognition) = &frame.cognition {
+        writeln!(text, "{COGNITION_HEADING}").unwrap();
+        writeln!(text, "{cognition}").unwrap();
+    }
+    if !frame.fact_knowledge.is_empty() {
+        writeln!(text, "{FACT_KNOWLEDGE_HEADING}").unwrap();
+        for item in &frame.fact_knowledge {
+            write_item(text, item);
+        }
     }
 }
 

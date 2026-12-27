@@ -211,9 +211,10 @@ impl ConnectionLease {
         Ok(())
     }
 
-    /// Returns [`StoreError::ReadOnly`] when this lease cannot perform SQLite writes.
+    /// Returns [`StoreError::ReadOnly`] unless this lease holds exclusive write ownership
+    /// ([`AccessMode::ReadWrite`]).
     pub fn ensure_writable(&self) -> Result<(), StoreError> {
-        self.ensure_sqlite_writable()
+        self.ensure_exclusive_writer()
     }
 
     /// Replaces the parked read-only or shared-SQLite connection with a newly opened writable
@@ -1344,9 +1345,10 @@ impl ConnectionHandle {
         Ok(())
     }
 
-    /// Returns [`StoreError::ReadOnly`] when this handle cannot perform SQLite writes.
+    /// Returns [`StoreError::ReadOnly`] unless this handle holds exclusive write ownership
+    /// ([`AccessMode::ReadWrite`]).
     pub fn ensure_writable(&self) -> Result<(), StoreError> {
-        self.ensure_sqlite_writable()
+        self.ensure_exclusive_writer()
     }
 
     /// Whether close was requested on this handle or any of its clones.
@@ -2177,10 +2179,16 @@ mod tests {
 
     /// A handle over a private in-memory database, with no store around it.
     fn bare_handle(acquire_timeout: Duration) -> ConnectionHandle {
+        bare_handle_with_mode(acquire_timeout, AccessMode::ReadWrite)
+    }
+
+    /// A handle over a private in-memory database, serving under `mode`.
+    fn bare_handle_with_mode(acquire_timeout: Duration, mode: AccessMode) -> ConnectionHandle {
         let options = SqliteConnectOptions::new().in_memory(true);
         let connection = futures_executor::block_on(SqliteConnection::connect_with(&options))
             .expect("open an in-memory connection");
-        ConnectionHandle::adopt(connection, acquire_timeout).expect("adopt the connection")
+        ConnectionHandle::adopt_mode(connection, acquire_timeout, mode, None)
+            .expect("adopt the connection")
     }
 
     /// Polls `ready` until it holds, so a queue observation never races the thread that fills it.
@@ -2748,6 +2756,76 @@ mod tests {
                 !is_write_begin(non_write),
                 "expected non-write begin: {non_write:?}"
             );
+        }
+    }
+
+    /// `ensure_writable` matches `Mind::ensure_writable`: only exclusive `ReadWrite` passes,
+    /// while pure-SQLite `ensure_sqlite_writable` also admits `SharedSqlite`.
+    #[test]
+    fn write_gates_follow_the_access_mode_matrix() {
+        for (mode, require_exclusive, allow_sqlite) in [
+            (AccessMode::ReadWrite, true, true),
+            (AccessMode::SharedSqlite, false, true),
+            (AccessMode::ReadOnly, false, false),
+        ] {
+            let handle = bare_handle_with_mode(ConnectionHandle::DEFAULT_ACQUIRE_TIMEOUT, mode);
+            assert_eq!(handle.access_mode(), mode);
+            assert_eq!(
+                handle.ensure_exclusive_writer().is_ok(),
+                require_exclusive,
+                "{mode:?}"
+            );
+            assert_eq!(
+                handle.ensure_writable().is_ok(),
+                require_exclusive,
+                "{mode:?}"
+            );
+            assert_eq!(
+                handle.ensure_sqlite_writable().is_ok(),
+                allow_sqlite,
+                "{mode:?}"
+            );
+            if !require_exclusive {
+                assert!(matches!(
+                    handle.ensure_writable(),
+                    Err(StoreError::ReadOnly)
+                ));
+            }
+            if !allow_sqlite {
+                assert!(matches!(
+                    handle.ensure_sqlite_writable(),
+                    Err(StoreError::ReadOnly)
+                ));
+            }
+
+            let lease = futures_executor::block_on(handle.acquire()).expect("the lease");
+            assert_eq!(lease.access_mode(), mode);
+            assert_eq!(
+                lease.ensure_exclusive_writer().is_ok(),
+                require_exclusive,
+                "{mode:?}"
+            );
+            assert_eq!(
+                lease.ensure_writable().is_ok(),
+                require_exclusive,
+                "{mode:?}"
+            );
+            assert_eq!(
+                lease.ensure_sqlite_writable().is_ok(),
+                allow_sqlite,
+                "{mode:?}"
+            );
+            if !require_exclusive {
+                assert!(matches!(lease.ensure_writable(), Err(StoreError::ReadOnly)));
+            }
+            if !allow_sqlite {
+                assert!(matches!(
+                    lease.ensure_sqlite_writable(),
+                    Err(StoreError::ReadOnly)
+                ));
+            }
+            drop(lease);
+            futures_executor::block_on(handle.close()).expect("close the handle");
         }
     }
 

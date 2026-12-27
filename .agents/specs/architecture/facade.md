@@ -27,6 +27,7 @@ uses that composition; ordinary opens have no session and refuse frame assembly 
 `CapabilityPortMissing`. The request's Mind must match the handle's Mind.
 The authenticated facade and `MindWorkflows` use the same frame assembly and watermark checks.
 Their release revalidation is optimistic and does not make the SQLite and Git reads atomic.
+The assembled frame is the unified three-layer view: `m1`/`m1_proc` hard rules, `cognition` carrying the registered carrier's derived `MindState` (absent without a current-view judgment), `fact_knowledge` carrying admitted non-carrier, non-spec Knowledge entries, `m2` ranked knowledge and memory, and `completeness_flags.retrieval_readiness` reporting lexical-only versus hybrid retrieval channels. The new soft layers share the request's remaining budget after `m2`; an item that does not fit is named in `completeness_flags.truncated`, and empty optional fields are omitted on the wire so older serialized frames stay byte-identical.
 
 A cell principal's handle is the same authenticated composition over the same store: the Native
 Shell client opens it with `openMindAs(mind_id, principal_id)`, which reads the registry under the
@@ -95,7 +96,7 @@ destination are the host's and the Mind's, never request-selected.
 | `ingest_status(run_id)` | `ingest_authority` — the port's `batch_context` grant read — then `ingest::status`: `read_run` selecting this requester's run row and then its chunks and persisted report on one connection lease | an admission transaction, committed by `batch_context`; then two plain reads on that lease, no explicit transaction and nothing rolled back | the port's `batch_context` (`knowledge_write` and `knowledge_read`) |
 | `resume_ingest(run_id)` | `ingest_authority`, the same `ingest::status` journal read, the manifest's `write_receipt` re-read, which authorizes again on its own transaction before it looks the intent up, then the same executed pass from its durable checkpoints: a completed role checkpoint is revalidated, never called again | an admission transaction, committed; the journal's two reads with no explicit transaction and nothing rolled back; then the receipt call's own admission transaction, committed, before its lease's reads; role calls outside any transaction and settlement on the boundaries' own | the port's `batch_context` (`knowledge_write` and `knowledge_read`), re-checked by `write_receipt`, then each settlement's own admission |
 | `deliberate(&Deliberation)` | `SpiMindWorkflows::deliberate` with no subject, the row's carrier as holder and the Mind's id as assessment context (requires `#[cfg(feature = "deliberation")]`) | the workflow's own | space-wide `recall`, with the space-level withhold |
-| `assemble_mind_frame(&FrameRequest)` / `assemble_frame(Value)` | the authenticated `FrameComposition` opened with the handle (including its trusted clock); `assemble_mind_frame` returns the typed frame view and `assemble_frame` returns the canonical raw JSON frame | the frame composition's read path (with release revalidation) | admitted rule reads, scoped retrieval, and authorized memory recall |
+| `assemble_mind_frame(&FrameRequest)` / `assemble_frame(Value)` | the authenticated `FrameComposition` opened with the handle (including its trusted clock); `assemble_mind_frame` returns the typed frame view and `assemble_frame` returns the canonical raw JSON frame | the frame composition's read path (with release revalidation) | admitted rule reads, scoped retrieval, authorized memory recall, and live `knowledge_read` for carrier cognition and admitted fact knowledge |
 | `knowledge_view` / `knowledge_view_list` / `knowledge_hydrate` / `knowledge_container_view` / `knowledge_history_get` / `knowledge_delete_document` / `knowledge_write_receipt` | `ScopedKnowledge` over the Mind's own scope (`scoped-knowledge-parity.md`) | per-operation read or write-gate transaction | scoped `knowledge_read` / `knowledge_write` re-admitted per call |
 
 `recall_context` and `absorb` are the workflow operations the facade adds over `recall` and
@@ -107,8 +108,10 @@ embedder makes `recall_context` rank lexically, an absent reasoner leaves `absor
 candidates pending with a durable decision marker, and only `deliberate` refuses a missing provider.
 A production ingest run with work left is the separate provider-dependent path: it refuses without
 the `with_ingest_providers` collaborators. The served surface advertises the same two workflows as
-`tools.mindcore.recall_context` and `tools.mindcore.absorb` under the same rule. Neither the runtime
-nor the daemon supplies a provider default, and the reference daemon sets
+`tools.mindcore.recall_context` and `tools.mindcore.absorb` under the same rule, and advertises
+`tools.mindcore.deliberate` with the `spoke-judgment` capability only when `ServeFaces.providers`
+carries a `Reasoner`; without one the tool and capability are absent from the manifest. Neither the
+runtime nor the daemon supplies a provider default, and the reference daemon sets
 `MindProviders::default()`; a host that assembles its own surface may set `ServeFaces.providers`, so
 only that reference daemon defaults them absent.
 
@@ -323,6 +326,15 @@ independent of how large the collection is. The `ContextPack`'s bytes, its packi
 items, one token per UTF-8 byte, a non-fitting item skipped, never cut) and its provider-free
 ranking are unchanged; only the slot's source moves off the bounded list.
 
+The registered cognition carrier (`minds.carrier_entry_id`) is excluded from the Knowledge slot on
+every path — plain, cursor, ranked and their follow-up passes — so its bytes never enter
+`KnowledgeSlot.entries` or `tokens_used` and never force a consumer to filter non-fact rows. The
+exclusion does not change the snapshot digest: the pin and both release paths still fold every
+admitted live non-document row including the carrier, so a `knowledge_list_page` cursor keeps
+continuing a pack in both directions and `RevisionConflict` detection stays exact. The carrier
+remains readable through `knowledge_get(carrier_entry_id)` and `cognition_read`, and
+`knowledge_put_carrier` is unchanged.
+
 `KnowledgeReadPlan { page_size, cursor, knowledge_reserve }` is that read's plan. `page_size` is
 the release's page step and is `1..=512`; a size outside the bound is the caller's `InvalidInput`,
 refused before any ranking or release — by a binding that takes the plan, at its own boundary, or
@@ -342,14 +354,15 @@ release re-reads the whole sequence. A page cursor continues a pack after its ro
 budget-cut `ContextPack`, not a page, and issues no cursor of its own. The pack's Memory leg keeps
 `recall`'s own `max_items` bound (`1..=100`); only the Knowledge page step is `1..=512`.
 
-The plan's cursor is `knowledge_list_page`'s, in both directions: the two reads share one admitted
-set, one predicate digest and one codec, so a page's `nextCursor` continues a pack and a pack's
-cursor is one a page issued. Its bindings and refusals are therefore the page's too — another
-Mind's, another caller's, another collection's or a malformed cursor, a changed predicate, or a
-snapshot whose rows or covering grants moved answers `CURSOR_INVALID`, never a silent restart or a
-skipped row. A handle opened without the authenticated composition has no admitted viewpoint: with
-a cursor it answers `NOT_AUTHORIZED`, as its page read does, and without one it packs the
-viewpoint-free collection, withholding every `owner-private` row.
+The plan's cursor is `knowledge_list_page`'s, in both directions: the two reads share one snapshot
+digest, one predicate digest and one codec — the page lists the carrier while the pack excludes it
+from packing — so a page's `nextCursor` continues a pack and a pack's cursor is one a page issued.
+Its bindings and refusals are therefore the page's too — another Mind's, another caller's, another
+collection's or a malformed cursor, a changed predicate, or a snapshot whose rows or covering
+grants moved answers `CURSOR_INVALID`, never a silent restart or a skipped row. A handle opened
+without the authenticated composition has no admitted viewpoint: with a cursor it answers
+`NOT_AUTHORIZED`, as its page read does, and without one it packs the viewpoint-free collection,
+withholding every `owner-private` row.
 
 Release revalidation is the release's, not the provider's, and it covers the Memory page as well:
 the pinned `(entry_id, revision)` page facts and the Knowledge pin are compared on the release
@@ -381,7 +394,10 @@ When a handle carries **no** journal publisher (`with_journal_publisher` was nev
 - Access-mode gating uses `ensure_sqlite_writable()` instead of `ensure_writable()`, so fresh
   review and dismissal execute under both `AccessMode::ReadWrite` and `AccessMode::SharedSqlite`
   (serialized through SQLite WAL, `BEGIN IMMEDIATE` and `busy_timeout`), while
-  `AccessMode::ReadOnly` still refuses `READ_ONLY_SECONDARY`.
+  `AccessMode::ReadOnly` still refuses `READ_ONLY_SECONDARY`. On the connection handles
+  themselves, `ConnectionLease::ensure_writable` and `ConnectionHandle::ensure_writable` delegate
+  to `ensure_exclusive_writer` and admit only exclusive `AccessMode::ReadWrite`;
+  `ensure_sqlite_writable` keeps admitting `ReadWrite` and `SharedSqlite` and refuses `ReadOnly`.
 - When a handle **does** carry a journal publisher (such as `journal_dir(root)`), all three
   methods keep `ensure_writable()` and refuse `READ_ONLY_SECONDARY` under `SharedSqlite` and
   `ReadOnly`.
@@ -698,8 +714,18 @@ host that needs it embeds the adapter or the served surface directly.
 - `recall_context`'s Knowledge slot is read under one `KnowledgeReadPlan`: the snapshot retains no
   entry, the release retains at most one plan page plus the budget's entries, and a moved admitted
   row or covering `knowledge_read` grant answers `RevisionConflict` rather than a partial pack.
-  A `1..=512` Knowledge page size is the only accepted one, and the plan's cursor is the page's
-  own; the pack's Memory leg stays on the adapter's `1..=100` bound.
+  The registered cognition carrier is never packed into its entries or charged to `tokens_used`.
+  A settlement whose `tokens_used` exceeds the Knowledge budget it was granted is refused with an
+  internal settlement error, and the pack total (`record_tokens + knowledge.tokens_used`) is
+  computed with checked addition so an overflow can only refuse, never wrap. A `1..=512` Knowledge
+  page size is the only accepted one, and the plan's cursor is the page's own; the pack's Memory
+  leg stays on the adapter's `1..=100` bound.
+- A frame's carrier cognition and admitted fact Knowledge are read under live `knowledge_read`
+  admission on the trusted host clock; a grant revoked before release revalidation refuses the
+  frame `NOT_AUTHORIZED`. Over-budget soft content is named in `completeness_flags.truncated`
+  rather than cut, keeping emitted content within the request budget, and empty
+  `cognition`/`fact_knowledge`/`retrieval_readiness` serialize as absent so older frames
+  round-trip byte-identically.
 - `knowledge_list_page` visits every live non-document row of an unchanged collection exactly once
   in `entry_id` order. A cursor is bound to the Mind, its collection, the caller and the predicate
   it was issued under, and a moved snapshot refuses it `CURSOR_INVALID` rather than restarting or

@@ -11,7 +11,7 @@ use async_trait::async_trait;
 
 use mindcore_spi::{
     AbsorbCandidateOutcome, ContextPack, DeliberateOutcome, DeliberateRequest, DomainLens,
-    MindCapabilities, MindWorkflows, SpiError,
+    MindCapabilities, MindWorkflows, Reasoner, SpiError, StructuredReasonRequest,
 };
 use mindcore_sqlite::ConnectionHandle;
 use spoke_operations::{spoke_reject, validate_tool_arguments};
@@ -371,6 +371,19 @@ async fn tools_over(fake: Arc<Fake>, connection: ConnectionHandle) -> WorkflowTo
     .await
 }
 
+/// A reasoner the mapping tests never call: the fake workflow answers every deliberate call.
+struct StubReasoner;
+
+#[async_trait]
+impl Reasoner for StubReasoner {
+    async fn reason_structured(
+        &self,
+        _request: StructuredReasonRequest<'_>,
+    ) -> Result<Value, SpiError> {
+        Err(SpiError::ReasonerUnavailable)
+    }
+}
+
 async fn tools_over_services(
     fake: Arc<Fake>,
     connection: ConnectionHandle,
@@ -379,7 +392,10 @@ async fn tools_over_services(
     WorkflowTools::new(
         fake,
         admission(),
-        MindProviders::default(),
+        MindProviders {
+            reasoner: Some(Arc::new(StubReasoner)),
+            ..MindProviders::default()
+        },
         services,
         connection,
     )

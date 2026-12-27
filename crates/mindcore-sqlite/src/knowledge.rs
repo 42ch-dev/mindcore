@@ -5347,6 +5347,7 @@ mod tests {
                     scope: &scope,
                     cursor: Some(&cursor),
                     grant_revisions: &[],
+                    exclude_entry_id: None,
                 },
             )
             .await,
@@ -5364,6 +5365,7 @@ mod tests {
                     after_entry_id: pinned.after_entry_id.as_deref(),
                     budget: usize::MAX,
                     query: None,
+                    exclude_entry_id: None,
                 },
             )
             .await,
@@ -5407,6 +5409,7 @@ mod tests {
                     after_entry_id: None,
                     budget: 300,
                     query: None,
+                    exclude_entry_id: None,
                 },
             )
             .await,
@@ -5419,6 +5422,287 @@ mod tests {
             "the pack never exceeds its budget: {}",
             one.tokens_used
         );
+    }
+
+    /// AC-1.1: a large registered cognition carrier beside fact entries is excluded from the
+    /// recall release's entries and `tokens_used` under every packing path, while a tight budget
+    /// still packs every fact in full and the carrier stays readable through `read_entry`.
+    #[tokio::test]
+    async fn knowledge_release_excludes_registered_carrier_under_a_tight_budget() {
+        let temp = TempDir::new().expect("temp dir");
+        let store = MindStore::open(&temp.path().join("carrier_budget.db"))
+            .await
+            .expect("open store");
+        let mut lease = hold(&store).await;
+        let mut tx = lease.begin().await.expect("begin");
+        let mut carrier = sized_entry("ke_carrier", 20_000);
+        carrier.modules.insert(
+            KnowledgeEntryModulesKey::try_from("cognition").expect("module key"),
+            KnowledgeEntryModulesValue::from(
+                json!({ "records": [], "world_facts": [], "extensions": {} })
+                    .as_object()
+                    .expect("module object")
+                    .clone(),
+            ),
+        );
+        expect_ok(
+            write_entry(&mut tx, "wren", carrier, None).await,
+            "seed the carrier",
+        );
+        for (entry_id, name, summary) in [
+            (
+                "ke_fact_01",
+                "canary rollout policy",
+                "staged rollout thresholds",
+            ),
+            (
+                "ke_fact_02",
+                "rollback trigger",
+                "canary rollback conditions",
+            ),
+            ("ke_fact_03", "service owner", "canary owner on call"),
+        ] {
+            expect_ok(
+                write_entry(
+                    &mut tx,
+                    "wren",
+                    named_summary_entry(entry_id, name, summary, &["canary"]),
+                    None,
+                )
+                .await,
+                "seed a fact",
+            );
+        }
+        tx.commit().await.expect("commit seed");
+        drop(lease);
+
+        let scope = scope_of("wren");
+        let carrier = "ke_carrier";
+        let mut lease = hold(&store).await;
+        let mut tx = lease.begin().await.expect("begin");
+        let pinned = expect_ok(
+            knowledge_pin(
+                &mut tx,
+                &KnowledgePinQuery {
+                    collection: "wren",
+                    principal_id: "p_wren",
+                    space_id: "spc_wren",
+                    scope: &scope,
+                    cursor: None,
+                    grant_revisions: &[],
+                    exclude_entry_id: Some(carrier),
+                },
+            )
+            .await,
+            "pin",
+        );
+        // A budget that fits every fact but is far below the carrier's payload.
+        let tight_budget = 4_000;
+        let plain = expect_ok(
+            knowledge_release(
+                &mut tx,
+                &KnowledgeReleaseQuery {
+                    collection: "wren",
+                    scope: &scope,
+                    grant_revisions: &[],
+                    page_size: 2,
+                    after_entry_id: None,
+                    budget: tight_budget,
+                    query: None,
+                    exclude_entry_id: Some(carrier),
+                },
+            )
+            .await,
+            "plain release",
+        );
+        assert_eq!(plain.snapshot_digest, pinned.snapshot_digest);
+        let plain_ids: Vec<&str> = plain
+            .entries
+            .iter()
+            .map(|entry| entry.entry_id.as_str())
+            .collect();
+        assert_eq!(
+            plain_ids,
+            ["ke_fact_01", "ke_fact_02", "ke_fact_03"],
+            "every fact packs in full and the carrier never enters the pack"
+        );
+        let fact_bytes: usize = plain
+            .entries
+            .iter()
+            .map(|entry| expect_ok(serialized_len(entry), "serialized"))
+            .sum();
+        assert_eq!(
+            plain.tokens_used, fact_bytes,
+            "the carrier charges no tokens"
+        );
+        assert!(
+            plain.tokens_used <= tight_budget,
+            "the pack stays within budget: {}",
+            plain.tokens_used
+        );
+
+        // Ranked and whitespace-query paths agree on the digest and exclude the carrier too.
+        for (query, label) in [
+            (Some("canary rollout"), "ranked"),
+            (Some("   \t... "), "whitespace"),
+        ] {
+            let released = expect_ok(
+                knowledge_release(
+                    &mut tx,
+                    &KnowledgeReleaseQuery {
+                        collection: "wren",
+                        scope: &scope,
+                        grant_revisions: &[],
+                        page_size: 2,
+                        after_entry_id: None,
+                        budget: tight_budget,
+                        query,
+                        exclude_entry_id: Some(carrier),
+                    },
+                )
+                .await,
+                label,
+            );
+            assert_eq!(
+                released.snapshot_digest, pinned.snapshot_digest,
+                "{label} release folds the pinned digest"
+            );
+            assert!(
+                released
+                    .entries
+                    .iter()
+                    .all(|entry| entry.entry_id != carrier),
+                "{label} release never packs the carrier"
+            );
+            assert!(released.tokens_used <= tight_budget);
+        }
+        let _ = tx.rollback().await;
+        drop(lease);
+
+        // The carrier stays readable, with its cognition module intact.
+        let mut lease = hold(&store).await;
+        let mut tx = lease.begin().await.expect("begin");
+        let read = expect_ok(
+            read_entry(&mut tx, "wren", carrier).await,
+            "the carrier stays readable",
+        );
+        let _ = tx.rollback().await;
+        assert_eq!(read.entry_id, carrier);
+        assert!(module_of(&read).is_object(), "the carrier keeps its module");
+    }
+
+    /// AC-1.1: pin and release fold one snapshot digest (with and without the carrier exclusion)
+    /// and a `knowledge_list_page` cursor naming the carrier still continues a recall pack.
+    #[tokio::test]
+    async fn carrier_exclusion_preserves_pin_release_digest_parity_and_page_cursors() {
+        let temp = TempDir::new().expect("temp dir");
+        let store = MindStore::open(&temp.path().join("carrier_digest.db"))
+            .await
+            .expect("open store");
+        let mut lease = hold(&store).await;
+        let mut tx = lease.begin().await.expect("begin");
+        for (entry_id, summary) in [
+            ("ke_carrier", "the carrier body"),
+            ("ke_fact_01", "canary deployment notes"),
+            ("ke_fact_02", "canary rollback notes"),
+        ] {
+            expect_ok(
+                write_entry(
+                    &mut tx,
+                    "wren",
+                    named_summary_entry(entry_id, entry_id, summary, &["canary"]),
+                    None,
+                )
+                .await,
+                "seed",
+            );
+        }
+        tx.commit().await.expect("commit seed");
+        drop(lease);
+
+        let scope = scope_of("wren");
+        let carrier = "ke_carrier";
+        let first = expect_ok(
+            page(&store, &scope, "p_wren", "spc_wren", "wren", 1, None).await,
+            "the first page",
+        );
+        assert_eq!(
+            first.entries.first().map(|entry| entry.entry_id.as_str()),
+            Some(carrier),
+            "the carrier sorts first in this collection"
+        );
+        let cursor = first.next_cursor.clone().expect("the page continues");
+
+        let mut lease = hold(&store).await;
+        let mut tx = lease.begin().await.expect("begin");
+        let pinned = expect_ok(
+            knowledge_pin(
+                &mut tx,
+                &KnowledgePinQuery {
+                    collection: "wren",
+                    principal_id: "p_wren",
+                    space_id: "spc_wren",
+                    scope: &scope,
+                    cursor: Some(&cursor),
+                    grant_revisions: &[],
+                    exclude_entry_id: Some(carrier),
+                },
+            )
+            .await,
+            "the pin follows a page cursor that names the carrier",
+        );
+        assert_eq!(pinned.after_entry_id.as_deref(), Some(carrier));
+        let pinned_without = expect_ok(
+            knowledge_pin(
+                &mut tx,
+                &KnowledgePinQuery {
+                    collection: "wren",
+                    principal_id: "p_wren",
+                    space_id: "spc_wren",
+                    scope: &scope,
+                    cursor: None,
+                    grant_revisions: &[],
+                    exclude_entry_id: None,
+                },
+            )
+            .await,
+            "the pin without exclusion",
+        );
+        assert_eq!(
+            pinned.snapshot_digest, pinned_without.snapshot_digest,
+            "snapshot digest semantics are unchanged by the packing exclusion"
+        );
+        assert_eq!(
+            expect_ok(decode_page_cursor(&cursor), "the page cursor").snapshot_digest,
+            pinned.snapshot_digest,
+            "a page cursor and the recall pin bind one digest"
+        );
+
+        let continued = expect_ok(
+            knowledge_release(
+                &mut tx,
+                &KnowledgeReleaseQuery {
+                    collection: "wren",
+                    scope: &scope,
+                    grant_revisions: &[],
+                    page_size: 2,
+                    after_entry_id: pinned.after_entry_id.as_deref(),
+                    budget: usize::MAX,
+                    query: None,
+                    exclude_entry_id: Some(carrier),
+                },
+            )
+            .await,
+            "the release continues after the carrier",
+        );
+        let ids: Vec<&str> = continued
+            .entries
+            .iter()
+            .map(|entry| entry.entry_id.as_str())
+            .collect();
+        assert_eq!(ids, ["ke_fact_01", "ke_fact_02"]);
+        assert_eq!(continued.snapshot_digest, pinned.snapshot_digest);
+        let _ = tx.rollback().await;
     }
 
     /// The pin folds the whole admitted sequence without decoding a page or hydrating one: a
@@ -5446,6 +5730,7 @@ mod tests {
                     scope: &scope,
                     cursor: None,
                     grant_revisions: &[],
+                    exclude_entry_id: None,
                 },
             )
             .await,
@@ -5471,6 +5756,7 @@ mod tests {
                     after_entry_id: None,
                     budget: usize::MAX,
                     query: None,
+                    exclude_entry_id: None,
                 },
             )
             .await,
@@ -5555,6 +5841,7 @@ mod tests {
                     after_entry_id: Some("ke_9999"),
                     budget: usize::MAX,
                     query: None,
+                    exclude_entry_id: None,
                 },
             )
             .await,
@@ -5582,6 +5869,7 @@ mod tests {
                     after_entry_id: None,
                     budget: 0,
                     query: None,
+                    exclude_entry_id: None,
                 },
             )
             .await,
@@ -5621,6 +5909,7 @@ mod tests {
                     after_entry_id: None,
                     budget: usize::MAX,
                     query: None,
+                    exclude_entry_id: None,
                 },
             )
             .await,
@@ -5648,6 +5937,7 @@ mod tests {
                     after_entry_id: None,
                     budget: 2 * size + size / 2,
                     query: None,
+                    exclude_entry_id: None,
                 },
             )
             .await,
@@ -5709,6 +5999,7 @@ mod tests {
                     after_entry_id: None,
                     budget: 1000,
                     query: None,
+                    exclude_entry_id: None,
                 },
             )
             .await,
@@ -5772,6 +6063,7 @@ mod tests {
                     after_entry_id: None,
                     budget: usize::MAX,
                     query: None,
+                    exclude_entry_id: None,
                 },
             )
             .await
@@ -5813,6 +6105,7 @@ mod tests {
                 scope: &scope,
                 cursor: Some(&cursor),
                 grant_revisions: &[],
+                exclude_entry_id: None,
             },
         )
         .await;
@@ -5918,6 +6211,7 @@ mod tests {
                     scope: &scope,
                     cursor: None,
                     grant_revisions: &[],
+                    exclude_entry_id: None,
                 },
             )
             .await,
@@ -5945,6 +6239,7 @@ mod tests {
                     after_entry_id: None,
                     budget: tight_budget,
                     query: Some("canary deployment rollback"),
+                    exclude_entry_id: None,
                 },
             )
             .await,
@@ -5969,6 +6264,7 @@ mod tests {
                     after_entry_id: None,
                     budget: tight_budget,
                     query: Some("发布策略"),
+                    exclude_entry_id: None,
                 },
             )
             .await,
@@ -5993,6 +6289,7 @@ mod tests {
                     after_entry_id: None,
                     budget: tight_budget,
                     query: Some("策"),
+                    exclude_entry_id: None,
                 },
             )
             .await,
@@ -6020,6 +6317,7 @@ mod tests {
                     after_entry_id: None,
                     budget: tight_budget,
                     query: Some("   \t... "),
+                    exclude_entry_id: None,
                 },
             )
             .await,
@@ -6050,6 +6348,7 @@ mod tests {
                     after_entry_id: Some("a_10"),
                     budget: tight_budget,
                     query: Some("canary deployment rollback"),
+                    exclude_entry_id: None,
                 },
             )
             .await,
@@ -6133,6 +6432,7 @@ mod tests {
                     scope: &scope,
                     cursor: None,
                     grant_revisions: &grants,
+                    exclude_entry_id: None,
                 },
             )
             .await,
@@ -6149,6 +6449,7 @@ mod tests {
                     after_entry_id: None,
                     budget: 4096,
                     query: Some("发布策略"),
+                    exclude_entry_id: None,
                 },
             )
             .await,
@@ -6181,6 +6482,7 @@ mod tests {
                     after_entry_id: None,
                     budget: 4096,
                     query: Some("发布策略"),
+                    exclude_entry_id: None,
                 },
             )
             .await,
@@ -6357,6 +6659,7 @@ mod tests {
                     scope: &scope,
                     cursor: None,
                     grant_revisions: &[],
+                    exclude_entry_id: None,
                 },
             )
             .await,
@@ -6374,6 +6677,7 @@ mod tests {
                     after_entry_id: None,
                     budget,
                     query: Some("alpha beta gamma"),
+                    exclude_entry_id: None,
                 },
             )
             .await,
@@ -6414,6 +6718,7 @@ mod tests {
                     after_entry_id: None,
                     budget: fallback_budget,
                     query: Some("no_matching_token_here"),
+                    exclude_entry_id: None,
                 },
             )
             .await,
@@ -7010,6 +7315,7 @@ async fn fold_admitted(
     tx: &mut Transaction<'_, Sqlite>,
     collection: &str,
     scope: &Scope,
+    exclude_entry_id: Option<&str>,
     digest: &mut KnowledgeDigest,
     mut visit: impl FnMut(&str, i64, &KnowledgeEntry) -> SpokeResult<()>,
 ) -> SpokeResult<()> {
@@ -7028,6 +7334,11 @@ async fn fold_admitted(
         };
         match admit_row(digest, scope, &entry_id, revision, &payload) {
             SpokeResult::Ok(Some(entry)) => {
+                // The excluded carrier still folds into the snapshot digest so page cursors
+                // keep agreeing, but it is never offered to the caller's walk.
+                if exclude_entry_id == Some(entry_id.as_str()) {
+                    continue;
+                }
                 if let SpokeResult::Reject(reject) = visit(&entry_id, revision, &entry) {
                     return SpokeResult::Reject(reject);
                 }
@@ -7067,10 +7378,12 @@ const PAGE_CONTINUATION_SQL: &str = "SELECT entry_id, revision, payload FROM kno
 /// retains nothing is never hydrated, so a release whose budget is spent — or whose cursor already
 /// passed the page — pays only the digest. A declined row never latches the walk: a later, smaller
 /// row may still fit.
+#[allow(clippy::too_many_arguments)]
 async fn page_admitted(
     tx: &mut Transaction<'_, Sqlite>,
     collection: &str,
     scope: &Scope,
+    exclude_entry_id: Option<&str>,
     page_size: usize,
     mut keep: impl FnMut(&str, &KnowledgeEntry) -> SpokeResult<bool>,
     digest: &mut KnowledgeDigest,
@@ -7109,14 +7422,19 @@ async fn page_admitted(
         let mut entries: Vec<KnowledgeEntry> = Vec::with_capacity(rows.len());
         for (entry_id, revision, payload) in rows {
             match admit_row(digest, scope, &entry_id, revision, &payload) {
-                SpokeResult::Ok(Some(entry)) => match keep(&entry_id, &entry) {
-                    SpokeResult::Ok(true) => {
-                        admitted.push((entry_id, revision));
-                        entries.push(entry);
+                SpokeResult::Ok(Some(entry)) => {
+                    if exclude_entry_id == Some(entry_id.as_str()) {
+                        continue;
                     }
-                    SpokeResult::Ok(false) => {}
-                    SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-                },
+                    match keep(&entry_id, &entry) {
+                        SpokeResult::Ok(true) => {
+                            admitted.push((entry_id, revision));
+                            entries.push(entry);
+                        }
+                        SpokeResult::Ok(false) => {}
+                        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                    }
+                }
                 SpokeResult::Ok(None) => {}
                 SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
             }
@@ -7162,6 +7480,10 @@ pub struct KnowledgePinQuery<'a> {
     /// The caller's opaque `kp1.` cursor, when the plan carried one.
     pub cursor: Option<&'a str>,
     pub grant_revisions: &'a [(String, i64)],
+    /// The registered cognition carrier the release must not pack. The pin still folds every
+    /// admitted row into its digest, so the snapshot and its `knowledge_list_page` cursors stay
+    /// unchanged; the exclusion is applied when the release packs entries.
+    pub exclude_entry_id: Option<&'a str>,
 }
 
 /// Pin the collection's whole admitted sequence without retaining a single entry: the same digest
@@ -7200,6 +7522,7 @@ pub async fn knowledge_pin(
         tx,
         query.collection,
         query.scope,
+        None,
         &mut digest,
         |entry_id, _, _| {
             if !saw_after {
@@ -7251,6 +7574,10 @@ pub struct KnowledgeReleaseQuery<'a> {
     /// `(score DESC, entry_id ASC)` while the snapshot digest still folds in strict
     /// `entry_id ASC` order.
     pub query: Option<&'a str>,
+    /// The registered cognition carrier, excluded from the packed entries and `tokens_used` on
+    /// every path (plain, cursor, ranked and its follow-up pass) while the snapshot digest still
+    /// folds it.
+    pub exclude_entry_id: Option<&'a str>,
 }
 
 /// Stream the admitted sequence into the remaining byte budget and fold the same digest the pin
@@ -7300,6 +7627,7 @@ pub async fn knowledge_release(
         tx,
         query.collection,
         query.scope,
+        query.exclude_entry_id,
         query.page_size,
         keep,
         &mut digest,
@@ -7455,6 +7783,7 @@ async fn stream_admitted(
     collection: &str,
     scope: &Scope,
     after_entry_id: Option<&str>,
+    exclude_entry_id: Option<&str>,
     mut visit: impl FnMut(&str, &KnowledgeEntry) -> SpokeResult<()>,
 ) -> SpokeResult<()> {
     let mut rows = match after_entry_id {
@@ -7482,6 +7811,9 @@ async fn stream_admitted(
             Ok(row) => row,
             Err(error) => return internal_error_string(&error),
         };
+        if exclude_entry_id == Some(entry_id.as_str()) {
+            continue;
+        }
         let entry = match decode(&payload) {
             SpokeResult::Ok(entry) => entry,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
@@ -7523,6 +7855,7 @@ async fn knowledge_release_ranked(
         tx,
         query.collection,
         query.scope,
+        query.exclude_entry_id,
         &mut digest,
         |entry_id, _, entry| {
             if query.budget == 0 {
@@ -7610,6 +7943,7 @@ async fn knowledge_release_ranked(
             query.collection,
             query.scope,
             None,
+            query.exclude_entry_id,
             |entry_id, entry| {
                 let base_size = match serialized_len(entry) {
                     SpokeResult::Ok(size) => size,
@@ -7699,6 +8033,7 @@ async fn knowledge_release_ranked(
                 query.collection,
                 query.scope,
                 Some(after_id.as_str()),
+                query.exclude_entry_id,
                 |entry_id, entry| {
                     let base_size = match serialized_len(entry) {
                         SpokeResult::Ok(size) => size,

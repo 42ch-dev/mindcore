@@ -94,8 +94,9 @@ const RETIRED_ADOPT_TOOL: &str = "tools.mindcore.adopt";
 /// runtime serves, or anything under the id a retired tool once answered. Host tools keep every
 /// other id, inside the namespace and out.
 ///
-/// The set is derived from [`WorkflowTools::advertised`] — the one list advertisement and
-/// installation both read — so a tool added there is reserved without touching this filter.
+/// The set is derived from [`WorkflowTools::advertised_ids`] — the runtime's own tool catalog,
+/// independent of which surface installs a reasoner — so a tool added there is reserved without
+/// touching this filter.
 fn reserved_tools() -> Vec<&'static str> {
     let mut reserved: Vec<&str> = crate::tools::WorkflowTools::advertised_ids();
     reserved.push(crate::tools::READ_CONTAINER_VIEW);
@@ -927,10 +928,13 @@ pub struct ServeFaces {
     /// name different tenants for one principal.
     pub principal_tenants: Arc<BTreeMap<String, String>>,
     /// Providers and the domain lens injected into each workflow call.
+    ///
+    /// `tools.mindcore.deliberate` — and with it the `spoke-judgment` capability — is advertised
+    /// only when `providers.reasoner` is `Some`; without a reasoner the surface omits both.
     pub providers: MindProviders,
     /// Additional host tools: every descriptor is advertised and its handler installed, except
     /// registrations carrying one of the runtime's reserved tool ids from [`reserved_tools`] —
-    /// the workflow tools from [`WorkflowTools::advertised`], the knowledge, extension, and frame
+    /// the workflow tools from [`WorkflowTools::advertised_ids`], the knowledge, extension, and frame
     /// tools (`read_container_view`, `knowledge_write_receipt`, `delete_knowledge_document`,
     /// `knowledge_history_get`, `knowledge_publish_batch`, `knowledge_batch_identity`,
     /// `assemble_mind_frame`), and the retired `tools.mindcore.adopt` — which are dropped on
@@ -1155,8 +1159,9 @@ fn fault_out_of_admission<T>(fault: &SpokeReject) -> T {
 /// service is attached and the transfer family flag when that service reports every one of
 /// [`TRANSFER_OPERATIONS`]; the three knowledge flags (`spoke-knowledge`,
 /// `spoke-knowledge-scoped`, `spoke-knowledge-view`), `spoke-history`, and
-/// `spoke-knowledge-adoption` when each face is composed. No other family is composed, so none is
-/// advertised.
+/// `spoke-knowledge-adoption` when each face is composed. `spoke-judgment` follows the served
+/// `deliberate` tool, which is installed only when the host supplied a reasoner. No other family
+/// is composed, so none is advertised.
 fn face_capabilities(
     memory: Option<&dyn ServedMemory>,
     knowledge: bool,

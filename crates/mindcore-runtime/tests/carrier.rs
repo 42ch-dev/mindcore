@@ -70,6 +70,8 @@ fn the_frame_carrier_keeps_the_hard_and_procedure_parts_apart() {
             now,
         },
         host_ext_keys: Vec::new(),
+        cognition: None,
+        fact_knowledge: Vec::new(),
     };
 
     let carried = serde_json::to_value(&frame).expect("the frame serializes onto the carrier");

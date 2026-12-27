@@ -264,13 +264,16 @@ test("the deterministic journey writes, replays and pages past the collection bo
   }
   expect(refusalOf(malformed).code).toBe("CURSOR_INVALID");
 
-  // The context pack streams the same admitted rows into its Knowledge slot, page by page.
+  // The context pack streams the same admitted rows except the registered carrier into its
+  // Knowledge slot, page by page.
   const pack = await handle.recallContext({
     recall: recallInput,
     maxTokens: 2_000_000,
     knowledge: { pageSize: 512 },
   });
-  expect(pack.knowledge.map((row) => row.entryId)).toEqual(listed);
+  expect(pack.knowledge.map((row) => row.entryId)).toEqual(
+    listed.filter((entryId) => entryId !== mind.carrierEntryId),
+  );
   expect(pack.records.map((record) => record.recordId)).toEqual(reviewed.recordIds);
   expect(pack.tokensUsed).toBeGreaterThan(0);
 
