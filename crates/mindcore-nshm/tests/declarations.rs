@@ -68,6 +68,12 @@ fn the_paged_reads_are_declared() {
         "export interface MemoryRecordsPageView",
         "knowledgeGet(entryId: string, revision?: number | null): Promise<KnowledgeEntryView>;",
         "knowledgeListPage(options: KnowledgeListPageOptions): Promise<KnowledgeEntryPageView>;",
+        "listRetiredKnowledge(limit: number, cursor?: string | null): Promise<KnowledgeRetiredPageView>;",
+        "knowledgeHistory(entryId: string): Promise<KnowledgeHistoryChainView>;",
+        "export interface KnowledgeRetiredEntryView",
+        "export interface KnowledgeRetiredPageView",
+        "export interface KnowledgeHistoryNodeView",
+        "export interface KnowledgeHistoryChainView",
         "cognitionRead(): Promise<CognitionView | null>;",
         "recall(input: RecallInput): Promise<MemoryRecallPageView>;",
         "recordsList(input: RecordsListInput): Promise<MemoryRecordsPageView>;",
@@ -94,6 +100,28 @@ fn the_paged_reads_are_declared() {
         "records: (unknown)[];",
     ] {
         assert!(dts.contains(expected), "missing `{expected}` in:\n{dts}");
+    }
+    for (name, fields) in [
+        (
+            "KnowledgeRetiredEntryView",
+            "entryId: string; revision: number; supersededBy?: string | null;
+             revokedAt?: string | null; entry: KnowledgeEntryView;",
+        ),
+        (
+            "KnowledgeRetiredPageView",
+            "entries: (KnowledgeRetiredEntryView)[]; nextCursor?: string | null;",
+        ),
+        (
+            "KnowledgeHistoryNodeView",
+            "entryId: string; revision: number; supersededBy?: string | null;
+             revokedAt?: string | null; entry: KnowledgeEntryView; revisions: (number)[];",
+        ),
+        (
+            "KnowledgeHistoryChainView",
+            "entryId: string; nodes: (KnowledgeHistoryNodeView)[]; cycle: boolean; truncated: boolean;",
+        ),
+    ] {
+        assert_interface_fields(dts, name, fields);
     }
     // `recordsList` takes the subject and the selection it applies, both optional.
     for expected in [
@@ -158,6 +186,13 @@ fn the_write_surface_is_declared() {
         "knowledgePutCarrier(input: KnowledgePutCarrierWriteRequest): Promise<KnowledgePutWriteResult>;",
         "supersedeKnowledge(input: KnowledgeSupersedeWriteRequest): Promise<KnowledgeRetireWriteResult>;",
         "revokeKnowledge(input: KnowledgeRevokeWriteRequest): Promise<KnowledgeRetireWriteResult>;",
+        "updateRecord(input: UpdateRecordWriteRequest): Promise<UpdateRecordWriteResult>;",
+        "deleteRecord(input: DeleteRecordWriteRequest): Promise<DeleteRecordWriteResult>;",
+        "export interface UpdateRecordWriteRequest",
+        "export interface DeleteRecordWriteRequest",
+        "export interface RecordWriteReceipt",
+        "export interface UpdateRecordWriteResult",
+        "export interface DeleteRecordWriteResult",
         "writeDocument(input: DocumentWriteRequest): Promise<KnowledgePutWriteResult>;",
         "writeReceipt(query: WriteReceiptQuery): Promise<WriteReceipt>;",
         // The state and operation vocabularies are the wire's own strings.
@@ -396,6 +431,29 @@ fn the_production_surface_is_declared() {
              createdAt?: string | null; completedAt?: string | null;",
         ),
         ("WriteTargetOutcome", "published: boolean;"),
+        (
+            "UpdateRecordWriteRequest",
+            "idempotencyKey: string; recordId: string; expectedRevision: number; content: unknown;",
+        ),
+        (
+            "DeleteRecordWriteRequest",
+            "idempotencyKey: string; recordId: string; expectedRevision: number;
+             reason?: string | null;",
+        ),
+        (
+            "RecordWriteReceipt",
+            "receiptId: string; idempotencyKey: string; requestDigest: string; operation: string;
+             state: WriteReceiptState; principalId: string; mindId: string;
+             createdAt: string; completedAt: string;",
+        ),
+        (
+            "UpdateRecordWriteResult",
+            "recordId: string; revision: number; receipt: RecordWriteReceipt;",
+        ),
+        (
+            "DeleteRecordWriteResult",
+            "recordId: string; tombstoned: boolean; receipt: RecordWriteReceipt;",
+        ),
     ] {
         assert_interface_fields(dts, name, fields);
     }
@@ -437,6 +495,22 @@ fn the_deliberation_surface_is_declared() {
     );
 }
 
+#[test]
+fn the_rust_only_embedder_seam_never_crosses_into_typescript() {
+    let dts = declarations().declarations;
+    let shipped = include_str!("../nsh-api/types/mindcore.d.ts");
+    for surface in ["setEmbedder", "set_embedder"] {
+        assert!(
+            !dts.contains(surface),
+            "generated declarations must omit `{surface}`:\n{dts}"
+        );
+        assert!(
+            !shipped.contains(surface),
+            "shipped mindcore.d.ts must omit `{surface}`"
+        );
+    }
+}
+
 #[cfg(not(feature = "deliberation"))]
 #[test]
 fn the_default_surface_omits_deliberation() {
@@ -450,6 +524,8 @@ fn the_default_surface_omits_deliberation() {
         "DeliberateOutcomeView",
         "DeliberateOutcomeKind",
         "setProviders",
+        "setEmbedder",
+        "set_embedder",
     ] {
         assert!(
             !dts.contains(absent),
@@ -478,6 +554,8 @@ fn the_candidate_list_and_mind_frame_surfaces_are_declared() {
         "export interface FrameTokenMeterView",
         "export interface FrameCompletenessFlagsView",
         "export interface MindFrameView",
+        "export interface RetrievalReadinessView",
+        "export type ChannelReadinessKind = \"served\" | \"unavailable\";",
         "listCandidates(input: CandidatesListInput): Promise<MemoryCandidatesPageView>;",
         "assembleMindFrame(input: AssembleMindFrameInput): Promise<MindFrameView>;",
     ] {
@@ -515,11 +593,19 @@ fn the_candidate_list_and_mind_frame_surfaces_are_declared() {
             "text: string; query?: FrameVectorQuery | null; k: number; perDocumentCap: number;",
         ),
         (
+            "FrameCompletenessFlagsView",
+            "retrievalReadiness?: RetrievalReadinessView | null;",
+        ),
+        (
+            "RetrievalReadinessView",
+            "lexical: ChannelReadinessKind; vector: ChannelReadinessKind; truncated: number;",
+        ),
+        (
             "MindFrameView",
             "m0: string; m1: (FrameRuleView)[]; m1Proc: (FrameProcedureView)[];
              m2: (unknown)[]; mDelta: string; modHints: (string)[];
              completenessFlags: FrameCompletenessFlagsView; watermark: unknown;
-             hostExtKeys: (string)[];",
+             hostExtKeys: (string)[]; cognition?: unknown | null; facts: (unknown)[];",
         ),
     ] {
         assert_interface_fields(dts, name, fields);

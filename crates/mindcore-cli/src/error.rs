@@ -63,6 +63,30 @@ impl CliError {
         )
     }
 
+    /// `mcp` is a stdio server loop, not an inline command `MindcoreApp::execute` can run.
+    pub fn mcp_requires_serve_stdio() -> Self {
+        Self::invalid_input(
+            "`mcp` runs the stdio server loop and cannot be executed inline; call MindcoreApp::serve_stdio instead",
+        )
+    }
+
+    pub fn capability_unavailable(operation: &str) -> Self {
+        let mut details = Map::new();
+        details.insert("operation".to_owned(), Value::String(operation.to_owned()));
+        details.insert(
+            "required_provider".to_owned(),
+            Value::String("Reasoner".to_owned()),
+        );
+        Self::new(
+            "CAPABILITY_UNAVAILABLE",
+            format!(
+                "'{operation}' is not installed in this binary; compose a MindcoreCliBuilder with an injected Reasoner provider to enable it"
+            ),
+            Some(Value::Object(details)),
+            EXIT_INVALID_INPUT,
+        )
+    }
+
     pub fn from_reject(reject: SpokeReject) -> Self {
         let reason = reject
             .details

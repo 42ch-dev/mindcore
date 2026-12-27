@@ -19,8 +19,9 @@ use mindcore_runtime::ingest::SourceDocument;
 use mindcore_runtime::{
     AbsorbCandidateOutcome, Capture, KnowledgeAdoptRequest, KnowledgeAdoptResponse, KnowledgeEntry,
     KnowledgeRetireOutcome, MemoryCandidatesReviewDecision, MemoryGrantsGrantRequest,
-    MemoryGrantsListRequest, MemoryGrantsRevokeRequest, MemorySubjectsEnsureRequest,
-    MemoryWriteReceipt, MemoryWriteReceiptState, Mind, Receipt, ReceiptOutcome,
+    MemoryGrantsListRequest, MemoryGrantsRevokeRequest, MemoryRecordsDeleteRequest,
+    MemoryRecordsUpdateRequest, MemorySubjectsEnsureRequest, MemoryWriteReceipt,
+    MemoryWriteReceiptState, Mind, Receipt, ReceiptOutcome,
 };
 use nsh_core::JsonValue;
 use nsh_core::element::{JsError, JsObject, PropEnum};
@@ -385,6 +386,79 @@ pub struct KnowledgeRetireWriteResult {
     pub replayed: bool,
 }
 
+/// One Memory record update to write: the record, the revision it expects and the new content.
+#[derive(Debug, Clone, JsObject)]
+#[prop(exact)]
+pub struct UpdateRecordWriteRequest {
+    /// The caller key; `1` to `128` bytes and no control characters.
+    pub idempotency_key: String,
+    /// The record to update.
+    pub record_id: String,
+    /// The revision the caller expects; a moved revision refuses `REVISION_CONFLICT`.
+    pub expected_revision: u64,
+    /// The new content, exactly as the wire carries it.
+    pub content: JsonValue,
+}
+
+/// One Memory record deletion to write: the record and the revision it expects.
+#[derive(Debug, Clone, JsObject)]
+#[prop(exact)]
+pub struct DeleteRecordWriteRequest {
+    /// The caller key; `1` to `128` bytes and no control characters.
+    pub idempotency_key: String,
+    /// The record to tombstone.
+    pub record_id: String,
+    /// The revision the caller expects; a moved revision refuses `REVISION_CONFLICT`.
+    pub expected_revision: u64,
+    /// An optional human-readable reason recorded on the tombstone.
+    pub reason: Option<String>,
+}
+
+/// The receipt fields one record update or deletion answers with.
+#[derive(Debug, Clone, JsObject)]
+pub struct RecordWriteReceipt {
+    /// The `memory_receipts` receipt id.
+    pub receipt_id: String,
+    /// The caller key the write ran under.
+    pub idempotency_key: String,
+    /// The request digest the receipt binds.
+    pub request_digest: String,
+    /// The operation wire name (`"memory.records.update"` or `"memory.records.delete"`).
+    pub operation: String,
+    /// The state the receipt reports.
+    pub state: WriteReceiptState,
+    /// The authenticated principal the receipt names.
+    pub principal_id: String,
+    /// The Mind that owns the record.
+    pub mind_id: String,
+    /// The RFC 3339 instant the receipt was created at.
+    pub created_at: String,
+    /// The RFC 3339 instant the write settled.
+    pub completed_at: String,
+}
+
+/// One record update's answer: the record and revision it assigned, and its receipt.
+#[derive(Debug, Clone, JsObject)]
+pub struct UpdateRecordWriteResult {
+    /// The updated record id.
+    pub record_id: String,
+    /// The revision the update assigned.
+    pub revision: u64,
+    /// The receipt the update settled under the caller's key.
+    pub receipt: RecordWriteReceipt,
+}
+
+/// One record deletion's answer: the tombstoned record and its receipt.
+#[derive(Debug, Clone, JsObject)]
+pub struct DeleteRecordWriteResult {
+    /// The tombstoned record id.
+    pub record_id: String,
+    /// Whether the record is tombstoned.
+    pub tombstoned: bool,
+    /// The receipt the deletion settled under the caller's key.
+    pub receipt: RecordWriteReceipt,
+}
+
 /// One subject to ensure.
 #[derive(Debug, Clone, JsObject)]
 #[prop(exact)]
@@ -708,6 +782,101 @@ pub(crate) async fn review(
             written.receipt,
             written.replayed,
         ),
+    })
+}
+
+/// Updates one Memory record's content under the caller's key.
+pub(crate) async fn update_record(
+    mind: &Mind,
+    mind_id: &str,
+    input: UpdateRecordWriteRequest,
+) -> Result<UpdateRecordWriteResult, JsError> {
+    validate_key(&input.idempotency_key)?;
+    validate_text(&input.record_id, "RECORD_ID_INVALID", "the record id")?;
+    let request: MemoryRecordsUpdateRequest = decoded(
+        serde_json::from_value(json!({
+            "space_id": mind_id,
+            "record_id": input.record_id,
+            "content": input.content,
+            "expected_revision": input.expected_revision,
+            "idempotency_key": input.idempotency_key,
+        })),
+        "the record update request",
+    )?;
+    let body = printed(serde_json::to_value(resolve(
+        mind.update_record(&request).await,
+    )?))?;
+    let receipt = record_receipt(&body)?;
+    let result = receipt_result(&body);
+    Ok(UpdateRecordWriteResult {
+        record_id: text(result, "record_id")?,
+        revision: number(result, "revision")?
+            .ok_or_else(|| unexpected("the authority's record update carries no `revision`"))?,
+        receipt,
+    })
+}
+
+/// Tombstones one Memory record under the caller's key.
+pub(crate) async fn delete_record(
+    mind: &Mind,
+    mind_id: &str,
+    input: DeleteRecordWriteRequest,
+) -> Result<DeleteRecordWriteResult, JsError> {
+    validate_key(&input.idempotency_key)?;
+    validate_text(&input.record_id, "RECORD_ID_INVALID", "the record id")?;
+    let mut payload = serde_json::Map::new();
+    payload.insert("space_id".to_owned(), JsonValue::String(mind_id.to_owned()));
+    payload.insert("record_id".to_owned(), JsonValue::String(input.record_id));
+    payload.insert(
+        "expected_revision".to_owned(),
+        serde_json::json!(input.expected_revision),
+    );
+    payload.insert(
+        "idempotency_key".to_owned(),
+        JsonValue::String(input.idempotency_key),
+    );
+    if let Some(reason) = input.reason {
+        payload.insert("reason".to_owned(), JsonValue::String(reason));
+    }
+    let request: MemoryRecordsDeleteRequest = decoded(
+        serde_json::from_value(JsonValue::Object(payload)),
+        "the record deletion request",
+    )?;
+    let body = printed(serde_json::to_value(resolve(
+        mind.delete_record(&request).await,
+    )?))?;
+    let receipt = record_receipt(&body)?;
+    let result = receipt_result(&body);
+    Ok(DeleteRecordWriteResult {
+        record_id: text(result, "record_id")?,
+        tombstoned: result
+            .get("tombstoned")
+            .and_then(JsonValue::as_bool)
+            .ok_or_else(|| unexpected("the authority's record deletion carries no `tombstoned`"))?,
+        receipt,
+    })
+}
+
+/// The receipt fields a committed record mutation answers with.
+fn record_receipt(body: &JsonValue) -> Result<RecordWriteReceipt, JsError> {
+    let state = match text(body, "status")?.as_str() {
+        "committed" => WriteReceiptState::Committed,
+        other => {
+            return Err(unexpected(format!(
+                "the authority's receipt carries unexpected status `{other}`"
+            )));
+        }
+    };
+    Ok(RecordWriteReceipt {
+        receipt_id: text(body, "receipt_id")?,
+        idempotency_key: text(body, "idempotency_key")?,
+        request_digest: text(body, "payload_digest")?,
+        operation: text(body, "op")?,
+        state,
+        principal_id: text(body, "requester_principal_id")?,
+        mind_id: text(body, "space_id")?,
+        created_at: text(body, "created_at")?,
+        completed_at: text(body, "completed_at")?,
     })
 }
 

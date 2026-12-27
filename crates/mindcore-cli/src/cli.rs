@@ -18,6 +18,16 @@ pub enum ModeArg {
     ReadWrite,
 }
 
+impl ModeArg {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ModeArg::Auto => "auto",
+            ModeArg::ReadOnly => "read_only",
+            ModeArg::ReadWrite => "read_write",
+        }
+    }
+}
+
 impl From<ModeArg> for OpenMode {
     fn from(value: ModeArg) -> Self {
         match value {
@@ -82,6 +92,18 @@ pub struct Cli {
 
 #[derive(Clone, Debug, Subcommand)]
 pub enum Command {
+    /// Idempotently create the authority root, tenant, Mind, and default subject, and emit a
+    /// copy-ready credential-free MCP client configuration.
+    Init {
+        /// Optional human-readable display name for a newly created Mind.
+        #[arg(long)]
+        display_name: Option<String>,
+
+        /// Default subject to ensure idempotently (default: `default`).
+        #[arg(long, default_value = "default")]
+        subject: String,
+    },
+
     /// Manage Minds in the tenant authority (create, list, get).
     Mind {
         #[command(subcommand)]
@@ -104,6 +126,12 @@ pub enum Command {
     Candidates {
         #[command(subcommand)]
         command: CandidatesCommand,
+    },
+
+    /// Read or mutate live memory records within the target Mind.
+    Memory {
+        #[command(subcommand)]
+        command: MemoryCommand,
     },
 
     /// Assemble a deterministic MindFrame via the authenticated frame composition.
@@ -299,6 +327,14 @@ pub enum Command {
         #[arg(long)]
         quote_span: Option<String>,
 
+        /// Typed provenance kind stored at `extensions.mindcore.provenance_kind` (default: `document_span`).
+        #[arg(long, value_enum, default_value_t = SourceKindArg::DocumentSpan)]
+        source_kind: SourceKindArg,
+
+        /// Provenance reference for `conversation_ref` (`conversation_id:turn_id:message_id` or JSON) or `manual_note` (`author_id:note` or JSON).
+        #[arg(long)]
+        source_ref: Option<String>,
+
         /// Optional JSON object merged into wire `extensions` (may supply `mindcore.source_id` / `mindcore.quote_span`).
         #[arg(long)]
         extensions_json: Option<String>,
@@ -306,6 +342,78 @@ pub enum Command {
         /// Opt-in: immediately promote captured candidate(s) (default: false; requires `--allow-admin-writes`, live `review` + `records_write` grants, and no `--journal-dir` in `shared_sqlite`).
         #[arg(long)]
         auto_promote: bool,
+    },
+
+    /// Settle one capture through a host-injected Reasoner (advertised only when one is installed).
+    Absorb {
+        /// Subject identifier this capture belongs to.
+        #[arg(long)]
+        subject: String,
+
+        /// Plain-text capture content (wrapped as `{"text": "..."}`).
+        #[arg(long, conflicts_with = "content_json")]
+        content: Option<String>,
+
+        /// Raw JSON object capture content (must include `text` as required by SPOKE).
+        #[arg(long, conflicts_with = "content")]
+        content_json: Option<String>,
+
+        /// Optional context placement identifier (defaults to shared).
+        #[arg(long)]
+        context: Option<String>,
+
+        /// Optional kind hint passed through to SPOKE capture.
+        #[arg(long)]
+        kind_hint: Option<String>,
+
+        /// Optional RFC 3339 occurrence timestamp.
+        #[arg(long)]
+        occurred_at: Option<String>,
+
+        /// Mandatory idempotency key (1..=128 bytes, no control characters).
+        #[arg(long)]
+        idempotency_key: String,
+
+        /// Source identifier stored at `extensions.mindcore.source_id`.
+        #[arg(long)]
+        source_id: Option<String>,
+
+        /// Quote span JSON object stored at `extensions.mindcore.quote_span`.
+        #[arg(long)]
+        quote_span: Option<String>,
+
+        /// Typed provenance kind stored at `extensions.mindcore.provenance_kind` (default: `document_span`).
+        #[arg(long, value_enum, default_value_t = SourceKindArg::DocumentSpan)]
+        source_kind: SourceKindArg,
+
+        /// Provenance reference for `conversation_ref` (`conversation_id:turn_id:message_id` or JSON) or `manual_note` (`author_id:note` or JSON).
+        #[arg(long)]
+        source_ref: Option<String>,
+
+        /// Optional JSON object merged into wire `extensions`.
+        #[arg(long)]
+        extensions_json: Option<String>,
+    },
+
+    /// Deliberate one cognition target over explicit evidence (requires a host-injected Reasoner
+    /// and the `deliberation` feature).
+    #[cfg(feature = "deliberation")]
+    Deliberate {
+        /// `CognitionTarget` JSON string.
+        #[arg(long, conflicts_with = "file")]
+        target_json: Option<String>,
+
+        /// Path to a JSON file containing a `CognitionTarget`.
+        #[arg(long, conflicts_with = "target_json")]
+        file: Option<PathBuf>,
+
+        /// Evidence JSON array of `{"id": string, "text": string}` objects (default: `[]`).
+        #[arg(long)]
+        evidence_json: Option<String>,
+
+        /// Elapsed-time budget in milliseconds (default: 30000).
+        #[arg(long)]
+        timeout_ms: Option<u64>,
     },
 
     /// Admin write: review a pending memory candidate (requires `--allow-admin-writes`).
@@ -442,6 +550,69 @@ pub enum KnowledgeCommand {
         #[arg(long)]
         idempotency_key: String,
     },
+
+    /// List retired (superseded or revoked) knowledge entries.
+    Retired {
+        /// Positive page size (1..=512).
+        #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u32).range(1..=512))]
+        limit: u32,
+
+        /// Optional opaque `kr1.` keyset pagination cursor.
+        #[arg(long)]
+        cursor: Option<String>,
+    },
+
+    /// Walk one knowledge entry's persisted supersession history chain.
+    History {
+        /// Knowledge entry identifier.
+        #[arg(long)]
+        entry_id: String,
+    },
+}
+
+#[derive(Clone, Debug, Subcommand)]
+pub enum MemoryCommand {
+    /// Admin write: update one live memory record's content (requires `--allow-admin-writes`).
+    Update {
+        /// Record identifier.
+        #[arg(long)]
+        record_id: String,
+
+        /// Optimistic concurrency expected revision (positive integer).
+        #[arg(long)]
+        expected_revision: NonZeroU64,
+
+        /// Mandatory idempotency key (1..=128 bytes, no control characters).
+        #[arg(long)]
+        idempotency_key: String,
+
+        /// Replacement content JSON object (e.g. `{"text":"..."}`).
+        #[arg(long, conflicts_with = "file")]
+        content_json: Option<String>,
+
+        /// Path to a JSON file containing the replacement content object.
+        #[arg(long, conflicts_with = "content_json")]
+        file: Option<PathBuf>,
+    },
+
+    /// Admin write: tombstone one live memory record (requires `--allow-admin-writes`).
+    Delete {
+        /// Record identifier.
+        #[arg(long)]
+        record_id: String,
+
+        /// Optimistic concurrency expected revision (positive integer).
+        #[arg(long)]
+        expected_revision: NonZeroU64,
+
+        /// Mandatory idempotency key (1..=128 bytes, no control characters).
+        #[arg(long)]
+        idempotency_key: String,
+
+        /// Optional human-readable reason recorded on the tombstone.
+        #[arg(long)]
+        reason: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug, Subcommand)]
@@ -474,6 +645,40 @@ pub enum SourceCommand {
         /// Exclusive end byte offset.
         #[arg(long)]
         byte_end: u64,
+    },
+
+    /// Admin write: write one bare-Git source document (`spec.*`) (requires `--allow-admin-writes`).
+    Write {
+        /// Reserved source document entry identifier (must start with `spec.`).
+        #[arg(long)]
+        entry_id: String,
+
+        /// Exact UTF-8 source text (wrapped as a source envelope).
+        #[arg(long, conflicts_with = "file")]
+        text: Option<String>,
+
+        /// Path to a UTF-8 source file (wrapped as a source envelope).
+        #[arg(long, conflicts_with = "text")]
+        file: Option<PathBuf>,
+
+        /// Optional optimistic concurrency base revision of an existing document.
+        #[arg(long)]
+        expected_base_revision: Option<u64>,
+
+        /// Mandatory request id / idempotency key (1..=128 bytes, no control characters).
+        #[arg(long)]
+        request_id: String,
+    },
+
+    /// Admin write: import UTF-8 source files as a create-only batch (requires `--allow-admin-writes`).
+    Import {
+        /// Mandatory batch id / idempotency key (1..=128 bytes, no control characters).
+        #[arg(long)]
+        batch_id: String,
+
+        /// One or more UTF-8 source files to import.
+        #[arg(long = "file", required = true)]
+        files: Vec<PathBuf>,
     },
 }
 
@@ -612,4 +817,34 @@ pub enum ReceiptKind {
     Memory,
     Document,
     Knowledge,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub enum SourceKindArg {
+    #[default]
+    #[value(name = "document_span", alias = "document-span")]
+    DocumentSpan,
+    #[value(name = "conversation_ref", alias = "conversation-ref")]
+    ConversationRef,
+    #[value(name = "manual_note", alias = "manual-note")]
+    ManualNote,
+}
+
+impl SourceKindArg {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SourceKindArg::DocumentSpan => "document_span",
+            SourceKindArg::ConversationRef => "conversation_ref",
+            SourceKindArg::ManualNote => "manual_note",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "document_span" | "document-span" => Some(SourceKindArg::DocumentSpan),
+            "conversation_ref" | "conversation-ref" => Some(SourceKindArg::ConversationRef),
+            "manual_note" | "manual-note" => Some(SourceKindArg::ManualNote),
+            _ => None,
+        }
+    }
 }

@@ -1,15 +1,31 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use mindcore_runtime::ingest::IngestProviders;
 use mindcore_runtime::{
-    is_tenant_token, journal_dir, AccessMode, CallerId, HostServices, Mind, MindStore, OpenMode,
-    Principal, SpokeResult, TenantAuthorities, TenantDb, TenantRepos,
+    is_tenant_token, journal_dir, AccessMode, AdoptionRoute, CallerId, HostServices, Mind,
+    MindProviders, MindStore, OpenMode, Principal, SpokeResult, TenantAuthorities, TenantDb,
+    TenantRepos,
 };
 use serde_json::json;
 
 use crate::cli::ConnectionArgs;
 use crate::error::CliError;
 use crate::meta::{ENV_AUTHORITY_ROOT, ENV_MIND_ID, ENV_PRINCIPAL_ID, ENV_TENANT};
+
+/// The runtime seams a composed [`crate::MindcoreApp`] injects into every opened Mind.
+///
+/// The default composition is the runtime-free one: no providers, no ingest collaborators, no
+/// adoption route, and `HostServices::single_threaded()`.
+#[derive(Clone, Default)]
+pub struct RuntimeComposition {
+    pub providers: MindProviders,
+    pub ingest_providers: Option<IngestProviders>,
+    pub adoption_route: Option<AdoptionRoute>,
+    /// Execution seams for the store, repositories, and workflow calls; `None` uses
+    /// `HostServices::single_threaded()`.
+    pub host_services: Option<HostServices>,
+}
 
 /// Validated tenant-level connection configuration (does not require `--mind-id`).
 #[derive(Clone, Debug)]
@@ -164,6 +180,14 @@ pub fn access_mode_str(mode: AccessMode) -> &'static str {
 
 /// Open the configured tenant authority and `MindStore` without requiring a pre-existing Mind.
 pub async fn open_store(config: &TenantConfig) -> Result<OpenedTenant, CliError> {
+    open_store_with(config, &RuntimeComposition::default()).await
+}
+
+/// [`open_store`] with the composed host services.
+pub async fn open_store_with(
+    config: &TenantConfig,
+    runtime: &RuntimeComposition,
+) -> Result<OpenedTenant, CliError> {
     let authorities =
         match TenantAuthorities::open_with_mode(config.authority_root.clone(), config.mode).await {
             SpokeResult::Ok(auth) => Arc::new(auth),
@@ -178,7 +202,10 @@ pub async fn open_store(config: &TenantConfig) -> Result<OpenedTenant, CliError>
         }
     };
 
-    let services = HostServices::single_threaded();
+    let services = runtime
+        .host_services
+        .clone()
+        .unwrap_or_else(HostServices::single_threaded);
     let repos =
         Arc::new(TenantRepos::new(Arc::clone(&authorities)).with_host_services(services.clone()));
     let store = MindStore::from_tenant(&db, services);
@@ -200,7 +227,16 @@ pub async fn open_store(config: &TenantConfig) -> Result<OpenedTenant, CliError>
 /// Callers must await [`OpenedMind::close`] on both success and error paths before opening the
 /// same authority again.
 pub async fn open_mind(config: &MindConfig) -> Result<OpenedMind, CliError> {
-    let opened = open_store(&config.tenant_config()).await?;
+    open_mind_with(config, &RuntimeComposition::default()).await
+}
+
+/// [`open_mind`] with the composed providers, ingest collaborators, adoption route, and host
+/// services applied to the opened handle.
+pub async fn open_mind_with(
+    config: &MindConfig,
+    runtime: &RuntimeComposition,
+) -> Result<OpenedMind, CliError> {
+    let opened = open_store_with(&config.tenant_config(), runtime).await?;
 
     let principal: Principal = match serde_json::from_value(json!({
         "principal_id": config.principal_id,
@@ -230,6 +266,13 @@ pub async fn open_mind(config: &MindConfig) -> Result<OpenedMind, CliError> {
             }
         };
 
+    mind = mind.with_providers(runtime.providers.clone());
+    if let Some(ingest) = &runtime.ingest_providers {
+        mind = mind.with_ingest_providers(ingest.clone());
+    }
+    if let Some(route) = &runtime.adoption_route {
+        mind = mind.with_adoption_route(route.clone());
+    }
     if let Some(dir) = &config.journal_dir {
         mind = mind.with_journal_publisher(journal_dir(dir.clone()));
     }

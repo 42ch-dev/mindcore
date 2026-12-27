@@ -1,21 +1,24 @@
 use std::io::{BufRead, Read, Write};
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU64, NonZeroUsize};
 
 use mindcore_runtime::{KnowledgeAdoptRequest, KnowledgeEntry, MemoryCandidatesReviewDecision};
 use serde_json::{json, Value};
 
-use crate::cli::{ConnectionArgs, ReceiptKind};
-use crate::context::{block_on, open_mind, MindConfig};
+use crate::app::MindcoreApp;
+use crate::cli::{CandidateStatusArg, ConnectionArgs, ReceiptKind, SourceKindArg};
+use crate::context::{block_on, open_mind_with, MindConfig};
 use crate::error::CliError;
 use crate::meta::{
-    TOOL_ADOPT, TOOL_CAPTURE, TOOL_COGNITION_READ, TOOL_FRAME, TOOL_KNOWLEDGE_GET,
-    TOOL_KNOWLEDGE_LIST, TOOL_KNOWLEDGE_PUT, TOOL_KNOWLEDGE_REVOKE, TOOL_KNOWLEDGE_SUPERSEDE,
-    TOOL_READ_SOURCE, TOOL_RECALL, TOOL_RECALL_CONTEXT, TOOL_REVIEW, TOOL_SEARCH,
-    TOOL_SOURCE_PASSAGE, TOOL_STATUS, TOOL_WRITE_RECEIPT,
+    TOOL_ABSORB, TOOL_ADOPT, TOOL_CANDIDATES_LIST, TOOL_CAPTURE, TOOL_COGNITION_READ,
+    TOOL_DELIBERATE, TOOL_FRAME, TOOL_KNOWLEDGE_GET, TOOL_KNOWLEDGE_HISTORY, TOOL_KNOWLEDGE_LIST,
+    TOOL_KNOWLEDGE_PUT, TOOL_KNOWLEDGE_RETIRED, TOOL_KNOWLEDGE_REVOKE, TOOL_KNOWLEDGE_SUPERSEDE,
+    TOOL_MEMORY_DELETE, TOOL_MEMORY_UPDATE, TOOL_READ_SOURCE, TOOL_RECALL, TOOL_RECALL_CONTEXT,
+    TOOL_REVIEW, TOOL_SEARCH, TOOL_SOURCE_PASSAGE, TOOL_SOURCE_WRITE, TOOL_STATUS,
+    TOOL_WRITE_RECEIPT,
 };
 use crate::ops::{
     self, AutoPromoteContext, CaptureParams, FrameParams, RecallContextParams, RecallParams,
-    WriteReceiptParams,
+    SourceWriteParams, WriteReceiptParams,
 };
 
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
@@ -30,8 +33,99 @@ pub struct ToolSpec {
     pub input_schema: Value,
 }
 
-/// Complete MCP tool registry (single source of truth for `tools/list`, dispatch, and drift tests).
+/// Owned tool descriptor for a composed application's advertised registry (built-in and custom).
+#[derive(Clone, Debug)]
+pub struct ToolDescriptor {
+    pub name: String,
+    pub description: String,
+    pub admin_only: bool,
+    pub input_schema: Value,
+}
+
+impl From<ToolSpec> for ToolDescriptor {
+    fn from(spec: ToolSpec) -> Self {
+        Self {
+            name: spec.name.to_owned(),
+            description: spec.description.to_owned(),
+            admin_only: spec.admin_only,
+            input_schema: spec.input_schema,
+        }
+    }
+}
+
+/// The regression guard registry: every built-in tool of the default provider-free binary.
+///
+/// Single source of truth for `tools/list`, dispatch, and drift tests. A composed binary adds
+/// capability-gated tools through [`tool_registry_for`] plus consumer custom tools.
 pub fn tool_registry() -> Vec<ToolSpec> {
+    base_tool_registry()
+}
+
+/// Built-in tools plus the capability-gated ones installed by a composed binary.
+pub(crate) fn tool_registry_for(absorb: bool, deliberate: bool) -> Vec<ToolSpec> {
+    let mut specs = base_tool_registry();
+    if absorb {
+        specs.push(ToolSpec {
+            name: TOOL_ABSORB,
+            description: "Settle one capture through the injected Reasoner (advertised only when a Reasoner is installed).",
+            admin_only: false,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "subject": { "type": "string" },
+                    "content": { "description": "JSON object (e.g. {\"text\":\"...\"}) or plain string." },
+                    "context": { "type": "string" },
+                    "kind_hint": { "type": "string" },
+                    "occurred_at": { "type": "string" },
+                    "idempotency_key": { "type": "string" },
+                    "source_kind": {
+                        "type": "string",
+                        "enum": ["document_span", "conversation_ref", "manual_note"],
+                        "default": "document_span"
+                    },
+                    "source_ref": {
+                        "type": "string",
+                        "description": "conversation_id:turn_id:message_id (or JSON object) for conversation_ref; author_id:note (or JSON object) for manual_note."
+                    },
+                    "extensions": {
+                        "type": "object",
+                        "description": "Extension bag; document_span requires mindcore.source_id and mindcore.quote_span, or a typed provenance declaration."
+                    }
+                },
+                "required": ["subject", "content", "idempotency_key"]
+            }),
+        });
+    }
+    if deliberate {
+        specs.push(ToolSpec {
+            name: TOOL_DELIBERATE,
+            description: "Deliberate one cognition target over explicit evidence (advertised only when a Reasoner and the deliberation feature are installed).",
+            admin_only: false,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "target": { "type": "object" },
+                    "evidence": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": { "type": "string" },
+                                "text": { "type": "string" }
+                            },
+                            "required": ["id", "text"]
+                        }
+                    },
+                    "timeout_ms": { "type": "integer", "minimum": 1, "default": 30000 }
+                },
+                "required": ["target"]
+            }),
+        });
+    }
+    specs
+}
+
+fn base_tool_registry() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
             name: TOOL_STATUS,
@@ -118,6 +212,30 @@ pub fn tool_registry() -> Vec<ToolSpec> {
             }),
         },
         ToolSpec {
+            name: TOOL_KNOWLEDGE_RETIRED,
+            description: "List retired (superseded or revoked) knowledge entries.",
+            admin_only: false,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 512, "default": 50 },
+                    "cursor": { "type": "string" }
+                }
+            }),
+        },
+        ToolSpec {
+            name: TOOL_KNOWLEDGE_HISTORY,
+            description: "Walk one knowledge entry's persisted supersession history chain.",
+            admin_only: false,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "entry_id": { "type": "string" }
+                },
+                "required": ["entry_id"]
+            }),
+        },
+        ToolSpec {
             name: TOOL_COGNITION_READ,
             description: "Read the Mind's derived cognition records and MindState.",
             admin_only: false,
@@ -181,7 +299,7 @@ pub fn tool_registry() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: TOOL_CAPTURE,
-            description: "Capture one memory with mandatory idempotency_key and extensions.mindcore.{source_id, quote_span}.",
+            description: "Capture one memory with mandatory idempotency_key and typed provenance (source_kind/source_ref or extensions.mindcore).",
             admin_only: false,
             input_schema: json!({
                 "type": "object",
@@ -192,6 +310,15 @@ pub fn tool_registry() -> Vec<ToolSpec> {
                     "kind_hint": { "type": "string" },
                     "occurred_at": { "type": "string" },
                     "idempotency_key": { "type": "string" },
+                    "source_kind": {
+                        "type": "string",
+                        "enum": ["document_span", "conversation_ref", "manual_note"],
+                        "default": "document_span"
+                    },
+                    "source_ref": {
+                        "type": "string",
+                        "description": "conversation_id:turn_id:message_id (or JSON object) for conversation_ref; author_id:note (or JSON object) for manual_note."
+                    },
                     "auto_promote": {
                         "type": "boolean",
                         "default": false,
@@ -199,20 +326,25 @@ pub fn tool_registry() -> Vec<ToolSpec> {
                     },
                     "extensions": {
                         "type": "object",
-                        "properties": {
-                            "mindcore": {
-                                "type": "object",
-                                "properties": {
-                                    "source_id": { "type": "string" },
-                                    "quote_span": { "type": "object" }
-                                },
-                                "required": ["source_id", "quote_span"]
-                            }
-                        },
-                        "required": ["mindcore"]
+                        "description": "Extension bag; document_span requires mindcore.source_id and mindcore.quote_span, or a typed provenance declaration."
                     }
                 },
-                "required": ["subject", "content", "idempotency_key", "extensions"]
+                "required": ["subject", "content", "idempotency_key"]
+            }),
+        },
+        ToolSpec {
+            name: TOOL_CANDIDATES_LIST,
+            description: "List memory candidates for a subject (requires live review grant).",
+            admin_only: false,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "subject": { "type": "string" },
+                    "status": { "type": "string", "enum": ["pending", "consumed"] },
+                    "limit": { "type": "integer", "minimum": 1 },
+                    "cursor": { "type": "string" }
+                },
+                "required": ["subject"]
             }),
         },
         ToolSpec {
@@ -300,6 +432,51 @@ pub fn tool_registry() -> Vec<ToolSpec> {
                 "required": ["kind"]
             }),
         },
+        ToolSpec {
+            name: TOOL_SOURCE_WRITE,
+            description: "Admin write: write one bare-Git source document (`spec.*`) (requires --allow-admin-writes).",
+            admin_only: true,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "entry_id": { "type": "string" },
+                    "content": { "type": "string", "description": "Exact UTF-8 source text." },
+                    "expected_base_revision": { "type": "integer", "minimum": 1 },
+                    "request_id": { "type": "string" }
+                },
+                "required": ["entry_id", "content", "request_id"]
+            }),
+        },
+        ToolSpec {
+            name: TOOL_MEMORY_UPDATE,
+            description: "Admin write: update one live memory record's content (requires --allow-admin-writes).",
+            admin_only: true,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "record_id": { "type": "string" },
+                    "expected_revision": { "type": "integer", "minimum": 1 },
+                    "idempotency_key": { "type": "string" },
+                    "content": { "type": "object", "description": "Replacement content JSON object (e.g. {\"text\":\"...\"})." }
+                },
+                "required": ["record_id", "expected_revision", "idempotency_key", "content"]
+            }),
+        },
+        ToolSpec {
+            name: TOOL_MEMORY_DELETE,
+            description: "Admin write: tombstone one live memory record (requires --allow-admin-writes).",
+            admin_only: true,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "record_id": { "type": "string" },
+                    "expected_revision": { "type": "integer", "minimum": 1 },
+                    "idempotency_key": { "type": "string" },
+                    "reason": { "type": "string" }
+                },
+                "required": ["record_id", "expected_revision", "idempotency_key"]
+            }),
+        },
     ]
 }
 
@@ -312,7 +489,7 @@ pub fn serve_stdio<R: BufRead, W: Write>(
     writer: &mut W,
     conn: &ConnectionArgs,
 ) -> std::io::Result<()> {
-    serve_stdio_with_limit(reader, writer, conn, MAX_LINE_BYTES)
+    serve_app(reader, writer, conn, &MindcoreApp::default_app())
 }
 
 /// Run the stdio JSON-RPC 2.0 MCP server with an explicit maximum byte length per line.
@@ -320,6 +497,31 @@ pub fn serve_stdio_with_limit<R: BufRead, W: Write>(
     reader: &mut R,
     writer: &mut W,
     conn: &ConnectionArgs,
+    max_line_bytes: usize,
+) -> std::io::Result<()> {
+    serve_app_with_limit(
+        reader,
+        writer,
+        conn,
+        &MindcoreApp::default_app(),
+        max_line_bytes,
+    )
+}
+
+pub(crate) fn serve_app<R: BufRead, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    conn: &ConnectionArgs,
+    app: &MindcoreApp,
+) -> std::io::Result<()> {
+    serve_app_with_limit(reader, writer, conn, app, MAX_LINE_BYTES)
+}
+
+pub(crate) fn serve_app_with_limit<R: BufRead, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    conn: &ConnectionArgs,
+    app: &MindcoreApp,
     max_line_bytes: usize,
 ) -> std::io::Result<()> {
     let mut buf = Vec::new();
@@ -377,7 +579,7 @@ pub fn serve_stdio_with_limit<R: BufRead, W: Write>(
         if trimmed.trim().is_empty() {
             continue;
         }
-        if let Some(response) = handle_line(trimmed, conn) {
+        if let Some(response) = handle_line(trimmed, conn, app) {
             write_response(writer, &response)?;
         }
     }
@@ -394,7 +596,7 @@ fn write_response<W: Write>(writer: &mut W, response: &Value) -> std::io::Result
     writer.flush()
 }
 
-fn handle_line(raw: &str, conn: &ConnectionArgs) -> Option<Value> {
+fn handle_line(raw: &str, conn: &ConnectionArgs, app: &MindcoreApp) -> Option<Value> {
     let parsed: Value = match serde_json::from_str(raw) {
         Ok(value) => value,
         Err(err) => {
@@ -466,15 +668,16 @@ fn handle_line(raw: &str, conn: &ConnectionArgs) -> Option<Value> {
                         "tools": {}
                     },
                     "serverInfo": {
-                        "name": "mindcore",
-                        "version": env!("CARGO_PKG_VERSION")
+                        "name": app.server_name(),
+                        "version": app.server_version()
                     }
                 }),
             )
         }
         "ping" => json_rpc_ok(req_id, json!({})),
         "tools/list" => {
-            let tools: Vec<Value> = tool_registry()
+            let tools: Vec<Value> = app
+                .tool_registry()
                 .into_iter()
                 .filter(|spec| !spec.admin_only || conn.allow_admin_writes)
                 .map(|spec| {
@@ -487,14 +690,19 @@ fn handle_line(raw: &str, conn: &ConnectionArgs) -> Option<Value> {
                 .collect();
             json_rpc_ok(req_id, json!({ "tools": tools }))
         }
-        "tools/call" => handle_tool_call(req_id, &params, conn),
+        "tools/call" => handle_tool_call(req_id, &params, conn, app),
         _ => json_rpc_error(req_id, -32601, format!("Method not found: {method}")),
     };
 
     Some(response)
 }
 
-fn handle_tool_call(req_id: Value, params: &Value, conn: &ConnectionArgs) -> Value {
+fn handle_tool_call(
+    req_id: Value,
+    params: &Value,
+    conn: &ConnectionArgs,
+    app: &MindcoreApp,
+) -> Value {
     let Some(name) = params.get("name").and_then(Value::as_str) else {
         return json_rpc_error(req_id, -32602, "Invalid params: missing tool name");
     };
@@ -510,7 +718,7 @@ fn handle_tool_call(req_id: Value, params: &Value, conn: &ConnectionArgs) -> Val
         }
     };
 
-    let Some(spec) = tool_registry().into_iter().find(|t| t.name == name) else {
+    let Some(spec) = app.tool_registry().into_iter().find(|t| t.name == name) else {
         return json_rpc_error(req_id, -32602, format!("Unknown tool: {name}"));
     };
 
@@ -531,7 +739,14 @@ fn handle_tool_call(req_id: Value, params: &Value, conn: &ConnectionArgs) -> Val
         );
     }
 
-    match dispatch_tool(name, &args, conn) {
+    if let Some(handler) = app.custom_tool_handler(name) {
+        return match handler(&args) {
+            Ok(value) => tool_ok(req_id, &value),
+            Err(err) => tool_error(req_id, &err),
+        };
+    }
+
+    match dispatch_tool(name, &args, conn, app) {
         Ok(value) => tool_ok(req_id, &value),
         Err(err) => tool_error(req_id, &err),
     }
@@ -553,10 +768,15 @@ const FRAME_ERGONOMIC_KEYS: &[&str] = &[
     "watermark",
 ];
 
-fn dispatch_tool(name: &str, args: &Value, conn: &ConnectionArgs) -> Result<Value, CliError> {
+fn dispatch_tool(
+    name: &str,
+    args: &Value,
+    conn: &ConnectionArgs,
+    app: &MindcoreApp,
+) -> Result<Value, CliError> {
     let config = MindConfig::from_args(conn)?;
-    block_on(async {
-        let opened = open_mind(&config).await?;
+    block_on(Box::pin(async {
+        let opened = open_mind_with(&config, app.runtime()).await?;
         let mind = &opened.mind;
         let result = async {
             match name {
@@ -652,6 +872,17 @@ fn dispatch_tool(name: &str, args: &Value, conn: &ConnectionArgs) -> Result<Valu
                 let revision = opt_u64(args, "revision")?;
                 ops::knowledge_get(mind, entry_id, revision).await
             }
+            TOOL_KNOWLEDGE_RETIRED => {
+                let limit_raw = opt_u64(args, "limit")?.unwrap_or(50);
+                let limit = u32::try_from(limit_raw)
+                    .map_err(|_| CliError::invalid_input("limit out of range"))?;
+                let cursor = opt_str(args, "cursor")?;
+                ops::knowledge_list_retired(mind, limit, cursor).await
+            }
+            TOOL_KNOWLEDGE_HISTORY => {
+                let entry_id = req_str(args, "entry_id")?;
+                ops::knowledge_history(mind, entry_id).await
+            }
             TOOL_COGNITION_READ => ops::cognition_read(mind).await,
             TOOL_FRAME => {
                 let request_arg = match args.get("request") {
@@ -732,7 +963,7 @@ fn dispatch_tool(name: &str, args: &Value, conn: &ConnectionArgs) -> Result<Valu
                         },
                     )?
                 };
-                ops::frame(mind, arguments).await
+                ops::frame(mind, arguments, app.providers()).await
             }
             TOOL_READ_SOURCE => {
                 let entry_id = req_str(args, "entry_id")?;
@@ -758,14 +989,29 @@ fn dispatch_tool(name: &str, args: &Value, conn: &ConnectionArgs) -> Result<Valu
                         ));
                     }
                 };
-                let extensions = args
-                    .get("extensions")
-                    .cloned()
-                    .ok_or_else(|| {
-                        CliError::invalid_input(
+                let source_kind = opt_source_kind(args)?;
+                let source_ref = opt_str(args, "source_ref")?;
+                let extensions_arg = match args.get("extensions") {
+                    None | Some(Value::Null) => None,
+                    Some(value) if value.is_object() => Some(value.clone()),
+                    Some(_) => {
+                        return Err(CliError::invalid_input("extensions must be a JSON object"));
+                    }
+                };
+                let extensions = match extensions_arg {
+                    None if source_kind == SourceKindArg::DocumentSpan => {
+                        return Err(CliError::invalid_input(
                             "capture requires extensions.mindcore.source_id and extensions.mindcore.quote_span",
-                        )
-                    })?;
+                        ));
+                    }
+                    other => ops::build_capture_extensions(
+                        other,
+                        source_kind,
+                        source_ref,
+                        None,
+                        None,
+                    )?,
+                };
                 let context = opt_str(args, "context")?;
                 let kind_hint = opt_str(args, "kind_hint")?;
                 let occurred_at = match opt_str(args, "occurred_at")? {
@@ -804,6 +1050,168 @@ fn dispatch_tool(name: &str, args: &Value, conn: &ConnectionArgs) -> Result<Valu
                 } else {
                     ops::capture(mind, params).await
                 }
+            }
+            TOOL_CANDIDATES_LIST => {
+                let subject = req_str(args, "subject")?;
+                let status = match opt_str(args, "status")? {
+                    None => None,
+                    Some("pending") => Some(CandidateStatusArg::Pending),
+                    Some("consumed") => Some(CandidateStatusArg::Consumed),
+                    Some(other) => {
+                        return Err(CliError::invalid_input(format!(
+                            "invalid status '{other}': expected pending or consumed"
+                        )));
+                    }
+                };
+                let limit = match opt_u64(args, "limit")? {
+                    Some(0) => {
+                        return Err(CliError::invalid_input("limit must be greater than 0"));
+                    }
+                    Some(value) => Some(NonZeroU64::new(value).expect("checked nonzero")),
+                    None => None,
+                };
+                let cursor = opt_str(args, "cursor")?;
+                ops::candidates_list(
+                    mind,
+                    ops::CandidatesListParams {
+                        subject,
+                        status,
+                        limit,
+                        cursor,
+                    },
+                )
+                .await
+            }
+            TOOL_SOURCE_WRITE => {
+                let entry_id = req_str(args, "entry_id")?;
+                let content = req_str(args, "content")?;
+                let request_id = req_str(args, "request_id")?;
+                let expected_base_revision = opt_u64(args, "expected_base_revision")?;
+                ops::source_write(
+                    mind,
+                    config.allow_admin_writes,
+                    SourceWriteParams {
+                        entry_id,
+                        content,
+                        expected_base_revision,
+                        request_id,
+                    },
+                )
+                .await
+            }
+            TOOL_MEMORY_UPDATE => {
+                let record_id = req_str(args, "record_id")?;
+                let expected_revision = req_nonzero_u64(args, "expected_revision")?;
+                let idempotency_key = req_str(args, "idempotency_key")?;
+                let content = args
+                    .get("content")
+                    .cloned()
+                    .ok_or_else(|| CliError::invalid_input("missing required field 'content'"))?;
+                if !content.is_object() {
+                    return Err(CliError::invalid_input(
+                        "field 'content' must be a JSON object",
+                    ));
+                }
+                ops::memory_update(
+                    mind,
+                    config.allow_admin_writes,
+                    record_id,
+                    expected_revision,
+                    idempotency_key,
+                    content,
+                )
+                .await
+            }
+            TOOL_MEMORY_DELETE => {
+                let record_id = req_str(args, "record_id")?;
+                let expected_revision = req_nonzero_u64(args, "expected_revision")?;
+                let idempotency_key = req_str(args, "idempotency_key")?;
+                let reason = opt_str(args, "reason")?;
+                ops::memory_delete(
+                    mind,
+                    config.allow_admin_writes,
+                    record_id,
+                    expected_revision,
+                    idempotency_key,
+                    reason,
+                )
+                .await
+            }
+            TOOL_ABSORB => {
+                let subject = req_str(args, "subject")?;
+                let idempotency_key = req_str(args, "idempotency_key")?;
+                let content = match args.get("content") {
+                    Some(Value::String(s)) => json!({ "text": s }),
+                    Some(obj) if obj.is_object() => obj.clone(),
+                    _ => {
+                        return Err(CliError::invalid_input(
+                            "content must be a string or JSON object",
+                        ));
+                    }
+                };
+                let source_kind = opt_source_kind(args)?;
+                let source_ref = opt_str(args, "source_ref")?;
+                let extensions_arg = match args.get("extensions") {
+                    None | Some(Value::Null) => None,
+                    Some(value) if value.is_object() => Some(value.clone()),
+                    Some(_) => {
+                        return Err(CliError::invalid_input("extensions must be a JSON object"));
+                    }
+                };
+                let extensions = match extensions_arg {
+                    None if source_kind == SourceKindArg::DocumentSpan => {
+                        return Err(CliError::invalid_input(
+                            "absorb requires extensions.mindcore.source_id and extensions.mindcore.quote_span",
+                        ));
+                    }
+                    other => ops::build_capture_extensions(
+                        other,
+                        source_kind,
+                        source_ref,
+                        None,
+                        None,
+                    )?,
+                };
+                let context = opt_str(args, "context")?;
+                let kind_hint = opt_str(args, "kind_hint")?;
+                let occurred_at = match opt_str(args, "occurred_at")? {
+                    Some(s) => Some(ops::parse_rfc3339(s, "occurred_at")?),
+                    None => None,
+                };
+                ops::absorb(
+                    mind,
+                    CaptureParams {
+                        subject,
+                        content,
+                        context,
+                        kind_hint,
+                        occurred_at,
+                        idempotency_key,
+                        extensions,
+                    },
+                )
+                .await
+            }
+            #[cfg(feature = "deliberation")]
+            TOOL_DELIBERATE => {
+                let target = args
+                    .get("target")
+                    .cloned()
+                    .ok_or_else(|| CliError::invalid_input("missing required field 'target'"))?;
+                if !target.is_object() {
+                    return Err(CliError::invalid_input("target must be a JSON object"));
+                }
+                let evidence = match args.get("evidence") {
+                    None | Some(Value::Null) => json!([]),
+                    Some(value) if value.is_array() => value.clone(),
+                    Some(_) => {
+                        return Err(CliError::invalid_input(
+                            "evidence must be an array of {\"id\", \"text\"} objects",
+                        ));
+                    }
+                };
+                let timeout_ms = opt_u64(args, "timeout_ms")?.unwrap_or(30_000);
+                ops::deliberate(mind, &target.to_string(), &evidence.to_string(), timeout_ms).await
             }
             TOOL_REVIEW => {
                 let candidate_id = req_str(args, "candidate_id")?;
@@ -917,7 +1325,7 @@ fn dispatch_tool(name: &str, args: &Value, conn: &ConnectionArgs) -> Result<Valu
         .await;
         opened.close().await;
         result
-    })
+    }))
 }
 
 fn req_str<'a>(args: &'a Value, field: &str) -> Result<&'a str, CliError> {
@@ -940,6 +1348,23 @@ fn req_u64(args: &Value, field: &str) -> Result<u64, CliError> {
     args.get(field)
         .and_then(Value::as_u64)
         .ok_or_else(|| CliError::invalid_input(format!("missing required integer field '{field}'")))
+}
+
+fn req_nonzero_u64(args: &Value, field: &str) -> Result<NonZeroU64, CliError> {
+    let value = req_u64(args, field)?;
+    NonZeroU64::new(value)
+        .ok_or_else(|| CliError::invalid_input(format!("field '{field}' must be greater than 0")))
+}
+
+fn opt_source_kind(args: &Value) -> Result<SourceKindArg, CliError> {
+    match opt_str(args, "source_kind")? {
+        None => Ok(SourceKindArg::DocumentSpan),
+        Some(raw) => SourceKindArg::parse(raw).ok_or_else(|| {
+            CliError::invalid_input(format!(
+                "invalid source_kind '{raw}': expected document_span, conversation_ref, or manual_note"
+            ))
+        }),
+    }
 }
 
 fn opt_u64(args: &Value, field: &str) -> Result<Option<u64>, CliError> {

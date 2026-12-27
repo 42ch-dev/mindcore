@@ -8,11 +8,30 @@ repository.workspace = true
 publish = true
 description = "Single-binary Mindcore CLI, stdio MCP server, and embedded agent skill"
 readme = "README.md"
-include = ["src/**/*.rs", "SKILL.md", "Cargo.toml", "LICENSE", "README.md"]
+include = [
+    "src/**/*.rs",
+    "examples/**/*.rs",
+    "SKILL.md",
+    "SKILL_REASONER.md",
+    "SKILL_DELIBERATION.md",
+    "Cargo.toml",
+    "LICENSE",
+    "README.md",
+]
+
+[features]
+default = []
+# Opt-in: forwards the runtime's reasoner-driven settlement leg (`deliberate`). Still network-free.
+deliberation = ["mindcore-runtime/deliberation"]
 
 [[bin]]
 name = "mindcore"
 path = "src/main.rs"
+
+[[example]]
+name = "custom_provider_cli"
+path = "examples/custom_provider_cli.rs"
+required-features = ["deliberation"]
 
 [dependencies]
 chrono.workspace = true
@@ -24,4 +43,5 @@ serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+async-trait.workspace = true
 tempfile = "3.27.0"

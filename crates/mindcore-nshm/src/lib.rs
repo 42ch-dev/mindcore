@@ -30,13 +30,15 @@ pub use production::{
     StartIngestRequest,
 };
 pub use reads::{
-    AssembleMindFrameInput, CandidateStatusKind, CandidatesListInput, CognitionView,
-    ContextPackView, EvidenceRef, FrameCompletenessFlagsView, FrameEmbeddingIdentity,
-    FrameProcedureHandleView, FrameProcedureView, FrameRetrievalInput, FrameRuleView,
-    FrameTokenMeterView, FrameVectorQuery, KnowledgeEntryPageView, KnowledgeEntryView,
-    KnowledgeListPageOptions, KnowledgeReadPlan, MemoryCandidateView, MemoryCandidatesPageView,
-    MemoryRecallPageView, MemoryRecordView, MemoryRecordsPageView, MindFrameView,
-    RecallContextInput, RecallInput, RecordsListInput,
+    AssembleMindFrameInput, CandidateStatusKind, CandidatesListInput, ChannelReadinessKind,
+    CognitionView, ContextPackView, EvidenceRef, FrameCompletenessFlagsView,
+    FrameEmbeddingIdentity, FrameProcedureHandleView, FrameProcedureView, FrameRetrievalInput,
+    FrameRuleView, FrameTokenMeterView, FrameVectorQuery, KnowledgeEntryPageView,
+    KnowledgeEntryView, KnowledgeHistoryChainView, KnowledgeHistoryNodeView,
+    KnowledgeListPageOptions, KnowledgeReadPlan, KnowledgeRetiredEntryView,
+    KnowledgeRetiredPageView, MemoryCandidateView, MemoryCandidatesPageView, MemoryRecallPageView,
+    MemoryRecordView, MemoryRecordsPageView, MindFrameView, RecallContextInput, RecallInput,
+    RecordsListInput, RetrievalReadinessView,
 };
 pub use types::{
     AccessModeKind, AdoptionRouteOptions, CreateMindOptions, MindHandle, MindInfo, MindStatusKind,
@@ -44,13 +46,14 @@ pub use types::{
 };
 pub use write::{
     AbsorbCandidateView, AbsorbWriteRequest, AbsorbWriteResult, AdoptWriteRequest,
-    AdoptWriteResult, CaptureWriteRequest, CaptureWriteResult, DocumentWriteRequest,
-    EnsureSubjectInput, GrantIssueInput, GrantIssueResult, GrantRevokeInput, GrantRevokeResult,
-    GrantView, GrantsListInput, GrantsListResult, KnowledgePutCarrierWriteRequest,
-    KnowledgePutWriteRequest, KnowledgePutWriteResult, KnowledgeRetireWriteResult,
-    KnowledgeRevokeWriteRequest, KnowledgeSupersedeWriteRequest, ReviewWriteRequest,
-    ReviewWriteResult, SubjectInfo, WriteOperationKind, WriteProvenance, WriteReceipt,
-    WriteReceiptQuery, WriteReceiptState, WriteTargetOutcome,
+    AdoptWriteResult, CaptureWriteRequest, CaptureWriteResult, DeleteRecordWriteRequest,
+    DeleteRecordWriteResult, DocumentWriteRequest, EnsureSubjectInput, GrantIssueInput,
+    GrantIssueResult, GrantRevokeInput, GrantRevokeResult, GrantView, GrantsListInput,
+    GrantsListResult, KnowledgePutCarrierWriteRequest, KnowledgePutWriteRequest,
+    KnowledgePutWriteResult, KnowledgeRetireWriteResult, KnowledgeRevokeWriteRequest,
+    KnowledgeSupersedeWriteRequest, RecordWriteReceipt, ReviewWriteRequest, ReviewWriteResult,
+    SubjectInfo, UpdateRecordWriteRequest, UpdateRecordWriteResult, WriteOperationKind,
+    WriteProvenance, WriteReceipt, WriteReceiptQuery, WriteReceiptState, WriteTargetOutcome,
 };
 
 /// `native` registers the module's classes: the single entry `"mindcore"`.

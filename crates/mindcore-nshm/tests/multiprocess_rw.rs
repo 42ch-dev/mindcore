@@ -6,10 +6,11 @@ use std::process::{Command, Stdio};
 
 use mindcore_nshm::{
     AbsorbWriteRequest, AccessModeKind, AdoptWriteRequest, CaptureWriteRequest, CreateMindOptions,
-    DocumentWriteRequest, EnsureSubjectInput, GrantIssueInput, GrantRevokeInput,
-    KnowledgePutWriteRequest, KnowledgeRevokeWriteRequest, KnowledgeSupersedeWriteRequest,
-    MindHandle, MindcoreClient, OpenClientOptions, OpenModeKind, ProfileInput, RecallContextInput,
-    RecallInput, RecordsListInput, ReviewWriteRequest, StartIngestRequest,
+    DeleteRecordWriteRequest, DocumentWriteRequest, EnsureSubjectInput, GrantIssueInput,
+    GrantRevokeInput, KnowledgePutWriteRequest, KnowledgeRevokeWriteRequest,
+    KnowledgeSupersedeWriteRequest, MindHandle, MindcoreClient, OpenClientOptions, OpenModeKind,
+    ProfileInput, RecallContextInput, RecallInput, RecordsListInput, ReviewWriteRequest,
+    StartIngestRequest, UpdateRecordWriteRequest, WriteReceiptState,
 };
 use nsh_core::JsonValue;
 use nsh_core::element::{Instance, JsError};
@@ -230,6 +231,38 @@ async fn cross_process_auto_secondary_reads_refuses_writes_and_promotes_after_wr
         )
         .await
         .expect_err("read_only review refused"),
+        "INTERNAL_ERROR",
+        "READ_ONLY_SECONDARY",
+        "retryable",
+    );
+    assert_reason(
+        MindHandle::update_record(
+            ro_handle.clone(),
+            UpdateRecordWriteRequest {
+                idempotency_key: "upd-ro-blocked".to_owned(),
+                record_id: "rec_ro_blocked".to_owned(),
+                expected_revision: 1,
+                content: json!({ "text": "must not write" }),
+            },
+        )
+        .await
+        .expect_err("read_only updateRecord refused"),
+        "INTERNAL_ERROR",
+        "READ_ONLY_SECONDARY",
+        "retryable",
+    );
+    assert_reason(
+        MindHandle::delete_record(
+            ro_handle.clone(),
+            DeleteRecordWriteRequest {
+                idempotency_key: "del-ro-blocked".to_owned(),
+                record_id: "rec_ro_blocked".to_owned(),
+                expected_revision: 1,
+                reason: None,
+            },
+        )
+        .await
+        .expect_err("read_only deleteRecord refused"),
         "INTERNAL_ERROR",
         "READ_ONLY_SECONDARY",
         "retryable",
@@ -462,6 +495,38 @@ async fn cross_process_auto_secondary_reads_refuses_writes_and_promotes_after_wr
         )
         .await
         .expect_err("review refused under shared_sqlite"),
+        "INTERNAL_ERROR",
+        "READ_ONLY_SECONDARY",
+        "retryable",
+    );
+    assert_reason(
+        MindHandle::update_record(
+            handle.clone(),
+            UpdateRecordWriteRequest {
+                idempotency_key: "upd-blocked".to_owned(),
+                record_id: "rec_blocked".to_owned(),
+                expected_revision: 1,
+                content: json!({ "text": "must not write" }),
+            },
+        )
+        .await
+        .expect_err("update_record refused under journal-bound shared_sqlite"),
+        "INTERNAL_ERROR",
+        "READ_ONLY_SECONDARY",
+        "retryable",
+    );
+    assert_reason(
+        MindHandle::delete_record(
+            handle.clone(),
+            DeleteRecordWriteRequest {
+                idempotency_key: "del-blocked".to_owned(),
+                record_id: "rec_blocked".to_owned(),
+                expected_revision: 1,
+                reason: None,
+            },
+        )
+        .await
+        .expect_err("delete_record refused under journal-bound shared_sqlite"),
         "INTERNAL_ERROR",
         "READ_ONLY_SECONDARY",
         "retryable",
@@ -1091,7 +1156,7 @@ async fn shared_sqlite_without_journal_allows_grant_gated_review() {
 
     // Replay returns the same receipt with `replayed: true`.
     let replayed = MindHandle::review(
-        owner_handle,
+        owner_handle.clone(),
         ReviewWriteRequest {
             idempotency_key: "rev-opt2a-ok".to_owned(),
             candidate_id,
@@ -1102,6 +1167,54 @@ async fn shared_sqlite_without_journal_allows_grant_gated_review() {
     .expect("pure-sqlite review replays");
     assert!(replayed.receipt.replayed);
     assert_eq!(replayed.record_ids, reviewed.record_ids);
+
+    // Pure-SQLite record update and deletion settle under shared_sqlite without journalDir.
+    let record_id = reviewed.record_ids[0].clone();
+    let updated = MindHandle::update_record(
+        owner_handle.clone(),
+        UpdateRecordWriteRequest {
+            idempotency_key: "upd-opt2a-1".to_owned(),
+            record_id: record_id.clone(),
+            expected_revision: 1,
+            content: json!({ "text": "Option 2a pure sqlite update" }),
+        },
+    )
+    .await
+    .expect("updateRecord succeeds under shared_sqlite without journalDir");
+    assert_eq!(updated.record_id, record_id);
+    assert_eq!(updated.revision, 2);
+    assert_eq!(updated.receipt.state, WriteReceiptState::Committed);
+    assert_eq!(updated.receipt.operation, "memory.records.update");
+    let updated_replay = MindHandle::update_record(
+        owner_handle.clone(),
+        UpdateRecordWriteRequest {
+            idempotency_key: "upd-opt2a-1".to_owned(),
+            record_id: record_id.clone(),
+            expected_revision: 1,
+            content: json!({ "text": "Option 2a pure sqlite update" }),
+        },
+    )
+    .await
+    .expect("updateRecord replays under shared_sqlite");
+    assert_eq!(
+        updated_replay.receipt.receipt_id,
+        updated.receipt.receipt_id
+    );
+    let deleted = MindHandle::delete_record(
+        owner_handle.clone(),
+        DeleteRecordWriteRequest {
+            idempotency_key: "del-opt2a-1".to_owned(),
+            record_id: record_id.clone(),
+            expected_revision: 2,
+            reason: Some("option 2a delete".to_owned()),
+        },
+    )
+    .await
+    .expect("deleteRecord succeeds under shared_sqlite without journalDir");
+    assert_eq!(deleted.record_id, record_id);
+    assert!(deleted.tombstoned);
+    assert_eq!(deleted.receipt.state, WriteReceiptState::Committed);
+    assert_eq!(deleted.receipt.operation, "memory.records.delete");
 
     MindcoreClient::close(secondary)
         .await
@@ -1120,7 +1233,7 @@ async fn shared_sqlite_without_journal_allows_grant_gated_review() {
     );
     assert_reason(
         MindHandle::review(
-            ro_handle,
+            ro_handle.clone(),
             ReviewWriteRequest {
                 idempotency_key: "rev-opt2a-ro".to_owned(),
                 candidate_id: "cand_any".to_owned(),
@@ -1129,6 +1242,38 @@ async fn shared_sqlite_without_journal_allows_grant_gated_review() {
         )
         .await
         .expect_err("read_only review must refuse"),
+        "INTERNAL_ERROR",
+        "READ_ONLY_SECONDARY",
+        "retryable",
+    );
+    assert_reason(
+        MindHandle::update_record(
+            ro_handle.clone(),
+            UpdateRecordWriteRequest {
+                idempotency_key: "upd-opt2a-ro".to_owned(),
+                record_id: "rec_any".to_owned(),
+                expected_revision: 1,
+                content: json!({ "text": "must not write" }),
+            },
+        )
+        .await
+        .expect_err("read_only updateRecord must refuse"),
+        "INTERNAL_ERROR",
+        "READ_ONLY_SECONDARY",
+        "retryable",
+    );
+    assert_reason(
+        MindHandle::delete_record(
+            ro_handle,
+            DeleteRecordWriteRequest {
+                idempotency_key: "del-opt2a-ro".to_owned(),
+                record_id: "rec_any".to_owned(),
+                expected_revision: 1,
+                reason: None,
+            },
+        )
+        .await
+        .expect_err("read_only deleteRecord must refuse"),
         "INTERNAL_ERROR",
         "READ_ONLY_SECONDARY",
         "retryable",

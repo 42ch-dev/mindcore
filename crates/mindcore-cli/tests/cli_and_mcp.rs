@@ -8,7 +8,9 @@ use clap::{CommandFactory, Parser};
 use mindcore_base::boundary::CallerId;
 use mindcore_cli::cli::Cli;
 use mindcore_cli::mcp;
-use mindcore_cli::meta::{ADMIN_MCP_TOOLS, ALL_ENV_VARS, DEFAULT_MCP_TOOLS};
+use mindcore_cli::meta::{
+    ADMIN_MCP_TOOLS, ALL_ENV_VARS, CAPABILITY_GATED_SUBCOMMANDS, DEFAULT_MCP_TOOLS,
+};
 use mindcore_runtime::ingest::SourceDocument;
 use mindcore_runtime::minds::{self, CreateMind};
 use mindcore_runtime::{
@@ -219,6 +221,11 @@ fn skill_flag_and_drift_guard() {
     collect_subcommands(&cmd, "", &mut subcommands);
     assert!(!subcommands.is_empty());
     for sub in &subcommands {
+        // Capability-gated subcommands are not advertised by the default binary; the composed
+        // tests assert their conditional advertisement instead.
+        if CAPABILITY_GATED_SUBCOMMANDS.contains(&sub.as_str()) {
+            continue;
+        }
         // Parent group names (e.g. `knowledge`, `source`) are covered by their leaf bullets
         // (`- `knowledge list``, `- `source read``); every leaf must have its own exact bullet.
         let is_group = subcommands.iter().any(|other| {
@@ -266,8 +273,8 @@ fn skill_flag_and_drift_guard() {
         .collect();
     assert_eq!(reg_default, DEFAULT_MCP_TOOLS);
     assert_eq!(reg_admin, ADMIN_MCP_TOOLS);
-    assert_eq!(reg_default.len(), 11);
-    assert_eq!(reg_admin.len(), 6);
+    assert_eq!(reg_default.len(), 14);
+    assert_eq!(reg_admin.len(), 9);
     for spec in &registry {
         assert!(
             skill.contains(spec.name),
@@ -275,6 +282,19 @@ fn skill_flag_and_drift_guard() {
             spec.name
         );
     }
+    // Capability-gated commands and tools are never advertised by the default binary at all.
+    for gated in CAPABILITY_GATED_SUBCOMMANDS {
+        assert!(
+            !skill.contains(gated),
+            "default SKILL.md advertises uninstalled capability '{gated}'"
+        );
+    }
+    assert!(!skill.contains("mind_absorb"));
+    assert!(!skill.contains("mind_deliberate"));
+    assert!(!reg_default.contains(&"mind_absorb"));
+    assert!(!reg_default.contains(&"mind_deliberate"));
+    assert!(!reg_admin.contains(&"mind_absorb"));
+    assert!(!reg_admin.contains(&"mind_deliberate"));
     assert!(
         !skill.contains("0.2.0-rc."),
         "SKILL.md must not contain scalar release version pins"
@@ -1611,4 +1631,1149 @@ fn mcp_stdio_invalid_utf8_and_oversized_line_recover() {
     assert_eq!(responses[0]["error"]["code"], -32700);
     assert_eq!(responses[1]["id"], 7);
     assert_eq!(responses[1]["result"], json!({}));
+}
+
+fn cli_knowledge_entry_json(entry_id: &str, canonical_name: &str, summary: &str) -> String {
+    json!({
+        "entry_id": entry_id,
+        "entry_type": "character",
+        "canonical_name": canonical_name,
+        "status": "confirmed",
+        "schema_version": 1,
+        "revision": 1,
+        "body": { "summary": summary },
+        "extensions": {},
+        "modules": {},
+        "source_anchor": {
+            "schema_version": 1,
+            "source_id": "notes/phase-b",
+            "extensions": { "mindcore": {} }
+        }
+    })
+    .to_string()
+}
+
+#[test]
+fn knowledge_retired_and_history_cli_and_mcp() {
+    let seeded = seed_authority();
+    let base_env = [
+        ("MINDCORE_AUTHORITY_ROOT", seeded.root.to_str().unwrap()),
+        ("MINDCORE_TENANT", TENANT),
+        ("MINDCORE_MIND_ID", seeded.mind_id.as_str()),
+        ("MINDCORE_PRINCIPAL_ID", OWNER),
+        ("MINDCORE_MODE", "auto"),
+    ];
+
+    for (id, name, summary, key) in [
+        ("ke.old", "Old Policy", "Legacy rule", "ke-put-old"),
+        ("ke.new", "New Policy", "Updated rule", "ke-put-new"),
+        ("ke.revoked", "Revoked Note", "Withdrawn rule", "ke-put-rev"),
+    ] {
+        parse_json_stdout(
+            &bin()
+                .envs(base_env)
+                .args([
+                    "--allow-admin-writes",
+                    "--json",
+                    "knowledge",
+                    "put",
+                    "--entry-json",
+                    &cli_knowledge_entry_json(id, name, summary),
+                    "--idempotency-key",
+                    key,
+                ])
+                .output()
+                .expect("knowledge put"),
+            &format!("knowledge put {id}"),
+        );
+    }
+
+    parse_json_stdout(
+        &bin()
+            .envs(base_env)
+            .args([
+                "--allow-admin-writes",
+                "--json",
+                "knowledge",
+                "supersede",
+                "--entry-id",
+                "ke.old",
+                "--expected-base-revision",
+                "1",
+                "--superseding-entry-id",
+                "ke.new",
+                "--idempotency-key",
+                "ke-sup-1",
+            ])
+            .output()
+            .expect("knowledge supersede"),
+        "knowledge supersede",
+    );
+    parse_json_stdout(
+        &bin()
+            .envs(base_env)
+            .args([
+                "--allow-admin-writes",
+                "--json",
+                "knowledge",
+                "revoke",
+                "--entry-id",
+                "ke.revoked",
+                "--idempotency-key",
+                "ke-rev-1",
+            ])
+            .output()
+            .expect("knowledge revoke"),
+        "knowledge revoke",
+    );
+
+    let retired = parse_json_stdout(
+        &bin()
+            .envs(base_env)
+            .args(["knowledge", "retired", "--json"])
+            .output()
+            .expect("knowledge retired"),
+        "knowledge retired",
+    );
+    let ids: Vec<&str> = retired["entries"]
+        .as_array()
+        .expect("retired entries")
+        .iter()
+        .map(|entry| entry["entry_id"].as_str().expect("entry_id"))
+        .collect();
+    assert_eq!(ids, ["ke.old", "ke.revoked"]);
+    assert_eq!(retired["next_cursor"], Value::Null);
+    let old = &retired["entries"][0];
+    assert_eq!(old["revision"], 2);
+    assert_eq!(old["superseded_by"], "ke.new");
+    assert!(old["revoked_at"].is_null());
+    assert_eq!(old["entry"]["entry_id"], "ke.old");
+
+    let page1 = parse_json_stdout(
+        &bin()
+            .envs(base_env)
+            .args(["knowledge", "retired", "--limit", "1", "--json"])
+            .output()
+            .expect("knowledge retired page 1"),
+        "knowledge retired page 1",
+    );
+    assert_eq!(page1["entries"].as_array().expect("entries").len(), 1);
+    assert_eq!(page1["entries"][0]["entry_id"], "ke.old");
+    let cursor = page1["next_cursor"]
+        .as_str()
+        .expect("next_cursor for page 2")
+        .to_owned();
+    let page2 = parse_json_stdout(
+        &bin()
+            .envs(base_env)
+            .args([
+                "knowledge",
+                "retired",
+                "--limit",
+                "1",
+                "--cursor",
+                &cursor,
+                "--json",
+            ])
+            .output()
+            .expect("knowledge retired page 2"),
+        "knowledge retired page 2",
+    );
+    assert_eq!(page2["entries"][0]["entry_id"], "ke.revoked");
+    assert_eq!(page2["next_cursor"], Value::Null);
+
+    let bad_limit = bin()
+        .envs(base_env)
+        .args(["knowledge", "retired", "--limit", "513", "--json"])
+        .output()
+        .expect("knowledge retired invalid limit");
+    assert_eq!(bad_limit.status.code(), Some(2));
+
+    let history = parse_json_stdout(
+        &bin()
+            .envs(base_env)
+            .args(["knowledge", "history", "--entry-id", "ke.old", "--json"])
+            .output()
+            .expect("knowledge history"),
+        "knowledge history",
+    );
+    assert_eq!(history["entry_id"], "ke.old");
+    let node_ids: Vec<&str> = history["nodes"]
+        .as_array()
+        .expect("history nodes")
+        .iter()
+        .map(|node| node["entry_id"].as_str().expect("node entry_id"))
+        .collect();
+    assert_eq!(node_ids, ["ke.old", "ke.new"]);
+    assert_eq!(history["cycle"], false);
+    assert_eq!(history["truncated"], false);
+    assert_eq!(history["nodes"][0]["superseded_by"], "ke.new");
+    assert_eq!(history["nodes"][0]["revisions"], json!([1, 2]));
+
+    let missing_history = bin()
+        .envs(base_env)
+        .args(["knowledge", "history", "--entry-id", "ke.missing", "--json"])
+        .output()
+        .expect("knowledge history missing");
+    assert_json_error(
+        &missing_history,
+        4,
+        "KNOWLEDGE_ENTRY_NOT_FOUND",
+        "knowledge history missing",
+    );
+
+    let tools_list = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#.to_owned();
+    let retired_call = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {"name": "mind_knowledge_retired", "arguments": {}}
+    })
+    .to_string();
+    let history_call = json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {"name": "mind_knowledge_history", "arguments": {"entry_id": "ke.old"}}
+    })
+    .to_string();
+    let responses = run_mcp_session(
+        &seeded.root,
+        &seeded.mind_id,
+        false,
+        &[&tools_list, &retired_call, &history_call],
+    );
+    let names: Vec<&str> = responses[0]["result"]["tools"]
+        .as_array()
+        .expect("tools")
+        .iter()
+        .map(|tool| tool["name"].as_str().expect("tool name"))
+        .collect();
+    assert!(names.contains(&"mind_knowledge_retired"));
+    assert!(names.contains(&"mind_knowledge_history"));
+    assert_eq!(
+        parse_tool_payload(&responses[1], "mind_knowledge_retired"),
+        retired
+    );
+    assert_eq!(
+        parse_tool_payload(&responses[2], "mind_knowledge_history"),
+        history
+    );
+}
+
+#[test]
+fn memory_update_and_delete_cli_and_mcp_admin_gated() {
+    let seeded = seed_authority();
+    let base_env = [
+        ("MINDCORE_AUTHORITY_ROOT", seeded.root.to_str().unwrap()),
+        ("MINDCORE_TENANT", TENANT),
+        ("MINDCORE_MIND_ID", seeded.mind_id.as_str()),
+        ("MINDCORE_PRINCIPAL_ID", OWNER),
+        ("MINDCORE_MODE", "auto"),
+    ];
+
+    let seed_record = |key: &str| -> String {
+        let captured = parse_json_stdout(
+            &bin()
+                .envs(base_env)
+                .args([
+                    "--allow-admin-writes",
+                    "--json",
+                    "capture",
+                    "--subject",
+                    SUBJECT,
+                    "--content",
+                    "memory record seed",
+                    "--idempotency-key",
+                    key,
+                    "--source-id",
+                    DOC_ID,
+                    "--quote-span",
+                    r#"{"byte_start":0,"byte_end":8}"#,
+                    "--auto-promote",
+                ])
+                .output()
+                .expect("seed record capture"),
+            "seed record capture",
+        );
+        captured["promotions"][0]["response"]["result"]["record_ids"][0]
+            .as_str()
+            .expect("record_id")
+            .to_owned()
+    };
+
+    let cli_record = seed_record("mem-seed-cli");
+    let mcp_record = seed_record("mem-seed-mcp");
+
+    let denied_update = bin()
+        .envs(base_env)
+        .args([
+            "memory",
+            "update",
+            "--record-id",
+            &cli_record,
+            "--expected-revision",
+            "1",
+            "--idempotency-key",
+            "mem-up-denied",
+            "--content-json",
+            r#"{"text":"denied"}"#,
+            "--json",
+        ])
+        .output()
+        .expect("memory update denied");
+    assert_json_error(
+        &denied_update,
+        3,
+        "ADMIN_WRITES_DISABLED",
+        "memory update without admin flag",
+    );
+    let denied_delete = bin()
+        .envs(base_env)
+        .args([
+            "memory",
+            "delete",
+            "--record-id",
+            &cli_record,
+            "--expected-revision",
+            "1",
+            "--idempotency-key",
+            "mem-del-denied",
+            "--json",
+        ])
+        .output()
+        .expect("memory delete denied");
+    assert_json_error(
+        &denied_delete,
+        3,
+        "ADMIN_WRITES_DISABLED",
+        "memory delete without admin flag",
+    );
+
+    let updated = parse_json_stdout(
+        &bin()
+            .envs(base_env)
+            .args([
+                "--allow-admin-writes",
+                "--json",
+                "memory",
+                "update",
+                "--record-id",
+                &cli_record,
+                "--expected-revision",
+                "1",
+                "--idempotency-key",
+                "mem-up-1",
+                "--content-json",
+                r#"{"text":"updated memory text"}"#,
+            ])
+            .output()
+            .expect("memory update"),
+        "memory update",
+    );
+    assert_eq!(updated["status"], "committed");
+    assert_eq!(updated["result"]["revision"], 2);
+
+    let stale = bin()
+        .envs(base_env)
+        .args([
+            "--allow-admin-writes",
+            "--json",
+            "memory",
+            "update",
+            "--record-id",
+            &cli_record,
+            "--expected-revision",
+            "1",
+            "--idempotency-key",
+            "mem-up-stale",
+            "--content-json",
+            r#"{"text":"stale"}"#,
+        ])
+        .output()
+        .expect("memory update stale");
+    assert_json_error(&stale, 5, "REVISION_CONFLICT", "memory update stale");
+
+    let deleted = parse_json_stdout(
+        &bin()
+            .envs(base_env)
+            .args([
+                "--allow-admin-writes",
+                "--json",
+                "memory",
+                "delete",
+                "--record-id",
+                &cli_record,
+                "--expected-revision",
+                "2",
+                "--idempotency-key",
+                "mem-del-1",
+                "--reason",
+                "cleanup",
+            ])
+            .output()
+            .expect("memory delete"),
+        "memory delete",
+    );
+    assert_eq!(deleted["status"], "committed");
+    assert_eq!(deleted["result"]["tombstoned"], true);
+
+    let delete_replay = parse_json_stdout(
+        &bin()
+            .envs(base_env)
+            .args([
+                "--allow-admin-writes",
+                "--json",
+                "memory",
+                "delete",
+                "--record-id",
+                &cli_record,
+                "--expected-revision",
+                "2",
+                "--idempotency-key",
+                "mem-del-1",
+                "--reason",
+                "cleanup",
+            ])
+            .output()
+            .expect("memory delete replay"),
+        "memory delete replay",
+    );
+    assert_eq!(delete_replay["receipt_id"], deleted["receipt_id"]);
+
+    let tools_list = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#.to_owned();
+    let denied_update_call = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "mind_memory_update",
+            "arguments": {
+                "record_id": mcp_record,
+                "expected_revision": 1,
+                "idempotency_key": "mcp-up-denied",
+                "content": {"text": "denied"}
+            }
+        }
+    })
+    .to_string();
+    let denied_delete_call = json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+            "name": "mind_memory_delete",
+            "arguments": {
+                "record_id": mcp_record,
+                "expected_revision": 1,
+                "idempotency_key": "mcp-del-denied"
+            }
+        }
+    })
+    .to_string();
+    let denied = run_mcp_session(
+        &seeded.root,
+        &seeded.mind_id,
+        false,
+        &[&tools_list, &denied_update_call, &denied_delete_call],
+    );
+    let listed: Vec<&str> = denied[0]["result"]["tools"]
+        .as_array()
+        .expect("tools")
+        .iter()
+        .map(|tool| tool["name"].as_str().expect("tool name"))
+        .collect();
+    assert!(!listed.contains(&"mind_memory_update"));
+    assert!(!listed.contains(&"mind_memory_delete"));
+    for resp in &denied[1..=2] {
+        assert_eq!(resp["result"]["isError"], true);
+        assert_eq!(
+            parse_tool_payload(resp, "denied memory admin tool")["code"],
+            "ADMIN_WRITES_DISABLED"
+        );
+    }
+
+    let admin_update_call = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "mind_memory_update",
+            "arguments": {
+                "record_id": mcp_record,
+                "expected_revision": 1,
+                "idempotency_key": "mcp-up-1",
+                "content": {"text": "mcp updated text"}
+            }
+        }
+    })
+    .to_string();
+    let admin_delete_call = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "mind_memory_delete",
+            "arguments": {
+                "record_id": mcp_record,
+                "expected_revision": 2,
+                "idempotency_key": "mcp-del-1",
+                "reason": "mcp cleanup"
+            }
+        }
+    })
+    .to_string();
+    let admin = run_mcp_session(
+        &seeded.root,
+        &seeded.mind_id,
+        true,
+        &[&admin_update_call, &admin_delete_call],
+    );
+    assert_eq!(admin[0]["result"]["isError"], false, "update: {}", admin[0]);
+    let mcp_updated = parse_tool_payload(&admin[0], "mind_memory_update");
+    assert_eq!(mcp_updated["status"], "committed");
+    assert_eq!(mcp_updated["result"]["revision"], 2);
+    assert_eq!(admin[1]["result"]["isError"], false, "delete: {}", admin[1]);
+    let mcp_deleted = parse_tool_payload(&admin[1], "mind_memory_delete");
+    assert_eq!(mcp_deleted["status"], "committed");
+    assert_eq!(mcp_deleted["result"]["tombstoned"], true);
+}
+
+#[test]
+fn capture_typed_provenance_conversation_ref_and_manual_note() {
+    let seeded = seed_authority();
+    let base_env = [
+        ("MINDCORE_AUTHORITY_ROOT", seeded.root.to_str().unwrap()),
+        ("MINDCORE_TENANT", TENANT),
+        ("MINDCORE_MIND_ID", seeded.mind_id.as_str()),
+        ("MINDCORE_PRINCIPAL_ID", OWNER),
+        ("MINDCORE_MODE", "auto"),
+    ];
+
+    let conv_capture = parse_json_stdout(
+        &bin()
+            .envs(base_env)
+            .args([
+                "capture",
+                "--subject",
+                SUBJECT,
+                "--content",
+                "conversation provenance fact",
+                "--idempotency-key",
+                "cap-conv-1",
+                "--source-kind",
+                "conversation_ref",
+                "--source-ref",
+                "conv_42:turn_7:msg_3",
+                "--json",
+            ])
+            .output()
+            .expect("capture conversation_ref colon form"),
+        "capture conversation_ref colon form",
+    );
+    let conv_candidate = conv_capture["response"]["result"]["candidate_ids"][0]
+        .as_str()
+        .expect("conversation candidate_id")
+        .to_owned();
+
+    let conv_json_ref = json!({
+        "conversation_id": "conv_json",
+        "turn_id": "turn_1",
+        "message_id": "msg_1"
+    })
+    .to_string();
+    parse_json_stdout(
+        &bin()
+            .envs(base_env)
+            .args([
+                "capture",
+                "--subject",
+                SUBJECT,
+                "--content",
+                "conversation json provenance fact",
+                "--idempotency-key",
+                "cap-conv-json-1",
+                "--source-kind",
+                "conversation_ref",
+                "--source-ref",
+                &conv_json_ref,
+                "--json",
+            ])
+            .output()
+            .expect("capture conversation_ref JSON form"),
+        "capture conversation_ref JSON form",
+    );
+
+    parse_json_stdout(
+        &bin()
+            .envs(base_env)
+            .args([
+                "capture",
+                "--subject",
+                SUBJECT,
+                "--content",
+                "manual note provenance fact",
+                "--idempotency-key",
+                "cap-manual-1",
+                "--source-kind",
+                "manual_note",
+                "--source-ref",
+                "operator_7:reviewed: gate stays closed",
+                "--json",
+            ])
+            .output()
+            .expect("capture manual_note colon form"),
+        "capture manual_note colon form",
+    );
+
+    let mixed_source = bin()
+        .envs(base_env)
+        .args([
+            "capture",
+            "--subject",
+            SUBJECT,
+            "--content",
+            "mixed provenance",
+            "--idempotency-key",
+            "cap-mix-source",
+            "--source-kind",
+            "conversation_ref",
+            "--source-ref",
+            "conv_42:turn_7:msg_3",
+            "--source-id",
+            DOC_ID,
+            "--quote-span",
+            r#"{"byte_start":0,"byte_end":4}"#,
+            "--json",
+        ])
+        .output()
+        .expect("capture mixed source");
+    assert_json_error(
+        &mixed_source,
+        2,
+        "INVALID_INPUT",
+        "mixing conversation_ref with --source-id/--quote-span",
+    );
+
+    let mixed_quote = bin()
+        .envs(base_env)
+        .args([
+            "capture",
+            "--subject",
+            SUBJECT,
+            "--content",
+            "mixed quote span",
+            "--idempotency-key",
+            "cap-mix-quote",
+            "--source-kind",
+            "manual_note",
+            "--source-ref",
+            "operator_7:note",
+            "--quote-span",
+            r#"{"byte_start":0,"byte_end":4}"#,
+            "--json",
+        ])
+        .output()
+        .expect("capture mixed manual note quote span");
+    assert_json_error(
+        &mixed_quote,
+        2,
+        "INVALID_INPUT",
+        "mixing manual_note with --quote-span",
+    );
+
+    let missing_ref = bin()
+        .envs(base_env)
+        .args([
+            "capture",
+            "--subject",
+            SUBJECT,
+            "--content",
+            "missing source ref",
+            "--idempotency-key",
+            "cap-missing-ref",
+            "--source-kind",
+            "conversation_ref",
+            "--json",
+        ])
+        .output()
+        .expect("capture missing source_ref");
+    assert_json_error(
+        &missing_ref,
+        2,
+        "INVALID_INPUT",
+        "conversation_ref without --source-ref",
+    );
+
+    let typed_extensions = json!({
+        "mindcore": {
+            "provenance_kind": "manual_note",
+            "author_id": "ext_author",
+            "note": "via extensions"
+        }
+    })
+    .to_string();
+    parse_json_stdout(
+        &bin()
+            .envs(base_env)
+            .args([
+                "capture",
+                "--subject",
+                SUBJECT,
+                "--content",
+                "typed extensions pass-through",
+                "--idempotency-key",
+                "cap-ext-typed-1",
+                "--extensions-json",
+                &typed_extensions,
+                "--json",
+            ])
+            .output()
+            .expect("capture typed extensions pass-through"),
+        "capture typed extensions pass-through",
+    );
+
+    let bad_typed_extensions = json!({
+        "mindcore": {
+            "provenance_kind": "conversation_ref",
+            "conversation_id": "c",
+            "turn_id": "t",
+            "message_id": "m",
+            "byte_start": 0
+        }
+    })
+    .to_string();
+    let refused_extensions = bin()
+        .envs(base_env)
+        .args([
+            "capture",
+            "--subject",
+            SUBJECT,
+            "--content",
+            "typed extensions with byte span",
+            "--idempotency-key",
+            "cap-ext-typed-bad",
+            "--extensions-json",
+            &bad_typed_extensions,
+            "--json",
+        ])
+        .output()
+        .expect("capture typed extensions with byte span");
+    assert_json_error(
+        &refused_extensions,
+        2,
+        "INVALID_INPUT",
+        "typed extensions with byte member",
+    );
+
+    let incomplete_document_extensions = json!({
+        "mindcore": { "source_id": DOC_ID }
+    })
+    .to_string();
+    let refused_document = bin()
+        .envs(base_env)
+        .args([
+            "capture",
+            "--subject",
+            SUBJECT,
+            "--content",
+            "document span missing quote span",
+            "--idempotency-key",
+            "cap-doc-incomplete",
+            "--extensions-json",
+            &incomplete_document_extensions,
+            "--json",
+        ])
+        .output()
+        .expect("capture document span missing quote_span");
+    assert_json_error(
+        &refused_document,
+        2,
+        "INVALID_INPUT",
+        "document_span missing quote_span",
+    );
+
+    let promoted = parse_json_stdout(
+        &bin()
+            .envs(base_env)
+            .args([
+                "--allow-admin-writes",
+                "--json",
+                "review",
+                "--candidate-id",
+                &conv_candidate,
+                "--decision-json",
+                r#"{"action":"promote"}"#,
+                "--idempotency-key",
+                "rev-conv-1",
+            ])
+            .output()
+            .expect("review conversation candidate"),
+        "review conversation candidate",
+    );
+    let conv_record_id = promoted["response"]["result"]["record_ids"][0]
+        .as_str()
+        .expect("conversation record_id")
+        .to_owned();
+
+    let recalled = parse_json_stdout(
+        &bin()
+            .envs(base_env)
+            .args(["recall", "--subject", SUBJECT, "--json"])
+            .output()
+            .expect("recall conversation record"),
+        "recall conversation record",
+    );
+    let records = recalled["records"]
+        .as_array()
+        .or_else(|| recalled["result"]["records"].as_array())
+        .expect("recall records array");
+    let found = records
+        .iter()
+        .find(|record| record["record_id"] == conv_record_id.as_str())
+        .unwrap_or_else(|| panic!("record {conv_record_id} missing from recall: {recalled}"));
+    let anchor = &found["provenance"]["anchors"][0];
+    assert_eq!(anchor["source_id"], "conversation:conv_42");
+    assert_eq!(
+        anchor["extensions"]["mindcore"]["provenance_kind"],
+        "conversation_ref"
+    );
+    assert_eq!(
+        anchor["extensions"]["mindcore"]["conversation_id"],
+        "conv_42"
+    );
+    assert_eq!(anchor["extensions"]["mindcore"]["turn_id"], "turn_7");
+    assert_eq!(anchor["extensions"]["mindcore"]["message_id"], "msg_3");
+    assert!(anchor.get("span").is_none(), "no fabricated span: {anchor}");
+    assert!(
+        anchor.get("byte_start").is_none(),
+        "no fabricated byte_start: {anchor}"
+    );
+    assert!(
+        anchor.get("byte_end").is_none(),
+        "no fabricated byte_end: {anchor}"
+    );
+
+    let mcp_conv = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "mind_capture",
+            "arguments": {
+                "subject": SUBJECT,
+                "content": "mcp conversation provenance",
+                "idempotency_key": "mcp-cap-conv-1",
+                "source_kind": "conversation_ref",
+                "source_ref": "conv_mcp:turn_1:msg_1"
+            }
+        }
+    })
+    .to_string();
+    let mcp_manual = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "mind_capture",
+            "arguments": {
+                "subject": SUBJECT,
+                "content": "mcp manual note provenance",
+                "idempotency_key": "mcp-cap-manual-1",
+                "source_kind": "manual_note",
+                "source_ref": "mcp_author:note: with colon"
+            }
+        }
+    })
+    .to_string();
+    let mcp_mixed = json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+            "name": "mind_capture",
+            "arguments": {
+                "subject": SUBJECT,
+                "content": "mcp mixed provenance",
+                "idempotency_key": "mcp-cap-mix-1",
+                "source_kind": "conversation_ref",
+                "source_ref": "conv_mcp:turn_1:msg_1",
+                "extensions": {
+                    "mindcore": {
+                        "source_id": DOC_ID,
+                        "quote_span": {"byte_start": 0, "byte_end": 4}
+                    }
+                }
+            }
+        }
+    })
+    .to_string();
+    let responses = run_mcp_session(
+        &seeded.root,
+        &seeded.mind_id,
+        false,
+        &[&mcp_conv, &mcp_manual, &mcp_mixed],
+    );
+    assert_eq!(
+        responses[0]["result"]["isError"], false,
+        "conv: {}",
+        responses[0]
+    );
+    assert_eq!(
+        parse_tool_payload(&responses[0], "mind_capture conversation_ref")["replayed"],
+        false
+    );
+    assert_eq!(
+        responses[1]["result"]["isError"], false,
+        "manual: {}",
+        responses[1]
+    );
+    assert_eq!(
+        parse_tool_payload(&responses[1], "mind_capture manual_note")["replayed"],
+        false
+    );
+    assert_eq!(
+        responses[2]["result"]["isError"], true,
+        "mixed: {}",
+        responses[2]
+    );
+    assert_eq!(
+        parse_tool_payload(&responses[2], "mind_capture mixed")["code"],
+        "INVALID_INPUT"
+    );
+}
+
+#[test]
+fn capture_provenance_members_without_source_ref_cli_and_mcp() {
+    let seeded = seed_authority();
+    let base_env = [
+        ("MINDCORE_AUTHORITY_ROOT", seeded.root.to_str().unwrap()),
+        ("MINDCORE_TENANT", TENANT),
+        ("MINDCORE_MIND_ID", seeded.mind_id.as_str()),
+        ("MINDCORE_PRINCIPAL_ID", OWNER),
+        ("MINDCORE_MODE", "auto"),
+    ];
+
+    let conv_extensions = json!({
+        "mindcore": {
+            "provenance_kind": "conversation_ref",
+            "conversation_id": "conv_ext",
+            "turn_id": "turn_ext",
+            "message_id": "msg_ext"
+        }
+    })
+    .to_string();
+    parse_json_stdout(
+        &bin()
+            .envs(base_env)
+            .args([
+                "capture",
+                "--subject",
+                SUBJECT,
+                "--content",
+                "member-only conversation provenance",
+                "--idempotency-key",
+                "cap-members-conv-1",
+                "--source-kind",
+                "conversation_ref",
+                "--extensions-json",
+                &conv_extensions,
+                "--json",
+            ])
+            .output()
+            .expect("capture conversation_ref member-only extensions"),
+        "capture conversation_ref member-only extensions",
+    );
+
+    let manual_extensions = json!({
+        "mindcore": {
+            "provenance_kind": "manual_note",
+            "author_id": "ext_author",
+            "note": "member-only note"
+        }
+    })
+    .to_string();
+    parse_json_stdout(
+        &bin()
+            .envs(base_env)
+            .args([
+                "capture",
+                "--subject",
+                SUBJECT,
+                "--content",
+                "member-only manual note provenance",
+                "--idempotency-key",
+                "cap-members-manual-1",
+                "--source-kind",
+                "manual_note",
+                "--extensions-json",
+                &manual_extensions,
+                "--json",
+            ])
+            .output()
+            .expect("capture manual_note member-only extensions"),
+        "capture manual_note member-only extensions",
+    );
+
+    let conflicting_extensions = json!({
+        "mindcore": {
+            "provenance_kind": "manual_note",
+            "author_id": "ext_author",
+            "note": "conflicting kind"
+        }
+    })
+    .to_string();
+    let conflict = bin()
+        .envs(base_env)
+        .args([
+            "capture",
+            "--subject",
+            SUBJECT,
+            "--content",
+            "conflicting provenance kind",
+            "--idempotency-key",
+            "cap-kind-conflict-1",
+            "--source-kind",
+            "conversation_ref",
+            "--extensions-json",
+            &conflicting_extensions,
+            "--json",
+        ])
+        .output()
+        .expect("capture conflicting provenance_kind");
+    assert_json_error(
+        &conflict,
+        2,
+        "INVALID_INPUT",
+        "conflicting provenance_kind without source_ref",
+    );
+
+    let conflict_with_ref = bin()
+        .envs(base_env)
+        .args([
+            "capture",
+            "--subject",
+            SUBJECT,
+            "--content",
+            "conflicting provenance kind with ref",
+            "--idempotency-key",
+            "cap-kind-conflict-2",
+            "--source-kind",
+            "conversation_ref",
+            "--source-ref",
+            "conv_42:turn_7:msg_3",
+            "--extensions-json",
+            &conflicting_extensions,
+            "--json",
+        ])
+        .output()
+        .expect("capture conflicting provenance_kind with source_ref");
+    assert_json_error(
+        &conflict_with_ref,
+        2,
+        "INVALID_INPUT",
+        "conflicting provenance_kind with source_ref",
+    );
+
+    let incomplete_extensions = json!({
+        "mindcore": {
+            "provenance_kind": "conversation_ref",
+            "conversation_id": "conv_ext"
+        }
+    })
+    .to_string();
+    let incomplete = bin()
+        .envs(base_env)
+        .args([
+            "capture",
+            "--subject",
+            SUBJECT,
+            "--content",
+            "incomplete member-only provenance",
+            "--idempotency-key",
+            "cap-members-incomplete-1",
+            "--source-kind",
+            "conversation_ref",
+            "--extensions-json",
+            &incomplete_extensions,
+            "--json",
+        ])
+        .output()
+        .expect("capture incomplete member-only provenance");
+    assert_json_error(
+        &incomplete,
+        2,
+        "INVALID_INPUT",
+        "conversation_ref incomplete extensions without source_ref",
+    );
+
+    let mcp_members = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "mind_capture",
+            "arguments": {
+                "subject": SUBJECT,
+                "content": "mcp member-only provenance",
+                "idempotency_key": "mcp-cap-members-1",
+                "source_kind": "conversation_ref",
+                "extensions": {
+                    "mindcore": {
+                        "provenance_kind": "conversation_ref",
+                        "conversation_id": "conv_mcp_ext",
+                        "turn_id": "turn_mcp_ext",
+                        "message_id": "msg_mcp_ext"
+                    }
+                }
+            }
+        }
+    })
+    .to_string();
+    let mcp_conflict = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "mind_capture",
+            "arguments": {
+                "subject": SUBJECT,
+                "content": "mcp conflicting provenance",
+                "idempotency_key": "mcp-cap-conflict-1",
+                "source_kind": "conversation_ref",
+                "extensions": {
+                    "mindcore": {
+                        "provenance_kind": "manual_note",
+                        "author_id": "mcp_author",
+                        "note": "conflicting"
+                    }
+                }
+            }
+        }
+    })
+    .to_string();
+    let responses = run_mcp_session(
+        &seeded.root,
+        &seeded.mind_id,
+        false,
+        &[&mcp_members, &mcp_conflict],
+    );
+    assert_eq!(
+        responses[0]["result"]["isError"], false,
+        "members: {}",
+        responses[0]
+    );
+    assert_eq!(
+        parse_tool_payload(&responses[0], "mind_capture member-only provenance")["replayed"],
+        false
+    );
+    assert_eq!(
+        responses[1]["result"]["isError"], true,
+        "conflict: {}",
+        responses[1]
+    );
+    assert_eq!(
+        parse_tool_payload(&responses[1], "mind_capture conflicting provenance")["code"],
+        "INVALID_INPUT"
+    );
 }

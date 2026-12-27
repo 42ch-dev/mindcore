@@ -2332,6 +2332,41 @@ test("listCandidates and assembleMindFrame work end-to-end and in read_only mode
       });
       recordId = reviewed.recordIds[0];
 
+      // Seed one current-view cognition record and one ordinary Knowledge entry so the frame
+      // exposes cognition, facts and lexical retrieval readiness beside its m2 items.
+      const carrier = await handle.knowledgeGet(handle.carrierEntryId);
+      const carrierModules = objectOf(carrier.modules) ?? {};
+      const carrierCognition = objectOf(carrierModules.cognition) ?? {};
+      const carrierRecords = Array.isArray(carrierCognition.records) ? carrierCognition.records : [];
+      await handle.knowledgePutCarrier({
+        idempotencyKey: "kp-cf-carrier",
+        expectedBaseRevision: carrier.revision ?? null,
+        entry: {
+          schema_version: 1,
+          entry_id: carrier.entryId,
+          entry_type: carrier.entryType,
+          canonical_name: carrier.canonicalName,
+          status: carrier.status,
+          body: carrier.body ?? {},
+          modules: {
+            ...carrierModules,
+            cognition: {
+              ...carrierCognition,
+              records: [...carrierRecords, beliefRecord(carrier.entryId, mindId, "cog_cf_1")],
+              world_facts: Array.isArray(carrierCognition.world_facts)
+                ? carrierCognition.world_facts
+                : [],
+              extensions: objectOf(carrierCognition.extensions) ?? {},
+            },
+          },
+          extensions: carrier.extensions ?? {},
+        },
+      });
+      await handle.knowledgePut({
+        idempotencyKey: "kp-cf-fact",
+        entry: knowledgeEntry("ke_cf_fact", "frame fact entry"),
+      });
+
       const consumed = await handle.listCandidates({
         subjectId: "subject_one",
         status: "consumed",
@@ -2385,6 +2420,15 @@ test("listCandidates and assembleMindFrame work end-to-end and in read_only mode
       expect(frame.watermark).toEqual(frameAgain.watermark);
       expect(frame.m0).toBe(frameAgain.m0);
       expect(frame.m2).toEqual(frameAgain.m2);
+      expect(memberText(frame.cognition, "holder_entry_id")).toBe(handle.carrierEntryId);
+      expect(memberText(frame.cognition, "mind_state_id")).toBe(mindId);
+      expect(frame.facts).toHaveLength(1);
+      expect(memberText(frame.facts[0], "entry_id")).toBe("ke_cf_fact");
+      const readiness = frame.completenessFlags.retrievalReadiness;
+      expect(readiness).toBeDefined();
+      expect(readiness?.lexical).toBe("served");
+      expect(readiness?.vector).toBe("unavailable");
+      expect(typeof readiness?.truncated).toBe("number");
 
       // Matching watermark succeeds.
       const replayed = await handle.assembleMindFrame({
@@ -2458,6 +2502,9 @@ test("listCandidates and assembleMindFrame work end-to-end and in read_only mode
       });
       expect(frame.mDelta).toBe("read only scene");
       expect(frame.completenessFlags.tokenMeter.minReserve).toBe(64);
+      expect(memberText(frame.cognition, "holder_entry_id")).toBe(handle.carrierEntryId);
+      expect(frame.facts).toHaveLength(1);
+      expect(frame.completenessFlags.retrievalReadiness?.lexical).toBe("served");
     } finally {
       handle.close();
     }
@@ -2593,11 +2640,215 @@ test("supersedeKnowledge and revokeKnowledge retire entries and keep receipts", 
       });
       expect(rvkReceipt.state).toBe("committed");
       expect(rvkReceipt.provenance.artifactIds).toEqual(["ke_ts_rvk"]);
+
+      // The retired page lists both retired entries in entry-id order and paginates by cursor.
+      const retiredFirst = await handle.listRetiredKnowledge(1);
+      expect(retiredFirst.entries).toHaveLength(1);
+      expect(retiredFirst.entries[0].entryId).toBe("ke_ts_old");
+      expect(retiredFirst.entries[0].revision).toBe(oldRev + 1);
+      expect(retiredFirst.entries[0].supersededBy).toBe("ke_ts_new");
+      expect(retiredFirst.entries[0].revokedAt ?? null).toBeNull();
+      expect(retiredFirst.entries[0].entry.entryId).toBe("ke_ts_old");
+      expect(retiredFirst.entries[0].entry.revision).toBe(oldRev + 1);
+      expect(retiredFirst.nextCursor).toBeDefined();
+      const retiredSecond = await handle.listRetiredKnowledge(1, retiredFirst.nextCursor);
+      expect(retiredSecond.entries).toHaveLength(1);
+      expect(retiredSecond.entries[0].entryId).toBe("ke_ts_rvk");
+      expect(retiredSecond.entries[0].supersededBy ?? null).toBeNull();
+      expect(retiredSecond.entries[0].revokedAt).toBeDefined();
+      expect(retiredSecond.nextCursor ?? null).toBeNull();
+
+      const badLimit = await refused(handle.listRetiredKnowledge(513));
+      expect(badLimit.code).toBe("INVALID_INPUT");
+      expect(badLimit.message).toContain("512");
+      const badCursor = await refused(handle.listRetiredKnowledge(10, "kr1.not-json"));
+      expect(badCursor.code).toBe("CURSOR_INVALID");
+
+      // Supersession history walks the lineage oldest predecessor first.
+      const history = await handle.knowledgeHistory("ke_ts_old");
+      expect(history.entryId).toBe("ke_ts_old");
+      expect(history.cycle).toBe(false);
+      expect(history.truncated).toBe(false);
+      expect(history.nodes.map((node) => node.entryId)).toEqual(["ke_ts_old", "ke_ts_new"]);
+      expect(history.nodes[0].revision).toBe(oldRev + 1);
+      expect(history.nodes[0].supersededBy).toBe("ke_ts_new");
+      expect(history.nodes[0].revokedAt ?? null).toBeNull();
+      expect(history.nodes[0].entry.entryId).toBe("ke_ts_old");
+      expect(history.nodes[0].revisions).toContain(oldRev + 1);
+      expect(history.nodes[1].entry.entryId).toBe("ke_ts_new");
+      expect(history.nodes[1].revisions).toContain(1);
+
+      const revokedHistory = await handle.knowledgeHistory("ke_ts_rvk");
+      expect(revokedHistory.nodes).toHaveLength(1);
+      expect(revokedHistory.nodes[0].entryId).toBe("ke_ts_rvk");
+      expect(revokedHistory.nodes[0].revokedAt).toBeDefined();
+      const missingHistory = await refused(handle.knowledgeHistory("ke_ts_missing"));
+      expect(missingHistory.code).toBe("KNOWLEDGE_ENTRY_NOT_FOUND");
     } finally {
       handle.close();
     }
   } finally {
     await client.close();
+  }
+});
+
+test("updateRecord and deleteRecord settle under pure-SQLite and refuse read_only", async () => {
+  const options = ownerOptions();
+  const client = await MindcoreClient.open({
+    authorityRoot: options.authorityRoot,
+    tenant: options.tenant,
+    principalId: options.principalId,
+  });
+  let mindId: string;
+  let recordId: string;
+  try {
+    const mind = await client.createMind({ mindId: "mind_record_ts", displayName: "Record" });
+    mindId = mind.id;
+    const handle = await client.openMind(mindId);
+    try {
+      await handle.ensureSubject({ subjectId: "subject_one" });
+      const captured = await handle.capture(captureBody("cap-rec-ts", "record before update"));
+      const reviewed = await handle.review({
+        idempotencyKey: "rev-rec-ts",
+        candidateId: captured.candidateIds[0],
+        decision: { action: "promote" },
+      });
+      recordId = reviewed.recordIds[0];
+
+      const emptyKey = await refused(
+        handle.updateRecord({
+          idempotencyKey: "",
+          recordId,
+          expectedRevision: 1,
+          content: { text: "never" },
+        }),
+      );
+      expect(emptyKey.code).toBe("INVALID_INPUT");
+      expect(emptyKey.details).toEqual({
+        reason: "IDEMPOTENCY_KEY_INVALID",
+        retry_class: "terminal",
+      });
+      const emptyId = await refused(
+        handle.deleteRecord({
+          idempotencyKey: "del-rec-empty-id-ts",
+          recordId: "",
+          expectedRevision: 1,
+        }),
+      );
+      expect(emptyId.code).toBe("INVALID_INPUT");
+      expect(emptyId.details).toEqual({
+        reason: "RECORD_ID_INVALID",
+        retry_class: "terminal",
+      });
+
+      const updated = await handle.updateRecord({
+        idempotencyKey: "upd-rec-ts",
+        recordId,
+        expectedRevision: 1,
+        content: { text: "record after update" },
+      });
+      expect(updated.recordId).toBe(recordId);
+      expect(updated.revision).toBe(2);
+      expect(updated.receipt.idempotencyKey).toBe("upd-rec-ts");
+      expect(updated.receipt.operation).toBe("memory.records.update");
+      expect(updated.receipt.state).toBe("committed");
+      expect(updated.receipt.principalId).toBe("caller_one");
+      expect(updated.receipt.mindId).toBe(mindId);
+      expect(updated.receipt.requestDigest.length).toBe(64);
+
+      const updatedReplay = await handle.updateRecord({
+        idempotencyKey: "upd-rec-ts",
+        recordId,
+        expectedRevision: 1,
+        content: { text: "record after update" },
+      });
+      expect(updatedReplay.revision).toBe(2);
+      expect(updatedReplay.receipt.receiptId).toBe(updated.receipt.receiptId);
+
+      const stale = await refused(
+        handle.updateRecord({
+          idempotencyKey: "upd-rec-stale-ts",
+          recordId,
+          expectedRevision: 99,
+          content: { text: "stale" },
+        }),
+      );
+      expect(stale.code).toBe("REVISION_CONFLICT");
+
+      const conflict = await refused(
+        handle.updateRecord({
+          idempotencyKey: "upd-rec-ts",
+          recordId,
+          expectedRevision: 1,
+          content: { text: "changed payload" },
+        }),
+      );
+      expect(conflict.code).toBe("IDEMPOTENCY_CONFLICT");
+
+      const deleted = await handle.deleteRecord({
+        idempotencyKey: "del-rec-ts",
+        recordId,
+        expectedRevision: 2,
+        reason: "superseded by a later capture",
+      });
+      expect(deleted.recordId).toBe(recordId);
+      expect(deleted.tombstoned).toBe(true);
+      expect(deleted.receipt.operation).toBe("memory.records.delete");
+      expect(deleted.receipt.state).toBe("committed");
+
+      const deletedReplay = await handle.deleteRecord({
+        idempotencyKey: "del-rec-ts",
+        recordId,
+        expectedRevision: 2,
+        reason: "superseded by a later capture",
+      });
+      expect(deletedReplay.receipt.receiptId).toBe(deleted.receipt.receiptId);
+    } finally {
+      handle.close();
+    }
+  } finally {
+    await client.close();
+  }
+
+  const ro = await MindcoreClient.open({
+    authorityRoot: options.authorityRoot,
+    tenant: options.tenant,
+    principalId: options.principalId,
+    mode: "read_only",
+  });
+  try {
+    const handle = await ro.openMind(mindId);
+    try {
+      const updateDenied = await refused(
+        handle.updateRecord({
+          idempotencyKey: "upd-rec-ro-ts",
+          recordId,
+          expectedRevision: 1,
+          content: { text: "must not write" },
+        }),
+      );
+      expect(updateDenied.code).toBe("INTERNAL_ERROR");
+      expect(updateDenied.details).toEqual({
+        reason: "READ_ONLY_SECONDARY",
+        retry_class: "retryable",
+      });
+      const deleteDenied = await refused(
+        handle.deleteRecord({
+          idempotencyKey: "del-rec-ro-ts",
+          recordId,
+          expectedRevision: 1,
+        }),
+      );
+      expect(deleteDenied.code).toBe("INTERNAL_ERROR");
+      expect(deleteDenied.details).toEqual({
+        reason: "READ_ONLY_SECONDARY",
+        retry_class: "retryable",
+      });
+    } finally {
+      handle.close();
+    }
+  } finally {
+    await ro.close();
   }
 });
 

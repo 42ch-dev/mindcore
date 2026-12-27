@@ -1,6 +1,16 @@
 /// Embedded self-description returned verbatim by `mindcore --skill`.
 pub const SKILL_MD: &str = include_str!("../SKILL.md");
 
+/// Capability addendum appended by `--skill` when a composed binary installs a `Reasoner`.
+pub const SKILL_REASONER_MD: &str = include_str!("../SKILL_REASONER.md");
+
+/// Capability addendum appended by `--skill` when a composed binary installs a `Reasoner` with the
+/// `deliberation` feature.
+pub const SKILL_DELIBERATION_MD: &str = include_str!("../SKILL_DELIBERATION.md");
+
+/// CLI subcommands advertised only by a composed binary with the matching provider installed.
+pub const CAPABILITY_GATED_SUBCOMMANDS: &[&str] = &["absorb", "deliberate"];
+
 /// Environment variable names supported by the CLI and MCP server.
 pub const ENV_AUTHORITY_ROOT: &str = "MINDCORE_AUTHORITY_ROOT";
 pub const ENV_JOURNAL_DIR: &str = "MINDCORE_JOURNAL_DIR";
@@ -26,11 +36,14 @@ pub const TOOL_RECALL: &str = "mind_recall";
 pub const TOOL_SEARCH: &str = "mind_search";
 pub const TOOL_KNOWLEDGE_LIST: &str = "mind_knowledge_list";
 pub const TOOL_KNOWLEDGE_GET: &str = "mind_knowledge_get";
+pub const TOOL_KNOWLEDGE_RETIRED: &str = "mind_knowledge_retired";
+pub const TOOL_KNOWLEDGE_HISTORY: &str = "mind_knowledge_history";
 pub const TOOL_COGNITION_READ: &str = "mind_cognition_read";
 pub const TOOL_FRAME: &str = "mind_frame";
 pub const TOOL_READ_SOURCE: &str = "mind_read_source";
 pub const TOOL_SOURCE_PASSAGE: &str = "mind_source_passage";
 pub const TOOL_CAPTURE: &str = "mind_capture";
+pub const TOOL_CANDIDATES_LIST: &str = "mind_candidates_list";
 
 /// Admin write MCP tool names (hidden and refused unless `--allow-admin-writes` is passed).
 pub const TOOL_REVIEW: &str = "mind_review";
@@ -39,6 +52,14 @@ pub const TOOL_KNOWLEDGE_SUPERSEDE: &str = "mind_knowledge_supersede";
 pub const TOOL_KNOWLEDGE_REVOKE: &str = "mind_knowledge_revoke";
 pub const TOOL_ADOPT: &str = "mind_adopt";
 pub const TOOL_WRITE_RECEIPT: &str = "mind_write_receipt";
+pub const TOOL_SOURCE_WRITE: &str = "mind_source_write";
+pub const TOOL_MEMORY_UPDATE: &str = "mind_memory_update";
+pub const TOOL_MEMORY_DELETE: &str = "mind_memory_delete";
+
+/// Capability-gated MCP tool names: advertised only when the composed binary installs the
+/// matching provider (a `Reasoner`; `mind_deliberate` also requires the `deliberation` feature).
+pub const TOOL_ABSORB: &str = "mind_absorb";
+pub const TOOL_DELIBERATE: &str = "mind_deliberate";
 
 /// All default least-privilege MCP tools.
 pub const DEFAULT_MCP_TOOLS: &[&str] = &[
@@ -48,11 +69,14 @@ pub const DEFAULT_MCP_TOOLS: &[&str] = &[
     TOOL_SEARCH,
     TOOL_KNOWLEDGE_LIST,
     TOOL_KNOWLEDGE_GET,
+    TOOL_KNOWLEDGE_RETIRED,
+    TOOL_KNOWLEDGE_HISTORY,
     TOOL_COGNITION_READ,
     TOOL_FRAME,
     TOOL_READ_SOURCE,
     TOOL_SOURCE_PASSAGE,
     TOOL_CAPTURE,
+    TOOL_CANDIDATES_LIST,
 ];
 
 /// All admin MCP tools gated behind `--allow-admin-writes`.
@@ -63,4 +87,7 @@ pub const ADMIN_MCP_TOOLS: &[&str] = &[
     TOOL_KNOWLEDGE_REVOKE,
     TOOL_ADOPT,
     TOOL_WRITE_RECEIPT,
+    TOOL_SOURCE_WRITE,
+    TOOL_MEMORY_UPDATE,
+    TOOL_MEMORY_DELETE,
 ];
