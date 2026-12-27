@@ -9,8 +9,11 @@
 //! Mind handle. The scripted embedder is deterministic and offline: it maps concept keywords to
 //! fixed basis axes so vector similarity is reproducible run to run. The retrieval categories
 //! compare lexical-only `Mind::search` against the same call with the embedder injected, planting
-//! each target section's vector deterministically under that identity. No network, no timing-based
-//! ordering and no shared state across cases.
+//! each target and distractor section's vector deterministically under that identity. No network,
+//! no timing-based ordering and no shared state across cases.
+//!
+//! Prerequisite: the harness invokes the system `sqlite3` CLI (on `PATH`) to plant section vectors
+//! directly into the authority database because the public facade exposes no section-vector write.
 
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
@@ -33,6 +36,8 @@ use tempfile::TempDir;
 const OWNER: &str = "caller_probe";
 const TENANT: &str = "acme";
 const FRAME_BUDGET: usize = 8192;
+/// Headroom added to each runtime-measured full-layer frame size to form a tight budget.
+const FRAME_HEADROOM: usize = 128;
 
 fn ok<T>(result: mindcore_runtime::SpokeResult<T>) -> T {
     match result {
@@ -114,6 +119,14 @@ impl Host {
     }
 }
 
+/// Cosine similarity between two vectors, the ranking signal of the vector search channel.
+fn cosine_similarity(left: &[f32], right: &[f32]) -> f32 {
+    let dot: f32 = left.iter().zip(right).map(|(l, r)| l * r).sum();
+    let left_norm = left.iter().map(|v| v * v).sum::<f32>().sqrt();
+    let right_norm = right.iter().map(|v| v * v).sum::<f32>().sqrt();
+    dot / (left_norm * right_norm).max(f32::EPSILON)
+}
+
 /// Little-endian IEEE 754 f32 bytes rendered as lowercase hex, the `vectors.embedding` BLOB shape.
 fn vector_hex(vector: &[f32]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
@@ -128,8 +141,8 @@ fn vector_hex(vector: &[f32]) -> String {
 }
 
 /// Plant one projected section's embedding under the scripted identity, the host-side vector row
-/// the runtime search reads. The `sqlite3` CLI writes the authority database because the public
-/// facade exposes no section-vector write.
+/// the runtime search reads. The system `sqlite3` CLI writes the authority database because the
+/// public facade exposes no section-vector write; it must be installed on `PATH`.
 fn store_section_vector(
     host: &Host,
     collection: &str,
@@ -149,12 +162,19 @@ fn store_section_vector(
          SELECT changes();",
         identity.provider_id, identity.model_id, identity.model_version, identity.dim
     );
-    let output = std::process::Command::new("sqlite3")
+    let output = match std::process::Command::new("sqlite3")
         .args(["-cmd", ".timeout 5000"])
         .arg(&host.database)
         .arg(sql)
         .output()
-        .expect("the sqlite3 CLI runs to plant a section vector");
+    {
+        Ok(output) => output,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => panic!(
+            "empirical_truth_probe requires the `sqlite3` CLI on PATH to plant section vectors; \
+             install sqlite3 and rerun the probe: {error}"
+        ),
+        Err(error) => panic!("failed to run the `sqlite3` CLI to plant a section vector: {error}"),
+    };
     assert!(
         output.status.success(),
         "the section vector insert failed: {}",
@@ -846,11 +866,28 @@ async fn run_retrieval_category(
             &format!("probe-{}-distractor", case.name),
         )
         .await;
-        // Project both documents, then plant the target section's vector under the scripted identity.
+        // Project both documents, then plant both sections' vectors under the scripted identity so
+        // the vector channel genuinely ranks two candidates by cosine similarity.
         ok(lexical.search("projection-warmup-absent", 1).await);
         let identity = ScriptedEmbedder::new().identity;
-        let vector = ScriptedEmbedder::embed(case.target_text);
-        store_section_vector(&host, &collection, &target_entry, &identity, &vector);
+        let target_vector = ScriptedEmbedder::embed(case.target_text);
+        let distractor_vector = ScriptedEmbedder::embed(case.distractor_text);
+        store_section_vector(&host, &collection, &target_entry, &identity, &target_vector);
+        store_section_vector(
+            &host,
+            &collection,
+            &distractor_entry,
+            &identity,
+            &distractor_vector,
+        );
+        let query_vector = ScriptedEmbedder::embed(case.query);
+        let target_similarity = cosine_similarity(&query_vector, &target_vector);
+        let distractor_similarity = cosine_similarity(&query_vector, &distractor_vector);
+        assert!(
+            target_similarity > distractor_similarity,
+            "case {} query must rank the target vector above the planted distractor vector",
+            case.name
+        );
 
         let lexical_top = search_top(&lexical, case.query).await;
         let hybrid_top = search_top(&hybrid, case.query).await;
@@ -893,7 +930,6 @@ struct FrameCase {
     max_items: u64,
     scene_ctx: &'static str,
     retrieval_text: &'static str,
-    budget: usize,
 }
 
 async fn run_unified_assembly_category() -> usize {
@@ -997,63 +1033,73 @@ async fn run_unified_assembly_category() -> usize {
         "the probe reasoner settles the verdict: {outcome:?}"
     );
 
-    // Tight budgets: each is the measured full-layer size plus a small headroom, so every layer
-    // must still fit while the remaining allowance stays small.
     let cases = [
         FrameCase {
             name: "frame_0",
             max_items: 1,
             scene_ctx: "scene",
             retrieval_text: "visible frame",
-            budget: 3168,
         },
         FrameCase {
             name: "frame_1",
             max_items: 2,
             scene_ctx: "scene north gate",
             retrieval_text: "visible frame",
-            budget: 3488,
         },
         FrameCase {
             name: "frame_2",
             max_items: 3,
             scene_ctx: "scene north gate dusk",
             retrieval_text: "visible frame",
-            budget: 3808,
         },
         FrameCase {
             name: "frame_3",
             max_items: 5,
             scene_ctx: "scene north gate dusk patrol",
             retrieval_text: "visible frame",
-            budget: 3840,
         },
         FrameCase {
             name: "frame_4",
             max_items: 10,
             scene_ctx: "scene north gate dusk patrol log",
             retrieval_text: "visible frame",
-            budget: 3860,
         },
     ];
 
     let mut passed = 0usize;
     for case in &cases {
-        let frame = assemble_frame(
+        // Measure the full-layer size first, then derive a tight budget from it plus a small
+        // headroom so every layer must still fit while the remaining allowance stays small.
+        let full_frame = assemble_frame(
             &handle,
             subject,
             case.max_items,
-            case.budget,
+            FRAME_BUDGET,
             case.scene_ctx,
             case.retrieval_text,
         )
         .await;
-        let (emitted, remaining) = frame_budget(&frame, case.budget);
+        let (measured, _) = frame_budget(&full_frame, FRAME_BUDGET);
+        let budget = measured + FRAME_HEADROOM;
+        let frame = assemble_frame(
+            &handle,
+            subject,
+            case.max_items,
+            budget,
+            case.scene_ctx,
+            case.retrieval_text,
+        )
+        .await;
+        let (emitted, remaining) = frame_budget(&frame, budget);
         assert!(
-            remaining <= 256,
-            "frame case {} budget {} is not tight (remaining {remaining})",
-            case.name,
-            case.budget
+            emitted <= budget,
+            "frame case {} emitted {emitted} bytes over its budget {budget}",
+            case.name
+        );
+        assert!(
+            remaining <= FRAME_HEADROOM,
+            "frame case {} budget {budget} is not tight (remaining {remaining}, headroom {FRAME_HEADROOM})",
+            case.name
         );
         let m1 = frame["m1"].as_array().expect("m1 array");
         let hard_rule = m1.iter().any(|rule| {
@@ -1087,11 +1133,11 @@ async fn run_unified_assembly_category() -> usize {
         );
         passed += 1;
         println!(
-            "FRAME_CASE {name} budget={budget} emitted={emitted} remaining={remaining} \
-             hard_rule={hard_rule} cognition={cognition_present} fact_knowledge={fact_present} \
-             memory={memory_present} retrieved_note={retrieved_knowledge}",
-            name = case.name,
-            budget = case.budget
+            "FRAME_CASE {name} measured={measured} headroom={FRAME_HEADROOM} budget={budget} \
+             emitted={emitted} remaining={remaining} hard_rule={hard_rule} \
+             cognition={cognition_present} fact_knowledge={fact_present} memory={memory_present} \
+             retrieved_note={retrieved_knowledge}",
+            name = case.name
         );
     }
     println!(
