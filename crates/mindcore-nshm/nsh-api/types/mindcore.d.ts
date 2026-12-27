@@ -160,7 +160,7 @@ export interface CognitionView {
 export interface ContextPackView {
   /** The packed records, in the authority's ranked order. */
   records: (MemoryRecordView)[];
-  /** The packed Knowledge entries, in collection order. */
+  /** The packed Knowledge entries, ranked `(score DESC, entry_id ASC)` when `recall.query` is supplied and in collection order otherwise. */
   knowledge: (KnowledgeEntryView)[];
   /** The tokens the whole pack charged. */
   tokensUsed: number;
@@ -1242,7 +1242,7 @@ export declare class MindHandle {
 export declare class MindcoreClient {
   /** Made by the class's members only. */
   private constructor();
-  /** Opens one owning client over `options`. The options are validated before any file is touched. Opening creates `<authorityRoot>/tenants/<tenant>/` below the host-owned root and never the journal root. One client owns one physical authority database per process: a second open against the same database is refused. */
+  /** Opens one owning client over `options`. The options are validated before any file is touched. In the default `read_write` mode, opening creates `<authorityRoot>/tenants/<tenant>/` below the host-owned root and never creates the journal root. In `read_only` and `auto` modes, opening runs zero-write containment without creating missing directories or files. One client owns one physical authority database per process: a second exclusive `read_write` open against the same database is refused. */
   static open(options: OpenClientOptions): Promise<MindcoreClient>;
   /** Reads a structured refusal out of a thrown value. Answers `null` for any throw that is not a Mindcore refusal. */
   static parseRefusal(error: unknown): MindcoreRefusal | null;

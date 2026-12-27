@@ -12,9 +12,9 @@ No credentials are accepted or read. All connection parameters may be supplied a
 | --- | --- | --- | --- |
 | `--authority-root <PATH>` | `MINDCORE_AUTHORITY_ROOT` | Yes (except `--skill` / `--version`) | Root directory containing `tenants/<tenant>/authority.sqlite3`. |
 | `--journal-dir <PATH>` | `MINDCORE_JOURNAL_DIR` | No | Durable journal directory used when settling staged writes (e.g. `review`). |
-| `--tenant <TOKEN>` | `MINDCORE_TENANT` | Yes | Tenant token matching `^[a-z0-9][a-z0-9_-]{0,62}$`. |
+| `--tenant <TOKEN>` | `MINDCORE_TENANT` | Yes (except `--skill` / `--version`) | Tenant token matching `^[a-z0-9][a-z0-9_-]{0,62}$`. |
 | `--mind-id <ID>` | `MINDCORE_MIND_ID` | Yes (except `mind create` / `mind list` / `--skill` / `--version`) | Target Mind identifier. |
-| `--principal-id <ID>` | `MINDCORE_PRINCIPAL_ID` | Yes | Authenticated principal identifier evaluated against live SQLite grants. |
+| `--principal-id <ID>` | `MINDCORE_PRINCIPAL_ID` | Yes (except `--skill` / `--version`) | Authenticated principal identifier evaluated against live SQLite grants. |
 | `--mode <MODE>` | `MINDCORE_MODE` | No (default: `auto`) | SQLite open mode: `auto`, `read_only` (`read-only`), or `read_write` (`read-write`). |
 | `--json` | — | No | Emit structured JSON on stdout and structured JSON errors on stderr. |
 | `--allow-admin-writes` | — | No | **Flag-only.** Explicitly enables admin write subcommands and MCP admin tools. |
@@ -25,7 +25,7 @@ No credentials are accepted or read. All connection parameters may be supplied a
 
 - `auto` (default): opens `read_write` when uncontended; when another process holds the companion writer lock, serves `shared_sqlite` (`AccessMode::SharedSqlite`).
   - **Allowed concurrently** under `shared_sqlite` (single-tx SQLite atomic writes): `capture` / `capture_with_receipt`, `ensure_subject`, `fence_subject`, `issue_grant`, `revoke_grant`, and pure-SQLite `review` / `capture --auto-promote` / `mind_capture` (`auto_promote: true`) **when `--journal-dir` is omitted** (gated by live `review` grant; `capture --auto-promote` also checks live `records_write`).
-  - **Still `read_write`-only -> `READ_ONLY_SECONDARY` (exit `3`)**: `mind create`, `review` / `capture --auto-promote` / `mind_capture` (`auto_promote: true`) **when `--journal-dir` is attached** (2-phase file projection), 2-phase settlement of unsettled write receipts (read-only lookups via `write-receipt` / `mind_write_receipt` work without `ensure_writable()`, including under `shared_sqlite`), `knowledge put`, `knowledge supersede`, `knowledge revoke`, `adopt`, and all bare-Git/`ingest` operations.
+  - **Still `read_write`-only -> `READ_ONLY_SECONDARY` (exit `3`)**: `mind create`, `review` / `capture --auto-promote` / `mind_capture` (`auto_promote: true`) **when `--journal-dir` is attached** (2-phase file projection), 2-phase settlement of unsettled write receipts (read-only lookups via `write-receipt` / `mind_write_receipt` work in `shared_sqlite` and `read_only` modes without exclusive `read_write` ownership, still requiring `--allow-admin-writes` and live grants), `knowledge put`, `knowledge supersede`, `knowledge revoke`, `adopt`, and all bare-Git/`ingest` operations.
 - `read_only`: strictly `PRAGMA query_only = ON` (zero writes), never creates directories or files on missing roots/tenants (fails with `NOT_INITIALIZED`, exit `4`), and performs zero Git writes.
 - `read_write`: requires exclusive writer lock; fails with `WRITER_LOCKED` (exit `5`) if contended.
 
@@ -43,7 +43,7 @@ With `--json`, errors are written as a single JSON line to **stderr** (stdout re
 | `2` | Invalid input / usage error | `INVALID_INPUT`, `INVALID_STATUS`, `CURSOR_INVALID` |
 | `3` | Authorization / permission refusal | `NOT_AUTHORIZED`, `READ_ONLY_SECONDARY`, `ADMIN_WRITES_DISABLED`, `SUBJECT_FENCED`, `HARD_LINK_REFUSED` |
 | `4` | Missing resource / uninitialized store | `NOT_FOUND`, `KNOWLEDGE_ENTRY_NOT_FOUND`, `NOT_INITIALIZED` |
-| `5` | Conflict / lock / frozen state | `IDEMPOTENCY_CONFLICT`, `REVISION_CONFLICT`, `STORED_REVISION_STALE`, `SPACE_FROZEN`, `WRITER_LOCKED`, `KNOWLEDGE_ENTRY_ALREADY_EXISTS`, `CANDIDATE_CONSUMED`, `MIGRATION_REQUIRED` |
+| `5` | Conflict / lock / frozen state | `IDEMPOTENCY_CONFLICT`, `REVISION_CONFLICT`, `STORED_REVISION_STALE`, `SPACE_FROZEN`, `WRITER_LOCKED`, `KNOWLEDGE_ENTRY_ALREADY_EXISTS`, `CANDIDATE_CONSUMED`, `IMPORT_CONFLICT`, `SOURCE_RETIRED`, `MIGRATION_REQUIRED` |
 
 ## CLI Subcommands
 
@@ -60,7 +60,7 @@ With `--json`, errors are written as a single JSON line to **stderr** (stdout re
 - `recall-context` — pack a budgeted `ContextPack` (`--subject`, `--selection` default `{"mode":"subject_all"}` (modes: `subject_all`, `shared_only`, `selected_contexts`), `--max-items`, `--max-bytes`, `--query`, `--cursor`, `--max-tokens`, optional `--knowledge-reserve`). When both memory and Knowledge exist, budgeting defaults to a 50/50 bidirectional water-filling split; `--knowledge-reserve` overrides the Knowledge byte reserve (clamped to `--max-tokens`), and unused bytes flow back to memory.
 - `recall` — recall live memory records for a subject (`--subject`, `--selection` default `{"mode":"subject_all"}`, `--max-items`, `--max-bytes`, `--query`, `--cursor`).
 - `search` — rank admitted document sections (`--query`, `--limit`).
-- `knowledge list` — list admitted knowledge entries (keyset-paginated when `--limit` or `--cursor` is provided).
+- `knowledge list` — list admitted knowledge entries (keyset-paginated when `--limit` or `--cursor` is provided; `--cursor` without `--limit` defaults page size to `50`).
 - `knowledge get` — fetch one knowledge entry (`--entry-id`, optional `--revision`).
 - `cognition` — read derived cognition records and `MindState`.
 - `source read` — read a source document (`--entry-id`, optional `--version`).
@@ -69,7 +69,7 @@ With `--json`, errors are written as a single JSON line to **stderr** (stdout re
 
 ### Administrative Writes (require explicit `--allow-admin-writes` + live SQLite grants)
 
-- `grant issue` — issue a grant (`--grantee`, `--capability` repeatable/comma-separated, optional `--subject`, `--context-id`, `--shared-access`, `--expires-at`, `--idempotency-key`).
+- `grant issue` — issue a grant (`--grantee`, `--capability` repeatable/comma-separated, optional `--subject`, `--context-id` repeatable/comma-separated, `--shared-access` requiring at least one `--context-id`, `--expires-at`, `--idempotency-key`).
 - `grant revoke` — revoke a grant (`--grant-id`, `--expected-revision`, `--idempotency-key`).
 - `review` — settle a pending memory candidate (`--candidate-id`, `--decision-json` or `--file`, `--idempotency-key`). Runs in `read_write` or pure-SQLite `shared_sqlite` when `--journal-dir` is omitted; attaching `--journal-dir` in `shared_sqlite` refuses `READ_ONLY_SECONDARY` (exit `3`).
 - `knowledge put` — write a knowledge entry (`--entry-json` or `--file`, optional `--expected-base-revision`, `--idempotency-key`).
@@ -96,7 +96,7 @@ With `--json`, errors are written as a single JSON line to **stderr** (stdout re
 5. `mind_knowledge_list`
 6. `mind_knowledge_get`
 7. `mind_cognition_read`
-8. `mind_frame`
+8. `mind_frame` — accepts either a complete `request` object or ergonomic fields starting with `subject`
 9. `mind_read_source`
 10. `mind_source_passage`
 11. `mind_capture` — strictly requires `idempotency_key` and `extensions.mindcore.{source_id, quote_span}`; optional `auto_promote` boolean (default `false`) requires `--allow-admin-writes`, live `review` + `records_write` grants, runs in `read_write` or pure-SQLite `shared_sqlite` (no `--journal-dir`), and refuses `READ_ONLY_SECONDARY` in `read_only` or when `--journal-dir` is attached in `shared_sqlite`
@@ -112,7 +112,7 @@ With `--json`, errors are written as a single JSON line to **stderr** (stdout re
 
 Every admin call is still checked against live SQLite grants inside Mindcore.
 
-## Agent Workflow Examples (`hc` / `orche` / `pm`)
+## Agent Workflow Examples
 
 ### 1. Preflight check before a task
 
@@ -138,10 +138,10 @@ mindcore source passage --entry-id spec.policy --version 1 --byte-start 0 --byte
 ```sh
 mindcore capture \
   --subject subj_project \
-  --content "Track 2 CLI shipped with CRLF-safe stdio MCP framing." \
-  --idempotency-key cap-track2-001 \
-  --source-id docs/track2 \
-  --quote-span '{"byte_start":0,"byte_end":53}' \
+  --content "Mindcore CLI uses CRLF-safe stdio MCP framing." \
+  --idempotency-key cap-001 \
+  --source-id docs/cli-mcp \
+  --quote-span '{"byte_start":0,"byte_end":46}' \
   --json
 ```
 

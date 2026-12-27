@@ -209,7 +209,7 @@ Verify each precondition before releasing, because each one causes `cargo publis
 All six public crates (`mindcore-base`, `mindcore-spi`, `mindcore-sqlite`, `mindcore-runtime`, `mindcore-nshm`, and `mindcore-cli`) are claimed on crates.io and have Trusted Publishing via GitHub OIDC active.
 
 - `mindcore-base`, `mindcore-spi`, `mindcore-sqlite`, `mindcore-runtime`, `mindcore-nshm`, and `mindcore-cli` are all registered with this repository and `.github/workflows/release.yml` as their trusted publisher on crates.io.
-- Two former sub-crates were removed and their layers now ship as additive Cargo features of `mindcore-runtime`.
+- The knowledge, SPOKE, and deliberation layers ship as additive Cargo features of `mindcore-runtime` rather than separate crates.
 - The CLI crate is named `mindcore-cli` because an unrelated third-party package already occupies `mindcore` on crates.io, while its `[[bin]]` target keeps the name `mindcore`.
 
 Check crates.io and the repository [releases](https://github.com/42ch-dev/mindcore/releases) and [tags](https://github.com/42ch-dev/mindcore/tags) for shipped versions.
@@ -255,8 +255,8 @@ Ship the fix as a new version.
 
 ## Review non-public crates
 
-`mindcore-daemon`, `mindcore-reference`, and `mindcore-consumer-tests` set `publish = false`.
-They are the peer host, the rendering reference, and the external consumer test crate rather than supported public APIs.
+`mindcore-daemon`, `mindcore-reference`, and `mindcore-consumer-tests` under `crates/` (plus the app-owned `mind-viewer-folder-source` workspace member under `apps/mind-viewer/ext/folder-source`) set `publish = false`.
+They are the peer host, the rendering reference, the external consumer test crate, and the viewer folder-source extension rather than supported public APIs.
 The release workflow has no job for them.
 
 ## Check docs.rs builds

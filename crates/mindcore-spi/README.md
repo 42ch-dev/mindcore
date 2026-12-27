@@ -14,6 +14,8 @@ This crate defines capability and workflow contract traits pinned to published S
 - `Reasoner`, `PromptReasoner`, `Embedder`, `PolicyHook`, and `DomainLens` define host-supplied traits for reasoning, embedding, policy, and domain lenses.
 - `HostServices` passes timer and blocking-work execution ownership from the host.
 - `DocumentStore` and related knowledge and adoption traits define backend-neutral document and lineage contracts.
+- `frame` defines `MindFrame`, `FrameSession`, `CompletenessFlags`, and typed `SuppressionReason`.
+- `KnowledgeReadPlan` configures bounded Knowledge page reads and optional `knowledge_reserve` byte budgeting for `recall_context`.
 
 ## Cargo features
 

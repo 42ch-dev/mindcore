@@ -14,8 +14,12 @@ The table lists the main directories in the workspace.
 | `crates/mindcore-runtime` | Mind facade, workflow composition, and Connect serving API assembly. Includes `knowledge` (`src/knowledge`) and `spoke` (`src/spoke`) as additive Cargo features (`knowledge`, `spoke`, `deliberation`, and `serving`, with defaults `spoke` and `deliberation`) |
 | `crates/mindcore-daemon` | Unix-socket SPOKE host |
 | `crates/mindcore-nshm` | Public typed `"mindcore"` Native Shell module over the facade. This is the only in-process TypeScript-host form |
+| `crates/mindcore-cli` | Public standalone CLI, stdio JSON-RPC 2.0 MCP server, and embedded `SKILL.md` (`mindcore` binary) |
 | `crates/mindcore-reference` | Host-side rendering reference and probe |
 | `crates/mindcore-consumer-tests` | External consumer journeys |
+| `apps/mind-viewer` | Reference Mind Viewer application built on Native Shell |
+| `apps/mind-viewer/ext/folder-source` | App-owned private `mind-viewer-folder-source` workspace member (`publish = false`) |
+| `tooling/` | CI gates, migration lock checker, SemVer checker, and release scripts |
 | `.agents/specs/` | Normative architecture and data contracts |
 | `.agents/adr/` | Decision records, one decision per file |
 | `.agents/knowledge/` | Reusable implementation patterns |
@@ -32,7 +36,12 @@ Run the checks that CI executes:
 cargo fmt --all -- --check
 SQLX_OFFLINE=true cargo clippy --locked --workspace --all-targets -- -D warnings
 SQLX_OFFLINE=true cargo test --locked --workspace
+SQLX_OFFLINE=true cargo test --locked -p mindcore-cli
+SQLX_OFFLINE=true cargo check --locked -p mindcore-nshm --features deliberation
 node --test tooling/ci/*.test.mjs
+bun test tooling/ci/viewer-imports.test.mjs
+bun tooling/ci/viewer-imports.mjs apps/mind-viewer
+bun test fixtures/viewer-loopback-provider/responder.test.mjs
 (cd fixtures/native-shell-consumer && SQLX_OFFLINE=true nsh check && SQLX_OFFLINE=true nsh test)
 ```
 

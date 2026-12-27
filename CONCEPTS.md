@@ -4,7 +4,7 @@
 
 ### Standard view
 
-The SPOKE 0.20 primary-collection view and hydration surface, negotiated by
+The pinned SPOKE primary-collection view and hydration surface, negotiated by
 `spoke-knowledge-view` and expressed with v1 entry ids.
 
 ### V1 entry id

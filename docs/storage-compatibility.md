@@ -10,7 +10,7 @@ Within one process, a single `OwnerRegistry` tracks database ownership for both 
 
 ### Multi-process single-writer and unlimited readers
 
-Across processes, Mindcore extends the Route B single-writer and unlimited-readers model with Route A-lite (`AccessMode::SharedSqlite`) and appended migration `crates/mindcore-sqlite/migrations/0027_memory_extensions.sql`. For design rationale, read the decision records for [multi-process single-writer and readers](../.agents/adr/implemented/architecture/2026-12-25-multiprocess-single-writer-readers.md) and [concurrent SQLite Route A-lite](../.agents/adr/implemented/architecture/2026-12-25-concurrent-sqlite-route-a-lite.md), and the pattern note on [shared lock space on macOS](../.agents/knowledge/architecture-patterns/a-process-lock-shares-the-databases-lock-space.md).
+Across processes, Mindcore extends the Route B single-writer and unlimited-readers model with Route A-lite (`AccessMode::SharedSqlite`) and append-only migrations in `crates/mindcore-sqlite/migrations/` (tracked by `tooling/migrations/migrations.lock.json`, for example `0027_memory_extensions.sql`). For design rationale, read the decision records for [multi-process single-writer and readers](../.agents/adr/implemented/architecture/2026-12-25-multiprocess-single-writer-readers.md), [concurrent SQLite Route A-lite](../.agents/adr/implemented/architecture/2026-12-25-concurrent-sqlite-route-a-lite.md), and [pure-SQLite review in `SharedSqlite`](../.agents/adr/implemented/architecture/2026-12-26-shared-sqlite-pure-review.md), and the pattern note on [shared lock space on macOS](../.agents/knowledge/architecture-patterns/a-process-lock-shares-the-databases-lock-space.md).
 
 These lock and file checks apply across processes:
 
@@ -28,16 +28,16 @@ Callers open with `OpenMode::{ReadWrite, ReadOnly, Auto}` and observe the effect
 
 `SharedSqlite` (Route A-lite) uses `initialize_shared_sqlite` to validate the existing database under `OpenLock::acquire_shared_if_exists` and `PRAGMA query_only = ON`. Validation refuses symlinks, hard links (`nlink() > 1`), missing or empty databases (`NotInitialized`), lagging schemas (`MigrationRequired`), and incompatible schemas. Validation creates no files, does not take `.<db-file-name>.writer.lock`, runs no migrations, and does not change journal mode. After validation succeeds, it sets `PRAGMA query_only = OFF` so concurrent SQLite writes serialize through `BEGIN IMMEDIATE`, WAL, and `busy_timeout`. See the [concurrent SQLite Route A-lite ADR](../.agents/adr/implemented/architecture/2026-12-25-concurrent-sqlite-route-a-lite.md).
 
-In `SharedSqlite` mode, only single-transaction pure SQLite writes are allowed through `ensure_sqlite_writable()`:
+In `SharedSqlite` mode, single-transaction pure SQLite writes are allowed through `ensure_sqlite_writable()`, and journal-less review writes are allowed through `Mind::ensure_review_writable()` (`PublishMode::PureSqliteFresh`, strictly gated by live `review` grants; `ReadOnly` still refuses `READ_ONLY_SECONDARY`, and unsettled receipts from a prior publisher-bound run still return `OUTCOME_UNCERTAIN`). See the [pure-SQLite review ADR](../.agents/adr/implemented/architecture/2026-12-26-shared-sqlite-pure-review.md):
 
-- In Rust: `capture`, `ensure_subject`, `fence_subject`, `issue_grant`, and `revoke_grant`.
-- In `mindcore-nshm`: `capture`, `ensureSubject`, `issueGrant`, and `revokeGrant`.
+- In Rust: `capture`, `ensure_subject`, `fence_subject`, `issue_grant`, `revoke_grant`, and journal-less `review`, `review_with_receipt`, and `dismiss_candidate`.
+- In `mindcore-nshm`: `capture`, `ensureSubject`, `issueGrant`, `revokeGrant`, and journal-less `review`.
 
 Operations that coordinate non-SQLite state or multi-step workflows require `ReadWrite` mode. In `SharedSqlite` mode, they fail fast with `READ_ONLY_SECONDARY` and `retry_class: "retryable"`:
 
-- The two-phase `journal_dir` projection `review` family.
+- Publisher-attached two-phase `journal_dir` projection `review`, `review_with_receipt`, and `dismiss_candidate`.
 - Unsettled `write_receipt` evidence walks and read-repair. Persisted terminal receipts still answer directly.
-- Bare-Git and multi-step `ingest`, `absorb`, `knowledge_put`, `adopt`, `create_mind`, and `save_profile`.
+- Bare-Git and multi-step `ingest`, `absorb`, `knowledge_put`, `knowledge_supersede`, `knowledge_revoke` (`supersedeKnowledge`, `revokeKnowledge`), `adopt`, `create_mind`, and `save_profile`.
 - `freeze`, `unfreeze`, and repository activation, sweep, and split transitions.
 
 A `ReadOnly` open sets `PRAGMA query_only = ON` so SQLite rejects any write, including raw SQL, while still cooperating with live WAL `-shm` readers. It sets `create_if_missing(false)` and runs zero migrations, zero `PRAGMA journal_mode = WAL` changes, and zero `ensure_migrations_table` writes. Missing or empty databases return `NotInitialized`. Databases whose applied migration set lags behind the embedded set return `MigrationRequired`. Refusals for newer, divergent, unrecognized, or dirty schemas apply without touching bytes.
@@ -116,7 +116,7 @@ A recorded unfinished migration is a separate state. An applied `_sqlx_migration
 
 At the [initial release](https://github.com/42ch-dev/mindcore/releases), the embedded set was only `0001_init.sql`. That release ran the migrator directly and recorded `{1}` in `_sqlx_migrations`. It accepted only `{1}` and answered any other row set with SQLx's own migration error. `SchemaRefusal` did not exist then, and no files could be appended. That single-file set is a historical baseline. The current build embeds the full sequence of `NNNN_*.sql` files in `crates/mindcore-sqlite/migrations/` (tracked in `tooling/migrations/migrations.lock.json`) and classifies mismatches with `SchemaRefusalKind`.
 
-Appended migration `0027_memory_extensions.sql` adds `extensions_json TEXT NOT NULL DEFAULT '{}'` with `CHECK (json_valid(extensions_json) AND json_type(extensions_json) = 'object')` to both `memory_candidates` and `memory_records`. Existing rows written before that migration default to `'{}'` without rewriting stored payloads. Malformed or non-object JSON values fail at the SQLite constraint check.
+As an example additive migration, `0027_memory_extensions.sql` in `crates/mindcore-sqlite/migrations/` (tracked in `tooling/migrations/migrations.lock.json`) adds `extensions_json TEXT NOT NULL DEFAULT '{}'` with `CHECK (json_valid(extensions_json) AND json_type(extensions_json) = 'object')` to both `memory_candidates` and `memory_records`. Existing rows written before that migration default to `'{}'` without rewriting stored payloads. Malformed or non-object JSON values fail at the SQLite constraint check.
 
 ### Forward-only movement and recovery
 

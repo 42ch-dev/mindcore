@@ -202,7 +202,8 @@ pub struct RecallContextInput {
 pub struct ContextPackView {
     /// The packed records, in the authority's ranked order.
     pub records: Vec<MemoryRecordView>,
-    /// The packed Knowledge entries, in collection order.
+    /// The packed Knowledge entries, ranked `(score DESC, entry_id ASC)` when `recall.query` is
+    /// supplied and in collection order otherwise.
     pub knowledge: Vec<KnowledgeEntryView>,
     /// The tokens the whole pack charged.
     pub tokens_used: u64,

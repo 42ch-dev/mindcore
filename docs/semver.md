@@ -6,7 +6,7 @@
 
 ## Publish scope
 
-Six crates are public and publish to crates.io in dependency order. Three crates stay private, and `cargo publish` refuses them.
+Six crates are public and publish to crates.io in dependency order. Three private crates under `crates/` (plus the app-owned `mind-viewer-folder-source` workspace member under `apps/mind-viewer/ext/folder-source`, also `publish = false`) stay private, and `cargo publish` refuses them.
 
 | Crate | Published to crates.io |
 | --- | --- |
@@ -60,7 +60,7 @@ Two upstream dependency rules govern version bumps:
 - `mindcore-spi` declares the `test-scoring` feature. It is a test-only probe and must not ship.
 - `[workspace.package] version` is not valid SemVer.
 
-Every static rule applies to the six public crates. The three private crates (`mindcore-daemon`, `mindcore-reference`, and `mindcore-consumer-tests`) are never packaged. Both `publish = false` and versionless internal `path` dependencies are legal in private crates.
+Every static rule applies to the six public crates. The three private crates under `crates/` (`mindcore-daemon`, `mindcore-reference`, and `mindcore-consumer-tests`) plus the app-owned `mind-viewer-folder-source` workspace member under `apps/mind-viewer/ext/folder-source` are never packaged. Both `publish = false` and versionless internal `path` dependencies are legal in private crates.
 
 ### API diff checks
 
