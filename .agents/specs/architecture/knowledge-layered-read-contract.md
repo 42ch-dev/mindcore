@@ -24,6 +24,13 @@ The host's authority requires a live `knowledge_read` grant for the named Mind a
 - Post-filtering of an already-ranked result is not a substitute for an authorized candidate set.
 - History is a cold path: a historical version never enters the lexical or vector index, never takes a
   rank slot, and answers only under the admitted read set and the document's own disclosure.
+- Superseded and revoked entry rows never enter layered search, list, page or cold history reads.
+  They are reachable only through the kernel-native retired reads (`Mind::knowledge_list_retired`
+  and `Mind::knowledge_history_chain`), which admit live `knowledge_read`, apply the same
+  disclosure predicate, bound lineage walks at 32 edges with cycle/truncation reporting, and drive
+  read-only transactions that are safe under `ReadOnly` and `SharedSqlite`. The SPOKE wire
+  `HistoryPort` continues to answer `NOT_FOUND` for retired rows and exposes neither retired-read
+  operation.
 - The LKR `SectionHandle` always carries document, version, section id, byte range and span digest.
   `ReadScope` is an admission input and provider capabilities are declared by the binding, not held
   on the handle; a provider that cannot supply a required field refuses.
@@ -47,6 +54,9 @@ The host's authority requires a live `knowledge_read` grant for the named Mind a
 - `crates/mindcore-runtime/src/spoke/served_knowledge.rs` — the SQLite admission port, the projection-backed
   binding, the served layered read (`search`, `hydrate`, the `l0` cards, the bounded `container` L1
   child navigation, the bounded document `outline`) and its release transaction.
+- `crates/mindcore-sqlite/src/knowledge.rs` (`knowledge_list_retired`, `knowledge_history_chain`) and
+  `crates/mindcore-runtime/src/mind.rs` (`Mind::knowledge_list_retired`,
+  `Mind::knowledge_history_chain`) — the kernel-native retired-row and supersession-history reads.
 - `crates/mindcore-runtime/src/spoke/served_history.rs` — the served cold path's document history, log and
   diff (`MindHistoryReads`) beside the grant-checking `HistoryPort`; `crates/mindcore-sqlite/src/knowledge.rs`
   holds its admission (`history_document_admitted_in`).

@@ -45,10 +45,12 @@ use mindcore_spi::{
 use mindcore_spi::{DeliberateOutcome, DeliberateRequest};
 use mindcore_sqlite::minds::Mind as MindRow;
 use mindcore_sqlite::{
-    bind_caller, knowledge_entry_page, list_entries_in, principal_tenant, read_entry,
-    read_entry_at_revision, revoke_entry_in, supersede_entry_in, validate_admission_scope,
-    write_entry, ConnectionHandle, ConnectionLease, KnowledgeEntryPage, KnowledgePageQuery,
-    LocalExecutor, MindStore, RoutedKnowledgeStore, SqliteMemoryRepository, TransactionGuard,
+    bind_caller, knowledge_entry_page, knowledge_history_chain, knowledge_list_retired,
+    list_entries_in, principal_tenant, read_entry, read_entry_at_revision, revoke_entry_in,
+    supersede_entry_in, validate_admission_scope, write_entry, ConnectionHandle, ConnectionLease,
+    KnowledgeEntryPage, KnowledgeHistoryChain, KnowledgeHistoryChainQuery, KnowledgePageQuery,
+    KnowledgeRetiredPage, KnowledgeRetiredPageQuery, LocalExecutor, MindStore,
+    RoutedKnowledgeStore, SqliteMemoryRepository, TransactionGuard,
 };
 use spoke_operations::{jcs_sha256_hex, SpokeReject, SpokeRejectCode, SpokeResult};
 #[cfg(feature = "deliberation")]
@@ -3172,6 +3174,149 @@ impl Mind {
         page
     }
 
+    /// One keyset page of this Mind's retired (superseded or revoked) non-document rows, in
+    /// `entry_id ASC` order: live `knowledge_read` admitted on one read transaction at one sampled
+    /// instant, then the store's retired-page helper on it, rolled back after the read.
+    ///
+    /// Each row carries its stored `entry_id`, `revision`, `superseded_by`, `revoked_at` and
+    /// decoded payload. A cursor is opaque (`kr1.`) and binds the caller, the Mind, its collection,
+    /// the admitted disclosure predicate and the retired snapshot with the live covering grant
+    /// revisions; tampering or continuing after the retired set or a covering grant moved answers
+    /// `CURSOR_INVALID`. A page is `1..=512` rows; the read writes nothing and is safe under
+    /// `AccessMode::ReadOnly` and `AccessMode::SharedSqlite`.
+    pub async fn knowledge_list_retired(
+        &self,
+        limit: std::num::NonZeroU32,
+        cursor: Option<&str>,
+    ) -> SpokeResult<KnowledgeRetiredPage> {
+        let scope = if self.frame.is_none() {
+            crate::base_scope(self.row.id.as_str().to_string())
+        } else {
+            match self.disclosure_scope() {
+                SpokeResult::Ok(scope) => scope,
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            }
+        };
+        let mut lease = match self.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return retryable_internal("mind storage is unavailable"),
+        };
+        let mut guard = match TransactionGuard::begin(&mut lease, "BEGIN DEFERRED").await {
+            Ok(guard) => guard,
+            Err(error) => {
+                return retryable_internal(format!(
+                    "knowledge retired list transaction could not begin: {error}"
+                ))
+            }
+        };
+        let now = Utc::now();
+        if let Err(error) = self
+            .adapter
+            .require_space_grants_at(
+                &mut guard,
+                &principal(&self.caller),
+                self.row.id.as_str(),
+                &["knowledge_read"],
+                now,
+            )
+            .await
+        {
+            let _ = guard.rollback().await;
+            return match error {
+                SpiError::Settlement(reject) => SpokeResult::Reject(reject),
+                other => retryable_internal(format!("knowledge admission failed: {other}")),
+            };
+        }
+        let grant_revisions = match self
+            .adapter
+            .covering_grant_revisions(
+                &mut guard,
+                &principal(&self.caller),
+                self.row.id.as_str(),
+                "knowledge_read",
+                now,
+            )
+            .await
+        {
+            Ok(revisions) => revisions,
+            Err(SpiError::Settlement(reject)) => {
+                let _ = guard.rollback().await;
+                return SpokeResult::Reject(reject);
+            }
+            Err(_) => {
+                let _ = guard.rollback().await;
+                return retryable_internal("the covering grant set could not be read");
+            }
+        };
+        let page = knowledge_list_retired(
+            &mut guard,
+            &KnowledgeRetiredPageQuery {
+                collection: &self.row.knowledge.collection,
+                principal_id: self.caller.as_str(),
+                space_id: self.row.id.as_str(),
+                scope: &scope,
+                limit: limit.get() as usize,
+                after: cursor,
+                grant_revisions: &grant_revisions,
+            },
+        )
+        .await;
+        let _ = guard.rollback().await;
+        page
+    }
+
+    /// Walk one entry's persisted supersession lineage and retained revision checkpoints:
+    /// `knowledge_read` admitted on one read transaction, then the store's history-chain helper
+    /// on it, rolled back after the read.
+    ///
+    /// The chain starts from the requested entry and follows reverse `superseded_by` links to its
+    /// predecessors, then `superseded_by` links to its successors, ordered oldest first. Each node
+    /// carries the stored row's `entry_id`, `revision`, `superseded_by`, `revoked_at`, decoded
+    /// payload and retained revision checkpoints. At most 32 edges are followed from the requested
+    /// entry; a repeated id sets `cycle` and a walk stopped at the bound with an edge remaining
+    /// sets `truncated`. A missing or hidden entry answers `KNOWLEDGE_ENTRY_NOT_FOUND`. The read
+    /// writes nothing and is safe under `AccessMode::ReadOnly` and `AccessMode::SharedSqlite`.
+    pub async fn knowledge_history_chain(
+        &self,
+        entry_id: &str,
+    ) -> SpokeResult<KnowledgeHistoryChain> {
+        let scope = if self.frame.is_none() {
+            crate::base_scope(self.row.id.as_str().to_string())
+        } else {
+            match self.disclosure_scope() {
+                SpokeResult::Ok(scope) => scope,
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            }
+        };
+        let mut lease = match self.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return retryable_internal("mind storage is unavailable"),
+        };
+        let mut guard = match TransactionGuard::begin(&mut lease, "BEGIN DEFERRED").await {
+            Ok(guard) => guard,
+            Err(error) => {
+                return retryable_internal(format!(
+                    "knowledge history transaction could not begin: {error}"
+                ))
+            }
+        };
+        if let Err(reject) = self.admit_knowledge_read(&mut guard).await {
+            let _ = guard.rollback().await;
+            return SpokeResult::Reject(reject);
+        }
+        let chain = knowledge_history_chain(
+            &mut guard,
+            &KnowledgeHistoryChainQuery {
+                collection: &self.row.knowledge.collection,
+                entry_id,
+                scope: &scope,
+            },
+        )
+        .await;
+        let _ = guard.rollback().await;
+        chain
+    }
+
     /// Rank the documents this caller is currently admitted to and return the highest-scoring
     /// sections.
     ///
@@ -4339,5 +4484,317 @@ impl Mind {
             Ok(outcome) => SpokeResult::Ok(outcome),
             Err(error) => SpokeResult::Reject(workflow_reject(error)),
         }
+    }
+}
+
+/// Retired/history read tests: live grant gating, cursor binding, visibility after
+/// supersede/revoke and read-only operation under `ReadOnly` and `SharedSqlite`.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mindcore_base::ir::MemoryGrantRow;
+    use mindcore_sqlite::{AccessMode, OpenMode};
+    use serde_json::Number;
+    use spoke_schemas::data::knowledge_entry::{KnowledgeEntryBody, KnowledgeEntryCanonicalName};
+    use std::num::{NonZeroU32, NonZeroU64};
+    use std::path::Path;
+    use tempfile::TempDir;
+
+    const OWNER: &str = "caller_owner";
+    const READER: &str = "caller_reader";
+    const WRITER: &str = "caller_writer";
+
+    fn request(owner: &str) -> crate::minds::CreateMind {
+        crate::minds::CreateMind {
+            mind_id: None,
+            display_name: Some("Wren".to_string()),
+            owner: CallerId::new(owner),
+        }
+    }
+
+    fn ok<T>(result: SpokeResult<T>) -> T {
+        match result {
+            SpokeResult::Ok(value) => value,
+            SpokeResult::Reject(reject) => panic!("expected success, got {reject:?}"),
+        }
+    }
+
+    fn code<T>(result: SpokeResult<T>) -> SpokeRejectCode {
+        match result {
+            SpokeResult::Reject(reject) => reject.code,
+            SpokeResult::Ok(_) => panic!("expected a refusal"),
+        }
+    }
+
+    fn entry(entry_id: &str, name: &str) -> KnowledgeEntry {
+        KnowledgeEntry {
+            adoption_anchor: None,
+            body: KnowledgeEntryBody::default(),
+            canonical_name: KnowledgeEntryCanonicalName::try_from(name.to_string())
+                .expect("a valid canonical name"),
+            created_at: None,
+            disclosure: None,
+            entry_id: entry_id.to_string(),
+            entry_type: "character".to_string(),
+            extensions: std::collections::HashMap::new(),
+            modules: std::collections::HashMap::new(),
+            owner: None,
+            revision: Some(1),
+            schema_version: NonZeroU64::new(1).expect("a non-zero schema version"),
+            source_anchor: Some(
+                serde_json::from_value(json!({
+                    "schema_version": 1,
+                    "source_id": format!("docs/{entry_id}"),
+                    "extensions": {"mindcore": {}},
+                }))
+                .expect("a valid Fact source anchor"),
+            ),
+            status: "confirmed".to_string(),
+            updated_at: None,
+        }
+    }
+
+    async fn grant(store: &MindStore, space_id: &str, principal: &str, capabilities: &[&str]) {
+        let row = MemoryGrantRow {
+            grant_id: mint("grt"),
+            space_id: SpaceId::new(space_id),
+            subject_id: None,
+            principal_id: CallerId::new(principal),
+            capabilities: capabilities
+                .iter()
+                .map(|capability| capability.to_string())
+                .collect(),
+            context_ids: Vec::new(),
+            shared_access: false,
+            expires_at: None,
+            revoked_at: None,
+            revision: Number::from(1),
+            created_at: Utc::now().to_rfc3339(),
+            extensions: Map::new(),
+        };
+        let mut lease = store.connection().acquire().await.expect("conn");
+        let mut tx = lease.transaction().await.expect("begin the grant write");
+        SqliteMemoryRepository
+            .insert_grant(&mut tx, &row)
+            .await
+            .expect("insert the grant");
+        tx.commit().await.expect("commit the grant");
+    }
+
+    fn page_limit(limit: u32) -> NonZeroU32 {
+        NonZeroU32::new(limit).expect("a positive page limit")
+    }
+
+    async fn seeded(path: &Path) -> (MindStore, MindId, Mind) {
+        let store = MindStore::open(path).await.expect("open store");
+        let created = ok(crate::minds::create(&store, &request(OWNER)).await);
+        let owner = CallerId::new(OWNER);
+        let handle = ok(Mind::open(&store, &owner, &created.id).await);
+        for (entry_id, name) in [("ke_a", "alpha"), ("ke_b", "beta"), ("ke_c", "gamma")] {
+            ok(handle
+                .knowledge_put(entry(entry_id, name), None, &format!("put-{entry_id}"))
+                .await);
+        }
+        ok(handle
+            .knowledge_supersede("ke_a", 1, "ke_b", "supersede-ke-a")
+            .await);
+        ok(handle
+            .knowledge_revoke("ke_c", Some(1), "revoke-ke-c")
+            .await);
+        (store, created.id, handle)
+    }
+
+    #[tokio::test]
+    async fn knowledge_retired_list_and_history_chain_show_supersede_and_revoke() {
+        let dir = TempDir::new().expect("temp dir");
+        let (store, mind_id, handle) = seeded(&dir.path().join("minds.db")).await;
+
+        let page = ok(handle.knowledge_list_retired(page_limit(10), None).await);
+        let ids: Vec<&str> = page
+            .entries
+            .iter()
+            .map(|row| row.entry_id.as_str())
+            .collect();
+        assert_eq!(ids, ["ke_a", "ke_c"]);
+        let superseded = &page.entries[0];
+        assert_eq!(superseded.revision, 2);
+        assert_eq!(superseded.superseded_by.as_deref(), Some("ke_b"));
+        assert_eq!(superseded.revoked_at, None);
+        assert_eq!(superseded.entry.canonical_name.as_str(), "alpha");
+        let revoked = &page.entries[1];
+        assert_eq!(revoked.revision, 2);
+        assert_eq!(revoked.superseded_by, None);
+        assert!(revoked.revoked_at.is_some());
+        assert_eq!(revoked.entry.canonical_name.as_str(), "gamma");
+        assert!(page.next_cursor.is_none());
+
+        let first = ok(handle.knowledge_list_retired(page_limit(1), None).await);
+        assert_eq!(first.entries.len(), 1);
+        let cursor = first
+            .next_cursor
+            .clone()
+            .expect("the retired page continues");
+        let second = ok(handle
+            .knowledge_list_retired(page_limit(1), Some(&cursor))
+            .await);
+        assert_eq!(second.entries.len(), 1);
+        assert_eq!(second.entries[0].entry_id, "ke_c");
+        assert!(second.next_cursor.is_none());
+
+        grant(&store, mind_id.as_str(), READER, &["knowledge_read"]).await;
+        let reader = CallerId::new(READER);
+        let reader_handle = ok(Mind::open(&store, &reader, &mind_id).await);
+        assert_eq!(
+            code(
+                reader_handle
+                    .knowledge_list_retired(page_limit(1), Some(&cursor))
+                    .await
+            ),
+            SpokeRejectCode::CursorInvalid,
+            "a cursor is bound to the principal that was issued it"
+        );
+        assert_eq!(
+            code(
+                handle
+                    .knowledge_list_retired(page_limit(1), Some("kr1.not-json"))
+                    .await
+            ),
+            SpokeRejectCode::CursorInvalid
+        );
+
+        let chain = ok(handle.knowledge_history_chain("ke_a").await);
+        let chain_ids: Vec<&str> = chain
+            .nodes
+            .iter()
+            .map(|node| node.entry_id.as_str())
+            .collect();
+        assert_eq!(chain_ids, ["ke_a", "ke_b"]);
+        assert!(!chain.cycle && !chain.truncated);
+        assert_eq!(chain.nodes[0].revision, 2);
+        assert_eq!(chain.nodes[0].superseded_by.as_deref(), Some("ke_b"));
+        assert_eq!(chain.nodes[0].revisions, vec![1, 2]);
+        assert_eq!(chain.nodes[0].entry.canonical_name.as_str(), "alpha");
+        assert_eq!(chain.nodes[1].revision, 1);
+        assert_eq!(chain.nodes[1].superseded_by, None);
+
+        let from_live = ok(handle.knowledge_history_chain("ke_b").await);
+        let live_ids: Vec<&str> = from_live
+            .nodes
+            .iter()
+            .map(|node| node.entry_id.as_str())
+            .collect();
+        assert_eq!(
+            live_ids,
+            ["ke_a", "ke_b"],
+            "the walk reaches predecessors too"
+        );
+        let revoked_chain = ok(handle.knowledge_history_chain("ke_c").await);
+        assert_eq!(revoked_chain.nodes.len(), 1);
+        assert!(revoked_chain.nodes[0].revoked_at.is_some());
+        assert_eq!(
+            code(handle.knowledge_history_chain("ke_missing").await),
+            SpokeRejectCode::KnowledgeEntryNotFound
+        );
+    }
+
+    #[tokio::test]
+    async fn knowledge_retired_reads_require_live_knowledge_read_grant() {
+        let dir = TempDir::new().expect("temp dir");
+        let (store, mind_id, handle) = seeded(&dir.path().join("minds.db")).await;
+
+        grant(&store, mind_id.as_str(), WRITER, &["knowledge_write"]).await;
+        let writer = CallerId::new(WRITER);
+        let writer_handle = ok(Mind::open(&store, &writer, &mind_id).await);
+        assert_eq!(
+            code(
+                writer_handle
+                    .knowledge_list_retired(page_limit(10), None)
+                    .await
+            ),
+            SpokeRejectCode::NotAuthorized,
+            "the retired list needs knowledge_read"
+        );
+        assert_eq!(
+            code(writer_handle.knowledge_history_chain("ke_a").await),
+            SpokeRejectCode::NotAuthorized,
+            "the history chain needs knowledge_read"
+        );
+
+        grant(&store, mind_id.as_str(), READER, &["knowledge_read"]).await;
+        let reader = CallerId::new(READER);
+        let reader_handle = ok(Mind::open(&store, &reader, &mind_id).await);
+        ok(reader_handle
+            .knowledge_list_retired(page_limit(10), None)
+            .await);
+        ok(reader_handle.knowledge_history_chain("ke_a").await);
+
+        sqlx::query(
+            "UPDATE memory_grants SET revoked_at = ? \
+                 WHERE space_id = ? AND principal_id = ? AND revoked_at IS NULL",
+        )
+        .bind(Utc::now().to_rfc3339())
+        .bind(mind_id.as_str())
+        .bind(READER)
+        .execute(&mut *store.connection().acquire().await.expect("conn"))
+        .await
+        .expect("revoke the reader's grant");
+        assert_eq!(
+            code(
+                reader_handle
+                    .knowledge_list_retired(page_limit(10), None)
+                    .await
+            ),
+            SpokeRejectCode::NotAuthorized,
+            "a revoked grant refuses the next retired list on the open handle"
+        );
+        assert_eq!(
+            code(reader_handle.knowledge_history_chain("ke_a").await),
+            SpokeRejectCode::NotAuthorized,
+            "a revoked grant refuses the next history chain on the open handle"
+        );
+        ok(handle.knowledge_list_retired(page_limit(10), None).await);
+    }
+
+    #[tokio::test]
+    async fn knowledge_retired_reads_work_read_only_and_shared_sqlite() {
+        let dir = TempDir::new().expect("temp dir");
+        let path = dir.path().join("minds.db");
+        let (store, mind_id, handle) = seeded(&path).await;
+        drop(handle);
+        store.close().await;
+
+        let owner = CallerId::new(OWNER);
+        let read_only = MindStore::open_read_only(&path)
+            .await
+            .expect("open read-only store");
+        assert_eq!(read_only.access_mode(), AccessMode::ReadOnly);
+        let ro_handle = ok(Mind::open(&read_only, &owner, &mind_id).await);
+        let retired = ok(ro_handle.knowledge_list_retired(page_limit(1), None).await);
+        assert_eq!(retired.entries.len(), 1);
+        assert!(retired.next_cursor.is_some());
+        let chain = ok(ro_handle.knowledge_history_chain("ke_a").await);
+        assert_eq!(chain.nodes.len(), 2);
+
+        let writer = MindStore::open(&path)
+            .await
+            .expect("reopen the writer store");
+        assert_eq!(writer.access_mode(), AccessMode::ReadWrite);
+        let shared = MindStore::open_with_mode(&path, OpenMode::Auto)
+            .await
+            .expect("open shared-sqlite store");
+        assert_eq!(shared.access_mode(), AccessMode::SharedSqlite);
+        let shared_handle = ok(Mind::open(&shared, &owner, &mind_id).await);
+        let retired = ok(shared_handle
+            .knowledge_list_retired(page_limit(10), None)
+            .await);
+        assert_eq!(retired.entries.len(), 2);
+        let chain = ok(shared_handle.knowledge_history_chain("ke_a").await);
+        assert_eq!(chain.nodes.len(), 2);
+        assert_eq!(chain.nodes[0].superseded_by.as_deref(), Some("ke_b"));
+        assert_eq!(
+            writer.access_mode(),
+            AccessMode::ReadWrite,
+            "the writer keeps exclusive ownership"
+        );
     }
 }

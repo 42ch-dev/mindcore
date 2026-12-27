@@ -84,6 +84,8 @@ destination are the host's and the Mind's, never request-selected.
 | `knowledge_revoke(entry_id, expected_base_revision, key)` | the gated revoke path on the row's collection: `ensure_writable()`, key validation, live admission, the receipt probe under the caller's key, reserved-document refusal, `revoke_entry_in` (carrier, missing/already-retired and optional `StoredRevisionStale` checks) and the committed receipt, returning `KnowledgeRetireOutcome` | one `BEGIN IMMEDIATE`, committed (exclusive `ReadWrite`-only; `READ_ONLY_SECONDARY` under `SharedSqlite` and `ReadOnly`) | live space-wide `knowledge_write` admission on that transaction, before the key's receipt is probed |
 | `knowledge_list()` | `list_entries_in` on the row's collection — the bounded list: over 512 live entries the store's `COLLECTION_OVER_CAPACITY` answers, and `knowledge_list_page` is the separate path past that bound | one read transaction, rolled back | space-wide `knowledge_read` |
 | `knowledge_list_page(limit, cursor)` | the store's `knowledge_entry_page` keyset helper on the row's collection — the same live, non-document predicate and `entry_id ASC` order as `knowledge_list`, `1..=512` rows per page | one read transaction, rolled back | space-wide `knowledge_read` |
+| `knowledge_list_retired(limit, cursor)` | the store's `knowledge_list_retired` keyset helper on the row's collection — retired (superseded or revoked) non-document rows with `entry_id`, `revision`, `superseded_by`, `revoked_at` and decoded payload, `1..=512` rows per page in `entry_id ASC` order | one read transaction, rolled back (safe under `ReadOnly` and `SharedSqlite`) | space-wide `knowledge_read` |
+| `knowledge_history_chain(entry_id)` | the store's `knowledge_history_chain` walk over the row's collection — persisted `superseded_by` / predecessor lineage and retained revision checkpoints per node, bounded at 32 edges with `cycle`/`truncated` flags | one read transaction, rolled back (safe under `ReadOnly` and `SharedSqlite`) | space-wide `knowledge_read` |
 | `knowledge_get_many(entry_ids)` | `read_entry` per id on the row's collection, all on one transaction, answering aligned slots: an absent row answers `None`, any other refusal the call's | one read transaction, rolled back; an empty set opens no transaction | space-wide `knowledge_read`, admitted once for a non-empty set; an empty set performs no admission |
 | `get_records(record_ids)` | the memory adapter's `get_records` per id on one transaction, under one Mind admission and one live grant projection, answering aligned slots: a record the single read conceals answers `None`, any other refusal the call's | one read transaction, rolled back; an empty set opens no transaction | the adapter's live grant and placement selection per record, against the admission read once for a non-empty set; an empty set performs no admission |
 | `search(query, limit)` | the retained port's `layered_read` and `ensure` over the Mind's registered collection, then the served reader's own `search` under the handle-bound scope: discovery admits the candidates, ranking admits every section, and every hit is re-authorized; the facade adds no lexical or vector implementation | the served reader's own read path; the facade opens no transaction of its own | the port's `layered_read`/`ensure` admission on the registered collection, then the served reader's per-candidate and per-hit live re-authorization |
@@ -311,6 +313,42 @@ restart or a skipped row. The snapshot digest is retained for exactly that: an e
 cannot see inserts, deletes or revisions between pages, and a covering grant that expires leaves the
 live selection even though its stored row and revision stay put. Document cards are not rows; they
 reach search and the view surface, and neither the list nor its page silently adds them.
+
+### Retired rows and supersession history
+
+`knowledge_list_retired(limit, cursor)` pages this Mind's retired non-document rows — rows whose
+stored `superseded_by` or `revoked_at` marker is set — in `entry_id ASC` order through the store's
+`knowledge_list_retired` helper on one read transaction. Each row carries `entry_id`, `revision`,
+`superseded_by`, `revoked_at` and the decoded payload. The predicate is the same caller-bound
+disclosure set the live list applies, so a withheld retired row is absent, and a `spec` row is
+never listed. `limit` is `1..=512` and outside it is `INVALID_INPUT`. Its opaque cursor is `kr1.`
+and names `{ principal_id, space_id, collection, predicate_digest, after_entry_id,
+snapshot_digest }`: the caller, the Mind, its collection, the JCS SHA-256 of the admitted `Scope`,
+and a BLAKE3 snapshot digest folding the admitted retired `(entry_id, revision)` pairs and the
+live covering `knowledge_read` grant revisions. Continuing another caller's, Mind's, collection's
+or predicate's page, tampering with the cursor, or continuing after a retired row or covering
+grant moved answers `CURSOR_INVALID` — never a restart or skip. Admission is live `knowledge_read`
+at the read instant; the transaction writes nothing and is safe under `AccessMode::ReadOnly` and
+`AccessMode::SharedSqlite`.
+
+`knowledge_history_chain(entry_id)` walks the persisted lineage of one entry over one read
+transaction: reverse `superseded_by` links to its predecessors, then `superseded_by` links to its
+successors, oldest first. Each node carries the stored row's `entry_id`, `revision`,
+`superseded_by`, `revoked_at`, decoded payload and its retained revision checkpoints (ascending,
+with the live revision). At most 32 edges are followed from the requested entry, backward and
+forward sharing the one budget; a repeated id sets `cycle` and a walk stopped at the bound with
+another edge remaining sets `truncated`. A missing or hidden entry answers
+`KNOWLEDGE_ENTRY_NOT_FOUND` and a hidden hop never enters the chain. When several predecessors
+point at one entry the walk follows the smallest `entry_id`. Admission is live `knowledge_read`;
+the transaction writes nothing and is safe under `AccessMode::ReadOnly` and
+`AccessMode::SharedSqlite`.
+
+These are kernel-native in-process reads. The SPOKE wire `HistoryPort` (`history.revisions.get`,
+`list`, `diff`) still refuses every superseded or revoked entry row as `NOT_FOUND` and exposes no
+retired-list or lineage operation, and `knowledge_list_retired` excludes `spec` document rows;
+document deletion tombstones remain reachable only through the document history and
+delete-document paths. Tombstone replay parity on the SPOKE wire is therefore documented as
+unsupported rather than claimed.
 
 ### Pinned knowledge in a context pack
 
@@ -730,6 +768,14 @@ host that needs it embeds the adapter or the served surface directly.
   in `entry_id` order. A cursor is bound to the Mind, its collection, the caller and the predicate
   it was issued under, and a moved snapshot refuses it `CURSOR_INVALID` rather than restarting or
   skipping; the bounded `knowledge_list` keeps its own 512-row contract and refusal.
+- `knowledge_list_retired` visits every admitted retired (superseded or revoked) non-document row
+  of an unchanged collection exactly once in `entry_id` order; its `kr1.` cursor binds the same
+  caller, Mind, collection and predicate plus the retired-row and covering-grant snapshot, and a
+  moved retired set refuses `CURSOR_INVALID`. `knowledge_history_chain` follows at most 32
+  supersession edges sharing one budget across predecessor and successor walks, reports a cycle or
+  truncation instead of looping, and returns each node's retained revisions. Both reads admit live
+  `knowledge_read`, write nothing and work under `ReadOnly` and `SharedSqlite`; the SPOKE wire
+  `HistoryPort` keeps its own `NOT_FOUND` refusal for retired entries and exposes neither read.
 - An adopted copy keeps the port's anchor, retirement terminal and repeat rules; the facade
   re-derives none of them.
 - A subjectless `deliberate` settles only on space-level admission and writes its record with the
