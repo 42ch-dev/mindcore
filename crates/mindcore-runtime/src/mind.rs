@@ -4766,6 +4766,392 @@ mod tests {
         ok(handle.knowledge_list_retired(page_limit(10), None).await);
     }
 
+    const SUBJECT: &str = "subj_wren";
+
+    fn subject_ensure(space: &str) -> MemorySubjectsEnsureRequest {
+        serde_json::from_value(json!({ "space_id": space, "subject_id": SUBJECT }))
+            .expect("a subject ensure request")
+    }
+
+    fn record_create(space: &str, key: &str, text: &str) -> MemoryRecordsCreateRequest {
+        serde_json::from_value(json!({
+            "space_id": space,
+            "subject_id": SUBJECT,
+            "kind": "fact",
+            "content": { "text": text },
+            "scope": { "visibility": "shared" },
+            "idempotency_key": key,
+        }))
+        .expect("a record creation request")
+    }
+
+    fn record_update(
+        space: &str,
+        record_id: &str,
+        expected_revision: u64,
+        text: &str,
+        key: &str,
+    ) -> MemoryRecordsUpdateRequest {
+        serde_json::from_value(json!({
+            "space_id": space,
+            "record_id": record_id,
+            "content": { "text": text },
+            "expected_revision": expected_revision,
+            "idempotency_key": key,
+        }))
+        .expect("a record update request")
+    }
+
+    fn record_delete(
+        space: &str,
+        record_id: &str,
+        expected_revision: u64,
+        key: &str,
+    ) -> MemoryRecordsDeleteRequest {
+        serde_json::from_value(json!({
+            "space_id": space,
+            "record_id": record_id,
+            "expected_revision": expected_revision,
+            "idempotency_key": key,
+        }))
+        .expect("a record deletion request")
+    }
+
+    fn record_get(space: &str, record_id: &str) -> MemoryRecordsGetRequest {
+        serde_json::from_value(json!({ "space_id": space, "record_id": record_id }))
+            .expect("a record read request")
+    }
+
+    fn value_of<T: serde::Serialize>(value: &T) -> Value {
+        serde_json::to_value(value).expect("a serializable response")
+    }
+
+    async fn publisher_handle(store: &MindStore, mind_id: &MindId, journal: &Path) -> Mind {
+        std::fs::create_dir_all(journal).expect("create the journal root");
+        let owner = CallerId::new(OWNER);
+        let handle = ok(Mind::open(store, &owner, mind_id).await)
+            .with_journal_publisher(crate::journal_dir(journal));
+        ok(handle
+            .ensure_subject(&subject_ensure(mind_id.as_str()))
+            .await);
+        handle
+    }
+
+    async fn create_seed_record(handle: &Mind, space: &str, key: &str) -> String {
+        value_of(&ok(handle
+            .create_record(&record_create(space, key, "the first text"))
+            .await))["result"]["record_id"]
+            .as_str()
+            .expect("a record id")
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn record_mutations_without_publisher_work_under_read_write_and_shared_sqlite() {
+        let dir = TempDir::new().expect("temp dir");
+        let path = dir.path().join("minds.db");
+        let store = MindStore::open(&path).await.expect("open store");
+        let created = ok(crate::minds::create(&store, &request(OWNER)).await);
+        let space = created.id.as_str().to_string();
+        let journal = dir.path().join("journal");
+        let publisher = publisher_handle(&store, &created.id, &journal).await;
+        let updated_id = create_seed_record(&publisher, &space, "seed-update").await;
+        let deleted_id = create_seed_record(&publisher, &space, "seed-delete").await;
+        let shared_id = create_seed_record(&publisher, &space, "seed-shared").await;
+        drop(publisher);
+
+        let owner = CallerId::new(OWNER);
+        let handle = ok(Mind::open(&store, &owner, &created.id).await);
+        assert_eq!(handle.access_mode(), AccessMode::ReadWrite);
+        let updated = value_of(&ok(handle
+            .update_record(&record_update(
+                &space,
+                &updated_id,
+                1,
+                "the corrected text",
+                "rw-update",
+            ))
+            .await));
+        assert_eq!(updated["status"], "committed");
+        assert_eq!(updated["result"]["revision"], 2);
+        let replayed = value_of(&ok(handle
+            .update_record(&record_update(
+                &space,
+                &updated_id,
+                1,
+                "the corrected text",
+                "rw-update",
+            ))
+            .await));
+        assert_eq!(
+            replayed["receipt_id"], updated["receipt_id"],
+            "the same key replays the update receipt"
+        );
+        assert_eq!(
+            code(
+                handle
+                    .update_record(&record_update(
+                        &space,
+                        &updated_id,
+                        1,
+                        "stale text",
+                        "rw-stale",
+                    ))
+                    .await
+            ),
+            SpokeRejectCode::RevisionConflict,
+            "a stale expected_revision refuses"
+        );
+        let deleted = value_of(&ok(handle
+            .delete_record(&record_delete(&space, &deleted_id, 1, "rw-delete"))
+            .await));
+        assert_eq!(deleted["status"], "committed");
+        assert_eq!(deleted["result"]["tombstoned"], true);
+        let deleted_replay = value_of(&ok(handle
+            .delete_record(&record_delete(&space, &deleted_id, 1, "rw-delete"))
+            .await));
+        assert_eq!(
+            deleted_replay["receipt_id"], deleted["receipt_id"],
+            "the same key replays the deletion receipt"
+        );
+
+        // A pure-SQLite settlement completes inside the staging transaction: the intent is applied
+        // with its targets scrubbed and nothing is left pending.
+        let (state, targets): (String, String) = sqlx::query_as(
+            "SELECT state, targets_json FROM memory_journal \
+             WHERE op = 'memory.records.update' AND idempotency_key = ?",
+        )
+        .bind("rw-update")
+        .fetch_one(&mut *store.connection().acquire().await.expect("conn"))
+        .await
+        .expect("the update intent");
+        assert_eq!(state, "applied");
+        assert_eq!(targets, "[]");
+        let pending: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM memory_journal WHERE state = 'pending'")
+                .fetch_one(&mut *store.connection().acquire().await.expect("conn"))
+                .await
+                .expect("the pending intent count");
+        assert_eq!(pending, 0, "no record mutation leaves an unsettled intent");
+
+        // No publisher under SharedSqlite: updates and deletions settle atomically too.
+        let shared = MindStore::open_with_mode(&path, OpenMode::Auto)
+            .await
+            .expect("open shared-sqlite store");
+        assert_eq!(shared.access_mode(), AccessMode::SharedSqlite);
+        let shared_handle = ok(Mind::open(&shared, &owner, &created.id).await);
+        let shared_update = value_of(&ok(shared_handle
+            .update_record(&record_update(
+                &space,
+                &updated_id,
+                2,
+                "the shared correction",
+                "shared-update",
+            ))
+            .await));
+        assert_eq!(shared_update["result"]["revision"], 3);
+        let shared_delete = value_of(&ok(shared_handle
+            .delete_record(&record_delete(&space, &shared_id, 1, "shared-delete"))
+            .await));
+        assert_eq!(shared_delete["result"]["tombstoned"], true);
+        let shared_replay = value_of(&ok(shared_handle
+            .delete_record(&record_delete(&space, &shared_id, 1, "shared-delete"))
+            .await));
+        assert_eq!(shared_replay["receipt_id"], shared_delete["receipt_id"]);
+        assert_eq!(
+            store.access_mode(),
+            AccessMode::ReadWrite,
+            "the writer keeps exclusive ownership"
+        );
+    }
+
+    #[tokio::test]
+    async fn record_mutations_without_publisher_refuse_read_only_mode() {
+        let dir = TempDir::new().expect("temp dir");
+        let path = dir.path().join("minds.db");
+        let store = MindStore::open(&path).await.expect("open store");
+        let created = ok(crate::minds::create(&store, &request(OWNER)).await);
+        let space = created.id.as_str().to_string();
+        let journal = dir.path().join("journal");
+        let publisher = publisher_handle(&store, &created.id, &journal).await;
+        let record_id = create_seed_record(&publisher, &space, "seed-read-only").await;
+        drop(publisher);
+        store.close().await;
+
+        let read_only = MindStore::open_read_only(&path)
+            .await
+            .expect("open read-only store");
+        assert_eq!(read_only.access_mode(), AccessMode::ReadOnly);
+        let owner = CallerId::new(OWNER);
+        let handle = ok(Mind::open(&read_only, &owner, &created.id).await);
+        let update = handle
+            .update_record(&record_update(
+                &space,
+                &record_id,
+                1,
+                "never written",
+                "ro-update",
+            ))
+            .await;
+        assert!(
+            matches!(&update, SpokeResult::Reject(reject) if crate::is_read_only_secondary(reject)),
+            "an update in ReadOnly answers READ_ONLY_SECONDARY: {update:?}"
+        );
+        let delete = handle
+            .delete_record(&record_delete(&space, &record_id, 1, "ro-delete"))
+            .await;
+        assert!(
+            matches!(&delete, SpokeResult::Reject(reject) if crate::is_read_only_secondary(reject)),
+            "a deletion in ReadOnly answers READ_ONLY_SECONDARY: {delete:?}"
+        );
+        let record = value_of(&ok(handle
+            .get_record(&record_get(&space, &record_id))
+            .await));
+        assert_eq!(record["record"]["revision"], 1);
+    }
+
+    #[tokio::test]
+    async fn publisher_bound_record_mutations_refuse_shared_sqlite() {
+        let dir = TempDir::new().expect("temp dir");
+        let path = dir.path().join("minds.db");
+        let store = MindStore::open(&path).await.expect("open store");
+        let created = ok(crate::minds::create(&store, &request(OWNER)).await);
+        let space = created.id.as_str().to_string();
+        let journal = dir.path().join("journal");
+        let publisher = publisher_handle(&store, &created.id, &journal).await;
+        let record_id = create_seed_record(&publisher, &space, "seed-publisher-shared").await;
+        drop(publisher);
+
+        let shared = MindStore::open_with_mode(&path, OpenMode::Auto)
+            .await
+            .expect("open shared-sqlite store");
+        assert_eq!(shared.access_mode(), AccessMode::SharedSqlite);
+        let owner = CallerId::new(OWNER);
+        let publisher_handle = ok(Mind::open(&shared, &owner, &created.id).await)
+            .with_journal_publisher(crate::journal_dir(&journal));
+        let update = publisher_handle
+            .update_record(&record_update(
+                &space,
+                &record_id,
+                1,
+                "blocked update",
+                "publisher-shared-update",
+            ))
+            .await;
+        assert!(
+            matches!(&update, SpokeResult::Reject(reject) if crate::is_read_only_secondary(reject)),
+            "a publisher-bound update under SharedSqlite answers READ_ONLY_SECONDARY: {update:?}"
+        );
+        let delete = publisher_handle
+            .delete_record(&record_delete(
+                &space,
+                &record_id,
+                1,
+                "publisher-shared-delete",
+            ))
+            .await;
+        assert!(
+            matches!(&delete, SpokeResult::Reject(reject) if crate::is_read_only_secondary(reject)),
+            "a publisher-bound deletion under SharedSqlite answers READ_ONLY_SECONDARY: {delete:?}"
+        );
+
+        let writer = ok(Mind::open(&store, &owner, &created.id).await);
+        let record = value_of(&ok(writer
+            .get_record(&record_get(&space, &record_id))
+            .await));
+        assert_eq!(record["record"]["revision"], 1);
+    }
+
+    #[tokio::test]
+    async fn record_mutations_require_live_records_write_grant() {
+        let dir = TempDir::new().expect("temp dir");
+        let path = dir.path().join("minds.db");
+        let store = MindStore::open(&path).await.expect("open store");
+        let created = ok(crate::minds::create(&store, &request(OWNER)).await);
+        let mind_id = created.id;
+        let space = mind_id.as_str().to_string();
+        let journal = dir.path().join("journal");
+        let publisher = publisher_handle(&store, &mind_id, &journal).await;
+        let record_id = create_seed_record(&publisher, &space, "seed-grant").await;
+        drop(publisher);
+
+        grant(&store, mind_id.as_str(), WRITER, &["capture"]).await;
+        let writer = CallerId::new(WRITER);
+        let writer_handle = ok(Mind::open(&store, &writer, &mind_id).await);
+        let missing = writer_handle
+            .update_record(&record_update(
+                &space,
+                &record_id,
+                1,
+                "denied update",
+                "grant-missing-update",
+            ))
+            .await;
+        assert_eq!(
+            code(missing),
+            SpokeRejectCode::NotFound,
+            "a caller lacking live records_write is concealed"
+        );
+        assert_eq!(
+            code(
+                writer_handle
+                    .delete_record(&record_delete(
+                        &space,
+                        &record_id,
+                        1,
+                        "grant-missing-delete"
+                    ))
+                    .await
+            ),
+            SpokeRejectCode::NotFound,
+            "a caller lacking live records_write cannot delete either"
+        );
+
+        grant(
+            &store,
+            mind_id.as_str(),
+            WRITER,
+            &["capture", "records_write"],
+        )
+        .await;
+        let granted_handle = ok(Mind::open(&store, &writer, &mind_id).await);
+        let updated = value_of(&ok(granted_handle
+            .update_record(&record_update(
+                &space,
+                &record_id,
+                1,
+                "allowed update",
+                "grant-update",
+            ))
+            .await));
+        assert_eq!(updated["result"]["revision"], 2);
+
+        sqlx::query(
+            "UPDATE memory_grants SET revoked_at = ? \
+             WHERE space_id = ? AND principal_id = ? AND revoked_at IS NULL",
+        )
+        .bind(Utc::now().to_rfc3339())
+        .bind(&space)
+        .bind(WRITER)
+        .execute(&mut *store.connection().acquire().await.expect("conn"))
+        .await
+        .expect("revoke the writer's grants");
+        assert_eq!(
+            code(
+                granted_handle
+                    .delete_record(&record_delete(
+                        &space,
+                        &record_id,
+                        2,
+                        "grant-revoked-delete"
+                    ))
+                    .await
+            ),
+            SpokeRejectCode::NotAuthorized,
+            "a revoked grant refuses the next mutation on the open handle"
+        );
+    }
+
     #[tokio::test]
     async fn knowledge_retired_reads_work_read_only_and_shared_sqlite() {
         let dir = TempDir::new().expect("temp dir");
