@@ -89,7 +89,8 @@ destination are the host's and the Mind's, never request-selected.
 | `knowledge_history_chain(entry_id)` | the store's `knowledge_history_chain` walk over the row's collection — persisted `superseded_by` / predecessor lineage and retained revision checkpoints per node, bounded at 32 edges with `cycle`/`truncated` flags | one read transaction, rolled back (safe under `ReadOnly` and `SharedSqlite`) | space-wide `knowledge_read` |
 | `knowledge_get_many(entry_ids)` | `read_entry` per id on the row's collection, all on one transaction, answering aligned slots: an absent row answers `None`, any other refusal the call's | one read transaction, rolled back; an empty set opens no transaction | space-wide `knowledge_read`, admitted once for a non-empty set; an empty set performs no admission |
 | `get_records(record_ids)` | the memory adapter's `get_records` per id on one transaction, under one Mind admission and one live grant projection, answering aligned slots: a record the single read conceals answers `None`, any other refusal the call's | one read transaction, rolled back; an empty set opens no transaction | the adapter's live grant and placement selection per record, against the admission read once for a non-empty set; an empty set performs no admission |
-| `search(query, limit)` | the retained port's `layered_read` and `ensure` over the Mind's registered collection, then the served reader's own `search` under the handle-bound scope: discovery admits the candidates, ranking admits every section, and every hit is re-authorized; the facade adds no lexical or vector implementation | the served reader's own read path; the facade opens no transaction of its own | the port's `layered_read`/`ensure` admission on the registered collection, then the served reader's per-candidate and per-hit live re-authorization |
+| `search(query, limit)` | the retained port's `layered_read` and `ensure` over the Mind's registered collection, then the served read's admitted search under the handle-bound scope: discovery admits the candidates, ranking admits every section, and every hit is re-authorized. With a host-bound embedder whose `identity()` is `Some`, the query text is embedded via `embed_batch` and the vector channel ranks alongside lexical under that identity; without an embedder, without an identity, or on `EmbeddingsUnavailable`, the read falls back to lexical unchanged. The facade adds no ranking implementation | the served read's own read path and the embedder call outside any transaction; the facade opens no transaction of its own | the port's `layered_read`/`ensure` admission on the registered collection, then the served reader's per-candidate and per-hit live re-authorization |
+| `search_with_vector(query, vector, limit)` | the same `layered_read`/`ensure` and admitted search as `search`, with a caller-supplied `mindcore_spi::VectorQuery` ranked alongside lexical without calling the host embedder | the served read's own read path; the facade opens no transaction of its own | the port's `layered_read`/`ensure` admission on the registered collection, then the served reader's per-candidate and per-hit live re-authorization |
 | `cognition_read()` | the carrier `read_entry` on the row's collection, derived in the facade; nothing persisted | one read transaction, rolled back | space-wide `knowledge_read` |
 | `import_documents(&DocumentImport)` | `entry::batch::documents_with_request_digest` — the existing document gate, which also returns the request digest it bound — over the split the authenticated port already holds, one batch per call; each source travels as its canonical source envelope | the gate's own, after `batch_context` commits its grant read | the port's `batch_context` (`knowledge_write` and `knowledge_read`) live grant read, before any request byte is interpreted |
 | `adopt(&KnowledgeAdoptRequest)` | the existing `AdoptionService` over the host-bound `AdoptionRoute`: one immediate-write transaction covering the grant check, the request key's receipt probe, the registry destination, the retirement terminal, the destination read and the create-only copy | the adoption port's one `BEGIN IMMEDIATE`: every fresh key commits it, `already_present` included, because that answer inserts the `memory_receipts` row the key now holds; only a same-key replay, which wrote nothing, rolls it back | the adoption port's `knowledge_write` and `knowledge_read` on that transaction, after the facade has compared the request's source and destination for equality with the bound route and the opened Mind |
@@ -301,15 +302,37 @@ contract and does not carry it.
 
 ### Admitted search and keyset pagination
 
-`search(query, limit)` adds no lexical or vector implementation. The handle takes the retained
-port's `layered_read`, resolves the Mind's registered collection, runs the port's `ensure` — the
-published heads are adopted and every lagging document is brought current before anything ranks it
-— and calls the served reader's own `search` under the handle-bound scope. Discovery admits the
-candidate set, the set is pinned before ranking, only admitted sections are ranked, and every hit
-is re-derived and re-authorized. Loss of the caller's own grant, a moved projection or a lagging
-document keeps the underlying read's own refusal; an already-withheld document is never admitted,
-so it is omitted from ranking and the query may answer no hits. A zero limit is the caller's
-`INVALID_INPUT` before any read; the facade invents no hit.
+The public search signatures are:
+
+```rust
+pub async fn Mind::search(&self, query: &str, limit: usize) -> SpokeResult<Vec<SearchHit>>
+pub async fn Mind::search_with_vector(
+    &self,
+    query: &str,
+    vector: mindcore_spi::VectorQuery,
+    limit: usize,
+) -> SpokeResult<Vec<SearchHit>>
+```
+
+`search(query, limit)` adds no ranking implementation. The handle takes the retained port's
+`layered_read`, resolves the Mind's registered collection, runs the port's `ensure` — the published
+heads are adopted and every lagging document is brought current before anything ranks it — and
+calls the served read's admitted search under the handle-bound scope. When the handle's
+`MindProviders.embedder` is configured and its `identity()` returns `Some`, the query text is
+embedded through `embed_batch(&[query.to_owned()])`; the returned vector must be exactly one
+vector matching the identity's declared dimension and finite/non-zero components, and the pair
+`VectorQuery { vector, identity }` activates the lexical plus vector hybrid ranking. When no
+embedder is configured, `identity()` is `None`, or the embedder answers `EmbeddingsUnavailable`,
+the same call uses the existing lexical path unchanged; a malformed or failed embedding with a
+declared identity refuses as an internal provider failure. `search_with_vector(query, vector,
+limit)` supplies the `VectorQuery` explicitly without calling the embedder; a vector whose length,
+identity dimension, or components violate the retrieval channel's rules is `INVALID_INPUT`.
+
+Discovery admits the candidate set, the set is pinned before ranking, only admitted sections are
+ranked, and every hit is re-derived and re-authorized. Loss of the caller's own grant, a moved
+projection or a lagging document keeps the underlying read's own refusal; an already-withheld
+document is never admitted, so it is omitted from ranking and the query may answer no hits. A zero
+limit is the caller's `INVALID_INPUT` before any read; the facade invents no hit.
 
 Memory pages carry the memory adapter's own bound, not a page size shared with Knowledge: every
 memory read's page member — `recall`'s `max_items`, a record list's `limit`, a candidate or grant
@@ -784,7 +807,10 @@ host that needs it embeds the adapter or the served surface directly.
 - `write_document` reaches the same single-put gate an import does; it adds no writer, moves no
   validation point and preserves the gate's receipt extension.
 - `search` ranks only the caller's currently admitted documents and adds no ranking
-  implementation; every candidate set and every hit is re-authorized on live authority.
+  implementation; every candidate set and every hit is re-authorized on live authority. With an
+  embedder and serving identity it ranks lexically plus by vector under that identity; without
+  them, or on embedding unavailability, it falls back to lexical unchanged. `search_with_vector`
+  is the explicit-vector form of the same admitted search and preserves the same refusals.
 - `recall_context`'s Knowledge slot is read under one `KnowledgeReadPlan`: the snapshot retains no
   entry, the release retains at most one plan page plus the budget's entries, and a moved admitted
   row or covering `knowledge_read` grant answers `RevisionConflict` rather than a partial pack.
@@ -877,7 +903,8 @@ host that needs it embeds the adapter or the served surface directly.
   `cargo run --locked -p mindcore-runtime --example mind_facade`.
 - Tests: `crates/mindcore-runtime/tests/mind.rs`,
   `crates/mindcore-runtime/src/mind.rs` unit tests (the record-mutation access-mode matrix for
-  pure-SQLite and publisher-bound handles), `crates/mindcore-runtime/tests/multiprocess_rw.rs`
+  pure-SQLite and publisher-bound handles and the embedder-aware search, lexical fallback and
+  explicit-vector tests), `crates/mindcore-runtime/tests/multiprocess_rw.rs`
   (cross-process `ReadWrite` / `SharedSqlite` / `ReadOnly` coexistence including pure-SQLite
   `review` and `dismiss_candidate`), and
   `crates/mindcore-nshm/tests/write_contract.rs` for the boundary's key, replay, provenance and

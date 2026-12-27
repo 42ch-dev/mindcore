@@ -340,6 +340,37 @@ fn not_authorized<T>() -> SpokeResult<T> {
     })
 }
 
+/// Validate a caller-supplied query vector against its identity before any read: the same
+/// dimension and component rules the retrieval channel applies.
+fn validate_query_vector(vector: &mindcore_spi::VectorQuery) -> SpokeResult<()> {
+    if vector.identity.dim == 0 || vector.identity.dim != vector.vector.len() {
+        return reject(
+            SpokeRejectCode::InvalidInput,
+            format!(
+                "the query vector has {} components under a {}-dimension identity",
+                vector.vector.len(),
+                vector.identity.dim
+            ),
+            "terminal",
+        );
+    }
+    if vector.vector.iter().any(|value| !value.is_finite()) {
+        return reject(
+            SpokeRejectCode::InvalidInput,
+            "the query vector has a non-finite component",
+            "terminal",
+        );
+    }
+    if vector.vector.iter().all(|value| *value == 0.0) {
+        return reject(
+            SpokeRejectCode::InvalidInput,
+            "the query vector is all zero",
+            "terminal",
+        );
+    }
+    SpokeResult::Ok(())
+}
+
 /// The authenticated caller rendered as the adapter's wire `Principal`; the id is the
 /// authenticated identity the embedding host supplied at open, never payload-asserted.
 pub(crate) fn principal(caller: &CallerId) -> Principal {
@@ -3334,10 +3365,40 @@ impl Mind {
     /// The handle resolves its registered collection and delegates to the served layered read's
     /// own admitted search: discovery and every hit are re-authorized on live authority, the
     /// candidate set is pinned before ranking and re-derived at the ranking boundary, and only
-    /// admitted sections are ranked. The facade adds no lexical or vector implementation. A
-    /// revoked grant, an unregistered Mind, a moved projection and a lagging document keep the
-    /// underlying read refusals.
+    /// admitted sections are ranked. When the host bound an embedder with a serving identity, the
+    /// query text is embedded through it and the served read ranks lexically plus by vector under
+    /// that identity; without an embedder, without an identity, or when the embedder answers
+    /// unavailable, the read falls back to the existing lexical path unchanged. A revoked grant,
+    /// an unregistered Mind, a moved projection and a lagging document keep the underlying read
+    /// refusals.
     pub async fn search(&self, query: &str, limit: usize) -> SpokeResult<Vec<SearchHit>> {
+        self.search_admitted(query, None, limit).await
+    }
+
+    /// [`Self::search`] with a caller-supplied query embedding and identity: the vector channel
+    /// ranks alongside the lexical channel under that identity, without calling the host
+    /// embedder. The admitted set, live grants, projection digest revalidation, deterministic
+    /// order and `SearchHit` semantics are the same as [`Self::search`].
+    pub async fn search_with_vector(
+        &self,
+        query: &str,
+        vector: mindcore_spi::VectorQuery,
+        limit: usize,
+    ) -> SpokeResult<Vec<SearchHit>> {
+        if let SpokeResult::Reject(reject) = validate_query_vector(&vector) {
+            return SpokeResult::Reject(reject);
+        }
+        self.search_admitted(query, Some(vector), limit).await
+    }
+
+    /// The shared admitted search behind [`Self::search`] and [`Self::search_with_vector`]: an
+    /// embedded query when none is supplied, lexical when the embedder is absent or unavailable.
+    async fn search_admitted(
+        &self,
+        query: &str,
+        vector: Option<mindcore_spi::VectorQuery>,
+        limit: usize,
+    ) -> SpokeResult<Vec<SearchHit>> {
         if limit == 0 {
             return reject(
                 SpokeRejectCode::InvalidInput,
@@ -3365,14 +3426,75 @@ impl Mind {
         if let SpokeResult::Reject(reject) = port.ensure(&scope, &collection).await {
             return SpokeResult::Reject(reject);
         }
-        match layered
-            .reader()
-            .search(Some(&layered.scope(&collection)), query, limit)
-            .await
-        {
+        let vector = match vector {
+            Some(vector) => Some(vector),
+            None => match self.query_vector(query).await {
+                SpokeResult::Ok(vector) => vector,
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            },
+        };
+        let ranked = match vector {
+            Some(vector) => {
+                layered
+                    .search_with_vector(
+                        Some(&layered.scope(&collection)),
+                        query,
+                        Some(&vector),
+                        limit,
+                    )
+                    .await
+            }
+            None => {
+                layered
+                    .reader()
+                    .search(Some(&layered.scope(&collection)), query, limit)
+                    .await
+            }
+        };
+        match ranked {
             Ok(hits) => SpokeResult::Ok(hits),
             Err(error) => crate::spoke::layer_refusal(error, &collection),
         }
+    }
+
+    /// Embed one query under the host-bound embedder's serving identity; `None` when no embedder
+    /// or identity is configured, or the embedder reports embeddings unavailable.
+    async fn query_vector(&self, query: &str) -> SpokeResult<Option<mindcore_spi::VectorQuery>> {
+        let Some(embedder) = self.providers.embedder.as_deref() else {
+            return SpokeResult::Ok(None);
+        };
+        let Some(identity) = embedder.identity() else {
+            return SpokeResult::Ok(None);
+        };
+        let vectors = match embedder.embed_batch(&[query.to_owned()]).await {
+            Ok(vectors) => vectors,
+            Err(SpiError::EmbeddingsUnavailable) => return SpokeResult::Ok(None),
+            Err(error) => return SpokeResult::Reject(workflow_reject(error)),
+        };
+        if vectors.len() != 1 {
+            return SpokeResult::Reject(workflow_reject(SpiError::EmbeddingFailed(format!(
+                "provider returned {} vectors for 1 text",
+                vectors.len()
+            ))));
+        }
+        let vector = vectors.into_iter().next().expect("one vector");
+        if identity.dim == 0 || vector.len() != identity.dim {
+            return SpokeResult::Reject(workflow_reject(SpiError::EmbeddingFailed(format!(
+                "provider returned dimension {} for a {}-dimension identity",
+                vector.len(),
+                identity.dim
+            ))));
+        }
+        if vector.iter().any(|value| !value.is_finite()) || vector.iter().all(|value| *value == 0.0)
+        {
+            return SpokeResult::Reject(workflow_reject(SpiError::EmbeddingFailed(
+                "provider returned an unusable vector".to_string(),
+            )));
+        }
+        SpokeResult::Ok(Some(mindcore_spi::VectorQuery {
+            vector,
+            identity: identity.clone(),
+        }))
     }
 
     /// The standard view of one primary-collection entry named by its opaque v1 id. The Mind is
@@ -4503,13 +4625,315 @@ impl Mind {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ingest::SourceDocument;
+    use crate::spoke::entry::activation;
+    use crate::{Embedder, EmbeddingIdentity, MindProviders};
     use mindcore_base::ir::MemoryGrantRow;
-    use mindcore_sqlite::{AccessMode, OpenMode};
+    use mindcore_spi::VectorQuery;
+    use mindcore_sqlite::vectors::encode_vector;
+    use mindcore_sqlite::{AccessMode, OpenMode, TenantAuthorities};
     use serde_json::Number;
     use spoke_schemas::data::knowledge_entry::{KnowledgeEntryBody, KnowledgeEntryCanonicalName};
     use std::num::{NonZeroU32, NonZeroU64};
     use std::path::Path;
     use tempfile::TempDir;
+
+    const SEARCH_TENANT: &str = "acme";
+    const SEARCH_BODY: &str = "Silver birch bark under snow\n银桦树的树皮在雪下\n";
+    const VECTOR_QUERY: &str = "zebraquasar";
+
+    fn search_identity() -> EmbeddingIdentity {
+        EmbeddingIdentity {
+            provider_id: "test".to_owned(),
+            model_id: "scripted".to_owned(),
+            model_version: "1".to_owned(),
+            dim: 2,
+        }
+    }
+
+    struct ScriptedEmbedder {
+        identity: Option<EmbeddingIdentity>,
+    }
+
+    #[async_trait::async_trait]
+    impl Embedder for ScriptedEmbedder {
+        fn identity(&self) -> Option<&EmbeddingIdentity> {
+            self.identity.as_ref()
+        }
+
+        async fn embed_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, SpiError> {
+            Ok(texts
+                .iter()
+                .map(|text| {
+                    if text == VECTOR_QUERY {
+                        vec![1.0, 0.0]
+                    } else {
+                        vec![0.0, 1.0]
+                    }
+                })
+                .collect())
+        }
+    }
+
+    struct SearchFixture {
+        _dir: TempDir,
+        store: MindStore,
+        repos: Arc<crate::spoke::entry::TenantRepos>,
+        principal: Principal,
+        mind: String,
+        collection: String,
+    }
+
+    async fn search_fixture() -> SearchFixture {
+        let dir = TempDir::new().expect("temporary root");
+        let authorities = Arc::new(ok(
+            TenantAuthorities::open(dir.path().join("authority")).await
+        ));
+        let repos = Arc::new(crate::spoke::entry::TenantRepos::new(Arc::clone(
+            &authorities,
+        )));
+        let authority = ok(authorities.for_tenant(SEARCH_TENANT).await);
+        ok(activation::activate(&authority.connection).await);
+        ok(repos.for_tenant(SEARCH_TENANT).await);
+        let store = MindStore::from_tenant(&authority, HostServices::single_threaded());
+        let created = ok(crate::minds::create(&store, &request(OWNER)).await);
+        let principal: Principal = serde_json::from_value(json!({
+            "principal_id": OWNER,
+            "extensions": {"mindcore": {"tenant": SEARCH_TENANT}},
+        }))
+        .expect("the host principal");
+        let mind = created.id.as_str().to_owned();
+        let collection = mindcore_sqlite::minds::knowledge_collection_of(&created.id);
+        SearchFixture {
+            _dir: dir,
+            store,
+            repos,
+            principal,
+            mind,
+            collection,
+        }
+    }
+
+    impl SearchFixture {
+        async fn handle_with(&self, providers: MindProviders) -> Mind {
+            ok(Mind::open_authenticated(
+                &self.store,
+                self.principal.clone(),
+                &self.mind,
+                &self.repos,
+            )
+            .await)
+            .with_providers(providers)
+        }
+
+        async fn handle(&self) -> Mind {
+            self.handle_with(MindProviders::default()).await
+        }
+    }
+
+    async fn write_search_document(handle: &Mind, entry_id: &str, body: &str) {
+        ok(handle
+            .write_document(
+                &SourceDocument {
+                    entry_id: entry_id.to_owned(),
+                    bytes: body.to_owned(),
+                },
+                None,
+                &format!("req-{entry_id}"),
+            )
+            .await);
+        // Ensure the published head is projected before the test plants its vector row.
+        let _ = ok(handle.search("projection-warmup-absent", 1).await);
+    }
+
+    async fn store_section_vector(fixture: &SearchFixture, entry_id: &str, vector: &[f32]) {
+        let identity = search_identity();
+        let mut lease = fixture.store.connection().acquire().await.expect("conn");
+        let section_id: String = sqlx::query_scalar(
+            "SELECT section_id FROM sections \
+             WHERE collection = ?1 AND entry_id = ?2 \
+               AND kind NOT IN ('rule', 'rule.waivable', 'procedure') \
+             ORDER BY byte_start, section_id LIMIT 1",
+        )
+        .bind(&fixture.collection)
+        .bind(entry_id)
+        .fetch_one(&mut *lease)
+        .await
+        .expect("a non-reserved projected section");
+        sqlx::query(
+            "INSERT INTO vectors (collection, entry_id, section_id, provider, model, \
+             model_version, dimensions, embedding) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        )
+        .bind(&fixture.collection)
+        .bind(entry_id)
+        .bind(&section_id)
+        .bind(&identity.provider_id)
+        .bind(&identity.model_id)
+        .bind(&identity.model_version)
+        .bind(identity.dim as i64)
+        .bind(ok(encode_vector(vector)))
+        .execute(&mut *lease)
+        .await
+        .expect("the vector row");
+    }
+
+    #[tokio::test]
+    async fn search_uses_embedder_hybrid_and_falls_back_to_lexical() {
+        let fixture = search_fixture().await;
+        let hybrid_handle = fixture
+            .handle_with(MindProviders {
+                embedder: Some(Arc::new(ScriptedEmbedder {
+                    identity: Some(search_identity()),
+                })),
+                ..MindProviders::default()
+            })
+            .await;
+        let lexical_handle = fixture.handle().await;
+        let no_identity_handle = fixture
+            .handle_with(MindProviders {
+                embedder: Some(Arc::new(ScriptedEmbedder { identity: None })),
+                ..MindProviders::default()
+            })
+            .await;
+
+        write_search_document(&hybrid_handle, "spec.notes", SEARCH_BODY).await;
+        store_section_vector(&fixture, "spec.notes", &[1.0, 0.0]).await;
+
+        let hybrid = ok(hybrid_handle.search(VECTOR_QUERY, 10).await);
+        assert!(
+            hybrid.iter().any(|hit| {
+                hit.handle.document.entry_id == "spec.notes"
+                    && hit.handle.document.collection == fixture.collection
+            }),
+            "the embedder path reaches a candidate only the vector channel ranks: {hybrid:?}"
+        );
+
+        assert!(
+            ok(lexical_handle.search(VECTOR_QUERY, 10).await).is_empty(),
+            "without an embedder the same query has no lexical match"
+        );
+        let lexical = ok(lexical_handle.search("birch", 10).await);
+        assert_eq!(
+            lexical,
+            ok(no_identity_handle.search("birch", 10).await),
+            "missing identity falls back to the lexical path unchanged"
+        );
+        assert!(lexical
+            .iter()
+            .any(|hit| hit.handle.document.entry_id == "spec.notes"));
+        assert!(
+            ok(no_identity_handle.search(VECTOR_QUERY, 10).await).is_empty(),
+            "an embedder without a serving identity ranks lexically only"
+        );
+    }
+
+    #[tokio::test]
+    async fn search_with_vector_ranks_the_explicit_query_vector() {
+        let fixture = search_fixture().await;
+        let handle = fixture.handle().await;
+        write_search_document(&handle, "spec.notes", SEARCH_BODY).await;
+        store_section_vector(&fixture, "spec.notes", &[1.0, 0.0]).await;
+
+        let hits = ok(handle
+            .search_with_vector(
+                VECTOR_QUERY,
+                VectorQuery {
+                    vector: vec![1.0, 0.0],
+                    identity: search_identity(),
+                },
+                10,
+            )
+            .await);
+        assert!(hits
+            .iter()
+            .any(|hit| hit.handle.document.entry_id == "spec.notes"));
+        assert!(
+            ok(handle.search(VECTOR_QUERY, 10).await).is_empty(),
+            "the explicit path is not the default embedder path"
+        );
+
+        let mut other_identity = search_identity();
+        other_identity.model_version = "2".to_owned();
+        assert!(
+            ok(handle
+                .search_with_vector(
+                    VECTOR_QUERY,
+                    VectorQuery {
+                        vector: vec![1.0, 0.0],
+                        identity: other_identity,
+                    },
+                    10,
+                )
+                .await)
+            .is_empty(),
+            "a vector under another identity never matches the stored row"
+        );
+
+        assert_eq!(
+            code(
+                handle
+                    .search_with_vector(
+                        VECTOR_QUERY,
+                        VectorQuery {
+                            vector: vec![1.0],
+                            identity: search_identity(),
+                        },
+                        10,
+                    )
+                    .await
+            ),
+            SpokeRejectCode::InvalidInput,
+            "a vector that disagrees with its identity dimension is invalid input"
+        );
+    }
+
+    #[tokio::test]
+    async fn search_and_search_with_vector_refuse_after_grant_revocation() {
+        let fixture = search_fixture().await;
+        let handle = fixture
+            .handle_with(MindProviders {
+                embedder: Some(Arc::new(ScriptedEmbedder {
+                    identity: Some(search_identity()),
+                })),
+                ..MindProviders::default()
+            })
+            .await;
+        write_search_document(&handle, "spec.notes", SEARCH_BODY).await;
+        store_section_vector(&fixture, "spec.notes", &[1.0, 0.0]).await;
+        ok(handle.search("birch", 10).await);
+
+        sqlx::query(
+            "UPDATE memory_grants SET revoked_at = ? \
+             WHERE space_id = ? AND principal_id = ? AND revoked_at IS NULL",
+        )
+        .bind(Utc::now().to_rfc3339())
+        .bind(&fixture.mind)
+        .bind(OWNER)
+        .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
+        .await
+        .expect("revoke the owner's grants");
+
+        for result in [
+            handle.search("birch", 10).await,
+            handle
+                .search_with_vector(
+                    VECTOR_QUERY,
+                    VectorQuery {
+                        vector: vec![1.0, 0.0],
+                        identity: search_identity(),
+                    },
+                    10,
+                )
+                .await,
+        ] {
+            let refused = match result {
+                SpokeResult::Reject(reject) => reject,
+                SpokeResult::Ok(_) => panic!("a revoked grant must refuse search"),
+            };
+            assert_eq!(refused.code, SpokeRejectCode::NotAuthorized);
+            assert!(refused.details.is_none(), "{refused:?}");
+        }
+    }
 
     const OWNER: &str = "caller_owner";
     const READER: &str = "caller_reader";
