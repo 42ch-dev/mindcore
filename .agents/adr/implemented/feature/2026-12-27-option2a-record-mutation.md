@@ -1,8 +1,8 @@
 # ADR: Pure-SQLite `update_record` and `delete_record` under `AccessMode::SharedSqlite`
 Status: implemented — shipped across `mindcore-runtime`
 Date: 2026-12-27
-Related: `../../architecture/2026-12-26-shared-sqlite-pure-review.md`, `../../architecture/2026-12-25-concurrent-sqlite-route-a-lite.md`, `../../../specs/architecture/facade.md`
-Builds-on: `../../architecture/2026-12-26-shared-sqlite-pure-review.md` (shared pure-SQLite settlement branch for publisher-less handles)
+Related: `../architecture/2026-12-26-shared-sqlite-pure-review.md`, `../architecture/2026-12-25-concurrent-sqlite-route-a-lite.md`, `../../../specs/architecture/facade.md`
+Builds-on: `../architecture/2026-12-26-shared-sqlite-pure-review.md` (shared pure-SQLite settlement branch for publisher-less handles)
 
 ## Problem
 
