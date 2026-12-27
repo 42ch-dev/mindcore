@@ -191,19 +191,34 @@ pub fn build_capture_extensions(
                     "--source-id and --quote-span are not allowed for provenance_kind {kind}: it names no file byte span"
                 )));
             }
-            let raw_ref = source_ref.ok_or_else(|| {
-                CliError::invalid_input(format!("--source-kind {kind} requires --source-ref"))
-            })?;
+            if let Some(existing) = mindcore_ns.get("provenance_kind") {
+                match existing {
+                    Value::String(existing) if existing == kind => {}
+                    Value::String(existing) => {
+                        return Err(CliError::invalid_input(format!(
+                            "extensions.mindcore.provenance_kind {existing:?} conflicts with --source-kind {kind}"
+                        )));
+                    }
+                    _ => {
+                        return Err(CliError::invalid_input(
+                            "extensions.mindcore.provenance_kind must be a string: document_span, conversation_ref or manual_note",
+                        ));
+                    }
+                }
+            }
             mindcore_ns.insert("provenance_kind".to_owned(), Value::String(kind.to_owned()));
-            if source_kind == SourceKindArg::ConversationRef {
-                let (conversation_id, turn_id, message_id) = parse_conversation_ref(raw_ref)?;
-                mindcore_ns.insert("conversation_id".to_owned(), Value::String(conversation_id));
-                mindcore_ns.insert("turn_id".to_owned(), Value::String(turn_id));
-                mindcore_ns.insert("message_id".to_owned(), Value::String(message_id));
-            } else {
-                let (author_id, note) = parse_manual_note(raw_ref)?;
-                mindcore_ns.insert("author_id".to_owned(), Value::String(author_id));
-                mindcore_ns.insert("note".to_owned(), Value::String(note));
+            if let Some(raw_ref) = source_ref {
+                if source_kind == SourceKindArg::ConversationRef {
+                    let (conversation_id, turn_id, message_id) = parse_conversation_ref(raw_ref)?;
+                    mindcore_ns
+                        .insert("conversation_id".to_owned(), Value::String(conversation_id));
+                    mindcore_ns.insert("turn_id".to_owned(), Value::String(turn_id));
+                    mindcore_ns.insert("message_id".to_owned(), Value::String(message_id));
+                } else {
+                    let (author_id, note) = parse_manual_note(raw_ref)?;
+                    mindcore_ns.insert("author_id".to_owned(), Value::String(author_id));
+                    mindcore_ns.insert("note".to_owned(), Value::String(note));
+                }
             }
         }
     }

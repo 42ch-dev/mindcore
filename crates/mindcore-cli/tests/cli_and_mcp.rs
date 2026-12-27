@@ -2542,3 +2542,238 @@ fn capture_typed_provenance_conversation_ref_and_manual_note() {
         "INVALID_INPUT"
     );
 }
+
+#[test]
+fn capture_provenance_members_without_source_ref_cli_and_mcp() {
+    let seeded = seed_authority();
+    let base_env = [
+        ("MINDCORE_AUTHORITY_ROOT", seeded.root.to_str().unwrap()),
+        ("MINDCORE_TENANT", TENANT),
+        ("MINDCORE_MIND_ID", seeded.mind_id.as_str()),
+        ("MINDCORE_PRINCIPAL_ID", OWNER),
+        ("MINDCORE_MODE", "auto"),
+    ];
+
+    let conv_extensions = json!({
+        "mindcore": {
+            "provenance_kind": "conversation_ref",
+            "conversation_id": "conv_ext",
+            "turn_id": "turn_ext",
+            "message_id": "msg_ext"
+        }
+    })
+    .to_string();
+    parse_json_stdout(
+        &bin()
+            .envs(base_env)
+            .args([
+                "capture",
+                "--subject",
+                SUBJECT,
+                "--content",
+                "member-only conversation provenance",
+                "--idempotency-key",
+                "cap-members-conv-1",
+                "--source-kind",
+                "conversation_ref",
+                "--extensions-json",
+                &conv_extensions,
+                "--json",
+            ])
+            .output()
+            .expect("capture conversation_ref member-only extensions"),
+        "capture conversation_ref member-only extensions",
+    );
+
+    let manual_extensions = json!({
+        "mindcore": {
+            "provenance_kind": "manual_note",
+            "author_id": "ext_author",
+            "note": "member-only note"
+        }
+    })
+    .to_string();
+    parse_json_stdout(
+        &bin()
+            .envs(base_env)
+            .args([
+                "capture",
+                "--subject",
+                SUBJECT,
+                "--content",
+                "member-only manual note provenance",
+                "--idempotency-key",
+                "cap-members-manual-1",
+                "--source-kind",
+                "manual_note",
+                "--extensions-json",
+                &manual_extensions,
+                "--json",
+            ])
+            .output()
+            .expect("capture manual_note member-only extensions"),
+        "capture manual_note member-only extensions",
+    );
+
+    let conflicting_extensions = json!({
+        "mindcore": {
+            "provenance_kind": "manual_note",
+            "author_id": "ext_author",
+            "note": "conflicting kind"
+        }
+    })
+    .to_string();
+    let conflict = bin()
+        .envs(base_env)
+        .args([
+            "capture",
+            "--subject",
+            SUBJECT,
+            "--content",
+            "conflicting provenance kind",
+            "--idempotency-key",
+            "cap-kind-conflict-1",
+            "--source-kind",
+            "conversation_ref",
+            "--extensions-json",
+            &conflicting_extensions,
+            "--json",
+        ])
+        .output()
+        .expect("capture conflicting provenance_kind");
+    assert_json_error(
+        &conflict,
+        2,
+        "INVALID_INPUT",
+        "conflicting provenance_kind without source_ref",
+    );
+
+    let conflict_with_ref = bin()
+        .envs(base_env)
+        .args([
+            "capture",
+            "--subject",
+            SUBJECT,
+            "--content",
+            "conflicting provenance kind with ref",
+            "--idempotency-key",
+            "cap-kind-conflict-2",
+            "--source-kind",
+            "conversation_ref",
+            "--source-ref",
+            "conv_42:turn_7:msg_3",
+            "--extensions-json",
+            &conflicting_extensions,
+            "--json",
+        ])
+        .output()
+        .expect("capture conflicting provenance_kind with source_ref");
+    assert_json_error(
+        &conflict_with_ref,
+        2,
+        "INVALID_INPUT",
+        "conflicting provenance_kind with source_ref",
+    );
+
+    let incomplete_extensions = json!({
+        "mindcore": {
+            "provenance_kind": "conversation_ref",
+            "conversation_id": "conv_ext"
+        }
+    })
+    .to_string();
+    let incomplete = bin()
+        .envs(base_env)
+        .args([
+            "capture",
+            "--subject",
+            SUBJECT,
+            "--content",
+            "incomplete member-only provenance",
+            "--idempotency-key",
+            "cap-members-incomplete-1",
+            "--source-kind",
+            "conversation_ref",
+            "--extensions-json",
+            &incomplete_extensions,
+            "--json",
+        ])
+        .output()
+        .expect("capture incomplete member-only provenance");
+    assert_json_error(
+        &incomplete,
+        2,
+        "INVALID_INPUT",
+        "conversation_ref incomplete extensions without source_ref",
+    );
+
+    let mcp_members = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "mind_capture",
+            "arguments": {
+                "subject": SUBJECT,
+                "content": "mcp member-only provenance",
+                "idempotency_key": "mcp-cap-members-1",
+                "source_kind": "conversation_ref",
+                "extensions": {
+                    "mindcore": {
+                        "provenance_kind": "conversation_ref",
+                        "conversation_id": "conv_mcp_ext",
+                        "turn_id": "turn_mcp_ext",
+                        "message_id": "msg_mcp_ext"
+                    }
+                }
+            }
+        }
+    })
+    .to_string();
+    let mcp_conflict = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "mind_capture",
+            "arguments": {
+                "subject": SUBJECT,
+                "content": "mcp conflicting provenance",
+                "idempotency_key": "mcp-cap-conflict-1",
+                "source_kind": "conversation_ref",
+                "extensions": {
+                    "mindcore": {
+                        "provenance_kind": "manual_note",
+                        "author_id": "mcp_author",
+                        "note": "conflicting"
+                    }
+                }
+            }
+        }
+    })
+    .to_string();
+    let responses = run_mcp_session(
+        &seeded.root,
+        &seeded.mind_id,
+        false,
+        &[&mcp_members, &mcp_conflict],
+    );
+    assert_eq!(
+        responses[0]["result"]["isError"], false,
+        "members: {}",
+        responses[0]
+    );
+    assert_eq!(
+        parse_tool_payload(&responses[0], "mind_capture member-only provenance")["replayed"],
+        false
+    );
+    assert_eq!(
+        responses[1]["result"]["isError"], true,
+        "conflict: {}",
+        responses[1]
+    );
+    assert_eq!(
+        parse_tool_payload(&responses[1], "mind_capture conflicting provenance")["code"],
+        "INVALID_INPUT"
+    );
+}

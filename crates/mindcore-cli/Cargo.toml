@@ -10,6 +10,7 @@ description = "Single-binary Mindcore CLI, stdio MCP server, and embedded agent 
 readme = "README.md"
 include = [
     "src/**/*.rs",
+    "examples/**/*.rs",
     "SKILL.md",
     "SKILL_REASONER.md",
     "SKILL_DELIBERATION.md",
