@@ -755,13 +755,14 @@ struct PublishedStage {
 /// How [`Mind::settle_staged_with_receipt`] resolves a `JournalPending` stage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PublishMode {
-    /// An external projection publisher is required (record mutations, or any handle with a bound
-    /// publisher).
+    /// An external projection publisher is required: any handle with a bound publisher, and the
+    /// publisher-only operations (`create_record`, `promote_record`, multi-step `ingest`).
     RequirePublisher,
-    /// Pure-SQLite atomic settlement for `review` / `dismiss_candidate` when no publisher is
-    /// bound: a fresh stage settles inside the same `BEGIN IMMEDIATE` transaction without writing
-    /// external projection files. Retained unsettled receipts (e.g. from a prior two-phase
-    /// `journal_dir` handle) keep returning `OUTCOME_UNCERTAIN`.
+    /// Pure-SQLite atomic settlement for staged record/candidate mutations (`review`,
+    /// `dismiss_candidate`, `update_record`, `delete_record`) when no publisher is bound: a fresh
+    /// stage settles inside the same `BEGIN IMMEDIATE` transaction without writing external
+    /// projection files. Retained unsettled receipts (e.g. from a prior two-phase `journal_dir`
+    /// handle) keep returning `OUTCOME_UNCERTAIN`.
     PureSqliteFresh,
 }
 
@@ -1058,10 +1059,11 @@ impl Mind {
         SpokeResult::Ok(())
     }
 
-    /// Guards `review`, `review_with_receipt`, and `dismiss_candidate`: when no external publisher
-    /// is bound, pure-SQLite atomic settlement runs under both `ReadWrite` and `SharedSqlite`; when
+    /// Guards every staged-settlement mutation (`review`, `review_with_receipt`,
+    /// `dismiss_candidate`, `update_record`, `delete_record`): when no external publisher is
+    /// bound, pure-SQLite atomic settlement runs under both `ReadWrite` and `SharedSqlite`; when
     /// a publisher is bound, two-phase file projection stays exclusive `ReadWrite`-only.
-    fn ensure_review_writable(&self) -> (SpokeResult<()>, PublishMode) {
+    fn ensure_settle_writable(&self) -> (SpokeResult<()>, PublishMode) {
         if self.publisher.is_none() {
             (self.ensure_sqlite_writable(), PublishMode::PureSqliteFresh)
         } else {
@@ -1204,11 +1206,12 @@ impl Mind {
     /// The closure returns `Ok(())` only after every target's exact bytes are durable. It runs
     /// while the handle holds the store's one connection, so it must not touch the store.
     ///
-    /// The publisher is required by the four record mutations and by multi-step `ingest`; without
-    /// one, `review`, `review_with_receipt` and `dismiss_candidate` settle fresh work atomically
-    /// inside SQLite (including under `SharedSqlite`), while retained unsettled receipts from a
-    /// prior publisher-bound run still refuse `OUTCOME_UNCERTAIN`. A `Ready` answer (`capture`
-    /// always, a no-op `promote_record`, or a replay) publishes nothing and needs no publisher.
+    /// The publisher is required by `create_record`, `promote_record` and multi-step `ingest`;
+    /// without one, `review`, `review_with_receipt`, `dismiss_candidate`, `update_record` and
+    /// `delete_record` settle fresh work atomically inside SQLite (including under
+    /// `SharedSqlite`), while retained unsettled receipts from a prior publisher-bound run still
+    /// refuse `OUTCOME_UNCERTAIN`. A `Ready` answer (`capture` always, a no-op `promote_record`,
+    /// or a replay) publishes nothing and needs no publisher.
     /// `journal_dir(root)` is the crate's own publisher; it honours each target's `prior` digest as
     /// a compare-and-swap, so a recovery cannot republish bytes a newer projection replaced.
     #[must_use]
@@ -2117,13 +2120,17 @@ impl Mind {
     }
 
     /// Update one record's content: the adapter's staged `update_record`, settled by the one fold.
+    /// When no journal publisher is bound, fresh updates settle atomically in a single
+    /// `BEGIN IMMEDIATE` transaction under both `ReadWrite` and `SharedSqlite` (`ReadOnly`
+    /// refuses `READ_ONLY_SECONDARY`); a publisher-bound handle stays exclusive `ReadWrite`-only.
     /// A stale `expected_revision` refuses `RevisionConflict` and a repeated key replays the
     /// adapter's recorded receipt.
     pub async fn update_record(
         &self,
         request: &MemoryRecordsUpdateRequest,
     ) -> SpokeResult<MemoryRecordsUpdateResponse> {
-        if let SpokeResult::Reject(reject) = self.ensure_writable() {
+        let (writable, publish_mode) = self.ensure_settle_writable();
+        if let SpokeResult::Reject(reject) = writable {
             return SpokeResult::Reject(reject);
         }
         let body = match self.forced_request(request) {
@@ -2147,7 +2154,7 @@ impl Mind {
                 operation: "memory.records.update",
                 begin_failure: "the record update transaction could not begin",
                 idempotency_key: &key,
-                publish_mode: PublishMode::RequirePublisher,
+                publish_mode,
             },
             lease,
             deadline,
@@ -2200,14 +2207,18 @@ impl Mind {
         .await
     }
 
-    /// Tombstone one record: the adapter's staged `delete_record`, settled by the one fold. The
-    /// content is emptied and the tombstone retained; a stale revision refuses and a repeated key
-    /// replays the adapter's recorded receipt.
+    /// Tombstone one record: the adapter's staged `delete_record`, settled by the one fold. When
+    /// no journal publisher is bound, fresh deletions settle atomically in a single
+    /// `BEGIN IMMEDIATE` transaction under both `ReadWrite` and `SharedSqlite` (`ReadOnly`
+    /// refuses `READ_ONLY_SECONDARY`); a publisher-bound handle stays exclusive `ReadWrite`-only.
+    /// The content is emptied and the tombstone retained; a stale revision refuses and a repeated
+    /// key replays the adapter's recorded receipt.
     pub async fn delete_record(
         &self,
         request: &MemoryRecordsDeleteRequest,
     ) -> SpokeResult<MemoryRecordsDeleteResponse> {
-        if let SpokeResult::Reject(reject) = self.ensure_writable() {
+        let (writable, publish_mode) = self.ensure_settle_writable();
+        if let SpokeResult::Reject(reject) = writable {
             return SpokeResult::Reject(reject);
         }
         let body = match self.forced_request(request) {
@@ -2231,7 +2242,7 @@ impl Mind {
                 operation: "memory.records.delete",
                 begin_failure: "the record deletion transaction could not begin",
                 idempotency_key: &key,
-                publish_mode: PublishMode::RequirePublisher,
+                publish_mode,
             },
             lease,
             deadline,
@@ -4163,7 +4174,7 @@ impl Mind {
         &self,
         request: &MemoryCandidatesDismissRequest,
     ) -> SpokeResult<MemoryCandidatesDismissResponse> {
-        let (writable, publish_mode) = self.ensure_review_writable();
+        let (writable, publish_mode) = self.ensure_settle_writable();
         if let SpokeResult::Reject(reject) = writable {
             return SpokeResult::Reject(reject);
         }
@@ -4246,7 +4257,7 @@ impl Mind {
         decision: &Decision,
         idempotency_key: &str,
     ) -> SpokeResult<MemoryWriteOutcome<MemoryCandidatesReviewResponse>> {
-        let (writable, publish_mode) = self.ensure_review_writable();
+        let (writable, publish_mode) = self.ensure_settle_writable();
         if let SpokeResult::Reject(reject) = writable {
             return SpokeResult::Reject(reject);
         }

@@ -40,11 +40,11 @@ Two inputs are the host's and the handle never invents them, as on the served su
 publisher record mutations and multi-step `ingest` settle through, supplied with
 `with_journal_publisher` (`journal_dir(root)` is the one publisher the crate offers), and the
 providers `recall_context`, `absorb` and `deliberate` work with, supplied with `with_providers`.
-When no publisher is attached, `review`, `review_with_receipt` and `dismiss_candidate` run in
-pure-SQLite mode (below) and settle fresh work atomically inside one SQLite transaction;
-`create_record`, `update_record`, `promote_record`, `delete_record` and multi-step `ingest` still
-require a publisher, and `deliberate` without a reasoner is refused with the workflow's own
-refusal, while `recall_context` and `absorb` degrade instead (below).
+When no publisher is attached, `review`, `review_with_receipt`, `dismiss_candidate`,
+`update_record` and `delete_record` run in pure-SQLite mode (below) and settle fresh work
+atomically inside one SQLite transaction; `create_record`, `promote_record` and multi-step
+`ingest` still require a publisher, and `deliberate` without a reasoner is refused with the
+workflow's own refusal, while `recall_context` and `absorb` degrade instead (below).
 
 A third is the production run's collaborator set, supplied with `with_ingest_providers`: the
 extractor and reviewer `Reasoner`s and the settlement `PolicyHook`. Their trait and request types
@@ -72,7 +72,8 @@ destination are the host's and the Mind's, never request-selected.
 | `ensure_subject` / `get_subject` / `fence_subject` | the memory adapter's `ensure_subject`, `get_subject` and `fence_subject` with the Mind's id as `space_id` | the writes one `BEGIN IMMEDIATE`, committed; the read one transaction, rolled back | the adapter's own live space and subject grant, fence and freeze gates |
 | `list_candidates` / `get_candidate` | the memory adapter's reads | one read transaction, rolled back | the adapter's own, over the caller-named subject |
 | `dismiss_candidate` | the adapter's staged `dismiss_candidate`, then the same fold: with a bound publisher, intent read on the staging transaction, publication before it commits, and `settle_journal` on a second transaction; without a publisher, pure-SQLite atomic settlement inside the same `BEGIN IMMEDIATE` (permitted under both `ReadWrite` and `SharedSqlite`) | one `BEGIN IMMEDIATE` (plus a settlement transaction when a publisher is bound); publisher-bound handles stay exclusive `ReadWrite`-only (`READ_ONLY_SECONDARY` under `SharedSqlite`) | the adapter's own: `review` over the candidate |
-| `create_record` / `update_record` / `promote_record` / `delete_record` | the adapter's staged operation, then the same one fold | one `BEGIN IMMEDIATE`, then the settlement transaction; a no-op promotion answers `Ready` and commits its own transaction | the adapter's own live grant, subject, placement, freeze and revision gates |
+| `update_record` / `delete_record` | the adapter's staged operation, then the same one fold: with a bound publisher, the staged intent read on it, publication off the async worker before the staging commits, and `settle_journal` on a second transaction; without a publisher, pure-SQLite atomic settlement inside the same `BEGIN IMMEDIATE` (permitted under both `ReadWrite` and `SharedSqlite`) | one `BEGIN IMMEDIATE` (plus a settlement transaction when a publisher is bound); publisher-bound handles stay exclusive `ReadWrite`-only (`READ_ONLY_SECONDARY` under `SharedSqlite`) | the adapter's own live `records_write` grant, subject, placement, freeze and revision gates; a stale `expected_revision` refuses `RevisionConflict` and a repeated key replays the recorded receipt |
+| `create_record` / `promote_record` | the adapter's staged operation, then the same one fold | one `BEGIN IMMEDIATE`, then the settlement transaction; a no-op promotion answers `Ready` and commits its own transaction | the adapter's own live grant, subject, placement, freeze and revision gates |
 | `get_record` / `list_records` | the memory adapter's reads; a record list's `limit` is that adapter's own page bound (`max_page_size`, `1..=100`) | one read transaction, rolled back | the adapter's own live grant and placement selection, tombstone visibility included |
 | `issue_grant` / `revoke_grant` | the memory adapter's `grant` and `revoke_grant` | one `BEGIN IMMEDIATE`, committed | the adapter's live space `admin`, and for issuance its non-amplification rule |
 | `list_grants` | the memory adapter's `list_grants` | one read transaction, rolled back | the adapter's live grants: an admin caller sees every grant, any other caller only its own |
@@ -456,16 +457,18 @@ receipt first and applies every fresh-work gate on its own, and a replay is dige
 so either path only rebuilds the original `expected_revision`.
 
 When a handle carries **no** journal publisher (`with_journal_publisher` was never called),
-`review`, `review_with_receipt` and `dismiss_candidate` run in pure-SQLite mode:
+`review`, `review_with_receipt`, `dismiss_candidate`, `update_record` and `delete_record` run in
+pure-SQLite mode:
 
 - Access-mode gating uses `ensure_sqlite_writable()` instead of `ensure_writable()`, so fresh
-  review and dismissal execute under both `AccessMode::ReadWrite` and `AccessMode::SharedSqlite`
+  review, dismissal, record update and record deletion execute under both `AccessMode::ReadWrite`
+  and `AccessMode::SharedSqlite`
   (serialized through SQLite WAL, `BEGIN IMMEDIATE` and `busy_timeout`), while
   `AccessMode::ReadOnly` still refuses `READ_ONLY_SECONDARY`. On the connection handles
   themselves, `ConnectionLease::ensure_writable` and `ConnectionHandle::ensure_writable` delegate
   to `ensure_exclusive_writer` and admit only exclusive `AccessMode::ReadWrite`;
   `ensure_sqlite_writable` keeps admitting `ReadWrite` and `SharedSqlite` and refuses `ReadOnly`.
-- When a handle **does** carry a journal publisher (such as `journal_dir(root)`), all three
+- When a handle **does** carry a journal publisher (such as `journal_dir(root)`), all five
   methods keep `ensure_writable()` and refuse `READ_ONLY_SECONDARY` under `SharedSqlite` and
   `ReadOnly`.
 - Inside the single `BEGIN IMMEDIATE` transaction, a fresh `JournalPending` stage settles
@@ -476,15 +479,17 @@ When a handle carries **no** journal publisher (`with_journal_publisher` was nev
 - A retained unsettled receipt (for example, one left `deferred` or pending by an earlier
   publisher-bound run) is **never** silently settled without a publisher: it continues to answer
   `OUTCOME_UNCERTAIN` until a publisher-bound `ReadWrite` handle recovers it.
-- Record mutations (`create_record`, `update_record`, `promote_record`, `delete_record`) and
-  multi-step `ingest` stay exclusive `ReadWrite`-only and still require a bound publisher.
+- `create_record`, `promote_record` and multi-step `ingest` stay exclusive `ReadWrite`-only and
+  still require a bound publisher. `update_record` and `delete_record` settle fresh work in one
+  `BEGIN IMMEDIATE` transaction under live `records_write` admission, preserving
+  `expected_revision` (`RevisionConflict` on a stale revision) and idempotent receipt replay.
 - Admission is unchanged: a caller with no live grant in the Mind is refused `NOT_AUTHORIZED`; a
   live caller lacking `review` (or `review` + `records_write` for `review`) is concealed as
   `NotFound` on `Coverage::Candidate`; a revoked handle refuses the next call immediately.
-- Mixing pure-SQLite `review(promote)` with a later publisher-bound `update_record`,
-  `promote_record` or `delete_record` on that same record hits `journal_dir`'s predecessor
-  compare-and-swap check, because no on-disk `records/<id>.md` was created by the pure-SQLite
-  promotion.
+- Mixing pure-SQLite `review(promote)`, `update_record` or `delete_record` with a later
+  publisher-bound `update_record`, `promote_record` or `delete_record` on that same record hits
+  `journal_dir`'s predecessor compare-and-swap check, because no on-disk `records/<id>.md` was
+  created by the pure-SQLite write.
 
 The fold reads the staged intent on the same transaction and publishes the owed targets off
 the async worker — the publisher writes and fsyncs synchronously, so it runs on the blocking
@@ -734,11 +739,13 @@ host that needs it embeds the adapter or the served surface directly.
   revocation and the replay of an already-committed key — stays available under it.
 - Record mutations and candidate dismissal settle through the one fold; a `Ready` answer commits
   its own transaction, so a no-op promotion's receipt is durable before it answers.
-- `review`, `review_with_receipt` and `dismiss_candidate` allow `AccessMode::SharedSqlite` (via
-  `ensure_sqlite_writable()`) if and only if no journal publisher is attached, settling fresh work
-  atomically inside one `BEGIN IMMEDIATE` transaction under live `review` admission (`review` +
-  `records_write` for `review`). When a publisher is attached they keep `ensure_writable()` and
-  refuse `READ_ONLY_SECONDARY` under `SharedSqlite`; `AccessMode::ReadOnly` refuses in both cases.
+- `review`, `review_with_receipt`, `dismiss_candidate`, `update_record` and `delete_record` allow
+  `AccessMode::SharedSqlite` (via `ensure_sqlite_writable()`) if and only if no journal publisher
+  is attached, settling fresh work atomically inside one `BEGIN IMMEDIATE` transaction under live
+  `review` admission (`review` + `records_write` for `review`) or live `records_write` admission
+  for record mutation, preserving `expected_revision` (`RevisionConflict` on a stale revision) and
+  idempotent receipt replay. When a publisher is attached they keep `ensure_writable()` and refuse
+  `READ_ONLY_SECONDARY` under `SharedSqlite`; `AccessMode::ReadOnly` refuses in both cases.
   Retained unsettled receipts from a prior publisher-bound run still refuse `OUTCOME_UNCERTAIN`
   without a publisher. Pending candidates remain invisible to `recall` and `recall_context` until
   reviewed.
@@ -869,8 +876,10 @@ host that needs it embeds the adapter or the served surface directly.
 
   `cargo run --locked -p mindcore-runtime --example mind_facade`.
 - Tests: `crates/mindcore-runtime/tests/mind.rs`,
-  `crates/mindcore-runtime/tests/multiprocess_rw.rs` (cross-process `ReadWrite` / `SharedSqlite` /
-  `ReadOnly` coexistence including pure-SQLite `review` and `dismiss_candidate`), and
+  `crates/mindcore-runtime/src/mind.rs` unit tests (the record-mutation access-mode matrix for
+  pure-SQLite and publisher-bound handles), `crates/mindcore-runtime/tests/multiprocess_rw.rs`
+  (cross-process `ReadWrite` / `SharedSqlite` / `ReadOnly` coexistence including pure-SQLite
+  `review` and `dismiss_candidate`), and
   `crates/mindcore-nshm/tests/write_contract.rs` for the boundary's key, replay, provenance and
   principal-scoped receipt contract.
 - `fixtures/native-shell-consumer/mindcore.test.tsx` — the headless Native Shell journey over the
