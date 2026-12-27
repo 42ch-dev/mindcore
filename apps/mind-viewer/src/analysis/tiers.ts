@@ -15,6 +15,8 @@ import {
   openSession,
   type HarnessCandidate,
   type HarnessDiscovery,
+  type DiscoveryFailureReason,
+  type DiscoveryFailureView,
   type HostDestination,
   type HubLike,
   type HubTurnInput,
@@ -145,10 +147,24 @@ export interface TierRefusal {
   kind: "refused";
   code: TierRefusalCode;
   message: string;
+  /** Sanitized discovery failure category when reported by discovery. */
+  reason?: DiscoveryFailureReason;
 }
 
-function refused(code: TierRefusalCode, message: string): TierRefusal {
-  return { kind: "refused", code, message };
+function refused(
+  code: TierRefusalCode,
+  message: string,
+  reason?: DiscoveryFailureReason,
+): TierRefusal {
+  return reason === undefined ? { kind: "refused", code, message } : { kind: "refused", code, message, reason };
+}
+
+function failureReasonFor(
+  rows: readonly DiscoveryFailureView[],
+  entry?: string,
+): DiscoveryFailureReason | undefined {
+  const match = entry === undefined ? rows[0] : rows.find((row) => row.entry === entry);
+  return match?.reason;
 }
 
 export interface PureReasoningPlan {
@@ -396,13 +412,21 @@ export async function selectTier(
     : discovery.candidates.filter((candidate) => candidate.harness === wantedHarness);
   if (wantedHarness !== undefined && candidates.length === 0) {
     if (discovery.untrusted.includes(wantedHarness)) {
-      return refused("UNTRUSTED_FILE", "the harness file is not trusted");
+      return refused(
+        "UNTRUSTED_FILE",
+        "the harness file is not trusted",
+        failureReasonFor(discovery.untrustedReasons, wantedHarness),
+      );
     }
     if (discovery.notInstalled.includes(wantedHarness)) {
       return refused("NOT_INSTALLED", "the harness is not installed");
     }
     if (discovery.probeFailed.includes(wantedHarness)) {
-      return refused("PROBE_FAILED", "the harness runtime probe failed");
+      return refused(
+        "PROBE_FAILED",
+        "the harness runtime probe failed",
+        failureReasonFor(discovery.probeFailedReasons, wantedHarness),
+      );
     }
     return refused("UNSUPPORTED", "the harness is not ready");
   }
@@ -429,13 +453,21 @@ export async function selectTier(
   if (refusal !== null) return refusal;
   if (candidates.length === 0) {
     if (discovery.untrusted.length > 0) {
-      return refused("UNTRUSTED_FILE", "a discovered harness file is not trusted");
+      return refused(
+        "UNTRUSTED_FILE",
+        "a discovered harness file is not trusted",
+        failureReasonFor(discovery.untrustedReasons),
+      );
     }
     if (discovery.notInstalled.length > 0) {
       return refused("NOT_INSTALLED", "no usable harness is installed");
     }
     if (discovery.probeFailed.length > 0) {
-      return refused("PROBE_FAILED", "no harness runtime probe succeeded");
+      return refused(
+        "PROBE_FAILED",
+        "no harness runtime probe succeeded",
+        failureReasonFor(discovery.probeFailedReasons),
+      );
     }
   }
   return refused("UNSUPPORTED", "no ready harness supports the requested tier");

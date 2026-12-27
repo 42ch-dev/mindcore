@@ -1350,3 +1350,54 @@ test("an invalid structured-shot target is refused before consent or import", as
     await client.close();
   }
 }, 120_000);
+
+test("actionable provider refusal codes interrupt with typed causes and honest delivery", async () => {
+  const cases = [
+    ["RATE_LIMITED", "rate_limited"],
+    ["QUOTA_EXCEEDED", "quota_exceeded"],
+    ["MODEL_NOT_FOUND", "model_not_found"],
+    ["CONTEXT_OVERFLOW", "context_overflow"],
+    ["PROTOCOL_ERROR", "protocol_error"],
+  ] as const;
+
+  for (const [code, cause] of cases) {
+    for (const delivery of ["blocked", "sent"] as const) {
+      const { client, mind } = await opened();
+      try {
+        const documents = await agreed(mind, [{ path: "10-21 观测.md", text: "# 观测\n" }]);
+        const { mind: spy, answers } = spied(mind);
+        const host = scriptedHost({
+          prepared: () => DESTINATION,
+          answer: () => {
+            const error = new HubRefusal(code, `Bearer secret /Users/private/${code}`);
+            error.delivery = delivery;
+            return error;
+          },
+        });
+        const outcome = await driveRun({
+          mind: spy,
+          host,
+          runId: `run_${cause}_${delivery}`,
+          plan: { kind: "fresh", documents, sourceNote: null },
+          approve: () => true,
+        });
+        expect(outcome.kind).toBe("interrupted");
+        if (outcome.kind === "interrupted") {
+          expect(outcome.cause).toBe(cause);
+          expect(outcome.written).toBe(delivery === "sent");
+          expect(outcome.delivery).toBe(delivery);
+          expect(outcome.timedOut).toBe(false);
+          expect(outcome.status.documents.map((doc) => doc.state)).toEqual(["uncertain"]);
+        }
+        const serialized = JSON.stringify([outcome, answers]);
+        expect(serialized).not.toContain(code);
+        expect(serialized).not.toContain("secret");
+        expect(serialized).not.toContain("/Users/");
+        expect(host.closed).toBe(true);
+      } finally {
+        mind.close();
+        await client.close();
+      }
+    }
+  }
+}, 180_000);

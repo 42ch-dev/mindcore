@@ -16,10 +16,20 @@ export interface RunBarModel {
   actions: { id: RunBarAction; label: string }[];
 }
 
+export type RunBarCause =
+  | "closed"
+  | "timeout"
+  | "rate_limited"
+  | "quota_exceeded"
+  | "model_not_found"
+  | "context_overflow"
+  | "protocol_error"
+  | "request";
+
 export interface RunBarInput {
   /** Only the host knows whether it is currently driving an unfinished run. */
   live: boolean;
-  cause?: "closed" | "timeout" | "request" | null;
+  cause?: RunBarCause | null;
   delivery?: "blocked" | "sent";
 }
 
@@ -124,6 +134,11 @@ export function runBarOf(read: RunRead, name: string, input: RunBarInput): RunBa
   let cause = "";
   if (input.cause === "closed") cause = "（应用被关闭）";
   if (input.cause === "timeout") cause = input.delivery === "sent" ? "（模型没有在限定时间内回答）" : "（请求超时）";
+  if (input.cause === "rate_limited") cause = "（请求过于频繁，请稍后继续分析）";
+  if (input.cause === "quota_exceeded") cause = "（当前模型额度已用尽，请检查账户或切换模型后继续分析）";
+  if (input.cause === "model_not_found") cause = "（所选模型当前不可用，请切换模型后继续分析）";
+  if (input.cause === "context_overflow") cause = "（当前内容超出模型上下文上限，请缩减批次后继续分析）";
+  if (input.cause === "protocol_error") cause = "（分析工具响应异常或超出单轮内存上限，请稍后继续分析）";
   if (input.cause === "request") cause = "（请求失败）";
   return {
     kind: "interrupted",

@@ -10,10 +10,12 @@ import {
   DestinationChanged,
   HubRefusal,
   isPreflightRefusalCode,
+  turnFailureCause,
   type Delivery,
   type HostTurn,
   type ResolvedDestination,
   type RoleFrameRequest,
+  type TurnFailureCause,
 } from "../reasoning/hub";
 import { schemaSatisfied } from "./schema";
 import { strictOutputSchema, structuredShotTarget, type StructuredShotTarget } from "./tiers";
@@ -39,7 +41,14 @@ export type TurnHost = {
 /** What one role call answered. */
 export type TurnResult =
   /** The library's reply: an output the schema admits, or a failure it retries. */
-  | { kind: "reply"; reply: RoleReply; written?: boolean; timedOut?: boolean; delivery: Delivery }
+  | {
+      kind: "reply";
+      reply: RoleReply;
+      written?: boolean;
+      timedOut?: boolean;
+      cause?: TurnFailureCause;
+      delivery: Delivery;
+    }
   /** The final preflight verified a different destination before writing. */
   | { kind: "destination_changed"; code: "DESTINATION_CHANGED"; delivery: "blocked" }
   /** The upstream endpoint changed before writing. */
@@ -69,6 +78,25 @@ function withinDeadline<T>(work: Promise<T>, ms: number): Promise<T> {
     const timer = setTimeout(() => reject(new Deadline()), ms);
     work.then(resolve, reject).finally(() => clearTimeout(timer));
   });
+}
+
+function failureDetail(cause: TurnFailureCause): string {
+  switch (cause) {
+    case "timeout":
+      return "the role call timed out";
+    case "rate_limited":
+      return "the role call was rate limited";
+    case "quota_exceeded":
+      return "the role call exceeded quota";
+    case "model_not_found":
+      return "the requested model was not found";
+    case "context_overflow":
+      return "the role call exceeded the context window";
+    case "protocol_error":
+      return "the role call failed with a protocol error";
+    default:
+      return "the role call failed";
+  }
 }
 
 /**
@@ -133,13 +161,14 @@ export async function answerRequest(
         }
       }
       if (error.delivery === "sent") written = true;
-      const timedOut = error.code === "TIMEOUT";
-      const detail = timedOut ? "the role call timed out" : "the role call failed";
+      const cause = turnFailureCause(error.code);
+      const timedOut = cause === "timeout";
       return {
         kind: "reply",
-        reply: roleFailure(detail),
+        reply: roleFailure(failureDetail(cause)),
         written,
         timedOut,
+        ...(cause === "request" ? {} : { cause }),
         delivery: written ? "sent" : "blocked",
       };
     }

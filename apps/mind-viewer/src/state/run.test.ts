@@ -341,6 +341,40 @@ test("absent contributions and missing paths invent no evidence", () => {
   expect(pathless.documents).toEqual([]);
 });
 
+test("actionable turn failure causes render calm Chinese copy, keep 继续分析 only, and preserve delivery honesty", () => {
+  const status = {
+    runId: "run.causes",
+    state: "extracting",
+    documents: [{ documentId: "doc_1", version: 1, path: "note.md", state: "uncertain" as const }],
+    totalDocuments: 1,
+    settledDocuments: 0,
+  };
+  const causes = [
+    ["rate_limited", "RATE_LIMITED", "过于频繁"],
+    ["quota_exceeded", "QUOTA_EXCEEDED", "额度已用尽"],
+    ["model_not_found", "MODEL_NOT_FOUND", "模型当前不可用"],
+    ["context_overflow", "CONTEXT_OVERFLOW", "上下文上限"],
+    ["protocol_error", "PROTOCOL_ERROR", "内存上限"],
+  ] as const;
+
+  for (const [cause, rawCode, expectedHint] of causes) {
+    const blocked = runBarOf({ status, contributions: null }, NAME, { live: false, cause, delivery: "blocked" });
+    expect(blocked.kind).toBe("interrupted");
+    expect(blocked.title).toContain(expectedHint);
+    expect(blocked.title).not.toContain(rawCode);
+    expect(blocked.title).not.toContain(cause);
+    expect(blocked.actions).toEqual([{ id: "continue", label: "继续分析" }]);
+    expect(blocked.uncertain).toEqual(["「note.md」的这次请求没有发出。这份文档没有计入，也没有显示。"]);
+
+    const sent = runBarOf({ status, contributions: null }, NAME, { live: false, cause, delivery: "sent" });
+    expect(sent.title).toContain(expectedHint);
+    expect(sent.actions).toEqual([{ id: "continue", label: "继续分析" }]);
+    expect(sent.uncertain).toEqual([
+      "「note.md」的结果还不确定：已经发出，但没有收到可以确认的回答。它没有计入，也没有显示。",
+    ]);
+  }
+});
+
 test("the isolated entry opens the original window on a fresh authority", async () => {
   const app = await open("./test-app.tsx", {
     platform: "macos", width: 360, storage: { authorityRoot: ROOT },

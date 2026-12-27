@@ -9,6 +9,7 @@ import {
   type Tier,
 } from "../analysis/tiers";
 import type { Identify, Preview, PreviewDocument } from "../intake/preview";
+import { isDiscoveryFailureReason, type DiscoveryFailureReason } from "../reasoning/hub";
 
 /** One harness/model target the import drawer may offer. */
 export interface ConsentChoice {
@@ -24,6 +25,8 @@ export interface ConsentOffer {
   choices: readonly ConsentChoice[];
   /** The refusal code reported by the host layer; never rendered verbatim. */
   failure?: string | null;
+  /** Optional sanitized discovery failure category; never rendered verbatim. */
+  failureReason?: DiscoveryFailureReason | null;
 }
 
 export type FailureCode =
@@ -41,18 +44,40 @@ export const FAILURE_SENTENCES: Readonly<Record<FailureCode, string>> = {
   UPSTREAM_CHANGED: "上游端点已变更，这次请求没有发出。请重新确认后再试。",
 };
 
+const DISCOVERY_REASON_SENTENCES: Readonly<Record<DiscoveryFailureReason, string>> = {
+  untrusted_executable: "本机的 harness 可执行文件未通过信任校验，因而没有使用它。这次请求没有发出。",
+  probe_batches_failed: "本机 harness 探测未能完成，这次请求没有发出。请检查本机 harness 后再试。",
+  probe_timeout: "检测本机 harness 超时，这次请求没有发出。请稍后重新检测。",
+  probe_exited: "检测本机 harness 时进程异常退出，这次请求没有发出。请检查本机 harness 后再试。",
+  probe_output_limit: "本机 harness 返回的探测信息超出上限，这次请求没有发出。请检查本机 harness 后再试。",
+  probe_spawn_failed: "无法启动本机 harness 进行检测，这次请求没有发出。请检查本机 harness 后再试。",
+  probe_failed: "本机 harness 探测失败，这次请求没有发出。请检查本机 harness 后再试。",
+};
+
 export const DEFAULT_REFUSAL = "没有可用的分析去向，这次请求没有发出。请检查本机 harness 后再试。";
 
-/** Maps a stable refusal code to its sanitized sentence; unknown details stay generic. */
-export function failureSentence(code: string | null | undefined): string {
+/** Maps a stable refusal code (and optional sanitized discovery reason) to its fixed sentence. */
+export function failureSentence(
+  code: string | null | undefined,
+  reason?: DiscoveryFailureReason | null,
+): string {
   switch (code) {
     case "HOST_AUTH_UNAVAILABLE":
-    case "UNTRUSTED_FILE":
     case "DESTINATION_CHANGED":
     case "UPSTREAM_CHANGED":
       return FAILURE_SENTENCES[code];
+    case "UNTRUSTED_FILE":
+      return reason === "untrusted_executable"
+        ? DISCOVERY_REASON_SENTENCES.untrusted_executable
+        : FAILURE_SENTENCES.UNTRUSTED_FILE;
+    case "PROBE_FAILED":
+      return reason != null && isDiscoveryFailureReason(reason)
+        ? DISCOVERY_REASON_SENTENCES[reason]
+        : DISCOVERY_REASON_SENTENCES.probe_failed;
     default:
-      return DEFAULT_REFUSAL;
+      return reason != null && isDiscoveryFailureReason(reason)
+        ? DISCOVERY_REASON_SENTENCES[reason]
+        : DEFAULT_REFUSAL;
   }
 }
 
@@ -344,7 +369,7 @@ export function offerSignature(offer: ConsentOffer | null): string {
     const key = choiceKey(choice);
     if (key !== "") keys.push(key);
   }
-  return JSON.stringify([offer.failure ?? null, keys]);
+  return JSON.stringify([offer.failure ?? null, offer.failureReason ?? null, keys]);
 }
 
 /** What one confirm covers: these documents, this note and this chosen target. */
@@ -424,7 +449,7 @@ export function consentPlan(input: {
     return { kind: "unknown", sentence: UNKNOWN_DESTINATION };
   }
   if (input.offer.failure !== null && input.offer.failure !== undefined) {
-    return { kind: "refused", sentence: failureSentence(input.offer.failure) };
+    return { kind: "refused", sentence: failureSentence(input.offer.failure, input.offer.failureReason) };
   }
   const selector = selectorOf(input.offer.choices, input.choiceKey);
   if (selector.choice === null) {

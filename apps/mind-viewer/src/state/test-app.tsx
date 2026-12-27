@@ -116,7 +116,9 @@ class ProductionHub implements HubLike {
       runtimes: [OMP_RUNTIME, CLAUDE_RUNTIME],
       notInstalled: [],
       probeFailed: [],
+      probeFailedReasons: [],
       untrusted: [],
+      untrustedReasons: [],
       adaptations: [
         {
           entry: "omp",

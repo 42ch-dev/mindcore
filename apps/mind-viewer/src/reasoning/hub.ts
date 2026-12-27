@@ -9,6 +9,8 @@ import type {
   CatalogReason,
   CatalogTier,
   ContractView,
+  DiscoveryFailureReason,
+  DiscoveryFailureView,
   DiscoveryView,
   FrameView,
   HostAuthStatus,
@@ -28,6 +30,51 @@ import type {
 export type SessionProfile = SessionProfileView;
 export type HostAuth = HostAuthStatus;
 export type Delivery = "blocked" | "sent";
+export type { DiscoveryFailureReason, DiscoveryFailureView };
+
+/** Sanitized failure causes propagated to run status UI without raw refusal codes. */
+export type TurnFailureCause =
+  | "timeout"
+  | "rate_limited"
+  | "quota_exceeded"
+  | "model_not_found"
+  | "context_overflow"
+  | "protocol_error"
+  | "request";
+
+const DISCOVERY_FAILURE_REASONS: ReadonlySet<string> = new Set<DiscoveryFailureReason>([
+  "untrusted_executable",
+  "probe_batches_failed",
+  "probe_timeout",
+  "probe_exited",
+  "probe_output_limit",
+  "probe_spawn_failed",
+  "probe_failed",
+]);
+
+export function isDiscoveryFailureReason(value: unknown): value is DiscoveryFailureReason {
+  return typeof value === "string" && DISCOVERY_FAILURE_REASONS.has(value);
+}
+
+/** Maps a hub refusal code to a sanitized UI failure cause. */
+export function turnFailureCause(code: string): TurnFailureCause {
+  switch (code) {
+    case "TIMEOUT":
+      return "timeout";
+    case "RATE_LIMITED":
+      return "rate_limited";
+    case "QUOTA_EXCEEDED":
+      return "quota_exceeded";
+    case "MODEL_NOT_FOUND":
+      return "model_not_found";
+    case "CONTEXT_OVERFLOW":
+      return "context_overflow";
+    case "PROTOCOL_ERROR":
+      return "protocol_error";
+    default:
+      return "request";
+  }
+}
 
 /** The destination the app consented to; held in memory for the preflight alone. */
 export interface ResolvedDestination {
@@ -237,13 +284,26 @@ export interface HarnessCandidate {
   catalogReason: CatalogReason | null;
 }
 
-/** What one discovery pass found: app-ready candidates plus unready entry ids. */
+/** What one discovery pass found: app-ready candidates plus unready entry ids and sanitized failure reasons. */
 export interface HarnessDiscovery {
   candidates: HarnessCandidate[];
   notInstalled: string[];
   untrusted: string[];
+  untrustedReasons: DiscoveryFailureView[];
   probeFailed: string[];
+  probeFailedReasons: DiscoveryFailureView[];
   spellings: { spelling: string; entry: string }[];
+}
+
+function mapFailureReasons(
+  rows: readonly DiscoveryFailureView[] | undefined,
+  fallback: DiscoveryFailureReason,
+): DiscoveryFailureView[] {
+  if (!Array.isArray(rows)) return [];
+  return rows.map((row) => ({
+    entry: row.entry,
+    reason: isDiscoveryFailureReason(row.reason) ? row.reason : fallback,
+  }));
 }
 
 function mapBinding(row: ProfileBindingView): ProfileBindingInfo {
@@ -316,7 +376,9 @@ export function mapDiscovery(
     candidates,
     notInstalled: [...discovery.notInstalled],
     untrusted: [...discovery.untrusted],
+    untrustedReasons: mapFailureReasons(discovery.untrustedReasons, "untrusted_executable"),
     probeFailed: [...discovery.probeFailed],
+    probeFailedReasons: mapFailureReasons(discovery.probeFailedReasons, "probe_failed"),
     spellings: discovery.spellings.map((row) => ({ spelling: row.spelling, entry: row.entry })),
   };
 }
