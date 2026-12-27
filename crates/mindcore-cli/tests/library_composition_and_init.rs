@@ -82,6 +82,7 @@ fn seed(root: &Path) -> ConnectionArgs {
             subject: SUBJECT,
             mode: "auto",
             server_name: "mindcore",
+            command: "mindcore",
         },
     ))
     .expect("init");
@@ -426,6 +427,11 @@ fn init_is_idempotent_and_emits_credential_free_mcp_config() {
     assert_eq!(env["MINDCORE_TENANT"], TENANT);
     assert_eq!(env["MINDCORE_MIND_ID"], mind);
     assert_eq!(env["MINDCORE_PRINCIPAL_ID"], OWNER);
+    assert_eq!(env["MINDCORE_MODE"], "auto");
+    assert!(
+        env.get("MINDCORE_JOURNAL_DIR").is_none(),
+        "no journal dir was configured, so none is emitted: {env}"
+    );
 
     // Credential-free: the config carries only connection coordinates and MINDCORE_* env names.
     let serialized = first["mcp_config"].to_string().to_lowercase();
@@ -912,6 +918,8 @@ fn library_composition_advertises_installed_capabilities_and_custom_tools() {
     assert!(!bare_default.contains(&"mind_absorb"));
     assert!(!bare_default.contains(&"mind_deliberate"));
     assert_eq!(bare.skill_text(), mindcore_cli::meta::SKILL_MD);
+    assert!(!bare.skill_text().contains("absorb"));
+    assert!(!bare.skill_text().contains("deliberate"));
 
     let bare_mcp = mcp_session_app(
         &bare,
@@ -974,6 +982,16 @@ fn library_composition_advertises_installed_capabilities_and_custom_tools() {
     assert!(composed
         .skill_text()
         .starts_with(mindcore_cli::meta::SKILL_MD));
+    assert!(composed.skill_text().contains("absorb"));
+    assert!(composed.skill_text().contains("mind_absorb"));
+    assert_eq!(
+        composed.skill_text().contains("deliberate"),
+        cfg!(feature = "deliberation")
+    );
+    assert_eq!(
+        composed.skill_text().contains("mind_deliberate"),
+        cfg!(feature = "deliberation")
+    );
 
     let composed_registry = composed.tool_registry();
     let composed_default: Vec<&str> = composed_registry
@@ -1302,5 +1320,225 @@ fn composed_embedder_wires_hybrid_recall_context_and_frame_but_search_stays_lexi
             .iter()
             .any(|hit| hit["handle"]["document"]["entry_id"] == DOC_ID),
         "lexical search returns the matching document: {search}"
+    );
+}
+
+#[test]
+fn init_mcp_config_separates_command_from_server_name_and_preserves_env() {
+    let temp = TempDir::new().expect("tempdir");
+    let root = temp.path().join("authority");
+    let journal = temp.path().join("journal");
+    let mind = "mind_init_env";
+
+    // Default binary: config key stays `mindcore`, executable is `mindcore`, and journal/mode
+    // configured on the command line survive into the generated MCP config.
+    let journal_arg = journal.display().to_string();
+    let emitted = parse_ok(
+        &cli(
+            &root,
+            mind,
+            false,
+            &[
+                "--journal-dir",
+                &journal_arg,
+                "--mode",
+                "read_write",
+                "init",
+                "--json",
+            ],
+        ),
+        "init with journal and mode",
+    );
+    let server = &emitted["mcp_config"]["mcpServers"]["mindcore"];
+    assert_eq!(server["command"], "mindcore");
+    assert_eq!(server["env"]["MINDCORE_JOURNAL_DIR"], journal_arg);
+    assert_eq!(server["env"]["MINDCORE_MODE"], "read_write");
+
+    // Composed binary: server name is the config key and the explicit executable command is used.
+    let app = MindcoreCliBuilder::new()
+        .server_name("acme-mind")
+        .mcp_command("acme-mind-mcp")
+        .build();
+    let composed_root = temp.path().join("composed-authority");
+    let composed_journal = temp.path().join("composed-journal");
+    let conn = ConnectionArgs {
+        authority_root: Some(composed_root.clone()),
+        journal_dir: Some(composed_journal.clone()),
+        tenant: Some(TENANT.to_owned()),
+        mind_id: Some("mind_composed_cmd".to_owned()),
+        principal_id: Some(OWNER.to_owned()),
+        mode: ModeArg::ReadWrite,
+        json: true,
+        allow_admin_writes: false,
+    };
+    let created = app
+        .execute(
+            &conn,
+            CliCommand::Init {
+                display_name: None,
+                subject: "default".to_owned(),
+            },
+        )
+        .expect("composed init");
+    let servers = created["mcp_config"]["mcpServers"]
+        .as_object()
+        .expect("mcpServers");
+    assert_eq!(servers.len(), 1);
+    let composed_server = &servers["acme-mind"];
+    assert_eq!(composed_server["command"], "acme-mind-mcp");
+    assert_eq!(composed_server["args"], json!(["mcp"]));
+    let env = &composed_server["env"];
+    assert_eq!(
+        env["MINDCORE_AUTHORITY_ROOT"],
+        composed_root.display().to_string()
+    );
+    assert_eq!(
+        env["MINDCORE_JOURNAL_DIR"],
+        composed_journal.display().to_string()
+    );
+    assert_eq!(env["MINDCORE_MODE"], "read_write");
+}
+
+#[test]
+fn source_import_normalizes_display_path_without_dropping_provenance() {
+    let temp = TempDir::new().expect("tempdir");
+    let root = temp.path().join("authority");
+    seed(&root);
+
+    let file_a = temp.path().join("alpha.md");
+    let file_b = temp.path().join("beta.md");
+    std::fs::create_dir_all(temp.path().join("sub")).expect("create subdir");
+    std::fs::write(&file_a, "# Alpha\n\nabsolute path provenance.\n").expect("write alpha");
+    std::fs::write(&file_b, "# Beta\n\nparent segment provenance.\n").expect("write beta");
+
+    let file_a_arg = file_a.display().to_string();
+    let file_b_arg = temp
+        .path()
+        .join("sub")
+        .join("..")
+        .join("beta.md")
+        .display()
+        .to_string();
+    assert!(file_a_arg.starts_with('/') || file_a_arg.contains(":\\"));
+    assert!(file_b_arg.contains(".."));
+
+    let imported = parse_ok(
+        &cli(
+            &root,
+            MIND_ID,
+            true,
+            &[
+                "source",
+                "import",
+                "--batch-id",
+                "batch-paths",
+                "--file",
+                &file_a_arg,
+                "--file",
+                &file_b_arg,
+                "--json",
+            ],
+        ),
+        "source import normalized paths",
+    );
+    let docs = imported["result"]["documents"]
+        .as_array()
+        .expect("documents");
+    assert_eq!(docs.len(), 2);
+
+    for (doc, suffix, forbidden) in [
+        (&docs[0], "alpha.md", "/sub/"),
+        (&docs[1], "beta.md", "/sub/"),
+    ] {
+        let entry_id = doc["entry_id"].as_str().expect("entry id");
+        let read = parse_ok(
+            &cli(
+                &root,
+                MIND_ID,
+                false,
+                &["source", "read", "--entry-id", entry_id, "--json"],
+            ),
+            "source read imported path",
+        );
+        let display = read["path"]
+            .as_str()
+            .unwrap_or_else(|| panic!("display path was dropped: {read}"));
+        assert!(display.ends_with(suffix), "unexpected path: {display}");
+        assert!(
+            !display.starts_with('/'),
+            "path must be relative: {display}"
+        );
+        assert!(
+            !display.contains(".."),
+            "path must be normalized: {display}"
+        );
+        assert!(!display.contains(forbidden), "unexpected path: {display}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn source_import_invalid_display_path_returns_structured_error() {
+    let temp = TempDir::new().expect("tempdir");
+    let root = temp.path().join("authority");
+    seed(&root);
+
+    // Backslash is a legal Unix filename byte but never a valid display path.
+    let bad = temp.path().join("bad\\name.md");
+    std::fs::write(&bad, "# Bad\n").expect("write bad name");
+    let bad_arg = bad.display().to_string();
+    let out = cli(
+        &root,
+        MIND_ID,
+        true,
+        &[
+            "source",
+            "import",
+            "--batch-id",
+            "batch-bad",
+            "--file",
+            &bad_arg,
+            "--json",
+        ],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let err: Value = serde_json::from_slice(&out.stderr).expect("json error");
+    assert_eq!(err["code"], "INVALID_INPUT", "unexpected error: {err}");
+    assert!(
+        err["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("display path")),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn execute_mcp_returns_structured_error_without_opening_a_mind() {
+    let app = MindcoreCliBuilder::new().build();
+    // No authority root, tenant, Mind, or principal: the error must be structural, before open.
+    let conn = ConnectionArgs {
+        authority_root: None,
+        journal_dir: None,
+        tenant: None,
+        mind_id: None,
+        principal_id: None,
+        mode: ModeArg::Auto,
+        json: true,
+        allow_admin_writes: false,
+    };
+    let err = app
+        .execute(&conn, CliCommand::Mcp)
+        .expect_err("mcp must not execute inline");
+    assert_eq!(err.code, "INVALID_INPUT");
+    assert_eq!(err.exit_code, 2);
+    assert!(
+        err.message.contains("serve_stdio"),
+        "error must direct library callers to serve_stdio: {}",
+        err.message
     );
 }

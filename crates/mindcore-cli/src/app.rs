@@ -45,7 +45,7 @@ use crate::cli::{Cli, Command, ConnectionArgs};
 use crate::context::RuntimeComposition;
 use crate::error::{CliError, EXIT_INTERNAL, EXIT_INVALID_INPUT};
 use crate::mcp::{self, ToolDescriptor};
-use crate::meta::SKILL_MD;
+use crate::meta::{SKILL_DELIBERATION_MD, SKILL_MD, SKILL_REASONER_MD};
 
 /// Handler invoked for a consumer-supplied custom MCP tool.
 pub type CustomToolHandler = Arc<dyn Fn(&Value) -> Result<Value, CliError> + Send + Sync>;
@@ -94,6 +94,7 @@ pub struct MindcoreCliBuilder {
     runtime: RuntimeComposition,
     server_name: String,
     server_version: String,
+    mcp_command: String,
     skill_addendum: Option<String>,
     custom_tools: Vec<CustomTool>,
 }
@@ -110,6 +111,7 @@ impl MindcoreCliBuilder {
             runtime: RuntimeComposition::default(),
             server_name: "mindcore".to_owned(),
             server_version: env!("CARGO_PKG_VERSION").to_owned(),
+            mcp_command: "mindcore".to_owned(),
             skill_addendum: None,
             custom_tools: Vec::new(),
         }
@@ -175,6 +177,13 @@ impl MindcoreCliBuilder {
         self
     }
 
+    /// Override the executable `command` emitted in the `init` MCP client configuration
+    /// (separate from the `server_name` config key). Defaults to `mindcore`.
+    pub fn mcp_command(mut self, mcp_command: impl Into<String>) -> Self {
+        self.mcp_command = mcp_command.into();
+        self
+    }
+
     /// Append host-specific text to the embedded skill printed by `--skill`.
     pub fn skill_addendum(mut self, skill_addendum: impl Into<String>) -> Self {
         self.skill_addendum = Some(skill_addendum.into());
@@ -192,6 +201,7 @@ impl MindcoreCliBuilder {
             runtime: self.runtime,
             server_name: self.server_name,
             server_version: self.server_version,
+            mcp_command: self.mcp_command,
             skill_addendum: self.skill_addendum,
             custom_tools: self.custom_tools,
         }
@@ -204,6 +214,7 @@ pub struct MindcoreApp {
     runtime: RuntimeComposition,
     server_name: String,
     server_version: String,
+    mcp_command: String,
     skill_addendum: Option<String>,
     custom_tools: Vec<CustomTool>,
 }
@@ -228,6 +239,11 @@ impl MindcoreApp {
 
     pub fn server_version(&self) -> &str {
         &self.server_version
+    }
+
+    /// The executable `command` emitted in the `init` MCP client configuration.
+    pub fn mcp_command(&self) -> &str {
+        &self.mcp_command
     }
 
     /// Whether a `Reasoner` is installed (advertises `absorb` / `mind_absorb`).
@@ -269,12 +285,32 @@ impl MindcoreApp {
             .map(|tool| &tool.handler)
     }
 
-    /// The embedded skill text, with the optional consumer addendum appended.
+    /// The embedded skill text: the default contract plus capability sections for installed
+    /// providers, plus the optional consumer addendum.
     pub fn skill_text(&self) -> String {
-        match &self.skill_addendum {
-            Some(addendum) => format!("{SKILL_MD}\n\n{addendum}\n"),
-            None => SKILL_MD.to_owned(),
+        let mut sections = Vec::new();
+        if self.installed_absorb() {
+            sections.push(SKILL_REASONER_MD);
         }
+        if self.installed_deliberate() {
+            sections.push(SKILL_DELIBERATION_MD);
+        }
+        if let Some(addendum) = &self.skill_addendum {
+            sections.push(addendum.as_str());
+        }
+        if sections.is_empty() {
+            return SKILL_MD.to_owned();
+        }
+        let mut text = SKILL_MD.to_owned();
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        for section in sections {
+            text.push('\n');
+            text.push_str(section.trim_end());
+            text.push('\n');
+        }
+        text
     }
 
     /// Execute one parsed CLI command against this composition.

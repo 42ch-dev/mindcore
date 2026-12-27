@@ -8,7 +8,9 @@ use clap::{CommandFactory, Parser};
 use mindcore_base::boundary::CallerId;
 use mindcore_cli::cli::Cli;
 use mindcore_cli::mcp;
-use mindcore_cli::meta::{ADMIN_MCP_TOOLS, ALL_ENV_VARS, DEFAULT_MCP_TOOLS};
+use mindcore_cli::meta::{
+    ADMIN_MCP_TOOLS, ALL_ENV_VARS, CAPABILITY_GATED_SUBCOMMANDS, DEFAULT_MCP_TOOLS,
+};
 use mindcore_runtime::ingest::SourceDocument;
 use mindcore_runtime::minds::{self, CreateMind};
 use mindcore_runtime::{
@@ -219,6 +221,11 @@ fn skill_flag_and_drift_guard() {
     collect_subcommands(&cmd, "", &mut subcommands);
     assert!(!subcommands.is_empty());
     for sub in &subcommands {
+        // Capability-gated subcommands are not advertised by the default binary; the composed
+        // tests assert their conditional advertisement instead.
+        if CAPABILITY_GATED_SUBCOMMANDS.contains(&sub.as_str()) {
+            continue;
+        }
         // Parent group names (e.g. `knowledge`, `source`) are covered by their leaf bullets
         // (`- `knowledge list``, `- `source read``); every leaf must have its own exact bullet.
         let is_group = subcommands.iter().any(|other| {
@@ -275,9 +282,15 @@ fn skill_flag_and_drift_guard() {
             spec.name
         );
     }
-    // Capability-gated tools are documented as host-composed only, never in the default registry.
-    assert!(skill.contains("mind_absorb"));
-    assert!(skill.contains("mind_deliberate"));
+    // Capability-gated commands and tools are never advertised by the default binary at all.
+    for gated in CAPABILITY_GATED_SUBCOMMANDS {
+        assert!(
+            !skill.contains(gated),
+            "default SKILL.md advertises uninstalled capability '{gated}'"
+        );
+    }
+    assert!(!skill.contains("mind_absorb"));
+    assert!(!skill.contains("mind_deliberate"));
     assert!(!reg_default.contains(&"mind_absorb"));
     assert!(!reg_default.contains(&"mind_deliberate"));
     assert!(!reg_admin.contains(&"mind_absorb"));

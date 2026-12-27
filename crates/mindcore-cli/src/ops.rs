@@ -22,7 +22,9 @@ use crate::context::{
     RuntimeComposition, TenantConfig,
 };
 use crate::error::{CliError, EXIT_INTERNAL, EXIT_NOT_AUTHORIZED};
-use crate::meta::{ENV_AUTHORITY_ROOT, ENV_MIND_ID, ENV_PRINCIPAL_ID, ENV_TENANT};
+use crate::meta::{
+    ENV_AUTHORITY_ROOT, ENV_JOURNAL_DIR, ENV_MIND_ID, ENV_MODE, ENV_PRINCIPAL_ID, ENV_TENANT,
+};
 
 const MAX_KEY_BYTES: usize = 128;
 
@@ -110,6 +112,8 @@ pub struct InitParams<'a> {
     pub subject: &'a str,
     pub mode: &'a str,
     pub server_name: &'a str,
+    /// Executable `command` for the generated MCP client config, separate from `server_name`.
+    pub command: &'a str,
 }
 
 pub struct SourceWriteParams<'a> {
@@ -366,8 +370,15 @@ pub async fn init(
     env.insert(ENV_TENANT.to_owned(), json!(tenant_cfg.tenant));
     env.insert(ENV_MIND_ID.to_owned(), json!(mind_id_raw));
     env.insert(ENV_PRINCIPAL_ID.to_owned(), json!(tenant_cfg.principal_id));
+    env.insert(ENV_MODE.to_owned(), json!(params.mode));
+    if let Some(journal_dir) = &tenant_cfg.journal_dir {
+        env.insert(
+            ENV_JOURNAL_DIR.to_owned(),
+            json!(journal_dir.display().to_string()),
+        );
+    }
     let mut server = Map::new();
-    server.insert("command".to_owned(), json!(params.server_name));
+    server.insert("command".to_owned(), json!(params.command));
     server.insert("args".to_owned(), json!(["mcp"]));
     server.insert("env".to_owned(), Value::Object(env));
     let mut servers = Map::new();

@@ -44,6 +44,7 @@ pub(crate) fn execute_command_with(
     // Enforce --allow-admin-writes and installed capabilities before opening the authority so
     // unprivileged or uninstalled calls fail fast.
     match &command {
+        Command::Mcp => return Err(CliError::mcp_requires_serve_stdio()),
         Command::Absorb { .. } if !app.installed_absorb() => {
             return Err(CliError::capability_unavailable("absorb"));
         }
@@ -117,6 +118,7 @@ pub(crate) fn execute_command_with(
                 subject: &subject,
                 mode: conn.mode.as_str(),
                 server_name: app.server_name(),
+                command: app.mcp_command(),
             },
         ));
     }
@@ -481,25 +483,16 @@ pub(crate) fn execute_command_with(
                     SourceCommand::Import { batch_id, files } => {
                         let mut documents = Vec::with_capacity(files.len());
                         for path in &files {
+                            let display = source_import_display_path(path)?;
                             let bytes = std::fs::read_to_string(path).map_err(|err| {
                                 CliError::invalid_input(format!(
                                     "failed to read {}: {err}",
                                     path.display()
                                 ))
                             })?;
-                            let display = path.to_string_lossy().replace('\\', "/");
-                            let path_field = if mindcore_base::knowledge::validate_display_path(
-                                &display,
-                            )
-                            .is_ok()
-                            {
-                                Some(display)
-                            } else {
-                                None
-                            };
                             documents.push(mindcore_runtime::ingest::SourceDocumentInput {
                                 bytes,
-                                path: path_field,
+                                path: Some(display),
                             });
                         }
                         ops::source_import(mind, config.allow_admin_writes, &batch_id, &documents)
@@ -699,13 +692,42 @@ pub(crate) fn execute_command_with(
                     )
                     .await
                 }
-                Command::Mcp => unreachable!("handled before execute_command"),
+                Command::Mcp => Err(CliError::mcp_requires_serve_stdio()),
             }
         }
         .await;
         opened.close().await;
         result
     })
+}
+
+/// Derive the public relative display path for one `source import --file` argument.
+///
+/// Roots, drive prefixes, `.` segments and internal `..` segments are normalized away; a path
+/// that still has no valid relative form is a structured `INVALID_INPUT`, never silent `None`.
+fn source_import_display_path(path: &Path) -> Result<String, CliError> {
+    use std::path::Component;
+
+    let raw = path.to_string_lossy();
+    let mut segments: Vec<String> = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir | Component::CurDir => {}
+            Component::ParentDir => {
+                if segments.pop().is_none() {
+                    return Err(CliError::invalid_input(format!(
+                        "invalid --file display path '{raw}': '..' escapes the relative root"
+                    )));
+                }
+            }
+            Component::Normal(part) => segments.push(part.to_string_lossy().into_owned()),
+        }
+    }
+    let display = segments.join("/");
+    mindcore_base::knowledge::validate_display_path(&display).map_err(|reason| {
+        CliError::invalid_input(format!("invalid --file display path '{raw}': {reason}"))
+    })?;
+    Ok(display)
 }
 
 fn read_json_input(
@@ -734,6 +756,38 @@ pub(crate) fn emit_success(value: &Value, as_json: bool) -> io::Result<()> {
     };
     writeln!(out, "{rendered}")?;
     out.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::source_import_display_path;
+    use std::path::Path;
+
+    #[test]
+    fn source_import_display_path_normalizes_relative_forms() {
+        assert_eq!(
+            source_import_display_path(Path::new("/tmp/docs/alpha.md")).expect("absolute"),
+            "tmp/docs/alpha.md"
+        );
+        assert_eq!(
+            source_import_display_path(Path::new("docs/./a/../alpha.md")).expect("parent"),
+            "docs/alpha.md"
+        );
+    }
+
+    #[test]
+    fn source_import_display_path_rejects_unrepresentable_paths() {
+        for raw in ["..", "a/../../b.md", "/", ""] {
+            let err = source_import_display_path(Path::new(raw)).expect_err(raw);
+            assert_eq!(err.code, "INVALID_INPUT", "{raw}");
+        }
+        #[cfg(unix)]
+        {
+            let err = source_import_display_path(Path::new("docs/bad\\name.md"))
+                .expect_err("backslash is not a valid display path");
+            assert_eq!(err.code, "INVALID_INPUT");
+        }
+    }
 }
 
 pub(crate) fn emit_error(error: &CliError, as_json: bool) {

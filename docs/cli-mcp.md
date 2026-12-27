@@ -120,7 +120,7 @@ Even with the flag set, every call is checked against live SQLite grants.
 | `adopt` | Adopt a shared knowledge entry from a `KnowledgeAdoptRequest`. | `--request-json` or `--file`. |
 | `write-receipt` | Resolve a write receipt in the `memory`, `document`, or `knowledge` namespace. | `--kind memory\|document\|knowledge`, `--operation`, `--idempotency-key`, `--request-id`, `--digest`. |
 | `source write` | Write one bare-Git source document (`spec.*`) searchable by `search` and readable via `source read` / `source passage`. | `--entry-id`, `--text` or `--file`, optional `--expected-base-revision`, `--request-id`. |
-| `source import` | Import one or more UTF-8 source files as a create-only batch. | `--batch-id`, repeatable `--file`. |
+| `source import` | Import one or more UTF-8 source files as a create-only batch. `--file` paths are normalized into a valid relative display path (absolute roots, drive prefixes, and `.`/`..` segments removed); a path with no valid relative form returns a structured `INVALID_INPUT` instead of dropping provenance. | `--batch-id`, repeatable `--file`. |
 
 ### Server
 
@@ -219,7 +219,7 @@ Add a server entry like this example to your MCP client configuration.
 
 ## Compose your own CLI and MCP binary
 
-`mindcore-cli` exposes `MindcoreCliBuilder` and `MindcoreApp` so a downstream consumer can build its own binary around the same CLI, stdio MCP server, and agent skill:
+`mindcore-cli` exposes `MindcoreCliBuilder` and `MindcoreApp` so a downstream consumer can build its own binary around the same CLI, stdio MCP server, and agent skill. `MindcoreApp::execute(Command::Mcp)` returns a structured `INVALID_INPUT` error directing library callers to `serve_stdio` (the stdio server loop is not an inline command).
 
 ```rust
 let app = MindcoreCliBuilder::new()
@@ -229,6 +229,7 @@ let app = MindcoreCliBuilder::new()
     .host_services(host_services)
     .server_name("acme-mind")
     .server_version("acme-cli")
+    .mcp_command("acme-mind-mcp")
     .skill_addendum("Acme addendum shown by `--skill`.")
     .custom_tool(CustomTool::new(
         "acme_ping",
@@ -240,12 +241,13 @@ let app = MindcoreCliBuilder::new()
 std::process::exit(app.run());
 ```
 
-`MindcoreCliBuilder` accepts the full `MindProviders` bundle (`embedder`, `reasoner`, `policy_hook`, `lens`), optional `IngestProviders`, `AdoptionRoute`, and `HostServices`, custom server name/version, a skill addendum, and any number of `CustomTool` handlers (each may be marked `.admin_only(true)`).
+`MindcoreCliBuilder` accepts the full `MindProviders` bundle (`embedder`, `reasoner`, `policy_hook`, `lens`), optional `IngestProviders`, `AdoptionRoute`, and `HostServices`, custom server name/version, an MCP executable command (`mcp_command`, separate from the `server_name` config key), a skill addendum, and any number of `CustomTool` handlers (each may be marked `.admin_only(true)`).
 The runnable example is [`crates/mindcore-cli/examples/custom_provider_cli.rs`](../crates/mindcore-cli/examples/custom_provider_cli.rs), built with `cargo build -p mindcore-cli --examples --features deliberation`.
 
 Capabilities are advertised truthfully (`advertise-only-what-is-installed`):
 
-- The default `mindcore` binary injects no providers and never advertises `absorb` or `deliberate` in CLI help or MCP `tools/list`; invoking them fails with `CAPABILITY_UNAVAILABLE` (CLI) or `Unknown tool` (MCP).
+- The default `mindcore` binary injects no providers and never advertises `absorb` or `deliberate` in CLI help, `--skill`, or MCP `tools/list`; invoking them fails with `CAPABILITY_UNAVAILABLE` (CLI) or `Unknown tool` (MCP).
+- A composed binary's `--skill` output appends only the capability sections for installed providers (`SKILL_REASONER.md`, and `SKILL_DELIBERATION.md` with the `deliberation` feature) plus the consumer `skill_addendum`.
 - Injecting a `Reasoner` unlocks `absorb` and `mind_absorb`.
 - Injecting a `Reasoner` with the opt-in `deliberation` Cargo feature unlocks `deliberate` and `mind_deliberate`. The feature forwards `mindcore-runtime/deliberation` and keeps every build 100% network-free (no HTTP client, no Tokio).
 - Injecting an `Embedder` makes `recall-context` hybrid-rank memory (embedder plus optional reasoner permutation) and makes `frame` embed its retrieval text into the runtime retrieval channel as the query vector. `search` remains the facade's lexical admitted document search.
@@ -273,7 +275,7 @@ mindcore capture \
   --json
 ```
 
-`mindcore init --json` prints a `mcp_config` object with the same server entry as above, populated from your flags and containing zero credentials.
+`mindcore init --json` prints a `mcp_config` object with the same server entry as above, populated from your flags and containing zero credentials. The config key is the server name (`mindcore`, or `server_name` on a composed binary) while the executable `command` is separate (`mindcore`, or the builder's `mcp_command`); the emitted `env` includes `MINDCORE_MODE` and, when configured, `MINDCORE_JOURNAL_DIR` so reasoner settlement and journal semantics are preserved.
 Write source documents that `search`, `source read`, and `source passage` serve with admin writes:
 
 ```sh
@@ -286,4 +288,4 @@ mindcore --allow-admin-writes source write \
 ## Find the agent skill
 
 - `.agents/skills/mindcore/SKILL.md` is a thin repository entry point that tells agents to run `mindcore --skill`, so instructions never drift from the installed binary.
-- [`crates/mindcore-cli/SKILL.md`](../crates/mindcore-cli/SKILL.md) is the embedded source returned by `mindcore --skill` (the default binary prints it verbatim; a composed binary may append its `skill_addendum`), guarded by automated drift tests in `crates/mindcore-cli`.
+- [`crates/mindcore-cli/SKILL.md`](../crates/mindcore-cli/SKILL.md) is the embedded source returned by `mindcore --skill` (the default binary prints it verbatim; a composed binary appends capability sections for installed providers and its `skill_addendum`), guarded by automated drift tests in `crates/mindcore-cli`.

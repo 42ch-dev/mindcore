@@ -8,7 +8,15 @@ repository.workspace = true
 publish = true
 description = "Single-binary Mindcore CLI, stdio MCP server, and embedded agent skill"
 readme = "README.md"
-include = ["src/**/*.rs", "SKILL.md", "Cargo.toml", "LICENSE", "README.md"]
+include = [
+    "src/**/*.rs",
+    "SKILL.md",
+    "SKILL_REASONER.md",
+    "SKILL_DELIBERATION.md",
+    "Cargo.toml",
+    "LICENSE",
+    "README.md",
+]
 
 [features]
 default = []

@@ -63,6 +63,13 @@ impl CliError {
         )
     }
 
+    /// `mcp` is a stdio server loop, not an inline command `MindcoreApp::execute` can run.
+    pub fn mcp_requires_serve_stdio() -> Self {
+        Self::invalid_input(
+            "`mcp` runs the stdio server loop and cannot be executed inline; call MindcoreApp::serve_stdio instead",
+        )
+    }
+
     pub fn capability_unavailable(operation: &str) -> Self {
         let mut details = Map::new();
         details.insert("operation".to_owned(), Value::String(operation.to_owned()));

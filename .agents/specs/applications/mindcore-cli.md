@@ -29,7 +29,7 @@ Global flags apply across CLI subcommands and `mindcore mcp`:
 
 The CLI exposes tenant-level and Mind-scoped operations directly over `mindcore-runtime` without requiring caller glue code:
 
-- `init`: idempotently create the authority root, tenant, Mind, and default subject (`--subject`, default `default`), and emit a copy-ready, credential-free MCP client configuration (`mcp_config`). Re-running reports `mind_created: false` with the same config.
+- `init`: idempotently create the authority root, tenant, Mind, and default subject (`--subject`, default `default`), and emit a copy-ready, credential-free MCP client configuration (`mcp_config`). The MCP server config key is `server_name`; the executable `command` is a separate `mcp_command` builder option (default `mindcore`), and the emitted env carries `MINDCORE_MODE` plus `MINDCORE_JOURNAL_DIR` when a journal is configured. Re-running reports `mind_created: false` with the same config.
 - `mind` (`create`, `list`, `get`): manage Minds in the tenant authority.
 - `subject` (`ensure`): manage subjects inside the target Mind.
 - `grant` (`issue`, `revoke`, `list`): manage live SQLite grants inside the target Mind.
@@ -37,21 +37,21 @@ The CLI exposes tenant-level and Mind-scoped operations directly over `mindcore-
 - `frame`: assemble a deterministic `MindFrame` via the authenticated frame composition, either in pass-through mode (`--request-json` or `--file`) or ergonomic flag mode (`--subject`, `--counterparty-id`, `--scene-ctx`, `--query`, `--selection`, `--max-items`, `--k`, `--per-document-cap`, `--budget`, `--min-reserve`, `--now`). With an injected `Embedder`, `ops::frame` embeds `retrieval.text` and attaches `retrieval.query` under the embedder identity.
 - `recall-context`, `recall`, `search`: budgeted context packing (including `--knowledge-reserve`), live memory recall, and admitted document-section search. `recall-context` uses injected `MindProviders` (hybrid rank with an `Embedder`); `search` remains the facade's lexical admitted document search.
 - `knowledge` (`list`, `get`, `put`, `supersede`, `revoke`): read, write, supersede, and revoke Knowledge entries.
-- `source` (`read`, `passage`, admin `write`, admin `import`): read pinned source documents and exact passages; write single bare-Git source documents and import create-only batches through the runtime document gate.
+- `source` (`read`, `passage`, admin `write`, admin `import`): read pinned source documents and exact passages; write single bare-Git source documents and import create-only batches through the runtime document gate. `source import --file` normalizes absolute paths, `.`/`..` segments, and drive prefixes into a valid relative display path and returns a structured `INVALID_INPUT` when no valid display path can be derived; provenance is never silently dropped to `None`.
 - `capture` (with optional `--auto-promote`), `review`, `adopt`, `write-receipt`, `absorb`, `deliberate`: capture candidates, settle review decisions, adopt shared entries, and inspect write receipts; `absorb` and, with the opt-in `deliberation` Cargo feature, `deliberate` are exposed only to a composed binary that injects a `Reasoner`, and settle through the journal publisher (`--journal-dir` / `MINDCORE_JOURNAL_DIR`).
 
 `capture --auto-promote` calls `ops::capture_auto_promote`, checks live auto-promote grants (`ensure_live_auto_promote_grants`), and derives deterministic per-candidate idempotency keys (`derive_auto_promote_key`). Under `AccessMode::SharedSqlite` with a journal directory configured, `capture_auto_promote` refuses with the secondary-mode error because publisher-bound promotion requires exclusive write access.
 
 ### Library-first composition and truthful capability advertisement
 
-`MindcoreCliBuilder` / `MindcoreApp` (`crates/mindcore-cli/src/app.rs`) let downstream consumers compose their own CLI and stdio MCP binary by injecting `MindProviders` (`embedder`, `reasoner`, `policy_hook`, `lens`), optional `IngestProviders`, `AdoptionRoute`, `HostServices`, custom server name/version, a skill addendum, and optional custom MCP tool handlers (`CustomTool`, optionally admin-only). `RuntimeComposition` is applied in `context::open_mind_with` so every opened handle receives `with_providers`, `with_ingest_providers`, and `with_adoption_route`; `open_store_with` applies `HostServices`.
+`MindcoreCliBuilder` / `MindcoreApp` (`crates/mindcore-cli/src/app.rs`) let downstream consumers compose their own CLI and stdio MCP binary by injecting `MindProviders` (`embedder`, `reasoner`, `policy_hook`, `lens`), optional `IngestProviders`, `AdoptionRoute`, `HostServices`, custom server name/version, an MCP executable command (`mcp_command`), a skill addendum, and optional custom MCP tool handlers (`CustomTool`, optionally admin-only). `RuntimeComposition` is applied in `context::open_mind_with` so every opened handle receives `with_providers`, `with_ingest_providers`, and `with_adoption_route`; `open_store_with` applies `HostServices`. `MindcoreApp::execute(Command::Mcp)` returns a structured `INVALID_INPUT` error before opening a Mind, directing library callers to `MindcoreApp::serve_stdio`; it never panics.
 
 The crate has an additive opt-in `deliberation` Cargo feature (`default = []`, forwards `mindcore-runtime/deliberation`). Every build stays 100% network-free: no HTTP client, no `reqwest`/`hyper`/`ureq`, and no Tokio.
 
 Capability advertisement follows `advertise-only-what-is-installed`:
 
-- The default `mindcore` binary injects no providers and never advertises `absorb` or `deliberate` (`--help` hides them; invoking them returns `CAPABILITY_UNAVAILABLE`; MCP `tools/list` excludes `mind_absorb`/`mind_deliberate` and calling them is `Unknown tool`).
-- A composed binary with an injected `Reasoner` advertises `absorb` and `mind_absorb`; with the `deliberation` feature it also advertises `deliberate` and `mind_deliberate`.
+- The default `mindcore` binary injects no providers and never advertises `absorb` or `deliberate` (`--help` and `--skill` hide them; invoking them returns `CAPABILITY_UNAVAILABLE`; MCP `tools/list` excludes `mind_absorb`/`mind_deliberate` and calling them is `Unknown tool`).
+- A composed binary with an injected `Reasoner` advertises `absorb` and `mind_absorb` (and appends the `SKILL_REASONER.md` section to `--skill`); with the `deliberation` feature it also advertises `deliberate` and `mind_deliberate` (and appends `SKILL_DELIBERATION.md`).
 - An injected `Embedder` makes `recall-context` hybrid-rank memory and makes `frame` inject the embedded query vector into the runtime retrieval channel. `search` has no runtime vector seam and stays lexical.
 
 ### Stdio MCP server
@@ -95,7 +95,7 @@ Every CLI invocation and MCP tool call opens a handle (`open_mind` or `OpenedTen
 
 ### Embedded agent skill and drift guard
 
-`mindcore --skill` prints `SKILL_MD` (`include_str!("../SKILL.md")`) verbatim to stdout and exits 0. The integration test `skill_flag_and_drift_guard` (`crates/mindcore-cli/tests/cli_and_mcp.rs`) asserts that `SKILL.md` stays aligned with `DEFAULT_MCP_TOOLS`, `ADMIN_MCP_TOOLS`, and `ALL_ENV_VARS`.
+`mindcore --skill` prints `SKILL_MD` (`include_str!("../SKILL.md")`) verbatim for the default binary and exits 0. A composed `MindcoreApp` renders `SKILL_MD` plus the capability addenda for installed providers (`SKILL_REASONER.md`, and `SKILL_DELIBERATION.md` when the `deliberation` feature is enabled) plus any `skill_addendum`, so `--skill` advertises only installed capabilities. The integration test `skill_flag_and_drift_guard` (`crates/mindcore-cli/tests/cli_and_mcp.rs`) asserts that the default skill stays aligned with the advertised (non-capability-gated) subcommands, `DEFAULT_MCP_TOOLS`, `ADMIN_MCP_TOOLS`, and `ALL_ENV_VARS`, and asserts that capability-gated commands/tools never appear there; `library_composition_advertises_installed_capabilities_and_custom_tools` asserts the composed side.
 
 ## Invariants
 
@@ -103,18 +103,19 @@ Every CLI invocation and MCP tool call opens a handle (`open_mind` or `OpenedTen
 - `DEFAULT_MCP_TOOLS` and `ADMIN_MCP_TOOLS` in `crates/mindcore-cli/src/meta.rs` match `tool_registry()` in `crates/mindcore-cli/src/mcp.rs`; hidden admin tools are refused even when called directly by name; `mind_candidates_list` is least-privilege and `mind_source_write` is admin-only.
 - `mind_capture` refuses `auto_promote: true` unless `--allow-admin-writes` is passed; `source write`, `source import`, and `mind_source_write` require `--allow-admin-writes` and still pass live grant checks.
 - `DEFAULT_MCP_TOOLS`/`ADMIN_MCP_TOOLS` never include `mind_absorb`/`mind_deliberate`; those tools appear only when a composed binary installs a `Reasoner` (and, for `mind_deliberate`, enables `deliberation`).
-- `mindcore init` is idempotent, creates the authority root/tenant/Mind/default subject, and emits a credential-free `mcp_config`.
+- `mindcore init` is idempotent, creates the authority root/tenant/Mind/default subject, and emits a credential-free `mcp_config` whose server key (`server_name`) is separate from its executable `command` (`mcp_command`) and whose env preserves `MINDCORE_MODE` and any configured `MINDCORE_JOURNAL_DIR`.
 - Server metadata name/version default to `mindcore` and the crate version, overridable through `MindcoreCliBuilder`.
 - Under `shared_sqlite`, publisher-bound `review` and `capture --auto-promote` refuse instead of partially mutating state, while publisher-less Option 2a pure-SQLite `review` commits atomically in one `BEGIN IMMEDIATE`.
 - `OpenedMind::close` / `OpenedTenant::close` completes on both success and error paths before the process exits or MCP writes its response line.
-- `mindcore --skill` exits 0 and matches the compiled tool registry and environment variable list enforced by `skill_flag_and_drift_guard`.
+- `mindcore --skill` exits 0 and advertises only installed capabilities: the default binary matches the compiled tool registry and environment variable list enforced by `skill_flag_and_drift_guard` with no capability-gated entries, while a composed app conditionally appends them.
+- `MindcoreApp::execute(Command::Mcp)` returns a structured `INVALID_INPUT` error mentioning `serve_stdio` before opening a Mind; `Command::Mcp` never reaches an `unreachable!`.
 - The CLI never reads ambient credentials or opens a second connection outside `mindcore-runtime`.
 
 ## Where it lives
 
 - `crates/mindcore-cli/src/cli.rs` — `Cli`, `ConnectionArgs`, `ModeArg`, and subcommand enums (`Command`, `MindCommand`, `SubjectCommand`, `GrantCommand`, `CandidatesCommand`, `KnowledgeCommand`, `SourceCommand`).
 - `crates/mindcore-cli/src/app.rs` — `MindcoreCliBuilder`, `MindcoreApp`, `CustomTool`, and capability-gated command hiding.
-- `crates/mindcore-cli/src/meta.rs` — `SKILL_MD`, `ALL_ENV_VARS`, `DEFAULT_MCP_TOOLS`, `ADMIN_MCP_TOOLS`, and `ENV_*` / `TOOL_*` constants.
+- `crates/mindcore-cli/src/meta.rs` — `SKILL_MD`, `SKILL_REASONER_MD`, `SKILL_DELIBERATION_MD`, `CAPABILITY_GATED_SUBCOMMANDS`, `ALL_ENV_VARS`, `DEFAULT_MCP_TOOLS`, `ADMIN_MCP_TOOLS`, and `ENV_*` / `TOOL_*` constants.
 - `crates/mindcore-cli/src/context.rs` — `TenantConfig`, `MindConfig`, `RuntimeComposition`, `OpenedTenant`, `OpenedMind`, `open_mind_with`, and `open_store_with`.
 - `crates/mindcore-cli/src/ops.rs` — operation wrappers including `init`, `source_write`, `source_import`, `absorb`, `deliberate`, `frame` query-vector attachment, `knowledge_supersede`, `knowledge_revoke`, `capture_auto_promote`, `derive_auto_promote_key`, and `ensure_live_auto_promote_grants`.
 - `crates/mindcore-cli/src/mcp.rs` — stdio JSON-RPC loop, `tool_registry()` / `tool_registry_for()`, `ToolDescriptor`, custom tool dispatch, and admin gating.

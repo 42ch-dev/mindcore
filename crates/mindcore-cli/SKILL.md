@@ -49,12 +49,12 @@ With `--json`, errors are written as a single JSON line to **stderr** (stdout re
 
 ### Truthful Capability Advertisement & Host Composition
 
-The default `mindcore` binary installs no reasoning provider, so it exposes only lightweight persistence, retrieval, document, and lifecycle capabilities. It never advertises `absorb` or `deliberate` (neither CLI subcommand nor MCP tool appears in `--help` / `tools/list`; invoking them returns `CAPABILITY_UNAVAILABLE` or `Unknown tool`). Document `search` is the facade's lexical admitted search.
+The default `mindcore` binary installs no reasoning provider, so it exposes only lightweight persistence, retrieval, document, and lifecycle capabilities. Capability-gated commands and tools are advertised only by a host-composed binary that installs the matching provider; on the default binary they are absent from `--help`, `--skill`, and `tools/list`, and invoking them returns `CAPABILITY_UNAVAILABLE` or `Unknown tool`. Document `search` is the facade's lexical admitted search.
 
-Downstream consumers compose their own CLI + stdio MCP binary through the `mindcore-cli` library (`MindcoreCliBuilder` / `MindcoreApp`): inject `MindProviders` (`embedder`, `reasoner`, `policy_hook`, `lens`), optional `IngestProviders`, `AdoptionRoute`, `HostServices`, custom server name/version, a skill addendum, and custom MCP tool handlers. Advertise-only-what-is-installed rules:
+Downstream consumers compose their own CLI + stdio MCP binary through the `mindcore-cli` library (`MindcoreCliBuilder` / `MindcoreApp`): inject `MindProviders` (`embedder`, `reasoner`, `policy_hook`, `lens`), optional `IngestProviders`, `AdoptionRoute`, `HostServices`, custom server name/version, an MCP executable command, a skill addendum, and custom MCP tool handlers. Advertise-only-what-is-installed rules:
 
-- Injecting a `Reasoner` unlocks `absorb` and MCP `mind_absorb` (settlement requires a configured `--journal-dir` / `MINDCORE_JOURNAL_DIR` journal publisher).
-- Injecting a `Reasoner` with the opt-in `deliberation` Cargo feature unlocks `deliberate` and MCP `mind_deliberate` (still 100% network-free; settlement requires the same journal publisher).
+- Injecting a `Reasoner` unlocks its settlement CLI commands and MCP tools, and `--skill` appends the matching capability section (settlement requires a configured `--journal-dir` / `MINDCORE_JOURNAL_DIR` journal publisher).
+- Injecting a `Reasoner` with the opt-in `deliberation` Cargo feature additionally unlocks its deliberation commands and tools (still 100% network-free; settlement requires the same journal publisher).
 - Injecting an `Embedder` makes `recall-context` hybrid-rank memory (embedder + optional reasoner permutation) and makes `frame` embed its retrieval text into the runtime's hybrid section retrieval. `search` stays the facade's lexical admitted document search.
 
 ### Lifecycle Bootstrap, Inspection & Recall (default least-privilege)
@@ -76,8 +76,6 @@ Downstream consumers compose their own CLI + stdio MCP binary through the `mindc
 - `cognition` — read derived cognition records and `MindState`.
 - `source read` — read a source document (`--entry-id`, optional `--version`).
 - `source passage` — cut a UTF-8 byte-range passage (`--entry-id`, `--version`, `--byte-start`, `--byte-end`).
-- `absorb` — settle one capture through an injected `Reasoner` (host-composed binaries only; advertised only when a `Reasoner` is installed): `--subject`, `--content` or `--content-json`, `--context`, `--kind-hint`, `--occurred-at`, `--idempotency-key`, provenance via `--source-id` + `--quote-span` or `--extensions-json`. Settlements publish through the journal, so pass `--journal-dir` (or `MINDCORE_JOURNAL_DIR`) when the reasoner settles.
-- `deliberate` — deliberate one cognition target over explicit evidence (host-composed binaries with the `deliberation` Cargo feature and an injected `Reasoner` only): `--target-json` or `--file`, optional `--evidence-json` (JSON array of `{"id","text"}`, default `[]`), optional `--timeout-ms` (default `30000`). Requires `--journal-dir` (or `MINDCORE_JOURNAL_DIR`) to publish a settlement.
 - `capture` — capture one memory with **mandatory** `--idempotency-key` (1..=128 bytes, no control chars) and provenance (`--source-id` + `--quote-span` JSON object, or `extensions.mindcore.{source_id, quote_span}` via `--extensions-json`). Default stays pending. Opt-in `--auto-promote` immediately promotes captured candidate(s), requires `--allow-admin-writes`, pre-checks live `review` + `records_write` grants before capturing (no dangling pending candidate on missing grant), runs in `read_write` and pure-SQLite `shared_sqlite` (when `--journal-dir` is omitted), and refuses `READ_ONLY_SECONDARY` in `read_only` or when `--journal-dir` is attached in `shared_sqlite`.
 
 ### Administrative Writes (require explicit `--allow-admin-writes` + live SQLite grants)
@@ -127,14 +125,7 @@ Downstream consumers compose their own CLI + stdio MCP binary through the `mindc
 6. `mind_write_receipt`
 7. `mind_source_write` — write one bare-Git source document (`entry_id` starting `spec.`, exact UTF-8 `content`, `request_id`, optional `expected_base_revision`)
 
-### Capability-Gated Tools (host-composed binaries only)
-
-These tools are never advertised by the default `mindcore` binary. They appear in `tools/list` only when the matching provider is installed by `MindcoreCliBuilder`:
-
-- `mind_absorb` — advertised only when a `Reasoner` is injected; settles one capture through the reasoner (same argument shape as `mind_capture`, without `auto_promote`). A settlement publishes through the journal, so configure `MINDCORE_JOURNAL_DIR` (or `--journal-dir`).
-- `mind_deliberate` — advertised only when a `Reasoner` is injected and the `deliberation` Cargo feature is enabled; arguments are `target`, optional `evidence` (array of `{"id","text"}`), and optional `timeout_ms`. A settlement publishes through the journal, so configure `MINDCORE_JOURNAL_DIR` (or `--journal-dir`).
-
-Every admin call and every capability-gated tool is still checked against live SQLite grants inside Mindcore.
+Every admin call is still checked against live SQLite grants inside Mindcore. Capability-gated tools installed by a host-composed binary are likewise checked against live SQLite grants; this default binary advertises none of them.
 
 ## Agent Workflow Examples
 
@@ -206,4 +197,4 @@ mindcore candidates list --subject subj_project --status pending --json
 }
 ```
 
-`mindcore init --json` prints this exact `mcp_config` object prepopulated with your authority root, tenant, Mind, and principal (zero credentials).
+`mindcore init --json` prints this exact `mcp_config` object prepopulated with your authority root, tenant, Mind, principal, configured journal directory, and mode (zero credentials).

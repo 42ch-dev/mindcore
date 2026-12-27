@@ -1,6 +1,16 @@
 /// Embedded self-description returned verbatim by `mindcore --skill`.
 pub const SKILL_MD: &str = include_str!("../SKILL.md");
 
+/// Capability addendum appended by `--skill` when a composed binary installs a `Reasoner`.
+pub const SKILL_REASONER_MD: &str = include_str!("../SKILL_REASONER.md");
+
+/// Capability addendum appended by `--skill` when a composed binary installs a `Reasoner` with the
+/// `deliberation` feature.
+pub const SKILL_DELIBERATION_MD: &str = include_str!("../SKILL_DELIBERATION.md");
+
+/// CLI subcommands advertised only by a composed binary with the matching provider installed.
+pub const CAPABILITY_GATED_SUBCOMMANDS: &[&str] = &["absorb", "deliberate"];
+
 /// Environment variable names supported by the CLI and MCP server.
 pub const ENV_AUTHORITY_ROOT: &str = "MINDCORE_AUTHORITY_ROOT";
 pub const ENV_JOURNAL_DIR: &str = "MINDCORE_JOURNAL_DIR";
