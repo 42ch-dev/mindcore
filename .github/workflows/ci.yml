@@ -31,12 +31,15 @@ jobs:
 # included (issue #169): a malformed spec or ADR must fail before merge, not after.
 #
 # "Documentation" is the narrow allowlist in tooling/ci/docs-only.mjs — `README*.md`
-# at the root, Markdown under docs/ or .agents/, exactly the root `LICENSE`,
-# exactly docs/assets/architecture.archify.json and
-# docs/assets/architecture.svg, and `.gitkeep` under docs/ or .agents/. Markdown
-# anywhere else (crates/ test fixtures, tooling/, .github/, other root files) is
-# source or test input, and so is any executable, workflow, script or config file
-# below those trees.
+# at the root, Markdown under docs/ or .agents/, exactly the root `LICENSE`, the
+# exact root `llms.txt`, exactly docs/assets/architecture.archify.json,
+# docs/assets/architecture.svg, docs/assets/hero-en-light.svg,
+# docs/assets/hero-en-dark.svg, docs/assets/hero-zh-light.svg,
+# docs/assets/hero-zh-dark.svg and docs/assets/mind-concept.png, and `.gitkeep`
+# under docs/ or .agents/. Markdown anywhere else (crates/ test fixtures,
+# tooling/, .github/, other root files) is source or test input, and so is any
+# executable, workflow, script or config file below those trees, including
+# other files under docs/assets/.
 #
 # The judgement comes from tooling/ci/docs-only-gate.sh running the classifier
 # the BASE commit carries, never the head's copy, and it fails closed: an empty
@@ -105,8 +108,9 @@ jobs:
               while IFS= read -r -d '' path; do
                 count=$((count + 1))
                 case "$path" in
-                  docs/*.md | .agents/*.md | LICENSE) ;;
+                  docs/*.md | .agents/*.md | LICENSE | llms.txt) ;;
                   docs/assets/architecture.archify.json | docs/assets/architecture.svg) ;;
+                  docs/assets/hero-en-light.svg | docs/assets/hero-en-dark.svg | docs/assets/hero-zh-light.svg | docs/assets/hero-zh-dark.svg | docs/assets/mind-concept.png) ;;
                   */.gitkeep)
                     case "$path" in
                       docs/* | .agents/*) ;;

@@ -2,7 +2,7 @@
 
 In this tutorial, you start in an empty directory and build a Mind that captures a memory, settles it into a record, recalls it, writes one judgment, and reads the derived `MindState`. You operate the Mind through `mindcore_runtime::Mind`, the facade in `mindcore-runtime`. That facade is the in-process Rust form that a Rust host links into its own process.
 
-[Four ways to reach one](../README.md#four-ways-to-reach-one) names the other three forms. They are the SPOKE peer, the in-process TSX form through `mindcore-nshm`, and the single-binary CLI and stdio MCP server through `mindcore-cli`. [Serve a peer](serving.md) covers the SPOKE peer form, and [The Native Shell form](#the-native-shell-form) covers the in-process TypeScript host form. [CLI and stdio MCP](cli-mcp.md) covers `mindcore`.
+[Four ways to reach one Mind](../README.md#four-ways-to-reach-one-mind) names the other three forms. They are the SPOKE peer, the in-process TSX form through `mindcore-nshm`, and the single-binary CLI and stdio MCP server through `mindcore-cli`. [Serve a peer](serving.md) covers the SPOKE peer form, and [The Native Shell form](#the-native-shell-form) covers the in-process TypeScript host form. [CLI and stdio MCP](cli-mcp.md) covers `mindcore`.
 
 This tutorial is a guided path, not a complete API reference. Read [Concepts](concepts.md) for the record model. Read [`facade.md`](../.agents/specs/architecture/facade.md) for the full contract of the facade.
 
@@ -27,7 +27,6 @@ Install these tools before you start:
 
 - A stable Rust toolchain that satisfies the edition declared in `Cargo.toml`. That manifest owns any future `rust-version` floor. This guide does not declare a separate floor.
 - A C toolchain (`cc`) that the build can run. The workspace `sqlx` configuration enables bundled SQLite, so `libsqlite3-sys` compiles SQLite from vendored source. You do not need a system SQLite library.
-- Node.js with `node:fs` support for the configuration helper below.
 - The `sqlite3` CLI and `sqlx-cli`, only if you also run the repository checks.
 
 ## Run the example first
@@ -42,59 +41,40 @@ You should see the recalled record and the derived `MindState` printed to stdout
 
 ## Add the dependency
 
-Run these commands from your host crate so Cargo writes the manifest and dependency requirements stay machine-owned:
+Run these commands from your host crate so Cargo writes the dependency requirements into its `Cargo.toml`:
 
 ```sh
-set -e
-: "${MIND_CORE_CHECKOUT:?Set this to the Mindcore checkout root}"
-command -v node >/dev/null
-
-workspace_dependency() {
-  node -e '
-    const fs = require("node:fs");
-    const text = fs.readFileSync(process.argv[1], "utf8");
-    const section = text.match(/\[workspace\.dependencies\]([\s\S]*?)(?=\n\[|$)/)?.[1];
-    const entry = section?.match(new RegExp(`^${process.argv[2]}\\s*=\\s*"([^"]+)"`, "m"))?.[1];
-    if (!entry) throw new Error(`No workspace requirement for ${process.argv[2]}`);
-    process.stdout.write(entry);
-  ' "$1" "$2"
-}
-
-cargo add mindcore-runtime mindcore-base \
-  --git https://github.com/42ch-dev/mindcore
-cargo add spoke-operations@"$(workspace_dependency "$MIND_CORE_CHECKOUT/Cargo.toml" spoke-operations)" \
-  spoke-schemas@"$(workspace_dependency "$MIND_CORE_CHECKOUT/Cargo.toml" spoke-schemas)"
+cargo add mindcore-runtime mindcore-base spoke-operations spoke-schemas
 cargo add tokio --features macros,rt-multi-thread
 cargo add serde_json
 ```
 
-Review what Cargo resolved in that checkout's `crates/mindcore-runtime/Cargo.toml` and `Cargo.lock`.
+Review the resolved requirements in your host crate's `Cargo.toml` and `Cargo.lock`.
 
-- The first `cargo add` command keeps the Mindcore family on one Git revision. Hosts that use `Mind::deliberate` or other facade methods need only `mindcore-runtime`. Add `mindcore-base` only for Step 6's low-level `mindcore_base::cognition::append_cognition_record` helper.
-- The `workspace_dependency` helper reads the SPOKE requirements from the supplied checkout's `Cargo.toml`. That prevents `cargo add` from choosing a different cohort and keeps version pins out of this page.
+- Hosts that use `Mind::deliberate` or other facade methods need only `mindcore-runtime` from the Mindcore family. Add `mindcore-base` only for Step 6's low-level `mindcore_base::cognition::append_cognition_record` helper.
+- The tutorial snippets import `spoke_operations::SpokeResult` and `spoke_schemas::memory_candidates_review_request::Decision` directly, so the commands above also add `spoke-operations` and `spoke-schemas` from crates.io.
 - The Tokio flags enable runtime behavior that the example needs, not versions. `macros` supplies the entry-point macro, and `rt-multi-thread` supplies the executor. Cargo selects versions, not feature requirements.
 
 By default, `mindcore-runtime` enables `spoke` and `deliberation`. Those features supply the `Mind` facade, the SPOKE protocol adapter, and the reasoner-driven settlement leg, with no transport. If your host needs a subset, disable default features and select one explicitly:
 
 ```sh
 # Document grammar, compiler and bare-Git store only; no SQLite and no SPOKE protocol adapter.
-cargo add mindcore-runtime --git https://github.com/42ch-dev/mindcore \
-  --no-default-features --features knowledge
+cargo add mindcore-runtime --no-default-features --features knowledge
 # Facade and SPOKE protocol adapter; no transport and no reasoner-driven settlement leg.
-cargo add mindcore-runtime --git https://github.com/42ch-dev/mindcore \
-  --no-default-features --features spoke
+cargo add mindcore-runtime --no-default-features --features spoke
 # Connect serving surface; implies deliberation and spoke, enables mindcore-sqlite/serving,
 # and adds spoke-connect with its remote adapter plus tokio-completion.
-cargo add mindcore-runtime --git https://github.com/42ch-dev/mindcore \
-  --no-default-features --features serving
+cargo add mindcore-runtime --no-default-features --features serving
 ```
 
-See [Additive features](../README.md#additive-features) for the full feature table and the `mindcore-sqlite`, `mindcore-spi`, and `mindcore-nshm` switches.
+See [Cargo features](semver.md#cargo-features) for the full feature table and the `mindcore-sqlite`, `mindcore-spi`, and `mindcore-nshm` switches.
+
+`MindStore::open` composes `HostServices::single_threaded()` and never looks up an async runtime. A host with its own executor supplies `HostServices` through `MindStore::open_with_services` or `with_host_services`, and every `Mind` opened over that store inherits them. `crates/mindcore-consumer-tests/tests/host_runtime.rs` drives a default-feature store on a bare poll loop without an async runtime. See [`mind-model.md`](../.agents/specs/architecture/mind-model.md) for the store host-services contract.
 
 Do not mix registry and Git members of either the Mindcore family or the SPOKE cohort. Mixing them loads two copies of the same types.
 
-- All six public crates publish together on crates.io for stable releases. Use matching published crates.io versions for stable builds, or pin the whole family to one Git revision when targeting unreleased or prerelease changes.
-- The checkout's `Cargo.toml` owns the preparation version, and `Cargo.lock` owns the resolved revision. Read [Releasing](releasing.md) for the release authority.
+- Unreleased Git builds pin one Git revision for the whole Mindcore family and SPOKE cohort. Use matching published crates.io versions for stable builds.
+- Your host crate's `Cargo.toml` owns the dependency requirements, and `Cargo.lock` owns the resolved versions. Read [Releasing](releasing.md) for the release authority.
 - You do not need `mindcore-spi` directly unless your own code imports it. The `knowledge`, `spoke`, and `deliberation` layers are additive features of `mindcore-runtime`.
 - The complete runnable example remains [`crates/mindcore-runtime/examples/mind_facade.rs`](../crates/mindcore-runtime/examples/mind_facade.rs).
 
@@ -432,6 +412,8 @@ let import = DocumentImport {
 let imported = ok(mind.import_documents(&import).await, "import");
 ```
 
+Each committed source in the import result carries its pinned `(entry_id, version, commit, digest)` (`AdmittedDocument`), and `read_document(entry_id, version)` reads that pinned version's exact bytes back. Replaying an import requires resending the original `batch_id`, `correction_round`, and bytes, and changing any of those values requires an unused id.
+
 You should get an import receipt in one of four states. Take the matching action for each state:
 
 - **Committed.** Every source reads back at its pinned version. Continue to `start_ingest`.
@@ -762,13 +744,13 @@ Two consumer tests exercise the full journey after a cold reopen:
 
 ## The Native Shell form
 
-`crates/mindcore-nshm` is the only in-process TypeScript-host form. It registers one nshm specifier, `"mindcore"`. TSX imports only that specifier and compiles against the declarations that `nsh check` generates.
+`mindcore-nshm` is the only in-process TypeScript-host form. It registers one nshm specifier, `"mindcore"`. TSX imports only that specifier and compiles against the declarations that `nsh check` generates.
 
-The host chooses and owns both roots. Those roots are the authority database directory and, when staged writes need one, the durable journal directory. In `mode: "read_write"` (the default), `MindcoreClient.open` creates `<authorityRoot>/tenants/<tenant>/` and any missing parents beneath the host's root. In `mode: "read_only"`, `MindcoreClient.open` runs strict zero-write containment without creating missing directories or files. In `mode: "auto"`, pre-open containment checks write nothing, and `TenantAuthorities::open_with_mode` adopts existing directories unchanged while creating missing `<authorityRoot>/tenants/<tenant>/` directories and the authority database when no other writer holds the companion lock; otherwise it falls back to `shared_sqlite` without creating or migrating. The nshm never creates `journalDir` and reads no ambient credential.
+Add the module to a Native Shell host:
 
-The `mode` option accepts `"read_write"`, `"read_only"`, or `"auto"`. `client.accessMode()` returns `"read_write"`, `"shared_sqlite"`, or `"read_only"`, gated by `writer_ready` so `"read_write"` is reported only after writer setup completes. `client.tryPromoteWriter()` attempts in-place promotion of a secondary client once the writer exits. The crate bundles its API compatibility manifest under `crates/mindcore-nshm/nsh-api/` (maintained with `nsh compat record` and checked by `nsh compat check`).
-
-In Cargo, `mindcore-nshm` has no default features and depends on `mindcore-runtime` with `default-features = false, features = ["spoke"]`. Its default build links no transport and no reasoner leg. Its optional `deliberation` feature forwards `mindcore-runtime/deliberation`. Read [`native-shell-module.md`](../.agents/specs/architecture/native-shell-module.md) for the current contract.
+```sh
+nsh add mindcore-nshm
+```
 
 Open a client, create a Mind, open its handle, and close the client:
 
@@ -789,26 +771,9 @@ await client.close();
 
 You should see the carrier entry id logged, and `await client.close()` releases the database for a deterministic reopen.
 
-- **Refusals and object lifecycle.** Every fallible call rejects with a structured refusal. `MindcoreClient.parseRefusal` returns `code`, `message`, and lossless `details`, omitting `details` when the authority returned none. It returns `null` for any other thrown error. Calls on a disposed object are the only exception. Native Shell's destructor contract throws a `TypeError` instead. `handle.info()` returns the Mind row captured when the handle opened, and `await client.getMind(mindId)` reads the current row.
-- **Optional deliberation.** The default build is persistence-only. It links neither `deliberation` nor the serving transport, and it does not export `deliberate`. To enable `deliberate`, build `mindcore-nshm` with its `deliberation` Cargo feature and inject Rust providers through `MindcoreClient::set_providers(reasoner, policy, lens)`. That method is Rust-only and never exported to TypeScript. It affects only handles opened afterward, because `openMind` and `openMindAs` snapshot providers at open time. With the feature enabled, TypeScript exports `handle.deliberate({ target, evidence, timeoutMs })`, `DeliberateInput`, `DeliberateEvidenceInput`, `DeliberateOutcomeKind`, and `DeliberateOutcomeView`. Without an injected reasoner, `deliberate` rejects with `INTERNAL_ERROR` and `details.kind = "reasoner_unavailable"`.
-- **Deadlines and outcomes.** `timeoutMs` is a positive millisecond budget. Passing `0` rejects with `INVALID_INPUT`. `timeoutMs` passes straight to the workflow deadline without a fixed ceiling. Only the engine overflow-safety limit of 100 years applies. On expiry, in-flight provider work is dropped, no partial cognition record is written, and the call rejects with `code = "INTERNAL_ERROR"`, `details.kind = "deadline_exceeded"`, and `details.retry_class = "retryable"`. A successful call resolves to `outcome`. The `"settled"` outcome carries `record` and `mindStateVersion`. The `"needs_review"` outcome carries an uncommitted `draft` when policy holds it. The `"no_change"` outcome carries neither. Neither `"needs_review"` nor `"no_change"` writes anything.
-- **Typed reads and page bounds.** Handles expose `knowledgeGet`, `knowledgeListPage`, `cognitionRead`, `recall`, `recallContext`, `recordsList`, `listCandidates`, and `assembleMindFrame`. Cursors are opaque `string | null` values whose grammar and bindings stay owned by the authority. A malformed, foreign, or moved cursor rejects with `CURSOR_INVALID`. Open bags cross as `unknown`, so no stored field is dropped or reinterpreted at the boundary. Memory reads require `recall.maxItems` and `recordsList.limit` in `1..=100`, matching the memory adapter's `max_page_size`. Knowledge reads require `knowledgeListPage.limit` and `knowledge.pageSize` in `1..=512`. Any value outside its own bound, including `0`, rejects with `INVALID_INPUT`. `knowledgeListPage` pages past the bounded list. `recallContext({ recall, maxTokens, knowledge?: { pageSize?, cursor? }, knowledgeReserve? })` builds the context pack. Its `knowledge.cursor` continues a `knowledgeListPage`, `knowledge.pageSize` sets the Knowledge page step on release, and `knowledgeReserve` overrides the default 50/50 bidirectional water-filling byte reserve for Knowledge (clamped to `maxTokens`). `recordsList` defaults the subject to the handle's authenticated principal. `listCandidates` returns pending or consumed candidates under live `review` admission. `listRetiredKnowledge(limit, cursor?)` and `knowledgeHistory(entryId)` delegate to `Mind::knowledge_list_retired` and `Mind::knowledge_history_chain` and are available in every access mode, including `"read_only"` and `"shared_sqlite"`. `assembleMindFrame` assembles a deterministic `MindFrame` with typed `suppressedReasons`, projecting `cognition` (nullable), `facts` (the admitted `fact_knowledge` items), and `completenessFlags.retrievalReadiness`.
-- **Keyed writes and receipts.** `capture`, `review`, `absorb`, `adopt`, `knowledgePut`, `knowledgePutCarrier`, `supersedeKnowledge`, `revokeKnowledge`, and `writeDocument` each require `idempotencyKey`, which must be 1 to 128 bytes long with no control characters. When `journalDir` is omitted on the client, `review`, `updateRecord`, and `deleteRecord` run publisher-less pure-SQLite settlement in both `"read_write"` and `"shared_sqlite"` modes (still gated by live `review` and `records_write` grants); configuring `journalDir` keeps two-phase projection `"read_write"`-only. `supersedeKnowledge` and `revokeKnowledge` require exclusive `"read_write"` mode. Each write returns a receipt containing `state` (which is `committed`, `incomplete`, `in_flight`, `unknown`, or `failed`), `replayed`, `requestDigest`, the per-target `outcomes` reported by document writes, and `provenance`. `provenance` names the principal, Mind, operation, artifact ids, committed revision, and timestamps. Repeating the same key with the same request replays the receipt without writing and sets `replayed` to `true`. Reusing the same key with another request rejects with `IDEMPOTENCY_CONFLICT` and `details.reason = "REQUEST_DIGEST_MISMATCH"`. `writeReceipt({ operation, idempotencyKey, requestDigest? })` reads a receipt back under the handle's own principal and Mind. A key that this principal never used, or another principal's key, returns `unknown` without disclosing the record or its digest. Every receipt lookup re-reads live grants, so a revoked grant refuses it.
-- **Adoption and cell handles.** `adopt` copies one shared entry only when the client was opened with `adoptionRoute: { scopeId, sourceCollection } | null`. Both `openMind` and `openMindAs` bind that route. The request names the source entry and revision, and the route supplies the source scope, so no call selects or overrides a source. Without a route, `adopt` keeps the fixed `NOT_AUTHORIZED`. An invalid or empty route rejects with `INVALID_INPUT` before touching the authority root. `ensureSubject` provisions a subject, and `createMind` and `openMind` open the owner's handles. `openMindAs(mindId, principalId)` opens a cell principal's handle over the same store. Its principal is fixed at open time with no caller switching. Without a live grant, `openMindAs` rejects with `NOT_FOUND`. `issueGrant`, `listGrants`, and `revokeGrant` administer those grants. No handle caches a grant, so a revocation rejects the next call on an already-open cell handle with `NOT_AUTHORIZED`.
-
-[`fixtures/native-shell-consumer/`](../fixtures/native-shell-consumer) is the headless consumer proof. `nsh check` type-checks it against the generated declarations, and `nsh test` runs it headless. Its only Mindcore import is `"mindcore"`. Both fixture commands resolve the Native Shell CLI and the crate versions configured in the repository's machine-owned manifests and CI workflow.
-
-The fixture runs this deterministic journey:
-
-- Create and open a Mind, then call `ensureSubject`.
-- Call `capture` with replay, `review`, and `recall`.
-- Call `knowledgePut` with replay and digest conflict.
-- Walk 520 seeded rows once through `knowledgeListPage` and pack them with `recallContext`.
-- Verify an ungranted `openMindAs` refusal, issue a grant, and run the cell handle's write and receipt.
-- Verify cross-principal `writeReceipt` returns `unknown` both ways.
-- Call `listGrants`, revoke the grant, and verify the already-open cell handle rejects the next call.
-- Confirm `cognitionRead` returns `null`.
-- Verify page and plan bound refusals and an out-of-grammar cursor.
+- [`crates/mindcore-nshm/README.md`](../crates/mindcore-nshm/README.md) documents integration, open modes, exported API, and Cargo features.
+- [`fixtures/native-shell-consumer/`](../fixtures/native-shell-consumer) is the headless consumer fixture. Run `nsh check` and `nsh test` from that directory to type-check it against the generated declarations and run it headless.
+- [`native-shell-module.md`](../.agents/specs/architecture/native-shell-module.md) is the normative module contract.
 
 ## Run the full story
 

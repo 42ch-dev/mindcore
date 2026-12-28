@@ -34,7 +34,7 @@ SPOKE Connect is the cross-process contract, and no HTTP endpoint exists.
 
 `crates/mindcore-nshm` is not a served API and carries no transport.
 It is the only in-process TypeScript-host form, exporting the typed `"mindcore"` module for Native Shell engines.
-See [The Native Shell form](quickstart.md#the-native-shell-form) for the usage guide and API summary, and [`native-shell-module.md`](../.agents/specs/architecture/native-shell-module.md) for the normative contract.
+See [The Native Shell form](quickstart.md#the-native-shell-form) for the usage guide and pointers to the module README and consumer fixture, and [`native-shell-module.md`](../.agents/specs/architecture/native-shell-module.md) for the normative contract.
 To serve peers, assemble `MindcoreServe` or run `mindcore-daemon`.
 
 ## Run the reference host
@@ -395,7 +395,7 @@ The manifest reflects composed operations and registrations, never a host-suppli
   The `mindcore` namespace appears when at least one tool is registered.
 - The retired tool `tools.mindcore.adopt` is dropped from every registration.
   No manifest advertises it, and no handler answers it.
-  Use `knowledge.adopt` instead, as described in [Migrating from `tools.mindcore.adopt`](migrating-from-tools-adopt.md).
+  Use `knowledge.adopt` as the replacement for the dropped `tools.mindcore.adopt` tool.
 
 Unconfigured operations are never advertised or served.
 Calls to them return the dispatch-deny answer rather than falling back to a default collection.

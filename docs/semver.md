@@ -6,25 +6,30 @@
 
 ## Publish scope
 
-Six crates are public and publish to crates.io in dependency order. Three private crates under `crates/` (plus the app-owned `mind-viewer-folder-source` workspace member under `apps/mind-viewer/ext/folder-source`, also `publish = false`) stay private, and `cargo publish` refuses them.
+`PUBLISHABLE` in `tooling/semver/check.mjs` lists the crates that publish to crates.io, and each crate's `Cargo.toml` declares whether it sets `publish = false`.
 
-| Crate | Published to crates.io |
-| --- | --- |
-| `mindcore-base` | yes, public API |
-| `mindcore-spi` | yes, public API |
-| `mindcore-sqlite` | yes, public API |
-| `mindcore-runtime` | yes, public API |
-| `mindcore-nshm` | yes, public API |
-| `mindcore-cli` | yes, public API |
-| `mindcore-daemon` | no, `publish = false` |
-| `mindcore-reference` | no, `publish = false` |
-| `mindcore-consumer-tests` | no, `publish = false` |
+Publishing follows the topological order of `PUBLISHABLE`. Each public crate pins the registry version of the crates it depends on, so this order lets crates.io resolve every upload. The order does not claim that every crate depends on every earlier crate.
 
-Publishing follows the table's topological order. Each public crate pins the registry version of the crates it depends on, so this order lets crates.io resolve every upload. The order does not claim that every crate depends on every earlier crate.
+Entry-point crates are the supported surface for hosts. Their internal foundation crates publish alongside them because crates.io requires transitive dependencies in a public dependency graph to publish with the entry-point crates. Private crates under `crates/` and app-owned Native Shell module crates under `apps/mind-viewer/ext/` set `publish = false` and refuse `cargo publish`. They build only from a checkout as delivery tools, viewer extensions, and internal test crates, not as supported public APIs.
+
+Machine configuration owns version authority. `Cargo.toml` declares dependency ranges, `Cargo.lock` records resolved versions, [release tags](https://github.com/42ch-dev/mindcore/tags) carry published identities, and `tooling/semver/check.mjs` checks the policy.
 
 ## Cargo features
 
 The knowledge, SPOKE, and deliberation layers are additive Cargo features of `mindcore-runtime`, not separate crates. `mindcore-sqlite`, `mindcore-spi`, and `mindcore-nshm` define their own feature switches. Each crate's `Cargo.toml` declares its feature set and default features.
+
+`mindcore-runtime` defaults to `default = ["spoke", "deliberation"]`, which includes the `Mind` facade, the SPOKE protocol adapter, and the reasoner-driven settlement path with no transport. Set `default-features = false` to select a narrower or serving build:
+
+| Selection | What it compiles |
+| --- | --- |
+| `features = ["knowledge"]` | Document grammar, compiler, and bare-Git store only. No SQLite and no SPOKE protocol adapter. |
+| `features = ["spoke"]` | `knowledge` plus the `Mind` facade, the SPOKE protocol adapter, and the in-process entry points. Transport-free. |
+| `features = ["deliberation"]` | The reasoner-driven settlement path (`Mind::deliberate`). Enables `spoke` and forwards `mindcore-spi/deliberation`. |
+| `features = ["serving"]` | The Connect serving API. Enables `deliberation`, `spoke`, and `mindcore-sqlite/serving`, and adds `spoke-connect` with its remote adapter plus `tokio-completion`. |
+
+`tokio-completion` is the host-selected async executor adapter and stays off by default. `mindcore-sqlite` also defines `serving` (which adds `spoke-connect`) and `test-gates`. `mindcore-spi` enables `deliberation` by default and turns it off with `default-features = false`.
+
+`mindcore-nshm` has no default features. It depends on `mindcore-runtime` with `default-features = false, features = ["spoke"]`, so its default closure handles persistence only and links no transport. Its `deliberation` feature forwards `mindcore-runtime/deliberation` and exports `handle.deliberate`.
 
 Feature names, implication chains, and each publishable crate's default feature set are part of the published contract:
 
@@ -60,7 +65,7 @@ Two upstream dependency rules govern version bumps:
 - `mindcore-spi` declares the `test-scoring` feature. It is a test-only probe and must not ship.
 - `[workspace.package] version` is not valid SemVer.
 
-Every static rule applies to the six public crates. The three private crates under `crates/` (`mindcore-daemon`, `mindcore-reference`, and `mindcore-consumer-tests`) plus the app-owned `mind-viewer-folder-source` workspace member under `apps/mind-viewer/ext/folder-source` are never packaged. Both `publish = false` and versionless internal `path` dependencies are legal in private crates.
+Every static rule applies to the crates listed in `PUBLISHABLE` in `tooling/semver/check.mjs`. Private crates under `crates/` and app-owned module crates under `apps/mind-viewer/ext/` are never packaged. Both `publish = false` and versionless internal `path` dependencies are legal in private crates.
 
 ### API diff checks
 

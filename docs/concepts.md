@@ -2,6 +2,10 @@
 
 Agent systems often blur observation, adopted knowledge, and current belief into one mutable table. Mindcore separates those three kinds of state because each answers a different question and changes on a different trigger. The normative contract lives in [`.agents/specs/architecture/mind-model.md`](../.agents/specs/architecture/mind-model.md).
 
+![Mindcore architecture: daemon, Native Shell module, and CLI call mindcore-runtime over mindcore-spi and the spoke feature, backed by mindcore-sqlite and mindcore-base](assets/architecture.svg)
+
+Mind Viewer (`apps/mind-viewer`) is a Native Shell host of the `"mindcore"` module rather than a separate kernel. `mindcore-sqlite` enforces one cross-process `ReadWrite` writer under a companion lock while `ReadOnly` readers share the file and `SharedSqlite` handles run single-transaction pure-SQLite writes concurrently. Publisher-less record updates and deletions also settle in one SQLite transaction without a journal publisher, as described in [Storage compatibility](storage-compatibility.md).
+
 ## Three records, three questions
 
 The table shows the three record layers, the question each answers, and what changes it.
@@ -33,7 +37,9 @@ A retained record keeps the candidate's placement (`space`, `subject`, and conte
 
 ### Idempotency and replay
 
-Every mutation carries an idempotency key. Replaying a key returns the recorded outcome instead of repeating the effect. A second review of a consumed candidate is refused.
+Keyed writes carry a caller key of `1..=128` control-free bytes: `capture`, `review`, `absorb`, `adopt`, `knowledge_put`, `knowledge_put_carrier`, `knowledge_supersede`, `knowledge_revoke`, and `write_document`. Sending the same key with the same request replays the recorded outcome and receipt (`replayed: true`) instead of repeating the effect. Sending a different request under that key returns `IDEMPOTENCY_CONFLICT`. Receipt resolution runs only under the handle's own principal and Mind after re-reading the live grant. An uncertain settlement stays `OUTCOME_UNCERTAIN` and resolves when repeated under the same key. A second review of a consumed candidate is refused.
+
+`ensure_subject` takes no caller key and is naturally idempotent. `freeze` and `unfreeze` are SPOKE space-status operations whose request DTOs require `idempotency_key`, and they answer their own response types outside the facade's `WriteReceipt` set. See [Idempotent writes and receipts](../.agents/specs/architecture/facade.md#idempotent-writes-and-receipts).
 
 A replayed failure returns its original code, message, and retry class. An unrecognized recorded code becomes one generic terminal `InternalError`. Because the same key can only replay that failure, it never implies that a second attempt could produce a different result.
 
@@ -74,7 +80,7 @@ A create passes `expected_base_revision = None` and succeeds only when the entry
 
 Retirement is a marker, not a deletion. `knowledge_supersede` marks a live entry superseded by another live entry, and `knowledge_revoke` withdraws a live entry without a successor (both return `KnowledgeRetireOutcome`). Both refuse registered carriers and reserved `spec.` document entries, and they enforce `expected_base_revision` when provided. A retired entry resolves to its live terminal through the retirement chain, bounded at 32 edges. When a chain cannot resolve (because of a cycle, an ambiguous merge, a missing hop, or too many edges), the call refuses with `SOURCE_RETIRED` and `details.retirement_chain`.
 
-Because retirement keeps its markers, the kernel-native facade reads `Mind::knowledge_list_retired` and `Mind::knowledge_history_chain` can page retired non-document rows and walk one entry's persisted supersession lineage with retained revision checkpoints. Both require live `knowledge_read`, write nothing, and work under `ReadOnly` and `SharedSqlite`. The SPOKE wire `HistoryPort` exposes neither operation and still refuses retired rows as `NOT_FOUND`; see [Retired rows and supersession history](../.agents/specs/architecture/facade.md#retired-rows-and-supersession-history).
+Because retirement keeps its markers, the kernel-native facade reads `Mind::knowledge_list_retired` and `Mind::knowledge_history_chain` can page retired non-document rows and walk one entry's persisted supersession lineage with retained revision checkpoints. Both require live `knowledge_read` and run in one read-only transaction that rolls back without writing, so they work under `ReadOnly` and `SharedSqlite`. The SPOKE wire `HistoryPort` exposes neither operation and still refuses retired rows as `NOT_FOUND`; see [Retired rows and supersession history](../.agents/specs/architecture/facade.md#retired-rows-and-supersession-history).
 
 ### Adoption and provenance
 
@@ -84,7 +90,7 @@ Adoption resolves the source through its retirement chain before writing, so the
 
 ### Search
 
-`Mind::search` ranks admitted document sections lexically, adding a vector channel when the handle has a bound `Embedder` with a serving identity; without an embedder, without an identity, or when the embedder answers `EmbeddingsUnavailable`, it falls back to lexical ranking unchanged. `Mind::search_with_vector(query, vector, limit)` ranks under a caller-supplied `VectorQuery` without calling the host embedder.
+`Mind::search` ranks admitted document sections lexically, adding a vector channel when the handle has a bound `Embedder` with a serving identity. It embeds the query outside any transaction and validates the returned vector count, dimension, and values before ranking. Without an embedder, without an identity, or when the embedder answers `EmbeddingsUnavailable`, it falls back to lexical ranking unchanged. `Mind::search_with_vector(query, vector, limit)` ranks under a caller-supplied `VectorQuery` without calling the host embedder.
 
 Both preserve live admission and `SearchHit` semantics: the candidate set is pinned before ranking, only admitted sections are ranked, and every hit is re-derived and re-authorized on live authority. A zero `limit` returns `INVALID_INPUT` before any read. See [Admitted search and keyset pagination](../.agents/specs/architecture/facade.md#admitted-search-and-keyset-pagination) for the normative contract.
 
@@ -104,7 +110,7 @@ The deliberation workflow turns one attempt into a SPOKE `Judgment` and validate
 
 ### The unified frame
 
-`MindFrame` is the assembled three-layer view a host reads. `m1` and `m1_proc` carry hard rules and soft-procedure sections, `cognition` carries the registered carrier's derived `MindState` (absent without a current-view judgment), and `fact_knowledge` carries admitted non-carrier, non-spec `KnowledgeEntry` items. Ranked retrieval fills `m2`, while `completeness_flags.retrieval_readiness` reports each retrieval channel's readiness (`served` or `unavailable`) and the per-document `truncated` count, separate from whether a query returned any hit. Empty optional fields are omitted on the wire so older frames round-trip unchanged. The soft layers share the request's remaining budget after `m2`, and an over-budget item is named in `completeness_flags.truncated` rather than cut. The normative contract is [`facade.md`](../.agents/specs/architecture/facade.md#the-handle) and [`knowledge-layered-read-contract.md`](../.agents/specs/architecture/knowledge-layered-read-contract.md).
+`MindFrame` is the assembled three-layer view a host reads. `m1` and `m1_proc` carry hard rules and soft-procedure sections, `cognition` carries the registered carrier's derived `MindState` (absent without a current-view judgment), and `fact_knowledge` carries admitted non-carrier, non-spec `KnowledgeEntry` items. Ranked retrieval fills `m2`, while `completeness_flags.retrieval_readiness` reports each retrieval channel's readiness (`served` or `unavailable`) and the per-document `truncated` count, separate from whether a query returned any hit. Empty optional fields are omitted on the wire so older frames round-trip unchanged. The soft layers share the request's remaining budget after `m2`, and an over-budget item is named in `completeness_flags.truncated` rather than cut. Frame layers read under live `knowledge_read` admission alongside rule, retrieval, and Memory read admission. The normative contract is [`facade.md`](../.agents/specs/architecture/facade.md#the-handle) and [`knowledge-layered-read-contract.md`](../.agents/specs/architecture/knowledge-layered-read-contract.md).
 
 The same carrier is excluded from `recall_context`'s Knowledge slot: its bytes are never packed into `KnowledgeSlot.entries` or charged to the Knowledge budget, though the snapshot digest still folds every admitted live non-document row so page cursors continue packs and revalidation stays exact. Read it through `cognition_read` or `knowledge_get`.
 
@@ -118,6 +124,10 @@ These invariants define the trust boundary between a host and Mindcore:
 - **One `ReadWrite` owner per canonical file.** Within one process, `OwnerRegistry` allows one `ReadWrite` owner per canonical database file. A conflicting independent `ReadWrite` open fails with `StoreError::AlreadyOpen`, and clones share the existing owner. Across processes, a companion writer lock enforces one `ReadWrite` owner. `SharedSqlite` and `ReadOnly` secondary opens share the file safely. See [Storage compatibility](storage-compatibility.md#one-owner-per-process).
 - **Mutating operations reserve writes first.** `BEGIN IMMEDIATE` precedes any claim or revision read.
 
+`Mind::open` performs one registry read, and every later operation re-reads live state in its own transaction. The handle caches no grant and confers no grant, and `minds::list` and `minds::get` read the registry under the caller's live grants. `capture`, `recall`, and `review` call the memory adapter, and the lifecycle operations send one request each to that adapter. `knowledge_get`, `knowledge_put`, and `knowledge_list` call the scoped store on the row's collection, while `cognition_read` and `deliberate` reach the current judgment and its workflows. The [facade operation table](../.agents/specs/architecture/facade.md#the-operations) lists each call's composition and transaction.
+
 ## What Mindcore does not do
 
-Mindcore opens no listener, transport, or identity provider. Mind Viewer is the application UI. Mindcore does not move existing data between stores or providers. Listeners, transports, identity, and data movement belong to the host, and the runtime refuses to invent them.
+The facade and `MindcoreSurface` expose Mind-level operations only. Space-level capabilities beneath them form an advanced API that Mindcore does not expose on the facade, and operations not served per Mind are not composed (see [facade non-goals](../.agents/specs/architecture/facade.md#non-goals)).
+
+Mindcore opens no listener, transport, or identity provider. Mind Viewer is the application UI. Mindcore does not move existing data between stores or providers, and it ships no data migration or upgrade tool. Listeners, transports, identity, and data movement belong to the host, and the runtime refuses to invent them.

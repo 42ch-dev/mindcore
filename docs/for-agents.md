@@ -4,29 +4,20 @@ This page is for agents working **in** this repository, not embedding the librar
 
 ## Repository map
 
-The table lists the main directories in the workspace.
+The repository groups its code, checks, and contracts into these areas:
 
-| Path | Contents |
-| --- | --- |
-| `crates/mindcore-base` | Domain types, IR, and cognition derivation, with no I/O |
-| `crates/mindcore-spi` | Workflow contracts and provider interfaces |
-| `crates/mindcore-sqlite` | SQLite store, scoped ports, and embedded migrations |
-| `crates/mindcore-runtime` | Mind facade, workflow composition, and Connect serving API assembly. Includes `knowledge` (`src/knowledge`) and `spoke` (`src/spoke`) as additive Cargo features (`knowledge`, `spoke`, `deliberation`, and `serving`, with defaults `spoke` and `deliberation`) |
-| `crates/mindcore-daemon` | Unix-socket SPOKE host |
-| `crates/mindcore-nshm` | Public typed `"mindcore"` Native Shell module over the facade. This is the only in-process TypeScript-host form |
-| `crates/mindcore-cli` | Public standalone CLI, stdio JSON-RPC 2.0 MCP server, and embedded `SKILL.md` (`mindcore` binary) |
-| `crates/mindcore-reference` | Host-side rendering reference and probe |
-| `crates/mindcore-consumer-tests` | External consumer journeys |
-| `apps/mind-viewer` | Reference Mind Viewer application built on Native Shell |
-| `apps/mind-viewer/ext/folder-source` | App-owned private `mind-viewer-folder-source` workspace member (`publish = false`) |
-| `tooling/` | CI gates, migration lock checker, SemVer checker, and release scripts |
-| `.agents/specs/` | Normative architecture and data contracts |
-| `.agents/adr/` | Decision records, one decision per file |
-| `.agents/knowledge/` | Reusable implementation patterns |
-| `fixtures/` | Versioned wire fixtures used by tests |
-| `.mstar/` | Local Morning Star state, gitignored |
+- `crates/` holds the workspace crates. Read the root `Cargo.toml` for the live member list and `PUBLISHABLE` in `tooling/semver/check.mjs` for the crates that publish to crates.io.
+- `apps/` holds reference applications built on Native Shell and `mindcore-nshm`, including Mind Viewer.
+- `tooling/` holds CI and release gates, including the migration lock, SemVer checker, and docs-only classifier. `fixtures/` holds versioned wire fixtures used by tests.
+- `docs/` holds the English Diátaxis user guides.
+- `.agents/` holds tracked results (specs, ADRs, and knowledge) shared across clones. `.mstar/` holds local Morning Star process artifacts and stays gitignored.
 
-Process artifacts stay under `.mstar/`. Results under `.agents/` are tracked and shared.
+## Mind Viewer
+
+`apps/mind-viewer` is a reference living workbench built on Native Shell and `mindcore-nshm`.
+
+- Read the [Mind Viewer specification](../.agents/specs/applications/mind-viewer.md) for its architecture, consent tiers, UI contracts, and `viewer-embedder` boundaries.
+- `tooling/ci/viewer-imports.mjs` enforces the import, capability, and dependency rules in CI. Run it with `bun tooling/ci/viewer-imports.mjs apps/mind-viewer`.
 
 ## Checks
 
@@ -104,15 +95,12 @@ When a change alters the schema, a write path, or the carrier shape, follow the 
 
 ## Public API invariants
 
-When you change the runtime facade or the Native Shell module, keep these shipped contracts intact and link to their specs instead of duplicating the prose:
+When you change the runtime facade or the Native Shell module, keep the shipped contracts in these specs intact instead of restating them here:
 
-- The unified `MindFrame` carries optional `cognition`, `fact_knowledge`, and `completeness_flags.retrieval_readiness` alongside the hard-rule, retrieval, and completeness fields, and absent optional fields stay omitted on the wire. See [`facade.md`](../.agents/specs/architecture/facade.md) and [`knowledge-layered-read-contract.md`](../.agents/specs/architecture/knowledge-layered-read-contract.md).
-- `recall_context` excludes the registered cognition carrier from its packed Knowledge entries and token charge while its snapshot digest still covers every admitted live non-document row, so page cursors and revalidation stay exact.
-- `Mind::knowledge_list_retired` and `Mind::knowledge_history_chain` are kernel-native in-process reads (live `knowledge_read`, safe under `ReadOnly` and `SharedSqlite`); the SPOKE wire `HistoryPort` exposes neither.
-- `Mind::search` ranks lexically plus by vector when a bound embedder supplies a serving identity and falls back to lexical otherwise; `Mind::search_with_vector` takes an explicit query vector. Both preserve live admission and release revalidation.
-- Capture provenance is typed under `extensions.mindcore.provenance_kind` (`document_span`, `conversation_ref`, `manual_note`); non-document anchors carry no file byte span.
-- Publisher-less `Mind::update_record` and `Mind::delete_record` settle in pure-SQLite single-transaction mode under both `ReadWrite` and `SharedSqlite`; publisher-bound handles stay `ReadWrite`-only. See [Storage compatibility](storage-compatibility.md).
-- Native Shell mirrors those reads and writes (`listRetiredKnowledge`, `knowledgeHistory`, `updateRecord`, `deleteRecord`); see [`native-shell-module.md`](../.agents/specs/architecture/native-shell-module.md).
+- [`facade.md`](../.agents/specs/architecture/facade.md) defines the runtime facade surface, unified `MindFrame` reads, search, and capture provenance.
+- [`knowledge-layered-read-contract.md`](../.agents/specs/architecture/knowledge-layered-read-contract.md) defines layered Knowledge reads, `recall_context` packing, and retired and history reads.
+- [`native-shell-module.md`](../.agents/specs/architecture/native-shell-module.md) defines the Native Shell module and its mirrored client and handle methods.
+- [Storage compatibility](storage-compatibility.md) defines settlement, transaction, and publisher-mode guarantees.
 
 ## Morning Star process state
 

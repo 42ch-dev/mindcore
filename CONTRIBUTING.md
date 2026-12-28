@@ -44,11 +44,14 @@ request runs CI against the merge of its head into its base, not the pushed head
 
 A pull request or merge-queue entry is documentation-only when every file between its merge base and
 its head is one of:
-`README*.md` at the repository root, Markdown under `docs/` or `.agents/`, the root `LICENSE`,
-`docs/assets/architecture.archify.json`, `docs/assets/architecture.svg`, or a `.gitkeep` under
-`docs/` or `.agents/`. Markdown anywhere else — `crates/**` test fixtures, `tooling/**`,
-`.github/**`, other root files — is source or test input, and so is any executable, workflow,
-script or config file below the documentation trees.
+`README*.md` at the repository root, the root `llms.txt`, Markdown under `docs/` or `.agents/`,
+the root `LICENSE`, the reviewed visual assets `docs/assets/architecture.archify.json`,
+`docs/assets/architecture.svg`, `docs/assets/hero-en-light.svg`, `docs/assets/hero-en-dark.svg`,
+`docs/assets/hero-zh-light.svg`, `docs/assets/hero-zh-dark.svg` and
+`docs/assets/mind-concept.png`, or a `.gitkeep` under `docs/` or `.agents/`. Markdown anywhere
+else — `crates/**` test fixtures, `tooling/**`, `.github/**`, other root files — is source or test
+input, and so is any executable, workflow, script, config or other file below the documentation
+trees, including any other file under `docs/assets/`.
 `tooling/ci/docs-only-gate.sh` makes that call with the classifier the *base* commit carries, never
 the head's own copy, and `node --test tooling/ci/docs-only.test.mjs` tests both. `ci.yml` checks
 out the base with full history — `github.event.pull_request.base.sha` on a pull request,

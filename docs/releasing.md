@@ -192,7 +192,7 @@ Off a tag commit, `tooling/semver/check.mjs` reports the `cargo semver-checks` d
 The release pull request's minor bump makes the change releasable.
 `semver-gate` then runs `tooling/semver/check.mjs --blocking` on the merged commit to verify the new version against the previous release before any tag exists.
 
-## Check preconditions before the first release
+## Check release preconditions
 
 Verify each precondition before releasing, because each one causes `cargo publish` to fail.
 
@@ -206,9 +206,8 @@ Verify each precondition before releasing, because each one causes `cargo publis
 
 ## Crate names and Trusted Publishing
 
-All six public crates (`mindcore-base`, `mindcore-spi`, `mindcore-sqlite`, `mindcore-runtime`, `mindcore-nshm`, and `mindcore-cli`) are claimed on crates.io and have Trusted Publishing via GitHub OIDC active.
+Every crate in `PUBLISHABLE` (defined in `tooling/semver/check.mjs`) is claimed on crates.io. Each one registers this repository and `.github/workflows/release.yml` as its trusted publisher through GitHub OIDC.
 
-- `mindcore-base`, `mindcore-spi`, `mindcore-sqlite`, `mindcore-runtime`, `mindcore-nshm`, and `mindcore-cli` are all registered with this repository and `.github/workflows/release.yml` as their trusted publisher on crates.io.
 - The knowledge, SPOKE, and deliberation layers ship as additive Cargo features of `mindcore-runtime` rather than separate crates.
 - The CLI crate is named `mindcore-cli` because an unrelated third-party package already occupies `mindcore` on crates.io, while its `[[bin]]` target keeps the name `mindcore`.
 

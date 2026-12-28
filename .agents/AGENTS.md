@@ -22,7 +22,18 @@
   `{SPECS_DIR}` instead of restating it. `docs/assets/architecture.svg` is generated from
   `docs/assets/architecture.archify.json`: run Archify `finalize` to an untracked
   `docs/assets/architecture.html`, then export the light/dark SVG from the viewer. Only the source
-  JSON and the SVG are tracked.
+  JSON and the SVG are tracked. The remaining tracked files under `docs/assets/` are the README
+  visual assets `hero-{en,zh}-{light,dark}.svg` and `mind-concept.png`; no other asset belongs
+  there.
+- The root `llms.txt` is the machine-readable navigation index for AI agents and links to the
+  Diátaxis `docs/` pages, the specs/ADRs and `CONTRIBUTING.md`; it is not a second authority for
+  facts those documents own.
+- Documentation-only CI admits exact paths: `README*.md` and `llms.txt` at the root, Markdown
+  under `docs/` or `.agents/`, `LICENSE`, the reviewed `docs/assets/` visual assets listed above,
+  `docs/assets/architecture.archify.json`, and `docs/assets/architecture.svg`, plus `.gitkeep`
+  under `docs/` or `.agents/`. Any other path, including other files under `docs/assets/`, keeps
+  the change non-documentation; the allowlist lives in `tooling/ci/docs-only.mjs` and the
+  workflow fallbacks.
 - Version authority: machine configuration is the only source of dependency, host, toolchain
   and release versions — `Cargo.toml`, `Cargo.lock`, workflow/toolchain files and release tags.
   README, `docs/`, specs, ADR and knowledge MUST NOT copy scalar version pins, version-derived

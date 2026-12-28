@@ -20,7 +20,7 @@ Open a client with `MindcoreClient.open(options: OpenClientOptions)`. Pass `auth
 
 - `accessMode()` returns `AccessModeKind` with values `"read_write"`, `"shared_sqlite"`, or `"read_only"` (gated by `writer_ready` so `"read_write"` is reported only after writer setup finishes), and `tryPromoteWriter()` attempts writer promotion in place.
 - `createMind`, `listMinds`, `getMind`, and `openMind` manage Mind lifecycles, and `openMindAs(mindId, principalId)` opens a cell principal's granted handle.
-- Rust hosts can call `client.set_embedder(Option<Arc<dyn Embedder>>)` (available without Cargo features, not exported to JavaScript) to install an `Embedder` for handles opened afterwards; already-open handles keep the providers snapshot they were opened with, and `set_embedder(None)` leaves the capability absent. `set_providers` installs a `Reasoner` and stays gated by the `deliberation` feature.
+- Rust hosts can call `client.set_embedder(Option<Arc<dyn Embedder>>)` (available without Cargo features, not exported to JavaScript) to install an `Embedder` for handles opened afterwards, enabling hybrid Memory ranking and vector-aware frame retrieval on those handles. Already-open handles keep the providers snapshot they were opened with, and `set_embedder(None)` clears the capability. `set_providers` installs a `Reasoner` and stays gated by the `deliberation` feature.
 - `MindcoreClient.parseRefusal(error)` returns `MindcoreRefusal | null` and keeps both `code` and `details`.
 
 ### `MindHandle`
