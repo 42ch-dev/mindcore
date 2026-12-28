@@ -114,7 +114,14 @@ export function normalizeChoice(value: unknown): ConsentChoice | null {
   if (raw.tier === "structured_shot") {
     const target = structuredShotTarget(raw.target);
     if (target === null || target.harness !== raw.entry) return null;
-    return { entry: raw.entry, tier: "structured_shot", target };
+    // A host-managed destination names no provider override; its sentinel never enters labels.
+    const model = target.model === null
+      ? null
+      : {
+          provider: target.model.provider === "host_managed" ? null : target.model.provider,
+          modelId: target.model.modelId,
+        };
+    return { entry: raw.entry, tier: "structured_shot", target: { ...target, model } };
   }
   return null;
 }

@@ -3,6 +3,7 @@
 import { MindcoreClient } from "mindcore";
 import type { MindInfo, ProfileInput, ProfileView } from "mindcore";
 import process from "process";
+import { attachEmbedder, loadEmbedderConfig } from "./embedder";
 
 /** The one local tenant and caller: this app is a single-user desktop reader. */
 const TENANT = "local";
@@ -30,13 +31,20 @@ export async function openClient(
     throw new Error("the host gave no authority root");
   }
   const withJournal = options?.withJournal !== false;
-  return MindcoreClient.open({
+  const client = await MindcoreClient.open({
     authorityRoot,
     tenant: TENANT,
     principalId: PRINCIPAL,
     ...(withJournal ? { journalDir: `${authorityRoot}/tenants/${TENANT}` } : {}),
     mode: "auto",
   });
+  // Every Mind opened from this client sees the configured embedder before its first query.
+  try {
+    attachEmbedder(client, await loadEmbedderConfig());
+  } catch {
+    // Attachment failure never blocks opening a client; retrieval stays lexical.
+  }
+  return client;
 }
 
 function refusalReason(error: unknown): string | null {

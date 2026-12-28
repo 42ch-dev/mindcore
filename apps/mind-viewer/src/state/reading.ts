@@ -47,7 +47,7 @@ export interface PriorJudgment {
   evidence: EvidenceRef[];
 }
 
-/** One earlier version of a superseded Knowledge fact, stored under `extensions.mindcore.prior_versions`. */
+/** One earlier version of a superseded Knowledge fact, read from the kernel history chain. */
 export interface PriorKnowledgeVersion {
   text: string;
   date: string | null;
@@ -71,7 +71,9 @@ export interface ReadingItem {
   tag: ItemTag | null;
   /** The judgment this one revises; only a current judgment carries one. */
   prior: PriorJudgment | null;
-  /** Optimistic-concurrency revision of a Knowledge entry; never rendered on the reading path. */
+  /** Every earlier judgment this one revises, newest first; only a current judgment carries one. */
+  priorChain?: PriorJudgment[];
+  /** Optimistic-concurrency revision of a record or Knowledge entry; never rendered on the reading path. */
   revision?: number | null;
   /** Stored provenance anchor of a Knowledge entry, preserved across supersede. */
   sourceAnchor?: unknown | null;
@@ -79,7 +81,7 @@ export interface ReadingItem {
   entryType?: string;
   /** Stored canonical name of a Knowledge entry. */
   canonicalName?: string;
-  /** Earlier versions recorded when a Knowledge fact superseded previous ones. */
+  /** Legacy extension-recorded prior versions; no longer populated (kernel history serves this). */
   priorVersions?: PriorKnowledgeVersion[];
 }
 
@@ -271,6 +273,7 @@ async function readMemory(
         evidence: record.evidence ?? [],
         tag: contributions?.memoryRecordIds.includes(record.recordId) ? "new" : null,
         prior: null,
+        revision: record.revision,
       });
     }
     cursor = page.nextCursor ?? null;
@@ -303,7 +306,6 @@ async function readKnowledge(
         sourceAnchor: entry.sourceAnchor ?? null,
         entryType: entry.entryType,
         canonicalName: entry.canonicalName,
-        priorVersions: priorVersionsOf(entry.extensions),
       });
     }
     cursor = page.nextCursor ?? null;
@@ -340,16 +342,30 @@ async function readCognition(
       continue;
     }
     let earlier = null;
-    if (entry.supersedes !== null) {
-      const previous = history.get(entry.supersedes);
-      if (previous === undefined || previous >= index) {
+    const priorChain: PriorJudgment[] = [];
+    let supersedes = entry.supersedes;
+    let cursor = index;
+    const seen = new Set<string>([entry.id]);
+    while (supersedes !== null) {
+      const previous = history.get(supersedes);
+      if (previous === undefined || previous >= cursor) {
         throw new ReadingShapeError("the superseded judgment is missing from earlier history");
       }
-      earlier = judgment(cognition.records[previous]);
-      if (earlier === null || earlier.target !== entry.target) {
+      const priorEntry = judgment(cognition.records[previous]);
+      if (priorEntry === null || priorEntry.target !== entry.target) {
         throw new ReadingShapeError("the superseded record is not a judgment about this target");
       }
+      if (seen.has(priorEntry.id)) break;
+      seen.add(priorEntry.id);
+      priorChain.push({
+        statement: priorEntry.statement,
+        date: priorEntry.date,
+        evidence: priorEntry.evidence,
+      });
+      cursor = previous;
+      supersedes = priorEntry.supersedes;
     }
+    if (priorChain.length > 0) earlier = priorChain[0];
     items.push({
       id: entry.id,
       text: entry.statement,
@@ -358,6 +374,7 @@ async function readCognition(
       evidence: entry.evidence,
       tag: tagOf(contributions, index),
       prior: earlier,
+      ...(priorChain.length > 0 ? { priorChain } : {}),
     });
   }
   return items;
@@ -478,33 +495,6 @@ function quoteSpan(value: unknown): Record<string, unknown> | null {
 export function quoteDate(value: unknown): string | null {
   const span = quoteSpan(value);
   return span === null ? null : textMember(span, "as_of");
-}
-
-/** Parses `extensions.mindcore.prior_versions` safely, ignoring malformed entries. */
-function priorVersionsOf(extensions: unknown): PriorKnowledgeVersion[] {
-  const raw = bag(bag(extensions)?.["mindcore"])?.["prior_versions"];
-  if (!Array.isArray(raw)) return [];
-  const versions: PriorKnowledgeVersion[] = [];
-  for (const item of raw) {
-    const object = bag(item);
-    const text = textMember(object, "text");
-    if (object === null || text === null) continue;
-    const entryId = textMember(object, "entryId") ?? undefined;
-    let evidence: EvidenceRef[] = [];
-    try {
-      evidence = evidenceOf(object["evidence"]);
-    } catch {
-      evidence = [];
-    }
-    versions.push({
-      text,
-      date: textMember(object, "date"),
-      path: textMember(object, "path"),
-      evidence,
-      ...(entryId !== undefined ? { entryId } : {}),
-    });
-  }
-  return versions;
 }
 
 /** A projected reference set, narrowed to its five members. */

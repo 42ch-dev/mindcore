@@ -25,6 +25,7 @@ const SOURCE_LABELS: Record<ContextPreviewSource, string> = {
   knowledge: "知识",
   rule: "硬约束",
   procedure: "硬约束",
+  cognition: "认知判断",
 };
 
 const noteStyle = {

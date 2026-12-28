@@ -29,6 +29,7 @@ import {
 import {
   isRevisionConflict,
   loadContextPreview,
+  loadKnowledgeHistory,
   loadPendingCandidates,
   loadWithdrawnKnowledge,
   reviewCandidate,
@@ -106,8 +107,6 @@ export interface FamiliesProps {
   accessMode?: AccessMode;
   /** Client runner carrying optional `.review` for pure-SQLite candidate review. */
   reviewClient?: UseClient;
-  /** Optional non-display authority namespace for the local withdrawn disclosure ledger. */
-  ledgerNamespace?: string;
   /** Optional callback invoked when a write hits `READ_ONLY_SECONDARY`. May return resolved copy. */
   onWriteRefused?: (error: unknown) => string | void;
 }
@@ -324,14 +323,14 @@ export function createFamiliesController(props: FamiliesProps) {
     return () => { active = false; };
   });
 
-  // Load withdrawn Knowledge disclosure ledger whenever Mind or revisions change.
+  // Load kernel-backed withdrawn Knowledge entries whenever Mind or revisions change.
   effect(() => {
     const mindId = props.mindId;
-    const ledgerNamespace = props.ledgerNamespace;
+    const client = untracked(() => props.client);
     void props.revision;
     void workbenchRevision();
     let active = true;
-    void loadWithdrawnKnowledge(mindId, ledgerNamespace).then(
+    void loadWithdrawnKnowledge(mindId, { client }).then(
       (items) => {
         if (active) withdrawnItems.set(items);
       },
@@ -550,7 +549,6 @@ export function createFamiliesController(props: FamiliesProps) {
       initiatedMind,
       target,
       { client: props.client },
-      props.ledgerNamespace,
     ).then(
       () => {
         if (isStale()) return;
@@ -582,15 +580,22 @@ export function createFamiliesController(props: FamiliesProps) {
     modalRefreshing.set(true);
     const scopedRun = props.runs >= 2 ? props.latestRunId : null;
     void loadFamily(initiatedMind, "knowledge", scopedRun, { client: props.client }).then(
-      (view) => {
+      async (view) => {
+        if (isStale()) return;
+        const direct = view.items.find((entry) => entry.id === target.id) ?? null;
+        let fresh = direct;
+        if (fresh === null) {
+          // A superseded entry now lives in the kernel history chain of its live successor.
+          for (const candidate of view.items) {
+            const history = await loadKnowledgeHistory(initiatedMind, candidate.id, { client: props.client });
+            if (history.some((version) => version.entryId === target.id)) {
+              fresh = candidate;
+              break;
+            }
+          }
+        }
         if (isStale()) return;
         modalRefreshing.set(false);
-        const fresh =
-          view.items.find((entry) => entry.id === target.id) ??
-          view.items.find((entry) =>
-            entry.priorVersions?.some((pv) => pv.entryId === target.id),
-          ) ??
-          null;
         workbenchRevision.set(workbenchRevision() + 1);
         if (mode === "supersede") {
           supersedeConflict.set(false);

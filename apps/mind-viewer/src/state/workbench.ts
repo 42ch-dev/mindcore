@@ -1,15 +1,16 @@
-// Workbench state layer for Mind Viewer: deterministic Agent Context Preview, pending candidate
-// review queue (supporting Option 2a pure-SQLite review in `shared_sqlite`), and Knowledge
-// supersede/revoke with a durable local withdrawn disclosure ledger.
+// Workbench state layer for Mind Viewer: deterministic three-layer Agent Context Preview,
+// pending candidate review queue (supporting Option 2a pure-SQLite review in `shared_sqlite`),
+// kernel-backed Knowledge history/withdrawn lists and quiet Memory/Knowledge corrections.
 import { MindcoreClient } from "mindcore";
 import type {
   EvidenceRef,
   FrameProcedureView,
   FrameRuleView,
+  KnowledgeEntryView,
   MemoryCandidateView,
+  MemoryRecordView,
   MindHandle,
 } from "mindcore";
-import { Storage } from "nsh";
 import {
   quoteDate,
   withMindHandle,
@@ -17,6 +18,8 @@ import {
   type ReadingAccess,
   type ReadingItem,
 } from "./reading";
+import { normalizeAccessMode } from "./minds";
+import type { EmbedderBridge, FrameVectorQueryLike } from "./embedder";
 
 export type { PriorKnowledgeVersion };
 
@@ -24,7 +27,12 @@ export type { PriorKnowledgeVersion };
 export type ContextBudgetPreset = "compact" | "standard";
 
 /** Source family label for one item admitted into the context preview. */
-export type ContextPreviewSource = "memory" | "knowledge" | "rule" | "procedure";
+export type ContextPreviewSource =
+  | "memory"
+  | "knowledge"
+  | "rule"
+  | "procedure"
+  | "cognition";
 
 /** One readable item admitted into an Agent Context Preview (no raw IDs, scores, or cursors). */
 export interface ContextPreviewItem {
@@ -33,15 +41,33 @@ export interface ContextPreviewItem {
   source: ContextPreviewSource;
   path: string | null;
   date: string | null;
+  /** True when the item came from a `manual_note` provenance. */
+  manual?: boolean;
+}
+
+/** Honest retrieval channel readiness and mode shown beside the preview. */
+export interface ContextPreviewRetrieval {
+  mode: "hybrid" | "keyword";
+  fallback: boolean;
+  endpoint: string | null;
+  readiness: { lexical: string; vector: string; truncated: number } | null;
 }
 
 /** What the Agent Context Preview renders for one Mind, query, and budget preset. */
 export interface ContextPreviewView {
   preset: ContextBudgetPreset;
   hardConstraints: ContextPreviewItem[];
+  cognition: ContextPreviewItem[];
   budgetedHits: ContextPreviewItem[];
   truncated: boolean;
   empty: boolean;
+  retrieval: ContextPreviewRetrieval;
+}
+
+/** Optional embedder inputs for the context preview. */
+export interface ContextPreviewOptions {
+  embedder?: EmbedderBridge;
+  embedderEndpoint?: string | null;
 }
 
 /** One pending Memory candidate awaiting review. */
@@ -64,7 +90,7 @@ export interface PendingCandidatesResult {
   restricted: boolean;
 }
 
-/** One Knowledge entry recorded locally after an explicit revoke so its withdrawal stays visible. */
+/** One revoked Knowledge entry read from the kernel's retired list. */
 export interface WithdrawnKnowledgeItem {
   entryId: string;
   text: string;
@@ -75,11 +101,18 @@ export interface WithdrawnKnowledgeItem {
   evidence: EvidenceRef[];
 }
 
+/** One tombstoned Memory record read from the kernel's tombstone-inclusive list. */
+export interface WithdrawnMemoryItem {
+  recordId: string;
+  text: string;
+  withdrawnAt: string;
+  revision: number;
+}
+
 /** Result of replacing one Knowledge fact with a newer statement. */
 export interface SupersedeKnowledgeResult {
   entryId: string;
   revision: number;
-  priorVersions: PriorKnowledgeVersion[];
 }
 
 /** Result of revoking one Knowledge fact. */
@@ -104,15 +137,13 @@ const CONTEXT_BUDGETS: Record<ContextBudgetPreset, ContextBudgetConfig> = {
 };
 
 const CANDIDATE_PAGE_LIMIT = 100;
-const WITHDRAWN_KEY_PREFIX = "withdrawnKnowledge";
-const DEFAULT_LEDGER_NAMESPACE = "default";
+const WITHDRAWN_MEMORY_PAGE_LIMIT = 100;
+const RETIRED_KNOWLEDGE_PAGE_LIMIT = 512;
+const WITHDRAWN_MEMORY_FALLBACK_TEXT = "已撤回的记忆";
+const MANUAL_NOTE_FALLBACK = "手动补充";
 const DEFAULT_COUNTERPARTY = "viewer_preview";
 const DEFAULT_SCENE_CTX = "";
 const RECALL_SELECTION_ALL = { mode: "subject_all" };
-
-// Mirrors the durable local withdrawn ledger for immediate consistency and safe fallback when
-// host `Storage` throws or is unavailable in isolated unit tests.
-const memoryWithdrawnLedger = new Map<string, WithdrawnKnowledgeItem[]>();
 
 /** Whether `error` is a Knowledge optimistic-concurrency conflict (`STORED_REVISION_STALE` or `REVISION_CONFLICT`). */
 export function isRevisionConflict(error: unknown): boolean {
@@ -132,18 +163,41 @@ function isProfileAbsent(error: unknown): boolean {
   return textMember(details, "reason") === "PROFILE_ABSENT";
 }
 
+/** Settled record writes and reviews use the journal-less runner when the client would journal. */
+function settleAccess(access: ReadingAccess): ReadingAccess {
+  const review = access.useClient?.review;
+  if (!review) return access;
+  const client = access.client;
+  if (!client) return { useClient: review };
+  return normalizeAccessMode(client.accessMode()) === "shared_sqlite" ? { useClient: review } : access;
+}
+
 /**
- * Loads a deterministic Agent Context Preview using both `assembleMindFrame` (hard constraints and
- * completeness flags) and `recallContext` (ranked Memory records and Knowledge facts).
+ * Loads a deterministic Agent Context Preview using both `assembleMindFrame` (hard constraints,
+ * cognition, admitted facts and completeness flags) and `recallContext` (ranked Memory records
+ * and Knowledge facts).
  */
 export async function loadContextPreview(
   mindId: string,
   query: string,
   preset: ContextBudgetPreset,
   access: ReadingAccess = {},
+  options: ContextPreviewOptions = {},
 ): Promise<ContextPreviewView> {
   const config = CONTEXT_BUDGETS[preset];
   const trimmedQuery = query.trim();
+  const embedder = options.embedder;
+
+  let vectorQuery: FrameVectorQueryLike | null = null;
+  let embedFailed = false;
+  if (embedder && trimmedQuery.length > 0) {
+    try {
+      vectorQuery = await embedder.embedQuery(trimmedQuery);
+    } catch {
+      vectorQuery = null;
+    }
+    embedFailed = vectorQuery === null;
+  }
 
   return withMindHandle(mindId, async (handle) => {
     const subject = await resolvePreviewSubject(handle, mindId);
@@ -155,17 +209,25 @@ export async function loadContextPreview(
       maxBytes: config.maxTokens,
       ...(trimmedQuery.length > 0 ? { query: trimmedQuery } : {}),
     };
+    const retrieval = vectorQuery
+      ? {
+          text: trimmedQuery,
+          query: { vector: vectorQuery.vector, identity: vectorQuery.identity },
+          k: config.k,
+          perDocumentCap: config.perDocumentCap,
+        }
+      : {
+          text: trimmedQuery,
+          k: config.k,
+          perDocumentCap: config.perDocumentCap,
+        };
 
     const [frame, pack] = await Promise.all([
       handle.assembleMindFrame({
         recall: recallInput,
         counterpartyId: DEFAULT_COUNTERPARTY,
         sceneCtx: DEFAULT_SCENE_CTX,
-        retrieval: {
-          text: trimmedQuery,
-          k: config.k,
-          perDocumentCap: config.perDocumentCap,
-        },
+        retrieval,
         budget: config.maxTokens,
         now,
       }),
@@ -201,34 +263,99 @@ export async function loadContextPreview(
       }
     }
 
+    const cognition = parseFrameCognition(frame.cognition);
+
     const paths = new Map<string, string | null>();
     const budgetedHits: ContextPreviewItem[] = [];
-
+    const seenKnowledge = new Set<string>();
+    const packKnowledge = new Map<string, KnowledgeEntryView>();
     for (const entry of pack.knowledge) {
-      // Exclude carrier entries, spec documents, and anything that is not a readable fact.
-      if (entry.entryType !== "fact") continue;
+      packKnowledge.set(entry.entryId, entry);
+    }
+
+    async function pushKnowledgeEntry(
+      entry: KnowledgeEntryView,
+      key: string,
+    ): Promise<void> {
+      if (seenKnowledge.has(key)) return;
+      if (entry.entryType !== "fact") return;
       const text = textMember(bag(entry.body), "summary");
-      if (text === null || text.trim().length === 0) continue;
+      if (text === null || text.trim().length === 0) return;
+      seenKnowledge.add(key);
       const path = await resolveFirstPath(handle, paths, entry.evidence ?? []);
+      const manual = isManualKnowledgeEntry(entry);
       budgetedHits.push({
-        key: `knowledge:${entry.entryId}`,
+        key,
         text,
         source: "knowledge",
         path,
         date: quoteDate(entry.sourceAnchor),
+        ...(manual ? { manual: true } : {}),
       });
+    }
+
+    // Admitted fact Knowledge items from the frame join `pack.knowledge` for their summary text.
+    for (const rawFact of frame.facts) {
+      const fact = bag(rawFact);
+      const entryId = textMember(fact, "entry_id") ?? textMember(fact, "entryId");
+      if (entryId !== null) {
+        const key = `knowledge:${entryId}`;
+        const entry = packKnowledge.get(entryId);
+        if (entry !== undefined) {
+          await pushKnowledgeEntry(entry, key);
+        } else {
+          const text = textMember(fact, "summary") ?? textMember(bag(fact?.["body"]), "summary");
+          if (text === null || text.trim().length === 0 || seenKnowledge.has(key)) continue;
+          seenKnowledge.add(key);
+          const manual = isManualFact(fact);
+          budgetedHits.push({
+            key,
+            text,
+            source: "knowledge",
+            path: null,
+            date: quoteDate(fact),
+            ...(manual ? { manual: true } : {}),
+          });
+        }
+        continue;
+      }
+      // A frame fact carrying its own text (no entry id) still joins the hits.
+      const text =
+        textMember(fact, "text") ??
+        textMember(bag(fact?.["body"]), "text") ??
+        textMember(bag(fact?.["content"]), "text");
+      if (text === null || text.trim().length === 0) continue;
+      const dedupe = textMember(fact, "source_id") ?? text;
+      const key = `knowledge:${dedupe}`;
+      if (seenKnowledge.has(key)) continue;
+      seenKnowledge.add(key);
+      const manual = isManualFact(fact);
+      budgetedHits.push({
+        key,
+        text,
+        source: "knowledge",
+        path: null,
+        date: quoteDate(fact),
+        ...(manual ? { manual: true } : {}),
+      });
+    }
+
+    for (const entry of pack.knowledge) {
+      await pushKnowledgeEntry(entry, `knowledge:${entry.entryId}`);
     }
 
     for (const record of pack.records) {
       const text = textMember(bag(record.content), "text");
       if (text === null || text.trim().length === 0) continue;
       const path = await resolveFirstPath(handle, paths, record.evidence ?? []);
+      const manual = isManualMemoryRecord(record);
       budgetedHits.push({
         key: `memory:${record.recordId}`,
         text,
         source: "memory",
         path,
         date: quoteDate(record.provenance),
+        ...(manual ? { manual: true } : {}),
       });
     }
 
@@ -238,15 +365,120 @@ export async function loadContextPreview(
     const truncated =
       truncatedEntries.length > 0 ||
       frame.completenessFlags.overflowHalt;
-    const empty = hardConstraints.length === 0 && budgetedHits.length === 0;
+    const empty =
+      hardConstraints.length === 0 &&
+      cognition.length === 0 &&
+      budgetedHits.length === 0;
+    const rawReadiness = frame.completenessFlags.retrievalReadiness ?? null;
+    const readiness = rawReadiness === null
+      ? null
+      : {
+          lexical: rawReadiness.lexical,
+          vector: rawReadiness.vector,
+          truncated: rawReadiness.truncated,
+        };
+    const mode = readiness?.vector === "served" ? "hybrid" : "keyword";
+    const fallback = Boolean(embedder) && trimmedQuery.length > 0 && embedFailed;
 
     return {
       preset,
       hardConstraints,
+      cognition,
       budgetedHits,
       truncated,
       empty,
+      retrieval: {
+        mode,
+        fallback,
+        endpoint: options.embedderEndpoint ?? null,
+        readiness,
+      },
     };
+  }, access);
+}
+
+/** Parses the selected current judgment of each frame cognition item into preview items. */
+function parseFrameCognition(value: unknown): ContextPreviewItem[] {
+  const items = bag(bag(value)?.["cognition"])?.["items"];
+  if (!Array.isArray(items)) return [];
+  const out: ContextPreviewItem[] = [];
+  for (const item of items) {
+    const itemBag = bag(item);
+    const selectedId = textMember(bag(itemBag?.["selection"]), "selected_record_id");
+    if (selectedId === null) continue;
+    const assessments = itemBag?.["assessments"];
+    if (!Array.isArray(assessments)) continue;
+    const assessment = assessments
+      .map(bag)
+      .find((candidate) => textMember(candidate, "record_id") === selectedId);
+    if (assessment === null || assessment === undefined) continue;
+    const metadata = bag(bag(assessment["extensions"])?.["mindcore"]);
+    const statement = textMember(metadata, "statement");
+    if (statement === null || statement.trim().length === 0) continue;
+    out.push({
+      key: `cognition:${selectedId}`,
+      text: statement,
+      source: "cognition",
+      path: null,
+      date: textMember(metadata, "as_of"),
+    });
+  }
+  return out;
+}
+
+function isManualProvenance(value: unknown): boolean {
+  const mindcore = bag(value)?.["mindcore"];
+  return textMember(mindcore, "provenance_kind") === "manual_note";
+}
+
+function isManualKnowledgeEntry(entry: KnowledgeEntryView): boolean {
+  if (isManualProvenance(entry.extensions)) return true;
+  const anchor = bag(entry.sourceAnchor);
+  return isManualProvenance(anchor?.["extensions"]);
+}
+
+function isManualFact(fact: Record<string, unknown> | null): boolean {
+  return isManualProvenance(fact?.["extensions"]);
+}
+
+function isManualMemoryRecord(record: MemoryRecordView): boolean {
+  if (isManualProvenance(record.extensions)) return true;
+  const provenance = bag(record.provenance);
+  if (isManualProvenance(provenance?.["extensions"])) return true;
+  const anchors = provenance?.["anchors"];
+  if (!Array.isArray(anchors)) return false;
+  return anchors.some((anchor) => isManualProvenance(bag(anchor)?.["extensions"]));
+}
+
+/**
+ * Loads one Knowledge fact's persisted supersession history (newest predecessor first), read
+ * from the kernel chain. A cycle or truncated walk returns the available predecessors as-is.
+ */
+export async function loadKnowledgeHistory(
+  mindId: string,
+  entryId: string,
+  access: ReadingAccess = {},
+): Promise<PriorKnowledgeVersion[]> {
+  return withMindHandle(mindId, async (handle) => {
+    const chain = await handle.knowledgeHistory(entryId);
+    const paths = new Map<string, string | null>();
+    const predecessors = chain.nodes.filter((node) => node.entryId !== entryId).reverse();
+    const versions: PriorKnowledgeVersion[] = [];
+    for (const node of predecessors) {
+      const entry = node.entry;
+      const text = textMember(bag(entry.body), "summary");
+      if (text === null) continue;
+      const evidence = entry.evidence ?? [];
+      const path = await resolveFirstPath(handle, paths, evidence);
+      versions.push({
+        text,
+        date: quoteDate(entry.sourceAnchor),
+        path,
+        evidence,
+        entryId: node.entryId,
+      });
+    }
+    return versions;
   }, access);
 }
 
@@ -336,8 +568,7 @@ export async function reviewCandidate(
 }
 
 /**
- * Replaces one live Knowledge fact with `newStatement`, preserving its `sourceAnchor` and chaining
- * its previous text into `extensions.mindcore.prior_versions`.
+ * Replaces one live Knowledge fact with `newStatement`, preserving its `sourceAnchor`.
  *
  * If the server-side `supersedeKnowledge` CAS check fails (for example with
  * `STORED_REVISION_STALE`), the newly created draft entry is best-effort revoked so no duplicate
@@ -359,17 +590,6 @@ export async function supersedeKnowledgeItem(
   }
 
   return withMindHandle(mindId, async (handle) => {
-    const priorEntry: PriorKnowledgeVersion = {
-      text: target.text,
-      date: target.date,
-      path: target.path,
-      evidence: target.evidence,
-      entryId: target.id,
-    };
-    const priorVersions: PriorKnowledgeVersion[] = [
-      priorEntry,
-      ...(target.priorVersions ?? []),
-    ];
     const newEntryId = `ke_fact_${crypto.randomUUID().replace(/-/g, "")}`;
     const entry = {
       schema_version: 1,
@@ -378,11 +598,7 @@ export async function supersedeKnowledgeItem(
       canonical_name: target.canonicalName ?? "record",
       status: "confirmed",
       body: { summary: trimmed },
-      extensions: {
-        mindcore: {
-          prior_versions: priorVersions,
-        },
-      },
+      extensions: {},
       source_anchor: buildReplacementAnchor(target, newEntryId),
     };
 
@@ -415,19 +631,15 @@ export async function supersedeKnowledgeItem(
     return {
       entryId: created.entry.entryId,
       revision: created.entry.revision ?? 1,
-      priorVersions,
     };
   }, access);
 }
 
-/**
- * Revokes one live Knowledge fact and appends it to the durable local withdrawn disclosure ledger.
- */
+/** Revokes one live Knowledge fact; the kernel's retired list carries it afterwards. */
 export async function revokeKnowledgeItem(
   mindId: string,
   target: ReadingItem,
   access: ReadingAccess = {},
-  ledgerNamespace = DEFAULT_LEDGER_NAMESPACE,
 ): Promise<RevokeKnowledgeResult> {
   return withMindHandle(mindId, async (handle) => {
     const result = await handle.revokeKnowledge({
@@ -436,93 +648,244 @@ export async function revokeKnowledgeItem(
       expectedBaseRevision: target.revision ?? undefined,
     });
 
-    const withdrawn: WithdrawnKnowledgeItem = {
-      entryId: target.id,
-      text: target.text,
-      date: target.date,
-      path: target.path,
-      withdrawnAt: new Date().toISOString(),
-      revision: result.revision,
-      evidence: target.evidence,
-    };
-    await recordWithdrawnKnowledge(mindId, withdrawn, ledgerNamespace);
-
     return {
       entryId: result.entryId,
       revision: result.revision,
-      withdrawn,
+      withdrawn: {
+        entryId: target.id,
+        text: target.text,
+        date: target.date,
+        path: target.path,
+        withdrawnAt: new Date().toISOString(),
+        revision: result.revision,
+        evidence: target.evidence,
+      },
     };
   }, access);
 }
 
-/** Derives a compact non-display storage namespace for one authority root. */
-export function ledgerNamespaceFor(authorityRoot: string): string {
-  // Two independent 32-bit FNV-1a lanes keep the key distinct without storing host paths.
-  let h1 = 0x811c9dc5;
-  let h2 = 0x01000193;
-  for (let i = 0; i < authorityRoot.length; i++) {
-    const code = authorityRoot.charCodeAt(i);
-    h1 ^= code;
-    h1 = Math.imul(h1, 0x01000193);
-    h2 ^= code ^ (i & 0xff);
-    h2 = Math.imul(h2, 0x85ebca6b);
-  }
-  return `${(h1 >>> 0).toString(16).padStart(8, "0")}${(h2 >>> 0).toString(16).padStart(8, "0")}`;
-}
-
-function withdrawnStorageKey(mindId: string, namespace: string): string {
-  return namespace === DEFAULT_LEDGER_NAMESPACE
-    ? `${WITHDRAWN_KEY_PREFIX}:${mindId}`
-    : `${WITHDRAWN_KEY_PREFIX}:${namespace}:${mindId}`;
-}
-
-/** Reads the local withdrawn Knowledge disclosure ledger for `mindId`. */
+/**
+ * Reads the kernel's retired Knowledge entries and keeps only explicitly revoked ones
+ * (`revokedAt != null`), in the authority's ascending entry-id retired order.
+ */
 export async function loadWithdrawnKnowledge(
   mindId: string,
-  namespace = DEFAULT_LEDGER_NAMESPACE,
+  access: ReadingAccess = {},
 ): Promise<WithdrawnKnowledgeItem[]> {
-  const key = withdrawnStorageKey(mindId, namespace);
-  try {
-    const raw = await Storage.getItem(key);
-    if (raw === null) {
-      memoryWithdrawnLedger.set(key, []);
-      return [];
-    }
-    if (typeof raw === "string" && raw.length > 0) {
-      const parsed = JSON.parse(raw) as unknown;
-      if (Array.isArray(parsed)) {
-        const items = parsed
-          .map(parseWithdrawnItem)
-          .filter((item): item is WithdrawnKnowledgeItem => item !== null);
-        memoryWithdrawnLedger.set(key, items);
-        return items;
+  return withMindHandle(mindId, async (handle) => {
+    const paths = new Map<string, string | null>();
+    const items: WithdrawnKnowledgeItem[] = [];
+    let cursor: string | null = null;
+    do {
+      const page = await handle.listRetiredKnowledge(RETIRED_KNOWLEDGE_PAGE_LIMIT, cursor);
+      for (const retired of page.entries) {
+        if (retired.revokedAt === null || retired.revokedAt === undefined) continue;
+        const entry = retired.entry;
+        const text = textMember(bag(entry.body), "summary") ?? "";
+        const evidence = entry.evidence ?? [];
+        const path = await resolveFirstPath(handle, paths, evidence);
+        items.push({
+          entryId: retired.entryId,
+          text,
+          date: null,
+          path,
+          withdrawnAt: retired.revokedAt,
+          revision: retired.revision,
+          evidence,
+        });
       }
-    }
-    if (typeof raw === "string" && raw.length === 0) {
-      memoryWithdrawnLedger.set(key, []);
-      return [];
-    }
-  } catch {
-    // Fall back to the in-memory ledger when host Storage is unavailable.
-  }
-  return [...(memoryWithdrawnLedger.get(key) ?? [])];
+      cursor = page.nextCursor ?? null;
+    } while (cursor !== null);
+    return items;
+  }, access);
 }
 
-/** Appends one withdrawn Knowledge entry to the local disclosure ledger, deduplicated by `entryId`. */
-export async function recordWithdrawnKnowledge(
+/**
+ * Reads tombstoned Memory records from the kernel's tombstone-inclusive list.
+ *
+ * A missing admin grant answers `{ items: [], restricted: true }` instead of an empty list.
+ */
+export async function loadWithdrawnMemory(
   mindId: string,
-  item: WithdrawnKnowledgeItem,
-  namespace = DEFAULT_LEDGER_NAMESPACE,
-): Promise<void> {
-  const key = withdrawnStorageKey(mindId, namespace);
-  const existing = await loadWithdrawnKnowledge(mindId, namespace);
-  const next = [item, ...existing.filter((entry) => entry.entryId !== item.entryId)];
-  memoryWithdrawnLedger.set(key, next);
-  try {
-    await Storage.setItem(key, JSON.stringify(next));
-  } catch {
-    // In-memory mirror already holds the item when host Storage is unavailable.
+  access: ReadingAccess = {},
+): Promise<{ items: WithdrawnMemoryItem[]; restricted: boolean }> {
+  return withMindHandle(mindId, async (handle) => {
+    const items: WithdrawnMemoryItem[] = [];
+    let cursor: string | null = null;
+    try {
+      do {
+        const page = await handle.recordsList({
+          profileSubject: true,
+          includeTombstoned: true,
+          limit: WITHDRAWN_MEMORY_PAGE_LIMIT,
+          cursor,
+        });
+        for (const record of page.records) {
+          const tombstone = bag(record.tombstone);
+          if (tombstone === null) continue;
+          const contentText = textMember(bag(record.content), "text");
+          const text =
+            contentText !== null && contentText.trim().length > 0
+              ? contentText
+              : WITHDRAWN_MEMORY_FALLBACK_TEXT;
+          const withdrawnAt =
+            textMember(tombstone, "deleted_at") ??
+            textMember(tombstone, "deletedAt") ??
+            record.updatedAt;
+          items.push({
+            recordId: record.recordId,
+            text,
+            withdrawnAt,
+            revision: record.revision,
+          });
+        }
+        cursor = page.nextCursor ?? null;
+      } while (cursor !== null);
+    } catch (error) {
+      if (isNotAuthorized(error)) {
+        return { items: [], restricted: true };
+      }
+      throw error;
+    }
+    return { items, restricted: false };
+  }, access);
+}
+
+/** Updates one Memory record's text under optimistic concurrency; conflicts rethrow raw. */
+export async function updateMemoryRecord(
+  mindId: string,
+  target: ReadingItem,
+  newText: string,
+  access: ReadingAccess = {},
+): Promise<{ recordId: string; revision: number }> {
+  const trimmed = newText.trim();
+  if (trimmed.length === 0) {
+    throw new Error("memory text must not be empty");
   }
+  if (target.revision === undefined || target.revision === null) {
+    throw new Error("target memory item is missing its revision");
+  }
+  const expectedRevision = target.revision;
+  return withMindHandle(mindId, async (handle) => {
+    const result = await handle.updateRecord({
+      idempotencyKey: `viewer-memory-update-${crypto.randomUUID()}`,
+      recordId: target.id,
+      expectedRevision,
+      content: { text: trimmed },
+    });
+    return { recordId: result.recordId, revision: result.revision };
+  }, settleAccess(access));
+}
+
+/** Tombstones one Memory record under optimistic concurrency; conflicts rethrow raw. */
+export async function deleteMemoryRecord(
+  mindId: string,
+  target: ReadingItem,
+  access: ReadingAccess = {},
+): Promise<{ recordId: string }> {
+  if (target.revision === undefined || target.revision === null) {
+    throw new Error("target memory item is missing its revision");
+  }
+  const expectedRevision = target.revision;
+  return withMindHandle(mindId, async (handle) => {
+    const result = await handle.deleteRecord({
+      idempotencyKey: `viewer-memory-delete-${crypto.randomUUID()}`,
+      recordId: target.id,
+      expectedRevision,
+      reason: "在 Mind Viewer 中撤回",
+    });
+    return { recordId: result.recordId };
+  }, settleAccess(access));
+}
+
+/**
+ * Adds one manual Memory note through `capture` with `manual_note` provenance (zero byte spans)
+ * and promotes each returned candidate into a live Memory record.
+ */
+export async function addMemoryNote(
+  mindId: string,
+  text: string,
+  note: string,
+  access: ReadingAccess = {},
+): Promise<{ candidateIds: string[]; recordIds: string[] }> {
+  const trimmed = text.trim();
+  if (trimmed.length === 0) {
+    throw new Error("memory note text must not be empty");
+  }
+  return withMindHandle(mindId, async (handle) => {
+    const subject = await resolvePreviewSubject(handle, mindId);
+    const authorId = handle.principalId;
+    const noteText = note.trim() || MANUAL_NOTE_FALLBACK;
+    const captured = await handle.capture({
+      idempotencyKey: `viewer-manual-capture-${crypto.randomUUID()}`,
+      subject,
+      text: trimmed,
+      kindHint: "fact",
+      extensions: {
+        mindcore: {
+          provenance_kind: "manual_note",
+          author_id: authorId,
+          note: noteText,
+        },
+      },
+    });
+    const recordIds: string[] = [];
+    for (const candidateId of captured.candidateIds) {
+      const reviewed = await handle.review({
+        idempotencyKey: `viewer-manual-review-${crypto.randomUUID()}`,
+        candidateId,
+        decision: { action: "promote" },
+      });
+      recordIds.push(...reviewed.recordIds);
+    }
+    return { candidateIds: captured.candidateIds, recordIds };
+  }, settleAccess(access));
+}
+
+/** Adds one manual Knowledge fact with `manual_note` provenance and zero byte spans. */
+export async function addKnowledgeNote(
+  mindId: string,
+  text: string,
+  note: string,
+  access: ReadingAccess = {},
+): Promise<{ entryId: string; revision: number }> {
+  const trimmed = text.trim();
+  if (trimmed.length === 0) {
+    throw new Error("knowledge note text must not be empty");
+  }
+  return withMindHandle(mindId, async (handle) => {
+    const authorId = handle.principalId;
+    const noteText = note.trim() || MANUAL_NOTE_FALLBACK;
+    const entryId = `ke_fact_${crypto.randomUUID().replace(/-/g, "")}`;
+    const provenance = {
+      mindcore: {
+        provenance_kind: "manual_note",
+        author_id: authorId,
+        note: noteText,
+      },
+    };
+    const created = await handle.knowledgePut({
+      idempotencyKey: `viewer-knowledge-note-${crypto.randomUUID()}`,
+      entry: {
+        schema_version: 1,
+        entry_id: entryId,
+        entry_type: "fact",
+        canonical_name: "record",
+        status: "confirmed",
+        body: { summary: trimmed },
+        source_anchor: {
+          schema_version: 1,
+          source_id: `manual:${authorId}`,
+          extensions: provenance,
+        },
+        extensions: provenance,
+      },
+    });
+    return {
+      entryId: created.entry.entryId,
+      revision: created.entry.revision ?? 1,
+    };
+  }, access);
 }
 
 async function resolvePreviewSubject(handle: MindHandle, mindId: string): Promise<string> {
@@ -671,26 +1034,6 @@ async function resolveFirstPath(
     cache.set(key, null);
     return null;
   }
-}
-
-function parseWithdrawnItem(value: unknown): WithdrawnKnowledgeItem | null {
-  const object = bag(value);
-  const entryId = textMember(object, "entryId");
-  const text = textMember(object, "text");
-  const withdrawnAt = textMember(object, "withdrawnAt");
-  const revision = numberMember(object, "revision");
-  if (object === null || entryId === null || text === null || withdrawnAt === null || revision === null) {
-    return null;
-  }
-  return {
-    entryId,
-    text,
-    date: textMember(object, "date"),
-    path: textMember(object, "path"),
-    withdrawnAt,
-    revision,
-    evidence: parseEvidenceList(object["evidence"]),
-  };
 }
 
 function parseEvidenceList(value: unknown): EvidenceRef[] {

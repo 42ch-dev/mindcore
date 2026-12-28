@@ -345,7 +345,7 @@ export function createViewer(useClient: UseClient, onFinishedChange?: (mind: Fin
     toggleDefinition, nameRef, importRef, focusImport };
 }
 
-export function MindWindow(props: { useClient: UseClient; host: WindowHost; ledgerNamespace?: string }) {
+export function MindWindow(props: { useClient: UseClient; host: WindowHost }) {
   const viewer = createViewer(props.useClient, (mind) => {
     family.set("memory");
     flow.select(mind);
@@ -590,7 +590,6 @@ export function MindWindow(props: { useClient: UseClient; host: WindowHost; ledg
               runs={page().runs} revision={page().revision} family={family}
               accessMode={viewer.accessMode()}
               reviewClient={viewer.trackedUseClient}
-              ledgerNamespace={props.ledgerNamespace}
               onWriteRefused={(error) => {
                 // Normal writes go through `viewer.trackedUseClient`, whose `runWithTracking` has
                 // already re-read `client.accessMode()` (preserving `shared_sqlite`) before throwing
