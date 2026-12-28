@@ -21,11 +21,12 @@ use nsh_core::JsonValue;
 mod core;
 
 const PROVIDER_ID: &str = "viewer-embedder";
-const MODEL_ID: &str = "openai-compatible";
 const MODEL_VERSION: &str = "1";
 
-/// The one cached serving identity for the last endpoint that answered.
-static IDENTITY_CACHE: Mutex<Option<(String, EmbeddingIdentity)>> = Mutex::new(None);
+/// The one cached serving identity for the last endpoint and model that answered.
+static IDENTITY_CACHE: Mutex<Option<(CacheKey, EmbeddingIdentity)>> = Mutex::new(None);
+
+type CacheKey = (String, String);
 
 /// The optional semantic retrieval settings the application keeps.
 #[derive(Debug, Clone, JsObject)]
@@ -34,6 +35,8 @@ pub struct EmbedderConfig {
     pub enabled: bool,
     /// The OpenAI-compatible embeddings endpoint URL.
     pub endpoint: String,
+    /// The embedding model name sent in each request.
+    pub model: String,
 }
 
 /// The embedding serving identity attached to a vector query.
@@ -84,30 +87,35 @@ impl ViewerEmbedder {
         if !config.enabled || text.is_empty() {
             return None;
         }
-        let endpoint = core::validate_endpoint(&config.endpoint).ok()?;
+        let (endpoint, model) = validate_config(&config)?;
         let request_endpoint = endpoint.clone();
-        let vector =
-            match run_blocking(move || core::embed_one_blocking(&request_endpoint, &text)).await {
-                Some(Ok(vector)) => vector,
-                _ => return None,
-            };
+        let request_model = model.clone();
+        let vector = match run_blocking(move || {
+            core::embed_one_blocking(&request_endpoint, &request_model, &text)
+        })
+        .await
+        {
+            Some(Ok(vector)) => vector,
+            _ => return None,
+        };
         if !usable_vector(&vector) {
             return None;
         }
-        cache_identity(&endpoint, &identity_of(vector.len()));
-        Some(view_of(vector))
+        cache_identity(&endpoint, &model, &identity_of(&model, vector.len()));
+        Some(view_of(&model, vector))
     }
 
     /// Embeds a fixed short probe text; `true` on a valid vector and caches
     /// the learned identity, otherwise `false`. Runs off the engine thread and
     /// still probes while semantic retrieval is disabled (`检查连接`).
     pub async fn probe(config: EmbedderConfig) -> bool {
-        let Ok(endpoint) = core::validate_endpoint(&config.endpoint) else {
+        let Some((endpoint, model)) = validate_config(&config) else {
             return false;
         };
         let request_endpoint = endpoint.clone();
+        let request_model = model.clone();
         let vector = match run_blocking(move || {
-            core::embed_one_blocking(&request_endpoint, core::PROBE_TEXT)
+            core::embed_one_blocking(&request_endpoint, &request_model, core::PROBE_TEXT)
         })
         .await
         {
@@ -117,25 +125,37 @@ impl ViewerEmbedder {
         if !usable_vector(&vector) {
             return false;
         }
-        cache_identity(&endpoint, &identity_of(vector.len()));
+        cache_identity(&endpoint, &model, &identity_of(&model, vector.len()));
         true
     }
 }
 
-/// The embedder `attach` installs: only an enabled, valid endpoint with a
-/// cached serving identity, so the engine thread never touches the network.
+/// Validates the endpoint and model of a config, returning both trimmed.
+fn validate_config(config: &EmbedderConfig) -> Option<(String, String)> {
+    let endpoint = core::validate_endpoint(&config.endpoint).ok()?;
+    let model = core::validate_model(&config.model).ok()?;
+    Some((endpoint, model))
+}
+
+/// The embedder `attach` installs: only an enabled, valid endpoint and model
+/// with a cached serving identity, so the engine thread never touches the network.
 fn embedder_for_attach(config: &EmbedderConfig) -> Option<Arc<dyn Embedder>> {
     if !config.enabled {
         return None;
     }
-    let endpoint = core::validate_endpoint(&config.endpoint).ok()?;
-    let identity = cached_identity(&endpoint)?;
-    Some(Arc::new(OpenAiCompatibleEmbedder { endpoint, identity }))
+    let (endpoint, model) = validate_config(config)?;
+    let identity = cached_identity(&endpoint, &model)?;
+    Some(Arc::new(OpenAiCompatibleEmbedder {
+        endpoint,
+        model,
+        identity,
+    }))
 }
 
 /// The OpenAI-compatible embedder installed on a Mindcore client.
 struct OpenAiCompatibleEmbedder {
     endpoint: String,
+    model: String,
     identity: EmbeddingIdentity,
 }
 
@@ -152,6 +172,7 @@ impl Embedder for OpenAiCompatibleEmbedder {
         let count = texts.len();
         let dim = self.identity.dim;
         let endpoint = self.endpoint.clone();
+        let model = self.model.clone();
         let input = texts.to_vec();
         let result =
             run_blocking(move || core::embed_batch_blocking(&endpoint, &input, Some(dim))).await;
@@ -184,20 +205,20 @@ impl Embedder for OpenAiCompatibleEmbedder {
     }
 }
 
-fn identity_of(dim: usize) -> EmbeddingIdentity {
+fn identity_of(model: &str, dim: usize) -> EmbeddingIdentity {
     EmbeddingIdentity {
         provider_id: PROVIDER_ID.to_owned(),
-        model_id: MODEL_ID.to_owned(),
+        model_id: model.to_owned(),
         model_version: MODEL_VERSION.to_owned(),
         dim,
     }
 }
 
-fn view_of(vector: Vec<f64>) -> FrameVectorQueryView {
+fn view_of(model: &str, vector: Vec<f64>) -> FrameVectorQueryView {
     FrameVectorQueryView {
         identity: FrameEmbeddingIdentityView {
             provider_id: PROVIDER_ID.to_owned(),
-            model_id: MODEL_ID.to_owned(),
+            model_id: model.to_owned(),
             model_version: MODEL_VERSION.to_owned(),
             dim: vector.len() as u32,
         },
@@ -212,18 +233,19 @@ fn usable_vector(vector: &[f64]) -> bool {
         && vector.iter().any(|value| *value != 0.0)
 }
 
-fn cached_identity(endpoint: &str) -> Option<EmbeddingIdentity> {
+fn cached_identity(endpoint: &str, model: &str) -> Option<EmbeddingIdentity> {
+    let key = (endpoint.to_owned(), model.to_owned());
     IDENTITY_CACHE.lock().ok().and_then(|cache| {
         cache
             .as_ref()
-            .filter(|(cached_endpoint, _)| cached_endpoint == endpoint)
+            .filter(|(cached_key, _)| *cached_key == key)
             .map(|(_, identity)| identity.clone())
     })
 }
 
-fn cache_identity(endpoint: &str, identity: &EmbeddingIdentity) {
+fn cache_identity(endpoint: &str, model: &str, identity: &EmbeddingIdentity) {
     if let Ok(mut cache) = IDENTITY_CACHE.lock() {
-        *cache = Some((endpoint.to_owned(), identity.clone()));
+        *cache = Some(((endpoint.to_owned(), model.to_owned()), identity.clone()));
     }
 }
 
@@ -268,10 +290,13 @@ mod tests {
 
     static CACHE_LOCK: Mutex<()> = Mutex::new(());
 
+    const MODEL: &str = "nomic-embed-text";
+
     fn config(enabled: bool, endpoint: &str) -> EmbedderConfig {
         EmbedderConfig {
             enabled,
             endpoint: endpoint.to_owned(),
+            model: MODEL.to_owned(),
         }
     }
 
@@ -290,7 +315,7 @@ mod tests {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         let endpoint = "http://127.0.0.1:9/cached-attach-test/v1/embeddings";
-        cache_identity(endpoint, &identity_of(4));
+        cache_identity(endpoint, MODEL, &identity_of(MODEL, 4));
         let embedder =
             embedder_for_attach(&config(true, endpoint)).expect("a cached identity installs");
         assert_eq!(embedder.identity().map(|identity| identity.dim), Some(4));
@@ -302,10 +327,13 @@ mod tests {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         let endpoint = "http://127.0.0.1:9/disabled-attach-test/v1/embeddings";
-        cache_identity(endpoint, &identity_of(4));
+        cache_identity(endpoint, MODEL, &identity_of(MODEL, 4));
         assert!(embedder_for_attach(&config(false, endpoint)).is_none());
         assert!(embedder_for_attach(&config(true, "ftp://127.0.0.1/e")).is_none());
         assert!(embedder_for_attach(&config(true, "")).is_none());
+        let mut no_model = config(true, endpoint);
+        no_model.model = "   ".to_owned();
+        assert!(embedder_for_attach(&no_model).is_none());
     }
 
     #[test]
@@ -343,6 +371,7 @@ mod tests {
             "export interface FrameVectorQueryView {",
             "enabled: boolean;",
             "endpoint: string;",
+            "model: string;",
             "providerId: string;",
             "modelId: string;",
             "modelVersion: string;",

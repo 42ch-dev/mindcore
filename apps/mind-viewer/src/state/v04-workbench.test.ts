@@ -15,6 +15,7 @@ import {
   updateMemoryRecord,
 } from "./workbench";
 import { openClient } from "./minds";
+import { createEmbedderStore, DEFAULT_EMBEDDER_ENDPOINT, DEFAULT_EMBEDDER_MODEL } from "./embedder";
 import { loadFamily, type ReadingItem } from "./reading";
 
 const VECTOR = {
@@ -342,6 +343,39 @@ test("loadContextPreview reports vector-unavailable fallback when the embed succ
     endpoint: null,
     readiness: null,
   });
+});
+
+test("loadContextPreview short-circuits an unreachable store bridge to keyword fallback without native embed", async () => {
+  let embedCalls = 0;
+  const store = createEmbedderStore({
+    probe: async () => false,
+    embed: async () => {
+      embedCalls++;
+      return VECTOR;
+    },
+  });
+  await store.load();
+  store.setDraft(DEFAULT_EMBEDDER_ENDPOINT);
+  store.setModel(DEFAULT_EMBEDDER_MODEL);
+  await store.setEnabled(true);
+  expect(store.status()).toBe("unreachable");
+
+  const handle = fakeHandle({});
+  const preview = await loadContextPreview(
+    "mind_1",
+    "夜间值守",
+    "standard",
+    { client: fakeClient(handle) },
+    { embedder: store.bridge(), embedderEndpoint: DEFAULT_EMBEDDER_ENDPOINT },
+  );
+  expect(embedCalls).toBe(0);
+  expect(preview.retrieval).toMatchObject({
+    mode: "keyword",
+    enabled: true,
+    fallback: true,
+    fallbackReason: "unreachable",
+  });
+  expect((handle.frames[0]?.["retrieval"] as Record<string, unknown>)["query"]).toBeUndefined();
 });
 
 test("loadKnowledgeHistory returns predecessors newest-first and maps text, date, path and evidence", async () => {

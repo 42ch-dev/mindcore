@@ -70,17 +70,27 @@ pub fn validate_endpoint(endpoint: &str) -> Result<String, Failure> {
     Ok(trimmed.to_owned())
 }
 
+/// Trims and validates the embedding model name: no model name is refused.
+pub fn validate_model(model: &str) -> Result<String, Failure> {
+    let trimmed = model.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+        return Err(Failure::InvalidInput);
+    }
+    Ok(trimmed.to_owned())
+}
+
 /// Embeds a batch of texts under the production bounds.
 pub fn embed_batch_blocking(
     endpoint: &str,
+    model: &str,
     texts: &[String],
     expected_dim: Option<usize>,
 ) -> Result<Vec<Vec<f64>>, Failure> {
-    embed_batch_with(endpoint, texts, expected_dim, DEFAULT_LIMITS)
+    embed_batch_with(endpoint, model, texts, expected_dim, DEFAULT_LIMITS)
 }
 
 /// Embeds one non-empty text under the production bounds.
-pub fn embed_one_blocking(endpoint: &str, text: &str) -> Result<Vec<f64>, Failure> {
+pub fn embed_one_blocking(endpoint: &str, model: &str, text: &str) -> Result<Vec<f64>, Failure> {
     if text.is_empty() {
         return Err(Failure::InvalidInput);
     }
@@ -92,11 +102,13 @@ pub fn embed_one_blocking(endpoint: &str, text: &str) -> Result<Vec<f64>, Failur
 /// callers and the deterministic loopback tests.
 pub(crate) fn embed_batch_with(
     endpoint: &str,
+    model: &str,
     texts: &[String],
     expected_dim: Option<usize>,
     limits: Limits,
 ) -> Result<Vec<Vec<f64>>, Failure> {
     let endpoint = validate_endpoint(endpoint)?;
+    let model = validate_model(model)?;
     if texts.is_empty() {
         return Ok(Vec::new());
     }
@@ -106,7 +118,7 @@ pub(crate) fn embed_batch_with(
     if matches!(expected_dim, Some(0)) {
         return Err(Failure::InvalidInput);
     }
-    let body = serde_json::to_vec(&serde_json::json!({ "input": texts }))
+    let body = serde_json::to_vec(&serde_json::json!({ "model": model, "input": texts }))
         .map_err(|_| Failure::Malformed)?;
     let config = ureq::Agent::config_builder()
         .proxy(None)
@@ -222,6 +234,7 @@ mod tests {
     use std::thread;
 
     static TEST_LOCK: Mutex<()> = Mutex::new(());
+    const MODEL: &str = "nomic-embed-text";
 
     fn lock_tests() -> MutexGuard<'static, ()> {
         TEST_LOCK
@@ -368,11 +381,14 @@ mod tests {
         assert_eq!(request.request_line, "POST /v1/embeddings HTTP/1.1");
         assert_eq!(request.header("content-type"), Some("application/json"));
         assert_eq!(request.header("accept"), Some("application/json"));
-        assert_eq!(request.body, br#"{"input":["hello"]}"#.to_vec());
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&request.body).expect("json body"),
+            serde_json::json!({ "model": "nomic-embed-text", "input": ["hello"] })
+        );
 
         let (endpoint, captured, server) =
             spawn_server(Reply::ok(r#"{"data":[{"embedding":[1.0,2.0]}]}"#));
-        let vector = embed_one_blocking(&endpoint, "probe").expect("one vector");
+        let vector = embed_one_blocking(&endpoint, MODEL, "probe").expect("one vector");
         assert_eq!(vector, vec![1.0, 2.0]);
         server.join().expect("server");
         let request = captured
@@ -380,14 +396,17 @@ mod tests {
             .unwrap_or_else(|poison| poison.into_inner())
             .take()
             .expect("captured");
-        assert_eq!(request.body, br#"{"input":["probe"]}"#.to_vec());
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&request.body).expect("json body"),
+            serde_json::json!({ "model": "nomic-embed-text", "input": ["probe"] })
+        );
     }
 
     #[test]
     fn non_2xx_status_fails() {
         let _guard = lock_tests();
         let (endpoint, _captured, server) = spawn_server(Reply::status("503 Service Unavailable"));
-        let result = embed_batch_with(&endpoint, &["hello".to_owned()], None, test_limits());
+        let result = embed_batch_with(&endpoint, MODEL, &["hello".to_owned()], None, test_limits());
         assert_eq!(result, Err(Failure::Status));
         server.join().expect("server");
     }
@@ -406,7 +425,7 @@ mod tests {
             connect: Duration::from_millis(100),
             max_response_bytes: 1024,
         };
-        let result = embed_batch_with(&endpoint, &["hello".to_owned()], None, limits);
+        let result = embed_batch_with(&endpoint, MODEL, &["hello".to_owned()], None, limits);
         assert_eq!(result, Err(Failure::Timeout));
         server.join().expect("server");
     }
@@ -425,7 +444,7 @@ mod tests {
             connect: Duration::from_secs(1),
             max_response_bytes: 64,
         };
-        let result = embed_batch_with(&endpoint, &["hello".to_owned()], None, limits);
+        let result = embed_batch_with(&endpoint, MODEL, &["hello".to_owned()], None, limits);
         assert_eq!(result, Err(Failure::TooLarge));
         server.join().expect("server");
     }
@@ -434,7 +453,7 @@ mod tests {
     fn non_json_response_fails() {
         let _guard = lock_tests();
         let (endpoint, _captured, server) = spawn_server(Reply::ok("not json"));
-        let result = embed_batch_with(&endpoint, &["hello".to_owned()], None, test_limits());
+        let result = embed_batch_with(&endpoint, MODEL, &["hello".to_owned()], None, test_limits());
         assert_eq!(result, Err(Failure::Malformed));
         server.join().expect("server");
     }
@@ -446,6 +465,7 @@ mod tests {
             spawn_server(Reply::ok(r#"{"data":[{"embedding":[1.0,2.0]}]}"#));
         let result = embed_batch_with(
             &endpoint,
+            MODEL,
             &["one".to_owned(), "two".to_owned()],
             None,
             test_limits(),
@@ -499,6 +519,7 @@ mod tests {
         assert_eq!(
             embed_batch_with(
                 "file:///etc/passwd",
+                MODEL,
                 &["hello".to_owned()],
                 None,
                 DEFAULT_LIMITS
@@ -574,6 +595,9 @@ mod tests {
         }
         let body = String::from_utf8_lossy(&request.body);
         assert!(!body.contains("test-sentinel-key"));
-        assert_eq!(request.body, br#"{"input":["hello"]}"#.to_vec());
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&request.body).expect("json body"),
+            serde_json::json!({ "model": "nomic-embed-text", "input": ["hello"] })
+        );
     }
 }

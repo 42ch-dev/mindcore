@@ -10,15 +10,20 @@ import { attach as attachNative, embed as embedNative, probe as probeNative } fr
 export interface EmbedderConfig {
   enabled: boolean;
   endpoint: string;
+  model: string;
 }
 
 /** The default OpenAI-compatible endpoint offered before the user edits it. */
 export const DEFAULT_EMBEDDER_ENDPOINT = "127.0.0.1:11434/v1/embeddings";
 
+/** The default embedding model offered before the user edits it. */
+export const DEFAULT_EMBEDDER_MODEL = "nomic-embed-text";
+
 /** The host `Storage` key holding the semantic embedder settings. */
 export const EMBEDDER_STORAGE_KEY = "semanticEmbedder";
 
 export const EMBEDDER_ENDPOINT_REQUIRED = "请先填写目标地址。";
+export const EMBEDDER_MODEL_REQUIRED = "请先填写模型名称。";
 
 /** The vector query shape `assembleMindFrame` accepts on `retrieval.query`. */
 export interface FrameVectorQueryLike {
@@ -37,10 +42,12 @@ export interface EmbedderStore {
   config: () => EmbedderConfig;
   status: () => EmbedderStatus;
   draft: () => string;
+  model: () => string;
   busy: () => boolean;
   error: () => string | null;
   load(): Promise<void>;
   setDraft(value: string): void;
+  setModel(value: string): void;
   setEnabled(enabled: boolean): Promise<void>;
   checkConnection(): Promise<boolean>;
   retry(): Promise<boolean>;
@@ -50,7 +57,7 @@ export interface EmbedderStore {
 }
 
 function defaultConfig(): EmbedderConfig {
-  return { enabled: false, endpoint: DEFAULT_EMBEDDER_ENDPOINT };
+  return { enabled: false, endpoint: DEFAULT_EMBEDDER_ENDPOINT, model: DEFAULT_EMBEDDER_MODEL };
 }
 
 // In-memory mirror used when host Storage throws or is unavailable in isolated unit tests.
@@ -66,7 +73,9 @@ export function normalizeEmbedderEndpoint(input: string): string {
 
 /** The local validation problem of a config, or `null` when it may be saved or probed. */
 export function embedderConfigProblem(config: EmbedderConfig): string | null {
-  return normalizeEmbedderEndpoint(config.endpoint) === "" ? EMBEDDER_ENDPOINT_REQUIRED : null;
+  if (normalizeEmbedderEndpoint(config.endpoint) === "") return EMBEDDER_ENDPOINT_REQUIRED;
+  if (config.model.trim() === "") return EMBEDDER_MODEL_REQUIRED;
+  return null;
 }
 
 function parseConfig(value: unknown): EmbedderConfig | null {
@@ -75,7 +84,14 @@ function parseConfig(value: unknown): EmbedderConfig | null {
   if (typeof record["enabled"] !== "boolean" || typeof record["endpoint"] !== "string") {
     return null;
   }
-  return { enabled: record["enabled"], endpoint: record["endpoint"] };
+  const model = record["model"];
+  if (model !== undefined && typeof model !== "string") return null;
+  // Legacy persisted configs predate the model field: fill the default model.
+  return {
+    enabled: record["enabled"],
+    endpoint: record["endpoint"],
+    model: typeof model === "string" ? model : DEFAULT_EMBEDDER_MODEL,
+  };
 }
 
 /** Reads the persisted embedder settings, falling back to default-off on missing or corrupt data. */
@@ -104,7 +120,7 @@ export async function loadEmbedderConfig(): Promise<EmbedderConfig> {
 
 /** Persists the embedder settings; a Storage refusal keeps the in-memory mirror. */
 export async function saveEmbedderConfig(config: EmbedderConfig): Promise<void> {
-  const copy = { enabled: config.enabled, endpoint: config.endpoint };
+  const copy = { enabled: config.enabled, endpoint: config.endpoint, model: config.model };
   memoryConfig = copy;
   try {
     await Storage.setItem(EMBEDDER_STORAGE_KEY, JSON.stringify(copy));
@@ -116,9 +132,10 @@ export async function saveEmbedderConfig(config: EmbedderConfig): Promise<void> 
 /** Probes the configured endpoint once; any failure answers `false` without throwing. */
 export async function probeEmbedder(config: EmbedderConfig): Promise<boolean> {
   const endpoint = normalizeEmbedderEndpoint(config.endpoint);
-  if (endpoint === "") return false;
+  const model = config.model.trim();
+  if (endpoint === "" || model === "") return false;
   try {
-    return await probeNative({ enabled: config.enabled, endpoint });
+    return await probeNative({ enabled: config.enabled, endpoint, model });
   } catch {
     return false;
   }
@@ -131,9 +148,10 @@ export async function embedQuery(
 ): Promise<FrameVectorQueryLike | null> {
   if (!config.enabled) return null;
   const endpoint = normalizeEmbedderEndpoint(config.endpoint);
-  if (endpoint === "" || text.trim() === "") return null;
+  const model = config.model.trim();
+  if (endpoint === "" || model === "" || text.trim() === "") return null;
   try {
-    return await embedNative({ enabled: config.enabled, endpoint }, text);
+    return await embedNative({ enabled: config.enabled, endpoint, model }, text);
   } catch {
     return null;
   }
@@ -143,21 +161,31 @@ export async function embedQuery(
 export function attachEmbedder(client: MindcoreClient, config: EmbedderConfig): void {
   try {
     if (!config.enabled) {
-      attachNative(client, { enabled: false, endpoint: "" });
+      attachNative(client, { enabled: false, endpoint: "", model: "" });
       return;
     }
     const endpoint = normalizeEmbedderEndpoint(config.endpoint);
-    attachNative(client, { enabled: endpoint !== "", endpoint });
+    const model = config.model.trim();
+    attachNative(client, { enabled: endpoint !== "" && model !== "", endpoint, model });
   } catch {
     // Opening a Mind must keep working: retrieval stays lexical.
   }
 }
 
+/** The probe and embed calls the store makes; tests may inject stand-ins. */
+export interface EmbedderNative {
+  probe(config: EmbedderConfig): Promise<boolean>;
+  embed(config: EmbedderConfig, text: string): Promise<FrameVectorQueryLike | null>;
+}
+
+const DEFAULT_NATIVE: EmbedderNative = { probe: probeEmbedder, embed: embedQuery };
+
 /** Shared reactive state behind the shared settings dialog, preview and Mind window. */
-export function createEmbedderStore(): EmbedderStore {
+export function createEmbedderStore(native: EmbedderNative = DEFAULT_NATIVE): EmbedderStore {
   const configSignal = signal<EmbedderConfig>(defaultConfig());
   const statusSignal = signal<EmbedderStatus>("off");
   const draftSignal = signal<string>(DEFAULT_EMBEDDER_ENDPOINT);
+  const modelSignal = signal<string>(DEFAULT_EMBEDDER_MODEL);
   const busySignal = signal<boolean>(false);
   const errorSignal = signal<string | null>(null);
   let probeSequence = 0;
@@ -168,7 +196,7 @@ export function createEmbedderStore(): EmbedderStore {
     errorSignal.set(null);
     let reachable = false;
     try {
-      reachable = await probeEmbedder(config);
+      reachable = await native.probe(config);
     } catch {
       reachable = false;
     }
@@ -182,6 +210,7 @@ export function createEmbedderStore(): EmbedderStore {
     const loaded = await loadEmbedderConfig();
     configSignal.set(loaded);
     draftSignal.set(loaded.endpoint);
+    modelSignal.set(loaded.model);
     errorSignal.set(null);
     busySignal.set(false);
     if (!loaded.enabled) {
@@ -199,13 +228,20 @@ export function createEmbedderStore(): EmbedderStore {
     errorSignal.set(null);
   }
 
+  function setModel(value: string): void {
+    modelSignal.set(value);
+    errorSignal.set(null);
+  }
+
   async function setEnabled(enabled: boolean): Promise<void> {
     if (!enabled) {
       const current = configSignal();
       const endpoint = normalizeEmbedderEndpoint(draftSignal()) || current.endpoint;
-      const next: EmbedderConfig = { enabled: false, endpoint };
+      const model = modelSignal().trim() || current.model;
+      const next: EmbedderConfig = { enabled: false, endpoint, model };
       configSignal.set(next);
       draftSignal.set(endpoint);
+      modelSignal.set(model);
       await saveEmbedderConfig(next);
       probeSequence++;
       statusSignal.set("off");
@@ -214,13 +250,16 @@ export function createEmbedderStore(): EmbedderStore {
       return;
     }
     const endpoint = normalizeEmbedderEndpoint(draftSignal());
-    if (endpoint === "") {
-      errorSignal.set(EMBEDDER_ENDPOINT_REQUIRED);
+    const model = modelSignal().trim();
+    const problem = embedderConfigProblem({ enabled: true, endpoint, model });
+    if (problem !== null) {
+      errorSignal.set(problem);
       return;
     }
-    const next: EmbedderConfig = { enabled: true, endpoint };
+    const next: EmbedderConfig = { enabled: true, endpoint, model };
     configSignal.set(next);
     draftSignal.set(endpoint);
+    modelSignal.set(model);
     errorSignal.set(null);
     await saveEmbedderConfig(next);
     await probe(next);
@@ -228,13 +267,17 @@ export function createEmbedderStore(): EmbedderStore {
 
   async function checkConnection(): Promise<boolean> {
     const endpoint = normalizeEmbedderEndpoint(draftSignal());
-    if (endpoint === "") {
-      errorSignal.set(EMBEDDER_ENDPOINT_REQUIRED);
+    const model = modelSignal().trim();
+    const problem = embedderConfigProblem({ enabled: true, endpoint, model });
+    if (problem !== null) {
+      errorSignal.set(problem);
       return false;
     }
-    const next: EmbedderConfig = { enabled: configSignal().enabled, endpoint };
+    const next: EmbedderConfig = { enabled: configSignal().enabled, endpoint, model };
     configSignal.set(next);
     draftSignal.set(endpoint);
+    modelSignal.set(model);
+    errorSignal.set(null);
     await saveEmbedderConfig(next);
     return probe(next);
   }
@@ -242,16 +285,23 @@ export function createEmbedderStore(): EmbedderStore {
   async function retry(): Promise<boolean> {
     const current = configSignal();
     const endpoint = normalizeEmbedderEndpoint(current.endpoint);
-    if (endpoint === "") {
-      errorSignal.set(EMBEDDER_ENDPOINT_REQUIRED);
+    const model = modelSignal().trim();
+    const problem = embedderConfigProblem({ enabled: true, endpoint, model });
+    if (problem !== null) {
+      errorSignal.set(problem);
       return false;
     }
-    return probe({ enabled: current.enabled, endpoint });
+    errorSignal.set(null);
+    return probe({ enabled: current.enabled, endpoint, model });
   }
 
   async function disable(): Promise<void> {
     const current = configSignal();
-    const next: EmbedderConfig = { enabled: false, endpoint: current.endpoint };
+    const next: EmbedderConfig = {
+      enabled: false,
+      endpoint: current.endpoint,
+      model: current.model,
+    };
     configSignal.set(next);
     await saveEmbedderConfig(next);
     probeSequence++;
@@ -263,7 +313,17 @@ export function createEmbedderStore(): EmbedderStore {
   function bridge(): EmbedderBridge | undefined {
     if (!configSignal().enabled) return undefined;
     return {
-      embedQuery: (text: string) => embedQuery(configSignal(), text),
+      embedQuery: async (text: string) => {
+        const config = configSignal();
+        if (!config.enabled || statusSignal() === "unreachable") return null;
+        const query = await native.embed(config, text);
+        if (query === null) {
+          // Short-circuit later previews until an explicit probe or retry restores reachability.
+          if (configSignal().enabled) statusSignal.set("unreachable");
+          return null;
+        }
+        return query;
+      },
     };
   }
 
@@ -271,10 +331,12 @@ export function createEmbedderStore(): EmbedderStore {
     config: () => configSignal(),
     status: () => statusSignal(),
     draft: () => draftSignal(),
+    model: () => modelSignal(),
     busy: () => busySignal(),
     error: () => errorSignal(),
     load,
     setDraft,
+    setModel,
     setEnabled,
     checkConnection,
     retry,
