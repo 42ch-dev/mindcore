@@ -18,7 +18,7 @@ default = ["deliberation"]
 deliberation = []
 
 [dependencies]
-mindcore-base = { path = "../mindcore-base", version = "0.3.0" }
+mindcore-base = { path = "../mindcore-base", version = "0.4.0-rc.1" }
 spoke-schemas.workspace = true
 spoke-operations.workspace = true
 serde.workspace = true

@@ -1,5 +1,125 @@
 # Changelog
 
+## [0.4.0-rc.1] - 2026-12-28
+
+### Added
+
+- **knowledge:** Exclude registered carrier from recall packing
+
+- **frame:** Surface cognition, fact knowledge and retrieval readiness
+
+- **knowledge:** Add kernel retired-list and history-chain reads
+
+- **runtime:** Support typed provenance kinds on capture
+
+- **runtime:** Settle record update and delete without a publisher
+
+- **runtime:** Add embedder-aware hybrid search seam
+
+- **runtime:** Re-export L1/L2 frame and retrieval types under spoke
+
+- **cli:** Compose providers, add init and source writes, close MCP parity
+
+- **nshm:** Add embedder seam and queryVector input
+
+- **cli:** Wire L2 knowledge/memory admin ops, typed provenance, and embedder-aware search
+
+- **nshm:** Expose retired reads, record mutations, and frame completeness
+
+- **viewer:** Add private viewer-embedder module and upgrade agents-hub-nshm to 0.5.1
+
+- **viewer:** Add viewer-embedder crate sources and locked HTTP closure
+
+- **viewer:** Add v0.4 state layer and kernel-backed workbench
+
+- **viewer:** Add v0.4 workbench UI, semantic settings and AI connection dialog
+
+- **viewer:** Grant clipboard capability and enforce exact capability allowlist
+
+### Changed
+
+- **nshm:** Exclude registered carrier from recall_context expectations
+
+- **runtime:** Cover Option 2a record mutation mode matrix
+
+- **consumer:** Add 30-case deterministic empirical truth probe
+
+- **consumer:** Prove AC-1.6 probe via deterministic Mind::search hybrid
+
+- **nshm:** Drop redundant queryVector alias and regenerate nsh-api
+
+- **cli:** Prove builder wires ingest, adoption route, and host services
+
+- **mind-viewer:** Close CP-2 picker, identity, and label gaps
+
+### Documentation
+
+- Fix L2 QC1 ADR links and search_with_vector wording
+
+- **viewer:** Sync workbench design and spec contracts
+
+- **readme:** Mirror shipped behavior in both READMEs
+
+- Align Diataxis guides with shipped storage and facade behavior
+
+- **adr:** Align ADR corpus and sync crate READMEs
+
+- **adr:** Drop residual version mention from proposed mindframe record
+
+- Address Dual QC findings on capability and cohort wording
+
+- Correct README review settlement wording and add concepts search coverage
+
+- **readme:** Overhaul bilingual README with visual anchors and llms.txt
+
+- Sink README facts into Diátaxis docs and refresh architecture assets
+
+- **readme:** State live-grant admission rule in both languages
+
+- Trim agent guide and retire retired adoption guide
+
+- **serving:** Align Native Shell pointer wording with trimmed quickstart
+
+### Fixed
+
+- **core:** Align write gates, recall budget and deliberation advertisement
+
+- **parity:** Sync serving fixture and carrier-free recall pack expectation
+
+- **runtime:** Align memory proof predicate and share admitted search
+
+- **consumer-tests:** Make empirical truth probe hybrid, sqlite3 and frame budgets honest
+
+- **consumer-tests:** Close probe hosts deterministically before reuse
+
+- **cli:** Truthfully advertise capabilities and close phase-a review findings
+
+- **cli:** Package example and accept member-only provenance
+
+- **cli:** Box dispatch futures, widen worker stack, and scope capability docs
+
+- **viewer:** Keep attach non-blocking and honest retrieval state
+
+- **viewer:** Close QC wave 2 UI and doc findings
+
+- **viewer:** Send embedder model, validate model config, short-circuit unreachable bridge
+
+- **viewer:** Finish embedder model request and cache-key wiring
+
+- **viewer:** Add semantic model input and withdrawn read recovery UI
+
+- **mind-viewer:** Persist draft config on embedder retry and align spec body
+
+- **runtime:** Close served_knowledge fixture handles before TempDir drop
+
+- **runtime:** Bound sweep release wait per scan instead of wall clock
+
+### Internal
+
+- **assets:** Trim trailing whitespace in hero SVGs
+
+- **docs-only:** Allow README visual assets and llms.txt
+
 ## [0.3.0] - 2026-12-27
 
 ### Highlights since `v0.2.0`
