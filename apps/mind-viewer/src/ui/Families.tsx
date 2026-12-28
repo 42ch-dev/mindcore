@@ -24,25 +24,35 @@ import {
   READING_FAILED,
   type FamilyKind,
   type FamilyView,
+  type ReadingAccess,
   type ReadingItem,
 } from "../state/reading";
 import {
+  addKnowledgeNote,
+  addMemoryNote,
+  deleteMemoryRecord,
   isRevisionConflict,
   loadContextPreview,
+  loadKnowledgeHistory,
   loadPendingCandidates,
   loadWithdrawnKnowledge,
+  loadWithdrawnMemory,
   reviewCandidate,
   revokeKnowledgeItem,
   supersedeKnowledgeItem,
+  updateMemoryRecord,
   type ContextBudgetPreset,
   type ContextPreviewView,
   type PendingCandidate,
   type WithdrawnKnowledgeItem,
+  type WithdrawnMemoryItem,
 } from "../state/workbench";
+import { normalizeEmbedderEndpoint, type EmbedderStore } from "../state/embedder";
 import { CandidateQueue } from "./CandidateQueue";
 import { ContextPreview } from "./ContextPreview";
 import { Item } from "./Item";
 import { RevokeKnowledgeDialog, SupersedeKnowledgeDialog } from "./KnowledgeModals";
+import { AddItemDialog, EditMemoryDialog, RevokeMemoryDialog } from "./WorkbenchModals";
 import { ScopeRow } from "./ScopeRow";
 import type { ReadingScope } from "./ScopeRow";
 import { SearchBar } from "./SearchBar";
@@ -79,6 +89,52 @@ type CandidatesLoadState =
   | { status: "ready"; items: PendingCandidate[]; restricted: boolean }
   | { status: "failed" };
 
+function WithdrawnNotice(props: { testID: string; message: string; onRetry: () => void }) {
+  return (
+    <View
+      style={{
+        backgroundColor: tokens.panel,
+        borderWidth: 1,
+        borderColor: tokens.separator,
+        borderRadius: 8,
+        padding: 12,
+        gap: 8,
+      }}
+    >
+      <Text
+        testID={props.testID}
+        accessibilityLiveRegion="polite"
+        style={{ fontFamily: tokens.sans, fontSize: 12.5, lineHeight: 18.75, color: tokens.inkSecondary }}
+      >
+        {props.message}
+      </Text>
+      <View
+        testID="withdrawn-retry"
+        role="button"
+        accessibilityLabel="重新读取已撤回条目"
+        onPress={props.onRetry}
+        hoverStyle={hoverWash}
+        focusVisibleStyle={focusRing}
+        style={{
+          alignSelf: "flex-start",
+          minHeight: 32,
+          paddingHorizontal: 10,
+          borderRadius: 6,
+          borderWidth: 1,
+          borderColor: tokens.control,
+          backgroundColor: tokens.paper,
+          alignItems: "center",
+          justifyContent: "center",
+        }}
+      >
+        <Text style={{ fontFamily: tokens.sans, fontSize: 12.5, fontWeight: 500, color: tokens.inkSecondary }}>
+          重试
+        </Text>
+      </View>
+    </View>
+  );
+}
+
 interface WorkbenchNotice {
   text: string;
   actionLabel?: string;
@@ -106,8 +162,10 @@ export interface FamiliesProps {
   accessMode?: AccessMode;
   /** Client runner carrying optional `.review` for pure-SQLite candidate review. */
   reviewClient?: UseClient;
-  /** Optional non-display authority namespace for the local withdrawn disclosure ledger. */
-  ledgerNamespace?: string;
+  /** Shared semantic embedder store for context preview bridge and endpoint disclosure. */
+  embedder?: EmbedderStore;
+  /** Opens the shared 分析工具与模型 dialog at its semantic section. */
+  onOpenSemanticSettings?: () => void;
   /** Optional callback invoked when a write hits `READ_ONLY_SECONDARY`. May return resolved copy. */
   onWriteRefused?: (error: unknown) => string | void;
 }
@@ -211,6 +269,90 @@ export function createFamiliesController(props: FamiliesProps) {
     props.mindId;
     return [];
   });
+  const withdrawnMemoryOpen = linkedSignal<boolean>(() => {
+    props.mindId;
+    return false;
+  });
+  const withdrawnMemory = linkedSignal<{ items: WithdrawnMemoryItem[]; restricted: boolean }>(() => {
+    props.mindId;
+    return { items: [], restricted: false };
+  });
+  const withdrawnKnowledgeFailed = linkedSignal<boolean>(() => {
+    props.mindId;
+    return false;
+  });
+  const withdrawnMemoryFailed = linkedSignal<boolean>(() => {
+    props.mindId;
+    return false;
+  });
+  const withdrawnRetry = linkedSignal<number>(() => {
+    props.mindId;
+    return 0;
+  });
+  const memoryEditTarget = linkedSignal<ReadingItem | null>(() => {
+    props.mindId;
+    return null;
+  });
+  const memoryEditDraft = linkedSignal<string>(() => {
+    props.mindId;
+    return "";
+  });
+  const memoryEditError = linkedSignal<string | null>(() => {
+    props.mindId;
+    return null;
+  });
+  const memoryEditConflict = linkedSignal<boolean>(() => {
+    props.mindId;
+    return false;
+  });
+  const memoryEditBusy = linkedSignal<boolean>(() => {
+    props.mindId;
+    return false;
+  });
+  const memoryEditTargetGone = linkedSignal<boolean>(() => {
+    props.mindId;
+    return false;
+  });
+  const memoryRevokeTarget = linkedSignal<ReadingItem | null>(() => {
+    props.mindId;
+    return null;
+  });
+  const memoryRevokeError = linkedSignal<string | null>(() => {
+    props.mindId;
+    return null;
+  });
+  const memoryRevokeConflict = linkedSignal<boolean>(() => {
+    props.mindId;
+    return false;
+  });
+  const memoryRevokeBusy = linkedSignal<boolean>(() => {
+    props.mindId;
+    return false;
+  });
+  const memoryRevokeTargetGone = linkedSignal<boolean>(() => {
+    props.mindId;
+    return false;
+  });
+  const addKind = linkedSignal<"memory" | "knowledge" | null>(() => {
+    props.mindId;
+    return null;
+  });
+  const addDraft = linkedSignal<string>(() => {
+    props.mindId;
+    return "";
+  });
+  const addNote = linkedSignal<string>(() => {
+    props.mindId;
+    return "";
+  });
+  const addError = linkedSignal<string | null>(() => {
+    props.mindId;
+    return null;
+  });
+  const addBusy = linkedSignal<boolean>(() => {
+    props.mindId;
+    return false;
+  });
   let mutationEpoch = 0;
   let reviewEpoch = 0;
   let lastMindId = props.mindId;
@@ -249,6 +391,10 @@ export function createFamiliesController(props: FamiliesProps) {
     preset: contextPreset(),
     revision: props.revision ?? 0,
     workbench: workbenchRevision(),
+    embedderEnabled: props.embedder?.config().enabled ?? false,
+    embedderEndpoint: props.embedder?.config().endpoint ?? "",
+    embedderModel: props.embedder?.config().model ?? "",
+    embedderStatus: props.embedder?.status() ?? "off",
   }));
   const contextSettled = signal<{ epoch: object; state: ContextLoadState } | null>(null);
   const contextState = computed<ContextLoadState>(() => {
@@ -294,6 +440,26 @@ export function createFamiliesController(props: FamiliesProps) {
         if (active) settled.set({ epoch, state: { status: "ready", view } });
       },
       () => {
+        if (scoped && runId !== null) {
+          // Kernel `runContributions` replays the run journal, which journal-less memory record
+          // writes leave un-replayable; re-read unscoped and carry prior run tags over by item id.
+          void loadFamily(mindId, family, null, { client }).then(
+            (view) => {
+              if (!active) return;
+              const prior = settled();
+              const tags = new Map<string, ReadingItem["tag"]>();
+              if (prior && prior.epoch === epoch && prior.state.status === "ready") {
+                for (const item of prior.state.view.items) tags.set(item.id, item.tag);
+              }
+              settled.set({
+                epoch,
+                state: { status: "ready", view: { ...view, items: view.items.map((item) => ({ ...item, tag: tags.get(item.id) ?? null })) } },
+              });
+            },
+            () => { if (active) settled.set({ epoch, state: { status: "failed" } }); },
+          );
+          return;
+        }
         if (active) settled.set({ epoch, state: { status: "failed" } });
       },
     );
@@ -324,19 +490,50 @@ export function createFamiliesController(props: FamiliesProps) {
     return () => { active = false; };
   });
 
-  // Load withdrawn Knowledge disclosure ledger whenever Mind or revisions change.
+  // Load kernel-backed withdrawn Knowledge entries only while 知识 is active.
   effect(() => {
+    if (kind() !== "knowledge") return;
     const mindId = props.mindId;
-    const ledgerNamespace = props.ledgerNamespace;
+    const client = untracked(() => props.client);
     void props.revision;
     void workbenchRevision();
+    void withdrawnRetry();
     let active = true;
-    void loadWithdrawnKnowledge(mindId, ledgerNamespace).then(
+    void loadWithdrawnKnowledge(mindId, { client }).then(
       (items) => {
-        if (active) withdrawnItems.set(items);
+        if (active) {
+          withdrawnItems.set(items);
+          withdrawnKnowledgeFailed.set(false);
+        }
       },
       () => {
-        if (active) withdrawnItems.set([]);
+        if (active) withdrawnKnowledgeFailed.set(true);
+      },
+    );
+    return () => { active = false; };
+  });
+
+  // Load kernel-backed withdrawn Memory records only while 记忆 is active.
+  effect(() => {
+    if (kind() !== "memory") return;
+    const mindId = props.mindId;
+    const client = untracked(() => props.client);
+    void props.revision;
+    void workbenchRevision();
+    void withdrawnRetry();
+    let active = true;
+    void loadWithdrawnMemory(mindId, { client }).then(
+      (result) => {
+        if (active) {
+          withdrawnMemory.set(result);
+          withdrawnMemoryFailed.set(false);
+        }
+      },
+      () => {
+        if (active) {
+          withdrawnMemory.set({ items: [], restricted: false });
+          withdrawnMemoryFailed.set(true);
+        }
       },
     );
     return () => { active = false; };
@@ -347,9 +544,16 @@ export function createFamiliesController(props: FamiliesProps) {
     if (!contextOpen()) return;
     const mindId = props.mindId;
     const client = untracked(() => props.client);
+    const store = props.embedder;
     const epoch = contextEpoch();
+    const options = store && epoch.embedderEnabled
+      ? {
+          embedder: store.bridge(),
+          embedderEndpoint: normalizeEmbedderEndpoint(epoch.embedderEndpoint),
+        }
+      : {};
     let active = true;
-    void loadContextPreview(mindId, epoch.query, epoch.preset, { client }).then(
+    void loadContextPreview(mindId, epoch.query, epoch.preset, { client }, options).then(
       (preview) => {
         if (active) contextSettled.set({ epoch, state: { status: "ready", preview } });
       },
@@ -550,7 +754,6 @@ export function createFamiliesController(props: FamiliesProps) {
       initiatedMind,
       target,
       { client: props.client },
-      props.ledgerNamespace,
     ).then(
       () => {
         if (isStale()) return;
@@ -582,15 +785,22 @@ export function createFamiliesController(props: FamiliesProps) {
     modalRefreshing.set(true);
     const scopedRun = props.runs >= 2 ? props.latestRunId : null;
     void loadFamily(initiatedMind, "knowledge", scopedRun, { client: props.client }).then(
-      (view) => {
+      async (view) => {
+        if (isStale()) return;
+        const direct = view.items.find((entry) => entry.id === target.id) ?? null;
+        let fresh = direct;
+        if (fresh === null) {
+          // A superseded entry now lives in the kernel history chain of its live successor.
+          for (const candidate of view.items) {
+            const history = await loadKnowledgeHistory(initiatedMind, candidate.id, { client: props.client });
+            if (history.some((version) => version.entryId === target.id)) {
+              fresh = candidate;
+              break;
+            }
+          }
+        }
         if (isStale()) return;
         modalRefreshing.set(false);
-        const fresh =
-          view.items.find((entry) => entry.id === target.id) ??
-          view.items.find((entry) =>
-            entry.priorVersions?.some((pv) => pv.entryId === target.id),
-          ) ??
-          null;
         workbenchRevision.set(workbenchRevision() + 1);
         if (mode === "supersede") {
           supersedeConflict.set(false);
@@ -622,6 +832,230 @@ export function createFamiliesController(props: FamiliesProps) {
           supersedeError.set("暂时无法刷新最新内容，请再试一次。");
         } else {
           revokeError.set("暂时无法刷新最新内容，请再试一次。");
+        }
+      },
+    );
+  }
+
+  function mutationAccess(): ReadingAccess {
+    return props.client
+      ? { client: props.client, useClient: props.reviewClient }
+      : { useClient: props.reviewClient };
+  }
+
+  function openMemoryEdit(item: ReadingItem) {
+    if (accessMode() === "read_only") return;
+    mutationEpoch++;
+    memoryRevokeTarget.set(null);
+    supersedeTarget.set(null);
+    revokeTarget.set(null);
+    memoryEditTarget.set(item);
+    memoryEditDraft.set(item.text);
+    memoryEditError.set(null);
+    memoryEditConflict.set(false);
+    memoryEditBusy.set(false);
+    memoryEditTargetGone.set(false);
+    modalRefreshing.set(false);
+  }
+
+  function closeMemoryEdit() {
+    mutationEpoch++;
+    memoryEditTarget.set(null);
+    memoryEditDraft.set("");
+    memoryEditError.set(null);
+    memoryEditConflict.set(false);
+    memoryEditBusy.set(false);
+    memoryEditTargetGone.set(false);
+    modalRefreshing.set(false);
+  }
+
+  function handleMemoryEditConfirm() {
+    const target = memoryEditTarget();
+    if (!target || memoryEditBusy() || memoryEditConflict() || modalRefreshing() || memoryEditTargetGone()) return;
+    if (memoryEditDraft().trim().length === 0) {
+      memoryEditError.set("请先填写内容。");
+      return;
+    }
+    const initiatedMind = props.mindId;
+    const epoch = ++mutationEpoch;
+    const isStale = () => props.mindId !== initiatedMind || epoch !== mutationEpoch;
+    memoryEditBusy.set(true);
+    memoryEditError.set(null);
+    void updateMemoryRecord(initiatedMind, target, memoryEditDraft(), mutationAccess()).then(
+      () => {
+        if (isStale()) return;
+        closeMemoryEdit();
+        workbenchRevision.set(workbenchRevision() + 1);
+        notice.set({ text: "已保存修改，检索与上下文预览已更新。" });
+      },
+      (error: unknown) => {
+        if (isStale()) return;
+        memoryEditBusy.set(false);
+        if (isRevisionConflict(error)) {
+          memoryEditConflict.set(true);
+          memoryEditError.set(null);
+        } else if (isReadOnlySecondary(error)) {
+          memoryEditError.set(resolveWriteRefused(error));
+        } else {
+          memoryEditError.set("暂时无法保存修改，请再试一次。");
+        }
+      },
+    );
+  }
+
+  function openMemoryRevoke(item: ReadingItem) {
+    if (accessMode() === "read_only") return;
+    mutationEpoch++;
+    memoryEditTarget.set(null);
+    supersedeTarget.set(null);
+    revokeTarget.set(null);
+    memoryRevokeTarget.set(item);
+    memoryRevokeError.set(null);
+    memoryRevokeConflict.set(false);
+    memoryRevokeBusy.set(false);
+    memoryRevokeTargetGone.set(false);
+    modalRefreshing.set(false);
+  }
+
+  function closeMemoryRevoke() {
+    mutationEpoch++;
+    memoryRevokeTarget.set(null);
+    memoryRevokeError.set(null);
+    memoryRevokeConflict.set(false);
+    memoryRevokeBusy.set(false);
+    memoryRevokeTargetGone.set(false);
+    modalRefreshing.set(false);
+  }
+
+  function handleMemoryRevokeConfirm() {
+    const target = memoryRevokeTarget();
+    if (!target || memoryRevokeBusy() || memoryRevokeConflict() || modalRefreshing() || memoryRevokeTargetGone()) return;
+    const initiatedMind = props.mindId;
+    const epoch = ++mutationEpoch;
+    const isStale = () => props.mindId !== initiatedMind || epoch !== mutationEpoch;
+    memoryRevokeBusy.set(true);
+    memoryRevokeError.set(null);
+    void deleteMemoryRecord(initiatedMind, target, mutationAccess()).then(
+      () => {
+        if (isStale()) return;
+        closeMemoryRevoke();
+        workbenchRevision.set(workbenchRevision() + 1);
+        notice.set({ text: "已撤回该条记忆，检索与上下文预览中已移除。" });
+      },
+      (error: unknown) => {
+        if (isStale()) return;
+        memoryRevokeBusy.set(false);
+        if (isRevisionConflict(error)) {
+          memoryRevokeConflict.set(true);
+          memoryRevokeError.set(null);
+        } else if (isReadOnlySecondary(error)) {
+          memoryRevokeError.set(resolveWriteRefused(error));
+        } else {
+          memoryRevokeError.set("暂时无法撤回这条记忆，请再试一次。");
+        }
+      },
+    );
+  }
+
+  function handleMemoryRefresh(mode: "edit" | "revoke") {
+    const target = mode === "edit" ? memoryEditTarget() : memoryRevokeTarget();
+    if (!target || modalRefreshing()) return;
+    const initiatedMind = props.mindId;
+    const epoch = ++mutationEpoch;
+    const isStale = () => props.mindId !== initiatedMind || epoch !== mutationEpoch;
+    modalRefreshing.set(true);
+    void loadFamily(initiatedMind, "memory", null, { client: props.client }).then(
+      (view) => {
+        if (isStale()) return;
+        const fresh = view.items.find((entry) => entry.id === target.id) ?? null;
+        modalRefreshing.set(false);
+        workbenchRevision.set(workbenchRevision() + 1);
+        if (mode === "edit") {
+          memoryEditConflict.set(false);
+          if (fresh) {
+            // Keep memoryEditDraft untouched while adopting the fresh revision and snapshot.
+            memoryEditTarget.set(fresh);
+            memoryEditTargetGone.set(false);
+            memoryEditError.set(null);
+          } else {
+            memoryEditTargetGone.set(true);
+            memoryEditError.set("这条记忆已被其他进程撤回，你的草稿仍保留在此。");
+          }
+        } else {
+          memoryRevokeConflict.set(false);
+          if (fresh) {
+            memoryRevokeTarget.set(fresh);
+            memoryRevokeTargetGone.set(false);
+            memoryRevokeError.set(null);
+          } else {
+            memoryRevokeTargetGone.set(true);
+            memoryRevokeError.set("这条记忆已被其他进程撤回。");
+          }
+        }
+      },
+      () => {
+        if (isStale()) return;
+        modalRefreshing.set(false);
+        if (mode === "edit") memoryEditError.set("暂时无法刷新最新内容，请再试一次。");
+        else memoryRevokeError.set("暂时无法刷新最新内容，请再试一次。");
+      },
+    );
+  }
+
+  function canAdd(kind: "memory" | "knowledge"): boolean {
+    return kind === "memory" ? accessMode() !== "read_only" : accessMode() === "read_write";
+  }
+
+  function openAdd(kind: "memory" | "knowledge") {
+    if (!canAdd(kind)) return;
+    mutationEpoch++;
+    addKind.set(kind);
+    addDraft.set("");
+    addNote.set("");
+    addError.set(null);
+    addBusy.set(false);
+  }
+
+  function closeAdd() {
+    mutationEpoch++;
+    addKind.set(null);
+    addDraft.set("");
+    addNote.set("");
+    addError.set(null);
+    addBusy.set(false);
+  }
+
+  function handleAddConfirm() {
+    const targetKind = addKind();
+    if (!targetKind || addBusy()) return;
+    if (addDraft().trim().length === 0) {
+      addError.set("请先填写内容。");
+      return;
+    }
+    const initiatedMind = props.mindId;
+    const epoch = ++mutationEpoch;
+    const isStale = () => props.mindId !== initiatedMind || epoch !== mutationEpoch;
+    addBusy.set(true);
+    addError.set(null);
+    const run = targetKind === "memory"
+      ? addMemoryNote(initiatedMind, addDraft(), addNote(), mutationAccess())
+      : addKnowledgeNote(initiatedMind, addDraft(), addNote(), mutationAccess());
+    void run.then(
+      () => {
+        if (isStale()) return;
+        closeAdd();
+        // Manual notes are not run contributions; show the full live list so the note is visible.
+        scope.set("all");
+        workbenchRevision.set(workbenchRevision() + 1);
+        notice.set({ text: `已补充一条${targetKind === "memory" ? "记忆" : "知识"}，检索与上下文预览已更新。` });
+      },
+      (error: unknown) => {
+        if (isStale()) return;
+        addBusy.set(false);
+        if (isReadOnlySecondary(error)) {
+          addError.set(resolveWriteRefused(error));
+        } else {
+          addError.set(targetKind === "memory" ? "暂时无法补充记忆，请再试一次。" : "暂时无法补充知识，请再试一次。");
         }
       },
     );
@@ -698,6 +1132,27 @@ export function createFamiliesController(props: FamiliesProps) {
     modalRefreshing,
     withdrawnOpen,
     withdrawnItems,
+    withdrawnKnowledgeFailed,
+    withdrawnMemoryOpen,
+    withdrawnMemory,
+    withdrawnMemoryFailed,
+    withdrawnRetry,
+    memoryEditTarget,
+    memoryEditDraft,
+    memoryEditError,
+    memoryEditConflict,
+    memoryEditBusy,
+    memoryEditTargetGone,
+    memoryRevokeTarget,
+    memoryRevokeError,
+    memoryRevokeConflict,
+    memoryRevokeBusy,
+    memoryRevokeTargetGone,
+    addKind,
+    addDraft,
+    addNote,
+    addError,
+    addBusy,
     loaded,
     candidates,
     contextState,
@@ -716,6 +1171,17 @@ export function createFamiliesController(props: FamiliesProps) {
     handleSupersedeConfirm,
     handleRevokeConfirm,
     handleRefreshConflict,
+    openMemoryEdit,
+    closeMemoryEdit,
+    handleMemoryEditConfirm,
+    openMemoryRevoke,
+    closeMemoryRevoke,
+    handleMemoryRevokeConfirm,
+    handleMemoryRefresh,
+    canAdd,
+    openAdd,
+    closeAdd,
+    handleAddConfirm,
     handleReview,
   };
 }
@@ -746,6 +1212,28 @@ export function Families(props: FamiliesProps) {
     modalRefreshing,
     withdrawnOpen,
     withdrawnItems,
+    withdrawnKnowledgeFailed,
+    withdrawnMemoryOpen,
+    withdrawnMemory,
+    withdrawnMemoryFailed,
+    withdrawnRetry,
+    memoryEditTarget,
+    memoryEditDraft,
+    memoryEditError,
+    memoryEditConflict,
+    memoryEditBusy,
+    memoryEditTargetGone,
+    memoryRevokeTarget,
+    memoryRevokeError,
+    memoryRevokeConflict,
+    memoryRevokeBusy,
+    memoryRevokeTargetGone,
+    addKind,
+    addDraft,
+    addNote,
+    addError,
+    addBusy,
+    workbenchRevision,
     loaded,
     candidates,
     contextState,
@@ -764,6 +1252,17 @@ export function Families(props: FamiliesProps) {
     handleSupersedeConfirm,
     handleRevokeConfirm,
     handleRefreshConflict,
+    openMemoryEdit,
+    closeMemoryEdit,
+    handleMemoryEditConfirm,
+    openMemoryRevoke,
+    closeMemoryRevoke,
+    handleMemoryRevokeConfirm,
+    handleMemoryRefresh,
+    canAdd,
+    openAdd,
+    closeAdd,
+    handleAddConfirm,
     handleReview,
   } = createFamiliesController(props);
 
@@ -1024,6 +1523,7 @@ export function Families(props: FamiliesProps) {
               loading={contextState().status === "loading"}
               failed={contextState().status === "failed"}
               preview={contextState().status === "ready" ? (contextState() as { status: "ready"; preview: ContextPreviewView }).preview : null}
+              onOpenSemanticSettings={props.onOpenSemanticSettings}
             />
           </If>
 
@@ -1055,6 +1555,97 @@ export function Families(props: FamiliesProps) {
             </If>
 
             <If when={loaded().status === "ready"}>
+              <If when={kind() !== "cognition"}>
+                <View style={{ gap: 6, paddingHorizontal: 2 }}>
+                  <View
+                    style={{
+                      flexDirection: "row",
+                      flexWrap: "wrap",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 8,
+                    }}
+                  >
+                    <Text
+                      style={{
+                        fontFamily: tokens.sans,
+                        fontSize: 12.5,
+                        fontWeight: 600,
+                        lineHeight: 18.75,
+                        color: tokens.inkLabel,
+                      }}
+                    >
+                      {`${FAMILY_LABELS[kind()]} ${visible().length} 条`}
+                    </Text>
+                    <If when={kind() === "memory"}>
+                      <View
+                        testID="item-add"
+                        role="button"
+                        disabled={!canAdd("memory")}
+                        accessibilityLabel="补充一条"
+                        accessibilityState={{ disabled: !canAdd("memory") }}
+                        onPress={canAdd("memory") ? () => openAdd("memory") : undefined}
+                        hoverStyle={canAdd("memory") ? hoverWash : undefined}
+                        focusVisibleStyle={focusRing}
+                        style={{
+                          minHeight: 30,
+                          paddingHorizontal: 12,
+                          borderRadius: 8,
+                          borderWidth: 1,
+                          borderColor: tokens.control,
+                          backgroundColor: tokens.paper,
+                          alignItems: "center",
+                          justifyContent: "center",
+                          opacity: canAdd("memory") ? 1 : 0.5,
+                        }}
+                      >
+                        <Text style={{ fontFamily: tokens.sans, fontSize: 12.5, fontWeight: 500, color: canAdd("memory") ? tokens.ink : tokens.inkSecondary }}>
+                          补充一条
+                        </Text>
+                      </View>
+                    </If>
+                    <If when={kind() === "knowledge"}>
+                      <View
+                        testID="item-add"
+                        role="button"
+                        disabled={!canAdd("knowledge")}
+                        accessibilityLabel="补充一条"
+                        accessibilityState={{ disabled: !canAdd("knowledge") }}
+                        onPress={canAdd("knowledge") ? () => openAdd("knowledge") : undefined}
+                        hoverStyle={canAdd("knowledge") ? hoverWash : undefined}
+                        focusVisibleStyle={focusRing}
+                        style={{
+                          minHeight: 30,
+                          paddingHorizontal: 12,
+                          borderRadius: 8,
+                          borderWidth: 1,
+                          borderColor: tokens.control,
+                          backgroundColor: tokens.paper,
+                          alignItems: "center",
+                          justifyContent: "center",
+                          opacity: canAdd("knowledge") ? 1 : 0.5,
+                        }}
+                      >
+                        <Text style={{ fontFamily: tokens.sans, fontSize: 12.5, fontWeight: 500, color: canAdd("knowledge") ? tokens.ink : tokens.inkSecondary }}>
+                          补充一条
+                        </Text>
+                      </View>
+                    </If>
+                  </View>
+                  <If when={!canAdd(kind() === "knowledge" ? "knowledge" : "memory")}>
+                    <Text
+                      testID="item-add-hint"
+                      style={{ fontFamily: tokens.sans, fontSize: 12.5, lineHeight: 18.75, color: tokens.inkSecondary }}
+                    >
+                      {kind() === "memory"
+                        ? "只读模式下暂不能补充记忆。"
+                        : accessMode() === "shared_sqlite"
+                          ? "共享 SQLite 模式下补充知识暂为只读。"
+                          : "只读模式下暂不能补充知识。"}
+                    </Text>
+                  </If>
+                </View>
+              </If>
               <If when={emptyMessage()}>
                 <Text
                   testID="family-empty"
@@ -1181,14 +1772,24 @@ export function Families(props: FamiliesProps) {
                     mindId={props.mindId}
                     client={props.client}
                     accessMode={accessMode()}
+                    historyEpoch={workbenchRevision() + (props.revision ?? 0)}
+                    onEdit={kind() === "memory" ? openMemoryEdit : undefined}
                     onSupersede={kind() === "knowledge" ? openSupersede : undefined}
-                    onRevoke={kind() === "knowledge" ? openRevoke : undefined}
+                    onRevoke={kind() === "knowledge" ? openRevoke : kind() === "memory" ? openMemoryRevoke : undefined}
                   />
                 )}
               </Each>
 
-              <If when={kind() === "knowledge" && withdrawnItems().length > 0}>
+              <If when={kind() === "knowledge" && (withdrawnItems().length > 0 || withdrawnKnowledgeFailed())}>
                 <View style={{ gap: 8, paddingTop: 8 }}>
+                  <If when={withdrawnKnowledgeFailed()}>
+                    <WithdrawnNotice
+                      testID="withdrawn-error"
+                      message="暂时无法读取已撤回条目，请再试一次。"
+                      onRetry={() => withdrawnRetry.update((n) => n + 1)}
+                    />
+                  </If>
+                  <If when={!withdrawnKnowledgeFailed()}>
                   <View
                     testID="withdrawn-toggle"
                     role="button"
@@ -1233,7 +1834,7 @@ export function Families(props: FamiliesProps) {
                           color: tokens.inkSecondary,
                         }}
                       >
-                        已撤回的条目不会出现在上方列表、检索结果或 Agent 上下文预览中。
+                        已撤回的条目由内核记录并多端同步，不会出现在上方列表、检索结果或上下文预览中。
                       </Text>
                       <Each of={withdrawnItems()} key={(item) => item.entryId}>
                         {(item) => (
@@ -1282,20 +1883,16 @@ export function Families(props: FamiliesProps) {
                               >
                                 已撤回
                               </Text>
-                              <If when={item().date}>
-                                {(date) => (
-                                  <Text
-                                    style={{
-                                      fontFamily: tokens.sans,
-                                      fontSize: 12.5,
-                                      lineHeight: 18.75,
-                                      color: tokens.inkLabel,
-                                    }}
-                                  >
-                                    {date()}
-                                  </Text>
-                                )}
-                              </If>
+                              <Text
+                                style={{
+                                  fontFamily: tokens.sans,
+                                  fontSize: 12.5,
+                                  lineHeight: 18.75,
+                                  color: tokens.inkLabel,
+                                }}
+                              >
+                                {item().withdrawnAt.slice(0, 16).replace("T", " ")}
+                              </Text>
                               <If when={item().path}>
                                 {(path) => (
                                   <Text
@@ -1315,6 +1912,94 @@ export function Families(props: FamiliesProps) {
                         )}
                       </Each>
                     </View>
+                  </If>
+                  </If>
+                </View>
+              </If>
+
+              <If when={kind() === "memory" && (withdrawnMemory().items.length > 0 || withdrawnMemory().restricted || withdrawnMemoryFailed())}>
+                <View style={{ gap: 8, paddingTop: 8 }}>
+                  <If when={withdrawnMemory().restricted || withdrawnMemoryFailed()}>
+                    <WithdrawnNotice
+                      testID="memory-withdrawn-restricted"
+                      message={withdrawnMemory().restricted ? "当前权限无法查看已撤回的记忆。" : "暂时无法读取已撤回条目，请再试一次。"}
+                      onRetry={() => withdrawnRetry.update((n) => n + 1)}
+                    />
+                  </If>
+                  <If when={!withdrawnMemory().restricted && !withdrawnMemoryFailed()}>
+                  <View
+                    testID="withdrawn-toggle"
+                    role="button"
+                    accessibilityLabel={
+                      withdrawnMemoryOpen()
+                        ? `收起已撤回（${withdrawnMemory().items.length}）`
+                        : `查看已撤回（${withdrawnMemory().items.length}）`
+                    }
+                    accessibilityState={{ expanded: withdrawnMemoryOpen() }}
+                    onPress={() => withdrawnMemoryOpen.set(!withdrawnMemoryOpen())}
+                    hoverStyle={hoverWash}
+                    focusVisibleStyle={focusRing}
+                    style={{
+                      alignSelf: "flex-start",
+                      minHeight: 30,
+                      paddingHorizontal: 10,
+                      borderRadius: 6,
+                      alignItems: "center",
+                      justifyContent: "center",
+                    }}
+                  >
+                    <Text style={{ fontFamily: tokens.sans, fontSize: 12.5, fontWeight: 500, color: tokens.inkSecondary }}>
+                      {withdrawnMemoryOpen()
+                        ? `收起已撤回（${withdrawnMemory().items.length}）`
+                        : `查看已撤回（${withdrawnMemory().items.length}）`}
+                    </Text>
+                  </View>
+                  <If when={withdrawnMemoryOpen()}>
+                    <View testID="withdrawn-list" style={{ gap: 8 }}>
+                      <Text style={{ fontFamily: tokens.sans, fontSize: 12.5, lineHeight: 18.75, color: tokens.inkSecondary }}>
+                        已撤回的条目由内核记录并多端同步，不会出现在上方列表、检索结果或上下文预览中。
+                      </Text>
+                      <Each of={withdrawnMemory().items} key={(item) => item.recordId}>
+                        {(item) => (
+                          <View
+                            style={{
+                              backgroundColor: tokens.panel,
+                              borderWidth: 1,
+                              borderColor: tokens.separator,
+                              borderRadius: 8,
+                              paddingHorizontal: 12,
+                              paddingVertical: 10,
+                              gap: 4,
+                            }}
+                          >
+                            <Text style={{ fontFamily: tokens.sans, fontSize: 14.5, lineHeight: 23.2, color: tokens.inkSecondary }}>
+                              {item().text}
+                            </Text>
+                            <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", columnGap: 8, rowGap: 2 }}>
+                              <Text
+                                style={{
+                                  fontFamily: tokens.sans,
+                                  fontSize: 11.5,
+                                  lineHeight: 18,
+                                  color: tokens.inkSecondary,
+                                  backgroundColor: tokens.paper,
+                                  borderWidth: 1,
+                                  borderColor: tokens.separator,
+                                  paddingHorizontal: 6,
+                                  borderRadius: 9999,
+                                }}
+                              >
+                                已撤回
+                              </Text>
+                              <Text style={{ fontFamily: tokens.sans, fontSize: 12.5, lineHeight: 18.75, color: tokens.inkLabel }}>
+                                {item().withdrawnAt.slice(0, 16).replace("T", " ")}
+                              </Text>
+                            </View>
+                          </View>
+                        )}
+                      </Each>
+                    </View>
+                  </If>
                   </If>
                 </View>
               </If>
@@ -1350,6 +2035,51 @@ export function Families(props: FamiliesProps) {
         onRefresh={() => handleRefreshConflict("revoke")}
         onConfirm={handleRevokeConfirm}
         onCancel={closeRevoke}
+      />
+
+      <EditMemoryDialog
+        target={memoryEditTarget()}
+        draft={memoryEditDraft()}
+        error={memoryEditError()}
+        conflict={memoryEditConflict()}
+        targetGone={memoryEditTargetGone()}
+        busy={memoryEditBusy()}
+        refreshing={modalRefreshing()}
+        onDraftChange={(value) => {
+          memoryEditDraft.set(value);
+          if (memoryEditError() && !memoryEditTargetGone()) memoryEditError.set(null);
+        }}
+        onRefresh={() => handleMemoryRefresh("edit")}
+        onConfirm={handleMemoryEditConfirm}
+        onCancel={closeMemoryEdit}
+      />
+
+      <RevokeMemoryDialog
+        target={memoryRevokeTarget()}
+        error={memoryRevokeError()}
+        conflict={memoryRevokeConflict()}
+        targetGone={memoryRevokeTargetGone()}
+        busy={memoryRevokeBusy()}
+        refreshing={modalRefreshing()}
+        onRefresh={() => handleMemoryRefresh("revoke")}
+        onConfirm={handleMemoryRevokeConfirm}
+        onCancel={closeMemoryRevoke}
+      />
+
+      <AddItemDialog
+        kind={addKind()}
+        mindName={props.name}
+        draft={addDraft()}
+        note={addNote()}
+        error={addError()}
+        busy={addBusy()}
+        onDraftChange={(value) => {
+          addDraft.set(value);
+          if (addError()) addError.set(null);
+        }}
+        onNoteChange={addNote.set}
+        onConfirm={handleAddConfirm}
+        onCancel={closeAdd}
       />
     </View>
   );

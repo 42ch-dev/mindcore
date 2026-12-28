@@ -261,18 +261,58 @@ async function start() {
       }
     }
     : session;
-  const useClient: UseClient = (work) => rawUseClient(async (client) => {
-    if (refuseNextRead) {
-      refuseNextRead = false;
-      await client.getMind("missing-progress-owner");
-    }
-    const result = await work(client);
-    if (firstRead) {
-      firstRead = false;
-      refuseNextRead = true;
-    }
-    return result;
-  });
+  const rawRunner: UseClient = scenario === "shared-sqlite"
+    ? (work) => session(async (client) => work(new Proxy(client, {
+        get(target, prop, receiver) {
+          if (prop === "accessMode") return () => "shared_sqlite";
+          const value = Reflect.get(target, prop, receiver);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      })))
+    : (work) => rawUseClient(async (client) => {
+        if (refuseNextRead) {
+          refuseNextRead = false;
+          await client.getMind("missing-progress-owner");
+        }
+        const result = await work(client);
+        if (firstRead) {
+          firstRead = false;
+          refuseNextRead = true;
+        }
+        return result;
+      });
+  const reviewRunner = session.review;
+  const useClient: UseClient = Object.assign(rawRunner, reviewRunner ? { review: reviewRunner } : {});
+  if (scenario === "refuse-memory-secondary" && reviewRunner) {
+    useClient.review = (work) => reviewRunner(async (client) => work(new Proxy(client, {
+      get(target, prop, receiver) {
+        if (prop === "openMind") {
+          return async (mindId: string) => {
+            const handle = await client.openMind(mindId);
+            return new Proxy(handle, {
+              get(hTarget, hProp, hReceiver) {
+                if (hProp === "updateRecord" || hProp === "deleteRecord") {
+                  return async () => {
+                    const err = new Error("read-only secondary") as Error & {
+                      code: string;
+                      details: Record<string, string>;
+                    };
+                    err.code = "INTERNAL_ERROR";
+                    err.details = { reason: "READ_ONLY_SECONDARY", retry_class: "retryable" };
+                    throw err;
+                  };
+                }
+                const value = Reflect.get(hTarget, hProp, hReceiver);
+                return typeof value === "function" ? value.bind(hTarget) : value;
+              },
+            });
+          };
+        }
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    })));
+  }
   const pick: WindowHost["pick"] = async (source, identify) => {
     if (scenario === "harness-empty-pick") return { truncated: false, excluded: [], documents: [] };
     // The native picker is exercised separately. Both inputs here use the real local preview.

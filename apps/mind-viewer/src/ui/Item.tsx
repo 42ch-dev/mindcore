@@ -1,11 +1,12 @@
-// One item of a family: its sentence, the date, path and passage count under it, the chevron
-// that opens its passages in place, and — for a judgment — the earlier judgment it revises.
+// One item of a family: its sentence, date/path metadata and inline expansion. Knowledge rows
+// lazily load kernel history; memory rows expose edit/revoke; cognition stays read-only.
 import { cleanup, reduceMotion, signal, Text, View } from "nsh";
 import type { ViewRef } from "nsh";
 import type { MindcoreClient } from "mindcore";
 import type { AccessMode } from "../state/minds";
-import type { FamilyKind, Passage, ReadingItem } from "../state/reading";
+import type { FamilyKind, Passage, PriorKnowledgeVersion, ReadingItem } from "../state/reading";
 import { evidenceCount, loadPassages, READING_FAILED } from "../state/reading";
+import { loadKnowledgeHistory } from "../state/workbench";
 import { PassageCard } from "./Passage";
 import { focusRing, hoverWash, tokens } from "./Window";
 
@@ -27,6 +28,18 @@ const tagStyle = {
   paddingHorizontal: 6,
   borderRadius: 9999,
 } as const;
+
+const actionButtonStyle = (enabled: boolean) => ({
+  minHeight: 30,
+  paddingHorizontal: 12,
+  borderRadius: 8,
+  borderWidth: 1,
+  borderColor: tokens.control,
+  backgroundColor: tokens.paper,
+  alignItems: "center",
+  justifyContent: "center",
+  opacity: enabled ? 1 : 0.5,
+} as const);
 
 function PassageList(props: {
   testID: string;
@@ -62,23 +75,57 @@ export function Item(props: {
   mindId: string;
   client?: MindcoreClient | null;
   accessMode?: AccessMode;
+  historyEpoch?: number;
+  onEdit?: (item: ReadingItem) => void;
   onSupersede?: (item: ReadingItem) => void;
   onRevoke?: (item: ReadingItem) => void;
 }) {
   const open = signal(false);
   const priorOpen = signal(false);
   const priorVersionsOpen = signal(false);
+  const versions = signal<PriorKnowledgeVersion[] | null>(null);
+  const versionsFailed = signal(false);
+  let fetchedKey: string | null = null;
+  let alive = true;
+  cleanup(() => { alive = false; });
+
+  const ensureHistory = () => {
+    if (props.kind !== "knowledge") return;
+    const key = `${props.historyEpoch ?? 0}:${props.item.id}`;
+    if (fetchedKey === key) return;
+    fetchedKey = key;
+    versions.set(null);
+    versionsFailed.set(false);
+    void loadKnowledgeHistory(props.mindId, props.item.id, { client: props.client }).then(
+      (list) => { if (alive && fetchedKey === key) versions.set(list); },
+      () => { if (alive && fetchedKey === key) { versions.set([]); versionsFailed.set(true); } },
+    );
+  };
+
   const hasKnowledgeActions = props.kind === "knowledge" && (!!props.onSupersede || !!props.onRevoke);
-  const priorVersions = () => props.kind === "knowledge" ? (props.item.priorVersions ?? []) : [];
-  const expandable =
+  const hasMemoryActions = props.kind === "memory" && (!!props.onEdit || !!props.onRevoke);
+  const hasActions = hasKnowledgeActions || hasMemoryActions;
+  const priorVersions = () => props.kind === "knowledge" ? (versions() ?? []) : [];
+  const priors = () =>
+    props.kind === "cognition"
+      ? (props.item.priorChain ?? (props.item.prior ? [props.item.prior] : []))
+      : [];
+  const expandable = () =>
+    props.kind === "knowledge" ||
+    hasMemoryActions ||
     props.item.evidence.length > 0 ||
-    hasKnowledgeActions ||
-    priorVersions().length > 0;
+    priors().length > 0;
   const count = evidenceCount(props.kind, props.item);
   const judgment = props.kind === "cognition";
-  const writable = () => (props.accessMode ?? "read_write") === "read_write";
+  const writable = () => {
+    const mode = props.accessMode ?? "read_write";
+    return props.kind === "memory" ? mode !== "read_only" : mode === "read_write";
+  };
   const readOnlyHint = () => {
     const mode = props.accessMode ?? "read_write";
+    if (props.kind === "memory") {
+      return mode === "read_only" ? "只读模式下记忆修改与撤回暂不可用。" : null;
+    }
     if (mode === "shared_sqlite") return "共享 SQLite 模式下知识替代与撤回暂为只读。";
     if (mode === "read_only") return "只读模式下知识替代与撤回暂不可用。";
     return null;
@@ -98,17 +145,19 @@ export function Item(props: {
       <View
         testID={`item-${props.index}`}
         ref={(node) => { row = node; }}
-        focusable={expandable}
-        role={expandable ? "button" : undefined}
-        onPress={expandable ? () => {
+        focusable={expandable()}
+        role={expandable() ? "button" : undefined}
+        onPress={expandable() ? () => {
           row.focus();
-          open.set(!open());
+          const next = !open();
+          open.set(next);
           priorOpen.set(false);
           priorVersionsOpen.set(false);
+          if (next) ensureHistory();
         } : undefined}
-        accessibilityState={expandable ? { expanded: open() } : undefined}
-        hoverStyle={expandable ? hoverWash : undefined}
-        focusVisibleStyle={expandable ? focusRing : undefined}
+        accessibilityState={expandable() ? { expanded: open() } : undefined}
+        hoverStyle={expandable() ? hoverWash : undefined}
+        focusVisibleStyle={expandable() ? focusRing : undefined}
         style={{
           flexDirection: "row",
           alignItems: "flex-start",
@@ -145,16 +194,14 @@ export function Item(props: {
               {(date) => <Text style={statusStyle}>{date()}</Text>}
             </If>
             <If when={props.item.path}>
-              {(path) => (
-                <Text style={{ ...statusStyle, fontFamily: mono }}>{path()}</Text>
-              )}
+              {(path) => <Text style={{ ...statusStyle, fontFamily: mono }}>{path()}</Text>}
             </If>
             <If when={count}>
               {(label) => <Text style={statusStyle}>{label()}</Text>}
             </If>
           </View>
         </View>
-        <If when={expandable}>
+        <If when={expandable()}>
           <Text
             testID={`chevron-${props.index}`}
             style={{
@@ -185,7 +232,7 @@ export function Item(props: {
               evidence={props.item.evidence}
             />
           </If>
-          <If when={priorVersions().length > 0}>
+          <If when={props.kind === "knowledge" && priorVersions().length > 0}>
             <View
               testID={`prior-versions-toggle-${props.index}`}
               role="button"
@@ -197,21 +244,9 @@ export function Item(props: {
               accessibilityState={{ expanded: priorVersionsOpen() }}
               hoverStyle={hoverWash}
               focusVisibleStyle={focusRing}
-              style={{
-                alignSelf: "flex-start",
-                paddingHorizontal: 6,
-                paddingVertical: 4,
-                borderRadius: 6,
-              }}
+              style={{ alignSelf: "flex-start", paddingHorizontal: 6, paddingVertical: 4, borderRadius: 6 }}
             >
-              <Text
-                style={{
-                  fontFamily: tokens.sans,
-                  fontSize: 12.5,
-                  lineHeight: 18.75,
-                  color: tokens.accent,
-                }}
-              >
+              <Text style={{ fontFamily: tokens.sans, fontSize: 12.5, lineHeight: 18.75, color: tokens.accent }}>
                 {priorVersions().length > 1
                   ? `此前的版本（${priorVersions().length}）`
                   : (priorVersions()[0].date
@@ -234,14 +269,7 @@ export function Item(props: {
                       gap: 6,
                     }}
                   >
-                    <Text
-                      style={{
-                        fontFamily: tokens.sans,
-                        fontSize: 14.5,
-                        lineHeight: 23.2,
-                        color: tokens.ink,
-                      }}
-                    >
+                    <Text style={{ fontFamily: tokens.sans, fontSize: 14.5, lineHeight: 23.2, color: tokens.ink }}>
                       {pv().text}
                     </Text>
                     <If when={pv().date || pv().path}>
@@ -258,9 +286,7 @@ export function Item(props: {
                           {(date) => <Text style={statusStyle}>{date()}</Text>}
                         </If>
                         <If when={pv().path}>
-                          {(path) => (
-                            <Text style={{ ...statusStyle, fontFamily: mono }}>{path()}</Text>
-                          )}
+                          {(path) => <Text style={{ ...statusStyle, fontFamily: mono }}>{path()}</Text>}
                         </If>
                       </View>
                     </If>
@@ -277,66 +303,84 @@ export function Item(props: {
               </Each>
             </View>
           </If>
-          <If when={props.item.prior}>
-            {(prior) => (
-              <View
-                testID={`prior-${props.index}`}
-                role="button"
-                ref={(node) => { history = node; }}
-                onPress={() => {
-                  history.focus();
-                  priorOpen.set(!priorOpen());
-                }}
-                accessibilityState={{ expanded: priorOpen() }}
-                hoverStyle={hoverWash}
-                focusVisibleStyle={focusRing}
-                style={{
-                  alignSelf: "flex-start",
-                  paddingHorizontal: 6,
-                  paddingVertical: 4,
-                  borderRadius: 6,
-                }}
-              >
-                <Text
-                  style={{
-                    fontFamily: tokens.sans,
-                    fontSize: 12.5,
-                    lineHeight: 18.75,
-                    color: tokens.accent,
-                  }}
-                >
-                  {`此前的判断 · ${prior().date}`}
-                </Text>
-              </View>
-            )}
+          <If when={priors().length > 0}>
+            <View
+              testID={`prior-${props.index}`}
+              role="button"
+              ref={(node) => { history = node; }}
+              onPress={() => {
+                history.focus();
+                priorOpen.set(!priorOpen());
+              }}
+              accessibilityState={{ expanded: priorOpen() }}
+              hoverStyle={hoverWash}
+              focusVisibleStyle={focusRing}
+              style={{ alignSelf: "flex-start", paddingHorizontal: 6, paddingVertical: 4, borderRadius: 6 }}
+            >
+              <Text style={{ fontFamily: tokens.sans, fontSize: 12.5, lineHeight: 18.75, color: tokens.accent }}>
+                {`此前的判断 · ${priors()[0].date}`}
+              </Text>
+            </View>
           </If>
-          <If when={priorOpen() ? props.item.prior : null}>
-            {(prior) => (
-              <View testID={`prior-body-${props.index}`} style={{ gap: 8 }}>
-                <Text style={{ fontFamily: tokens.sans, fontSize: 16, lineHeight: 27.2, color: tokens.ink }}>
-                  {prior().statement}
-                </Text>
-                <PassageList
-                  testID={`prior-passages-${props.index}`}
-                  mindId={props.mindId}
-                  client={props.client}
-                  evidence={prior().evidence}
-                />
-              </View>
-            )}
+          <If when={priorOpen() && priors().length > 0}>
+            <View testID={`prior-body-${props.index}`} style={{ gap: 8 }}>
+              <Each of={priors()} key={(_prior, idx) => idx}>
+                {(prior, idx) => (
+                  <View
+                    style={{
+                      backgroundColor: tokens.paper,
+                      borderWidth: 1,
+                      borderColor: tokens.separator,
+                      borderRadius: 8,
+                      padding: 10,
+                      gap: 6,
+                    }}
+                  >
+                    <Text style={{ fontFamily: tokens.sans, fontSize: 16, lineHeight: 27.2, color: tokens.ink }}>
+                      {prior().statement}
+                    </Text>
+                    <Text style={statusStyle}>{prior().date}</Text>
+                    <PassageList
+                      testID={idx() === 0 ? `prior-passages-${props.index}` : `prior-passages-${props.index}-${idx()}`}
+                      mindId={props.mindId}
+                      client={props.client}
+                      evidence={prior().evidence}
+                    />
+                  </View>
+                )}
+              </Each>
+            </View>
           </If>
-          <If when={hasKnowledgeActions}>
+          <If when={hasActions}>
             <View
               testID={`item-actions-${props.index}`}
-              style={{
-                flexDirection: "row",
-                flexWrap: "wrap",
-                alignItems: "center",
-                gap: 8,
-                paddingTop: 4,
-              }}
+              style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8, paddingTop: 4 }}
             >
-              <If when={props.onSupersede}>
+              <If when={props.kind === "memory" && props.onEdit}>
+                <View
+                  testID={`item-edit-${props.index}`}
+                  role="button"
+                  disabled={!writable()}
+                  accessibilityLabel="修改"
+                  accessibilityState={{ disabled: !writable() }}
+                  onPress={writable() ? () => props.onEdit?.(props.item) : undefined}
+                  hoverStyle={writable() ? { backgroundColor: tokens.accentBed } : undefined}
+                  focusVisibleStyle={focusRing}
+                  style={actionButtonStyle(writable())}
+                >
+                  <Text
+                    style={{
+                      fontFamily: tokens.sans,
+                      fontSize: 12.5,
+                      fontWeight: 500,
+                      color: writable() ? tokens.accent : tokens.inkSecondary,
+                    }}
+                  >
+                    修改
+                  </Text>
+                </View>
+              </If>
+              <If when={hasKnowledgeActions && props.onSupersede}>
                 <View
                   testID={`item-supersede-${props.index}`}
                   role="button"
@@ -346,17 +390,7 @@ export function Item(props: {
                   onPress={writable() ? () => props.onSupersede?.(props.item) : undefined}
                   hoverStyle={writable() ? { backgroundColor: tokens.accentBed } : undefined}
                   focusVisibleStyle={focusRing}
-                  style={{
-                    minHeight: 30,
-                    paddingHorizontal: 12,
-                    borderRadius: 8,
-                    borderWidth: 1,
-                    borderColor: tokens.control,
-                    backgroundColor: tokens.paper,
-                    alignItems: "center",
-                    justifyContent: "center",
-                    opacity: writable() ? 1 : 0.5,
-                  }}
+                  style={actionButtonStyle(writable())}
                 >
                   <Text
                     style={{
@@ -380,17 +414,7 @@ export function Item(props: {
                   onPress={writable() ? () => props.onRevoke?.(props.item) : undefined}
                   hoverStyle={writable() ? hoverWash : undefined}
                   focusVisibleStyle={focusRing}
-                  style={{
-                    minHeight: 30,
-                    paddingHorizontal: 12,
-                    borderRadius: 8,
-                    borderWidth: 1,
-                    borderColor: tokens.control,
-                    backgroundColor: tokens.paper,
-                    alignItems: "center",
-                    justifyContent: "center",
-                    opacity: writable() ? 1 : 0.5,
-                  }}
+                  style={actionButtonStyle(writable())}
                 >
                   <Text
                     style={{
@@ -405,19 +429,7 @@ export function Item(props: {
                 </View>
               </If>
               <If when={readOnlyHint()}>
-                {(hint) => (
-                  <Text
-                    testID={`item-actions-hint-${props.index}`}
-                    style={{
-                      fontFamily: tokens.sans,
-                      fontSize: 12.5,
-                      lineHeight: 18.75,
-                      color: tokens.inkSecondary,
-                    }}
-                  >
-                    {hint()}
-                  </Text>
-                )}
+                {(hint) => <Text testID={`item-actions-hint-${props.index}`} style={statusStyle}>{hint()}</Text>}
               </If>
             </View>
           </If>

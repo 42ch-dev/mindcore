@@ -1,4 +1,4 @@
-import { computed, Scroll, signal, Text, View, windowSize } from "nsh";
+import { computed, Scroll, signal, Storage, Text, View, windowSize } from "nsh";
 import { Dialog } from "nsh/base";
 import type { InputRef, ViewRef } from "nsh";
 import type { MindcoreClient, ProfileView } from "mindcore";
@@ -7,10 +7,12 @@ import {
   READ_ONLY_PROMOTE_LABEL, READ_ONLY_STATUS, READ_ONLY_STILL_LOCKED, READ_ONLY_WRITE_REFUSED,
   SAVE_FAILED, SHARED_SQLITE_STATUS, SHARED_SQLITE_STILL_LOCKED, SHARED_SQLITE_WRITE_REFUSED,
   UNFINISHED_SENTENCE,
-  definitionProblem, emptyDraft, hasNoName, isReadOnlySecondary, isStoreWriterLocked,
+  definitionProblem, emptyDraft, hasNoName, hostAuthorityRoot, isReadOnlySecondary, isStoreWriterLocked,
   normalizeAccessMode, readMinds, saveDefinition, startMind, stateSentence,
 } from "./state/minds";
 import type { AccessMode, DefinitionDraft, MindEntry, UseClient } from "./state/minds";
+import { createEmbedderStore } from "./state/embedder";
+import { ConnectDialog } from "./ui/ConnectDialog";
 import { Creation } from "./ui/Creation";
 import { Definition } from "./ui/Definition";
 import { Rail } from "./ui/Rail";
@@ -345,7 +347,7 @@ export function createViewer(useClient: UseClient, onFinishedChange?: (mind: Fin
     toggleDefinition, nameRef, importRef, focusImport };
 }
 
-export function MindWindow(props: { useClient: UseClient; host: WindowHost; ledgerNamespace?: string }) {
+export function MindWindow(props: { useClient: UseClient; host: WindowHost }) {
   const viewer = createViewer(props.useClient, (mind) => {
     family.set("memory");
     flow.select(mind);
@@ -355,6 +357,9 @@ export function MindWindow(props: { useClient: UseClient; host: WindowHost; ledg
   attachReader(viewer.trackedUseClient);
   const family = signal<FamilyKind>("memory");
   const harnessDialogOpen = signal(false);
+  const embedder = createEmbedderStore();
+  const connectOpen = signal(false);
+  const authorityRoot = signal("");
   const flow = windowFlow(viewer.trackedUseClient, props.host, (info) => {
     view.update((state) => ({
       ...state,
@@ -414,6 +419,12 @@ export function MindWindow(props: { useClient: UseClient; host: WindowHost; ledg
   const selectedPage = computed(() => flow.page()?.id === selection() ? flow.page() : null);
   const bar = computed(() => selectedPage()?.bar ?? null);
   void viewer.load();
+  void embedder.load();
+  void Storage.getItem("authorityRoot").then((stored) => {
+    authorityRoot.set(stored || hostAuthorityRoot() || "");
+  }).catch(() => {
+    authorityRoot.set(hostAuthorityRoot() || "");
+  });
   void flow.startHarnessDiscovery();
   return (
     <Window rail={
@@ -562,6 +573,7 @@ export function MindWindow(props: { useClient: UseClient; host: WindowHost; ledg
           <Definition
             entry={mind()} open={view().definitionOpen} onToggle={viewer.toggleDefinition}
             importRef={viewer.importRef} onImport={openImport}
+            onConnect={mind().production.kind !== "unavailable" ? () => connectOpen.set(true) : undefined}
             available={mind().production.kind !== "unavailable"}
             secondary={flow.blocked() || !!bar()}
             readOnly={readOnly()}
@@ -590,7 +602,8 @@ export function MindWindow(props: { useClient: UseClient; host: WindowHost; ledg
               runs={page().runs} revision={page().revision} family={family}
               accessMode={viewer.accessMode()}
               reviewClient={viewer.trackedUseClient}
-              ledgerNamespace={props.ledgerNamespace}
+              embedder={embedder}
+              onOpenSemanticSettings={() => harnessDialogOpen.set(true)}
               onWriteRefused={(error) => {
                 // Normal writes go through `viewer.trackedUseClient`, whose `runWithTracking` has
                 // already re-read `client.accessMode()` (preserving `shared_sqlite`) before throwing
@@ -618,6 +631,14 @@ export function MindWindow(props: { useClient: UseClient; host: WindowHost; ledg
         onOpenChange={(open) => harnessDialogOpen.set(open)}
         onChoose={flow.choose}
         onRefresh={() => void flow.refreshHarnessDiscovery()}
+        embedder={embedder}
+      />
+      <ConnectDialog
+        open={connectOpen()}
+        mindId={finished()?.id ?? ""}
+        mindName={finished()?.name ?? ""}
+        authorityRoot={authorityRoot()}
+        onOpenChange={(open) => connectOpen.set(open)}
       />
       <Dialog
         open={flow.notice() !== null} onCancel={closeSheet} animation="none" accessibilityLabel="分析去向"

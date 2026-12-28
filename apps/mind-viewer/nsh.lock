@@ -3,11 +3,17 @@
   "packages": [
     {
       "name": "agents-hub-nshm",
-      "version": "0.5.0",
+      "version": "0.5.1",
       "source": "crates.io",
-      "checksum": "sha256-847842d021df7caa87ac887b6a852da640c52597788d23ed244430d346d89ea5",
-      "dir": "agents-hub-nshm/0.5.0",
+      "checksum": "sha256-c81dc460d1d38133d7de51672e1eaab0eedf8c3786456a25d3f3dc7aed4f093e",
+      "dir": "agents-hub-nshm/0.5.1",
       "module": "agents-hub"
+    },
+    {
+      "name": "mind-viewer-embedder",
+      "version": "0.3.0",
+      "path": "ext/viewer-embedder",
+      "module": "viewer-embedder"
     },
     {
       "name": "mind-viewer-folder-source",

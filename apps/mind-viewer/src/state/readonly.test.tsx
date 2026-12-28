@@ -323,10 +323,13 @@ test("mounted MindWindow shows quiet read-only status, allows full browsing, gat
     await app.waitFor("id:definition-panel");
     expect(app.texts()).toContain("合成测试站点。");
 
-    // Passage inspection works.
+    // Passage inspection works; memory edit/revoke/add stay gated while read-only.
+    expect(app.accessibility("id:item-add")?.disabled).toBe(true);
     await app.press("id:item-0");
     await app.waitFor("id:passages-0");
     expect(app.texts()).toContain(DOC_FACT);
+    expect(app.accessibility("id:item-edit-0")?.disabled).toBe(true);
+    expect(app.accessibility("id:item-revoke-0")?.disabled).toBe(true);
 
     // Family tabs switch cleanly (知识 & 认知).
     await app.press("id:family-knowledge");

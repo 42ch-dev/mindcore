@@ -9,6 +9,7 @@ import {
   filterModelsByQuery,
   groupModelsByProvider,
   modelProviderCounts,
+  modelProviderName,
   type SelectorModel,
 } from "../state/consent";
 import { focusRing, hoverWash, tokens } from "./Window";
@@ -78,6 +79,7 @@ const itemStyle = {
 export function ModelPicker(props: ModelPickerProps) {
   const open = signal(false);
   const query = signal("");
+  const chipsHeight = signal(24);
   const chip = signal<string | null>(null);
   const narrow = computed(() => props.narrow ?? props.stacked ?? windowSize().width <= 479);
   const byKey = computed(() => new Map(props.models.map((model) => [model.key, model])));
@@ -95,6 +97,23 @@ export function ModelPicker(props: ModelPickerProps) {
       })),
     ),
   );
+  const comboboxItems = computed<SelectItem[]>(() => {
+    if (open()) return items();
+    // Closed Combobox renders the selected entry's title from `items`; when a filter query is
+    // still active on focus-loss/pressOutside close, surface that query for the selected entry
+    // and always keep the selected entry present so the label never collapses to "".
+    const selected = props.value;
+    const text = query();
+    return props.models.map((model) => ({
+      value: model.key,
+      title: model.key === selected && text !== ""
+        ? text
+        : model.provider
+          ? `${model.provider} / ${model.modelId}`
+          : model.label,
+      group: modelProviderName(model),
+    }));
+  });
   const filteredEmpty = computed(() => items().length === 0);
   const clearFilters = () => {
     query.set("");
@@ -121,11 +140,13 @@ export function ModelPicker(props: ModelPickerProps) {
         testID={props.testID}
         inputTestID={`${props.testID}-input`}
         accessibilityLabel={props.label ?? "Provider 与模型"}
-        items={items()}
+        items={comboboxItems()}
         filterable={false}
         query={query()}
         onQueryChange={(event) => query.set(event.query)}
         open={open()}
+        placement="bottom"
+        offset={chipsHeight() + 14}
         onOpenChange={(event) => {
           open.set(event.open);
           // Focus-loss and outside-press closes keep filters for the external controls.
@@ -200,6 +221,10 @@ export function ModelPicker(props: ModelPickerProps) {
         testID={`${props.testID}-chips`}
         role="group"
         accessibilityLabel="按 Provider 筛选"
+        onLayout={(event) => {
+          const height = event.bounds.size.height;
+          if (height > 0 && height !== chipsHeight()) chipsHeight.set(height);
+        }}
         style={{
           flexDirection: "row",
           flexWrap: "wrap",

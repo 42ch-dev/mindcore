@@ -4,6 +4,7 @@ import { computed, host, mount, signal, Text, View } from "nsh";
 import { Dialog } from "nsh/base";
 import type { ConsentChoice } from "./consent";
 import { harnessViewOf } from "./harness";
+import { createEmbedderStore } from "./embedder";
 import { HarnessDialog } from "../ui/HarnessDialog";
 import { RailHarness } from "../ui/HarnessStatus";
 import { focusRing, hoverWash, tokens } from "../ui/Window";
@@ -45,6 +46,8 @@ const smallButtonLabel = {
 } as const;
 
 function HarnessDialogFixture() {
+  const embedder = createEmbedderStore();
+  void embedder.load();
   const choices = (host.params.choices ?? []) as unknown as ConsentChoice[];
   const failure = typeof host.params.failure === "string" ? host.params.failure : null;
   const initialKey = typeof host.params.initialKey === "string" ? host.params.initialKey : null;
@@ -98,6 +101,7 @@ function HarnessDialogFixture() {
         onOpenChange={(open) => dialogOpen.set(open)}
         onChoose={(key) => selectedKey.set(key)}
         onRefresh={() => {}}
+        embedder={embedder}
       />
     </View>
   );

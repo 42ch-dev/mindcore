@@ -2,7 +2,6 @@
 // authorities: EN/ZH search, deterministic Agent Context Preview, pending candidate review (with
 // Option 2a pure-SQLite review in `shared_sqlite`), and Knowledge supersede/revoke with CAS fencing.
 import { expect, test } from "nsh/test";
-import { Storage } from "nsh";
 import { MindcoreClient } from "mindcore";
 import type {
   AdmittedDocument,
@@ -27,11 +26,10 @@ import {
 } from "./reading";
 import {
   isRevisionConflict,
-  ledgerNamespaceFor,
   loadContextPreview,
+  loadKnowledgeHistory,
   loadPendingCandidates,
   loadWithdrawnKnowledge,
-  recordWithdrawnKnowledge,
   reviewCandidate,
   revokeKnowledgeItem,
   supersedeKnowledgeItem,
@@ -277,6 +275,14 @@ test("workbench end-to-end: context preview, candidate review, supersede/revoke,
     const standard = await loadContextPreview(mindId, "白湖", "standard", { client });
     expect(compact.preset).toBe("compact");
     expect(standard.preset).toBe("standard");
+    expect(compact.retrieval).toEqual({
+      mode: "keyword",
+      enabled: false,
+      fallback: false,
+      fallbackReason: null,
+      endpoint: null,
+      readiness: { lexical: "served", vector: "unavailable", truncated: 0 },
+    });
     expect(standard.empty).toBe(false);
     expect(standard.budgetedHits.some((item) => item.text.includes(KNOWLEDGE_TEXT))).toBe(true);
     expect(standard.budgetedHits.some((item) => item.text.includes(MEMORY_TEXT))).toBe(true);
@@ -306,7 +312,7 @@ test("workbench end-to-end: context preview, candidate review, supersede/revoke,
     const previewAfterAdopt = await loadContextPreview(mindId, "generator", "standard", { client });
     expect(previewAfterAdopt.budgetedHits.some((item) => item.text === CANDIDATE_ADOPT_TEXT)).toBe(true);
 
-    // 3. Supersede Knowledge fact: replacement carries priorVersions; old fact disappears everywhere.
+    // 3. Supersede Knowledge fact: kernel history carries the old fact; it disappears everywhere live.
     const knowledgeBefore = await loadFamily(mindId, "knowledge", null, { client });
     expect(knowledgeBefore.items.length).toBe(1);
     const original = knowledgeBefore.items[0];
@@ -332,33 +338,33 @@ test("workbench end-to-end: context preview, candidate review, supersede/revoke,
 
     // Real supersede succeeds cleanly.
     const superseded = await supersedeKnowledgeItem(mindId, original, KNOWLEDGE_UPDATED, { client });
-    expect(superseded.priorVersions.length).toBe(1);
-    expect(superseded.priorVersions[0].text).toBe(KNOWLEDGE_TEXT);
+    expect(superseded.entryId).not.toBe(original.id);
 
     const knowledgeAfterSupersede = await loadFamily(mindId, "knowledge", null, { client });
     expect(knowledgeAfterSupersede.items.map((item) => item.text)).toEqual([KNOWLEDGE_UPDATED]);
     const replacement = knowledgeAfterSupersede.items[0];
-    expect(replacement.priorVersions?.[0]?.text).toBe(KNOWLEDGE_TEXT);
+    const history = await loadKnowledgeHistory(mindId, replacement.id, { client });
+    expect(history.map((version) => version.text)).toEqual([KNOWLEDGE_TEXT]);
+    expect(history[0]?.entryId).toBe(original.id);
 
     const previewAfterSupersede = await loadContextPreview(mindId, "北坡", "standard", { client });
     expect(previewAfterSupersede.budgetedHits.some((item) => item.text === KNOWLEDGE_UPDATED)).toBe(true);
     expect(previewAfterSupersede.budgetedHits.some((item) => item.text === KNOWLEDGE_TEXT)).toBe(false);
 
-    // 5. Revoke Knowledge fact: hidden from knowledge/search/context preview & persisted in ledger.
+    // 5. Revoke Knowledge fact: hidden from live reads and listed by the kernel retired page.
     let revokeStaleError: unknown = null;
     try {
       await revokeKnowledgeItem(
         mindId,
         { ...replacement, revision: (replacement.revision ?? 1) + 99 },
         { client },
-        "workbench-test",
       );
     } catch (error) {
       revokeStaleError = error;
     }
     expect(isRevisionConflict(revokeStaleError)).toBe(true);
 
-    const revoked = await revokeKnowledgeItem(mindId, replacement, { client }, "workbench-test");
+    const revoked = await revokeKnowledgeItem(mindId, replacement, { client });
     expect(revoked.entryId).toBe(replacement.id);
     expect(revoked.withdrawn.text).toBe(KNOWLEDGE_UPDATED);
 
@@ -367,10 +373,11 @@ test("workbench end-to-end: context preview, candidate review, supersede/revoke,
     const previewAfterRevoke = await loadContextPreview(mindId, "北坡", "standard", { client });
     expect(previewAfterRevoke.budgetedHits.some((item) => item.text === KNOWLEDGE_UPDATED)).toBe(false);
 
-    const ledger = await loadWithdrawnKnowledge(mindId, "workbench-test");
-    expect(ledger.length).toBe(1);
-    expect(ledger[0].entryId).toBe(replacement.id);
-    expect(ledger[0].text).toBe(KNOWLEDGE_UPDATED);
+    const withdrawn = await loadWithdrawnKnowledge(mindId, { client });
+    const revokedItem = withdrawn.find((item) => item.entryId === replacement.id);
+    expect(revokedItem?.text).toBe(KNOWLEDGE_UPDATED);
+    // Superseded entries carry no revokedAt and never appear as revoked.
+    expect(withdrawn.every((item) => item.withdrawnAt.length > 0)).toBe(true);
   } finally {
     await client.close();
   }
@@ -487,50 +494,6 @@ test("createSession never deadlocks when client.close() rejects in runWithJourna
 
   expect(await waitingJournal).toBe("after-review-ok");
   expect(await session.review!(async () => "second-review-ok")).toBe("second-review-ok");
-});
-
-test("withdrawn ledger clears stale cache on null and isolates distinct authority namespaces", async () => {
-  const mindId = `mind_${crypto.randomUUID()}`;
-  const nsA = ledgerNamespaceFor("/tmp/authority-a/mindcore");
-  const nsB = ledgerNamespaceFor("/tmp/authority-b/mindcore");
-  expect(nsA).not.toBe(nsB);
-  expect(nsA).not.toContain("/tmp/authority-a");
-
-  await recordWithdrawnKnowledge(
-    mindId,
-    {
-      entryId: "ke_a",
-      text: "Authority A revoked fact",
-      date: "2026-12-26",
-      path: "a.md",
-      withdrawnAt: "2026-12-26T00:00:00.000Z",
-      revision: 2,
-      evidence: [],
-    },
-    nsA,
-  );
-  await recordWithdrawnKnowledge(
-    mindId,
-    {
-      entryId: "ke_b",
-      text: "Authority B revoked fact",
-      date: "2026-12-26",
-      path: "b.md",
-      withdrawnAt: "2026-12-26T00:00:00.000Z",
-      revision: 3,
-      evidence: [],
-    },
-    nsB,
-  );
-
-  expect((await loadWithdrawnKnowledge(mindId, nsA)).map((item) => item.entryId)).toEqual(["ke_a"]);
-  expect((await loadWithdrawnKnowledge(mindId, nsB)).map((item) => item.entryId)).toEqual(["ke_b"]);
-
-  // Removing the persisted Storage key returns null and must clear the in-memory mirror.
-  await Storage.removeItem(`withdrawnKnowledge:${nsA}:${mindId}`);
-  expect(await loadWithdrawnKnowledge(mindId, nsA)).toEqual([]);
-  expect((await loadWithdrawnKnowledge(mindId, nsB)).map((item) => item.entryId)).toEqual(["ke_b"]);
-  await Storage.removeItem(`withdrawnKnowledge:${nsB}:${mindId}`);
 });
 
 test("loadPendingCandidates handles NOT_AUTHORIZED as restricted and rethrows unexpected fallback errors", async () => {

@@ -8,6 +8,7 @@ import type { FolderListing } from "folder-source";
 
 import { previewFolder, type FolderIntake, type Identify, type Identity } from "../intake/preview";
 import type { StructuredModel } from "../analysis/tiers";
+import { consentSentence } from "../analysis/consent";
 import {
   ANALYZED_SENTENCE,
   DEFAULT_REFUSAL,
@@ -26,6 +27,7 @@ import {
   importSession,
   initialSelection,
   modelProviderCounts,
+  modelProviderName,
   normalizeChoice,
   noteOf,
   offerSignature,
@@ -916,6 +918,40 @@ test("no-match returns empty list and clearing the query restores the full list"
   expect(filterModelsByQuery(narrowed, "  ")).toHaveLength(2);
   expect(filterModelsByQuery(filterModelsByQuery(all, "zzz-nonexistent"), "")).toEqual([]);
   expect(filterModelsByQuery(all, "")).toEqual(all);
+});
+
+test("host_managed sentinel never renders in labels, provider chips or consent sentences", () => {
+  const choices = [
+    structured("codex", { provider: "host_managed", modelId: "account-model" }),
+    structured("codex", { provider: "openai", modelId: "gpt-6-mini" }),
+  ];
+  const normalized = normalizeChoice(
+    structured("codex", { provider: "host_managed", modelId: "account-model" }),
+  );
+  expect(normalized?.tier).toBe("structured_shot");
+  if (normalized?.tier === "structured_shot" && normalized.target.tier === "structured_shot") {
+    expect(normalized.target.model?.provider).toBeNull();
+  }
+  const selector = selectorOf(choices);
+  const hostModel = selector.models.find((model) => model.modelId === "account-model");
+  expect(hostModel).toMatchObject({
+    label: "account-model",
+    provider: null,
+    modelId: "account-model",
+    tier: "structured_shot",
+    harness: "codex",
+  });
+  expect(modelProviderName(hostModel!)).toBe("其他");
+  expect(modelProviderCounts(selector.models, "").map((row) => row.provider)).toEqual(["其他", "openai"]);
+  expect(filterModelsByProvider(selector.models, "host_managed")).toEqual([]);
+  expect(filterModelsByQuery(selector.models, "host_managed")).toEqual([]);
+  expect(selector.models.some((model) => model.label.includes("host_managed"))).toBe(false);
+  const sentence = consentSentence(
+    { tier: "structured_shot", harness: "codex", model: { provider: null, modelId: "account-model" }, permissionMode: "denyAll" },
+    { documents: 1, name: "白湖科考站", sourceNote: null },
+  );
+  expect(sentence).toContain("account-model");
+  expect(sentence.includes("host_managed")).toBe(false);
 });
 
 test("provider counts come from query-filtered set, chips filter one provider and groups stay stable", () => {

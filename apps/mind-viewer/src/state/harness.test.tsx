@@ -2,7 +2,7 @@
 // rail trigger on wide and narrow windows, the single settings dialog with conditional
 // switchers and 重新检测, shared selection and Storage persistence, keyboard and unclipped
 // layout, import-sheet consent collapsed by default, and fail-closed sanitized states.
-import { expect, open, test, type App } from "nsh/test";
+import { expect, open, test, type App, type LayoutTreeNode } from "nsh/test";
 import {
   ANALYZED_SENTENCE,
   DISCOVERING_SENTENCE,
@@ -533,6 +533,21 @@ function launchModelPicker(
   });
 }
 
+/** Returns the frame of the open ModelPicker popup's list scroll viewport. */
+function openListPopupBox(app: App): LayoutTreeNode["frame"] | null {
+  const hasOption = (node: LayoutTreeNode): boolean =>
+    node.testID === "mp-option-0" || node.children.some(hasOption);
+  const findScroll = (nodes: LayoutTreeNode[]): LayoutTreeNode["frame"] | null => {
+    for (const node of nodes) {
+      if (node.type === "scroll" && hasOption(node)) return node.frame;
+      const nested = findScroll(node.children);
+      if (nested) return nested;
+    }
+    return null;
+  };
+  return findScroll(app.layoutTree());
+}
+
 test("ModelPicker opens with group headers under filterable=false and top chips, filters by query and chip, and clears", async () => {
   const app = await launchModelPicker(pickerModels(), { initialKey: "k-luna" });
   try {
@@ -658,11 +673,10 @@ test("ModelPicker Esc closes only the open list, resets query, and a second Esc 
   }
 }, 30_000);
 
-test("ModelPicker empty state includes trimmed query and active chip, and 清空搜索条件 restores all models", async () => {
+test("ModelPicker no-match empty state echoes query and chip and 清空搜索条件 restores all models including 默认模型 (I-000472)", async () => {
   const app = await launchModelPicker(pickerModels(), { initialKey: "k-luna" });
   try {
     await app.waitFor("id:mp-input");
-    // External chip press happens while the popup is closed so the overlay does not cover it.
     await app.press("id:mp-chip-openai");
     await app.waitUntil(() => app.accessibility("id:mp-chip-openai")?.pressed === "true");
     await app.press("id:mp-input");
@@ -680,10 +694,144 @@ test("ModelPicker empty state includes trimmed query and active chip, and 清空
     expect(app.texts()).toContain("deepseek 1");
     expect(app.accessibility("id:mp-chip-all")?.pressed).toBe("true");
     await app.press("id:mp-input");
-    await app.waitUntil(() => app.shows("text:anthropic.claude-haiku-4-5") && app.shows("text:deepseek-v4-flash"));
-    for (const id of ["anthropic.claude-haiku-4-5", "anthropic.claude-sonnet-4-6", "gpt-6-luna", "gpt-6-pro"]) {
+    await app.waitUntil(() => app.count("role:option") === 6);
+    expect(app.shows("text:默认模型")).toBe(true);
+    expect(app.shows("id:mp-option-5")).toBe(true);
+    for (const id of ["anthropic.claude-haiku-4-5", "anthropic.claude-sonnet-4-6", "gpt-6-luna", "gpt-6-pro", "deepseek-v4-flash", "默认模型"]) {
       expect(app.shows(`text:${id}`)).toBe(true);
     }
+  } finally {
+    app.dispose();
+  }
+}, 30_000);
+
+for (const [width, height] of [[860, 760], [360, 680]] as const) {
+  test(`ModelPicker I-000470/I-000471 at ${width}x${height}: open list never covers chips and close text matches filter state`, async () => {
+    const providers = ["openai", "amazon-bedrock", "deepseek", "google-vertex-ai", "anthropic", "mistral"];
+    const models: SelectorModel[] = providers.flatMap((provider, pi) => [
+      {
+        key: `${provider}-1`, label: `${provider} / model-${provider}-1`, provider, modelId: `model-${provider}-1`,
+        tier: "pure_reasoning", harness: "omp", sub: `主机 ${pi} · openai-completions`,
+      },
+      {
+        key: `${provider}-2`, label: `${provider} / model-${provider}-2`, provider, modelId: `model-${provider}-2`,
+        tier: "pure_reasoning", harness: "omp", sub: `主机 ${pi} · openai-completions`,
+      },
+    ]);
+    const app = await launchModelPicker(models, { initialKey: "openai-1", width, height });
+    try {
+      await app.waitFor("id:mp-input");
+      // Open the list and press a chip on the last wrapped row by pointer while popup stays open.
+      await app.press("id:mp-input");
+      await app.waitUntil(() => app.count("role:option") > 0);
+      await app.waitUntil(() => {
+        const chips = app.layout("id:mp-chips");
+        const popup = openListPopupBox(app);
+        return !!chips && !!popup && popup.y >= chips.y + chips.height;
+      });
+      const chipsBox = app.layout("id:mp-chips");
+      const popupBox = openListPopupBox(app);
+      if (!chipsBox) throw new Error("missing mp-chips layout");
+      if (!popupBox) throw new Error("missing open list popup layout");
+      expect(popupBox.y).toBeGreaterThanOrEqual(chipsBox.y + chipsBox.height);
+      expect(popupBox.height).toBeGreaterThan(0);
+      await app.press("id:mp-chip-mistral");
+      await app.waitUntil(() => app.accessibility("id:mp-chip-mistral")?.pressed === "true");
+      await app.press("id:mp-chip-all");
+      await app.waitUntil(() => app.accessibility("id:mp-chip-all")?.pressed === "true");
+
+      // Also Tab-reachable from input while open: Tab closes list on focus loss and lands on 全部.
+      await app.press("id:mp-input");
+      await app.waitUntil(() => app.count("role:option") > 0);
+      await app.keyboard.press("tab");
+      await app.keyboard.press("enter");
+      await app.waitUntil(() => app.accessibility("id:mp-chip-all")?.pressed === "true");
+      expect(app.count("role:option")).toBe(0);
+
+      // I-000471: non-empty query survives focus-loss close in BOTH visible text and filter state.
+      await app.type("id:mp-input", "mistral");
+      await app.waitUntil(() => app.texts().includes("全部 2"));
+      await app.keyboard.press("tab");
+      await app.waitUntil(() => app.count("role:option") === 0);
+      await app.waitUntil(() => app.value("id:mp-input") === "mistral");
+      expect(app.shows("id:mp-clear")).toBe(true);
+
+      // pressOutside close with active chip + query keeps all three consistent.
+      await app.press("id:mp-chip-mistral");
+      await app.waitUntil(() => app.accessibility("id:mp-chip-mistral")?.pressed === "true");
+      await app.press("id:mp-input");
+      await app.waitUntil(() => app.count("role:option") > 0);
+      await app.press("id:fixture-outside");
+      await app.waitUntil(() => app.count("role:option") === 0);
+      expect(app.value("id:mp-input")).toBe("mistral");
+      expect(app.accessibility("id:mp-chip-mistral")?.pressed).toBe("true");
+      expect(app.shows("id:mp-clear")).toBe(true);
+
+      // Clearing restores the full selected model label.
+      await app.press("id:mp-clear");
+      await app.waitUntil(() => app.value("id:mp-input") === models[0].label);
+      expect(app.shows("id:mp-clear")).toBe(false);
+      expect(app.accessibility("id:mp-chip-all")?.pressed).toBe("true");
+
+      // Empty query + pressOutside close also shows the full selected model label.
+      await app.press("id:mp-input");
+      await app.waitUntil(() => app.count("role:option") > 0);
+      await app.press("id:fixture-outside");
+      await app.waitUntil(() => app.count("role:option") === 0);
+      expect(app.value("id:mp-input")).toBe(models[0].label);
+      expect(app.shows("id:fixture-dialog")).toBe(true);
+    } finally {
+      app.dispose();
+    }
+  }, 30_000);
+}
+
+test("ModelPicker I-000470 at 360x680: multi-line wrapped chips never overlap the open list and list stays usable", async () => {
+  const providers = [
+    "amazon-bedrock", "google-vertex-ai", "azure-openai-service", "openai", "deepseek",
+    "anthropic", "mistral-ai", "together-ai", "groq", "openrouter",
+  ];
+  const models: SelectorModel[] = providers.flatMap((provider, pi) =>
+    [1, 2, 3, 4].map((n) => ({
+      key: `${provider}-${n}`,
+      label: `${provider} / extended-model-identifier-${n}`,
+      provider,
+      modelId: `extended-model-identifier-${n}`,
+      tier: "pure_reasoning" as const,
+      harness: "omp",
+      sub: `工作站 ${pi} · openai-completions`,
+    })),
+  );
+  const app = await launchModelPicker(models, {
+    initialKey: models[0].key, width: 360, height: 680, narrow: true,
+  });
+  try {
+    await app.waitFor("id:mp-input");
+    await app.press("id:mp-input");
+    await app.waitUntil(() => app.count("role:option") > 0);
+    await app.waitUntil(() => {
+      const chips = app.layout("id:mp-chips");
+      const popup = openListPopupBox(app);
+      return !!chips && !!popup && chips.height > 24 && popup.y >= chips.y + chips.height;
+    });
+    const chipsBox = app.layout("id:mp-chips");
+    const popupBox = openListPopupBox(app);
+    if (!chipsBox) throw new Error("missing mp-chips layout");
+    if (!popupBox) throw new Error("missing open list popup layout");
+    expect(chipsBox.height).toBeGreaterThan(24);
+    expect(popupBox.y).toBeGreaterThanOrEqual(chipsBox.y + chipsBox.height);
+    expect(popupBox.height).toBeGreaterThan(0);
+    expect(popupBox.y + popupBox.height).toBeLessThanOrEqual(680);
+
+    // The list below the wrapped chips stays visible and selectable.
+    const firstOption = app.layout("id:mp-option-0");
+    if (!firstOption) throw new Error("missing first option layout");
+    expect(firstOption.clipped).toBe(false);
+    expect(firstOption.y).toBeGreaterThanOrEqual(popupBox.y);
+    await app.keyboard.press("down");
+    await app.keyboard.press("enter");
+    await app.waitUntil(() => app.count("role:option") === 0);
+    expect(app.value("id:mp-input")).toBe(models[1].label);
   } finally {
     app.dispose();
   }
@@ -911,13 +1059,25 @@ for (const [width, height] of [[860, 760], [360, 680]] as const) {
       expect(harnessSelectFrame.y).toBeGreaterThanOrEqual(metaFrame.y + metaFrame.height + 16);
       expect(pickerFrame.y).toBeGreaterThan(harnessSelectFrame.y + harnessSelectFrame.height);
 
-      for (const id of ["harness-dialog-title", "rail-harness-active", "rail-model-active", "rail-harness-select", "model-picker", "model-picker-input", "rail-harness-refresh", "harness-dialog-close"]) {
+      for (const id of ["harness-dialog-title", "rail-harness-active", "rail-model-active", "rail-harness-select", "model-picker", "model-picker-input"]) {
         const box = app.layout(`id:${id}`);
         if (!box) throw new Error(`missing ${id} layout`);
         expect(box.clipped).toBe(false);
         expect(box.x).toBeGreaterThanOrEqual(0);
         expect(box.x + box.width).toBeLessThanOrEqual(width);
         expect(box.y).toBeGreaterThanOrEqual(0);
+        expect(box.y + box.height).toBeLessThanOrEqual(height);
+      }
+
+      // Semantic section sits inside the same single settings dialog; pinned footer stays unclipped.
+      expect(app.shows("id:semantic-section")).toBe(true);
+      expect(app.texts()).toContain("语义检索（可选）");
+      expect(app.value("id:semantic-model-input")).toBe("nomic-embed-text");
+      expect(app.accessibility("id:semantic-model-input")?.label).toBe("模型");
+      for (const id of ["rail-harness-refresh", "harness-dialog-close"]) {
+        const box = app.layout(`id:${id}`);
+        if (!box) throw new Error(`missing ${id} layout`);
+        expect(box.clipped).toBe(false);
         expect(box.y + box.height).toBeLessThanOrEqual(height);
       }
 
@@ -931,8 +1091,7 @@ for (const [width, height] of [[860, 760], [360, 680]] as const) {
         return texts.includes("全部 12") && texts.includes("openai 12") && !texts.includes("amazon-bedrock 12");
       });
 
-      // External clear/empty-clear buttons sit below the popup overlay: close the list on
-      // focus-loss via Tab first (query and chip survive), then press them by pointer.
+      // Focus-loss Tab closes the list while keeping query so clear/empty-clear stay active.
       await app.keyboard.press("tab");
       await app.waitUntil(() => app.count("role:option") === 0);
 

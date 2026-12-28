@@ -288,6 +288,7 @@ test("read three families, their exact passages and their judgment history", asy
     expect(first?.date).toBe("10 月 22 日");
     expect(first?.path).toBe("october.md");
     expect(first?.evidence.length).toBe(1);
+    expect(typeof first?.revision).toBe("number");
     expect(first === undefined ? null : evidenceCount("memory", first)).toBeNull();
     expect(second?.date).toBe("11 月 21 日");
     expect(second?.path).toBe("november.md");
@@ -325,6 +326,7 @@ test("read three families, their exact passages and their judgment history", asy
     expect(current?.prior?.statement).toBe(J1);
     expect(current?.prior?.date).toBe("10 月 22 日");
     expect(current?.prior?.evidence.length).toBe(2);
+    expect(current?.priorChain?.map((entry) => entry.statement)).toEqual([J1]);
     const priorPassages =
       current?.prior === undefined || current?.prior === null
         ? []
@@ -586,7 +588,7 @@ test("read three families, their exact passages and their judgment history", asy
     expect(bareApp.count("id:passages-0")).toBe(0);
     expect(bareApp.count("id:item-passages-0")).toBe(0);
     expect(bareApp.accessibility("id:item-0")?.role ?? null).toBe("button");
-    expect(bareApp.count("role:button")).toBe(3);
+    expect(bareApp.count("role:button")).toBe(4);
     await bareApp.press("id:item-0");
     await bareApp.waitFor("id:item-actions-0");
     expect(bareApp.count("id:item-passages-0")).toBe(0);

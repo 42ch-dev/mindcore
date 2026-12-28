@@ -1,7 +1,7 @@
 // Mounted UI tests for the Mind Viewer living workbench (AC-3.1~3.4):
 // - AC-3.1: EN/ZH live search, empty-state cross-tab jump & clear, Agent Context Preview panel
 // - AC-3.2: Pending candidate review queue (adopt/dismiss + refresh) & Option 2a mode gating
-// - AC-3.3: Knowledge supersede (prior versions), revoke (withdrawn ledger), & conflict recovery
+// - AC-3.3: Knowledge supersede (kernel history), revoke (kernel retired list), & conflict recovery
 // - AC-3.4: Wide (860x760) and narrow (360x680) unclipped layouts, Esc dialog close, zero raw IDs
 import { signal } from "nsh";
 import { expect, open, test } from "nsh/test";
@@ -322,7 +322,7 @@ test("AC-3.1 & AC-3.2: search, cross-tab jump, context preview, candidate adopt/
   }
 }, 90_000);
 
-test("AC-3.3: supersede with prior versions, real conflict recovery preserving draft, and revoke into withdrawn ledger", async () => {
+test("AC-3.3: supersede with kernel prior versions, real conflict recovery preserving draft, and revoke into retired list", async () => {
   const root = testRoot();
   const { mindId } = await seedStation(root);
 
@@ -388,8 +388,11 @@ test("AC-3.3: supersede with prior versions, real conflict recovery preserving d
     expect(app.texts().filter((t) => t === KNOWLEDGE_TEXT).length).toBe(0);
     expect(app.texts().filter((t) => t === KNOWLEDGE_EXTERNAL).length).toBe(0);
 
-    // Expand replacement row and open 此前的版本 to confirm the full history chain is preserved.
+    // Close preview so the list sits near the top; expand replacement row and load kernel history.
+    await app.press("id:context-preview-close");
+    await app.waitFor("id:context-preview-panel", { state: "gone" });
     await app.press("id:item-0");
+    await app.waitFor("id:item-revoke-0");
     await app.waitFor("id:prior-versions-toggle-0");
     expect(app.texts()).toContain("此前的版本（2）");
     await app.press("id:prior-versions-toggle-0");
@@ -411,14 +414,15 @@ test("AC-3.3: supersede with prior versions, real conflict recovery preserving d
     await app.press("id:revoke-confirm");
     await app.waitFor("id:revoke-dialog", { state: "gone" });
     await app.waitFor("id:withdrawn-toggle");
-    expect(app.texts()).toContain("查看已撤回（1）");
+    expect(app.texts().some((text) => text.startsWith("查看已撤回（"))).toBe(true);
     // Wait for context preview to refresh and confirm revoked text is absent while collapsed.
     await app.waitUntil(() => !app.texts().includes(KNOWLEDGE_SUPERSEDED));
 
-    // Expand withdrawn disclosure to confirm revoked item appears only inside the ledger.
+    // Expand kernel retired disclosure to confirm revoked item appears only there.
     await app.press("id:withdrawn-toggle");
     await app.waitFor("id:withdrawn-list");
-    expect(app.texts()).toContain(KNOWLEDGE_SUPERSEDED);
+    expect(app.texts()).toContain("已撤回的条目由内核记录并多端同步，不会出现在上方列表、检索结果或上下文预览中。");
+    await app.waitUntil(() => app.texts().includes(KNOWLEDGE_SUPERSEDED));
     expect(app.texts()).toContain("已撤回");
     assertNoRawTokens(app);
   } finally {

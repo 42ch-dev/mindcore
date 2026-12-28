@@ -1,5 +1,5 @@
-// Toggleable in-flow Agent Context Preview panel. Keeps hard constraints visibly distinct from
-// budgeted Memory and Knowledge hits, with zero raw IDs, scores, cursors, or error codes.
+// Toggleable in-flow Agent Context Preview panel: honest retrieval-mode row followed by
+// hard constraints, current cognition and budgeted hits, with zero raw IDs, scores, or codes.
 import { Text, View } from "nsh";
 import type {
   ContextBudgetPreset,
@@ -25,6 +25,7 @@ const SOURCE_LABELS: Record<ContextPreviewSource, string> = {
   knowledge: "知识",
   rule: "硬约束",
   procedure: "硬约束",
+  cognition: "认知判断",
 };
 
 const noteStyle = {
@@ -71,29 +72,29 @@ const neutralTagStyle = {
   borderRadius: 9999,
 } as const;
 
-function PreviewItemCard(props: { item: ContextPreviewItem; hard?: boolean }) {
+function PreviewItemCard(props: {
+  item: ContextPreviewItem;
+  hard?: boolean;
+  cognition?: boolean;
+}) {
+  const accented = () => Boolean(props.hard || props.cognition);
+  const label = () =>
+    props.hard ? "硬约束" : props.cognition ? "认知判断" : SOURCE_LABELS[props.item.source];
   return (
     <View
       style={{
         backgroundColor: tokens.paper,
         borderWidth: 1,
         borderColor: tokens.separator,
-        borderLeftWidth: props.hard ? 2 : 1,
-        borderLeftColor: props.hard ? tokens.accent : tokens.separator,
+        borderLeftWidth: accented() ? 2 : 1,
+        borderLeftColor: accented() ? tokens.accent : tokens.separator,
         borderRadius: 8,
         paddingHorizontal: 12,
         paddingVertical: 8,
         gap: 4,
       }}
     >
-      <Text
-        style={{
-          fontFamily: tokens.sans,
-          fontSize: 14,
-          lineHeight: 21.7,
-          color: tokens.ink,
-        }}
-      >
+      <Text style={{ fontFamily: tokens.sans, fontSize: 14, lineHeight: 21.7, color: tokens.ink }}>
         {props.item.text}
       </Text>
       <View
@@ -102,19 +103,18 @@ function PreviewItemCard(props: { item: ContextPreviewItem; hard?: boolean }) {
           flexWrap: "wrap",
           alignItems: "center",
           columnGap: 8,
-          rowGap: 2,
+          rowGap: 4,
         }}
       >
-        <Text style={props.hard ? tagStyle : neutralTagStyle}>
-          {props.hard ? "硬约束" : SOURCE_LABELS[props.item.source]}
-        </Text>
+        <Text style={accented() ? tagStyle : neutralTagStyle}>{label()}</Text>
+        <If when={!props.hard && !props.cognition && props.item.manual}>
+          <Text style={neutralTagStyle}>手动补充</Text>
+        </If>
         <If when={props.item.date}>
           {(date) => <Text style={metaStyle}>{date()}</Text>}
         </If>
         <If when={props.item.path}>
-          {(path) => (
-            <Text style={{ ...metaStyle, fontFamily: mono }}>{path()}</Text>
-          )}
+          {(path) => <Text style={{ ...metaStyle, fontFamily: mono }}>{path()}</Text>}
         </If>
       </View>
     </View>
@@ -128,9 +128,47 @@ export interface ContextPreviewProps {
   loading: boolean;
   failed: boolean;
   preview: ContextPreviewView | null;
+  onOpenSemanticSettings?: () => void;
 }
 
 export function ContextPreview(props: ContextPreviewProps) {
+  const retrievalStatus = (preview: ContextPreviewView) => {
+    const { retrieval } = preview;
+    if (retrieval.mode === "hybrid") {
+      return {
+        text: `当前使用语义与关键词混合检索${retrieval.endpoint ? ` · 目标 ${retrieval.endpoint}` : ""}`,
+        action: "语义检索设置",
+        fallback: false,
+      };
+    }
+    if (retrieval.fallbackReason === "unreachable") {
+      return {
+        text: "语义服务暂不可达，已回退为关键词匹配 · 检索与预览不受影响",
+        action: "查看与重试",
+        fallback: true,
+      };
+    }
+    if (retrieval.fallbackReason === "vector-unavailable") {
+      return {
+        text: "语义向量暂未就绪，已回退为关键词匹配 · 检索与预览不受影响",
+        action: "语义检索设置",
+        fallback: true,
+      };
+    }
+    if (retrieval.enabled) {
+      return {
+        text: "当前使用关键词匹配 · 输入检索词后启用语义与关键词混合检索",
+        action: "语义检索设置",
+        fallback: false,
+      };
+    }
+    return {
+      text: "当前使用关键词匹配 · 未启用语义检索",
+      action: "语义检索设置",
+      fallback: false,
+    };
+  };
+
   return (
     <View
       testID="context-preview-panel"
@@ -153,25 +191,10 @@ export function ContextPreview(props: ContextPreviewProps) {
           gap: 8,
         }}
       >
-        <Text
-          style={{
-            fontFamily: tokens.sans,
-            fontSize: 14,
-            fontWeight: 600,
-            lineHeight: 19.6,
-            color: tokens.ink,
-          }}
-        >
+        <Text style={{ fontFamily: tokens.sans, fontSize: 14, fontWeight: 600, lineHeight: 19.6, color: tokens.ink }}>
           模拟 Agent 上下文
         </Text>
-        <View
-          style={{
-            flexDirection: "row",
-            flexWrap: "wrap",
-            alignItems: "center",
-            gap: 8,
-          }}
-        >
+        <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
           <View
             role="group"
             accessibilityLabel="上下文预算"
@@ -234,22 +257,66 @@ export function ContextPreview(props: ContextPreviewProps) {
               justifyContent: "center",
             }}
           >
-            <Text
-              style={{
-                fontFamily: tokens.sans,
-                fontSize: 12.5,
-                fontWeight: 500,
-                color: tokens.inkSecondary,
-              }}
-            >
+            <Text style={{ fontFamily: tokens.sans, fontSize: 12.5, fontWeight: 500, color: tokens.inkSecondary }}>
               关闭
             </Text>
           </View>
         </View>
       </View>
 
+      <If when={!props.loading && !props.failed ? props.preview : null}>
+        {(preview) => (
+          <View
+            testID="context-retrieval-mode"
+            role="status"
+            accessibilityLiveRegion="polite"
+            style={{
+              flexDirection: "row",
+              flexWrap: "wrap",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 8,
+              padding: 10,
+              borderRadius: 8,
+              backgroundColor: tokens.paper,
+              borderWidth: 1,
+              borderColor: tokens.separator,
+              borderLeftWidth: 2,
+              borderLeftColor: retrievalStatus(preview()).fallback ? tokens.inkLabel : tokens.accent,
+            }}
+          >
+            <Text
+              testID="context-retrieval-text"
+              style={{
+                flex: 1,
+                minWidth: 0,
+                fontFamily: tokens.sans,
+                fontSize: 12.5,
+                lineHeight: 18.75,
+                color: tokens.ink,
+              }}
+            >
+              {retrievalStatus(preview()).text}
+            </Text>
+            <View
+              testID="context-semantic-link"
+              role="button"
+              accessibilityLabel={retrievalStatus(preview()).action}
+              onPress={() => props.onOpenSemanticSettings?.()}
+              hoverStyle={{ backgroundColor: tokens.accentBed }}
+              focusVisibleStyle={focusRing}
+              style={{ paddingHorizontal: 6, paddingVertical: 3, borderRadius: 6, flexShrink: 0 }}
+            >
+              <Text style={{ fontFamily: tokens.sans, fontSize: 12.5, fontWeight: 500, color: tokens.accent }}>
+                {retrievalStatus(preview()).action}
+              </Text>
+            </View>
+          </View>
+        )}
+      </If>
+
       <Text style={noteStyle}>
-        基于当前检索词模拟 Agent 实际收到的上下文
+        基于当前检索词模拟 Agent 实际收到的三层上下文，已排除旧版本与已撤回条目。
       </Text>
 
       <If when={props.loading}>
@@ -288,14 +355,30 @@ export function ContextPreview(props: ContextPreviewProps) {
               </Each>
             </View>
 
-            <View
-              style={{
-                borderTopWidth: 1,
-                borderTopColor: tokens.separator,
-                paddingTop: 12,
-                gap: 6,
-              }}
-            />
+            <View style={{ borderTopWidth: 1, borderTopColor: tokens.separator, paddingTop: 12 }} />
+
+            <View testID="context-cognition" style={{ gap: 6 }}>
+              <View
+                style={{
+                  flexDirection: "row",
+                  flexWrap: "wrap",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 6,
+                }}
+              >
+                <Text style={sectionTitleStyle}>当前认知判断</Text>
+                <Text style={metaStyle}>{`${preview().cognition.length} 条 · 随当前判断同步`}</Text>
+              </View>
+              <If when={preview().cognition.length === 0}>
+                <Text style={noteStyle}>当前还没有认知判断。</Text>
+              </If>
+              <Each of={preview().cognition} key={(item) => item.key}>
+                {(item) => <PreviewItemCard item={item()} cognition />}
+              </Each>
+            </View>
+
+            <View style={{ borderTopWidth: 1, borderTopColor: tokens.separator, paddingTop: 12 }} />
 
             <View testID="context-budgeted-hits" style={{ gap: 6 }}>
               <View
@@ -308,7 +391,9 @@ export function ContextPreview(props: ContextPreviewProps) {
                 }}
               >
                 <Text style={sectionTitleStyle}>本次命中条目</Text>
-                <Text style={metaStyle}>{`${preview().budgetedHits.length} 条`}</Text>
+                <Text testID="context-hits-meta" style={metaStyle}>
+                  {`${preview().budgetedHits.length} 条`}
+                </Text>
               </View>
               <If when={preview().budgetedHits.length === 0}>
                 <Text style={noteStyle}>当前检索词没有命中上下文条目。</Text>
