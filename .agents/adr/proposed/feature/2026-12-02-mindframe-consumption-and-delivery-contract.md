@@ -37,7 +37,7 @@ The standing decision and implementation evidence for the delivered subset are i
 
 ## Acceptance criteria
 
-- A memory record past its term is absent from the frame by the predicate; no consumer-side term check exists (evidence-gated post-`v0.3`).
+- A memory record past its term is absent from the frame by the predicate; no consumer-side term check exists (evidence-gated follow-up).
 
 ## Risks
 
