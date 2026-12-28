@@ -10,10 +10,7 @@
       "module": "agents-hub"
     },
     {
-      "name": "mind-viewer-embedder",
       "version": "0.4.0",
-      "path": "ext/viewer-embedder",
-      "module": "viewer-embedder"
     },
     {
       "name": "mind-viewer-folder-source",

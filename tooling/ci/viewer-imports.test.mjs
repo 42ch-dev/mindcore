@@ -28,7 +28,7 @@ const ALLOWED_MODULES = [
   'import { later } from "./src/later";',
 ];
 
-const EMBEDDER_IMPORT = 'import { attach, embed, probe } from "viewer-embedder";';
+const EMBEDDER_IMPORT = 'import { attach, embed, probe } from "mindcore-embed";';
 
 const MANIFEST = {
   name: 'Mind Viewer',
@@ -39,7 +39,7 @@ const MANIFEST = {
   dependencies: {
     'mindcore-nshm': { path: '../../crates/mindcore-nshm', version: '^0.2.0-alpha.1' },
     'mind-viewer-folder-source': { path: 'ext/folder-source', version: '^0.2.0-alpha.1' },
-    'mind-viewer-embedder': { path: 'ext/viewer-embedder', version: '^0.2.0-alpha.1' },
+    'mindcore-embed-nshm': { path: '../../crates/mindcore-embed-nshm', version: '^0.4.0' },
     'agents-hub-nshm': { version: '0.2.1', features: ['all-drivers'] },
   },
   capabilities: { picker: true, clipboard: true },
@@ -63,10 +63,10 @@ const LOCK = {
       module: 'folder-source',
     },
     {
-      name: 'mind-viewer-embedder',
-      version: '0.2.0-alpha.1',
-      path: 'ext/viewer-embedder',
-      module: 'viewer-embedder',
+      name: 'mindcore-embed-nshm',
+      version: '0.4.0',
+      path: '../../crates/mindcore-embed-nshm',
+      module: 'mindcore-embed',
     },
     {
       name: 'mindcore-nshm',
@@ -86,25 +86,17 @@ function packageHeader(name, publish = '') {
   return `[package]\nname = "${name}"\nversion = "0.2.0-alpha.1"\nedition = "2021"\n${publish}`;
 }
 
-const EMBEDDER_CARGO = `${packageHeader('mind-viewer-embedder', 'publish = false\n')}[dependencies]
-nsh-core = "0.11.0"
-mindcore-spi = { path = "../../../../crates/mindcore-spi" }
-mindcore-nshm = { path = "../../../../crates/mindcore-nshm" }
-`;
-
 // One throwaway repository with the shipping application's shape: the declared
 // modules, their Cargo packages, the lock, an entry naming every allowed module
 // and one relative import.
 function app() {
   const root = mkdtempSync(join(tmpdir(), 'viewer-imports-'));
   const appDir = join(root, 'apps', 'mind-viewer');
-  for (const name of ['mindcore-nshm', 'mindcore-runtime', 'mindcore-spi', 'agents-hub-nshm']) {
+  for (const name of ['mindcore-nshm', 'mindcore-runtime', 'mindcore-spi', 'mindcore-embed-nshm', 'agents-hub-nshm']) {
     write(join(root, 'crates', name, 'Cargo.toml'), packageHeader(name));
     write(join(root, 'crates', name, 'src', 'lib.rs'), '');
   }
   write(join(appDir, 'ext', 'folder-source', 'src', 'lib.rs'), '');
-  write(join(appDir, 'ext', 'viewer-embedder', 'src', 'lib.rs'), '');
-  write(join(appDir, 'ext', 'viewer-embedder', 'Cargo.toml'), EMBEDDER_CARGO);
   write(join(appDir, 'nsh.json'), `${JSON.stringify(MANIFEST, null, 2)}\n`);
   write(join(appDir, 'nsh.lock'), `${JSON.stringify(LOCK, null, 2)}\n`);
   write(
@@ -145,19 +137,19 @@ test('accepts every allowed module and a relative import', () => {
   }
 });
 
-test('restricts viewer-embedder to src/state/embedder.ts', () => {
+test('restricts mindcore-embed to src/state/embedder.ts', () => {
   const fixture = app();
   try {
     assert.equal(fixture.run().status, 0);
     write(join(fixture.appDir, 'App.tsx'), `${ALLOWED_MODULES.join('\n')}\n${EMBEDDER_IMPORT}\n`);
     const location = relative(process.cwd(), join(fixture.appDir, 'App.tsx'));
-    assertRefused(fixture.run(), `${location}:${ALLOWED_MODULES.length + 1}: "viewer-embedder" is restricted to`);
+    assertRefused(fixture.run(), `${location}:${ALLOWED_MODULES.length + 1}: "mindcore-embed" is restricted to`);
 
     const state = join(fixture.appDir, 'src', 'state');
     write(join(state, 'embedder.ts'), 'export const bridge = 1;\n');
     write(join(state, 'workbench.ts'), `${EMBEDDER_IMPORT}\n`);
     const workbench = relative(process.cwd(), join(state, 'workbench.ts'));
-    assertRefused(fixture.run(), `${workbench}:1: "viewer-embedder" is restricted to`);
+    assertRefused(fixture.run(), `${workbench}:1: "mindcore-embed" is restricted to`);
   } finally {
     rmSync(fixture.root, { recursive: true, force: true });
   }
@@ -618,124 +610,24 @@ test('refuses a lock entry that renames the harness module', () => {
   }
 });
 
-test('accepts the private embedder crate with exact MindCore path edges only', () => {
+test('accepts the shared embedder module and refuses MindCore edges in application crates', () => {
   const fixture = app();
   try {
-    write(
-      join(fixture.appDir, 'ext', 'viewer-embedder', 'Cargo.toml'),
-      `${packageHeader('mind-viewer-embedder', 'publish = false\n')}[dependencies]
-nsh-core = "0.11.0"
-mindcore-spi = { path = "../../../../crates/mindcore-spi" }
-mindcore-nshm = { path = "../../../../crates/mindcore-nshm" }
-ureq = { version = "3.5", default-features = false }
-`,
-    );
     const result = fixture.run();
     assert.equal(result.status, 0, `stdout: ${result.stdout} stderr: ${result.stderr}`);
-  } finally {
-    rmSync(fixture.root, { recursive: true, force: true });
-  }
-});
 
-test('refuses non-embedder MindCore edges, forbidden embedder crates, misplaced embedder and publish = true', () => {
-  const forbiddenEmbedder = [
-    ['mindcore-runtime', 'only mindcore-spi and mindcore-nshm are allowed'],
-    ['mindcore-base', 'only mindcore-spi and mindcore-nshm are allowed'],
-    ['mindcore-sqlite', 'only mindcore-spi and mindcore-nshm are allowed'],
-    ['mindcore-cli', 'only mindcore-spi and mindcore-nshm are allowed'],
-    ['mindcore-daemon', 'only mindcore-spi and mindcore-nshm are allowed'],
-    ['mindcore-other', 'only mindcore-spi and mindcore-nshm are allowed'],
-  ];
-  for (const [name, expected] of forbiddenEmbedder) {
-    const fixture = app();
-    try {
-      write(
-        join(fixture.appDir, 'ext', 'viewer-embedder', 'Cargo.toml'),
-        `${packageHeader('mind-viewer-embedder', 'publish = false\n')}[dependencies]
-mindcore-spi = { path = "../../../../crates/mindcore-spi" }
-mindcore-nshm = { path = "../../../../crates/mindcore-nshm" }
-${name} = { path = "../../../../crates/${name}" }
-`,
-      );
-      write(join(fixture.root, 'crates', name, 'Cargo.toml'), packageHeader(name));
-      write(join(fixture.root, 'crates', name, 'src', 'lib.rs'), '');
-      assertRefused(fixture.run(), 'Cargo.toml', name, expected);
-    } finally {
-      rmSync(fixture.root, { recursive: true, force: true });
-    }
-  }
-
-  for (const declaration of [
-    'mindcore-spi = "0.3"',
-    'mindcore-spi = { path = "../../../../crates/mindcore-runtime" }',
-    'mindcore-spi = { path = "../../../../crates/mindcore-other" }',
-  ]) {
-    const fixture = app();
-    try {
-      write(
-        join(fixture.appDir, 'ext', 'viewer-embedder', 'Cargo.toml'),
-        `${packageHeader('mind-viewer-embedder', 'publish = false\n')}[dependencies]
-mindcore-nshm = { path = "../../../../crates/mindcore-nshm" }
-${declaration}
-`,
-      );
-      assertRefused(fixture.run(), 'Cargo.toml', 'mindcore-spi', 'exact path dependency');
-    } finally {
-      rmSync(fixture.root, { recursive: true, force: true });
-    }
-  }
-
-  {
-    const fixture = app();
-    try {
+    for (const name of ['mindcore-spi', 'mindcore-nshm', 'mindcore-embed-nshm', 'mindcore-runtime']) {
       write(
         join(fixture.appDir, 'ext', 'folder-source', 'Cargo.toml'),
         `${packageHeader('mind-viewer-folder-source')}[dependencies]
 nsh-core = "0.11.0"
-mindcore-spi = { path = "../../../../crates/mindcore-spi" }
+${name} = { path = "../../../../crates/${name}" }
 `,
       );
-      assertRefused(fixture.run(), 'Cargo.toml', 'mindcore-spi is a MindCore dependency');
-    } finally {
-      rmSync(fixture.root, { recursive: true, force: true });
+      assertRefused(fixture.run(), 'Cargo.toml', `${name} is a MindCore dependency`);
     }
-  }
-
-  {
-    const fixture = app();
-    try {
-      const outside = join(fixture.root, 'outside-embedder');
-      write(join(outside, 'src', 'lib.rs'), '');
-      write(
-        join(outside, 'Cargo.toml'),
-        `${packageHeader('mind-viewer-embedder', 'publish = false\n')}`,
-      );
-      const manifest = structuredClone(MANIFEST);
-      manifest.dependencies['mind-viewer-embedder'] = { path: '../../outside-embedder', version: '^0.2.0-alpha.1' };
-      write(join(fixture.appDir, 'nsh.json'), `${JSON.stringify(manifest, null, 2)}\n`);
-      const lock = structuredClone(LOCK);
-      lock.packages.find((entry) => entry.name === 'mind-viewer-embedder').path = '../../outside-embedder';
-      write(join(fixture.appDir, 'nsh.lock'), `${JSON.stringify(lock, null, 2)}\n`);
-      assertRefused(fixture.run(), 'nsh.json', 'mind-viewer-embedder must live inside the application');
-    } finally {
-      rmSync(fixture.root, { recursive: true, force: true });
-    }
-  }
-
-  {
-    const fixture = app();
-    try {
-      write(
-        join(fixture.appDir, 'ext', 'viewer-embedder', 'Cargo.toml'),
-        `${packageHeader('mind-viewer-embedder', 'publish = true\n')}[dependencies]
-mindcore-spi = { path = "../../../../crates/mindcore-spi" }
-mindcore-nshm = { path = "../../../../crates/mindcore-nshm" }
-`,
-      );
-      assertRefused(fixture.run(), 'nsh.json', 'mind-viewer-embedder must declare publish = false');
-    } finally {
-      rmSync(fixture.root, { recursive: true, force: true });
-    }
+  } finally {
+    rmSync(fixture.root, { recursive: true, force: true });
   }
 });
 

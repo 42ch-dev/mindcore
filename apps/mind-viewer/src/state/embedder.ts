@@ -1,10 +1,10 @@
-// Optional semantic retrieval settings and the bridge to the private `viewer-embedder` module.
+// Optional semantic retrieval settings and the bridge to the `mindcore-embed` module.
 // Every network, probe or embedder failure degrades to lexical retrieval: callers get `false` /
 // `null` and opening a Mind never fails because of the embedder.
 import { signal } from "nsh";
 import { Storage } from "nsh";
 import type { MindcoreClient } from "mindcore";
-import { attach as attachNative, embed as embedNative, probe as probeNative } from "viewer-embedder";
+import { attach as attachNative, embed as embedNative, probe as probeNative } from "mindcore-embed";
 
 /** The embedder settings kept under one host `Storage` key. */
 export interface EmbedderConfig {

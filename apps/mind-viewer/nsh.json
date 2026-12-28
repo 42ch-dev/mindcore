@@ -13,8 +13,8 @@
       "path": "ext/folder-source",
       "version": "^0.4.0"
     },
-    "mind-viewer-embedder": {
-      "path": "ext/viewer-embedder",
+    "mindcore-embed-nshm": {
+      "path": "../../crates/mindcore-embed-nshm",
       "version": "^0.4.0"
     },
     "agents-hub-nshm": {
