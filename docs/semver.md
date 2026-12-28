@@ -6,23 +6,11 @@
 
 ## Publish scope
 
-Six crates are public and publish to crates.io in dependency order. Private crates under `crates/` and app-owned Native Shell module crates under `apps/mind-viewer/ext/` set `publish = false` and refuse `cargo publish`. They build only from a checkout as delivery tools, viewer extensions, and internal test crates, not as supported public APIs.
+`PUBLISHABLE` in `tooling/semver/check.mjs` lists the crates that publish to crates.io, and each crate's `Cargo.toml` declares whether it sets `publish = false`.
 
-| Crate | Published to crates.io |
-| --- | --- |
-| `mindcore-base` | yes, public API |
-| `mindcore-spi` | yes, public API |
-| `mindcore-sqlite` | yes, public API |
-| `mindcore-runtime` | yes, public API |
-| `mindcore-nshm` | yes, public API |
-| `mindcore-cli` | yes, public API |
-| `mindcore-daemon` | no, `publish = false` |
-| `mindcore-reference` | no, `publish = false` |
-| `mindcore-consumer-tests` | no, `publish = false` |
+Publishing follows the topological order of `PUBLISHABLE`. Each public crate pins the registry version of the crates it depends on, so this order lets crates.io resolve every upload. The order does not claim that every crate depends on every earlier crate.
 
-Publishing follows the table's topological order. Each public crate pins the registry version of the crates it depends on, so this order lets crates.io resolve every upload. The order does not claim that every crate depends on every earlier crate.
-
-Entry-point crates are the supported surface for hosts. Their internal foundation dependencies (`mindcore-base`, `mindcore-spi`, and `mindcore-sqlite`) publish alongside them because crates.io requires transitive dependencies in a public dependency graph to publish with the entry-point crates.
+Entry-point crates are the supported surface for hosts. Their internal foundation crates publish alongside them because crates.io requires transitive dependencies in a public dependency graph to publish with the entry-point crates. Private crates under `crates/` and app-owned Native Shell module crates under `apps/mind-viewer/ext/` set `publish = false` and refuse `cargo publish`. They build only from a checkout as delivery tools, viewer extensions, and internal test crates, not as supported public APIs.
 
 Machine configuration owns version authority. `Cargo.toml` declares dependency ranges, `Cargo.lock` records resolved versions, [release tags](https://github.com/42ch-dev/mindcore/tags) carry published identities, and `tooling/semver/check.mjs` checks the policy.
 
@@ -77,7 +65,7 @@ Two upstream dependency rules govern version bumps:
 - `mindcore-spi` declares the `test-scoring` feature. It is a test-only probe and must not ship.
 - `[workspace.package] version` is not valid SemVer.
 
-Every static rule applies to the six public crates. Private crates under `crates/` and app-owned module crates under `apps/mind-viewer/ext/` are never packaged. Both `publish = false` and versionless internal `path` dependencies are legal in private crates.
+Every static rule applies to the crates listed in `PUBLISHABLE` in `tooling/semver/check.mjs`. Private crates under `crates/` and app-owned module crates under `apps/mind-viewer/ext/` are never packaged. Both `publish = false` and versionless internal `path` dependencies are legal in private crates.
 
 ### API diff checks
 

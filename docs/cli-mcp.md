@@ -12,15 +12,21 @@ To print the verbatim contract embedded in the binary, run `mindcore --skill` (s
 Read the [Mindcore CLI specification](../.agents/specs/applications/mindcore-cli.md) for the normative contract on flags, exit codes, subcommands, library composition, and MCP configuration.
 Package metadata and resolved dependencies live in [`Cargo.toml`](../Cargo.toml), [`crates/mindcore-cli/Cargo.toml`](../crates/mindcore-cli/Cargo.toml), and [`Cargo.lock`](../Cargo.lock).
 
-## Build or install from a checkout
+## Install
 
-Build the release binary or install `mindcore` onto Cargo's bin path.
+Install `mindcore` from crates.io onto Cargo's bin path:
+
+```sh
+cargo install mindcore-cli
+```
+
+From a checkout of this repository, build the release binary or install from the local path instead:
 
 ```sh
 # Build the release binary
 cargo build --locked --release -p mindcore-cli
 
-# Or install `mindcore` onto Cargo's bin path
+# Or install `mindcore` onto Cargo's bin path from the checkout
 cargo install --locked --path crates/mindcore-cli
 ```
 

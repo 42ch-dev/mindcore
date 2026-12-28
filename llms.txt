@@ -33,7 +33,6 @@ Mindcore has no HTTP API and moves no data between stores. Every form reads and 
 - [ADRs](.agents/adr/README.md): Implemented, proposed, and rejected decision records
 - [Contributing](CONTRIBUTING.md): Local checks, CI lanes, and contribution conventions
 - [Release to crates.io](docs/releasing.md): Release baselines, publish order, and Trusted Publishing
-- [Migrate from tools.mindcore.adopt](docs/migrating-from-tools-adopt.md): Breaking migration guide for the adoption API
 
 ## Optional
 

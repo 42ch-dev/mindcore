@@ -29,10 +29,11 @@
   Diátaxis `docs/` pages, the specs/ADRs and `CONTRIBUTING.md`; it is not a second authority for
   facts those documents own.
 - Documentation-only CI admits exact paths: `README*.md` and `llms.txt` at the root, Markdown
-  under `docs/` or `.agents/`, `LICENSE`, the reviewed `docs/assets/` visual assets listed above
-  and its `architecture.*` files, and `.gitkeep` under `docs/` or `.agents/`. Any other path,
-  including other files under `docs/assets/`, keeps the change non-documentation; the allowlist
-  lives in `tooling/ci/docs-only.mjs` and the workflow fallbacks.
+  under `docs/` or `.agents/`, `LICENSE`, the reviewed `docs/assets/` visual assets listed above,
+  `docs/assets/architecture.archify.json`, and `docs/assets/architecture.svg`, plus `.gitkeep`
+  under `docs/` or `.agents/`. Any other path, including other files under `docs/assets/`, keeps
+  the change non-documentation; the allowlist lives in `tooling/ci/docs-only.mjs` and the
+  workflow fallbacks.
 - Version authority: machine configuration is the only source of dependency, host, toolchain
   and release versions — `Cargo.toml`, `Cargo.lock`, workflow/toolchain files and release tags.
   README, `docs/`, specs, ADR and knowledge MUST NOT copy scalar version pins, version-derived
