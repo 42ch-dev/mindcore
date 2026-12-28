@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/mindcore-base",
     "crates/mindcore-spi",
+    "crates/mindcore-embed",
     "crates/mindcore-sqlite",
     "crates/mindcore-runtime",
     "crates/mindcore-daemon",

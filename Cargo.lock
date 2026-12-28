@@ -3396,6 +3396,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "mindcore-embed"
+version = "0.4.0"
+dependencies = [
+ "async-trait",
+ "mindcore-spi",
+ "mindcore-sqlite",
+ "serde_json",
+ "spoke-operations",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "ureq",
+]
+
+[[package]]
 name = "mindcore-nshm"
 version = "0.4.0"
 dependencies = [
