@@ -42,7 +42,7 @@
     <polygon points="60.5,121 85,129.2 85,132.79999999999998 60.5,124.6" fill="#2d2011" stroke="#e0a458" stroke-width="1.2" stroke-linejoin="round"/><polygon points="85,129.2 109.5,121 109.5,124.6 85,132.79999999999998" fill="#2d2011" stroke="#e0a458" stroke-width="1.2" stroke-linejoin="round"/><polygon points="85,112.8 109.5,121 85,129.2 60.5,121" fill="#3a2a17" stroke="#e0a458" stroke-width="1.35" stroke-linejoin="round"/>
     <polygon points="60.5,105 85,113.2 85,116.8 60.5,108.6" fill="#163024" stroke="#52b788" stroke-width="1.2" stroke-linejoin="round"/><polygon points="85,113.2 109.5,105 109.5,108.6 85,116.8" fill="#163024" stroke="#52b788" stroke-width="1.2" stroke-linejoin="round"/><polygon points="85,96.8 109.5,105 85,113.2 60.5,105" fill="#1f4232" stroke="#52b788" stroke-width="1.35" stroke-linejoin="round"/>
     <polygon points="60.5,89 85,97.2 85,100.8 60.5,92.6" fill="#173134" stroke="#6bb3b8" stroke-width="1.2" stroke-linejoin="round"/><polygon points="85,97.2 109.5,89 109.5,92.6 85,100.8" fill="#173134" stroke="#6bb3b8" stroke-width="1.2" stroke-linejoin="round"/><polygon points="85,80.8 109.5,89 85,97.2 60.5,89" fill="#213c3f" stroke="#6bb3b8" stroke-width="1.35" stroke-linejoin="round"/>
-    
+
     <line x1="60.5" y1="77" x2="60.5" y2="132" stroke="#161512" stroke-width="4.2" stroke-linecap="round"/>
     <line x1="60.5" y1="77" x2="60.5" y2="132" stroke="#74c69d" stroke-width="1.6" stroke-linecap="round"/>
     <circle cx="60.5" cy="89" r="3.1" fill="#6bb3b8" stroke="#161512" stroke-width="1.2"/>
@@ -61,7 +61,7 @@
     <rect x="56" y="192.5" width="38" height="3" rx="1.5" fill="#52b788"/>
 
     <!-- 3 editorial selling points -->
-    
+
     <g>
       <rect x="56" y="220" width="36" height="36" rx="9" fill="#1a2d2f" stroke="#2e4e52" stroke-width="1"/>
       <path d="M74 231l-8 4 8 4 8-4-8-4z" fill="none" stroke="#6bb3b8" stroke-width="1.45" stroke-linejoin="round"/><path d="M66 238.5l8 4 8-4" fill="none" stroke="#6bb3b8" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/><path d="M66 242.5l8 4 8-4" fill="none" stroke="#6bb3b8" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/>
@@ -92,7 +92,7 @@
     <text x="1140.0" y="52" text-anchor="middle" font-family='ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace' font-size="9.5" font-weight="600" letter-spacing="0.8" fill="#74c69d">PURE RUST · ZERO NETWORK</text>
 
     <!-- Tier 1: Access Forms -->
-    
+
     <g>
       <rect x="612" y="82" width="145" height="56" rx="9" fill="#201e19" stroke="#3f3a31" stroke-width="1.15"/>
       <text x="684.5" y="106" text-anchor="middle" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Arial, sans-serif' font-size="12.5" font-weight="600" fill="#f3f0e9">Rust Library</text>
@@ -168,7 +168,7 @@
       <text x="626" y="296.5" font-family='ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace' font-size="8.6" font-weight="600" letter-spacing="1.2" fill="#9a9283">SINGLE EMBEDDED STORE</text>
 
       <!-- Three separated chambers -->
-      
+
     <g>
       <rect x="626" y="304" width="188" height="52" rx="8" fill="#1a2d2f" stroke="#6bb3b8" stroke-width="1.05" stroke-opacity="0.5"/>
       <rect x="626" y="304" width="188" height="4" fill="#6bb3b8" clip-path="url(#ch-clip-en-dark-0)"/>
