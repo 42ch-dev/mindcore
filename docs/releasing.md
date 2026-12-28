@@ -132,28 +132,28 @@ An agent must not dispatch a stable cut or merge its release pull request withou
 
 ## Follow the publish order
 
-```
-mindcore-base → mindcore-spi → mindcore-sqlite → mindcore-runtime → { mindcore-nshm, mindcore-cli }
-```
-
+`PUBLISHABLE` in `tooling/semver/check.mjs` is the authoritative publish order, mirrored by the job chain in `.github/workflows/release.yml`.
 crates.io resolves a dependency only after that dependency is already published.
 Each public crate pins the registry version of the crates it actually depends on.
-This list matches the topological order of those edges.
 
 - `mindcore-base` has no internal dependency.
 - `mindcore-spi` depends on `mindcore-base`.
+- `mindcore-embed` depends on `mindcore-spi`.
+  Its `verify-embed` and `publish-embed` jobs wait on `publish-spi`.
 - `mindcore-sqlite` depends on `mindcore-base` and `mindcore-spi`.
 - `mindcore-runtime` depends on `mindcore-base`, `mindcore-spi`, and `mindcore-sqlite`.
   The knowledge, SPOKE, deliberation, and serving layers ship as additive Cargo features of `mindcore-runtime`, not as separate crates.
 - `mindcore-nshm` depends on `mindcore-base` and `mindcore-runtime`.
   Its `verify-nshm` and `publish-nshm` jobs wait on `publish-runtime`.
+- `mindcore-embed-nshm` depends on `mindcore-embed`, `mindcore-nshm`, and `mindcore-spi`.
+  Its `verify-embed-nshm` and `publish-embed-nshm` jobs wait on `publish-embed` and `publish-nshm`.
 - `mindcore-cli` ships the `mindcore` binary and depends on `mindcore-base` and `mindcore-runtime`.
   Its `verify-cli` and `publish-cli` jobs wait on `publish-runtime`, and `PUBLISHABLE` in `tooling/semver/check.mjs` lists it last.
 
-`finalize` waits for both `publish-nshm` and `publish-cli`.
-Through `publish-runtime`, the chain stops on the first failure so no later crate uploads.
-The two leaf pairs (`verify-nshm` with `publish-nshm`, and `verify-cli` with `publish-cli`) run independently in parallel after `publish-runtime`.
-A failure in one leaf withholds `finalize` without stopping the other leaf from uploading.
+`finalize` waits for `publish-embed`, `publish-nshm`, `publish-embed-nshm`, and `publish-cli` and requires each to succeed.
+Through the `needs` chain, the chain stops on the first failure so no later crate uploads.
+The leaf pairs (`verify-nshm` with `publish-nshm`, `verify-embed-nshm` with `publish-embed-nshm`, and `verify-cli` with `publish-cli`) run independently after their prerequisites.
+A failure in one leaf withholds `finalize` without stopping the other leaves from uploading.
 
 Each pair is idempotent.
 

@@ -43,14 +43,16 @@ const crateToml = (
   writeFileSync(join(dir, 'Cargo.toml'), body);
 };
 
-// The internal edges the six public crates ship: each entry lists the crates
+// The internal edges the public crates ship: each entry lists the crates
 // below it in publish order, and each pin carries the workspace version.
 const PUBLIC_DEPS = {
   'mindcore-base': [],
   'mindcore-spi': ['mindcore-base'],
+  'mindcore-embed': ['mindcore-spi'],
   'mindcore-sqlite': ['mindcore-base', 'mindcore-spi'],
   'mindcore-runtime': ['mindcore-base', 'mindcore-spi', 'mindcore-sqlite'],
   'mindcore-nshm': ['mindcore-base', 'mindcore-runtime'],
+  'mindcore-embed-nshm': ['mindcore-spi', 'mindcore-embed', 'mindcore-nshm'],
   'mindcore-cli': ['mindcore-base', 'mindcore-runtime'],
 };
 
@@ -87,13 +89,15 @@ after(() => {
   for (const dir of scratch.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
-test('publishes six crates in dependency order with mindcore-cli last', () => {
+test('publishes the public crates in dependency order with mindcore-cli last', () => {
   assert.deepEqual(PUBLISHABLE, [
     'mindcore-base',
     'mindcore-spi',
+    'mindcore-embed',
     'mindcore-sqlite',
     'mindcore-runtime',
     'mindcore-nshm',
+    'mindcore-embed-nshm',
     'mindcore-cli',
   ]);
 });
@@ -485,7 +489,7 @@ test('diffs the crates the baseline tag shipped and skips the names it did not p
     git('add', '--all');
     git('commit', '--quiet', '-m', 'release 0.1.0');
     git('tag', 'v0.1.0');
-    // This head makes all six public.
+    // This head makes every public crate publishable.
     cleanFixture(root);
     commit('publish the runtime closure');
 
@@ -509,7 +513,7 @@ test('diffs the crates the baseline tag shipped and skips the names it did not p
     for (const name of ['mindcore-base', 'mindcore-spi', 'mindcore-sqlite']) {
       assert.ok(diffs.includes(`-p ${name}`), `${name} shipped at v0.1.0 and must be diffed`);
     }
-    for (const name of ['mindcore-runtime', 'mindcore-nshm', 'mindcore-cli']) {
+    for (const name of ['mindcore-embed', 'mindcore-runtime', 'mindcore-nshm', 'mindcore-embed-nshm', 'mindcore-cli']) {
       assert.ok(!diffs.includes(`-p ${name}`), `${name} was not published at v0.1.0`);
       assert.ok(run.stdout.includes(`${name} was not published at v0.1.0`), run.stdout);
     }

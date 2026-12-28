@@ -28,9 +28,11 @@ import { baselineTag, git, isShallow, SHALLOW_HINT } from '../git/baseline.mjs';
 export const PUBLISHABLE = [
   'mindcore-base',
   'mindcore-spi',
+  'mindcore-embed',
   'mindcore-sqlite',
   'mindcore-runtime',
   'mindcore-nshm',
+  'mindcore-embed-nshm',
   'mindcore-cli',
 ];
 
