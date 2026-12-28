@@ -199,7 +199,7 @@ export interface DeleteRecordWriteResult {
   receipt: RecordWriteReceipt;
 }
 
-/** One discovered local embedding server and its advertised models. */
+/** One discovered local embedding server and the models its embeddings probe validated. */
 export interface DiscoveredLocalView {
   /** The provider preset id matching the discovered server family. */
   preset: string;
@@ -207,7 +207,7 @@ export interface DiscoveredLocalView {
   providerId: string;
   /** The discovered OpenAI-compatible embeddings endpoint URL. */
   endpoint: string;
-  /** Model identifiers advertised by the server's listing endpoint. */
+  /** Model identifiers listed by the server's listing endpoint that the embeddings probe validated. */
   models: (string)[];
 }
 
