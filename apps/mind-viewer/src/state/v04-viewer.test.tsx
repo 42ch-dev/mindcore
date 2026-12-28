@@ -230,6 +230,7 @@ for (const [width, height] of [[860, 760], [360, 680]] as const) {
   test(`AC-3.2 semantic section states and persistence at ${width}x${height}`, async () => {
     const choices = semanticChoices();
     let reachable = true;
+    const probeModels: (string | undefined)[] = [];
     const app = await open("./harness-dialog.fixture.tsx", {
       platform: "macos",
       width,
@@ -237,7 +238,10 @@ for (const [width, height] of [[860, 760], [360, 680]] as const) {
       host: { params: { choices, initialKey: choiceKey(choices[0]) } },
       modules: {
         "viewer-embedder": {
-          probe: async () => reachable,
+          probe: async (config?: { model?: string }) => {
+            probeModels.push(config?.model);
+            return reachable;
+          },
         },
       },
     });
@@ -253,6 +257,7 @@ for (const [width, height] of [[860, 760], [360, 680]] as const) {
       expect(app.texts()).toContain("启用语义检索（默认关闭，仅由本机私有模块调用）");
       expect(app.texts()).toContain("启用后，检索词与条目摘要仅发送至下方本机或私有地址，用于同义与跨语匹配；不可达时自动回退为关键词匹配。");
       expect(app.shows("text:127.0.0.1:11434/v1/embeddings")).toBe(true);
+      expect(app.value("id:semantic-model-input")).toBe("nomic-embed-text");
 
       // Empty endpoint validation on toggle ON: polite neutral error, stays off.
       await app.clear("id:semantic-endpoint-input");
@@ -263,19 +268,34 @@ for (const [width, height] of [[860, 760], [360, 680]] as const) {
       const errorStyle = app.spanStyle("text:请先填写目标地址。");
       expect(errorStyle.color.toLowerCase()).toBe("#5b564cff");
 
-      // Toggle ON validates/normalizes, saves and probes -> reachable hybrid status.
+      // Empty model validation on toggle ON and probe: polite neutral error, stays off, no network probe.
       await app.type("id:semantic-endpoint-input", " 10.0.0.8:9000/v1/embeddings ");
+      await app.clear("id:semantic-model-input");
+      expect(app.value("id:semantic-model-input")).toBe("");
+      expect(app.shows("text:nomic-embed-text")).toBe(true);
+      await app.press("id:semantic-toggle");
+      await app.waitUntil(() => app.texts("id:semantic-error").join("").includes("请先填写模型名称。"));
+      expect(app.spanStyle("text:请先填写模型名称。").color.toLowerCase()).toBe("#5b564cff");
+      expect(app.accessibility("id:semantic-toggle")?.checked).toBe("false");
+      await app.press("id:semantic-probe");
+      expect(app.texts()).toContain("请先填写模型名称。");
+      expect(probeModels).toEqual([]);
+
+      // Toggle ON validates/normalizes, saves and probes with model -> reachable hybrid status.
+      await app.type("id:semantic-model-input", "bge-m3");
+      expect(app.shows("id:semantic-error")).toBe(false);
       await app.press("id:semantic-toggle");
       await app.waitUntil(() =>
         app.texts().includes("已连接至 http://10.0.0.8:9000/v1/embeddings，当前使用语义与关键词混合检索。"),
       );
       expect(app.accessibility("id:semantic-toggle")?.checked).toBe("true");
       expect(app.accessibility("id:semantic-status")?.role).toBe("status");
+      expect(probeModels).toContain("bge-m3");
       const okStyle = app.viewStyle("id:semantic-status");
       expect(okStyle?.backgroundColor?.toLowerCase()).toBe("#e3efe8ff");
       expect(okStyle?.borderColors?.[3]?.toLowerCase()).toBe("#2c674cff");
-      const saved = JSON.parse(app.storage()["semanticEmbedder"]) as { enabled: boolean; endpoint: string };
-      expect(saved).toEqual({ enabled: true, endpoint: "http://10.0.0.8:9000/v1/embeddings" });
+      const saved = JSON.parse(app.storage()["semanticEmbedder"]) as { enabled: boolean; endpoint: string; model: string };
+      expect(saved).toEqual({ enabled: true, endpoint: "http://10.0.0.8:9000/v1/embeddings", model: "bge-m3" });
 
       // Probe button reveals unreachable while enabled: neutral fallback + retry/disable buttons.
       reachable = false;
@@ -332,7 +352,9 @@ for (const [width, height] of [[860, 760], [360, 680]] as const) {
       await app.waitFor("id:semantic-section");
       await app.waitUntil(() => app.accessibility("id:semantic-toggle")?.checked === "true");
       expect(app.value("id:semantic-endpoint-input")).toBe("http://10.0.0.8:9000/v1/embeddings");
+      expect(app.value("id:semantic-model-input")).toBe("bge-m3");
       expect(JSON.parse(app.storage()["semanticEmbedder"])["enabled"]).toBe(true);
+      expect(JSON.parse(app.storage()["semanticEmbedder"])["model"]).toBe("bge-m3");
 
       assertNoRawTokens(app);
       assertNoParentheticalExamples(app);
@@ -670,16 +692,18 @@ test("AC-3.4 memory edit with conflict draft preservation and refresh, memory re
     await app.waitUntil(() => app.texts().includes("已撤回该条记忆，检索与上下文预览中已移除。"));
     expect(app.texts()).not.toContain(addedMemory);
 
-    // Memory bottom 查看已撤回 disclosure from kernel tombstone list (or honest restricted note).
+    // Memory bottom 查看已撤回 disclosure from kernel tombstone list (or honest restricted note block).
     await app.press("id:workbench-search-clear");
-    await app.waitFor("id:withdrawn-toggle");
-    expect(app.texts().some((t) => t.startsWith("查看已撤回（"))).toBe(true);
-    await app.press("id:withdrawn-toggle");
-    await app.waitFor("id:withdrawn-list");
-    expect(app.texts()).toContain(WITHDRAWN_NOTE);
+    await app.waitUntil(() => app.shows("id:withdrawn-toggle") || app.shows("id:memory-withdrawn-restricted"));
     if (app.shows("id:memory-withdrawn-restricted")) {
-      expect(app.texts().some((t) => t.includes("暂时无法读取已撤回的记忆列表"))).toBe(true);
+      expect(app.texts()).toContain("当前权限无法查看已撤回的记忆。");
+      expect(app.shows("id:withdrawn-retry")).toBe(true);
+      expect(app.shows("id:withdrawn-toggle")).toBe(false);
     } else {
+      expect(app.texts().some((t) => t.startsWith("查看已撤回（"))).toBe(true);
+      await app.press("id:withdrawn-toggle");
+      await app.waitFor("id:withdrawn-list");
+      expect(app.texts()).toContain(WITHDRAWN_NOTE);
       expect(app.texts()).toContain("已撤回");
     }
     assertNoRawTokens(app);
@@ -1157,24 +1181,28 @@ test("withdrawn knowledge and memory load only for their active family and popul
     },
   });
   try {
-    // Active family starts as memory: memory withdrawn loads, knowledge withdrawn stays untouched.
-    await app.waitFor("id:withdrawn-toggle");
-    await app.waitUntil(() => Number(app.texts("id:withdrawn-memory-calls")[0]) >= 1);
+    // Active family starts as memory: memory withdrawn settles to its count, knowledge withdrawn stays untouched.
+    await app.waitUntil(() =>
+      Number(app.texts("id:withdrawn-memory-calls")[0]) >= 1 &&
+      app.texts("id:withdrawn-toggle").join("") === "查看已撤回（1）",
+    );
     expect(app.texts("id:withdrawn-knowledge-calls")).toEqual(["0"]);
-    expect(app.texts("id:withdrawn-toggle").join("")).toContain("查看已撤回（1）");
 
-    // Switching to knowledge loads knowledge withdrawn and its bottom count.
+    // Switching to knowledge loads knowledge withdrawn and its settled bottom count.
     await app.press("id:family-knowledge");
-    await app.waitUntil(() => Number(app.texts("id:withdrawn-knowledge-calls")[0]) >= 1);
-    await app.waitFor(`text:查看已撤回（1）`);
+    await app.waitUntil(() =>
+      Number(app.texts("id:withdrawn-knowledge-calls")[0]) >= 1 &&
+      app.texts("id:withdrawn-toggle").join("") === "查看已撤回（1）",
+    );
+    await app.waitFor("id:item-add");
     const memoryCallsOnKnowledge = app.texts("id:withdrawn-memory-calls")[0];
     const knowledgeCallsOnKnowledge = app.texts("id:withdrawn-knowledge-calls")[0];
-    await app.waitFor(`text:${K2}`);
     expect(app.texts("id:withdrawn-memory-calls")).toEqual([memoryCallsOnKnowledge]);
 
-    // Switching back to memory reloads only memory withdrawn (knowledge count stays unchanged).
+    // Switching back to memory reloads memory withdrawn again while knowledge count stays unchanged.
     await app.press("id:family-memory");
-    await app.waitFor(`text:查看已撤回（1）`);
+    await app.waitUntil(() => Number(app.texts("id:withdrawn-memory-calls")[0]) > Number(memoryCallsOnKnowledge));
+    await app.waitUntil(() => app.texts("id:withdrawn-toggle").join("") === "查看已撤回（1）");
     expect(app.texts("id:withdrawn-knowledge-calls")).toEqual([knowledgeCallsOnKnowledge]);
 
     // Knowledge item-add exposes role button on 知识 just like on 记忆.
@@ -1188,6 +1216,136 @@ test("withdrawn knowledge and memory load only for their active family and popul
     app.dispose();
   }
 }, 60_000);
+
+for (const [width, height] of [[860, 760], [360, 680]] as const) {
+  test(`withdrawn read failures and restricted memory keep block visible with retry recovery at ${width}x${height}`, async () => {
+    const root = testRoot();
+    const mindId = await seedMind(root);
+    const setupClient = await openClient(root);
+    try {
+      const knowledge = await loadFamily(mindId, "knowledge", null, { client: setupClient });
+      const memory = await loadFamily(mindId, "memory", null, { client: setupClient });
+      await revokeKnowledgeItem(mindId, knowledge.items[0], { client: setupClient });
+      await deleteMemoryRecord(mindId, memory.items[0], { client: setupClient });
+    } finally {
+      await setupClient.close();
+    }
+
+    const cases = [
+      { failure: "knowledge", knowledgeTab: true, testID: "withdrawn-error", text: "暂时无法读取已撤回条目，请再试一次。" },
+      { failure: "memory", knowledgeTab: false, testID: "memory-withdrawn-restricted", text: "暂时无法读取已撤回条目，请再试一次。" },
+      { failure: "memory-restricted", knowledgeTab: false, testID: "memory-withdrawn-restricted", text: "当前权限无法查看已撤回的记忆。" },
+    ] as const;
+
+    for (const item of cases) {
+      const app = await open("./reading.fixture.tsx", {
+        platform: "macos", width, height,
+        host: { params: { withdrawnFailure: item.failure } },
+        storage: {
+          authorityRoot: root,
+          readingFixture: JSON.stringify({
+            current: { mindId, name: STATION, latestRunId: null, runs: 2 },
+            trackWithdrawn: true,
+          }),
+        },
+      });
+      try {
+        if (item.knowledgeTab) await app.press("id:family-knowledge");
+        await app.waitFor(`id:${item.testID}`);
+        expect(app.texts()).toContain(item.text);
+        expect(app.texts()).toContain("重试");
+        expect(app.shows("id:withdrawn-retry")).toBe(true);
+        expect(app.shows("id:withdrawn-toggle")).toBe(false);
+        expect(app.texts().join("")).not.toContain("查看已撤回（0）");
+        const noticeBox = app.layout(`id:${item.testID}`)!;
+        expect(noticeBox.x).toBeGreaterThanOrEqual(0);
+        expect(noticeBox.x + noticeBox.width).toBeLessThanOrEqual(width + 1);
+        assertPalette(app);
+        assertNoRawTokens(app);
+        assertNoParentheticalExamples(app);
+
+        // Retry after the underlying read recovers restores the normal 查看已撤回 disclosure.
+        await app.press("id:fixture-recover-withdrawn");
+        await app.press("id:withdrawn-retry");
+        await app.waitFor("id:withdrawn-toggle");
+        await app.waitUntil(() => app.texts("id:withdrawn-toggle").join("").includes("查看已撤回（1）"));
+        expect(app.shows(`id:${item.testID}`)).toBe(false);
+        await app.press("id:withdrawn-toggle");
+        await app.waitFor("id:withdrawn-list");
+        expect(app.texts()).toContain(WITHDRAWN_NOTE);
+        assertPalette(app);
+        assertNoRawTokens(app);
+      } finally {
+        app.dispose();
+      }
+    }
+  }, 90_000);
+}
+
+test("context preview short-circuits unreachable embedder without native embed and recovers after retry", async () => {
+  const root = testRoot();
+  await seedMind(root);
+  let probeReachable = false;
+  let embedCalls = 0;
+  const app = await open("./test-app.tsx", {
+    platform: "macos", width: 860, height: 760,
+    storage: {
+      authorityRoot: root,
+      semanticEmbedder: JSON.stringify({
+        enabled: true,
+        endpoint: "http://127.0.0.1:11434/v1/embeddings",
+        model: "nomic-embed-text",
+      }),
+    },
+    modules: {
+      "viewer-embedder": {
+        attach: () => {},
+        probe: async () => probeReachable,
+        embed: async () => {
+          embedCalls++;
+          return {
+            vector: [0.1, 0.2, 0.3],
+            identity: { providerId: "viewer-embedder", modelId: "nomic-embed-text", modelVersion: "1", dim: 3 },
+          };
+        },
+      },
+    },
+  });
+  try {
+    await ensureAllScope(app);
+    await app.press("id:toggle-context-preview");
+    await app.waitFor("id:context-retrieval-mode");
+
+    // Confirm the startup probe settled to unreachable before typing a query.
+    await app.press("id:context-semantic-link");
+    await app.waitFor("id:harness-dialog");
+    await app.waitUntil(() => app.texts().includes("语义服务暂不可达，已自动回退为关键词匹配。列表与上下文预览不受影响。"));
+    await app.keyboard.press("escape");
+    await app.waitFor("id:harness-dialog", { state: "gone" });
+
+    // Unreachable bridge short-circuits to null: zero native embed calls and calm fallback row with hits.
+    await replaceInput(app, "id:workbench-search-input", "轮守");
+    await app.waitUntil(() => app.texts().includes("语义服务暂不可达，已回退为关键词匹配 · 检索与预览不受影响"));
+    await app.waitFor("id:context-budgeted-hits");
+    expect(embedCalls).toBe(0);
+    expect(app.texts()).toContain("查看与重试");
+    assertPalette(app);
+    assertNoRawTokens(app);
+    assertNoParentheticalExamples(app);
+
+    // Probe/retry recovers reachability; preview reloads and calls native embed again.
+    probeReachable = true;
+    await app.press("id:context-semantic-link");
+    await app.waitFor("id:semantic-retry");
+    await app.press("id:semantic-retry");
+    await app.waitUntil(() => app.texts().includes("已连接至 http://127.0.0.1:11434/v1/embeddings，当前使用语义与关键词混合检索。"));
+    await app.keyboard.press("escape");
+    await app.waitFor("id:harness-dialog", { state: "gone" });
+    await app.waitUntil(() => embedCalls > 0);
+  } finally {
+    app.dispose();
+  }
+}, 90_000);
 
 test("Item ensureHistory ignores stale history responses from a superseded epoch", async () => {
   const app = await open("./reading.fixture.tsx", {

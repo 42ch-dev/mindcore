@@ -89,6 +89,52 @@ type CandidatesLoadState =
   | { status: "ready"; items: PendingCandidate[]; restricted: boolean }
   | { status: "failed" };
 
+function WithdrawnNotice(props: { testID: string; message: string; onRetry: () => void }) {
+  return (
+    <View
+      style={{
+        backgroundColor: tokens.panel,
+        borderWidth: 1,
+        borderColor: tokens.separator,
+        borderRadius: 8,
+        padding: 12,
+        gap: 8,
+      }}
+    >
+      <Text
+        testID={props.testID}
+        accessibilityLiveRegion="polite"
+        style={{ fontFamily: tokens.sans, fontSize: 12.5, lineHeight: 18.75, color: tokens.inkSecondary }}
+      >
+        {props.message}
+      </Text>
+      <View
+        testID="withdrawn-retry"
+        role="button"
+        accessibilityLabel="重新读取已撤回条目"
+        onPress={props.onRetry}
+        hoverStyle={hoverWash}
+        focusVisibleStyle={focusRing}
+        style={{
+          alignSelf: "flex-start",
+          minHeight: 32,
+          paddingHorizontal: 10,
+          borderRadius: 6,
+          borderWidth: 1,
+          borderColor: tokens.control,
+          backgroundColor: tokens.paper,
+          alignItems: "center",
+          justifyContent: "center",
+        }}
+      >
+        <Text style={{ fontFamily: tokens.sans, fontSize: 12.5, fontWeight: 500, color: tokens.inkSecondary }}>
+          重试
+        </Text>
+      </View>
+    </View>
+  );
+}
+
 interface WorkbenchNotice {
   text: string;
   actionLabel?: string;
@@ -231,6 +277,18 @@ export function createFamiliesController(props: FamiliesProps) {
     props.mindId;
     return { items: [], restricted: false };
   });
+  const withdrawnKnowledgeFailed = linkedSignal<boolean>(() => {
+    props.mindId;
+    return false;
+  });
+  const withdrawnMemoryFailed = linkedSignal<boolean>(() => {
+    props.mindId;
+    return false;
+  });
+  const withdrawnRetry = linkedSignal<number>(() => {
+    props.mindId;
+    return 0;
+  });
   const memoryEditTarget = linkedSignal<ReadingItem | null>(() => {
     props.mindId;
     return null;
@@ -335,6 +393,8 @@ export function createFamiliesController(props: FamiliesProps) {
     workbench: workbenchRevision(),
     embedderEnabled: props.embedder?.config().enabled ?? false,
     embedderEndpoint: props.embedder?.config().endpoint ?? "",
+    embedderModel: props.embedder?.config().model ?? "",
+    embedderStatus: props.embedder?.status() ?? "off",
   }));
   const contextSettled = signal<{ epoch: object; state: ContextLoadState } | null>(null);
   const contextState = computed<ContextLoadState>(() => {
@@ -437,13 +497,17 @@ export function createFamiliesController(props: FamiliesProps) {
     const client = untracked(() => props.client);
     void props.revision;
     void workbenchRevision();
+    void withdrawnRetry();
     let active = true;
     void loadWithdrawnKnowledge(mindId, { client }).then(
       (items) => {
-        if (active) withdrawnItems.set(items);
+        if (active) {
+          withdrawnItems.set(items);
+          withdrawnKnowledgeFailed.set(false);
+        }
       },
       () => {
-        if (active) withdrawnItems.set([]);
+        if (active) withdrawnKnowledgeFailed.set(true);
       },
     );
     return () => { active = false; };
@@ -456,13 +520,20 @@ export function createFamiliesController(props: FamiliesProps) {
     const client = untracked(() => props.client);
     void props.revision;
     void workbenchRevision();
+    void withdrawnRetry();
     let active = true;
     void loadWithdrawnMemory(mindId, { client }).then(
       (result) => {
-        if (active) withdrawnMemory.set(result);
+        if (active) {
+          withdrawnMemory.set(result);
+          withdrawnMemoryFailed.set(false);
+        }
       },
       () => {
-        if (active) withdrawnMemory.set({ items: [], restricted: false });
+        if (active) {
+          withdrawnMemory.set({ items: [], restricted: false });
+          withdrawnMemoryFailed.set(true);
+        }
       },
     );
     return () => { active = false; };
@@ -1061,8 +1132,11 @@ export function createFamiliesController(props: FamiliesProps) {
     modalRefreshing,
     withdrawnOpen,
     withdrawnItems,
+    withdrawnKnowledgeFailed,
     withdrawnMemoryOpen,
     withdrawnMemory,
+    withdrawnMemoryFailed,
+    withdrawnRetry,
     memoryEditTarget,
     memoryEditDraft,
     memoryEditError,
@@ -1138,8 +1212,11 @@ export function Families(props: FamiliesProps) {
     modalRefreshing,
     withdrawnOpen,
     withdrawnItems,
+    withdrawnKnowledgeFailed,
     withdrawnMemoryOpen,
     withdrawnMemory,
+    withdrawnMemoryFailed,
+    withdrawnRetry,
     memoryEditTarget,
     memoryEditDraft,
     memoryEditError,
@@ -1703,8 +1780,16 @@ export function Families(props: FamiliesProps) {
                 )}
               </Each>
 
-              <If when={kind() === "knowledge" && withdrawnItems().length > 0}>
+              <If when={kind() === "knowledge" && (withdrawnItems().length > 0 || withdrawnKnowledgeFailed())}>
                 <View style={{ gap: 8, paddingTop: 8 }}>
+                  <If when={withdrawnKnowledgeFailed()}>
+                    <WithdrawnNotice
+                      testID="withdrawn-error"
+                      message="暂时无法读取已撤回条目，请再试一次。"
+                      onRetry={() => withdrawnRetry.update((n) => n + 1)}
+                    />
+                  </If>
+                  <If when={!withdrawnKnowledgeFailed()}>
                   <View
                     testID="withdrawn-toggle"
                     role="button"
@@ -1828,11 +1913,20 @@ export function Families(props: FamiliesProps) {
                       </Each>
                     </View>
                   </If>
+                  </If>
                 </View>
               </If>
 
-              <If when={kind() === "memory" && (withdrawnMemory().items.length > 0 || withdrawnMemory().restricted)}>
+              <If when={kind() === "memory" && (withdrawnMemory().items.length > 0 || withdrawnMemory().restricted || withdrawnMemoryFailed())}>
                 <View style={{ gap: 8, paddingTop: 8 }}>
+                  <If when={withdrawnMemory().restricted || withdrawnMemoryFailed()}>
+                    <WithdrawnNotice
+                      testID="memory-withdrawn-restricted"
+                      message={withdrawnMemory().restricted ? "当前权限无法查看已撤回的记忆。" : "暂时无法读取已撤回条目，请再试一次。"}
+                      onRetry={() => withdrawnRetry.update((n) => n + 1)}
+                    />
+                  </If>
+                  <If when={!withdrawnMemory().restricted && !withdrawnMemoryFailed()}>
                   <View
                     testID="withdrawn-toggle"
                     role="button"
@@ -1865,11 +1959,6 @@ export function Families(props: FamiliesProps) {
                       <Text style={{ fontFamily: tokens.sans, fontSize: 12.5, lineHeight: 18.75, color: tokens.inkSecondary }}>
                         已撤回的条目由内核记录并多端同步，不会出现在上方列表、检索结果或上下文预览中。
                       </Text>
-                      <If when={withdrawnMemory().restricted}>
-                        <Text testID="memory-withdrawn-restricted" style={{ fontFamily: tokens.sans, fontSize: 12.5, lineHeight: 18.75, color: tokens.inkSecondary }}>
-                          当前权限暂时无法读取已撤回的记忆列表；上方记忆与检索不受影响。
-                        </Text>
-                      </If>
                       <Each of={withdrawnMemory().items} key={(item) => item.recordId}>
                         {(item) => (
                           <View
@@ -1910,6 +1999,7 @@ export function Families(props: FamiliesProps) {
                         )}
                       </Each>
                     </View>
+                  </If>
                   </If>
                 </View>
               </If>

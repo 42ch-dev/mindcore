@@ -997,6 +997,8 @@ for (const [width, height] of [[860, 760], [360, 680]] as const) {
       // Semantic section sits inside the same single settings dialog; pinned footer stays unclipped.
       expect(app.shows("id:semantic-section")).toBe(true);
       expect(app.texts()).toContain("语义检索（可选）");
+      expect(app.value("id:semantic-model-input")).toBe("nomic-embed-text");
+      expect(app.accessibility("id:semantic-model-input")?.label).toBe("模型");
       for (const id of ["rail-harness-refresh", "harness-dialog-close"]) {
         const box = app.layout(`id:${id}`);
         if (!box) throw new Error(`missing ${id} layout`);

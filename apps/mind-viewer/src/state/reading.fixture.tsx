@@ -45,6 +45,9 @@ function FixturePage() {
   const revision = signal(0);
   const knowledgeWithdrawnCalls = signal(0);
   const memoryWithdrawnCalls = signal(0);
+  const withdrawnFailure = signal<string | null>(
+    typeof host.params.withdrawnFailure === "string" ? host.params.withdrawnFailure : null,
+  );
   void read();
 
   function countingClient(target: MindcoreClient): MindcoreClient {
@@ -55,10 +58,30 @@ function FixturePage() {
             const handle = await target.openMind(mindId);
             return new Proxy(handle, {
               get(hObj, hProp, hReceiver) {
-                if (hProp === "listRetiredKnowledge") knowledgeWithdrawnCalls.update((n) => n + 1);
+                if (hProp === "listRetiredKnowledge") {
+                  return (limit: number, cursor: string | null) => {
+                    knowledgeWithdrawnCalls.update((n) => n + 1);
+                    if (withdrawnFailure() === "knowledge") {
+                      return Promise.reject(new Error("synthetic withdrawn knowledge read failure"));
+                    }
+                    const method = Reflect.get(hObj, hProp, hObj) as (limit: number, cursor: string | null) => unknown;
+                    return method.call(hObj, limit, cursor);
+                  };
+                }
                 if (hProp === "recordsList") {
                   return (input: { includeTombstoned?: boolean } | undefined) => {
-                    if (input?.includeTombstoned === true) memoryWithdrawnCalls.update((n) => n + 1);
+                    if (input?.includeTombstoned === true) {
+                      memoryWithdrawnCalls.update((n) => n + 1);
+                      const mode = withdrawnFailure();
+                      if (mode === "memory") {
+                        return Promise.reject(new Error("synthetic withdrawn memory read failure"));
+                      }
+                      if (mode === "memory-restricted") {
+                        const error = new Error("forbidden") as Error & { code: string };
+                        error.code = "NOT_AUTHORIZED";
+                        return Promise.reject(error);
+                      }
+                    }
                     const method = Reflect.get(hObj, hProp, hObj) as (arg: unknown) => unknown;
                     return method.call(hObj, input);
                   };
@@ -137,6 +160,11 @@ function FixturePage() {
           <View testID="fixture-refresh" role="button" onPress={() => revision.update((n) => n + 1)}>
             <Text>刷新</Text>
           </View>
+          <If when={withdrawnFailure() !== null}>
+            <View testID="fixture-recover-withdrawn" role="button" onPress={() => withdrawnFailure.set(null)}>
+              <Text>恢复撤回读取</Text>
+            </View>
+          </If>
           <View testID="fixture-close" role="button" onPress={closeReader}>
             <Text>关闭</Text>
           </View>

@@ -85,6 +85,24 @@ const smallButtonLabel = {
   color: tokens.ink,
 } as const;
 
+const semanticInputStyle = {
+  flexGrow: 1,
+  flexBasis: 160,
+  minWidth: 0,
+  minHeight: 36,
+  fontFamily: tokens.sans,
+  fontSize: 13,
+  color: tokens.ink,
+  backgroundColor: tokens.paper,
+  borderWidth: 1,
+  borderColor: tokens.control,
+  borderRadius: 8,
+  paddingHorizontal: 10,
+  paddingVertical: 7,
+  placeholderColor: tokens.inkLabel,
+  caretColor: tokens.accent,
+} as const;
+
 export interface HarnessDialogProps {
   view: HarnessView;
   open: boolean;
@@ -281,23 +299,7 @@ export function HarnessDialog(props: HarnessDialogProps) {
                 placeholder="127.0.0.1:11434/v1/embeddings"
                 accessibilityState={{ invalid: !!props.embedder.error() }}
                 focusVisibleStyle={focusRing}
-                style={{
-                  flexGrow: 1,
-                  flexBasis: 160,
-                  minWidth: 0,
-                  minHeight: 36,
-                  fontFamily: tokens.sans,
-                  fontSize: 13,
-                  color: tokens.ink,
-                  backgroundColor: tokens.paper,
-                  borderWidth: 1,
-                  borderColor: tokens.control,
-                  borderRadius: 8,
-                  paddingHorizontal: 10,
-                  paddingVertical: 7,
-                  placeholderColor: tokens.inkLabel,
-                  caretColor: tokens.accent,
-                }}
+                style={semanticInputStyle}
               />
               <View
                 testID="semantic-probe"
@@ -313,6 +315,17 @@ export function HarnessDialog(props: HarnessDialogProps) {
                 <Text style={smallButtonLabel}>检查连接</Text>
               </View>
             </View>
+            <Text style={labelStyle}>模型</Text>
+            <Input
+              testID="semantic-model-input"
+              accessibilityLabel="模型"
+              value={props.embedder.model()}
+              onChange={(event) => props.embedder.setModel(event.value)}
+              placeholder="nomic-embed-text"
+              accessibilityState={{ invalid: props.embedder.error() !== null }}
+              focusVisibleStyle={focusRing}
+              style={[semanticInputStyle, { flexBasis: "auto" }]}
+            />
             <If when={props.embedder.error()}>
               {(message) => (
                 <Text testID="semantic-error" accessibilityLiveRegion="polite" style={quietHintStyle}>
