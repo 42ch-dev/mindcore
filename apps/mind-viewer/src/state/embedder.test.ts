@@ -116,7 +116,7 @@ test("createEmbedderStore validates endpoint and model, probes unreachable once 
     probe: async () => reachable,
     embed: async () => {
       embedCalls++;
-      return { vector: [1, 0, 0], identity: { providerId: "viewer-embedder", modelId: "bge-m3", modelVersion: "1", dim: 3 } };
+      return { vector: [1, 0, 0], identity: { providerId: "openai-compat", modelId: "bge-m3", modelVersion: "1", dim: 3 } };
     },
   });
   await store.load();
@@ -253,7 +253,7 @@ test("retry persists the edited draft endpoint and model before probing", async 
       embedded.push(config);
       return {
         vector: [1],
-        identity: { providerId: "viewer-embedder", modelId: config.model, modelVersion: "1", dim: 1 },
+        identity: { providerId: "openai-compat", modelId: config.model, modelVersion: "1", dim: 1 },
       };
     },
   });

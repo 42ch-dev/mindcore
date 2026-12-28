@@ -237,7 +237,7 @@ for (const [width, height] of [[860, 760], [360, 680]] as const) {
       height,
       host: { params: { choices, initialKey: choiceKey(choices[0]) } },
       modules: {
-        "viewer-embedder": {
+        "mindcore-embed": {
           probe: async (config?: { model?: string }) => {
             probeModels.push(config?.model);
             return reachable;
@@ -381,7 +381,7 @@ test("AC-3.2 semantic-toggle keyboard Tab and Space activation works with visibl
     width: 860,
     height: 760,
     host: { params: { choices, initialKey: choiceKey(choices[0]) } },
-    modules: { "viewer-embedder": { probe: async () => true } },
+    modules: { "mindcore-embed": { probe: async () => true } },
   });
   try {
     await app.waitFor("id:fixture-import-sheet");
@@ -560,9 +560,9 @@ test("AC-3.3 real MindWindow context preview wires embedder store and semantic s
     platform: "macos", width: 860, height: 760,
     storage: { authorityRoot: root },
     modules: {
-      "viewer-embedder": {
+      "mindcore-embed": {
         probe: async () => true,
-        embed: async () => embedOk ? { vector: [0.1, 0.2, 0.3], identity: { providerId: "viewer-embedder", modelId: "openai-compatible", modelVersion: "1", dim: 3 } } : null,
+        embed: async () => embedOk ? { vector: [0.1, 0.2, 0.3], identity: { providerId: "openai-compat", modelId: "openai-compatible", modelVersion: "1", dim: 3 } } : null,
       },
     },
   });
@@ -1328,14 +1328,14 @@ test("context preview short-circuits unreachable embedder without native embed a
       }),
     },
     modules: {
-      "viewer-embedder": {
+      "mindcore-embed": {
         attach: () => {},
         probe: async () => probeReachable,
         embed: async () => {
           embedCalls++;
           return {
             vector: [0.1, 0.2, 0.3],
-            identity: { providerId: "viewer-embedder", modelId: "nomic-embed-text", modelVersion: "1", dim: 3 },
+            identity: { providerId: "openai-compat", modelId: "nomic-embed-text", modelVersion: "1", dim: 3 },
           };
         },
       },

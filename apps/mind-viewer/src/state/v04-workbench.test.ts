@@ -20,7 +20,7 @@ import { loadFamily, type ReadingItem } from "./reading";
 
 const VECTOR = {
   vector: [1, 0, 0],
-  identity: { providerId: "viewer-embedder", modelId: "openai-compatible", modelVersion: "1", dim: 3 },
+  identity: { providerId: "openai-compat", modelId: "openai-compatible", modelVersion: "1", dim: 3 },
 };
 
 function fakeHandle(options: {
@@ -250,7 +250,7 @@ test("loadContextPreview passes the store bridge cached embedder identity for th
       return {
         vector: [0.25, -0.5, 0.75],
         identity: {
-          providerId: "viewer-embedder",
+          providerId: "openai-compat",
           modelId: config.model,
           modelVersion: "2026-12-28",
           dim: 3,
@@ -277,7 +277,7 @@ test("loadContextPreview passes the store bridge cached embedder identity for th
     const query = retrieval["query"] as { vector: number[]; identity: Record<string, unknown> };
     expect(query.vector).toEqual([0.25, -0.5, 0.75]);
     expect(query.identity).toEqual({
-      providerId: "viewer-embedder",
+      providerId: "openai-compat",
       modelId: "nomic-embed-text",
       modelVersion: "2026-12-28",
       dim: 3,

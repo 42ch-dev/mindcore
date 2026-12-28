@@ -2,7 +2,7 @@
 
 > Mindcore is a zero-network embedded Rust core that keeps a Mind's memory, knowledge, and cognition in separate records with provenance and exposes them through plain calls, a typed Native Shell module, a CLI and stdio MCP server, and a SPOKE Connect peer host.
 
-Mindcore has no HTTP API and moves no data between stores. Every form reads and writes the same SQLite store through `mindcore-sqlite` under live-grant admission.
+Mindcore has no HTTP API and moves no data between stores. Every form reads and writes the same SQLite store through `mindcore-sqlite` under live-grant admission. Optional semantic embeddings and the canonical shared `EmbeddingIdentity` live in the outer `mindcore-embed` adapter crate.
 
 ## Consumer and embedding agents
 
@@ -20,6 +20,8 @@ Mindcore has no HTTP API and moves no data between stores. Every form reads and 
 - [mindcore-cli README](crates/mindcore-cli/README.md): CLI and stdio MCP binary
 - [mindcore-base README](crates/mindcore-base/README.md): Domain types, IR, and cognition derivation with no I/O
 - [mindcore-spi README](crates/mindcore-spi/README.md): Workflow contracts and provider interfaces
+- [mindcore-embed README](crates/mindcore-embed/README.md): Shared canonical embedding identity and layered HTTP and local-discovery adapters
+- [mindcore-embed-nshm README](crates/mindcore-embed-nshm/README.md): Native Shell `mindcore-embed` module for optional semantic embeddings
 - [mindcore-sqlite README](crates/mindcore-sqlite/README.md): SQLite store, scoped ports, and embedded migrations
 
 ## Repository contributors and agents
@@ -37,4 +39,4 @@ Mindcore has no HTTP API and moves no data between stores. Every form reads and 
 ## Optional
 
 - [Changelog](CHANGELOG.md): Release history
-- [Mind Viewer overview](docs/for-agents.md#mind-viewer): Reference living workbench built on Native Shell and `mindcore-nshm`
+- [Mind Viewer overview](docs/for-agents.md#mind-viewer): Reference living workbench built on Native Shell, `mindcore-nshm`, and the optional `mindcore-embed-nshm` module

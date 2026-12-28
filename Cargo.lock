@@ -3310,19 +3310,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "mind-viewer-embedder"
-version = "0.4.0"
-dependencies = [
- "async-trait",
- "mindcore-nshm",
- "mindcore-spi",
- "nsh-core",
- "serde_json",
- "tokio",
- "ureq",
-]
-
-[[package]]
 name = "mind-viewer-folder-source"
 version = "0.4.0"
 dependencies = [
@@ -3393,6 +3380,33 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "toml 1.2.3+spec-1.1.0",
+]
+
+[[package]]
+name = "mindcore-embed"
+version = "0.4.0"
+dependencies = [
+ "async-trait",
+ "mindcore-spi",
+ "mindcore-sqlite",
+ "serde_json",
+ "spoke-operations",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "ureq",
+]
+
+[[package]]
+name = "mindcore-embed-nshm"
+version = "0.4.0"
+dependencies = [
+ "mindcore-embed",
+ "mindcore-nshm",
+ "mindcore-spi",
+ "nsh-core",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

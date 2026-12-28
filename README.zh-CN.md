@@ -44,8 +44,14 @@ cargo add mindcore-runtime
 # 独立 CLI 与 stdio MCP 服务
 cargo install mindcore-cli
 
+# Rust 宿主的可选语义嵌入
+cargo add mindcore-embed
+
 # Native Shell / TypeScript 模块
 nsh add mindcore-nshm
+
+# 可选语义嵌入 Native Shell 模块
+nsh add mindcore-embed-nshm
 ```
 
 整组 Mindcore crate 必须来自同一来源。稳定构建使用 crates.io 上匹配的已发布版本，构建未发布改动时使用同一个 Git revision。不要逐个 crate 混用 registry 与 Git，否则宿主可能加载同一套类型的两份副本。
@@ -65,6 +71,8 @@ nsh add mindcore-nshm
 
 Native Shell 模块在自身进程内调用 facade，TSX 只导入 `"mindcore"`。连接 daemon 的 TypeScript 宿主使用 SPOKE 对端形态。四种形态都通过 `mindcore-sqlite` 读写同一个 SQLite 存储。详见[服务对端](docs/serving.md)与 [CLI 与 stdio MCP](docs/cli-mcp.md)。
 
+可选的语义嵌入由 `mindcore-embed` 在各消费方之间共享：它构建规范的 `EmbeddingIdentity`（不含宿主应用名），并提供分层 Cargo feature：`http`（默认，基于 `ureq` + rustls 的阻塞式 OpenAI 兼容 HTTP）、`local-discover`（默认，显式启用的本机回环 Ollama 与 LM Studio 发现），以及非默认的 `local-embedded` 扩展缝。核心 crate 从不依赖它，并保持零网络。Native Shell 宿主通过 `mindcore-embed-nshm`（`"mindcore-embed"` 模块）使用它；Mind Viewer 现已使用该共享模块，替代其原先私有的 `viewer-embedder`。
+
 ## 存储与保证
 
 - 每个数据库只有一个 `ReadWrite` 写者，支持无限 `ReadOnly` 读者，并在 `SharedSqlite` 下支持并发 SQLite 写入。
@@ -72,6 +80,7 @@ Native Shell 模块在自身进程内调用 facade，TSX 只导入 `"mindcore"`�
 - provenance 锚点沿 retirement chain 解析，被采纳的副本指向存活的目标条目与修订。
 - migration 只追加且不可变。`open` 拒绝更新、分叉、无法识别或未完成的 schema，且不改动数据库字节。
 - knowledge、SPOKE 与 deliberation 三层作为 `mindcore-runtime` 的增量 Cargo feature 发布，默认构建不链接任何 transport。
+- 嵌入所需的 HTTP/TLS 传输只存在于外层 `mindcore-embed` 适配器中，不会进入核心 crate 的依赖闭包。
 
 完整 `open` 矩阵见[存储兼容性](docs/storage-compatibility.md)，版本策略见 [SemVer 与存储兼容性策略](docs/semver.md)。
 

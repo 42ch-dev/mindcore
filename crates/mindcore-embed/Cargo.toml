@@ -1,0 +1,44 @@
+[package]
+name = "mindcore-embed"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Shared embedding identity and layered embedding adapters for Mindcore runtime consumers"
+readme = "README.md"
+include = ["src/**/*.rs", "tests/**/*.rs", "Cargo.toml", "LICENSE", "README.md"]
+
+[features]
+default = ["http", "local-discover"]
+# Layer 1: the blocking OpenAI-compatible HTTP embeddings client over ureq + rustls.
+http = ["dep:async-trait", "dep:serde_json", "dep:tokio", "dep:ureq"]
+# Layer 2: explicit opt-in loopback-only discovery of Ollama and LM Studio.
+local-discover = ["http"]
+# Layer 3 extension seam: local in-process embedder implementations, no heavy dependency here.
+local-embedded = []
+
+[dependencies]
+mindcore-spi = { path = "../mindcore-spi", version = "0.4.0", default-features = false }
+thiserror.workspace = true
+async-trait = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+ureq = { version = "3.5.2", default-features = false, features = ["rustls"], optional = true }
+
+[[test]]
+name = "http_loopback"
+path = "tests/http_loopback.rs"
+required-features = ["http"]
+
+[[test]]
+name = "shared_partition"
+path = "tests/shared_partition.rs"
+required-features = ["http"]
+
+[dev-dependencies]
+mindcore-sqlite = { path = "../mindcore-sqlite", default-features = false }
+spoke-operations.workspace = true
+serde_json.workspace = true
+tempfile = "3.27.0"
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time"] }

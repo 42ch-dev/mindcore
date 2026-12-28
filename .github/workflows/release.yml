@@ -140,9 +140,9 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
         run: echo "::notice::${VERSION} is a prerelease and never uploads; the API diff gate is skipped."
 
-  # The six-crate public cohort publishes in the topological order of its
-  # internal dependencies — each manifest pins the registry version of the crates
-  # it actually depends on, so this order is not a claim that every crate depends
+  # The public cohort publishes in the topological order of its internal
+  # dependencies — each manifest pins the registry version of the crates it
+  # actually depends on, so this order is not a claim that every crate depends
   # on every earlier one — and each pair splits verification from the
   # credential-bearing upload.
   #
@@ -154,10 +154,11 @@ jobs:
   # publish-*: `id-token: write` for crates.io Trusted Publishing; the upload
   # runs `--no-verify`, so no dependency build script shares its job.
   #
-  # The `needs` chain keeps that order: base, spi, sqlite, runtime, and then
-  # nshm and cli (both waiting on publish-runtime) — with `tag-sqlite` between
-  # sqlite and runtime, so the published migration set is tagged before anything
-  # that depends on it moves on.
+  # The `needs` chain keeps that order: base, spi, embed, sqlite, runtime, and
+  # then nshm, cli (both waiting on publish-runtime) and embed-nshm (waiting on
+  # publish-embed and publish-nshm) — with `tag-sqlite` between sqlite and
+  # runtime, so the published migration set is tagged before anything that
+  # depends on it moves on.
   # `mindcore-daemon`, `mindcore-reference` and the test-only
   # `mindcore-consumer-tests` are `publish = false` and have no job here.
 
@@ -302,6 +303,57 @@ jobs:
 
       - name: Publish mindcore-spi
         run: ./tooling/release/publish-crate.sh mindcore-spi
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.crates-io-auth.outputs.token }}
+
+  verify-embed:
+    name: verify-embed
+    needs: [prepare, publish-spi]
+    if: >
+      needs.prepare.result == 'success' &&
+      !contains(needs.prepare.outputs.version, '-')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+
+      - name: Verify mindcore-embed
+        run: ./tooling/release/verify-crate.sh mindcore-embed
+
+  publish-embed:
+    name: publish-embed
+    needs: [prepare, verify-embed]
+    if: >
+      needs.prepare.result == 'success' &&
+      !contains(needs.prepare.outputs.version, '-')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+
+      - name: Authenticate to crates.io
+        id: crates-io-auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
+      - name: Publish mindcore-embed
+        run: ./tooling/release/publish-crate.sh mindcore-embed
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.crates-io-auth.outputs.token }}
 
@@ -499,6 +551,57 @@ jobs:
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.crates-io-auth.outputs.token }}
 
+  verify-embed-nshm:
+    name: verify-embed-nshm
+    needs: [prepare, publish-embed, publish-nshm]
+    if: >
+      needs.prepare.result == 'success' &&
+      !contains(needs.prepare.outputs.version, '-')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+
+      - name: Verify mindcore-embed-nshm
+        run: ./tooling/release/verify-crate.sh mindcore-embed-nshm
+
+  publish-embed-nshm:
+    name: publish-embed-nshm
+    needs: [prepare, verify-embed-nshm]
+    if: >
+      needs.prepare.result == 'success' &&
+      !contains(needs.prepare.outputs.version, '-')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+
+      - name: Authenticate to crates.io
+        id: crates-io-auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
+      - name: Publish mindcore-embed-nshm
+        run: ./tooling/release/publish-crate.sh mindcore-embed-nshm
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.crates-io-auth.outputs.token }}
+
   verify-cli:
     name: verify-cli
     needs: [prepare, publish-runtime]
@@ -565,9 +668,11 @@ jobs:
       - bind
       - publish-base
       - publish-spi
+      - publish-embed
       - publish-sqlite
       - publish-runtime
       - publish-nshm
+      - publish-embed-nshm
       - publish-cli
     if: >
       always() &&
@@ -576,7 +681,9 @@ jobs:
       needs.semver-gate.result == 'success' &&
       needs.bind.result == 'success' &&
       (contains(needs.prepare.outputs.version, '-') ||
-       (needs.publish-nshm.result == 'success' &&
+       (needs.publish-embed.result == 'success' &&
+        needs.publish-nshm.result == 'success' &&
+        needs.publish-embed-nshm.result == 'success' &&
         needs.publish-cli.result == 'success'))
     runs-on: ubuntu-latest
     steps:

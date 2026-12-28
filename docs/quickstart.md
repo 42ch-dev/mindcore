@@ -76,6 +76,7 @@ Do not mix registry and Git members of either the Mindcore family or the SPOKE c
 - Unreleased Git builds pin one Git revision for the whole Mindcore family and SPOKE cohort. Use matching published crates.io versions for stable builds.
 - Your host crate's `Cargo.toml` owns the dependency requirements, and `Cargo.lock` owns the resolved versions. Read [Releasing](releasing.md) for the release authority.
 - You do not need `mindcore-spi` directly unless your own code imports it. The `knowledge`, `spoke`, and `deliberation` layers are additive features of `mindcore-runtime`.
+- Hosts that need OpenAI-compatible or local embeddings add `mindcore-embed` as well. It provides the canonical shared `EmbeddingIdentity` and layered Cargo features: `http` (default, blocking OpenAI-compatible HTTP over `ureq` + rustls), `local-discover` (default, explicit opt-in loopback discovery of Ollama and LM Studio), and `local-embedded` (non-default extension seam with no heavy dependency). No core crate depends on it. See [`crates/mindcore-embed/README.md`](../crates/mindcore-embed/README.md).
 - The complete runnable example remains [`crates/mindcore-runtime/examples/mind_facade.rs`](../crates/mindcore-runtime/examples/mind_facade.rs).
 
 ## 1. Create a Mind
@@ -771,6 +772,7 @@ await client.close();
 
 You should see the carrier entry id logged, and `await client.close()` releases the database for a deterministic reopen.
 
+- The optional semantic-embedding Native Shell module is `mindcore-embed-nshm`, registering the `"mindcore-embed"` specifier backed by `mindcore-embed`. It exports `attach`, `embed`, `probe`, and `discoverLocal`; embeddings use the same canonical `EmbeddingIdentity` as every other consumer under the same model, and `EmbedderConfig` keeps the `{ enabled, endpoint, model }` shape with optional `preset`, `providerId`, and `apiKey`. Add it with `nsh add mindcore-embed-nshm`; see [`crates/mindcore-embed-nshm/README.md`](../crates/mindcore-embed-nshm/README.md). Mind Viewer uses this shared module instead of its former private `viewer-embedder` module; see the [Mind Viewer specification](../.agents/specs/applications/mind-viewer.md).
 - [`crates/mindcore-nshm/README.md`](../crates/mindcore-nshm/README.md) documents integration, open modes, exported API, and Cargo features.
 - [`fixtures/native-shell-consumer/`](../fixtures/native-shell-consumer) is the headless consumer fixture. Run `nsh check` and `nsh test` from that directory to type-check it against the generated declarations and run it headless.
 - [`native-shell-module.md`](../.agents/specs/architecture/native-shell-module.md) is the normative module contract.

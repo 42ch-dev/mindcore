@@ -2,8 +2,8 @@
 // Fail-closed boundary check for the Mind Viewer application: every Mind
 // operation goes through the one generated `mindcore` module, harness
 // discovery and execution go through the one generated `agents-hub` module,
-// optional embeddings go through the app's private `viewer-embedder` module
-// from its one gateway file, and the app's only other module is its own
+// optional embeddings go through the shared `mindcore-embed` module from its
+// one gateway file, and the app's only other module is its own
 // `folder-source` picker, beside the Native Shell built-ins the runtime
 // supplies. Only the named files may import the additional host built-ins for
 // consent hashing, the app's data directory, staged test environment reads and
@@ -37,7 +37,7 @@ const ALLOWED_MODULES = new Set([
 // Match the native relative path exactly, not a basename or a path suffix.
 const HOST_IMPORTERS = new Map([
   ['crypto', [join('src', 'analysis', 'consent.ts')]],
-  ['viewer-embedder', [join('src', 'state', 'embedder.ts')]],
+  ['mindcore-embed', [join('src', 'state', 'embedder.ts')]],
   ['process', [
     'App.tsx',
     join('src', 'state', 'minds.ts'),
@@ -51,17 +51,10 @@ const HOST_IMPORTERS = new Map([
 const MODULES = new Map([
   ['mindcore-nshm', 'mindcore'],
   ['mind-viewer-folder-source', 'folder-source'],
-  ['mind-viewer-embedder', 'viewer-embedder'],
+  ['mindcore-embed-nshm', 'mindcore-embed'],
   ['agents-hub-nshm', 'agents-hub'],
 ]);
 const REGISTRY_MODULES = { 'agents-hub-nshm': true };
-// The one app crate allowed exact MindCore path dependencies: its private
-// embedder module, and only on the two crates the embedding seam needs.
-const EMBEDDER_MANIFEST = join('ext', 'viewer-embedder', 'Cargo.toml');
-const EMBEDDER_MINDCORE_DEPENDENCIES = new Map([
-  ['mindcore-spi', join('crates', 'mindcore-spi')],
-  ['mindcore-nshm', join('crates', 'mindcore-nshm')],
-]);
 const MINDCORE_DEPENDENCY = /^mindcore(?:$|-)/;
 const SOURCE_EXTENSIONS = new Set(['.js', '.jsx', '.mjs', '.ts', '.tsx']);
 // Generated declarations and installed packages are output, not app source.
@@ -275,7 +268,7 @@ function checkViewer(appDir) {
   const fail = (where, message) => violations.push(`${where}: ${message}`);
 
   // 1. The manifest registers exactly the four modules (mindcore,
-  // folder-source, viewer-embedder, agents-hub), grants exactly the clipboard
+  // folder-source, mindcore-embed, agents-hub), grants exactly the clipboard
   // and picker capabilities, and nothing else.
   const manifest = readJson(root, 'nsh.json', fail);
   const declared = plainObject(manifest) && plainObject(manifest.dependencies)
@@ -349,11 +342,8 @@ function checkViewer(appDir) {
       if (pkg.name !== name) {
         fail('nsh.json', `${name} path ${dependency.path} carries package ${pkg.name}`);
       }
-      if ((module === 'folder-source' || module === 'viewer-embedder') && !isInside(root, target)) {
+      if (module === 'folder-source' && !isInside(root, target)) {
         fail('nsh.json', `${name} must live inside the application`);
-      }
-      if (module === 'viewer-embedder' && !(Array.isArray(pkg.publish) && pkg.publish.length === 0)) {
-        fail('nsh.json', `${name} must declare publish = false`);
       }
     }
   }
@@ -424,7 +414,7 @@ function checkViewer(appDir) {
       }
       fail(
         where,
-        `"${specifier}" is not an allowed module; Mind operations use "mindcore", the picker "folder-source", optional embeddings "viewer-embedder" (only from src/state/embedder.ts) and harness operations use "agents-hub"`,
+        `"${specifier}" is not an allowed module; Mind operations use "mindcore", the picker "folder-source", optional embeddings "mindcore-embed" (only from src/state/embedder.ts) and harness operations use "agents-hub"`,
       );
     };
     const extension = extname(file);
@@ -487,38 +477,16 @@ function checkViewer(appDir) {
     }
   }
 
-  // 4. Only the private embedder crate may hold exact MindCore path edges,
-  // and only on the two crates its embedding seam needs. Every other app crate
-  // keeps zero MindCore edges, and any other MindCore declaration fails closed.
-  const repository = resolve(root, '..', '..');
-  const embedderManifest = resolve(root, EMBEDDER_MANIFEST);
+  // 4. No application crate holds a MindCore dependency edge; the embedder
+  // now lives beside the other shared crates and is reached through nsh.json.
   const manifests = walk(root, (path) => basename(path) === 'Cargo.toml');
   for (const file of manifests) {
     const shown = relative(process.cwd(), file);
     const pkg = cargoPackage(file, cargoPackages, fail);
     if (!pkg) continue;
-    const isEmbedder = resolve(file) === embedderManifest;
     // Cargo reports the package in `name` and the local alias in `rename`.
-    for (const { name, path, source } of pkg.dependencies) {
+    for (const { name } of pkg.dependencies) {
       if (!MINDCORE_DEPENDENCY.test(name)) continue;
-      if (isEmbedder) {
-        const expected = EMBEDDER_MINDCORE_DEPENDENCIES.get(name);
-        if (expected === undefined) {
-          fail(
-            shown,
-            `${name} is a MindCore dependency; only mindcore-spi and mindcore-nshm are allowed in ext/viewer-embedder`,
-          );
-          continue;
-        }
-        const resolvedPath = typeof path === 'string' && path.length > 0 ? resolve(path) : null;
-        if (resolvedPath !== resolve(repository, expected) || source !== null) {
-          fail(
-            shown,
-            `${name} must be an exact path dependency on ${expected.replaceAll('\\', '/')}`,
-          );
-        }
-        continue;
-      }
       fail(shown, `${name} is a MindCore dependency; the application's own crate depends on none`);
     }
   }

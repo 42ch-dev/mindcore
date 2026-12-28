@@ -1,0 +1,27 @@
+[package]
+name = "mindcore-embed-nshm"
+version.workspace = true
+# `nsh-core` moves faster than the workspace: its edition is this crate's, not the root's.
+edition = "2024"
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "The typed `mindcore-embed` Native Shell module: optional OpenAI-compatible embeddings for Mindcore hosts"
+readme = "README.md"
+include = ["src/**/*.rs", "nsh-api/", "Cargo.toml", "LICENSE", "README.md"]
+keywords = ["nshm"]
+
+[dependencies]
+nsh-core = "0.11.1"
+mindcore-embed = { path = "../mindcore-embed", version = "0.4.0" }
+mindcore-nshm = { path = "../mindcore-nshm", version = "0.4.0" }
+mindcore-spi = { path = "../mindcore-spi", version = "0.4.0", default-features = false }
+serde_json.workspace = true
+tokio = { workspace = true, features = ["rt"] }
+
+[dev-dependencies]
+# The declaration test reads the set's TypeScript; a build without it generates none.
+nsh-core = { version = "0.11.1", features = ["declarations"] }
+
+[lints.cargo]
+unused_dependencies = "allow"
