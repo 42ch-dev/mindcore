@@ -283,16 +283,20 @@ export function createEmbedderStore(native: EmbedderNative = DEFAULT_NATIVE): Em
   }
 
   async function retry(): Promise<boolean> {
-    const current = configSignal();
-    const endpoint = normalizeEmbedderEndpoint(current.endpoint);
+    const endpoint = normalizeEmbedderEndpoint(draftSignal());
     const model = modelSignal().trim();
     const problem = embedderConfigProblem({ enabled: true, endpoint, model });
     if (problem !== null) {
       errorSignal.set(problem);
       return false;
     }
+    const next: EmbedderConfig = { enabled: configSignal().enabled, endpoint, model };
+    configSignal.set(next);
+    draftSignal.set(endpoint);
+    modelSignal.set(model);
     errorSignal.set(null);
-    return probe({ enabled: current.enabled, endpoint, model });
+    await saveEmbedderConfig(next);
+    return probe(next);
   }
 
   async function disable(): Promise<void> {

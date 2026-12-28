@@ -237,3 +237,67 @@ test("load probes a persisted enabled config so the identity cache fills and bri
     model: DEFAULT_EMBEDDER_MODEL,
   });
 });
+
+test("retry persists the edited draft endpoint and model before probing", async () => {
+  await Storage.removeItem(EMBEDDER_STORAGE_KEY);
+  await saveEmbedderConfig({ enabled: true, endpoint: "ftp://127.0.0.1/e", model: "old-model" });
+  let reachable = false;
+  const probed: { enabled: boolean; endpoint: string; model: string }[] = [];
+  const embedded: { enabled: boolean; endpoint: string; model: string }[] = [];
+  const store = createEmbedderStore({
+    probe: async (config) => {
+      probed.push(config);
+      return reachable;
+    },
+    embed: async (config) => {
+      embedded.push(config);
+      return {
+        vector: [1],
+        identity: { providerId: "viewer-embedder", modelId: config.model, modelVersion: "1", dim: 1 },
+      };
+    },
+  });
+  await store.load();
+  expect(store.status()).toBe("unreachable");
+  probed.length = 0;
+
+  // Editing the draft while enabled+unreachable makes retry save and probe the edited config.
+  store.setDraft("  127.0.0.1:9000/e  ");
+  store.setModel("  new-model  ");
+  reachable = true;
+  expect(await store.retry()).toBe(true);
+  expect(store.status()).toBe("reachable");
+  expect(store.config()).toEqual({
+    enabled: true,
+    endpoint: "http://127.0.0.1:9000/e",
+    model: "new-model",
+  });
+  expect(store.draft()).toBe("http://127.0.0.1:9000/e");
+  expect(store.model()).toBe("new-model");
+  expect(probed).toEqual([
+    { enabled: true, endpoint: "http://127.0.0.1:9000/e", model: "new-model" },
+  ]);
+  expect(JSON.parse((await Storage.getItem(EMBEDDER_STORAGE_KEY)) ?? "null")).toEqual({
+    enabled: true,
+    endpoint: "http://127.0.0.1:9000/e",
+    model: "new-model",
+  });
+  expect(await store.bridge()?.embedQuery("查询")).not.toBeNull();
+  expect(embedded).toEqual([
+    { enabled: true, endpoint: "http://127.0.0.1:9000/e", model: "new-model" },
+  ]);
+
+  // An invalid draft model reports the error without probing or overwriting the saved config.
+  store.setModel("   ");
+  const probeCount = probed.length;
+  expect(await store.retry()).toBe(false);
+  expect(store.error()).toBe(EMBEDDER_MODEL_REQUIRED);
+  expect(probed.length).toBe(probeCount);
+  expect(store.config().model).toBe("new-model");
+
+  await saveEmbedderConfig({
+    enabled: false,
+    endpoint: DEFAULT_EMBEDDER_ENDPOINT,
+    model: DEFAULT_EMBEDDER_MODEL,
+  });
+});
