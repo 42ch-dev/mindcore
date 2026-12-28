@@ -25,6 +25,7 @@
     }
   },
   "capabilities": {
-    "picker": true
+    "picker": true,
+    "clipboard": true
   }
 }

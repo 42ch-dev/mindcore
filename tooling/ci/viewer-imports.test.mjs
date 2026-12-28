@@ -41,7 +41,7 @@ const MANIFEST = {
     'mind-viewer-embedder': { path: 'ext/viewer-embedder', version: '^0.2.0-alpha.1' },
     'agents-hub-nshm': { version: '0.2.1', features: ['all-drivers'] },
   },
-  capabilities: { picker: true },
+  capabilities: { picker: true, clipboard: true },
 };
 
 const LOCK = {
@@ -467,19 +467,25 @@ test('refuses a relative import that reaches the MindCore crates', () => {
   }
 });
 
-test('refuses capabilities beyond the picker allowlist', () => {
+test('refuses capabilities beyond the exact clipboard and picker allowlist', () => {
   const cases = [
-    [{ picker: true, fs: true }, 'fs'],
-    [{ picker: true, process: true }, 'process'],
-    [{ picker: true, net: true }, 'net'],
-    [{ picker: true, unknown: true }, 'unknown'],
-    [{ picker: true, extra: false }, 'extra'],
-    [{}, 'only picker is allowed'],
+    [{ picker: true, clipboard: true, fs: true }, 'fs'],
+    [{ picker: true, clipboard: true, process: true }, 'process'],
+    [{ picker: true, clipboard: true, net: true }, 'net'],
+    [{ picker: true, clipboard: true, network: true }, 'network'],
+    [{ picker: true, clipboard: true, unknown: true }, 'unknown'],
+    [{ picker: true, clipboard: true, extra: false }, 'extra'],
+    [{ picker: true }, 'only clipboard and picker are allowed'],
+    [{ clipboard: true }, 'only clipboard and picker are allowed'],
+    [{}, 'only clipboard and picker are allowed'],
     [null, 'capabilities must be an object'],
     [[], 'capabilities must be an object'],
     ['picker', 'capabilities must be an object'],
-    [{ picker: false }, 'capabilities.picker must be true'],
-    [{ picker: 'true' }, 'capabilities.picker must be true'],
+    [{ picker: false, clipboard: true }, 'capabilities.picker must be true'],
+    [{ picker: 'true', clipboard: true }, 'capabilities.picker must be true'],
+    [{ picker: true, clipboard: false }, 'capabilities.clipboard must be true'],
+    [{ picker: true, clipboard: 'true' }, 'capabilities.clipboard must be true'],
+    [{ picker: true, clipboard: 1 }, 'capabilities.clipboard must be true'],
   ];
   for (const [capabilities, expected] of cases) {
     const fixture = app();
@@ -713,17 +719,17 @@ mindcore-nshm = { path = "../../../../crates/mindcore-nshm" }
   }
 });
 
-test('refuses any capabilities beyond picker including network for the embedder boundary', () => {
+test('refuses any capabilities beyond clipboard and picker including network for the embedder boundary', () => {
   for (const capabilities of [
-    { picker: true, network: true },
-    { picker: true, http: true },
+    { picker: true, clipboard: true, network: true },
+    { picker: true, clipboard: true, http: true },
   ]) {
     const fixture = app();
     try {
       const manifest = structuredClone(MANIFEST);
       manifest.capabilities = capabilities;
       write(join(fixture.appDir, 'nsh.json'), `${JSON.stringify(manifest, null, 2)}\n`);
-      assertRefused(fixture.run(), 'nsh.json', 'capabilities', 'only picker is allowed');
+      assertRefused(fixture.run(), 'nsh.json', 'capabilities', 'only clipboard and picker are allowed');
     } finally {
       rmSync(fixture.root, { recursive: true, force: true });
     }

@@ -7,8 +7,8 @@
 // import the additional host built-ins for consent hashing, the app's data
 // directory and staged test environment reads. No second Mind or harness
 // dependency, no private Mindcore path, no fs/path capability in the app, no
-// MindCore edge in the app's own crate, no capability beyond the picker, and
-// no lock entry that renames the registered modules or drops a registry
+// MindCore edge in the app's own crate, no capability beyond clipboard and
+// picker, and no lock entry that renames the registered modules or drops a registry
 // source or checksum.
 //
 //   bun tooling/ci/viewer-imports.mjs [appDir]
@@ -273,8 +273,8 @@ function checkViewer(appDir) {
   const cargoPackages = new Map();
   const fail = (where, message) => violations.push(`${where}: ${message}`);
 
-  // 1. The manifest registers exactly the three modules, grants only the
-  // picker capability, and nothing else.
+  // 1. The manifest registers exactly the three modules, grants exactly the
+  // clipboard and picker capabilities, and nothing else.
   const manifest = readJson(root, 'nsh.json', fail);
   const declared = plainObject(manifest) && plainObject(manifest.dependencies)
     ? manifest.dependencies
@@ -285,14 +285,16 @@ function checkViewer(appDir) {
   if (plainObject(manifest)) {
     const capabilities = manifest.capabilities;
     if (!plainObject(capabilities)) {
-      fail('nsh.json', 'capabilities must be an object granting only picker: true');
+      fail('nsh.json', 'capabilities must be an object granting exactly clipboard: true and picker: true');
     } else {
       const keys = Object.keys(capabilities).sort();
-      if (keys.join(',') !== 'picker') {
-        fail('nsh.json', `capabilities are [${keys.join(', ')}]; only picker is allowed`);
+      if (keys.join(',') !== 'clipboard,picker') {
+        fail('nsh.json', `capabilities are [${keys.join(', ')}]; only clipboard and picker are allowed`);
       }
-      if ('picker' in capabilities && capabilities.picker !== true) {
-        fail('nsh.json', 'capabilities.picker must be true');
+      for (const name of ['clipboard', 'picker']) {
+        if (name in capabilities && capabilities[name] !== true) {
+          fail('nsh.json', `capabilities.${name} must be true`);
+        }
       }
     }
   }

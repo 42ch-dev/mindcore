@@ -946,11 +946,11 @@ for (const [width, height] of [[860, 760], [360, 680]] as const) {
         app.texts("id:connect-code").join("\n") === buildMcpConfigJson({ mindId, authorityRoot: root, allowAdminWrites: true }),
       );
 
-      // Copy with native Clipboard API (capabilities keep clipboard ungranted) falls back calmly
-      // to manual-copy guidance without throwing; injected-success path is tested below.
+      // Copy click uses the granted native Clipboard.writeText and reports success; the
+      // injected writer and throwing-writer fallback paths are tested below.
       await app.press("id:connect-copy");
       await app.waitFor("id:connect-copy-feedback");
-      expect(app.texts()).toContain("请手动复制上方文本");
+      expect(app.texts()).toContain("已复制到剪贴板");
 
       // Close and reopen: admin writes resets OFF and feedback resets.
       await app.press("id:connect-close");
