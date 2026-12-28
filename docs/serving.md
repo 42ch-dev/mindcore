@@ -149,24 +149,33 @@ The daemon assembles these operations and settings.
 | history | `history = true` | `history.revisions.get`, `history.revisions.prune` per Mind |
 | adoption | `[adoption]` present | `knowledge.adopt` (capability `spoke-knowledge-adoption`) |
 | memory | Never (`ServeFaces.memory` is `None`) | Memory is reached through the tools below, not through `spoke-memory` |
-| workflow tools | Always | `tools.mindcore.recall_context`, `tools.mindcore.absorb`, `tools.mindcore.deliberate`, `tools.mindcore.read_cognition` |
+| workflow tools | Always | `tools.mindcore.recall_context`, `tools.mindcore.absorb`, `tools.mindcore.read_cognition` |
+| deliberation tool | `providers.reasoner` is `Some` | `tools.mindcore.deliberate` and the `spoke-judgment` capability (the `serving` feature already enables `deliberation`) |
 | knowledge tools | Always (`ServeFaces.knowledge: true`) | `tools.mindcore.read_container_view`, plus the six extension tools `tools.mindcore.knowledge_write_receipt`, `tools.mindcore.delete_knowledge_document`, `tools.mindcore.knowledge_publish_batch`, `tools.mindcore.knowledge_batch_identity`, `tools.mindcore.knowledge_history_get`, `tools.mindcore.assemble_mind_frame` |
 | host tools | None | No extra registration |
 | providers | None (`MindProviders::default()`) | No embedder, reasoner, policy hook, or domain lens |
 
-Because no provider is configured, the workflow tools behave as follows.
+Because no provider is configured, the reference daemon advertises and composes no deliberation tool.
 
-- `tools.mindcore.deliberate` returns `InternalError` with `details.kind = "reasoner_unavailable"`.
+- `tools.mindcore.deliberate` is neither registered nor advertised, and `spoke-judgment` is absent from the manifest. A call to an unregistered tool receives the dispatch-deny answer, not a reasoner-unavailable payload. See [`daemon-kernel.md`](../.agents/specs/architecture/daemon-kernel.md) for the daemon's provider contract.
 - `tools.mindcore.recall_context` ranks lexically without an embedder instead of refusing.
 - `tools.mindcore.absorb` leaves every fresh candidate `pending` and records that decision durably.
 
+When a custom host injects a `Reasoner` through `ServeFaces.providers`, the surface registers and advertises `tools.mindcore.deliberate` and adds `spoke-judgment` to the manifest. On an in-process `Mind` handle, calling `Mind::deliberate` without a bound reasoner still refuses with `InternalError` and `details.kind = "reasoner_unavailable"`.
+
 To enable semantic ranking, reasoning, or a policy hook, assemble your own `MindcoreSurface` with your providers.
 An embedding host reaches `recall_context`, `absorb`, and `deliberate` in process through the `Mind` handle with its own bound providers.
-Neither the daemon nor `mindcore-runtime` supplies defaults, so absent providers behave the same way there.
+Neither the daemon nor `mindcore-runtime` supplies provider defaults; on an in-process `Mind` handle without a reasoner, `deliberate` still refuses with `InternalError` and `details.kind = "reasoner_unavailable"`.
 
 Lexical ranking uses `mindcore_base::tokenize` (CJK and ASCII tokenization) for both Memory and Knowledge.
 `tools.mindcore.recall_context` ranks Knowledge entries by query when `query` is supplied, and compiles documents with `canonical-knowledge/3` (`compiler::VERSION`).
-`tools.mindcore.assemble_mind_frame` reports typed `suppressed_reasons` (`SuppressionReason`) alongside the frame completeness flags.
+`tools.mindcore.assemble_mind_frame` returns the unified `MindFrame` payload, including typed `suppressed_reasons` (`SuppressionReason`) in `completeness_flags` and these optional soft-layer fields:
+
+- `cognition`: derived `MindState` JSON for the Mind's registered cognition carrier, omitted when no current-view judgment exists.
+- `fact_knowledge`: admitted non-carrier, non-spec Knowledge entries, omitted when empty (the registered carrier and `spec` entries are never placed here).
+- `completeness_flags.retrieval_readiness`: retrieval channel readiness for the frame's search, carrying `lexical` and `vector` readiness (`served` or `unavailable`) plus the `truncated` count removed by the per-document cap; omitted when the frame halted before search.
+
+The soft layers share the request's remaining budget after `m2`, and an over-budget item is named in `completeness_flags.truncated` rather than cut. Absent optional fields serialize as absent so older frames round-trip unchanged. For the normative frame contract, read [`facade.md`](../.agents/specs/architecture/facade.md#the-handle) and [`serving-seam.md`](../.agents/specs/architecture/serving-seam.md).
 
 The manifest sets `host_id` from the config file and sets `roles` to `["data-store"]`.
 Capabilities and tools are derived from what is served, and the daemon adds no capability string of its own.
@@ -237,7 +246,7 @@ Populate every field that `mindcore-runtime` cannot invent.
 | `adoption` | `Some(AdoptionRoute)` for the one shared source collection, or `None` | Describes the source only. See [Configure the adoption route](#configure-the-adoption-route). |
 | `principals` | Mapping from peer ID to `Principal` | Used for workflow tools and every composed operation. Never read from the wire. |
 | `principal_tenants` | Mapping from principal ID to tenant ID | History prune deduplication sees only Connect's retry key, which carries a principal and no session, so it selects the tenant from this map. No `Default` exists. Supply the same correspondence as `principals`. |
-| `providers` | Embedder, reasoner, policy hook, and domain lens | Injected into each workflow call. Absent providers degrade except for `deliberate`. |
+| `providers` | Embedder, reasoner, policy hook, and domain lens | Injected into each workflow call. Absent embedder or reasoner degrades `recall_context` and `absorb`; `deliberate` is registered and advertised only when `reasoner` is `Some`. |
 | `tools` | Extra host tools | Runtime-reserved IDs are dropped: the workflow tools, `read_container_view`, the extension tools, and retired `tools.mindcore.adopt`. |
 
 There is no route map.
@@ -380,7 +389,7 @@ The manifest reflects composed operations and registrations, never a host-suppli
   Requests naming a `viewpoint` are refused.
 - `spoke-history` appears when `history` is `true`.
 - `spoke-knowledge-adoption` appears when an adoption source is configured.
-- `spoke-judgment` appears when `tools.mindcore.deliberate` is registered.
+- `spoke-judgment` appears when `tools.mindcore.deliberate` is registered, which requires `providers.reasoner` to be `Some`. Without an installed reasoner, neither the tool nor the capability is advertised.
   One capability ID is added per registered tool.
   When knowledge operations are composed, the runtime registers the workflow tools, `read_container_view`, and the extension tools, plus any host tools that pass the reserved-ID filter.
   The `mindcore` namespace appears when at least one tool is registered.

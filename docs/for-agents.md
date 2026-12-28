@@ -102,6 +102,18 @@ When a change selects one option among real alternatives (such as a type boundar
 
 When a change alters the schema, a write path, or the carrier shape, follow the rules in [Change obligations](../.agents/specs/architecture/mind-model.md#change-obligations).
 
+## Public API invariants
+
+When you change the runtime facade or the Native Shell module, keep these shipped contracts intact and link to their specs instead of duplicating the prose:
+
+- The unified `MindFrame` carries optional `cognition`, `fact_knowledge`, and `completeness_flags.retrieval_readiness` alongside the hard-rule, retrieval, and completeness fields, and absent optional fields stay omitted on the wire. See [`facade.md`](../.agents/specs/architecture/facade.md) and [`knowledge-layered-read-contract.md`](../.agents/specs/architecture/knowledge-layered-read-contract.md).
+- `recall_context` excludes the registered cognition carrier from its packed Knowledge entries and token charge while its snapshot digest still covers every admitted live non-document row, so page cursors and revalidation stay exact.
+- `Mind::knowledge_list_retired` and `Mind::knowledge_history_chain` are kernel-native in-process reads (live `knowledge_read`, safe under `ReadOnly` and `SharedSqlite`); the SPOKE wire `HistoryPort` exposes neither.
+- `Mind::search` ranks lexically plus by vector when a bound embedder supplies a serving identity and falls back to lexical otherwise; `Mind::search_with_vector` takes an explicit query vector. Both preserve live admission and release revalidation.
+- Capture provenance is typed under `extensions.mindcore.provenance_kind` (`document_span`, `conversation_ref`, `manual_note`); non-document anchors carry no file byte span.
+- Publisher-less `Mind::update_record` and `Mind::delete_record` settle in pure-SQLite single-transaction mode under both `ReadWrite` and `SharedSqlite`; publisher-bound handles stay `ReadWrite`-only. See [Storage compatibility](storage-compatibility.md).
+- Native Shell mirrors those reads and writes (`listRetiredKnowledge`, `knowledgeHistory`, `updateRecord`, `deleteRecord`); see [`native-shell-module.md`](../.agents/specs/architecture/native-shell-module.md).
+
 ## Morning Star process state
 
 Morning Star owns this repository's process state. Only `project-manager` sets a plan to `Done`. Implementers set `InReview`. Resolve plan, workflow, and iteration state through `mstar path resolve`, never through a path composed from the current worktree.

@@ -37,8 +37,7 @@ The standing decision and implementation evidence for the delivered subset are i
 
 ## Acceptance criteria
 
-- A memory record past its term is absent from the frame by the predicate; no consumer-side term check exists (evidence-gated post-`v0.3`).
-- `RetrievalResponse.readiness` already reports lexical-only vs vector readiness on retrieval calls; exposing that readiness flag on `CompletenessFlags` for frames without an `Embedder` or `query_vec` remains open. `recall_context` without a `Reasoner` skips its rerank leg and leaves the frame unchanged.
+- A memory record past its term is absent from the frame by the predicate; no consumer-side term check exists (evidence-gated follow-up).
 
 ## Risks
 
