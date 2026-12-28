@@ -274,17 +274,30 @@ impl Embedder for HttpEmbedder {
     }
 
     async fn embed_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, SpiError> {
-        self.embed_blocking(texts).map_err(|error| match error {
-            HttpEmbedderError::InvalidEndpoint | HttpEmbedderError::InvalidInput => {
-                SpiError::EmbeddingFailed(error.to_string())
-            }
-            HttpEmbedderError::Timeout
-            | HttpEmbedderError::Network
-            | HttpEmbedderError::Status
-            | HttpEmbedderError::TooLarge
-            | HttpEmbedderError::Malformed
-            | HttpEmbedderError::Shape => SpiError::EmbeddingsUnavailable,
-        })
+        let embedder = self.clone();
+        let texts = texts.to_vec();
+        run_blocking(move || embedder.embed_blocking(&texts))
+            .await
+            .ok_or(SpiError::EmbeddingsUnavailable)?
+            .map_err(|_| SpiError::EmbeddingsUnavailable)
+    }
+}
+
+/// Runs blocking HTTP work off the async caller thread, preferring Tokio's blocking pool
+/// and falling back to a short-lived thread where no runtime is active.
+async fn run_blocking<T, F>(work: F) -> Option<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => handle.spawn_blocking(work).await.ok(),
+        Err(_) => std::thread::Builder::new()
+            .name("mindcore-embed-http".to_owned())
+            .spawn(work)
+            .ok()?
+            .join()
+            .ok(),
     }
 }
 

@@ -12,7 +12,7 @@ include = ["src/**/*.rs", "tests/**/*.rs", "Cargo.toml", "LICENSE", "README.md"]
 [features]
 default = ["http", "local-discover"]
 # Layer 1: the blocking OpenAI-compatible HTTP embeddings client over ureq + rustls.
-http = ["dep:async-trait", "dep:serde_json", "dep:ureq"]
+http = ["dep:async-trait", "dep:serde_json", "dep:tokio", "dep:ureq"]
 # Layer 2: explicit opt-in loopback-only discovery of Ollama and LM Studio.
 local-discover = ["http"]
 # Layer 3 extension seam: local in-process embedder implementations, no heavy dependency here.
@@ -23,6 +23,7 @@ mindcore-spi = { path = "../mindcore-spi", version = "0.4.0", default-features =
 thiserror.workspace = true
 async-trait = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
 ureq = { version = "3.5.2", default-features = false, features = ["rustls"], optional = true }
 
 [[test]]

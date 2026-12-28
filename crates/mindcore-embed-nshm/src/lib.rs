@@ -11,8 +11,9 @@
 //! becomes `null`, `false`, or a cleared embedder, so Mind retrieval falls back
 //! to lexical matching instead of rejecting.
 
+use std::collections::HashMap;
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use mindcore_embed::{
     DEFAULT_BATCH_SIZE, DEFAULT_LIMITS, DEFAULT_MODEL_VERSION, DiscoveredLocal, HttpEmbedder,
@@ -23,9 +24,9 @@ use mindcore_spi::{Embedder, EmbeddingIdentity};
 use nsh_core::JsonValue;
 use nsh_core::element::{Instance, JsObject, Registry, module, native_module};
 
-/// The one cached serving identity for the last endpoint, provider and model
-/// that answered.
-static IDENTITY_CACHE: Mutex<Option<(CacheKey, EmbeddingIdentity)>> = Mutex::new(None);
+/// Cached serving identities keyed by endpoint, canonical provider id and model.
+static IDENTITY_CACHE: LazyLock<Mutex<HashMap<CacheKey, EmbeddingIdentity>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// The endpoint, canonical provider id and model that identify one cached
 /// serving identity.
@@ -291,17 +292,15 @@ fn embedder_for_attach(config: &EmbedderConfig) -> Option<Arc<dyn Embedder>> {
 }
 
 fn cached_identity(key: &CacheKey) -> Option<EmbeddingIdentity> {
-    IDENTITY_CACHE.lock().ok().and_then(|cache| {
-        cache
-            .as_ref()
-            .filter(|(cached_key, _)| cached_key == key)
-            .map(|(_, identity)| identity.clone())
-    })
+    IDENTITY_CACHE
+        .lock()
+        .ok()
+        .and_then(|cache| cache.get(key).cloned())
 }
 
 fn cache_identity(key: &CacheKey, identity: &EmbeddingIdentity) {
     if let Ok(mut cache) = IDENTITY_CACHE.lock() {
-        *cache = Some((key.clone(), identity.clone()));
+        cache.insert(key.clone(), identity.clone());
     }
 }
 
@@ -468,6 +467,42 @@ mod tests {
         let identity = embedder.identity().expect("override identity");
         assert_eq!(identity.provider_id, "custom-provider");
         assert_eq!(identity.dim, 2);
+    }
+
+    #[test]
+    fn attach_installs_each_cached_identity_for_its_own_key() {
+        let _guard = lock_cache();
+        let endpoint = "http://127.0.0.1:9/multi-key-attach-test/v1/embeddings";
+        seed_identity(endpoint, "openai-compat", MODEL, 4);
+        seed_identity(endpoint, "ollama", "other-model", 3);
+
+        let first = embedder_for_attach(&config(endpoint)).expect("openai-compat identity");
+        assert_eq!(first.identity().map(|identity| identity.dim), Some(4));
+        assert_eq!(
+            first
+                .identity()
+                .map(|identity| identity.provider_id.as_str()),
+            Some("openai-compat")
+        );
+
+        let mut second_config = config(endpoint);
+        second_config.preset = Some("ollama".to_owned());
+        second_config.model = "other-model".to_owned();
+        let second = embedder_for_attach(&second_config).expect("ollama identity");
+        assert_eq!(second.identity().map(|identity| identity.dim), Some(3));
+        assert_eq!(
+            second
+                .identity()
+                .map(|identity| identity.provider_id.as_str()),
+            Some("ollama")
+        );
+
+        // Updating one key leaves the other key intact.
+        seed_identity(endpoint, "ollama", "other-model", 5);
+        let first = embedder_for_attach(&config(endpoint)).expect("openai-compat still cached");
+        assert_eq!(first.identity().map(|identity| identity.dim), Some(4));
+        let second = embedder_for_attach(&second_config).expect("ollama updated");
+        assert_eq!(second.identity().map(|identity| identity.dim), Some(5));
     }
 
     #[test]

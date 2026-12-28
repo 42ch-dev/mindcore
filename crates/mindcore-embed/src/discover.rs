@@ -26,7 +26,7 @@ pub struct DiscoveredLocal {
     pub provider_id: &'static str,
     /// The discovered OpenAI-compatible embeddings endpoint URL.
     pub endpoint: String,
-    /// Model ids advertised by the server's listing endpoint.
+    /// Model ids from the server's listing endpoint validated by an embeddings probe.
     pub models: Vec<String>,
 }
 
@@ -76,7 +76,7 @@ fn probe_host(preset: ProviderPreset, host: &str, port: u16) -> Option<Discovere
         preset,
         provider_id: preset.provider_id(),
         endpoint,
-        models,
+        models: vec![model.clone()],
     })
 }
 
@@ -223,7 +223,8 @@ mod tests {
                     .push((request_line, path.clone()));
                 let response_body = match (family, path.as_str()) {
                     (Family::Ollama, "/api/tags") => {
-                        r#"{"models":[{"name":"nomic-embed-text"}]}"#.to_owned()
+                        r#"{"models":[{"name":"nomic-embed-text"},{"name":"non-embedding-model"}]}"#
+                            .to_owned()
                     }
                     (Family::LmStudio, "/v1/models") => {
                         r#"{"data":[{"id":"text-embedding-nomic-embed-text-v1.5"}]}"#.to_owned()
@@ -263,6 +264,7 @@ mod tests {
             discovered.endpoint,
             format!("http://127.0.0.1:{ollama_port}/v1/embeddings")
         );
+        // The server lists two models but only the probed first model is validated and returned.
         assert_eq!(discovered.models, vec!["nomic-embed-text".to_string()]);
 
         let (lm_port, lm_server) = spawn_local_server(Family::LmStudio);

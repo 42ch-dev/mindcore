@@ -461,6 +461,9 @@ fn embedder_trait_fails_closed_on_failure() {
         .expect("current-thread runtime");
     let result = runtime.block_on(embedder.embed_batch(&["hello".to_owned()]));
     assert!(matches!(result, Err(SpiError::EmbeddingsUnavailable)));
+    // Invalid input (empty text) maps to the same lexical fallback signal as transport failures.
+    let result = runtime.block_on(embedder.embed_batch(&[String::new()]));
+    assert!(matches!(result, Err(SpiError::EmbeddingsUnavailable)));
     assert_eq!(embedder.identity().map(|identity| identity.dim), Some(2));
 }
 

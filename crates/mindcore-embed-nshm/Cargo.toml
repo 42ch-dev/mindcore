@@ -16,7 +16,6 @@ nsh-core = "0.11.1"
 mindcore-embed = { path = "../mindcore-embed", version = "0.4.0" }
 mindcore-nshm = { path = "../mindcore-nshm", version = "0.4.0" }
 mindcore-spi = { path = "../mindcore-spi", version = "0.4.0", default-features = false }
-async-trait.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["rt"] }
 
