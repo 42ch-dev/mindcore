@@ -1,4 +1,4 @@
-import { computed, Scroll, signal, Text, View, windowSize } from "nsh";
+import { computed, Scroll, signal, Storage, Text, View, windowSize } from "nsh";
 import { Dialog } from "nsh/base";
 import type { InputRef, ViewRef } from "nsh";
 import type { MindcoreClient, ProfileView } from "mindcore";
@@ -7,10 +7,12 @@ import {
   READ_ONLY_PROMOTE_LABEL, READ_ONLY_STATUS, READ_ONLY_STILL_LOCKED, READ_ONLY_WRITE_REFUSED,
   SAVE_FAILED, SHARED_SQLITE_STATUS, SHARED_SQLITE_STILL_LOCKED, SHARED_SQLITE_WRITE_REFUSED,
   UNFINISHED_SENTENCE,
-  definitionProblem, emptyDraft, hasNoName, isReadOnlySecondary, isStoreWriterLocked,
+  definitionProblem, emptyDraft, hasNoName, hostAuthorityRoot, isReadOnlySecondary, isStoreWriterLocked,
   normalizeAccessMode, readMinds, saveDefinition, startMind, stateSentence,
 } from "./state/minds";
 import type { AccessMode, DefinitionDraft, MindEntry, UseClient } from "./state/minds";
+import { createEmbedderStore } from "./state/embedder";
+import { ConnectDialog } from "./ui/ConnectDialog";
 import { Creation } from "./ui/Creation";
 import { Definition } from "./ui/Definition";
 import { Rail } from "./ui/Rail";
@@ -355,6 +357,9 @@ export function MindWindow(props: { useClient: UseClient; host: WindowHost }) {
   attachReader(viewer.trackedUseClient);
   const family = signal<FamilyKind>("memory");
   const harnessDialogOpen = signal(false);
+  const embedder = createEmbedderStore();
+  const connectOpen = signal(false);
+  const authorityRoot = signal("");
   const flow = windowFlow(viewer.trackedUseClient, props.host, (info) => {
     view.update((state) => ({
       ...state,
@@ -414,6 +419,10 @@ export function MindWindow(props: { useClient: UseClient; host: WindowHost }) {
   const selectedPage = computed(() => flow.page()?.id === selection() ? flow.page() : null);
   const bar = computed(() => selectedPage()?.bar ?? null);
   void viewer.load();
+  void embedder.load();
+  void Storage.getItem("authorityRoot").then((stored) => {
+    authorityRoot.set(stored || hostAuthorityRoot() || "");
+  });
   void flow.startHarnessDiscovery();
   return (
     <Window rail={
@@ -559,13 +568,44 @@ export function MindWindow(props: { useClient: UseClient; host: WindowHost }) {
       </If>
       <If when={finished()}>
         {(mind) => (
-          <Definition
-            entry={mind()} open={view().definitionOpen} onToggle={viewer.toggleDefinition}
-            importRef={viewer.importRef} onImport={openImport}
-            available={mind().production.kind !== "unavailable"}
-            secondary={flow.blocked() || !!bar()}
-            readOnly={readOnly()}
-          />
+          <View style={{ position: "relative", width: "100%", minWidth: 0 }}>
+            <Definition
+              entry={mind()} open={view().definitionOpen} onToggle={viewer.toggleDefinition}
+              importRef={viewer.importRef} onImport={openImport}
+              available={mind().production.kind !== "unavailable"}
+              secondary={flow.blocked() || !!bar()}
+              readOnly={readOnly()}
+            />
+            <If when={mind().production.kind !== "unavailable"}>
+              {/* Anchored beside Definition's 导入 button without touching the shared Definition file. */}
+              <View
+                testID="connect-ai"
+                role="button"
+                accessibilityLabel="连接 AI 助手"
+                onPress={() => connectOpen.set(true)}
+                hoverStyle={hoverWash}
+                focusVisibleStyle={focusRing}
+                style={{
+                  position: "absolute",
+                  right: 72,
+                  top: 0,
+                  height: 34,
+                  minHeight: 34,
+                  paddingHorizontal: 12,
+                  borderRadius: 8,
+                  borderWidth: 1,
+                  borderColor: tokens.control,
+                  backgroundColor: tokens.paper,
+                  alignItems: "center",
+                  justifyContent: "center",
+                }}
+              >
+                <Text style={{ fontFamily: tokens.sans, fontSize: 13, fontWeight: 500, color: tokens.ink }}>
+                  连接 AI 助手
+                </Text>
+              </View>
+            </If>
+          </View>
         )}
       </If>
       <If when={bar()}>
@@ -590,6 +630,8 @@ export function MindWindow(props: { useClient: UseClient; host: WindowHost }) {
               runs={page().runs} revision={page().revision} family={family}
               accessMode={viewer.accessMode()}
               reviewClient={viewer.trackedUseClient}
+              embedder={embedder}
+              onOpenSemanticSettings={() => harnessDialogOpen.set(true)}
               onWriteRefused={(error) => {
                 // Normal writes go through `viewer.trackedUseClient`, whose `runWithTracking` has
                 // already re-read `client.accessMode()` (preserving `shared_sqlite`) before throwing
@@ -617,6 +659,14 @@ export function MindWindow(props: { useClient: UseClient; host: WindowHost }) {
         onOpenChange={(open) => harnessDialogOpen.set(open)}
         onChoose={flow.choose}
         onRefresh={() => void flow.refreshHarnessDiscovery()}
+        embedder={embedder}
+      />
+      <ConnectDialog
+        open={connectOpen()}
+        mindId={finished()?.id ?? ""}
+        mindName={finished()?.name ?? ""}
+        authorityRoot={authorityRoot()}
+        onOpenChange={(open) => connectOpen.set(open)}
       />
       <Dialog
         open={flow.notice() !== null} onCancel={closeSheet} animation="none" accessibilityLabel="分析去向"

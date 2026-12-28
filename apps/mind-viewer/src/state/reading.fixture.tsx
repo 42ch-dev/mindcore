@@ -1,12 +1,18 @@
 // The headless test's mount for the reading column: the real `Families` over a synthetic authority
 // the test names through the app's own storage, and a switch the test drives to another Mind.
 // Test-only: no product module imports this file.
-import { mount, signal, Storage, Text, View } from "nsh";
+import { host, mount, signal, Storage, Text, View } from "nsh";
 import type { MindcoreClient } from "mindcore";
 import { createSession, openClient } from "./minds";
 import { attachReader } from "./reading";
 import type { FamilyKind } from "./reading";
+import { createEmbedderStore } from "./embedder";
+import { harnessViewOf } from "./harness";
+import type { ContextBudgetPreset, ContextPreviewView } from "./workbench";
 import { Families } from "../ui/Families";
+import { ContextPreview } from "../ui/ContextPreview";
+import { ConnectDialog } from "../ui/ConnectDialog";
+import { HarnessDialog } from "../ui/HarnessDialog";
 import { focusRing, tokens } from "../ui/Window";
 
 /** The key the test writes this mount's fixture under. */
@@ -129,4 +135,104 @@ function FixturePage() {
   );
 }
 
-mount(FixturePage);
+function ContextPreviewFixture() {
+  const scenario = typeof host.params.scenario === "string" ? host.params.scenario : "keyword";
+  const query = typeof host.params.query === "string" ? host.params.query : "";
+  const preset = signal<ContextBudgetPreset>("compact");
+  const settingsOpen = signal(false);
+  const embedder = createEmbedderStore();
+  void embedder.load();
+  const empty = scenario === "empty";
+  const preview: ContextPreviewView = {
+    preset: "compact",
+    hardConstraints: empty
+      ? []
+      : [{ key: "rule:one", text: "先保护现场，再触碰设备。", source: "rule", path: null, date: null }],
+    cognition: empty
+      ? []
+      : [{ key: "cog:one", text: "当前判断：夜间双人轮守。", source: "cognition", path: null, date: "10 月 22 日" }],
+    budgetedHits: empty
+      ? []
+      : [
+          {
+            key: "memory:one", text: "北坡补给已盘点。", source: "memory",
+            path: "logs/supply.md", date: "10 月 22 日", manual: true,
+          },
+          {
+            key: "knowledge:one", text: "十月雪线有所下降。", source: "knowledge",
+            path: "docs/snow.md", date: "10 月 20 日",
+          },
+        ],
+    truncated: !empty,
+    empty,
+    retrieval: scenario === "hybrid"
+      ? {
+          mode: "hybrid",
+          fallback: false,
+          endpoint: typeof host.params.endpoint === "string" ? host.params.endpoint : "http://127.0.0.1:11434/v1/embeddings",
+          readiness: { lexical: "served", vector: "served", truncated: 0 },
+        }
+      : scenario === "fallback"
+        ? {
+            mode: "keyword",
+            fallback: true,
+            endpoint: "http://127.0.0.1:1/v1/embeddings",
+            readiness: { lexical: "served", vector: "unavailable", truncated: 0 },
+          }
+        : {
+            mode: "keyword",
+            fallback: false,
+            endpoint: null,
+            readiness: { lexical: "served", vector: "unavailable", truncated: 0 },
+          },
+  };
+  return (
+    <View style={{ flex: 1, backgroundColor: tokens.paper, padding: 16, gap: 12 }}>
+      <ContextPreview
+        preset={preset()}
+        onPresetChange={(next) => preset.set(next)}
+        onClose={() => {}}
+        loading={false}
+        failed={false}
+        preview={preview}
+        query={query}
+        onOpenSemanticSettings={() => settingsOpen.set(true)}
+      />
+      <HarnessDialog
+        view={harnessViewOf(false, { choices: [] }, null)}
+        open={settingsOpen()}
+        onOpenChange={(open) => settingsOpen.set(open)}
+        onChoose={() => {}}
+        onRefresh={() => {}}
+        embedder={embedder}
+      />
+    </View>
+  );
+}
+
+function ConnectCopyFixture(props: { ok: boolean }) {
+  const copied = signal("");
+  return (
+    <View style={{ flex: 1 }}>
+      <ConnectDialog
+        open={true}
+        mindId="mind_fixture"
+        mindName="白湖科考站"
+        authorityRoot="/tmp/mind root"
+        onOpenChange={() => {}}
+        writeClipboard={props.ok
+          ? async (text: string) => { copied.set(text); return "written"; }
+          : async () => { throw new Error("clipboard unavailable"); }}
+      />
+      <Text testID="fixture-copied-text">{copied()}</Text>
+    </View>
+  );
+}
+
+mount(() => (
+  host.params.mode === "context-preview"
+    ? <ContextPreviewFixture />
+    : host.params.mode === "connect-copy"
+      ? <ConnectCopyFixture ok={host.params.copyMode !== "fail"} />
+      : <FixturePage />
+));

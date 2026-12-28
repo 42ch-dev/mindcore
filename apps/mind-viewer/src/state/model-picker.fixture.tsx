@@ -28,6 +28,14 @@ function ModelPickerTestEntry() {
           style={{ width: "100%", maxWidth: 480, padding: 16, backgroundColor: tokens.paper }}
         >
           <View style={{ width: "100%", gap: 12 }}>
+            <View
+              testID="fixture-outside"
+              role="button"
+              onPress={() => {}}
+              style={{ padding: 6, alignSelf: "flex-start", backgroundColor: tokens.rail, borderRadius: 6 }}
+            >
+              <Text style={{ fontFamily: tokens.sans, fontSize: 12, color: tokens.ink }}>弹窗外区域</Text>
+            </View>
             <ModelPicker
               testID="mp"
               models={models}
