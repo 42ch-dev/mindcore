@@ -96,7 +96,7 @@ pub struct FrameVectorQueryView {
     pub identity: FrameEmbeddingIdentityView,
 }
 
-/// One discovered local embedding server and its advertised models.
+/// One discovered local embedding server and the models its embeddings probe validated.
 #[derive(Debug, Clone, JsObject)]
 pub struct DiscoveredLocalView {
     /// The provider preset id matching the discovered server family.
@@ -105,7 +105,7 @@ pub struct DiscoveredLocalView {
     pub provider_id: String,
     /// The discovered OpenAI-compatible embeddings endpoint URL.
     pub endpoint: String,
-    /// Model identifiers advertised by the server's listing endpoint.
+    /// Model identifiers listed by the server's listing endpoint that the embeddings probe validated.
     pub models: Vec<String>,
 }
 

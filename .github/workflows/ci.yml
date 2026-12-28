@@ -328,7 +328,7 @@ jobs:
           cargo check --locked -p mindcore-embed --no-default-features --features local-discover
           cargo check --locked -p mindcore-embed --features local-embedded
           cargo check --locked -p mindcore-embed-nshm
-          cargo clippy --locked -p mindcore-embed -p mindcore-embed-nshm --all-targets -- -D warnings
+          cargo clippy --locked -p mindcore-embed -p mindcore-embed-nshm --all-targets --no-deps -- -D warnings
 
   tooling:
     needs: docs-only
@@ -580,7 +580,7 @@ jobs:
       # The embed adapter crates run explicitly even when affected selection
       # narrows a pull request to other packages.
       - name: Embed adapter tests
-        if: always() && !cancelled() && matrix.leg == 'shard-1'
+        if: always() && !cancelled() && matrix.leg != 'shard-2'
         env:
           CI_TEST_DIAGNOSTICS_DIR: ${{ runner.temp }}/mindcore-test-diagnostics-embed
           CI_TEST_TIMEOUT_SECONDS: "600"

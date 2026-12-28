@@ -17,7 +17,7 @@ const DISCOVERY_LIMITS: Limits = Limits {
 };
 const LOOPBACK_HOSTS: [&str; 2] = ["127.0.0.1", "localhost"];
 
-/// One discovered local embedding server and its advertised models.
+/// One discovered local embedding server and the models its embeddings probe validated.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveredLocal {
     /// The provider preset matching the discovered server family.
@@ -67,16 +67,19 @@ fn probe_host(preset: ProviderPreset, host: &str, port: u16) -> Option<Discovere
         ProviderPreset::LmStudio => list_lm_studio_models(&agent, &base)?,
         _ => return None,
     };
-    let model = models.first()?;
     let endpoint = format!("{base}/v1/embeddings");
-    if !validates_embeddings(&agent, &endpoint, model) {
+    let validated: Vec<String> = models
+        .into_iter()
+        .filter(|model| validates_embeddings(&agent, &endpoint, model))
+        .collect();
+    if validated.is_empty() {
         return None;
     }
     Some(DiscoveredLocal {
         preset,
         provider_id: preset.provider_id(),
         endpoint,
-        models: vec![model.clone()],
+        models: validated,
     })
 }
 
@@ -180,12 +183,12 @@ mod tests {
         LmStudio,
     }
 
-    fn spawn_local_server(family: Family) -> (u16, thread::JoinHandle<()>) {
+    fn spawn_local_server(family: Family, count: usize) -> (u16, thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         let port = listener.local_addr().expect("local address").port();
         let requests = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
         let handle = thread::spawn(move || {
-            for _ in 0..2 {
+            for _ in 0..count {
                 let (stream, _) = listener.accept().expect("accept");
                 stream
                     .set_read_timeout(Some(Duration::from_secs(2)))
@@ -223,14 +226,24 @@ mod tests {
                     .push((request_line, path.clone()));
                 let response_body = match (family, path.as_str()) {
                     (Family::Ollama, "/api/tags") => {
-                        r#"{"models":[{"name":"nomic-embed-text"},{"name":"non-embedding-model"}]}"#
+                        r#"{"models":[{"name":"chat-model"},{"name":"nomic-embed-text"},{"name":"bge-large-embed-text"}]}"#
                             .to_owned()
                     }
                     (Family::LmStudio, "/v1/models") => {
                         r#"{"data":[{"id":"text-embedding-nomic-embed-text-v1.5"}]}"#.to_owned()
                     }
                     (_, "/v1/embeddings") => {
-                        r#"{"data":[{"embedding":[0.25,-0.5,1.0]}]}"#.to_owned()
+                        let body = serde_json::from_slice::<serde_json::Value>(&body).ok();
+                        let model = body
+                            .as_ref()
+                            .and_then(|body| body.get("model"))
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("");
+                        if model.contains("embed-text") {
+                            r#"{"data":[{"embedding":[0.25,-0.5,1.0]}]}"#.to_owned()
+                        } else {
+                            r#"{"error":"not an embedding model"}"#.to_owned()
+                        }
                     }
                     _ => r#"{"error":"not found"}"#.to_owned(),
                 };
@@ -254,7 +267,7 @@ mod tests {
 
     #[test]
     fn discovery_probes_only_loopback_and_returns_canonical_identity_fields() {
-        let (ollama_port, ollama_server) = spawn_local_server(Family::Ollama);
+        let (ollama_port, ollama_server) = spawn_local_server(Family::Ollama, 4);
         let discovered = probe_host(ProviderPreset::Ollama, "127.0.0.1", ollama_port)
             .expect("loopback ollama is discovered");
         ollama_server.join().expect("ollama server");
@@ -264,10 +277,17 @@ mod tests {
             discovered.endpoint,
             format!("http://127.0.0.1:{ollama_port}/v1/embeddings")
         );
-        // The server lists two models but only the probed first model is validated and returned.
-        assert_eq!(discovered.models, vec!["nomic-embed-text".to_string()]);
+        // The server lists a chat model first; every model is probed and every validated
+        // embedding model is returned.
+        assert_eq!(
+            discovered.models,
+            vec![
+                "nomic-embed-text".to_string(),
+                "bge-large-embed-text".to_string()
+            ]
+        );
 
-        let (lm_port, lm_server) = spawn_local_server(Family::LmStudio);
+        let (lm_port, lm_server) = spawn_local_server(Family::LmStudio, 2);
         let discovered = probe_host(ProviderPreset::LmStudio, "127.0.0.1", lm_port)
             .expect("loopback lm studio is discovered");
         lm_server.join().expect("lm studio server");

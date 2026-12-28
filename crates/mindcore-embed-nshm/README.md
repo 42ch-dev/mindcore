@@ -17,7 +17,7 @@ The module exports four flat functions: `attach`, `embed`, `probe`, and `discove
 - `attach(client, config)` installs the optional embedder on a `MindcoreClient` before `openMind()` runs. It is synchronous and never performs network I/O on the engine thread. It installs an embedder only when `enabled` is true, the configuration is valid, and a cached canonical serving identity is available; otherwise it clears the embedder so retrieval stays lexical.
 - `embed(config, text)` embeds `text` and answers `FrameVectorQueryView` with `vector` and `identity` (`providerId`, `modelId`, `modelVersion`, `dim`), or `null` on any failure or when semantic retrieval is disabled. It runs off the engine thread and caches the learned canonical serving identity.
 - `probe(config)` sends the fixed probe text, answers `true` on a valid vector, and caches the learned canonical serving identity; any failure answers `false`. It runs off the engine thread and still probes while semantic retrieval is disabled.
-- `discoverLocal()` returns `DiscoveredLocalView[]` from explicit loopback-only Ollama and LM Studio discovery. It runs off the engine thread and never probes a non-loopback host.
+- `discoverLocal()` returns `DiscoveredLocalView[]` from explicit loopback-only Ollama and LM Studio discovery. Every listed model is probed and only the models the embeddings probe validates are returned. It runs off the engine thread and never probes a non-loopback host.
 
 Every network, HTTP, parse, timeout, and shape failure degrades to `null`, `false`, or a cleared embedder.
 
@@ -33,7 +33,7 @@ Every network, HTTP, parse, timeout, and shape failure degrades to `null`, `fals
 
 - `FrameEmbeddingIdentityView` carries `providerId`, `modelId`, `modelVersion`, and `dim`.
 - `FrameVectorQueryView` carries `vector` and `identity`.
-- `DiscoveredLocalView` carries `preset`, `providerId`, `endpoint`, and `models`.
+- `DiscoveredLocalView` carries `preset`, `providerId`, `endpoint`, and `models` (the listed models the embeddings probe validated).
 
 The crate bundles its checked API compatibility manifest under `nsh-api/` (maintained with `nsh compat record` and verified by `nsh compat check`).
 
