@@ -6,7 +6,7 @@ This page is for agents working **in** this repository, not embedding the librar
 
 The repository groups its code, checks, and contracts into these areas:
 
-- `crates/` holds the workspace crates. Read the root `Cargo.toml` for the live member list and `PUBLISHABLE` in `tooling/semver/check.mjs` for the crates that publish to crates.io. `mindcore-embed` and `mindcore-embed-nshm` are outer runtime-adapter and Native Shell module crates; no core crate depends on them.
+- `crates/` holds the workspace crates. Read the root `Cargo.toml` for the live member list and `PUBLISHABLE` in `tooling/semver/check.mjs` for the crates that publish to crates.io.
 - `apps/` holds reference applications built on Native Shell and `mindcore-nshm`, including Mind Viewer.
 - `tooling/` holds CI and release gates, including the migration lock, SemVer checker, and docs-only classifier. `fixtures/` holds versioned wire fixtures used by tests.
 - `docs/` holds the English Diátaxis user guides.
@@ -14,7 +14,7 @@ The repository groups its code, checks, and contracts into these areas:
 
 ## Mind Viewer
 
-`apps/mind-viewer` is a reference living workbench built on Native Shell, `mindcore-nshm`, and the shared `mindcore-embed` module (`mindcore-embed-nshm`).
+`apps/mind-viewer` is a reference workbench built on Native Shell and `mindcore-nshm`, with optional embeddings from the `"mindcore-embed"` module (`mindcore-embed-nshm`).
 
 - Read the [Mind Viewer specification](../.agents/specs/applications/mind-viewer.md) for its architecture, consent tiers, UI contracts, and `mindcore-embed` boundaries.
 - `tooling/ci/viewer-imports.mjs` enforces the import, capability, and dependency rules in CI. Run it with `bun tooling/ci/viewer-imports.mjs apps/mind-viewer`.
@@ -45,7 +45,7 @@ CI also builds the additive feature matrix:
 
 The `knowledge` and `spoke` dependency closures must stay free of the optional dependencies those features exclude.
 
-CI also checks the embed adapter crates: `cargo check` and `clippy` cover `mindcore-embed` feature combinations and `mindcore-embed-nshm`, an explicit `nextest` run covers both crates, and a `cargo tree` red line asserts that no core crate closure contains `mindcore-embed`, `mindcore-embed-nshm`, `ureq`, `reqwest`, `hyper`, or `rustls`.
+CI checks `mindcore-embed` feature combinations and `mindcore-embed-nshm` with `cargo check`, `clippy`, and `nextest`. A `cargo tree` check fails CI if a core crate closure contains `mindcore-embed`, `mindcore-embed-nshm`, `ureq`, `reqwest`, `hyper`, or `rustls`.
 
 `tooling/ci/test-supervisor.sh` bounds CI test execution and captures diagnostics before terminating a hung process tree. CI compiles workspace tests with `--no-run` under a separate compile budget, then runs the unchanged suite under its own execution deadline. Fix hangs at the owning test or synchronization boundary. Do not skip a test or extend the deadline as a waiver.
 

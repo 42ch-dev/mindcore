@@ -265,7 +265,7 @@ Capabilities are advertised truthfully (`advertise-only-what-is-installed`):
 - A composed binary's `--skill` output appends only the capability sections for installed providers (`SKILL_REASONER.md`, and `SKILL_DELIBERATION.md` with the `deliberation` feature) plus the consumer `skill_addendum`.
 - Injecting a `Reasoner` unlocks `absorb` and `mind_absorb`.
 - Injecting a `Reasoner` with the opt-in `deliberation` Cargo feature unlocks `deliberate` and `mind_deliberate`. The feature forwards `mindcore-runtime/deliberation` and keeps every build 100% network-free (no HTTP client, no Tokio).
-- Injecting an `Embedder` makes `recall-context` hybrid-rank memory (embedder plus optional reasoner permutation), makes `frame` embed its retrieval text into the runtime retrieval channel as the query vector, and makes `search` run hybrid admitted document ranking; without an `Embedder`, `search` falls back to lexical ranking.
+- Injecting an `Embedder` makes `recall-context` hybrid-rank memory (embedder plus optional reasoner permutation), makes `frame` embed its retrieval text into the runtime retrieval channel as the query vector, and makes `search` run hybrid admitted document ranking; without an `Embedder`, `search` falls back to lexical ranking. See the [mindcore-embed README](../crates/mindcore-embed/README.md) for an embedder you can pass with `.embedder(...)` or `MindProviders`.
 - Reasoner-backed settlements (`absorb`, `deliberate`, `mind_absorb`, `mind_deliberate`) publish through a journal; configure `--journal-dir` or `MINDCORE_JOURNAL_DIR`.
 
 ## Run a quick workflow

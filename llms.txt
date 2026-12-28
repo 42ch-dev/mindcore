@@ -20,7 +20,7 @@ Mindcore has no HTTP API and moves no data between stores. Every form reads and 
 - [mindcore-cli README](crates/mindcore-cli/README.md): CLI and stdio MCP binary
 - [mindcore-base README](crates/mindcore-base/README.md): Domain types, IR, and cognition derivation with no I/O
 - [mindcore-spi README](crates/mindcore-spi/README.md): Workflow contracts and provider interfaces
-- [mindcore-embed README](crates/mindcore-embed/README.md): Shared canonical embedding identity and layered HTTP and local-discovery adapters
+- [mindcore-embed README](crates/mindcore-embed/README.md): Canonical embedding identity, HTTP client, and loopback discovery
 - [mindcore-embed-nshm README](crates/mindcore-embed-nshm/README.md): Native Shell `mindcore-embed` module for optional semantic embeddings
 - [mindcore-sqlite README](crates/mindcore-sqlite/README.md): SQLite store, scoped ports, and embedded migrations
 
@@ -39,4 +39,4 @@ Mindcore has no HTTP API and moves no data between stores. Every form reads and 
 ## Optional
 
 - [Changelog](CHANGELOG.md): Release history
-- [Mind Viewer overview](docs/for-agents.md#mind-viewer): Reference living workbench built on Native Shell, `mindcore-nshm`, and the optional `mindcore-embed-nshm` module
+- [Mind Viewer overview](docs/for-agents.md#mind-viewer): Reference workbench on Native Shell with optional embeddings from `mindcore-embed-nshm`
