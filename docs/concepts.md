@@ -82,6 +82,12 @@ Adoption copies an entry from a shared collection into the collection served by 
 
 Adoption resolves the source through its retirement chain before writing, so the anchor always names the live terminal. A repeated adoption returns `already_present` with the stored copy only when the anchor names the same source revision. A copy adopted at a different revision returns `REVISION_CONFLICT` with `details.adopted_revision`. The copy inherits the source's governance. The contract's `owner` and `disclosure` reset is not applied.
 
+### Search
+
+`Mind::search` ranks admitted document sections lexically, adding a vector channel when the handle has a bound `Embedder` with a serving identity; without an embedder, without an identity, or when the embedder answers `EmbeddingsUnavailable`, it falls back to lexical ranking unchanged. `Mind::search_with_vector(query, vector, limit)` ranks under a caller-supplied `VectorQuery` without calling the host embedder.
+
+Both preserve live admission and `SearchHit` semantics: the candidate set is pinned before ranking, only admitted sections are ranked, and every hit is re-derived and re-authorized on live authority. A zero `limit` returns `INVALID_INPUT` before any read. See [Admitted search and keyset pagination](../.agents/specs/architecture/facade.md#admitted-search-and-keyset-pagination) for the normative contract.
+
 ## Cognition
 
 ### The carrier
