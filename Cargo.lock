@@ -3310,19 +3310,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "mind-viewer-embedder"
-version = "0.4.0"
-dependencies = [
- "async-trait",
- "mindcore-nshm",
- "mindcore-spi",
- "nsh-core",
- "serde_json",
- "tokio",
- "ureq",
-]
-
-[[package]]
 name = "mind-viewer-folder-source"
 version = "0.4.0"
 dependencies = [
