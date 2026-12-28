@@ -4431,6 +4431,7 @@ mod tests {
             details.get("retry_class").and_then(|value| value.as_str()),
             Some("retryable")
         );
+        authorities.close_all().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4486,6 +4487,7 @@ mod tests {
             read_on, worker,
             "the probe runs on a blocking thread, not on the runtime worker that awaits it"
         );
+        authorities.close_all().await;
     }
 
     /// QC1-R2-02: a served read and an export name one repository leaf, so a leaf re-pointed
@@ -4599,6 +4601,7 @@ mod tests {
             !dir.path().join("export/document.md").exists(),
             "the refused export wrote no version from either store"
         );
+        authorities.close_all().await;
     }
 
     /// Finding 2: the ranked rows and the returned spans must be one projection state. A version
@@ -5054,6 +5057,8 @@ mod tests {
             String::from_utf8_lossy(&hydrated.bytes).contains("beta"),
             "the pinned version's bytes, not the reprojected head's"
         );
+        reader.close().await;
+        connection.close().await.expect("the connection closes");
     }
 
     /// Retire one document's disclosure record: the authority that admitted it is gone.
@@ -5106,6 +5111,7 @@ mod tests {
             Err(KnowledgeError::ViewStale) => {}
             other => panic!("a deauthorized candidate must refuse the page: {other:?}"),
         }
+        connection.close().await.expect("the connection closes");
     }
 
     /// Every scenario's refusal is only evidence when the interleaving actually happened: both
@@ -5167,6 +5173,7 @@ mod tests {
                 "a reprojection under the ranking read must refuse, not mix versions: {other:?}"
             ),
         }
+        connection.close().await.expect("the connection closes");
     }
 
     /// A same-version, same-commit rebuild that changes the section's kind: the digest must catch
@@ -5217,6 +5224,7 @@ mod tests {
                 panic!("a same-version kind rebuild under the ranking read must refuse: {other:?}")
             }
         }
+        connection.close().await.expect("the connection closes");
     }
 
     /// Round 3: an A→B→A restore. The excluded kind is in place during the ranking read and the
@@ -5275,6 +5283,7 @@ mod tests {
                  {other:?}"
             ),
         }
+        connection.close().await.expect("the connection closes");
     }
 
     /// Round 4: a rebuild's drop-and-replay reset. The drop commits before the ranking read, so
@@ -5329,6 +5338,7 @@ mod tests {
                  {other:?}"
             ),
         }
+        connection.close().await.expect("the connection closes");
     }
 
     /// One canonical document whose `marker` revision carries distinct tokens and spans, so a
@@ -5493,6 +5503,7 @@ mod tests {
             replayed.revision, 2,
             "the repaired delete replays its tombstone"
         );
+        authorities.close_all().await;
     }
 
     /// Fix 3: the batch catalog is one admitted pinned read and one compilation for the whole
@@ -5675,6 +5686,7 @@ mod tests {
             inner: store as Arc<dyn DocumentStore>,
             reads: AtomicUsize::new(0),
         });
+        let closing = connection.clone();
         let served = ServedLayeredRead {
             binding,
             admission: SqliteReadAdmission::new(connection, "p_reader"),
@@ -5696,6 +5708,7 @@ mod tests {
             1,
             "one pinned read for the whole document"
         );
+        closing.close().await.expect("the connection closes");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -5804,5 +5817,6 @@ mod tests {
                 .is_empty(),
             "a withheld document is outside the visible set even under vector similarity"
         );
+        connection.close().await.expect("the connection closes");
     }
 }
