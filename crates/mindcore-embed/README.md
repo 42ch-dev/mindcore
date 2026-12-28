@@ -7,7 +7,7 @@ Two consumers that configure the same provider, model, model version and dimensi
 ## Layers and Cargo features
 
 - `http` (default, Layer 1) exposes `HttpEmbedder`: a blocking OpenAI-compatible embeddings client over `ureq` + rustls that validates endpoints strictly, reads no ambient environment variable or proxy, sends an explicit Bearer API key only when one is configured and never logs it, bounds connect/total timeouts and response size, splits batches while preserving order and count, and validates finite, non-all-zero vectors of one dimension.
-- `local-discover` (default, Layer 2) exposes `discover_local()`: an explicit opt-in probe of loopback `127.0.0.1` and `localhost` Ollama and LM Studio servers only. It never runs implicitly and never probes a non-loopback host.
+- `local-discover` (default, Layer 2) exposes `discover_local()`: an explicit opt-in probe of loopback `127.0.0.1` and `localhost` Ollama and LM Studio servers only. It never runs implicitly and never probes a non-loopback host, and caps model probes per server within an overall discovery deadline.
 - `local-embedded` (non-default, Layer 3) exposes the `LocalEmbedder` extension seam for in-process local embedders without adding a heavy dependency to the default build.
 
 ## Canonical identity presets

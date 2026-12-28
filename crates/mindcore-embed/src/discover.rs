@@ -3,7 +3,7 @@
 //! Discovery only ever probes loopback literals `127.0.0.1` and `localhost`; it never runs
 //! implicitly and never contacts a non-loopback host.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::http::{agent_for, validate_endpoint, Limits};
 use crate::identity::ProviderPreset;
@@ -16,6 +16,8 @@ const DISCOVERY_LIMITS: Limits = Limits {
     max_response_bytes: 1024 * 1024,
 };
 const LOOPBACK_HOSTS: [&str; 2] = ["127.0.0.1", "localhost"];
+/// Caps the embeddings probes issued per host/family on top of the per-request limits.
+const MAX_DISCOVERY_PROBES: usize = 8;
 
 /// One discovered local embedding server and the models its embeddings probe validated.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,8 +70,11 @@ fn probe_host(preset: ProviderPreset, host: &str, port: u16) -> Option<Discovere
         _ => return None,
     };
     let endpoint = format!("{base}/v1/embeddings");
+    let deadline = Instant::now() + DISCOVERY_LIMITS.total;
     let validated: Vec<String> = models
         .into_iter()
+        .take(MAX_DISCOVERY_PROBES)
+        .take_while(|_| Instant::now() < deadline)
         .filter(|model| validates_embeddings(&agent, &endpoint, model))
         .collect();
     if validated.is_empty() {
@@ -183,10 +188,26 @@ mod tests {
         LmStudio,
     }
 
-    fn spawn_local_server(family: Family, count: usize) -> (u16, thread::JoinHandle<()>) {
+    type RequestLog = Arc<Mutex<Vec<(String, String)>>>;
+
+    fn spawn_local_server(
+        family: Family,
+        models: &[&str],
+        count: usize,
+    ) -> (u16, RequestLog, thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         let port = listener.local_addr().expect("local address").port();
         let requests = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let logged_requests = Arc::clone(&requests);
+        let listing = match family {
+            Family::Ollama => serde_json::json!({
+                "models": models.iter().map(|name| serde_json::json!({ "name": name })).collect::<Vec<_>>()
+            }),
+            Family::LmStudio => serde_json::json!({
+                "data": models.iter().map(|id| serde_json::json!({ "id": id })).collect::<Vec<_>>()
+            }),
+        }
+        .to_string();
         let handle = thread::spawn(move || {
             for _ in 0..count {
                 let (stream, _) = listener.accept().expect("accept");
@@ -225,12 +246,8 @@ mod tests {
                     .unwrap_or_else(|poison| poison.into_inner())
                     .push((request_line, path.clone()));
                 let response_body = match (family, path.as_str()) {
-                    (Family::Ollama, "/api/tags") => {
-                        r#"{"models":[{"name":"chat-model"},{"name":"nomic-embed-text"},{"name":"bge-large-embed-text"}]}"#
-                            .to_owned()
-                    }
-                    (Family::LmStudio, "/v1/models") => {
-                        r#"{"data":[{"id":"text-embedding-nomic-embed-text-v1.5"}]}"#.to_owned()
+                    (Family::Ollama, "/api/tags") | (Family::LmStudio, "/v1/models") => {
+                        listing.clone()
                     }
                     (_, "/v1/embeddings") => {
                         let body = serde_json::from_slice::<serde_json::Value>(&body).ok();
@@ -262,12 +279,16 @@ mod tests {
                 let _ = stream.flush();
             }
         });
-        (port, handle)
+        (port, logged_requests, handle)
     }
 
     #[test]
     fn discovery_probes_only_loopback_and_returns_canonical_identity_fields() {
-        let (ollama_port, ollama_server) = spawn_local_server(Family::Ollama, 4);
+        let (ollama_port, _requests, ollama_server) = spawn_local_server(
+            Family::Ollama,
+            &["chat-model", "nomic-embed-text", "bge-large-embed-text"],
+            4,
+        );
         let discovered = probe_host(ProviderPreset::Ollama, "127.0.0.1", ollama_port)
             .expect("loopback ollama is discovered");
         ollama_server.join().expect("ollama server");
@@ -287,7 +308,11 @@ mod tests {
             ]
         );
 
-        let (lm_port, lm_server) = spawn_local_server(Family::LmStudio, 2);
+        let (lm_port, _requests, lm_server) = spawn_local_server(
+            Family::LmStudio,
+            &["text-embedding-nomic-embed-text-v1.5"],
+            2,
+        );
         let discovered = probe_host(ProviderPreset::LmStudio, "127.0.0.1", lm_port)
             .expect("loopback lm studio is discovered");
         lm_server.join().expect("lm studio server");
@@ -296,6 +321,37 @@ mod tests {
         assert_eq!(
             discovered.models,
             vec!["text-embedding-nomic-embed-text-v1.5".to_string()]
+        );
+    }
+
+    #[test]
+    fn discovery_probe_count_is_capped_and_keeps_validated_models() {
+        let mut models = vec!["nomic-embed-text", "bge-large-embed-text"];
+        let extra = vec![
+            "chat-1", "chat-2", "chat-3", "chat-4", "chat-5", "chat-6", "chat-7", "chat-8",
+            "chat-9", "chat-10",
+        ];
+        models.extend(extra);
+        let (port, requests, server) =
+            spawn_local_server(Family::Ollama, &models, 1 + MAX_DISCOVERY_PROBES);
+        let discovered = probe_host(ProviderPreset::Ollama, "127.0.0.1", port)
+            .expect("loopback ollama is discovered");
+        server.join().expect("ollama server");
+        let requests = requests.lock().unwrap_or_else(|poison| poison.into_inner());
+        assert_eq!(requests.len(), 1 + MAX_DISCOVERY_PROBES);
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|(_, path)| path == "/v1/embeddings")
+                .count(),
+            MAX_DISCOVERY_PROBES
+        );
+        assert_eq!(
+            discovered.models,
+            vec![
+                "nomic-embed-text".to_string(),
+                "bge-large-embed-text".to_string()
+            ]
         );
     }
 
