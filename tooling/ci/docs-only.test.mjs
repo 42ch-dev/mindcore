@@ -78,8 +78,14 @@ test('a change confined to documentation is true', (t) => {
   s.write('docs/guide.md');
   s.write('.agents/specs/thing.md');
   s.write('LICENSE', 'license\n');
+  s.write('llms.txt', '# docs\n');
   s.write('docs/assets/architecture.archify.json', '{}\n');
   s.write('docs/assets/architecture.svg', '<svg/>\n');
+  s.write('docs/assets/hero-en-light.svg', '<svg/>\n');
+  s.write('docs/assets/hero-en-dark.svg', '<svg/>\n');
+  s.write('docs/assets/hero-zh-light.svg', '<svg/>\n');
+  s.write('docs/assets/hero-zh-dark.svg', '<svg/>\n');
+  s.write('docs/assets/mind-concept.png', 'png\n');
   s.write('docs/.gitkeep', '');
   s.write('.agents/specs/.gitkeep', '');
   const head = s.commit('docs');
@@ -117,6 +123,12 @@ for (const path of [
   'CONTRIBUTING.md',
   // A root-README pattern must not reach a nested path that starts with README.
   'README-fixtures/input.md',
+  // Only the exact allowlisted assets are documentation: no wildcard under
+  // docs/assets/, and no other root file.
+  'docs/assets/other.png',
+  'docs/assets/run.sh',
+  'docs/assets/mind-concept.png.bak',
+  'foo.txt',
 ]) {
   test(`a non-documentation file keeps the change non-doc: ${path}`, (t) => {
     const s = withCode(t);
@@ -416,6 +428,25 @@ test('the embedded fallback classifies with the same allowlist', (t) => {
     '.github/x.md',
     'README-fixtures/input.md',
   ]) {
+    result = runFallback(scenario({ [path]: undefined }));
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, 'false\n');
+  }
+
+  // The root llms.txt and the reviewed visual assets are accepted by exact
+  // path, while any other file under docs/assets/ or at the root is not.
+  for (const path of [
+    'llms.txt',
+    'docs/assets/hero-en-light.svg',
+    'docs/assets/hero-zh-dark.svg',
+    'docs/assets/mind-concept.png',
+  ]) {
+    result = runFallback(scenario({ [path]: undefined }));
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, 'true\n');
+  }
+
+  for (const path of ['docs/assets/other.png', 'docs/assets/run.sh', 'foo.txt']) {
     result = runFallback(scenario({ [path]: undefined }));
     assert.equal(result.status, 0, result.stderr);
     assert.equal(result.stdout, 'false\n');

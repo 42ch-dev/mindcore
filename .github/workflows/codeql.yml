@@ -25,10 +25,13 @@ permissions:
 jobs:
   # Same fail-closed gate as ci.yml, and the same narrow allowlist: `README*.md`
   # at the root, Markdown under docs/ or .agents/, exactly the root `LICENSE`,
-  # exactly docs/assets/architecture.archify.json and
-  # docs/assets/architecture.svg, and `.gitkeep` under docs/ or .agents/.
-  # Markdown anywhere else (crates/ test fixtures, tooling/, .github/) is source
-  # or test input. The classifier is the one the BASE commit carries, run through
+  # the exact root `llms.txt`, exactly docs/assets/architecture.archify.json,
+  # docs/assets/architecture.svg, docs/assets/hero-en-light.svg,
+  # docs/assets/hero-en-dark.svg, docs/assets/hero-zh-light.svg,
+  # docs/assets/hero-zh-dark.svg and docs/assets/mind-concept.png, and `.gitkeep`
+  # under docs/ or .agents/. Markdown anywhere else (crates/ test fixtures,
+  # tooling/, .github/) is source or test input, and so is any other file under
+  # docs/assets/. The classifier is the one the BASE commit carries, run through
   # tooling/ci/docs-only-gate.sh, never the head's own copy. While the gate is
   # being rolled out the base does not carry it yet, and the job applies the same
   # allowlist from this workflow definition, never from a file in the head's
@@ -85,8 +88,9 @@ jobs:
               while IFS= read -r -d '' path; do
                 count=$((count + 1))
                 case "$path" in
-                  docs/*.md | .agents/*.md | LICENSE) ;;
+                  docs/*.md | .agents/*.md | LICENSE | llms.txt) ;;
                   docs/assets/architecture.archify.json | docs/assets/architecture.svg) ;;
+                  docs/assets/hero-en-light.svg | docs/assets/hero-en-dark.svg | docs/assets/hero-zh-light.svg | docs/assets/hero-zh-dark.svg | docs/assets/mind-concept.png) ;;
                   */.gitkeep)
                     case "$path" in
                       docs/* | .agents/*) ;;

@@ -12,12 +12,21 @@ import { spawnSync } from 'node:child_process';
 
 // Documentation is Markdown only where Markdown is documentation — the root
 // README files and the docs/ and .agents/ trees — plus the files that are
-// documentation by exact name or location. Markdown elsewhere is source or test
-// input (crates/**/fixtures/*.md), so it runs every job.
+// documentation by exact name or location: the root llms.txt navigation index
+// and the reviewed docs/assets visual assets. Markdown and other files
+// elsewhere are source or test input (crates/**/fixtures/*.md,
+// docs/assets/run.sh), so they run every job; no directory wildcard admits
+// everything under docs/assets/.
 const DOCUMENTATION_FILES = new Set([
   'LICENSE',
+  'llms.txt',
   'docs/assets/architecture.archify.json',
   'docs/assets/architecture.svg',
+  'docs/assets/hero-en-dark.svg',
+  'docs/assets/hero-en-light.svg',
+  'docs/assets/hero-zh-dark.svg',
+  'docs/assets/hero-zh-light.svg',
+  'docs/assets/mind-concept.png',
 ]);
 const DOCUMENTATION_ROOTS = ['docs/', '.agents/'];
 // Path lists are small, but a pathological PR must not turn into a spawn error.
