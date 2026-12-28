@@ -94,7 +94,7 @@ pub fn embed_one_blocking(endpoint: &str, model: &str, text: &str) -> Result<Vec
     if text.is_empty() {
         return Err(Failure::InvalidInput);
     }
-    let mut vectors = embed_batch_with(endpoint, &[text.to_owned()], None, DEFAULT_LIMITS)?;
+    let mut vectors = embed_batch_with(endpoint, model, &[text.to_owned()], None, DEFAULT_LIMITS)?;
     vectors.pop().ok_or(Failure::Shape)
 }
 
@@ -369,8 +369,8 @@ mod tests {
         let _guard = lock_tests();
         let (endpoint, captured, server) =
             spawn_server(Reply::ok(r#"{"data":[{"embedding":[0.25,-0.5,1.5]}]}"#));
-        let vectors =
-            embed_batch_blocking(&endpoint, &["hello".to_owned()], None).expect("one embedding");
+        let vectors = embed_batch_blocking(&endpoint, MODEL, &["hello".to_owned()], None)
+            .expect("one embedding");
         assert_eq!(vectors, vec![vec![0.25, -0.5, 1.5]]);
         server.join().expect("server");
         let request = captured
@@ -399,6 +399,28 @@ mod tests {
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&request.body).expect("json body"),
             serde_json::json!({ "model": "nomic-embed-text", "input": ["probe"] })
+        );
+    }
+
+    #[test]
+    fn missing_or_empty_model_is_refused_before_network() {
+        let _guard = lock_tests();
+        for model in ["", "   ", "bad\nmodel"] {
+            assert_eq!(validate_model(model), Err(Failure::InvalidInput));
+            assert_eq!(
+                embed_batch_with(
+                    "http://127.0.0.1:9/v1/embeddings",
+                    model,
+                    &["hello".to_owned()],
+                    None,
+                    DEFAULT_LIMITS
+                ),
+                Err(Failure::InvalidInput)
+            );
+        }
+        assert_eq!(
+            validate_model("  nomic-embed-text  ").as_deref(),
+            Ok("nomic-embed-text")
         );
     }
 
@@ -475,7 +497,13 @@ mod tests {
 
         let (endpoint, _captured, server) =
             spawn_server(Reply::ok(r#"{"data":[{"embedding":[1.0,2.0]}]}"#));
-        let result = embed_batch_with(&endpoint, &["one".to_owned()], Some(3), test_limits());
+        let result = embed_batch_with(
+            &endpoint,
+            MODEL,
+            &["one".to_owned()],
+            Some(3),
+            test_limits(),
+        );
         assert_eq!(result, Err(Failure::Shape));
         server.join().expect("server");
 
@@ -572,8 +600,9 @@ mod tests {
         ]);
         let (endpoint, captured, server) =
             spawn_server(Reply::ok(r#"{"data":[{"embedding":[0.5,0.5]}]}"#));
-        let vectors = embed_batch_with(&endpoint, &["hello".to_owned()], None, test_limits())
-            .expect("embeddings");
+        let vectors =
+            embed_batch_with(&endpoint, MODEL, &["hello".to_owned()], None, test_limits())
+                .expect("embeddings");
         assert_eq!(vectors, vec![vec![0.5, 0.5]]);
         server.join().expect("server");
         let request = captured

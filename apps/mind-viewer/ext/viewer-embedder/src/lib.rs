@@ -175,7 +175,8 @@ impl Embedder for OpenAiCompatibleEmbedder {
         let model = self.model.clone();
         let input = texts.to_vec();
         let result =
-            run_blocking(move || core::embed_batch_blocking(&endpoint, &input, Some(dim))).await;
+            run_blocking(move || core::embed_batch_blocking(&endpoint, &model, &input, Some(dim)))
+                .await;
         let vectors = match result {
             Some(Ok(vectors)) => vectors,
             _ => return Err(SpiError::EmbeddingsUnavailable),
@@ -319,6 +320,16 @@ mod tests {
         let embedder =
             embedder_for_attach(&config(true, endpoint)).expect("a cached identity installs");
         assert_eq!(embedder.identity().map(|identity| identity.dim), Some(4));
+        assert_eq!(
+            embedder
+                .identity()
+                .map(|identity| identity.model_id.as_str()),
+            Some(MODEL)
+        );
+        // A different model under the same endpoint has no cached identity yet.
+        let mut other = config(true, endpoint);
+        other.model = "other-model".to_owned();
+        assert!(embedder_for_attach(&other).is_none());
     }
 
     #[test]
