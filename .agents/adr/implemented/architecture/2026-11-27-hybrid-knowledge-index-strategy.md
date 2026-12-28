@@ -17,13 +17,22 @@ Before this decision, S5 had delivered the per-tenant projection rows — `docum
 
 Lexical and vector retrieval share one visible candidate set and fuse their rankings with RRF. Visibility is the read path's predicate, hidden and retired rows affect neither candidates nor statistics, hard rules stay outside ranking, and repeated queries are deterministic. Vector writes verify the embedding identity and embedded-text digest. Search results carry `DocumentRef` (`document_ref {collection, entry_id}`) across primary and shared collections, and lexical plus vector section recall operate over the admitted set. A `RetrievalMod` may reorder only soft candidates.
 
+The runtime facade exposes this hybrid read through `Mind::search(query, limit)` and `Mind::search_with_vector(query, vector, limit)`:
+
+- `Mind::search` delegates admission to `layered_read`/`ensure` on the Mind's registered collection, then embeds the query via the host-bound `Embedder` (`MindProviders.embedder`, supplied through `with_providers`) when `identity()` returns a serving `EmbeddingIdentity`, embedding outside any SQLite transaction and fusing the vector channel under that identity with lexical ranking. Without an embedder, without an identity, or when `embed_batch` answers `EmbeddingsUnavailable`, it runs the same admitted search lexically without calling a model further or failing the read. The facade adds no separate ranking implementation.
+- `Mind::search_with_vector` runs the same admitted layered search with a caller-supplied `mindcore_spi::VectorQuery` (`vector` plus `identity`) ranked alongside lexical, without calling the host embedder — supporting callers (such as Mind Viewer's `ContextPreview` through a private embedder bridge) that already hold a query vector and its identity. Every candidate and hit is still re-authorized on the served read path.
+- The 30-case deterministic empirical truth probe (PR `#290`, `crates/mindcore-consumer-tests/tests/empirical_truth_probe.rs`) runs against the public `mindcore-runtime` API across six groups of five cases: English lexical recall, CJK lexical recall, mixed English plus CJK hybrid recall with an injected offline `Embedder`, paraphrase and cross-language recall, unified three-layer frame assembly under tight budgets derived from runtime-measured full-layer sizes, and zero recurrence after `knowledge_supersede`, `knowledge_revoke`, and `delete_record` tombstones. Retrieval cases compare lexical-only `Mind::search` against embedder-injected `Mind::search` on the same isolated temporary hosts, with target and distractor section vectors planted under one embedding identity via the system `sqlite3` CLI and deterministic store close between hosts.
+
 Two-stage L0-to-section scoping, optional model-enhanced projection fallback, and the measured gate for partitioned vector indexes remain proposed in the same-name `proposed/` record.
 
 ### Implementation evidence
 
 - `crates/mindcore-sqlite/src/retrieval.rs::search`
 - `crates/mindcore-sqlite/tests/retrieval.rs`
+- `crates/mindcore-runtime/src/mind.rs` (`Mind::search`, `Mind::search_with_vector`, and unit tests for embedder hybrid, missing-identity, `EmbeddingsUnavailable` lexical fallback, and explicit-vector paths)
 - `crates/mindcore-runtime/tests/layered_read.rs` (`DocumentRef` / shared-collection qualified reads and `l0_cards_carry_declared_metadata_and_rank_from_document_rows`)
+- `crates/mindcore-consumer-tests/tests/empirical_truth_probe.rs` (30-case deterministic empirical truth probe)
+- `.agents/specs/architecture/facade.md` and `.agents/specs/architecture/knowledge-layered-read-contract.md`
 - `crates/mindcore-spi/src/frame.rs::RetrievalMod`
 
 ## Alternatives considered

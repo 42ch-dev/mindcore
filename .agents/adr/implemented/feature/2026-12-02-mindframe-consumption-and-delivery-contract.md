@@ -17,13 +17,15 @@ And degrade is pervasive by design: a halt, a pending conflict, `unanchored[]`, 
 
 Consumers read refusal, halt, conflict and completeness before slots. An overflow has no M2; conflicts name both sides and pack neither; watermark replay is stable and a moved snapshot, knowledge revision or cursor is refused without a partial frame. Facade and workflow frames agree, token_meter reports slots and budgets without scores, frames carry no rendered prompt, recall_context’s wire shape is unchanged, and routed packs retain degrade and hard-part parity.
 
-Validity-row expiry, lexical/vector readiness and full routed-pack trimming remain proposed.
+`CompletenessFlags` carries optional `retrieval_readiness` (`RetrievalReadiness { lexical, vector, truncated }`) populated from the frame's retrieval `response.readiness`, reporting lexical-only versus hybrid channel service on assembled frames and omitted on the wire when absent (such as a halted frame with no search response), so older serialized frames stay byte-identical. `recall_context` without a `Reasoner` skips its rerank leg and leaves the frame unchanged. Only the memory-past-term validity predicate remains proposed in the same-name `proposed/` record.
 
 ### Implementation evidence
 
-- `crates/mindcore-spi/src/frame.rs::{MindFrame,CompletenessFlags}`
-- `crates/mindcore-runtime/tests/scoped_parity.rs`
+- `crates/mindcore-spi/src/frame.rs::{MindFrame,CompletenessFlags}` (`retrieval_readiness` copied from `response.readiness`)
+- `crates/mindcore-spi/src/retrieval.rs::RetrievalReadiness`
+- `crates/mindcore-runtime/src/frame.rs` (lexical versus hybrid `retrieval_readiness` frame tests) and `crates/mindcore-runtime/tests/scoped_parity.rs`
 - `crates/mindcore-reference/src/probe.rs`
+- `.agents/specs/architecture/facade.md` and `.agents/specs/architecture/mind-model.md`
 
 ## Alternatives considered
 
