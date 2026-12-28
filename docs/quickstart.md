@@ -2,7 +2,7 @@
 
 In this tutorial, you start in an empty directory and build a Mind that captures a memory, settles it into a record, recalls it, writes one judgment, and reads the derived `MindState`. You operate the Mind through `mindcore_runtime::Mind`, the facade in `mindcore-runtime`. That facade is the in-process Rust form that a Rust host links into its own process.
 
-[Four ways to reach one](../README.md#four-ways-to-reach-one) names the other three forms. They are the SPOKE peer, the in-process TSX form through `mindcore-nshm`, and the single-binary CLI and stdio MCP server through `mindcore-cli`. [Serve a peer](serving.md) covers the SPOKE peer form, and [The Native Shell form](#the-native-shell-form) covers the in-process TypeScript host form. [CLI and stdio MCP](cli-mcp.md) covers `mindcore`.
+[Four ways to reach one Mind](../README.md#four-ways-to-reach-one-mind) names the other three forms. They are the SPOKE peer, the in-process TSX form through `mindcore-nshm`, and the single-binary CLI and stdio MCP server through `mindcore-cli`. [Serve a peer](serving.md) covers the SPOKE peer form, and [The Native Shell form](#the-native-shell-form) covers the in-process TypeScript host form. [CLI and stdio MCP](cli-mcp.md) covers `mindcore`.
 
 This tutorial is a guided path, not a complete API reference. Read [Concepts](concepts.md) for the record model. Read [`facade.md`](../.agents/specs/architecture/facade.md) for the full contract of the facade.
 
@@ -89,7 +89,9 @@ cargo add mindcore-runtime --git https://github.com/42ch-dev/mindcore \
   --no-default-features --features serving
 ```
 
-See [Additive features](../README.md#additive-features) for the full feature table and the `mindcore-sqlite`, `mindcore-spi`, and `mindcore-nshm` switches.
+See [Cargo features](semver.md#cargo-features) for the full feature table and the `mindcore-sqlite`, `mindcore-spi`, and `mindcore-nshm` switches.
+
+`MindStore::open` composes `HostServices::single_threaded()` and never looks up an async runtime. A host with its own executor supplies `HostServices` through `MindStore::open_with_services` or `with_host_services`, and every `Mind` opened over that store inherits them. `crates/mindcore-consumer-tests/tests/host_runtime.rs` drives a default-feature store on a bare poll loop without an async runtime. See [`mind-model.md`](../.agents/specs/architecture/mind-model.md) for the store host-services contract.
 
 Do not mix registry and Git members of either the Mindcore family or the SPOKE cohort. Mixing them loads two copies of the same types.
 
@@ -431,6 +433,8 @@ let import = DocumentImport {
 };
 let imported = ok(mind.import_documents(&import).await, "import");
 ```
+
+Each committed source in the import result carries its pinned `(entry_id, version, commit, digest)` (`AdmittedDocument`), and `read_document(entry_id, version)` reads that pinned version's exact bytes back. Replaying an import requires resending the original `batch_id`, `correction_round`, and bytes, and changing any of those values requires an unused id.
 
 You should get an import receipt in one of four states. Take the matching action for each state:
 

@@ -9,6 +9,7 @@ The binary runs on macOS, Linux, and Windows.
 The same crate is a composable Rust library: downstream consumers build their own CLI and stdio MCP binary with `MindcoreCliBuilder` / `MindcoreApp` and inject providers, server identity, a skill addendum, and custom MCP tools (see [Compose your own CLI and MCP binary](#compose-your-own-cli-and-mcp-binary)).
 
 To print the verbatim contract embedded in the binary, run `mindcore --skill` (source in [`crates/mindcore-cli/SKILL.md`](../crates/mindcore-cli/SKILL.md)).
+Read the [Mindcore CLI specification](../.agents/specs/applications/mindcore-cli.md) for the normative contract on flags, exit codes, subcommands, library composition, and MCP configuration.
 Package metadata and resolved dependencies live in [`Cargo.toml`](../Cargo.toml), [`crates/mindcore-cli/Cargo.toml`](../crates/mindcore-cli/Cargo.toml), and [`Cargo.lock`](../Cargo.lock).
 
 ## Build or install from a checkout

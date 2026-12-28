@@ -8,7 +8,7 @@
     "output": "docs/assets/architecture.html",
     "repository": {
       "url": "https://github.com/42ch-dev/mindcore.git",
-      "revision": "4ffe0fb031dc8f919be616f84244f65cc568bfe9",
+      "revision": "79d5b324fecaf90d48d34ceb852c9a7c255fb820",
       "provider": "github",
       "link_mode": "web"
     }
@@ -19,13 +19,17 @@
       "type": "external",
       "label": "mindcore-daemon",
       "sublabel": "SPOKE Connect · Unix socket",
-      "pos": [50, 40],
-      "size": [200, 64],
+      "pos": [
+        50,
+        40
+      ],
+      "size": [
+        200,
+        64
+      ],
       "sources": [
         {
           "path": "crates/mindcore-daemon/src/main.rs",
-          "line": 8,
-          "end_line": 15,
           "label": "daemon entrypoint"
         }
       ]
@@ -34,14 +38,18 @@
       "id": "nshm",
       "type": "external",
       "label": "mindcore-nshm",
-      "sublabel": "Native Shell \"mindcore\" module",
-      "pos": [330, 40],
-      "size": [200, 64],
+      "sublabel": "Native Shell module for Mind Viewer",
+      "pos": [
+        330,
+        40
+      ],
+      "size": [
+        200,
+        64
+      ],
       "sources": [
         {
           "path": "crates/mindcore-nshm/src/lib.rs",
-          "line": 8,
-          "end_line": 15,
           "label": "nshm module"
         }
       ]
@@ -51,13 +59,17 @@
       "type": "external",
       "label": "mindcore-cli",
       "sublabel": "CLI · stdio MCP · --skill",
-      "pos": [610, 40],
-      "size": [200, 64],
+      "pos": [
+        610,
+        40
+      ],
+      "size": [
+        200,
+        64
+      ],
       "sources": [
         {
           "path": "crates/mindcore-cli/src/main.rs",
-          "line": 1,
-          "end_line": 4,
           "label": "cli entrypoint"
         }
       ]
@@ -67,25 +79,25 @@
       "type": "backend",
       "label": "mindcore-runtime",
       "sublabel": "Mind facade · MindcoreServe · ServeFaces",
-      "pos": [315, 168],
-      "size": [230, 70],
+      "pos": [
+        315,
+        168
+      ],
+      "size": [
+        230,
+        70
+      ],
       "sources": [
         {
           "path": "crates/mindcore-runtime/src/lib.rs",
-          "line": 14,
-          "end_line": 30,
           "label": "runtime modules"
         },
         {
           "path": "crates/mindcore-runtime/src/serving.rs",
-          "line": 121,
-          "end_line": 130,
           "label": "serve handle"
         },
         {
           "path": "crates/mindcore-runtime/src/serving.rs",
-          "line": 257,
-          "end_line": 274,
           "label": "surface assembly"
         }
       ]
@@ -95,13 +107,17 @@
       "type": "backend",
       "label": "mindcore-spi",
       "sublabel": "recall · absorb · deliberate · frame",
-      "pos": [70, 304],
-      "size": [220, 64],
+      "pos": [
+        70,
+        304
+      ],
+      "size": [
+        220,
+        64
+      ],
       "sources": [
         {
           "path": "crates/mindcore-spi/src/lib.rs",
-          "line": 15,
-          "end_line": 26,
           "label": "workflow contracts"
         }
       ]
@@ -111,13 +127,17 @@
       "type": "backend",
       "label": "mindcore-runtime::spoke",
       "sublabel": "SPOKE memory adapter",
-      "pos": [570, 304],
-      "size": [220, 64],
+      "pos": [
+        570,
+        304
+      ],
+      "size": [
+        220,
+        64
+      ],
       "sources": [
         {
           "path": "crates/mindcore-runtime/src/spoke/mod.rs",
-          "line": 11,
-          "end_line": 25,
           "label": "adapter boundary"
         }
       ]
@@ -126,20 +146,22 @@
       "id": "sqlite",
       "type": "database",
       "label": "mindcore-sqlite",
-      "sublabel": "MindStore · WAL · append-only migrations",
-      "pos": [315, 440],
-      "size": [230, 64],
+      "sublabel": "MindStore · single writer & SharedSqlite",
+      "pos": [
+        315,
+        440
+      ],
+      "size": [
+        230,
+        64
+      ],
       "sources": [
         {
           "path": "crates/mindcore-sqlite/src/lib.rs",
-          "line": 1,
-          "end_line": 20,
           "label": "backend surface"
         },
         {
           "path": "crates/mindcore-sqlite/src/store.rs",
-          "line": 1096,
-          "end_line": 1128,
           "label": "open and migrate"
         }
       ]
@@ -149,13 +171,17 @@
       "type": "backend",
       "label": "mindcore-base",
       "sublabel": "records · IR · tokenize · MindState",
-      "pos": [315, 576],
-      "size": [230, 64],
+      "pos": [
+        315,
+        576
+      ],
+      "size": [
+        230,
+        64
+      ],
       "sources": [
         {
           "path": "crates/mindcore-base/src/lib.rs",
-          "line": 9,
-          "end_line": 15,
           "label": "storage-agnostic core"
         }
       ]
@@ -183,7 +209,12 @@
       "variant": "emphasis",
       "fromSide": "bottom",
       "toSide": "left",
-      "via": [[150, 203]]
+      "via": [
+        [
+          150,
+          203
+        ]
+      ]
     },
     {
       "id": "nshm-to-runtime",
@@ -202,7 +233,12 @@
       "variant": "emphasis",
       "fromSide": "bottom",
       "toSide": "right",
-      "via": [[710, 203]]
+      "via": [
+        [
+          710,
+          203
+        ]
+      ]
     },
     {
       "id": "runtime-to-spi",
@@ -212,7 +248,16 @@
       "variant": "emphasis",
       "fromSide": "bottom",
       "toSide": "top",
-      "via": [[430, 264], [180, 264]]
+      "via": [
+        [
+          430,
+          264
+        ],
+        [
+          180,
+          264
+        ]
+      ]
     },
     {
       "id": "runtime-to-spoke",
@@ -221,7 +266,16 @@
       "label": "memory workflow binding",
       "fromSide": "bottom",
       "toSide": "top",
-      "via": [[430, 264], [680, 264]]
+      "via": [
+        [
+          430,
+          264
+        ],
+        [
+          680,
+          264
+        ]
+      ]
     },
     {
       "id": "runtime-to-sqlite",
@@ -238,7 +292,12 @@
       "label": "borrowed transaction",
       "fromSide": "bottom",
       "toSide": "right",
-      "via": [[680, 472]]
+      "via": [
+        [
+          680,
+          472
+        ]
+      ]
     },
     {
       "id": "sqlite-to-base",

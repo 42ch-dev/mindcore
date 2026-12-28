@@ -17,8 +17,9 @@ The table lists the main directories in the workspace.
 | `crates/mindcore-cli` | Public standalone CLI, stdio JSON-RPC 2.0 MCP server, and embedded `SKILL.md` (`mindcore` binary) |
 | `crates/mindcore-reference` | Host-side rendering reference and probe |
 | `crates/mindcore-consumer-tests` | External consumer journeys |
-| `apps/mind-viewer` | Reference Mind Viewer application built on Native Shell |
+| `apps/mind-viewer` | Reference living workbench built on Native Shell and `mindcore-nshm`. See [Mind Viewer](#mind-viewer) |
 | `apps/mind-viewer/ext/folder-source` | App-owned private `mind-viewer-folder-source` workspace member (`publish = false`) |
+| `apps/mind-viewer/ext/viewer-embedder` | App-owned private `mind-viewer-embedder` module (`publish = false`), the only application crate allowed MindCore path dependencies (`mindcore-spi` and `mindcore-nshm` only). Exports `attach`, `embed`, and `probe` to TypeScript for `src/state/embedder.ts` |
 | `tooling/` | CI gates, migration lock checker, SemVer checker, and release scripts |
 | `.agents/specs/` | Normative architecture and data contracts |
 | `.agents/adr/` | Decision records, one decision per file |
@@ -27,6 +28,20 @@ The table lists the main directories in the workspace.
 | `.mstar/` | Local Morning Star state, gitignored |
 
 Process artifacts stay under `.mstar/`. Results under `.agents/` are tracked and shared.
+
+## Mind Viewer
+
+`apps/mind-viewer` is a reference living workbench built on Native Shell and `mindcore-nshm`. It reads, searches, and previews three-layer context, and reviews pending Memory candidates. It corrects, supersedes, or withdraws Knowledge with kernel-backed prior versions and retired lists, and edits, withdraws, or manually adds Memory records with kernel tombstone disclosure. TypeScript calls Mind operations only through the generated `"mindcore"` specifier.
+
+Optional semantic retrieval is default-off and served by the private `viewer-embedder` module (`apps/mind-viewer/ext/viewer-embedder`, crate `mind-viewer-embedder`, `publish = false`).
+
+- `viewer-embedder` is the only application crate permitted to declare MindCore dependencies, and only in-repository path dependencies on `mindcore-spi` and `mindcore-nshm`. Every other application crate holds zero MindCore dependencies.
+- The module exports only `attach`, `embed`, and `probe` to TypeScript, and only `src/state/embedder.ts` imports `"viewer-embedder"`.
+- `attach` is non-blocking and installs an embedder on the client through Rust-only `MindcoreClient::set_embedder` only after a serving identity is learned for the configured `(endpoint, model)` pair. Unreachable or unconfigured endpoints fall back honestly to keyword or lexical ranking.
+- Default and provider-only builds of the public MindCore crates add no HTTP client or serving transport. The opt-in `serving` feature on `mindcore-runtime` enables the SPOKE Connect transport. The private `viewer-embedder` module owns the optional HTTP embedder (`ureq` with `rustls`), which stays out of every public crate's dependency closure.
+- The app requests only `{picker: true, clipboard: true}` capabilities in `nsh.json`. Clipboard access is write-only on an explicit press, and the Native Shell manifest grants no network capability.
+
+See the [Mind Viewer specification](../.agents/specs/applications/mind-viewer.md) for its architecture, consent tiers, UI contracts, and boundaries. `bun tooling/ci/viewer-imports.mjs apps/mind-viewer` enforces the import, capability, and dependency rules in CI.
 
 ## Checks
 
