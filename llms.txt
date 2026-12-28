@@ -1,0 +1,41 @@
+# Mindcore
+
+> Mindcore is a zero-network embedded Rust core that keeps a Mind's memory, knowledge, and cognition in separate records with provenance and exposes them through plain calls, a typed Native Shell module, a CLI and stdio MCP server, and a SPOKE Connect peer host.
+
+Mindcore has no HTTP API and moves no data between stores. Every form reads and writes the same SQLite store through `mindcore-sqlite` under live-grant admission.
+
+## Consumer and embedding agents
+
+- [README](README.md): Product overview, install commands, and links to the main guides
+- [README (Chinese)](README.zh-CN.md): Chinese mirror of the product overview
+- [Quick start with one Mind in process](docs/quickstart.md): Guided tutorial for creating a Mind, capturing, reviewing, recalling, writing the carrier, importing sources, and using the Native Shell module
+- [Concepts](docs/concepts.md): Record model, revisions, provenance, search, the unified MindFrame, and the trust boundary
+- [Use the CLI and stdio MCP server](docs/cli-mcp.md): Flags, environment variables, access modes, subcommands, MCP tools, and library composition
+- [Serve a peer](docs/serving.md): SPOKE Connect host obligations, daemon configuration, and served-operation wiring
+- [Storage compatibility](docs/storage-compatibility.md): Multi-process locking, open matrix, schema refusals, and migration rules
+- [SemVer and storage compatibility policy](docs/semver.md): Publish scope, Cargo feature contract, and versioning rules
+- [Agent skill entry](.agents/skills/mindcore/SKILL.md): Thin entry point that delegates to `mindcore --skill` for the installed binary's embedded CLI and MCP specification
+- [mindcore-runtime README](crates/mindcore-runtime/README.md): Rust entry-point crate and Mind facade
+- [mindcore-nshm README](crates/mindcore-nshm/README.md): Native Shell and TypeScript module
+- [mindcore-cli README](crates/mindcore-cli/README.md): CLI and stdio MCP binary
+- [mindcore-base README](crates/mindcore-base/README.md): Domain types, IR, and cognition derivation with no I/O
+- [mindcore-spi README](crates/mindcore-spi/README.md): Workflow contracts and provider interfaces
+- [mindcore-sqlite README](crates/mindcore-sqlite/README.md): SQLite store, scoped ports, and embedded migrations
+
+## Repository contributors and agents
+
+- [For agents](docs/for-agents.md): Repository map, CI checks, documentation conventions, and public API invariants
+- [Repository agent instructions](.agents/AGENTS.md): Documentation, release, and process rules for this repository
+- [Specs index](.agents/specs/README.md): Normative architecture and data contracts
+- [Mind model specification](.agents/specs/architecture/mind-model.md): Record model and change obligations
+- [Facade specification](.agents/specs/architecture/facade.md): Public runtime facade and read contracts
+- [Mind Viewer specification](.agents/specs/applications/mind-viewer.md): Reference application contracts and boundaries
+- [ADRs](.agents/adr/README.md): Implemented, proposed, and rejected decision records
+- [Contributing](CONTRIBUTING.md): Local checks, CI lanes, and contribution conventions
+- [Release to crates.io](docs/releasing.md): Release baselines, publish order, and Trusted Publishing
+- [Migrate from tools.mindcore.adopt](docs/migrating-from-tools-adopt.md): Breaking migration guide for the adoption API
+
+## Optional
+
+- [Changelog](CHANGELOG.md): Release history
+- [Mind Viewer overview](docs/for-agents.md#mind-viewer): Reference living workbench built on Native Shell and `mindcore-nshm`

@@ -1,0 +1,196 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 440" width="1280" height="440" role="img" aria-labelledby="title-en-dark desc-en-dark">
+  <title id="title-en-dark">mindcore — Embedded Living Mind for AI Agents</title>
+  <desc id="desc-en-dark">Architectural overview of Mindcore showing separated Memory, Knowledge, and Cognition layers inside a zero-network embedded Rust core with host-supplied AI callbacks.</desc>
+  <defs>
+    <pattern id="dots-en-dark" x="0" y="0" width="22" height="22" patternUnits="userSpaceOnUse">
+      <circle cx="11" cy="11" r="1.05" fill="#27241e"/>
+    </pattern>
+    <clipPath id="frame-clip-en-dark">
+      <rect x="1" y="1" width="1278" height="438" rx="16"/>
+    </clipPath>
+    <clipPath id="ch-clip-en-dark-0"><rect x="626" y="304" width="188" height="52" rx="8"/></clipPath><clipPath id="ch-clip-en-dark-1"><rect x="826" y="304" width="188" height="52" rx="8"/></clipPath><clipPath id="ch-clip-en-dark-2"><rect x="1026" y="304" width="188" height="52" rx="8"/></clipPath>
+  </defs>
+
+  <!-- Outer archival canvas -->
+  <rect x="1" y="1" width="1278" height="438" rx="16" fill="#161512" stroke="#35322b" stroke-width="1.2"/>
+
+  <!-- Subtle drafting zone on right -->
+  <g clip-path="url(#frame-clip-en-dark)">
+    <rect x="580" y="1" width="699" height="438" fill="#191814"/>
+    <rect x="580" y="1" width="699" height="438" fill="url(#dots-en-dark)"/>
+  </g>
+
+  <!-- Re-stroke crisp outer frame border above clipped zone -->
+  <rect x="1" y="1" width="1278" height="438" rx="16" fill="none" stroke="#35322b" stroke-width="1.2"/>
+
+  <!-- Corner architectural registration crosshairs -->
+  <g stroke="#474238" stroke-width="1" stroke-linecap="round">
+    <line x1="20" y1="24" x2="28" y2="24"/><line x1="24" y1="20" x2="24" y2="28"/>
+    <line x1="1252" y1="24" x2="1260" y2="24"/><line x1="1256" y1="20" x2="1256" y2="28"/>
+    <line x1="20" y1="416" x2="28" y2="416"/><line x1="24" y1="412" x2="24" y2="420"/>
+    <line x1="1252" y1="416" x2="1260" y2="416"/><line x1="1256" y1="412" x2="1256" y2="420"/>
+  </g>
+
+  <!-- Vertical drafting divider -->
+  <line x1="580" y1="32" x2="580" y2="408" stroke="#36322b" stroke-width="1" stroke-dasharray="3 5"/>
+  <line x1="575" y1="32" x2="585" y2="32" stroke="#474238" stroke-width="1"/>
+  <line x1="575" y1="408" x2="585" y2="408" stroke="#474238" stroke-width="1"/>
+
+  <!-- ==================== LEFT COLUMN: BRAND & POSITIONING ==================== -->
+  <g>
+    <!-- 3-layer geometric Mindcore monogram -->
+    <polygon points="60.5,121 85,129.2 85,132.79999999999998 60.5,124.6" fill="#2d2011" stroke="#e0a458" stroke-width="1.2" stroke-linejoin="round"/><polygon points="85,129.2 109.5,121 109.5,124.6 85,132.79999999999998" fill="#2d2011" stroke="#e0a458" stroke-width="1.2" stroke-linejoin="round"/><polygon points="85,112.8 109.5,121 85,129.2 60.5,121" fill="#3a2a17" stroke="#e0a458" stroke-width="1.35" stroke-linejoin="round"/>
+    <polygon points="60.5,105 85,113.2 85,116.8 60.5,108.6" fill="#163024" stroke="#52b788" stroke-width="1.2" stroke-linejoin="round"/><polygon points="85,113.2 109.5,105 109.5,108.6 85,116.8" fill="#163024" stroke="#52b788" stroke-width="1.2" stroke-linejoin="round"/><polygon points="85,96.8 109.5,105 85,113.2 60.5,105" fill="#1f4232" stroke="#52b788" stroke-width="1.35" stroke-linejoin="round"/>
+    <polygon points="60.5,89 85,97.2 85,100.8 60.5,92.6" fill="#173134" stroke="#6bb3b8" stroke-width="1.2" stroke-linejoin="round"/><polygon points="85,97.2 109.5,89 109.5,92.6 85,100.8" fill="#173134" stroke="#6bb3b8" stroke-width="1.2" stroke-linejoin="round"/><polygon points="85,80.8 109.5,89 85,97.2 60.5,89" fill="#213c3f" stroke="#6bb3b8" stroke-width="1.35" stroke-linejoin="round"/>
+    
+    <line x1="60.5" y1="77" x2="60.5" y2="132" stroke="#161512" stroke-width="4.2" stroke-linecap="round"/>
+    <line x1="60.5" y1="77" x2="60.5" y2="132" stroke="#74c69d" stroke-width="1.6" stroke-linecap="round"/>
+    <circle cx="60.5" cy="89" r="3.1" fill="#6bb3b8" stroke="#161512" stroke-width="1.2"/>
+    <circle cx="60.5" cy="105" r="3.1" fill="#52b788" stroke="#161512" stroke-width="1.2"/>
+    <circle cx="60.5" cy="121" r="3.1" fill="#e0a458" stroke="#161512" stroke-width="1.2"/>
+    <circle cx="85" cy="89" r="2.2" fill="#6bb3b8"/>
+
+    <!-- Bold lowercase editorial wordmark -->
+    <text x="128" y="120" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Arial, sans-serif' font-size="47" font-weight="700" letter-spacing="-1.6" fill="#f3f0e9">mindcore</text>
+
+    <!-- Positioning statement -->
+    <text x="56" y="168" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Arial, sans-serif' font-size="19.5" font-weight="600" letter-spacing="-0.2" fill="#74c69d">Embedded Living Mind for AI Agents</text>
+
+    <!-- Hairline rule with signature accent dash -->
+    <line x1="56" y1="194" x2="544" y2="194" stroke="#2e2b24" stroke-width="1"/>
+    <rect x="56" y="192.5" width="38" height="3" rx="1.5" fill="#52b788"/>
+
+    <!-- 3 editorial selling points -->
+    
+    <g>
+      <rect x="56" y="220" width="36" height="36" rx="9" fill="#1a2d2f" stroke="#2e4e52" stroke-width="1"/>
+      <path d="M74 231l-8 4 8 4 8-4-8-4z" fill="none" stroke="#6bb3b8" stroke-width="1.45" stroke-linejoin="round"/><path d="M66 238.5l8 4 8-4" fill="none" stroke="#6bb3b8" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/><path d="M66 242.5l8 4 8-4" fill="none" stroke="#6bb3b8" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/>
+      <text x="106" y="235" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Arial, sans-serif' font-size="15" font-weight="600" fill="#f3f0e9">Memory, Knowledge &amp; Cognition</text>
+      <text x="106" y="253" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Arial, sans-serif' font-size="12.5" font-weight="400" fill="#c5beb0">Separated records, explicit writes only</text>
+    </g>
+    <g>
+      <rect x="56" y="280" width="36" height="36" rx="9" fill="#183528" stroke="#2c5b45" stroke-width="1"/>
+      <rect x="68.5" y="292.5" width="11" height="11" rx="2.2" fill="none" stroke="#52b788" stroke-width="1.45"/><rect x="72" y="296" width="4" height="4" rx="0.8" fill="#52b788"/><path d="M71.5 289.5v3M76.5 289.5v3M71.5 303.5v3M76.5 303.5v3M65.5 295.5h3M65.5 300.5h3M79.5 295.5h3M79.5 300.5h3" stroke="#52b788" stroke-width="1.35" stroke-linecap="round"/>
+      <text x="106" y="295" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Arial, sans-serif' font-size="15" font-weight="600" fill="#f3f0e9">Zero-Network Embedded Core</text>
+      <text x="106" y="313" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Arial, sans-serif' font-size="12.5" font-weight="400" fill="#c5beb0">No sidecar daemon; host plugs in AI</text>
+    </g>
+    <g>
+      <rect x="56" y="340" width="36" height="36" rx="9" fill="#302415" stroke="#543f23" stroke-width="1"/>
+      <circle cx="70" cy="352.5" r="2.3" fill="none" stroke="#e0a458" stroke-width="1.45"/><circle cx="70" cy="364" r="2.3" fill="none" stroke="#e0a458" stroke-width="1.45"/><circle cx="79" cy="357.5" r="2.3" fill="none" stroke="#e0a458" stroke-width="1.45"/><path d="M70 354.8v6.9M72.3 357.5h4.4" stroke="#e0a458" stroke-width="1.45" stroke-linecap="round"/><path d="M70 361.5c0-3 2.5-4 4.5-4" fill="none" stroke="#e0a458" stroke-width="1.35" stroke-linecap="round"/>
+      <text x="106" y="355" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Arial, sans-serif' font-size="15" font-weight="600" fill="#f3f0e9">Provenance That Survives</text>
+      <text x="106" y="373" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Arial, sans-serif' font-size="12.5" font-weight="400" fill="#c5beb0">Live grants, idempotency, immutable migrations</text>
+    </g>
+  </g>
+
+  <!-- ==================== RIGHT COLUMN: ARCHITECTURE BLUEPRINT ==================== -->
+  <g>
+    <!-- Eyebrow & whisper-quiet badge -->
+    <rect x="612" y="45.5" width="6" height="6" rx="1.5" fill="#52b788"/>
+    <text x="625" y="52.5" font-family='ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace' font-size="10.8" font-weight="600" letter-spacing="1.5" fill="#9a9283">SYSTEM ARCHITECTURE</text>
+
+    <rect x="1052" y="38" width="176" height="21" rx="10.5" fill="#193025" stroke="#2f5d47" stroke-width="1"/>
+    <text x="1140.0" y="52" text-anchor="middle" font-family='ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace' font-size="9.5" font-weight="600" letter-spacing="0.8" fill="#74c69d">PURE RUST · ZERO NETWORK</text>
+
+    <!-- Tier 1: Access Forms -->
+    
+    <g>
+      <rect x="612" y="82" width="145" height="56" rx="9" fill="#201e19" stroke="#3f3a31" stroke-width="1.15"/>
+      <text x="684.5" y="106" text-anchor="middle" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Arial, sans-serif' font-size="12.5" font-weight="600" fill="#f3f0e9">Rust Library</text>
+      <text x="684.5" y="124" text-anchor="middle" font-family='ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace' font-size="10.2" font-weight="500" fill="#9a9283">mindcore-runtime</text>
+    </g>
+    <g>
+      <rect x="769" y="82" width="145" height="56" rx="9" fill="#201e19" stroke="#3f3a31" stroke-width="1.15"/>
+      <text x="841.5" y="106" text-anchor="middle" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Arial, sans-serif' font-size="12.5" font-weight="600" fill="#f3f0e9">Native Shell</text>
+      <text x="841.5" y="124" text-anchor="middle" font-family='ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace' font-size="10.2" font-weight="500" fill="#9a9283">mindcore-nshm</text>
+    </g>
+    <g>
+      <rect x="926" y="82" width="145" height="56" rx="9" fill="#201e19" stroke="#3f3a31" stroke-width="1.15"/>
+      <text x="998.5" y="106" text-anchor="middle" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Arial, sans-serif' font-size="12.5" font-weight="600" fill="#f3f0e9">CLI &amp; MCP</text>
+      <text x="998.5" y="124" text-anchor="middle" font-family='ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace' font-size="10.2" font-weight="500" fill="#9a9283">mindcore-cli</text>
+    </g>
+    <g>
+      <rect x="1083" y="82" width="145" height="56" rx="9" fill="#201e19" stroke="#3f3a31" stroke-width="1.15"/>
+      <text x="1155.5" y="106" text-anchor="middle" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Arial, sans-serif' font-size="12.5" font-weight="600" fill="#f3f0e9">SPOKE Peer</text>
+      <text x="1155.5" y="124" text-anchor="middle" font-family='ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace' font-size="10.2" font-weight="500" fill="#9a9283">mindcore-daemon</text>
+    </g>
+
+    <!-- Connectors: Tier 1 -> Tier 2 (all four access forms converge into Mind Facade & SPI) -->
+    <g fill="none" stroke="#5b5549" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round">
+      <line x1="684.5" y1="138" x2="684.5" y2="156"/>
+      <line x1="841.5" y1="138" x2="841.5" y2="156"/>
+      <line x1="998.5" y1="138" x2="998.5" y2="156"/>
+      <line x1="1155.5" y1="138" x2="1155.5" y2="156"/>
+      <line x1="684.5" y1="156" x2="1155.5" y2="156"/>
+      <line x1="831.0" y1="156" x2="831.0" y2="170"/>
+    </g>
+    <circle cx="831.0" cy="156" r="2.2" fill="#5b5549"/>
+    <polygon points="826.8,167 835.2,167 831.0,174" fill="#52b788"/>
+
+    <!-- Tier 2: Mind Facade & SPI (Primary Kernel) -->
+    <g>
+      <rect x="612" y="174" width="438" height="78" rx="11" fill="#193025" stroke="#52b788" stroke-width="1.6"/>
+      <text x="831.0" y="206" text-anchor="middle" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Arial, sans-serif' font-size="16" font-weight="700" fill="#f3f0e9">Mind Facade &amp; SPI</text>
+      <text x="831.0" y="230" text-anchor="middle" font-family='ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace' font-size="11.2" font-weight="500" fill="#74c69d">Capture  ·  Review  ·  Recall  ·  Hybrid Search  ·  MindFrame</text>
+      <!-- Lateral callback port socket -->
+      <circle cx="1050" cy="213" r="3.4" fill="#161512" stroke="#52b788" stroke-width="1.4"/>
+    </g>
+
+    <!-- Lateral dashed connector: Host Callbacks -> Mind Facade & SPI -->
+    <line x1="1056" y1="213" x2="1074" y2="213" stroke="#6a6254" stroke-width="1.25" stroke-dasharray="3 2.5"/>
+    <polygon points="1059,209.2 1059,216.8 1053.5,213" fill="#6a6254"/>
+
+    <!-- Tier 2 Side Slot: Host Callbacks (dashed plug-in) -->
+    <g>
+      <rect x="1074" y="174" width="154" height="78" rx="11" fill="#161512" stroke="#6a6254" stroke-width="1.25" stroke-dasharray="5 3.5"/>
+      <text x="1151" y="195" text-anchor="middle" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Arial, sans-serif' font-size="11.5" font-weight="600" fill="#c5beb0">Host Callbacks</text>
+      <rect x="1091" y="203" width="120" height="18" rx="4.5" fill="#22201b" stroke="#38332b" stroke-width="1"/>
+      <text x="1151" y="215.5" text-anchor="middle" font-family='ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace' font-size="9.8" font-weight="500" fill="#9a9283">Embedder</text>
+      <rect x="1091" y="225" width="120" height="18" rx="4.5" fill="#22201b" stroke="#38332b" stroke-width="1"/>
+      <text x="1151" y="237.5" text-anchor="middle" font-family='ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace' font-size="9.8" font-weight="500" fill="#9a9283">Reasoner</text>
+    </g>
+
+    <!-- Connectors: Tier 2 -> Tier 3 (3 semantic layer branches) -->
+    <g fill="none" stroke="#5b5549" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round">
+      <line x1="831.0" y1="252" x2="831.0" y2="266"/>
+      <line x1="720" y1="266" x2="1120" y2="266"/>
+      <line x1="720" y1="266" x2="720" y2="278"/>
+      <line x1="920" y1="266" x2="920" y2="278"/>
+      <line x1="1120" y1="266" x2="1120" y2="278"/>
+    </g>
+    <circle cx="831.0" cy="266" r="2.2" fill="#5b5549"/>
+    <polygon points="716.2,276 723.8,276 720,282" fill="#6bb3b8"/>
+    <polygon points="916.2,276 923.8,276 920,282" fill="#52b788"/>
+    <polygon points="1116.2,276 1123.8,276 1120,282" fill="#e0a458"/>
+
+    <!-- Tier 3: Single Embedded Store -->
+    <g>
+      <rect x="612" y="282" width="616" height="120" rx="12" fill="#201e19" stroke="#3f3a31" stroke-width="1.2"/>
+      <text x="626" y="296.5" font-family='ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace' font-size="8.6" font-weight="600" letter-spacing="1.2" fill="#9a9283">SINGLE EMBEDDED STORE</text>
+
+      <!-- Three separated chambers -->
+      
+    <g>
+      <rect x="626" y="304" width="188" height="52" rx="8" fill="#1a2d2f" stroke="#6bb3b8" stroke-width="1.05" stroke-opacity="0.5"/>
+      <rect x="626" y="304" width="188" height="4" fill="#6bb3b8" clip-path="url(#ch-clip-en-dark-0)"/>
+      <text x="720" y="329.5" text-anchor="middle" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Arial, sans-serif' font-size="14" font-weight="600" fill="#f3f0e9">Memory</text>
+      <text x="720" y="346" text-anchor="middle" font-family='ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace' font-size="9.6" font-weight="600" letter-spacing="1.4" fill="#6bb3b8">HEARD</text>
+    </g>
+    <g>
+      <rect x="826" y="304" width="188" height="52" rx="8" fill="#183528" stroke="#52b788" stroke-width="1.05" stroke-opacity="0.5"/>
+      <rect x="826" y="304" width="188" height="4" fill="#52b788" clip-path="url(#ch-clip-en-dark-1)"/>
+      <text x="920" y="329.5" text-anchor="middle" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Arial, sans-serif' font-size="14" font-weight="600" fill="#f3f0e9">Knowledge</text>
+      <text x="920" y="346" text-anchor="middle" font-family='ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace' font-size="9.6" font-weight="600" letter-spacing="1.4" fill="#52b788">ADOPTED</text>
+    </g>
+    <g>
+      <rect x="1026" y="304" width="188" height="52" rx="8" fill="#302415" stroke="#e0a458" stroke-width="1.05" stroke-opacity="0.5"/>
+      <rect x="1026" y="304" width="188" height="4" fill="#e0a458" clip-path="url(#ch-clip-en-dark-2)"/>
+      <text x="1120" y="329.5" text-anchor="middle" font-family='-apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Arial, sans-serif' font-size="14" font-weight="600" fill="#f3f0e9">Cognition</text>
+      <text x="1120" y="346" text-anchor="middle" font-family='ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace' font-size="9.6" font-weight="600" letter-spacing="1.4" fill="#e0a458">JUDGED</text>
+    </g>
+
+      <!-- Foundation bar -->
+      <rect x="626" y="366" width="588" height="26" rx="6" fill="#161512" stroke="#302c25" stroke-width="1"/>
+      <text x="920" y="382.8" text-anchor="middle" font-family='ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace' font-size="10.8" font-weight="500" fill="#c5beb0">SQLite WAL   ·   Bare Git   ·   Append-Only Migrations</text>
+    </g>
+  </g>
+</svg>
