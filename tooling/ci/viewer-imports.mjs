@@ -28,6 +28,7 @@ const ALLOWED_MODULES = new Set([
   'agents-hub',
   'folder-source',
   'mindcore',
+  'viewer-embedder',
   'nsh',
   'nsh/base',
   'nsh/test',
@@ -49,9 +50,18 @@ const HOST_IMPORTERS = new Map([
 const MODULES = new Map([
   ['mindcore-nshm', 'mindcore'],
   ['mind-viewer-folder-source', 'folder-source'],
+  ['mind-viewer-embedder', 'viewer-embedder'],
   ['agents-hub-nshm', 'agents-hub'],
 ]);
 const REGISTRY_MODULES = { 'agents-hub-nshm': true };
+// The one app crate allowed exact MindCore path dependencies: its private
+// embedder module, and only on the two crates the embedding seam needs.
+const EMBEDDER_MANIFEST = join('ext', 'viewer-embedder', 'Cargo.toml');
+const EMBEDDER_MINDCORE_DEPENDENCIES = new Map([
+  ['mindcore-spi', join('crates', 'mindcore-spi')],
+  ['mindcore-nshm', join('crates', 'mindcore-nshm')],
+]);
+const MINDCORE_DEPENDENCY = /^mindcore(?:$|-)/;
 const SOURCE_EXTENSIONS = new Set(['.js', '.jsx', '.mjs', '.ts', '.tsx']);
 // Generated declarations and installed packages are output, not app source.
 const SKIPPED_DIRECTORIES = new Set(['.git', '.nsh', 'node_modules']);
@@ -335,8 +345,11 @@ function checkViewer(appDir) {
       if (pkg.name !== name) {
         fail('nsh.json', `${name} path ${dependency.path} carries package ${pkg.name}`);
       }
-      if (module === 'folder-source' && !isInside(root, target)) {
+      if ((module === 'folder-source' || module === 'viewer-embedder') && !isInside(root, target)) {
         fail('nsh.json', `${name} must live inside the application`);
+      }
+      if (module === 'viewer-embedder' && !(Array.isArray(pkg.publish) && pkg.publish.length === 0)) {
+        fail('nsh.json', `${name} must declare publish = false`);
       }
     }
   }
@@ -407,7 +420,7 @@ function checkViewer(appDir) {
       }
       fail(
         where,
-        `"${specifier}" is not an allowed module; Mind operations use "mindcore", the picker "folder-source" and harness operations use "agents-hub"`,
+        `"${specifier}" is not an allowed module; Mind operations use "mindcore", the picker "folder-source", optional embeddings "viewer-embedder" and harness operations use "agents-hub"`,
       );
     };
     const extension = extname(file);
@@ -470,17 +483,39 @@ function checkViewer(appDir) {
     }
   }
 
-  // 4. The application's own crate holds no MindCore edge.
+  // 4. Only the private embedder crate may hold exact MindCore path edges,
+  // and only on the two crates its embedding seam needs. Every other app crate
+  // keeps zero MindCore edges, and any other MindCore declaration fails closed.
+  const repository = resolve(root, '..', '..');
+  const embedderManifest = resolve(root, EMBEDDER_MANIFEST);
   const manifests = walk(root, (path) => basename(path) === 'Cargo.toml');
   for (const file of manifests) {
     const shown = relative(process.cwd(), file);
     const pkg = cargoPackage(file, cargoPackages, fail);
     if (!pkg) continue;
+    const isEmbedder = resolve(file) === embedderManifest;
     // Cargo reports the package in `name` and the local alias in `rename`.
-    for (const { name } of pkg.dependencies) {
-      if (/^mindcore\b/.test(name)) {
-        fail(shown, `${name} is a MindCore dependency; the application's own crate depends on none`);
+    for (const { name, path, source } of pkg.dependencies) {
+      if (!MINDCORE_DEPENDENCY.test(name)) continue;
+      if (isEmbedder) {
+        const expected = EMBEDDER_MINDCORE_DEPENDENCIES.get(name);
+        if (expected === undefined) {
+          fail(
+            shown,
+            `${name} is a MindCore dependency; only mindcore-spi and mindcore-nshm are allowed in ext/viewer-embedder`,
+          );
+          continue;
+        }
+        const resolvedPath = typeof path === 'string' && path.length > 0 ? resolve(path) : null;
+        if (resolvedPath !== resolve(repository, expected) || source !== null) {
+          fail(
+            shown,
+            `${name} must be an exact path dependency on ${expected.replaceAll('\\', '/')}`,
+          );
+        }
+        continue;
       }
+      fail(shown, `${name} is a MindCore dependency; the application's own crate depends on none`);
     }
   }
 

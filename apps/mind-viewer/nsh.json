@@ -13,8 +13,12 @@
       "path": "ext/folder-source",
       "version": "^0.3.0"
     },
+    "mind-viewer-embedder": {
+      "path": "ext/viewer-embedder",
+      "version": "^0.3.0"
+    },
     "agents-hub-nshm": {
-      "version": "0.5.0",
+      "version": "0.5.1",
       "features": [
         "all-drivers"
       ]
