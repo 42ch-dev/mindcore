@@ -34,7 +34,7 @@ SPOKE Connect is the cross-process contract, and no HTTP endpoint exists.
 
 `crates/mindcore-nshm` is not a served API and carries no transport.
 It is the only in-process TypeScript-host form, exporting the typed `"mindcore"` module for Native Shell engines.
-See [The Native Shell form](quickstart.md#the-native-shell-form) for the usage guide and API summary, and [`native-shell-module.md`](../.agents/specs/architecture/native-shell-module.md) for the normative contract.
+See [The Native Shell form](quickstart.md#the-native-shell-form) for the usage guide and pointers to the module README and consumer fixture, and [`native-shell-module.md`](../.agents/specs/architecture/native-shell-module.md) for the normative contract.
 To serve peers, assemble `MindcoreServe` or run `mindcore-daemon`.
 
 ## Run the reference host
