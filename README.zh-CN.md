@@ -65,7 +65,7 @@ nsh add mindcore-nshm
 
 Native Shell 模块在自身进程内调用 facade，TSX 只导入 `"mindcore"`。连接 daemon 的 TypeScript 宿主使用 SPOKE 对端形态。四种形态都通过 `mindcore-sqlite` 读写同一个 SQLite 存储。详见[服务对端](docs/serving.md)与 [CLI 与 stdio MCP](docs/cli-mcp.md)。
 
-可选语义嵌入由外层 [mindcore-embed](crates/mindcore-embed/README.md) 提供，Native Shell 宿主使用 [mindcore-embed-nshm](crates/mindcore-embed-nshm/README.md)。核心 crate 不依赖这两个包并保持零网络，而使用同一模型的消费方共享同一个规范的 `EmbeddingIdentity` 和向量分区。
+可选语义嵌入由外层 [mindcore-embed](crates/mindcore-embed/README.md) 提供，Native Shell 宿主使用 [mindcore-embed-nshm](crates/mindcore-embed-nshm/README.md)。核心 crate 不依赖这两个包并保持零网络，且只有 `provider`、`model`、`model_version` 和 `dim` 全部一致时，消费方才共享同一个规范的 `EmbeddingIdentity` 和向量分区。
 
 ## 存储与保证
 

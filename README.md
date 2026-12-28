@@ -65,7 +65,7 @@ All four forms reach one kernel and apply the same live-grant admission rule. Be
 
 The Native Shell module calls the facade in process; TSX imports only `"mindcore"`. A TypeScript host that connects to a daemon uses the SPOKE peer form. Every form reads and writes the same SQLite store through `mindcore-sqlite`. See [Serve a peer](docs/serving.md) and [CLI and stdio MCP](docs/cli-mcp.md).
 
-Optional semantic embeddings live in the outer [mindcore-embed](crates/mindcore-embed/README.md) crate, with Native Shell support in [mindcore-embed-nshm](crates/mindcore-embed-nshm/README.md). Core crates never depend on them and stay zero-network, and consumers that share a model share one canonical `EmbeddingIdentity` and one vector partition.
+Optional semantic embeddings live in the outer [mindcore-embed](crates/mindcore-embed/README.md) crate, with Native Shell support in [mindcore-embed-nshm](crates/mindcore-embed-nshm/README.md). Core crates never depend on them and stay zero-network, and consumers share one canonical `EmbeddingIdentity` and one vector partition only when `provider`, `model`, `model_version`, and `dim` all match.
 
 ## Storage and guarantees
 

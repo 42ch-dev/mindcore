@@ -32,21 +32,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("{}: {:?}", server.endpoint, server.models);
     }
 
-    let embedder = HttpEmbedder::new(HttpEmbedderConfig {
+    let mut config = HttpEmbedderConfig {
         endpoint: "http://127.0.0.1:11434/v1/embeddings".to_owned(),
         model: "nomic-embed-text".to_owned(),
         provider: ProviderPreset::Ollama,
         provider_id_override: None,
         model_version: String::new(), // Empty selects the default model version.
-        dim: Some(768), // A known dimension makes Embedder::identity() return Some.
+        dim: None, // No assumed dimension before the probe.
         api_key: None,
         limits: DEFAULT_LIMITS,
         batch_size: DEFAULT_BATCH_SIZE,
-    })?;
+    };
 
     // Sends the fixed probe text and returns the canonical identity it learns.
-    let identity = embedder.probe()?;
-    println!("provider={} dim={}", identity.provider_id, identity.dim);
+    let probe_client = HttpEmbedder::new(config.clone())?;
+    let learned = probe_client.probe()?;
+    println!("provider={} dim={}", learned.provider_id, learned.dim);
+
+    // Pin the learned dimension so the injected client carries that identity.
+    config.dim = Some(learned.dim);
+    let embedder = HttpEmbedder::new(config)?;
 
     let app = MindcoreCliBuilder::new()
         .providers(MindProviders {
@@ -58,11 +63,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-`MindcoreCliBuilder::embedder` is the shorthand when you inject only an `Embedder`. `HttpEmbedder` implements `mindcore_spi::Embedder`, and `Embedder::identity()` returns only the pre-known `dim` from `HttpEmbedderConfig`. `probe()` returns the learned identity without storing it on the client, so set `dim` to the model's dimension for hybrid retrieval. Use `batch_size: 0` to select `DEFAULT_BATCH_SIZE`.
+`MindcoreCliBuilder::embedder` is the shorthand when you inject only an `Embedder`. `HttpEmbedder` implements `mindcore_spi::Embedder`, and `Embedder::identity()` returns an `Option<&EmbeddingIdentity>` that is `Some` only when `HttpEmbedderConfig` sets `dim` and `None` otherwise. `probe()` returns the learned identity without storing it on the client, so the example passes `learned.dim` into the injected client's config. Set `dim` to the serving model's dimension for hybrid retrieval. Use `batch_size: 0` to select `DEFAULT_BATCH_SIZE`.
 
 ## Source alignment
 
-Once this crate is published to crates.io, use matching published crates.io versions of the Mindcore crates. Until then, or when building unpublished changes, build all Mindcore crates from Git pinned to one Git revision. Do not mix registry and Git sources, or a host can load two copies of the same types.
+Once this crate is published to crates.io, use matching published crates.io versions of the Mindcore family and SPOKE cohort. Until then, or when building unpublished changes, build the Mindcore family and SPOKE cohort from Git pinned to one Git revision. Do not mix registry and Git sources, or a host can load two copies of the same types.
 
 ## Documentation
 

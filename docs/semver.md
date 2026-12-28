@@ -10,7 +10,7 @@
 
 Publishing follows the topological order of `PUBLISHABLE`. Each public crate pins the registry version of the crates it depends on, so this order lets crates.io resolve every upload. The order does not claim that every crate depends on every earlier crate.
 
-`mindcore-embed` and `mindcore-embed-nshm` are outer adapter crates in `PUBLISHABLE` and follow its topological order. No core crate depends on either one, so core dependency closures keep HTTP and TLS transports out. `mindcore-embed` builds the canonical shared `EmbeddingIdentity` (provider, model, model version, and dimension, with no host application name), so consumers using the same model share one SQLite vector partition.
+`mindcore-embed` and `mindcore-embed-nshm` are outer adapter crates in `PUBLISHABLE` and follow its topological order. No core crate depends on either one, so core dependency closures keep HTTP and TLS transports out. `mindcore-embed` builds the canonical shared `EmbeddingIdentity` (provider, model, model version, and dimension, with no host application name), so consumers share one SQLite vector partition only when all four values match.
 
 Entry-point crates are the supported surface for hosts. Their internal foundation crates publish alongside them because crates.io requires transitive dependencies in a public dependency graph to publish with the entry-point crates. Private crates under `crates/` and app-owned Native Shell module crates under `apps/mind-viewer/ext/` set `publish = false` and refuse `cargo publish`. They build only from a checkout as delivery tools, viewer extensions, and internal test crates, not as supported public APIs.
 
