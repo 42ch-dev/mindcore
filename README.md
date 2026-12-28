@@ -54,7 +54,7 @@ Start with [Quick start with one Mind in process](docs/quickstart.md), then read
 
 ## Four ways to reach one Mind
 
-All four forms reach one kernel and apply the same live-grant admission rule. The cross-process contract is SPOKE Connect. There is no HTTP API.
+All four forms reach one kernel and apply the same live-grant admission rule. Before reading any target, Mindcore admits the `(principal, Mind)` pair against live grants. The cross-process contract is SPOKE Connect. There is no HTTP API.
 
 | Form | Carried by | Use it for |
 | --- | --- | --- |

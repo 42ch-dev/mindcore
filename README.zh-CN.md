@@ -54,7 +54,7 @@ nsh add mindcore-nshm
 
 ## 四种接入方式
 
-四种形态都通向同一个内核，并遵守同一条实时授权准入规则。跨进程契约是 SPOKE Connect，不包含 HTTP API。
+四种形态都通向同一个内核，并遵守同一条实时授权准入规则。读取任何目标前，Mindcore 会先按实时授权准入 `(principal, Mind)`。跨进程契约是 SPOKE Connect，不包含 HTTP API。
 
 | 形态 | 由谁承载 | 适用对象 |
 | --- | --- | --- |
