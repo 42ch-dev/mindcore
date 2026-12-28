@@ -248,9 +248,10 @@ impl Sweeper {
         // total order the selection already uses.
         let mut cursor: Option<(String, String, String, String)> = None;
         let mut handled = 0usize;
-        // One acquisition budget for the whole release scan: the first row that has to wait
-        // spends it, and every later row in this pass skips immediately instead of re-timing.
-        let release_deadline = std::time::Instant::now() + SETTLEMENT_FENCE_WAIT;
+        // One acquisition budget for the whole release scan: only contended waits spend it, so
+        // pre-release reads, uncontended releases and the test park leave it intact, while a
+        // timed-out wait zeroes it and every later row skips immediately instead of re-timing.
+        let mut release_wait_budget = SETTLEMENT_FENCE_WAIT;
         while handled < self.pass_budget {
             let remaining = i64::try_from(self.pass_budget - handled).unwrap_or(i64::MAX);
             let rows = match expired_intents_after(
@@ -373,7 +374,13 @@ impl Sweeper {
                 let _registration = store
                     .mutating_work_registry()
                     .map(|registry| registry.register());
-                match release_background(&db.connection, &store, &observed, release_deadline).await
+                match release_background(
+                    &db.connection,
+                    &store,
+                    &observed,
+                    &mut release_wait_budget,
+                )
+                .await
                 {
                     SpokeResult::Ok(Release::Released) => {
                         report.released.push(request_id);
@@ -554,6 +561,41 @@ async fn within<T>(
             return Poll::Ready(Some(output));
         }
         if delay.poll(cx).is_ready() {
+            return Poll::Ready(None);
+        }
+        Poll::Pending
+    })
+    .await
+}
+
+/// Wait up to the scan's remaining acquisition budget for `work`.
+///
+/// Only time actually spent suspended on `Poll::Pending` is deducted: an immediately-ready first
+/// poll spends nothing, and a wait that reaches the budget zeroes it so later rows skip at once.
+async fn within_budget<T>(
+    timer: &dyn mindcore_spi::Timer,
+    budget: &mut Duration,
+    work: impl Future<Output = T>,
+) -> Option<T> {
+    let allowance = *budget;
+    if allowance.is_zero() {
+        return None;
+    }
+    let mut work = Box::pin(work);
+    let mut delay = timer.sleep(allowance);
+    let mut started: Option<std::time::Instant> = None;
+    poll_fn(|cx| {
+        if let Poll::Ready(output) = work.as_mut().poll(cx) {
+            if let Some(started) = started {
+                *budget = (*budget).saturating_sub(started.elapsed());
+            }
+            return Poll::Ready(Some(output));
+        }
+        if started.is_none() {
+            started = Some(std::time::Instant::now());
+        }
+        if delay.poll(cx).is_ready() {
+            *budget = Duration::ZERO;
             return Poll::Ready(None);
         }
         Poll::Pending
@@ -830,8 +872,8 @@ pub async fn release(
     .await
 }
 
-/// The background pass's release: it waits for the tenant exclusion with the same bounded patience
-/// a settlement uses, and answers [`Release::Skipped`] when it cannot have it, so one held writer
+/// The background pass's release: it waits for the tenant exclusion with the scan's remaining
+/// acquisition budget, and answers [`Release::Skipped`] when it cannot have it, so one held writer
 /// never stalls a sweep or its shutdown.
 ///
 /// It holds no declaration, so a publication it settles records no display path; only the owner's
@@ -840,7 +882,7 @@ pub(crate) async fn release_background(
     connection: &ConnectionHandle,
     store: &GitDocumentStore,
     observed: &WriteIntent,
-    deadline: std::time::Instant,
+    budget: &mut Duration,
 ) -> SpokeResult<Release> {
     release_holding(
         connection,
@@ -848,7 +890,7 @@ pub(crate) async fn release_background(
         observed,
         None,
         FenceWait::Skip,
-        Some(deadline),
+        Some(budget),
         &[],
     )
     .await
@@ -870,12 +912,17 @@ pub(crate) async fn release_holding(
     observed: &WriteIntent,
     held: Option<crate::knowledge::store::StoreOwnership>,
     wait: FenceWait,
-    deadline: Option<std::time::Instant>,
+    budget: Option<&mut Duration>,
     metadata: &[(String, KnowledgeEntry)],
 ) -> SpokeResult<Release> {
     if let Some(answer) = ReleaseCleanup::terminal(observed) {
         return SpokeResult::Ok(answer);
     }
+    let mut fallback_budget = SETTLEMENT_FENCE_WAIT;
+    let budget: &mut Duration = match budget {
+        Some(budget) => budget,
+        None => &mut fallback_budget,
+    };
     // A release takes no SQLite fence, so the tenant's writer exclusion is what keeps a competing
     // publication or settlement out from the first Git read to I3. It is acquired first, and the
     // drain registration is taken with it so the caller's cancellation cannot empty the registry
@@ -886,19 +933,12 @@ pub(crate) async fn release_holding(
             let exclusion = match wait {
                 FenceWait::Wait => store.acquire_writer_exclusion().await,
                 FenceWait::Skip => {
-                    // One patience for the whole release scan: each row spends what the scan has
-                    // left, and an exhausted scan skips every remaining row without re-timing.
-                    let left = deadline
-                        .map(|deadline| {
-                            deadline.saturating_duration_since(std::time::Instant::now())
-                        })
-                        .unwrap_or(SETTLEMENT_FENCE_WAIT);
-                    if left.is_zero() {
-                        return SpokeResult::Ok(Release::Skipped);
-                    }
-                    match within(
+                    // One budget for the whole release scan: each row deducts only the time it
+                    // spent waiting for the exclusion, and an exhausted budget skips every
+                    // remaining row without re-timing.
+                    match within_budget(
                         store.services().timer(),
-                        left,
+                        budget,
                         store.acquire_writer_exclusion(),
                     )
                     .await
@@ -931,15 +971,23 @@ pub(crate) async fn release_holding(
             }
         },
         FenceWait::Skip => {
-            let left = deadline
-                .map(|deadline| deadline.saturating_duration_since(std::time::Instant::now()))
-                .unwrap_or(SETTLEMENT_FENCE_WAIT);
-            if left.is_zero() {
+            if budget.is_zero() {
                 return SpokeResult::Ok(Release::Skipped);
             }
-            match connection.acquire_with_timeout(left).await {
-                Ok(lease) => lease,
-                Err(_) => return SpokeResult::Ok(Release::Skipped),
+            let allowance = *budget;
+            match within_budget(
+                store.services().timer(),
+                budget,
+                connection.acquire_with_timeout(allowance),
+            )
+            .await
+            {
+                Some(Ok(lease)) => lease,
+                Some(Err(mindcore_sqlite::StoreError::AcquireTimeout)) => {
+                    *budget = Duration::ZERO;
+                    return SpokeResult::Ok(Release::Skipped);
+                }
+                _ => return SpokeResult::Ok(Release::Skipped),
             }
         }
     };
@@ -2178,11 +2226,10 @@ mod tests {
     }
 
     /// QC3-2 / PR #163: a held staging lock is local to its intent. The pass skips that row — no
-    /// tenant failure, no release budget consumed — but the release scan spends one acquisition
-    /// window for the whole pass: a row whose release attempt exhausts it (the busy ref wait here)
-    /// leaves the rows behind it for the next pass instead of re-timing per row.
+    /// tenant failure, no release budget consumed — and a busy ref is productive release work,
+    /// not an acquisition wait, so the row behind it still releases in the same pass.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_busy_staging_ref_skips_its_row_and_the_scan_window_is_spent_once() {
+    async fn a_busy_staging_ref_skips_its_row_without_spending_the_wait_budget() {
         let world = world(&["acme"]).await;
         let tenant = &world.tenants["acme"];
         for (request, entry) in [("req-one", "alpha"), ("req-two", "beta")] {
@@ -2218,12 +2265,12 @@ mod tests {
             without_metadata(&report),
             SweepReport {
                 settled: Vec::new(),
-                released: Vec::new(),
-                skipped: vec!["req-one".to_string(), "req-two".to_string()],
+                released: vec!["req-two".to_string()],
+                skipped: vec!["req-one".to_string()],
                 failures: 0,
                 ..SweepReport::default()
             },
-            "the busy row spends the scan's one acquisition window; the row behind it waits"
+            "the busy row is skipped without spending acquisition budget, so the row behind it releases"
         );
         assert_eq!(
             read_row(&tenant.db, PRINCIPAL, "req-one").await.state,
@@ -2232,8 +2279,8 @@ mod tests {
         );
         assert_eq!(
             read_row(&tenant.db, PRINCIPAL, "req-two").await.state,
-            IntentState::Staging,
-            "the deferred row keeps its reservation for a later pass"
+            IntentState::Released,
+            "the row behind the busy one still released in this pass"
         );
         assert!(
             expect_ok(
@@ -2244,12 +2291,11 @@ mod tests {
             "nothing released a claim the busy row still owns"
         );
         std::fs::remove_file(&guard).expect("release the staging lock");
-        let mut released = sweep(&sweeper(&world, 64)).await.released;
-        released.sort();
+        let released = sweep(&sweeper(&world, 64)).await.released;
         assert_eq!(
             released,
-            vec!["req-one".to_string(), "req-two".to_string()],
-            "the next pass, with a fresh window, releases both rows"
+            vec!["req-one".to_string()],
+            "the next pass releases the row the busy lock deferred"
         );
     }
 
@@ -3148,6 +3194,144 @@ mod tests {
             matches!(released, SpokeResult::Ok(Release::Released)),
             "the tenant released the row after the conflict cleared: {released:?}"
         );
+    }
+
+    /// Regression (a): the release budget is not a wall clock started before the scan. Time spent
+    /// parked before `release_background` — here past `SETTLEMENT_FENCE_WAIT` — leaves an
+    /// uncontended release free to run instead of falsely skipping the row.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_paused_row_past_the_fence_wait_still_releases_uncontended() {
+        let world = world(&["acme"]).await;
+        let tenant = &world.tenants["acme"];
+        admit(&tenant.db, PRINCIPAL, "req-paused", &["alpha"], EXPIRED).await;
+        let attempt = begin_attempt(
+            &tenant.db,
+            &tenant.store,
+            PRINCIPAL,
+            "req-paused",
+            &["alpha"],
+            EXPIRED,
+        )
+        .await;
+        let _candidate = stage(&tenant.store, &attempt, PRINCIPAL, "req-paused", "alpha").await;
+
+        let key = row_gate(&tenant.db, PRINCIPAL, "req-paused");
+        let root_gate = gate::RootGuard::new(&tenant.db.repo_path);
+        root_gate.arm(&key);
+        let passing = sweeper(&world, 64);
+        let running = tokio::spawn(async move {
+            match passing.run_once().await {
+                Ok(report) => report,
+                Err(reject) => panic!("the sweep: {reject:?}"),
+            }
+        });
+        if let Err(error) = root_gate.wait_until_parked_timeout(&key, Duration::from_secs(10)) {
+            root_gate.release(&key);
+            panic!("{error}");
+        }
+        tokio::time::sleep(SETTLEMENT_FENCE_WAIT + Duration::from_millis(100)).await;
+        root_gate.release(&key);
+
+        let report = tokio::time::timeout(Duration::from_secs(10), running)
+            .await
+            .expect("the pass finished")
+            .expect("the pass task");
+        assert_eq!(
+            report.released,
+            vec!["req-paused".to_string()],
+            "the uncontended release ran after the park: {report:?}"
+        );
+        assert!(
+            report.skipped.is_empty() && report.failures == 0,
+            "{report:?}"
+        );
+        assert_eq!(
+            read_row(&tenant.db, PRINCIPAL, "req-paused").await.state,
+            IntentState::Released
+        );
+    }
+
+    /// Regression (b): one scan shares one contended acquisition budget. Several expired rows
+    /// behind a held writer exclusion spend `SETTLEMENT_FENCE_WAIT` once, and the rows after the
+    /// budget ran out skip immediately instead of re-timing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_contended_scan_spends_the_wait_budget_once() {
+        let world = world(&["acme"]).await;
+        let tenant = &world.tenants["acme"];
+        let rows = [
+            ("req-wait-a", "alpha"),
+            ("req-wait-b", "beta"),
+            ("req-wait-c", "gamma"),
+        ];
+        for (request, entry) in rows {
+            admit(&tenant.db, PRINCIPAL, request, &[entry], EXPIRED).await;
+            let attempt = begin_attempt(
+                &tenant.db,
+                &tenant.store,
+                PRINCIPAL,
+                request,
+                &[entry],
+                EXPIRED,
+            )
+            .await;
+            let _candidate = stage(&tenant.store, &attempt, PRINCIPAL, request, entry).await;
+        }
+
+        let key = row_gate(&tenant.db, PRINCIPAL, "req-wait-a");
+        let root_gate = gate::RootGuard::new(&tenant.db.repo_path);
+        root_gate.arm(&key);
+        let passing = sweeper(&world, 64);
+        let running = tokio::spawn(async move {
+            match passing.run_once().await {
+                Ok(report) => report,
+                Err(reject) => panic!("the sweep: {reject:?}"),
+            }
+        });
+        if let Err(error) = root_gate.wait_until_parked_timeout(&key, Duration::from_secs(10)) {
+            root_gate.release(&key);
+            panic!("{error}");
+        }
+        // Spend past the fence wait before the first contended acquisition, then hold the
+        // exclusion the scan needs.
+        tokio::time::sleep(SETTLEMENT_FENCE_WAIT + Duration::from_millis(100)).await;
+        let held = tenant.store.acquire_writer_exclusion().await;
+        let began = std::time::Instant::now();
+        root_gate.release(&key);
+
+        let report = tokio::time::timeout(Duration::from_secs(10), running)
+            .await
+            .expect("the pass finished")
+            .expect("the pass task");
+        let elapsed = began.elapsed();
+        drop(held);
+        assert_eq!(
+            report.skipped,
+            vec![
+                "req-wait-a".to_string(),
+                "req-wait-b".to_string(),
+                "req-wait-c".to_string()
+            ],
+            "every contended row skipped: {report:?}"
+        );
+        assert!(
+            report.released.is_empty() && report.failures == 0,
+            "{report:?}"
+        );
+        assert!(
+            elapsed >= SETTLEMENT_FENCE_WAIT,
+            "the scan waited its one budget for the held exclusion: {elapsed:?}"
+        );
+        assert!(
+            elapsed <= SETTLEMENT_FENCE_WAIT + Duration::from_millis(400),
+            "later rows spent no second budget: {elapsed:?}"
+        );
+        for (request, _) in rows {
+            assert_eq!(
+                read_row(&tenant.db, PRINCIPAL, request).await.state,
+                IntentState::Staging,
+                "a skipped row stays for the next pass"
+            );
+        }
     }
 
     /// Q01-AC51/AC52: a background settlement that cannot take the tenant exclusion inside its
