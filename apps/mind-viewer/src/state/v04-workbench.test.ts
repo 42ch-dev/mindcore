@@ -211,6 +211,12 @@ test("loadContextPreview injects retrieval.query on bridge success and reports h
   const retrieval = handle.frames[0]?.["retrieval"] as Record<string, unknown>;
   expect(retrieval["text"]).toBe("夜间值守");
   expect(retrieval["query"]).toEqual(VECTOR);
+  // retrieval.query is typed as unknown on the fake handle's captured input.
+  const query = retrieval["query"] as { identity: { providerId: string; modelId: string; modelVersion: string; dim: number } };
+  expect(query.identity.providerId).toBe(VECTOR.identity.providerId);
+  expect(query.identity.modelId).toBe(VECTOR.identity.modelId);
+  expect(query.identity.modelVersion).toBe(VECTOR.identity.modelVersion);
+  expect(query.identity.dim).toBe(VECTOR.identity.dim);
   expect(preview.retrieval).toEqual({
     mode: "hybrid",
     enabled: true,
@@ -233,6 +239,53 @@ test("loadContextPreview injects retrieval.query on bridge success and reports h
   expect(preview.budgetedHits.find((item) => item.key === "memory:rec_1")?.manual).toBe(true);
   expect(preview.budgetedHits.find((item) => item.key === "knowledge:ke_2")?.manual).toBeUndefined();
   expect(preview.empty).toBe(false);
+});
+
+test("loadContextPreview passes the store bridge cached embedder identity for the configured model on retrieval.query", async () => {
+  const embedCalls: string[] = [];
+  const store = createEmbedderStore({
+    probe: async () => true,
+    embed: async (config, text) => {
+      embedCalls.push(text);
+      return {
+        vector: [0.25, -0.5, 0.75],
+        identity: {
+          providerId: "viewer-embedder",
+          modelId: config.model,
+          modelVersion: "2026-12-28",
+          dim: 3,
+        },
+      };
+    },
+  });
+  try {
+    store.setDraft(DEFAULT_EMBEDDER_ENDPOINT);
+    store.setModel(DEFAULT_EMBEDDER_MODEL);
+    await store.setEnabled(true);
+    expect(store.status()).toBe("reachable");
+
+    const handle = fakeHandle({});
+    await loadContextPreview(
+      "mind_1",
+      "夜间值守",
+      "standard",
+      { client: fakeClient(handle) },
+      { embedder: store.bridge(), embedderEndpoint: DEFAULT_EMBEDDER_ENDPOINT },
+    );
+    expect(embedCalls).toEqual(["夜间值守"]);
+    const retrieval = handle.frames[0]?.["retrieval"] as Record<string, unknown>;
+    const query = retrieval["query"] as { vector: number[]; identity: Record<string, unknown> };
+    expect(query.vector).toEqual([0.25, -0.5, 0.75]);
+    expect(query.identity).toEqual({
+      providerId: "viewer-embedder",
+      modelId: "nomic-embed-text",
+      modelVersion: "2026-12-28",
+      dim: 3,
+    });
+    expect(query.identity["modelId"]).toBe(DEFAULT_EMBEDDER_MODEL);
+  } finally {
+    await store.disable();
+  }
 });
 
 test("loadContextPreview falls back to keyword when the bridge fails or returns null, and reports no fallback without a bridge", async () => {

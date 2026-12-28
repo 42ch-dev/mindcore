@@ -718,11 +718,41 @@ test("AC-3.4 memory edit with conflict draft preservation and refresh, memory re
     await app.waitFor("id:add-error");
     expect(app.texts()).toContain("请先填写内容。");
     const addedKnowledge = "补充知识：东侧备用雪杖已入库。";
+    const addedKnowledgeSourceNote = "来源说明：装备库清点员口述登记。";
     await app.type("id:add-input", addedKnowledge);
+    await app.type("id:add-note", addedKnowledgeSourceNote);
+    expect(app.value("id:add-note")).toBe(addedKnowledgeSourceNote);
     await app.press("id:add-confirm");
     await app.waitFor("id:add-dialog", { state: "gone" });
     await app.waitUntil(() => app.texts().includes("已补充一条知识，检索与上下文预览已更新。"));
     await app.waitUntil(() => app.texts().includes(addedKnowledge));
+
+    // The add-note value typed in the UI reaches addKnowledgeNote and persists on the entry.
+    const verifier = await openClient(root);
+    try {
+      const handle = await verifier.openMind(mindId);
+      try {
+        const page = await handle.knowledgeListPage({ limit: 64 });
+        // body and extensions are unknown wire bags on KnowledgeEntryView.
+        const addedEntry = page.entries.find((item) => {
+          const body = item.body as { summary?: string } | null;
+          return body?.summary === addedKnowledge;
+        });
+        expect(addedEntry).toBeDefined();
+        expect(addedEntry?.entryType).toBe("fact");
+        const extensions = addedEntry?.extensions as {
+          mindcore?: { note?: string; provenance_kind?: string };
+        } | undefined;
+        const provenance = extensions?.mindcore;
+        expect(provenance?.note).toBe(addedKnowledgeSourceNote);
+        expect(provenance?.note).not.toBe(addedKnowledge);
+        expect(provenance?.provenance_kind).toBe("manual_note");
+      } finally {
+        handle.close();
+      }
+    } finally {
+      await verifier.close();
+    }
 
     // Revoke K2 through knowledge revoke dialog and inspect kernel retired list.
     await replaceInput(app, "id:workbench-search-input", K2);

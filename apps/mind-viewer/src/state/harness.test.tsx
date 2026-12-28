@@ -2,7 +2,7 @@
 // rail trigger on wide and narrow windows, the single settings dialog with conditional
 // switchers and 重新检测, shared selection and Storage persistence, keyboard and unclipped
 // layout, import-sheet consent collapsed by default, and fail-closed sanitized states.
-import { expect, open, test, type App } from "nsh/test";
+import { expect, open, test, type App, type LayoutTreeNode } from "nsh/test";
 import {
   ANALYZED_SENTENCE,
   DISCOVERING_SENTENCE,
@@ -533,6 +533,21 @@ function launchModelPicker(
   });
 }
 
+/** Returns the frame of the open ModelPicker popup's list scroll viewport. */
+function openListPopupBox(app: App): LayoutTreeNode["frame"] | null {
+  const hasOption = (node: LayoutTreeNode): boolean =>
+    node.testID === "mp-option-0" || node.children.some(hasOption);
+  const findScroll = (nodes: LayoutTreeNode[]): LayoutTreeNode["frame"] | null => {
+    for (const node of nodes) {
+      if (node.type === "scroll" && hasOption(node)) return node.frame;
+      const nested = findScroll(node.children);
+      if (nested) return nested;
+    }
+    return null;
+  };
+  return findScroll(app.layoutTree());
+}
+
 test("ModelPicker opens with group headers under filterable=false and top chips, filters by query and chip, and clears", async () => {
   const app = await launchModelPicker(pickerModels(), { initialKey: "k-luna" });
   try {
@@ -709,8 +724,17 @@ for (const [width, height] of [[860, 760], [360, 680]] as const) {
       // Open the list and press a chip on the last wrapped row by pointer while popup stays open.
       await app.press("id:mp-input");
       await app.waitUntil(() => app.count("role:option") > 0);
+      await app.waitUntil(() => {
+        const chips = app.layout("id:mp-chips");
+        const popup = openListPopupBox(app);
+        return !!chips && !!popup && popup.y >= chips.y + chips.height;
+      });
       const chipsBox = app.layout("id:mp-chips");
+      const popupBox = openListPopupBox(app);
       if (!chipsBox) throw new Error("missing mp-chips layout");
+      if (!popupBox) throw new Error("missing open list popup layout");
+      expect(popupBox.y).toBeGreaterThanOrEqual(chipsBox.y + chipsBox.height);
+      expect(popupBox.height).toBeGreaterThan(0);
       await app.press("id:mp-chip-mistral");
       await app.waitUntil(() => app.accessibility("id:mp-chip-mistral")?.pressed === "true");
       await app.press("id:mp-chip-all");
@@ -761,6 +785,57 @@ for (const [width, height] of [[860, 760], [360, 680]] as const) {
     }
   }, 30_000);
 }
+
+test("ModelPicker I-000470 at 360x680: multi-line wrapped chips never overlap the open list and list stays usable", async () => {
+  const providers = [
+    "amazon-bedrock", "google-vertex-ai", "azure-openai-service", "openai", "deepseek",
+    "anthropic", "mistral-ai", "together-ai", "groq", "openrouter",
+  ];
+  const models: SelectorModel[] = providers.flatMap((provider, pi) =>
+    [1, 2, 3, 4].map((n) => ({
+      key: `${provider}-${n}`,
+      label: `${provider} / extended-model-identifier-${n}`,
+      provider,
+      modelId: `extended-model-identifier-${n}`,
+      tier: "pure_reasoning" as const,
+      harness: "omp",
+      sub: `工作站 ${pi} · openai-completions`,
+    })),
+  );
+  const app = await launchModelPicker(models, {
+    initialKey: models[0].key, width: 360, height: 680, narrow: true,
+  });
+  try {
+    await app.waitFor("id:mp-input");
+    await app.press("id:mp-input");
+    await app.waitUntil(() => app.count("role:option") > 0);
+    await app.waitUntil(() => {
+      const chips = app.layout("id:mp-chips");
+      const popup = openListPopupBox(app);
+      return !!chips && !!popup && chips.height > 24 && popup.y >= chips.y + chips.height;
+    });
+    const chipsBox = app.layout("id:mp-chips");
+    const popupBox = openListPopupBox(app);
+    if (!chipsBox) throw new Error("missing mp-chips layout");
+    if (!popupBox) throw new Error("missing open list popup layout");
+    expect(chipsBox.height).toBeGreaterThan(24);
+    expect(popupBox.y).toBeGreaterThanOrEqual(chipsBox.y + chipsBox.height);
+    expect(popupBox.height).toBeGreaterThan(0);
+    expect(popupBox.y + popupBox.height).toBeLessThanOrEqual(680);
+
+    // The list below the wrapped chips stays visible and selectable.
+    const firstOption = app.layout("id:mp-option-0");
+    if (!firstOption) throw new Error("missing first option layout");
+    expect(firstOption.clipped).toBe(false);
+    expect(firstOption.y).toBeGreaterThanOrEqual(popupBox.y);
+    await app.keyboard.press("down");
+    await app.keyboard.press("enter");
+    await app.waitUntil(() => app.count("role:option") === 0);
+    expect(app.value("id:mp-input")).toBe(models[1].label);
+  } finally {
+    app.dispose();
+  }
+}, 30_000);
 
 test("ModelPicker 360x680 narrow popup and scrolling list render 42+ models unclipped with full trigger modelId", async () => {
   const providers = ["amazon-bedrock", "openai", "deepseek", "google-vertex-ai"];
