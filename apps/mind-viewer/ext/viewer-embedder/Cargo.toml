@@ -11,7 +11,7 @@ include = ["src/**/*.rs", "Cargo.toml", "LICENSE"]
 publish = false
 
 [dependencies]
-nsh-core = "0.11.0"
+nsh-core = "0.11.1"
 mindcore-spi = { path = "../../../../crates/mindcore-spi" }
 mindcore-nshm = { path = "../../../../crates/mindcore-nshm" }
 async-trait.workspace = true
@@ -21,4 +21,4 @@ ureq = { version = "3.5.2", default-features = false, features = ["rustls"] }
 
 [dev-dependencies]
 # The declaration test reads the set's TypeScript; a build without it generates none.
-nsh-core = { version = "0.11.0", features = ["declarations"] }
+nsh-core = { version = "0.11.1", features = ["declarations"] }
