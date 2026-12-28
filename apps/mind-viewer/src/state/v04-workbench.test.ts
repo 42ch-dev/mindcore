@@ -24,6 +24,7 @@ const VECTOR = {
 
 function fakeHandle(options: {
   vectorServed?: boolean;
+  omitReadiness?: boolean;
   capture?: (input: unknown) => Promise<unknown>;
   knowledgePut?: (input: Record<string, unknown>) => Promise<unknown>;
   updateRecord?: (input: unknown) => Promise<unknown>;
@@ -76,7 +77,9 @@ function fakeHandle(options: {
           tokenMeter: {
             total: 1, minReserve: 0, m0: 0, m1Hard: 0, m1Proc: 0, m2: 0, mDelta: 0, m2Remain: 0,
           },
-          retrievalReadiness: { lexical: "served", vector, truncated: 0 },
+          retrievalReadiness: options.omitReadiness
+            ? null
+            : { lexical: "served", vector, truncated: 0 },
         },
         watermark: null,
         hostExtKeys: [],
@@ -209,18 +212,22 @@ test("loadContextPreview injects retrieval.query on bridge success and reports h
   expect(retrieval["query"]).toEqual(VECTOR);
   expect(preview.retrieval).toEqual({
     mode: "hybrid",
+    enabled: true,
     fallback: false,
+    fallbackReason: null,
     endpoint: "http://127.0.0.1:11434/v1/embeddings",
     readiness: { lexical: "served", vector: "served", truncated: 0 },
   });
 
   // Three layers: hard constraints (rule + procedure), cognition selection, deduped hits.
   expect(preview.hardConstraints.map((item) => item.source)).toEqual(["rule", "procedure"]);
+  expect(preview.hardConstraints.map((item) => item.text)).toEqual(["始终保留的规则。", "软流程。"]);
   expect(preview.cognition).toEqual([
     { key: "cognition:cog_1", text: "当前判断。", source: "cognition", path: null, date: "10 月 22 日" },
   ]);
   const keys = preview.budgetedHits.map((item) => item.key);
   expect(keys).toEqual(["knowledge:ke_1", "knowledge:ke_2", "memory:rec_1"]);
+  expect(new Set(keys).size).toBe(keys.length);
   expect(preview.budgetedHits.find((item) => item.key === "knowledge:ke_1")?.manual).toBe(true);
   expect(preview.budgetedHits.find((item) => item.key === "memory:rec_1")?.manual).toBe(true);
   expect(preview.budgetedHits.find((item) => item.key === "knowledge:ke_2")?.manual).toBeUndefined();
@@ -238,10 +245,14 @@ test("loadContextPreview falls back to keyword when the bridge fails or returns 
   );
   const failedRetrieval = failedHandle.frames[0]?.["retrieval"] as Record<string, unknown>;
   expect(failedRetrieval["query"]).toBeUndefined();
-  expect(failed.retrieval.mode).toBe("keyword");
-  expect(failed.retrieval.fallback).toBe(true);
-  expect(failed.retrieval.endpoint).toBe("http://127.0.0.1:1/e");
-  expect(failed.retrieval.readiness?.vector).toBe("unavailable");
+  expect(failed.retrieval).toEqual({
+    mode: "keyword",
+    enabled: true,
+    fallback: true,
+    fallbackReason: "unreachable",
+    endpoint: "http://127.0.0.1:1/e",
+    readiness: { lexical: "served", vector: "unavailable", truncated: 0 },
+  });
   // The content still arrives on fallback.
   expect(failed.budgetedHits.length).toBe(3);
 
@@ -253,20 +264,31 @@ test("loadContextPreview falls back to keyword when the bridge fails or returns 
     { client: fakeClient(throwingHandle) },
     { embedder: { embedQuery: async () => { throw new Error("unreachable"); } } },
   );
-  expect(thrown.retrieval.fallback).toBe(true);
-  expect(thrown.retrieval.mode).toBe("keyword");
+  expect(thrown.retrieval).toEqual({
+    mode: "keyword",
+    enabled: true,
+    fallback: true,
+    fallbackReason: "unreachable",
+    endpoint: null,
+    readiness: { lexical: "served", vector: "unavailable", truncated: 0 },
+  });
 
   // No bridge: keyword mode without claiming a fallback.
   const quietHandle = fakeHandle({});
   const quiet = await loadContextPreview("mind_1", "夜间", "compact", { client: fakeClient(quietHandle) });
-  expect(quiet.retrieval.mode).toBe("keyword");
-  expect(quiet.retrieval.fallback).toBe(false);
-  expect(quiet.retrieval.endpoint).toBeNull();
+  expect(quiet.retrieval).toEqual({
+    mode: "keyword",
+    enabled: false,
+    fallback: false,
+    fallbackReason: null,
+    endpoint: null,
+    readiness: { lexical: "served", vector: "unavailable", truncated: 0 },
+  });
 
-  // Empty query never calls the bridge.
+  // Empty query never calls the bridge and never claims a fallback.
   let calls = 0;
   const emptyHandle = fakeHandle({});
-  await loadContextPreview(
+  const empty = await loadContextPreview(
     "mind_1",
     "   ",
     "compact",
@@ -274,7 +296,52 @@ test("loadContextPreview falls back to keyword when the bridge fails or returns 
     { embedder: { embedQuery: async () => { calls++; return VECTOR; } } },
   );
   expect(calls).toBe(0);
+  expect(empty.retrieval).toEqual({
+    mode: "keyword",
+    enabled: true,
+    fallback: false,
+    fallbackReason: null,
+    endpoint: null,
+    readiness: { lexical: "served", vector: "unavailable", truncated: 0 },
+  });
   expect((emptyHandle.frames[0]?.["retrieval"] as Record<string, unknown>)["query"]).toBeUndefined();
+});
+
+test("loadContextPreview reports vector-unavailable fallback when the embed succeeds but the vector channel does not serve", async () => {
+  const unavailableHandle = fakeHandle({ vectorServed: false });
+  const unavailable = await loadContextPreview(
+    "mind_1",
+    "夜间",
+    "compact",
+    { client: fakeClient(unavailableHandle) },
+    { embedder: { embedQuery: async () => VECTOR }, embedderEndpoint: "http://127.0.0.1:11434/v1/embeddings" },
+  );
+  expect((unavailableHandle.frames[0]?.["retrieval"] as Record<string, unknown>)["query"]).toEqual(VECTOR);
+  expect(unavailable.retrieval).toEqual({
+    mode: "keyword",
+    enabled: true,
+    fallback: true,
+    fallbackReason: "vector-unavailable",
+    endpoint: "http://127.0.0.1:11434/v1/embeddings",
+    readiness: { lexical: "served", vector: "unavailable", truncated: 0 },
+  });
+
+  const omittedHandle = fakeHandle({ omitReadiness: true });
+  const omitted = await loadContextPreview(
+    "mind_1",
+    "夜间",
+    "compact",
+    { client: fakeClient(omittedHandle) },
+    { embedder: { embedQuery: async () => VECTOR } },
+  );
+  expect(omitted.retrieval).toEqual({
+    mode: "keyword",
+    enabled: true,
+    fallback: true,
+    fallbackReason: "vector-unavailable",
+    endpoint: null,
+    readiness: null,
+  });
 });
 
 test("loadKnowledgeHistory returns predecessors newest-first and maps text, date, path and evidence", async () => {

@@ -46,12 +46,12 @@ test("buildMcpConfigJson admin toggle adds the flag and read_write mode", () => 
   expect(server.env["MINDCORE_MODE"]).toBe("read_write");
 });
 
-test("buildCliEnvSnippet quotes whitespace paths and emits the matching command", () => {
+test("buildCliEnvSnippet single-quotes every value and emits the matching command", () => {
   const lines = buildCliEnvSnippet(OPTIONS).split("\n");
   expect(lines).toEqual([
     "export MINDCORE_AUTHORITY_ROOT='/Users/tester/Mind Data'",
     "export MINDCORE_TENANT=local",
-    "export MINDCORE_MIND_ID=mind_abc",
+    "export MINDCORE_MIND_ID='mind_abc'",
     "export MINDCORE_PRINCIPAL_ID=local_viewer",
     "export MINDCORE_MODE=read_only",
     "mindcore mcp",
@@ -61,7 +61,33 @@ test("buildCliEnvSnippet quotes whitespace paths and emits the matching command"
   expect(admin.at(-1)).toBe("mindcore mcp --allow-admin-writes");
 
   const plain = buildCliEnvSnippet({ mindId: "mind_abc", authorityRoot: "/tmp/root" }).split("\n");
-  expect(plain[0]).toBe("export MINDCORE_AUTHORITY_ROOT=/tmp/root");
+  expect(plain[0]).toBe("export MINDCORE_AUTHORITY_ROOT='/tmp/root'");
+});
+
+test("buildCliEnvSnippet quotes spaces, apostrophes and shell metacharacters literally", () => {
+  const cases: [string, string][] = [
+    ["/Users/me/R&D/mind", "'/Users/me/R&D/mind'"],
+    ["/Users/me/it's", "'/Users/me/it'\\''s'"],
+    ["/Users/me/a'b'c", "'/Users/me/a'\\''b'\\''c'"],
+    ["/tmp/a;b", "'/tmp/a;b'"],
+    ["/tmp/foo$(touch pwned)", "'/tmp/foo$(touch pwned)'"],
+    ["/tmp/`id`", "'/tmp/`id`'"],
+    ["/tmp/a&b", "'/tmp/a&b'"],
+  ];
+  for (const [root, expected] of cases) {
+    const snippet = buildCliEnvSnippet({ mindId: "mind;id`x`.abc", authorityRoot: root });
+    const lines = snippet.split("\n");
+    expect(lines[0]).toBe(`export MINDCORE_AUTHORITY_ROOT=${expected}`);
+    expect(lines[2]).toBe("export MINDCORE_MIND_ID='mind;id`x`.abc'");
+    const json = JSON.parse(buildMcpConfigJson({ mindId: "mind;id`x`.abc", authorityRoot: root })) as {
+      mcpServers: Record<string, { env: Record<string, string> }>;
+    };
+    expect(json.mcpServers["mindcore-mind;id`x`.abc"]?.env["MINDCORE_AUTHORITY_ROOT"]).toBe(root);
+    const serialized = snippet.toLowerCase();
+    for (const forbidden of ["token", "secret", "password", "api_key", "credential"]) {
+      expect(serialized.includes(forbidden)).toBe(false);
+    }
+  }
 });
 
 test("connect notes match the shared plain-language copy", () => {

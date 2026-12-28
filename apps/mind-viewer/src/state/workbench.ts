@@ -48,7 +48,9 @@ export interface ContextPreviewItem {
 /** Honest retrieval channel readiness and mode shown beside the preview. */
 export interface ContextPreviewRetrieval {
   mode: "hybrid" | "keyword";
+  enabled: boolean;
   fallback: boolean;
+  fallbackReason: "unreachable" | "vector-unavailable" | null;
   endpoint: string | null;
   readiness: { lexical: string; vector: string; truncated: number } | null;
 }
@@ -187,6 +189,7 @@ export async function loadContextPreview(
   const config = CONTEXT_BUDGETS[preset];
   const trimmedQuery = query.trim();
   const embedder = options.embedder;
+  const enabled = Boolean(embedder);
 
   let vectorQuery: FrameVectorQueryLike | null = null;
   let embedFailed = false;
@@ -378,7 +381,8 @@ export async function loadContextPreview(
           truncated: rawReadiness.truncated,
         };
     const mode = readiness?.vector === "served" ? "hybrid" : "keyword";
-    const fallback = Boolean(embedder) && trimmedQuery.length > 0 && embedFailed;
+    const fallback = enabled && trimmedQuery.length > 0 && mode !== "hybrid";
+    const fallbackReason = fallback ? (embedFailed ? "unreachable" : "vector-unavailable") : null;
 
     return {
       preset,
@@ -389,7 +393,9 @@ export async function loadContextPreview(
       empty,
       retrieval: {
         mode,
+        enabled,
         fallback,
+        fallbackReason,
         endpoint: options.embedderEndpoint ?? null,
         readiness,
       },

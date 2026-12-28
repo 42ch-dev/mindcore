@@ -25,9 +25,10 @@ const ALLOWED_MODULES = [
   'import { MindcoreClient } from "mindcore";',
   'import { AgentsHub } from "agents-hub";',
   'import type { FolderListing } from "folder-source";',
-  'import { attach, embed, probe } from "viewer-embedder";',
   'import { later } from "./src/later";',
 ];
+
+const EMBEDDER_IMPORT = 'import { attach, embed, probe } from "viewer-embedder";';
 
 const MANIFEST = {
   name: 'Mind Viewer',
@@ -112,6 +113,7 @@ function app() {
   );
   write(join(appDir, 'App.tsx'), `${ALLOWED_MODULES.join('\n')}\n`);
   write(join(appDir, 'src', 'later.ts'), 'export const later = 1;\n');
+  write(join(appDir, 'src', 'state', 'embedder.ts'), `${EMBEDDER_IMPORT}\n`);
   return { root, appDir, run: () => run(appDir) };
 }
 
@@ -138,6 +140,24 @@ test('accepts every allowed module and a relative import', () => {
     const result = fixture.run();
     assert.equal(result.status, 0, `stdout: ${result.stdout} stderr: ${result.stderr}`);
     assert.match(result.stdout, /boundary ok/);
+  } finally {
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('restricts viewer-embedder to src/state/embedder.ts', () => {
+  const fixture = app();
+  try {
+    assert.equal(fixture.run().status, 0);
+    write(join(fixture.appDir, 'App.tsx'), `${ALLOWED_MODULES.join('\n')}\n${EMBEDDER_IMPORT}\n`);
+    const location = relative(process.cwd(), join(fixture.appDir, 'App.tsx'));
+    assertRefused(fixture.run(), `${location}:${ALLOWED_MODULES.length + 1}: "viewer-embedder" is restricted to`);
+
+    const state = join(fixture.appDir, 'src', 'state');
+    write(join(state, 'embedder.ts'), 'export const bridge = 1;\n');
+    write(join(state, 'workbench.ts'), `${EMBEDDER_IMPORT}\n`);
+    const workbench = relative(process.cwd(), join(state, 'workbench.ts'));
+    assertRefused(fixture.run(), `${workbench}:1: "viewer-embedder" is restricted to`);
   } finally {
     rmSync(fixture.root, { recursive: true, force: true });
   }

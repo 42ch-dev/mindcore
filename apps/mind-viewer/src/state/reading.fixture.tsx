@@ -168,20 +168,26 @@ function ContextPreviewFixture() {
     retrieval: scenario === "hybrid"
       ? {
           mode: "hybrid",
+          enabled: true,
           fallback: false,
+          fallbackReason: null,
           endpoint: typeof host.params.endpoint === "string" ? host.params.endpoint : "http://127.0.0.1:11434/v1/embeddings",
           readiness: { lexical: "served", vector: "served", truncated: 0 },
         }
       : scenario === "fallback"
         ? {
             mode: "keyword",
+            enabled: true,
             fallback: true,
+            fallbackReason: "unreachable",
             endpoint: "http://127.0.0.1:1/v1/embeddings",
             readiness: { lexical: "served", vector: "unavailable", truncated: 0 },
           }
         : {
             mode: "keyword",
+            enabled: false,
             fallback: false,
+            fallbackReason: null,
             endpoint: null,
             readiness: { lexical: "served", vector: "unavailable", truncated: 0 },
           },

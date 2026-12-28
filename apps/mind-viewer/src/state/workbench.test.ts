@@ -275,6 +275,14 @@ test("workbench end-to-end: context preview, candidate review, supersede/revoke,
     const standard = await loadContextPreview(mindId, "白湖", "standard", { client });
     expect(compact.preset).toBe("compact");
     expect(standard.preset).toBe("standard");
+    expect(compact.retrieval).toEqual({
+      mode: "keyword",
+      enabled: false,
+      fallback: false,
+      fallbackReason: null,
+      endpoint: null,
+      readiness: { lexical: "served", vector: "unavailable", truncated: 0 },
+    });
     expect(standard.empty).toBe(false);
     expect(standard.budgetedHits.some((item) => item.text.includes(KNOWLEDGE_TEXT))).toBe(true);
     expect(standard.budgetedHits.some((item) => item.text.includes(MEMORY_TEXT))).toBe(true);

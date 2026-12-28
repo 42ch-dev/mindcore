@@ -35,7 +35,7 @@ export function buildMcpConfigJson(options: McpConfigOptions): string {
 }
 
 function shellValue(value: string): string {
-  return /\s/.test(value) ? `'${value.replace(/'/g, "'\\''")}'` : value;
+  return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
 /** The CLI environment snippet that starts the same `mindcore mcp` server. */

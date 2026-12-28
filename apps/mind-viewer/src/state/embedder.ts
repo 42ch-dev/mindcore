@@ -45,7 +45,8 @@ export interface EmbedderStore {
   checkConnection(): Promise<boolean>;
   retry(): Promise<boolean>;
   disable(): Promise<void>;
-  bridge(): EmbedderBridge;
+  /** `undefined` while disabled, so no caller can reach the endpoint. */
+  bridge(): EmbedderBridge | undefined;
 }
 
 function defaultConfig(): EmbedderConfig {
@@ -123,11 +124,12 @@ export async function probeEmbedder(config: EmbedderConfig): Promise<boolean> {
   }
 }
 
-/** Embeds one query text for frame assembly; empty input or any failure answers `null`. */
+/** Embeds one query text for frame assembly; disabled, empty input or any failure answers `null`. */
 export async function embedQuery(
   config: EmbedderConfig,
   text: string,
 ): Promise<FrameVectorQueryLike | null> {
+  if (!config.enabled) return null;
   const endpoint = normalizeEmbedderEndpoint(config.endpoint);
   if (endpoint === "" || text.trim() === "") return null;
   try {
@@ -180,9 +182,16 @@ export function createEmbedderStore(): EmbedderStore {
     const loaded = await loadEmbedderConfig();
     configSignal.set(loaded);
     draftSignal.set(loaded.endpoint);
-    statusSignal.set(loaded.enabled ? "unknown" : "off");
     errorSignal.set(null);
     busySignal.set(false);
+    if (!loaded.enabled) {
+      probeSequence++;
+      statusSignal.set("off");
+      return;
+    }
+    statusSignal.set("unknown");
+    // The probe learns the serving identity off the UI path so a later openClient attach installs it.
+    await probe(loaded);
   }
 
   function setDraft(value: string): void {
@@ -251,7 +260,8 @@ export function createEmbedderStore(): EmbedderStore {
     errorSignal.set(null);
   }
 
-  function bridge(): EmbedderBridge {
+  function bridge(): EmbedderBridge | undefined {
+    if (!configSignal().enabled) return undefined;
     return {
       embedQuery: (text: string) => embedQuery(configSignal(), text),
     };

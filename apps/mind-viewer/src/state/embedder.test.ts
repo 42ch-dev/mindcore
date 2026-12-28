@@ -64,6 +64,8 @@ test("loadEmbedderConfig defaults off and falls back on missing or corrupt Stora
 });
 
 test("probeEmbedder and embedQuery degrade to false and null without throwing", async () => {
+  // Disabled retrieval never reaches the module, even for an otherwise valid call.
+  expect(await embedQuery({ enabled: false, endpoint: "http://127.0.0.1:9/v1/embeddings" }, "查询")).toBeNull();
   // Empty endpoint or empty text never reaches the module.
   expect(await embedQuery({ enabled: true, endpoint: "   " }, "查询")).toBeNull();
   expect(await embedQuery({ enabled: true, endpoint: DEFAULT_EMBEDDER_ENDPOINT }, "   ")).toBeNull();
@@ -97,10 +99,23 @@ test("createEmbedderStore validates endpoint, probes unreachable once and toggle
   expect(store.status()).toBe("unreachable");
   expect(await store.retry()).toBe(false);
 
+  expect(store.bridge()).toBeDefined();
   await store.disable();
   expect(store.config().enabled).toBe(false);
   expect(store.status()).toBe("off");
-  expect(await store.bridge().embedQuery("   ")).toBeNull();
+  expect(store.bridge()).toBeUndefined();
 
+  await saveEmbedderConfig({ enabled: false, endpoint: DEFAULT_EMBEDDER_ENDPOINT });
+});
+
+test("load probes a persisted enabled config so the identity cache fills and bridge matches enabled", async () => {
+  await Storage.removeItem(EMBEDDER_STORAGE_KEY);
+  await saveEmbedderConfig({ enabled: true, endpoint: "ftp://127.0.0.1/e" });
+  const store = createEmbedderStore();
+  await store.load();
+  expect(store.config()).toEqual({ enabled: true, endpoint: "ftp://127.0.0.1/e" });
+  expect(store.status()).toBe("unreachable");
+  expect(store.bridge()).toBeDefined();
+  expect(await store.bridge()?.embedQuery("查询")).toBeNull();
   await saveEmbedderConfig({ enabled: false, endpoint: DEFAULT_EMBEDDER_ENDPOINT });
 });

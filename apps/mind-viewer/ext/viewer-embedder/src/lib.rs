@@ -3,9 +3,12 @@
 //!
 //! The module installs a Rust embedder on a `MindcoreClient` before a Mind is
 //! opened (`attach`), answers a vector query for the context preview (`embed`)
-//! and probes an endpoint (`probe`). Every network, HTTP, parse, timeout and
-//! shape failure becomes `SpiError::EmbeddingsUnavailable` or `null`/`false`,
-//! so Mind retrieval falls back to lexical matching instead of rejecting.
+//! and probes an endpoint (`probe`). `attach` is synchronous and never performs
+//! network I/O: it installs the embedder only when the enabled endpoint has a
+//! cached serving identity learned earlier by `probe` or `embed`, which run off
+//! the engine thread. Every network, HTTP, parse, timeout and shape failure
+//! becomes `SpiError::EmbeddingsUnavailable` or `null`/`false`, so Mind
+//! retrieval falls back to lexical matching instead of rejecting.
 
 use std::sync::{Arc, Mutex};
 
@@ -63,48 +66,22 @@ pub struct ViewerEmbedder;
 impl ViewerEmbedder {
     /// Installs the optional embedder on `client` before `openMind()` runs.
     ///
-    /// A disabled or invalid configuration clears the embedder. An enabled
-    /// endpoint reuses its cached identity or performs one bounded probe to
-    /// learn the dimension; a failed probe clears the embedder so retrieval
-    /// stays lexical.
+    /// Never performs network I/O on the engine thread. A disabled or invalid
+    /// configuration, or an endpoint without a cached serving identity, clears
+    /// the embedder so retrieval stays lexical. `probe` and `embed` learn and
+    /// cache the identity off the engine thread before a later attach uses it.
     #[overload(fn(client: JsonValue, config: EmbedderConfig))]
     pub fn attach(client: Instance<MindcoreClient>, config: EmbedderConfig) {
         if client.is_disposed() {
             return;
         }
-        if !config.enabled {
-            client.with_mut(|client| client.set_embedder(None));
-            return;
-        }
-        let Some(endpoint) = core::validate_endpoint(&config.endpoint).ok() else {
-            client.with_mut(|client| client.set_embedder(None));
-            return;
-        };
-        let identity = match cached_identity(&endpoint) {
-            Some(identity) => identity,
-            None => match core::embed_one_blocking(&endpoint, core::PROBE_TEXT) {
-                Ok(vector) if usable_vector(&vector) => {
-                    let identity = identity_of(vector.len());
-                    cache_identity(&endpoint, &identity);
-                    identity
-                }
-                _ => {
-                    client.with_mut(|client| client.set_embedder(None));
-                    return;
-                }
-            },
-        };
-        client.with_mut(|client| {
-            client.set_embedder(Some(Arc::new(OpenAiCompatibleEmbedder {
-                endpoint,
-                identity,
-            })));
-        });
+        client.with_mut(|client| client.set_embedder(embedder_for_attach(&config)));
     }
 
-    /// Embeds `text` and answers the vector query, or `null` on any failure.
+    /// Embeds `text` and answers the vector query, or `null` on any failure or
+    /// when semantic retrieval is disabled. Runs off the engine thread.
     pub async fn embed(config: EmbedderConfig, text: String) -> Option<FrameVectorQueryView> {
-        if text.is_empty() {
+        if !config.enabled || text.is_empty() {
             return None;
         }
         let endpoint = core::validate_endpoint(&config.endpoint).ok()?;
@@ -122,7 +99,8 @@ impl ViewerEmbedder {
     }
 
     /// Embeds a fixed short probe text; `true` on a valid vector and caches
-    /// the learned identity, otherwise `false`.
+    /// the learned identity, otherwise `false`. Runs off the engine thread and
+    /// still probes while semantic retrieval is disabled (`检查连接`).
     pub async fn probe(config: EmbedderConfig) -> bool {
         let Ok(endpoint) = core::validate_endpoint(&config.endpoint) else {
             return false;
@@ -142,6 +120,17 @@ impl ViewerEmbedder {
         cache_identity(&endpoint, &identity_of(vector.len()));
         true
     }
+}
+
+/// The embedder `attach` installs: only an enabled, valid endpoint with a
+/// cached serving identity, so the engine thread never touches the network.
+fn embedder_for_attach(config: &EmbedderConfig) -> Option<Arc<dyn Embedder>> {
+    if !config.enabled {
+        return None;
+    }
+    let endpoint = core::validate_endpoint(&config.endpoint).ok()?;
+    let identity = cached_identity(&endpoint)?;
+    Some(Arc::new(OpenAiCompatibleEmbedder { endpoint, identity }))
 }
 
 /// The OpenAI-compatible embedder installed on a Mindcore client.
@@ -277,6 +266,70 @@ mod tests {
         assert_eq!(functions, ["attach", "embed", "probe"]);
     }
 
+    static CACHE_LOCK: Mutex<()> = Mutex::new(());
+
+    fn config(enabled: bool, endpoint: &str) -> EmbedderConfig {
+        EmbedderConfig {
+            enabled,
+            endpoint: endpoint.to_owned(),
+        }
+    }
+
+    #[test]
+    fn attach_installs_nothing_without_a_cached_identity() {
+        let _guard = CACHE_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let endpoint = "http://127.0.0.1:9/uncached-attach-test/v1/embeddings";
+        assert!(embedder_for_attach(&config(true, endpoint)).is_none());
+    }
+
+    #[test]
+    fn attach_installs_the_embedder_for_a_cached_identity() {
+        let _guard = CACHE_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let endpoint = "http://127.0.0.1:9/cached-attach-test/v1/embeddings";
+        cache_identity(endpoint, &identity_of(4));
+        let embedder =
+            embedder_for_attach(&config(true, endpoint)).expect("a cached identity installs");
+        assert_eq!(embedder.identity().map(|identity| identity.dim), Some(4));
+    }
+
+    #[test]
+    fn attach_clears_the_embedder_while_disabled_or_invalid() {
+        let _guard = CACHE_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let endpoint = "http://127.0.0.1:9/disabled-attach-test/v1/embeddings";
+        cache_identity(endpoint, &identity_of(4));
+        assert!(embedder_for_attach(&config(false, endpoint)).is_none());
+        assert!(embedder_for_attach(&config(true, "ftp://127.0.0.1/e")).is_none());
+        assert!(embedder_for_attach(&config(true, "")).is_none());
+    }
+
+    #[test]
+    fn disabled_embed_returns_none_without_network() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let address = listener.local_addr().expect("local address");
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking listener");
+        let endpoint = format!("http://{address}/v1/embeddings");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a current-thread runtime");
+        let answer = runtime.block_on(ViewerEmbedder::embed(
+            config(false, &endpoint),
+            "query".to_owned(),
+        ));
+        assert!(answer.is_none());
+        assert_eq!(
+            listener.accept().expect_err("no connection arrives").kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
     #[test]
     fn the_generated_declarations_are_the_bound_surface() {
         let set = SetDescription::of(&registry()).expect("the module registers one specifier");
@@ -297,10 +350,7 @@ mod tests {
             "vector: (number)[];",
             "identity: FrameEmbeddingIdentityView;",
         ] {
-            assert!(
-                dts.contains(expected),
-                "missing `{expected}` in:\n{dts}"
-            );
+            assert!(dts.contains(expected), "missing `{expected}` in:\n{dts}");
         }
     }
 }

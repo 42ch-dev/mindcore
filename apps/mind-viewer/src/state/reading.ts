@@ -81,8 +81,6 @@ export interface ReadingItem {
   entryType?: string;
   /** Stored canonical name of a Knowledge entry. */
   canonicalName?: string;
-  /** Legacy extension-recorded prior versions; no longer populated (kernel history serves this). */
-  priorVersions?: PriorKnowledgeVersion[];
 }
 
 /** What one family read answered. */

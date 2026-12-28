@@ -2,14 +2,15 @@
 // Fail-closed boundary check for the Mind Viewer application: every Mind
 // operation goes through the one generated `mindcore` module, harness
 // discovery and execution go through the one generated `agents-hub` module,
-// and the app's only other module is its own `folder-source` picker, beside
-// the Native Shell built-ins the runtime supplies. Only the named files may
-// import the additional host built-ins for consent hashing, the app's data
-// directory and staged test environment reads. No second Mind or harness
-// dependency, no private Mindcore path, no fs/path capability in the app, no
-// MindCore edge in the app's own crate, no capability beyond clipboard and
-// picker, and no lock entry that renames the registered modules or drops a registry
-// source or checksum.
+// optional embeddings go through the app's private `viewer-embedder` module
+// from its one gateway file, and the app's only other module is its own
+// `folder-source` picker, beside the Native Shell built-ins the runtime
+// supplies. Only the named files may import the additional host built-ins for
+// consent hashing, the app's data directory, staged test environment reads and
+// the embeddings gateway. No second Mind or harness dependency, no private
+// Mindcore path, no fs/path capability in the app, no MindCore edge in the
+// app's own crate, no capability beyond clipboard and picker, and no lock entry
+// that renames the registered modules or drops a registry source or checksum.
 //
 //   bun tooling/ci/viewer-imports.mjs [appDir]
 //
@@ -28,7 +29,6 @@ const ALLOWED_MODULES = new Set([
   'agents-hub',
   'folder-source',
   'mindcore',
-  'viewer-embedder',
   'nsh',
   'nsh/base',
   'nsh/test',
@@ -37,6 +37,7 @@ const ALLOWED_MODULES = new Set([
 // Match the native relative path exactly, not a basename or a path suffix.
 const HOST_IMPORTERS = new Map([
   ['crypto', [join('src', 'analysis', 'consent.ts')]],
+  ['viewer-embedder', [join('src', 'state', 'embedder.ts')]],
   ['process', [
     'App.tsx',
     join('src', 'state', 'minds.ts'),
@@ -273,8 +274,9 @@ function checkViewer(appDir) {
   const cargoPackages = new Map();
   const fail = (where, message) => violations.push(`${where}: ${message}`);
 
-  // 1. The manifest registers exactly the three modules, grants exactly the
-  // clipboard and picker capabilities, and nothing else.
+  // 1. The manifest registers exactly the four modules (mindcore,
+  // folder-source, viewer-embedder, agents-hub), grants exactly the clipboard
+  // and picker capabilities, and nothing else.
   const manifest = readJson(root, 'nsh.json', fail);
   const declared = plainObject(manifest) && plainObject(manifest.dependencies)
     ? manifest.dependencies
@@ -422,7 +424,7 @@ function checkViewer(appDir) {
       }
       fail(
         where,
-        `"${specifier}" is not an allowed module; Mind operations use "mindcore", the picker "folder-source", optional embeddings "viewer-embedder" and harness operations use "agents-hub"`,
+        `"${specifier}" is not an allowed module; Mind operations use "mindcore", the picker "folder-source", optional embeddings "viewer-embedder" (only from src/state/embedder.ts) and harness operations use "agents-hub"`,
       );
     };
     const extension = extname(file);
