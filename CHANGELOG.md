@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.4.0] - 2026-12-28
+
+_No user-visible changes._
+
 ## [0.4.0-rc.1] - 2026-12-28
 
 > **Prerelease (`0.4.0-rc.1`):** Git-only tag and GitHub Pre-release. No crates.io upload runs for a SemVer prerelease; the stable `v0.4.0` release remains Owner-manual via `.github/workflows/new-release.yml`.
