@@ -14,8 +14,10 @@ This crate defines capability and workflow contract traits pinned to published S
 - `Reasoner`, `PromptReasoner`, `Embedder`, `PolicyHook`, and `DomainLens` define host-supplied traits for reasoning, embedding, policy, and domain lenses.
 - `HostServices` passes timer and blocking-work execution ownership from the host.
 - `DocumentStore` and related knowledge and adoption traits define backend-neutral document and lineage contracts.
-- `frame` defines `MindFrame`, `FrameSession`, `CompletenessFlags`, and typed `SuppressionReason`.
-- `KnowledgeReadPlan` configures bounded Knowledge page reads and optional `knowledge_reserve` byte budgeting for `recall_context`.
+- `frame` defines `MindFrame` (with optional `cognition` and `fact_knowledge` layers beside `m1`/`m1_proc` and `m2`), `FrameSession`, `CompletenessFlags` (carrying optional `retrieval_readiness`), and typed `SuppressionReason`.
+- `retrieval` defines `RetrievalReadiness` (`lexical`, `vector`, and `truncated`), `VectorQuery`, and `ChannelReadiness` (`served` vs `unavailable`) so frames and retrieval calls report lexical-only versus hybrid ranking explicitly.
+- Typed provenance helpers (`memory_provenance_kind` / `memory_anchor_provenance_kind`) classify `document_span`, `conversation_ref`, and `manual_note` anchors; only `document_span` proofs require source-document byte-span re-verification at release.
+- `KnowledgeReadPlan` configures bounded Knowledge page reads and optional `knowledge_reserve` byte budgeting for `recall_context`, which excludes the registered cognition carrier from Knowledge packing and budget while retaining it in the snapshot pin digest.
 
 ## Cargo features
 
