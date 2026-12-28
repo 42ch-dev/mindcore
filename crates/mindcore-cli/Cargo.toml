@@ -37,8 +37,8 @@ required-features = ["deliberation"]
 chrono.workspace = true
 clap = { version = "4", features = ["derive", "env"] }
 futures-executor.workspace = true
-mindcore-base = { path = "../mindcore-base", version = "0.4.0-rc.1" }
-mindcore-runtime = { path = "../mindcore-runtime", version = "0.4.0-rc.1", default-features = false, features = ["spoke"] }
+mindcore-base = { path = "../mindcore-base", version = "0.4.0" }
+mindcore-runtime = { path = "../mindcore-runtime", version = "0.4.0", default-features = false, features = ["spoke"] }
 serde.workspace = true
 serde_json.workspace = true
 

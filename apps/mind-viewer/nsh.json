@@ -7,15 +7,15 @@
   "dependencies": {
     "mindcore-nshm": {
       "path": "../../crates/mindcore-nshm",
-      "version": "^0.4.0-rc.1"
+      "version": "^0.4.0"
     },
     "mind-viewer-folder-source": {
       "path": "ext/folder-source",
-      "version": "^0.4.0-rc.1"
+      "version": "^0.4.0"
     },
     "mind-viewer-embedder": {
       "path": "ext/viewer-embedder",
-      "version": "^0.4.0-rc.1"
+      "version": "^0.4.0"
     },
     "agents-hub-nshm": {
       "version": "0.5.1",
