@@ -71,6 +71,9 @@ fn probe_host(preset: ProviderPreset, host: &str, port: u16) -> Option<Discovere
     };
     let endpoint = format!("{base}/v1/embeddings");
     let deadline = Instant::now() + DISCOVERY_LIMITS.total;
+    // Stable sort keeps listing order within the embedding-likely and remaining groups.
+    let mut models = models;
+    models.sort_by_key(|model| !is_embedding_like_model(model));
     let validated: Vec<String> = models
         .into_iter()
         .take(MAX_DISCOVERY_PROBES)
@@ -86,6 +89,13 @@ fn probe_host(preset: ProviderPreset, host: &str, port: u16) -> Option<Discovere
         endpoint,
         models: validated,
     })
+}
+
+fn is_embedding_like_model(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    ["embed", "bge", "e5", "nomic", "minilm", "mxbai"]
+        .iter()
+        .any(|needle| lower.contains(needle))
 }
 
 fn get_json(agent: &ureq::Agent, url: &str) -> Option<serde_json::Value> {
@@ -353,6 +363,38 @@ mod tests {
                 "bge-large-embed-text".to_string()
             ]
         );
+    }
+
+    #[test]
+    fn embedding_model_after_probe_cap_is_discovered() {
+        let models = vec![
+            "chat-1",
+            "chat-2",
+            "chat-3",
+            "chat-4",
+            "chat-5",
+            "chat-6",
+            "chat-7",
+            "chat-8",
+            "chat-9",
+            "chat-10",
+            "nomic-embed-text",
+        ];
+        let (port, requests, server) =
+            spawn_local_server(Family::Ollama, &models, 1 + MAX_DISCOVERY_PROBES);
+        let discovered = probe_host(ProviderPreset::Ollama, "127.0.0.1", port)
+            .expect("loopback ollama is discovered");
+        server.join().expect("ollama server");
+        let requests = requests.lock().unwrap_or_else(|poison| poison.into_inner());
+        assert_eq!(requests.len(), 1 + MAX_DISCOVERY_PROBES);
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|(_, path)| path == "/v1/embeddings")
+                .count(),
+            MAX_DISCOVERY_PROBES
+        );
+        assert_eq!(discovered.models, vec!["nomic-embed-text".to_string()]);
     }
 
     #[test]
