@@ -9,6 +9,7 @@ members = [
     "crates/mindcore-daemon",
     "crates/mindcore-cli",
     "crates/mindcore-nshm",
+    "crates/mindcore-embed-nshm",
     "crates/mindcore-reference",
     "crates/mindcore-consumer-tests",
     # The Viewer's application-owned Native Shell modules; the app manifest
