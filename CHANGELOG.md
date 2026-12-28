@@ -2,123 +2,47 @@
 
 ## [0.4.0-rc.1] - 2026-12-28
 
-### Added
+> **Prerelease (`0.4.0-rc.1`):** Git-only tag and GitHub Pre-release. No crates.io upload runs for a SemVer prerelease; the stable `v0.4.0` release remains Owner-manual via `.github/workflows/new-release.yml`.
 
-- **knowledge:** Exclude registered carrier from recall packing
+### Highlights since `v0.3.0`
 
-- **frame:** Surface cognition, fact knowledge and retrieval readiness
+- **Core L1 carrier-free recall packing, unified 3-layer `MindFrame`, and bug fixes ([#288](https://github.com/42ch-dev/mindcore/pull/288)):**
+  - Excluded the registered cognition carrier from `recall_context` knowledge packing while preserving pin-release digest parity and page cursors (`knowledge_release_excludes_registered_carrier_under_a_tight_budget`), and synced the serving parity fixture and `mindcore-nshm` expectations.
+  - Unified `MindFrame` to surface hard rules, cognition, admitted fact knowledge, and retrieval readiness (`CompletenessFlags.retrieval_readiness`), aligned write gates, recall budget, and deliberation tool advertisement, and fixed `I-000174`, `I-000488`, and `I-000490`.
 
-- **knowledge:** Add kernel retired-list and history-chain reads
+- **Core L2 retired/history reads, typed provenance, Option 2a record mutation, and embedder-aware search ([#289](https://github.com/42ch-dev/mindcore/pull/289)):**
+  - Added kernel-native `knowledge_list_retired` and `knowledge_history_chain` reads (`AC-1.4`), typed provenance kinds on capture, and Option 2a pure-SQLite `update_record` / `delete_record` settlement without a publisher (`AC-1.5`; journal-less `SharedSqlite` succeeds, `ReadOnly` + publisher refuses `READ_ONLY_SECONDARY`).
+  - Added the embedder-aware hybrid `Mind::search` seam and explicit `search_with_vector` (`AC-1.7`) with no-embedder lexical fallback, identity/dimension checks, and grant-revocation refusal, plus `spoke` re-exports of L1/L2 frame and retrieval types.
 
-- **runtime:** Support typed provenance kinds on capture
+- **Deterministic 30-case empirical truth probe ([#290](https://github.com/42ch-dev/mindcore/pull/290)):**
+  - Added `crates/mindcore-consumer-tests/tests/empirical_truth_probe.rs` (`AC-1.6`): `Mind::search` lexical `13/20` vs injected-`Embedder` hybrid `20/20`, unified assembly `5/5`, and zero recurrence after supersede/revoke/tombstone delete `5/5`, using an isolated `TempDir` per case and the `sqlite3` CLI.
 
-- **runtime:** Settle record update and delete without a publisher
+- **Library-first `mindcore-cli` and `mindcore-nshm` embedder/read/write surfaces ([#291](https://github.com/42ch-dev/mindcore/pull/291)):**
+  - Turned `mindcore-cli` into a composable library-first CLI/MCP binary with `init`, source writes, provider composition, MCP parity, truthful capability advertisement, and Track 1 L2 admin ops, typed provenance, and embedder-aware search; packaged `examples/custom_provider_cli.rs`.
+  - Added `mindcore-nshm` `set_embedder` and exposed retired reads (`listRetiredKnowledge`, `knowledgeHistory`), record mutations (`updateRecord`, `deleteRecord`), and frame completeness (`retrievalReadiness`, `cognition`, `facts`); `nsh-api` changes are additive-only (`143` added, `0` removed in `types/mindcore.d.ts`).
 
-- **runtime:** Add embedder-aware hybrid search seam
+- **`Mind Viewer` v0.4 living workbench, private `viewer-embedder`, and `agents-hub-nshm` `0.5.1` ([#292](https://github.com/42ch-dev/mindcore/pull/292)):**
+  - Upgraded `agents-hub-nshm` to `0.5.1` in `apps/mind-viewer/nsh.{json,lock}` with exact capabilities `{ "picker": true, "clipboard": true }`.
+  - Added the private `viewer-embedder` module (`publish = false`) implementing `mindcore_spi::Embedder` with non-blocking `attach`, strict `http://`/`https://` scheme checks, timeouts, a 4 MiB response cap, zero ambient credentials, and fail-closed `EmbeddingsUnavailable`; all six public crates remain network-free.
+  - Extended the workbench with the three-layer `模拟 Agent 上下文` preview and honest retrieval-mode rows, the shared `分析工具与模型` dialog with default-OFF `语义检索（可选）`, kernel-backed history/withdrawn views, memory edit/withdraw/manual add and knowledge add with `manual_note` provenance, and the least-privilege `连接 AI 助手` modal; closed `ModelPicker` issues `I-000470`–`I-000472` and `I-000476`.
 
-- **runtime:** Re-export L1/L2 frame and retrieval types under spoke
+- **Documentation, ADR, crate README, and bilingual README sync ([#293](https://github.com/42ch-dev/mindcore/pull/293), [#295](https://github.com/42ch-dev/mindcore/pull/295)):**
+  - Aligned bilingual `README.md` / `README.zh-CN.md`, Diataxis `docs/`, all six crate READMEs, and the ADR corpus (promoted `CompletenessFlags.retrieval_readiness` and added the unified MindFrame record).
+  - Rebuilt both READMEs with light/dark Hero SVGs and `docs/assets/mind-concept.png`, added root `llms.txt`, sank removed facts into `docs/`, retired `docs/migrating-from-tools-adopt.md`, and extended the fail-closed docs-only allowlist.
 
-- **cli:** Compose providers, add init and source writes, close MCP parity
+- **`nsh v0.11.1` / `nsh-core 0.11.1` dependency upgrade ([#294](https://github.com/42ch-dev/mindcore/pull/294)):**
+  - Updated `.github/workflows/ci.yml` `NSH_VERSION` to `v0.11.1`, bumped workspace `nsh-core` to `0.11.1` across `mindcore-nshm`, `mind-viewer-folder-source`, and `mind-viewer-embedder`, and kept `agents-hub-nshm` at `0.5.1` with unchanged capabilities.
 
-- **nshm:** Add embedder seam and queryVector input
+- **`main` CI shard-1 stability fix ([#296](https://github.com/42ch-dev/mindcore/pull/296)):**
+  - Closed SQLite fixture handles (`connection.close().await`, `authorities.close_all().await`, `reader.close().await`) before `TempDir` drops in `served_knowledge` tests, and replaced the pre-loop wall-clock `release_deadline` in `Sweeper::pass_tenant` with a per-scan acquisition-wait budget that deducts only `Poll::Pending` time.
 
-- **cli:** Wire L2 knowledge/memory admin ops, typed provenance, and embedder-aware search
+### Upgrade & compatibility notes
 
-- **nshm:** Expose retired reads, record mutations, and frame completeness
-
-- **viewer:** Add private viewer-embedder module and upgrade agents-hub-nshm to 0.5.1
-
-- **viewer:** Add viewer-embedder crate sources and locked HTTP closure
-
-- **viewer:** Add v0.4 state layer and kernel-backed workbench
-
-- **viewer:** Add v0.4 workbench UI, semantic settings and AI connection dialog
-
-- **viewer:** Grant clipboard capability and enforce exact capability allowlist
-
-### Changed
-
-- **nshm:** Exclude registered carrier from recall_context expectations
-
-- **runtime:** Cover Option 2a record mutation mode matrix
-
-- **consumer:** Add 30-case deterministic empirical truth probe
-
-- **consumer:** Prove AC-1.6 probe via deterministic Mind::search hybrid
-
-- **nshm:** Drop redundant queryVector alias and regenerate nsh-api
-
-- **cli:** Prove builder wires ingest, adoption route, and host services
-
-- **mind-viewer:** Close CP-2 picker, identity, and label gaps
-
-### Documentation
-
-- Fix L2 QC1 ADR links and search_with_vector wording
-
-- **viewer:** Sync workbench design and spec contracts
-
-- **readme:** Mirror shipped behavior in both READMEs
-
-- Align Diataxis guides with shipped storage and facade behavior
-
-- **adr:** Align ADR corpus and sync crate READMEs
-
-- **adr:** Drop residual version mention from proposed mindframe record
-
-- Address Dual QC findings on capability and cohort wording
-
-- Correct README review settlement wording and add concepts search coverage
-
-- **readme:** Overhaul bilingual README with visual anchors and llms.txt
-
-- Sink README facts into Diátaxis docs and refresh architecture assets
-
-- **readme:** State live-grant admission rule in both languages
-
-- Trim agent guide and retire retired adoption guide
-
-- **serving:** Align Native Shell pointer wording with trimmed quickstart
-
-### Fixed
-
-- **core:** Align write gates, recall budget and deliberation advertisement
-
-- **parity:** Sync serving fixture and carrier-free recall pack expectation
-
-- **runtime:** Align memory proof predicate and share admitted search
-
-- **consumer-tests:** Make empirical truth probe hybrid, sqlite3 and frame budgets honest
-
-- **consumer-tests:** Close probe hosts deterministically before reuse
-
-- **cli:** Truthfully advertise capabilities and close phase-a review findings
-
-- **cli:** Package example and accept member-only provenance
-
-- **cli:** Box dispatch futures, widen worker stack, and scope capability docs
-
-- **viewer:** Keep attach non-blocking and honest retrieval state
-
-- **viewer:** Close QC wave 2 UI and doc findings
-
-- **viewer:** Send embedder model, validate model config, short-circuit unreachable bridge
-
-- **viewer:** Finish embedder model request and cache-key wiring
-
-- **viewer:** Add semantic model input and withdrawn read recovery UI
-
-- **mind-viewer:** Persist draft config on embedder retry and align spec body
-
-- **runtime:** Close served_knowledge fixture handles before TempDir drop
-
-- **runtime:** Bound sweep release wait per scan instead of wall clock
-
-### Internal
-
-- **assets:** Trim trailing whitespace in hero SVGs
-
-- **docs-only:** Allow README visual assets and llms.txt
+- **No new SQLite migrations:** Schema migrations `0001`–`0027` are unchanged since `v0.2.0` (`tooling/migrations/migrations.lock.json` unchanged).
+- **`mindcore-nshm` API record:** `crates/mindcore-nshm/nsh-api/since.txt` stamps the 61 declarations added since `v0.3.0` as `0.4.0-rc.1` (additive-only; no removals).
+- **Native Shell pins:** `apps/mind-viewer/nsh.{json,lock}` pins `agents-hub-nshm` at `0.5.1` and the workspace pins `nsh-core` at `0.11.1`, while all internal `mindcore-*` / `mind-viewer-folder-source` / `mind-viewer-embedder` pins align to `0.4.0-rc.1` (`^0.4.0-rc.1`).
+- **Additive public API fields:** New optional fields on `MindFrame` / `CompletenessFlags` and knowledge recall query structs are source-breaking for out-of-tree exhaustive struct literals (`I-000507`); CLI/MCP consumers gain new commands/tools and typed provenance flags.
+- **Truth probe environment:** `mindcore-consumer-tests` `empirical_truth_probe` requires the `sqlite3` CLI (present on Ubuntu CI; the Windows job does not run consumer tests).
 
 ## [0.3.0] - 2026-12-27
 
