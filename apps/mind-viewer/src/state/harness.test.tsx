@@ -658,7 +658,7 @@ test("ModelPicker Esc closes only the open list, resets query, and a second Esc 
   }
 }, 30_000);
 
-test("ModelPicker no-match empty state echoes query and chip and 清空搜索条件 restores all models including 默认模型", async () => {
+test("ModelPicker no-match empty state echoes query and chip and 清空搜索条件 restores all models including 默认模型 (I-000472)", async () => {
   const app = await launchModelPicker(pickerModels(), { initialKey: "k-luna" });
   try {
     await app.waitFor("id:mp-input");

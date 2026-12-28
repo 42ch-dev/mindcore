@@ -85,6 +85,8 @@ test("create, refuse an invalid definition, finish an unfinished creation and re
     await first.waitFor("id:pick-folder");
     await first.keyboard.press("escape");
     await first.waitFor("id:pick-folder", { state: "gone" });
+    // Focus returns to 导入 when the sheet closes; Shift+Tab reaches 连接 AI 助手 then 定义.
+    await first.keyboard.press("shift+tab");
     await first.keyboard.press("shift+tab");
     await first.keyboard.press("enter");
     await first.waitFor("id:definition-panel", { state: "gone" });

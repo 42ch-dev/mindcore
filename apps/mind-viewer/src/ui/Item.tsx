@@ -94,10 +94,11 @@ export function Item(props: {
     const key = `${props.historyEpoch ?? 0}:${props.item.id}`;
     if (fetchedKey === key) return;
     fetchedKey = key;
+    versions.set(null);
     versionsFailed.set(false);
     void loadKnowledgeHistory(props.mindId, props.item.id, { client: props.client }).then(
-      (list) => { if (alive) versions.set(list); },
-      () => { if (alive) { versions.set([]); versionsFailed.set(true); } },
+      (list) => { if (alive && fetchedKey === key) versions.set(list); },
+      () => { if (alive && fetchedKey === key) { versions.set([]); versionsFailed.set(true); } },
     );
   };
 

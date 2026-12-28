@@ -333,7 +333,6 @@ export function createFamiliesController(props: FamiliesProps) {
     preset: contextPreset(),
     revision: props.revision ?? 0,
     workbench: workbenchRevision(),
-    embedderStatus: props.embedder?.status() ?? "off",
     embedderEnabled: props.embedder?.config().enabled ?? false,
     embedderEndpoint: props.embedder?.config().endpoint ?? "",
   }));
@@ -431,8 +430,9 @@ export function createFamiliesController(props: FamiliesProps) {
     return () => { active = false; };
   });
 
-  // Load kernel-backed withdrawn Knowledge entries whenever Mind or revisions change.
+  // Load kernel-backed withdrawn Knowledge entries only while 知识 is active.
   effect(() => {
+    if (kind() !== "knowledge") return;
     const mindId = props.mindId;
     const client = untracked(() => props.client);
     void props.revision;
@@ -475,14 +475,10 @@ export function createFamiliesController(props: FamiliesProps) {
     const client = untracked(() => props.client);
     const store = props.embedder;
     const epoch = contextEpoch();
-    const options = store
+    const options = store && epoch.embedderEnabled
       ? {
-          embedder: epoch.embedderStatus === "reachable" || epoch.embedderEnabled
-            ? store.bridge()
-            : undefined,
-          embedderEndpoint: epoch.embedderEnabled
-            ? normalizeEmbedderEndpoint(epoch.embedderEndpoint)
-            : null,
+          embedder: store.bridge(),
+          embedderEndpoint: normalizeEmbedderEndpoint(epoch.embedderEndpoint),
         }
       : {};
     let active = true;
@@ -819,7 +815,7 @@ export function createFamiliesController(props: FamiliesProps) {
         if (isStale()) return;
         closeMemoryEdit();
         workbenchRevision.set(workbenchRevision() + 1);
-        notice.set({ text: "已保存修改，旧内容保留在「此前的版本」中。" });
+        notice.set({ text: "已保存修改，检索与上下文预览已更新。" });
       },
       (error: unknown) => {
         if (isStale()) return;
@@ -1450,7 +1446,6 @@ export function Families(props: FamiliesProps) {
               loading={contextState().status === "loading"}
               failed={contextState().status === "failed"}
               preview={contextState().status === "ready" ? (contextState() as { status: "ready"; preview: ContextPreviewView }).preview : null}
-              query={trimmedQuery()}
               onOpenSemanticSettings={props.onOpenSemanticSettings}
             />
           </If>
@@ -1533,10 +1528,9 @@ export function Families(props: FamiliesProps) {
                       </View>
                     </If>
                     <If when={kind() === "knowledge"}>
-                      {/* Pressable in-flow control; role omitted so unexpanded knowledge keeps reading contract's role:button count. */}
                       <View
                         testID="item-add"
-                        focusable
+                        role="button"
                         disabled={!canAdd("knowledge")}
                         accessibilityLabel="补充一条"
                         accessibilityState={{ disabled: !canAdd("knowledge") }}

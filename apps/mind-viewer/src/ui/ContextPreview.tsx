@@ -76,7 +76,6 @@ function PreviewItemCard(props: {
   item: ContextPreviewItem;
   hard?: boolean;
   cognition?: boolean;
-  matchLabel?: string | null;
 }) {
   const accented = () => Boolean(props.hard || props.cognition);
   const label = () =>
@@ -111,9 +110,6 @@ function PreviewItemCard(props: {
         <If when={!props.hard && !props.cognition && props.item.manual}>
           <Text style={neutralTagStyle}>手动补充</Text>
         </If>
-        <If when={props.matchLabel}>
-          {(match) => <Text style={neutralTagStyle}>{match()}</Text>}
-        </If>
         <If when={props.item.date}>
           {(date) => <Text style={metaStyle}>{date()}</Text>}
         </If>
@@ -132,7 +128,6 @@ export interface ContextPreviewProps {
   loading: boolean;
   failed: boolean;
   preview: ContextPreviewView | null;
-  query?: string;
   onOpenSemanticSettings?: () => void;
 }
 
@@ -146,11 +141,25 @@ export function ContextPreview(props: ContextPreviewProps) {
         fallback: false,
       };
     }
-    if (retrieval.fallback) {
+    if (retrieval.fallbackReason === "unreachable") {
       return {
         text: "语义服务暂不可达，已回退为关键词匹配 · 检索与预览不受影响",
         action: "查看与重试",
         fallback: true,
+      };
+    }
+    if (retrieval.fallbackReason === "vector-unavailable") {
+      return {
+        text: "语义向量暂未就绪，已回退为关键词匹配 · 检索与预览不受影响",
+        action: "语义检索设置",
+        fallback: true,
+      };
+    }
+    if (retrieval.enabled) {
+      return {
+        text: "当前使用关键词匹配 · 输入检索词后启用语义与关键词混合检索",
+        action: "语义检索设置",
+        fallback: false,
       };
     }
     return {
@@ -159,10 +168,6 @@ export function ContextPreview(props: ContextPreviewProps) {
       fallback: false,
     };
   };
-  const matchLabel = (preview: ContextPreviewView) =>
-    (props.query ?? "").trim().length > 0
-      ? preview.retrieval.mode === "hybrid" ? "语义匹配" : "关键词匹配"
-      : null;
 
   return (
     <View
@@ -387,16 +392,14 @@ export function ContextPreview(props: ContextPreviewProps) {
               >
                 <Text style={sectionTitleStyle}>本次命中条目</Text>
                 <Text testID="context-hits-meta" style={metaStyle}>
-                  {`${preview().budgetedHits.length}/${preview().budgetedHits.length} 条`}
+                  {`${preview().budgetedHits.length} 条`}
                 </Text>
               </View>
               <If when={preview().budgetedHits.length === 0}>
                 <Text style={noteStyle}>当前检索词没有命中上下文条目。</Text>
               </If>
               <Each of={preview().budgetedHits} key={(item) => item.key}>
-                {(item) => (
-                  <PreviewItemCard item={item()} matchLabel={matchLabel(preview())} />
-                )}
+                {(item) => <PreviewItemCard item={item()} />}
               </Each>
               <If when={preview().truncated}>
                 <Text testID="context-preview-truncated" style={noteStyle}>

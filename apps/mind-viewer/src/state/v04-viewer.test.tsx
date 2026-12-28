@@ -15,7 +15,7 @@ import {
 } from "./connect";
 import { openClient, READ_ONLY_WRITE_REFUSED } from "./minds";
 import { loadFamily } from "./reading";
-import { updateMemoryRecord } from "./workbench";
+import { deleteMemoryRecord, revokeKnowledgeItem, updateMemoryRecord } from "./workbench";
 import { choiceKey, type ConsentChoice } from "./consent";
 
 const STATION = "白湖科考站";
@@ -116,12 +116,12 @@ async function runScript(handle: MindHandle, runId: string, imported: DocumentIm
   if (step.status?.state !== "completed") throw new Error(`seed run failed: ${JSON.stringify(step.status)}`);
 }
 
-async function seedMind(root: string): Promise<string> {
+async function seedMind(root: string, name: string = STATION): Promise<string> {
   const client = await openClient(root);
   try {
-    const mind = await client.createMind({ displayName: STATION });
+    const mind = await client.createMind({ displayName: name });
     await client.saveProfile(mind.id, {
-      name: STATION, tags: ["科考站"], description: "冬训观测记录。", aliases: [],
+      name, tags: ["科考站"], description: "冬训观测记录。", aliases: [],
     });
     const handle = await client.openMind(mind.id);
     try {
@@ -399,8 +399,12 @@ for (const [width, height] of [[860, 760], [360, 680]] as const) {
       expect(app.texts()).toContain("当前判断：夜间双人轮守。");
       expect(app.texts()).toContain("本次命中条目");
       expect(app.texts()).toContain("手动补充");
-      expect(app.texts()).toContain("语义匹配");
+      expect(app.texts()).not.toContain("语义匹配");
+      expect(app.texts()).not.toContain("关键词匹配");
+      expect(app.texts("id:context-hits-meta").join("")).toBe("2 条");
       expect(app.texts()).toContain("部分条目因预算已省略，可切换为「标准」查看更多。");
+      await app.hover("id:context-semantic-link");
+      expect(app.viewStyle("id:context-semantic-link")?.backgroundColor?.toLowerCase()).toBe("#e3efe8ff");
 
       // Layer vertical order: retrieval row above hard constraints above cognition above hits.
       const retY = app.layout("id:context-retrieval-mode")!.y;
@@ -425,7 +429,7 @@ for (const [width, height] of [[860, 760], [360, 680]] as const) {
       app.dispose();
     }
 
-    // 2. Keyword fallback row (neutral left border, 查看与重试 opener, 关键词匹配 tag).
+    // 2. Unreachable fallback row (neutral left border, 查看与重试 opener, no match tag).
     app = await open("./reading.fixture.tsx", {
       platform: "macos", width, height, host: { params: { mode: "context-preview", scenario: "fallback", query: "夜间" } },
     });
@@ -433,8 +437,9 @@ for (const [width, height] of [[860, 760], [360, 680]] as const) {
       await app.waitFor("id:context-retrieval-mode");
       expect(app.texts()).toContain("语义服务暂不可达，已回退为关键词匹配 · 检索与预览不受影响");
       expect(app.texts()).toContain("查看与重试");
-      expect(app.texts()).toContain("关键词匹配");
+      expect(app.texts()).not.toContain("关键词匹配");
       expect(app.texts()).not.toContain("语义匹配");
+      expect(app.texts("id:context-hits-meta").join("")).toBe("2 条");
       const style = app.viewStyle("id:context-retrieval-mode");
       expect(style?.borderColors?.[3]?.toLowerCase()).toBe("#6b6457ff");
       expect(style?.backgroundColor?.toLowerCase()).toBe("#fbfaf7ff");
@@ -448,7 +453,48 @@ for (const [width, height] of [[860, 760], [360, 680]] as const) {
       app.dispose();
     }
 
-    // 3. Keyword without fallback row + empty layers when query empty.
+    // 3. Vector-unavailable fallback row (neutral left border, 语义检索设置 opener).
+    app = await open("./reading.fixture.tsx", {
+      platform: "macos", width, height, host: { params: { mode: "context-preview", scenario: "vector-fallback", query: "夜间" } },
+    });
+    try {
+      await app.waitFor("id:context-retrieval-mode");
+      expect(app.texts()).toContain("语义向量暂未就绪，已回退为关键词匹配 · 检索与预览不受影响");
+      expect(app.texts()).toContain("语义检索设置");
+      expect(app.texts()).not.toContain("查看与重试");
+      expect(app.texts()).not.toContain("关键词匹配");
+      expect(app.texts()).not.toContain("语义匹配");
+      expect(app.texts("id:context-hits-meta").join("")).toBe("2 条");
+      const style = app.viewStyle("id:context-retrieval-mode");
+      expect(style?.borderColors?.[3]?.toLowerCase()).toBe("#6b6457ff");
+      expect(style?.backgroundColor?.toLowerCase()).toBe("#fbfaf7ff");
+      assertWithinWindow(app, ["context-preview-panel", "context-semantic-link"], width, height);
+      assertPalette(app);
+      assertNoRawTokens(app);
+    } finally {
+      app.dispose();
+    }
+
+    // 4. Enabled semantic retrieval with empty query (keyword until a query is typed).
+    app = await open("./reading.fixture.tsx", {
+      platform: "macos", width, height, host: { params: { mode: "context-preview", scenario: "enabled-empty", query: "" } },
+    });
+    try {
+      await app.waitFor("id:context-retrieval-mode");
+      expect(app.texts()).toContain("当前使用关键词匹配 · 输入检索词后启用语义与关键词混合检索");
+      expect(app.texts()).toContain("语义检索设置");
+      expect(app.texts()).not.toContain("语义匹配");
+      expect(app.texts()).not.toContain("关键词匹配");
+      expect(app.texts("id:context-hits-meta").join("")).toBe("2 条");
+      const style = app.viewStyle("id:context-retrieval-mode");
+      expect(style?.borderColors?.[3]?.toLowerCase()).toBe("#2c674cff");
+      assertWithinWindow(app, ["context-preview-panel", "context-semantic-link"], width, height);
+      assertPalette(app);
+    } finally {
+      app.dispose();
+    }
+
+    // 5. Disabled keyword without fallback row + empty layers meta.
     app = await open("./reading.fixture.tsx", {
       platform: "macos", width, height, host: { params: { mode: "context-preview", scenario: "keyword", query: "" } },
     });
@@ -458,6 +504,7 @@ for (const [width, height] of [[860, 760], [360, 680]] as const) {
       expect(app.texts()).toContain("语义检索设置");
       expect(app.texts()).not.toContain("语义匹配");
       expect(app.texts()).not.toContain("关键词匹配");
+      expect(app.texts("id:context-hits-meta").join("")).toBe("2 条");
       assertWithinWindow(app, ["context-preview-panel", "context-semantic-link"], width, height);
       assertPalette(app);
     } finally {
@@ -473,7 +520,8 @@ for (const [width, height] of [[860, 760], [360, 680]] as const) {
       expect(app.texts()).toContain("当前还没有认知判断。");
       expect(app.texts()).toContain("当前检索词没有命中上下文条目。");
       expect(app.texts()).toContain("0 条 · 随当前判断同步");
-      expect(app.texts()).toContain("0/0 条");
+      expect(app.texts("id:context-hits-meta").join("")).toBe("0 条");
+      expect(app.texts()).not.toContain("0/0 条");
       expect(app.shows("id:context-preview-truncated")).toBe(false);
       assertPalette(app);
     } finally {
@@ -552,7 +600,7 @@ test("AC-3.4 memory edit with conflict draft preservation and refresh, memory re
     await app.press("id:item-edit-0");
     await app.waitFor("id:edit-dialog");
     expect(app.texts()).toContain("修改记忆");
-    expect(app.texts()).toContain("保存后，旧内容保留在「此前的版本」中，检索与上下文预览仅使用新内容。");
+    expect(app.texts()).toContain("保存后，新内容将替换旧内容，检索与上下文预览仅使用新内容。");
     expect(app.texts()).toContain(M2);
 
     // External update causes real optimistic-concurrency conflict.
@@ -587,7 +635,8 @@ test("AC-3.4 memory edit with conflict draft preservation and refresh, memory re
     await app.waitFor("id:edit-dialog", { state: "gone" });
     await replaceInput(app, "id:workbench-search-input", draftText);
     await app.waitFor(`text:${draftText}`);
-    expect(app.texts()).toContain("已保存修改，旧内容保留在「此前的版本」中。");
+    expect(app.texts()).toContain("已保存修改，检索与上下文预览已更新。");
+    expect(app.texts()).not.toContain("已保存修改，旧内容保留在「此前的版本」中。");
 
     // Add a memory via 补充一条: empty validation keeps dialog open, then save with note.
     await app.press("id:item-add");
@@ -781,11 +830,13 @@ test("AC-3.4 access-mode gating: read_only disables all memory/knowledge writes;
     expect(shApp.accessibility("id:item-revoke-0")?.disabled).toBe(true);
 
     await shApp.press("id:family-memory");
+    expect(shApp.accessibility("id:item-add")?.disabled).toBe(false);
     await shApp.type("id:workbench-search-input", M2);
     await shApp.waitFor(`text:${M2}`);
     await shApp.press("id:item-0");
     await shApp.waitFor("id:item-edit-0");
     expect(shApp.accessibility("id:item-edit-0")?.disabled).toBe(false);
+    expect(shApp.accessibility("id:item-revoke-0")?.disabled).toBe(false);
 
     await shApp.press("id:item-edit-0");
     await shApp.waitFor("id:edit-dialog");
@@ -902,6 +953,9 @@ for (const [width, height] of [[860, 760], [360, 680]] as const) {
       expect(Math.abs(connectBox.y - importBox.y)).toBeLessThan(5);
       assertWithinWindow(app, ["connect-ai", "open-import"], width, height);
       expect(app.viewStyle("id:connect-ai")?.backgroundColor?.toLowerCase()).toBe("#fbfaf7ff");
+      const restHoverBg = app.viewStyle("id:connect-ai")?.backgroundColor?.toLowerCase();
+      await app.hover("id:connect-ai");
+      expect(app.viewStyle("id:connect-ai")?.backgroundColor?.toLowerCase()).not.toBe(restHoverBg);
 
       await app.press("id:connect-ai");
       await app.waitFor("id:connect-dialog");
@@ -973,6 +1027,71 @@ for (const [width, height] of [[860, 760], [360, 680]] as const) {
   }, 90_000);
 }
 
+test("AC-3.5 long Mind name at 360x680 keeps header non-overlapping in DOM and Tab order without hover-only controls", async () => {
+  const root = testRoot();
+  const longName = "北坡联合观测与冬季长期值守综合研究站超长展示名称";
+  await seedMind(root, longName);
+  const app = await open("./test-app.tsx", {
+    platform: "macos", width: 360, height: 680,
+    storage: { authorityRoot: root },
+  });
+  try {
+    await app.waitFor("id:connect-ai", { timeout: 60_000 });
+    await app.waitFor("id:open-import");
+    assertWithinWindow(app, ["mind-name", "definition-toggle", "connect-ai", "open-import"], 360, 680);
+
+    const name = app.layout("id:mind-name")!;
+    const toggle = app.layout("id:definition-toggle")!;
+    const connect = app.layout("id:connect-ai")!;
+    const imp = app.layout("id:open-import")!;
+    // Horizontal disjoint order proves pairwise non-overlap even with a long truncated name.
+    expect(name.x + name.width).toBeLessThanOrEqual(toggle.x + 1);
+    expect(toggle.x + toggle.width).toBeLessThanOrEqual(connect.x + 1);
+    expect(connect.x + connect.width).toBeLessThanOrEqual(imp.x + 1);
+    for (const box of [name, connect]) {
+      const centerY = box.y + box.height / 2;
+      expect(Math.abs(centerY - (toggle.y + toggle.height / 2))).toBeLessThan(4);
+    }
+    expect(app.texts("id:mind-name").join("")).toContain(longName.slice(0, 4));
+
+    const ids: string[] = [];
+    const collect = (nodes: { testID?: string | null; children: unknown[] }[]) => {
+      for (const node of nodes) {
+        if (node.testID) ids.push(node.testID);
+        if (Array.isArray(node.children)) collect(node.children as { testID?: string | null; children: unknown[] }[]);
+      }
+    };
+    collect(app.layoutTree() as { testID?: string | null; children: unknown[] }[]);
+    const order = ["mind-name", "definition-toggle", "connect-ai", "open-import"].map((id) => ids.indexOf(id));
+    expect(order.every((index) => index >= 0)).toBe(true);
+    expect([...order].sort((a, b) => a - b)).toEqual(order);
+
+    // Keyboard order from 导入: Shift+Tab 1 reaches connect-ai, Shift+Tab 2 reaches definition-toggle.
+    await app.press("id:open-import");
+    await app.waitFor("id:pick-folder");
+    await app.keyboard.press("escape");
+    await app.waitFor("id:pick-folder", { state: "gone" });
+    await app.keyboard.press("shift+tab");
+    await app.keyboard.press("enter");
+    await app.waitFor("id:connect-dialog");
+    await app.keyboard.press("escape");
+    await app.waitFor("id:connect-dialog", { state: "gone" });
+
+    await app.press("id:open-import");
+    await app.waitFor("id:pick-folder");
+    await app.keyboard.press("escape");
+    await app.waitFor("id:pick-folder", { state: "gone" });
+    await app.keyboard.press("shift+tab");
+    await app.keyboard.press("shift+tab");
+    await app.keyboard.press("enter");
+    await app.waitFor("id:definition-panel");
+    expect(app.accessibility("id:definition-toggle")?.expanded).toBe(true);
+    assertPalette(app);
+  } finally {
+    app.dispose();
+  }
+}, 90_000);
+
 test("AC-3.5 ConnectDialog copies exact snippet with injected clipboard and reports polite feedback", async () => {
   const app = await open("./reading.fixture.tsx", {
     platform: "macos", width: 860, height: 760, host: { params: { mode: "connect-copy", copyMode: "ok" } },
@@ -1009,6 +1128,91 @@ test("AC-3.5 ConnectDialog manual-copy fallback feedback when clipboard fails", 
     expect(app.texts()).toContain("请手动复制上方文本");
     assertWithinWindow(app, ["connect-format-json", "connect-format-env", "connect-copy", "connect-close"], 360, 680);
     assertPalette(app);
+  } finally {
+    app.dispose();
+  }
+}, 30_000);
+
+test("withdrawn knowledge and memory load only for their active family and populate 查看已撤回 counts on switch", async () => {
+  const root = testRoot();
+  const mindId = await seedMind(root);
+  const setupClient = await openClient(root);
+  try {
+    const knowledge = await loadFamily(mindId, "knowledge", null, { client: setupClient });
+    const memory = await loadFamily(mindId, "memory", null, { client: setupClient });
+    await revokeKnowledgeItem(mindId, knowledge.items[0], { client: setupClient });
+    await deleteMemoryRecord(mindId, memory.items[0], { client: setupClient });
+  } finally {
+    await setupClient.close();
+  }
+
+  const app = await open("./reading.fixture.tsx", {
+    platform: "macos", width: 860, height: 760,
+    storage: {
+      authorityRoot: root,
+      readingFixture: JSON.stringify({
+        current: { mindId, name: STATION, latestRunId: null, runs: 2 },
+        trackWithdrawn: true,
+      }),
+    },
+  });
+  try {
+    // Active family starts as memory: memory withdrawn loads, knowledge withdrawn stays untouched.
+    await app.waitFor("id:withdrawn-toggle");
+    await app.waitUntil(() => Number(app.texts("id:withdrawn-memory-calls")[0]) >= 1);
+    expect(app.texts("id:withdrawn-knowledge-calls")).toEqual(["0"]);
+    expect(app.texts("id:withdrawn-toggle").join("")).toContain("查看已撤回（1）");
+
+    // Switching to knowledge loads knowledge withdrawn and its bottom count.
+    await app.press("id:family-knowledge");
+    await app.waitUntil(() => Number(app.texts("id:withdrawn-knowledge-calls")[0]) >= 1);
+    await app.waitFor(`text:查看已撤回（1）`);
+    const memoryCallsOnKnowledge = app.texts("id:withdrawn-memory-calls")[0];
+    const knowledgeCallsOnKnowledge = app.texts("id:withdrawn-knowledge-calls")[0];
+    await app.waitFor(`text:${K2}`);
+    expect(app.texts("id:withdrawn-memory-calls")).toEqual([memoryCallsOnKnowledge]);
+
+    // Switching back to memory reloads only memory withdrawn (knowledge count stays unchanged).
+    await app.press("id:family-memory");
+    await app.waitFor(`text:查看已撤回（1）`);
+    expect(app.texts("id:withdrawn-knowledge-calls")).toEqual([knowledgeCallsOnKnowledge]);
+
+    // Knowledge item-add exposes role button on 知识 just like on 记忆.
+    await app.press("id:family-knowledge");
+    await app.waitFor("id:item-add");
+    expect(app.accessibility("id:item-add")?.role).toBe("button");
+    await app.press("id:family-memory");
+    await app.waitFor("id:item-add");
+    expect(app.accessibility("id:item-add")?.role).toBe("button");
+  } finally {
+    app.dispose();
+  }
+}, 60_000);
+
+test("Item ensureHistory ignores stale history responses from a superseded epoch", async () => {
+  const app = await open("./reading.fixture.tsx", {
+    platform: "macos", width: 860, height: 760, host: { params: { mode: "item-history" } },
+  });
+  try {
+    await app.press("id:item-0");
+    await app.waitUntil(() => app.texts("id:history-calls")[0] === "1");
+    await app.press("id:history-bump");
+    await app.press("id:item-0");
+    await app.waitFor("id:passages-0", { state: "gone" });
+    await app.press("id:item-0");
+    await app.waitUntil(() => app.texts("id:history-calls")[0] === "2");
+
+    // Newer epoch resolves first and renders its predecessor.
+    await app.host.send("resolve-history", { index: 1, summary: "第二纪元最新前身内容" });
+    await app.waitFor("id:prior-versions-toggle-0");
+    await app.press("id:prior-versions-toggle-0");
+    await app.waitFor("id:prior-versions-body-0");
+    expect(app.texts("id:prior-versions-body-0")).toContain("第二纪元最新前身内容");
+
+    // Older epoch resolves afterwards: fetchedKey guard must ignore it (app quiet after send).
+    await app.host.send("resolve-history", { index: 0, summary: "第一纪元过期前身内容" });
+    expect(app.texts()).not.toContain("第一纪元过期前身内容");
+    expect(app.texts("id:prior-versions-body-0")).toContain("第二纪元最新前身内容");
   } finally {
     app.dispose();
   }

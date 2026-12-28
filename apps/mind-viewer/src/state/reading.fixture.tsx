@@ -5,11 +5,12 @@ import { host, mount, signal, Storage, Text, View } from "nsh";
 import type { MindcoreClient } from "mindcore";
 import { createSession, openClient } from "./minds";
 import { attachReader } from "./reading";
-import type { FamilyKind } from "./reading";
+import type { FamilyKind, ReadingItem } from "./reading";
 import { createEmbedderStore } from "./embedder";
 import { harnessViewOf } from "./harness";
 import type { ContextBudgetPreset, ContextPreviewView } from "./workbench";
 import { Families } from "../ui/Families";
+import { Item } from "../ui/Item";
 import { ContextPreview } from "../ui/ContextPreview";
 import { ConnectDialog } from "../ui/ConnectDialog";
 import { HarnessDialog } from "../ui/HarnessDialog";
@@ -31,6 +32,8 @@ interface FixtureFile {
   next?: Fixture;
   /** Holds one client for the app's lifetime, as an analysis would, and reads through it. */
   shared?: boolean;
+  /** Counts kernel withdrawn reads on the shared client so tests can prove tab-scoped loading. */
+  trackWithdrawn?: boolean;
 }
 
 function FixturePage() {
@@ -40,7 +43,37 @@ function FixturePage() {
   const client = signal<MindcoreClient | null>(null);
   const family = signal<FamilyKind>("memory");
   const revision = signal(0);
+  const knowledgeWithdrawnCalls = signal(0);
+  const memoryWithdrawnCalls = signal(0);
   void read();
+
+  function countingClient(target: MindcoreClient): MindcoreClient {
+    return new Proxy(target, {
+      get(obj, prop, receiver) {
+        if (prop === "openMind") {
+          return async (mindId: string) => {
+            const handle = await target.openMind(mindId);
+            return new Proxy(handle, {
+              get(hObj, hProp, hReceiver) {
+                if (hProp === "listRetiredKnowledge") knowledgeWithdrawnCalls.update((n) => n + 1);
+                if (hProp === "recordsList") {
+                  return (input: { includeTombstoned?: boolean } | undefined) => {
+                    if (input?.includeTombstoned === true) memoryWithdrawnCalls.update((n) => n + 1);
+                    const method = Reflect.get(hObj, hProp, hObj) as (arg: unknown) => unknown;
+                    return method.call(hObj, input);
+                  };
+                }
+                const value = Reflect.get(hObj, hProp, hReceiver);
+                return typeof value === "function" ? value.bind(hObj) : value;
+              },
+            });
+          };
+        }
+        const value = Reflect.get(obj, prop, receiver);
+        return typeof value === "function" ? value.bind(obj) : value;
+      },
+    });
+  }
 
   async function read() {
     try {
@@ -53,8 +86,10 @@ function FixturePage() {
       if (!root || (!/^\.nsh\/mind-viewer-test-\d+-[0-9a-f-]{36}$/.test(root) && root !== "nsh.json/authority")) {
         throw new Error("Missing reading fixture root");
       }
-      if (file.shared === true) client.set(await openClient(root));
-      else attachReader(createSession(root));
+      if (file.shared === true || file.trackWithdrawn === true) {
+        const opened = await openClient(root);
+        client.set(file.trackWithdrawn === true ? countingClient(opened) : opened);
+      } else attachReader(createSession(root));
       current.set(file.current);
       if (file.next) {
         next.set(file.next);
@@ -92,6 +127,8 @@ function FixturePage() {
       <If when={failed()}>
         <Text testID="fixture-failed">reading fixture</Text>
       </If>
+      <Text testID="withdrawn-knowledge-calls">{String(knowledgeWithdrawnCalls())}</Text>
+      <Text testID="withdrawn-memory-calls">{String(memoryWithdrawnCalls())}</Text>
       <If when={client()}>
         <View style={{ flexDirection: "row", gap: 16 }}>
           <View testID="fixture-cognition" role="button" onPress={() => family.set("cognition")}>
@@ -137,7 +174,6 @@ function FixturePage() {
 
 function ContextPreviewFixture() {
   const scenario = typeof host.params.scenario === "string" ? host.params.scenario : "keyword";
-  const query = typeof host.params.query === "string" ? host.params.query : "";
   const preset = signal<ContextBudgetPreset>("compact");
   const settingsOpen = signal(false);
   const embedder = createEmbedderStore();
@@ -183,14 +219,32 @@ function ContextPreviewFixture() {
             endpoint: "http://127.0.0.1:1/v1/embeddings",
             readiness: { lexical: "served", vector: "unavailable", truncated: 0 },
           }
-        : {
-            mode: "keyword",
-            enabled: false,
-            fallback: false,
-            fallbackReason: null,
-            endpoint: null,
-            readiness: { lexical: "served", vector: "unavailable", truncated: 0 },
-          },
+        : scenario === "vector-fallback"
+          ? {
+              mode: "keyword",
+              enabled: true,
+              fallback: true,
+              fallbackReason: "vector-unavailable",
+              endpoint: "http://127.0.0.1:11434/v1/embeddings",
+              readiness: { lexical: "served", vector: "unavailable", truncated: 0 },
+            }
+          : scenario === "enabled-empty"
+            ? {
+                mode: "keyword",
+                enabled: true,
+                fallback: false,
+                fallbackReason: null,
+                endpoint: "http://127.0.0.1:11434/v1/embeddings",
+                readiness: { lexical: "served", vector: "unavailable", truncated: 0 },
+              }
+            : {
+                mode: "keyword",
+                enabled: false,
+                fallback: false,
+                fallbackReason: null,
+                endpoint: null,
+                readiness: { lexical: "served", vector: "unavailable", truncated: 0 },
+              },
   };
   return (
     <View style={{ flex: 1, backgroundColor: tokens.paper, padding: 16, gap: 12 }}>
@@ -201,7 +255,6 @@ function ContextPreviewFixture() {
         loading={false}
         failed={false}
         preview={preview}
-        query={query}
         onOpenSemanticSettings={() => settingsOpen.set(true)}
       />
       <HarnessDialog
@@ -235,10 +288,56 @@ function ConnectCopyFixture(props: { ok: boolean }) {
   );
 }
 
+function ItemHistoryFixture() {
+  const epoch = signal(0);
+  const calls = signal(0);
+  const deferreds: { promise: Promise<{ nodes: unknown[] }>; resolve: (value: { nodes: unknown[] }) => void }[] = [];
+  host.on<{ index: number; summary: string }>("resolve-history", ({ index, summary }) => {
+    deferreds[index]?.resolve({
+      nodes: [{ entryId: `ke_prior_${index}`, entry: { body: { summary }, sourceAnchor: null, evidence: [] } }],
+    });
+  });
+  // Synthetic MindHandle surface for loadKnowledgeHistory with test-resolved chain promises.
+  const historyClient = {
+    openMind: async () => ({
+      knowledgeHistory: () => {
+        const pending = Promise.withResolvers<{ nodes: unknown[] }>();
+        deferreds.push(pending);
+        calls.update((n) => n + 1);
+        return pending.promise;
+      },
+      close: () => {},
+    }),
+  } as unknown as MindcoreClient;
+  const item: ReadingItem = {
+    id: "ke_live",
+    text: "当前知识条目。",
+    date: null,
+    path: null,
+    evidence: [],
+    tag: null,
+    prior: null,
+    revision: 1,
+    entryType: "fact",
+    canonicalName: "record",
+  };
+  return (
+    <View style={{ flex: 1, backgroundColor: tokens.paper, padding: 16, gap: 12 }}>
+      <Text testID="history-calls">{String(calls())}</Text>
+      <View testID="history-bump" role="button" onPress={() => epoch.update((n) => n + 1)}>
+        <Text>刷新历史纪元</Text>
+      </View>
+      <Item kind="knowledge" index={0} item={item} mindId="mind_history" client={historyClient} historyEpoch={epoch()} />
+    </View>
+  );
+}
+
 mount(() => (
   host.params.mode === "context-preview"
     ? <ContextPreviewFixture />
     : host.params.mode === "connect-copy"
       ? <ConnectCopyFixture ok={host.params.copyMode !== "fail"} />
-      : <FixturePage />
+      : host.params.mode === "item-history"
+        ? <ItemHistoryFixture />
+        : <FixturePage />
 ));

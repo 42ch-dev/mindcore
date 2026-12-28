@@ -314,7 +314,7 @@ export function EditMemoryDialog(props: EditMemoryDialogProps) {
           >
             <Text style={titleStyle}>修改记忆</Text>
             <Text style={noteStyle}>
-              保存后，旧内容保留在「此前的版本」中，检索与上下文预览仅使用新内容。
+              保存后，新内容将替换旧内容，检索与上下文预览仅使用新内容。
             </Text>
 
             <If when={props.conflict}>

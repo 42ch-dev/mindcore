@@ -588,7 +588,7 @@ test("read three families, their exact passages and their judgment history", asy
     expect(bareApp.count("id:passages-0")).toBe(0);
     expect(bareApp.count("id:item-passages-0")).toBe(0);
     expect(bareApp.accessibility("id:item-0")?.role ?? null).toBe("button");
-    expect(bareApp.count("role:button")).toBe(3);
+    expect(bareApp.count("role:button")).toBe(4);
     await bareApp.press("id:item-0");
     await bareApp.waitFor("id:item-actions-0");
     expect(bareApp.count("id:item-passages-0")).toBe(0);

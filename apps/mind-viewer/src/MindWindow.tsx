@@ -422,6 +422,8 @@ export function MindWindow(props: { useClient: UseClient; host: WindowHost }) {
   void embedder.load();
   void Storage.getItem("authorityRoot").then((stored) => {
     authorityRoot.set(stored || hostAuthorityRoot() || "");
+  }).catch(() => {
+    authorityRoot.set(hostAuthorityRoot() || "");
   });
   void flow.startHarnessDiscovery();
   return (
@@ -568,44 +570,14 @@ export function MindWindow(props: { useClient: UseClient; host: WindowHost }) {
       </If>
       <If when={finished()}>
         {(mind) => (
-          <View style={{ position: "relative", width: "100%", minWidth: 0 }}>
-            <Definition
-              entry={mind()} open={view().definitionOpen} onToggle={viewer.toggleDefinition}
-              importRef={viewer.importRef} onImport={openImport}
-              available={mind().production.kind !== "unavailable"}
-              secondary={flow.blocked() || !!bar()}
-              readOnly={readOnly()}
-            />
-            <If when={mind().production.kind !== "unavailable"}>
-              {/* Anchored beside Definition's 导入 button without touching the shared Definition file. */}
-              <View
-                testID="connect-ai"
-                role="button"
-                accessibilityLabel="连接 AI 助手"
-                onPress={() => connectOpen.set(true)}
-                hoverStyle={hoverWash}
-                focusVisibleStyle={focusRing}
-                style={{
-                  position: "absolute",
-                  right: 72,
-                  top: 0,
-                  height: 34,
-                  minHeight: 34,
-                  paddingHorizontal: 12,
-                  borderRadius: 8,
-                  borderWidth: 1,
-                  borderColor: tokens.control,
-                  backgroundColor: tokens.paper,
-                  alignItems: "center",
-                  justifyContent: "center",
-                }}
-              >
-                <Text style={{ fontFamily: tokens.sans, fontSize: 13, fontWeight: 500, color: tokens.ink }}>
-                  连接 AI 助手
-                </Text>
-              </View>
-            </If>
-          </View>
+          <Definition
+            entry={mind()} open={view().definitionOpen} onToggle={viewer.toggleDefinition}
+            importRef={viewer.importRef} onImport={openImport}
+            onConnect={mind().production.kind !== "unavailable" ? () => connectOpen.set(true) : undefined}
+            available={mind().production.kind !== "unavailable"}
+            secondary={flow.blocked() || !!bar()}
+            readOnly={readOnly()}
+          />
         )}
       </If>
       <If when={bar()}>

@@ -18,6 +18,7 @@ export function Definition(props: {
   onToggle: () => void;
   importRef: (node: ViewRef | null) => void;
   onImport: () => void;
+  onConnect?: () => void;
   secondary: boolean;
   available: boolean;
   readOnly?: boolean;
@@ -66,29 +67,51 @@ export function Definition(props: {
             定义
           </Text>
         </View>
-        <If when={props.available}>
-          <View
-            testID="open-import"
-            ref={props.importRef}
-            role="button"
-            disabled={!!props.readOnly}
-            accessibilityState={{ disabled: !!props.readOnly }}
-            onPress={props.onImport}
-            focusVisibleStyle={focusRing}
-            hoverStyle={props.readOnly ? undefined : quietImport() ? hoverWash : { backgroundColor: tokens.accentPressed }}
-            style={{
-              minHeight: 34, marginLeft: "auto", paddingHorizontal: 16, flexShrink: 0,
-              borderRadius: 8, alignItems: "center", justifyContent: "center",
-              backgroundColor: quietImport() ? tokens.paper : tokens.accent,
-              borderWidth: 1, borderColor: quietImport() ? tokens.control : tokens.accent,
-              opacity: props.readOnly ? 0.5 : 1,
-            }}
-          >
-            <Text style={{ fontFamily: tokens.sans, fontSize: 13.5, fontWeight: 600, color: quietImport() ? tokens.ink : "#ffffff" }}>
-              导入
-            </Text>
-          </View>
-        </If>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 8, marginLeft: "auto", flexShrink: 0 }}>
+          <If when={props.available && props.onConnect}>
+            <View
+              testID="connect-ai"
+              role="button"
+              accessibilityLabel="连接 AI 助手"
+              onPress={props.onConnect}
+              hoverStyle={hoverWash}
+              focusVisibleStyle={focusRing}
+              style={{
+                minHeight: 34, paddingHorizontal: 12, flexShrink: 0,
+                borderRadius: 8, alignItems: "center", justifyContent: "center",
+                backgroundColor: tokens.paper,
+                borderWidth: 1, borderColor: tokens.control,
+              }}
+            >
+              <Text style={{ fontFamily: tokens.sans, fontSize: 13.5, fontWeight: 500, color: tokens.ink }}>
+                连接 AI 助手
+              </Text>
+            </View>
+          </If>
+          <If when={props.available}>
+            <View
+              testID="open-import"
+              ref={props.importRef}
+              role="button"
+              disabled={!!props.readOnly}
+              accessibilityState={{ disabled: !!props.readOnly }}
+              onPress={props.onImport}
+              focusVisibleStyle={focusRing}
+              hoverStyle={props.readOnly ? undefined : quietImport() ? hoverWash : { backgroundColor: tokens.accentPressed }}
+              style={{
+                minHeight: 34, paddingHorizontal: 16, flexShrink: 0,
+                borderRadius: 8, alignItems: "center", justifyContent: "center",
+                backgroundColor: quietImport() ? tokens.paper : tokens.accent,
+                borderWidth: 1, borderColor: quietImport() ? tokens.control : tokens.accent,
+                opacity: props.readOnly ? 0.5 : 1,
+              }}
+            >
+              <Text style={{ fontFamily: tokens.sans, fontSize: 13.5, fontWeight: 600, color: quietImport() ? tokens.ink : "#ffffff" }}>
+                导入
+              </Text>
+            </View>
+          </If>
+        </View>
       </View>
       <If when={props.open}>
         <Scroll
