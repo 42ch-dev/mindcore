@@ -101,13 +101,13 @@ pub use crate::spoke::reject::{
     is_read_only_secondary, read_only_secondary_reject, store_error_to_reject, READ_ONLY_SECONDARY,
 };
 #[cfg(feature = "spoke")]
+pub use mindcore_sqlite::vectors::identity_hash;
+#[cfg(feature = "spoke")]
 pub use mindcore_sqlite::{
     directory_leaf, is_tenant_token, regular_file_leaf, storage_leaf, AccessMode,
     KnowledgeEntryPage, KnowledgeHistoryChain, KnowledgeHistoryNode, KnowledgeRetiredEntry,
     KnowledgeRetiredPage, MindStore, OpenMode, TenantAuthorities, TenantDb,
 };
-#[cfg(feature = "spoke")]
-pub use mindcore_sqlite::vectors::identity_hash;
 #[cfg(feature = "spoke")]
 pub use mindcore_sqlite::{SchemaRefusal, SchemaRefusalKind, StoreError};
 #[cfg(feature = "spoke")]
