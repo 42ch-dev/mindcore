@@ -107,6 +107,8 @@ pub use mindcore_sqlite::{
     KnowledgeRetiredPage, MindStore, OpenMode, TenantAuthorities, TenantDb,
 };
 #[cfg(feature = "spoke")]
+pub use mindcore_sqlite::vectors::identity_hash;
+#[cfg(feature = "spoke")]
 pub use mindcore_sqlite::{SchemaRefusal, SchemaRefusalKind, StoreError};
 #[cfg(feature = "spoke")]
 pub use scoped_read::{ScopedKnowledge, SessionNegotiation};
