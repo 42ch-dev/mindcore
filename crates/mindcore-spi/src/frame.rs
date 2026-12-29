@@ -2945,9 +2945,8 @@ mod tests {
         assemble_session(&session, &request, now, None).await
     }
 
-    fn knowledge_ids(frame: &MindFrame) -> Vec<&str> {
-        frame
-            .fact_knowledge
+    fn knowledge_ids(items: &[FrameItem]) -> Vec<&str> {
+        items
             .iter()
             .map(|item| match item {
                 FrameItem::Knowledge { entry_id, .. } => entry_id.as_str(),
@@ -2970,7 +2969,10 @@ mod tests {
         )
         .await
         .expect("empty-query frame assembles");
-        assert_eq!(knowledge_ids(&frame), ["fact.a", "fact.b", "fact.c"]);
+        assert_eq!(
+            knowledge_ids(&frame.fact_knowledge),
+            ["fact.a", "fact.b", "fact.c"]
+        );
         assert_eq!(
             frame
                 .completeness_flags
@@ -2997,7 +2999,7 @@ mod tests {
         )
         .await
         .expect("lexical frame assembles");
-        assert_eq!(knowledge_ids(&frame)[0], "fact.cjk");
+        assert_eq!(knowledge_ids(&frame.fact_knowledge)[0], "fact.cjk");
         assert_eq!(
             frame
                 .completeness_flags
@@ -3020,7 +3022,7 @@ mod tests {
         )
         .await
         .expect("ascii lexical frame assembles");
-        assert_eq!(knowledge_ids(&frame)[0], "fact.c");
+        assert_eq!(knowledge_ids(&frame.fact_knowledge)[0], "fact.c");
     }
 
     #[tokio::test]
@@ -3037,7 +3039,7 @@ mod tests {
         )
         .await
         .expect("hybrid frame assembles");
-        let ids = knowledge_ids(&frame);
+        let ids = knowledge_ids(&frame.fact_knowledge);
         assert_eq!(
             ids.last().copied(),
             Some("fact.other"),
@@ -3072,7 +3074,7 @@ mod tests {
         )
         .await
         .expect("frame assembles");
-        assert_eq!(knowledge_ids(&frame)[0], "fact.b");
+        assert_eq!(knowledge_ids(&frame.fact_knowledge)[0], "fact.b");
         assert_eq!(
             frame
                 .completeness_flags
@@ -3099,7 +3101,7 @@ mod tests {
         .await
         .expect("budgeted frame assembles");
         assert_eq!(
-            knowledge_ids(&frame),
+            knowledge_ids(&frame.fact_knowledge),
             Vec::<&str>::new(),
             "the shared budget omits both oversized serialized items"
         );
