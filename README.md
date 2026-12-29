@@ -46,6 +46,10 @@ cargo install mindcore-cli
 
 # Native Shell / TypeScript module
 nsh add mindcore-nshm
+
+# Optional semantic embeddings
+cargo add mindcore-embed
+nsh add mindcore-embed-nshm
 ```
 
 The whole Mindcore crate family comes from one source. Use matching crates.io releases for stable builds, or one Git revision when building unreleased changes. Do not mix registry and Git crates per crate, or a host can load two copies of the same types.

@@ -67,7 +67,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Source alignment
 
-Once this crate is published to crates.io, use matching published crates.io versions of the Mindcore family and SPOKE cohort. Until then, or when building unpublished changes, build the Mindcore family and SPOKE cohort from Git pinned to one Git revision. Do not mix registry and Git sources, or a host can load two copies of the same types.
+Use matching crates.io releases of the Mindcore family and SPOKE cohort for stable builds, or pin one Git revision when building unreleased changes. Do not mix registry and Git sources, or a host can load two copies of the same types.
 
 ## Documentation
 
