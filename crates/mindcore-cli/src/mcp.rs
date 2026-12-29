@@ -13,8 +13,8 @@ use crate::meta::{
     TOOL_COGNITION_READ, TOOL_DELIBERATE, TOOL_FRAME, TOOL_KNOWLEDGE_GET, TOOL_KNOWLEDGE_HISTORY,
     TOOL_KNOWLEDGE_LIST, TOOL_KNOWLEDGE_PUT, TOOL_KNOWLEDGE_RETIRED, TOOL_KNOWLEDGE_REVOKE,
     TOOL_KNOWLEDGE_SUPERSEDE, TOOL_LINT_WRITE, TOOL_MEMORY_DELETE, TOOL_MEMORY_UPDATE,
-    TOOL_READ_SOURCE, TOOL_RECALL, TOOL_RECALL_CONTEXT, TOOL_REVIEW, TOOL_SEARCH,
-    TOOL_SOURCE_PASSAGE, TOOL_SOURCE_WRITE, TOOL_STATUS, TOOL_WRITE_RECEIPT,
+    TOOL_READ_SOURCE, TOOL_RECALL, TOOL_RECALL_CONTEXT, TOOL_REINDEX_VECTORS, TOOL_REVIEW,
+    TOOL_SEARCH, TOOL_SOURCE_PASSAGE, TOOL_SOURCE_WRITE, TOOL_STATUS, TOOL_WRITE_RECEIPT,
 };
 use crate::ops::{
     self, AutoPromoteContext, CaptureParams, FrameParams, RecallContextParams, RecallParams,
@@ -62,8 +62,20 @@ pub fn tool_registry() -> Vec<ToolSpec> {
 }
 
 /// Built-in tools plus the capability-gated ones installed by a composed binary.
-pub(crate) fn tool_registry_for(absorb: bool, deliberate: bool) -> Vec<ToolSpec> {
+pub(crate) fn tool_registry_for(absorb: bool, deliberate: bool, reindex: bool) -> Vec<ToolSpec> {
     let mut specs = base_tool_registry();
+    if reindex {
+        specs.push(ToolSpec {
+            name: TOOL_REINDEX_VECTORS,
+            description: "Embed and store vectors for document sections, live knowledge entries, and live memory records under the configured embedding identity (advertised only when the embed feature is compiled and an embedder is configured).",
+            admin_only: true,
+            input_schema: json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }),
+        });
+    }
     if absorb {
         specs.push(ToolSpec {
             name: TOOL_ABSORB,
@@ -927,6 +939,11 @@ pub(crate) fn serve_app_with_limit<R: BufRead, W: Write>(
     app: &MindcoreApp,
     max_line_bytes: usize,
 ) -> std::io::Result<()> {
+    let runtime = app
+        .runtime_for(conn)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err.message))?;
+    let effective = app.clone().with_runtime(runtime);
+    let app = &effective;
     let mut buf = Vec::new();
     let mut drain = Vec::new();
     // Allow up to two trailing terminator bytes (`\r\n`) beyond `max_line_bytes` so the limit
@@ -1286,6 +1303,7 @@ fn dispatch_tool(
                 let entry_id = req_str(args, "entry_id")?;
                 ops::knowledge_history(mind, entry_id).await
             }
+            TOOL_REINDEX_VECTORS => ops::reindex_vectors(mind).await,
             TOOL_COGNITION_READ => ops::cognition_read(mind).await,
             TOOL_FRAME => {
                 let request_arg = match args.get("request") {

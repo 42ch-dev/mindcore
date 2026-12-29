@@ -73,14 +73,19 @@ impl CliError {
     pub fn capability_unavailable(operation: &str) -> Self {
         let mut details = Map::new();
         details.insert("operation".to_owned(), Value::String(operation.to_owned()));
+        let provider = if operation == "reindex" {
+            "Embedder"
+        } else {
+            "Reasoner"
+        };
         details.insert(
             "required_provider".to_owned(),
-            Value::String("Reasoner".to_owned()),
+            Value::String(provider.to_owned()),
         );
         Self::new(
             "CAPABILITY_UNAVAILABLE",
             format!(
-                "'{operation}' is not installed in this binary; compose a MindcoreCliBuilder with an injected Reasoner provider to enable it"
+                "'{operation}' is not installed in this binary; compose a MindcoreCliBuilder with an injected {provider} provider to enable it"
             ),
             Some(Value::Object(details)),
             EXIT_INVALID_INPUT,

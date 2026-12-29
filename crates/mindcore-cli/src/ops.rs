@@ -954,6 +954,20 @@ pub async fn recall(mind: &Mind, params: RecallParams<'_>) -> Result<Value, CliE
     }
 }
 
+/// Embed and store vectors for document sections, live knowledge, and live memory under the
+/// injected embedder's serving identity.
+pub async fn reindex_vectors(mind: &Mind) -> Result<Value, CliError> {
+    match mind.reindex_vectors().await {
+        SpokeResult::Ok(report) => Ok(json!({
+            "document_sections": report.document_sections,
+            "knowledge_entries": report.knowledge_entries,
+            "memory_records": report.memory_records,
+            "batches": report.batches,
+        })),
+        SpokeResult::Reject(reject) => Err(CliError::from_reject(reject)),
+    }
+}
+
 pub async fn search(mind: &Mind, query: &str, limit: usize) -> Result<Value, CliError> {
     if limit == 0 {
         return Err(CliError::invalid_input("limit must be greater than 0"));

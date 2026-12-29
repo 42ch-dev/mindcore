@@ -7,6 +7,8 @@ use mindcore_runtime::OpenMode;
 use crate::meta::{
     ENV_AUTHORITY_ROOT, ENV_JOURNAL_DIR, ENV_MIND_ID, ENV_MODE, ENV_PRINCIPAL_ID, ENV_TENANT,
 };
+#[cfg(feature = "embed")]
+use crate::meta::{ENV_EMBED_ENDPOINT, ENV_EMBED_MODEL};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
 pub enum ModeArg {
@@ -73,6 +75,16 @@ pub struct ConnectionArgs {
     /// Flag-only by design: never controlled by environment variables.
     #[arg(long, global = true)]
     pub allow_admin_writes: bool,
+
+    /// OpenAI-compatible embeddings endpoint (non-credential; requires `--features embed`).
+    #[cfg(feature = "embed")]
+    #[arg(long, global = true, env = ENV_EMBED_ENDPOINT)]
+    pub embed_endpoint: Option<String>,
+
+    /// Embedding model name (non-credential; requires `--features embed`).
+    #[cfg(feature = "embed")]
+    #[arg(long, global = true, env = ENV_EMBED_MODEL)]
+    pub embed_model: Option<String>,
 }
 
 /// Single-binary Mindcore CLI, stdio MCP server, and embedded agent skill.
@@ -516,6 +528,11 @@ pub enum Command {
         #[arg(long)]
         digest: Option<String>,
     },
+
+    /// Admin write: embed and store vectors for documents, knowledge, and memory (requires
+    /// `--allow-admin-writes` and a configured embedder; only compiled with `--features embed`).
+    #[cfg(feature = "embed")]
+    Reindex,
 
     /// Run the stdio JSON-RPC 2.0 MCP server until stdin reaches EOF.
     Mcp,

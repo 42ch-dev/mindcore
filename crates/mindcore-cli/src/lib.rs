@@ -54,6 +54,14 @@ pub(crate) fn execute_command_with(
         Command::Deliberate { .. } if !app.installed_deliberate() => {
             return Err(CliError::capability_unavailable("deliberate"));
         }
+        #[cfg(feature = "embed")]
+        Command::Reindex if !app.installed_reindex() => {
+            return Err(CliError::capability_unavailable("reindex"));
+        }
+        #[cfg(feature = "embed")]
+        Command::Reindex if !conn.allow_admin_writes => {
+            return Err(CliError::admin_writes_disabled("reindex"));
+        }
         Command::Review { .. } if !conn.allow_admin_writes => {
             return Err(CliError::admin_writes_disabled("review"));
         }
@@ -938,6 +946,8 @@ pub(crate) fn execute_command_with(
                     )
                     .await
                 }
+                #[cfg(feature = "embed")]
+                Command::Reindex => ops::reindex_vectors(mind).await,
                 Command::Mcp => Err(CliError::mcp_requires_serve_stdio()),
             }
         }

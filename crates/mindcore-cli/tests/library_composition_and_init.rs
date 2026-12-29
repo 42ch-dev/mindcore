@@ -78,6 +78,10 @@ fn conn_args(root: &Path, allow_admin: bool) -> ConnectionArgs {
         mode: ModeArg::Auto,
         json: true,
         allow_admin_writes: allow_admin,
+        #[cfg(feature = "embed")]
+        embed_endpoint: None,
+        #[cfg(feature = "embed")]
+        embed_model: None,
     }
 }
 
@@ -1579,6 +1583,10 @@ fn init_mcp_config_separates_command_from_server_name_and_preserves_env() {
         mode: ModeArg::ReadWrite,
         json: true,
         allow_admin_writes: false,
+        #[cfg(feature = "embed")]
+        embed_endpoint: None,
+        #[cfg(feature = "embed")]
+        embed_model: None,
     };
     let created = app
         .execute(
@@ -1816,6 +1824,10 @@ fn execute_mcp_returns_structured_error_without_opening_a_mind() {
         mode: ModeArg::Auto,
         json: true,
         allow_admin_writes: false,
+        #[cfg(feature = "embed")]
+        embed_endpoint: None,
+        #[cfg(feature = "embed")]
+        embed_model: None,
     };
     let err = app
         .execute(&conn, CliCommand::Mcp)

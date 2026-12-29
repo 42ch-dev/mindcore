@@ -9,7 +9,7 @@ pub const SKILL_REASONER_MD: &str = include_str!("../SKILL_REASONER.md");
 pub const SKILL_DELIBERATION_MD: &str = include_str!("../SKILL_DELIBERATION.md");
 
 /// CLI subcommands advertised only by a composed binary with the matching provider installed.
-pub const CAPABILITY_GATED_SUBCOMMANDS: &[&str] = &["absorb", "deliberate"];
+pub const CAPABILITY_GATED_SUBCOMMANDS: &[&str] = &["absorb", "deliberate", "reindex"];
 
 /// Environment variable names supported by the CLI and MCP server.
 pub const ENV_AUTHORITY_ROOT: &str = "MINDCORE_AUTHORITY_ROOT";
@@ -18,8 +18,26 @@ pub const ENV_TENANT: &str = "MINDCORE_TENANT";
 pub const ENV_MIND_ID: &str = "MINDCORE_MIND_ID";
 pub const ENV_PRINCIPAL_ID: &str = "MINDCORE_PRINCIPAL_ID";
 pub const ENV_MODE: &str = "MINDCORE_MODE";
+/// Non-credential OpenAI-compatible embeddings endpoint (only compiled with `embed`).
+pub const ENV_EMBED_ENDPOINT: &str = "MINDCORE_EMBED_ENDPOINT";
+/// Non-credential embedding model name (only compiled with `embed`).
+pub const ENV_EMBED_MODEL: &str = "MINDCORE_EMBED_MODEL";
 
 /// All `MINDCORE_*` environment variables declared by the CLI (zero credentials).
+#[cfg(feature = "embed")]
+pub const ALL_ENV_VARS: &[&str] = &[
+    ENV_AUTHORITY_ROOT,
+    ENV_JOURNAL_DIR,
+    ENV_TENANT,
+    ENV_MIND_ID,
+    ENV_PRINCIPAL_ID,
+    ENV_MODE,
+    ENV_EMBED_ENDPOINT,
+    ENV_EMBED_MODEL,
+];
+
+/// All `MINDCORE_*` environment variables declared by the default (network-free) CLI build.
+#[cfg(not(feature = "embed"))]
 pub const ALL_ENV_VARS: &[&str] = &[
     ENV_AUTHORITY_ROOT,
     ENV_JOURNAL_DIR,
@@ -62,6 +80,11 @@ pub const TOOL_COGNITION_APPEND: &str = "mind_cognition_append";
 /// matching provider (a `Reasoner`; `mind_deliberate` also requires the `deliberation` feature).
 pub const TOOL_ABSORB: &str = "mind_absorb";
 pub const TOOL_DELIBERATE: &str = "mind_deliberate";
+/// Admin tool advertised only when the `embed` feature is compiled and an embedder is configured.
+pub const TOOL_REINDEX_VECTORS: &str = "mind_reindex_vectors";
+
+/// Capability addendum appended by `--skill` when a configured embedder enables vector reindex.
+pub const SKILL_EMBED_MD: &str = "## Vector Reindex (configured embedder)\n\n- `reindex` (admin-gated, requires `--allow-admin-writes`): embed and store vectors for document sections, knowledge entries, and memory records under the configured embedding identity. Returns `{document_sections, knowledge_entries, memory_records, batches}`.\n- `mind_reindex_vectors` (admin-only MCP tool): same reindex operation over MCP.\n";
 
 /// All default least-privilege MCP tools.
 pub const DEFAULT_MCP_TOOLS: &[&str] = &[

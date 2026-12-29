@@ -3341,6 +3341,7 @@ dependencies = [
  "clap",
  "futures-executor",
  "mindcore-base",
+ "mindcore-embed",
  "mindcore-runtime",
  "serde",
  "serde_json",

@@ -301,6 +301,234 @@ fn skill_flag_and_drift_guard() {
     );
 }
 
+#[cfg(feature = "embed")]
+mod embed_config {
+    use super::*;
+    use std::io::Read;
+    use std::net::TcpListener;
+    use std::thread;
+    use std::time::Duration;
+
+    const MODEL: &str = "loopback-embed";
+
+    fn base_env(seeded: &SeededAuthority) -> Vec<(&'static str, String)> {
+        vec![
+            (
+                "MINDCORE_AUTHORITY_ROOT",
+                seeded.root.to_str().unwrap().to_owned(),
+            ),
+            ("MINDCORE_TENANT", TENANT.to_owned()),
+            ("MINDCORE_MIND_ID", seeded.mind_id.clone()),
+            ("MINDCORE_PRINCIPAL_ID", OWNER.to_owned()),
+            ("MINDCORE_MODE", "auto".to_owned()),
+        ]
+    }
+
+    /// Deterministic loopback OpenAI-compatible embeddings server; answers every request with a
+    /// fixed two-dimensional non-zero vector per input text.
+    fn spawn_embeddings_server() -> (String, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let address = listener.local_addr().expect("local addr");
+        let handle = thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let mut content_length = 0usize;
+                loop {
+                    let read = stream.read(&mut chunk).unwrap_or(0);
+                    if read == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..read]);
+                    if let Some(pos) = find_header_end(&buf) {
+                        let headers = String::from_utf8_lossy(&buf[..pos]).to_lowercase();
+                        for line in headers.lines() {
+                            if let Some(len) = line.strip_prefix("content-length:") {
+                                content_length = len.trim().parse().unwrap_or(0);
+                            }
+                        }
+                        if buf.len() >= pos + 4 + content_length {
+                            break;
+                        }
+                    }
+                }
+                let body_text = String::from_utf8_lossy(&buf);
+                let body =
+                    extract_json_after(&body_text, "{\"model\"").unwrap_or_else(|| "{}".to_owned());
+                let parsed: Value = serde_json::from_str(&body).unwrap_or_else(|_| json!({}));
+                let count = parsed["input"].as_array().map(|arr| arr.len()).unwrap_or(1);
+                let data: Vec<Value> = (0..count)
+                    .map(|index| json!({"index": index, "embedding": [0.5, 0.5]}))
+                    .collect();
+                let payload = json!({"data": data}).to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    payload.len(),
+                    payload
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        (format!("http://{address}/v1/embeddings"), handle)
+    }
+
+    fn find_header_end(buf: &[u8]) -> Option<usize> {
+        buf.windows(4).position(|w| w == b"\r\n\r\n")
+    }
+
+    fn extract_json_after(text: &str, marker: &str) -> Option<String> {
+        let start = text.find(marker)?;
+        Some(text[start..].trim_end_matches(['\r', '\n']).to_owned())
+    }
+
+    #[test]
+    fn partial_embed_config_is_invalid_input() {
+        let seeded = seed_authority();
+        let env = base_env(&seeded);
+        let out = bin()
+            .envs(env.clone())
+            .env(
+                "MINDCORE_EMBED_ENDPOINT",
+                "http://127.0.0.1:9/v1/embeddings",
+            )
+            .env_remove("MINDCORE_EMBED_MODEL")
+            .args(["--json", "status"])
+            .output()
+            .expect("status partial endpoint");
+        assert_json_error(&out, 2, "INVALID_INPUT", "endpoint without model");
+
+        let out = bin()
+            .envs(env)
+            .env_remove("MINDCORE_EMBED_ENDPOINT")
+            .env("MINDCORE_EMBED_MODEL", MODEL)
+            .args(["--json", "status"])
+            .output()
+            .expect("status partial model");
+        assert_json_error(&out, 2, "INVALID_INPUT", "model without endpoint");
+    }
+
+    #[test]
+    fn reindex_admin_gate_and_unconfigured_capability() {
+        let seeded = seed_authority();
+        let env = base_env(&seeded);
+        // Unconfigured with admin flag -> CAPABILITY_UNAVAILABLE (exit 2).
+        let out = bin()
+            .envs(env.clone())
+            .env_remove("MINDCORE_EMBED_ENDPOINT")
+            .env_remove("MINDCORE_EMBED_MODEL")
+            .args(["--allow-admin-writes", "--json", "reindex"])
+            .output()
+            .expect("reindex unconfigured");
+        assert_json_error(&out, 2, "CAPABILITY_UNAVAILABLE", "reindex unconfigured");
+
+        // Configured but no admin flag -> ADMIN_WRITES_DISABLED (exit 3) before any provider work.
+        let out = bin()
+            .envs(env)
+            .env(
+                "MINDCORE_EMBED_ENDPOINT",
+                "http://127.0.0.1:9/v1/embeddings",
+            )
+            .env("MINDCORE_EMBED_MODEL", MODEL)
+            .args(["--json", "reindex"])
+            .output()
+            .expect("reindex no admin");
+        assert_json_error(&out, 3, "ADMIN_WRITES_DISABLED", "reindex admin gate");
+    }
+
+    #[test]
+    fn reindex_cli_and_mind_reindex_vectors_via_loopback() {
+        let seeded = seed_authority();
+        let (endpoint, _server) = spawn_embeddings_server();
+        let env = base_env(&seeded);
+
+        // CLI reindex with configured non-credential endpoint/model.
+        let report = parse_json_stdout(
+            &bin()
+                .envs(env.clone())
+                .env("MINDCORE_EMBED_ENDPOINT", &endpoint)
+                .env("MINDCORE_EMBED_MODEL", MODEL)
+                .args(["--allow-admin-writes", "--json", "reindex"])
+                .output()
+                .expect("reindex cli"),
+            "reindex cli",
+        );
+        for key in [
+            "document_sections",
+            "knowledge_entries",
+            "memory_records",
+            "batches",
+        ] {
+            assert!(
+                report.get(key).and_then(Value::as_u64).is_some(),
+                "reindex report missing '{key}': {report}"
+            );
+        }
+        assert!(
+            report["batches"].as_u64().unwrap() >= 1,
+            "configured reindex must call the embedder: {report}"
+        );
+
+        // MCP admin tools/list advertises mind_reindex_vectors when configured, and calling it works.
+        let requests = [
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"mind_reindex_vectors","arguments":{}}}"#,
+        ];
+        let responses = run_mcp_session_env(
+            &seeded.root,
+            &seeded.mind_id,
+            true,
+            &env,
+            &[
+                ("MINDCORE_EMBED_ENDPOINT", &endpoint),
+                ("MINDCORE_EMBED_MODEL", MODEL),
+            ],
+            &requests,
+        );
+        let listed: Vec<&str> = responses[1]["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert!(
+            listed.contains(&"mind_reindex_vectors"),
+            "configured admin tools/list must advertise mind_reindex_vectors: {listed:?}"
+        );
+        let payload = parse_tool_payload(&responses[2], "mind_reindex_vectors");
+        assert!(
+            payload["batches"].as_u64().unwrap() >= 1,
+            "mind_reindex_vectors must return the reindex report: {payload}"
+        );
+    }
+
+    #[test]
+    fn mind_reindex_vectors_absent_without_embed_config() {
+        let seeded = seed_authority();
+        let env = base_env(&seeded);
+        let requests = [
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mind_reindex_vectors","arguments":{}}}"#,
+        ];
+        let responses =
+            run_mcp_session_env(&seeded.root, &seeded.mind_id, true, &env, &[], &requests);
+        let listed: Vec<&str> = responses[0]["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert!(
+            !listed.contains(&"mind_reindex_vectors"),
+            "unconfigured tools/list must not advertise mind_reindex_vectors: {listed:?}"
+        );
+        assert_eq!(responses[1]["error"]["code"], -32602);
+    }
+}
+
 #[test]
 fn cli_error_codes_and_exit_codes() {
     // Missing required connection flags -> exit 2.
@@ -773,13 +1001,39 @@ fn cli_end_to_end_roundtrip() {
 }
 
 fn run_mcp_session(root: &Path, mind_id: &str, allow_admin: bool, lines: &[&str]) -> Vec<Value> {
+    run_mcp_session_env(
+        root,
+        mind_id,
+        allow_admin,
+        &[
+            ("MINDCORE_AUTHORITY_ROOT", root.to_str().unwrap().to_owned()),
+            ("MINDCORE_TENANT", TENANT.to_owned()),
+            ("MINDCORE_MIND_ID", mind_id.to_owned()),
+            ("MINDCORE_PRINCIPAL_ID", OWNER.to_owned()),
+            ("MINDCORE_MODE", "auto".to_owned()),
+        ],
+        &[],
+        lines,
+    )
+}
+
+fn run_mcp_session_env(
+    _root: &Path,
+    _mind_id: &str,
+    allow_admin: bool,
+    env: &[(&'static str, String)],
+    extra: &[(&str, &str)],
+    lines: &[&str],
+) -> Vec<Value> {
+    #[allow(unused_mut)]
     let mut cmd = bin();
-    cmd.env("MINDCORE_AUTHORITY_ROOT", root)
-        .env("MINDCORE_TENANT", TENANT)
-        .env("MINDCORE_MIND_ID", mind_id)
-        .env("MINDCORE_PRINCIPAL_ID", OWNER)
-        .env("MINDCORE_MODE", "auto")
-        .arg("mcp");
+    for (key, value) in env {
+        cmd.env(key, value);
+    }
+    for (key, value) in extra {
+        cmd.env(key, value);
+    }
+    cmd.arg("mcp");
     if allow_admin {
         cmd.arg("--allow-admin-writes");
     }
@@ -793,7 +1047,6 @@ fn run_mcp_session(root: &Path, mind_id: &str, allow_admin: bool, lines: &[&str]
     {
         let mut stdin = child.stdin.take().expect("stdin");
         for line in lines {
-            // Use Windows CRLF framing intentionally to verify cross-platform stdio handling.
             stdin.write_all(line.as_bytes()).expect("write line");
             stdin.write_all(b"\r\n").expect("write crlf");
         }

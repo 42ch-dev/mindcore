@@ -47,8 +47,8 @@ use crate::context::RuntimeComposition;
 use crate::error::{CliError, EXIT_INTERNAL, EXIT_INVALID_INPUT};
 use crate::mcp::{self, ToolDescriptor};
 use crate::meta::{
-    ADMIN_MCP_TOOLS, DEFAULT_MCP_TOOLS, SKILL_DELIBERATION_MD, SKILL_MD, SKILL_REASONER_MD,
-    TOOL_ABSORB, TOOL_DELIBERATE,
+    ADMIN_MCP_TOOLS, DEFAULT_MCP_TOOLS, SKILL_DELIBERATION_MD, SKILL_EMBED_MD, SKILL_MD,
+    SKILL_REASONER_MD, TOOL_ABSORB, TOOL_DELIBERATE, TOOL_REINDEX_VECTORS,
 };
 
 /// Handler invoked for a consumer-supplied custom MCP tool.
@@ -233,6 +233,34 @@ impl MindcoreApp {
         &self.runtime
     }
 
+    /// The effective runtime for one invocation: the composed runtime plus an HTTP embedder built
+    /// from `--embed-endpoint`/`--embed-model` when both are configured and none is already injected.
+    pub fn runtime_for(&self, conn: &ConnectionArgs) -> Result<RuntimeComposition, CliError> {
+        let runtime = self.runtime.clone();
+        #[cfg(feature = "embed")]
+        {
+            if runtime.providers.embedder.is_none() {
+                if let Some(embedder) = crate::context::embedder_from_args(conn)? {
+                    let mut runtime = runtime;
+                    runtime.providers.embedder = Some(embedder);
+                    return Ok(runtime);
+                }
+            }
+        }
+        let _ = conn;
+        Ok(runtime)
+    }
+
+    pub(crate) fn with_runtime(mut self, runtime: RuntimeComposition) -> Self {
+        self.runtime = runtime;
+        self
+    }
+
+    /// Whether `reindex` / `mind_reindex_vectors` is installed and configured.
+    pub fn installed_reindex(&self) -> bool {
+        cfg!(feature = "embed") && self.runtime.providers.embedder.is_some()
+    }
+
     pub fn providers(&self) -> &MindProviders {
         &self.runtime.providers
     }
@@ -294,17 +322,21 @@ impl MindcoreApp {
             || ADMIN_MCP_TOOLS.contains(&name)
             || name == TOOL_ABSORB
             || name == TOOL_DELIBERATE
+            || name == TOOL_REINDEX_VECTORS
     }
 
     /// The advertised MCP tool registry for this composition: built-in tools filtered by installed
     /// capabilities, plus custom tools. A custom tool colliding with a built-in or an earlier
     /// custom tool is omitted (fail-closed) so built-ins are never shadowed or duplicated.
     pub fn tool_registry(&self) -> Vec<ToolDescriptor> {
-        let mut specs: Vec<ToolDescriptor> =
-            mcp::tool_registry_for(self.installed_absorb(), self.installed_deliberate())
-                .into_iter()
-                .map(ToolDescriptor::from)
-                .collect();
+        let mut specs: Vec<ToolDescriptor> = mcp::tool_registry_for(
+            self.installed_absorb(),
+            self.installed_deliberate(),
+            self.installed_reindex(),
+        )
+        .into_iter()
+        .map(ToolDescriptor::from)
+        .collect();
         let mut seen: Vec<&str> = Vec::new();
         for tool in &self.custom_tools {
             if Self::is_builtin_tool(&tool.name) || seen.contains(&tool.name.as_str()) {
@@ -341,6 +373,9 @@ impl MindcoreApp {
         if self.installed_deliberate() {
             sections.push(SKILL_DELIBERATION_MD);
         }
+        if self.installed_reindex() {
+            sections.push(SKILL_EMBED_MD);
+        }
         if let Some(addendum) = &self.skill_addendum {
             sections.push(addendum.as_str());
         }
@@ -364,7 +399,37 @@ impl MindcoreApp {
         if let Some(conflict) = self.custom_tool_conflict() {
             return Err(CliError::invalid_input(conflict));
         }
-        crate::execute_command_with(conn, command, self)
+        self.gate_reindex(conn, &command)?;
+        let effective = self.clone().with_runtime(self.runtime_for(conn)?);
+        crate::execute_command_with(conn, command, &effective)
+    }
+
+    /// Fail fast on unconfigured `reindex` or a missing `--allow-admin-writes` before probing.
+    pub(crate) fn gate_reindex(
+        &self,
+        conn: &ConnectionArgs,
+        command: &Command,
+    ) -> Result<(), CliError> {
+        #[cfg(feature = "embed")]
+        if matches!(command, Command::Reindex) {
+            let configured = self.installed_reindex()
+                || conn
+                    .embed_endpoint
+                    .as_deref()
+                    .is_some_and(|v| !v.trim().is_empty())
+                || conn
+                    .embed_model
+                    .as_deref()
+                    .is_some_and(|v| !v.trim().is_empty());
+            if !configured {
+                return Err(CliError::capability_unavailable("reindex"));
+            }
+            if !conn.allow_admin_writes {
+                return Err(CliError::admin_writes_disabled("reindex"));
+            }
+        }
+        let _ = (conn, command);
+        Ok(())
     }
 
     /// Run the stdio JSON-RPC 2.0 MCP server with the default line-size limit.
@@ -402,7 +467,7 @@ impl MindcoreApp {
 
     /// Execute this application against explicit arguments (excluding the program name? no —
     /// same shape as `std::env::args`, the first element is the program name).
-    pub fn run_from(self, raw_args: Vec<String>) -> i32 {
+    pub fn run_from(mut self, raw_args: Vec<String>) -> i32 {
         let wants_json = raw_args.iter().any(|a| a == "--json");
 
         let cli = match self.parse_cli(&raw_args) {
@@ -428,6 +493,13 @@ impl MindcoreApp {
         };
 
         if cli.skill {
+            match self.runtime_for(&cli.conn) {
+                Ok(runtime) => self = self.with_runtime(runtime),
+                Err(err) => {
+                    crate::emit_error(&err, cli.conn.json);
+                    return err.exit_code;
+                }
+            }
             let mut out = io::stdout().lock();
             let text = self.skill_text();
             if out.write_all(text.as_bytes()).is_err() || out.flush().is_err() {
@@ -441,6 +513,19 @@ impl MindcoreApp {
             crate::emit_error(&err, cli.conn.json);
             return err.exit_code;
         };
+
+        if let Err(err) = self.gate_reindex(&cli.conn, &command) {
+            crate::emit_error(&err, cli.conn.json);
+            return err.exit_code;
+        }
+
+        match self.runtime_for(&cli.conn) {
+            Ok(runtime) => self = self.with_runtime(runtime),
+            Err(err) => {
+                crate::emit_error(&err, cli.conn.json);
+                return err.exit_code;
+            }
+        }
 
         if matches!(command, Command::Mcp) {
             let stdin = io::stdin();
@@ -482,6 +567,10 @@ impl MindcoreApp {
         #[cfg(feature = "deliberation")]
         if !self.installed_deliberate() {
             cmd = cmd.mut_subcommand("deliberate", |sub| sub.hide(true));
+        }
+        #[cfg(feature = "embed")]
+        if !self.installed_reindex() {
+            cmd = cmd.mut_subcommand("reindex", |sub| sub.hide(true));
         }
         let matches = cmd.try_get_matches_from(raw_args)?;
         Cli::from_arg_matches(&matches)
