@@ -380,26 +380,47 @@ async fn a_recall_with_only_max_items_and_no_other_budget_fields_is_a_valid_wire
     ensure_subject(&store, created.id.as_str()).await;
     let handle = ok(Mind::open(&store, &owner, &created.id).await)
         .with_journal_publisher(journal_dir(dir.path()));
-    capture_candidate(&handle, "cap-min-budget", "a plain note").await;
+    for (cap_key, rev_key, text) in [
+        ("cap-min-budget", "rev-min-budget-one", "a plain note"),
+        ("cap-min-budget-two", "rev-min-budget-two", "a second note"),
+    ] {
+        let candidate = capture_candidate(&handle, cap_key, text).await;
+        let reviewed = ok(handle.review(&candidate, &promote(), rev_key).await);
+        assert_eq!(
+            value_of(&reviewed)["result"]["record_ids"]
+                .as_array()
+                .expect("record ids")
+                .len(),
+            1,
+            "each promoted candidate seeds one live record"
+        );
+    }
 
     let (minimal, _) = recall_all();
     let page = value_of(&ok(handle.recall(&minimal).await));
-    assert!(
-        page["records"].is_array(),
-        "the minimal budget answers a records page: {page}"
-    );
+    let records = page["records"].as_array().expect("a records page");
+    assert_eq!(records.len(), 2, "both promoted records are recalled");
 
-    capture_candidate(&handle, "cap-min-budget-two", "a second note").await;
     let bounded = Recall {
         max_items: 1,
         ..recall_all().0
     };
     let page = value_of(&ok(handle.recall(&bounded).await));
     let records = page["records"].as_array().expect("a records page");
-    assert!(
-        records.len() <= 1,
-        "max_items bounds the page: {}",
-        records.len()
+    assert_eq!(records.len(), 1, "max_items bounds the page to one record");
+    let cursor = page["next_cursor"]
+        .as_str()
+        .expect("the bounded page carries a resumable cursor");
+    let continued = Recall {
+        cursor: Some(cursor),
+        ..bounded
+    };
+    let next = value_of(&ok(handle.recall(&continued).await));
+    let next_records = next["records"].as_array().expect("a records page");
+    assert_eq!(next_records.len(), 1, "the cursor resumes the other record");
+    assert_ne!(
+        records[0]["record_id"], next_records[0]["record_id"],
+        "the cursor page returns the remaining record"
     );
 }
 
@@ -9671,4 +9692,90 @@ async fn a_review_receipt_keeps_its_candidates_capture_placement() {
         .await)
     .expect("the receipt answers under the candidate's capture placement");
     assert_eq!(held.receipt_id, reviewed["receipt_id"]);
+}
+
+/// I-000428: for a caller left holding only an unrelated grant, a retained receipt, an absent key
+/// and a reclaimed key all answer the identical `NOT_AUTHORIZED` envelope.
+#[tokio::test]
+async fn an_unrelated_grant_receipt_refusal_is_identical_across_lookup_states() {
+    const CALLER: &str = "caller_unrelated";
+    let (dir, _host_store) = fixture().await;
+    let authorities = Arc::new(ok(mindcore_sqlite::TenantAuthorities::open(
+        dir.path().join("tenants"),
+    )
+    .await));
+    let authority = ok(authorities.for_tenant("acme").await);
+    let store = MindStore::from_tenant(
+        &authority,
+        mindcore_runtime::HostServices::single_threaded(),
+    );
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    let space = created.id.as_str();
+    ensure_subject(&store, space).await;
+    let repos = Arc::new(mindcore_runtime::spoke::entry::TenantRepos::new(
+        Arc::clone(&authorities),
+    ));
+    let principal = |id: &str| {
+        serde_json::from_value(json!({
+            "principal_id": id,
+            "extensions": {"mindcore": {"tenant": "acme"}},
+        }))
+        .expect("an authenticated principal")
+    };
+    let owner = ok(Mind::open_authenticated(&store, principal(OWNER), space, &repos).await);
+    ok(owner
+        .issue_grant(&grant_request(space, CALLER, &["capture"], "g-capture"))
+        .await);
+    let caller = ok(Mind::open_authenticated(&store, principal(CALLER), space, &repos).await)
+        .with_journal_publisher(journal_dir(dir.path()));
+    for key in ["cap-retained", "cap-reclaimed"] {
+        ok(caller.capture(&capture(key, "a note")).await);
+    }
+    sqlx::query(
+        "UPDATE memory_grants SET revoked_at = ? \
+         WHERE space_id = ? AND principal_id = ? AND revoked_at IS NULL",
+    )
+    .bind(Utc::now().to_rfc3339())
+    .bind(space)
+    .bind(CALLER)
+    .execute(&mut *store.connection().acquire().await.expect("conn"))
+    .await
+    .expect("revoke the capture grant");
+    ok(owner
+        .issue_grant(&grant_request(space, CALLER, &["recall"], "g-unrelated"))
+        .await);
+    sqlx::query(
+        "UPDATE memory_receipts SET result_json = NULL \
+         WHERE space_id = ? AND requester_principal_id = ? \
+           AND op = 'memory.capture' AND idempotency_key = 'cap-reclaimed'",
+    )
+    .bind(space)
+    .bind(CALLER)
+    .execute(&mut *store.connection().acquire().await.expect("conn"))
+    .await
+    .expect("reclaim the retained receipt body");
+
+    let retained = reject_of(
+        caller
+            .memory_write_receipt("memory.capture", "cap-retained")
+            .await,
+    );
+    let absent = reject_of(
+        caller
+            .memory_write_receipt("memory.capture", "never-written")
+            .await,
+    );
+    let reclaimed = reject_of(
+        caller
+            .memory_write_receipt("memory.capture", "cap-reclaimed")
+            .await,
+    );
+    let expected = SpokeReject {
+        code: SpokeRejectCode::NotAuthorized,
+        message: "knowledge scope not authorized".to_owned(),
+        details: None,
+    };
+    assert_eq!(retained, expected, "retained receipt refusal");
+    assert_eq!(absent, expected, "absent key refusal");
+    assert_eq!(reclaimed, expected, "reclaimed key refusal");
 }

@@ -613,6 +613,7 @@ test("AC-3.4 memory edit with conflict draft preservation and refresh, memory re
     // Isolate latest memory item M2.
     await replaceInput(app, "id:workbench-search-input", "三人轮守，记录随班移交");
     await app.waitFor(`text:${M2}`);
+    await app.waitFor("id:item-0");
     await app.press("id:item-0");
     await app.waitFor("id:item-edit-0");
     await app.waitFor("id:item-revoke-0");
@@ -628,7 +629,8 @@ test("AC-3.4 memory edit with conflict draft preservation and refresh, memory re
     // External update causes real optimistic-concurrency conflict.
     const externalText = "外部进程已将记忆改为四人轮守。";
     const draftText = "我的本地草稿：夜间由三人值守并每两小时记录。";
-    const other = await openClient(root);
+    // Journal-less updateRecord also runs in shared_sqlite if the app session briefly holds the writer lock.
+    const other = await openClient(root, { withJournal: false });
     try {
       const fam = await loadFamily(mindId, "memory", null, { client: other });
       const target = fam.items.find((item) => item.text === M2)!;
@@ -683,6 +685,7 @@ test("AC-3.4 memory edit with conflict draft preservation and refresh, memory re
     assertNoRawTokens(app);
 
     // Revoke the added memory via revoke-memory-dialog.
+    await app.waitFor("id:item-0");
     await app.press("id:item-0");
     await app.waitFor("id:item-revoke-0");
     await app.press("id:item-revoke-0");
@@ -757,6 +760,7 @@ test("AC-3.4 memory edit with conflict draft preservation and refresh, memory re
     // Revoke K2 through knowledge revoke dialog and inspect kernel retired list.
     await replaceInput(app, "id:workbench-search-input", K2);
     await app.waitFor(`text:${K2}`);
+    await app.waitFor("id:item-0");
     await app.press("id:item-0");
     await app.waitFor("id:prior-versions-toggle-0", { timeout: 10_000 }).catch(() => {});
     await app.press("id:item-revoke-0");
@@ -802,6 +806,7 @@ test("AC-3.4 cognition read-only with expandable prior judgment chain and kernel
     await app.press("id:prior-0");
     await app.waitFor("id:prior-body-0");
     expect(app.texts()).toContain(J1);
+    await app.waitFor("id:prior-passages-0");
     expect(app.shows("id:prior-passages-0")).toBe(true);
 
     // Knowledge kernel history after one supersede shows 1 predecessor without item.priorVersions.
@@ -809,6 +814,7 @@ test("AC-3.4 cognition read-only with expandable prior judgment chain and kernel
     await app.waitFor(`text:${K2}`);
     await replaceInput(app, "id:workbench-search-input", K2);
     await app.waitFor(`text:${K2}`);
+    await app.waitFor("id:item-0");
     await app.press("id:item-0");
     await app.waitFor("id:item-supersede-0");
     await app.press("id:item-supersede-0");
@@ -819,6 +825,7 @@ test("AC-3.4 cognition read-only with expandable prior judgment chain and kernel
     await app.waitFor("id:supersede-dialog", { state: "gone" });
     await replaceInput(app, "id:workbench-search-input", replacement);
     await app.waitFor(`text:${replacement}`);
+    await app.waitFor("id:item-0");
     await app.press("id:item-0");
     await app.waitFor("id:prior-versions-toggle-0");
     expect(app.shows("id:prior-versions-body-0")).toBe(false);
@@ -884,9 +891,11 @@ test("AC-3.4 access-mode gating: read_only disables all memory/knowledge writes;
     expect(shApp.accessibility("id:item-revoke-0")?.disabled).toBe(true);
 
     await shApp.press("id:family-memory");
+    await shApp.waitFor("id:item-add");
     expect(shApp.accessibility("id:item-add")?.disabled).toBe(false);
     await shApp.type("id:workbench-search-input", M2);
     await shApp.waitFor(`text:${M2}`);
+    await shApp.waitFor("id:item-0");
     await shApp.press("id:item-0");
     await shApp.waitFor("id:item-edit-0");
     expect(shApp.accessibility("id:item-edit-0")?.disabled).toBe(false);
@@ -926,12 +935,14 @@ test("AC-3.4 memory revoke conflict recovers through calm refresh without raw co
     await ensureAllScope(app);
     await replaceInput(app, "id:workbench-search-input", M2);
     await app.waitFor(`text:${M2}`);
+    await app.waitFor("id:item-0");
     await app.press("id:item-0");
     await app.waitFor("id:item-revoke-0");
     await app.press("id:item-revoke-0");
     await app.waitFor("id:revoke-memory-dialog");
 
-    const other = await openClient(root);
+    // Journal-less updateRecord also runs in shared_sqlite if the app session briefly holds the writer lock.
+    const other = await openClient(root, { withJournal: false });
     try {
       const fam = await loadFamily(mindId, "memory", null, { client: other });
       const target = fam.items.find((item) => item.text === M2)!;
@@ -969,6 +980,7 @@ test("AC-3.4 READ_ONLY_SECONDARY refusal triggers onWriteRefused calm notice and
     await app.waitFor("id:workbench-search-input", { timeout: 60_000 });
     await app.type("id:workbench-search-input", M2);
     await app.waitFor(`text:${M2}`);
+    await app.waitFor("id:item-0");
     await app.press("id:item-0");
     await app.waitFor("id:item-edit-0");
     await app.press("id:item-edit-0");

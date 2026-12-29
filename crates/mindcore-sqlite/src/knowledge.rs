@@ -6044,6 +6044,221 @@ mod tests {
         .expect("a sized row")
     }
 
+    /// I-000506: `KnowledgePinQuery.exclude_entry_id` keeps pin/release/page snapshot parity:
+    /// every admitted row (including the carrier) folds into the snapshot digest, a cursor naming
+    /// an admitted carrier is accepted, and only release packing omits the carrier from entries
+    /// and tokens_used.
+    #[tokio::test]
+    async fn knowledge_pin_exclusion_preserves_snapshot_digest_and_cursor_parity() {
+        let temp = TempDir::new().expect("temp dir");
+        let store = MindStore::open(&temp.path().join("pin_excluded.db"))
+            .await
+            .expect("open store");
+        {
+            let mut lease = hold(&store).await;
+            let mut tx = lease.begin().await.expect("begin");
+            for entry_id in ["ke_a", "ke_b", "ke_c"] {
+                expect_ok(
+                    write_entry(&mut tx, "wren", plain_carrier(entry_id), None).await,
+                    "seed",
+                );
+            }
+            tx.commit().await.expect("commit seed");
+        }
+        let scope = scope_of("wren");
+        let carrier = "ke_a";
+        let first = expect_ok(
+            page(&store, &scope, "p_wren", "spc_wren", "wren", 1, None).await,
+            "the first page",
+        );
+        assert_eq!(
+            first.entries.first().map(|entry| entry.entry_id.as_str()),
+            Some(carrier),
+            "the carrier sorts first"
+        );
+        let cursor = first.next_cursor.clone().expect("the page continues");
+        let page_cursor = expect_ok(decode_page_cursor(&cursor), "the page cursor");
+
+        let mut lease = hold(&store).await;
+        let mut tx = lease.begin().await.expect("begin");
+        let pinned_none = expect_ok(
+            knowledge_pin(
+                &mut tx,
+                &KnowledgePinQuery {
+                    collection: "wren",
+                    principal_id: "p_wren",
+                    space_id: "spc_wren",
+                    scope: &scope,
+                    cursor: None,
+                    grant_revisions: &[],
+                    exclude_entry_id: None,
+                },
+            )
+            .await,
+            "pin without exclusion",
+        );
+        let pinned_some = expect_ok(
+            knowledge_pin(
+                &mut tx,
+                &KnowledgePinQuery {
+                    collection: "wren",
+                    principal_id: "p_wren",
+                    space_id: "spc_wren",
+                    scope: &scope,
+                    cursor: None,
+                    grant_revisions: &[],
+                    exclude_entry_id: Some(carrier),
+                },
+            )
+            .await,
+            "pin with carrier exclusion",
+        );
+        assert_eq!(
+            pinned_some.snapshot_digest, pinned_none.snapshot_digest,
+            "exclusion never changes the pin snapshot digest"
+        );
+        assert_eq!(pinned_some.after_entry_id, pinned_none.after_entry_id);
+
+        let pinned_cursor_none = expect_ok(
+            knowledge_pin(
+                &mut tx,
+                &KnowledgePinQuery {
+                    collection: "wren",
+                    principal_id: "p_wren",
+                    space_id: "spc_wren",
+                    scope: &scope,
+                    cursor: Some(&cursor),
+                    grant_revisions: &[],
+                    exclude_entry_id: None,
+                },
+            )
+            .await,
+            "pin follows a cursor naming the carrier without exclusion",
+        );
+        let pinned_cursor_some = expect_ok(
+            knowledge_pin(
+                &mut tx,
+                &KnowledgePinQuery {
+                    collection: "wren",
+                    principal_id: "p_wren",
+                    space_id: "spc_wren",
+                    scope: &scope,
+                    cursor: Some(&cursor),
+                    grant_revisions: &[],
+                    exclude_entry_id: Some(carrier),
+                },
+            )
+            .await,
+            "pin follows a cursor naming the admitted carrier under exclusion",
+        );
+        for pinned in [&pinned_cursor_none, &pinned_cursor_some] {
+            assert_eq!(pinned.snapshot_digest, pinned_none.snapshot_digest);
+            assert_eq!(pinned.after_entry_id.as_deref(), Some(carrier));
+        }
+        assert_eq!(
+            page_cursor.snapshot_digest, pinned_none.snapshot_digest,
+            "a page cursor and both pins bind one digest"
+        );
+
+        let released_none = expect_ok(
+            knowledge_release(
+                &mut tx,
+                &KnowledgeReleaseQuery {
+                    collection: "wren",
+                    scope: &scope,
+                    grant_revisions: &[],
+                    page_size: 2,
+                    after_entry_id: None,
+                    budget: usize::MAX,
+                    query: None,
+                    exclude_entry_id: None,
+                },
+            )
+            .await,
+            "release without exclusion",
+        );
+        let released_some = expect_ok(
+            knowledge_release(
+                &mut tx,
+                &KnowledgeReleaseQuery {
+                    collection: "wren",
+                    scope: &scope,
+                    grant_revisions: &[],
+                    page_size: 2,
+                    after_entry_id: None,
+                    budget: usize::MAX,
+                    query: None,
+                    exclude_entry_id: Some(carrier),
+                },
+            )
+            .await,
+            "release with carrier exclusion",
+        );
+        let none_ids: Vec<&str> = released_none
+            .entries
+            .iter()
+            .map(|entry| entry.entry_id.as_str())
+            .collect();
+        assert_eq!(none_ids, ["ke_a", "ke_b", "ke_c"]);
+        let some_ids: Vec<&str> = released_some
+            .entries
+            .iter()
+            .map(|entry| entry.entry_id.as_str())
+            .collect();
+        assert_eq!(some_ids, ["ke_b", "ke_c"], "release omits the carrier");
+        let carrier_bytes = expect_ok(
+            serialized_len(&released_none.entries[0]),
+            "the carrier's serialized size",
+        );
+        assert_eq!(
+            released_some.tokens_used,
+            released_none.tokens_used - carrier_bytes,
+            "the excluded carrier charges no tokens"
+        );
+        assert_eq!(
+            released_some.snapshot_digest, released_none.snapshot_digest,
+            "both releases fold the same snapshot digest"
+        );
+        assert_eq!(
+            released_some.snapshot_digest, pinned_none.snapshot_digest,
+            "release and pin share one digest regardless of exclusion"
+        );
+
+        // A forged cursor naming an id the read never admitted is refused even when named as the
+        // excluded entry.
+        let forged = expect_ok(
+            encode_page_cursor(&PageCursor {
+                after_entry_id: "ke_9999".to_owned(),
+                ..page_cursor
+            }),
+            "the forged cursor",
+        );
+        for exclude_entry_id in [None, Some("ke_9999")] {
+            match knowledge_pin(
+                &mut tx,
+                &KnowledgePinQuery {
+                    collection: "wren",
+                    principal_id: "p_wren",
+                    space_id: "spc_wren",
+                    scope: &scope,
+                    cursor: Some(&forged),
+                    grant_revisions: &[],
+                    exclude_entry_id,
+                },
+            )
+            .await
+            {
+                SpokeResult::Reject(reject) => {
+                    assert_eq!(reject.code, SpokeRejectCode::CursorInvalid)
+                }
+                SpokeResult::Ok(_) => {
+                    panic!("an unadmitted cursor must not be accepted: {exclude_entry_id:?}")
+                }
+            }
+        }
+        let _ = tx.rollback().await;
+    }
+
     /// A page step outside `1..=512` is the caller's own input error, and a cursor whose snapshot
     /// moved is refused rather than silently restarted.
     #[tokio::test]
@@ -7273,6 +7488,89 @@ mod tests {
         }
     }
 
+    /// I-000512: a retired-list cursor binds `superseded_by` and `revoked_at`, so a lifecycle
+    /// relation change at a fixed revision invalidates continuation.
+    #[tokio::test]
+    async fn retired_cursor_detects_lifecycle_relation_changes_at_fixed_revision() {
+        let (_temp, store) = retired_fixture().await;
+        let scope = scope_of("wren");
+        let first = expect_ok(
+            retired_page(&store, &scope, "p_wren", "spc_wren", "wren", 2, None).await,
+            "first retired page",
+        );
+        let cursor = first
+            .next_cursor
+            .clone()
+            .expect("the retired page continues");
+        {
+            let mut lease = hold(&store).await;
+            let mut tx = lease.begin().await.expect("begin");
+            sqlx::query(
+                "UPDATE knowledge_entries SET superseded_by = 'ke_e' \
+                 WHERE collection = 'wren' AND entry_id = 'ke_a'",
+            )
+            .execute(&mut *tx)
+            .await
+            .expect("move the supersession at fixed revision");
+            tx.commit().await.expect("commit");
+        }
+        match retired_page(
+            &store,
+            &scope,
+            "p_wren",
+            "spc_wren",
+            "wren",
+            2,
+            Some(&cursor),
+        )
+        .await
+        {
+            SpokeResult::Reject(reject) => {
+                assert_eq!(reject.code, SpokeRejectCode::CursorInvalid)
+            }
+            SpokeResult::Ok(_) => {
+                panic!("a fixed-revision superseded_by change moves the snapshot")
+            }
+        }
+
+        let second = expect_ok(
+            retired_page(&store, &scope, "p_wren", "spc_wren", "wren", 2, None).await,
+            "fresh retired page",
+        );
+        let cursor = second
+            .next_cursor
+            .clone()
+            .expect("the retired page continues");
+        {
+            let mut lease = hold(&store).await;
+            let mut tx = lease.begin().await.expect("begin");
+            sqlx::query(
+                "UPDATE knowledge_entries SET revoked_at = '2026-02-01T00:00:00Z' \
+                 WHERE collection = 'wren' AND entry_id = 'ke_d'",
+            )
+            .execute(&mut *tx)
+            .await
+            .expect("move revoked_at at fixed revision");
+            tx.commit().await.expect("commit");
+        }
+        match retired_page(
+            &store,
+            &scope,
+            "p_wren",
+            "spc_wren",
+            "wren",
+            2,
+            Some(&cursor),
+        )
+        .await
+        {
+            SpokeResult::Reject(reject) => {
+                assert_eq!(reject.code, SpokeRejectCode::CursorInvalid)
+            }
+            SpokeResult::Ok(_) => panic!("a fixed-revision revoked_at change moves the snapshot"),
+        }
+    }
+
     #[tokio::test]
     async fn knowledge_history_chain_walks_lineage_and_retained_revisions() {
         let (_temp, store) = retired_fixture().await;
@@ -7632,7 +7930,12 @@ pub async fn knowledge_list_retired(
                 SpokeResult::Ok(false) => continue,
                 SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
             }
-            digest.admit(&entry_id, revision);
+            digest.admit_retired(
+                &entry_id,
+                revision,
+                superseded_by.as_deref(),
+                revoked_at.as_deref(),
+            );
             if !after_seen {
                 after_seen = Some(entry_id.as_str()) == after.as_deref();
                 continue;
@@ -8088,6 +8391,30 @@ impl KnowledgeDigest {
         self.hasher.update(&revision.to_le_bytes());
     }
 
+    /// A retired row's snapshot binds its lifecycle relation columns as well as identity and
+    /// revision, so a `superseded_by`/`revoked_at` change at a fixed revision moves the digest.
+    fn admit_retired(
+        &mut self,
+        entry_id: &str,
+        revision: i64,
+        superseded_by: Option<&str>,
+        revoked_at: Option<&str>,
+    ) {
+        self.admit(entry_id, revision);
+        for value in [superseded_by, revoked_at] {
+            match value {
+                Some(value) => {
+                    self.hasher.update(&[1]);
+                    self.hasher.update(value.as_bytes());
+                }
+                None => {
+                    self.hasher.update(&[0]);
+                }
+            }
+        }
+        self.hasher.update(&[0]);
+    }
+
     fn grants(&mut self, revisions: &[(String, i64)]) {
         for (grant_id, revision) in revisions {
             self.hasher.update(grant_id.as_bytes());
@@ -8340,9 +8667,12 @@ pub struct KnowledgePinQuery<'a> {
     /// The caller's opaque `kp1.` cursor, when the plan carried one.
     pub cursor: Option<&'a str>,
     pub grant_revisions: &'a [(String, i64)],
-    /// The registered cognition carrier the release must not pack. The pin still folds every
-    /// admitted row into its digest, so the snapshot and its `knowledge_list_page` cursors stay
-    /// unchanged; the exclusion is applied when the release packs entries.
+    /// The registered cognition carrier `knowledge_release` must not pack. Kept on this query for
+    /// symmetry and source compatibility with [`KnowledgeReleaseQuery`]; `knowledge_pin` accepts
+    /// it but never removes that row from the snapshot digest or cursor validation — every
+    /// admitted row, including the carrier, folds into the digest so `kp1.` page cursors and
+    /// recall pins share one snapshot — and a cursor naming an admitted carrier is accepted. The
+    /// exclusion is applied only when `knowledge_release` packs entries and charges tokens.
     pub exclude_entry_id: Option<&'a str>,
 }
 
@@ -8378,6 +8708,9 @@ pub async fn knowledge_pin(
     let after = cursor.as_ref().map(|cursor| cursor.after_entry_id.clone());
     let mut digest = KnowledgeDigest::new(query.collection, &predicate);
     let mut saw_after = after.is_none();
+    // The pin folds every admitted row — including any carrier named by `exclude_entry_id` — so
+    // its snapshot digest and cursor validation match `knowledge_entry_page` and the release;
+    // the exclusion applies only when `knowledge_release` packs entries.
     let walked = fold_admitted(
         tx,
         query.collection,

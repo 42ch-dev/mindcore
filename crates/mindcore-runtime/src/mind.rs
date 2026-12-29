@@ -3742,6 +3742,12 @@ impl Mind {
         if let Err(error) = admission {
             let _ = guard.rollback().await;
             return match error {
+                // One fixed envelope for every lookup state (retained, absent and reclaimed) and
+                // every operation-capability admission path, so a caller holding only an unrelated
+                // grant learns nothing from the refusal's message about whether the key exists.
+                SpiError::Settlement(reject) if reject.code == SpokeRejectCode::NotAuthorized => {
+                    not_authorized()
+                }
                 SpiError::Settlement(reject) => SpokeResult::Reject(reject),
                 other => retryable_internal(format!("the receipt admission failed: {other}")),
             };

@@ -155,11 +155,14 @@ fn write_item(text: &mut String, item: &FrameItem) {
             let quote_span = anchor
                 .pointer("/extensions/mindcore/quote_span")
                 .filter(|span| span.is_object());
+            // One classification for frame packing and reference rendering: a typed
+            // `conversation_ref`/`manual_note` attribution anchor is anchored without a file
+            // byte span, and a document anchor needs both `source_id` and a valid `quote_span`.
             let anchor_status = if anchor
                 .get("source_id")
                 .and_then(serde_json::Value::as_str)
                 .is_some_and(|source_id| !source_id.is_empty())
-                && quote_span.is_some()
+                && mindcore_spi::frame::memory_anchor_provenance_kind(anchor).is_some()
             {
                 "present"
             } else {

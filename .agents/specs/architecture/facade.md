@@ -77,7 +77,7 @@ destination are the host's and the Mind's, never request-selected.
 | `get_record` / `list_records` | the memory adapter's reads; a record list's `limit` is that adapter's own page bound (`max_page_size`, `1..=100`) | one read transaction, rolled back | the adapter's own live grant and placement selection, tombstone visibility included |
 | `issue_grant` / `revoke_grant` | the memory adapter's `grant` and `revoke_grant` | one `BEGIN IMMEDIATE`, committed | the adapter's live space `admin`, and for issuance its non-amplification rule |
 | `list_grants` | the memory adapter's `list_grants` | one read transaction, rolled back | the adapter's live grants: an admin caller sees every grant, any other caller only its own |
-| `freeze` / `unfreeze` | the memory adapter's `freeze_space` and `unfreeze_space` | one `BEGIN IMMEDIATE`, committed | the adapter's live space `admin`; the freeze/unfreeze transitions are the adapter's |
+| `freeze` / `unfreeze` | the memory adapter's `freeze_space` and `unfreeze_space` under the request's required `idempotency_key`; they answer their own response types outside the `WriteReceipt` set | one `BEGIN IMMEDIATE`, committed | the adapter's live space `admin`; the freeze/unfreeze transitions are the adapter's |
 | `knowledge_get(entry_id, revision)` | `read_entry`, or `read_entry_at_revision` when a revision is named, on the row's collection | one read transaction, rolled back | space-wide `knowledge_read` |
 | `knowledge_put(entry, expected, key)` | the validated write gate on the row's collection: live admission, the receipt probe under the caller's key, the anchor/CAS checks, the store's `write_entry` — the one cognition validation boundary — and the receipt that binds the write | one `BEGIN IMMEDIATE`, committed | the gate's live space-wide `knowledge_write` admission on that transaction, before the key's receipt is probed |
 | `knowledge_put_carrier(entry, expected, key)` | the same gate on the carrier seam: the id must be the row's `carrier_entry_id`, the entry stays unanchored and keeps its stored `entry_type` | one `BEGIN IMMEDIATE`, committed | the gate's live space-wide `knowledge_write` admission on that transaction |
@@ -175,8 +175,10 @@ request's `idempotency_key`, `adopt` as the adoption request's, `knowledge_put`,
 refused key writes no receipt, intent or row. The key's identity is the handle's authenticated
 principal, the opened Mind, the operation and the key, so one principal's key in one Mind is one
 logical write: two principals use one key independently, and the same key in two Minds is two
-writes. `ensure_subject`, `freeze` and `unfreeze` are deliberately outside that set: they are
-naturally idempotent or unkeyed state transitions, take no caller key and answer no `WriteReceipt`.
+writes. `ensure_subject` is deliberately outside that set: it is naturally idempotent, takes no
+caller key and answers no `WriteReceipt`. `freeze` and `unfreeze` are also outside the
+`WriteReceipt` wrapper set, but their SPOKE request DTOs require `idempotency_key` and they answer
+their own response types.
 
 A write answers the receipt it settled, not only its record. Inside the write's own transaction the
 gate probes its receipt store before writing — `memory_receipts` for the Memory writes and for
@@ -780,8 +782,10 @@ host that needs it embeds the adapter or the served surface directly.
   (`adopt` reads the live grant first); the same key and request replay one record with
   `replayed: true`, and another request under that key answers `IdempotencyConflict`. An uncertain
   Memory settlement stays `OutcomeUncertain` and an unsettled document write answers
-  `WRITE_UNSETTLED`; both resolve under the same key. `ensure_subject`, `freeze` and `unfreeze` are
-  not keyed: they are naturally idempotent or unkeyed transitions and answer no receipt.
+  `WRITE_UNSETTLED`; both resolve under the same key. `ensure_subject` takes no caller key and
+  answers no receipt; `freeze` and `unfreeze` require `idempotency_key` on their request DTOs like
+  every other SPOKE space-status operation and answer their own response types outside the
+  `WriteReceipt` set.
 - `knowledge_supersede` and `knowledge_revoke` answer `KnowledgeRetireOutcome`, run `ensure_writable()`
   (exclusive `ReadWrite`-only; `READ_ONLY_SECONDARY` under `SharedSqlite` and `ReadOnly`), execute
   in one `BEGIN IMMEDIATE` transaction with live space-wide `knowledge_write` admission before the

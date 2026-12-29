@@ -686,8 +686,12 @@ async fn finish_read_write(
 > {
     let open_lock = OpenLock::acquire_from_canonical(canonical).map_err(io_failure)?;
     check_database_leaf(canonical)?;
+    // Re-check under the root lock before SQLite initialization: a concurrent first open under a
+    // case alias/hard link may have created the inode after this claim was taken.
+    owner.ensure_identity_free(canonical)?;
     let (connection, open_lock) = initialize_locked(canonical, open_lock).await?;
-    let guard = OwnerGuard::new(owner.with_identity(canonical), Some(writer_lock));
+    let owner = owner.with_identity(canonical)?;
+    let guard = OwnerGuard::new(owner, Some(writer_lock));
     Ok((
         connection,
         Some(open_lock),
@@ -732,6 +736,7 @@ pub(crate) async fn initialize_for_promotion(
     let writer_lock = WriterLock::try_acquire(canonical)?;
     let open_lock = OpenLock::acquire_from_canonical(canonical).map_err(io_failure)?;
     ensure_existing_nonempty_leaf(canonical)?;
+    owner.ensure_identity_free(canonical)?;
     let options = base_options(canonical).create_if_missing(false);
     let (connection, open_lock) = initialize_locked_with(canonical, open_lock, options)
         .await
@@ -739,7 +744,7 @@ pub(crate) async fn initialize_for_promotion(
             StoreError::Sqlx(sqlx_error) => map_missing_database_error(canonical, sqlx_error),
             other => other,
         })?;
-    let guard = OwnerGuard::new(owner.with_identity(canonical), Some(writer_lock));
+    let guard = OwnerGuard::new(owner.with_identity(canonical)?, Some(writer_lock));
     Ok((connection, open_lock, guard))
 }
 
@@ -763,7 +768,7 @@ pub(crate) async fn initialize_read_only(
         let _ = connection.close().await;
         return Err(error);
     }
-    let guard = OwnerGuard::new(owner.with_identity(canonical), None);
+    let guard = OwnerGuard::new(owner.with_identity(canonical)?, None);
     Ok((connection, open_lock, guard))
 }
 
@@ -814,7 +819,7 @@ pub(crate) async fn initialize_shared_sqlite(
         let _ = connection.close().await;
         return Err(StoreError::Sqlx(error));
     }
-    let guard = OwnerGuard::new(owner.with_identity(canonical), None);
+    let guard = OwnerGuard::new(owner.with_identity(canonical)?, None);
     Ok((connection, open_lock, guard))
 }
 

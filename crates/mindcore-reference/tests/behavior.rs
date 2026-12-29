@@ -121,6 +121,67 @@ fn partial_or_malformed_knowledge_anchors_render_unavailable() {
     }
 }
 
+/// I-000511: a typed `conversation_ref`/`manual_note` memory anchor is anchored under the shared
+/// provenance classification even though it carries no file `quote_span`; a malformed document
+/// anchor still renders unavailable.
+#[test]
+fn attribution_memory_anchors_render_present_and_invalid_documents_unavailable() {
+    for (source_id, namespace) in [
+        (
+            "conversation:conv_42",
+            json!({
+                "provenance_kind": "conversation_ref",
+                "conversation_id": "conv_42",
+                "turn_id": "turn_7",
+                "message_id": "msg_3",
+            }),
+        ),
+        (
+            "manual:operator_7",
+            json!({
+                "provenance_kind": "manual_note",
+                "author_id": "operator_7",
+                "note": "kept",
+            }),
+        ),
+    ] {
+        let mut frame = frame();
+        frame.m2[0] = serde_json::from_value(json!({
+            "source": "memory",
+            "record_id": "m_attribution",
+            "body": {"text": "evidence"},
+            "version": 3,
+            "anchor": {
+                "schema_version": 1,
+                "source_id": source_id,
+                "extensions": {"mindcore": namespace},
+            }
+        }))
+        .unwrap();
+        let output = render(&frame);
+        let memory: Value = serde_json::from_str(output.lines().nth(2).unwrap()).unwrap();
+        assert_eq!(memory["anchor_status"], "present", "kind: {namespace}");
+        assert_eq!(memory["source_id"], source_id);
+    }
+
+    let mut frame = frame();
+    frame.m2[0] = serde_json::from_value(json!({
+        "source": "memory",
+        "record_id": "m_invalid",
+        "body": {"text": "evidence"},
+        "version": 3,
+        "anchor": {
+            "schema_version": 1,
+            "source_id": "docs/invalid",
+            "extensions": {"mindcore": {"provenance_kind": "document_span", "quote_span": {}}},
+        }
+    }))
+    .unwrap();
+    let output = render(&frame);
+    let memory: Value = serde_json::from_str(output.lines().nth(2).unwrap()).unwrap();
+    assert_eq!(memory["anchor_status"], "unavailable");
+}
+
 #[test]
 fn procedures_render_after_the_hard_part_and_before_evidence() {
     let mut frame = frame();

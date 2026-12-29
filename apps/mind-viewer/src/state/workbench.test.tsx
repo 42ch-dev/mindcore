@@ -493,8 +493,10 @@ test("AC-3.2 Option 2a: read_only gates all mutations with retry-promote; shared
   try {
     await app.waitFor("id:readonly-banner", { timeout: 60_000 });
     expect(app.texts()).toContain("重试获取写入权限");
+    await app.waitFor("id:open-import");
     expect(app.accessibility("id:open-import")?.disabled).toBe(true);
 
+    await app.waitFor("id:toggle-candidate-queue");
     await app.press("id:toggle-candidate-queue");
     await app.waitFor("id:candidate-queue-panel");
     expect(app.accessibility("id:candidate-adopt-0")?.disabled).toBe(true);

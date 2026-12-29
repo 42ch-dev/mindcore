@@ -307,6 +307,40 @@ impl ScopedKnowledge {
         *self.active.lock().expect("active request lock") = None;
     }
 
+    /// The one standard-view refusal gate shared by the direct host methods and the wire port
+    /// methods: a scope carrying a retired primary carrier or a mixed extension is refused before
+    /// any store read.
+    fn standard_view_gate(scope: &Scope) -> SpokeResult<()> {
+        match view_request_refusal(scope) {
+            Some(reject) => SpokeResult::Reject(reject),
+            None => SpokeResult::Ok(()),
+        }
+    }
+
+    /// Prepare one standard-view entry under the shared refusal gate.
+    async fn prepare_standard_view_entry(
+        &self,
+        scope: &Scope,
+        entry_id: &str,
+    ) -> SpokeResult<PreparedEntry> {
+        if let SpokeResult::Reject(reject) = Self::standard_view_gate(scope) {
+            return SpokeResult::Reject(reject);
+        }
+        let local = match local_id(scope, entry_id) {
+            SpokeResult::Ok(local) => local,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        self.prepare_entry(scope, &local).await
+    }
+
+    /// Prepare one standard-view list under the shared refusal gate.
+    async fn prepare_standard_view_list(&self, scope: &Scope) -> SpokeResult<Vec<PreparedEntry>> {
+        if let SpokeResult::Reject(reject) = Self::standard_view_gate(scope) {
+            return SpokeResult::Reject(reject);
+        }
+        self.prepare_list(scope).await
+    }
+
     /// The standard view of one primary-collection entry named by its v1 id.
     ///
     /// Prepare the entry (and, for L1, one full catalog), project every prepared entry, and only
@@ -321,11 +355,7 @@ impl ScopedKnowledge {
             SpokeResult::Ok(validated) => validated,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let local = match local_id(scope, entry_id) {
-            SpokeResult::Ok(local) => local,
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-        };
-        let entry = match self.prepare_entry(scope, &local).await {
+        let entry = match self.prepare_standard_view_entry(scope, entry_id).await {
             SpokeResult::Ok(entry) => entry,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
@@ -362,7 +392,7 @@ impl ScopedKnowledge {
             SpokeResult::Ok(validated) => validated,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let entries = match self.prepare_list(scope).await {
+        let entries = match self.prepare_standard_view_list(scope).await {
             SpokeResult::Ok(entries) => entries,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
@@ -1194,14 +1224,7 @@ impl ScopedKnowledgePort for ScopedKnowledge {
     ) -> SpokeResult<KnowledgeEntry> {
         let view = self.view_request.swap(false, Ordering::SeqCst);
         if view {
-            if let Some(reject) = view_request_refusal(scope) {
-                return SpokeResult::Reject(reject);
-            }
-            let local = match local_id(scope, entry_id) {
-                SpokeResult::Ok(local) => local,
-                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-            };
-            let entry = match self.prepare_entry(scope, &local).await {
+            let entry = match self.prepare_standard_view_entry(scope, entry_id).await {
                 SpokeResult::Ok(entry) => entry,
                 SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
             };
@@ -1237,10 +1260,7 @@ impl ScopedKnowledgePort for ScopedKnowledge {
     ) -> SpokeResult<Vec<KnowledgeEntry>> {
         let view = self.view_request.swap(false, Ordering::SeqCst);
         if view {
-            if let Some(reject) = view_request_refusal(scope) {
-                return SpokeResult::Reject(reject);
-            }
-            let entries = match self.prepare_list(scope).await {
+            let entries = match self.prepare_standard_view_list(scope).await {
                 SpokeResult::Ok(entries) => entries,
                 SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
             };

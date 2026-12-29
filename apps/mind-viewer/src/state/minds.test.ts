@@ -20,6 +20,11 @@ const LONG_ALIAS = "白".repeat(201);
 
 test("create, refuse an invalid definition, finish an unfinished creation and reopen the same Minds", async () => {
   const apps: App[] = [];
+  const closeApp = (target: App) => {
+    target.dispose();
+    const index = apps.indexOf(target);
+    if (index >= 0) apps.splice(index, 1);
+  };
   const launch = async () => {
     const app = await open("./test-app.tsx", {
       platform: "macos",
@@ -93,6 +98,7 @@ test("create, refuse an invalid definition, finish an unfinished creation and re
     expect(first.accessibility("id:definition-toggle")?.expanded).toBe(false);
     await first.keyboard.press("enter");
     await first.waitFor("id:definition-panel");
+    closeApp(first);
 
     // ---- A fresh engine reads the definition back from MindCore, with the panel closed.
     const reopened = await launch();
@@ -106,6 +112,7 @@ test("create, refuse an invalid definition, finish an unfinished creation and re
     expect(texts).toContain("白湖站 · 北坡站");
     expect(texts).toContain("白湖上的一个科考站，由多人共同记录。");
     expect(reopened.count("id:rail-mind-0")).toBe(1);
+    closeApp(reopened);
 
     // ---- The authority holds the definition itself, not only what the window shows.
     const reader = await openClient(ROOT);
@@ -223,6 +230,7 @@ test("create, refuse an invalid definition, finish an unfinished creation and re
     texts = staging.texts();
     expect(texts).toContain("还没有材料");
     expect(texts).toContain("科考站 · 联合记录");
+    closeApp(staging);
 
     // ---- The same Mind, not a second one: three Minds, the same id, its definition stored.
     const store = await openClient(ROOT);
@@ -254,6 +262,7 @@ test("create, refuse an invalid definition, finish an unfinished creation and re
     await last.waitFor("id:definition-toggle");
     await last.waitFor("id:family-empty");
     expect(last.count("id:create-submit")).toBe(0);
+    closeApp(last);
 
     // Commit a real import, then leave its first role request unanswered.
     const session = createSession(ROOT);
@@ -275,6 +284,7 @@ test("create, refuse an invalid definition, finish an unfinished creation and re
     await readable.waitFor("id:family-list");
     expect(readable.shows("id:family-empty")).toBe(false);
     expect(readable.texts()).not.toContain(BLANK_NOTICE);
+    closeApp(readable);
 
     await session(async (client) => {
       const handle = await client.openMind(secondMind.id);
