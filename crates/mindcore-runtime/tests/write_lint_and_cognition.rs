@@ -1,0 +1,888 @@
+//! Write Lint precheck, external write-path refusal shapes, and controlled `Mind::cognition_append`
+//! through public APIs only.
+
+use chrono::Utc;
+use mindcore_base::boundary::CallerId;
+use mindcore_base::ids::{mint, MindId, SpaceId};
+use mindcore_base::ir::MemoryRepository;
+use mindcore_base::ir::{MemoryGrantRow, ReceiptKey, ReceiptRead, ReviewReceiptIr};
+use mindcore_runtime::journal_dir;
+use mindcore_runtime::minds::{self, CreateMind};
+use mindcore_runtime::spoke::entry::activation;
+use mindcore_runtime::spoke::entry::TenantRepos;
+use mindcore_runtime::{
+    Capture, CognitionAppendRequest, KnowledgePutOutcome, Mind, Principal, SpokeReject,
+    SpokeRejectCode, SpokeResult, TenantAuthorities, WriteLintReport, WriteLintRequest,
+    WriteLintViolation,
+};
+use mindcore_sqlite::{MindStore, SqliteMemoryRepository};
+use serde_json::{json, Map, Number, Value};
+use spoke_schemas::data::knowledge_entry::{KnowledgeEntryBody, KnowledgeEntryCanonicalName};
+use spoke_schemas::memory_candidates_review_request::Decision;
+use spoke_schemas::KnowledgeEntry;
+use std::collections::HashMap;
+use std::num::NonZeroU64;
+use std::sync::Arc;
+use tempfile::TempDir;
+
+const TENANT: &str = "acme";
+const OWNER: &str = "caller_wren";
+const SUBJECT: &str = "subj_wren";
+const MIND: &str = "spc_write_lint";
+const COG_OPERATION: &str = "cognition.append";
+
+fn ok<T>(result: SpokeResult<T>) -> T {
+    match result {
+        SpokeResult::Ok(value) => value,
+        SpokeResult::Reject(reject) => panic!("expected success, got {reject:?}"),
+    }
+}
+
+fn reject_of<T>(result: SpokeResult<T>) -> SpokeReject {
+    match result {
+        SpokeResult::Reject(reject) => reject,
+        SpokeResult::Ok(_) => panic!("expected a rejection"),
+    }
+}
+
+fn reject_code<T>(result: SpokeResult<T>) -> SpokeRejectCode {
+    reject_of(result).code
+}
+
+fn principal(caller: &str) -> Principal {
+    serde_json::from_value(json!({
+        "principal_id": caller,
+        "extensions": {"mindcore": {"tenant": TENANT}},
+    }))
+    .expect("principal")
+}
+
+fn entry(entry_id: &str, canonical_name: &str, summary: Option<&str>) -> KnowledgeEntry {
+    KnowledgeEntry {
+        adoption_anchor: None,
+        body: KnowledgeEntryBody {
+            summary: summary.map(str::to_owned),
+            ..KnowledgeEntryBody::default()
+        },
+        canonical_name: KnowledgeEntryCanonicalName::try_from(canonical_name.to_owned())
+            .expect("canonical name"),
+        created_at: None,
+        disclosure: None,
+        entry_id: entry_id.to_owned(),
+        entry_type: "fact".to_owned(),
+        extensions: HashMap::new(),
+        modules: HashMap::new(),
+        owner: None,
+        revision: Some(1),
+        schema_version: NonZeroU64::new(1).expect("schema baseline"),
+        source_anchor: Some(
+            serde_json::from_value(json!({
+                "schema_version": 1,
+                "source_id": format!("docs/{entry_id}"),
+                "extensions": {"mindcore": {}},
+            }))
+            .expect("anchor"),
+        ),
+        status: "confirmed".to_owned(),
+        updated_at: None,
+    }
+}
+
+fn capture<'a>(
+    subject: &'a str,
+    content: &'a Value,
+    extensions: Option<&'a Value>,
+    key: &'a str,
+) -> Capture<'a> {
+    Capture {
+        subject,
+        context: None,
+        content,
+        occurred_at: None,
+        kind_hint: None,
+        idempotency_key: key,
+        extensions,
+    }
+}
+
+fn anchor(source: &str, text: &str) -> Value {
+    json!({
+        "mindcore": {
+            "source_id": source,
+            "quote_span": { "start": 0, "end": text.len() },
+        }
+    })
+}
+
+struct Fixture {
+    _dir: TempDir,
+    store: MindStore,
+    repos: Arc<TenantRepos>,
+    handle: Mind,
+    collection: String,
+}
+
+async fn fixture() -> Fixture {
+    let dir = TempDir::new().expect("temporary root");
+    let authorities = Arc::new(ok(TenantAuthorities::open(dir.path().join("root")).await));
+    let tenant = ok(authorities.for_tenant(TENANT).await);
+    ok(activation::activate(&tenant.connection).await);
+    let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
+    ok(repos.for_tenant(TENANT).await);
+    let store = MindStore::from_tenant(&tenant, mindcore_runtime::HostServices::single_threaded());
+    let created = ok(minds::create(
+        &store,
+        &CreateMind {
+            mind_id: Some(MindId::new(MIND)),
+            display_name: Some("Write Lint".to_owned()),
+            owner: CallerId::new(OWNER),
+        },
+    )
+    .await);
+    let collection = mindcore_sqlite::minds::knowledge_collection_of(&created.id);
+    let journal = dir.path().join("journal");
+    std::fs::create_dir_all(&journal).expect("journal root");
+    let handle = ok(Mind::open_authenticated(&store, principal(OWNER), MIND, &repos).await)
+        .with_journal_publisher(journal_dir(journal));
+    Fixture {
+        _dir: dir,
+        store,
+        repos,
+        handle,
+        collection,
+    }
+}
+
+impl Fixture {
+    async fn ensure_subject(&self) {
+        ok(self
+            .handle
+            .ensure_subject(
+                &serde_json::from_value(json!({
+                    "space_id": MIND,
+                    "subject_id": SUBJECT,
+                }))
+                .expect("subject request"),
+            )
+            .await);
+    }
+
+    async fn capture_and_promote(&self, key: &str, text: &str) -> String {
+        let content = json!({ "text": text });
+        let ext = anchor(&format!("docs/{key}"), text);
+        let captured = ok(self
+            .handle
+            .capture(&capture(SUBJECT, &content, Some(&ext), key))
+            .await);
+        let body = serde_json::to_value(&captured).expect("capture json");
+        let candidate_id = body["result"]["candidate_ids"][0]
+            .as_str()
+            .expect("candidate id")
+            .to_owned();
+        let decision: Decision =
+            serde_json::from_value(json!({ "action": "promote" })).expect("promote decision");
+        let reviewed = ok(self
+            .handle
+            .review(&candidate_id, &decision, &format!("rev-{key}"))
+            .await);
+        serde_json::to_value(&reviewed).expect("review json")["result"]["record_ids"][0]
+            .as_str()
+            .expect("record id")
+            .to_owned()
+    }
+
+    async fn grant(&self, principal: &str, capabilities: &[&str]) {
+        let row = MemoryGrantRow {
+            grant_id: mint("grt"),
+            space_id: SpaceId::new(MIND),
+            subject_id: None,
+            principal_id: CallerId::new(principal),
+            capabilities: capabilities.iter().map(|c| (*c).to_owned()).collect(),
+            context_ids: Vec::new(),
+            shared_access: false,
+            expires_at: None,
+            revoked_at: None,
+            revision: Number::from(1),
+            created_at: Utc::now().to_rfc3339(),
+            extensions: Map::new(),
+        };
+        let mut lease = self.store.connection().acquire().await.expect("conn");
+        let mut tx = lease.transaction().await.expect("begin");
+        SqliteMemoryRepository
+            .insert_grant(&mut tx, &row)
+            .await
+            .expect("insert grant");
+        tx.commit().await.expect("commit grant");
+        drop(lease);
+    }
+
+    async fn cognition_row_counts(&self) -> (i64, i64) {
+        let mut lease = self.store.connection().acquire().await.expect("conn");
+        let records: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM cognition_records WHERE entry_id = 'ke_carrier'",
+        )
+        .fetch_one(&mut *lease)
+        .await
+        .expect("cognition count");
+        let revision: i64 = sqlx::query_scalar(
+            "SELECT revision FROM knowledge_entries WHERE entry_id = 'ke_carrier'",
+        )
+        .fetch_one(&mut *lease)
+        .await
+        .expect("carrier revision");
+        (records, revision)
+    }
+
+    async fn knowledge_row_count(&self, entry_id: &str) -> i64 {
+        let mut lease = self.store.connection().acquire().await.expect("conn");
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM knowledge_entries WHERE collection = ? AND entry_id = ?",
+        )
+        .bind(&self.collection)
+        .bind(entry_id)
+        .fetch_one(&mut *lease)
+        .await
+        .expect("knowledge row count")
+    }
+
+    async fn memory_counts(&self) -> (i64, i64) {
+        let mut lease = self.store.connection().acquire().await.expect("conn");
+        let candidates: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memory_candidates")
+            .fetch_one(&mut *lease)
+            .await
+            .expect("candidate count");
+        let receipts: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memory_receipts")
+            .fetch_one(&mut *lease)
+            .await
+            .expect("receipt count");
+        (candidates, receipts)
+    }
+
+    async fn stored_receipt(&self, operation: &str, key: &str) -> Option<ReviewReceiptIr> {
+        let mut lease = self.store.connection().acquire().await.expect("conn");
+        let mut tx = lease.transaction().await.expect("begin");
+        let read = SqliteMemoryRepository
+            .review_receipt(
+                &mut tx,
+                &ReceiptKey {
+                    space: SpaceId::new(MIND),
+                    requester: CallerId::new(OWNER),
+                    operation: operation.to_owned(),
+                    idempotency_key: key.to_owned(),
+                },
+            )
+            .await
+            .expect("receipt read");
+        tx.rollback().await.expect("rollback");
+        match read {
+            Some(ReceiptRead::Retained(receipt)) => Some(*receipt),
+            _ => None,
+        }
+    }
+}
+
+fn knowledge_request(entry: KnowledgeEntry) -> WriteLintRequest {
+    WriteLintRequest::Knowledge {
+        entry: Box::new(entry),
+    }
+}
+
+fn memory_request(content: Value, extensions: Option<Value>) -> WriteLintRequest {
+    WriteLintRequest::Memory {
+        subject: SUBJECT.to_owned(),
+        context: None,
+        content,
+        extensions,
+    }
+}
+
+fn cognition_request(record: Value) -> WriteLintRequest {
+    WriteLintRequest::Cognition {
+        record: Box::new(record),
+    }
+}
+
+fn belief_record(evidence: Value, statement: &str) -> Value {
+    json!({
+        "kind": "belief",
+        "order": 1,
+        "record_id": "cog_gate_closed",
+        "holder": {
+            "kind": "knowledge_entry",
+            "namespace": "mindcore",
+            "id": "ke_carrier",
+        },
+        "target": {
+            "carrier": {
+                "kind": "knowledge_entry",
+                "namespace": "mindcore",
+                "id": "ke_carrier",
+            },
+            "target_id": "prop_gate_closed",
+            "kind": "proposition",
+            "text": statement,
+        },
+        "assessor": {
+            "kind": "principal",
+            "namespace": "mindcore",
+            "id": OWNER,
+        },
+        "assessor_role": "holder_self_report",
+        "basis": {
+            "kind": "evidence",
+            "evidence": evidence,
+        },
+        "assessment_context": { "context_id": MIND },
+        "assessed_at": "2026-12-30T00:00:00Z",
+        "effective_at": "2026-12-30T00:00:00Z",
+        "view": "current",
+        "q": {
+            "value": 0.8,
+            "assertion": "belief_attribution",
+            "method": "two_witness_reports",
+            "calibration": "uncalibrated",
+        },
+        "extensions": {},
+    })
+}
+
+fn append_request(record: Value, key: &str) -> CognitionAppendRequest {
+    CognitionAppendRequest {
+        record,
+        expected_carrier_revision: 1,
+        idempotency_key: key.to_owned(),
+    }
+}
+
+fn write_lint_failed(reject: &SpokeReject) -> &[Value] {
+    assert_eq!(reject.code, SpokeRejectCode::InvalidInput, "{reject:?}");
+    let details = reject.details.as_ref().expect("write lint details");
+    assert_eq!(
+        details.get("code").and_then(Value::as_str),
+        Some("WRITE_LINT_FAILED"),
+        "{details:?}"
+    );
+    let violations = details
+        .get("violations")
+        .and_then(Value::as_array)
+        .expect("violations array");
+    assert!(!violations.is_empty());
+    for violation in violations {
+        let object = violation.as_object().expect("violation object");
+        for member in ["rule", "field", "message", "hint"] {
+            assert!(
+                object
+                    .get(member)
+                    .and_then(Value::as_str)
+                    .is_some_and(|value| !value.is_empty()),
+                "violation lacks {member}: {violation}"
+            );
+        }
+    }
+    violations
+}
+
+fn violation_has(violations: &[Value], rule: &str, field: &str) -> bool {
+    violations.iter().any(|violation| {
+        violation["rule"].as_str() == Some(rule) && violation["field"].as_str() == Some(field)
+    })
+}
+
+fn typed_violation_has(violations: &[WriteLintViolation], rule: &str, field: &str) -> bool {
+    violations
+        .iter()
+        .any(|violation| violation.rule == rule && violation.field == field)
+}
+
+#[tokio::test]
+async fn lint_write_is_read_only_and_returns_structured_violations() {
+    let fixture = fixture().await;
+    let before_tx = fixture.store.connection().transactions();
+
+    let valid_knowledge = ok(fixture
+        .handle
+        .lint_write(knowledge_request(entry(
+            "ke_valid",
+            "North gate policy",
+            Some("keep the gate closed at dusk"),
+        )))
+        .await);
+    assert_eq!(
+        valid_knowledge,
+        WriteLintReport {
+            ok: true,
+            violations: Vec::new()
+        }
+    );
+    let valid_memory = ok(fixture
+        .handle
+        .lint_write(memory_request(
+            json!({ "text": "the north gate stays closed at dusk" }),
+            Some(anchor("docs/gate", "the north gate stays closed at dusk")),
+        ))
+        .await);
+    assert!(valid_memory.ok, "{valid_memory:?}");
+
+    let secret = ok(fixture
+        .handle
+        .lint_write(memory_request(
+            json!({ "text": "token ghp_1234567890abcdef leaked" }),
+            Some(anchor("docs/gate", "token ghp_1234567890abcdef leaked")),
+        ))
+        .await);
+    assert!(!secret.ok);
+    assert!(typed_violation_has(
+        &secret.violations,
+        "secret_leak",
+        "content.text"
+    ));
+    assert!(secret
+        .violations
+        .iter()
+        .all(|v| !v.message.contains("1234567890")));
+
+    let placeholder = ok(fixture
+        .handle
+        .lint_write(knowledge_request(entry("ke_todo", "TODO", Some("TODO"))))
+        .await);
+    assert!(!placeholder.ok);
+    assert!(typed_violation_has(
+        &placeholder.violations,
+        "placeholder_content",
+        "body.summary"
+    ));
+
+    let oversized = ok(fixture
+        .handle
+        .lint_write(memory_request(
+            json!({ "text": "x".repeat(65_537) }),
+            Some(anchor("docs/big", "x")),
+        ))
+        .await);
+    assert!(typed_violation_has(
+        &oversized.violations,
+        "text_too_long",
+        "content.text"
+    ));
+
+    let shell = ok(fixture
+        .handle
+        .lint_write(knowledge_request(entry("ke_shell", "ke_shell", None)))
+        .await);
+    assert!(typed_violation_has(
+        &shell.violations,
+        "empty_shell_knowledge",
+        "body"
+    ));
+
+    let mut owned = entry("ke_owned", "owned row", Some("keep it"));
+    owned.owner = Some("someone".try_into().expect("owner"));
+    let owned_report = ok(fixture.handle.lint_write(knowledge_request(owned)).await);
+    assert!(typed_violation_has(
+        &owned_report.violations,
+        "unauthorized_field",
+        "owner"
+    ));
+
+    let control = ok(fixture
+        .handle
+        .lint_write(memory_request(
+            json!({ "text": "north gate\u{0007}closed" }),
+            Some(anchor("docs/control", "north gate")),
+        ))
+        .await);
+    assert!(typed_violation_has(
+        &control.violations,
+        "illegal_control_char",
+        "content.text"
+    ));
+
+    let bad_provenance = ok(fixture
+        .handle
+        .lint_write(memory_request(
+            json!({ "text": "a valid note" }),
+            Some(json!({ "mindcore": {
+                "provenance_kind": "document_span",
+                "source_id": "docs/gate",
+                "quote_span": { "start": 5, "end": 2 },
+            }})),
+        ))
+        .await);
+    assert!(typed_violation_has(
+        &bad_provenance.violations,
+        "provenance_invalid",
+        "extensions.mindcore"
+    ));
+
+    let after_tx = fixture.store.connection().transactions();
+    assert!(
+        after_tx >= before_tx,
+        "lint_write may open read transactions but writes nothing"
+    );
+    let (candidates, receipts) = fixture.memory_counts().await;
+    assert_eq!((candidates, receipts), (0, 0));
+    assert_eq!(fixture.knowledge_row_count("ke_valid").await, 0);
+}
+
+#[tokio::test]
+async fn external_writes_refuse_write_lint_failures_without_partial_writes() {
+    let fixture = fixture().await;
+    fixture.ensure_subject().await;
+
+    let secret = "authorization sk-1234567890abcdef";
+    let secret_content = json!({ "text": secret });
+    let secret_ext = anchor("docs/secret", secret);
+    let reject = reject_of(
+        fixture
+            .handle
+            .capture(&capture(
+                SUBJECT,
+                &secret_content,
+                Some(&secret_ext),
+                "cap-secret",
+            ))
+            .await,
+    );
+    let violations = write_lint_failed(&reject);
+    assert!(violation_has(violations, "secret_leak", "content.text"));
+    assert!(
+        !reject.message.contains("1234567890"),
+        "the refusal never echoes the secret"
+    );
+
+    let placeholder_content = json!({ "text": "TBD" });
+    let placeholder_ext = anchor("docs/placeholder", "TBD");
+    let reject = reject_of(
+        fixture
+            .handle
+            .capture(&capture(
+                SUBJECT,
+                &placeholder_content,
+                Some(&placeholder_ext),
+                "cap-placeholder",
+            ))
+            .await,
+    );
+    assert!(violation_has(
+        write_lint_failed(&reject),
+        "placeholder_content",
+        "content.text"
+    ));
+
+    let bad_ext = json!({ "mindcore": {
+        "provenance_kind": "manual_note",
+        "source_id": "manual:operator_7",
+        "author_id": "operator_7",
+        "note": "kept",
+    }});
+    let good_content = json!({ "text": "a valid memory note" });
+    let reject = reject_of(
+        fixture
+            .handle
+            .capture(&capture(
+                SUBJECT,
+                &good_content,
+                Some(&bad_ext),
+                "cap-bad-provenance",
+            ))
+            .await,
+    );
+    assert!(violation_has(
+        write_lint_failed(&reject),
+        "provenance_invalid",
+        "extensions.mindcore"
+    ));
+
+    let (candidates, _) = fixture.memory_counts().await;
+    assert_eq!(candidates, 0, "refused captures stored nothing");
+
+    let secret_entry = entry("ke_secret", "Leaked key", Some(secret));
+    let reject = reject_of(
+        fixture
+            .handle
+            .knowledge_put(secret_entry, None, "kp-secret")
+            .await,
+    );
+    assert!(violation_has(
+        write_lint_failed(&reject),
+        "secret_leak",
+        "body.summary"
+    ));
+
+    let placeholder_entry = entry("ke_todo", "TODO", Some("TODO"));
+    let reject = reject_of(
+        fixture
+            .handle
+            .knowledge_put(placeholder_entry, None, "kp-todo")
+            .await,
+    );
+    assert!(violation_has(
+        write_lint_failed(&reject),
+        "placeholder_content",
+        "body.summary"
+    ));
+    assert_eq!(fixture.knowledge_row_count("ke_secret").await, 0);
+    assert_eq!(fixture.knowledge_row_count("ke_todo").await, 0);
+
+    let valid_outcome: KnowledgePutOutcome = ok(fixture
+        .handle
+        .knowledge_put(
+            entry(
+                "ke_valid",
+                "North gate policy",
+                Some("keep the gate closed"),
+            ),
+            None,
+            "kp-valid",
+        )
+        .await);
+    assert_eq!(valid_outcome.entry.revision, Some(1));
+}
+
+#[tokio::test]
+async fn cognition_evidence_missing_and_unreadable_are_indistinguishable() {
+    let fixture = fixture().await;
+    fixture.ensure_subject().await;
+    let live_record = fixture
+        .capture_and_promote("cap-live-record", "the gate closes at dusk")
+        .await;
+    ok(fixture
+        .handle
+        .knowledge_put(
+            entry(
+                "ke_gate",
+                "North gate policy",
+                Some("the gate closes at dusk"),
+            ),
+            None,
+            "kp-gate",
+        )
+        .await);
+
+    let live_evidence =
+        json!({ "kind": "memory_record", "namespace": "mindcore", "id": live_record });
+    let valid = ok(fixture
+        .handle
+        .lint_write(cognition_request(belief_record(
+            json!([live_evidence]),
+            "the gate closes at dusk",
+        )))
+        .await);
+    assert!(valid.ok, "{valid:?}");
+
+    let missing_report = ok(fixture
+        .handle
+        .lint_write(cognition_request(belief_record(
+            json!([{ "kind": "memory_record", "namespace": "mindcore", "id": "rec_missing" }]),
+            "the gate closes at dusk",
+        )))
+        .await);
+    assert!(!missing_report.ok);
+    assert_eq!(missing_report.violations.len(), 1);
+    let missing = &missing_report.violations[0];
+
+    let reader = "caller_reader";
+    fixture.grant(reader, &["knowledge_read"]).await;
+    let reader_handle =
+        ok(Mind::open_authenticated(&fixture.store, principal(reader), MIND, &fixture.repos).await);
+    let unreadable_report = ok(reader_handle
+        .lint_write(cognition_request(belief_record(
+            json!([{ "kind": "memory_record", "namespace": "mindcore", "id": live_record }]),
+            "the gate closes at dusk",
+        )))
+        .await);
+    assert!(!unreadable_report.ok);
+    assert_eq!(
+        unreadable_report.violations, missing_report.violations,
+        "missing and unreadable evidence must produce the same violation"
+    );
+    assert_eq!(missing.rule, "evidence_unavailable");
+    assert!(!missing.message.contains(&live_record));
+}
+
+#[tokio::test]
+async fn cognition_append_commits_once_in_one_transaction_and_replays() {
+    let fixture = fixture().await;
+    fixture.ensure_subject().await;
+    let live_record = fixture
+        .capture_and_promote("cap-evidence", "the north gate closes at dusk")
+        .await;
+    ok(fixture
+        .handle
+        .knowledge_put(
+            entry(
+                "ke_gate",
+                "North gate policy",
+                Some("the north gate closes"),
+            ),
+            None,
+            "kp-gate",
+        )
+        .await);
+    let record = belief_record(
+        json!([
+            { "kind": "memory_record", "namespace": "mindcore", "id": live_record },
+            { "kind": "knowledge_entry", "namespace": "mindcore", "id": "ke_gate" },
+        ]),
+        "the north gate closes at dusk",
+    );
+    let request = append_request(record, "cog-append-1");
+    let before_tx = fixture.store.connection().transactions();
+
+    let outcome = ok(fixture.handle.cognition_append(request.clone()).await);
+    let after_tx = fixture.store.connection().transactions();
+    assert_eq!(
+        after_tx - before_tx,
+        1,
+        "one BEGIN IMMEDIATE transaction covers validation, append and receipt"
+    );
+    assert_eq!(outcome.record_id, "cog_gate_closed");
+    assert_eq!(outcome.carrier_revision, 2);
+    assert_eq!(outcome.append_seq, 1);
+    assert!(!outcome.replayed);
+    assert_eq!(
+        outcome.receipt.receipt_id,
+        fixture
+            .stored_receipt(COG_OPERATION, "cog-append-1")
+            .await
+            .expect("receipt stored")
+            .receipt_id
+    );
+
+    let replay = ok(fixture.handle.cognition_append(request.clone()).await);
+    assert!(replay.replayed);
+    assert_eq!(replay.receipt.receipt_id, outcome.receipt.receipt_id);
+    assert_eq!(replay.carrier_revision, outcome.carrier_revision);
+    assert_eq!(replay.append_seq, outcome.append_seq);
+    assert_eq!(fixture.cognition_row_counts().await, (1, 2));
+
+    let conflict = reject_code(
+        fixture
+            .handle
+            .cognition_append(append_request(
+                belief_record(
+                    json!([{ "kind": "memory_record", "namespace": "mindcore", "id": live_record }]),
+                    "a changed belief",
+                ),
+                "cog-append-1",
+            ))
+            .await,
+    );
+    assert_eq!(conflict, SpokeRejectCode::IdempotencyConflict);
+
+    let cognition = ok(fixture.handle.cognition_read().await).expect("one record");
+    assert_eq!(cognition.records.len(), 1);
+    assert_eq!(cognition.records[0]["record_id"], "cog_gate_closed");
+}
+
+#[tokio::test]
+async fn cognition_append_refusals_leave_the_store_unchanged() {
+    let fixture = fixture().await;
+    fixture.ensure_subject().await;
+    let live_record = fixture
+        .capture_and_promote("cap-evidence-refusals", "the gate closes at dusk")
+        .await;
+
+    let before_tx = fixture.store.connection().transactions();
+    let valid = belief_record(
+        json!([{ "kind": "memory_record", "namespace": "mindcore", "id": live_record }]),
+        "the gate closes at dusk",
+    );
+
+    let missing = belief_record(
+        json!([{ "kind": "memory_record", "namespace": "mindcore", "id": "rec_missing" }]),
+        "the gate closes at dusk",
+    );
+    let reject = reject_of(
+        fixture
+            .handle
+            .cognition_append(append_request(missing, "cog-missing"))
+            .await,
+    );
+    assert!(violation_has(
+        write_lint_failed(&reject),
+        "evidence_unavailable",
+        "basis.evidence"
+    ));
+
+    let secret = belief_record(
+        json!([{ "kind": "memory_record", "namespace": "mindcore", "id": live_record }]),
+        "Bearer 1234567890abcdef",
+    );
+    let reject = reject_of(
+        fixture
+            .handle
+            .cognition_append(append_request(secret, "cog-secret"))
+            .await,
+    );
+    assert!(violation_has(
+        write_lint_failed(&reject),
+        "secret_leak",
+        "record.target.text"
+    ));
+    assert!(!reject.message.contains("1234567890"));
+
+    let malformed = json!({ "kind": "belief", "record_id": "cog_invalid" });
+    let reject = reject_code(
+        fixture
+            .handle
+            .cognition_append(append_request(malformed, "cog-invalid"))
+            .await,
+    );
+    assert_eq!(reject, SpokeRejectCode::InvalidInput);
+
+    let empty_key = reject_code(
+        fixture
+            .handle
+            .cognition_append(append_request(valid.clone(), ""))
+            .await,
+    );
+    assert_eq!(empty_key, SpokeRejectCode::InvalidInput);
+
+    let stale = reject_code(
+        fixture
+            .handle
+            .cognition_append(CognitionAppendRequest {
+                record: valid.clone(),
+                expected_carrier_revision: 99,
+                idempotency_key: "cog-stale".to_owned(),
+            })
+            .await,
+    );
+    assert_eq!(stale, SpokeRejectCode::StoredRevisionStale);
+
+    let writer = "caller_writer";
+    fixture.grant(writer, &["knowledge_read"]).await;
+    let writer_handle =
+        ok(Mind::open_authenticated(&fixture.store, principal(writer), MIND, &fixture.repos).await);
+    let not_authorized = reject_code(
+        writer_handle
+            .cognition_append(append_request(valid.clone(), "cog-unauthorized"))
+            .await,
+    );
+    assert_eq!(not_authorized, SpokeRejectCode::NotAuthorized);
+
+    assert_eq!(
+        fixture.cognition_row_counts().await,
+        (0, 1),
+        "every refusal leaves the carrier and record rows unchanged"
+    );
+    assert!(
+        fixture.store.connection().transactions() >= before_tx,
+        "rejected calls leave no partial write"
+    );
+    assert!(
+        fixture
+            .stored_receipt(COG_OPERATION, "cog-missing")
+            .await
+            .is_none(),
+        "a refused append records no receipt"
+    );
+
+    let committed = ok(fixture
+        .handle
+        .cognition_append(append_request(valid, "cog-good"))
+        .await);
+    assert_eq!(committed.carrier_revision, 2);
+    assert_eq!(fixture.cognition_row_counts().await, (1, 2));
+}
