@@ -1,5 +1,49 @@
 # Changelog
 
+## [0.5.0] - 2026-12-29
+
+### Added
+
+- **embed:** Add canonical identity and layered mindcore-embed adapters
+
+- **embed:** Add mindcore-embed Native Shell module
+
+### Changed
+
+- **viewer:** Migrate Mind Viewer to mindcore-embed
+
+- **viewer:** Delete viewer-embedder crate and update lockfiles
+
+- **gate:** Gate first Ready::call on one-shot release to remove poll race
+
+### Documentation
+
+- Polish embed READMEs and docs surface
+
+- Fix embed identity and probe example contracts
+
+### Fixed
+
+- **embed:** Offload blocking HTTP, widen unavailable mapping, isolate identity cache
+
+- **embed:** Probe all listed models during discovery and repair CI gates
+
+- **embed-nshm:** Record validated-models API description
+
+- **embed:** Bound discovery probe count and deadline
+
+- **embed:** Prioritize embedding-like models before probe cap
+
+### Internal
+
+- **embed:** Wire embed crates into semver, release, CI and docs
+
+- **nsh-api:** Normalize 0.4.0-rc.1 since entries to 0.4.0
+
+- **mind-viewer:** Upgrade agents-hub-nshm to 0.5.3
+
+- **mind-viewer:** Bump agents-hub-nshm to 0.5.4
+
 ## [0.4.0] - 2026-12-28
 
 _No user-visible changes._
