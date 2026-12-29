@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.5.0] - 2026-12-29
+
+### Highlights since `v0.4.0`
+
+- **Shared embedding adapter crates `mindcore-embed` and `mindcore-embed-nshm`, Mind Viewer migration off private `viewer-embedder`, and Layer 3 `KILL` ADR ([#299](https://github.com/42ch-dev/mindcore/pull/299)):**
+  - Added `crates/mindcore-embed` with the canonical shared `EmbeddingIdentity`, a blocking OpenAI-compatible HTTP client, loopback-only `discover_local()`, and the dependency-free `local-embedded` extension seam (`LocalEmbedder`), and added `crates/mindcore-embed-nshm` exporting the shared `"mindcore-embed"` Native Shell module.
+  - Migrated `apps/mind-viewer` onto `mindcore-embed-nshm` and deleted the private `viewer-embedder` crate, and wired both new crates into semver, release, CI, and docs.
+  - Archived the Layer 3 local-embedded falsification ADR (`.agents/adr/implemented/architecture/2026-12-29-local-embedded-falsification.md`) with a `KILL` conclusion: the default workspace build stays free of ML runtimes, model weights, and native inference binaries, and the six core crates remain network-free.
+
+- **Public documentation polish for the new embed crates ([#300](https://github.com/42ch-dev/mindcore/pull/300)):**
+  - Aligned the bilingual `README.md` / `README.zh-CN.md`, completed both new crate READMEs (`crates/mindcore-embed/README.md`, `crates/mindcore-embed-nshm/README.md`) with source-verified Rust/TSX examples, and polished `docs/` (`cli-mcp.md`, `for-agents.md`, `quickstart.md`, `releasing.md`, `semver.md`) and `llms.txt`.
+
+- **`gate.rs` test-race fix and `agents-hub-nshm` `0.5.4` ([#301](https://github.com/42ch-dev/mindcore/pull/301)):**
+  - Fixed the `crates/mindcore-runtime/src/spoke/entry/gate.rs` ready-but-unpolled test race (`a_ready_but_unpolled_mint_result_revokes_on_drop`); production code unchanged.
+  - Upgraded `agents-hub-nshm` to `0.5.4` in `apps/mind-viewer/nsh.{json,lock}` (fixes the `omp-structured-shot` cancel close hang; zero `nsh-api` changes) and kept the published `mindcore-nshm` `v0.4.0` API record intact.
+
+### Upgrade & compatibility notes
+
+- **No new SQLite migrations:** Schema migrations are unchanged since `v0.4.0` (`tooling/migrations/migrations.lock.json` unchanged).
+- **`mindcore-nshm` API record:** `crates/mindcore-nshm/nsh-api/` is unchanged since `v0.4.0` (`since.txt` and `types/mindcore.d.ts` untouched); `0.5.0` stays additive-only and passes the default `nsh compat check` against published `v0.4.0`.
+- **`mindcore-embed-nshm` first crates.io release:** `0.5.0` is the first crates.io release of `mindcore-embed-nshm`; its `nsh-api/since.txt` stamps all declarations as `0.5.0`.
+- **Native Shell and workspace pins:** `apps/mind-viewer/nsh.{json,lock}` pins `agents-hub-nshm` at `0.5.4`, the workspace pins `nsh-core` at `0.11.1`, and all internal `mindcore-*` / `mind-viewer-folder-source` pins align to `0.5.0` (`^0.5.0`); the new public crates `mindcore-embed` and `mindcore-embed-nshm` join the 8-crate release surface.
+
 ## [0.4.0] - 2026-12-28
 
 _No user-visible changes._

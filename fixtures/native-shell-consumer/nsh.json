@@ -6,7 +6,7 @@
   "dependencies": {
     "mindcore-nshm": {
       "path": "../../crates/mindcore-nshm",
-      "version": "^0.4.0"
+      "version": "^0.5.0"
     }
   }
 }
