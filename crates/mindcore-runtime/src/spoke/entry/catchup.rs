@@ -230,6 +230,31 @@ pub async fn catch_up(
                         }
                         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
                     };
+                let mut rows = rows;
+                if rows.vectors.is_empty() {
+                    match projection::read_document(
+                        connection,
+                        &document.collection,
+                        &document.entry_id,
+                    )
+                    .await
+                    {
+                        SpokeResult::Ok(Some(stored)) => {
+                            let live: std::collections::BTreeSet<&str> = rows
+                                .sections
+                                .iter()
+                                .map(|section| section.section_id.as_str())
+                                .collect();
+                            rows.vectors = stored
+                                .vectors
+                                .into_iter()
+                                .filter(|vector| live.contains(vector.section_id.as_str()))
+                                .collect();
+                        }
+                        SpokeResult::Ok(None) => {}
+                        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                    }
+                }
                 let predecessor = stored.as_ref().map(|cursor| cursor.fence());
                 let held = match projection::replace_index(connection, predecessor.as_ref(), &rows)
                     .await
@@ -264,7 +289,7 @@ pub async fn catch_up(
                         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
                     };
                     let held =
-                        match projection::replace_document(connection, predecessor.as_ref(), &rows)
+                        match projection::replace_document_preserving_vectors(connection, predecessor.as_ref(), &rows)
                             .await
                         {
                             SpokeResult::Ok(held) => held,
@@ -401,7 +426,7 @@ async fn rebuild(
         SpokeResult::Ok(None) => return SpokeResult::Ok(false),
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
     };
-    projection::replace_document(connection, Some(&cursor.fence()), &rows).await
+    projection::replace_document_preserving_vectors(connection, Some(&cursor.fence()), &rows).await
 }
 
 /// Count one lost fence (§2.1) and answer whether the invocation may re-plan.
@@ -2623,13 +2648,18 @@ mod tests {
         .await
         .expect("the planted index row written");
         // The embedding the previous compiler's provider wrote: one f32, under its own identity.
+        let legacy_hash = expect_ok(
+            mindcore_sqlite::vectors::identity_hash("legacy-provider", "legacy-model", "1", 1),
+            "legacy identity hash",
+        );
         sqlx::query(
-            "INSERT INTO vectors (collection, entry_id, section_id, provider, model, \
-             model_version, dimensions, embedding) \
-             VALUES (?1, ?2, 'planted-legacy', 'legacy-provider', 'legacy-model', '1', 1, ?3)",
+            "INSERT INTO vectors (collection, entry_id, section_id, identity_hash, provider, \
+             model, model_version, dimensions, embedding) \
+             VALUES (?1, ?2, 'planted-legacy', ?3, 'legacy-provider', 'legacy-model', '1', 1, ?4)",
         )
         .bind(&document.collection)
         .bind(&document.entry_id)
+        .bind(legacy_hash)
         .bind(0f32.to_le_bytes().to_vec())
         .execute(&mut *lease(connection).await)
         .await

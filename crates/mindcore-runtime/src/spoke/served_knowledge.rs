@@ -5735,13 +5735,24 @@ mod tests {
             SpokeResult::Ok(bytes) => bytes,
             SpokeResult::Reject(reject) => panic!("the fixture vector: {reject:?}"),
         };
+        let hash = match mindcore_sqlite::vectors::identity_hash(
+            &identity.provider_id,
+            &identity.model_id,
+            &identity.model_version,
+            identity.dim,
+        ) {
+            SpokeResult::Ok(hash) => hash,
+            SpokeResult::Reject(reject) => panic!("identity hash: {reject:?}"),
+        };
         sqlx::query(
-            "INSERT INTO vectors (collection, entry_id, section_id, provider, model, \
-             model_version, dimensions, embedding) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO vectors (collection, entry_id, section_id, identity_hash, provider, \
+             model, model_version, dimensions, embedding) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         )
         .bind(&collection)
         .bind("spec.first")
         .bind(&section_id)
+        .bind(hash)
         .bind(&identity.provider_id)
         .bind(&identity.model_id)
         .bind(&identity.model_version)

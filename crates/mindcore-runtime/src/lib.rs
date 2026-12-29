@@ -74,7 +74,7 @@ pub use mind::Deliberation;
 #[cfg(feature = "spoke")]
 pub use mind::{
     Capture, KnowledgePutOutcome, KnowledgeRetireOutcome, MemoryWriteOutcome, MemoryWriteReceipt,
-    MemoryWriteReceiptState, Mind, Recall,
+    MemoryWriteReceiptState, Mind, Recall, ReindexVectorsReport,
 };
 #[cfg(feature = "spoke")]
 pub use mindcore_base::boundary::CallerId;

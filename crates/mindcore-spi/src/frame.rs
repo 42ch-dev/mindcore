@@ -11,9 +11,26 @@ use spoke_schemas::{MemoryRecallRequest, Principal};
 
 use crate::frame_binding::{FrameItem, FrameRule, HostExt};
 use crate::{
-    DocumentStore, RetrievalChannel, RetrievalInput, RetrievalReadiness, RuleSuppression,
-    RuleVersionFence, SpiError, Suppression,
+    ChannelReadiness, DocumentStore, RetrievalChannel, RetrievalInput, RetrievalReadiness,
+    RuleSuppression, RuleVersionFence, SpiError, Suppression, VectorQuery,
 };
+
+/// One admitted fact Knowledge entry with the text and vector the query ranks it by.
+///
+/// `vector` is present only when a stored vector exists under the query's exact identity; a
+/// candidate without one still ranks lexically.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FactKnowledgeCandidate {
+    pub item: FrameItem,
+    pub text: String,
+    pub vector: Option<Vec<f32>>,
+}
+
+/// Reciprocal-rank fusion constant, the pairing the retrieval channel uses.
+const RRF_K: f64 = 60.0;
+/// BM25's term-frequency saturation and length normalisation, shared with the recall scorer.
+const BM25_K1: f64 = 1.2;
+const BM25_B: f64 = 0.75;
 
 /// The version vector associated with a frame.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -355,6 +372,16 @@ pub trait FrameSnapshot: Send + Sync {
     /// Admitted `fact` Knowledge entries of this admission's collection (non-carrier, non-spec),
     /// before assembly applies the request budget. The default admits none.
     async fn fact_knowledge(&self) -> Result<Vec<FrameItem>, SpiError> {
+        Ok(Vec::new())
+    }
+
+    /// Admitted `fact` Knowledge entries with their ranking text and query-identity vectors, for
+    /// assembly's query ranking. The default admits none, so an implementation that only answers
+    /// [`Self::fact_knowledge`] keeps its deterministic entry-id order.
+    async fn fact_knowledge_candidates(
+        &self,
+        _input: &RetrievalInput,
+    ) -> Result<Vec<FactKnowledgeCandidate>, SpiError> {
         Ok(Vec::new())
     }
 
@@ -882,6 +909,156 @@ fn release_refused() -> SpiError {
     })
 }
 
+/// Order `fact_knowledge` candidates for the query before the shared budget loop.
+///
+/// Empty query text keeps deterministic entry-id order. Otherwise lexical BM25 over the shared
+/// CJK+ASCII tokenizer ranks when there is no vector channel, and reciprocal-rank fusion over the
+/// lexical and vector ranks runs when at least one candidate carries a query-identity vector.
+/// The bool reports whether the vector channel actually ranked candidates.
+pub(crate) fn rank_fact_knowledge(
+    mut candidates: Vec<FactKnowledgeCandidate>,
+    query_text: &str,
+    query: Option<&VectorQuery>,
+) -> (Vec<FrameItem>, bool) {
+    if candidates.is_empty() {
+        return (Vec::new(), false);
+    }
+    let entry_key = |item: &FrameItem| -> String {
+        match item {
+            FrameItem::Knowledge { entry_id, .. } => entry_id.clone(),
+            FrameItem::Memory { record_id, .. } => record_id.clone(),
+        }
+    };
+    if query_text.trim().is_empty() {
+        candidates.sort_by(|left, right| entry_key(&left.item).cmp(&entry_key(&right.item)));
+        return (
+            candidates.into_iter().map(|candidate| candidate.item).collect(),
+            false,
+        );
+    }
+    let terms = lexical_query_terms(query_text);
+    let lexical = lexical_scores(&candidates, &terms);
+    let vector_scores: Vec<Option<f64>> = match query {
+        Some(query)
+            if !query.vector.is_empty()
+                && query.vector.iter().all(|value| value.is_finite())
+                && query.vector.iter().any(|value| *value != 0.0) =>
+        {
+            candidates
+                .iter()
+                .map(|candidate| {
+                    candidate
+                        .vector
+                        .as_deref()
+                        .filter(|vector| vector.len() == query.vector.len())
+                        .map(|vector| cosine(&query.vector, vector))
+                })
+                .collect()
+        }
+        _ => vec![None; candidates.len()],
+    };
+    let mut lexical_rank: Vec<usize> = (0..candidates.len())
+        .filter(|&index| lexical[index] > 0.0)
+        .collect();
+    lexical_rank.sort_by(|&left, &right| {
+        lexical[right].total_cmp(&lexical[left]).then_with(|| {
+            entry_key(&candidates[left].item).cmp(&entry_key(&candidates[right].item))
+        })
+    });
+    let mut vector_rank: Vec<usize> = (0..candidates.len())
+        .filter(|&index| vector_scores[index].is_some())
+        .collect();
+    vector_rank.sort_by(|&left, &right| {
+        vector_scores[right]
+            .unwrap_or_default()
+            .total_cmp(&vector_scores[left].unwrap_or_default())
+            .then_with(|| {
+                entry_key(&candidates[left].item).cmp(&entry_key(&candidates[right].item))
+            })
+    });
+    let vector_served = !vector_rank.is_empty();
+    let mut order: Vec<usize> = (0..candidates.len()).collect();
+    if !vector_served {
+        order.sort_by(|&left, &right| {
+            lexical[right].total_cmp(&lexical[left]).then_with(|| {
+                entry_key(&candidates[left].item).cmp(&entry_key(&candidates[right].item))
+            })
+        });
+    } else {
+        let mut fused = vec![0.0f64; candidates.len()];
+        for (position, &index) in lexical_rank.iter().enumerate() {
+            fused[index] += 1.0 / (RRF_K + (position + 1) as f64);
+        }
+        for (position, &index) in vector_rank.iter().enumerate() {
+            fused[index] += 1.0 / (RRF_K + (position + 1) as f64);
+        }
+        order.sort_by(|&left, &right| {
+            fused[right].total_cmp(&fused[left]).then_with(|| {
+                entry_key(&candidates[left].item).cmp(&entry_key(&candidates[right].item))
+            })
+        });
+    }
+    let mut slots: Vec<Option<FactKnowledgeCandidate>> =
+        candidates.into_iter().map(Some).collect();
+    let items = order
+        .into_iter()
+        .map(|index| {
+            slots[index]
+                .take()
+                .expect("a permutation of the candidates")
+                .item
+        })
+        .collect();
+    (items, vector_served)
+}
+
+fn lexical_query_terms(query: &str) -> Vec<String> {
+    let mut terms = mindcore_base::tokenize::query_terms(query);
+    terms.truncate(mindcore_base::tokenize::MAX_QUERY_TERMS);
+    terms
+}
+
+fn lexical_scores(candidates: &[FactKnowledgeCandidate], terms: &[String]) -> Vec<f64> {
+    let documents: Vec<Vec<String>> = candidates
+        .iter()
+        .map(|candidate| mindcore_base::tokenize::tokenize(&candidate.text))
+        .collect();
+    let count = documents.len() as f64;
+    let average = documents.iter().map(|doc| doc.len() as f64).sum::<f64>() / count;
+    let mut scores = vec![0.0f64; documents.len()];
+    if count == 0.0 || average == 0.0 {
+        return scores;
+    }
+    for term in terms {
+        let matching = documents.iter().filter(|doc| doc.contains(term)).count() as f64;
+        let idf = (1.0 + (count - matching + 0.5) / (matching + 0.5)).ln();
+        for (index, document) in documents.iter().enumerate() {
+            let frequency = document.iter().filter(|token| *token == term).count() as f64;
+            if frequency == 0.0 {
+                continue;
+            }
+            let length = document.len() as f64;
+            let denominator = frequency + BM25_K1 * (1.0 - BM25_B + BM25_B * length / average);
+            scores[index] += idf * frequency * (BM25_K1 + 1.0) / denominator;
+        }
+    }
+    scores
+}
+
+fn cosine(left: &[f32], right: &[f32]) -> f64 {
+    let mut dot = 0.0f64;
+    let mut left_norm = 0.0f64;
+    let mut right_norm = 0.0f64;
+    for (left, right) in left.iter().zip(right) {
+        let left = f64::from(*left);
+        let right = f64::from(*right);
+        dot += left * right;
+        left_norm += left * left;
+        right_norm += right * right;
+    }
+    (dot / (left_norm.sqrt() * right_norm.sqrt())).clamp(-1.0, 1.0)
+}
+
 /// The section identity the flags name: `[collection, entry_id, section_id]`.
 fn section_identity(conflict: &RuleConflict) -> String {
     serde_json::json!([conflict.collection, conflict.entry_id, conflict.section_id]).to_string()
@@ -1264,10 +1441,27 @@ pub(crate) async fn assemble_session_releasing(
     unanchored.sort();
     unanchored.dedup();
     let response = admitted.search(input).await?;
-    let retrieval_readiness = response.readiness;
+    let mut retrieval_readiness = response.readiness;
     let knowledge = response.candidates;
     let cognition = admitted.cognition().await?;
-    let fact_candidates = admitted.fact_knowledge().await?;
+    let mut fact_candidates = admitted.fact_knowledge_candidates(input).await?;
+    if fact_candidates.is_empty() {
+        fact_candidates = admitted
+            .fact_knowledge()
+            .await?
+            .into_iter()
+            .map(|item| FactKnowledgeCandidate {
+                item,
+                text: String::new(),
+                vector: None,
+            })
+            .collect();
+    }
+    let (fact_candidates, fact_vector_served) =
+        rank_fact_knowledge(fact_candidates, &input.text, input.query.as_ref());
+    if fact_vector_served {
+        retrieval_readiness.vector = ChannelReadiness::Served;
+    }
     verified_memory
         .sort_by(|left, right| left.0.record_id.as_str().cmp(right.0.record_id.as_str()));
     let (live, vectors): (Vec<_>, Vec<_>) = verified_memory
@@ -1509,6 +1703,8 @@ mod tests {
         records: Vec<crate::PageVector>,
         cognition: Option<Value>,
         fact_knowledge: Vec<FrameItem>,
+        fact_candidates: Vec<FactKnowledgeCandidate>,
+        search_vector_ready: bool,
     }
 
     impl Clone for Snapshot {
@@ -1531,6 +1727,8 @@ mod tests {
                 records: self.records.clone(),
                 cognition: self.cognition.clone(),
                 fact_knowledge: self.fact_knowledge.clone(),
+                fact_candidates: self.fact_candidates.clone(),
+                search_vector_ready: self.search_vector_ready,
             }
         }
     }
@@ -1565,7 +1763,7 @@ mod tests {
             &self,
             input: &RetrievalInput,
         ) -> Result<crate::RetrievalResponse, SpiError> {
-            let vector = if input.query.is_some() {
+            let vector = if input.query.is_some() && self.search_vector_ready {
                 ChannelReadiness::Served
             } else {
                 ChannelReadiness::Unavailable
@@ -1602,6 +1800,13 @@ mod tests {
 
         async fn fact_knowledge(&self) -> Result<Vec<FrameItem>, SpiError> {
             Ok(self.fact_knowledge.clone())
+        }
+
+        async fn fact_knowledge_candidates(
+            &self,
+            _input: &RetrievalInput,
+        ) -> Result<Vec<FactKnowledgeCandidate>, SpiError> {
+            Ok(self.fact_candidates.clone())
         }
 
         /// This fixture carries no served read, so it opts in to the release checkpoint: the
@@ -1779,6 +1984,8 @@ mod tests {
                 records,
                 cognition: None,
                 fact_knowledge: Vec::new(),
+                fact_candidates: Vec::new(),
+                search_vector_ready: true,
             },
         };
         let request = request(budget);
@@ -2031,6 +2238,8 @@ mod tests {
                 records: records.clone(),
                 cognition: None,
                 fact_knowledge: Vec::new(),
+                fact_candidates: Vec::new(),
+                search_vector_ready: true,
             },
         };
         let (frame, release) = assemble_session_releasing(&accepting, &request, now, None)
@@ -2327,6 +2536,8 @@ mod tests {
                 records: Vec::new(),
                 cognition: None,
                 fact_knowledge: Vec::new(),
+                fact_candidates: Vec::new(),
+                search_vector_ready: true,
             },
         };
         let request = request(1000);
@@ -2561,6 +2772,8 @@ mod tests {
                 records: Vec::new(),
                 cognition: None,
                 fact_knowledge: Vec::new(),
+                fact_candidates: Vec::new(),
+                search_vector_ready: true,
             },
         };
         let modifier = RecordingMod {
@@ -2611,6 +2824,8 @@ mod tests {
                 records: Vec::new(),
                 cognition: None,
                 fact_knowledge: Vec::new(),
+                fact_candidates: Vec::new(),
+                search_vector_ready: true,
             },
         };
         let request = request(4096);
@@ -2662,6 +2877,8 @@ mod tests {
                 records: Vec::new(),
                 cognition,
                 fact_knowledge,
+                fact_candidates: Vec::new(),
+                search_vector_ready: true,
             },
         };
         let mut request = request(budget);
@@ -2681,6 +2898,205 @@ mod tests {
             ),
             version: Some(1),
         }
+    }
+
+    fn fact_candidate(
+        entry_id: &str,
+        text: &str,
+        vector: Option<Vec<f32>>,
+    ) -> FactKnowledgeCandidate {
+        FactKnowledgeCandidate {
+            item: fact_item(entry_id),
+            text: text.into(),
+            vector,
+        }
+    }
+
+    async fn try_assemble_candidates(
+        candidates: Vec<FactKnowledgeCandidate>,
+        query_text: &str,
+        query: Option<crate::VectorQuery>,
+        budget: usize,
+    ) -> Result<MindFrame, SpiError> {
+        let session = Session {
+            principal: serde_json::from_value(json!({
+                "principal_id": "principal",
+                "extensions": {}
+            }))
+            .unwrap(),
+            snapshot: Snapshot {
+                content: content(),
+                rules: ruleset(Vec::new(), Vec::new()),
+                fact_verifier: None,
+                memory_verifier: None,
+                records: Vec::new(),
+                cognition: None,
+                fact_knowledge: Vec::new(),
+                fact_candidates: candidates,
+                search_vector_ready: false,
+            },
+        };
+        let mut request = request(budget);
+        request.retrieval.text = query_text.into();
+        request.retrieval.query = query;
+        let now = chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, 1, 1, 0, 0, 0).unwrap();
+        assemble_session(&session, &request, now, None).await
+    }
+
+    fn knowledge_ids(frame: &MindFrame) -> Vec<&str> {
+        frame
+            .fact_knowledge
+            .iter()
+            .map(|item| match item {
+                FrameItem::Knowledge { entry_id, .. } => entry_id.as_str(),
+                FrameItem::Memory { .. } => panic!("fact_knowledge holds knowledge items only"),
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn fact_knowledge_empty_query_is_entry_id_ascending_even_with_a_vector_query() {
+        let frame = try_assemble_candidates(
+            vec![
+                fact_candidate("fact.b", "alpha", Some(vec![1.0, 0.0])),
+                fact_candidate("fact.a", "beta", Some(vec![0.0, 1.0])),
+                fact_candidate("fact.c", "gamma", None),
+            ],
+            "   ",
+            Some(embedding_query()),
+            4096,
+        )
+        .await
+        .expect("empty-query frame assembles");
+        assert_eq!(knowledge_ids(&frame), ["fact.a", "fact.b", "fact.c"]);
+        assert_eq!(
+            frame.completeness_flags.retrieval_readiness.as_ref().unwrap().vector,
+            ChannelReadiness::Unavailable,
+            "no vector channel ranked anything on an empty query"
+        );
+    }
+
+    #[tokio::test]
+    async fn fact_knowledge_query_without_vectors_ranks_lexically_for_ascii_and_cjk() {
+        let frame = try_assemble_candidates(
+            vec![
+                fact_candidate("fact.plain", "completely unrelated words", None),
+                fact_candidate("fact.cjk", "发布策略", None),
+                fact_candidate("fact.ascii", "release strategy", None),
+            ],
+            "发布策略",
+            None,
+            4096,
+        )
+        .await
+        .expect("lexical frame assembles");
+        assert_eq!(knowledge_ids(&frame)[0], "fact.cjk");
+        assert_eq!(
+            frame.completeness_flags.retrieval_readiness.as_ref().unwrap().vector,
+            ChannelReadiness::Unavailable
+        );
+
+        let frame = try_assemble_candidates(
+            vec![
+                fact_candidate("fact.a", "irrelevant", None),
+                fact_candidate("fact.b", "release strategy notes", None),
+                fact_candidate("fact.c", "release strategy notes release", None),
+            ],
+            "release strategy",
+            None,
+            4096,
+        )
+        .await
+        .expect("ascii lexical frame assembles");
+        assert_eq!(knowledge_ids(&frame)[0], "fact.c");
+    }
+
+    #[tokio::test]
+    async fn fact_knowledge_query_with_matching_vectors_uses_hybrid_rrf_and_serves_vector() {
+        let frame = try_assemble_candidates(
+            vec![
+                fact_candidate("fact.lexical", "north gate", None),
+                fact_candidate("fact.vector", "unrelated prose", Some(vec![1.0, 0.0])),
+                fact_candidate("fact.other", "other prose", Some(vec![0.0, 1.0])),
+            ],
+            "north gate",
+            Some(embedding_query()),
+            4096,
+        )
+        .await
+        .expect("hybrid frame assembles");
+        let ids = knowledge_ids(&frame);
+        assert_eq!(
+            ids.last().copied(),
+            Some("fact.other"),
+            "the vector-opposite entry ranks below both fused channels: {ids:?}"
+        );
+        assert!(
+            ids.contains(&"fact.vector") && ids.contains(&"fact.lexical"),
+            "{ids:?}"
+        );
+        assert_eq!(
+            frame.completeness_flags.retrieval_readiness.as_ref().unwrap().vector,
+            ChannelReadiness::Served,
+            "the vector channel ranked at least one fact candidate"
+        );
+    }
+
+    #[tokio::test]
+    async fn fact_knowledge_query_with_vector_but_no_matching_rows_reports_unavailable() {
+        let frame = try_assemble_candidates(
+            vec![
+                fact_candidate("fact.a", "irrelevant", None),
+                fact_candidate("fact.b", "north gate", None),
+            ],
+            "north gate",
+            Some(embedding_query()),
+            4096,
+        )
+        .await
+        .expect("frame assembles");
+        assert_eq!(knowledge_ids(&frame)[0], "fact.b");
+        assert_eq!(
+            frame.completeness_flags.retrieval_readiness.as_ref().unwrap().vector,
+            ChannelReadiness::Unavailable,
+            "a query vector with no matching-identity rows never fabricates vector readiness"
+        );
+    }
+
+    #[tokio::test]
+    async fn fact_knowledge_ranks_before_the_shared_budget_loop() {
+        let frame = try_assemble_candidates(
+            vec![
+                fact_candidate("fact.irrelevant", "alpha", None),
+                fact_candidate("fact.relevant", "north gate", None),
+            ],
+            "north gate",
+            None,
+            40,
+        )
+        .await
+        .expect("budgeted frame assembles");
+        assert_eq!(
+            knowledge_ids(&frame),
+            Vec::<&str>::new(),
+            "the shared budget omits both oversized serialized items"
+        );
+        assert!(
+            frame
+                .completeness_flags
+                .truncated
+                .contains(&json!(["collection", "fact.irrelevant", ""]).to_string()),
+            "{:?}",
+            frame.completeness_flags.truncated
+        );
+        assert!(
+            frame
+                .completeness_flags
+                .truncated
+                .contains(&json!(["collection", "fact.relevant", ""]).to_string()),
+            "{:?}",
+            frame.completeness_flags.truncated
+        );
     }
 
     fn embedding_query() -> crate::VectorQuery {
@@ -2822,6 +3238,8 @@ mod tests {
                 records: Vec::new(),
                 cognition: big_cognition,
                 fact_knowledge: vec![fact_item("fact.a")],
+                fact_candidates: Vec::new(),
+                search_vector_ready: true,
             },
         };
         let request = request(1);

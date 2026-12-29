@@ -22,6 +22,7 @@ use mindcore_spi::knowledge::{
 use mindcore_spi::retrieval::{is_reserved_kind, HARD_RULE_KINDS};
 use mindcore_spi::DocumentStore;
 use mindcore_spi::{Suppression, VisibleSet};
+use mindcore_sqlite::vectors as vector_store;
 use mindcore_sqlite::{
     principal_tenant, read_entry, retrieval::SqliteRetrieval, TenantDb, TransactionGuard,
 };
@@ -1253,6 +1254,129 @@ impl mindcore_spi::frame::FrameSnapshot for AdmittedFrame<'_> {
             return Err(mindcore_spi::SpiError::Settlement(reject));
         }
         Ok(self.decision.fact_knowledge.clone())
+    }
+
+    /// The admitted fact entries with their ranking text and query-identity vectors.
+    async fn fact_knowledge_candidates(
+        &self,
+        input: &mindcore_spi::RetrievalInput,
+    ) -> Result<Vec<mindcore_spi::frame::FactKnowledgeCandidate>, mindcore_spi::SpiError> {
+        let now = self.session.clock.now();
+        let principal_id = self.session.principal.principal_id.as_str();
+        let space = SpaceId::new(self.mind.clone());
+        let scope = crate::base_scope(self.mind.clone());
+        let mut lease = self
+            .session
+            .authority
+            .connection
+            .acquire()
+            .await
+            .map_err(|_| frame_spi_error())?;
+        let mut tx = TransactionGuard::begin(&mut lease, "BEGIN")
+            .await
+            .map_err(|_| frame_spi_error())?;
+        let checked = authorize_knowledge_at(
+            &mut tx,
+            principal_id,
+            &space,
+            &["knowledge_read"],
+            now,
+        )
+        .await;
+        if let SpokeResult::Reject(reject) = checked {
+            let _ = tx.rollback().await;
+            return Err(mindcore_spi::SpiError::Settlement(reject));
+        }
+        let facts = match sqlx::query(
+            "SELECT entry_id, revision, payload FROM knowledge_entries \
+             WHERE collection = ? AND superseded_by IS NULL AND revoked_at IS NULL \
+             ORDER BY entry_id",
+        )
+        .bind(&self.content.collection)
+        .fetch_all(&mut **tx)
+        .await
+        {
+            Ok(rows) => rows,
+            Err(_) => {
+                let _ = tx.rollback().await;
+                return Err(frame_spi_error());
+            }
+        };
+        let mut admitted = Vec::new();
+        for row in facts {
+            let payload: String = row.get("payload");
+            let entry: KnowledgeEntry = match serde_json::from_str(&payload) {
+                Ok(entry) => entry,
+                Err(_) => {
+                    let _ = tx.rollback().await;
+                    return Err(frame_spi_error());
+                }
+            };
+            match filter_knowledge_entries_by_scope(std::slice::from_ref(&entry), &scope) {
+                SpokeResult::Ok(visible) if !visible.is_empty() => {}
+                SpokeResult::Ok(_) => continue,
+                SpokeResult::Reject(reject) => {
+                    let _ = tx.rollback().await;
+                    return Err(mindcore_spi::SpiError::Settlement(reject));
+                }
+            }
+            let entry_id: String = row.get("entry_id");
+            if entry_id == self.carrier_entry_id
+                || entry.entry_type == "spec"
+                || entry_id.starts_with("spec.")
+            {
+                continue;
+            }
+            let revision = u64::try_from(row.get::<i64, _>("revision")).unwrap_or(1);
+            admitted.push((entry_id, revision, entry));
+        }
+        let mut vectors: Vec<Option<Vec<f32>>> = vec![None; admitted.len()];
+        if let Some(query) = &input.query {
+            let hash = match vector_store::identity_hash(
+                &query.identity.provider_id,
+                &query.identity.model_id,
+                &query.identity.model_version,
+                query.identity.dim,
+            ) {
+                SpokeResult::Ok(hash) => hash,
+                SpokeResult::Reject(reject) => {
+                    let _ = tx.rollback().await;
+                    return Err(mindcore_spi::SpiError::Settlement(reject));
+                }
+            };
+            let page: Vec<(&str, u64)> = admitted
+                .iter()
+                .map(|(entry_id, revision, _)| (entry_id.as_str(), *revision))
+                .collect();
+            match vector_store::read_knowledge_vectors(
+                &mut **tx,
+                &self.content.collection,
+                &hash,
+                &page,
+                query.identity.dim,
+            )
+            .await
+            {
+                SpokeResult::Ok(found) => vectors = found,
+                SpokeResult::Reject(reject) => {
+                    let _ = tx.rollback().await;
+                    return Err(mindcore_spi::SpiError::Settlement(reject));
+                }
+            }
+        }
+        let _ = tx.rollback().await;
+        Ok(admitted
+            .into_iter()
+            .zip(vectors)
+            .map(|((entry_id, _, entry), vector)| {
+                let text = crate::mind::knowledge_entry_text(&entry);
+                mindcore_spi::frame::FactKnowledgeCandidate {
+                    item: fact_knowledge_item(&self.content.collection, &entry_id, &entry),
+                    text,
+                    vector,
+                }
+            })
+            .collect())
     }
 
     /// The release checkpoint over the served read's live authority: the admission port re-derives
@@ -4197,6 +4321,13 @@ mod tests {
             self.inner.fact_knowledge().await
         }
 
+        async fn fact_knowledge_candidates(
+            &self,
+            input: &mindcore_spi::RetrievalInput,
+        ) -> Result<Vec<mindcore_spi::frame::FactKnowledgeCandidate>, SpiError> {
+            self.inner.fact_knowledge_candidates(input).await
+        }
+
         async fn revalidate_release(&self) -> Result<(), SpiError> {
             self.inner.revalidate_release().await
         }
@@ -4290,6 +4421,13 @@ mod tests {
 
         async fn fact_knowledge(&self) -> Result<Vec<FrameItem>, SpiError> {
             self.inner.fact_knowledge().await
+        }
+
+        async fn fact_knowledge_candidates(
+            &self,
+            input: &mindcore_spi::RetrievalInput,
+        ) -> Result<Vec<mindcore_spi::frame::FactKnowledgeCandidate>, SpiError> {
+            self.inner.fact_knowledge_candidates(input).await
         }
 
         async fn revalidate_release(&self) -> Result<(), SpiError> {
@@ -4823,12 +4961,18 @@ mod tests {
             .into_iter()
             .flat_map(f32::to_le_bytes)
             .collect::<Vec<_>>();
+        let hash = expect_ok(
+            vector_store::identity_hash("local", "axes", "1", 2),
+            "frame fixture identity hash",
+        );
         sqlx::query(
             "INSERT OR REPLACE INTO vectors \
-             (collection, entry_id, section_id, provider, model, model_version, dimensions, embedding) \
-             VALUES (?, 'frame.doc', 'note', 'local', 'axes', '1', 2, ?)",
+             (collection, entry_id, section_id, identity_hash, provider, model, model_version, \
+              dimensions, embedding) \
+             VALUES (?, 'frame.doc', 'note', ?, 'local', 'axes', '1', 2, ?)",
         )
         .bind(&fixture.collection)
+        .bind(hash)
         .bind(embedding)
         .execute(&mut *fixture.connection.acquire().await.unwrap())
         .await
