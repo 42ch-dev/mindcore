@@ -46,7 +46,10 @@ use crate::cli::{Cli, Command, ConnectionArgs};
 use crate::context::RuntimeComposition;
 use crate::error::{CliError, EXIT_INTERNAL, EXIT_INVALID_INPUT};
 use crate::mcp::{self, ToolDescriptor};
-use crate::meta::{SKILL_DELIBERATION_MD, SKILL_MD, SKILL_REASONER_MD};
+use crate::meta::{
+    ADMIN_MCP_TOOLS, DEFAULT_MCP_TOOLS, SKILL_DELIBERATION_MD, SKILL_MD, SKILL_REASONER_MD,
+    TOOL_ABSORB, TOOL_DELIBERATE,
+};
 
 /// Handler invoked for a consumer-supplied custom MCP tool.
 pub type CustomToolHandler = Arc<dyn Fn(&Value) -> Result<Value, CliError> + Send + Sync>;
@@ -262,24 +265,66 @@ impl MindcoreApp {
         &self.custom_tools
     }
 
+    /// The first custom tool whose name collides with a built-in MCP tool or with an earlier
+    /// registered custom tool, if any. Built-in names stay reserved even when a capability-gated
+    /// tool is not installed, so a provider change can never make a custom tool shadow one.
+    fn custom_tool_conflict(&self) -> Option<String> {
+        let mut seen: Vec<&str> = Vec::new();
+        for tool in &self.custom_tools {
+            if Self::is_builtin_tool(&tool.name) {
+                return Some(format!(
+                    "custom MCP tool '{}' collides with a built-in tool",
+                    tool.name
+                ));
+            }
+            if seen.contains(&tool.name.as_str()) {
+                return Some(format!(
+                    "custom MCP tool '{}' is registered more than once",
+                    tool.name
+                ));
+            }
+            seen.push(&tool.name);
+        }
+        None
+    }
+
+    /// Whether `name` is reserved by the built-in MCP tool set (installed or capability-gated).
+    fn is_builtin_tool(name: &str) -> bool {
+        DEFAULT_MCP_TOOLS.contains(&name)
+            || ADMIN_MCP_TOOLS.contains(&name)
+            || name == TOOL_ABSORB
+            || name == TOOL_DELIBERATE
+    }
+
     /// The advertised MCP tool registry for this composition: built-in tools filtered by installed
-    /// capabilities, plus custom tools.
+    /// capabilities, plus custom tools. A custom tool colliding with a built-in or an earlier
+    /// custom tool is omitted (fail-closed) so built-ins are never shadowed or duplicated.
     pub fn tool_registry(&self) -> Vec<ToolDescriptor> {
         let mut specs: Vec<ToolDescriptor> =
             mcp::tool_registry_for(self.installed_absorb(), self.installed_deliberate())
                 .into_iter()
                 .map(ToolDescriptor::from)
                 .collect();
-        specs.extend(self.custom_tools.iter().map(|tool| ToolDescriptor {
-            name: tool.name.clone(),
-            description: tool.description.clone(),
-            admin_only: tool.admin_only,
-            input_schema: tool.input_schema.clone(),
-        }));
+        let mut seen: Vec<&str> = Vec::new();
+        for tool in &self.custom_tools {
+            if Self::is_builtin_tool(&tool.name) || seen.contains(&tool.name.as_str()) {
+                continue;
+            }
+            seen.push(&tool.name);
+            specs.push(ToolDescriptor {
+                name: tool.name.clone(),
+                description: tool.description.clone(),
+                admin_only: tool.admin_only,
+                input_schema: tool.input_schema.clone(),
+            });
+        }
         specs
     }
 
     pub(crate) fn custom_tool_handler(&self, name: &str) -> Option<&CustomToolHandler> {
+        if Self::is_builtin_tool(name) {
+            return None;
+        }
         self.custom_tools
             .iter()
             .find(|tool| tool.name == name)
@@ -316,6 +361,9 @@ impl MindcoreApp {
 
     /// Execute one parsed CLI command against this composition.
     pub fn execute(&self, conn: &ConnectionArgs, command: Command) -> Result<Value, CliError> {
+        if let Some(conflict) = self.custom_tool_conflict() {
+            return Err(CliError::invalid_input(conflict));
+        }
         crate::execute_command_with(conn, command, self)
     }
 
@@ -326,6 +374,9 @@ impl MindcoreApp {
         writer: &mut W,
         conn: &ConnectionArgs,
     ) -> io::Result<()> {
+        if let Some(conflict) = self.custom_tool_conflict() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, conflict));
+        }
         mcp::serve_app(reader, writer, conn, self)
     }
 
@@ -337,6 +388,9 @@ impl MindcoreApp {
         conn: &ConnectionArgs,
         max_line_bytes: usize,
     ) -> io::Result<()> {
+        if let Some(conflict) = self.custom_tool_conflict() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, conflict));
+        }
         mcp::serve_app_with_limit(reader, writer, conn, self, max_line_bytes)
     }
 

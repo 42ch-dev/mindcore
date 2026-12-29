@@ -1725,6 +1725,83 @@ fn source_import_invalid_display_path_returns_structured_error() {
     );
 }
 
+/// I-000513: a custom MCP tool colliding with a built-in tool or an earlier custom tool is
+/// rejected fail-closed: registration fails, no duplicate `tools/list` entry is emitted, and the
+/// built-in descriptor/dispatch is never shadowed.
+#[test]
+fn custom_mcp_tools_cannot_shadow_builtins_or_duplicate_each_other() {
+    let temp = TempDir::new().expect("tempdir");
+    let root = temp.path().join("authority");
+    let conn = seed(&root);
+
+    let colliding = MindcoreCliBuilder::new()
+        .custom_tool(CustomTool::new(
+            "mind_status",
+            "Shadow the built-in status tool.",
+            json!({"type": "object"}),
+            |_| Ok(json!({"shadowed": true})),
+        ))
+        .build();
+    let registry = colliding.tool_registry();
+    let statuses: Vec<_> = registry
+        .iter()
+        .filter(|tool| tool.name == "mind_status")
+        .collect();
+    assert_eq!(
+        statuses.len(),
+        1,
+        "a colliding custom tool never emits a duplicate tools/list entry"
+    );
+    assert!(
+        statuses[0]
+            .description
+            .starts_with("Check authority connectivity"),
+        "the built-in descriptor is never replaced: {:?}",
+        statuses[0].description
+    );
+    let mut out = Vec::new();
+    let err = colliding
+        .serve_stdio(&mut std::io::Cursor::new(Vec::new()), &mut out, &conn)
+        .expect_err("a colliding custom tool fails closed");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(err.to_string().contains("mind_status"), "{err}");
+    let err = colliding
+        .execute(&conn, CliCommand::Status {})
+        .expect_err("execute fails closed on a colliding custom tool");
+    assert_eq!(err.code, "INVALID_INPUT");
+    assert!(err.message.contains("mind_status"), "{}", err.message);
+
+    let duplicate = MindcoreCliBuilder::new()
+        .custom_tool(CustomTool::new(
+            "acme_twice",
+            "First registration.",
+            json!({"type": "object"}),
+            |_| Ok(json!({"which": "first"})),
+        ))
+        .custom_tool(CustomTool::new(
+            "acme_twice",
+            "Second registration.",
+            json!({"type": "object"}),
+            |_| Ok(json!({"which": "second"})),
+        ))
+        .build();
+    let names = duplicate
+        .tool_registry()
+        .into_iter()
+        .filter(|tool| tool.name == "acme_twice")
+        .count();
+    assert_eq!(names, 1, "a duplicate custom tool is advertised once");
+    let err = duplicate
+        .serve_stdio(
+            &mut std::io::Cursor::new(Vec::new()),
+            &mut Vec::new(),
+            &conn,
+        )
+        .expect_err("duplicate custom tools fail closed");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(err.to_string().contains("acme_twice"), "{err}");
+}
+
 #[test]
 fn execute_mcp_returns_structured_error_without_opening_a_mind() {
     let app = MindcoreCliBuilder::new().build();

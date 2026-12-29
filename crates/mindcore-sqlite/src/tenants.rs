@@ -1000,6 +1000,9 @@ fn open_tenant_worker_with_mode(
             if let Err(error) = check_database_leaf(&canonical) {
                 return Err(TenantOpen::Failed(error));
             }
+            if let Err(error) = owner.ensure_identity_free(&canonical) {
+                return Err(TenantOpen::Failed(error));
+            }
             let writer_lock = match WriterLock::try_acquire(&canonical) {
                 Ok(lock) => lock,
                 Err(error) => return Err(TenantOpen::Failed(error)),
@@ -1011,7 +1014,11 @@ fn open_tenant_worker_with_mode(
                     Ok(served) => served,
                     Err(error) => return Err(TenantOpen::Failed(error)),
                 };
-            let guard = OwnerGuard::new(owner.with_identity(&canonical), Some(writer_lock));
+            let owner = match owner.with_identity(&canonical) {
+                Ok(owner) => owner,
+                Err(error) => return Err(TenantOpen::Failed(error)),
+            };
+            let guard = OwnerGuard::new(owner, Some(writer_lock));
             let handle = match ConnectionHandle::adopt_mode(
                 connection,
                 ConnectionHandle::DEFAULT_ACQUIRE_TIMEOUT,
@@ -1169,6 +1176,9 @@ fn open_tenant_worker_with_mode(
                     if let Err(error) = check_database_leaf(&canonical) {
                         return Err(TenantOpen::Failed(error));
                     }
+                    if let Err(error) = owner.ensure_identity_free(&canonical) {
+                        return Err(TenantOpen::Failed(error));
+                    }
                     #[cfg(test)]
                     note_claim_at_connect(authorities, tenant, &canonical);
                     let (connection, lock) = match futures_executor::block_on(initialize_locked(
@@ -1177,7 +1187,11 @@ fn open_tenant_worker_with_mode(
                         Ok(served) => served,
                         Err(error) => return Err(TenantOpen::Failed(error)),
                     };
-                    let guard = OwnerGuard::new(owner.with_identity(&canonical), Some(writer_lock));
+                    let owner = match owner.with_identity(&canonical) {
+                        Ok(owner) => owner,
+                        Err(error) => return Err(TenantOpen::Failed(error)),
+                    };
+                    let guard = OwnerGuard::new(owner, Some(writer_lock));
                     let handle = match ConnectionHandle::adopt_mode(
                         connection,
                         ConnectionHandle::DEFAULT_ACQUIRE_TIMEOUT,

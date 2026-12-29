@@ -1412,6 +1412,51 @@ async fn a_standard_view_retires_the_primary_carriers_and_refuses_mixing() {
     }
 }
 
+/// I-000269: the direct host `ScopedKnowledge::view`/`list` and the wire port methods share one
+/// `view_request_refusal` gate, so both refuse a retired or mixed carrier scope identically.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn direct_host_and_wire_standard_views_refuse_the_same_carriers() {
+    let harness = Harness::open().await;
+    let scoped = harness.scoped();
+    let scope = harness.scope(MIND);
+    let retired = carrier_scope(scope.clone(), "view_levels", json!(["l0"]));
+    let mixed = carrier_scope(
+        scope,
+        "document_ref",
+        json!({ "collection": knowledge_collection_of(&MindId::new(MIND)), "entry_id": ENTRY }),
+    );
+    for (label, carrier) in [("retired", &retired), ("mixed", &mixed)] {
+        let direct_list = expect_reject(
+            scoped.list(carrier, view(&["l0"])).await,
+            &format!("direct {label} list"),
+        );
+        scoped.note_view_request();
+        let wire_list = expect_reject(
+            ScopedKnowledgePort::list_scoped_knowledge_entries(&scoped, carrier).await,
+            &format!("wire {label} list"),
+        );
+        assert_eq!(
+            direct_list, wire_list,
+            "{label}: direct and wire list refusals agree"
+        );
+
+        let entry_id = v1(MIND, ENTRY);
+        let direct_view = expect_reject(
+            scoped.view(carrier, &entry_id, view(&["l0"])).await,
+            &format!("direct {label} view"),
+        );
+        scoped.note_view_request();
+        let wire_view = expect_reject(
+            ScopedKnowledgePort::get_scoped_knowledge_entry(&scoped, carrier, ENTRY).await,
+            &format!("wire {label} view"),
+        );
+        assert_eq!(
+            direct_view, wire_view,
+            "{label}: direct and wire view refusals agree"
+        );
+    }
+}
+
 /// The committed `1a036ae`-cohort fixtures: the same convention the signed loopback reads.
 const M25_CONFORMANCE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),

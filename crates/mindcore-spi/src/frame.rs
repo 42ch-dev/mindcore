@@ -532,14 +532,36 @@ pub enum MemoryProvenanceKind {
     ManualNote,
 }
 
+/// Whether a `document_span` `quote_span` declares a byte range: `{start, end}` or
+/// `{byte_start, byte_end}` with unsigned integer coordinates and `start <= end`. Mirrors
+/// `capture_anchor` so a persisted anchor is classified as strictly as a capture is admitted.
+fn quote_span_coordinates(quote_span: &Value) -> bool {
+    let Some(object) = quote_span.as_object() else {
+        return false;
+    };
+    let (start, end) = if object.contains_key("byte_start") || object.contains_key("byte_end") {
+        (
+            object.get("byte_start").and_then(Value::as_u64),
+            object.get("byte_end").and_then(Value::as_u64),
+        )
+    } else {
+        (
+            object.get("start").and_then(Value::as_u64),
+            object.get("end").and_then(Value::as_u64),
+        )
+    };
+    start.zip(end).is_some_and(|(start, end)| start <= end)
+}
+
 /// Classify one persisted Memory anchor's `mindcore` namespace by its typed `provenance_kind`.
 ///
 /// A namespace with no `provenance_kind` classifies as `document_span` only when it carries a
-/// `quote_span` object, so captures written before the typed kinds stay shape-valid. A typed
-/// `conversation_ref` requires non-empty `conversation_id`, `turn_id` and `message_id`; a typed
-/// `manual_note` requires non-empty `author_id` and `note`. Both non-document kinds refuse file
-/// byte-span members and a wire `span` (`has_span`), and an unknown or malformed kind classifies
-/// as `None` so verification stays fail-closed.
+/// valid coordinate `quote_span`, so captures written before the typed kinds stay shape-valid. A
+/// typed `document_span` requires the same valid coordinates. A typed `conversation_ref` requires
+/// non-empty `conversation_id`, `turn_id` and `message_id`; a typed `manual_note` requires
+/// non-empty `author_id` and `note`. Both non-document kinds refuse file byte-span members
+/// (including `source_id`) and a wire `span` (`has_span`), and an unknown or malformed kind
+/// classifies as `None` so verification stays fail-closed.
 pub fn memory_provenance_kind(
     namespace: &serde_json::Map<String, Value>,
     has_span: bool,
@@ -550,25 +572,29 @@ pub fn memory_provenance_kind(
             .and_then(Value::as_str)
             .is_some_and(|value| !value.trim().is_empty())
     };
+    let valid_quote_span = namespace
+        .get("quote_span")
+        .is_some_and(quote_span_coordinates);
     let kind = match namespace.get("provenance_kind") {
         None => {
-            return namespace
-                .get("quote_span")
-                .filter(|span| span.is_object())
-                .map(|_| MemoryProvenanceKind::DocumentSpan)
+            return valid_quote_span.then_some(MemoryProvenanceKind::DocumentSpan);
         }
         Some(Value::String(kind)) => kind.as_str(),
         Some(_) => return None,
     };
     let no_file_span = !has_span
-        && ["quote_span", "byte_start", "byte_end", "start", "end"]
-            .iter()
-            .all(|field| !namespace.contains_key(*field));
+        && [
+            "source_id",
+            "quote_span",
+            "byte_start",
+            "byte_end",
+            "start",
+            "end",
+        ]
+        .iter()
+        .all(|field| !namespace.contains_key(*field));
     match kind {
-        "document_span" => namespace
-            .get("quote_span")
-            .filter(|span| span.is_object())
-            .map(|_| MemoryProvenanceKind::DocumentSpan),
+        "document_span" => valid_quote_span.then_some(MemoryProvenanceKind::DocumentSpan),
         "conversation_ref"
             if no_file_span
                 && ["conversation_id", "turn_id", "message_id"]
@@ -2125,7 +2151,31 @@ mod tests {
             Some(MemoryProvenanceKind::DocumentSpan)
         );
 
+        // I-000509: an explicit `document_span` needs real byte-range coordinates, and
+        // non-document kinds reject a `source_id` member.
         for malformed in [
+            json!({ "provenance_kind": "document_span", "quote_span": {} }),
+            json!({
+                "provenance_kind": "document_span",
+                "quote_span": { "start": 5, "end": 2 },
+            }),
+            json!({
+                "provenance_kind": "document_span",
+                "quote_span": { "byte_start": 5, "byte_end": 2 },
+            }),
+            json!({
+                "provenance_kind": "conversation_ref",
+                "source_id": "conversation:conv_42",
+                "conversation_id": "conv_42",
+                "turn_id": "turn_7",
+                "message_id": "msg_3",
+            }),
+            json!({
+                "provenance_kind": "manual_note",
+                "source_id": "manual:operator_7",
+                "author_id": "operator_7",
+                "note": "kept",
+            }),
             json!({ "provenance_kind": "conversation_ref", "conversation_id": "conv_42" }),
             json!({
                 "provenance_kind": "conversation_ref",

@@ -165,13 +165,13 @@ impl Drop for WriterLock {
 /// This process's claim on one database file, carried by its connection worker.
 ///
 /// A claim holds the file's physical identity when the file exists — `inode:<dev>:<ino>` on unix,
-/// the canonicalized full path elsewhere — and always its canonical parent-plus-name key, so the
-/// same path is refused even while the identifier is being created. `ReadWrite` claims are
-/// exclusive among `ReadWrite` owners (across both direct `MindStore` and `TenantDb` opens);
-/// `ReadOnly` claims are recorded without taking the writer lock or conflicting with a writer or
-/// other readers. Every handle clone shares the worker, so the claim lasts exactly as long as the
-/// served connection: a clone that survives a dropped store or `TenantAuthorities` keeps the
-/// claim and writer lock held until the worker exits.
+/// `win:file:` + volume serial + NTFS 64-bit file index on Windows — and always its canonical
+/// parent-plus-name key, so the same path is refused even while the identifier is being created.
+/// `ReadWrite` claims are exclusive among `ReadWrite` owners (across both direct `MindStore` and
+/// `TenantDb` opens); `ReadOnly` claims are recorded without taking the writer lock or conflicting
+/// with a writer or other readers. Every handle clone shares the worker, so the claim lasts
+/// exactly as long as the served connection: a clone that survives a dropped store or
+/// `TenantAuthorities` keeps the claim and writer lock held until the worker exits.
 pub(crate) struct OwnerToken {
     id: OwnerId,
 }
@@ -222,20 +222,49 @@ impl OwnerToken {
         Ok(Self { id })
     }
 
-    /// Adds the file's physical identity once initialization created it: a claim on a file that
-    /// did not exist yet held only its path key, and a hard link or a case variant of that file
-    /// must meet the same owner.
-    pub(crate) fn with_identity(self, database: &Path) -> Self {
-        let Ok(canonical) = canonical_path(database) else {
-            return self;
-        };
-        let Ok(metadata) = std::fs::symlink_metadata(&canonical) else {
-            return self;
-        };
+    /// The file's physical identity at `database`, if the leaf exists and is not a symlink.
+    fn existing_identity(database: &Path) -> Option<(PathBuf, PathBuf)> {
+        let canonical = canonical_path(database).ok()?;
+        let metadata = std::fs::symlink_metadata(&canonical).ok()?;
         if metadata.file_type().is_symlink() {
-            return self;
+            return None;
         }
         let identity = physical_identity(&canonical, &metadata);
+        Some((canonical, identity))
+    }
+
+    /// Refuses when the existing file's physical identity is already held by another live writer.
+    ///
+    /// Called under the root lock before SQLite initialization, so a concurrent first open under a
+    /// case alias or hard link cannot register a second owner once the first created the inode.
+    pub(crate) fn ensure_identity_free(&self, database: &Path) -> Result<(), StoreError> {
+        let Some((canonical, identity)) = Self::existing_identity(database) else {
+            return Ok(());
+        };
+        let registry = OWNERS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let conflicted = registry.entries.iter().any(|entry| {
+            entry.id != self.id
+                && entry.mode == AccessMode::ReadWrite
+                && entry.keys.contains(&identity)
+        });
+        drop(registry);
+        if conflicted {
+            Err(StoreError::AlreadyOpen(canonical))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Adds the file's physical identity once initialization created it: a claim on a file that
+    /// did not exist yet held only its path key, and a hard link or a case variant of that file
+    /// must meet the same owner. Refuses fail-closed when another live writer already holds the
+    /// inode rather than silently continuing without the identity key.
+    pub(crate) fn with_identity(self, database: &Path) -> Result<Self, StoreError> {
+        let Some((canonical, identity)) = Self::existing_identity(database) else {
+            return Ok(self);
+        };
         let mut registry = OWNERS
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -251,19 +280,21 @@ impl OwnerToken {
                     && entry.mode == AccessMode::ReadWrite
                     && entry.keys.contains(&identity)
             });
-        if !taken_by_other_writer {
-            if let Some(entry) = registry
-                .entries
-                .iter_mut()
-                .find(|entry| entry.id == self.id)
-            {
-                if !entry.keys.contains(&identity) {
-                    entry.keys.push(identity);
-                }
+        if taken_by_other_writer {
+            drop(registry);
+            return Err(StoreError::AlreadyOpen(canonical));
+        }
+        if let Some(entry) = registry
+            .entries
+            .iter_mut()
+            .find(|entry| entry.id == self.id)
+        {
+            if !entry.keys.contains(&identity) {
+                entry.keys.push(identity);
             }
         }
         drop(registry);
-        self
+        Ok(self)
     }
 }
 
@@ -413,8 +444,11 @@ fn claim_keys(canonical: &Path) -> io::Result<Vec<PathBuf>> {
 }
 
 /// The file's physical identity: the Unix device and inode, so a case variant or a hard link of
-/// one file meets the same owner. On other platforms the canonicalized full path is the best
-/// available name; a case variant that canonicalization does not fold stays a different key.
+/// one file meets the same owner. On Windows the identity is the Win32 volume serial number plus
+/// the 64-bit NTFS file index from `GetFileInformationByHandle`, shared with
+/// [`crate::tenants::storage_identity`] so both ownership registries agree on one file; that
+/// 64-bit file index is an NTFS/ReFS volume-scoped identifier (other Windows filesystems may
+/// report a different or unstable index). Other platforms fall back to the canonicalized path.
 #[cfg(unix)]
 fn physical_identity(_canonical: &Path, metadata: &std::fs::Metadata) -> PathBuf {
     use std::os::unix::fs::MetadataExt;
@@ -422,7 +456,17 @@ fn physical_identity(_canonical: &Path, metadata: &std::fs::Metadata) -> PathBuf
     PathBuf::from(format!("inode:{}:{}", metadata.dev(), metadata.ino()))
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn physical_identity(canonical: &Path, _metadata: &std::fs::Metadata) -> PathBuf {
+    match crate::tenants::storage_identity(canonical) {
+        Ok(Some(identity)) => {
+            PathBuf::from(format!("win:file:{}:{}", identity.device, identity.inode))
+        }
+        _ => canonical.to_path_buf(),
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 fn physical_identity(canonical: &Path, _metadata: &std::fs::Metadata) -> PathBuf {
     std::fs::canonicalize(canonical).unwrap_or_else(|_| canonical.to_path_buf())
 }
@@ -491,6 +535,42 @@ fn not_a_regular_file(path: &Path) -> io::Error {
 mod tests {
     use super::*;
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+    /// I-000410: two owners that claimed different name spellings while the leaf was absent must
+    /// not both serve once the one inode appears. The second registration refuses the already-held
+    /// inode instead of silently dropping its identity key.
+    #[test]
+    fn overlapping_first_open_refuses_the_second_identity_registration() {
+        let temp = tempfile::tempdir().expect("private temporary root");
+        let first_path = temp.path().join("mindcore.db");
+        let alias_path = temp.path().join("alias.db");
+        let first_canonical = canonical_path(&first_path).expect("first canonical path");
+        let alias_canonical = canonical_path(&alias_path).expect("alias canonical path");
+
+        // Both claims are taken while the leaf is absent, so each holds only its name key.
+        let first_owner = OwnerToken::claim_canonical(&first_canonical).expect("the first claim");
+        let second_owner = OwnerToken::claim_canonical(&alias_canonical).expect("the alias claim");
+
+        // The first opener creates the file; the alias resolves to the same inode.
+        std::fs::write(&first_canonical, b"").expect("create the first leaf");
+        std::fs::hard_link(&first_canonical, &alias_canonical).expect("link the alias");
+        first_owner
+            .ensure_identity_free(&first_canonical)
+            .expect("the first identity is free");
+        let first_owner = first_owner
+            .with_identity(&first_canonical)
+            .expect("the first owner registers the inode");
+
+        assert!(matches!(
+            second_owner.ensure_identity_free(&alias_canonical),
+            Err(StoreError::AlreadyOpen(_))
+        ));
+        assert!(matches!(
+            second_owner.with_identity(&alias_canonical),
+            Err(StoreError::AlreadyOpen(_))
+        ));
+        drop(first_owner);
+    }
 
     #[test]
     fn writer_lock_path_preserves_non_utf8_file_name() {

@@ -465,6 +465,45 @@ async fn a_host_registration_cannot_shadow_a_runtime_tool() {
     );
 }
 
+/// I-000508: without a reasoner the runtime never advertises `tools.mindcore.deliberate`; a host
+/// registration carrying that reserved id is dropped too, so neither the host tool nor a
+/// `deliberate` descriptor appears in `tools/list` or the manifest.
+#[tokio::test]
+async fn a_host_registration_cannot_shadow_deliberate_without_a_reasoner() {
+    let serve = Fixture::open().await.serve();
+    let surface = expect_ok(
+        serve
+            .surface(ServeFaces {
+                providers: MindProviders::default(),
+                tools: vec![shadowing(DELIBERATE)],
+                ..faces(metadata("runtime"))
+            })
+            .await,
+        "assemble a reasoner-free surface a host tries to shadow",
+    );
+    assert_eq!(
+        capabilities(&surface),
+        [RECALL_CONTEXT, ABSORB, READ_COGNITION],
+        "no reasoner advertises neither the host deliberate tool nor DELIBERATE: {:?}",
+        capabilities(&surface)
+    );
+    let tools: Vec<&str> = surface
+        .manifest
+        .tools
+        .iter()
+        .map(|tool| tool.capability_id.as_str())
+        .collect();
+    assert_eq!(
+        tools,
+        [RECALL_CONTEXT, ABSORB, READ_COGNITION],
+        "neither the host tool nor DELIBERATE is advertised"
+    );
+    expect_ok(
+        validate_manifest_tools(&surface.manifest),
+        "derived reasoner-free manifest is self-consistent",
+    );
+}
+
 /// A host registration borrowing a reserved tool id: its descriptor would be advertised and its
 /// handler installed if the runtime did not drop it.
 fn shadowing(capability_id: &str) -> ToolRegistration {
