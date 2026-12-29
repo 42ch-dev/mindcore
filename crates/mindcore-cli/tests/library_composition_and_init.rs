@@ -1338,7 +1338,7 @@ fn composed_reasoner_unlocks_absorb_and_deliberate_cli_and_mcp() {
         assert!(settled["mind_state_version"].is_number());
 
         let cognition = app
-            .execute(&conn, CliCommand::Cognition)
+            .execute(&conn, CliCommand::Cognition { command: None })
             .expect("cognition");
         assert!(
             cognition["records"]
@@ -1478,6 +1478,7 @@ fn composed_embedder_wires_hybrid_recall_frame_and_search_with_lexical_fallback(
                 file: None,
                 expected_base_revision: None,
                 request_id: "hybrid-doc-1".to_owned(),
+                dry_run: false,
             },
         },
     )

@@ -1,7 +1,7 @@
 use std::io::{BufRead, Read, Write};
 use std::num::{NonZeroU64, NonZeroUsize};
 
-use mindcore_runtime::{KnowledgeAdoptRequest, KnowledgeEntry, MemoryCandidatesReviewDecision};
+use mindcore_runtime::{KnowledgeAdoptRequest, WriteLintRequest};
 use serde_json::{json, Value};
 
 use crate::app::MindcoreApp;
@@ -9,12 +9,12 @@ use crate::cli::{CandidateStatusArg, ConnectionArgs, ReceiptKind, SourceKindArg}
 use crate::context::{block_on, open_mind_with, MindConfig};
 use crate::error::CliError;
 use crate::meta::{
-    TOOL_ABSORB, TOOL_ADOPT, TOOL_CANDIDATES_LIST, TOOL_CAPTURE, TOOL_COGNITION_READ,
-    TOOL_DELIBERATE, TOOL_FRAME, TOOL_KNOWLEDGE_GET, TOOL_KNOWLEDGE_HISTORY, TOOL_KNOWLEDGE_LIST,
-    TOOL_KNOWLEDGE_PUT, TOOL_KNOWLEDGE_RETIRED, TOOL_KNOWLEDGE_REVOKE, TOOL_KNOWLEDGE_SUPERSEDE,
-    TOOL_MEMORY_DELETE, TOOL_MEMORY_UPDATE, TOOL_READ_SOURCE, TOOL_RECALL, TOOL_RECALL_CONTEXT,
-    TOOL_REVIEW, TOOL_SEARCH, TOOL_SOURCE_PASSAGE, TOOL_SOURCE_WRITE, TOOL_STATUS,
-    TOOL_WRITE_RECEIPT,
+    TOOL_ABSORB, TOOL_ADOPT, TOOL_CANDIDATES_LIST, TOOL_CAPTURE, TOOL_COGNITION_APPEND,
+    TOOL_COGNITION_READ, TOOL_DELIBERATE, TOOL_FRAME, TOOL_KNOWLEDGE_GET, TOOL_KNOWLEDGE_HISTORY,
+    TOOL_KNOWLEDGE_LIST, TOOL_KNOWLEDGE_PUT, TOOL_KNOWLEDGE_RETIRED, TOOL_KNOWLEDGE_REVOKE,
+    TOOL_KNOWLEDGE_SUPERSEDE, TOOL_LINT_WRITE, TOOL_MEMORY_DELETE, TOOL_MEMORY_UPDATE,
+    TOOL_READ_SOURCE, TOOL_RECALL, TOOL_RECALL_CONTEXT, TOOL_REVIEW, TOOL_SEARCH,
+    TOOL_SOURCE_PASSAGE, TOOL_SOURCE_WRITE, TOOL_STATUS, TOOL_WRITE_RECEIPT,
 };
 use crate::ops::{
     self, AutoPromoteContext, CaptureParams, FrameParams, RecallContextParams, RecallParams,
@@ -348,31 +348,434 @@ fn base_tool_registry() -> Vec<ToolSpec> {
             }),
         },
         ToolSpec {
+            name: TOOL_LINT_WRITE,
+            description: "Read-only Write Lint precheck for one external write. Writes nothing. Returns {ok, violations}; non-empty violations return WRITE_LINT_FAILED with per-violation hint.",
+            admin_only: false,
+            input_schema: json!({
+                "type": "object",
+                "description": "Judge a would-be external write without writing.",
+                "properties": {
+                    "kind": {
+                        "type": "string",
+                        "enum": ["memory", "knowledge", "cognition", "document"],
+                        "description": "Write target kind to lint."
+                    },
+                    "subject": {
+                        "type": "string",
+                        "description": "Subject identifier (memory kind)."
+                    },
+                    "context": {
+                        "type": "string",
+                        "description": "Context placement identifier (memory kind)."
+                    },
+                    "content": {
+                        "description": "Memory capture content: JSON object (e.g. {\"text\":\"...\"}) or plain string."
+                    },
+                    "extensions": {
+                        "type": "object",
+                        "description": "Extension bag for memory kind; provenance lives at extensions.mindcore."
+                    },
+                    "entry": {
+                        "type": "object",
+                        "description": "Complete KnowledgeEntry object (knowledge kind). Shorthand knowledge fields are also accepted."
+                    },
+                    "canonical_name": {
+                        "type": "string",
+                        "description": "Shorthand knowledge entry name (alternative to entry)."
+                    },
+                    "title": {
+                        "type": "string",
+                        "description": "Alias for canonical_name in shorthand knowledge input."
+                    },
+                    "summary": {
+                        "type": "string",
+                        "description": "Shorthand knowledge entry body summary."
+                    },
+                    "text": {
+                        "type": "string",
+                        "description": "Source document text (document kind)."
+                    },
+                    "record": {
+                        "type": "object",
+                        "description": "Complete cognition record object (cognition kind). Shorthand cognition fields are also accepted."
+                    },
+                    "statement": {
+                        "type": "string",
+                        "description": "Shorthand belief statement (cognition kind)."
+                    },
+                    "evidence": {
+                        "type": "array",
+                        "description": "Shorthand evidence array of id strings or {kind,id} objects (cognition kind).",
+                        "items": {
+                            "oneOf": [
+                                { "type": "string" },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "kind": { "type": "string", "enum": ["knowledge_entry", "memory_record", "document", "timeline_event", "memory_subject", "principal", "world", "external"] },
+                                        "id": { "type": "string" }
+                                    },
+                                    "required": ["id"]
+                                }
+                            ]
+                        }
+                    }
+                },
+                "required": ["kind"]
+            }),
+        },
+        ToolSpec {
             name: TOOL_REVIEW,
-            description: "Admin write: settle a pending memory candidate (requires --allow-admin-writes).",
+            description: "Admin write: settle a pending memory candidate (requires --allow-admin-writes). Provide either a complete `decision` object or shorthand `action` (+ optional rationale/content_override/kind/fragments).",
             admin_only: true,
             input_schema: json!({
                 "type": "object",
+                "description": "Settle one pending candidate with a raw decision object or shorthand action fields (never both).",
                 "properties": {
-                    "candidate_id": { "type": "string" },
-                    "decision": { "type": "object" },
-                    "idempotency_key": { "type": "string" }
+                    "candidate_id": { "type": "string", "description": "Pending candidate identifier." },
+                    "idempotency_key": { "type": "string", "description": "Mandatory idempotency key (1..=128 bytes, no control characters)." },
+                    "decision": {
+                        "type": "object",
+                        "description": "Complete MemoryCandidatesReviewDecision object (raw form). Mutually exclusive with shorthand fields.",
+                        "properties": {
+                            "action": { "type": "string", "enum": ["promote", "fragment", "drop"] },
+                            "content_override": { "type": "object", "description": "Replacement content for promote (e.g. {\"text\":\"...\"})." },
+                            "kind": { "type": "string", "description": "Optional kind override for promote." },
+                            "fragments": {
+                                "type": "array",
+                                "description": "Fragments for action=fragment.",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "kind": { "type": "string" },
+                                        "content": { "type": "object" }
+                                    },
+                                    "required": ["kind", "content"]
+                                }
+                            },
+                            "rationale": { "type": "string", "description": "Optional rationale for action=drop." }
+                        },
+                        "required": ["action"]
+                    },
+                    "action": {
+                        "type": "string",
+                        "enum": ["promote", "fragment", "drop"],
+                        "description": "Shorthand decision action (mutually exclusive with raw `decision`)."
+                    },
+                    "rationale": {
+                        "type": "string",
+                        "description": "Shorthand drop rationale (alias: reason)."
+                    },
+                    "reason": {
+                        "type": "string",
+                        "description": "Alias for rationale in shorthand drop decision."
+                    },
+                    "content_override": {
+                        "type": "object",
+                        "description": "Shorthand promote content override, e.g. {\"text\":\"...\"}."
+                    },
+                    "kind": {
+                        "type": "string",
+                        "description": "Shorthand promote kind override."
+                    },
+                    "fragments": {
+                        "type": "array",
+                        "description": "Shorthand fragment items for action=fragment.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "kind": { "type": "string" },
+                                "content": { "type": "object" }
+                            },
+                            "required": ["kind", "content"]
+                        }
+                    }
                 },
-                "required": ["candidate_id", "decision", "idempotency_key"]
+                "required": ["candidate_id", "idempotency_key"]
             }),
         },
         ToolSpec {
             name: TOOL_KNOWLEDGE_PUT,
-            description: "Admin write: write a knowledge entry (requires --allow-admin-writes).",
+            description: "Admin write: write a knowledge entry (requires --allow-admin-writes). Provide either a complete `entry` object or shorthand fields (canonical_name/title, summary, content/text, entry_id, entry_type, status, schema_version, revision, tags, source_id, source_anchor).",
             admin_only: true,
             input_schema: json!({
                 "type": "object",
+                "description": "Write one knowledge entry from a raw KnowledgeEntry or ergonomic shorthand fields (never both).",
                 "properties": {
-                    "entry": { "type": "object" },
-                    "expected_base_revision": { "type": "integer", "minimum": 1 },
-                    "idempotency_key": { "type": "string" }
+                    "idempotency_key": { "type": "string", "description": "Mandatory idempotency key (1..=128 bytes, no control characters)." },
+                    "expected_base_revision": { "type": "integer", "minimum": 1, "description": "Optional optimistic concurrency base revision." },
+                    "entry": {
+                        "type": "object",
+                        "description": "Complete KnowledgeEntry object (raw form). Mutually exclusive with shorthand fields.",
+                        "properties": {
+                            "entry_id": { "type": "string", "description": "Knowledge entry identifier (e.g. ke.example)." },
+                            "entry_type": { "type": "string", "description": "Ontology entry type (e.g. fact, character, location)." },
+                            "canonical_name": { "type": "string", "description": "Human-stable name." },
+                            "status": { "type": "string", "description": "Lifecycle status (e.g. confirmed, provisional)." },
+                            "schema_version": { "type": "integer", "minimum": 1, "description": "Wire schema baseline (1)." },
+                            "revision": { "type": "integer", "minimum": 0, "description": "Entry revision number." },
+                            "body": {
+                                "type": "object",
+                                "description": "Content body: summary, tags, attributes, state, computable.",
+                                "properties": {
+                                    "summary": { "type": "string" },
+                                    "tags": { "type": "array", "items": { "type": "string" } },
+                                    "attributes": { "type": "array", "items": { "type": "object" } },
+                                    "state": { "type": "object" },
+                                    "computable": { "type": "object" }
+                                }
+                            },
+                            "extensions": { "type": "object", "description": "Product namespace bag." },
+                            "modules": { "type": "object", "description": "Product module payloads." },
+                            "source_anchor": {
+                                "type": "object",
+                                "description": "Typed source anchor.",
+                                "properties": {
+                                    "schema_version": { "type": "integer", "minimum": 1, "default": 1 },
+                                    "source_id": { "type": "string" },
+                                    "label": { "type": "string" },
+                                    "mime_type": { "type": "string" },
+                                    "extensions": { "type": "object", "default": { "mindcore": {} } }
+                                },
+                                "required": ["source_id"]
+                            }
+                        },
+                        "required": ["entry_id", "entry_type", "canonical_name", "status", "schema_version", "body"]
+                    },
+                    "canonical_name": {
+                        "type": "string",
+                        "description": "Shorthand entry name (mutually exclusive with raw `entry`)."
+                    },
+                    "title": {
+                        "type": "string",
+                        "description": "Alias for canonical_name in shorthand input."
+                    },
+                    "summary": {
+                        "type": "string",
+                        "description": "Shorthand body summary."
+                    },
+                    "content": {
+                        "type": "string",
+                        "description": "Shorthand body content stored under body.state.content."
+                    },
+                    "text": {
+                        "type": "string",
+                        "description": "Alias for content in shorthand input."
+                    },
+                    "entry_type": {
+                        "type": "string",
+                        "default": "fact",
+                        "description": "Shorthand entry type (default: fact)."
+                    },
+                    "entry_id": {
+                        "type": "string",
+                        "description": "Shorthand entry id; deterministic ke.<slug>-<hash> from canonical_name + idempotency_key when omitted."
+                    },
+                    "status": {
+                        "type": "string",
+                        "default": "confirmed",
+                        "description": "Shorthand lifecycle status (default: confirmed)."
+                    },
+                    "schema_version": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "default": 1,
+                        "description": "Shorthand schema version (default: 1)."
+                    },
+                    "revision": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "default": 1,
+                        "description": "Shorthand revision (default: 1)."
+                    },
+                    "tags": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Shorthand body tags."
+                    },
+                    "source_id": {
+                        "type": "string",
+                        "description": "Shorthand source anchor source_id (default: manual:<entry_id>)."
+                    },
+                    "source_anchor": {
+                        "type": "object",
+                        "description": "Shorthand source anchor object; schema_version and extensions.mindcore are filled by default."
+                    }
                 },
-                "required": ["entry", "idempotency_key"]
+                "required": ["idempotency_key"]
+            }),
+        },
+        ToolSpec {
+            name: TOOL_COGNITION_APPEND,
+            description: "Admin write: append one validated cognition record (requires --allow-admin-writes). Provide either a complete `record` object or shorthand fields (statement, evidence, record_id, kind, holder_id, target_id, q_value, assessor_id, assessed_at, effective_at).",
+            admin_only: true,
+            input_schema: json!({
+                "type": "object",
+                "description": "Append one cognition belief record from a raw record or ergonomic shorthand fields (never both).",
+                "properties": {
+                    "expected_carrier_revision": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Carrier revision the caller observed before this append (required)."
+                    },
+                    "idempotency_key": {
+                        "type": "string",
+                        "description": "Mandatory idempotency key (1..=128 bytes, no control characters)."
+                    },
+                    "record": {
+                        "type": "object",
+                        "description": "Complete cognition record object (raw form). Mutually exclusive with shorthand fields.",
+                        "properties": {
+                            "kind": { "type": "string", "enum": ["belief", "epistemic", "perception"] },
+                            "order": { "type": "integer", "minimum": 0, "maximum": 3, "default": 1 },
+                            "record_id": { "type": "string" },
+                            "holder": {
+                                "type": "object",
+                                "properties": {
+                                    "kind": { "type": "string" },
+                                    "namespace": { "type": "string" },
+                                    "id": { "type": "string" }
+                                },
+                                "required": ["kind", "namespace", "id"]
+                            },
+                            "target": {
+                                "type": "object",
+                                "properties": {
+                                    "carrier": {
+                                        "type": "object",
+                                        "properties": {
+                                            "kind": { "type": "string" },
+                                            "namespace": { "type": "string" },
+                                            "id": { "type": "string" }
+                                        },
+                                        "required": ["kind", "namespace", "id"]
+                                    },
+                                    "target_id": { "type": "string" },
+                                    "kind": { "type": "string" },
+                                    "text": { "type": "string" }
+                                },
+                                "required": ["carrier", "target_id", "kind"]
+                            },
+                            "assessor": {
+                                "type": "object",
+                                "properties": {
+                                    "kind": { "type": "string" },
+                                    "namespace": { "type": "string" },
+                                    "id": { "type": "string" }
+                                },
+                                "required": ["kind", "namespace", "id"]
+                            },
+                            "assessor_role": {
+                                "type": "string",
+                                "enum": ["holder_self_report", "external_judgment", "product_assessment"],
+                                "default": "holder_self_report"
+                            },
+                            "basis": {
+                                "type": "object",
+                                "properties": {
+                                    "kind": { "type": "string", "enum": ["evidence", "prior"] },
+                                    "evidence": {
+                                        "type": "array",
+                                        "items": {
+                                            "type": "object",
+                                            "properties": {
+                                                "kind": { "type": "string" },
+                                                "namespace": { "type": "string" },
+                                                "id": { "type": "string" }
+                                            },
+                                            "required": ["kind", "namespace", "id"]
+                                        }
+                                    }
+                                }
+                            },
+                            "assessment_context": {
+                                "type": "object",
+                                "properties": { "context_id": { "type": "string" } },
+                                "required": ["context_id"]
+                            },
+                            "assessed_at": { "type": "string", "description": "RFC 3339 timestamp." },
+                            "effective_at": { "type": "string", "description": "RFC 3339 timestamp." },
+                            "view": { "type": "string", "enum": ["current", "recorded_at"], "default": "current" },
+                            "q": {
+                                "type": "object",
+                                "properties": {
+                                    "value": { "type": "number", "minimum": 0, "maximum": 1 },
+                                    "assertion": { "type": "string" },
+                                    "method": { "type": "string" },
+                                    "calibration": { "type": "string", "enum": ["calibrated", "uncalibrated", "unknown"] }
+                                },
+                                "required": ["value", "assertion", "method", "calibration"]
+                            },
+                            "extensions": { "type": "object" }
+                        },
+                        "required": ["kind", "order", "record_id", "holder", "target", "assessor", "assessor_role", "basis", "assessment_context", "assessed_at", "effective_at", "view", "extensions"]
+                    },
+                    "statement": {
+                        "type": "string",
+                        "description": "Shorthand belief statement (stored as target.text)."
+                    },
+                    "evidence": {
+                        "type": "array",
+                        "description": "Shorthand evidence list: id strings (ke.* defaults to knowledge_entry, rec* to memory_record) or {kind,id} objects.",
+                        "items": {
+                            "oneOf": [
+                                { "type": "string" },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "kind": {
+                                            "type": "string",
+                                            "enum": ["knowledge_entry", "memory_record", "document", "timeline_event", "memory_subject", "principal", "world", "external"]
+                                        },
+                                        "namespace": { "type": "string", "default": "mindcore" },
+                                        "id": { "type": "string" }
+                                    },
+                                    "required": ["id"]
+                                }
+                            ]
+                        }
+                    },
+                    "record_id": {
+                        "type": "string",
+                        "description": "Shorthand record id (default: deterministic cog_<hash> from statement + idempotency_key)."
+                    },
+                    "kind": {
+                        "type": "string",
+                        "enum": ["belief"],
+                        "default": "belief",
+                        "description": "Shorthand record kind (default: belief)."
+                    },
+                    "holder_id": {
+                        "type": "string",
+                        "default": "ke_carrier",
+                        "description": "Shorthand holder entry id (default: the Mind's carrier entry)."
+                    },
+                    "target_id": {
+                        "type": "string",
+                        "default": "prop_<record_id>",
+                        "description": "Shorthand proposition target_id."
+                    },
+                    "q_value": {
+                        "type": "number",
+                        "minimum": 0,
+                        "maximum": 1,
+                        "default": 0.8,
+                        "description": "Shorthand belief confidence q.value (default: 0.8)."
+                    },
+                    "assessor_id": {
+                        "type": "string",
+                        "description": "Shorthand assessor principal id (default: the current principal)."
+                    },
+                    "assessed_at": {
+                        "type": "string",
+                        "description": "Shorthand RFC 3339 assessed_at (default: now)."
+                    },
+                    "effective_at": {
+                        "type": "string",
+                        "description": "Shorthand RFC 3339 effective_at (default: now)."
+                    }
+                },
+                "required": ["expected_carrier_revision", "idempotency_key"]
             }),
         },
         ToolSpec {
@@ -1051,6 +1454,72 @@ fn dispatch_tool(
                     ops::capture(mind, params).await
                 }
             }
+            TOOL_LINT_WRITE => {
+                let kind = req_str(args, "kind")?;
+                let request = match kind {
+                    "memory" => {
+                        let content = match args.get("content") {
+                            Some(Value::String(s)) => json!({ "text": s }),
+                            Some(obj) if obj.is_object() => obj.clone(),
+                            _ => {
+                                return Err(CliError::invalid_input(
+                                    "lint_write memory requires content as a string or JSON object",
+                                ));
+                            }
+                        };
+                        let extensions = match args.get("extensions") {
+                            None | Some(Value::Null) => None,
+                            Some(value) if value.is_object() => Some(value.clone()),
+                            Some(_) => {
+                                return Err(CliError::invalid_input(
+                                    "field 'extensions' must be a JSON object",
+                                ));
+                            }
+                        };
+                        WriteLintRequest::Memory {
+                            subject: opt_str(args, "subject")?.unwrap_or_default().to_owned(),
+                            context: opt_str(args, "context")?.map(str::to_owned),
+                            content,
+                            extensions,
+                        }
+                    }
+                    "knowledge" => {
+                        let entry = ops::build_knowledge_entry_from_args(args, "lint-write")?;
+                        WriteLintRequest::Knowledge {
+                            entry: Box::new(entry),
+                        }
+                    }
+                    "cognition" => {
+                        // `kind` names the lint target here, not the record variant.
+                        let mut record_args = args.clone();
+                        if let Some(object) = record_args.as_object_mut() {
+                            object.remove("kind");
+                        }
+                        let record = ops::build_cognition_record_from_args(
+                            &record_args,
+                            &config.principal_id,
+                            mind.carrier_entry_id(),
+                            mind.row().id.as_str(),
+                            "lint-write",
+                        )?;
+                        WriteLintRequest::Cognition {
+                            record: Box::new(record),
+                        }
+                    }
+                    "document" => {
+                        let text = req_str(args, "text")?;
+                        WriteLintRequest::Document {
+                            text: text.to_owned(),
+                        }
+                    }
+                    other => {
+                        return Err(CliError::invalid_input(format!(
+                            "invalid lint_write kind '{other}': expected memory, knowledge, cognition, or document"
+                        )));
+                    }
+                };
+                ops::lint_write(mind, request).await
+            }
             TOOL_CANDIDATES_LIST => {
                 let subject = req_str(args, "subject")?;
                 let status = match opt_str(args, "status")? {
@@ -1216,14 +1685,7 @@ fn dispatch_tool(
             TOOL_REVIEW => {
                 let candidate_id = req_str(args, "candidate_id")?;
                 let idempotency_key = req_str(args, "idempotency_key")?;
-                let decision_val = args
-                    .get("decision")
-                    .cloned()
-                    .ok_or_else(|| CliError::invalid_input("missing required field 'decision'"))?;
-                let decision: MemoryCandidatesReviewDecision = serde_json::from_value(decision_val)
-                    .map_err(|err| {
-                        CliError::invalid_input(format!("invalid review decision: {err}"))
-                    })?;
+                let decision = ops::build_review_decision_from_args(args)?;
                 ops::review(
                     mind,
                     config.allow_admin_writes,
@@ -1236,18 +1698,31 @@ fn dispatch_tool(
             TOOL_KNOWLEDGE_PUT => {
                 let idempotency_key = req_str(args, "idempotency_key")?;
                 let expected_base_revision = opt_u64(args, "expected_base_revision")?;
-                let entry_val = args
-                    .get("entry")
-                    .cloned()
-                    .ok_or_else(|| CliError::invalid_input("missing required field 'entry'"))?;
-                let entry: KnowledgeEntry = serde_json::from_value(entry_val).map_err(|err| {
-                    CliError::invalid_input(format!("invalid KnowledgeEntry: {err}"))
-                })?;
+                let entry = ops::build_knowledge_entry_from_args(args, idempotency_key)?;
                 ops::knowledge_put(
                     mind,
                     config.allow_admin_writes,
                     entry,
                     expected_base_revision,
+                    idempotency_key,
+                )
+                .await
+            }
+            TOOL_COGNITION_APPEND => {
+                let expected_carrier_revision = req_u64(args, "expected_carrier_revision")?;
+                let idempotency_key = req_str(args, "idempotency_key")?;
+                let record = ops::build_cognition_record_from_args(
+                    args,
+                    &config.principal_id,
+                    mind.carrier_entry_id(),
+                    mind.row().id.as_str(),
+                    idempotency_key,
+                )?;
+                ops::cognition_append(
+                    mind,
+                    config.allow_admin_writes,
+                    record,
+                    expected_carrier_revision,
                     idempotency_key,
                 )
                 .await

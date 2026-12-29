@@ -2777,3 +2777,1341 @@ fn capture_provenance_members_without_source_ref_cli_and_mcp() {
         "INVALID_INPUT"
     );
 }
+
+fn cli_base_env(seeded: &SeededAuthority) -> Vec<(&'static str, String)> {
+    vec![
+        (
+            "MINDCORE_AUTHORITY_ROOT",
+            seeded.root.to_string_lossy().into_owned(),
+        ),
+        ("MINDCORE_TENANT", TENANT.to_owned()),
+        ("MINDCORE_MIND_ID", seeded.mind_id.clone()),
+        ("MINDCORE_PRINCIPAL_ID", OWNER.to_owned()),
+        ("MINDCORE_MODE", "auto".to_owned()),
+    ]
+}
+
+fn assert_write_lint_failed(output: &std::process::Output, ctx: &str) -> Value {
+    assert_json_error(output, 2, "WRITE_LINT_FAILED", ctx);
+    let err: Value =
+        serde_json::from_slice(&output.stderr).expect("write lint failure JSON stderr");
+    let details = err.get("details").expect("write lint details");
+    assert_eq!(
+        details["code"].as_str(),
+        Some("WRITE_LINT_FAILED"),
+        "{ctx}: details.code: {details}"
+    );
+    let violations = details["violations"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{ctx}: missing details.violations: {details}"));
+    assert!(!violations.is_empty(), "{ctx}: empty violations");
+    for violation in violations {
+        for member in ["rule", "field", "message", "hint"] {
+            assert!(
+                violation[member]
+                    .as_str()
+                    .is_some_and(|value| !value.is_empty()),
+                "{ctx}: violation lacks {member}: {violation}"
+            );
+        }
+    }
+    err
+}
+
+fn assert_mcp_write_lint_failed(resp: &Value, ctx: &str) -> Value {
+    assert_eq!(
+        resp["result"]["isError"], true,
+        "{ctx}: expected isError true: {resp}"
+    );
+    let payload = parse_tool_payload(resp, ctx);
+    assert_eq!(
+        payload["code"].as_str(),
+        Some("WRITE_LINT_FAILED"),
+        "{ctx}: unexpected payload: {payload}"
+    );
+    let violations = payload["details"]["violations"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{ctx}: missing details.violations: {payload}"));
+    assert!(!violations.is_empty(), "{ctx}: empty violations");
+    for violation in violations {
+        for member in ["rule", "field", "message", "hint"] {
+            assert!(
+                violation[member]
+                    .as_str()
+                    .is_some_and(|value| !value.is_empty()),
+                "{ctx}: violation lacks {member}: {violation}"
+            );
+        }
+    }
+    payload
+}
+
+fn knowledge_entry_value(entry_id: &str, canonical_name: &str, summary: &str) -> Value {
+    json!({
+        "entry_id": entry_id,
+        "entry_type": "fact",
+        "canonical_name": canonical_name,
+        "status": "confirmed",
+        "schema_version": 1,
+        "revision": 1,
+        "body": { "summary": summary },
+        "extensions": {},
+        "modules": {},
+        "source_anchor": {
+            "schema_version": 1,
+            "source_id": "spec.policy",
+            "extensions": { "mindcore": {} }
+        }
+    })
+}
+
+fn belief_record_value(evidence: Value, statement: &str, record_id: &str) -> Value {
+    json!({
+        "kind": "belief",
+        "order": 1,
+        "record_id": record_id,
+        "holder": {
+            "kind": "knowledge_entry",
+            "namespace": "mindcore",
+            "id": "ke_carrier",
+        },
+        "target": {
+            "carrier": {
+                "kind": "knowledge_entry",
+                "namespace": "mindcore",
+                "id": "ke_carrier",
+            },
+            "target_id": format!("prop_{record_id}"),
+            "kind": "proposition",
+            "text": statement,
+        },
+        "assessor": {
+            "kind": "principal",
+            "namespace": "mindcore",
+            "id": OWNER,
+        },
+        "assessor_role": "holder_self_report",
+        "basis": { "kind": "evidence", "evidence": evidence },
+        "assessment_context": { "context_id": "ctx_cli" },
+        "assessed_at": "2026-12-30T00:00:00Z",
+        "effective_at": "2026-12-30T00:00:00Z",
+        "view": "current",
+        "q": {
+            "value": 0.8,
+            "assertion": "belief_attribution",
+            "method": "two_witness_reports",
+            "calibration": "uncalibrated",
+        },
+        "extensions": {},
+    })
+}
+
+#[test]
+fn write_lint_failures_surface_top_level_code_for_cli_and_mcp() {
+    let seeded = seed_authority();
+    let env = cli_base_env(&seeded);
+
+    // Secret capture -> top-level WRITE_LINT_FAILED, exit 2, violation with hint.
+    let secret_capture = bin()
+        .envs(env.clone())
+        .args([
+            "capture",
+            "--subject",
+            SUBJECT,
+            "--content",
+            "token ghp_1234567890abcdef",
+            "--idempotency-key",
+            "wl-secret-capture",
+            "--source-id",
+            DOC_ID,
+            "--quote-span",
+            r#"{"byte_start":0,"byte_end":8}"#,
+            "--json",
+        ])
+        .output()
+        .expect("secret capture");
+    let err = assert_write_lint_failed(&secret_capture, "secret capture");
+    assert!(
+        !err.to_string().contains("1234567890"),
+        "secret must not be echoed: {err}"
+    );
+    let rules: Vec<&str> = err["details"]["violations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v["rule"].as_str())
+        .collect();
+    assert!(rules.contains(&"secret_leak"), "rules: {rules:?}");
+
+    // Secret knowledge put -> top-level WRITE_LINT_FAILED.
+    let secret_entry =
+        knowledge_entry_value("ke.secret", "Secret Entry", "token ghp_1234567890abcdef")
+            .to_string();
+    let secret_put = bin()
+        .envs(env.clone())
+        .args([
+            "--allow-admin-writes",
+            "--json",
+            "knowledge",
+            "put",
+            "--entry-json",
+            &secret_entry,
+            "--idempotency-key",
+            "wl-secret-put",
+        ])
+        .output()
+        .expect("secret knowledge put");
+    assert_write_lint_failed(&secret_put, "secret knowledge put");
+
+    // Source write with secret -> top-level WRITE_LINT_FAILED.
+    let secret_doc = bin()
+        .envs(env.clone())
+        .args([
+            "--allow-admin-writes",
+            "--json",
+            "source",
+            "write",
+            "--entry-id",
+            "spec.secret",
+            "--text",
+            "token ghp_1234567890abcdef",
+            "--request-id",
+            "wl-secret-doc",
+        ])
+        .output()
+        .expect("secret source write");
+    assert_write_lint_failed(&secret_doc, "secret source write");
+
+    // Memory update with secret content -> top-level WRITE_LINT_FAILED.
+    let captured = parse_json_stdout(
+        &bin()
+            .envs(env.clone())
+            .args([
+                "--allow-admin-writes",
+                "--json",
+                "capture",
+                "--subject",
+                SUBJECT,
+                "--content",
+                "memory record for lint update",
+                "--idempotency-key",
+                "wl-update-seed",
+                "--source-id",
+                DOC_ID,
+                "--quote-span",
+                r#"{"byte_start":0,"byte_end":8}"#,
+                "--auto-promote",
+            ])
+            .output()
+            .expect("seed record"),
+        "seed record",
+    );
+    let record_id = captured["promotions"][0]["response"]["result"]["record_ids"][0]
+        .as_str()
+        .expect("record_id")
+        .to_owned();
+    let secret_update = bin()
+        .envs(env.clone())
+        .args([
+            "--allow-admin-writes",
+            "--json",
+            "memory",
+            "update",
+            "--record-id",
+            &record_id,
+            "--expected-revision",
+            "1",
+            "--idempotency-key",
+            "wl-secret-update",
+            "--content-json",
+            r#"{"text":"token ghp_1234567890abcdef"}"#,
+        ])
+        .output()
+        .expect("secret memory update");
+    assert_write_lint_failed(&secret_update, "secret memory update");
+
+    // MCP capture with secret -> tool error with top-level WRITE_LINT_FAILED.
+    let mcp_secret = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "mind_capture",
+            "arguments": {
+                "subject": SUBJECT,
+                "content": "token ghp_1234567890abcdef",
+                "idempotency_key": "wl-mcp-secret-capture",
+                "extensions": {
+                    "mindcore": {
+                        "source_id": DOC_ID,
+                        "quote_span": { "byte_start": 0, "byte_end": 8 }
+                    }
+                }
+            }
+        }
+    })
+    .to_string();
+    let responses = run_mcp_session(&seeded.root, &seeded.mind_id, false, &[&mcp_secret]);
+    assert_mcp_write_lint_failed(&responses[0], "mcp secret capture");
+}
+
+#[test]
+fn lint_write_cli_dry_run_and_mcp_are_read_only() {
+    let seeded = seed_authority();
+    let env = cli_base_env(&seeded);
+
+    // lint-write valid knowledge -> ok true, no write.
+    let valid_entry = knowledge_entry_value(
+        "ke.lint-valid",
+        "Lint Valid",
+        "a valid summary for the lint precheck",
+    )
+    .to_string();
+    let report = parse_json_stdout(
+        &bin()
+            .envs(env.clone())
+            .args([
+                "--json",
+                "lint-write",
+                "--kind",
+                "knowledge",
+                "--entry-json",
+                &valid_entry,
+            ])
+            .output()
+            .expect("lint-write valid knowledge"),
+        "lint-write valid knowledge",
+    );
+    assert_eq!(report, json!({ "ok": true, "violations": [] }));
+
+    // lint-write invalid knowledge -> WRITE_LINT_FAILED with violations.
+    let secret_entry = knowledge_entry_value(
+        "ke.lint-secret",
+        "Lint Secret",
+        "token ghp_1234567890abcdef",
+    )
+    .to_string();
+    let failed = bin()
+        .envs(env.clone())
+        .args([
+            "--json",
+            "lint-write",
+            "--kind",
+            "knowledge",
+            "--entry-json",
+            &secret_entry,
+        ])
+        .output()
+        .expect("lint-write invalid knowledge");
+    assert_write_lint_failed(&failed, "lint-write invalid knowledge");
+
+    // lint-write document valid / secret.
+    let doc_report = parse_json_stdout(
+        &bin()
+            .envs(env.clone())
+            .args([
+                "--json",
+                "lint-write",
+                "--kind",
+                "document",
+                "--text",
+                "# Policy\n\nConcurrent WAL reads stay lock-free.\n",
+            ])
+            .output()
+            .expect("lint-write document"),
+        "lint-write document",
+    );
+    assert_eq!(doc_report, json!({ "ok": true, "violations": [] }));
+
+    // lint-write memory with extensions.
+    let memory_report = parse_json_stdout(
+        &bin()
+            .envs(env.clone())
+            .args([
+                "--json",
+                "lint-write",
+                "--kind",
+                "memory",
+                "--subject",
+                SUBJECT,
+                "--content-json",
+                r#"{"text":"The gate closes at dusk."}"#,
+                "--extensions-json",
+                &json!({
+                    "mindcore": {
+                        "source_id": DOC_ID,
+                        "quote_span": { "byte_start": 0, "byte_end": 8 }
+                    }
+                })
+                .to_string(),
+            ])
+            .output()
+            .expect("lint-write memory"),
+        "lint-write memory",
+    );
+    assert_eq!(memory_report, json!({ "ok": true, "violations": [] }));
+
+    // Nothing was written: knowledge list does not include lint entries, and spec.secret absent.
+    let list = parse_json_stdout(
+        &bin()
+            .envs(env.clone())
+            .args(["knowledge", "list", "--json"])
+            .output()
+            .expect("knowledge list"),
+        "knowledge list",
+    );
+    assert!(
+        list["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|entry| entry["entry_id"] != "ke.lint-valid"
+                && entry["entry_id"] != "ke.lint-secret")
+    );
+    let source_read = bin()
+        .envs(env.clone())
+        .args(["source", "read", "--entry-id", "spec.secret", "--json"])
+        .output()
+        .expect("source read spec.secret");
+    assert_json_error(&source_read, 4, "NOT_FOUND", "spec.secret absent");
+
+    // capture --dry-run needs no admin flag and writes nothing.
+    let dry_run = parse_json_stdout(
+        &bin()
+            .envs(env.clone())
+            .args([
+                "--json",
+                "capture",
+                "--subject",
+                SUBJECT,
+                "--content",
+                "dry-run capture must not write",
+                "--idempotency-key",
+                "wl-dry-capture",
+                "--source-id",
+                DOC_ID,
+                "--quote-span",
+                r#"{"byte_start":0,"byte_end":8}"#,
+                "--dry-run",
+            ])
+            .output()
+            .expect("capture dry-run"),
+        "capture dry-run",
+    );
+    assert_eq!(dry_run, json!({ "ok": true, "violations": [] }));
+    let candidates = parse_json_stdout(
+        &bin()
+            .envs(env.clone())
+            .args(["candidates", "list", "--subject", SUBJECT, "--json"])
+            .output()
+            .expect("candidates list after dry-run"),
+        "candidates list after dry-run",
+    );
+    assert_eq!(
+        candidates["candidates"]
+            .as_array()
+            .expect("candidates")
+            .len(),
+        0,
+        "capture --dry-run must not write candidates: {candidates}"
+    );
+
+    // Admin write --dry-run still requires --allow-admin-writes first.
+    let denied_dry_run = bin()
+        .envs(env.clone())
+        .args([
+            "--json",
+            "knowledge",
+            "put",
+            "--entry-json",
+            &valid_entry,
+            "--idempotency-key",
+            "wl-dry-put",
+            "--dry-run",
+        ])
+        .output()
+        .expect("knowledge put dry-run without admin");
+    assert_json_error(
+        &denied_dry_run,
+        3,
+        "ADMIN_WRITES_DISABLED",
+        "knowledge put --dry-run admin gate",
+    );
+
+    // knowledge put --dry-run with admin flag writes nothing.
+    let put_dry = parse_json_stdout(
+        &bin()
+            .envs(env.clone())
+            .args([
+                "--allow-admin-writes",
+                "--json",
+                "knowledge",
+                "put",
+                "--entry-json",
+                &valid_entry,
+                "--idempotency-key",
+                "wl-dry-put",
+                "--dry-run",
+            ])
+            .output()
+            .expect("knowledge put dry-run"),
+        "knowledge put dry-run",
+    );
+    assert_eq!(put_dry, json!({ "ok": true, "violations": [] }));
+    let get_after_dry = bin()
+        .envs(env.clone())
+        .args(["knowledge", "get", "--entry-id", "ke.lint-valid", "--json"])
+        .output()
+        .expect("knowledge get after dry-run");
+    assert_json_error(
+        &get_after_dry,
+        4,
+        "KNOWLEDGE_ENTRY_NOT_FOUND",
+        "knowledge put --dry-run must not write",
+    );
+
+    // source write --dry-run writes nothing and reports the same lint rules.
+    let doc_dry = parse_json_stdout(
+        &bin()
+            .envs(env.clone())
+            .args([
+                "--allow-admin-writes",
+                "--json",
+                "source",
+                "write",
+                "--entry-id",
+                "spec.lint-dry",
+                "--text",
+                "# Dry Run\n\nNothing is written by a dry run.\n",
+                "--request-id",
+                "wl-doc-dry",
+                "--dry-run",
+            ])
+            .output()
+            .expect("source write dry-run"),
+        "source write dry-run",
+    );
+    assert_eq!(doc_dry, json!({ "ok": true, "violations": [] }));
+    let read_after_dry = bin()
+        .envs(env.clone())
+        .args(["source", "read", "--entry-id", "spec.lint-dry", "--json"])
+        .output()
+        .expect("source read after dry-run");
+    assert_json_error(
+        &read_after_dry,
+        4,
+        "NOT_FOUND",
+        "source write --dry-run must not write",
+    );
+
+    // memory update --dry-run writes nothing (record revision stays 1).
+    let seeded_update = parse_json_stdout(
+        &bin()
+            .envs(env.clone())
+            .args([
+                "--allow-admin-writes",
+                "--json",
+                "capture",
+                "--subject",
+                SUBJECT,
+                "--content",
+                "memory record for dry-run update",
+                "--idempotency-key",
+                "wl-update-dry-seed",
+                "--source-id",
+                DOC_ID,
+                "--quote-span",
+                r#"{"byte_start":0,"byte_end":8}"#,
+                "--auto-promote",
+            ])
+            .output()
+            .expect("seed update record"),
+        "seed update record",
+    );
+    let update_record_id = seeded_update["promotions"][0]["response"]["result"]["record_ids"][0]
+        .as_str()
+        .expect("record_id")
+        .to_owned();
+    let update_dry = parse_json_stdout(
+        &bin()
+            .envs(env.clone())
+            .args([
+                "--allow-admin-writes",
+                "--json",
+                "memory",
+                "update",
+                "--record-id",
+                &update_record_id,
+                "--expected-revision",
+                "1",
+                "--idempotency-key",
+                "wl-dry-update",
+                "--content-json",
+                r#"{"text":"dry run replacement"}"#,
+                "--dry-run",
+            ])
+            .output()
+            .expect("memory update dry-run"),
+        "memory update dry-run",
+    );
+    assert_eq!(update_dry, json!({ "ok": true, "violations": [] }));
+    let update_after = parse_json_stdout(
+        &bin()
+            .envs(env.clone())
+            .args([
+                "--allow-admin-writes",
+                "--json",
+                "memory",
+                "update",
+                "--record-id",
+                &update_record_id,
+                "--expected-revision",
+                "1",
+                "--idempotency-key",
+                "wl-dry-update-real",
+                "--content-json",
+                r#"{"text":"real replacement"}"#,
+            ])
+            .output()
+            .expect("memory update after dry-run"),
+        "memory update after dry-run",
+    );
+    assert_eq!(
+        update_after["status"], "committed",
+        "memory update --dry-run must not advance revision: {update_after}"
+    );
+
+    // MCP mind_lint_write is exposed by default, read-only, and returns WRITE_LINT_FAILED.
+    let mcp_valid = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "mind_lint_write",
+            "arguments": {
+                "kind": "knowledge",
+                "entry": knowledge_entry_value(
+                    "ke.lint-mcp",
+                    "Lint MCP",
+                    "a valid MCP summary for the lint precheck",
+                )
+            }
+        }
+    })
+    .to_string();
+    let mcp_invalid = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "mind_lint_write",
+            "arguments": {
+                "kind": "memory",
+                "subject": SUBJECT,
+                "content": { "text": "token ghp_1234567890abcdef" },
+                "extensions": {
+                    "mindcore": {
+                        "source_id": DOC_ID,
+                        "quote_span": { "byte_start": 0, "byte_end": 8 }
+                    }
+                }
+            }
+        }
+    })
+    .to_string();
+    let listed = r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#;
+    let responses = run_mcp_session(
+        &seeded.root,
+        &seeded.mind_id,
+        false,
+        &[listed, &mcp_valid, &mcp_invalid],
+    );
+    let listed_names: Vec<&str> = responses[0]["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert!(listed_names.contains(&"mind_lint_write"));
+    assert_eq!(responses[1]["result"]["isError"], false);
+    assert_eq!(
+        parse_tool_payload(&responses[1], "mind_lint_write valid"),
+        json!({ "ok": true, "violations": [] })
+    );
+    assert_mcp_write_lint_failed(&responses[2], "mind_lint_write secret");
+}
+
+#[test]
+fn cognition_append_cli_and_mcp_gate_validate_and_replay() {
+    let seeded = seed_authority();
+    let env = cli_base_env(&seeded);
+
+    // Seed a live knowledge entry as citable evidence.
+    let evidence_entry =
+        knowledge_entry_value("ke.evidence", "Evidence Entry", "the gate closes at dusk")
+            .to_string();
+    parse_json_stdout(
+        &bin()
+            .envs(env.clone())
+            .args([
+                "--allow-admin-writes",
+                "--json",
+                "knowledge",
+                "put",
+                "--entry-json",
+                &evidence_entry,
+                "--idempotency-key",
+                "cog-ke-evidence",
+            ])
+            .output()
+            .expect("seed knowledge evidence"),
+        "seed knowledge evidence",
+    );
+
+    let record = belief_record_value(
+        json!([{
+            "kind": "knowledge_entry",
+            "namespace": "mindcore",
+            "id": "ke.evidence"
+        }]),
+        "the gate closes at dusk",
+        "cog_gate_dusk",
+    );
+    let record_json = record.to_string();
+
+    // Admin gate: without --allow-admin-writes -> exit 3.
+    let denied = bin()
+        .envs(env.clone())
+        .args([
+            "--json",
+            "cognition",
+            "append",
+            "--record-json",
+            &record_json,
+            "--expected-carrier-revision",
+            "1",
+            "--idempotency-key",
+            "cog-cli-1",
+        ])
+        .output()
+        .expect("cognition append denied");
+    assert_json_error(
+        &denied,
+        3,
+        "ADMIN_WRITES_DISABLED",
+        "cognition append admin gate",
+    );
+
+    // Valid append.
+    let appended = parse_json_stdout(
+        &bin()
+            .envs(env.clone())
+            .args([
+                "--allow-admin-writes",
+                "--json",
+                "cognition",
+                "append",
+                "--record-json",
+                &record_json,
+                "--expected-carrier-revision",
+                "1",
+                "--idempotency-key",
+                "cog-cli-1",
+            ])
+            .output()
+            .expect("cognition append"),
+        "cognition append",
+    );
+    assert_eq!(appended["record_id"], "cog_gate_dusk");
+    assert_eq!(appended["carrier_revision"], 2);
+    assert_eq!(appended["append_seq"], 1);
+    assert_eq!(appended["replayed"], false);
+    assert!(appended["receipt"]["receipt_id"].is_string());
+
+    // Replay returns the recorded outcome.
+    let replay = parse_json_stdout(
+        &bin()
+            .envs(env.clone())
+            .args([
+                "--allow-admin-writes",
+                "--json",
+                "cognition",
+                "append",
+                "--record-json",
+                &record_json,
+                "--expected-carrier-revision",
+                "1",
+                "--idempotency-key",
+                "cog-cli-1",
+            ])
+            .output()
+            .expect("cognition append replay"),
+        "cognition append replay",
+    );
+    assert_eq!(replay["replayed"], true);
+    assert_eq!(
+        replay["receipt"]["receipt_id"],
+        appended["receipt"]["receipt_id"]
+    );
+    assert_eq!(replay["carrier_revision"], 2);
+
+    // Read behavior preserved: cognition shows the appended record.
+    let read = parse_json_stdout(
+        &bin()
+            .envs(env.clone())
+            .args(["cognition", "--json"])
+            .output()
+            .expect("cognition read"),
+        "cognition read",
+    );
+    assert_eq!(read["carrier_revision"], 2);
+    assert_eq!(read["records"][0]["record_id"], "cog_gate_dusk");
+
+    // Fabricated evidence refusal -> top-level WRITE_LINT_FAILED.
+    let fabricated = belief_record_value(
+        json!([{
+            "kind": "knowledge_entry",
+            "namespace": "mindcore",
+            "id": "ke.does-not-exist"
+        }]),
+        "a fabricated claim",
+        "cog_fabricated",
+    )
+    .to_string();
+    let refused = bin()
+        .envs(env.clone())
+        .args([
+            "--allow-admin-writes",
+            "--json",
+            "cognition",
+            "append",
+            "--record-json",
+            &fabricated,
+            "--expected-carrier-revision",
+            "2",
+            "--idempotency-key",
+            "cog-cli-fabricated",
+        ])
+        .output()
+        .expect("cognition append fabricated");
+    let err = assert_write_lint_failed(&refused, "cognition fabricated evidence");
+    assert!(err["details"]["violations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v["rule"] == "evidence_unavailable"));
+
+    // Secret refusal -> top-level WRITE_LINT_FAILED.
+    let secret = belief_record_value(
+        json!([{
+            "kind": "knowledge_entry",
+            "namespace": "mindcore",
+            "id": "ke.evidence"
+        }]),
+        "token ghp_1234567890abcdef",
+        "cog_secret",
+    )
+    .to_string();
+    let refused_secret = bin()
+        .envs(env.clone())
+        .args([
+            "--allow-admin-writes",
+            "--json",
+            "cognition",
+            "append",
+            "--record-json",
+            &secret,
+            "--expected-carrier-revision",
+            "2",
+            "--idempotency-key",
+            "cog-cli-secret",
+        ])
+        .output()
+        .expect("cognition append secret");
+    let secret_err = assert_write_lint_failed(&refused_secret, "cognition secret");
+    assert!(!secret_err.to_string().contains("1234567890"));
+
+    // cognition append --dry-run writes nothing.
+    let dry_record = belief_record_value(
+        json!([{
+            "kind": "knowledge_entry",
+            "namespace": "mindcore",
+            "id": "ke.evidence"
+        }]),
+        "the gate stays dry",
+        "cog_dry",
+    )
+    .to_string();
+    let dry_report = parse_json_stdout(
+        &bin()
+            .envs(env.clone())
+            .args([
+                "--allow-admin-writes",
+                "--json",
+                "cognition",
+                "append",
+                "--record-json",
+                &dry_record,
+                "--expected-carrier-revision",
+                "2",
+                "--idempotency-key",
+                "cog-cli-dry",
+                "--dry-run",
+            ])
+            .output()
+            .expect("cognition append dry-run"),
+        "cognition append dry-run",
+    );
+    assert_eq!(dry_report, json!({ "ok": true, "violations": [] }));
+    let read_after_dry = parse_json_stdout(
+        &bin()
+            .envs(env.clone())
+            .args(["cognition", "--json"])
+            .output()
+            .expect("cognition read after dry-run"),
+        "cognition read after dry-run",
+    );
+    assert_eq!(read_after_dry["records"].as_array().unwrap().len(), 1);
+
+    // MCP mind_cognition_append: hidden and refused without admin flag.
+    let mcp_record = belief_record_value(
+        json!([{
+            "kind": "knowledge_entry",
+            "namespace": "mindcore",
+            "id": "ke.evidence"
+        }]),
+        "mcp appended belief",
+        "cog_mcp_belief",
+    );
+    let denied_call = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "mind_cognition_append",
+            "arguments": {
+                "record": mcp_record,
+                "expected_carrier_revision": 2,
+                "idempotency_key": "cog-mcp-denied"
+            }
+        }
+    })
+    .to_string();
+    let denied_resps = run_mcp_session(
+        &seeded.root,
+        &seeded.mind_id,
+        false,
+        &[
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+            &denied_call,
+        ],
+    );
+    let default_tools: Vec<&str> = denied_resps[0]["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert!(!default_tools.contains(&"mind_cognition_append"));
+    assert_eq!(denied_resps[1]["result"]["isError"], true);
+    assert_eq!(
+        parse_tool_payload(&denied_resps[1], "mind_cognition_append denied")["code"],
+        "ADMIN_WRITES_DISABLED"
+    );
+
+    // MCP valid append with admin flag + replay.
+    let valid_call = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "mind_cognition_append",
+            "arguments": {
+                "record": mcp_record,
+                "expected_carrier_revision": 2,
+                "idempotency_key": "cog-mcp-valid"
+            }
+        }
+    })
+    .to_string();
+    let admin_resps = run_mcp_session(
+        &seeded.root,
+        &seeded.mind_id,
+        true,
+        &[
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+            &valid_call,
+            &valid_call,
+        ],
+    );
+    let admin_tools: Vec<&str> = admin_resps[0]["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert!(admin_tools.contains(&"mind_cognition_append"));
+    assert_eq!(admin_resps[1]["result"]["isError"], false);
+    let mcp_appended = parse_tool_payload(&admin_resps[1], "mind_cognition_append valid");
+    assert_eq!(mcp_appended["record_id"], "cog_mcp_belief");
+    assert_eq!(mcp_appended["carrier_revision"], 3);
+    assert_eq!(mcp_appended["replayed"], false);
+    // Replay with id 2 on existing record would conflict because carrier revision changed?
+    // Same key + same digest replays the recorded outcome regardless of current revision.
+    let mcp_replay = parse_tool_payload(&admin_resps[2], "mind_cognition_append replay");
+    assert_eq!(mcp_replay["replayed"], true);
+    assert_eq!(
+        mcp_replay["receipt"]["receipt_id"],
+        mcp_appended["receipt"]["receipt_id"]
+    );
+}
+
+#[test]
+fn mcp_shorthand_matches_raw_and_rejects_mixing() {
+    let seeded = seed_authority();
+    let env = cli_base_env(&seeded);
+
+    // --- mind_knowledge_put shorthand vs raw ---
+    let raw_entry = knowledge_entry_value("ke.shorthand-raw", "Shorthand Raw", "raw summary body");
+    let raw_put = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "mind_knowledge_put",
+            "arguments": {
+                "entry": raw_entry,
+                "idempotency_key": "kp-raw-1"
+            }
+        }
+    })
+    .to_string();
+    let shorthand_put = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "mind_knowledge_put",
+            "arguments": {
+                "canonical_name": "Shorthand Entry",
+                "summary": "shorthand summary body",
+                "text": "shorthand extra body",
+                "entry_id": "ke.shorthand-1",
+                "tags": ["policy", "gate"],
+                "source_id": "spec.policy",
+                "idempotency_key": "kp-short-1"
+            }
+        }
+    })
+    .to_string();
+    let mixed_put = json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+            "name": "mind_knowledge_put",
+            "arguments": {
+                "entry": raw_entry,
+                "summary": "mixed should fail",
+                "idempotency_key": "kp-mix-1"
+            }
+        }
+    })
+    .to_string();
+    let put_resps = run_mcp_session(
+        &seeded.root,
+        &seeded.mind_id,
+        true,
+        &[&raw_put, &shorthand_put, &mixed_put],
+    );
+    assert_eq!(put_resps[0]["result"]["isError"], false, "{}", put_resps[0]);
+    assert_eq!(put_resps[1]["result"]["isError"], false, "{}", put_resps[1]);
+    let raw_out = parse_tool_payload(&put_resps[0], "raw knowledge put");
+    let short_out = parse_tool_payload(&put_resps[1], "shorthand knowledge put");
+    assert_eq!(raw_out["entry"]["canonical_name"], "Shorthand Raw");
+    assert_eq!(short_out["entry"]["canonical_name"], "Shorthand Entry");
+    assert_eq!(
+        short_out["entry"]["body"]["summary"],
+        "shorthand summary body"
+    );
+    assert_eq!(
+        short_out["entry"]["body"]["tags"],
+        json!(["policy", "gate"])
+    );
+    assert_eq!(short_out["entry"]["entry_type"], "fact");
+    assert_eq!(short_out["entry"]["status"], "confirmed");
+    assert_eq!(
+        short_out["entry"]["source_anchor"]["source_id"],
+        "spec.policy"
+    );
+    assert_eq!(
+        parse_tool_payload(&put_resps[2], "mixed knowledge put")["code"],
+        "INVALID_INPUT"
+    );
+
+    // Deterministic shorthand entry_id when omitted: same key & name -> same id; replay idempotent.
+    let auto_put = json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "tools/call",
+        "params": {
+            "name": "mind_knowledge_put",
+            "arguments": {
+                "title": "Auto Id Entry",
+                "summary": "auto id summary",
+                "idempotency_key": "kp-auto-1"
+            }
+        }
+    })
+    .to_string();
+    let auto_resps = run_mcp_session(&seeded.root, &seeded.mind_id, true, &[&auto_put, &auto_put]);
+    let auto_first = parse_tool_payload(&auto_resps[0], "auto id put first");
+    let auto_second = parse_tool_payload(&auto_resps[1], "auto id put replay");
+    let auto_id = auto_first["entry"]["entry_id"]
+        .as_str()
+        .expect("auto entry_id");
+    assert!(auto_id.starts_with("ke."), "auto entry_id: {auto_id}");
+    assert_eq!(auto_second["entry"]["entry_id"], auto_id);
+    assert_eq!(auto_second["replayed"], true);
+    assert_eq!(
+        auto_first["entry"]["source_anchor"]["source_id"],
+        format!("manual:{auto_id}")
+    );
+
+    // --- mind_cognition_append shorthand vs raw ---
+    let evidence_entry =
+        knowledge_entry_value("ke.cog-evidence", "Cog Evidence", "the gate closes at dusk")
+            .to_string();
+    parse_json_stdout(
+        &bin()
+            .envs(env.clone())
+            .args([
+                "--allow-admin-writes",
+                "--json",
+                "knowledge",
+                "put",
+                "--entry-json",
+                &evidence_entry,
+                "--idempotency-key",
+                "cog-ke-short-evidence",
+            ])
+            .output()
+            .expect("seed knowledge evidence"),
+        "seed knowledge evidence",
+    );
+    let raw_record = belief_record_value(
+        json!([{
+            "kind": "knowledge_entry",
+            "namespace": "mindcore",
+            "id": "ke.cog-evidence"
+        }]),
+        "the gate closes at dusk",
+        "cog_short_raw",
+    );
+    let raw_append = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "mind_cognition_append",
+            "arguments": {
+                "record": raw_record,
+                "expected_carrier_revision": 1,
+                "idempotency_key": "cog-raw-1"
+            }
+        }
+    })
+    .to_string();
+    let shorthand_append = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "mind_cognition_append",
+            "arguments": {
+                "statement": "the gate closes at dusk",
+                "evidence": [
+                    "ke.cog-evidence"
+                ],
+                "record_id": "cog_short_1",
+                "q_value": 0.8,
+                "expected_carrier_revision": 2,
+                "idempotency_key": "cog-short-1"
+            }
+        }
+    })
+    .to_string();
+    let mixed_append = json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+            "name": "mind_cognition_append",
+            "arguments": {
+                "record": raw_record,
+                "statement": "mixed",
+                "expected_carrier_revision": 2,
+                "idempotency_key": "cog-mix-1"
+            }
+        }
+    })
+    .to_string();
+    let cog_resps = run_mcp_session(
+        &seeded.root,
+        &seeded.mind_id,
+        true,
+        &[&raw_append, &shorthand_append, &mixed_append],
+    );
+    assert_eq!(cog_resps[0]["result"]["isError"], false, "{}", cog_resps[0]);
+    assert_eq!(cog_resps[1]["result"]["isError"], false, "{}", cog_resps[1]);
+    let raw_cog = parse_tool_payload(&cog_resps[0], "raw cognition append");
+    let short_cog = parse_tool_payload(&cog_resps[1], "shorthand cognition append");
+    assert_eq!(raw_cog["record_id"], "cog_short_raw");
+    assert_eq!(raw_cog["carrier_revision"], 2);
+    assert_eq!(raw_cog["append_seq"], 1);
+    assert_eq!(short_cog["record_id"], "cog_short_1");
+    assert_eq!(short_cog["carrier_revision"], 3);
+    assert_eq!(short_cog["append_seq"], 2);
+    assert_eq!(
+        parse_tool_payload(&cog_resps[2], "mixed cognition append")["code"],
+        "INVALID_INPUT"
+    );
+
+    // Shorthand append with fabricated evidence -> WRITE_LINT_FAILED.
+    let fabricated_append = json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "tools/call",
+        "params": {
+            "name": "mind_cognition_append",
+            "arguments": {
+                "statement": "fabricated shorthand",
+                "evidence": [
+                    { "kind": "knowledge_entry", "id": "ke.missing" }
+                ],
+                "record_id": "cog_short_fabricated",
+                "expected_carrier_revision": 2,
+                "idempotency_key": "cog-short-fab"
+            }
+        }
+    })
+    .to_string();
+    let fab_resps = run_mcp_session(&seeded.root, &seeded.mind_id, true, &[&fabricated_append]);
+    assert_mcp_write_lint_failed(&fab_resps[0], "shorthand fabricated evidence");
+
+    // --- mind_review shorthand vs raw ---
+    let candidate_ids = parse_json_stdout(
+        &bin()
+            .envs(env.clone())
+            .args([
+                "--json",
+                "capture",
+                "--subject",
+                SUBJECT,
+                "--content",
+                "candidate for shorthand review",
+                "--idempotency-key",
+                "rev-short-seed",
+                "--source-id",
+                DOC_ID,
+                "--quote-span",
+                r#"{"byte_start":0,"byte_end":8}"#,
+            ])
+            .output()
+            .expect("seed review candidate"),
+        "seed review candidate",
+    );
+    let candidate_id = candidate_ids["response"]["result"]["candidate_ids"][0]
+        .as_str()
+        .expect("candidate id")
+        .to_owned();
+    let raw_review = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "mind_review",
+            "arguments": {
+                "candidate_id": candidate_id,
+                "decision": { "action": "drop", "rationale": "raw drop" },
+                "idempotency_key": "rev-raw-1"
+            }
+        }
+    })
+    .to_string();
+    let mixed_review = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "mind_review",
+            "arguments": {
+                "candidate_id": "c_other",
+                "decision": { "action": "drop" },
+                "action": "drop",
+                "idempotency_key": "rev-mix-1"
+            }
+        }
+    })
+    .to_string();
+    let raw_resps = run_mcp_session(
+        &seeded.root,
+        &seeded.mind_id,
+        true,
+        &[&raw_review, &mixed_review],
+    );
+    assert_eq!(raw_resps[0]["result"]["isError"], false, "{}", raw_resps[0]);
+    assert_eq!(
+        parse_tool_payload(&raw_resps[1], "mixed review decision")["code"],
+        "INVALID_INPUT"
+    );
+
+    // Shorthand action (drop with rationale) on a second candidate.
+    let candidate2 = parse_json_stdout(
+        &bin()
+            .envs(env.clone())
+            .args([
+                "--json",
+                "capture",
+                "--subject",
+                SUBJECT,
+                "--content",
+                "second candidate for shorthand review",
+                "--idempotency-key",
+                "rev-short-seed-2",
+                "--source-id",
+                DOC_ID,
+                "--quote-span",
+                r#"{"byte_start":0,"byte_end":8}"#,
+            ])
+            .output()
+            .expect("seed second review candidate"),
+        "seed second review candidate",
+    )["response"]["result"]["candidate_ids"][0]
+        .as_str()
+        .expect("candidate id")
+        .to_owned();
+    let shorthand_review = json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+            "name": "mind_review",
+            "arguments": {
+                "candidate_id": candidate2,
+                "action": "drop",
+                "rationale": "shorthand drop",
+                "idempotency_key": "rev-short-1"
+            }
+        }
+    })
+    .to_string();
+    let short_resps = run_mcp_session(&seeded.root, &seeded.mind_id, true, &[&shorthand_review]);
+    assert_eq!(
+        short_resps[0]["result"]["isError"], false,
+        "{}",
+        short_resps[0]
+    );
+    let short_review_out = parse_tool_payload(&short_resps[0], "shorthand review");
+    assert_eq!(short_review_out["replayed"], false);
+}

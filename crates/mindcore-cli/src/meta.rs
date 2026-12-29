@@ -44,6 +44,7 @@ pub const TOOL_READ_SOURCE: &str = "mind_read_source";
 pub const TOOL_SOURCE_PASSAGE: &str = "mind_source_passage";
 pub const TOOL_CAPTURE: &str = "mind_capture";
 pub const TOOL_CANDIDATES_LIST: &str = "mind_candidates_list";
+pub const TOOL_LINT_WRITE: &str = "mind_lint_write";
 
 /// Admin write MCP tool names (hidden and refused unless `--allow-admin-writes` is passed).
 pub const TOOL_REVIEW: &str = "mind_review";
@@ -55,6 +56,7 @@ pub const TOOL_WRITE_RECEIPT: &str = "mind_write_receipt";
 pub const TOOL_SOURCE_WRITE: &str = "mind_source_write";
 pub const TOOL_MEMORY_UPDATE: &str = "mind_memory_update";
 pub const TOOL_MEMORY_DELETE: &str = "mind_memory_delete";
+pub const TOOL_COGNITION_APPEND: &str = "mind_cognition_append";
 
 /// Capability-gated MCP tool names: advertised only when the composed binary installs the
 /// matching provider (a `Reasoner`; `mind_deliberate` also requires the `deliberation` feature).
@@ -77,12 +79,14 @@ pub const DEFAULT_MCP_TOOLS: &[&str] = &[
     TOOL_SOURCE_PASSAGE,
     TOOL_CAPTURE,
     TOOL_CANDIDATES_LIST,
+    TOOL_LINT_WRITE,
 ];
 
 /// All admin MCP tools gated behind `--allow-admin-writes`.
 pub const ADMIN_MCP_TOOLS: &[&str] = &[
     TOOL_REVIEW,
     TOOL_KNOWLEDGE_PUT,
+    TOOL_COGNITION_APPEND,
     TOOL_KNOWLEDGE_SUPERSEDE,
     TOOL_KNOWLEDGE_REVOKE,
     TOOL_ADOPT,

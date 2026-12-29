@@ -2,17 +2,18 @@ use std::future::Future;
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::pin::Pin;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SecondsFormat, Utc};
 use mindcore_runtime::ingest::{SourceDocument, SourceDocumentInput};
 use mindcore_runtime::minds::{self, CreateMind, Mind as MindRecord, MindStatus};
 use mindcore_runtime::scoped_read::write_receipt_value;
 use mindcore_runtime::{
-    activation, AbsorbCandidateOutcome, AccessMode, Capture, Cognition, ContextPack,
-    KnowledgeAdoptRequest, KnowledgeEntry, KnowledgeReadPlan, MemoryCandidatesListRequest,
-    MemoryCandidatesReviewDecision, MemoryGrantsGrantRequest, MemoryGrantsListRequest,
-    MemoryGrantsRevokeRequest, MemoryRecordsDeleteRequest, MemoryRecordsUpdateRequest,
-    MemorySubjectsEnsureRequest, MemoryWriteReceipt, MemoryWriteReceiptState, Mind, MindId,
-    MindProviders, Recall, SearchHit, SpiError, SpokeRejectCode, SpokeResult,
+    activation, AbsorbCandidateOutcome, AccessMode, Capture, Cognition, CognitionAppendRequest,
+    ContextPack, KnowledgeAdoptRequest, KnowledgeEntry, KnowledgeReadPlan,
+    MemoryCandidatesListRequest, MemoryCandidatesReviewDecision, MemoryGrantsGrantRequest,
+    MemoryGrantsListRequest, MemoryGrantsRevokeRequest, MemoryRecordsDeleteRequest,
+    MemoryRecordsUpdateRequest, MemorySubjectsEnsureRequest, MemoryWriteReceipt,
+    MemoryWriteReceiptState, Mind, MindId, MindProviders, Recall, SearchHit, SpiError,
+    SpokeRejectCode, SpokeResult, WriteLintReport, WriteLintRequest,
 };
 #[cfg(feature = "deliberation")]
 use mindcore_runtime::{CognitionTarget, DeliberateOutcome, Deliberation, Evidence};
@@ -23,7 +24,7 @@ use crate::context::{
     access_mode_str, open_mind_with, open_store_with, validate_mind_id, MindConfig, OpenedTenant,
     RuntimeComposition, TenantConfig,
 };
-use crate::error::{CliError, EXIT_INTERNAL, EXIT_NOT_AUTHORIZED};
+use crate::error::{CliError, EXIT_INTERNAL, EXIT_INVALID_INPUT, EXIT_NOT_AUTHORIZED};
 use crate::meta::{
     ENV_AUTHORITY_ROOT, ENV_JOURNAL_DIR, ENV_MIND_ID, ENV_MODE, ENV_PRINCIPAL_ID, ENV_TENANT,
 };
@@ -1207,6 +1208,76 @@ pub async fn cognition_read(mind: &Mind) -> Result<Value, CliError> {
     }
 }
 
+fn write_lint_failed_error(report: &WriteLintReport) -> CliError {
+    let violations =
+        serde_json::to_value(&report.violations).unwrap_or_else(|_| Value::Array(Vec::new()));
+    CliError::new(
+        "WRITE_LINT_FAILED",
+        "write failed lint checks",
+        Some(json!({
+            "code": "WRITE_LINT_FAILED",
+            "violations": violations,
+            "retry_class": "terminal",
+        })),
+        EXIT_INVALID_INPUT,
+    )
+}
+
+/// Read-only Write Lint precheck: return `{ok, violations}` when clean, otherwise the structured
+/// `WRITE_LINT_FAILED` refusal. Writes nothing.
+pub async fn lint_write(mind: &Mind, request: WriteLintRequest) -> Result<Value, CliError> {
+    match mind.lint_write(request).await {
+        SpokeResult::Ok(report) => {
+            if report.ok {
+                serde_json::to_value(&report).map_err(|err| {
+                    CliError::internal(format!("failed to serialize write lint report: {err}"))
+                })
+            } else {
+                Err(write_lint_failed_error(&report))
+            }
+        }
+        SpokeResult::Reject(reject) => Err(CliError::from_reject(reject)),
+    }
+}
+
+/// Admin-controlled cognition append through `Mind::cognition_append`.
+///
+/// The runtime owns live grants, idempotency replay, provenance, Write Lint, cited-evidence
+/// existence/readability and carrier revision checks; this wrapper only validates the boundary
+/// idempotency key and revision and renders the `CognitionAppendOutcome`.
+pub async fn cognition_append(
+    mind: &Mind,
+    allow_admin_writes: bool,
+    record: Value,
+    expected_carrier_revision: u64,
+    idempotency_key: &str,
+) -> Result<Value, CliError> {
+    if !allow_admin_writes {
+        return Err(CliError::admin_writes_disabled("cognition append"));
+    }
+    validate_idempotency_key(idempotency_key)?;
+    if expected_carrier_revision == 0 {
+        return Err(CliError::invalid_input(
+            "expected_carrier_revision must be greater than 0",
+        ));
+    }
+    let request = CognitionAppendRequest {
+        record,
+        expected_carrier_revision,
+        idempotency_key: idempotency_key.to_owned(),
+    };
+    match mind.cognition_append(request).await {
+        SpokeResult::Ok(outcome) => Ok(json!({
+            "record_id": outcome.record_id,
+            "carrier_revision": outcome.carrier_revision,
+            "append_seq": outcome.append_seq,
+            "receipt": receipt_to_json(&outcome.receipt),
+            "replayed": outcome.replayed,
+        })),
+        SpokeResult::Reject(reject) => Err(CliError::from_reject(reject)),
+    }
+}
+
 pub async fn read_source(
     mind: &Mind,
     entry_id: &str,
@@ -1961,6 +2032,514 @@ fn receipt_to_json(receipt: &MemoryWriteReceipt) -> Value {
     })
 }
 
+const KNOWLEDGE_SHORTHAND_KEYS: &[&str] = &[
+    "canonical_name",
+    "title",
+    "summary",
+    "content",
+    "text",
+    "entry_type",
+    "entry_id",
+    "status",
+    "schema_version",
+    "revision",
+    "tags",
+    "source_id",
+    "source_anchor",
+];
+
+const COGNITION_SHORTHAND_KEYS: &[&str] = &[
+    "statement",
+    "evidence",
+    "record_id",
+    "kind",
+    "holder_id",
+    "target_id",
+    "q_value",
+    "assessor_id",
+    "assessed_at",
+    "effective_at",
+];
+
+const REVIEW_SHORTHAND_KEYS: &[&str] = &[
+    "action",
+    "rationale",
+    "reason",
+    "content_override",
+    "kind",
+    "fragments",
+];
+
+fn opt_string_arg(args: &Value, field: &str) -> Result<Option<String>, CliError> {
+    match args.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value.clone())),
+        Some(_) => Err(CliError::invalid_input(format!(
+            "field '{field}' must be a string"
+        ))),
+    }
+}
+
+fn opt_u64_arg(args: &Value, field: &str) -> Result<Option<u64>, CliError> {
+    match args.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(number)) => number.as_u64().map(Some).ok_or_else(|| {
+            CliError::invalid_input(format!("field '{field}' must be an unsigned integer"))
+        }),
+        Some(_) => Err(CliError::invalid_input(format!(
+            "field '{field}' must be an unsigned integer"
+        ))),
+    }
+}
+
+fn opt_string_array_arg(args: &Value, field: &str) -> Result<Option<Vec<String>>, CliError> {
+    match args.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for (index, item) in items.iter().enumerate() {
+                let value = item.as_str().ok_or_else(|| {
+                    CliError::invalid_input(format!("field '{field}[{index}]' must be a string"))
+                })?;
+                out.push(value.to_owned());
+            }
+            Ok(Some(out))
+        }
+        Some(_) => Err(CliError::invalid_input(format!(
+            "field '{field}' must be an array of strings"
+        ))),
+    }
+}
+
+fn shorthand_key_present(args: &Value, keys: &[&str]) -> bool {
+    keys.iter()
+        .any(|key| args.get(*key).is_some_and(|value| !value.is_null()))
+}
+
+fn fnv1a64_hash(parts: &[&str]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for part in parts {
+        for byte in part.as_bytes() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+fn short_hash(parts: &[&str]) -> String {
+    let hex = format!("{:016x}", fnv1a64_hash(parts));
+    hex[..12].to_owned()
+}
+
+fn shorthand_slug(text: &str) -> String {
+    let mut out = String::new();
+    for ch in text.chars() {
+        let normalized = if ch.is_ascii_alphanumeric() {
+            ch.to_ascii_lowercase()
+        } else {
+            '-'
+        };
+        if normalized == '-' && (out.is_empty() || out.ends_with('-')) {
+            continue;
+        }
+        out.push(normalized);
+        if out.len() >= 32 {
+            break;
+        }
+    }
+    let trimmed = out.trim_matches('-').to_owned();
+    if trimmed.is_empty() {
+        "entry".to_owned()
+    } else {
+        trimmed
+    }
+}
+
+fn resolve_canonical_name(args: &Value) -> Result<String, CliError> {
+    let canonical = opt_string_arg(args, "canonical_name")?;
+    let title = opt_string_arg(args, "title")?;
+    let name = match (canonical, title) {
+        (Some(a), Some(b)) if a != b => {
+            return Err(CliError::invalid_input(
+                "canonical_name and title must match when both are provided",
+            ))
+        }
+        (Some(a), _) | (_, Some(a)) => a,
+        (None, None) => return Err(CliError::invalid_input(
+            "shorthand knowledge entry requires 'canonical_name' or 'title' (or pass raw 'entry')",
+        )),
+    };
+    if name.trim().is_empty() {
+        return Err(CliError::invalid_input("canonical_name must not be empty"));
+    }
+    Ok(name)
+}
+
+fn resolve_text_arg(args: &Value, first: &str, second: &str) -> Result<Option<String>, CliError> {
+    let a = opt_string_arg(args, first)?;
+    let b = opt_string_arg(args, second)?;
+    match (a, b) {
+        (Some(a), Some(b)) if a != b => Err(CliError::invalid_input(format!(
+            "{first} and {second} must match when both are provided"
+        ))),
+        (Some(a), _) | (_, Some(a)) => Ok(Some(a)),
+        (None, None) => Ok(None),
+    }
+}
+
+fn build_source_anchor(
+    args: &Value,
+    source_id: &Option<String>,
+    entry_id: &str,
+) -> Result<Value, CliError> {
+    let explicit = match args.get("source_anchor") {
+        None | Some(Value::Null) => None,
+        Some(value) if value.is_object() => Some(value.clone()),
+        Some(_) => {
+            return Err(CliError::invalid_input(
+                "field 'source_anchor' must be a JSON object",
+            ))
+        }
+    };
+    let mut anchor = explicit.unwrap_or_else(|| json!({}));
+    let resolved_source_id = match source_id {
+        Some(id) if !id.trim().is_empty() => id.clone(),
+        _ => anchor
+            .get("source_id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.trim().is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("manual:{entry_id}")),
+    };
+    if anchor.get("schema_version").is_none() {
+        anchor["schema_version"] = json!(1);
+    }
+    if anchor.get("source_id").is_none() {
+        anchor["source_id"] = Value::String(resolved_source_id);
+    }
+    if !anchor.get("extensions").is_some_and(Value::is_object) {
+        anchor["extensions"] = json!({ "mindcore": {} });
+    } else if anchor["extensions"].get("mindcore").is_none() {
+        anchor["extensions"]["mindcore"] = json!({});
+    }
+    Ok(anchor)
+}
+
+/// Build a valid `KnowledgeEntry` from raw `entry` or ergonomic shorthand arguments.
+///
+/// Raw `entry` stays unchanged when no shorthand key is present; mixing raw and shorthand fields
+/// is `INVALID_INPUT`.
+pub fn build_knowledge_entry_from_args(
+    args: &Value,
+    idempotency_key: &str,
+) -> Result<KnowledgeEntry, CliError> {
+    let raw = match args.get("entry") {
+        None | Some(Value::Null) => None,
+        Some(value) if value.is_object() => Some(value),
+        Some(_) => {
+            return Err(CliError::invalid_input(
+                "field 'entry' must be a JSON object",
+            ))
+        }
+    };
+    let shorthand = shorthand_key_present(args, KNOWLEDGE_SHORTHAND_KEYS);
+    if raw.is_some() && shorthand {
+        return Err(CliError::invalid_input(
+            "provide either raw 'entry' or shorthand fields, not both",
+        ));
+    }
+    if let Some(entry) = raw {
+        return serde_json::from_value(entry.clone())
+            .map_err(|err| CliError::invalid_input(format!("invalid KnowledgeEntry: {err}")));
+    }
+    let canonical_name = resolve_canonical_name(args)?;
+    let summary_arg = opt_string_arg(args, "summary")?;
+    let content_arg = resolve_text_arg(args, "content", "text")?;
+    let (summary, extra_content) = match (summary_arg, content_arg) {
+        (Some(summary), Some(content)) => (Some(summary), Some(content)),
+        (Some(summary), None) => (Some(summary), None),
+        (None, Some(content)) => (Some(content), None),
+        (None, None) => (None, None),
+    };
+    let entry_type = opt_string_arg(args, "entry_type")?.unwrap_or_else(|| "fact".to_owned());
+    let status = opt_string_arg(args, "status")?.unwrap_or_else(|| "confirmed".to_owned());
+    let schema_version = opt_u64_arg(args, "schema_version")?.unwrap_or(1);
+    if schema_version == 0 {
+        return Err(CliError::invalid_input(
+            "field 'schema_version' must be greater than 0",
+        ));
+    }
+    let revision = opt_u64_arg(args, "revision")?.unwrap_or(1);
+    let tags = opt_string_array_arg(args, "tags")?.unwrap_or_default();
+    let entry_id = match opt_string_arg(args, "entry_id")? {
+        Some(id) if !id.trim().is_empty() => id,
+        Some(_) => return Err(CliError::invalid_input("entry_id must not be empty")),
+        None => format!(
+            "ke.{}-{}",
+            shorthand_slug(&canonical_name),
+            short_hash(&[&canonical_name, idempotency_key])
+        ),
+    };
+    let source_id = opt_string_arg(args, "source_id")?;
+    let source_anchor = build_source_anchor(args, &source_id, &entry_id)?;
+    let mut body = Map::new();
+    if let Some(summary) = summary {
+        body.insert("summary".to_owned(), Value::String(summary));
+    }
+    if !tags.is_empty() {
+        body.insert("tags".to_owned(), json!(tags));
+    }
+    if let Some(content) = extra_content {
+        body.insert("state".to_owned(), json!({ "content": content }));
+    }
+    let entry_json = json!({
+        "entry_id": entry_id,
+        "entry_type": entry_type,
+        "canonical_name": canonical_name,
+        "status": status,
+        "schema_version": schema_version,
+        "revision": revision,
+        "body": Value::Object(body),
+        "extensions": {},
+        "modules": {},
+        "source_anchor": source_anchor,
+    });
+    serde_json::from_value(entry_json)
+        .map_err(|err| CliError::invalid_input(format!("invalid shorthand KnowledgeEntry: {err}")))
+}
+
+fn normalize_evidence(value: Option<&Value>) -> Result<Vec<Value>, CliError> {
+    let Some(value) = value.filter(|v| !v.is_null()) else {
+        return Err(CliError::invalid_input(
+            "shorthand cognition append requires non-empty 'evidence' array (or pass raw 'record')",
+        ));
+    };
+    let items = value.as_array().ok_or_else(|| {
+        CliError::invalid_input(
+            "field 'evidence' must be an array of id strings or {kind,id} objects",
+        )
+    })?;
+    if items.is_empty() {
+        return Err(CliError::invalid_input(
+            "field 'evidence' must not be empty",
+        ));
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        match item {
+            Value::String(id) if !id.trim().is_empty() => {
+                let kind = if id.starts_with("rec") {
+                    "memory_record"
+                } else {
+                    "knowledge_entry"
+                };
+                out.push(json!({
+                    "kind": kind,
+                    "namespace": "mindcore",
+                    "id": id,
+                }));
+            }
+            Value::Object(object) => {
+                let id = object
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.trim().is_empty())
+                    .ok_or_else(|| {
+                        CliError::invalid_input(format!(
+                            "evidence[{index}] requires a non-empty string 'id'"
+                        ))
+                    })?;
+                let kind = object
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .filter(|kind| !kind.trim().is_empty())
+                    .unwrap_or("knowledge_entry");
+                let namespace = object
+                    .get("namespace")
+                    .and_then(Value::as_str)
+                    .filter(|namespace| !namespace.trim().is_empty())
+                    .unwrap_or("mindcore");
+                out.push(json!({
+                    "kind": kind,
+                    "namespace": namespace,
+                    "id": id,
+                }));
+            }
+            _ => {
+                return Err(CliError::invalid_input(format!(
+                    "evidence[{index}] must be an id string or {{kind,id}} object"
+                )))
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Build a belief cognition record from raw `record` or ergonomic shorthand arguments.
+///
+/// The belief shape mirrors the runtime's validated belief record: `kind`/`order`/`record_id`,
+/// `holder`/`target`/`assessor`, `assessor_role`, `basis.evidence`, `assessment_context`, `view`,
+/// `q`, timestamps and `extensions`. Mixing raw `record` with shorthand keys is `INVALID_INPUT`.
+pub fn build_cognition_record_from_args(
+    args: &Value,
+    principal_id: &str,
+    carrier_entry_id: &str,
+    mind_id: &str,
+    idempotency_key: &str,
+) -> Result<Value, CliError> {
+    let raw = match args.get("record") {
+        None | Some(Value::Null) => None,
+        Some(value) if value.is_object() => Some(value),
+        Some(_) => {
+            return Err(CliError::invalid_input(
+                "field 'record' must be a JSON object",
+            ))
+        }
+    };
+    let shorthand = shorthand_key_present(args, COGNITION_SHORTHAND_KEYS);
+    if raw.is_some() && shorthand {
+        return Err(CliError::invalid_input(
+            "provide either raw 'record' or shorthand fields, not both",
+        ));
+    }
+    if let Some(record) = raw {
+        return Ok(record.clone());
+    }
+    let statement = opt_string_arg(args, "statement")?
+        .filter(|statement| !statement.trim().is_empty())
+        .ok_or_else(|| {
+            CliError::invalid_input(
+                "shorthand cognition append requires non-empty 'statement' (or pass raw 'record')",
+            )
+        })?;
+    let kind = opt_string_arg(args, "kind")?.unwrap_or_else(|| "belief".to_owned());
+    if kind != "belief" {
+        return Err(CliError::invalid_input(format!(
+            "shorthand cognition append supports kind 'belief' only; pass raw 'record' for kind '{kind}'"
+        )));
+    }
+    let record_id = match opt_string_arg(args, "record_id")? {
+        Some(id) if !id.trim().is_empty() => id,
+        Some(_) => return Err(CliError::invalid_input("record_id must not be empty")),
+        None => format!("cog_{}", short_hash(&[&statement, idempotency_key])),
+    };
+    let holder_id = match opt_string_arg(args, "holder_id")? {
+        Some(id) if !id.trim().is_empty() => id,
+        Some(_) => return Err(CliError::invalid_input("holder_id must not be empty")),
+        None => carrier_entry_id.to_owned(),
+    };
+    let target_id = match opt_string_arg(args, "target_id")? {
+        Some(id) if !id.trim().is_empty() => id,
+        Some(_) => return Err(CliError::invalid_input("target_id must not be empty")),
+        None => format!("prop_{record_id}"),
+    };
+    let assessor_id = match opt_string_arg(args, "assessor_id")? {
+        Some(id) if !id.trim().is_empty() => id,
+        Some(_) => return Err(CliError::invalid_input("assessor_id must not be empty")),
+        None => principal_id.to_owned(),
+    };
+    let q_value = match args.get("q_value") {
+        None | Some(Value::Null) => 0.8,
+        Some(value) => value
+            .as_f64()
+            .filter(|number| number.is_finite() && (0.0..=1.0).contains(number))
+            .ok_or_else(|| {
+                CliError::invalid_input("field 'q_value' must be a number between 0 and 1")
+            })?,
+    };
+    let evidence = normalize_evidence(args.get("evidence"))?;
+    let now = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
+    let assessed_at = opt_string_arg(args, "assessed_at")?.unwrap_or_else(|| now.clone());
+    let effective_at = opt_string_arg(args, "effective_at")?.unwrap_or(now);
+    Ok(json!({
+        "kind": "belief",
+        "order": 1,
+        "record_id": record_id,
+        "holder": {
+            "kind": "knowledge_entry",
+            "namespace": "mindcore",
+            "id": holder_id,
+        },
+        "target": {
+            "carrier": {
+                "kind": "knowledge_entry",
+                "namespace": "mindcore",
+                "id": carrier_entry_id,
+            },
+            "target_id": target_id,
+            "kind": "proposition",
+            "text": statement,
+        },
+        "assessor": {
+            "kind": "principal",
+            "namespace": "mindcore",
+            "id": assessor_id,
+        },
+        "assessor_role": "holder_self_report",
+        "basis": {
+            "kind": "evidence",
+            "evidence": evidence,
+        },
+        "assessment_context": { "context_id": mind_id },
+        "assessed_at": assessed_at,
+        "effective_at": effective_at,
+        "view": "current",
+        "q": {
+            "value": q_value,
+            "assertion": "belief_attribution",
+            "method": "two_witness_reports",
+            "calibration": "uncalibrated",
+        },
+        "extensions": {},
+    }))
+}
+
+/// Build a `MemoryCandidatesReviewDecision` from raw `decision` or shorthand `action` + optional
+/// decision fields. Mixing raw `decision` with shorthand keys is `INVALID_INPUT`.
+pub fn build_review_decision_from_args(
+    args: &Value,
+) -> Result<MemoryCandidatesReviewDecision, CliError> {
+    let raw = match args.get("decision") {
+        None | Some(Value::Null) => None,
+        Some(value) if value.is_object() => Some(value),
+        Some(_) => {
+            return Err(CliError::invalid_input(
+                "field 'decision' must be a JSON object",
+            ))
+        }
+    };
+    let shorthand = shorthand_key_present(args, REVIEW_SHORTHAND_KEYS);
+    if raw.is_some() && shorthand {
+        return Err(CliError::invalid_input(
+            "provide either raw 'decision' or shorthand fields, not both",
+        ));
+    }
+    if let Some(decision) = raw {
+        return serde_json::from_value(decision.clone())
+            .map_err(|err| CliError::invalid_input(format!("invalid review decision: {err}")));
+    }
+    let action = opt_string_arg(args, "action")?.ok_or_else(|| {
+        CliError::invalid_input("missing required field 'action' (or pass raw 'decision')")
+    })?;
+    let mut decision = Map::new();
+    decision.insert("action".to_owned(), Value::String(action));
+    for field in ["content_override", "kind", "fragments"] {
+        if let Some(value) = args.get(field).filter(|value| !value.is_null()) {
+            decision.insert(field.to_owned(), value.clone());
+        }
+    }
+    if let Some(rationale) = opt_string_arg(args, "rationale")? {
+        decision.insert("rationale".to_owned(), Value::String(rationale));
+    } else if let Some(reason) = opt_string_arg(args, "reason")? {
+        decision.insert("rationale".to_owned(), Value::String(reason));
+    }
+    serde_json::from_value(Value::Object(decision))
+        .map_err(|err| CliError::invalid_input(format!("invalid review decision: {err}")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2045,5 +2624,187 @@ mod tests {
                 err.message
             );
         }
+    }
+
+    #[test]
+    fn knowledge_shorthand_builds_valid_entry_with_defaults_and_deterministic_id() {
+        let args = json!({
+            "title": "North Gate Policy",
+            "summary": "the north gate closes at dusk",
+            "text": "longer explanation",
+            "tags": ["policy", "gate"],
+        });
+        let entry = build_knowledge_entry_from_args(&args, "key-1").expect("entry");
+        assert_eq!(entry.canonical_name.as_str(), "North Gate Policy");
+        assert_eq!(entry.entry_type, "fact");
+        assert_eq!(entry.status, "confirmed");
+        assert_eq!(entry.schema_version.get(), 1);
+        assert_eq!(entry.revision, Some(1));
+        assert_eq!(
+            entry.body.summary.as_deref(),
+            Some("the north gate closes at dusk")
+        );
+        assert_eq!(entry.body.tags, vec!["policy", "gate"]);
+        assert_eq!(
+            entry.body.state.get("content"),
+            Some(&json!("longer explanation"))
+        );
+        let expected_id = format!(
+            "ke.{}-{}",
+            shorthand_slug("North Gate Policy"),
+            short_hash(&["North Gate Policy", "key-1"])
+        );
+        assert_eq!(entry.entry_id, expected_id);
+        let anchor = entry.source_anchor.as_ref().expect("anchor");
+        assert_eq!(anchor.source_id, format!("manual:{expected_id}"));
+        assert_eq!(anchor.schema_version.get(), 1);
+        assert!(anchor
+            .extensions
+            .0
+            .keys()
+            .any(|key| key.as_str() == "mindcore"));
+
+        let again = build_knowledge_entry_from_args(&args, "key-1").expect("entry again");
+        assert_eq!(again.entry_id, expected_id);
+        let other_key = build_knowledge_entry_from_args(&args, "key-2").expect("other key");
+        assert_ne!(other_key.entry_id, expected_id);
+    }
+
+    #[test]
+    fn knowledge_shorthand_respects_explicit_fields_and_rejects_raw_mixing() {
+        let args = json!({
+            "canonical_name": "Explicit Entry",
+            "summary": "explicit summary",
+            "entry_id": "ke.explicit",
+            "entry_type": "character",
+            "status": "provisional",
+            "schema_version": 2,
+            "revision": 3,
+            "source_anchor": {
+                "source_id": "docs/source",
+                "label": "Source Label"
+            },
+        });
+        let entry = build_knowledge_entry_from_args(&args, "key").expect("entry");
+        assert_eq!(entry.entry_id, "ke.explicit");
+        assert_eq!(entry.entry_type, "character");
+        assert_eq!(entry.status, "provisional");
+        assert_eq!(entry.schema_version.get(), 2);
+        assert_eq!(entry.revision, Some(3));
+        let anchor = entry.source_anchor.as_ref().expect("anchor");
+        assert_eq!(anchor.source_id, "docs/source");
+        assert_eq!(anchor.label.as_deref(), Some("Source Label"));
+        assert!(anchor
+            .extensions
+            .0
+            .keys()
+            .any(|key| key.as_str() == "mindcore"));
+
+        let mixed = json!({
+            "entry": {
+                "entry_id": "ke.raw",
+                "entry_type": "fact",
+                "canonical_name": "Raw",
+                "status": "confirmed",
+                "schema_version": 1,
+                "body": {},
+                "extensions": {},
+                "modules": {}
+            },
+            "summary": "mixing is refused",
+        });
+        let err = build_knowledge_entry_from_args(&mixed, "key").unwrap_err();
+        assert_eq!(err.code, "INVALID_INPUT");
+    }
+
+    #[test]
+    fn cognition_shorthand_builds_valid_belief_record_and_rejects_mixing() {
+        let args = json!({
+            "statement": "the gate closes at dusk",
+            "evidence": ["ke.evidence", {"kind": "memory_record", "id": "rec_live"}],
+            "record_id": "cog_gate",
+            "q_value": 0.6,
+        });
+        let record = build_cognition_record_from_args(
+            &args,
+            "agent_pm",
+            "ke_carrier",
+            "mind_test",
+            "cog-key",
+        )
+        .expect("record");
+        assert_eq!(record["kind"], "belief");
+        assert_eq!(record["order"], 1);
+        assert_eq!(record["record_id"], "cog_gate");
+        assert_eq!(record["holder"]["id"], "ke_carrier");
+        assert_eq!(record["target"]["carrier"]["id"], "ke_carrier");
+        assert_eq!(record["target"]["target_id"], "prop_cog_gate");
+        assert_eq!(record["target"]["text"], "the gate closes at dusk");
+        assert_eq!(record["assessor"]["id"], "agent_pm");
+        assert_eq!(record["assessor_role"], "holder_self_report");
+        assert_eq!(record["basis"]["kind"], "evidence");
+        assert_eq!(
+            record["basis"]["evidence"],
+            json!([
+                {"kind": "knowledge_entry", "namespace": "mindcore", "id": "ke.evidence"},
+                {"kind": "memory_record", "namespace": "mindcore", "id": "rec_live"}
+            ])
+        );
+        assert_eq!(record["assessment_context"]["context_id"], "mind_test");
+        assert_eq!(record["view"], "current");
+        assert_eq!(record["q"]["value"], 0.6);
+        assert_eq!(record["q"]["assertion"], "belief_attribution");
+        assert_eq!(record["extensions"], json!({}));
+        assert!(record["assessed_at"]
+            .as_str()
+            .is_some_and(|s| s.ends_with('Z')));
+
+        let mixed = json!({
+            "record": {"kind": "belief", "record_id": "cog_raw"},
+            "statement": "mixed",
+        });
+        let err = build_cognition_record_from_args(
+            &mixed,
+            "agent_pm",
+            "ke_carrier",
+            "mind_test",
+            "cog-key",
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "INVALID_INPUT");
+
+        let no_evidence = json!({"statement": "no evidence"});
+        let err = build_cognition_record_from_args(
+            &no_evidence,
+            "agent_pm",
+            "ke_carrier",
+            "mind_test",
+            "cog-key",
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "INVALID_INPUT");
+    }
+
+    #[test]
+    fn review_shorthand_maps_action_fields_and_rejects_mixing() {
+        let drop: MemoryCandidatesReviewDecision =
+            build_review_decision_from_args(&json!({"action": "drop", "reason": "duplicate"}))
+                .expect("drop decision");
+        assert_eq!(
+            serde_json::to_value(&drop).expect("decision json"),
+            json!({"action": "drop", "rationale": "duplicate"})
+        );
+        let promote = build_review_decision_from_args(&json!({"action": "promote"}))
+            .expect("promote decision");
+        assert_eq!(
+            serde_json::to_value(&promote).expect("decision json"),
+            json!({"action": "promote"})
+        );
+        let mixed = json!({
+            "decision": {"action": "drop"},
+            "action": "drop",
+        });
+        let err = build_review_decision_from_args(&mixed).unwrap_err();
+        assert_eq!(err.code, "INVALID_INPUT");
     }
 }
