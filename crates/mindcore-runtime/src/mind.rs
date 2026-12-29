@@ -4124,7 +4124,7 @@ impl Mind {
 
         let knowledge_texts: Vec<String> = knowledge
             .iter()
-            .map(|entry| knowledge_entry_text(entry))
+            .map(knowledge_entry_text)
             .collect();
         let section_texts: Vec<String> = sections.iter().map(|(_, _, text)| text.clone()).collect();
         let record_texts: Vec<String> = records.iter().map(|(_, _, text)| text.clone()).collect();
