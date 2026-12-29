@@ -4577,9 +4577,10 @@ impl Mind {
             .and_then(|current| u64::try_from(current).ok().map(|current| current.max(1)))
             == Some(revision);
         if !fresh {
+            let _ = guard.rollback().await;
             return;
         }
-        if matches!(
+        let stored = matches!(
             vector_store::upsert_knowledge_vector(
                 &mut **guard,
                 &self.row.knowledge.collection,
@@ -4590,8 +4591,11 @@ impl Mind {
             )
             .await,
             SpokeResult::Ok(())
-        ) {
+        );
+        if stored {
             let _ = guard.commit().await;
+        } else {
+            let _ = guard.rollback().await;
         }
     }
 
@@ -4666,9 +4670,10 @@ impl Mind {
             .and_then(|current| u64::try_from(current).ok().map(|current| current.max(1)))
             == Some(revision);
         if !fresh {
+            let _ = guard.rollback().await;
             return;
         }
-        if matches!(
+        let stored = matches!(
             vector_store::upsert_record_vector(
                 &mut **guard,
                 record_id,
@@ -4678,8 +4683,11 @@ impl Mind {
             )
             .await,
             SpokeResult::Ok(())
-        ) {
+        );
+        if stored {
             let _ = guard.commit().await;
+        } else {
+            let _ = guard.rollback().await;
         }
     }
 
@@ -4773,6 +4781,7 @@ impl Mind {
         .fetch_all(&mut **guard)
         .await;
         let Ok(current) = current else {
+            let _ = guard.rollback().await;
             return;
         };
         let live: std::collections::HashMap<String, String> = current.into_iter().collect();
@@ -4798,7 +4807,9 @@ impl Mind {
                 break;
             }
         }
-        if !failed {
+        if failed {
+            let _ = guard.rollback().await;
+        } else {
             let _ = guard.commit().await;
         }
     }

@@ -144,7 +144,9 @@ adapter's or the gate's own code, and a revision below an entry's floor answers 
 External content writes run the shared zero-LLM, zero-network Write Lint engine
 (`mindcore_base::write_lint`). The covered entry points are `capture` (including recursive
 secret, control-character and length scanning of the preserved `content.structured` and
-`content.cognition` subtrees, with the blank/placeholder floor specific to `content.text`),
+`content.cognition` subtrees; the blank/placeholder floor applies to nonblank `content.text`,
+while blank or whitespace-only memory capture follows the existing zero-candidate drop path
+without emitting `blank_content`),
 `absorb` (the same capture content, preserved subtrees and typed provenance before its workflow
 opens), `create_record` and `update_record` content, `knowledge_put`, `knowledge_put_carrier`,
 `write_document`, `import_documents` / `import_source_documents`, `cognition_append`, and the

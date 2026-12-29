@@ -14,12 +14,14 @@ use mindcore_runtime::spoke::entry::activation;
 use mindcore_runtime::spoke::entry::catchup::{catch_up, CatchUpOutcome};
 use mindcore_runtime::spoke::entry::TenantRepos;
 use mindcore_runtime::{
-    Capture, Embedder, EmbeddingIdentity, Mind, MindProviders, Principal, ReindexVectorsReport,
-    SpokeRejectCode, SpokeResult, TenantAuthorities,
+    Capture, Embedder, EmbeddingIdentity, MemoryRecordsUpdateRequest, Mind, MindProviders,
+    Principal, ReindexVectorsReport, SpokeRejectCode, SpokeResult, TenantAuthorities,
 };
 use mindcore_spi::knowledge::{DocumentRef, DocumentStore, StageRequest};
 use mindcore_spi::{ChannelReadiness, RetrievalInput, SpiError, VectorQuery, VisibleSet};
-use mindcore_sqlite::vectors::{identity_hash, read_document_vectors, read_knowledge_vectors};
+use mindcore_sqlite::vectors::{
+    identity_hash, read_document_vectors, read_knowledge_vectors, read_record_vectors,
+};
 use mindcore_sqlite::MindStore;
 use serde_json::json;
 use spoke_schemas::data::knowledge_entry::{KnowledgeEntryBody, KnowledgeEntryCanonicalName};
@@ -198,6 +200,17 @@ impl Fixture {
     }
 
     async fn write_fact(&self, handle: &Mind, entry_id: &str, summary: &str, key: &str) {
+        self.put_fact(handle, entry_id, summary, None, key).await;
+    }
+
+    async fn put_fact(
+        &self,
+        handle: &Mind,
+        entry_id: &str,
+        summary: &str,
+        expected_base_revision: Option<u64>,
+        key: &str,
+    ) {
         let entry = KnowledgeEntry {
             adoption_anchor: None,
             body: KnowledgeEntryBody {
@@ -226,7 +239,9 @@ impl Fixture {
             status: "confirmed".to_owned(),
             updated_at: None,
         };
-        ok(handle.knowledge_put(entry, None, key).await);
+        ok(handle
+            .knowledge_put(entry, expected_base_revision, key)
+            .await);
     }
 
     async fn publish_document(&self, entry_id: &str, bytes: &[u8]) -> Arc<GitDocumentStore> {
@@ -1162,5 +1177,251 @@ async fn document_update_during_embedding_does_not_write_a_stale_vector() {
             .any(|(section, fingerprint, _)| section == "source"
                 && fingerprint == &current_fingerprint),
         "a later reindex stores the current body under its fingerprint: {stored:?}"
+    );
+}
+
+fn record_update_request(
+    mind: &str,
+    record_id: &str,
+    expected_revision: u64,
+    text: &str,
+    key: &str,
+) -> MemoryRecordsUpdateRequest {
+    serde_json::from_value(json!({
+        "space_id": mind,
+        "record_id": record_id,
+        "expected_revision": expected_revision,
+        "content": { "text": text },
+        "idempotency_key": key,
+    }))
+    .expect("record update request")
+}
+
+struct KnowledgeUpdateDuringEmbed {
+    identity: EmbeddingIdentity,
+    updater: tokio::sync::Mutex<Option<Mind>>,
+    updated: AtomicBool,
+}
+
+#[async_trait]
+impl Embedder for KnowledgeUpdateDuringEmbed {
+    fn identity(&self) -> Option<&EmbeddingIdentity> {
+        Some(&self.identity)
+    }
+
+    async fn embed_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, SpiError> {
+        if !self.updated.swap(true, Ordering::SeqCst) {
+            if let Some(handle) = self.updater.lock().await.as_ref() {
+                let entry = KnowledgeEntry {
+                    adoption_anchor: None,
+                    body: KnowledgeEntryBody {
+                        summary: Some("south harbor".to_owned()),
+                        ..KnowledgeEntryBody::default()
+                    },
+                    canonical_name: KnowledgeEntryCanonicalName::try_from("fact.fresh".to_owned())
+                        .expect("canonical name"),
+                    created_at: None,
+                    disclosure: None,
+                    entry_id: "fact.fresh".to_owned(),
+                    entry_type: "fact".to_owned(),
+                    extensions: Default::default(),
+                    modules: Default::default(),
+                    owner: None,
+                    revision: Some(1),
+                    schema_version: std::num::NonZeroU64::new(1).expect("schema baseline"),
+                    source_anchor: Some(
+                        serde_json::from_value(json!({
+                            "schema_version": 1,
+                            "source_id": "docs/fact.fresh",
+                            "extensions": {"mindcore": {}}
+                        }))
+                        .expect("anchor"),
+                    ),
+                    status: "confirmed".to_owned(),
+                    updated_at: None,
+                };
+                ok(handle
+                    .knowledge_put(entry, Some(2), "put-during-embed")
+                    .await);
+            }
+        }
+        Ok(texts.iter().map(|text| vector_for(text)).collect())
+    }
+}
+
+#[tokio::test]
+async fn knowledge_update_during_embedding_does_not_write_a_stale_vector_and_keeps_handle_usable() {
+    let fixture = fixture().await;
+    let updater = fixture.handle().await;
+    fixture
+        .write_fact(&updater, "fact.fresh", "north gate", "put-fresh-1")
+        .await;
+
+    let embedder = Arc::new(KnowledgeUpdateDuringEmbed {
+        identity: identity(),
+        updater: tokio::sync::Mutex::new(Some(updater)),
+        updated: AtomicBool::new(false),
+    });
+    let writer = fixture.handle_with(Some(embedder)).await;
+    fixture
+        .put_fact(
+            &writer,
+            "fact.fresh",
+            "north gate v2",
+            Some(1),
+            "put-writer-update",
+        )
+        .await;
+
+    let active = identity();
+    let hash = ok(identity_hash(
+        &active.provider_id,
+        &active.model_id,
+        &active.model_version,
+        active.dim,
+    ));
+    let mut lease = fixture.store.connection().acquire().await.expect("conn");
+    let rows = ok(read_knowledge_vectors(
+        &mut *lease,
+        &fixture.collection,
+        &hash,
+        &[("fact.fresh", 2), ("fact.fresh", 3)],
+        active.dim,
+    )
+    .await);
+    assert!(
+        rows.iter().all(Option::is_none),
+        "a stale revision auto-fill stores no vector: {rows:?}"
+    );
+    drop(lease);
+
+    fixture
+        .write_fact(&writer, "fact.after", "north gate after", "put-after")
+        .await;
+    let current = ok(writer.knowledge_get("fact.fresh", None).await);
+    assert_eq!(current.body.summary.as_deref(), Some("south harbor"));
+    assert_eq!(current.revision, Some(3));
+    let written = ok(writer.knowledge_get("fact.after", None).await);
+    assert_eq!(written.body.summary.as_deref(), Some("north gate after"));
+    let mut lease = fixture.store.connection().acquire().await.expect("conn");
+    let stored = ok(read_knowledge_vectors(
+        &mut *lease,
+        &fixture.collection,
+        &hash,
+        &[("fact.after", 1)],
+        active.dim,
+    )
+    .await);
+    assert!(
+        stored[0].is_some(),
+        "the same handle still auto-fills a fresh write: {stored:?}"
+    );
+}
+
+struct MemoryUpdateDuringEmbed {
+    identity: EmbeddingIdentity,
+    updater: tokio::sync::Mutex<Option<Mind>>,
+    mind: String,
+    record_id: String,
+    updated: AtomicBool,
+}
+
+#[async_trait]
+impl Embedder for MemoryUpdateDuringEmbed {
+    fn identity(&self) -> Option<&EmbeddingIdentity> {
+        Some(&self.identity)
+    }
+
+    async fn embed_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, SpiError> {
+        if !self.updated.swap(true, Ordering::SeqCst) {
+            if let Some(handle) = self.updater.lock().await.as_ref() {
+                let request = record_update_request(
+                    &self.mind,
+                    &self.record_id,
+                    2,
+                    "south harbor",
+                    "rec-during-embed",
+                );
+                ok(handle.update_record(&request).await);
+            }
+        }
+        Ok(texts.iter().map(|text| vector_for(text)).collect())
+    }
+}
+
+#[tokio::test]
+async fn memory_update_during_embedding_does_not_write_a_stale_vector_and_keeps_handle_usable() {
+    let fixture = fixture().await;
+    fixture.ensure_subject().await;
+    let updater = fixture.handle().await;
+    let record_id = fixture
+        .create_memory(&updater, "mem-fresh", "north gate")
+        .await;
+
+    let embedder = Arc::new(MemoryUpdateDuringEmbed {
+        identity: identity(),
+        updater: tokio::sync::Mutex::new(Some(updater)),
+        mind: fixture.mind.clone(),
+        record_id: record_id.clone(),
+        updated: AtomicBool::new(false),
+    });
+    let writer = fixture.handle_with(Some(embedder)).await;
+    ok(writer
+        .update_record(&record_update_request(
+            &fixture.mind,
+            &record_id,
+            1,
+            "north gate v2",
+            "rec-writer-update",
+        ))
+        .await);
+
+    let active = identity();
+    let hash = ok(identity_hash(
+        &active.provider_id,
+        &active.model_id,
+        &active.model_version,
+        active.dim,
+    ));
+    let mut lease = fixture.store.connection().acquire().await.expect("conn");
+    let rows = ok(read_record_vectors(
+        &mut *lease,
+        &hash,
+        &[(&record_id, 2), (&record_id, 3)],
+        active.dim,
+    )
+    .await);
+    assert!(
+        rows.iter().all(Option::is_none),
+        "a stale revision auto-fill stores no vector: {rows:?}"
+    );
+    drop(lease);
+
+    ok(writer
+        .update_record(&record_update_request(
+            &fixture.mind,
+            &record_id,
+            3,
+            "south harbor after",
+            "rec-writer-after",
+        ))
+        .await);
+    let read = serde_json::to_value(ok(writer
+        .get_record(
+            &serde_json::from_value(json!({
+                "space_id": fixture.mind,
+                "record_id": record_id,
+            }))
+            .expect("get request"),
+        )
+        .await))
+    .expect("record json");
+    assert_eq!(read["record"]["content"]["text"], "south harbor after");
+    assert_eq!(read["record"]["revision"], 4);
+    let mut lease = fixture.store.connection().acquire().await.expect("conn");
+    let stored = ok(read_record_vectors(&mut *lease, &hash, &[(&record_id, 4)], active.dim).await);
+    assert!(
+        stored[0].is_some(),
+        "the same handle still auto-fills a fresh record update: {stored:?}"
     );
 }

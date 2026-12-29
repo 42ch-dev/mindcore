@@ -27,6 +27,8 @@ CREATE TABLE vectors (
     PRIMARY KEY (collection, entry_id, section_id, identity_hash)
 ) WITHOUT ROWID;
 
+CREATE INDEX vectors_identity ON vectors (identity_hash);
+
 CREATE TABLE knowledge_vectors (
     collection    TEXT NOT NULL CHECK (length(collection) > 0),
     entry_id      TEXT NOT NULL CHECK (length(entry_id) > 0),
