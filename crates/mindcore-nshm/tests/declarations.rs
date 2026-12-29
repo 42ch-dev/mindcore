@@ -197,7 +197,7 @@ fn the_write_surface_is_declared() {
         "writeReceipt(query: WriteReceiptQuery): Promise<WriteReceipt>;",
         // The state and operation vocabularies are the wire's own strings.
         "export type WriteReceiptState = \"committed\" | \"incomplete\" | \"in_flight\" | \"unknown\" | \"failed\";",
-        "export type WriteOperationKind = \"memory.capture\" | \"memory.candidates.review\" | \"memory.absorb\" | \"knowledge.put\" | \"knowledge.put_carrier\" | \"knowledge.supersede\" | \"knowledge.revoke\" | \"knowledge.adopt\" | \"knowledge.document.write\";",
+        "export type WriteOperationKind = \"memory.capture\" | \"memory.candidates.review\" | \"memory.absorb\" | \"knowledge.put\" | \"knowledge.put_carrier\" | \"knowledge.supersede\" | \"knowledge.revoke\" | \"knowledge.adopt\" | \"knowledge.document.write\" | \"cognition.append\";",
         "candidateIds: (string)[];",
         "recordIds: (string)[];",
         "classified: number;",

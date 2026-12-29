@@ -12,9 +12,10 @@ use std::num::NonZeroU32;
 
 use mindcore_runtime::ingest::perspective::MAX_FACTS_PER_CLAIM;
 use mindcore_runtime::{
-    Cognition, KnowledgeEntry, KnowledgeHistoryNode, KnowledgeRetiredEntry,
+    Cognition, EmbeddingIdentity, KnowledgeEntry, KnowledgeHistoryNode, KnowledgeRetiredEntry,
     MemoryCandidatesListRequest, MemoryCandidatesListResponse, MemoryRecallResponse,
     MemoryRecordsGetResponse, MemoryRecordsListRequest, MemoryRecordsListResponse, Mind, Recall,
+    VectorQuery,
 };
 use nsh_core::JsonValue;
 use nsh_core::element::{JsError, JsObject, PropEnum};
@@ -391,6 +392,40 @@ pub struct FrameVectorQuery {
     pub identity: FrameEmbeddingIdentity,
 }
 
+/// One ranked search hit naming a document section, its pinned span and its score.
+#[derive(Debug, Clone, JsObject)]
+pub struct SearchHitView {
+    /// The collection the hit belongs to.
+    pub collection: String,
+    /// The document entry id.
+    pub entry_id: String,
+    /// The pinned document version.
+    pub version: u64,
+    /// The section identifier within the pinned version.
+    pub section_id: String,
+    /// Inclusive UTF-8 byte start offset of the section span.
+    pub span_start: u64,
+    /// Exclusive UTF-8 byte end offset of the section span.
+    pub span_end: u64,
+    /// BLAKE3-128 digest of the exact section span bytes, as lowercase hex.
+    pub span_digest: String,
+    /// The ranked hit score.
+    pub score: f64,
+}
+
+/// What one vector backfill embedded and stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, JsObject)]
+pub struct ReindexVectorsReportView {
+    /// Projected document sections embedded under the serving identity.
+    pub document_sections: u64,
+    /// Live Knowledge entries embedded under the serving identity.
+    pub knowledge_entries: u64,
+    /// Live Memory records embedded under the serving identity.
+    pub memory_records: u64,
+    /// Provider batch calls made while embedding.
+    pub batches: u64,
+}
+
 /// Retrieval parameters for deterministic frame assembly.
 #[derive(Debug, Clone, JsObject)]
 #[prop(exact)]
@@ -583,6 +618,90 @@ pub struct MindFrameView {
     pub cognition: Option<JsonValue>,
     /// Admitted fact Knowledge items, untouched; empty when the frame carries none.
     pub facts: Vec<JsonValue>,
+}
+
+/// One ranked search over this Mind's admitted documents: lexical alone, or lexical plus the
+/// supplied query embedding under its exact serving identity.
+pub(crate) async fn search(
+    mind: &Mind,
+    query: String,
+    limit: u32,
+    vector: Option<FrameVectorQuery>,
+) -> Result<Vec<SearchHitView>, JsError> {
+    if limit == 0 {
+        return Err(invalid_input(
+            "SEARCH_LIMIT_INVALID",
+            "`limit` must be at least one",
+        ));
+    }
+    let hits = match vector {
+        Some(vector) => {
+            let vector = search_vector(vector)?;
+            resolve(
+                mind.search_with_vector(&query, vector, limit as usize)
+                    .await,
+            )?
+        }
+        None => resolve(mind.search(&query, limit as usize).await)?,
+    };
+    Ok(hits
+        .into_iter()
+        .map(|hit| SearchHitView {
+            collection: hit.handle.document.collection,
+            entry_id: hit.handle.document.entry_id,
+            version: hit.handle.version,
+            section_id: hit.handle.section,
+            span_start: hit.handle.span.start as u64,
+            span_end: hit.handle.span.end as u64,
+            span_digest: hit.handle.span_digest,
+            score: hit.score,
+        })
+        .collect())
+}
+
+/// One caller-supplied query embedding validated at the boundary before it reaches the runtime.
+fn search_vector(query: FrameVectorQuery) -> Result<VectorQuery, JsError> {
+    if query.vector.iter().any(|value| !value.is_finite()) {
+        return Err(invalid_input(
+            "VECTOR_QUERY_INVALID",
+            "search vector values must be finite numbers",
+        ));
+    }
+    validate_text(
+        &query.identity.provider_id,
+        "VECTOR_QUERY_INVALID",
+        "the embedding provider id",
+    )?;
+    validate_text(
+        &query.identity.model_id,
+        "VECTOR_QUERY_INVALID",
+        "the embedding model id",
+    )?;
+    validate_text(
+        &query.identity.model_version,
+        "VECTOR_QUERY_INVALID",
+        "the embedding model version",
+    )?;
+    Ok(VectorQuery {
+        vector: query.vector.into_iter().map(|value| value as f32).collect(),
+        identity: EmbeddingIdentity {
+            provider_id: query.identity.provider_id,
+            model_id: query.identity.model_id,
+            model_version: query.identity.model_version,
+            dim: query.identity.dim as usize,
+        },
+    })
+}
+
+/// Rebuild this Mind's vector caches from its live content; a no-op report without an embedder.
+pub(crate) async fn reindex_vectors(mind: &Mind) -> Result<ReindexVectorsReportView, JsError> {
+    let report = resolve(mind.reindex_vectors().await)?;
+    Ok(ReindexVectorsReportView {
+        document_sections: report.document_sections as u64,
+        knowledge_entries: report.knowledge_entries as u64,
+        memory_records: report.memory_records as u64,
+        batches: report.batches as u64,
+    })
 }
 
 /// One entry of this Mind's collection, or its stored revision when `revision` names one.

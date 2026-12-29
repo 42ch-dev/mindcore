@@ -38,7 +38,7 @@ pub use reads::{
     KnowledgeListPageOptions, KnowledgeReadPlan, KnowledgeRetiredEntryView,
     KnowledgeRetiredPageView, MemoryCandidateView, MemoryCandidatesPageView, MemoryRecallPageView,
     MemoryRecordView, MemoryRecordsPageView, MindFrameView, RecallContextInput, RecallInput,
-    RecordsListInput, RetrievalReadinessView,
+    RecordsListInput, ReindexVectorsReportView, RetrievalReadinessView, SearchHitView,
 };
 pub use types::{
     AccessModeKind, AdoptionRouteOptions, CreateMindOptions, MindHandle, MindInfo, MindStatusKind,
@@ -46,14 +46,16 @@ pub use types::{
 };
 pub use write::{
     AbsorbCandidateView, AbsorbWriteRequest, AbsorbWriteResult, AdoptWriteRequest,
-    AdoptWriteResult, CaptureWriteRequest, CaptureWriteResult, DeleteRecordWriteRequest,
-    DeleteRecordWriteResult, DocumentWriteRequest, EnsureSubjectInput, GrantIssueInput,
-    GrantIssueResult, GrantRevokeInput, GrantRevokeResult, GrantView, GrantsListInput,
-    GrantsListResult, KnowledgePutCarrierWriteRequest, KnowledgePutWriteRequest,
-    KnowledgePutWriteResult, KnowledgeRetireWriteResult, KnowledgeRevokeWriteRequest,
-    KnowledgeSupersedeWriteRequest, RecordWriteReceipt, ReviewWriteRequest, ReviewWriteResult,
-    SubjectInfo, UpdateRecordWriteRequest, UpdateRecordWriteResult, WriteOperationKind,
-    WriteProvenance, WriteReceipt, WriteReceiptQuery, WriteReceiptState, WriteTargetOutcome,
+    AdoptWriteResult, CaptureWriteRequest, CaptureWriteResult, CognitionAppendInput,
+    CognitionAppendResultView, DeleteRecordWriteRequest, DeleteRecordWriteResult,
+    DocumentWriteRequest, EnsureSubjectInput, GrantIssueInput, GrantIssueResult, GrantRevokeInput,
+    GrantRevokeResult, GrantView, GrantsListInput, GrantsListResult,
+    KnowledgePutCarrierWriteRequest, KnowledgePutWriteRequest, KnowledgePutWriteResult,
+    KnowledgeRetireWriteResult, KnowledgeRevokeWriteRequest, KnowledgeSupersedeWriteRequest,
+    RecordWriteReceipt, ReviewWriteRequest, ReviewWriteResult, SubjectInfo,
+    UpdateRecordWriteRequest, UpdateRecordWriteResult, WriteLintInput, WriteLintKind,
+    WriteLintReportView, WriteLintViolationView, WriteOperationKind, WriteProvenance, WriteReceipt,
+    WriteReceiptQuery, WriteReceiptState, WriteTargetOutcome,
 };
 
 /// `native` registers the module's classes: the single entry `"mindcore"`.

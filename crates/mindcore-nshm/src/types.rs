@@ -31,21 +31,22 @@ use crate::production::{
     StartIngestRequest,
 };
 use crate::reads::{
-    AssembleMindFrameInput, CandidatesListInput, CognitionView, ContextPackView,
+    AssembleMindFrameInput, CandidatesListInput, CognitionView, ContextPackView, FrameVectorQuery,
     KnowledgeEntryPageView, KnowledgeEntryView, KnowledgeHistoryChainView,
     KnowledgeListPageOptions, KnowledgeRetiredPageView, MemoryCandidatesPageView,
     MemoryRecallPageView, MemoryRecordsPageView, MindFrameView, RecallContextInput, RecallInput,
-    RecordsListInput,
+    RecordsListInput, ReindexVectorsReportView, SearchHitView,
 };
 use crate::services::host_services;
 use crate::write::{
     AbsorbWriteRequest, AbsorbWriteResult, AdoptWriteRequest, AdoptWriteResult,
-    CaptureWriteRequest, CaptureWriteResult, DeleteRecordWriteRequest, DeleteRecordWriteResult,
-    DocumentWriteRequest, EnsureSubjectInput, GrantIssueInput, GrantIssueResult, GrantRevokeInput,
-    GrantRevokeResult, GrantsListInput, GrantsListResult, KnowledgePutCarrierWriteRequest,
-    KnowledgePutWriteRequest, KnowledgePutWriteResult, KnowledgeRetireWriteResult,
-    KnowledgeRevokeWriteRequest, KnowledgeSupersedeWriteRequest, ReviewWriteRequest,
-    ReviewWriteResult, SubjectInfo, UpdateRecordWriteRequest, UpdateRecordWriteResult,
+    CaptureWriteRequest, CaptureWriteResult, CognitionAppendInput, CognitionAppendResultView,
+    DeleteRecordWriteRequest, DeleteRecordWriteResult, DocumentWriteRequest, EnsureSubjectInput,
+    GrantIssueInput, GrantIssueResult, GrantRevokeInput, GrantRevokeResult, GrantsListInput,
+    GrantsListResult, KnowledgePutCarrierWriteRequest, KnowledgePutWriteRequest,
+    KnowledgePutWriteResult, KnowledgeRetireWriteResult, KnowledgeRevokeWriteRequest,
+    KnowledgeSupersedeWriteRequest, ReviewWriteRequest, ReviewWriteResult, SubjectInfo,
+    UpdateRecordWriteRequest, UpdateRecordWriteResult, WriteLintInput, WriteLintReportView,
     WriteReceipt, WriteReceiptQuery,
 };
 
@@ -980,6 +981,60 @@ impl MindHandle {
     pub async fn cognition_read(this: Instance<Self>) -> Result<Option<CognitionView>, JsError> {
         let mind = Self::live(&this)?;
         crate::reads::cognition_read(&mind).await
+    }
+
+    /// Searches this Mind's admitted documents and answers the highest-scoring sections.
+    ///
+    /// `limit` must be at least one. With a `vector` the query embedding ranks alongside the
+    /// lexical channel under its exact serving identity without calling the host embedder;
+    /// without one the host embedder's query vector is used when installed, and lexical ranking
+    /// alone otherwise. Refusals cross with the authority's own code and details.
+    pub async fn search(
+        this: Instance<Self>,
+        query: String,
+        limit: u32,
+        vector: Option<FrameVectorQuery>,
+    ) -> Result<Vec<SearchHitView>, JsError> {
+        let mind = Self::live(&this)?;
+        crate::reads::search(&mind, query, limit, vector).await
+    }
+
+    /// Rebuilds this Mind's vector caches from its live Knowledge, Memory and document sections.
+    ///
+    /// Without a host embedder carrying a serving identity this is a zero-SQL, zero-provider
+    /// no-op report. Vectors writes need writable SQLite; `"read_only"` refuses
+    /// `READ_ONLY_SECONDARY`.
+    pub async fn reindex_vectors(
+        this: Instance<Self>,
+    ) -> Result<ReindexVectorsReportView, JsError> {
+        let mind = Self::sqlite_writable_live(&this)?;
+        crate::reads::reindex_vectors(&mind).await
+    }
+
+    /// Runs the read-only Write Lint precheck over one request and reports stable violations.
+    ///
+    /// Writes nothing. A malformed cognition record or Knowledge entry that the authority
+    /// refuses crosses as a structured refusal rather than a report.
+    pub async fn lint_write(
+        this: Instance<Self>,
+        input: WriteLintInput,
+    ) -> Result<WriteLintReportView, JsError> {
+        let mind = Self::live(&this)?;
+        crate::write::lint_write(&mind, input).await
+    }
+
+    /// Appends one validated cognition record to this Mind's carrier under a required caller key.
+    ///
+    /// Live `knowledge_write` admission, Write Lint, cited-evidence existence and the carrier
+    /// revision fence all run in one transaction; any refusal leaves the store unchanged. The
+    /// same key carrying the same request replays the recorded outcome (`replayed: true`); the
+    /// same key carrying another request refuses `IDEMPOTENCY_CONFLICT`.
+    pub async fn cognition_append(
+        this: Instance<Self>,
+        input: CognitionAppendInput,
+    ) -> Result<CognitionAppendResultView, JsError> {
+        let (mind, principal_id, mind_id) = Self::sqlite_writable_writer(&this)?;
+        crate::write::cognition_append(&mind, &principal_id, &mind_id, input).await
     }
 
     /// Reads one ranked page of this Mind's settled Memory records.
