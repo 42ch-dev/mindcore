@@ -421,28 +421,22 @@ pub fn lint_knowledge(entry: &KnowledgeEntry) -> Vec<WriteLintViolation> {
 }
 
 /// Run the memory content rules over one capture content value.
+///
+/// A whitespace-only or missing `content.text` is the capture protocol's zero-candidate drop
+/// path (the adapter settles a committed receipt with no candidate), so memory lint never emits
+/// `blank_content`; every other text rule still applies.
 #[must_use]
 pub fn lint_memory_content(content: &Value) -> Vec<WriteLintViolation> {
     let mut out = Vec::new();
-    if let Some(object) = content.as_object() {
-        out.extend(lint_unauthorized_fields(object));
-        if let Some(text) = object.get("text").and_then(Value::as_str) {
-            out.extend(lint_text("content.text", text));
-        } else {
-            out.push(WriteLintViolation::new(
-                RULE_BLANK_CONTENT,
-                "content.text",
-                "capture content carries no text",
-                "provide content.text with the memory text",
-            ));
+    let Some(object) = content.as_object() else {
+        return out;
+    };
+    out.extend(lint_unauthorized_fields(object));
+    if let Some(text) = object.get("text").and_then(Value::as_str) {
+        if text.trim().is_empty() {
+            return out;
         }
-    } else {
-        out.push(WriteLintViolation::new(
-            RULE_BLANK_CONTENT,
-            "content",
-            "capture content must be an object carrying text",
-            "provide content as {\"text\": ...}",
-        ));
+        out.extend(lint_text("content.text", text));
     }
     out
 }
@@ -601,7 +595,42 @@ mod tests {
         for blank in ["", "   ", "\n\t\r"] {
             let violations = lint_text("content.text", blank);
             assert_eq!(rules(&violations), vec![RULE_BLANK_CONTENT], "{blank:?}");
+            assert_eq!(
+                lint_memory_content(&json!({ "text": blank })),
+                Vec::new(),
+                "blank memory capture is the classifier drop path"
+            );
         }
+        assert_eq!(lint_memory_content(&json!({})), Vec::new());
+        assert_eq!(
+            rules(&lint_memory_content(&json!({ "text": "TODO" }))),
+            vec![RULE_PLACEHOLDER_CONTENT]
+        );
+        assert_eq!(
+            rules(&lint_memory_content(
+                &json!({ "text": "sk-1234567890abcdef" })
+            )),
+            vec![RULE_SECRET_LEAK]
+        );
+        let placeholder_capture = lint_memory(
+            &json!({ "text": "   " }),
+            Some(&json!({ "mindcore": {
+                "provenance_kind": "manual_note",
+                "source_id": "manual:operator_7",
+                "author_id": "operator_7",
+                "note": "kept",
+            }})),
+        );
+        assert_eq!(rules(&placeholder_capture), vec![RULE_PROVENANCE_INVALID]);
+        let valid_blank = lint_memory(
+            &json!({ "text": "   " }),
+            Some(&json!({ "mindcore": {
+                "provenance_kind": "document_span",
+                "source_id": "docs/blank",
+                "quote_span": { "start": 0, "end": 3 },
+            }})),
+        );
+        assert_eq!(valid_blank, Vec::new());
         for placeholder in ["TODO", "todo", "TBD.", "TODO TBD"] {
             let violations = lint_text("content.text", placeholder);
             assert_eq!(

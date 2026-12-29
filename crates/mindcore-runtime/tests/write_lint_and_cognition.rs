@@ -422,6 +422,29 @@ async fn lint_write_is_read_only_and_returns_structured_violations() {
         ))
         .await);
     assert!(valid_memory.ok, "{valid_memory:?}");
+    let whitespace_memory = ok(fixture
+        .handle
+        .lint_write(memory_request(
+            json!({ "text": "   " }),
+            Some(anchor("docs/blank", "   ")),
+        ))
+        .await);
+    assert!(
+        whitespace_memory.ok,
+        "whitespace capture passes lint as the zero-candidate drop path: {whitespace_memory:?}"
+    );
+    let placeholder_memory = ok(fixture
+        .handle
+        .lint_write(memory_request(
+            json!({ "text": "TODO" }),
+            Some(anchor("docs/todo", "TODO")),
+        ))
+        .await);
+    assert!(typed_violation_has(
+        &placeholder_memory.violations,
+        "placeholder_content",
+        "content.text"
+    ));
 
     let secret = ok(fixture
         .handle
@@ -528,6 +551,25 @@ async fn lint_write_is_read_only_and_returns_structured_violations() {
 async fn external_writes_refuse_write_lint_failures_without_partial_writes() {
     let fixture = fixture().await;
     fixture.ensure_subject().await;
+
+    let whitespace_content = json!({ "text": "   " });
+    let whitespace_ext = anchor("docs/blank-capture", "   ");
+    let whitespace_outcome = ok(fixture
+        .handle
+        .capture_with_receipt(&capture(
+            SUBJECT,
+            &whitespace_content,
+            Some(&whitespace_ext),
+            "cap-whitespace",
+        ))
+        .await);
+    let whitespace_body = serde_json::to_value(&whitespace_outcome.response).expect("capture json");
+    assert_eq!(
+        whitespace_body["result"]["candidate_ids"],
+        json!([]),
+        "whitespace capture settles as the zero-candidate drop path"
+    );
+    assert_eq!(whitespace_body["result"]["classified"], 0);
 
     let secret = "authorization sk-1234567890abcdef";
     let secret_content = json!({ "text": secret });

@@ -2300,6 +2300,10 @@ impl Mind {
         if let SpokeResult::Reject(reject) = validate_idempotency_key(capture.idempotency_key) {
             return SpokeResult::Reject(reject);
         }
+        let violations = capture_lint_violations(capture);
+        if !violations.is_empty() {
+            return write_lint_failed(violations);
+        }
         let body = self.capture_request(capture);
         let request: MemoryCaptureRequest = match decode_request(&body, "memory.capture request") {
             SpokeResult::Ok(request) => request,
