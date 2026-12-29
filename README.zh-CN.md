@@ -13,7 +13,7 @@
 
 **面向 AI Agent 的嵌入式活体心智内核。** Mindcore 把一个 Mind 的记忆、知识与认知保存在同一个嵌入式存储的独立记录中，并通过普通调用读写。
 
-一个面向需要 Mind 的应用的零网络 Rust 内核，支持宿主注入 AI 回调，并在每次修订后保留 provenance。
+为需要 Mind 的应用提供零网络 Rust 内核，支持宿主注入 AI 回调，并为每次修订保留 provenance。
 
 **简体中文** | [English](README.md)
 
@@ -44,14 +44,8 @@ cargo add mindcore-runtime
 # 独立 CLI 与 stdio MCP 服务
 cargo install mindcore-cli
 
-# Rust 宿主的可选语义嵌入
-cargo add mindcore-embed
-
 # Native Shell / TypeScript 模块
 nsh add mindcore-nshm
-
-# 可选语义嵌入 Native Shell 模块
-nsh add mindcore-embed-nshm
 ```
 
 整组 Mindcore crate 必须来自同一来源。稳定构建使用 crates.io 上匹配的已发布版本，构建未发布改动时使用同一个 Git revision。不要逐个 crate 混用 registry 与 Git，否则宿主可能加载同一套类型的两份副本。
@@ -60,7 +54,7 @@ nsh add mindcore-embed-nshm
 
 ## 四种接入方式
 
-四种形态都通向同一个内核，并遵守同一条实时授权准入规则。读取任何目标前，Mindcore 会先按实时授权准入 `(principal, Mind)`。跨进程契约是 SPOKE Connect，不包含 HTTP API。
+四种形态都接入同一个内核，并遵守同一条实时授权准入规则。读取任何目标前，Mindcore 会先按实时授权准入 `(principal, Mind)`。跨进程契约是 SPOKE Connect，不包含 HTTP API。
 
 | 形态 | 由谁承载 | 适用对象 |
 | --- | --- | --- |
@@ -71,7 +65,7 @@ nsh add mindcore-embed-nshm
 
 Native Shell 模块在自身进程内调用 facade，TSX 只导入 `"mindcore"`。连接 daemon 的 TypeScript 宿主使用 SPOKE 对端形态。四种形态都通过 `mindcore-sqlite` 读写同一个 SQLite 存储。详见[服务对端](docs/serving.md)与 [CLI 与 stdio MCP](docs/cli-mcp.md)。
 
-可选的语义嵌入由 `mindcore-embed` 在各消费方之间共享：它构建规范的 `EmbeddingIdentity`（不含宿主应用名），并提供分层 Cargo feature：`http`（默认，基于 `ureq` + rustls 的阻塞式 OpenAI 兼容 HTTP）、`local-discover`（默认，显式启用的本机回环 Ollama 与 LM Studio 发现），以及非默认的 `local-embedded` 扩展缝。核心 crate 从不依赖它，并保持零网络。Native Shell 宿主通过 `mindcore-embed-nshm`（`"mindcore-embed"` 模块）使用它；Mind Viewer 现已使用该共享模块，替代其原先私有的 `viewer-embedder`。
+可选语义嵌入由外层 [mindcore-embed](crates/mindcore-embed/README.md) 提供，Native Shell 宿主使用 [mindcore-embed-nshm](crates/mindcore-embed-nshm/README.md)。核心 crate 不依赖这两个包并保持零网络，且只有 `provider`、`model`、`model_version` 和 `dim` 全部一致时，消费方才共享同一个规范的 `EmbeddingIdentity` 和向量分区。
 
 ## 存储与保证
 
@@ -84,7 +78,7 @@ Native Shell 模块在自身进程内调用 facade，TSX 只导入 `"mindcore"`�
 
 完整 `open` 矩阵见[存储兼容性](docs/storage-compatibility.md)，版本策略见 [SemVer 与存储兼容性策略](docs/semver.md)。
 
-Mindcore 只暴露 Mind 层操作。它不包含 HTTP listener，不在存储或 provider 之间搬迁数据，也不提供升级工具。
+Mindcore 只暴露 Mind 层操作。它不包含 HTTP listener，不在存储之间搬迁数据，也不提供升级工具。
 
 ## 面向 AI Agent
 

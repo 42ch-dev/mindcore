@@ -10,7 +10,7 @@
 
 Publishing follows the topological order of `PUBLISHABLE`. Each public crate pins the registry version of the crates it depends on, so this order lets crates.io resolve every upload. The order does not claim that every crate depends on every earlier crate.
 
-`mindcore-embed` and `mindcore-embed-nshm` are outer runtime-adapter crates in `PUBLISHABLE`: `mindcore-embed` publishes after `mindcore-spi`, and `mindcore-embed-nshm` publishes after `mindcore-nshm` and before `mindcore-cli`. No core crate depends on either adapter crate, so the zero-network core closures stay free of HTTP and TLS transports. `mindcore-embed` owns construction of the canonical shared `EmbeddingIdentity` (provider, model, model version and dimension, with no host application name), so independent consumers under the same model share one SQLite vector partition.
+`mindcore-embed` and `mindcore-embed-nshm` are outer adapter crates in `PUBLISHABLE` and follow its topological order. No core crate depends on either one, so core dependency closures keep HTTP and TLS transports out. `mindcore-embed` builds the canonical shared `EmbeddingIdentity` (provider, model, model version, and dimension, with no host application name), so consumers share one SQLite vector partition only when all four values match.
 
 Entry-point crates are the supported surface for hosts. Their internal foundation crates publish alongside them because crates.io requires transitive dependencies in a public dependency graph to publish with the entry-point crates. Private crates under `crates/` and app-owned Native Shell module crates under `apps/mind-viewer/ext/` set `publish = false` and refuse `cargo publish`. They build only from a checkout as delivery tools, viewer extensions, and internal test crates, not as supported public APIs.
 
@@ -33,11 +33,11 @@ The knowledge, SPOKE, and deliberation layers are additive Cargo features of `mi
 
 `mindcore-nshm` has no default features. It depends on `mindcore-runtime` with `default-features = false, features = ["spoke"]`, so its default closure handles persistence only and links no transport. Its `deliberation` feature forwards `mindcore-runtime/deliberation` and exports `handle.deliberate`.
 
-`mindcore-embed` is the shared embedding adapter and canonical identity crate; `mindcore-embed-nshm` is the Native Shell module crate registering `"mindcore-embed"` on top of `mindcore-embed`, `mindcore-nshm`, and `mindcore-spi`. `mindcore-embed` exposes layered additive features:
+`mindcore-embed` is the embedding adapter and canonical identity crate. `mindcore-embed-nshm` registers the Native Shell module `"mindcore-embed"` on top of `mindcore-embed`, `mindcore-nshm`, and `mindcore-spi`. `mindcore-embed` exposes additive Cargo features:
 
-- `http` (default, Layer 1) exposes the blocking OpenAI-compatible `HttpEmbedder` over `ureq` + rustls.
-- `local-discover` (default, Layer 2) exposes explicit opt-in loopback-only `discover_local()` for Ollama and LM Studio.
-- `local-embedded` (non-default, Layer 3) exposes the `LocalEmbedder` extension seam without adding a heavy ML dependency to the default workspace build.
+- `http` (default) exposes `HttpEmbedder`, a blocking OpenAI-compatible client over `ureq` with rustls TLS.
+- `local-discover` (default, implies `http`) exposes explicit opt-in, loopback-only `discover_local()` for Ollama and LM Studio.
+- `local-embedded` (off by default) exposes the `LocalEmbedder` extension trait without adding an ML dependency to the default build.
 
 Feature names, implication chains, and each publishable crate's default feature set are part of the published contract:
 

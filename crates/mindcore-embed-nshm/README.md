@@ -1,6 +1,6 @@
 # mindcore-embed-nshm
 
-`mindcore-embed-nshm` is an entry-point crate providing the typed Native Shell module registered under the `"mindcore-embed"` specifier. It targets in-process Native Shell and TypeScript hosts and calls `mindcore-embed` in-process with no daemon, socket, or extra network transport.
+`mindcore-embed-nshm` provides the typed Native Shell module registered as `"mindcore-embed"`. It runs inside Native Shell and TypeScript hosts and calls `mindcore-embed` in process, with no daemon, socket, or extra transport.
 
 ## Integration
 
@@ -10,32 +10,78 @@ Add the module to a Native Shell host with this command:
 nsh add mindcore-embed-nshm
 ```
 
+## Example
+
+TSX imports the functions from `"mindcore-embed"` and the client from `"mindcore"`. Probe the endpoint before calling `attach` so `attach` has a cached canonical identity to install.
+
+```tsx
+import { MindcoreClient } from "mindcore";
+import { attach, discoverLocal, embed, probe } from "mindcore-embed";
+
+const config = {
+  enabled: true,
+  endpoint: "http://127.0.0.1:11434/v1/embeddings",
+  model: "nomic-embed-text",
+  preset: "ollama",
+};
+
+const client = await MindcoreClient.open({
+  authorityRoot: "/var/lib/my-host/authority",
+  tenant: "tenant_one",
+  principalId: "caller_one",
+});
+
+// probe learns and caches the canonical identity off the engine thread.
+const ready = await probe(config);
+// attach runs before openMind() and uses the cached identity; otherwise retrieval stays lexical.
+attach(client, config);
+
+const mind = await client.createMind({ displayName: "First" });
+await client.openMind(mind.id);
+
+// embed returns { vector, identity } or null on failure or when disabled.
+const query = await embed(config, "release policy");
+if (ready && query) {
+  console.log(query.identity.providerId, query.vector.length);
+}
+
+// discoverLocal probes loopback Ollama and LM Studio servers only.
+const localServers = await discoverLocal();
+console.log(localServers.map((server) => server.models));
+
+await client.close();
+```
+
 ## Exported API
 
-The module exports four flat functions: `attach`, `embed`, `probe`, and `discoverLocal`.
+The module exports four flat functions:
 
-- `attach(client, config)` installs the optional embedder on a `MindcoreClient` before `openMind()` runs. It is synchronous and never performs network I/O on the engine thread. It installs an embedder only when `enabled` is true, the configuration is valid, and a cached canonical serving identity is available; otherwise it clears the embedder so retrieval stays lexical.
-- `embed(config, text)` embeds `text` and answers `FrameVectorQueryView` with `vector` and `identity` (`providerId`, `modelId`, `modelVersion`, `dim`), or `null` on any failure or when semantic retrieval is disabled. It runs off the engine thread and caches the learned canonical serving identity.
-- `probe(config)` sends the fixed probe text, answers `true` on a valid vector, and caches the learned canonical serving identity; any failure answers `false`. It runs off the engine thread and still probes while semantic retrieval is disabled.
-- `discoverLocal()` returns `DiscoveredLocalView[]` from explicit loopback-only Ollama and LM Studio discovery. Up to a bounded number of listed models are probed within an overall deadline, and only the models the embeddings probe validates are returned. It runs off the engine thread and never probes a non-loopback host.
+- `probe(config)` embeds a fixed probe text and returns `true` for a valid vector, caching the canonical serving identity for later `attach` calls; any failure returns `false`. It probes even while `enabled` is `false`.
+- `attach(client, config)` installs the optional embedder on a `MindcoreClient` before `openMind()` runs and is synchronous. It performs no network I/O on the engine thread. It installs an embedder only when `enabled` is `true`, the config is valid, and a canonical serving identity is already cached; otherwise it clears the embedder so retrieval stays lexical.
+- `embed(config, text)` embeds `text` and returns a `FrameVectorQueryView`, or `null` when semantic retrieval is disabled or the call fails. It caches a newly learned canonical serving identity.
+- `discoverLocal()` returns `DiscoveredLocalView[]` from explicit loopback-only discovery of Ollama and LM Studio. It probes up to a bounded number of listed models per server within an overall deadline and returns only the models a probe validated. It never probes a non-loopback host.
 
-Every network, HTTP, parse, timeout, and shape failure degrades to `null`, `false`, or a cleared embedder.
+`probe`, `embed`, and `discoverLocal` run their network calls off the engine thread. Every network, HTTP, parse, timeout, and vector-shape failure degrades to `null`, `false`, or a cleared embedder.
 
 ### `EmbedderConfig`
 
-`EmbedderConfig` keeps the `{ enabled, endpoint, model }` shape and adds optional fields:
+`EmbedderConfig` requires `enabled`, `endpoint`, and `model`, and accepts three optional fields:
 
-- `preset` selects a canonical provider preset id (`openai`, `ollama`, `lm-studio`, `siliconflow`, `voyage`, `openai-compat`); absent defaults to `openai-compat`.
-- `providerId` is an explicit provider id override that takes precedence over the preset.
-- `apiKey` is an explicit Bearer token sent only when configured, never logged, and redacted from `Debug`.
+- `preset` selects a provider preset id (`openai`, `ollama`, `lm-studio`, `siliconflow`, `voyage`, or `openai-compat`) and defaults to `openai-compat`.
+- `providerId` overrides the provider id derived from `preset`.
+- `apiKey` is an explicit Bearer token sent only when configured. It is never logged and is redacted from `Debug`.
 
 ### Views
 
 - `FrameEmbeddingIdentityView` carries `providerId`, `modelId`, `modelVersion`, and `dim`.
-- `FrameVectorQueryView` carries `vector` and `identity`.
+- `FrameVectorQueryView` carries `vector` and `identity` (a `FrameEmbeddingIdentityView`).
 - `DiscoveredLocalView` carries `preset`, `providerId`, `endpoint`, and `models` (the listed models the embeddings probe validated).
 
-The crate bundles its checked API compatibility manifest under `nsh-api/` (maintained with `nsh compat record` and verified by `nsh compat check`).
+The crate bundles its checked API compatibility manifest under `nsh-api/`, maintained with `nsh compat record` and verified by `nsh compat check`.
+
+## Source alignment
+
+Once this crate is published to crates.io, use matching published crates.io versions of the Mindcore family and SPOKE cohort. Until then, or when building unpublished changes, build the Mindcore family and SPOKE cohort from Git pinned to one Git revision. Do not mix registry and Git sources, or a host can load two copies of the same types.
 
 ## Documentation
 
