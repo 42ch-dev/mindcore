@@ -930,7 +930,7 @@ pub(crate) fn rank_fact_knowledge(
         }
     };
     if query_text.trim().is_empty() {
-        candidates.sort_by(|left, right| entry_key(&left.item).cmp(&entry_key(&right.item)));
+        candidates.sort_by_key(|candidate| entry_key(&candidate.item));
         return (
             candidates.into_iter().map(|candidate| candidate.item).collect(),
             false,
