@@ -46,6 +46,10 @@ cargo install mindcore-cli
 
 # Native Shell / TypeScript 模块
 nsh add mindcore-nshm
+
+# 可选语义嵌入
+cargo add mindcore-embed
+nsh add mindcore-embed-nshm
 ```
 
 整组 Mindcore crate 必须来自同一来源。稳定构建使用 crates.io 上匹配的已发布版本，构建未发布改动时使用同一个 Git revision。不要逐个 crate 混用 registry 与 Git，否则宿主可能加载同一套类型的两份副本。
