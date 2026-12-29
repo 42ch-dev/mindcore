@@ -469,10 +469,7 @@ fn response_record_ids<T: serde::Serialize>(response: &T) -> Vec<String> {
                 .map(str::to_owned),
         );
     }
-    if let Some(record_id) = value
-        .pointer("/result/record_id")
-        .and_then(Value::as_str)
-    {
+    if let Some(record_id) = value.pointer("/result/record_id").and_then(Value::as_str) {
         ids.push(record_id.to_owned());
     }
     ids
@@ -1718,13 +1715,14 @@ impl Mind {
             SpokeResult::Ok(item) => item,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let written =
-            match crate::spoke::entry::batch::document_with_replay(split, &scope, &item, request_id, None)
-                .await
-            {
-                SpokeResult::Ok(written) => written,
-                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-            };
+        let written = match crate::spoke::entry::batch::document_with_replay(
+            split, &scope, &item, request_id, None,
+        )
+        .await
+        {
+            SpokeResult::Ok(written) => written,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
         self.auto_fill_documents().await;
         SpokeResult::Ok(written)
     }
@@ -4043,7 +4041,9 @@ impl Mind {
                 let _ = guard.rollback().await;
                 return match error {
                     SpiError::Settlement(reject) => SpokeResult::Reject(reject),
-                    other => retryable_internal(format!("vector reindex admission failed: {other}")),
+                    other => {
+                        retryable_internal(format!("vector reindex admission failed: {other}"))
+                    }
                 };
             }
         }
@@ -4081,7 +4081,9 @@ impl Mind {
                 .collect(),
             Err(error) => {
                 let _ = guard.rollback().await;
-                return retryable_internal(format!("projected sections could not be read: {error}"));
+                return retryable_internal(format!(
+                    "projected sections could not be read: {error}"
+                ));
             }
         };
         let records: Vec<(String, u64, String)> = match sqlx::query(
@@ -4105,10 +4107,7 @@ impl Mind {
                     let text = serde_json::from_str::<Value>(&content)
                         .ok()
                         .and_then(|value| {
-                            value
-                                .get("text")
-                                .and_then(Value::as_str)
-                                .map(str::to_owned)
+                            value.get("text").and_then(Value::as_str).map(str::to_owned)
                         })
                         .unwrap_or(content);
                     (row.get(0), revision, text)
@@ -4116,21 +4115,19 @@ impl Mind {
                 .collect(),
             Err(error) => {
                 let _ = guard.rollback().await;
-                return retryable_internal(format!("live memory records could not be read: {error}"));
+                return retryable_internal(format!(
+                    "live memory records could not be read: {error}"
+                ));
             }
         };
         let _ = guard.rollback().await;
         drop(lease);
 
-        let knowledge_texts: Vec<String> = knowledge
-            .iter()
-            .map(knowledge_entry_text)
-            .collect();
+        let knowledge_texts: Vec<String> = knowledge.iter().map(knowledge_entry_text).collect();
         let section_texts: Vec<String> = sections.iter().map(|(_, _, text)| text.clone()).collect();
         let record_texts: Vec<String> = records.iter().map(|(_, _, text)| text.clone()).collect();
-        let mut all_texts = Vec::with_capacity(
-            knowledge_texts.len() + section_texts.len() + record_texts.len(),
-        );
+        let mut all_texts =
+            Vec::with_capacity(knowledge_texts.len() + section_texts.len() + record_texts.len());
         all_texts.extend(knowledge_texts);
         all_texts.extend(section_texts);
         all_texts.extend(record_texts);
@@ -4139,8 +4136,7 @@ impl Mind {
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
         let mut next = vectors.into_iter();
-        let knowledge_vectors: Vec<Vec<f32>> =
-            next.by_ref().take(knowledge.len()).collect();
+        let knowledge_vectors: Vec<Vec<f32>> = next.by_ref().take(knowledge.len()).collect();
         let section_vectors: Vec<Vec<f32>> = next.by_ref().take(sections.len()).collect();
         let record_vectors: Vec<Vec<f32>> = next.collect();
 

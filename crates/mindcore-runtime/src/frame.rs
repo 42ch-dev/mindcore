@@ -1275,14 +1275,8 @@ impl mindcore_spi::frame::FrameSnapshot for AdmittedFrame<'_> {
         let mut tx = TransactionGuard::begin(&mut lease, "BEGIN")
             .await
             .map_err(|_| frame_spi_error())?;
-        let checked = authorize_knowledge_at(
-            &mut tx,
-            principal_id,
-            &space,
-            &["knowledge_read"],
-            now,
-        )
-        .await;
+        let checked =
+            authorize_knowledge_at(&mut tx, principal_id, &space, &["knowledge_read"], now).await;
         if let SpokeResult::Reject(reject) = checked {
             let _ = tx.rollback().await;
             return Err(mindcore_spi::SpiError::Settlement(reject));

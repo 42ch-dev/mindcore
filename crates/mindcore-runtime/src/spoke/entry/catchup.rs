@@ -288,13 +288,16 @@ pub async fn catch_up(
                         }
                         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
                     };
-                    let held =
-                        match projection::replace_document_preserving_vectors(connection, predecessor.as_ref(), &rows)
-                            .await
-                        {
-                            SpokeResult::Ok(held) => held,
-                            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-                        };
+                    let held = match projection::replace_document_preserving_vectors(
+                        connection,
+                        predecessor.as_ref(),
+                        &rows,
+                    )
+                    .await
+                    {
+                        SpokeResult::Ok(held) => held,
+                        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                    };
                     if !held {
                         lost = true;
                         break;

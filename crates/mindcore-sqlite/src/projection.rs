@@ -732,8 +732,11 @@ pub async fn replace_document_preserving_vectors(
         Ok(rows) => rows,
         Err(error) => return storage("the existing section vectors could not be read", &error),
     };
-    let live: std::collections::BTreeSet<&str> =
-        rows.sections.iter().map(|section| section.section_id.as_str()).collect();
+    let live: std::collections::BTreeSet<&str> = rows
+        .sections
+        .iter()
+        .map(|section| section.section_id.as_str())
+        .collect();
     let mut vectors = Vec::with_capacity(stored.len());
     for row in &stored {
         let section_id: String = row.get(0);
@@ -871,7 +874,12 @@ async fn write_rows(conn: &mut SqliteConnection, rows: &ProjectionRows) -> Spoke
         let dimensions = ok!(stored_integer(vector.dimensions, "dimensions"));
         let dim = match usize::try_from(vector.dimensions) {
             Ok(dim) => dim,
-            Err(_) => return invalid(format!("dimensions {} are not representable", vector.dimensions)),
+            Err(_) => {
+                return invalid(format!(
+                    "dimensions {} are not representable",
+                    vector.dimensions
+                ))
+            }
         };
         let hash = ok!(crate::vectors::identity_hash(
             &vector.provider,

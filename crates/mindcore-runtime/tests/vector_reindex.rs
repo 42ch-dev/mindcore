@@ -9,8 +9,8 @@ use mindcore_base::boundary::CallerId;
 use mindcore_base::ids::MindId;
 use mindcore_runtime::knowledge::store::GitDocumentStore;
 use mindcore_runtime::minds::{self, CreateMind};
-use mindcore_runtime::spoke::entry::catchup::{catch_up, CatchUpOutcome};
 use mindcore_runtime::spoke::entry::activation;
+use mindcore_runtime::spoke::entry::catchup::{catch_up, CatchUpOutcome};
 use mindcore_runtime::spoke::entry::TenantRepos;
 use mindcore_runtime::{
     Capture, Embedder, EmbeddingIdentity, Mind, MindProviders, Principal, ReindexVectorsReport,
@@ -146,10 +146,7 @@ async fn fixture() -> Fixture {
     ok(activation::activate(&tenant.connection).await);
     let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
     ok(repos.for_tenant(TENANT).await);
-    let store = MindStore::from_tenant(
-        &tenant,
-        mindcore_runtime::HostServices::single_threaded(),
-    );
+    let store = MindStore::from_tenant(&tenant, mindcore_runtime::HostServices::single_threaded());
     let created = ok(minds::create(
         &store,
         &CreateMind {
@@ -171,17 +168,11 @@ async fn fixture() -> Fixture {
 
 impl Fixture {
     async fn handle_with(&self, embedder: Option<Arc<dyn Embedder>>) -> Mind {
-        ok(Mind::open_authenticated(
-            &self.store,
-            principal(OWNER),
-            &self.mind,
-            &self.repos,
-        )
-        .await)
-        .with_providers(MindProviders {
-            embedder,
-            ..MindProviders::default()
-        })
+        ok(Mind::open_authenticated(&self.store, principal(OWNER), &self.mind, &self.repos).await)
+            .with_providers(MindProviders {
+                embedder,
+                ..MindProviders::default()
+            })
     }
 
     async fn handle(&self) -> Mind {
@@ -252,7 +243,10 @@ impl Fixture {
             })
             .await
             .expect("staged");
-        documents.publish(&attempt, &staged).await.expect("published");
+        documents
+            .publish(&attempt, &staged)
+            .await
+            .expect("published");
         documents
     }
 
@@ -280,7 +274,9 @@ impl Fixture {
             .to_owned();
         let decision: spoke_schemas::memory_candidates_review_request::Decision =
             serde_json::from_value(json!({ "action": "promote" })).expect("promote");
-        let reviewed = ok(handle.review(&candidate_id, &decision, &format!("rev-{key}")).await);
+        let reviewed = ok(handle
+            .review(&candidate_id, &decision, &format!("rev-{key}"))
+            .await);
         serde_json::to_value(&reviewed).expect("review json")["result"]["record_ids"][0]
             .as_str()
             .expect("record id")
@@ -363,11 +359,7 @@ impl mindcore_spi::frame::RuleReader for UnusedDeps {
 
 #[async_trait]
 impl mindcore_spi::RuleVersionFence for UnusedDeps {
-    async fn head(
-        &self,
-        _: &str,
-        _: &str,
-    ) -> SpokeResult<Option<mindcore_spi::RuleHead>> {
+    async fn head(&self, _: &str, _: &str) -> SpokeResult<Option<mindcore_spi::RuleHead>> {
         unreachable!("frame assembly uses the authenticated snapshot")
     }
 }
@@ -376,7 +368,9 @@ impl mindcore_spi::RuleVersionFence for UnusedDeps {
 async fn reindex_without_embedder_or_identity_is_a_zero_provider_zero_sql_noop() {
     let fixture = fixture().await;
     let handle = fixture.handle().await;
-    fixture.write_fact(&handle, "fact.none", "north gate", "put-none").await;
+    fixture
+        .write_fact(&handle, "fact.none", "north gate", "put-none")
+        .await;
     let report = ok(handle.reindex_vectors().await);
     assert_eq!(report, ReindexVectorsReport::default());
 
@@ -384,7 +378,11 @@ async fn reindex_without_embedder_or_identity_is_a_zero_provider_zero_sql_noop()
     let handle = fixture.handle_with(Some(no_identity.clone())).await;
     let report = ok(handle.reindex_vectors().await);
     assert_eq!(report, ReindexVectorsReport::default());
-    assert_eq!(no_identity.calls(), 0, "identity-less embedder is never called");
+    assert_eq!(
+        no_identity.calls(),
+        0,
+        "identity-less embedder is never called"
+    );
     assert!(no_identity.texts().is_empty());
 }
 
@@ -415,14 +413,18 @@ async fn reindex_fills_document_knowledge_and_memory_vectors_under_exact_identit
     let embedder = Arc::new(ScriptedEmbedder::new(Some(identity())));
     let handle = fixture.handle_with(Some(embedder.clone())).await;
     fixture.ensure_subject().await;
-    fixture.write_fact(&handle, "fact.gate", "north gate", "put-gate").await;
+    fixture
+        .write_fact(&handle, "fact.gate", "north gate", "put-gate")
+        .await;
     fixture
         .publish_document(
             "spec.notes",
             b"---\ncanonical_path: docs/spec.notes.md\nsummary: Notes\n---\n\n# Notes\n\n## Note {#note kind=note}\n\nnorth gate\n",
         )
         .await;
-    let record_id = fixture.create_memory(&handle, "mem-gate", "north gate").await;
+    let record_id = fixture
+        .create_memory(&handle, "mem-gate", "north gate")
+        .await;
     let _ = handle.search("north gate", 10).await;
     let report = ok(handle.reindex_vectors().await);
     assert_eq!(report.knowledge_entries, 2, "carrier plus fact");
@@ -447,14 +449,12 @@ async fn reindex_fills_document_knowledge_and_memory_vectors_under_exact_identit
         active.dim,
     )
     .await);
-    assert!(vectors[0].is_some(), "knowledge vector stored under the identity");
-    let sections = ok(read_document_vectors(
-        &mut *lease,
-        &fixture.collection,
-        "spec.notes",
-        &active,
-    )
-    .await);
+    assert!(
+        vectors[0].is_some(),
+        "knowledge vector stored under the identity"
+    );
+    let sections =
+        ok(read_document_vectors(&mut *lease, &fixture.collection, "spec.notes", &active).await);
     assert!(
         sections.iter().any(|(section, _)| section == "note"),
         "document section vector stored: {sections:?}"
@@ -476,7 +476,9 @@ async fn identities_are_isolated_and_a_second_identity_never_overwrites_the_firs
     let fixture = fixture().await;
     let first = Arc::new(ScriptedEmbedder::new(Some(identity())));
     let handle = fixture.handle_with(Some(first.clone())).await;
-    fixture.write_fact(&handle, "fact.gate", "north gate", "put-gate").await;
+    fixture
+        .write_fact(&handle, "fact.gate", "north gate", "put-gate")
+        .await;
     ok(handle.reindex_vectors().await);
 
     let second = Arc::new(ScriptedEmbedder::new(Some(other_identity())));
@@ -503,7 +505,10 @@ async fn identities_are_isolated_and_a_second_identity_never_overwrites_the_firs
     )
     .await);
     assert!(first_rows[0].is_some(), "first identity partition survives");
-    assert!(second_rows[0].is_some(), "second identity partition exists separately");
+    assert!(
+        second_rows[0].is_some(),
+        "second identity partition exists separately"
+    );
 }
 
 #[tokio::test]
@@ -511,7 +516,9 @@ async fn auto_fill_writes_after_durable_writes_and_cache_failure_never_rolls_bac
     let fixture = fixture().await;
     let embedder = Arc::new(ScriptedEmbedder::new(Some(identity())));
     let handle = fixture.handle_with(Some(embedder.clone())).await;
-    fixture.write_fact(&handle, "fact.auto", "north gate", "put-auto").await;
+    fixture
+        .write_fact(&handle, "fact.auto", "north gate", "put-auto")
+        .await;
     let hash = ok(identity_hash("test", "scripted", "1", 2));
     let rows = {
         let mut lease = fixture.store.connection().acquire().await.expect("conn");
@@ -524,7 +531,10 @@ async fn auto_fill_writes_after_durable_writes_and_cache_failure_never_rolls_bac
         )
         .await)
     };
-    assert!(rows[0].is_some(), "post-write auto-fill stored the knowledge vector");
+    assert!(
+        rows[0].is_some(),
+        "post-write auto-fill stored the knowledge vector"
+    );
 
     // A failing embedder must not roll back the durable knowledge write.
     let failing = Arc::new(ScriptedEmbedder::new(Some(identity())));
@@ -597,20 +607,21 @@ async fn catch_up_reindex_preserves_matching_identity_vectors() {
         entry_id: "spec.notes".to_owned(),
     };
     let connection = fixture.store.connection();
-    let outcome = ok(catch_up(&connection, documents.as_ref(), documents.services(), &document).await);
+    let outcome = ok(catch_up(
+        &connection,
+        documents.as_ref(),
+        documents.services(),
+        &document,
+    )
+    .await);
     assert!(matches!(outcome, CatchUpOutcome::Applied { .. }));
     let embedder = Arc::new(ScriptedEmbedder::new(Some(identity())));
     let handle = fixture.handle_with(Some(embedder)).await;
     ok(handle.reindex_vectors().await);
     let active = identity();
     let mut lease = fixture.store.connection().acquire().await.expect("conn");
-    let before = ok(read_document_vectors(
-        &mut *lease,
-        &fixture.collection,
-        "spec.notes",
-        &active,
-    )
-    .await);
+    let before =
+        ok(read_document_vectors(&mut *lease, &fixture.collection, "spec.notes", &active).await);
     assert!(!before.is_empty(), "reindex stored section vector");
     drop(lease);
 
@@ -622,17 +633,21 @@ async fn catch_up_reindex_preserves_matching_identity_vectors() {
     .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
     .await
     .expect("mark index pending");
-    let outcome = ok(catch_up(&connection, documents.as_ref(), documents.services(), &document).await);
-    assert_eq!(outcome, CatchUpOutcome::Reindexed);
-    let mut lease = fixture.store.connection().acquire().await.expect("conn");
-    let after = ok(read_document_vectors(
-        &mut *lease,
-        &fixture.collection,
-        "spec.notes",
-        &active,
+    let outcome = ok(catch_up(
+        &connection,
+        documents.as_ref(),
+        documents.services(),
+        &document,
     )
     .await);
-    assert_eq!(after, before, "reindex preserves the existing matching-identity vectors");
+    assert_eq!(outcome, CatchUpOutcome::Reindexed);
+    let mut lease = fixture.store.connection().acquire().await.expect("conn");
+    let after =
+        ok(read_document_vectors(&mut *lease, &fixture.collection, "spec.notes", &active).await);
+    assert_eq!(
+        after, before,
+        "reindex preserves the existing matching-identity vectors"
+    );
 }
 
 #[tokio::test]
@@ -640,10 +655,18 @@ async fn fact_knowledge_returns_empty_query_order_lexical_hybrid_and_honest_read
     let fixture = fixture().await;
     let embedder = Arc::new(ScriptedEmbedder::new(Some(identity())));
     let handle = fixture.handle_with(Some(embedder)).await;
-    fixture.write_fact(&handle, "fact.b", "unrelated prose", "put-b").await;
-    fixture.write_fact(&handle, "fact.a", "north gate policy", "put-a").await;
-    fixture.write_fact(&handle, "fact.cjk", "发布策略", "put-cjk").await;
-    fixture.write_fact(&handle, "fact.z", "other words", "put-z").await;
+    fixture
+        .write_fact(&handle, "fact.b", "unrelated prose", "put-b")
+        .await;
+    fixture
+        .write_fact(&handle, "fact.a", "north gate policy", "put-a")
+        .await;
+    fixture
+        .write_fact(&handle, "fact.cjk", "发布策略", "put-cjk")
+        .await;
+    fixture
+        .write_fact(&handle, "fact.z", "other words", "put-z")
+        .await;
 
     let empty = fixture.frame("", None, 8192).await;
     let ids: Vec<&str> = empty
@@ -655,7 +678,10 @@ async fn fact_knowledge_returns_empty_query_order_lexical_hybrid_and_honest_read
         })
         .collect();
     assert_eq!(ids, ["fact.a", "fact.b", "fact.cjk", "fact.z"]);
-    let readiness = empty.completeness_flags.retrieval_readiness.expect("readiness");
+    let readiness = empty
+        .completeness_flags
+        .retrieval_readiness
+        .expect("readiness");
     assert_eq!(readiness.vector, ChannelReadiness::Unavailable);
 
     let lexical = fixture.frame("north gate", None, 8192).await;
@@ -667,9 +693,16 @@ async fn fact_knowledge_returns_empty_query_order_lexical_hybrid_and_honest_read
             _ => panic!("knowledge only"),
         })
         .collect();
-    assert_eq!(ids[0], "fact.a", "lexical relevance orders the matching entry first");
     assert_eq!(
-        lexical.completeness_flags.retrieval_readiness.expect("readiness").vector,
+        ids[0], "fact.a",
+        "lexical relevance orders the matching entry first"
+    );
+    assert_eq!(
+        lexical
+            .completeness_flags
+            .retrieval_readiness
+            .expect("readiness")
+            .vector,
         ChannelReadiness::Unavailable,
         "no query vector means vector readiness is unavailable"
     );
@@ -689,9 +722,16 @@ async fn fact_knowledge_returns_empty_query_order_lexical_hybrid_and_honest_read
             _ => panic!("knowledge only"),
         })
         .collect();
-    assert_eq!(ids[0], "fact.a", "hybrid rank puts the vector-matching fact first: {ids:?}");
     assert_eq!(
-        hybrid.completeness_flags.retrieval_readiness.expect("readiness").vector,
+        ids[0], "fact.a",
+        "hybrid rank puts the vector-matching fact first: {ids:?}"
+    );
+    assert_eq!(
+        hybrid
+            .completeness_flags
+            .retrieval_readiness
+            .expect("readiness")
+            .vector,
         ChannelReadiness::Served
     );
 
@@ -701,7 +741,11 @@ async fn fact_knowledge_returns_empty_query_order_lexical_hybrid_and_honest_read
     };
     let unavailable = fixture.frame("zzz", Some(foreign), 8192).await;
     assert_eq!(
-        unavailable.completeness_flags.retrieval_readiness.expect("readiness").vector,
+        unavailable
+            .completeness_flags
+            .retrieval_readiness
+            .expect("readiness")
+            .vector,
         ChannelReadiness::Unavailable,
         "another identity never fabricates vector readiness"
     );
@@ -711,9 +755,14 @@ async fn fact_knowledge_returns_empty_query_order_lexical_hybrid_and_honest_read
 async fn fact_knowledge_respects_the_shared_budget_and_reports_truncation() {
     let fixture = fixture().await;
     let handle = fixture.handle().await;
-    fixture.write_fact(&handle, "fact.a", "north gate", "put-a").await;
+    fixture
+        .write_fact(&handle, "fact.a", "north gate", "put-a")
+        .await;
     let frame = fixture.frame("north gate", None, 40).await;
-    assert!(frame.fact_knowledge.is_empty(), "tight budget omits fact items");
+    assert!(
+        frame.fact_knowledge.is_empty(),
+        "tight budget omits fact items"
+    );
     assert!(frame
         .completeness_flags
         .truncated

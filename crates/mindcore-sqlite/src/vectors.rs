@@ -378,7 +378,9 @@ where
         .await;
     match deleted {
         Ok(deleted) => SpokeResult::Ok(deleted.rows_affected()),
-        Err(error) => internal(format!("document identity vectors could not be deleted: {error}")),
+        Err(error) => internal(format!(
+            "document identity vectors could not be deleted: {error}"
+        )),
     }
 }
 
@@ -590,7 +592,9 @@ where
         .await;
     match deleted {
         Ok(deleted) => SpokeResult::Ok(deleted.rows_affected()),
-        Err(error) => internal(format!("knowledge identity vectors could not be deleted: {error}")),
+        Err(error) => internal(format!(
+            "knowledge identity vectors could not be deleted: {error}"
+        )),
     }
 }
 

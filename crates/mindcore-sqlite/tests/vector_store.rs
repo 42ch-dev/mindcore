@@ -40,7 +40,11 @@ fn expect_reject<T: std::fmt::Debug>(result: SpokeResult<T>) -> SpokeRejectCode 
 }
 
 async fn hold(store: &MindStore) -> ConnectionLease {
-    store.connection().acquire().await.expect("the store's connection")
+    store
+        .connection()
+        .acquire()
+        .await
+        .expect("the store's connection")
 }
 
 async fn open(temp: &TempDir, name: &str) -> MindStore {
@@ -205,13 +209,11 @@ async fn document_vectors_are_partitioned_by_identity() {
         1
     );
     let mut lease = hold(&store).await;
-    assert!(
-        expect_ok(
-            read_document_vectors(&mut *lease, "c", "doc", &other).await,
-            "other after retire"
-        )
-        .is_empty()
-    );
+    assert!(expect_ok(
+        read_document_vectors(&mut *lease, "c", "doc", &other).await,
+        "other after retire"
+    )
+    .is_empty());
     assert_eq!(
         expect_ok(
             read_document_vectors(&mut *lease, "c", "doc", &active).await,
@@ -231,39 +233,15 @@ async fn knowledge_vectors_keep_exact_identity_and_revision_hits() {
     let other = identity("other", 2);
 
     expect_ok(
-        upsert_knowledge_vector(
-            &mut *hold(&store).await,
-            "c",
-            "k1",
-            2,
-            &active,
-            &[1.0, 0.0],
-        )
-        .await,
+        upsert_knowledge_vector(&mut *hold(&store).await, "c", "k1", 2, &active, &[1.0, 0.0]).await,
         "write k1 revision 2",
     );
     expect_ok(
-        upsert_knowledge_vector(
-            &mut *hold(&store).await,
-            "c",
-            "k2",
-            1,
-            &active,
-            &[0.0, 1.0],
-        )
-        .await,
+        upsert_knowledge_vector(&mut *hold(&store).await, "c", "k2", 1, &active, &[0.0, 1.0]).await,
         "write k2",
     );
     expect_ok(
-        upsert_knowledge_vector(
-            &mut *hold(&store).await,
-            "c",
-            "k1",
-            2,
-            &other,
-            &[0.5, 0.5],
-        )
-        .await,
+        upsert_knowledge_vector(&mut *hold(&store).await, "c", "k1", 2, &other, &[0.5, 0.5]).await,
         "write k1 other identity",
     );
 
@@ -303,28 +281,15 @@ async fn knowledge_vectors_keep_exact_identity_and_revision_hits() {
             .await,
             "page read"
         ),
-        vec![
-            Some(vec![1.0, 0.0]),
-            None,
-            None,
-            Some(vec![0.0, 1.0])
-        ],
+        vec![Some(vec![1.0, 0.0]), None, None, Some(vec![0.0, 1.0])],
         "page order preserved, exact hits only"
     );
     drop(lease);
 
     // A new revision replaces the stored revision for that entry/identity.
     expect_ok(
-        upsert_knowledge_vector(
-            &mut *hold(&store).await,
-            "c",
-            "k1",
-            3,
-            &active,
-            &[2.0, 3.0],
-        )
-        .await,
-        "replace revision"
+        upsert_knowledge_vector(&mut *hold(&store).await, "c", "k1", 3, &active, &[2.0, 3.0]).await,
+        "replace revision",
     );
     let mut lease = hold(&store).await;
     assert_eq!(
@@ -405,53 +370,46 @@ async fn vector_writes_validate_identity_dimension_and_revision() {
     let two = identity("m", 2);
 
     assert_eq!(
-        expect_reject(upsert_document_vector(
-            &mut *hold(&store).await,
-            "c",
-            "doc",
-            "s1",
-            &two,
-            &[1.0, 2.0, 3.0],
-        )
-        .await),
+        expect_reject(
+            upsert_document_vector(
+                &mut *hold(&store).await,
+                "c",
+                "doc",
+                "s1",
+                &two,
+                &[1.0, 2.0, 3.0],
+            )
+            .await
+        ),
         SpokeRejectCode::InvalidInput,
         "vector length must match the identity dimension"
     );
     assert_eq!(
-        expect_reject(upsert_knowledge_vector(
-            &mut *hold(&store).await,
-            "c",
-            "k1",
-            1,
-            &two,
-            &[1.0],
-        )
-        .await),
+        expect_reject(
+            upsert_knowledge_vector(&mut *hold(&store).await, "c", "k1", 1, &two, &[1.0],).await
+        ),
         SpokeRejectCode::InvalidInput
     );
     assert_eq!(
-        expect_reject(upsert_knowledge_vector(
-            &mut *hold(&store).await,
-            "c",
-            "k1",
-            0,
-            &two,
-            &[1.0, 2.0],
-        )
-        .await),
+        expect_reject(
+            upsert_knowledge_vector(&mut *hold(&store).await, "c", "k1", 0, &two, &[1.0, 2.0],)
+                .await
+        ),
         SpokeRejectCode::InvalidInput,
         "zero revision is rejected"
     );
     assert_eq!(
-        expect_reject(upsert_document_vector(
-            &mut *hold(&store).await,
-            "c",
-            "doc",
-            "s1",
-            &identity("m", 0),
-            &[],
-        )
-        .await),
+        expect_reject(
+            upsert_document_vector(
+                &mut *hold(&store).await,
+                "c",
+                "doc",
+                "s1",
+                &identity("m", 0),
+                &[],
+            )
+            .await
+        ),
         SpokeRejectCode::InvalidInput
     );
     store.close().await;
@@ -613,8 +571,8 @@ async fn replace_document_preserving_vectors_keeps_surviving_section_vectors() {
         replace_document_preserving_vectors(&connection, Some(&pred), &same).await,
         "preserve surviving vector",
     );
-    let stored = expect_ok(read_document(&connection, "c1", "spec.a").await, "read")
-        .expect("projected");
+    let stored =
+        expect_ok(read_document(&connection, "c1", "spec.a").await, "read").expect("projected");
     assert_eq!(stored.document.version, 2);
     assert_eq!(
         stored.vectors.len(),
@@ -637,8 +595,8 @@ async fn replace_document_preserving_vectors_keeps_surviving_section_vectors() {
         replace_document_preserving_vectors(&connection, Some(&pred), &dropped).await,
         "drop removed section vector",
     );
-    let stored = expect_ok(read_document(&connection, "c1", "spec.a").await, "read")
-        .expect("projected");
+    let stored =
+        expect_ok(read_document(&connection, "c1", "spec.a").await, "read").expect("projected");
     assert!(
         stored.vectors.is_empty(),
         "a vector for a removed section is not preserved"

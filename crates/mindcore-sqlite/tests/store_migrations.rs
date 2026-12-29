@@ -1293,12 +1293,11 @@ async fn a_database_before_knowledge_vectors_takes_0028() {
         )
     );
 
-    let columns: Vec<String> = sqlx::query_scalar(
-        "SELECT name FROM pragma_table_info('vectors') ORDER BY cid",
-    )
-    .fetch_all(&mut *hold(&store).await)
-    .await
-    .expect("read the rebuilt vectors columns");
+    let columns: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM pragma_table_info('vectors') ORDER BY cid")
+            .fetch_all(&mut *hold(&store).await)
+            .await
+            .expect("read the rebuilt vectors columns");
     assert_eq!(
         columns,
         vec![

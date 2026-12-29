@@ -932,7 +932,10 @@ pub(crate) fn rank_fact_knowledge(
     if query_text.trim().is_empty() {
         candidates.sort_by_key(|candidate| entry_key(&candidate.item));
         return (
-            candidates.into_iter().map(|candidate| candidate.item).collect(),
+            candidates
+                .into_iter()
+                .map(|candidate| candidate.item)
+                .collect(),
             false,
         );
     }
@@ -998,8 +1001,7 @@ pub(crate) fn rank_fact_knowledge(
             })
         });
     }
-    let mut slots: Vec<Option<FactKnowledgeCandidate>> =
-        candidates.into_iter().map(Some).collect();
+    let mut slots: Vec<Option<FactKnowledgeCandidate>> = candidates.into_iter().map(Some).collect();
     let items = order
         .into_iter()
         .map(|index| {
@@ -2970,7 +2972,12 @@ mod tests {
         .expect("empty-query frame assembles");
         assert_eq!(knowledge_ids(&frame), ["fact.a", "fact.b", "fact.c"]);
         assert_eq!(
-            frame.completeness_flags.retrieval_readiness.as_ref().unwrap().vector,
+            frame
+                .completeness_flags
+                .retrieval_readiness
+                .as_ref()
+                .unwrap()
+                .vector,
             ChannelReadiness::Unavailable,
             "no vector channel ranked anything on an empty query"
         );
@@ -2992,7 +2999,12 @@ mod tests {
         .expect("lexical frame assembles");
         assert_eq!(knowledge_ids(&frame)[0], "fact.cjk");
         assert_eq!(
-            frame.completeness_flags.retrieval_readiness.as_ref().unwrap().vector,
+            frame
+                .completeness_flags
+                .retrieval_readiness
+                .as_ref()
+                .unwrap()
+                .vector,
             ChannelReadiness::Unavailable
         );
 
@@ -3036,7 +3048,12 @@ mod tests {
             "{ids:?}"
         );
         assert_eq!(
-            frame.completeness_flags.retrieval_readiness.as_ref().unwrap().vector,
+            frame
+                .completeness_flags
+                .retrieval_readiness
+                .as_ref()
+                .unwrap()
+                .vector,
             ChannelReadiness::Served,
             "the vector channel ranked at least one fact candidate"
         );
@@ -3057,7 +3074,12 @@ mod tests {
         .expect("frame assembles");
         assert_eq!(knowledge_ids(&frame)[0], "fact.b");
         assert_eq!(
-            frame.completeness_flags.retrieval_readiness.as_ref().unwrap().vector,
+            frame
+                .completeness_flags
+                .retrieval_readiness
+                .as_ref()
+                .unwrap()
+                .vector,
             ChannelReadiness::Unavailable,
             "a query vector with no matching-identity rows never fabricates vector readiness"
         );
