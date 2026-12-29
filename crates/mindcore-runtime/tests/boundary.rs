@@ -409,7 +409,8 @@ fn unexpected_write_declarations(root: &Path) -> Vec<String> {
             "knowledge_put knowledge_put_carrier knowledge_delete_document knowledge_write_receipt \
              memory_write_receipt document_write_receipt \
              create_record update_record promote_record delete_record write_document \
-             write_document_with_receipt adopt_with_receipt admit_adoption",
+             write_document_with_receipt adopt_with_receipt admit_adoption \
+             lint_write cognition_append",
         ),
         // The Mind profile's one write, approved by the locked task contract: the runtime entry
         // owns the one `BEGIN IMMEDIATE` transaction and the store operation writes the profile

@@ -36,6 +36,7 @@ use mindcore_base::knowledge::{
     adoption_anchor_introduced, adoption_anchor_reserved, fact_put_needs_anchor,
     source_anchor_required,
 };
+use mindcore_base::write_lint::{self, CitedEvidence, WriteLintViolation};
 use mindcore_spi::knowledge::{DocumentRef, SearchHit};
 use mindcore_spi::{
     AbsorbCandidateOutcome, ContextPack, Embedder, EmbeddingIdentity, HostServices,
@@ -46,12 +47,13 @@ use mindcore_spi::{DeliberateOutcome, DeliberateRequest};
 use mindcore_sqlite::minds::Mind as MindRow;
 use mindcore_sqlite::vectors as vector_store;
 use mindcore_sqlite::{
-    bind_caller, knowledge_entry_page, knowledge_history_chain, knowledge_list_retired,
-    list_entries_in, principal_tenant, read_entry, read_entry_at_revision, revoke_entry_in,
-    supersede_entry_in, validate_admission_scope, write_entry, ConnectionHandle, ConnectionLease,
-    KnowledgeEntryPage, KnowledgeHistoryChain, KnowledgeHistoryChainQuery, KnowledgePageQuery,
-    KnowledgeRetiredPage, KnowledgeRetiredPageQuery, LocalExecutor, MindStore,
-    RoutedKnowledgeStore, SqliteMemoryRepository, TransactionGuard,
+    append_cognition, bind_caller, knowledge_entry_page, knowledge_history_chain,
+    knowledge_list_retired, list_entries_in, principal_tenant, read_carrier_header, read_entry,
+    read_entry_at_revision, revoke_entry_in, supersede_entry_in, validate_admission_scope,
+    write_entry, ConnectionHandle, ConnectionLease, KnowledgeEntryPage, KnowledgeHistoryChain,
+    KnowledgeHistoryChainQuery, KnowledgePageQuery, KnowledgeRetiredPage,
+    KnowledgeRetiredPageQuery, LocalExecutor, MindStore, RoutedKnowledgeStore,
+    SqliteMemoryRepository, TransactionGuard,
 };
 use spoke_operations::{jcs_sha256_hex, SpokeReject, SpokeRejectCode, SpokeResult};
 #[cfg(feature = "deliberation")]
@@ -129,6 +131,9 @@ const KNOWLEDGE_PUT_OPERATION: &str = "knowledge.put";
 /// The `memory_receipts` operation the Mind's own carrier update is filed under.
 const KNOWLEDGE_PUT_CARRIER_OPERATION: &str = "knowledge.put_carrier";
 
+/// The `memory_receipts` operation a controlled cognition append is filed under.
+const COGNITION_APPEND_OPERATION: &str = "cognition.append";
+
 /// The `memory_receipts` operation a gated Knowledge supersede is filed under.
 const KNOWLEDGE_SUPERSEDE_OPERATION: &str = "knowledge.supersede";
 
@@ -195,6 +200,44 @@ pub struct KnowledgeRetireOutcome {
     /// The receipt filed under the caller's key.
     pub receipt: MemoryWriteReceipt,
     /// `true` when the answer is a persisted receipt, not a fresh write.
+    pub replayed: bool,
+}
+
+/// One external write target a [`Mind::lint_write`] precheck judges.
+#[derive(Clone, Debug)]
+pub enum WriteLintRequest {
+    /// A memory capture's content and optional extensions.
+    Memory {
+        subject: String,
+        context: Option<String>,
+        content: Value,
+        extensions: Option<Value>,
+    },
+    /// A knowledge entry about to be put.
+    Knowledge { entry: Box<KnowledgeEntry> },
+    /// A cognition record about to be appended.
+    Cognition { record: Box<Value> },
+}
+
+/// One controlled cognition append request.
+#[derive(Clone, Debug)]
+pub struct CognitionAppendRequest {
+    /// The validated cognition record; identity and holder are checked before appending.
+    pub record: Value,
+    /// The carrier revision the caller observed before this append.
+    pub expected_carrier_revision: u64,
+    /// The caller's idempotency key: a replay returns the recorded outcome.
+    pub idempotency_key: String,
+}
+
+/// One controlled cognition append's answer: the appended record identity, the carrier's new
+/// revision and append sequence, the receipt filed under the caller's key and the replay flag.
+#[derive(Clone, Debug)]
+pub struct CognitionAppendOutcome {
+    pub record_id: String,
+    pub carrier_revision: u64,
+    pub append_seq: u64,
+    pub receipt: MemoryWriteReceipt,
     pub replayed: bool,
 }
 
@@ -456,7 +499,8 @@ fn receipt_capabilities(operation: &str) -> Option<&'static [&'static str]> {
         KNOWLEDGE_PUT_OPERATION
         | KNOWLEDGE_PUT_CARRIER_OPERATION
         | KNOWLEDGE_SUPERSEDE_OPERATION
-        | KNOWLEDGE_REVOKE_OPERATION => Some(&["knowledge_write"]),
+        | KNOWLEDGE_REVOKE_OPERATION
+        | COGNITION_APPEND_OPERATION => Some(&["knowledge_write"]),
         // Filed by the adoption transaction under the port's own pair.
         "knowledge.adopt" => Some(&crate::adoption::ADOPTION_CAPABILITIES),
         _ => None,
@@ -786,6 +830,83 @@ async fn knowledge_retire_replay(
         receipt,
         replayed: true,
     }))
+}
+
+/// One Write Lint report mapped to the structured `WRITE_LINT_FAILED` refusal.
+fn write_lint_refusal(report: &mindcore_base::write_lint::WriteLintReport) -> SpokeReject {
+    let mut details = Map::new();
+    details.insert(
+        "code".to_string(),
+        Value::String(write_lint::WRITE_LINT_FAILED.to_string()),
+    );
+    details.insert(
+        "violations".to_string(),
+        serde_json::to_value(&report.violations).unwrap_or_else(|_| Value::Array(Vec::new())),
+    );
+    details.insert(
+        "retry_class".to_string(),
+        Value::String("terminal".to_string()),
+    );
+    SpokeReject {
+        code: SpokeRejectCode::InvalidInput,
+        message: "write failed lint checks".to_string(),
+        details: Some(details),
+    }
+}
+
+/// Decode the recorded outcome of a replayed cognition append.
+fn cognition_replay_outcome(
+    result: Value,
+    receipt: MemoryWriteReceipt,
+) -> SpokeResult<CognitionAppendOutcome> {
+    let Some(record_id) = result.get("record_id").and_then(Value::as_str) else {
+        return retryable_internal("the cognition append receipt carries no record_id");
+    };
+    let Some(carrier_revision) = result.get("carrier_revision").and_then(Value::as_u64) else {
+        return retryable_internal("the cognition append receipt carries no carrier_revision");
+    };
+    let Some(append_seq) = result.get("append_seq").and_then(Value::as_u64) else {
+        return retryable_internal("the cognition append receipt carries no append_seq");
+    };
+    SpokeResult::Ok(CognitionAppendOutcome {
+        record_id: record_id.to_owned(),
+        carrier_revision,
+        append_seq,
+        receipt,
+        replayed: true,
+    })
+}
+
+fn write_lint_failed<T>(violations: Vec<WriteLintViolation>) -> SpokeResult<T> {
+    let report = mindcore_base::write_lint::WriteLintReport::from_violations(violations);
+    SpokeResult::Reject(write_lint_refusal(&report))
+}
+
+/// One cognition append's request digest: the Mind, the submitted record and the baseline fence.
+fn cognition_append_digest(
+    scope_id: &str,
+    record: &Value,
+    expected_carrier_revision: u64,
+) -> SpokeResult<String> {
+    jcs_sha256_hex(&json!({
+        "scope_id": scope_id,
+        "record": record,
+        "expected_carrier_revision": expected_carrier_revision,
+    }))
+}
+
+/// The pure content and provenance rules a capture applies before any transaction opens.
+fn capture_lint_violations(capture: &Capture<'_>) -> Vec<WriteLintViolation> {
+    if capture.content.as_object().is_none() {
+        return Vec::new();
+    }
+    let mut violations = write_lint::lint_memory_content(capture.content);
+    if let Some(extensions) = capture.extensions.and_then(Value::as_object) {
+        if let Some(namespace) = extensions.get("mindcore").and_then(Value::as_object) {
+            violations.extend(write_lint::lint_provenance_namespace(namespace));
+        }
+    }
+    violations
 }
 
 /// One key aimed at a different Knowledge write.
@@ -1692,6 +1813,294 @@ impl Mind {
         }
     }
 
+    /// Read-only Write Lint precheck: runs the pure engine over the request and, for a cognition
+    /// record, checks every cited evidence id exists in this Mind and is live-readable by the
+    /// caller. It writes nothing.
+    pub async fn lint_write(
+        &self,
+        request: WriteLintRequest,
+    ) -> SpokeResult<mindcore_base::write_lint::WriteLintReport> {
+        let violations = match request {
+            WriteLintRequest::Memory {
+                subject: _,
+                context: _,
+                content,
+                extensions,
+            } => write_lint::lint_memory(&content, extensions.as_ref()),
+            WriteLintRequest::Knowledge { entry } => write_lint::lint_knowledge(&entry),
+            WriteLintRequest::Cognition { record } => {
+                let mut violations = write_lint::lint_cognition_record(&record);
+                let cited = write_lint::cited_evidence(&record);
+                if !cited.is_empty() {
+                    let mut lease = match self.connection.acquire().await {
+                        Ok(lease) => lease,
+                        Err(_) => return retryable_internal("mind storage is unavailable"),
+                    };
+                    let mut guard =
+                        match TransactionGuard::begin(&mut lease, "BEGIN DEFERRED").await {
+                            Ok(guard) => guard,
+                            Err(error) => {
+                                return retryable_internal(format!(
+                                    "write lint transaction could not begin: {error}"
+                                ))
+                            }
+                        };
+                    violations.extend(self.evidence_violations(&mut guard, &cited).await);
+                    let _ = guard.rollback().await;
+                }
+                violations
+            }
+        };
+        SpokeResult::Ok(mindcore_base::write_lint::WriteLintReport::from_violations(
+            violations,
+        ))
+    }
+
+    /// The evidence violations for a cognition record over one open transaction: a missing
+    /// evidence id and one the caller cannot live-read produce the same violation.
+    async fn evidence_violations(
+        &self,
+        tx: &mut Transaction<'_, Sqlite>,
+        cited: &[CitedEvidence],
+    ) -> Vec<WriteLintViolation> {
+        let mut memory_ids = Vec::new();
+        let mut knowledge_ids = Vec::new();
+        for evidence in cited {
+            match evidence.kind.as_str() {
+                "memory_record" => memory_ids.push(evidence.id.clone()),
+                "knowledge_entry" | "document" => knowledge_ids.push(evidence.id.clone()),
+                _ => {}
+            }
+        }
+        let memory_bodies = if memory_ids.is_empty() {
+            Vec::new()
+        } else {
+            match self
+                .adapter
+                .get_records(
+                    tx,
+                    &principal(&self.caller),
+                    self.row.id.as_str(),
+                    &memory_ids,
+                )
+                .await
+            {
+                SpokeResult::Ok(answers) => answers,
+                SpokeResult::Reject(_) => vec![None; memory_ids.len()],
+            }
+        };
+        let knowledge_readable = if knowledge_ids.is_empty() {
+            false
+        } else {
+            self.adapter
+                .require_space_grants(
+                    tx,
+                    &principal(&self.caller),
+                    self.row.id.as_str(),
+                    &["knowledge_read"],
+                )
+                .await
+                .is_ok()
+        };
+        let mut knowledge_bodies = Vec::with_capacity(knowledge_ids.len());
+        if knowledge_readable {
+            for id in &knowledge_ids {
+                knowledge_bodies.push(matches!(
+                    read_entry(tx, &self.row.knowledge.collection, id).await,
+                    SpokeResult::Ok(_)
+                ));
+            }
+        } else {
+            knowledge_bodies.resize(knowledge_ids.len(), false);
+        }
+        let mut out = Vec::new();
+        for evidence in cited {
+            let readable = match evidence.kind.as_str() {
+                "memory_record" => memory_ids
+                    .iter()
+                    .position(|id| id == &evidence.id)
+                    .and_then(|index| memory_bodies.get(index))
+                    .is_some_and(Option::is_some),
+                "knowledge_entry" | "document" => knowledge_ids
+                    .iter()
+                    .position(|id| id == &evidence.id)
+                    .and_then(|index| knowledge_bodies.get(index))
+                    .copied()
+                    .unwrap_or(false),
+                _ => false,
+            };
+            if !readable {
+                out.push(write_lint::evidence_unavailable_violation(evidence));
+            }
+        }
+        out
+    }
+
+    /// Append one validated cognition record under live `knowledge_write`: idempotency key and
+    /// receipt replay, Write Lint, record validation, cited-evidence existence and live read
+    /// check, then `append_cognition` and the committed receipt in one `BEGIN IMMEDIATE`
+    /// transaction. Any refusal leaves the store unchanged.
+    pub async fn cognition_append(
+        &self,
+        request: CognitionAppendRequest,
+    ) -> SpokeResult<CognitionAppendOutcome> {
+        if let SpokeResult::Reject(reject) = self.ensure_sqlite_writable() {
+            return SpokeResult::Reject(reject);
+        }
+        if let SpokeResult::Reject(reject) = validate_idempotency_key(&request.idempotency_key) {
+            return SpokeResult::Reject(reject);
+        }
+        let digest = match cognition_append_digest(
+            self.row.id.as_str(),
+            &request.record,
+            request.expected_carrier_revision,
+        ) {
+            SpokeResult::Ok(digest) => digest,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let mut lease = match self.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return retryable_internal("mind storage is unavailable"),
+        };
+        let mut guard = match TransactionGuard::begin(&mut lease, "BEGIN IMMEDIATE").await {
+            Ok(guard) => guard,
+            Err(error) => {
+                return retryable_internal(format!(
+                    "cognition append transaction could not begin: {error}"
+                ))
+            }
+        };
+        if let Err(error) = self
+            .adapter
+            .require_space_grants(
+                &mut guard,
+                &principal(&self.caller),
+                self.row.id.as_str(),
+                &["knowledge_write"],
+            )
+            .await
+        {
+            let _ = guard.rollback().await;
+            return match error {
+                SpiError::Settlement(reject) => SpokeResult::Reject(reject),
+                other => retryable_internal(format!("cognition append admission failed: {other}")),
+            };
+        }
+        match probe_knowledge_receipt(
+            &mut guard,
+            &self.row.id,
+            &self.caller,
+            COGNITION_APPEND_OPERATION,
+            &request.idempotency_key,
+            &digest,
+        )
+        .await
+        {
+            SpokeResult::Ok(Some((result, receipt))) => {
+                let _ = guard.rollback().await;
+                return cognition_replay_outcome(result, receipt);
+            }
+            SpokeResult::Ok(None) => {}
+            SpokeResult::Reject(reject) => {
+                let _ = guard.rollback().await;
+                return SpokeResult::Reject(reject);
+            }
+        }
+        let mut violations = write_lint::lint_cognition_record(&request.record);
+        if !violations.is_empty() {
+            let _ = guard.rollback().await;
+            return write_lint_failed(violations);
+        }
+        if let SpokeResult::Reject(reject) =
+            spoke_operations::validate_cognition_record(&request.record)
+        {
+            let _ = guard.rollback().await;
+            return SpokeResult::Reject(reject);
+        }
+        let cited = write_lint::cited_evidence(&request.record);
+        if !cited.is_empty() {
+            violations = self.evidence_violations(&mut guard, &cited).await;
+            if !violations.is_empty() {
+                let _ = guard.rollback().await;
+                return write_lint_failed(violations);
+            }
+        }
+        let header = match read_carrier_header(
+            &mut **guard,
+            &self.row.knowledge.collection,
+            &self.row.carrier_entry_id,
+        )
+        .await
+        {
+            SpokeResult::Ok(header) => header,
+            SpokeResult::Reject(reject) => {
+                let _ = guard.rollback().await;
+                return SpokeResult::Reject(reject);
+            }
+        };
+        let append_seq = header.head_seq.map_or(1, |head| head + 1);
+        let assigned = match append_cognition(
+            &mut guard,
+            &self.row.knowledge.collection,
+            &self.row.carrier_entry_id,
+            request.expected_carrier_revision,
+            &request.record,
+        )
+        .await
+        {
+            SpokeResult::Ok(assigned) => assigned,
+            SpokeResult::Reject(reject) => {
+                let _ = guard.rollback().await;
+                return SpokeResult::Reject(reject);
+            }
+        };
+        let record_id = request
+            .record
+            .get("record_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let now = Utc::now();
+        let receipt = ReviewReceiptIr {
+            receipt_id: mint("rct"),
+            space_id: self.row.id.as_str().to_owned(),
+            requester: self.caller.as_str().to_owned(),
+            operation: COGNITION_APPEND_OPERATION.to_owned(),
+            idempotency_key: Some(request.idempotency_key.clone()),
+            payload_digest: digest,
+            created_at: stamp(now),
+            state: ReceiptState::Committed {
+                completed_at: stamp(now),
+                result: json!({
+                    "record_id": record_id,
+                    "carrier_revision": assigned,
+                    "append_seq": append_seq,
+                }),
+            },
+            extensions: Map::new(),
+        };
+        let inserted =
+            LocalExecutor::run(SqliteMemoryRepository.insert_receipt(&mut *guard, &receipt, None));
+        if let Err(error) = inserted {
+            let _ = guard.rollback().await;
+            return retryable_internal(format!(
+                "the cognition append receipt could not be recorded: {error}"
+            ));
+        }
+        if let Err(error) = guard.commit().await {
+            return uncertain(format!(
+                "cognition append committed an unknown outcome: {error}"
+            ));
+        }
+        SpokeResult::Ok(CognitionAppendOutcome {
+            record_id,
+            carrier_revision: assigned,
+            append_seq: append_seq.max(1) as u64,
+            receipt: MemoryWriteReceipt::of(receipt),
+            replayed: false,
+        })
+    }
+
     /// Capture one memory into this Mind: the adapter's `capture` over one immediate-write
     /// transaction, with the Mind's id as `space_id`.
     pub async fn capture(&self, capture: &Capture<'_>) -> SpokeResult<MemoryCaptureResponse> {
@@ -1718,6 +2127,10 @@ impl Mind {
         }
         if let SpokeResult::Reject(reject) = validate_idempotency_key(capture.idempotency_key) {
             return SpokeResult::Reject(reject);
+        }
+        let violations = capture_lint_violations(capture);
+        if !violations.is_empty() {
+            return write_lint_failed(violations);
         }
         let request = self.capture_request(capture);
         let key = ReceiptKey {
@@ -2812,6 +3225,11 @@ impl Mind {
                 let _ = guard.rollback().await;
                 return SpokeResult::Reject(reject);
             }
+        }
+        let violations = write_lint::lint_knowledge(&entry);
+        if !violations.is_empty() {
+            let _ = guard.rollback().await;
+            return write_lint_failed(violations);
         }
         let stored =
             match read_entry(&mut guard, &self.row.knowledge.collection, &entry.entry_id).await {

@@ -73,8 +73,9 @@ pub use journal::journal_dir;
 pub use mind::Deliberation;
 #[cfg(feature = "spoke")]
 pub use mind::{
-    Capture, KnowledgePutOutcome, KnowledgeRetireOutcome, MemoryWriteOutcome, MemoryWriteReceipt,
-    MemoryWriteReceiptState, Mind, Recall, ReindexVectorsReport,
+    Capture, CognitionAppendOutcome, CognitionAppendRequest, KnowledgePutOutcome,
+    KnowledgeRetireOutcome, MemoryWriteOutcome, MemoryWriteReceipt, MemoryWriteReceiptState, Mind,
+    Recall, ReindexVectorsReport, WriteLintRequest,
 };
 #[cfg(feature = "spoke")]
 pub use mindcore_base::boundary::CallerId;
@@ -82,6 +83,8 @@ pub use mindcore_base::boundary::CallerId;
 pub use mindcore_base::ids::MindId;
 #[cfg(feature = "spoke")]
 pub use mindcore_base::knowledge::KnowledgeScope;
+#[cfg(feature = "spoke")]
+pub use mindcore_base::write_lint::{WriteLintReport, WriteLintViolation};
 // The host-setup surface `Mind::open_authenticated` already takes: a host that links only this
 // crate builds its tenant, store and repository cache without naming the crates underneath.
 #[cfg(feature = "spoke")]
