@@ -1,8 +1,7 @@
 //! Runtime vector reindex, post-write auto-fill, catch-up preservation, and ranked MindFrame
 //! fact knowledge through real APIs and a scripted embedder.
-#![cfg(feature = "spoke")]
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -116,7 +115,9 @@ impl Embedder for ScriptedEmbedder {
 }
 
 fn vector_for(text: &str) -> Vec<f32> {
-    if text.contains("north") || text.contains("gate") {
+    if text.contains("lighthouse") || text.contains("beacon") {
+        vec![-1.0, 0.0]
+    } else if text.contains("north") || text.contains("gate") {
         vec![1.0, 0.0]
     } else if text.contains("发布") || text.contains("策略") {
         vec![0.5, 0.5]
@@ -458,7 +459,7 @@ async fn reindex_fills_document_knowledge_and_memory_vectors_under_exact_identit
     let sections =
         ok(read_document_vectors(&mut *lease, &fixture.collection, "spec.notes", &active).await);
     assert!(
-        sections.iter().any(|(section, _)| section == "note"),
+        sections.iter().any(|(section, _, _)| section == "note"),
         "document section vector stored: {sections:?}"
     );
     let memory: Option<(i64, Vec<u8>)> = sqlx::query_as(
@@ -806,7 +807,9 @@ async fn auto_fill_embeds_only_the_written_documents_sections() {
     let new_sections =
         ok(read_document_vectors(&mut *lease, &fixture.collection, "spec.new", &active).await);
     assert!(
-        new_sections.iter().any(|(section, _)| section == "source"),
+        new_sections
+            .iter()
+            .any(|(section, _, _)| section == "source"),
         "the written document's section vector is stored: {new_sections:?}"
     );
     let old_after =
@@ -911,4 +914,253 @@ async fn fact_knowledge_respects_the_shared_budget_and_reports_truncation() {
         .truncated
         .iter()
         .any(|entry| entry.contains("fact.a")));
+}
+
+fn knowledge_ids(frame: &mindcore_spi::MindFrame) -> Vec<&str> {
+    frame
+        .fact_knowledge
+        .iter()
+        .map(|item| match item {
+            mindcore_spi::frame_binding::FrameItem::Knowledge { entry_id, .. } => entry_id.as_str(),
+            _ => panic!("knowledge only"),
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn summary_less_knowledge_state_and_attributes_are_retrievable() {
+    let fixture = fixture().await;
+    let embedder = Arc::new(ScriptedEmbedder::new(Some(identity())));
+    let handle = fixture.handle_with(Some(embedder)).await;
+    fixture
+        .write_fact(&handle, "fact.other", "unrelated prose", "put-other")
+        .await;
+    let body: KnowledgeEntryBody = serde_json::from_value(json!({
+        "state": {"topic": "lighthouse"},
+        "attributes": [{"trait_type": "asset", "value": "beacon"}]
+    }))
+    .expect("a summary-less body with state and attributes");
+    let entry = KnowledgeEntry {
+        adoption_anchor: None,
+        body,
+        canonical_name: KnowledgeEntryCanonicalName::try_from("fact.lighthouse".to_owned())
+            .expect("canonical"),
+        created_at: None,
+        disclosure: None,
+        entry_id: "fact.lighthouse".to_owned(),
+        entry_type: "fact".to_owned(),
+        extensions: Default::default(),
+        modules: Default::default(),
+        owner: None,
+        revision: Some(1),
+        schema_version: std::num::NonZeroU64::new(1).expect("baseline"),
+        source_anchor: Some(
+            serde_json::from_value(json!({
+                "schema_version": 1,
+                "source_id": "docs/fact.lighthouse",
+                "extensions": {"mindcore": {}}
+            }))
+            .expect("anchor"),
+        ),
+        status: "confirmed".to_owned(),
+        updated_at: None,
+    };
+    ok(handle.knowledge_put(entry, None, "put-lighthouse").await);
+
+    let lexical = fixture.frame("lighthouse", None, 8192).await;
+    assert_eq!(
+        knowledge_ids(&lexical)[0],
+        "fact.lighthouse",
+        "state-only content ranks lexically"
+    );
+    let attribute = fixture.frame("beacon", None, 8192).await;
+    assert_eq!(
+        knowledge_ids(&attribute)[0],
+        "fact.lighthouse",
+        "attribute-only content ranks lexically"
+    );
+    let query = VectorQuery {
+        vector: vec![-1.0, 0.0],
+        identity: identity(),
+    };
+    let vector = fixture.frame("zzz", Some(query), 8192).await;
+    assert_eq!(
+        knowledge_ids(&vector)[0],
+        "fact.lighthouse",
+        "summary-less body content is embedded and ranks by vector"
+    );
+    assert_eq!(
+        vector
+            .completeness_flags
+            .retrieval_readiness
+            .expect("readiness")
+            .vector,
+        ChannelReadiness::Served
+    );
+}
+
+#[tokio::test]
+async fn a_changed_section_body_drops_and_never_ranks_the_old_vector() {
+    let fixture = fixture().await;
+    let embedded = Arc::new(ScriptedEmbedder::new(Some(identity())));
+    let handle = fixture.handle_with(Some(embedded)).await;
+    ok(handle
+        .write_document(
+            &SourceDocument {
+                entry_id: "spec.edit".to_owned(),
+                bytes: "north gateway\n".to_owned(),
+            },
+            None,
+            "wd-edit-1",
+        )
+        .await);
+    let active = identity();
+    let mut lease = fixture.store.connection().acquire().await.expect("conn");
+    let before =
+        ok(read_document_vectors(&mut *lease, &fixture.collection, "spec.edit", &active).await);
+    drop(lease);
+    assert_eq!(before.len(), 1, "the first body is embedded");
+    let (section_id, old_fingerprint, _) = before[0].clone();
+    assert_eq!(section_id, "source");
+
+    // The same section id with a changed body must drop the old vector during catch-up.
+    let lexical = fixture.handle().await;
+    ok(lexical
+        .write_document(
+            &SourceDocument {
+                entry_id: "spec.edit".to_owned(),
+                bytes: "south harbor\n".to_owned(),
+            },
+            Some(1),
+            "wd-edit-2",
+        )
+        .await);
+    let _ = ok(lexical.search("projection-warmup-absent", 1).await);
+    let mut lease = fixture.store.connection().acquire().await.expect("conn");
+    let after =
+        ok(read_document_vectors(&mut *lease, &fixture.collection, "spec.edit", &active).await);
+    let (new_section_id, new_fingerprint): (String, String) = sqlx::query_as(
+        "SELECT section_id, fingerprint FROM sections \
+         WHERE collection = ?1 AND entry_id = 'spec.edit' ORDER BY byte_start, section_id LIMIT 1",
+    )
+    .bind(&fixture.collection)
+    .fetch_one(&mut *lease)
+    .await
+    .expect("the updated section");
+    drop(lease);
+    assert!(
+        after.is_empty(),
+        "a same-id changed body does not preserve the old vector: {after:?}"
+    );
+    assert_eq!(new_section_id, section_id, "the section id is unchanged");
+    assert_ne!(
+        new_fingerprint, old_fingerprint,
+        "the changed body has a new fingerprint"
+    );
+
+    let hits = ok(lexical
+        .search_with_vector(
+            "zebraquasar",
+            VectorQuery {
+                vector: vec![1.0, 0.0],
+                identity: active.clone(),
+            },
+            10,
+        )
+        .await);
+    assert!(
+        hits.is_empty(),
+        "the old embedding never ranks the changed section: {hits:?}"
+    );
+}
+
+struct UpdateDuringEmbed {
+    identity: EmbeddingIdentity,
+    updater: tokio::sync::Mutex<Option<Mind>>,
+    updated: AtomicBool,
+}
+
+#[async_trait]
+impl Embedder for UpdateDuringEmbed {
+    fn identity(&self) -> Option<&EmbeddingIdentity> {
+        Some(&self.identity)
+    }
+
+    async fn embed_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, SpiError> {
+        if !self.updated.swap(true, Ordering::SeqCst) {
+            if let Some(handle) = self.updater.lock().await.as_ref() {
+                ok(handle
+                    .write_document(
+                        &SourceDocument {
+                            entry_id: "spec.fresh".to_owned(),
+                            bytes: "south harbor\n".to_owned(),
+                        },
+                        Some(1),
+                        "wd-during-embed",
+                    )
+                    .await);
+                let _ = handle.search("projection-warmup-absent", 1).await;
+            }
+        }
+        Ok(texts.iter().map(|text| vector_for(text)).collect())
+    }
+}
+
+#[tokio::test]
+async fn document_update_during_embedding_does_not_write_a_stale_vector() {
+    let fixture = fixture().await;
+    let seed = fixture.handle().await;
+    ok(seed
+        .write_document(
+            &SourceDocument {
+                entry_id: "spec.fresh".to_owned(),
+                bytes: "north gateway\n".to_owned(),
+            },
+            None,
+            "wd-fresh-1",
+        )
+        .await);
+    ok(seed.search("projection-warmup-absent", 1).await);
+
+    let updater = fixture.handle().await;
+    let embedder = Arc::new(UpdateDuringEmbed {
+        identity: identity(),
+        updater: tokio::sync::Mutex::new(Some(updater)),
+        updated: AtomicBool::new(false),
+    });
+    let writer = fixture.handle_with(Some(embedder)).await;
+    let report = ok(writer.reindex_vectors().await);
+    assert_eq!(
+        report.document_sections, 0,
+        "the stale section is skipped inside the write transaction"
+    );
+    let active = identity();
+    let mut lease = fixture.store.connection().acquire().await.expect("conn");
+    let stored =
+        ok(read_document_vectors(&mut *lease, &fixture.collection, "spec.fresh", &active).await);
+    assert!(
+        stored.is_empty(),
+        "no embedding of the old body was stored: {stored:?}"
+    );
+    let current_fingerprint: String = sqlx::query_scalar(
+        "SELECT fingerprint FROM sections \
+         WHERE collection = ?1 AND entry_id = 'spec.fresh' AND section_id = 'source'",
+    )
+    .bind(&fixture.collection)
+    .fetch_one(&mut *lease)
+    .await
+    .expect("the updated section fingerprint");
+    drop(lease);
+
+    ok(writer.reindex_vectors().await);
+    let mut lease = fixture.store.connection().acquire().await.expect("conn");
+    let stored =
+        ok(read_document_vectors(&mut *lease, &fixture.collection, "spec.fresh", &active).await);
+    assert!(
+        stored
+            .iter()
+            .any(|(section, fingerprint, _)| section == "source"
+                && fingerprint == &current_fingerprint),
+        "a later reindex stores the current body under its fingerprint: {stored:?}"
+    );
 }

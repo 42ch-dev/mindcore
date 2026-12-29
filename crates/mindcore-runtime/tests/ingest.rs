@@ -1828,7 +1828,6 @@ async fn imports_plain_text_and_metadata_free_markdown_byte_exactly_after_reopen
 async fn every_byte_shape_survives_the_canonical_envelope() {
     let fixture = fixture().await;
     let shapes = [
-        ("spec.empty".to_owned(), String::new()),
         ("spec.crlf".to_owned(), "one\r\ntwo\r\n".to_owned()),
         ("spec.cr".to_owned(), "one\rtwo\r".to_owned()),
         (
@@ -1852,6 +1851,30 @@ async fn every_byte_shape_survives_the_canonical_envelope() {
             })
             .collect(),
     };
+
+    let refused = rejected(
+        fixture
+            .handle
+            .import_documents(&DocumentImport {
+                batch_id: "source-empty".to_owned(),
+                correction_round: 0,
+                documents: vec![SourceDocument {
+                    entry_id: "spec.empty".to_owned(),
+                    bytes: String::new(),
+                }],
+            })
+            .await,
+    );
+    assert_eq!(refused.code, SpokeRejectCode::InvalidInput);
+    assert_eq!(
+        refused
+            .details
+            .as_ref()
+            .and_then(|details| details.get("code"))
+            .and_then(Value::as_str),
+        Some("WRITE_LINT_FAILED"),
+        "a blank document is refused by the unified Write Lint boundary: {refused:?}"
+    );
 
     let result = ok(fixture.handle.import_documents(&import).await);
     assert_eq!(result.receipt.state, BatchState::Committed);
@@ -2545,7 +2568,6 @@ async fn chunks_cover_the_exact_source_bytes_with_versioned_identity() {
         ("spec.short".to_owned(), "one\ntwo\n".to_owned()),
         ("spec.tail".to_owned(), "no trailing newline".to_owned()),
         ("spec.long".to_owned(), long_line),
-        ("spec.empty".to_owned(), String::new()),
     ];
     let import = DocumentImport {
         batch_id: "source-runs".to_owned(),
@@ -2662,7 +2684,6 @@ async fn utf8_lines_v1_cuts_at_newlines_before_hard_splitting() {
         ("spec.crlf", "a\r\nb\r\n".to_owned(), vec![(0, 3), (3, 6)]),
         ("spec.multibyte", multibyte, vec![(0, 4095), (4095, 4107)]),
         ("spec.overlong", overlong, vec![(0, 4096), (4096, 4098)]),
-        ("spec.empty", String::new(), vec![]),
     ];
     let import = DocumentImport {
         batch_id: "source-spans".to_owned(),

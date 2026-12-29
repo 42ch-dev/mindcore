@@ -172,8 +172,8 @@ fn store_section_vector(
     let hex = vector_hex(vector);
     let sql = format!(
         "INSERT OR REPLACE INTO vectors \
-         (collection, entry_id, section_id, identity_hash, provider, model, model_version, dimensions, embedding) \
-         SELECT '{collection}', '{entry_id}', section_id, '{hash}', '{}', '{}', '{}', {}, X'{hex}' \
+         (collection, entry_id, section_id, section_fingerprint, identity_hash, provider, model, model_version, dimensions, embedding) \
+         SELECT '{collection}', '{entry_id}', section_id, fingerprint, '{hash}', '{}', '{}', '{}', {}, X'{hex}' \
          FROM sections WHERE collection = '{collection}' AND entry_id = '{entry_id}' \
            AND kind NOT IN ('rule', 'rule.waivable', 'procedure') \
          ORDER BY byte_start, section_id LIMIT 1; \

@@ -143,10 +143,11 @@ pub struct SectionIndexRow {
     pub tokens: String,
 }
 
-/// One section's embedding under one serving identity.
+/// One section's embedding under one serving identity for the section fingerprint embedded.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VectorRow {
     pub section_id: String,
+    pub section_fingerprint: String,
     pub provider: String,
     pub model: String,
     pub model_version: String,
@@ -358,8 +359,9 @@ pub async fn read_document_in(
     };
 
     let vectors = match sqlx::query(
-        "SELECT section_id, provider, model, model_version, dimensions, embedding \
-         FROM vectors WHERE collection = ? AND entry_id = ? ORDER BY section_id, identity_hash",
+        "SELECT section_id, section_fingerprint, provider, model, model_version, dimensions, \
+         embedding FROM vectors WHERE collection = ? AND entry_id = ? \
+         ORDER BY section_id, identity_hash",
     )
     .bind(collection)
     .bind(entry_id)
@@ -371,11 +373,12 @@ pub async fn read_document_in(
             for row in &rows {
                 vectors.push(VectorRow {
                     section_id: row.get(0),
-                    provider: row.get(1),
-                    model: row.get(2),
-                    model_version: row.get(3),
-                    dimensions: ok!(offset(row.get::<i64, _>(4), "dimensions")),
-                    embedding: row.get(5),
+                    section_fingerprint: row.get(1),
+                    provider: row.get(2),
+                    model: row.get(3),
+                    model_version: row.get(4),
+                    dimensions: ok!(offset(row.get::<i64, _>(5), "dimensions")),
+                    embedding: row.get(6),
                 });
             }
             vectors
@@ -706,9 +709,10 @@ pub async fn replace_document(
 /// supplied rows carry none.
 ///
 /// This is the catch-up/reindex path: a step that recompiles content writes no embeddings, yet
-/// the identity-partitioned `vectors` rows already stored for sections that survive the
-/// replacement keep their exact `identity_hash` partition. When `rows.vectors` is non-empty the
-/// supplied set wins unchanged.
+/// the identity-partitioned `vectors` rows already stored for sections whose `(section_id,
+/// fingerprint)` pair survives the replacement keep their exact `identity_hash` partition. A
+/// section whose body changed carries a new fingerprint, so its old vector is dropped. When
+/// `rows.vectors` is non-empty the supplied set wins unchanged.
 pub async fn replace_document_preserving_vectors(
     connection: &ConnectionHandle,
     predecessor: Option<&CursorFence>,
@@ -720,8 +724,9 @@ pub async fn replace_document_preserving_vectors(
     let mut preserved = ok!(acquire(connection).await);
     let document = &rows.document;
     let stored = sqlx::query(
-        "SELECT section_id, provider, model, model_version, dimensions, embedding \
-         FROM vectors WHERE collection = ? AND entry_id = ? ORDER BY section_id, identity_hash",
+        "SELECT section_id, section_fingerprint, provider, model, model_version, dimensions, \
+         embedding FROM vectors WHERE collection = ? AND entry_id = ? \
+         ORDER BY section_id, identity_hash",
     )
     .bind(&document.collection)
     .bind(&document.entry_id)
@@ -732,24 +737,26 @@ pub async fn replace_document_preserving_vectors(
         Ok(rows) => rows,
         Err(error) => return storage("the existing section vectors could not be read", &error),
     };
-    let live: std::collections::BTreeSet<&str> = rows
+    let live: std::collections::BTreeMap<&str, &str> = rows
         .sections
         .iter()
-        .map(|section| section.section_id.as_str())
+        .map(|section| (section.section_id.as_str(), section.fingerprint.as_str()))
         .collect();
     let mut vectors = Vec::with_capacity(stored.len());
     for row in &stored {
         let section_id: String = row.get(0);
-        if !live.contains(section_id.as_str()) {
+        let section_fingerprint: String = row.get(1);
+        if live.get(section_id.as_str()).copied() != Some(section_fingerprint.as_str()) {
             continue;
         }
         vectors.push(VectorRow {
             section_id,
-            provider: row.get(1),
-            model: row.get(2),
-            model_version: row.get(3),
-            dimensions: ok!(offset(row.get::<i64, _>(4), "dimensions")),
-            embedding: row.get(5),
+            section_fingerprint,
+            provider: row.get(2),
+            model: row.get(3),
+            model_version: row.get(4),
+            dimensions: ok!(offset(row.get::<i64, _>(5), "dimensions")),
+            embedding: row.get(6),
         });
     }
     let preserved_rows = ProjectionRows {
@@ -889,13 +896,14 @@ async fn write_rows(conn: &mut SqliteConnection, rows: &ProjectionRows) -> Spoke
         ));
         let written = sqlx::query(
             "INSERT INTO vectors \
-             (collection, entry_id, section_id, identity_hash, provider, model, model_version, \
-              dimensions, embedding) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             (collection, entry_id, section_id, section_fingerprint, identity_hash, provider, \
+              model, model_version, dimensions, embedding) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&document.collection)
         .bind(&document.entry_id)
         .bind(&vector.section_id)
+        .bind(&vector.section_fingerprint)
         .bind(hash)
         .bind(&vector.provider)
         .bind(&vector.model)

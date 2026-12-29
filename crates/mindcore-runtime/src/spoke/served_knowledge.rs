@@ -1479,8 +1479,9 @@ type RankingProbe = (
 );
 
 #[cfg(test)]
-pub(crate) static RANKING_PAUSE: std::sync::Mutex<Option<RankingProbe>> =
-    std::sync::Mutex::new(None);
+tokio::task_local! {
+    static RANKING_PAUSE: RankingProbe;
+}
 
 /// Test-only: the pause between the pinned outline statement and its pinned-bytes fallback.
 #[cfg(test)]
@@ -1490,23 +1491,18 @@ type OutlineProbe = (
 );
 
 #[cfg(test)]
-pub(crate) static OUTLINE_PAUSE: std::sync::Mutex<Option<OutlineProbe>> =
-    std::sync::Mutex::new(None);
+tokio::task_local! {
+    static OUTLINE_PAUSE: OutlineProbe;
+}
 
 #[cfg(test)]
 fn outline_probe() -> Option<OutlineProbe> {
-    OUTLINE_PAUSE
-        .lock()
-        .ok()
-        .and_then(|installed| installed.clone())
+    OUTLINE_PAUSE.try_with(Clone::clone).ok()
 }
 
 #[cfg(test)]
 fn ranking_probe() -> Option<RankingProbe> {
-    RANKING_PAUSE
-        .lock()
-        .ok()
-        .and_then(|installed| installed.clone())
+    RANKING_PAUSE.try_with(Clone::clone).ok()
 }
 
 /// The named refusal of a layer this served read does not carry: an unsupported surface answers
@@ -4689,76 +4685,78 @@ mod tests {
         mutations: usize,
     }
 
-    /// One probe at a time: the pause channel is process-global, so two paused searches in
-    /// parallel would install over each other.
-    static PROBE_GUARD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
     /// Run one search through its two pauses — after the facts pass and after the ranking read —
     /// mutating authority between them. The mutation futures run on this task only after the
     /// search reported it reached that phase, and each completes before its release, so every
     /// interleaving is deterministic. The report is the scenario's proof the interleaving actually
-    /// happened.
+    /// happened. The probe lives in a task-local scope so a parallel non-probe test never enters
+    /// this pause protocol.
     async fn drive_probe<Fut, F, G>(
         search: Fut,
         first: F,
         second: G,
     ) -> (Result<Vec<SearchHit>, KnowledgeError>, ProbeReport)
     where
-        Fut: std::future::Future<Output = Result<Vec<SearchHit>, KnowledgeError>>,
-        F: std::future::Future<Output = ()>,
-        G: std::future::Future<Output = ()>,
+        Fut: Future<Output = Result<Vec<SearchHit>, KnowledgeError>>,
+        F: Future<Output = ()>,
+        G: Future<Output = ()>,
     {
-        let _one_probe = PROBE_GUARD.lock().await;
-        // Each mutation runs at most once, so pinning keeps the loop's repeated polls legal.
-        tokio::pin!(search, first, second);
         let (tx, mut arrived) = tokio::sync::mpsc::unbounded_channel();
         let pauses = [
             Arc::new(tokio::sync::Notify::new()),
             Arc::new(tokio::sync::Notify::new()),
         ];
-        *RANKING_PAUSE.lock().expect("the probe") = Some((tx, pauses.clone()));
-        let mut report = ProbeReport::default();
-        let answer = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            // The search may refuse before reaching a later pause, so the arrival signal races its
-            // completion; whichever comes first drives the next mutation or ends the probe.
-            let mut phase = 0usize;
-            loop {
-                tokio::select! {
-                    biased;
-                    answer = &mut search => break answer,
-                    arrived = arrived.recv() => {
-                        if arrived.is_none() {
-                            // The search ended without another pause.
-                            break tokio::time::timeout(
-                                std::time::Duration::from_secs(4),
-                                &mut search,
-                            )
-                            .await
-                            .expect("the ranked read finished");
-                        }
-                        report.pauses += 1;
-                        match phase {
-                            0 => {
-                                first.as_mut().await;
-                                report.mutations += 1;
-                                pauses[0].notify_one();
+        RANKING_PAUSE
+            .scope((tx, pauses.clone()), async move {
+                // Each mutation runs at most once, so pinning keeps the loop's repeated polls
+                // legal.
+                tokio::pin!(search, first, second);
+                let mut report = ProbeReport::default();
+                let answer = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    // The search may refuse before reaching a later pause, so the arrival signal
+                    // races its completion; whichever comes first drives the next mutation or
+                    // ends the probe.
+                    let mut phase = 0usize;
+                    loop {
+                        tokio::select! {
+                            biased;
+                            answer = &mut search => break answer,
+                            arrived = arrived.recv() => {
+                                if arrived.is_none() {
+                                    // The search ended without another pause.
+                                    break tokio::time::timeout(
+                                        std::time::Duration::from_secs(4),
+                                        &mut search,
+                                    )
+                                    .await
+                                    .expect("the ranked read finished");
+                                }
+                                report.pauses += 1;
+                                match phase {
+                                    0 => {
+                                        first.as_mut().await;
+                                        report.mutations += 1;
+                                        pauses[0].notify_one();
+                                    }
+                                    1 => {
+                                        second.as_mut().await;
+                                        report.mutations += 1;
+                                        pauses[1].notify_one();
+                                    }
+                                    _ => panic!(
+                                        "the search reported a pause the probe does not have"
+                                    ),
+                                }
+                                phase += 1;
                             }
-                            1 => {
-                                second.as_mut().await;
-                                report.mutations += 1;
-                                pauses[1].notify_one();
-                            }
-                            _ => panic!("the search reported a pause the probe does not have"),
                         }
-                        phase += 1;
                     }
-                }
-            }
-        })
-        .await
-        .expect("the ranked read finished in time");
-        *RANKING_PAUSE.lock().expect("the probe") = None;
-        (answer, report)
+                })
+                .await
+                .expect("the ranked read finished in time");
+                (answer, report)
+            })
+            .await
     }
 
     /// One projection-only search through the probe, over the fixture's single pinned document.
@@ -4769,8 +4767,8 @@ mod tests {
         second: G,
     ) -> (Result<Vec<SearchHit>, KnowledgeError>, ProbeReport)
     where
-        F: std::future::Future<Output = ()>,
-        G: std::future::Future<Output = ()>,
+        F: Future<Output = ()>,
+        G: Future<Output = ()>,
     {
         let candidates = vec![DocumentVersion {
             document: document.clone(),
@@ -4799,8 +4797,8 @@ mod tests {
         second: G,
     ) -> (Result<Vec<SearchHit>, KnowledgeError>, ProbeReport)
     where
-        F: std::future::Future<Output = ()>,
-        G: std::future::Future<Output = ()>,
+        F: Future<Output = ()>,
+        G: Future<Output = ()>,
     {
         let scope = ReadScope {
             mind: "spc_wren".to_owned(),
@@ -5004,7 +5002,6 @@ mod tests {
         };
         let (arrived, mut reached) = tokio::sync::mpsc::unbounded_channel();
         let release = Arc::new(tokio::sync::Notify::new());
-        *OUTLINE_PAUSE.lock().expect("the probe") = Some((arrived, release.clone()));
         let outline = served.outline(&collection, "spec.first", 2, None, B_L1);
         let reproject = async {
             let _ = reached.recv().await;
@@ -5036,8 +5033,11 @@ mod tests {
             }
             release.notify_one();
         };
-        let (answer, ()) = tokio::join!(outline, reproject);
-        *OUTLINE_PAUSE.lock().expect("the probe") = None;
+        let (answer, ()) = OUTLINE_PAUSE
+            .scope((arrived, release.clone()), async move {
+                tokio::join!(outline, reproject)
+            })
+            .await;
         let view = match answer {
             Ok(view) => view,
             Err(error) => panic!("the pinned outline: {error:?}"),
@@ -5721,8 +5721,8 @@ mod tests {
             model_version: "1".to_owned(),
             dim: 2,
         };
-        let section_id: String = sqlx::query_scalar(
-            "SELECT section_id FROM sections \
+        let (section_id, section_fingerprint): (String, String) = sqlx::query_as(
+            "SELECT section_id, fingerprint FROM sections \
              WHERE collection = ?1 AND entry_id = 'spec.first' \
                AND kind NOT IN ('rule', 'rule.waivable', 'procedure') \
              ORDER BY byte_start, section_id LIMIT 1",
@@ -5745,13 +5745,14 @@ mod tests {
             SpokeResult::Reject(reject) => panic!("identity hash: {reject:?}"),
         };
         sqlx::query(
-            "INSERT INTO vectors (collection, entry_id, section_id, identity_hash, provider, \
-             model, model_version, dimensions, embedding) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            "INSERT INTO vectors (collection, entry_id, section_id, section_fingerprint, \
+             identity_hash, provider, model, model_version, dimensions, embedding) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         )
         .bind(&collection)
         .bind("spec.first")
         .bind(&section_id)
+        .bind(&section_fingerprint)
         .bind(hash)
         .bind(&identity.provider_id)
         .bind(&identity.model_id)

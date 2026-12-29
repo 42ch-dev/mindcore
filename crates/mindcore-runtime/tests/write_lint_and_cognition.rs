@@ -1,21 +1,22 @@
 //! Write Lint precheck, external write-path refusal shapes, and controlled `Mind::cognition_append`
 //! through public APIs only.
-#![cfg(feature = "spoke")]
 
+use async_trait::async_trait;
 use chrono::Utc;
 use mindcore_base::boundary::CallerId;
 use mindcore_base::ids::{mint, MindId, SpaceId};
 use mindcore_base::ir::MemoryRepository;
 use mindcore_base::ir::{MemoryGrantRow, ReceiptKey, ReceiptRead, ReviewReceiptIr};
-use mindcore_runtime::ingest::SourceDocument;
+use mindcore_runtime::ingest::{DocumentImport, SourceDocument, SourceDocumentInput};
 use mindcore_runtime::journal_dir;
 use mindcore_runtime::minds::{self, CreateMind};
 use mindcore_runtime::spoke::entry::activation;
 use mindcore_runtime::spoke::entry::TenantRepos;
 use mindcore_runtime::{
-    Capture, CognitionAppendRequest, KnowledgePutOutcome, Mind, Principal, SpokeReject,
-    SpokeRejectCode, SpokeResult, TenantAuthorities, WriteLintReport, WriteLintRequest,
-    WriteLintViolation,
+    Capture, CognitionAppendRequest, Embedder, EmbeddingIdentity, KnowledgePutOutcome,
+    MemoryRecordsCreateRequest, MemoryRecordsPromoteRequest, MemoryRecordsUpdateRequest, Mind,
+    MindProviders, Principal, SpiError, SpokeReject, SpokeRejectCode, SpokeResult,
+    TenantAuthorities, WriteLintReport, WriteLintRequest, WriteLintViolation,
 };
 use mindcore_sqlite::{MindStore, SqliteMemoryRepository};
 use serde_json::{json, Map, Number, Value};
@@ -27,6 +28,7 @@ use spoke_schemas::memory_candidates_review_request::Decision;
 use spoke_schemas::KnowledgeEntry;
 use std::collections::HashMap;
 use std::num::NonZeroU64;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use tempfile::TempDir;
 
@@ -159,6 +161,11 @@ async fn fixture() -> Fixture {
 }
 
 impl Fixture {
+    fn with_providers(mut self, providers: MindProviders) -> Self {
+        self.handle = self.handle.with_providers(providers);
+        self
+    }
+
     async fn ensure_subject(&self) {
         ok(self
             .handle
@@ -1144,4 +1151,734 @@ async fn document_writes_refuse_write_lint_failures_and_keep_valid_paragraphs() 
         read.bytes, text,
         "multi-paragraph document text round-trips"
     );
+}
+
+#[tokio::test]
+async fn document_lint_write_precheck_and_import_paths_share_document_rules() {
+    let fixture = fixture().await;
+    let valid = ok(fixture
+        .handle
+        .lint_write(WriteLintRequest::Document {
+            text: "# Notes\n\nFirst paragraph.\n".to_owned(),
+        })
+        .await);
+    assert!(valid.ok, "{valid:?}");
+
+    let secret = "api_key=ghp_1234567890abcdef";
+    let report = ok(fixture
+        .handle
+        .lint_write(WriteLintRequest::Document {
+            text: secret.to_owned(),
+        })
+        .await);
+    assert!(!report.ok);
+    assert!(typed_violation_has(
+        &report.violations,
+        "secret_leak",
+        "bytes"
+    ));
+    assert!(report
+        .violations
+        .iter()
+        .all(|v| !v.message.contains("1234567890")));
+
+    let control = ok(fixture
+        .handle
+        .lint_write(WriteLintRequest::Document {
+            text: "line one\u{0007}line two".to_owned(),
+        })
+        .await);
+    assert!(typed_violation_has(
+        &control.violations,
+        "illegal_control_char",
+        "bytes"
+    ));
+
+    let blank = ok(fixture
+        .handle
+        .lint_write(WriteLintRequest::Document {
+            text: " \n\t".to_owned(),
+        })
+        .await);
+    assert!(typed_violation_has(
+        &blank.violations,
+        "blank_content",
+        "bytes"
+    ));
+
+    let placeholder = ok(fixture
+        .handle
+        .lint_write(WriteLintRequest::Document {
+            text: "TODO".to_owned(),
+        })
+        .await);
+    assert!(typed_violation_has(
+        &placeholder.violations,
+        "placeholder_content",
+        "bytes"
+    ));
+
+    let oversized = ok(fixture
+        .handle
+        .lint_write(WriteLintRequest::Document {
+            text: "x".repeat(65_537),
+        })
+        .await);
+    assert!(
+        oversized.ok,
+        "documents are not subject to the 64 KiB capture ceiling: {oversized:?}"
+    );
+
+    let reject = reject_of(
+        fixture
+            .handle
+            .import_documents(&DocumentImport {
+                batch_id: "import-secret".to_owned(),
+                correction_round: 0,
+                documents: vec![SourceDocument {
+                    entry_id: "spec.import-secret".to_owned(),
+                    bytes: secret.to_owned(),
+                }],
+            })
+            .await,
+    );
+    assert!(violation_has(
+        write_lint_failed(&reject),
+        "secret_leak",
+        "bytes"
+    ));
+    assert!(!reject.message.contains("1234567890"));
+    assert!(matches!(
+        fixture.handle.read_document("spec.import-secret", 1).await,
+        SpokeResult::Reject(_)
+    ));
+
+    let reject = reject_of(
+        fixture
+            .handle
+            .import_source_documents(
+                "import-control",
+                &[SourceDocumentInput {
+                    bytes: "line one\u{0007}line two".to_owned(),
+                    path: None,
+                }],
+            )
+            .await,
+    );
+    assert!(violation_has(
+        write_lint_failed(&reject),
+        "illegal_control_char",
+        "bytes"
+    ));
+
+    let imported = ok(fixture
+        .handle
+        .import_source_documents(
+            "import-valid",
+            &[SourceDocumentInput {
+                bytes: "a valid imported document\n".to_owned(),
+                path: Some("notes/valid.md".to_owned()),
+            }],
+        )
+        .await);
+    assert_eq!(imported.result.documents.len(), 1);
+}
+
+#[tokio::test]
+async fn memory_substructure_record_and_review_content_bypasses_are_closed() {
+    let fixture = fixture().await;
+    fixture.ensure_subject().await;
+
+    let structured_secret = json!({
+        "text": "a valid note",
+        "structured": { "token": "ghp_1234567890abcdef" },
+    });
+    let ext = anchor("docs/structured-secret", "a valid note");
+    let report = ok(fixture
+        .handle
+        .lint_write(memory_request(structured_secret.clone(), Some(ext.clone())))
+        .await);
+    assert!(!report.ok);
+    assert!(typed_violation_has(
+        &report.violations,
+        "secret_leak",
+        "content.structured"
+    ));
+    let reject = reject_of(
+        fixture
+            .handle
+            .capture(&capture(
+                SUBJECT,
+                &structured_secret,
+                Some(&ext),
+                "cap-structured-secret",
+            ))
+            .await,
+    );
+    assert!(violation_has(
+        write_lint_failed(&reject),
+        "secret_leak",
+        "content.structured"
+    ));
+    assert!(!reject.message.contains("1234567890"));
+
+    let cognition_secret = json!({
+        "text": "a valid note",
+        "cognition": [{ "statement": "Bearer 1234567890abcdef" }],
+    });
+    let reject = reject_of(
+        fixture
+            .handle
+            .capture(&capture(
+                SUBJECT,
+                &cognition_secret,
+                Some(&ext),
+                "cap-cognition-secret",
+            ))
+            .await,
+    );
+    assert!(violation_has(
+        write_lint_failed(&reject),
+        "secret_leak",
+        "content.cognition"
+    ));
+    assert_eq!(fixture.memory_counts().await.0, 0);
+
+    let secret_create: MemoryRecordsCreateRequest = serde_json::from_value(json!({
+        "space_id": MIND,
+        "subject_id": SUBJECT,
+        "kind": "fact",
+        "content": { "text": "a valid note", "structured": { "api_key": "sk-1234567890abcdef" } },
+        "scope": { "visibility": "shared" },
+        "idempotency_key": "rec-secret-create",
+    }))
+    .expect("create request");
+    let reject = reject_of(fixture.handle.create_record(&secret_create).await);
+    assert!(violation_has(
+        write_lint_failed(&reject),
+        "secret_leak",
+        "content.structured"
+    ));
+    assert!(!reject.message.contains("1234567890"));
+
+    let create: MemoryRecordsCreateRequest = serde_json::from_value(json!({
+        "space_id": MIND,
+        "subject_id": SUBJECT,
+        "kind": "fact",
+        "content": { "text": "the north gate closes at dusk" },
+        "scope": { "visibility": "shared" },
+        "idempotency_key": "rec-create-valid",
+    }))
+    .expect("create request");
+    let created = ok(fixture.handle.create_record(&create).await);
+    let created_body = serde_json::to_value(&created).expect("create json");
+    let record_id = created_body["result"]["record_id"]
+        .as_str()
+        .expect("record id")
+        .to_owned();
+
+    let secret_update: MemoryRecordsUpdateRequest = serde_json::from_value(json!({
+        "space_id": MIND,
+        "record_id": record_id,
+        "expected_revision": 1,
+        "content": { "text": "sk-1234567890abcdef" },
+        "idempotency_key": "rec-secret-update",
+    }))
+    .expect("update request");
+    let reject = reject_of(fixture.handle.update_record(&secret_update).await);
+    assert!(violation_has(
+        write_lint_failed(&reject),
+        "secret_leak",
+        "content.text"
+    ));
+    assert!(!reject.message.contains("1234567890"));
+    let read: serde_json::Value = serde_json::to_value(ok(fixture
+        .handle
+        .get_record(
+            &serde_json::from_value(json!({ "space_id": MIND, "record_id": record_id }))
+                .expect("get request"),
+        )
+        .await))
+    .expect("record json");
+    assert_eq!(
+        read["record"]["content"]["text"],
+        "the north gate closes at dusk"
+    );
+    assert_eq!(read["record"]["revision"], 1);
+
+    let candidate_content = json!({ "text": "the north gate closes at dusk" });
+    let candidate_ext = anchor("docs/review-content", "the north gate closes at dusk");
+    let captured = ok(fixture
+        .handle
+        .capture(&capture(
+            SUBJECT,
+            &candidate_content,
+            Some(&candidate_ext),
+            "cap-review-content",
+        ))
+        .await);
+    let captured_body = serde_json::to_value(&captured).expect("capture json");
+    let candidate_id = captured_body["result"]["candidate_ids"][0]
+        .as_str()
+        .expect("candidate id")
+        .to_owned();
+
+    let override_secret: Decision = serde_json::from_value(json!({
+        "action": "promote",
+        "content_override": {
+            "text": "promoted note",
+            "structured": { "token": "ghp_1234567890abcdef" },
+        },
+    }))
+    .expect("override decision");
+    let reject = reject_of(
+        fixture
+            .handle
+            .review_with_receipt(&candidate_id, &override_secret, "rev-override-secret")
+            .await,
+    );
+    assert!(violation_has(
+        write_lint_failed(&reject),
+        "secret_leak",
+        "content.structured"
+    ));
+    assert!(!reject.message.contains("1234567890"));
+
+    let fragment_secret: Decision = serde_json::from_value(json!({
+        "action": "fragment",
+        "fragments": [{
+            "kind": "fact",
+            "content": {
+                "text": "fragment note",
+                "structured": { "api_key": "sk-1234567890abcdef" },
+            },
+        }],
+    }))
+    .expect("fragment decision");
+    let reject = reject_of(
+        fixture
+            .handle
+            .review_with_receipt(&candidate_id, &fragment_secret, "rev-fragment-secret")
+            .await,
+    );
+    assert!(violation_has(
+        write_lint_failed(&reject),
+        "secret_leak",
+        "content.structured"
+    ));
+
+    let promote: Decision =
+        serde_json::from_value(json!({ "action": "promote" })).expect("promote decision");
+    let outcome = ok(fixture
+        .handle
+        .review_with_receipt(&candidate_id, &promote, "rev-promote-valid")
+        .await);
+    assert!(!outcome.replayed);
+    assert!(fixture
+        .stored_receipt("memory.candidates.review", "rev-override-secret")
+        .await
+        .is_none());
+    assert!(fixture
+        .stored_receipt("memory.candidates.review", "rev-fragment-secret")
+        .await
+        .is_none());
+}
+
+#[tokio::test]
+async fn evidence_storage_failures_propagate_as_errors() {
+    let fixture = fixture().await;
+    fixture.ensure_subject().await;
+    ok(fixture
+        .handle
+        .knowledge_put(
+            entry(
+                "ke_corrupt",
+                "North gate policy",
+                Some("the gate closes at dusk"),
+            ),
+            None,
+            "kp-corrupt",
+        )
+        .await);
+    {
+        let mut lease = fixture.store.connection().acquire().await.expect("conn");
+        let corrupted = sqlx::query(
+            "UPDATE knowledge_entries SET payload = ? WHERE collection = ? AND entry_id = ?",
+        )
+        .bind("not json")
+        .bind(&fixture.collection)
+        .bind("ke_corrupt")
+        .execute(&mut *lease)
+        .await
+        .expect("corrupt knowledge payload");
+        assert_eq!(corrupted.rows_affected(), 1);
+    }
+    let record = belief_record(
+        json!([{ "kind": "knowledge_entry", "namespace": "mindcore", "id": "ke_corrupt" }]),
+        "the gate closes at dusk",
+    );
+    let reject = reject_of(
+        fixture
+            .handle
+            .lint_write(cognition_request(record.clone()))
+            .await,
+    );
+    assert_eq!(
+        reject.code,
+        SpokeRejectCode::InternalError,
+        "a decode failure is not an evidence_unavailable violation: {reject:?}"
+    );
+    assert_ne!(
+        reject
+            .details
+            .as_ref()
+            .and_then(|details| details.get("code"))
+            .and_then(Value::as_str),
+        Some("WRITE_LINT_FAILED")
+    );
+    let reject = reject_of(
+        fixture
+            .handle
+            .cognition_append(append_request(record, "cog-corrupt-evidence"))
+            .await,
+    );
+    assert_eq!(reject.code, SpokeRejectCode::InternalError);
+    assert_eq!(fixture.cognition_row_counts().await, (0, 1));
+
+    let live_record = fixture
+        .capture_and_promote("cap-corrupt-memory", "the gate closes at dusk")
+        .await;
+    {
+        let mut lease = fixture.store.connection().acquire().await.expect("conn");
+        let corrupted = sqlx::query(
+            "UPDATE memory_records SET content_json = ? WHERE record_id = ? AND space_id = ?",
+        )
+        .bind("not json")
+        .bind(&live_record)
+        .bind(MIND)
+        .execute(&mut *lease)
+        .await
+        .expect("corrupt memory content");
+        assert_eq!(corrupted.rows_affected(), 1);
+    }
+    let reject = reject_of(
+        fixture
+            .handle
+            .lint_write(cognition_request(belief_record(
+                json!([{ "kind": "memory_record", "namespace": "mindcore", "id": live_record }]),
+                "the gate closes at dusk",
+            )))
+            .await,
+    );
+    assert_eq!(reject.code, SpokeRejectCode::InternalError);
+}
+
+struct CountingEmbedder {
+    identity: EmbeddingIdentity,
+    calls: AtomicUsize,
+}
+
+impl CountingEmbedder {
+    fn new() -> Self {
+        Self {
+            identity: EmbeddingIdentity {
+                provider_id: "test".to_owned(),
+                model_id: "counting".to_owned(),
+                model_version: "1".to_owned(),
+                dim: 2,
+            },
+            calls: AtomicUsize::new(0),
+        }
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl Embedder for CountingEmbedder {
+    fn identity(&self) -> Option<&EmbeddingIdentity> {
+        Some(&self.identity)
+    }
+
+    async fn embed_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, SpiError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(texts.iter().map(|_| vec![1.0, 0.0]).collect())
+    }
+}
+
+#[tokio::test]
+async fn idempotent_replays_do_not_trigger_provider_auto_fill() {
+    let embedder = Arc::new(CountingEmbedder::new());
+    let fixture = fixture().await.with_providers(MindProviders {
+        embedder: Some(embedder.clone()),
+        ..Default::default()
+    });
+    fixture.ensure_subject().await;
+
+    let document = SourceDocument {
+        entry_id: "spec.replay-auto-fill".to_owned(),
+        bytes: "north gate policy\n".to_owned(),
+    };
+    let (_, replayed) = ok(fixture
+        .handle
+        .write_document_with_receipt(&document, None, "wd-replay-auto-fill")
+        .await);
+    assert!(!replayed);
+    let after_document = embedder.calls();
+    assert!(after_document >= 1, "fresh document commit auto-fills");
+    let (_, replayed) = ok(fixture
+        .handle
+        .write_document_with_receipt(&document, None, "wd-replay-auto-fill")
+        .await);
+    assert!(replayed);
+    assert_eq!(
+        embedder.calls(),
+        after_document,
+        "replayed document write does not trigger provider auto-fill"
+    );
+
+    let create: MemoryRecordsCreateRequest = serde_json::from_value(json!({
+        "space_id": MIND,
+        "subject_id": SUBJECT,
+        "kind": "fact",
+        "content": { "text": "the north gate closes at dusk" },
+        "scope": { "visibility": "shared" },
+        "idempotency_key": "rec-replay-create",
+    }))
+    .expect("create request");
+    let created = ok(fixture.handle.create_record(&create).await);
+    let after_create = embedder.calls();
+    assert!(
+        after_create > after_document,
+        "fresh record create auto-fills"
+    );
+    let created_replay = ok(fixture.handle.create_record(&create).await);
+    assert_eq!(
+        embedder.calls(),
+        after_create,
+        "replayed record create does not trigger provider auto-fill"
+    );
+    let created_body = serde_json::to_value(&created).expect("create json");
+    let created_replay_body = serde_json::to_value(&created_replay).expect("replay json");
+    assert_eq!(
+        created_body["receipt_id"],
+        created_replay_body["receipt_id"]
+    );
+    let record_id = created_body["result"]["record_id"]
+        .as_str()
+        .expect("record id")
+        .to_owned();
+
+    let update: MemoryRecordsUpdateRequest = serde_json::from_value(json!({
+        "space_id": MIND,
+        "record_id": record_id,
+        "expected_revision": 1,
+        "content": { "text": "the north gate closes at dusk and stays locked" },
+        "idempotency_key": "rec-replay-update",
+    }))
+    .expect("update request");
+    let updated = ok(fixture.handle.update_record(&update).await);
+    let after_update = embedder.calls();
+    assert!(
+        after_update > after_create,
+        "fresh record update auto-fills"
+    );
+    let updated_replay = ok(fixture.handle.update_record(&update).await);
+    assert_eq!(
+        embedder.calls(),
+        after_update,
+        "replayed record update does not trigger provider auto-fill"
+    );
+    let updated_body = serde_json::to_value(&updated).expect("update json");
+    let updated_replay_body = serde_json::to_value(&updated_replay).expect("replay json");
+    assert_eq!(
+        updated_body["receipt_id"],
+        updated_replay_body["receipt_id"]
+    );
+
+    let candidate_content = json!({ "text": "the north gate closes at dusk" });
+    let candidate_ext = anchor("docs/replay-review", "the north gate closes at dusk");
+    let captured = ok(fixture
+        .handle
+        .capture(&capture(
+            SUBJECT,
+            &candidate_content,
+            Some(&candidate_ext),
+            "cap-replay-review",
+        ))
+        .await);
+    let captured_body = serde_json::to_value(&captured).expect("capture json");
+    let candidate_id = captured_body["result"]["candidate_ids"][0]
+        .as_str()
+        .expect("candidate id")
+        .to_owned();
+    let promote: Decision =
+        serde_json::from_value(json!({ "action": "promote" })).expect("promote decision");
+    let reviewed = ok(fixture
+        .handle
+        .review_with_receipt(&candidate_id, &promote, "rev-replay-review")
+        .await);
+    assert!(!reviewed.replayed);
+    let after_review = embedder.calls();
+    assert!(after_review > after_update, "fresh review auto-fills");
+    let reviewed_replay = ok(fixture
+        .handle
+        .review_with_receipt(&candidate_id, &promote, "rev-replay-review")
+        .await);
+    assert!(reviewed_replay.replayed);
+    assert_eq!(
+        embedder.calls(),
+        after_review,
+        "replayed review does not trigger provider auto-fill"
+    );
+    let reviewed_body = serde_json::to_value(&reviewed.response).expect("review json");
+    let reviewed_record_id = reviewed_body["result"]["record_ids"][0]
+        .as_str()
+        .expect("reviewed record id")
+        .to_owned();
+
+    let promote_request: MemoryRecordsPromoteRequest = serde_json::from_value(json!({
+        "space_id": MIND,
+        "record_id": reviewed_record_id,
+        "expected_revision": 1,
+        "target_scope": { "visibility": "context", "context_id": "ctx_room" },
+        "idempotency_key": "rec-replay-promote",
+    }))
+    .expect("promote request");
+    let promoted = ok(fixture.handle.promote_record(&promote_request).await);
+    let after_promote = embedder.calls();
+    assert!(
+        after_promote > after_review,
+        "fresh record promote auto-fills"
+    );
+    let promoted_replay = ok(fixture.handle.promote_record(&promote_request).await);
+    assert_eq!(
+        embedder.calls(),
+        after_promote,
+        "replayed record promote does not trigger provider auto-fill"
+    );
+    let promoted_body = serde_json::to_value(&promoted).expect("promote json");
+    let promoted_replay_body = serde_json::to_value(&promoted_replay).expect("replay json");
+    assert_eq!(
+        promoted_body["receipt_id"],
+        promoted_replay_body["receipt_id"]
+    );
+}
+
+#[tokio::test]
+async fn record_create_and_update_refuse_secret_and_placeholder_content() {
+    let fixture = fixture().await;
+    fixture.ensure_subject().await;
+
+    let create_placeholder: MemoryRecordsCreateRequest = serde_json::from_value(json!({
+        "space_id": MIND,
+        "subject_id": SUBJECT,
+        "kind": "fact",
+        "content": { "text": "TODO" },
+        "scope": { "visibility": "shared" },
+        "idempotency_key": "rec-placeholder-create",
+    }))
+    .expect("create request");
+    let reject = reject_of(fixture.handle.create_record(&create_placeholder).await);
+    assert!(violation_has(
+        write_lint_failed(&reject),
+        "placeholder_content",
+        "content.text"
+    ));
+    assert!(fixture
+        .stored_receipt("memory.records.create", "rec-placeholder-create")
+        .await
+        .is_none());
+
+    let create_secret: MemoryRecordsCreateRequest = serde_json::from_value(json!({
+        "space_id": MIND,
+        "subject_id": SUBJECT,
+        "kind": "fact",
+        "content": { "text": "sk-1234567890abcdef" },
+        "scope": { "visibility": "shared" },
+        "idempotency_key": "rec-secret-text-create",
+    }))
+    .expect("create request");
+    let reject = reject_of(fixture.handle.create_record(&create_secret).await);
+    assert!(violation_has(
+        write_lint_failed(&reject),
+        "secret_leak",
+        "content.text"
+    ));
+    assert!(!reject.message.contains("1234567890"));
+    assert!(fixture
+        .stored_receipt("memory.records.create", "rec-secret-text-create")
+        .await
+        .is_none());
+
+    let create: MemoryRecordsCreateRequest = serde_json::from_value(json!({
+        "space_id": MIND,
+        "subject_id": SUBJECT,
+        "kind": "fact",
+        "content": { "text": "the north gate closes at dusk" },
+        "scope": { "visibility": "shared" },
+        "idempotency_key": "rec-valid-create",
+    }))
+    .expect("create request");
+    let created = ok(fixture.handle.create_record(&create).await);
+    let created_body = serde_json::to_value(&created).expect("create json");
+    let record_id = created_body["result"]["record_id"]
+        .as_str()
+        .expect("record id")
+        .to_owned();
+
+    let update_placeholder: MemoryRecordsUpdateRequest = serde_json::from_value(json!({
+        "space_id": MIND,
+        "record_id": record_id,
+        "expected_revision": 1,
+        "content": { "text": "TBD" },
+        "idempotency_key": "rec-placeholder-update",
+    }))
+    .expect("update request");
+    let reject = reject_of(fixture.handle.update_record(&update_placeholder).await);
+    assert!(violation_has(
+        write_lint_failed(&reject),
+        "placeholder_content",
+        "content.text"
+    ));
+    assert!(fixture
+        .stored_receipt("memory.records.update", "rec-placeholder-update")
+        .await
+        .is_none());
+
+    let update_secret: MemoryRecordsUpdateRequest = serde_json::from_value(json!({
+        "space_id": MIND,
+        "record_id": record_id,
+        "expected_revision": 1,
+        "content": { "text": "api_key=ghp_1234567890abcdef" },
+        "idempotency_key": "rec-secret-update-text",
+    }))
+    .expect("update request");
+    let reject = reject_of(fixture.handle.update_record(&update_secret).await);
+    assert!(violation_has(
+        write_lint_failed(&reject),
+        "secret_leak",
+        "content.text"
+    ));
+    assert!(!reject.message.contains("1234567890"));
+    assert!(fixture
+        .stored_receipt("memory.records.update", "rec-secret-update-text")
+        .await
+        .is_none());
+
+    let read: Value = serde_json::to_value(ok(fixture
+        .handle
+        .get_record(
+            &serde_json::from_value(json!({ "space_id": MIND, "record_id": record_id }))
+                .expect("get request"),
+        )
+        .await))
+    .expect("record json");
+    assert_eq!(
+        read["record"]["content"]["text"],
+        "the north gate closes at dusk"
+    );
+    assert_eq!(read["record"]["revision"], 1);
 }

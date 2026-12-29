@@ -78,6 +78,7 @@ async fn document_vectors_are_partitioned_by_identity() {
             "c",
             "doc",
             "s2",
+            DIGEST,
             &active,
             &[0.5, 0.5],
         )
@@ -90,6 +91,7 @@ async fn document_vectors_are_partitioned_by_identity() {
             "c",
             "doc",
             "s1",
+            DIGEST,
             &active,
             &[1.0, 2.0],
         )
@@ -103,8 +105,8 @@ async fn document_vectors_are_partitioned_by_identity() {
             "read active"
         ),
         vec![
-            ("s1".to_string(), vec![1.0, 2.0]),
-            ("s2".to_string(), vec![0.5, 0.5]),
+            ("s1".to_string(), DIGEST.to_string(), vec![1.0, 2.0]),
+            ("s2".to_string(), DIGEST.to_string(), vec![0.5, 0.5]),
         ],
         "sections in section-id order"
     );
@@ -125,6 +127,7 @@ async fn document_vectors_are_partitioned_by_identity() {
             "c",
             "doc",
             "s1",
+            DIGEST,
             &other,
             &[9.0, 8.0],
         )
@@ -138,8 +141,8 @@ async fn document_vectors_are_partitioned_by_identity() {
             "read active after other write"
         ),
         vec![
-            ("s1".to_string(), vec![1.0, 2.0]),
-            ("s2".to_string(), vec![0.5, 0.5]),
+            ("s1".to_string(), DIGEST.to_string(), vec![1.0, 2.0]),
+            ("s2".to_string(), DIGEST.to_string(), vec![0.5, 0.5]),
         ]
     );
     assert_eq!(
@@ -147,7 +150,7 @@ async fn document_vectors_are_partitioned_by_identity() {
             read_document_vectors(&mut *lease, "c", "doc", &other).await,
             "read other"
         ),
-        vec![("s1".to_string(), vec![9.0, 8.0])]
+        vec![("s1".to_string(), DIGEST.to_string(), vec![9.0, 8.0])]
     );
     drop(lease);
 
@@ -158,6 +161,7 @@ async fn document_vectors_are_partitioned_by_identity() {
             "c",
             "doc",
             "s1",
+            DIGEST,
             &active,
             &[3.0, 4.0],
         )
@@ -171,15 +175,15 @@ async fn document_vectors_are_partitioned_by_identity() {
             "read replaced active"
         ),
         vec![
-            ("s1".to_string(), vec![3.0, 4.0]),
-            ("s2".to_string(), vec![0.5, 0.5]),
+            ("s1".to_string(), DIGEST.to_string(), vec![3.0, 4.0]),
+            ("s2".to_string(), DIGEST.to_string(), vec![0.5, 0.5]),
         ]
     );
 
     // Deleting one identity's row leaves the other identity's row untouched.
     assert_eq!(
         expect_ok(
-            delete_document_vector(&mut *lease, "c", "doc", "s1", &active).await,
+            delete_document_vector(&mut *lease, "c", "doc", "s1", DIGEST, &active).await,
             "delete active s1"
         ),
         1
@@ -189,14 +193,14 @@ async fn document_vectors_are_partitioned_by_identity() {
             read_document_vectors(&mut *lease, "c", "doc", &active).await,
             "read active after delete"
         ),
-        vec![("s2".to_string(), vec![0.5, 0.5])]
+        vec![("s2".to_string(), DIGEST.to_string(), vec![0.5, 0.5])]
     );
     assert_eq!(
         expect_ok(
             read_document_vectors(&mut *lease, "c", "doc", &other).await,
             "read other after delete"
         ),
-        vec![("s1".to_string(), vec![9.0, 8.0])]
+        vec![("s1".to_string(), DIGEST.to_string(), vec![9.0, 8.0])]
     );
     drop(lease);
 
@@ -219,7 +223,7 @@ async fn document_vectors_are_partitioned_by_identity() {
             read_document_vectors(&mut *lease, "c", "doc", &active).await,
             "active survives retire"
         ),
-        vec![("s2".to_string(), vec![0.5, 0.5])]
+        vec![("s2".to_string(), DIGEST.to_string(), vec![0.5, 0.5])]
     );
     drop(lease);
     store.close().await;
@@ -376,6 +380,7 @@ async fn vector_writes_validate_identity_dimension_and_revision() {
                 "c",
                 "doc",
                 "s1",
+                DIGEST,
                 &two,
                 &[1.0, 2.0, 3.0],
             )
@@ -405,6 +410,7 @@ async fn vector_writes_validate_identity_dimension_and_revision() {
                 "c",
                 "doc",
                 "s1",
+                DIGEST,
                 &identity("m", 0),
                 &[],
             )
@@ -465,11 +471,15 @@ async fn schema_rejects_malformed_vector_rows() {
 
     let rejected_vectors = [
         "INSERT INTO vectors VALUES \
-         ('c', 'd', 's', 'id', 'p', 'm', '1', 2, x'00000000000000')",
+         ('c', 'd', 's', '11111111111111111111111111111111', 'id', 'p', 'm', '1', 2, \
+          x'00000000000000')",
         "INSERT INTO vectors VALUES \
-         ('c', 'd', 's', 'id', 'p', 'm', '1', 1.5, x'0000000000000000')",
+         ('c', 'd', 's', '11111111111111111111111111111111', 'id', 'p', 'm', '1', 1.5, \
+          x'0000000000000000')",
         "INSERT INTO vectors VALUES \
-         ('c', 'd', 's', 'id', 'p', 'm', '1', 0, x'')",
+         ('c', 'd', 's', '11111111111111111111111111111111', 'id', 'p', 'm', '1', 0, x'')",
+        "INSERT INTO vectors VALUES \
+         ('c', 'd', 's', 'short', 'id', 'p', 'm', '1', 2, x'0000000000000000')",
     ];
     for sql in rejected_vectors {
         assert!(
@@ -534,6 +544,7 @@ fn projection(version: u64, commit: &str) -> ProjectionRows {
         }],
         vectors: vec![VectorRow {
             section_id: "s1".to_string(),
+            section_fingerprint: DIGEST.to_string(),
             provider: "p".to_string(),
             model: "m".to_string(),
             model_version: "1".to_string(),
@@ -581,13 +592,34 @@ async fn replace_document_preserving_vectors_keeps_surviving_section_vectors() {
     );
     assert_eq!(stored.vectors[0].provider, "p");
 
+    // Replace the same section id with a new body fingerprint and no vectors: the stale vector
+    // is dropped because the stored fingerprint no longer matches the projected section.
+    let mut changed = projection(3, COMMIT_2);
+    changed.sections[0].fingerprint = "22222222222222222222222222222222".to_string();
+    changed.vectors.clear();
+    let pred = CursorFence {
+        version: 2,
+        commit: COMMIT_2.to_string(),
+        compiler: COMPILER.to_string(),
+    };
+    expect_ok(
+        replace_document_preserving_vectors(&connection, Some(&pred), &changed).await,
+        "drop stale fingerprint vector",
+    );
+    let stored =
+        expect_ok(read_document(&connection, "c1", "spec.a").await, "read").expect("projected");
+    assert!(
+        stored.vectors.is_empty(),
+        "a same-section changed-body replacement drops the old vector"
+    );
+
     // Replace with a different section and no vectors: the old section's vector is dropped.
-    let mut dropped = projection(3, COMMIT_1);
+    let mut dropped = projection(4, COMMIT_1);
     dropped.sections[0].section_id = "s2".to_string();
     dropped.section_index[0].section_id = "s2".to_string();
     dropped.vectors.clear();
     let pred = CursorFence {
-        version: 2,
+        version: 3,
         commit: COMMIT_2.to_string(),
         compiler: COMPILER.to_string(),
     };

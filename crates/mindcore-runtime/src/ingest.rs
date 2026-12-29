@@ -28,6 +28,7 @@ use crate::spoke::{MemoryStage, MindHistoryReads, MindKnowledgePort, ServedWrite
 use mindcore_base::boundary::CallerId;
 use mindcore_base::ids::SpaceId;
 use mindcore_base::ir::{MemoryRepository, ReceiptKey, ReceiptRead, ReceiptState};
+use mindcore_base::write_lint;
 use mindcore_spi::knowledge::{DocumentRef, DocumentVersion};
 use mindcore_spi::{HostServices, PolicyDecision, PolicyHook, Reasoner, SettlementDraft, SpiError};
 use mindcore_sqlite::ingest::{
@@ -716,6 +717,12 @@ impl Mind {
         for path in aliases {
             if let SpokeResult::Reject(reject) = validate_source_path(*path) {
                 return SpokeResult::Reject(reject);
+            }
+        }
+        for source in sources {
+            let violations = write_lint::lint_document(source.bytes);
+            if !violations.is_empty() {
+                return crate::mind::write_lint_failed(violations);
             }
         }
         let mut items = match declared_items(sources, EnvelopeFormat::Current) {
@@ -4889,7 +4896,7 @@ mod legacy_replay_tests {
 
     const OWNER: &str = "caller_wren";
     const TENANT: &str = "acme";
-    const SOURCE: &str = "Page one\u{000c}\nPage two\n";
+    const SOURCE: &str = "Page one\nPage two\n";
 
     fn import() -> DocumentImport {
         DocumentImport {

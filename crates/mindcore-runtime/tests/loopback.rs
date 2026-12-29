@@ -3683,17 +3683,65 @@ fn axes_identity(model_version: &str) -> EmbeddingIdentity {
     }
 }
 
-/// How many stored vectors one identity's partition holds.
+/// How many stored vectors one identity's partitions hold across memory records, document sections
+/// and knowledge entries.
 async fn vector_rows(connection: &ConnectionHandle, model_version: &str) -> i64 {
     let hash = expect_ok(
         mindcore_sqlite::vectors::identity_hash("local", "axes", model_version, 2),
         "hash the serving identity",
     );
-    sqlx::query_scalar("SELECT COUNT(*) FROM memory_embedding_vectors WHERE identity_hash = ?")
-        .bind(hash)
+    let memory: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM memory_embedding_vectors WHERE identity_hash = ?")
+            .bind(&hash)
+            .fetch_one(&mut *connection.acquire().await.expect("conn"))
+            .await
+            .expect("count memory vectors");
+    let sections: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM vectors WHERE identity_hash = ?")
+        .bind(&hash)
         .fetch_one(&mut *connection.acquire().await.expect("conn"))
         .await
-        .expect("count one identity's vectors")
+        .expect("count document vectors");
+    let knowledge: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM knowledge_vectors WHERE identity_hash = ?")
+            .bind(&hash)
+            .fetch_one(&mut *connection.acquire().await.expect("conn"))
+            .await
+            .expect("count knowledge vectors");
+    memory + sections + knowledge
+}
+
+/// Seed one document-section vector and one knowledge-entry vector under `identity` so retirement
+/// is proven against all three partitions.
+async fn seed_document_and_knowledge_vectors(
+    connection: &ConnectionHandle,
+    identity: &EmbeddingIdentity,
+) {
+    let mut lease = connection.acquire().await.expect("conn");
+    expect_ok(
+        mindcore_sqlite::vectors::upsert_document_vector(
+            &mut *lease,
+            "collection",
+            "doc",
+            "section",
+            "11111111111111111111111111111111",
+            identity,
+            &[1.0, 0.0],
+        )
+        .await,
+        "seed document vector",
+    );
+    expect_ok(
+        mindcore_sqlite::vectors::upsert_knowledge_vector(
+            &mut *lease,
+            "collection",
+            "entry",
+            1,
+            identity,
+            &[0.0, 1.0],
+        )
+        .await,
+        "seed knowledge vector",
+    );
 }
 
 /// The fixture recall with a query: only the query path writes a query slot and record vectors.
@@ -3751,21 +3799,36 @@ async fn retiring_an_identity_clears_its_slot_and_partition() {
         "recall under identity 2",
     );
     assert_eq!(vector_rows(&connection, "2").await, 2);
+    seed_document_and_knowledge_vectors(&connection, &axes_identity("1")).await;
+    seed_document_and_knowledge_vectors(&connection, &axes_identity("2")).await;
+    assert_eq!(
+        vector_rows(&connection, "1").await,
+        4,
+        "identity 1 holds memory, document and knowledge rows"
+    );
+    assert_eq!(
+        vector_rows(&connection, "2").await,
+        4,
+        "identity 2 holds memory, document and knowledge rows"
+    );
 
     let deleted = expect_ok(
         surface.retire_embedding_identity(&axes_identity("1")).await,
         "retire identity 1 through the surface",
     );
-    assert_eq!(deleted, 2, "retirement reports the rows it deleted");
+    assert_eq!(
+        deleted, 4,
+        "retirement reports the rows deleted from all three partitions"
+    );
     assert_eq!(
         vector_rows(&connection, "1").await,
         0,
-        "the retired partition is empty"
+        "the retired memory, document and knowledge partitions are empty"
     );
     assert_eq!(
         vector_rows(&connection, "2").await,
-        2,
-        "another identity's rows survive"
+        4,
+        "another identity's three partitions survive"
     );
 
     let before = embedder.embedded().len();

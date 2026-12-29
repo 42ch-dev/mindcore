@@ -242,13 +242,16 @@ where
 
 /// One document section's vector under one identity, replacing any stored value for it.
 ///
-/// The vector must be finite, non-zero and have exactly `identity.dim` components; a mismatch
-/// between the slice length and the identity is refused rather than stored.
+/// The stored fingerprint is the projected section's `fingerprint` at embedding time; retrieval
+/// only uses a row while it matches the section's current fingerprint. The vector must be finite,
+/// non-zero and have exactly `identity.dim` components; a mismatch between the slice length and
+/// the identity is refused rather than stored.
 pub async fn upsert_document_vector<'e, E>(
     executor: E,
     collection: &str,
     entry_id: &str,
     section_id: &str,
+    section_fingerprint: &str,
     identity: &EmbeddingIdentity,
     vector: &[f32],
 ) -> SpokeResult<()>
@@ -273,16 +276,18 @@ where
     };
     let written = sqlx::query(
         "INSERT INTO vectors \
-         (collection, entry_id, section_id, identity_hash, provider, model, model_version, \
-          dimensions, embedding) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
+         (collection, entry_id, section_id, section_fingerprint, identity_hash, provider, model, \
+          model_version, dimensions, embedding) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) \
          ON CONFLICT (collection, entry_id, section_id, identity_hash) DO UPDATE SET \
-         provider = excluded.provider, model = excluded.model, \
-         model_version = excluded.model_version, dimensions = excluded.dimensions, \
-         embedding = excluded.embedding",
+         section_fingerprint = excluded.section_fingerprint, provider = excluded.provider, \
+         model = excluded.model, model_version = excluded.model_version, \
+         dimensions = excluded.dimensions, embedding = excluded.embedding",
     )
     .bind(collection)
     .bind(entry_id)
     .bind(section_id)
+    .bind(section_fingerprint)
     .bind(hash)
     .bind(&identity.provider_id)
     .bind(&identity.model_id)
@@ -299,20 +304,20 @@ where
 
 /// Every stored section vector of one document under one identity, ordered by section id.
 ///
-/// A row whose dimension disagrees with the identity is skipped; only the exact identity
-/// partition is read.
+/// Each entry carries the section fingerprint the vector was embedded for. A row whose dimension
+/// disagrees with the identity is skipped; only the exact identity partition is read.
 pub async fn read_document_vectors<'e, E>(
     executor: E,
     collection: &str,
     entry_id: &str,
     identity: &EmbeddingIdentity,
-) -> SpokeResult<Vec<(String, Vec<f32>)>>
+) -> SpokeResult<Vec<(String, String, Vec<f32>)>>
 where
     E: Executor<'e, Database = Sqlite>,
 {
     let hash = ok!(identity_hash_of(identity));
-    let stored: Result<Vec<(String, Vec<u8>)>, sqlx::Error> = sqlx::query_as(
-        "SELECT section_id, embedding FROM vectors \
+    let stored: Result<Vec<(String, String, Vec<u8>)>, sqlx::Error> = sqlx::query_as(
+        "SELECT section_id, section_fingerprint, embedding FROM vectors \
          WHERE collection = ?1 AND entry_id = ?2 AND identity_hash = ?3 AND dimensions = ?4 \
          ORDER BY section_id",
     )
@@ -327,21 +332,23 @@ where
         Err(error) => return internal(format!("document vectors could not be read: {error}")),
     };
     let mut vectors = Vec::with_capacity(stored.len());
-    for (section_id, blob) in stored {
+    for (section_id, section_fingerprint, blob) in stored {
         match decode_vector(&blob, identity.dim) {
-            SpokeResult::Ok(vector) => vectors.push((section_id, vector)),
+            SpokeResult::Ok(vector) => vectors.push((section_id, section_fingerprint, vector)),
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         }
     }
     SpokeResult::Ok(vectors)
 }
 
-/// Deletes one section's vector under one identity, leaving other identities untouched.
+/// Deletes one section's vector for one fingerprint under one identity, leaving other identities
+/// and other fingerprints untouched.
 pub async fn delete_document_vector<'e, E>(
     executor: E,
     collection: &str,
     entry_id: &str,
     section_id: &str,
+    section_fingerprint: &str,
     identity: &EmbeddingIdentity,
 ) -> SpokeResult<u64>
 where
@@ -350,11 +357,13 @@ where
     let hash = ok!(identity_hash_of(identity));
     let deleted = sqlx::query(
         "DELETE FROM vectors \
-         WHERE collection = ?1 AND entry_id = ?2 AND section_id = ?3 AND identity_hash = ?4",
+         WHERE collection = ?1 AND entry_id = ?2 AND section_id = ?3 \
+           AND section_fingerprint = ?4 AND identity_hash = ?5",
     )
     .bind(collection)
     .bind(entry_id)
     .bind(section_id)
+    .bind(section_fingerprint)
     .bind(hash)
     .execute(executor)
     .await;

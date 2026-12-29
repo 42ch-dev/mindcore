@@ -1304,6 +1304,7 @@ async fn a_database_before_knowledge_vectors_takes_0028() {
             "collection",
             "entry_id",
             "section_id",
+            "section_fingerprint",
             "identity_hash",
             "provider",
             "model",
@@ -1311,7 +1312,7 @@ async fn a_database_before_knowledge_vectors_takes_0028() {
             "dimensions",
             "embedding",
         ],
-        "vectors carries the identity partition column"
+        "vectors carries the section fingerprint and identity partition columns"
     );
     let dropped: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM vectors")
         .fetch_one(&mut *hold(&store).await)
@@ -1322,9 +1323,10 @@ async fn a_database_before_knowledge_vectors_takes_0028() {
     let hash = "a".repeat(64);
     sqlx::query(
         "INSERT INTO vectors \
-         (collection, entry_id, section_id, identity_hash, provider, model, model_version, \
-          dimensions, embedding) \
-         VALUES ('mind:spc_wren', 'doc_v28', 's1', ?, 'p', 'm', '1', 1, x'0000803f')",
+         (collection, entry_id, section_id, section_fingerprint, identity_hash, provider, model, \
+          model_version, dimensions, embedding) \
+         VALUES ('mind:spc_wren', 'doc_v28', 's1', 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', ?, \
+                 'p', 'm', '1', 1, x'0000803f')",
     )
     .bind(&hash)
     .execute(&mut *hold(&store).await)

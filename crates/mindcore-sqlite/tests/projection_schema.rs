@@ -77,6 +77,7 @@ fn projection(version: u64, commit: &str) -> ProjectionRows {
         }],
         vectors: vec![VectorRow {
             section_id: format!("s{version}"),
+            section_fingerprint: "44444444444444444444444444444444".to_string(),
             provider: "p".to_string(),
             model: "m".to_string(),
             model_version: "1".to_string(),
@@ -154,6 +155,7 @@ async fn the_seven_derived_tables_carry_the_declared_columns() {
                 "collection",
                 "entry_id",
                 "section_id",
+                "section_fingerprint",
                 "identity_hash",
                 "provider",
                 "model",

@@ -2656,12 +2656,14 @@ mod tests {
             "legacy identity hash",
         );
         sqlx::query(
-            "INSERT INTO vectors (collection, entry_id, section_id, identity_hash, provider, \
-             model, model_version, dimensions, embedding) \
-             VALUES (?1, ?2, 'planted-legacy', ?3, 'legacy-provider', 'legacy-model', '1', 1, ?4)",
+            "INSERT INTO vectors (collection, entry_id, section_id, section_fingerprint, \
+             identity_hash, provider, model, model_version, dimensions, embedding) \
+             VALUES (?1, ?2, 'planted-legacy', ?3, ?4, 'legacy-provider', 'legacy-model', '1', \
+             1, ?5)",
         )
         .bind(&document.collection)
         .bind(&document.entry_id)
+        .bind(FOREIGN_DIGEST)
         .bind(legacy_hash)
         .bind(0f32.to_le_bytes().to_vec())
         .execute(&mut *lease(connection).await)

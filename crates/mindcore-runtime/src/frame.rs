@@ -4973,13 +4973,15 @@ mod tests {
         );
         sqlx::query(
             "INSERT OR REPLACE INTO vectors \
-             (collection, entry_id, section_id, identity_hash, provider, model, model_version, \
-              dimensions, embedding) \
-             VALUES (?, 'frame.doc', 'note', ?, 'local', 'axes', '1', 2, ?)",
+             (collection, entry_id, section_id, section_fingerprint, identity_hash, provider, \
+              model, model_version, dimensions, embedding) \
+             SELECT collection, entry_id, section_id, fingerprint, ?, 'local', 'axes', '1', 2, ? \
+             FROM sections WHERE collection = ? AND entry_id = 'frame.doc' \
+               AND section_id = 'note'",
         )
-        .bind(&fixture.collection)
         .bind(hash)
         .bind(embedding)
+        .bind(&fixture.collection)
         .execute(&mut *fixture.connection.acquire().await.unwrap())
         .await
         .unwrap();

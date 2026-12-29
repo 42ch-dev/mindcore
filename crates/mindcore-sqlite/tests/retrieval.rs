@@ -66,6 +66,7 @@ fn projection(collection: &str, entry_id: &str, seeds: &[Seed<'_>]) -> Projectio
         if let Some((vector, model)) = &seed.vector {
             vectors.push(VectorRow {
                 section_id: seed.section_id.to_string(),
+                section_fingerprint: DIGEST.to_string(),
                 provider: "p".to_string(),
                 model: model.to_string(),
                 model_version: "1".to_string(),
@@ -1132,6 +1133,38 @@ async fn bm25_ranks_english_cjk_single_char_and_mixed_queries() {
         vec!["mind_a/doc.mixed_full/s1", "mind_a/doc.mixed_partial/s1"],
         "mixed ASCII+CJK match outranks ASCII-only partial match"
     );
+}
+
+/// A stored section vector is comparable only while its `section_fingerprint` matches the
+/// projected section's `fingerprint`: a row embedded for another body is never loaded or fused,
+/// and the vector channel stays unavailable when it was the only row.
+#[tokio::test]
+async fn a_vector_for_a_stale_section_fingerprint_is_not_compared() {
+    let temp = TempDir::new().expect("temporary root");
+    let connection = store(&temp, "fingerprint").await.connection();
+    seed(
+        &connection,
+        &projection(
+            "mind_a",
+            "spec.a",
+            &[vector_note("s1", r#"{"alpha":[0]}"#, vec![1.0, 0.0], "m")],
+        ),
+    )
+    .await;
+    sqlx::query("UPDATE vectors SET section_fingerprint = ?1")
+        .bind("0".repeat(32))
+        .execute(&mut *connection.acquire().await.expect("a lease"))
+        .await
+        .expect("stale the fixture vector fingerprint");
+    let admitted = visible(&[("spec.a", &["s1"])]);
+    let response = search(
+        &SqliteRetrieval::new(connection),
+        "mind_a",
+        &vector_input(PROBE_QUERY, 5, 8, admitted, vec![1.0, 0.0], "m"),
+    )
+    .await;
+    assert_eq!(response.readiness.vector, ChannelReadiness::Unavailable);
+    assert_eq!(response.candidates.len(), 1);
 }
 
 /// A stored row is comparable only when its `identity_hash` is the query identity's canonical

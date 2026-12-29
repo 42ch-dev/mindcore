@@ -8956,64 +8956,64 @@ async fn a_version_one_envelope_still_reads_back() {
     assert_eq!(read.bytes, text, "an old envelope still restores its bytes");
 }
 
-/// I-000312: a form feed (or any control) ending a line is valid UTF-8 source. Normalising
-/// controls before trimming keeps the searchable projection free of the trailing space the
-/// compiler refuses, so the import path publishes, the bytes round-trip exactly and the words
-/// stay searchable. The facade's single-document write runs Write Lint and refuses illegal
-/// control characters before the gate sees the source.
+/// I-000312: a form feed (or any other illegal control) in source is refused by the unified
+/// Write Lint boundary on both document write paths: `write_document` and the batch
+/// `import_documents` reject the source before the gate sees it.
 #[tokio::test]
-async fn a_control_character_at_a_line_end_round_trips_and_stays_searchable() {
+async fn a_control_character_at_a_line_end_is_refused_by_document_write_and_import() {
     use mindcore_runtime::ingest::{DocumentImport, SourceDocument};
-    use mindcore_runtime::spoke::entry::batch::BatchState;
 
     let fixture = knowledge_fixture().await;
     let handle = fixture.handle().await;
     let text = "Page one\u{000c}\nPage two\u{000b}\n";
 
-    let rejected = reject_of(
-        handle
-            .write_document(&source("spec.controls", text), None, "req-controls")
-            .await,
-    );
-    assert_eq!(rejected.code, SpokeRejectCode::InvalidInput);
-    let details = rejected.details.as_ref().expect("write lint details");
-    assert_eq!(
-        details.get("code").and_then(Value::as_str),
-        Some("WRITE_LINT_FAILED")
-    );
-    assert!(details
-        .get("violations")
-        .and_then(Value::as_array)
-        .expect("violations")
-        .iter()
-        .any(|violation| violation["rule"] == "illegal_control_char"
-            && violation["field"] == "bytes"));
-    assert!(matches!(
-        handle.read_document("spec.controls", 1).await,
-        SpokeResult::Reject(_)
-    ));
-
-    let imported = ok(handle
-        .import_documents(&DocumentImport {
-            batch_id: "source-controls".to_owned(),
-            correction_round: 0,
-            documents: vec![SourceDocument {
-                entry_id: "spec.controls-import".to_owned(),
-                bytes: text.to_owned(),
-            }],
-        })
-        .await);
-    assert_eq!(imported.receipt.state, BatchState::Committed);
-    assert_eq!(
-        ok(handle.read_document("spec.controls-import", 1).await).bytes,
-        text,
-        "the import path restores the same bytes"
-    );
+    for rejected in [
+        reject_of(
+            handle
+                .write_document(&source("spec.controls", text), None, "req-controls")
+                .await,
+        ),
+        reject_of(
+            handle
+                .import_documents(&DocumentImport {
+                    batch_id: "source-controls".to_owned(),
+                    correction_round: 0,
+                    documents: vec![SourceDocument {
+                        entry_id: "spec.controls-import".to_owned(),
+                        bytes: text.to_owned(),
+                    }],
+                })
+                .await,
+        ),
+    ] {
+        assert_eq!(rejected.code, SpokeRejectCode::InvalidInput);
+        let details = rejected.details.as_ref().expect("write lint details");
+        assert_eq!(
+            details.get("code").and_then(Value::as_str),
+            Some("WRITE_LINT_FAILED")
+        );
+        assert!(details
+            .get("violations")
+            .and_then(Value::as_array)
+            .expect("violations")
+            .iter()
+            .any(|violation| violation["rule"] == "illegal_control_char"
+                && violation["field"] == "bytes"));
+    }
+    for entry_id in ["spec.controls", "spec.controls-import"] {
+        assert!(
+            matches!(
+                handle.read_document(entry_id, 1).await,
+                SpokeResult::Reject(_)
+            ),
+            "the illegal control character refused {entry_id}"
+        );
+    }
     assert!(
         ok(handle.search("Page", 10).await)
             .iter()
-            .any(|hit| hit.handle.document.entry_id == "spec.controls-import"),
-        "the imported source is searchable too"
+            .all(|hit| hit.handle.document.entry_id != "spec.controls-import"),
+        "the refused import is not searchable"
     );
 }
 

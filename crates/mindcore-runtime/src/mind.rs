@@ -217,6 +217,8 @@ pub enum WriteLintRequest {
     Knowledge { entry: Box<KnowledgeEntry> },
     /// A cognition record about to be appended.
     Cognition { record: Box<Value> },
+    /// A source document about to be written or imported.
+    Document { text: String },
 }
 
 /// One controlled cognition append request.
@@ -432,6 +434,11 @@ fn validate_query_vector(vector: &mindcore_spi::VectorQuery) -> SpokeResult<()> 
 }
 
 /// The text a knowledge entry is embedded and lexically ranked by.
+///
+/// Every searchable body member joins deterministically: summary, canonical name, tags,
+/// attributes, state, computable and module payloads, each serialized canonically so the same
+/// entry always produces the same text. The entry id is the last fallback for an entry whose
+/// other content is empty.
 pub(crate) fn knowledge_entry_text(entry: &KnowledgeEntry) -> String {
     let mut parts = Vec::new();
     if let Some(summary) = entry.body.summary.as_deref() {
@@ -444,6 +451,30 @@ pub(crate) fn knowledge_entry_text(entry: &KnowledgeEntry) -> String {
     }
     if !entry.body.tags.is_empty() {
         parts.push(entry.body.tags.join(" "));
+    }
+    for attribute in &entry.body.attributes {
+        if let Ok(text) = serde_jcs::to_string(attribute) {
+            parts.push(text);
+        }
+    }
+    if !entry.body.state.is_empty() {
+        if let Ok(text) = serde_jcs::to_string(&entry.body.state) {
+            parts.push(text);
+        }
+    }
+    if let Some(computable) = &entry.body.computable {
+        if !computable.is_empty() {
+            if let Ok(text) = serde_jcs::to_string(&**computable) {
+                parts.push(text);
+            }
+        }
+    }
+    let mut modules: Vec<_> = entry.modules.iter().collect();
+    modules.sort_by(|(left, _), (right, _)| left.as_str().cmp(right.as_str()));
+    for (namespace, module) in modules {
+        if let Ok(text) = serde_jcs::to_string(module) {
+            parts.push(format!("{} {text}", namespace.as_str()));
+        }
     }
     if parts.is_empty() {
         parts.push(entry.entry_id.clone());
@@ -874,9 +905,54 @@ fn cognition_replay_outcome(
     })
 }
 
-fn write_lint_failed<T>(violations: Vec<WriteLintViolation>) -> SpokeResult<T> {
+pub(crate) fn write_lint_failed<T>(violations: Vec<WriteLintViolation>) -> SpokeResult<T> {
     let report = mindcore_base::write_lint::WriteLintReport::from_violations(violations);
     SpokeResult::Reject(write_lint_refusal(&report))
+}
+
+/// Run the memory content rules over a record create/update request's content member.
+fn lint_record_content(body: &Value) -> SpokeResult<()> {
+    let Some(content) = body.get("content") else {
+        return SpokeResult::Ok(());
+    };
+    let violations = write_lint::lint_memory_content(content);
+    if violations.is_empty() {
+        SpokeResult::Ok(())
+    } else {
+        write_lint_failed(violations)
+    }
+}
+
+/// Run the memory content rules over a review decision's override or fragment content.
+fn lint_review_decision(decision: &Decision) -> SpokeResult<()> {
+    let mut violations = Vec::new();
+    match decision {
+        Decision::Promote {
+            content_override: Some(content),
+            ..
+        } => match serde_json::to_value(content) {
+            Ok(value) => violations.extend(write_lint::lint_memory_content(&value)),
+            Err(_) => return retryable_internal("the review content could not be rendered"),
+        },
+        Decision::Fragment { fragments } => {
+            for item in fragments {
+                match serde_json::to_value(&item.content) {
+                    Ok(value) => violations.extend(write_lint::lint_memory_content(&value)),
+                    Err(_) => return retryable_internal("a review fragment could not be rendered"),
+                }
+            }
+        }
+        Decision::Promote {
+            content_override: None,
+            ..
+        }
+        | Decision::Drop { .. } => {}
+    }
+    if violations.is_empty() {
+        SpokeResult::Ok(())
+    } else {
+        write_lint_failed(violations)
+    }
 }
 
 /// One cognition append's request digest: the Mind, the submitted record and the baseline fence.
@@ -1705,7 +1781,7 @@ impl Mind {
             SpokeResult::Ok(item) => item,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let written = match crate::spoke::entry::batch::document_with_replay(
+        let (entry, replayed) = match crate::spoke::entry::batch::document_with_replay(
             split, &scope, &item, request_id, None,
         )
         .await
@@ -1713,8 +1789,10 @@ impl Mind {
             SpokeResult::Ok(written) => written,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        self.auto_fill_documents(&item.entry.entry_id).await;
-        SpokeResult::Ok(written)
+        if !replayed {
+            self.auto_fill_documents(&entry.entry_id).await;
+        }
+        SpokeResult::Ok((entry, replayed))
     }
 
     /// The entry in the Mind's collection that holds its current judgment, as the row named it
@@ -1816,6 +1894,7 @@ impl Mind {
                 extensions,
             } => write_lint::lint_memory(&content, extensions.as_ref()),
             WriteLintRequest::Knowledge { entry } => write_lint::lint_knowledge(&entry),
+            WriteLintRequest::Document { text } => write_lint::lint_document(&text),
             WriteLintRequest::Cognition { record } => {
                 let mut violations = write_lint::lint_cognition_record(&record);
                 if violations.is_empty() {
@@ -1840,8 +1919,12 @@ impl Mind {
                                 ))
                             }
                         };
-                    violations.extend(self.evidence_violations(&mut guard, &cited).await);
+                    let evidence = self.evidence_violations(&mut guard, &cited).await;
                     let _ = guard.rollback().await;
+                    match evidence {
+                        SpokeResult::Ok(evidence) => violations.extend(evidence),
+                        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                    }
                 }
                 violations
             }
@@ -1852,12 +1935,13 @@ impl Mind {
     }
 
     /// The evidence violations for a cognition record over one open transaction: a missing
-    /// evidence id and one the caller cannot live-read produce the same violation.
+    /// evidence id and one the caller cannot live-read produce the same violation. Storage and
+    /// decoding failures are not evidence answers and propagate as their own error.
     async fn evidence_violations(
         &self,
         tx: &mut Transaction<'_, Sqlite>,
         cited: &[CitedEvidence],
-    ) -> Vec<WriteLintViolation> {
+    ) -> SpokeResult<Vec<WriteLintViolation>> {
         let mut memory_ids = Vec::new();
         let mut knowledge_ids = Vec::new();
         for evidence in cited {
@@ -1881,13 +1965,24 @@ impl Mind {
                 .await
             {
                 SpokeResult::Ok(answers) => answers,
-                SpokeResult::Reject(_) => vec![None; memory_ids.len()],
+                SpokeResult::Reject(reject)
+                    if matches!(
+                        reject.code,
+                        SpokeRejectCode::NotFound
+                            | SpokeRejectCode::NotAuthorized
+                            | SpokeRejectCode::GrantRevoked
+                    ) =>
+                {
+                    vec![None; memory_ids.len()]
+                }
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
             }
         };
         let knowledge_readable = if knowledge_ids.is_empty() {
             false
         } else {
-            self.adapter
+            match self
+                .adapter
                 .require_space_grants(
                     tx,
                     &principal(&self.caller),
@@ -1895,15 +1990,33 @@ impl Mind {
                     &["knowledge_read"],
                 )
                 .await
-                .is_ok()
+            {
+                Ok(()) => true,
+                Err(SpiError::Settlement(reject))
+                    if matches!(
+                        reject.code,
+                        SpokeRejectCode::NotFound
+                            | SpokeRejectCode::NotAuthorized
+                            | SpokeRejectCode::GrantRevoked
+                    ) =>
+                {
+                    false
+                }
+                Err(error) => return SpokeResult::Reject(workflow_reject(error)),
+            }
         };
         let mut knowledge_bodies = Vec::with_capacity(knowledge_ids.len());
         if knowledge_readable {
             for id in &knowledge_ids {
-                knowledge_bodies.push(matches!(
-                    read_entry(tx, &self.row.knowledge.collection, id).await,
-                    SpokeResult::Ok(_)
-                ));
+                match read_entry(tx, &self.row.knowledge.collection, id).await {
+                    SpokeResult::Ok(_) => knowledge_bodies.push(true),
+                    SpokeResult::Reject(reject)
+                        if reject.code == SpokeRejectCode::KnowledgeEntryNotFound =>
+                    {
+                        knowledge_bodies.push(false);
+                    }
+                    SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                }
             }
         } else {
             knowledge_bodies.resize(knowledge_ids.len(), false);
@@ -1928,7 +2041,7 @@ impl Mind {
                 out.push(write_lint::evidence_unavailable_violation(evidence));
             }
         }
-        out
+        SpokeResult::Ok(out)
     }
 
     /// Append one validated cognition record under live `knowledge_write`: idempotency key and
@@ -2014,7 +2127,13 @@ impl Mind {
         }
         let cited = write_lint::cited_evidence(&request.record);
         if !cited.is_empty() {
-            violations = self.evidence_violations(&mut guard, &cited).await;
+            violations = match self.evidence_violations(&mut guard, &cited).await {
+                SpokeResult::Ok(violations) => violations,
+                SpokeResult::Reject(reject) => {
+                    let _ = guard.rollback().await;
+                    return SpokeResult::Reject(reject);
+                }
+            };
             if !violations.is_empty() {
                 let _ = guard.rollback().await;
                 return write_lint_failed(violations);
@@ -2506,6 +2625,9 @@ impl Mind {
             SpokeResult::Ok(key) => key.to_string(),
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
+        if let SpokeResult::Reject(reject) = lint_record_content(&body) {
+            return SpokeResult::Reject(reject);
+        }
         let deadline = std::time::Instant::now() + self.connection.acquire_timeout();
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         let lease = match self.connection.acquire_with_timeout(remaining).await {
@@ -2514,8 +2636,8 @@ impl Mind {
         };
         let adapter = self.adapter.clone();
         let caller = principal(&self.caller);
-        let response = match self
-            .settle_staged(
+        let (response, _receipt, replayed) = match self
+            .settle_staged_with_receipt(
                 StagedCall {
                     operation: "memory.records.create",
                     begin_failure: "the record creation transaction could not begin",
@@ -2530,11 +2652,13 @@ impl Mind {
             )
             .await
         {
-            SpokeResult::Ok(response) => response,
+            SpokeResult::Ok(outcome) => outcome,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        for record_id in response_record_ids(&response) {
-            self.auto_fill_memory_record(&record_id).await;
+        if !replayed {
+            for record_id in response_record_ids(&response) {
+                self.auto_fill_memory_record(&record_id).await;
+            }
         }
         SpokeResult::Ok(response)
     }
@@ -2664,6 +2788,9 @@ impl Mind {
             SpokeResult::Ok(key) => key.to_string(),
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
+        if let SpokeResult::Reject(reject) = lint_record_content(&body) {
+            return SpokeResult::Reject(reject);
+        }
         let deadline = std::time::Instant::now() + self.connection.acquire_timeout();
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         let lease = match self.connection.acquire_with_timeout(remaining).await {
@@ -2672,8 +2799,8 @@ impl Mind {
         };
         let adapter = self.adapter.clone();
         let caller = principal(&self.caller);
-        let response = match self
-            .settle_staged(
+        let (response, _receipt, replayed) = match self
+            .settle_staged_with_receipt(
                 StagedCall {
                     operation: "memory.records.update",
                     begin_failure: "the record update transaction could not begin",
@@ -2688,11 +2815,13 @@ impl Mind {
             )
             .await
         {
-            SpokeResult::Ok(response) => response,
+            SpokeResult::Ok(outcome) => outcome,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        for record_id in response_record_ids(&response) {
-            self.auto_fill_memory_record(&record_id).await;
+        if !replayed {
+            for record_id in response_record_ids(&response) {
+                self.auto_fill_memory_record(&record_id).await;
+            }
         }
         SpokeResult::Ok(response)
     }
@@ -2723,8 +2852,8 @@ impl Mind {
         };
         let adapter = self.adapter.clone();
         let caller = principal(&self.caller);
-        let response = match self
-            .settle_staged(
+        let (response, _receipt, replayed) = match self
+            .settle_staged_with_receipt(
                 StagedCall {
                     operation: "memory.records.promote",
                     begin_failure: "the record promotion transaction could not begin",
@@ -2739,11 +2868,13 @@ impl Mind {
             )
             .await
         {
-            SpokeResult::Ok(response) => response,
+            SpokeResult::Ok(outcome) => outcome,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        for record_id in response_record_ids(&response) {
-            self.auto_fill_memory_record(&record_id).await;
+        if !replayed {
+            for record_id in response_record_ids(&response) {
+                self.auto_fill_memory_record(&record_id).await;
+            }
         }
         SpokeResult::Ok(response)
     }
@@ -4049,15 +4180,47 @@ impl Mind {
             }
         }
         let collection = self.row.knowledge.collection.clone();
-        let knowledge = match list_entries_in(&mut guard, &collection).await {
+        let knowledge_entries = match list_entries_in(&mut guard, &collection).await {
             SpokeResult::Ok(entries) => entries,
             SpokeResult::Reject(reject) => {
                 let _ = guard.rollback().await;
                 return SpokeResult::Reject(reject);
             }
         };
-        let sections: Vec<(String, String, String)> = match sqlx::query(
-            "SELECT s.entry_id, s.section_id, si.text \
+        let revisions: Vec<(String, i64)> = match sqlx::query_as(
+            "SELECT entry_id, revision FROM knowledge_entries \
+             WHERE collection = ?1 AND superseded_by IS NULL AND revoked_at IS NULL \
+               AND COALESCE(json_extract(payload, '$.entry_type'), '') <> 'spec'",
+        )
+        .bind(&collection)
+        .fetch_all(&mut **guard)
+        .await
+        {
+            Ok(rows) => rows,
+            Err(error) => {
+                let _ = guard.rollback().await;
+                return retryable_internal(format!(
+                    "knowledge revisions could not be read: {error}"
+                ));
+            }
+        };
+        let mut revisions: std::collections::HashMap<String, u64> = revisions
+            .into_iter()
+            .map(|(entry_id, revision)| (entry_id, u64::try_from(revision).unwrap_or(1).max(1)))
+            .collect();
+        let knowledge: Vec<(KnowledgeEntry, u64)> = knowledge_entries
+            .into_iter()
+            .map(|entry| {
+                let revision = revisions
+                    .remove(&entry.entry_id)
+                    .or(entry.revision)
+                    .unwrap_or(1)
+                    .max(1);
+                (entry, revision)
+            })
+            .collect();
+        let sections: Vec<(String, String, String, String)> = match sqlx::query(
+            "SELECT s.entry_id, s.section_id, s.fingerprint, si.text \
              FROM sections s \
              JOIN section_index si \
                ON si.collection = s.collection AND si.entry_id = s.entry_id \
@@ -4078,7 +4241,7 @@ impl Mind {
         {
             Ok(rows) => rows
                 .into_iter()
-                .map(|row| (row.get(0), row.get(1), row.get(2)))
+                .map(|row| (row.get(0), row.get(1), row.get(2), row.get(3)))
                 .collect(),
             Err(error) => {
                 let _ = guard.rollback().await;
@@ -4124,8 +4287,14 @@ impl Mind {
         let _ = guard.rollback().await;
         drop(lease);
 
-        let knowledge_texts: Vec<String> = knowledge.iter().map(knowledge_entry_text).collect();
-        let section_texts: Vec<String> = sections.iter().map(|(_, _, text)| text.clone()).collect();
+        let knowledge_texts: Vec<String> = knowledge
+            .iter()
+            .map(|(entry, _)| knowledge_entry_text(entry))
+            .collect();
+        let section_texts: Vec<String> = sections
+            .iter()
+            .map(|(_, _, _, text)| text.clone())
+            .collect();
         let record_texts: Vec<String> = records.iter().map(|(_, _, text)| text.clone()).collect();
         let mut all_texts =
             Vec::with_capacity(knowledge_texts.len() + section_texts.len() + record_texts.len());
@@ -4153,13 +4322,38 @@ impl Mind {
                 ))
             }
         };
-        for (entry, vector) in knowledge.iter().zip(&knowledge_vectors) {
-            let revision = entry.revision.unwrap_or(1).max(1);
+        let mut stored_knowledge = 0usize;
+        for ((entry, revision), vector) in knowledge.iter().zip(&knowledge_vectors) {
+            let current: Result<Option<i64>, sqlx::Error> = sqlx::query_scalar(
+                "SELECT revision FROM knowledge_entries \
+                 WHERE collection = ?1 AND entry_id = ?2 \
+                   AND superseded_by IS NULL AND revoked_at IS NULL",
+            )
+            .bind(&collection)
+            .bind(&entry.entry_id)
+            .fetch_optional(&mut **guard)
+            .await;
+            let current = match current {
+                Ok(current) => current,
+                Err(error) => {
+                    let _ = guard.rollback().await;
+                    return retryable_internal(format!(
+                        "knowledge revision could not be read: {error}"
+                    ));
+                }
+            };
+            let fresh = current
+                .and_then(|revision| u64::try_from(revision).ok())
+                .map(|revision| revision.max(1))
+                == Some(*revision);
+            if !fresh {
+                continue;
+            }
             if let SpokeResult::Reject(reject) = vector_store::upsert_knowledge_vector(
                 &mut **guard,
                 &collection,
                 &entry.entry_id,
-                revision,
+                *revision,
                 &identity,
                 vector,
             )
@@ -4168,13 +4362,55 @@ impl Mind {
                 let _ = guard.rollback().await;
                 return SpokeResult::Reject(reject);
             }
+            stored_knowledge += 1;
         }
-        for ((entry_id, section_id, _), vector) in sections.iter().zip(&section_vectors) {
+        let current_sections: Vec<(String, String, String)> = match sqlx::query_as(
+            "SELECT s.entry_id, s.section_id, s.fingerprint \
+             FROM sections s \
+             JOIN section_index si \
+               ON si.collection = s.collection AND si.entry_id = s.entry_id \
+              AND si.section_id = s.section_id \
+             JOIN documents d \
+               ON d.collection = s.collection AND d.entry_id = s.entry_id \
+             JOIN projection_cursors c \
+               ON c.collection = d.collection AND c.entry_id = d.entry_id \
+             WHERE s.collection = ?1 AND c.index_ready = 1 \
+               AND c.projected_version = d.version \
+               AND c.projected_commit = d.commit_sha \
+               AND c.compiler_version = d.compiler",
+        )
+        .bind(&collection)
+        .fetch_all(&mut **guard)
+        .await
+        {
+            Ok(rows) => rows,
+            Err(error) => {
+                let _ = guard.rollback().await;
+                return retryable_internal(format!(
+                    "projected section fingerprints could not be read: {error}"
+                ));
+            }
+        };
+        let live_sections: std::collections::HashMap<(String, String), String> = current_sections
+            .into_iter()
+            .map(|(entry_id, section_id, fingerprint)| ((entry_id, section_id), fingerprint))
+            .collect();
+        let mut stored_sections = 0usize;
+        for ((entry_id, section_id, fingerprint, _), vector) in
+            sections.iter().zip(&section_vectors)
+        {
+            let fresh = live_sections
+                .get(&(entry_id.clone(), section_id.clone()))
+                .is_some_and(|live| live == fingerprint);
+            if !fresh {
+                continue;
+            }
             if let SpokeResult::Reject(reject) = vector_store::upsert_document_vector(
                 &mut **guard,
                 &collection,
                 entry_id,
                 section_id,
+                fingerprint,
                 &identity,
                 vector,
             )
@@ -4183,6 +4419,7 @@ impl Mind {
                 let _ = guard.rollback().await;
                 return SpokeResult::Reject(reject);
             }
+            stored_sections += 1;
         }
         let identity_hash = match vector_store::identity_hash(
             &identity.provider_id,
@@ -4196,7 +4433,35 @@ impl Mind {
                 return SpokeResult::Reject(reject);
             }
         };
+        let current_records: Vec<(String, i64)> = match sqlx::query_as(
+            "SELECT r.record_id, r.revision \
+             FROM memory_records r \
+             LEFT JOIN memory_subjects s \
+               ON s.space_id = r.space_id AND s.subject_id = r.subject_id \
+             WHERE r.space_id = ?1 AND r.tombstone_json IS NULL \
+               AND COALESCE(s.status, 'active') <> 'archived'",
+        )
+        .bind(self.row.id.as_str())
+        .fetch_all(&mut **guard)
+        .await
+        {
+            Ok(rows) => rows,
+            Err(error) => {
+                let _ = guard.rollback().await;
+                return retryable_internal(format!(
+                    "live memory record revisions could not be read: {error}"
+                ));
+            }
+        };
+        let live_records: std::collections::HashMap<String, u64> = current_records
+            .into_iter()
+            .map(|(record_id, revision)| (record_id, u64::try_from(revision).unwrap_or(1).max(1)))
+            .collect();
+        let mut stored_records = 0usize;
         for ((record_id, revision, _), vector) in records.iter().zip(&record_vectors) {
+            if live_records.get(record_id) != Some(revision) {
+                continue;
+            }
             if let SpokeResult::Reject(reject) = vector_store::upsert_record_vector(
                 &mut **guard,
                 record_id,
@@ -4209,14 +4474,15 @@ impl Mind {
                 let _ = guard.rollback().await;
                 return SpokeResult::Reject(reject);
             }
+            stored_records += 1;
         }
         if let Err(error) = guard.commit().await {
             return retryable_internal(format!("vector reindex commit failed: {error}"));
         }
         SpokeResult::Ok(ReindexVectorsReport {
-            document_sections: sections.len(),
-            knowledge_entries: knowledge.len(),
-            memory_records: records.len(),
+            document_sections: stored_sections,
+            knowledge_entries: stored_knowledge,
+            memory_records: stored_records,
             batches,
         })
     }
@@ -4296,6 +4562,23 @@ impl Mind {
         let Ok(mut guard) = TransactionGuard::begin(&mut lease, "BEGIN IMMEDIATE").await else {
             return;
         };
+        let current: Result<Option<i64>, sqlx::Error> = sqlx::query_scalar(
+            "SELECT revision FROM knowledge_entries \
+             WHERE collection = ?1 AND entry_id = ?2 \
+               AND superseded_by IS NULL AND revoked_at IS NULL",
+        )
+        .bind(&self.row.knowledge.collection)
+        .bind(&entry.entry_id)
+        .fetch_optional(&mut **guard)
+        .await;
+        let fresh = current
+            .ok()
+            .flatten()
+            .and_then(|current| u64::try_from(current).ok().map(|current| current.max(1)))
+            == Some(revision);
+        if !fresh {
+            return;
+        }
         if matches!(
             vector_store::upsert_knowledge_vector(
                 &mut **guard,
@@ -4366,6 +4649,25 @@ impl Mind {
         let Ok(mut guard) = TransactionGuard::begin(&mut lease, "BEGIN IMMEDIATE").await else {
             return;
         };
+        let current: Result<Option<i64>, sqlx::Error> = sqlx::query_scalar(
+            "SELECT r.revision FROM memory_records r \
+             LEFT JOIN memory_subjects s \
+               ON s.space_id = r.space_id AND s.subject_id = r.subject_id \
+             WHERE r.record_id = ?1 AND r.space_id = ?2 AND r.tombstone_json IS NULL \
+               AND COALESCE(s.status, 'active') <> 'archived'",
+        )
+        .bind(record_id)
+        .bind(self.row.id.as_str())
+        .fetch_optional(&mut **guard)
+        .await;
+        let fresh = current
+            .ok()
+            .flatten()
+            .and_then(|current| u64::try_from(current).ok().map(|current| current.max(1)))
+            == Some(revision);
+        if !fresh {
+            return;
+        }
         if matches!(
             vector_store::upsert_record_vector(
                 &mut **guard,
@@ -4405,8 +4707,8 @@ impl Mind {
             Ok(guard) => guard,
             Err(_) => return,
         };
-        let sections: Vec<(String, String)> = match sqlx::query(
-            "SELECT s.section_id, si.text \
+        let sections: Vec<(String, String, String)> = match sqlx::query(
+            "SELECT s.section_id, s.fingerprint, si.text \
              FROM sections s \
              JOIN section_index si \
                ON si.collection = s.collection AND si.entry_id = s.entry_id \
@@ -4428,7 +4730,7 @@ impl Mind {
         {
             Ok(rows) => rows
                 .into_iter()
-                .map(|row| (row.get(0), row.get(1)))
+                .map(|row| (row.get(0), row.get(1), row.get(2)))
                 .collect(),
             Err(_) => {
                 let _ = guard.rollback().await;
@@ -4440,7 +4742,7 @@ impl Mind {
         if sections.is_empty() {
             return;
         }
-        let texts: Vec<String> = sections.iter().map(|(_, text)| text.clone()).collect();
+        let texts: Vec<String> = sections.iter().map(|(_, _, text)| text.clone()).collect();
         let (vectors, _) = match self.embed_all(&embedder, &identity, &texts).await {
             SpokeResult::Ok(outcome) => outcome,
             SpokeResult::Reject(_) => return,
@@ -4451,14 +4753,41 @@ impl Mind {
         let Ok(mut guard) = TransactionGuard::begin(&mut lease, "BEGIN IMMEDIATE").await else {
             return;
         };
+        let current: Result<Vec<(String, String)>, sqlx::Error> = sqlx::query_as(
+            "SELECT s.section_id, s.fingerprint \
+             FROM sections s \
+             JOIN section_index si \
+               ON si.collection = s.collection AND si.entry_id = s.entry_id \
+              AND si.section_id = s.section_id \
+             JOIN documents d \
+               ON d.collection = s.collection AND d.entry_id = s.entry_id \
+             JOIN projection_cursors c \
+               ON c.collection = d.collection AND c.entry_id = d.entry_id \
+             WHERE s.collection = ?1 AND s.entry_id = ?2 AND c.index_ready = 1 \
+               AND c.projected_version = d.version \
+               AND c.projected_commit = d.commit_sha \
+               AND c.compiler_version = d.compiler",
+        )
+        .bind(&collection)
+        .bind(entry_id)
+        .fetch_all(&mut **guard)
+        .await;
+        let Ok(current) = current else {
+            return;
+        };
+        let live: std::collections::HashMap<String, String> = current.into_iter().collect();
         let mut failed = false;
-        for ((section_id, _), vector) in sections.iter().zip(&vectors) {
+        for ((section_id, fingerprint, _), vector) in sections.iter().zip(&vectors) {
+            if live.get(section_id) != Some(fingerprint) {
+                continue;
+            }
             if matches!(
                 vector_store::upsert_document_vector(
                     &mut **guard,
                     &collection,
                     entry_id,
                     section_id,
+                    fingerprint,
                     &identity,
                     vector,
                 )
@@ -5369,6 +5698,9 @@ impl Mind {
         if let SpokeResult::Reject(reject) = validate_idempotency_key(idempotency_key) {
             return SpokeResult::Reject(reject);
         }
+        if let SpokeResult::Reject(reject) = lint_review_decision(decision) {
+            return SpokeResult::Reject(reject);
+        }
         let space = SpaceId::new(self.row.id.as_str());
         let caller = principal(&self.caller);
         let adapter = self.adapter.clone();
@@ -5406,8 +5738,10 @@ impl Mind {
             .await
         {
             SpokeResult::Ok((response, receipt, replayed)) => {
-                for record_id in response_record_ids(&response) {
-                    self.auto_fill_memory_record(&record_id).await;
+                if !replayed {
+                    for record_id in response_record_ids(&response) {
+                        self.auto_fill_memory_record(&record_id).await;
+                    }
                 }
                 SpokeResult::Ok(MemoryWriteOutcome {
                     response,
@@ -5737,8 +6071,8 @@ mod tests {
     async fn store_section_vector(fixture: &SearchFixture, entry_id: &str, vector: &[f32]) {
         let identity = search_identity();
         let mut lease = fixture.store.connection().acquire().await.expect("conn");
-        let section_id: String = sqlx::query_scalar(
-            "SELECT section_id FROM sections \
+        let (section_id, section_fingerprint): (String, String) = sqlx::query_as(
+            "SELECT section_id, fingerprint FROM sections \
              WHERE collection = ?1 AND entry_id = ?2 \
                AND kind NOT IN ('rule', 'rule.waivable', 'procedure') \
              ORDER BY byte_start, section_id LIMIT 1",
@@ -5755,13 +6089,14 @@ mod tests {
             identity.dim,
         ));
         sqlx::query(
-            "INSERT OR REPLACE INTO vectors (collection, entry_id, section_id, identity_hash, \
-             provider, model, model_version, dimensions, embedding) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            "INSERT OR REPLACE INTO vectors (collection, entry_id, section_id, \
+             section_fingerprint, identity_hash, provider, model, model_version, dimensions, \
+             embedding) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         )
         .bind(&fixture.collection)
         .bind(entry_id)
         .bind(&section_id)
+        .bind(&section_fingerprint)
         .bind(hash)
         .bind(&identity.provider_id)
         .bind(&identity.model_id)

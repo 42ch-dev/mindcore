@@ -53,6 +53,25 @@ fn validated(result: SpokeResult<()>) -> AResult<()> {
     }
 }
 
+/// Run the shared memory content lint over new review override or fragment content.
+fn lint_review_content(content: &Value) -> AResult<()> {
+    let violations = mindcore_base::write_lint::lint_memory_content(content);
+    if violations.is_empty() {
+        return Ok(());
+    }
+    let report = mindcore_base::write_lint::WriteLintReport::from_violations(violations);
+    let violations =
+        serde_json::to_value(&report.violations).unwrap_or_else(|_| Value::Array(Vec::new()));
+    Err(
+        Reject::terminal(SpokeRejectCode::InvalidInput, "write failed lint checks")
+            .detail(
+                "code",
+                Value::String(mindcore_base::write_lint::WRITE_LINT_FAILED.to_owned()),
+            )
+            .detail("violations", violations),
+    )
+}
+
 /// The content object normalized to the retained-record wire shape: original
 /// subtrees preserved, no `null` members invented.
 pub(crate) fn content_wire(value: &Value) -> AResult<Value> {
@@ -2104,6 +2123,20 @@ impl MemoryAdapter {
             Decision::Fragment { items } => items.clone(),
             Decision::Drop => Vec::new(),
         };
+        // Already-staged candidate payloads were linted at capture/absorb; review writes new
+        // content only through a promote override or fragment items, and those run Write Lint.
+        match decision {
+            Decision::Promote {
+                content: Some(override_content),
+                ..
+            } => lint_review_content(override_content)?,
+            Decision::Fragment { items } => {
+                for (_, content) in items {
+                    lint_review_content(content)?;
+                }
+            }
+            Decision::Promote { content: None, .. } | Decision::Drop => {}
+        }
         let mut effects = Vec::with_capacity(candidates.len());
         let mut record_ids = Vec::with_capacity(candidates.len());
         for (kind, content) in candidates {

@@ -10,7 +10,8 @@
 //!
 //! Ranking is reciprocal-rank fusion (`mod-default-rrf`) of the lexical channel (BM25 over the
 //! projected `section_index` token rows) and the optional vector channel (cosine over `vectors`
-//! rows, using the caller's query vector under its pinned embedding identity). No provider is
+//! rows whose stored section fingerprint matches the current projected section, using the
+//! caller's query vector under its pinned embedding identity). No provider is
 //! called: without a query vector, or without a comparable row, the vector channel reports
 //! [`ChannelReadiness::Unavailable`](mindcore_spi::retrieval::ChannelReadiness::Unavailable) and
 //! the lexical ranking is fused alone. Ties break on document identity, then section position,
@@ -70,7 +71,7 @@ JOIN projection_cursors c \
   ON c.collection = d.collection AND c.entry_id = d.entry_id \
 LEFT JOIN vectors v \
   ON v.collection = s.collection AND v.entry_id = s.entry_id AND v.section_id = s.section_id \
- AND v.identity_hash = ?4 \
+ AND v.identity_hash = ?4 AND v.section_fingerprint = s.fingerprint \
 WHERE s.collection = ?1 \
   AND c.index_ready = 1 \
   AND c.projected_version = d.version \

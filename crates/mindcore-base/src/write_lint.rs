@@ -214,6 +214,27 @@ fn secret_pattern(text: &str) -> Option<&'static str> {
     {
         return Some("Bearer token");
     }
+    for prefix in [
+        "sk-", "sk_live_", "sk_test_", "rk_live_", "rk_test_", "ghp_", "gho_", "ghs_", "ghu_",
+        "AKIA", "xoxb-", "xoxp-",
+    ] {
+        for (index, _) in text.match_indices(prefix) {
+            if !credential_token_boundary(text, index) {
+                continue;
+            }
+            let tail = &text[index + prefix.len()..];
+            let tail_len = tail
+                .chars()
+                .take_while(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
+                .count();
+            if tail_len >= 8 {
+                return Some(prefix);
+            }
+        }
+    }
+    if assignment_credential(text) {
+        return Some("credential assignment");
+    }
     for raw in text.split_whitespace() {
         let token = raw.trim_matches(|ch: char| {
             matches!(
@@ -221,25 +242,119 @@ fn secret_pattern(text: &str) -> Option<&'static str> {
                 '"' | '\'' | '`' | ',' | ';' | ':' | '(' | ')' | '[' | ']' | '{' | '}'
             )
         });
-        for prefix in [
-            "sk-", "sk_live_", "sk_test_", "rk_live_", "rk_test_", "ghp_", "gho_", "ghs_", "ghu_",
-            "AKIA", "xoxb-", "xoxp-",
-        ] {
-            if let Some(tail) = token.strip_prefix(prefix) {
-                if tail.len() >= 8
-                    && tail
-                        .chars()
-                        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
-                {
-                    return Some(prefix);
-                }
-            }
-        }
         if pem_payload_shaped(token) {
             return Some("PEM private key");
         }
     }
     None
+}
+
+/// A credential prefix must start at a token boundary, so `task-list` never matches `sk-`.
+fn credential_token_boundary(text: &str, index: usize) -> bool {
+    text[..index]
+        .chars()
+        .next_back()
+        .is_none_or(|ch| !ch.is_ascii_alphanumeric() && !matches!(ch, '_' | '-'))
+}
+
+/// A credential key name may follow a `_` or `-` segment (`MIND_API_KEY=`), never a word.
+fn assignment_key_boundary(text: &str, index: usize) -> bool {
+    text[..index]
+        .chars()
+        .next_back()
+        .is_none_or(|ch| !ch.is_ascii_alphanumeric())
+}
+
+fn skip_whitespace(text: &str, mut cursor: usize) -> usize {
+    for ch in text[cursor..].chars() {
+        if ch.is_whitespace() {
+            cursor += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    cursor
+}
+
+/// Detect `key=value`, `key: value` and JSON-member credential assignments for sensitive keys.
+fn assignment_credential(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    for key in [
+        "client_secret",
+        "secret_access_key",
+        "private_key",
+        "access_token",
+        "refresh_token",
+        "session_token",
+        "auth_token",
+        "secret_key",
+        "api_key",
+        "api-key",
+        "access-token",
+        "apikey",
+        "password",
+        "passwd",
+        "token",
+        "secret",
+    ] {
+        for (index, _) in lower.match_indices(key) {
+            if !assignment_key_boundary(text, index) {
+                continue;
+            }
+            let after_key = index + key.len();
+            if text[after_key..]
+                .chars()
+                .next()
+                .is_some_and(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-'))
+            {
+                continue;
+            }
+            let mut cursor = skip_whitespace(text, after_key);
+            if matches!(text[cursor..].chars().next(), Some('"' | '\'')) {
+                cursor += 1;
+                cursor = skip_whitespace(text, cursor);
+            }
+            if !matches!(text[cursor..].chars().next(), Some(':' | '=')) {
+                continue;
+            }
+            cursor += 1;
+            cursor = skip_whitespace(text, cursor);
+            if matches!(text[cursor..].chars().next(), Some('"' | '\'')) {
+                cursor += 1;
+            }
+            let value: String = text[cursor..]
+                .chars()
+                .take_while(|ch| {
+                    ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | '/' | '+' | '=')
+                })
+                .collect();
+            if assignment_value_shaped(&value) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn assignment_value_shaped(value: &str) -> bool {
+    value.len() >= 8
+        && !matches!(
+            value.to_ascii_lowercase().as_str(),
+            "placeholder"
+                | "required"
+                | "optional"
+                | "none"
+                | "null"
+                | "example"
+                | "redacted"
+                | "changeme"
+                | "todo"
+                | "tbd"
+                | "password"
+                | "passwd"
+                | "secret"
+                | "token"
+        )
 }
 
 fn pem_payload_shaped(token: &str) -> bool {
@@ -543,14 +658,14 @@ pub fn lint_knowledge(entry: &KnowledgeEntry) -> Vec<WriteLintViolation> {
         .summary
         .as_deref()
         .is_some_and(|summary| !summary.trim().is_empty());
+    let has_computable = entry
+        .body
+        .computable
+        .as_ref()
+        .is_some_and(|computable| !computable.is_empty());
     let distinct_name = !entry.canonical_name.as_str().trim().is_empty()
         && entry.canonical_name.as_str() != entry.entry_id;
-    if !attributes
-        && !has_state
-        && !has_summary
-        && !entry.body.computable.is_some()
-        && !distinct_name
-    {
+    if !attributes && !has_state && !has_summary && !has_computable && !distinct_name {
         out.push(WriteLintViolation::new(
             RULE_EMPTY_SHELL_KNOWLEDGE,
             "body",
@@ -585,7 +700,9 @@ fn scan_json_strings(field: &str, value: &Value, out: &mut Vec<WriteLintViolatio
 ///
 /// A whitespace-only or missing `content.text` is the capture protocol's zero-candidate drop
 /// path (the adapter settles a committed receipt with no candidate), so memory lint never emits
-/// `blank_content`; every other text rule still applies.
+/// `blank_content`; every other text rule still applies. Preserved `structured` and `cognition`
+/// subtrees are scanned recursively with the secret, control-character and length rules; the
+/// blank/placeholder floor stays specific to `content.text`.
 #[must_use]
 pub fn lint_memory_content(content: &Value) -> Vec<WriteLintViolation> {
     let mut out = Vec::new();
@@ -594,10 +711,15 @@ pub fn lint_memory_content(content: &Value) -> Vec<WriteLintViolation> {
     };
     out.extend(lint_unauthorized_fields(object));
     if let Some(text) = object.get("text").and_then(Value::as_str) {
-        if text.trim().is_empty() {
-            return out;
+        if !text.trim().is_empty() {
+            out.extend(lint_text("content.text", text));
         }
-        out.extend(lint_text("content.text", text));
+    }
+    if let Some(structured) = object.get("structured") {
+        scan_json_strings("content.structured", structured, &mut out);
+    }
+    if let Some(cognition) = object.get("cognition") {
+        scan_json_strings("content.cognition", cognition, &mut out);
     }
     out
 }
@@ -760,6 +882,127 @@ mod tests {
     }
 
     #[test]
+    fn compact_json_assignment_and_colon_credentials_are_detected_without_false_positives() {
+        for secret in [
+            r#"{"api_key":"sk-1234567890abcdef"}"#,
+            r#"{"token":"ghp_1234567890abcdef"}"#,
+            r#"{"password": "MySecret123"}"#,
+            "api_key=ghp_1234567890abcdef",
+            "token=abcdef123456",
+            "token=abcdefgh",
+            "password=hunter2hunter2",
+            "secret=correct-horse-battery",
+            "secret=mysecretvalue",
+            "password: Hunter2Hunter2",
+            "token: abc12345678",
+            "MIND_API_KEY=abcdef123456",
+            "Authorization: Bearer 1234567890abcdef",
+        ] {
+            let violations = lint_text("body.summary", secret);
+            assert!(
+                violations.iter().any(|v| v.rule == RULE_SECRET_LEAK),
+                "{secret}: {violations:?}"
+            );
+            assert!(
+                violations.iter().all(|v| !v.message.contains("1234567890")
+                    && !v.message.contains("MySecret123")
+                    && !v.message.contains("hunter2")),
+                "the refusal never echoes the secret: {violations:?}"
+            );
+        }
+        for plain in [
+            "task-list",
+            "risk-free label",
+            "ask-for more",
+            "disk-space",
+            "token_count=100",
+            "password: required",
+            r#"{"secret_santa":"gifts-2026"}"#,
+        ] {
+            let violations = lint_text("body.summary", plain);
+            assert!(
+                violations.iter().all(|v| v.rule != RULE_SECRET_LEAK),
+                "{plain}: {violations:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn memory_structured_and_cognition_subtrees_are_scanned_recursively() {
+        let secret_structured = json!({
+            "text": "a valid note",
+            "structured": { "token": "ghp_1234567890abcdef" },
+        });
+        let violations = lint_memory_content(&secret_structured);
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.rule == RULE_SECRET_LEAK && v.field == "content.structured"),
+            "{violations:?}"
+        );
+        assert!(violations.iter().all(|v| !v.message.contains("1234567890")));
+
+        let nested = json!({
+            "text": "a valid note",
+            "structured": { "nested": [{ "api_key": "sk-1234567890abcdef" }] },
+        });
+        assert!(lint_memory_content(&nested)
+            .iter()
+            .any(|v| v.rule == RULE_SECRET_LEAK && v.field == "content.structured"));
+
+        let secret_key = json!({
+            "text": "a valid note",
+            "structured": { "sk-1234567890abcdef": { "note": "value" } },
+        });
+        assert!(lint_memory_content(&secret_key)
+            .iter()
+            .any(|v| v.rule == RULE_SECRET_LEAK && v.field == "content.structured"));
+
+        let control = json!({
+            "text": "a valid note",
+            "structured": { "note": "gate\u{0007}closed" },
+        });
+        assert!(lint_memory_content(&control)
+            .iter()
+            .any(|v| v.rule == RULE_ILLEGAL_CONTROL_CHAR && v.field == "content.structured"));
+
+        let oversized = json!({
+            "text": "a valid note",
+            "structured": { "long": "x".repeat(MAX_TEXT_BYTES + 1) },
+        });
+        assert!(lint_memory_content(&oversized)
+            .iter()
+            .any(|v| v.rule == RULE_TEXT_TOO_LONG && v.field == "content.structured"));
+
+        let secret_cognition = json!({
+            "text": "a valid note",
+            "cognition": [{ "statement": "Bearer 1234567890abcdef" }],
+        });
+        assert!(lint_memory_content(&secret_cognition)
+            .iter()
+            .any(|v| v.rule == RULE_SECRET_LEAK && v.field == "content.cognition"));
+
+        let blank_text_with_secret = json!({
+            "text": "   ",
+            "structured": { "token": "ghp_1234567890abcdef" },
+        });
+        assert!(lint_memory_content(&blank_text_with_secret)
+            .iter()
+            .any(|v| v.rule == RULE_SECRET_LEAK));
+
+        let valid_metadata = json!({
+            "text": "a valid note",
+            "structured": { "empty": "", "nested": null, "tags": ["red", "blue"] },
+            "cognition": [{ "statement": "the gate closes at dusk" }],
+        });
+        assert_eq!(
+            lint_memory_content(&valid_metadata),
+            Vec::new(),
+            "blank metadata is not a content-floor failure; the floor stays on content.text"
+        );
+    }
+
+    #[test]
     fn blank_and_placeholder_only_content_is_rejected() {
         for blank in ["", "   ", "\n\t\r"] {
             let violations = lint_text("content.text", blank);
@@ -875,6 +1118,19 @@ mod tests {
     fn empty_shell_and_unauthorized_fields_are_rejected() {
         let shell = entry("ke_shell", "ke_shell", None);
         assert!(rules(&lint_knowledge(&shell)).contains(&RULE_EMPTY_SHELL_KNOWLEDGE));
+
+        let mut empty_computable = entry("ke_shell", "ke_shell", None);
+        empty_computable.body.computable =
+            Some(serde_json::from_value(json!({})).expect("computable map"));
+        assert!(
+            rules(&lint_knowledge(&empty_computable)).contains(&RULE_EMPTY_SHELL_KNOWLEDGE),
+            "an empty computable map is not knowledge content"
+        );
+
+        let mut computable = entry("ke_computable_body", "ke_computable_body", None);
+        computable.body.computable =
+            Some(serde_json::from_value(json!({ "value": 1 })).expect("computable map"));
+        assert!(!rules(&lint_knowledge(&computable)).contains(&RULE_EMPTY_SHELL_KNOWLEDGE));
 
         let named = entry("ke_named", "North gate policy", None);
         assert!(!rules(&lint_knowledge(&named)).contains(&RULE_EMPTY_SHELL_KNOWLEDGE));
