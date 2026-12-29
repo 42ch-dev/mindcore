@@ -3835,18 +3835,25 @@ mod tests {
                 mindcore_spi::DeadlineTimer::new(Box::pin(std::future::pending()))
             }
         }
-        /// Runs the job, sends its answer, and only then tells the test the answer is ready.
+        /// Runs the job, sends its answer, and only then tells the test the answer is ready. The
+        /// first call waits for the test's one-shot release before sending, so the answer cannot
+        /// arrive before the first poll observes `Pending`; later calls run immediately.
         struct Ready {
             ready: std::sync::mpsc::Sender<()>,
+            release: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
         }
         impl Blocking for Ready {
             fn call(
                 &self,
                 job: Box<dyn FnOnce() -> Box<dyn Any + Send> + Send>,
             ) -> BlockingOutcome<Box<dyn Any + Send>> {
+                let release = self.release.lock().expect("the release slot").take();
                 let (send, recv) = tokio::sync::oneshot::channel();
                 let ready = self.ready.clone();
                 std::thread::spawn(move || {
+                    if let Some(release) = release {
+                        let _ = release.recv();
+                    }
                     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job))
                         .map_err(BlockingJoin::new);
                     let _ = send.send(outcome);
@@ -3864,8 +3871,15 @@ mod tests {
         let fixture = fixture().await;
         let live = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (ready, ready_rx) = std::sync::mpsc::channel();
-        let services = HostServices::new(Arc::new(Pending), Arc::new(Ready { ready }))
-            .with_completion(crate::spoke::entry::host_fixture::host_completion());
+        let (release, release_rx) = std::sync::mpsc::channel();
+        let services = HostServices::new(
+            Arc::new(Pending),
+            Arc::new(Ready {
+                ready,
+                release: std::sync::Mutex::new(Some(release_rx)),
+            }),
+        )
+        .with_completion(crate::spoke::entry::host_fixture::host_completion());
         let store = fixture
             .store
             .as_ref()
@@ -3885,6 +3899,7 @@ mod tests {
             ),
             "the mint is in flight"
         );
+        release.send(()).expect("the one-shot release");
         // The worker sent the answer: it is ready, and this future has not been polled since.
         tokio::task::spawn_blocking(move || {
             ready_rx
