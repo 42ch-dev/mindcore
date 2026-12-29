@@ -1,11 +1,13 @@
 //! Write Lint precheck, external write-path refusal shapes, and controlled `Mind::cognition_append`
 //! through public APIs only.
+#![cfg(feature = "spoke")]
 
 use chrono::Utc;
 use mindcore_base::boundary::CallerId;
 use mindcore_base::ids::{mint, MindId, SpaceId};
 use mindcore_base::ir::MemoryRepository;
 use mindcore_base::ir::{MemoryGrantRow, ReceiptKey, ReceiptRead, ReviewReceiptIr};
+use mindcore_runtime::ingest::SourceDocument;
 use mindcore_runtime::journal_dir;
 use mindcore_runtime::minds::{self, CreateMind};
 use mindcore_runtime::spoke::entry::activation;
@@ -1052,4 +1054,94 @@ async fn cognition_append_refusals_leave_the_store_unchanged() {
         .await);
     assert_eq!(committed.carrier_revision, 2);
     assert_eq!(fixture.cognition_row_counts().await, (1, 2));
+}
+
+#[tokio::test]
+async fn document_writes_refuse_write_lint_failures_and_keep_valid_paragraphs() {
+    let fixture = fixture().await;
+    let document = |entry_id: &str, bytes: &str| SourceDocument {
+        entry_id: entry_id.to_owned(),
+        bytes: bytes.to_owned(),
+    };
+
+    let secret = "authorization sk-1234567890abcdef";
+    let reject = reject_of(
+        fixture
+            .handle
+            .write_document(&document("spec.secret", secret), None, "wd-secret")
+            .await,
+    );
+    let violations = write_lint_failed(&reject);
+    assert!(violation_has(violations, "secret_leak", "bytes"));
+    assert!(!reject.message.contains("1234567890"));
+    assert!(
+        !serde_json::to_string(&Value::Object(
+            reject.details.clone().expect("write lint details")
+        ))
+        .expect("details encode")
+        .contains("1234567890"),
+        "the refusal never echoes the secret"
+    );
+
+    let reject = reject_of(
+        fixture
+            .handle
+            .write_document(
+                &document("spec.control", "line one\u{0007}line two"),
+                None,
+                "wd-control",
+            )
+            .await,
+    );
+    assert!(violation_has(
+        write_lint_failed(&reject),
+        "illegal_control_char",
+        "bytes"
+    ));
+
+    let reject = reject_of(
+        fixture
+            .handle
+            .write_document(&document("spec.todo", "TODO"), None, "wd-todo")
+            .await,
+    );
+    assert!(violation_has(
+        write_lint_failed(&reject),
+        "placeholder_content",
+        "bytes"
+    ));
+
+    let reject = reject_of(
+        fixture
+            .handle
+            .write_document(&document("spec.blank", " \n\t"), None, "wd-blank")
+            .await,
+    );
+    assert!(violation_has(
+        write_lint_failed(&reject),
+        "blank_content",
+        "bytes"
+    ));
+    for entry_id in ["spec.secret", "spec.control", "spec.todo", "spec.blank"] {
+        assert!(
+            matches!(
+                fixture.handle.read_document(entry_id, 1).await,
+                SpokeResult::Reject(_)
+            ),
+            "the refused document {entry_id} was not written"
+        );
+    }
+
+    let text = "# Notes\n\nFirst paragraph with north gate details.\n\nSecond paragraph with more detail.\n";
+    let written = ok(fixture
+        .handle
+        .write_document(&document("spec.valid", text), None, "wd-valid")
+        .await);
+    assert_eq!(written.entry_id, "spec.valid");
+    assert_eq!(written.revision, Some(1));
+    let read = ok(fixture.handle.read_document("spec.valid", 1).await);
+    assert_eq!(
+        read.bytes, text,
+        "multi-paragraph document text round-trips"
+    );
 }

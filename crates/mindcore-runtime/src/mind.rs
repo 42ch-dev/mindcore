@@ -1697,6 +1697,10 @@ impl Mind {
         if let SpokeResult::Reject(reject) = port.batch_context(&scope).await {
             return SpokeResult::Reject(reject);
         }
+        let violations = write_lint::lint_document(&document.bytes);
+        if !violations.is_empty() {
+            return write_lint_failed(violations);
+        }
         let item = match crate::ingest::source_item(document, expected_base_revision) {
             SpokeResult::Ok(item) => item,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
@@ -1709,7 +1713,7 @@ impl Mind {
             SpokeResult::Ok(written) => written,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        self.auto_fill_documents().await;
+        self.auto_fill_documents(&item.entry.entry_id).await;
         SpokeResult::Ok(written)
     }
 
@@ -4377,8 +4381,8 @@ impl Mind {
         }
     }
 
-    /// Best-effort post-write vector fill for this Mind's projected document sections.
-    async fn auto_fill_documents(&self) {
+    /// Best-effort post-write vector fill for the written document's projected sections.
+    async fn auto_fill_documents(&self, entry_id: &str) {
         let Some((embedder, identity)) = self.embedder_identity() else {
             return;
         };
@@ -4390,7 +4394,9 @@ impl Mind {
             SpokeResult::Reject(_) => return,
         };
         let collection = self.row.knowledge.collection.clone();
-        let _ = port.ensure(&scope, &collection).await;
+        if let SpokeResult::Reject(_) = port.ensure(&scope, &collection).await {
+            return;
+        }
         let mut lease = match self.connection.acquire().await {
             Ok(lease) => lease,
             Err(_) => return,
@@ -4399,8 +4405,8 @@ impl Mind {
             Ok(guard) => guard,
             Err(_) => return,
         };
-        let sections: Vec<(String, String, String)> = match sqlx::query(
-            "SELECT s.entry_id, s.section_id, si.text \
+        let sections: Vec<(String, String)> = match sqlx::query(
+            "SELECT s.section_id, si.text \
              FROM sections s \
              JOIN section_index si \
                ON si.collection = s.collection AND si.entry_id = s.entry_id \
@@ -4409,19 +4415,20 @@ impl Mind {
                ON d.collection = s.collection AND d.entry_id = s.entry_id \
              JOIN projection_cursors c \
                ON c.collection = d.collection AND c.entry_id = d.entry_id \
-             WHERE s.collection = ?1 AND c.index_ready = 1 \
+             WHERE s.collection = ?1 AND s.entry_id = ?2 AND c.index_ready = 1 \
                AND c.projected_version = d.version \
                AND c.projected_commit = d.commit_sha \
                AND c.compiler_version = d.compiler \
-             ORDER BY s.entry_id, s.byte_start, s.section_id",
+             ORDER BY s.byte_start, s.section_id",
         )
         .bind(&collection)
+        .bind(entry_id)
         .fetch_all(&mut **guard)
         .await
         {
             Ok(rows) => rows
                 .into_iter()
-                .map(|row| (row.get(0), row.get(1), row.get(2)))
+                .map(|row| (row.get(0), row.get(1)))
                 .collect(),
             Err(_) => {
                 let _ = guard.rollback().await;
@@ -4433,7 +4440,7 @@ impl Mind {
         if sections.is_empty() {
             return;
         }
-        let texts: Vec<String> = sections.iter().map(|(_, _, text)| text.clone()).collect();
+        let texts: Vec<String> = sections.iter().map(|(_, text)| text.clone()).collect();
         let (vectors, _) = match self.embed_all(&embedder, &identity, &texts).await {
             SpokeResult::Ok(outcome) => outcome,
             SpokeResult::Reject(_) => return,
@@ -4445,7 +4452,7 @@ impl Mind {
             return;
         };
         let mut failed = false;
-        for ((entry_id, section_id, _), vector) in sections.iter().zip(&vectors) {
+        for ((section_id, _), vector) in sections.iter().zip(&vectors) {
             if matches!(
                 vector_store::upsert_document_vector(
                     &mut **guard,

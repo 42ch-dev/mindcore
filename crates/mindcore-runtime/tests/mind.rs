@@ -8958,8 +8958,9 @@ async fn a_version_one_envelope_still_reads_back() {
 
 /// I-000312: a form feed (or any control) ending a line is valid UTF-8 source. Normalising
 /// controls before trimming keeps the searchable projection free of the trailing space the
-/// compiler refuses, so both source writers publish, the bytes round-trip exactly and the words
-/// stay searchable.
+/// compiler refuses, so the import path publishes, the bytes round-trip exactly and the words
+/// stay searchable. The facade's single-document write runs Write Lint and refuses illegal
+/// control characters before the gate sees the source.
 #[tokio::test]
 async fn a_control_character_at_a_line_end_round_trips_and_stays_searchable() {
     use mindcore_runtime::ingest::{DocumentImport, SourceDocument};
@@ -8969,20 +8970,28 @@ async fn a_control_character_at_a_line_end_round_trips_and_stays_searchable() {
     let handle = fixture.handle().await;
     let text = "Page one\u{000c}\nPage two\u{000b}\n";
 
-    ok(handle
-        .write_document(&source("spec.controls", text), None, "req-controls")
-        .await);
+    let rejected = reject_of(
+        handle
+            .write_document(&source("spec.controls", text), None, "req-controls")
+            .await,
+    );
+    assert_eq!(rejected.code, SpokeRejectCode::InvalidInput);
+    let details = rejected.details.as_ref().expect("write lint details");
     assert_eq!(
-        ok(handle.read_document("spec.controls", 1).await).bytes,
-        text,
-        "a control-ended line round-trips byte for byte"
+        details.get("code").and_then(Value::as_str),
+        Some("WRITE_LINT_FAILED")
     );
-    assert!(
-        ok(handle.search("Page", 10).await)
-            .iter()
-            .any(|hit| hit.handle.document.entry_id == "spec.controls"),
-        "the normalised projection stays searchable"
-    );
+    assert!(details
+        .get("violations")
+        .and_then(Value::as_array)
+        .expect("violations")
+        .iter()
+        .any(|violation| violation["rule"] == "illegal_control_char"
+            && violation["field"] == "bytes"));
+    assert!(matches!(
+        handle.read_document("spec.controls", 1).await,
+        SpokeResult::Reject(_)
+    ));
 
     let imported = ok(handle
         .import_documents(&DocumentImport {

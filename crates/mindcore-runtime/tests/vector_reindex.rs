@@ -1,5 +1,6 @@
 //! Runtime vector reindex, post-write auto-fill, catch-up preservation, and ranked MindFrame
 //! fact knowledge through real APIs and a scripted embedder.
+#![cfg(feature = "spoke")]
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -7,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use mindcore_base::boundary::CallerId;
 use mindcore_base::ids::MindId;
+use mindcore_runtime::ingest::SourceDocument;
 use mindcore_runtime::knowledge::store::GitDocumentStore;
 use mindcore_runtime::minds::{self, CreateMind};
 use mindcore_runtime::spoke::entry::activation;
@@ -748,6 +750,147 @@ async fn fact_knowledge_returns_empty_query_order_lexical_hybrid_and_honest_read
             .vector,
         ChannelReadiness::Unavailable,
         "another identity never fabricates vector readiness"
+    );
+}
+
+#[tokio::test]
+async fn auto_fill_embeds_only_the_written_documents_sections() {
+    let fixture = fixture().await;
+    let seed = fixture
+        .handle_with(Some(Arc::new(ScriptedEmbedder::new(Some(identity())))))
+        .await;
+    ok(seed
+        .write_document(
+            &SourceDocument {
+                entry_id: "spec.old".to_owned(),
+                bytes: "unrelated words about a river\n".to_owned(),
+            },
+            None,
+            "wd-old",
+        )
+        .await);
+    let active = identity();
+    let old_before = {
+        let mut lease = fixture.store.connection().acquire().await.expect("conn");
+        ok(read_document_vectors(&mut *lease, &fixture.collection, "spec.old", &active).await)
+    };
+    assert!(!old_before.is_empty(), "the existing document is embedded");
+
+    let embedder = Arc::new(ScriptedEmbedder::new(Some(identity())));
+    let writer = fixture.handle_with(Some(embedder.clone())).await;
+    ok(writer
+        .write_document(
+            &SourceDocument {
+                entry_id: "spec.new".to_owned(),
+                bytes: "north gate policy\n".to_owned(),
+            },
+            None,
+            "wd-new",
+        )
+        .await);
+    assert!(
+        embedder.calls() >= 1,
+        "auto-fill embeds the written document"
+    );
+    let texts = embedder.texts();
+    assert!(
+        texts.iter().any(|text| text.contains("north gate")),
+        "the written document's section is embedded: {texts:?}"
+    );
+    assert!(
+        texts.iter().all(|text| !text.contains("river")),
+        "unrelated existing documents are not re-embedded: {texts:?}"
+    );
+
+    let mut lease = fixture.store.connection().acquire().await.expect("conn");
+    let new_sections =
+        ok(read_document_vectors(&mut *lease, &fixture.collection, "spec.new", &active).await);
+    assert!(
+        new_sections.iter().any(|(section, _)| section == "source"),
+        "the written document's section vector is stored: {new_sections:?}"
+    );
+    let old_after =
+        ok(read_document_vectors(&mut *lease, &fixture.collection, "spec.old", &active).await);
+    assert_eq!(
+        old_after, old_before,
+        "the unrelated document's vectors stay untouched"
+    );
+}
+
+#[tokio::test]
+async fn auto_fill_returns_early_when_ensure_refuses_without_calling_the_embedder() {
+    let fixture = fixture().await;
+    let seed = fixture
+        .handle_with(Some(Arc::new(ScriptedEmbedder::new(Some(identity())))))
+        .await;
+    ok(seed
+        .write_document(
+            &SourceDocument {
+                entry_id: "spec.z-old".to_owned(),
+                bytes: "old document\n".to_owned(),
+            },
+            None,
+            "wd-old",
+        )
+        .await);
+    let corrupted = sqlx::query(
+        "UPDATE projection_cursors SET projected_commit = ? \
+         WHERE collection = ? AND entry_id = 'spec.z-old'",
+    )
+    .bind("0".repeat(40))
+    .bind(&fixture.collection)
+    .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
+    .await
+    .expect("corrupt cursor");
+    assert_eq!(corrupted.rows_affected(), 1);
+
+    let embedder = Arc::new(ScriptedEmbedder::new(Some(identity())));
+    let writer = fixture.handle_with(Some(embedder.clone())).await;
+    ok(writer
+        .write_document(
+            &SourceDocument {
+                entry_id: "spec.a-new".to_owned(),
+                bytes: "north gate policy\n".to_owned(),
+            },
+            None,
+            "wd-new",
+        )
+        .await);
+    assert_eq!(
+        embedder.calls(),
+        0,
+        "a refused ensure returns before calling the embedder"
+    );
+    assert!(embedder.texts().is_empty());
+
+    let mut lease = fixture.store.connection().acquire().await.expect("conn");
+    let document_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM documents WHERE collection = ? AND entry_id = 'spec.a-new'",
+    )
+    .bind(&fixture.collection)
+    .fetch_one(&mut *lease)
+    .await
+    .expect("durable document count");
+    assert_eq!(document_count, 1, "the durable write remains");
+    let section_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sections WHERE collection = ? AND entry_id = 'spec.a-new'",
+    )
+    .bind(&fixture.collection)
+    .fetch_one(&mut *lease)
+    .await
+    .expect("projected section count");
+    assert!(
+        section_count > 0,
+        "the ensure projected the new document before refusing the collection"
+    );
+    let vectors =
+        ok(
+            read_document_vectors(&mut *lease, &fixture.collection, "spec.a-new", &identity())
+                .await,
+        );
+    assert!(
+        vectors.is_empty(),
+        "no section vector was written after the refused ensure: {vectors:?}"
     );
 }
 

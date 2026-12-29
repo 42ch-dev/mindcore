@@ -98,23 +98,45 @@ pub struct CitedEvidence {
 #[must_use]
 pub fn lint_text(field: &str, text: &str) -> Vec<WriteLintViolation> {
     let mut out = Vec::new();
+    if let Some(violation) = lint_content_floor(field, text) {
+        out.push(violation);
+    }
+    out.extend(lint_text_rules(field, text));
+    out
+}
+
+/// Run the content-floor, secret and illegal control-character rules over one document's text.
+///
+/// Documents keep their own size contract and are not subject to [`MAX_TEXT_BYTES`].
+#[must_use]
+pub fn lint_document(text: &str) -> Vec<WriteLintViolation> {
+    const FIELD: &str = "bytes";
+    let mut out = Vec::new();
+    if let Some(violation) = lint_content_floor(FIELD, text) {
+        out.push(violation);
+    }
+    out.extend(lint_content_rules(FIELD, text));
+    out
+}
+
+fn lint_content_floor(field: &str, text: &str) -> Option<WriteLintViolation> {
     if text.trim().is_empty() {
-        out.push(WriteLintViolation::new(
+        Some(WriteLintViolation::new(
             RULE_BLANK_CONTENT,
             field,
             "content is empty or whitespace-only",
             "provide non-empty content before writing",
-        ));
+        ))
     } else if is_placeholder_only(text) {
-        out.push(WriteLintViolation::new(
+        Some(WriteLintViolation::new(
             RULE_PLACEHOLDER_CONTENT,
             field,
             "content is only a placeholder marker",
             "replace TODO/TBD with the actual content",
-        ));
+        ))
+    } else {
+        None
     }
-    out.extend(lint_text_rules(field, text));
-    out
 }
 
 /// Run the length, secret and illegal control-character rules without content-floor checks.
@@ -131,6 +153,13 @@ fn lint_text_rules(field: &str, text: &str) -> Vec<WriteLintViolation> {
             "split or shorten the content so it stays within the limit",
         ));
     }
+    out.extend(lint_content_rules(field, text));
+    out
+}
+
+/// Run the secret and illegal control-character rules over one field.
+fn lint_content_rules(field: &str, text: &str) -> Vec<WriteLintViolation> {
+    let mut out = Vec::new();
     if secret_pattern(text).is_some() {
         out.push(WriteLintViolation::new(
             RULE_SECRET_LEAK,
@@ -781,6 +810,39 @@ mod tests {
         }
         let violations = lint_text("content.text", "TODO: replace this later");
         assert_eq!(violations, Vec::new());
+    }
+
+    #[test]
+    fn document_text_rejects_secrets_controls_blanks_and_placeholders_without_a_length_ceiling() {
+        let secret = "authorization sk-1234567890abcdef";
+        let violations = lint_document(secret);
+        assert_eq!(rules(&violations), vec![RULE_SECRET_LEAK]);
+        assert_eq!(violations[0].field, "bytes");
+        assert!(!violations[0].message.contains("1234567890"));
+
+        let control = "line one\u{0007}line two";
+        let violations = lint_document(control);
+        assert_eq!(rules(&violations), vec![RULE_ILLEGAL_CONTROL_CHAR]);
+
+        for blank in ["", "  \n\t"] {
+            assert_eq!(rules(&lint_document(blank)), vec![RULE_BLANK_CONTENT]);
+        }
+        for placeholder in ["TODO", "tbd.", "TODO TBD"] {
+            assert_eq!(
+                rules(&lint_document(placeholder)),
+                vec![RULE_PLACEHOLDER_CONTENT],
+                "{placeholder:?}"
+            );
+        }
+
+        let multi_paragraph = "# Notes\n\nFirst paragraph.\n\nSecond paragraph with TODO: kept.\n";
+        assert_eq!(lint_document(multi_paragraph), Vec::new());
+        let oversized = "x".repeat(MAX_TEXT_BYTES + 1);
+        assert_eq!(
+            lint_document(&oversized),
+            Vec::new(),
+            "documents carry no capture length ceiling"
+        );
     }
 
     #[test]

@@ -226,6 +226,10 @@ pub(crate) struct FrameAdmissionDecision {
     pub(crate) fact_conflicts: Vec<String>,
     /// Admitted non-carrier, non-spec Knowledge entries, ordered by entry id.
     pub(crate) fact_knowledge: Vec<FrameItem>,
+    /// The admitted knowledge payloads paired with their frame items, same order as
+    /// `fact_knowledge`, so query ranking derives from the admission decision rather than a
+    /// second SQL filter.
+    pub(crate) fact_knowledge_entries: Vec<(KnowledgeEntry, FrameItem)>,
 }
 
 impl FrameComposition {
@@ -600,6 +604,7 @@ impl FrameComposition {
         let mut suppressed_fact_reasons = BTreeMap::new();
         let mut unanchored_facts = Vec::new();
         let mut fact_knowledge = Vec::new();
+        let mut fact_knowledge_entries = Vec::new();
         for (id, (row, fact, payload)) in &admitted_facts {
             let has_visible_successor = row
                 .get::<Option<String>, _>("superseded_by")
@@ -625,7 +630,9 @@ impl FrameComposition {
                 && fact.entry_type != "spec"
                 && !fact.entry_id.starts_with("spec.")
             {
-                fact_knowledge.push(fact_knowledge_item(&mind.collection, id, fact));
+                let item = fact_knowledge_item(&mind.collection, id, fact);
+                fact_knowledge.push(item.clone());
+                fact_knowledge_entries.push((fact.clone(), item));
             }
             if fact.entry_type == "rule" {
                 admission.facts.insert(
@@ -647,6 +654,7 @@ impl FrameComposition {
             unanchored_facts,
             fact_conflicts: fact_conflicts.into_iter().collect(),
             fact_knowledge,
+            fact_knowledge_entries,
         })
     }
 }
@@ -1264,7 +1272,6 @@ impl mindcore_spi::frame::FrameSnapshot for AdmittedFrame<'_> {
         let now = self.session.clock.now();
         let principal_id = self.session.principal.principal_id.as_str();
         let space = SpaceId::new(self.mind.clone());
-        let scope = crate::base_scope(self.mind.clone());
         let mut lease = self
             .session
             .authority
@@ -1281,49 +1288,57 @@ impl mindcore_spi::frame::FrameSnapshot for AdmittedFrame<'_> {
             let _ = tx.rollback().await;
             return Err(mindcore_spi::SpiError::Settlement(reject));
         }
-        let facts = match sqlx::query(
-            "SELECT entry_id, revision, payload FROM knowledge_entries \
-             WHERE collection = ? AND superseded_by IS NULL AND revoked_at IS NULL \
-             ORDER BY entry_id",
-        )
-        .bind(&self.content.collection)
-        .fetch_all(&mut **tx)
-        .await
-        {
-            Ok(rows) => rows,
+        let admitted = &self.decision.fact_knowledge_entries;
+        if admitted.is_empty() {
+            let _ = tx.rollback().await;
+            return Ok(Vec::new());
+        }
+        let ids: Vec<&str> = admitted
+            .iter()
+            .map(|(entry, _)| entry.entry_id.as_str())
+            .collect();
+        let ids = match serde_json::to_string(&ids) {
+            Ok(ids) => ids,
             Err(_) => {
                 let _ = tx.rollback().await;
                 return Err(frame_spi_error());
             }
         };
-        let mut admitted = Vec::new();
-        for row in facts {
-            let payload: String = row.get("payload");
-            let entry: KnowledgeEntry = match serde_json::from_str(&payload) {
-                Ok(entry) => entry,
-                Err(_) => {
-                    let _ = tx.rollback().await;
-                    return Err(frame_spi_error());
-                }
-            };
-            match filter_knowledge_entries_by_scope(std::slice::from_ref(&entry), &scope) {
-                SpokeResult::Ok(visible) if !visible.is_empty() => {}
-                SpokeResult::Ok(_) => continue,
-                SpokeResult::Reject(reject) => {
-                    let _ = tx.rollback().await;
-                    return Err(mindcore_spi::SpiError::Settlement(reject));
-                }
+        let revisions: Vec<(String, i64)> = match sqlx::query(
+            "SELECT entry_id, revision FROM knowledge_entries \
+             WHERE collection = ?1 \
+               AND entry_id IN (SELECT value FROM json_each(?2))",
+        )
+        .bind(&self.content.collection)
+        .bind(&ids)
+        .fetch_all(&mut **tx)
+        .await
+        {
+            Ok(rows) => rows
+                .into_iter()
+                .map(|row| (row.get(0), row.get(1)))
+                .collect(),
+            Err(_) => {
+                let _ = tx.rollback().await;
+                return Err(frame_spi_error());
             }
-            let entry_id: String = row.get("entry_id");
-            if entry_id == self.carrier_entry_id
-                || entry.entry_type == "spec"
-                || entry_id.starts_with("spec.")
-            {
-                continue;
-            }
-            let revision = u64::try_from(row.get::<i64, _>("revision")).unwrap_or(1);
-            admitted.push((entry_id, revision, entry));
-        }
+        };
+        let revisions: BTreeMap<String, u64> = revisions
+            .into_iter()
+            .map(|(entry_id, revision)| (entry_id, u64::try_from(revision).unwrap_or(1).max(1)))
+            .collect();
+        let page: Vec<(&str, u64)> = admitted
+            .iter()
+            .map(|(entry, _)| {
+                let revision = revisions
+                    .get(&entry.entry_id)
+                    .copied()
+                    .or(entry.revision)
+                    .unwrap_or(1)
+                    .max(1);
+                (entry.entry_id.as_str(), revision)
+            })
+            .collect();
         let mut vectors: Vec<Option<Vec<f32>>> = vec![None; admitted.len()];
         if let Some(query) = &input.query {
             let hash = match vector_store::identity_hash(
@@ -1338,10 +1353,6 @@ impl mindcore_spi::frame::FrameSnapshot for AdmittedFrame<'_> {
                     return Err(mindcore_spi::SpiError::Settlement(reject));
                 }
             };
-            let page: Vec<(&str, u64)> = admitted
-                .iter()
-                .map(|(entry_id, revision, _)| (entry_id.as_str(), *revision))
-                .collect();
             match vector_store::read_knowledge_vectors(
                 &mut **tx,
                 &self.content.collection,
@@ -1360,16 +1371,16 @@ impl mindcore_spi::frame::FrameSnapshot for AdmittedFrame<'_> {
         }
         let _ = tx.rollback().await;
         Ok(admitted
-            .into_iter()
+            .iter()
+            .cloned()
             .zip(vectors)
-            .map(|((entry_id, _, entry), vector)| {
-                let text = crate::mind::knowledge_entry_text(&entry);
-                mindcore_spi::frame::FactKnowledgeCandidate {
-                    item: fact_knowledge_item(&self.content.collection, &entry_id, &entry),
-                    text,
+            .map(
+                |((entry, item), vector)| mindcore_spi::frame::FactKnowledgeCandidate {
+                    item,
+                    text: crate::mind::knowledge_entry_text(&entry),
                     vector,
-                }
-            })
+                },
+            )
             .collect())
     }
 
@@ -2370,6 +2381,7 @@ mod tests {
                 unanchored_facts: Vec::new(),
                 fact_conflicts: Vec::new(),
                 fact_knowledge: Vec::new(),
+                fact_knowledge_entries: Vec::new(),
             },
             content: mindcore_spi::frame::FrameContent {
                 collection: collection.to_string(),
@@ -5007,6 +5019,120 @@ mod tests {
             .truncated
             .iter()
             .all(|entry| { entry != "cognition" && !entry.contains("fact.frame") }));
+    }
+
+    /// A visible fact whose successor is filtered out by scope stays admitted by the frame's
+    /// decision and must therefore still appear in ranked `fact_knowledge` candidates.
+    #[tokio::test]
+    async fn fact_knowledge_candidates_keep_visible_fact_with_scoped_out_successor() {
+        use mindcore_spi::{MindWorkflows, SpiMindWorkflows};
+
+        let fixture = unified_fixture().await;
+        let template: String = sqlx::query_scalar(
+            "SELECT payload FROM knowledge_entries WHERE collection = ? AND entry_id = 'fact.frame'",
+        )
+        .bind(&fixture.collection)
+        .fetch_one(&mut *fixture.connection.acquire().await.unwrap())
+        .await
+        .unwrap();
+        let mut visible: Value = serde_json::from_str(&template).unwrap();
+        visible["entry_id"] = json!("fact.old");
+        let mut hidden = visible.clone();
+        hidden["entry_id"] = json!("fact.hidden");
+        hidden["disclosure"] = json!("owner-private");
+        hidden["owner"] = json!("other");
+        let mut lease = fixture.connection.acquire().await.unwrap();
+        let mut tx = lease.transaction().await.unwrap();
+        for (id, payload, superseded_by) in [
+            ("fact.hidden", hidden, None),
+            ("fact.old", visible, Some("fact.hidden")),
+        ] {
+            sqlx::query(
+                "INSERT INTO knowledge_entries (collection, entry_id, revision, payload, \
+                 created_at, updated_at, superseded_by) \
+                 VALUES (?, ?, 1, ?, '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z', ?)",
+            )
+            .bind(&fixture.collection)
+            .bind(id)
+            .bind(payload.to_string())
+            .bind(superseded_by)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
+        tx.commit().await.unwrap();
+        drop(lease);
+
+        let composition = Arc::new(expect_ok(
+            FrameComposition::for_authenticated_principal_with_clock(
+                fixture.owner.clone(),
+                &fixture.repos,
+                fixture.clock.clone(),
+            )
+            .await,
+            "frame composition",
+        ));
+        let snapshot =
+            mindcore_spi::frame::FrameSession::admit(composition.as_ref(), &fixture.mind_id)
+                .await
+                .expect("admit mind");
+        let request = frame_request(&fixture.mind_id, &fixture.collection, None);
+        let candidates = snapshot
+            .fact_knowledge_candidates(&request.retrieval)
+            .await
+            .expect("fact candidates");
+        let candidate_ids: Vec<&str> = candidates
+            .iter()
+            .map(|candidate| match &candidate.item {
+                FrameItem::Knowledge { entry_id, .. } => entry_id.as_str(),
+                FrameItem::Memory { .. } => panic!("knowledge candidates only"),
+            })
+            .collect();
+        assert!(
+            candidate_ids.contains(&"fact.old"),
+            "the visible fact with a scoped-out successor remains a candidate: {candidate_ids:?}"
+        );
+        assert!(!candidate_ids.contains(&"fact.hidden"));
+
+        let workflows = SpiMindWorkflows::new(crate::spoke::MemoryWorkflowBinding::new(
+            fixture.store.connection(),
+            false,
+        ))
+        .with_frame_session(Arc::new(AcceptingSession {
+            inner: Arc::clone(&composition) as Arc<dyn mindcore_spi::frame::FrameSession>,
+        }));
+        let admission = FrameAdmission::default();
+        let documents = mindcore_spi::knowledge::memory::MemoryDocumentStore::default();
+        let deps = FrameDeps {
+            retrieval: &UnusedFrameDep,
+            rule_reader: &UnusedFrameDep,
+            admission: &admission,
+            freshness: &UnusedFrameDep,
+            documents: &documents,
+        };
+        let frame = match MindWorkflows::assemble_mind_frame(
+            &workflows,
+            &fixture.owner,
+            &request,
+            &deps,
+            fixture.now,
+            None,
+        )
+        .await
+        {
+            Ok(frame) => frame,
+            Err(error) => panic!("frame with scoped-out successor: {error:?}"),
+        };
+        let ids: Vec<&str> = frame
+            .fact_knowledge
+            .iter()
+            .map(|item| match item {
+                FrameItem::Knowledge { entry_id, .. } => entry_id.as_str(),
+                FrameItem::Memory { .. } => panic!("fact_knowledge holds knowledge items only"),
+            })
+            .collect();
+        assert!(ids.contains(&"fact.old"), "{ids:?}");
+        assert!(!ids.contains(&"fact.hidden"), "{ids:?}");
     }
 
     /// AC-1.5: `conversation_ref` and `manual_note` captures pack their typed attribution anchors
