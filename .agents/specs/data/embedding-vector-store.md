@@ -2,7 +2,7 @@
 
 ## Scope
 
-An optional SQLite cache of live retained Memory record vectors for `recall_context`. The host supplies `Embedder`; Mindcore supplies neither a model nor a vector extension. Scoring is exact over the authorized recall page, not a global index or ANN search.
+An optional SQLite cache of vectors for projected document sections, live Knowledge entries and live retained Memory records, keyed by the canonical embedding identity. The host supplies `Embedder`; Mindcore supplies neither a model nor a vector extension. Scoring is exact over the authorized page or candidate set, not a global index or ANN search. A host with no embedder, or an embedder whose `identity()` is `None`, leaves every vector table untouched.
 
 ## Current state
 
@@ -10,7 +10,11 @@ An optional SQLite cache of live retained Memory record vectors for `recall_cont
 
 `memory_embedding_vectors(record_id TEXT, identity_hash TEXT, record_revision INTEGER, dim INTEGER, vector BLOB)` has non-null columns, primary key `(record_id, identity_hash)`, revision and dimension stored as integers (`typeof` of each column is `integer`, since `INTEGER` affinity alone keeps a fractional value as REAL) and both positive, and `length(vector) = 4 * dim`. The backing Memory schema keys records by `record_id` within a database. A vector hit requires exact identity, current authorized record revision and dimension; the revision is a freshness marker, not part of the key. One row replaces any old revision for that record/identity. Encode each finite `f32` component in little-endian IEEE 754 binary32 without a header or quantization; reject malformed lengths, non-finite components and all-zero vectors. Embed the same `record_text` input that `rank` uses.
 
-Switching identity can never hit the old partition. Retire an identity through the one supported host entry, `MindcoreSurface::retire_embedding_identity(&EmbeddingIdentity)` in `crates/mindcore-runtime/src/serving.rs`: it clears that identity's in-memory query slot and deletes its disk partition in one statement over the `identity_hash` index — `DELETE FROM memory_embedding_vectors WHERE identity_hash = ?1` — returning how many rows went. Call it between recalls: the surface does not drain a recall already in flight, so drain that identity's in-flight vector producers first, and a fill that commits afterwards re-creates rows the call deleted.
+Document-section vectors live in the rebuilt `vectors(collection, entry_id, section_id, identity_hash, provider, model, model_version, dimensions, embedding)` table with primary key `(collection, entry_id, section_id, identity_hash)`. Knowledge-entry vectors live in `knowledge_vectors(collection, entry_id, identity_hash, revision, provider_id, model_id, model_version, dim, embedding)` with primary key `(collection, entry_id, identity_hash)` and a `knowledge_vectors_identity` index over `identity_hash`. Both tables enforce integer positive dimensions and `length(embedding) = 4 * dim`; the knowledge-entry revision is the freshness marker and a row at a stale revision never ranks. Reads for document sections, knowledge entries and memory records join or filter on the query identity's canonical hash and full four-field identity, so rows under other identities coexist without matching.
+
+`Mind::reindex_vectors` reads the Mind's live Knowledge entries, projected document sections and live memory records under live admission, embeds them in bounded batches outside any SQLite transaction when the handle has a serving embedder identity, and writes rows under that exact identity and current revision. Without a serving identity it performs no provider work and no SQL work and returns an empty report. A provider or storage failure returns a typed refusal and leaves existing rows intact. Durable writes also best-effort auto-fill after commit; a cache failure never rolls back the durable write and stays recoverable through `reindex_vectors`. Catch-up projection and document replacement preserve existing matching-identity section vectors for surviving sections instead of overwriting them with empty vectors.
+
+Switching identity can never hit the old partition. Retire an identity through the one supported host entry, `MindcoreSurface::retire_embedding_identity(&EmbeddingIdentity)` in `crates/mindcore-runtime/src/serving.rs`: it clears that identity's in-memory query slot and deletes its disk partition in one statement over the `identity_hash` index — `DELETE FROM memory_embedding_vectors WHERE identity_hash = ?1` — returning how many rows went. Call it between recalls: the surface does not drain a recall already in flight, so drain that identity's in-flight vector producers first, and a fill that commits afterwards re-creates rows the call deleted. The document and knowledge partitions use the same identity hash; a foreign-identity row is a miss, never a cross-identity comparison.
 
 Use the trusted retired hash, not an untrusted request value and not `<> active_identity`. Different identities may coexist until retirement; do not sweep or rebuild unrelated rows. Recompute only written records and authorized recall misses.
 
@@ -37,8 +41,10 @@ Reuse `hybrid_scores` on the same page and ordering with bit-preserving decoded 
 ## Where it lives
 
 - `crates/mindcore-spi/src/{lib,workflows}.rs`: host contract, query slot, exact ranking and revalidation sequencing.
-- `crates/mindcore-runtime/src/spoke/workflows.rs`: authorized SQLite snapshot and cache-fill boundary. `crates/mindcore-sqlite/src/vectors.rs` and `crates/mindcore-sqlite/migrations/`: vector codec, scoped lookup/upsert and bulk retirement.
+- `crates/mindcore-runtime/src/spoke/workflows.rs`: authorized SQLite snapshot and cache-fill boundary. `crates/mindcore-sqlite/src/vectors.rs` and `crates/mindcore-sqlite/migrations/`: identity hash, vector codec, scoped document/knowledge/memory lookup/upsert and bulk retirement.
+- `crates/mindcore-runtime/src/mind.rs`: `Mind::reindex_vectors`, post-write auto-fill and the vector report; `crates/mindcore-runtime/src/frame.rs`: knowledge-vector ranking of `fact_knowledge` and honest `retrieval_readiness`.
 - `crates/mindcore-runtime/src/serving.rs`: `MindcoreSurface::retire_embedding_identity`, the one host entry that sequences the slot clear and the partition delete.
+- `crates/mindcore-consumer-tests/tests/f1_bilingual_retrieval.rs`: the hermetic loopback `HttpEmbedder` journey proving deterministic reindex and hybrid retrieval across documents, Knowledge and memory.
 
 ## Change obligations
 
