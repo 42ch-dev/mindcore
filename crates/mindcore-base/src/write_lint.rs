@@ -6,6 +6,9 @@
 use std::collections::BTreeSet;
 
 use serde_json::{Map, Value};
+use spoke_schemas::data::knowledge_entry::{
+    KnowledgeEntryBodyAttributesItemValue, KnowledgeEntryModulesValue,
+};
 use spoke_schemas::KnowledgeEntry;
 
 /// The refusal details code every Write Lint failure carries.
@@ -110,6 +113,13 @@ pub fn lint_text(field: &str, text: &str) -> Vec<WriteLintViolation> {
             "replace TODO/TBD with the actual content",
         ));
     }
+    out.extend(lint_text_rules(field, text));
+    out
+}
+
+/// Run the length, secret and illegal control-character rules without content-floor checks.
+fn lint_text_rules(field: &str, text: &str) -> Vec<WriteLintViolation> {
+    let mut out = Vec::new();
     if text.len() > MAX_TEXT_BYTES {
         out.push(WriteLintViolation::new(
             RULE_TEXT_TOO_LONG,
@@ -387,6 +397,108 @@ pub fn lint_knowledge(entry: &KnowledgeEntry) -> Vec<WriteLintViolation> {
             out.extend(lint_text("body.summary", summary));
         }
     }
+    out.extend(lint_text_rules("entry_id", &entry.entry_id));
+    out.extend(lint_text_rules("entry_type", &entry.entry_type));
+    out.extend(lint_text_rules("status", &entry.status));
+    out.extend(lint_text_rules(
+        "canonical_name",
+        entry.canonical_name.as_str(),
+    ));
+    if let Some(disclosure) = entry.disclosure.as_ref() {
+        out.extend(lint_text_rules("disclosure", disclosure.as_str()));
+    }
+    for tag in &entry.body.tags {
+        out.extend(lint_text_rules("body.tags", tag));
+    }
+    for attribute in &entry.body.attributes {
+        out.extend(lint_text_rules(
+            "body.attributes.trait_type",
+            attribute.trait_type.as_str(),
+        ));
+        if let Some(display_type) = attribute.display_type.as_deref() {
+            out.extend(lint_text_rules(
+                "body.attributes.display_type",
+                display_type,
+            ));
+        }
+        if let KnowledgeEntryBodyAttributesItemValue::String(value) = &attribute.value {
+            out.extend(lint_text_rules("body.attributes.value", value));
+        }
+    }
+    scan_json_map("body.state", &entry.body.state, &mut out);
+    if let Some(computable) = &entry.body.computable {
+        scan_json_map("body.computable", computable, &mut out);
+    }
+    for module in entry.modules.values() {
+        match module {
+            KnowledgeEntryModulesValue::Object(map) => {
+                scan_json_map("modules", map, &mut out);
+            }
+            KnowledgeEntryModulesValue::Array(items) => {
+                for item in items {
+                    scan_json_strings("modules", item, &mut out);
+                }
+            }
+        }
+    }
+    for (namespace, map) in &entry.extensions {
+        out.extend(lint_text_rules("extensions", namespace.as_str()));
+        scan_json_map("extensions", map, &mut out);
+    }
+    if let Some(anchor) = &entry.source_anchor {
+        out.extend(lint_text_rules(
+            "source_anchor.source_id",
+            &anchor.source_id,
+        ));
+        if let Some(label) = anchor.label.as_deref() {
+            out.extend(lint_text_rules("source_anchor.label", label));
+        }
+        if let Some(mime_type) = anchor.mime_type.as_deref() {
+            out.extend(lint_text_rules("source_anchor.mime_type", mime_type));
+        }
+        if let Some(snapshot) = &anchor.source_snapshot {
+            out.extend(lint_text_rules(
+                "source_anchor.source_snapshot.revision",
+                snapshot.revision.as_str(),
+            ));
+            if let Some(system) = &snapshot.system {
+                out.extend(lint_text_rules(
+                    "source_anchor.source_snapshot.system",
+                    system.as_str(),
+                ));
+            }
+        }
+        if let Some(digest) = &anchor.span_digest {
+            out.extend(lint_text_rules(
+                "source_anchor.span_digest.value",
+                digest.value.as_str(),
+            ));
+        }
+        for (namespace, map) in anchor.extensions.iter() {
+            out.extend(lint_text_rules(
+                "source_anchor.extensions",
+                namespace.as_str(),
+            ));
+            scan_json_map("source_anchor.extensions", map, &mut out);
+        }
+    }
+    if let Some(anchor) = &entry.adoption_anchor {
+        out.extend(lint_text_rules(
+            "adoption_anchor.source_entry_id",
+            anchor.source_entry_id.as_str(),
+        ));
+        out.extend(lint_text_rules(
+            "adoption_anchor.source_scope_id",
+            anchor.source_scope_id.as_str(),
+        ));
+        for (namespace, map) in anchor.extensions.iter() {
+            out.extend(lint_text_rules(
+                "adoption_anchor.extensions",
+                namespace.as_str(),
+            ));
+            scan_json_map("adoption_anchor.extensions", map, &mut out);
+        }
+    }
     if let Some(owner) = entry.owner.as_deref() {
         out.push(WriteLintViolation::new(
             RULE_UNAUTHORIZED_FIELD,
@@ -420,6 +532,26 @@ pub fn lint_knowledge(entry: &KnowledgeEntry) -> Vec<WriteLintViolation> {
     out
 }
 
+fn scan_json_map(field: &str, map: &Map<String, Value>, out: &mut Vec<WriteLintViolation>) {
+    for (key, value) in map {
+        out.extend(lint_text_rules(field, key));
+        scan_json_strings(field, value, out);
+    }
+}
+
+fn scan_json_strings(field: &str, value: &Value, out: &mut Vec<WriteLintViolation>) {
+    match value {
+        Value::String(text) => out.extend(lint_text_rules(field, text)),
+        Value::Array(items) => {
+            for item in items {
+                scan_json_strings(field, item, out);
+            }
+        }
+        Value::Object(object) => scan_json_map(field, object, out),
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
 /// Run the memory content rules over one capture content value.
 ///
 /// A whitespace-only or missing `content.text` is the capture protocol's zero-candidate drop
@@ -442,17 +574,21 @@ pub fn lint_memory_content(content: &Value) -> Vec<WriteLintViolation> {
 }
 
 /// Run the memory content and typed provenance rules over one capture.
+///
+/// Missing extensions or a missing `mindcore` namespace fall through to the adapter's own
+/// anchor refusal, matching what `capture` and `absorb` run before their transaction opens.
 #[must_use]
 pub fn lint_memory(content: &Value, extensions: Option<&Value>) -> Vec<WriteLintViolation> {
+    if content.as_object().is_none() {
+        return Vec::new();
+    }
     let mut out = lint_memory_content(content);
-    match extensions {
-        Some(extensions) => out.extend(lint_provenance(extensions)),
-        None => out.push(WriteLintViolation::new(
-            RULE_PROVENANCE_INVALID,
-            "extensions.mindcore",
-            "a source anchor under extensions.mindcore is required",
-            "provide a document_span, conversation_ref or manual_note anchor",
-        )),
+    if let Some(namespace) = extensions
+        .and_then(Value::as_object)
+        .and_then(|object| object.get("mindcore"))
+        .and_then(Value::as_object)
+    {
+        out.extend(lint_provenance_namespace(namespace));
     }
     out
 }
@@ -525,7 +661,11 @@ pub fn evidence_unavailable_violation(_evidence: &CitedEvidence) -> WriteLintVio
 mod tests {
     use super::*;
     use serde_json::json;
-    use spoke_schemas::data::knowledge_entry::{KnowledgeEntryBody, KnowledgeEntryCanonicalName};
+    use spoke_schemas::data::knowledge_entry::{
+        KnowledgeEntryBody, KnowledgeEntryBodyAttributesItem,
+        KnowledgeEntryBodyAttributesItemTraitType, KnowledgeEntryCanonicalName,
+        KnowledgeEntryModulesValue,
+    };
     use std::collections::HashMap;
     use std::num::NonZeroU64;
 
@@ -700,6 +840,64 @@ mod tests {
     }
 
     #[test]
+    fn knowledge_non_summary_fields_are_scanned_without_blank_false_positives() {
+        let attribute = |value: &str| KnowledgeEntryBodyAttributesItem {
+            display_type: None,
+            max_value: None,
+            trait_type: KnowledgeEntryBodyAttributesItemTraitType::try_from("tier")
+                .expect("trait type"),
+            value: KnowledgeEntryBodyAttributesItemValue::String(value.to_owned()),
+        };
+        let mut short = entry("ke_short", "North gate policy", None);
+        short.body.attributes.push(attribute("red"));
+        assert_eq!(lint_knowledge(&short), Vec::new());
+
+        let mut secret = entry("ke_attr_secret", "North gate policy", None);
+        secret
+            .body
+            .attributes
+            .push(attribute("token ghp_1234567890abcdef"));
+        let violations = lint_knowledge(&secret);
+        assert!(violations
+            .iter()
+            .any(|v| v.rule == RULE_SECRET_LEAK && v.field == "body.attributes.value"));
+        assert!(violations.iter().all(|v| !v.message.contains("1234567890")));
+
+        let mut state = entry("ke_state", "North gate policy", None);
+        state
+            .body
+            .state
+            .insert("note".to_owned(), json!("gate\u{0007}closed"));
+        assert!(rules(&lint_knowledge(&state)).contains(&RULE_ILLEGAL_CONTROL_CHAR));
+
+        let mut computable = entry("ke_computable", "North gate policy", None);
+        computable.body.computable = Some(
+            serde_json::from_value(json!({ "api": "sk-1234567890abcdef" }))
+                .expect("computable map"),
+        );
+        assert!(rules(&lint_knowledge(&computable)).contains(&RULE_SECRET_LEAK));
+
+        let mut tagged = entry("ke_tags", "North gate policy", None);
+        tagged.body.tags.push("Bearer 1234567890abcdef".to_owned());
+        assert!(rules(&lint_knowledge(&tagged)).contains(&RULE_SECRET_LEAK));
+
+        let mut module = entry("ke_module", "North gate policy", None);
+        module.modules.insert(
+            "activation".try_into().expect("module key"),
+            KnowledgeEntryModulesValue::Object(Map::from_iter([(
+                "secret".to_owned(),
+                json!(concat!("xoxb", "-0000000000000000")),
+            )])),
+        );
+        assert!(rules(&lint_knowledge(&module)).contains(&RULE_SECRET_LEAK));
+
+        let canonical = entry("ke_canonical", "ghp_1234567890abcdef", None);
+        assert!(lint_knowledge(&canonical)
+            .iter()
+            .any(|v| v.rule == RULE_SECRET_LEAK && v.field == "canonical_name"));
+    }
+
+    #[test]
     fn typed_provenance_validates_document_span_conversation_ref_and_manual_note() {
         for namespace in [
             json!({
@@ -783,7 +981,23 @@ mod tests {
         let missing = lint_provenance(&json!({}));
         assert!(rules(&missing).contains(&RULE_PROVENANCE_INVALID));
         let missing_extensions = lint_memory(&json!({ "text": "a valid note" }), None);
-        assert!(rules(&missing_extensions).contains(&RULE_PROVENANCE_INVALID));
+        assert_eq!(
+            missing_extensions,
+            Vec::new(),
+            "missing extensions falls through to the adapter's anchor refusal"
+        );
+        let missing_namespace = lint_memory(&json!({ "text": "a valid note" }), Some(&json!({})));
+        assert_eq!(missing_namespace, Vec::new());
+        let invalid_namespace = lint_memory(
+            &json!({ "text": "a valid note" }),
+            Some(&json!({ "mindcore": { "provenance_kind": "unknown" } })),
+        );
+        assert!(rules(&invalid_namespace).contains(&RULE_PROVENANCE_INVALID));
+        let non_object_content = lint_memory(
+            &json!("not an object"),
+            Some(&json!({ "mindcore": { "provenance_kind": "unknown" } })),
+        );
+        assert_eq!(non_object_content, Vec::new());
         assert_eq!(
             lint_memory_content(&json!({ "text": "a valid note" })),
             Vec::new()

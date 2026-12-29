@@ -17,7 +17,10 @@ use mindcore_runtime::{
 };
 use mindcore_sqlite::{MindStore, SqliteMemoryRepository};
 use serde_json::{json, Map, Number, Value};
-use spoke_schemas::data::knowledge_entry::{KnowledgeEntryBody, KnowledgeEntryCanonicalName};
+use spoke_schemas::data::knowledge_entry::{
+    KnowledgeEntryBody, KnowledgeEntryBodyAttributesItem,
+    KnowledgeEntryBodyAttributesItemTraitType, KnowledgeEntryCanonicalName,
+};
 use spoke_schemas::memory_candidates_review_request::Decision;
 use spoke_schemas::KnowledgeEntry;
 use std::collections::HashMap;
@@ -433,6 +436,17 @@ async fn lint_write_is_read_only_and_returns_structured_violations() {
         whitespace_memory.ok,
         "whitespace capture passes lint as the zero-candidate drop path: {whitespace_memory:?}"
     );
+    let no_extensions_memory = ok(fixture
+        .handle
+        .lint_write(memory_request(
+            json!({ "text": "the north gate stays closed at dusk" }),
+            None,
+        ))
+        .await);
+    assert!(
+        no_extensions_memory.ok,
+        "missing extensions falls through to the adapter anchor refusal, matching capture: {no_extensions_memory:?}"
+    );
     let placeholder_memory = ok(fixture
         .handle
         .lint_write(memory_request(
@@ -679,6 +693,117 @@ async fn external_writes_refuse_write_lint_failures_without_partial_writes() {
         )
         .await);
     assert_eq!(valid_outcome.entry.revision, Some(1));
+}
+
+#[tokio::test]
+async fn knowledge_non_summary_fields_fail_write_lint_and_knowledge_put() {
+    let fixture = fixture().await;
+    let attribute = |value: &str| KnowledgeEntryBodyAttributesItem {
+        display_type: None,
+        max_value: None,
+        trait_type: KnowledgeEntryBodyAttributesItemTraitType::try_from("tier")
+            .expect("trait type"),
+        value: spoke_schemas::data::knowledge_entry::KnowledgeEntryBodyAttributesItemValue::String(
+            value.to_owned(),
+        ),
+    };
+
+    let mut secret_entry = entry("ke_attr_secret", "North gate policy", None);
+    secret_entry
+        .body
+        .attributes
+        .push(attribute("token ghp_1234567890abcdef"));
+    let report = ok(fixture
+        .handle
+        .lint_write(knowledge_request(secret_entry.clone()))
+        .await);
+    assert!(!report.ok);
+    assert!(typed_violation_has(
+        &report.violations,
+        "secret_leak",
+        "body.attributes.value"
+    ));
+    assert!(report
+        .violations
+        .iter()
+        .all(|v| !v.message.contains("1234567890")));
+    let reject = reject_of(
+        fixture
+            .handle
+            .knowledge_put(secret_entry, None, "kp-attr-secret")
+            .await,
+    );
+    assert!(violation_has(
+        write_lint_failed(&reject),
+        "secret_leak",
+        "body.attributes.value"
+    ));
+    assert!(!reject.message.contains("1234567890"));
+    assert_eq!(fixture.knowledge_row_count("ke_attr_secret").await, 0);
+
+    let mut state_entry = entry("ke_state_control", "North gate policy", None);
+    state_entry
+        .body
+        .state
+        .insert("note".to_owned(), json!("gate\u{0007}closed"));
+    let report = ok(fixture
+        .handle
+        .lint_write(knowledge_request(state_entry.clone()))
+        .await);
+    assert!(typed_violation_has(
+        &report.violations,
+        "illegal_control_char",
+        "body.state"
+    ));
+    let reject = reject_of(
+        fixture
+            .handle
+            .knowledge_put(state_entry, None, "kp-state-control")
+            .await,
+    );
+    assert!(violation_has(
+        write_lint_failed(&reject),
+        "illegal_control_char",
+        "body.state"
+    ));
+    assert_eq!(fixture.knowledge_row_count("ke_state_control").await, 0);
+
+    let mut clean = entry("ke_clean_attributes", "North gate policy", None);
+    clean.body.attributes.push(attribute("red"));
+    let report = ok(fixture
+        .handle
+        .lint_write(knowledge_request(clean.clone()))
+        .await);
+    assert!(
+        report.ok,
+        "short attribute values are not blank content: {report:?}"
+    );
+    ok(fixture
+        .handle
+        .knowledge_put(clean, None, "kp-clean-attributes")
+        .await);
+}
+
+#[tokio::test]
+async fn lint_write_reports_the_same_cognition_shape_refusal_as_cognition_append() {
+    let fixture = fixture().await;
+    let malformed = json!({ "kind": "belief", "record_id": "cog_invalid" });
+    let lint = reject_of(
+        fixture
+            .handle
+            .lint_write(cognition_request(malformed.clone()))
+            .await,
+    );
+    let append = reject_of(
+        fixture
+            .handle
+            .cognition_append(append_request(malformed, "cog-malformed-lint"))
+            .await,
+    );
+    assert_eq!(lint.code, SpokeRejectCode::InvalidInput);
+    assert_eq!(lint.code, append.code);
+    assert_eq!(lint.message, append.message);
+    assert_eq!(lint.details, append.details);
 }
 
 #[tokio::test]

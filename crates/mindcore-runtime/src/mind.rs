@@ -892,20 +892,6 @@ fn cognition_append_digest(
     }))
 }
 
-/// The pure content and provenance rules a capture applies before any transaction opens.
-fn capture_lint_violations(capture: &Capture<'_>) -> Vec<WriteLintViolation> {
-    if capture.content.as_object().is_none() {
-        return Vec::new();
-    }
-    let mut violations = write_lint::lint_memory_content(capture.content);
-    if let Some(extensions) = capture.extensions.and_then(Value::as_object) {
-        if let Some(namespace) = extensions.get("mindcore").and_then(Value::as_object) {
-            violations.extend(write_lint::lint_provenance_namespace(namespace));
-        }
-    }
-    violations
-}
-
 /// One key aimed at a different Knowledge write.
 fn knowledge_put_conflict<T>() -> SpokeResult<T> {
     SpokeResult::Reject(SpokeReject {
@@ -1828,6 +1814,13 @@ impl Mind {
             WriteLintRequest::Knowledge { entry } => write_lint::lint_knowledge(&entry),
             WriteLintRequest::Cognition { record } => {
                 let mut violations = write_lint::lint_cognition_record(&record);
+                if violations.is_empty() {
+                    if let SpokeResult::Reject(reject) =
+                        spoke_operations::validate_cognition_record(&record)
+                    {
+                        return SpokeResult::Reject(reject);
+                    }
+                }
                 let cited = write_lint::cited_evidence(&record);
                 if !cited.is_empty() {
                     let mut lease = match self.connection.acquire().await {
@@ -2126,7 +2119,7 @@ impl Mind {
         if let SpokeResult::Reject(reject) = validate_idempotency_key(capture.idempotency_key) {
             return SpokeResult::Reject(reject);
         }
-        let violations = capture_lint_violations(capture);
+        let violations = write_lint::lint_memory(capture.content, capture.extensions);
         if !violations.is_empty() {
             return write_lint_failed(violations);
         }
@@ -2300,7 +2293,7 @@ impl Mind {
         if let SpokeResult::Reject(reject) = validate_idempotency_key(capture.idempotency_key) {
             return SpokeResult::Reject(reject);
         }
-        let violations = capture_lint_violations(capture);
+        let violations = write_lint::lint_memory(capture.content, capture.extensions);
         if !violations.is_empty() {
             return write_lint_failed(violations);
         }
