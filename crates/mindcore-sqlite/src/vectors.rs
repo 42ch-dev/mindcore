@@ -3,11 +3,22 @@
 
 use std::mem::size_of;
 
+use mindcore_spi::EmbeddingIdentity;
 use serde_json::json;
 use spoke_operations::{jcs_sha256_hex, spoke_reject, SpokeRejectCode, SpokeResult};
 use sqlx::{Executor, Sqlite};
 
 use crate::knowledge::internal;
+
+/// Unwraps a `SpokeResult` inside a function that itself returns `SpokeResult`.
+macro_rules! ok {
+    ($expression:expr) => {
+        match $expression {
+            SpokeResult::Ok(value) => value,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        }
+    };
+}
 
 /// The largest dimension whose integer `serde_jcs` will canonicalize: the IEEE-754 safe integer
 /// maximum, above which it rejects integer inputs as out of range.
@@ -227,6 +238,394 @@ where
         vectors.push(vector);
     }
     SpokeResult::Ok(vectors)
+}
+
+/// One document section's vector under one identity, replacing any stored value for it.
+///
+/// The stored fingerprint is the projected section's `fingerprint` at embedding time; retrieval
+/// only uses a row while it matches the section's current fingerprint. The vector must be finite,
+/// non-zero and have exactly `identity.dim` components; a mismatch between the slice length and
+/// the identity is refused rather than stored.
+pub async fn upsert_document_vector<'e, E>(
+    executor: E,
+    collection: &str,
+    entry_id: &str,
+    section_id: &str,
+    section_fingerprint: &str,
+    identity: &EmbeddingIdentity,
+    vector: &[f32],
+) -> SpokeResult<()>
+where
+    E: Executor<'e, Database = Sqlite>,
+{
+    let hash = ok!(identity_hash_of(identity));
+    if vector.len() != identity.dim {
+        return spoke_reject(
+            SpokeRejectCode::InvalidInput,
+            format!(
+                "vector has {} components under a {}-dimension identity",
+                vector.len(),
+                identity.dim
+            ),
+            None,
+        );
+    }
+    let blob = match encode_vector(vector) {
+        SpokeResult::Ok(blob) => blob,
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    let written = sqlx::query(
+        "INSERT INTO vectors \
+         (collection, entry_id, section_id, section_fingerprint, identity_hash, provider, model, \
+          model_version, dimensions, embedding) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) \
+         ON CONFLICT (collection, entry_id, section_id, identity_hash) DO UPDATE SET \
+         section_fingerprint = excluded.section_fingerprint, provider = excluded.provider, \
+         model = excluded.model, model_version = excluded.model_version, \
+         dimensions = excluded.dimensions, embedding = excluded.embedding",
+    )
+    .bind(collection)
+    .bind(entry_id)
+    .bind(section_id)
+    .bind(section_fingerprint)
+    .bind(hash)
+    .bind(&identity.provider_id)
+    .bind(&identity.model_id)
+    .bind(&identity.model_version)
+    .bind(i64::try_from(identity.dim).expect("a slice length fits an i64"))
+    .bind(blob)
+    .execute(executor)
+    .await;
+    match written {
+        Ok(_) => SpokeResult::Ok(()),
+        Err(error) => internal(format!("document vector could not be written: {error}")),
+    }
+}
+
+/// Every stored section vector of one document under one identity, ordered by section id.
+///
+/// Each entry carries the section fingerprint the vector was embedded for. A row whose dimension
+/// disagrees with the identity is skipped; only the exact identity partition is read.
+pub async fn read_document_vectors<'e, E>(
+    executor: E,
+    collection: &str,
+    entry_id: &str,
+    identity: &EmbeddingIdentity,
+) -> SpokeResult<Vec<(String, String, Vec<f32>)>>
+where
+    E: Executor<'e, Database = Sqlite>,
+{
+    let hash = ok!(identity_hash_of(identity));
+    let stored: Result<Vec<(String, String, Vec<u8>)>, sqlx::Error> = sqlx::query_as(
+        "SELECT section_id, section_fingerprint, embedding FROM vectors \
+         WHERE collection = ?1 AND entry_id = ?2 AND identity_hash = ?3 AND dimensions = ?4 \
+         ORDER BY section_id",
+    )
+    .bind(collection)
+    .bind(entry_id)
+    .bind(hash)
+    .bind(i64::try_from(identity.dim).expect("a slice length fits an i64"))
+    .fetch_all(executor)
+    .await;
+    let stored = match stored {
+        Ok(rows) => rows,
+        Err(error) => return internal(format!("document vectors could not be read: {error}")),
+    };
+    let mut vectors = Vec::with_capacity(stored.len());
+    for (section_id, section_fingerprint, blob) in stored {
+        match decode_vector(&blob, identity.dim) {
+            SpokeResult::Ok(vector) => vectors.push((section_id, section_fingerprint, vector)),
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        }
+    }
+    SpokeResult::Ok(vectors)
+}
+
+/// Deletes one section's vector for one fingerprint under one identity, leaving other identities
+/// and other fingerprints untouched.
+pub async fn delete_document_vector<'e, E>(
+    executor: E,
+    collection: &str,
+    entry_id: &str,
+    section_id: &str,
+    section_fingerprint: &str,
+    identity: &EmbeddingIdentity,
+) -> SpokeResult<u64>
+where
+    E: Executor<'e, Database = Sqlite>,
+{
+    let hash = ok!(identity_hash_of(identity));
+    let deleted = sqlx::query(
+        "DELETE FROM vectors \
+         WHERE collection = ?1 AND entry_id = ?2 AND section_id = ?3 \
+           AND section_fingerprint = ?4 AND identity_hash = ?5",
+    )
+    .bind(collection)
+    .bind(entry_id)
+    .bind(section_id)
+    .bind(section_fingerprint)
+    .bind(hash)
+    .execute(executor)
+    .await;
+    match deleted {
+        Ok(deleted) => SpokeResult::Ok(deleted.rows_affected()),
+        Err(error) => internal(format!("document vector could not be deleted: {error}")),
+    }
+}
+
+/// Deletes every stored document vector under one identity hash.
+pub async fn delete_document_identity_vectors<'e, E>(
+    executor: E,
+    identity_hash: &str,
+) -> SpokeResult<u64>
+where
+    E: Executor<'e, Database = Sqlite>,
+{
+    let deleted = sqlx::query("DELETE FROM vectors WHERE identity_hash = ?1")
+        .bind(identity_hash)
+        .execute(executor)
+        .await;
+    match deleted {
+        Ok(deleted) => SpokeResult::Ok(deleted.rows_affected()),
+        Err(error) => internal(format!(
+            "document identity vectors could not be deleted: {error}"
+        )),
+    }
+}
+
+/// One knowledge entry's vector under one identity and current revision.
+///
+/// The revision is freshness, not part of the key: a write replaces the row for that
+/// entry/identity and records the revision it embeds.
+pub async fn upsert_knowledge_vector<'e, E>(
+    executor: E,
+    collection: &str,
+    entry_id: &str,
+    revision: u64,
+    identity: &EmbeddingIdentity,
+    vector: &[f32],
+) -> SpokeResult<()>
+where
+    E: Executor<'e, Database = Sqlite>,
+{
+    let stored_revision = ok!(positive_integer(revision, "entry revision"));
+    let hash = ok!(identity_hash_of(identity));
+    if vector.len() != identity.dim {
+        return spoke_reject(
+            SpokeRejectCode::InvalidInput,
+            format!(
+                "vector has {} components under a {}-dimension identity",
+                vector.len(),
+                identity.dim
+            ),
+            None,
+        );
+    }
+    let blob = match encode_vector(vector) {
+        SpokeResult::Ok(blob) => blob,
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    let written = sqlx::query(
+        "INSERT INTO knowledge_vectors \
+         (collection, entry_id, identity_hash, revision, provider_id, model_id, model_version, \
+          dim, embedding) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
+         ON CONFLICT (collection, entry_id, identity_hash) DO UPDATE SET \
+         revision = excluded.revision, provider_id = excluded.provider_id, \
+         model_id = excluded.model_id, model_version = excluded.model_version, \
+         dim = excluded.dim, embedding = excluded.embedding",
+    )
+    .bind(collection)
+    .bind(entry_id)
+    .bind(hash)
+    .bind(stored_revision)
+    .bind(&identity.provider_id)
+    .bind(&identity.model_id)
+    .bind(&identity.model_version)
+    .bind(i64::try_from(identity.dim).expect("a slice length fits an i64"))
+    .bind(blob)
+    .execute(executor)
+    .await;
+    match written {
+        Ok(_) => SpokeResult::Ok(()),
+        Err(error) => internal(format!("knowledge vector could not be written: {error}")),
+    }
+}
+
+/// One knowledge entry's vector under one identity at the exact revision, or `None` when absent,
+/// stale, or stored under another identity or dimension.
+pub async fn read_knowledge_vector<'e, E>(
+    executor: E,
+    collection: &str,
+    entry_id: &str,
+    revision: u64,
+    identity: &EmbeddingIdentity,
+) -> SpokeResult<Option<Vec<f32>>>
+where
+    E: Executor<'e, Database = Sqlite>,
+{
+    let wanted_revision = ok!(positive_integer(revision, "entry revision"));
+    let wanted_dim = ok!(positive_integer(identity.dim as u64, "dimension"));
+    let hash = ok!(identity_hash_of(identity));
+    let row: Result<Option<(i64, i64, Vec<u8>)>, sqlx::Error> = sqlx::query_as(
+        "SELECT revision, dim, embedding FROM knowledge_vectors \
+         WHERE collection = ?1 AND entry_id = ?2 AND identity_hash = ?3 \
+           AND revision = ?4 AND dim = ?5",
+    )
+    .bind(collection)
+    .bind(entry_id)
+    .bind(hash)
+    .bind(wanted_revision)
+    .bind(wanted_dim)
+    .fetch_optional(executor)
+    .await;
+    let row = match row {
+        Ok(row) => row,
+        Err(error) => return internal(format!("knowledge vector could not be read: {error}")),
+    };
+    let Some((_, _, blob)) = row else {
+        return SpokeResult::Ok(None);
+    };
+    match decode_vector(&blob, identity.dim) {
+        SpokeResult::Ok(vector) => SpokeResult::Ok(Some(vector)),
+        SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+    }
+}
+
+/// A page of knowledge entry vectors under one identity hash, in page order.
+///
+/// A row is a hit only when its revision and dimension match the page entry; any mismatch is a
+/// miss rather than an approximation.
+pub async fn read_knowledge_vectors<'e, E>(
+    executor: E,
+    collection: &str,
+    identity_hash: &str,
+    page: &[(&str, u64)],
+    dim: usize,
+) -> SpokeResult<Vec<Option<Vec<f32>>>>
+where
+    E: Executor<'e, Database = Sqlite>,
+{
+    let stored_dim = match i64::try_from(dim) {
+        Ok(stored) if stored > 0 => stored,
+        _ => {
+            return spoke_reject(
+                SpokeRejectCode::InvalidInput,
+                format!("dimension {dim} is not a positive integer"),
+                None,
+            )
+        }
+    };
+    let mut revisions = Vec::with_capacity(page.len());
+    for (_, revision) in page {
+        revisions.push(ok!(positive_integer(*revision, "entry revision")));
+    }
+    if page.is_empty() {
+        return SpokeResult::Ok(Vec::new());
+    }
+    let ids: Vec<&str> = page.iter().map(|(entry_id, _)| *entry_id).collect();
+    let ids = match serde_json::to_string(&ids) {
+        Ok(ids) => ids,
+        Err(error) => return internal(format!("page ids could not be encoded: {error}")),
+    };
+    let stored: Result<Vec<(String, i64, Vec<u8>)>, sqlx::Error> = sqlx::query_as(
+        "SELECT entry_id, revision, embedding FROM knowledge_vectors \
+         WHERE collection = ?1 AND identity_hash = ?2 AND dim = ?3 \
+         AND entry_id IN (SELECT value FROM json_each(?4))",
+    )
+    .bind(collection)
+    .bind(identity_hash)
+    .bind(stored_dim)
+    .bind(ids)
+    .fetch_all(executor)
+    .await;
+    let stored = match stored {
+        Ok(rows) => rows,
+        Err(error) => return internal(format!("knowledge vectors could not be read: {error}")),
+    };
+    let mut found: std::collections::HashMap<String, (i64, Vec<u8>)> = stored
+        .into_iter()
+        .map(|(entry_id, revision, blob)| (entry_id, (revision, blob)))
+        .collect();
+    let mut vectors = Vec::with_capacity(page.len());
+    for ((entry_id, _), revision) in page.iter().zip(revisions) {
+        let vector = match found.remove(*entry_id) {
+            None => None,
+            Some((stored_revision, _)) if stored_revision != revision => None,
+            Some((_, blob)) => match decode_vector(&blob, dim) {
+                SpokeResult::Ok(vector) => Some(vector),
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            },
+        };
+        vectors.push(vector);
+    }
+    SpokeResult::Ok(vectors)
+}
+
+/// Deletes one knowledge entry's vector under one identity, leaving other identities untouched.
+pub async fn delete_knowledge_vector<'e, E>(
+    executor: E,
+    collection: &str,
+    entry_id: &str,
+    identity: &EmbeddingIdentity,
+) -> SpokeResult<u64>
+where
+    E: Executor<'e, Database = Sqlite>,
+{
+    let hash = ok!(identity_hash_of(identity));
+    let deleted = sqlx::query(
+        "DELETE FROM knowledge_vectors \
+         WHERE collection = ?1 AND entry_id = ?2 AND identity_hash = ?3",
+    )
+    .bind(collection)
+    .bind(entry_id)
+    .bind(hash)
+    .execute(executor)
+    .await;
+    match deleted {
+        Ok(deleted) => SpokeResult::Ok(deleted.rows_affected()),
+        Err(error) => internal(format!("knowledge vector could not be deleted: {error}")),
+    }
+}
+
+/// Deletes every stored knowledge vector under one identity hash.
+pub async fn delete_knowledge_identity_vectors<'e, E>(
+    executor: E,
+    identity_hash: &str,
+) -> SpokeResult<u64>
+where
+    E: Executor<'e, Database = Sqlite>,
+{
+    let deleted = sqlx::query("DELETE FROM knowledge_vectors WHERE identity_hash = ?1")
+        .bind(identity_hash)
+        .execute(executor)
+        .await;
+    match deleted {
+        Ok(deleted) => SpokeResult::Ok(deleted.rows_affected()),
+        Err(error) => internal(format!(
+            "knowledge identity vectors could not be deleted: {error}"
+        )),
+    }
+}
+
+/// The canonical identity hash of a structured identity.
+fn identity_hash_of(identity: &EmbeddingIdentity) -> SpokeResult<String> {
+    identity_hash(
+        &identity.provider_id,
+        &identity.model_id,
+        &identity.model_version,
+        identity.dim,
+    )
+}
+
+fn positive_integer(value: u64, label: &str) -> SpokeResult<i64> {
+    match i64::try_from(value) {
+        Ok(stored) if stored > 0 => SpokeResult::Ok(stored),
+        _ => spoke_reject(
+            SpokeRejectCode::InvalidInput,
+            format!("{label} {value} is not a positive integer"),
+            None,
+        ),
+    }
 }
 
 /// Deletes one retired identity's whole partition through the identity index.

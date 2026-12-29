@@ -36,21 +36,24 @@ use mindcore_base::knowledge::{
     adoption_anchor_introduced, adoption_anchor_reserved, fact_put_needs_anchor,
     source_anchor_required,
 };
+use mindcore_base::write_lint::{self, CitedEvidence, WriteLintViolation};
 use mindcore_spi::knowledge::{DocumentRef, SearchHit};
 use mindcore_spi::{
-    AbsorbCandidateOutcome, ContextPack, HostServices, KnowledgeReadPlan, MindWorkflows, SpiError,
-    SpiMindWorkflows,
+    AbsorbCandidateOutcome, ContextPack, Embedder, EmbeddingIdentity, HostServices,
+    KnowledgeReadPlan, MindWorkflows, SpiError, SpiMindWorkflows,
 };
 #[cfg(feature = "deliberation")]
 use mindcore_spi::{DeliberateOutcome, DeliberateRequest};
 use mindcore_sqlite::minds::Mind as MindRow;
+use mindcore_sqlite::vectors as vector_store;
 use mindcore_sqlite::{
-    bind_caller, knowledge_entry_page, knowledge_history_chain, knowledge_list_retired,
-    list_entries_in, principal_tenant, read_entry, read_entry_at_revision, revoke_entry_in,
-    supersede_entry_in, validate_admission_scope, write_entry, ConnectionHandle, ConnectionLease,
-    KnowledgeEntryPage, KnowledgeHistoryChain, KnowledgeHistoryChainQuery, KnowledgePageQuery,
-    KnowledgeRetiredPage, KnowledgeRetiredPageQuery, LocalExecutor, MindStore,
-    RoutedKnowledgeStore, SqliteMemoryRepository, TransactionGuard,
+    append_cognition, bind_caller, knowledge_entry_page, knowledge_history_chain,
+    knowledge_list_retired, list_entries_in, principal_tenant, read_carrier_header, read_entry,
+    read_entry_at_revision, revoke_entry_in, supersede_entry_in, validate_admission_scope,
+    write_entry, ConnectionHandle, ConnectionLease, KnowledgeEntryPage, KnowledgeHistoryChain,
+    KnowledgeHistoryChainQuery, KnowledgePageQuery, KnowledgeRetiredPage,
+    KnowledgeRetiredPageQuery, LocalExecutor, MindStore, RoutedKnowledgeStore,
+    SqliteMemoryRepository, TransactionGuard,
 };
 use spoke_operations::{jcs_sha256_hex, SpokeReject, SpokeRejectCode, SpokeResult};
 #[cfg(feature = "deliberation")]
@@ -73,7 +76,7 @@ use spoke_schemas::{
     MemorySubjectsEnsureResponse, MemorySubjectsFenceRequest, MemorySubjectsFenceResponse,
     MemorySubjectsGetRequest, MemorySubjectsGetResponse, Principal, Scope, ScopeViewpoint,
 };
-use sqlx::{Sqlite, Transaction};
+use sqlx::{Row, Sqlite, Transaction};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
@@ -127,6 +130,9 @@ const KNOWLEDGE_PUT_OPERATION: &str = "knowledge.put";
 
 /// The `memory_receipts` operation the Mind's own carrier update is filed under.
 const KNOWLEDGE_PUT_CARRIER_OPERATION: &str = "knowledge.put_carrier";
+
+/// The `memory_receipts` operation a controlled cognition append is filed under.
+const COGNITION_APPEND_OPERATION: &str = "cognition.append";
 
 /// The `memory_receipts` operation a gated Knowledge supersede is filed under.
 const KNOWLEDGE_SUPERSEDE_OPERATION: &str = "knowledge.supersede";
@@ -196,6 +202,62 @@ pub struct KnowledgeRetireOutcome {
     /// `true` when the answer is a persisted receipt, not a fresh write.
     pub replayed: bool,
 }
+
+/// One external write target a [`Mind::lint_write`] precheck judges.
+#[derive(Clone, Debug)]
+pub enum WriteLintRequest {
+    /// A memory capture's content and optional extensions.
+    Memory {
+        subject: String,
+        context: Option<String>,
+        content: Value,
+        extensions: Option<Value>,
+    },
+    /// A knowledge entry about to be put.
+    Knowledge { entry: Box<KnowledgeEntry> },
+    /// A cognition record about to be appended.
+    Cognition { record: Box<Value> },
+    /// A source document about to be written or imported.
+    Document { text: String },
+}
+
+/// One controlled cognition append request.
+#[derive(Clone, Debug)]
+pub struct CognitionAppendRequest {
+    /// The validated cognition record; identity and holder are checked before appending.
+    pub record: Value,
+    /// The carrier revision the caller observed before this append.
+    pub expected_carrier_revision: u64,
+    /// The caller's idempotency key: a replay returns the recorded outcome.
+    pub idempotency_key: String,
+}
+
+/// One controlled cognition append's answer: the appended record identity, the carrier's new
+/// revision and append sequence, the receipt filed under the caller's key and the replay flag.
+#[derive(Clone, Debug)]
+pub struct CognitionAppendOutcome {
+    pub record_id: String,
+    pub carrier_revision: u64,
+    pub append_seq: u64,
+    pub receipt: MemoryWriteReceipt,
+    pub replayed: bool,
+}
+
+/// What one [`Mind::reindex_vectors`] call embedded and stored.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReindexVectorsReport {
+    /// Projected document sections embedded under the serving identity.
+    pub document_sections: usize,
+    /// Live knowledge entries embedded under the serving identity.
+    pub knowledge_entries: usize,
+    /// Live memory records embedded under the serving identity.
+    pub memory_records: usize,
+    /// Provider batch calls made while embedding.
+    pub batches: usize,
+}
+
+/// The maximum number of texts one reindex or auto-fill batch sends to the host embedder.
+const VECTOR_EMBED_BATCH: usize = 32;
 
 impl MemoryWriteReceipt {
     /// The boundary shape of one retained receipt row.
@@ -371,6 +433,79 @@ fn validate_query_vector(vector: &mindcore_spi::VectorQuery) -> SpokeResult<()> 
     SpokeResult::Ok(())
 }
 
+/// The text a knowledge entry is embedded and lexically ranked by.
+///
+/// Every searchable body member joins deterministically: summary, canonical name, tags,
+/// attributes, state, computable and module payloads, each serialized canonically so the same
+/// entry always produces the same text. The entry id is the last fallback for an entry whose
+/// other content is empty.
+pub(crate) fn knowledge_entry_text(entry: &KnowledgeEntry) -> String {
+    let mut parts = Vec::new();
+    if let Some(summary) = entry.body.summary.as_deref() {
+        if !summary.trim().is_empty() {
+            parts.push(summary.to_owned());
+        }
+    }
+    if !entry.canonical_name.as_str().is_empty() {
+        parts.push(entry.canonical_name.as_str().to_owned());
+    }
+    if !entry.body.tags.is_empty() {
+        parts.push(entry.body.tags.join(" "));
+    }
+    for attribute in &entry.body.attributes {
+        if let Ok(text) = serde_jcs::to_string(attribute) {
+            parts.push(text);
+        }
+    }
+    if !entry.body.state.is_empty() {
+        if let Ok(text) = serde_jcs::to_string(&entry.body.state) {
+            parts.push(text);
+        }
+    }
+    if let Some(computable) = &entry.body.computable {
+        if !computable.is_empty() {
+            if let Ok(text) = serde_jcs::to_string(&**computable) {
+                parts.push(text);
+            }
+        }
+    }
+    let mut modules: Vec<_> = entry.modules.iter().collect();
+    modules.sort_by(|(left, _), (right, _)| left.as_str().cmp(right.as_str()));
+    for (namespace, module) in modules {
+        if let Ok(text) = serde_jcs::to_string(module) {
+            parts.push(format!("{} {text}", namespace.as_str()));
+        }
+    }
+    if parts.is_empty() {
+        parts.push(entry.entry_id.clone());
+    }
+    parts.join("\n")
+}
+
+/// The record ids a settled memory response names, read from its serialized result.
+fn response_record_ids<T: serde::Serialize>(response: &T) -> Vec<String> {
+    let value = match serde_json::to_value(response) {
+        Ok(value) => value,
+        Err(_) => return Vec::new(),
+    };
+    let mut ids = Vec::new();
+    if let Some(record_ids) = value
+        .pointer("/result/record_ids")
+        .and_then(Value::as_array)
+    {
+        ids.extend(
+            record_ids
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned),
+        );
+    }
+    if let Some(record_id) = value.pointer("/result/record_id").and_then(Value::as_str) {
+        ids.push(record_id.to_owned());
+    }
+    ids
+}
+
 /// The authenticated caller rendered as the adapter's wire `Principal`; the id is the
 /// authenticated identity the embedding host supplied at open, never payload-asserted.
 pub(crate) fn principal(caller: &CallerId) -> Principal {
@@ -392,7 +527,8 @@ fn receipt_capabilities(operation: &str) -> Option<&'static [&'static str]> {
         KNOWLEDGE_PUT_OPERATION
         | KNOWLEDGE_PUT_CARRIER_OPERATION
         | KNOWLEDGE_SUPERSEDE_OPERATION
-        | KNOWLEDGE_REVOKE_OPERATION => Some(&["knowledge_write"]),
+        | KNOWLEDGE_REVOKE_OPERATION
+        | COGNITION_APPEND_OPERATION => Some(&["knowledge_write"]),
         // Filed by the adoption transaction under the port's own pair.
         "knowledge.adopt" => Some(&crate::adoption::ADOPTION_CAPABILITIES),
         _ => None,
@@ -721,6 +857,114 @@ async fn knowledge_retire_replay(
         superseded_by,
         receipt,
         replayed: true,
+    }))
+}
+
+/// One Write Lint report mapped to the structured `WRITE_LINT_FAILED` refusal.
+fn write_lint_refusal(report: &mindcore_base::write_lint::WriteLintReport) -> SpokeReject {
+    let mut details = Map::new();
+    details.insert(
+        "code".to_string(),
+        Value::String(write_lint::WRITE_LINT_FAILED.to_string()),
+    );
+    details.insert(
+        "violations".to_string(),
+        serde_json::to_value(&report.violations).unwrap_or_else(|_| Value::Array(Vec::new())),
+    );
+    details.insert(
+        "retry_class".to_string(),
+        Value::String("terminal".to_string()),
+    );
+    SpokeReject {
+        code: SpokeRejectCode::InvalidInput,
+        message: "write failed lint checks".to_string(),
+        details: Some(details),
+    }
+}
+
+/// Decode the recorded outcome of a replayed cognition append.
+fn cognition_replay_outcome(
+    result: Value,
+    receipt: MemoryWriteReceipt,
+) -> SpokeResult<CognitionAppendOutcome> {
+    let Some(record_id) = result.get("record_id").and_then(Value::as_str) else {
+        return retryable_internal("the cognition append receipt carries no record_id");
+    };
+    let Some(carrier_revision) = result.get("carrier_revision").and_then(Value::as_u64) else {
+        return retryable_internal("the cognition append receipt carries no carrier_revision");
+    };
+    let Some(append_seq) = result.get("append_seq").and_then(Value::as_u64) else {
+        return retryable_internal("the cognition append receipt carries no append_seq");
+    };
+    SpokeResult::Ok(CognitionAppendOutcome {
+        record_id: record_id.to_owned(),
+        carrier_revision,
+        append_seq,
+        receipt,
+        replayed: true,
+    })
+}
+
+pub(crate) fn write_lint_failed<T>(violations: Vec<WriteLintViolation>) -> SpokeResult<T> {
+    let report = mindcore_base::write_lint::WriteLintReport::from_violations(violations);
+    SpokeResult::Reject(write_lint_refusal(&report))
+}
+
+/// Run the memory content rules over a record create/update request's content member.
+fn lint_record_content(body: &Value) -> SpokeResult<()> {
+    let Some(content) = body.get("content") else {
+        return SpokeResult::Ok(());
+    };
+    let violations = write_lint::lint_memory_content(content);
+    if violations.is_empty() {
+        SpokeResult::Ok(())
+    } else {
+        write_lint_failed(violations)
+    }
+}
+
+/// Run the memory content rules over a review decision's override or fragment content.
+fn lint_review_decision(decision: &Decision) -> SpokeResult<()> {
+    let mut violations = Vec::new();
+    match decision {
+        Decision::Promote {
+            content_override: Some(content),
+            ..
+        } => match serde_json::to_value(content) {
+            Ok(value) => violations.extend(write_lint::lint_memory_content(&value)),
+            Err(_) => return retryable_internal("the review content could not be rendered"),
+        },
+        Decision::Fragment { fragments } => {
+            for item in fragments {
+                match serde_json::to_value(&item.content) {
+                    Ok(value) => violations.extend(write_lint::lint_memory_content(&value)),
+                    Err(_) => return retryable_internal("a review fragment could not be rendered"),
+                }
+            }
+        }
+        Decision::Promote {
+            content_override: None,
+            ..
+        }
+        | Decision::Drop { .. } => {}
+    }
+    if violations.is_empty() {
+        SpokeResult::Ok(())
+    } else {
+        write_lint_failed(violations)
+    }
+}
+
+/// One cognition append's request digest: the Mind, the submitted record and the baseline fence.
+fn cognition_append_digest(
+    scope_id: &str,
+    record: &Value,
+    expected_carrier_revision: u64,
+) -> SpokeResult<String> {
+    jcs_sha256_hex(&json!({
+        "scope_id": scope_id,
+        "record": record,
+        "expected_carrier_revision": expected_carrier_revision,
     }))
 }
 
@@ -1529,12 +1773,26 @@ impl Mind {
         if let SpokeResult::Reject(reject) = port.batch_context(&scope).await {
             return SpokeResult::Reject(reject);
         }
+        let violations = write_lint::lint_document(&document.bytes);
+        if !violations.is_empty() {
+            return write_lint_failed(violations);
+        }
         let item = match crate::ingest::source_item(document, expected_base_revision) {
             SpokeResult::Ok(item) => item,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        crate::spoke::entry::batch::document_with_replay(split, &scope, &item, request_id, None)
-            .await
+        let (entry, replayed) = match crate::spoke::entry::batch::document_with_replay(
+            split, &scope, &item, request_id, None,
+        )
+        .await
+        {
+            SpokeResult::Ok(written) => written,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        if !replayed {
+            self.auto_fill_documents(&entry.entry_id).await;
+        }
+        SpokeResult::Ok((entry, replayed))
     }
 
     /// The entry in the Mind's collection that holds its current judgment, as the row named it
@@ -1621,6 +1879,342 @@ impl Mind {
         }
     }
 
+    /// Read-only Write Lint precheck: runs the pure engine over the request and, for a cognition
+    /// record, checks every cited evidence id exists in this Mind and is live-readable by the
+    /// caller. It writes nothing.
+    pub async fn lint_write(
+        &self,
+        request: WriteLintRequest,
+    ) -> SpokeResult<mindcore_base::write_lint::WriteLintReport> {
+        let violations = match request {
+            WriteLintRequest::Memory {
+                subject: _,
+                context: _,
+                content,
+                extensions,
+            } => write_lint::lint_memory(&content, extensions.as_ref()),
+            WriteLintRequest::Knowledge { entry } => write_lint::lint_knowledge(&entry),
+            WriteLintRequest::Document { text } => write_lint::lint_document(&text),
+            WriteLintRequest::Cognition { record } => {
+                let mut violations = write_lint::lint_cognition_record(&record);
+                if violations.is_empty() {
+                    if let SpokeResult::Reject(reject) =
+                        spoke_operations::validate_cognition_record(&record)
+                    {
+                        return SpokeResult::Reject(reject);
+                    }
+                }
+                let cited = write_lint::cited_evidence(&record);
+                if !cited.is_empty() {
+                    let mut lease = match self.connection.acquire().await {
+                        Ok(lease) => lease,
+                        Err(_) => return retryable_internal("mind storage is unavailable"),
+                    };
+                    let mut guard =
+                        match TransactionGuard::begin(&mut lease, "BEGIN DEFERRED").await {
+                            Ok(guard) => guard,
+                            Err(error) => {
+                                return retryable_internal(format!(
+                                    "write lint transaction could not begin: {error}"
+                                ))
+                            }
+                        };
+                    let evidence = self.evidence_violations(&mut guard, &cited).await;
+                    let _ = guard.rollback().await;
+                    match evidence {
+                        SpokeResult::Ok(evidence) => violations.extend(evidence),
+                        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                    }
+                }
+                violations
+            }
+        };
+        SpokeResult::Ok(mindcore_base::write_lint::WriteLintReport::from_violations(
+            violations,
+        ))
+    }
+
+    /// The evidence violations for a cognition record over one open transaction: a missing
+    /// evidence id and one the caller cannot live-read produce the same violation. Storage and
+    /// decoding failures are not evidence answers and propagate as their own error.
+    async fn evidence_violations(
+        &self,
+        tx: &mut Transaction<'_, Sqlite>,
+        cited: &[CitedEvidence],
+    ) -> SpokeResult<Vec<WriteLintViolation>> {
+        let mut memory_ids = Vec::new();
+        let mut knowledge_ids = Vec::new();
+        for evidence in cited {
+            match evidence.kind.as_str() {
+                "memory_record" => memory_ids.push(evidence.id.clone()),
+                "knowledge_entry" | "document" => knowledge_ids.push(evidence.id.clone()),
+                _ => {}
+            }
+        }
+        let memory_bodies = if memory_ids.is_empty() {
+            Vec::new()
+        } else {
+            match self
+                .adapter
+                .get_records(
+                    tx,
+                    &principal(&self.caller),
+                    self.row.id.as_str(),
+                    &memory_ids,
+                )
+                .await
+            {
+                SpokeResult::Ok(answers) => answers,
+                SpokeResult::Reject(reject)
+                    if matches!(
+                        reject.code,
+                        SpokeRejectCode::NotFound
+                            | SpokeRejectCode::NotAuthorized
+                            | SpokeRejectCode::GrantRevoked
+                    ) =>
+                {
+                    vec![None; memory_ids.len()]
+                }
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            }
+        };
+        let knowledge_readable = if knowledge_ids.is_empty() {
+            false
+        } else {
+            match self
+                .adapter
+                .require_space_grants(
+                    tx,
+                    &principal(&self.caller),
+                    self.row.id.as_str(),
+                    &["knowledge_read"],
+                )
+                .await
+            {
+                Ok(()) => true,
+                Err(SpiError::Settlement(reject))
+                    if matches!(
+                        reject.code,
+                        SpokeRejectCode::NotFound
+                            | SpokeRejectCode::NotAuthorized
+                            | SpokeRejectCode::GrantRevoked
+                    ) =>
+                {
+                    false
+                }
+                Err(error) => return SpokeResult::Reject(workflow_reject(error)),
+            }
+        };
+        let mut knowledge_bodies = Vec::with_capacity(knowledge_ids.len());
+        if knowledge_readable {
+            for id in &knowledge_ids {
+                match read_entry(tx, &self.row.knowledge.collection, id).await {
+                    SpokeResult::Ok(_) => knowledge_bodies.push(true),
+                    SpokeResult::Reject(reject)
+                        if reject.code == SpokeRejectCode::KnowledgeEntryNotFound =>
+                    {
+                        knowledge_bodies.push(false);
+                    }
+                    SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                }
+            }
+        } else {
+            knowledge_bodies.resize(knowledge_ids.len(), false);
+        }
+        let mut out = Vec::new();
+        for evidence in cited {
+            let readable = match evidence.kind.as_str() {
+                "memory_record" => memory_ids
+                    .iter()
+                    .position(|id| id == &evidence.id)
+                    .and_then(|index| memory_bodies.get(index))
+                    .is_some_and(Option::is_some),
+                "knowledge_entry" | "document" => knowledge_ids
+                    .iter()
+                    .position(|id| id == &evidence.id)
+                    .and_then(|index| knowledge_bodies.get(index))
+                    .copied()
+                    .unwrap_or(false),
+                _ => false,
+            };
+            if !readable {
+                out.push(write_lint::evidence_unavailable_violation(evidence));
+            }
+        }
+        SpokeResult::Ok(out)
+    }
+
+    /// Append one validated cognition record under live `knowledge_write`: idempotency key and
+    /// receipt replay, Write Lint, record validation, cited-evidence existence and live read
+    /// check, then `append_cognition` and the committed receipt in one `BEGIN IMMEDIATE`
+    /// transaction. Any refusal leaves the store unchanged.
+    pub async fn cognition_append(
+        &self,
+        request: CognitionAppendRequest,
+    ) -> SpokeResult<CognitionAppendOutcome> {
+        if let SpokeResult::Reject(reject) = self.ensure_sqlite_writable() {
+            return SpokeResult::Reject(reject);
+        }
+        if let SpokeResult::Reject(reject) = validate_idempotency_key(&request.idempotency_key) {
+            return SpokeResult::Reject(reject);
+        }
+        let digest = match cognition_append_digest(
+            self.row.id.as_str(),
+            &request.record,
+            request.expected_carrier_revision,
+        ) {
+            SpokeResult::Ok(digest) => digest,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let mut lease = match self.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return retryable_internal("mind storage is unavailable"),
+        };
+        let mut guard = match TransactionGuard::begin(&mut lease, "BEGIN IMMEDIATE").await {
+            Ok(guard) => guard,
+            Err(error) => {
+                return retryable_internal(format!(
+                    "cognition append transaction could not begin: {error}"
+                ))
+            }
+        };
+        if let Err(error) = self
+            .adapter
+            .require_space_grants(
+                &mut guard,
+                &principal(&self.caller),
+                self.row.id.as_str(),
+                &["knowledge_write"],
+            )
+            .await
+        {
+            let _ = guard.rollback().await;
+            return match error {
+                SpiError::Settlement(reject) => SpokeResult::Reject(reject),
+                other => retryable_internal(format!("cognition append admission failed: {other}")),
+            };
+        }
+        match probe_knowledge_receipt(
+            &mut guard,
+            &self.row.id,
+            &self.caller,
+            COGNITION_APPEND_OPERATION,
+            &request.idempotency_key,
+            &digest,
+        )
+        .await
+        {
+            SpokeResult::Ok(Some((result, receipt))) => {
+                let _ = guard.rollback().await;
+                return cognition_replay_outcome(result, receipt);
+            }
+            SpokeResult::Ok(None) => {}
+            SpokeResult::Reject(reject) => {
+                let _ = guard.rollback().await;
+                return SpokeResult::Reject(reject);
+            }
+        }
+        let mut violations = write_lint::lint_cognition_record(&request.record);
+        if !violations.is_empty() {
+            let _ = guard.rollback().await;
+            return write_lint_failed(violations);
+        }
+        if let SpokeResult::Reject(reject) =
+            spoke_operations::validate_cognition_record(&request.record)
+        {
+            let _ = guard.rollback().await;
+            return SpokeResult::Reject(reject);
+        }
+        let cited = write_lint::cited_evidence(&request.record);
+        if !cited.is_empty() {
+            violations = match self.evidence_violations(&mut guard, &cited).await {
+                SpokeResult::Ok(violations) => violations,
+                SpokeResult::Reject(reject) => {
+                    let _ = guard.rollback().await;
+                    return SpokeResult::Reject(reject);
+                }
+            };
+            if !violations.is_empty() {
+                let _ = guard.rollback().await;
+                return write_lint_failed(violations);
+            }
+        }
+        let header = match read_carrier_header(
+            &mut **guard,
+            &self.row.knowledge.collection,
+            &self.row.carrier_entry_id,
+        )
+        .await
+        {
+            SpokeResult::Ok(header) => header,
+            SpokeResult::Reject(reject) => {
+                let _ = guard.rollback().await;
+                return SpokeResult::Reject(reject);
+            }
+        };
+        let append_seq = header.head_seq.map_or(1, |head| head + 1);
+        let assigned = match append_cognition(
+            &mut guard,
+            &self.row.knowledge.collection,
+            &self.row.carrier_entry_id,
+            request.expected_carrier_revision,
+            &request.record,
+        )
+        .await
+        {
+            SpokeResult::Ok(assigned) => assigned,
+            SpokeResult::Reject(reject) => {
+                let _ = guard.rollback().await;
+                return SpokeResult::Reject(reject);
+            }
+        };
+        let record_id = request
+            .record
+            .get("record_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let now = Utc::now();
+        let receipt = ReviewReceiptIr {
+            receipt_id: mint("rct"),
+            space_id: self.row.id.as_str().to_owned(),
+            requester: self.caller.as_str().to_owned(),
+            operation: COGNITION_APPEND_OPERATION.to_owned(),
+            idempotency_key: Some(request.idempotency_key.clone()),
+            payload_digest: digest,
+            created_at: stamp(now),
+            state: ReceiptState::Committed {
+                completed_at: stamp(now),
+                result: json!({
+                    "record_id": record_id,
+                    "carrier_revision": assigned,
+                    "append_seq": append_seq,
+                }),
+            },
+            extensions: Map::new(),
+        };
+        let inserted =
+            LocalExecutor::run(SqliteMemoryRepository.insert_receipt(&mut *guard, &receipt, None));
+        if let Err(error) = inserted {
+            let _ = guard.rollback().await;
+            return retryable_internal(format!(
+                "the cognition append receipt could not be recorded: {error}"
+            ));
+        }
+        if let Err(error) = guard.commit().await {
+            return uncertain(format!(
+                "cognition append committed an unknown outcome: {error}"
+            ));
+        }
+        SpokeResult::Ok(CognitionAppendOutcome {
+            record_id,
+            carrier_revision: assigned,
+            append_seq: append_seq.max(1) as u64,
+            receipt: MemoryWriteReceipt::of(receipt),
+            replayed: false,
+        })
+    }
+
     /// Capture one memory into this Mind: the adapter's `capture` over one immediate-write
     /// transaction, with the Mind's id as `space_id`.
     pub async fn capture(&self, capture: &Capture<'_>) -> SpokeResult<MemoryCaptureResponse> {
@@ -1647,6 +2241,10 @@ impl Mind {
         }
         if let SpokeResult::Reject(reject) = validate_idempotency_key(capture.idempotency_key) {
             return SpokeResult::Reject(reject);
+        }
+        let violations = write_lint::lint_memory(capture.content, capture.extensions);
+        if !violations.is_empty() {
+            return write_lint_failed(violations);
         }
         let request = self.capture_request(capture);
         let key = ReceiptKey {
@@ -1817,6 +2415,10 @@ impl Mind {
         }
         if let SpokeResult::Reject(reject) = validate_idempotency_key(capture.idempotency_key) {
             return SpokeResult::Reject(reject);
+        }
+        let violations = write_lint::lint_memory(capture.content, capture.extensions);
+        if !violations.is_empty() {
+            return write_lint_failed(violations);
         }
         let body = self.capture_request(capture);
         let request: MemoryCaptureRequest = match decode_request(&body, "memory.capture request") {
@@ -2023,6 +2625,9 @@ impl Mind {
             SpokeResult::Ok(key) => key.to_string(),
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
+        if let SpokeResult::Reject(reject) = lint_record_content(&body) {
+            return SpokeResult::Reject(reject);
+        }
         let deadline = std::time::Instant::now() + self.connection.acquire_timeout();
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         let lease = match self.connection.acquire_with_timeout(remaining).await {
@@ -2031,20 +2636,31 @@ impl Mind {
         };
         let adapter = self.adapter.clone();
         let caller = principal(&self.caller);
-        self.settle_staged(
-            StagedCall {
-                operation: "memory.records.create",
-                begin_failure: "the record creation transaction could not begin",
-                idempotency_key: &key,
-                publish_mode: PublishMode::RequirePublisher,
-            },
-            lease,
-            deadline,
-            move |transaction| {
-                LocalExecutor::run(adapter.create_record(transaction, &caller, body))
-            },
-        )
-        .await
+        let (response, _receipt, replayed) = match self
+            .settle_staged_with_receipt(
+                StagedCall {
+                    operation: "memory.records.create",
+                    begin_failure: "the record creation transaction could not begin",
+                    idempotency_key: &key,
+                    publish_mode: PublishMode::RequirePublisher,
+                },
+                lease,
+                deadline,
+                move |transaction| {
+                    LocalExecutor::run(adapter.create_record(transaction, &caller, body))
+                },
+            )
+            .await
+        {
+            SpokeResult::Ok(outcome) => outcome,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        if !replayed {
+            for record_id in response_record_ids(&response) {
+                self.auto_fill_memory_record(&record_id).await;
+            }
+        }
+        SpokeResult::Ok(response)
     }
 
     /// Read one record by id: the adapter's `get_record` over one read transaction, rolled back
@@ -2172,6 +2788,9 @@ impl Mind {
             SpokeResult::Ok(key) => key.to_string(),
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
+        if let SpokeResult::Reject(reject) = lint_record_content(&body) {
+            return SpokeResult::Reject(reject);
+        }
         let deadline = std::time::Instant::now() + self.connection.acquire_timeout();
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         let lease = match self.connection.acquire_with_timeout(remaining).await {
@@ -2180,20 +2799,31 @@ impl Mind {
         };
         let adapter = self.adapter.clone();
         let caller = principal(&self.caller);
-        self.settle_staged(
-            StagedCall {
-                operation: "memory.records.update",
-                begin_failure: "the record update transaction could not begin",
-                idempotency_key: &key,
-                publish_mode,
-            },
-            lease,
-            deadline,
-            move |transaction| {
-                LocalExecutor::run(adapter.update_record(transaction, &caller, body))
-            },
-        )
-        .await
+        let (response, _receipt, replayed) = match self
+            .settle_staged_with_receipt(
+                StagedCall {
+                    operation: "memory.records.update",
+                    begin_failure: "the record update transaction could not begin",
+                    idempotency_key: &key,
+                    publish_mode,
+                },
+                lease,
+                deadline,
+                move |transaction| {
+                    LocalExecutor::run(adapter.update_record(transaction, &caller, body))
+                },
+            )
+            .await
+        {
+            SpokeResult::Ok(outcome) => outcome,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        if !replayed {
+            for record_id in response_record_ids(&response) {
+                self.auto_fill_memory_record(&record_id).await;
+            }
+        }
+        SpokeResult::Ok(response)
     }
 
     /// Move one record to the request's target scope: the adapter's staged `promote_record`,
@@ -2222,20 +2852,31 @@ impl Mind {
         };
         let adapter = self.adapter.clone();
         let caller = principal(&self.caller);
-        self.settle_staged(
-            StagedCall {
-                operation: "memory.records.promote",
-                begin_failure: "the record promotion transaction could not begin",
-                idempotency_key: &key,
-                publish_mode: PublishMode::RequirePublisher,
-            },
-            lease,
-            deadline,
-            move |transaction| {
-                LocalExecutor::run(adapter.promote_record(transaction, &caller, body))
-            },
-        )
-        .await
+        let (response, _receipt, replayed) = match self
+            .settle_staged_with_receipt(
+                StagedCall {
+                    operation: "memory.records.promote",
+                    begin_failure: "the record promotion transaction could not begin",
+                    idempotency_key: &key,
+                    publish_mode: PublishMode::RequirePublisher,
+                },
+                lease,
+                deadline,
+                move |transaction| {
+                    LocalExecutor::run(adapter.promote_record(transaction, &caller, body))
+                },
+            )
+            .await
+        {
+            SpokeResult::Ok(outcome) => outcome,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        if !replayed {
+            for record_id in response_record_ids(&response) {
+                self.auto_fill_memory_record(&record_id).await;
+            }
+        }
+        SpokeResult::Ok(response)
     }
 
     /// Tombstone one record: the adapter's staged `delete_record`, settled by the one fold. When
@@ -2715,6 +3356,11 @@ impl Mind {
                 return SpokeResult::Reject(reject);
             }
         }
+        let violations = write_lint::lint_knowledge(&entry);
+        if !violations.is_empty() {
+            let _ = guard.rollback().await;
+            return write_lint_failed(violations);
+        }
         let stored =
             match read_entry(&mut guard, &self.row.knowledge.collection, &entry.entry_id).await {
                 SpokeResult::Ok(stored) => Some(stored),
@@ -2813,6 +3459,8 @@ impl Mind {
                 "knowledge write committed an unknown outcome: {error}"
             ));
         }
+        drop(lease);
+        self.auto_fill_knowledge(&answer.entry).await;
         SpokeResult::Ok(answer)
     }
 
@@ -3486,6 +4134,684 @@ impl Mind {
             vector,
             identity: identity.clone(),
         }))
+    }
+
+    /// Rebuild this Mind's identity-partitioned vector caches from its live content.
+    ///
+    /// Live admission runs first: a caller without `knowledge_read` or `recall` is refused before
+    /// provider work. Without a host embedder carrying a serving identity this is a zero-SQL,
+    /// zero-provider no-op. Otherwise live knowledge entries, live memory records, and indexed
+    /// document sections are read once, embedded in bounded batches outside any SQLite
+    /// transaction, and written under the embedder's exact identity and current revision.
+    pub async fn reindex_vectors(&self) -> SpokeResult<ReindexVectorsReport> {
+        let Some((embedder, identity)) = self.embedder_identity() else {
+            return SpokeResult::Ok(ReindexVectorsReport::default());
+        };
+        let mut lease = match self.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return retryable_internal("mind storage is unavailable"),
+        };
+        let mut guard = match TransactionGuard::begin(&mut lease, "BEGIN DEFERRED").await {
+            Ok(guard) => guard,
+            Err(error) => {
+                return retryable_internal(format!(
+                    "vector reindex admission transaction could not begin: {error}"
+                ))
+            }
+        };
+        for capability in ["knowledge_read", "recall"] {
+            if let Err(error) = self
+                .adapter
+                .require_space_grants(
+                    &mut guard,
+                    &principal(&self.caller),
+                    self.row.id.as_str(),
+                    &[capability],
+                )
+                .await
+            {
+                let _ = guard.rollback().await;
+                return match error {
+                    SpiError::Settlement(reject) => SpokeResult::Reject(reject),
+                    other => {
+                        retryable_internal(format!("vector reindex admission failed: {other}"))
+                    }
+                };
+            }
+        }
+        let collection = self.row.knowledge.collection.clone();
+        let knowledge_entries = match list_entries_in(&mut guard, &collection).await {
+            SpokeResult::Ok(entries) => entries,
+            SpokeResult::Reject(reject) => {
+                let _ = guard.rollback().await;
+                return SpokeResult::Reject(reject);
+            }
+        };
+        let revisions: Vec<(String, i64)> = match sqlx::query_as(
+            "SELECT entry_id, revision FROM knowledge_entries \
+             WHERE collection = ?1 AND superseded_by IS NULL AND revoked_at IS NULL \
+               AND COALESCE(json_extract(payload, '$.entry_type'), '') <> 'spec'",
+        )
+        .bind(&collection)
+        .fetch_all(&mut **guard)
+        .await
+        {
+            Ok(rows) => rows,
+            Err(error) => {
+                let _ = guard.rollback().await;
+                return retryable_internal(format!(
+                    "knowledge revisions could not be read: {error}"
+                ));
+            }
+        };
+        let mut revisions: std::collections::HashMap<String, u64> = revisions
+            .into_iter()
+            .map(|(entry_id, revision)| (entry_id, u64::try_from(revision).unwrap_or(1).max(1)))
+            .collect();
+        let knowledge: Vec<(KnowledgeEntry, u64)> = knowledge_entries
+            .into_iter()
+            .map(|entry| {
+                let revision = revisions
+                    .remove(&entry.entry_id)
+                    .or(entry.revision)
+                    .unwrap_or(1)
+                    .max(1);
+                (entry, revision)
+            })
+            .collect();
+        let sections: Vec<(String, String, String, String)> = match sqlx::query(
+            "SELECT s.entry_id, s.section_id, s.fingerprint, si.text \
+             FROM sections s \
+             JOIN section_index si \
+               ON si.collection = s.collection AND si.entry_id = s.entry_id \
+              AND si.section_id = s.section_id \
+             JOIN documents d \
+               ON d.collection = s.collection AND d.entry_id = s.entry_id \
+             JOIN projection_cursors c \
+               ON c.collection = d.collection AND c.entry_id = d.entry_id \
+             WHERE s.collection = ?1 AND c.index_ready = 1 \
+               AND c.projected_version = d.version \
+               AND c.projected_commit = d.commit_sha \
+               AND c.compiler_version = d.compiler \
+             ORDER BY s.entry_id, s.byte_start, s.section_id",
+        )
+        .bind(&collection)
+        .fetch_all(&mut **guard)
+        .await
+        {
+            Ok(rows) => rows
+                .into_iter()
+                .map(|row| (row.get(0), row.get(1), row.get(2), row.get(3)))
+                .collect(),
+            Err(error) => {
+                let _ = guard.rollback().await;
+                return retryable_internal(format!(
+                    "projected sections could not be read: {error}"
+                ));
+            }
+        };
+        let records: Vec<(String, u64, String)> = match sqlx::query(
+            "SELECT r.record_id, r.revision, r.content_json \
+             FROM memory_records r \
+             LEFT JOIN memory_subjects s \
+               ON s.space_id = r.space_id AND s.subject_id = r.subject_id \
+             WHERE r.space_id = ?1 AND r.tombstone_json IS NULL \
+               AND COALESCE(s.status, 'active') <> 'archived' \
+             ORDER BY r.record_id",
+        )
+        .bind(self.row.id.as_str())
+        .fetch_all(&mut **guard)
+        .await
+        {
+            Ok(rows) => rows
+                .into_iter()
+                .map(|row| {
+                    let revision = u64::try_from(row.get::<i64, _>(1)).unwrap_or(1).max(1);
+                    let content: String = row.get(2);
+                    let text = serde_json::from_str::<Value>(&content)
+                        .ok()
+                        .and_then(|value| {
+                            value.get("text").and_then(Value::as_str).map(str::to_owned)
+                        })
+                        .unwrap_or(content);
+                    (row.get(0), revision, text)
+                })
+                .collect(),
+            Err(error) => {
+                let _ = guard.rollback().await;
+                return retryable_internal(format!(
+                    "live memory records could not be read: {error}"
+                ));
+            }
+        };
+        let _ = guard.rollback().await;
+        drop(lease);
+
+        let knowledge_texts: Vec<String> = knowledge
+            .iter()
+            .map(|(entry, _)| knowledge_entry_text(entry))
+            .collect();
+        let section_texts: Vec<String> = sections
+            .iter()
+            .map(|(_, _, _, text)| text.clone())
+            .collect();
+        let record_texts: Vec<String> = records.iter().map(|(_, _, text)| text.clone()).collect();
+        let mut all_texts =
+            Vec::with_capacity(knowledge_texts.len() + section_texts.len() + record_texts.len());
+        all_texts.extend(knowledge_texts);
+        all_texts.extend(section_texts);
+        all_texts.extend(record_texts);
+        let (vectors, batches) = match self.embed_all(&embedder, &identity, &all_texts).await {
+            SpokeResult::Ok(outcome) => outcome,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let mut next = vectors.into_iter();
+        let knowledge_vectors: Vec<Vec<f32>> = next.by_ref().take(knowledge.len()).collect();
+        let section_vectors: Vec<Vec<f32>> = next.by_ref().take(sections.len()).collect();
+        let record_vectors: Vec<Vec<f32>> = next.collect();
+
+        let mut lease = match self.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return retryable_internal("mind storage is unavailable"),
+        };
+        let mut guard = match TransactionGuard::begin(&mut lease, "BEGIN IMMEDIATE").await {
+            Ok(guard) => guard,
+            Err(error) => {
+                return retryable_internal(format!(
+                    "vector reindex write transaction could not begin: {error}"
+                ))
+            }
+        };
+        let mut stored_knowledge = 0usize;
+        for ((entry, revision), vector) in knowledge.iter().zip(&knowledge_vectors) {
+            let current: Result<Option<i64>, sqlx::Error> = sqlx::query_scalar(
+                "SELECT revision FROM knowledge_entries \
+                 WHERE collection = ?1 AND entry_id = ?2 \
+                   AND superseded_by IS NULL AND revoked_at IS NULL",
+            )
+            .bind(&collection)
+            .bind(&entry.entry_id)
+            .fetch_optional(&mut **guard)
+            .await;
+            let current = match current {
+                Ok(current) => current,
+                Err(error) => {
+                    let _ = guard.rollback().await;
+                    return retryable_internal(format!(
+                        "knowledge revision could not be read: {error}"
+                    ));
+                }
+            };
+            let fresh = current
+                .and_then(|revision| u64::try_from(revision).ok())
+                .map(|revision| revision.max(1))
+                == Some(*revision);
+            if !fresh {
+                continue;
+            }
+            if let SpokeResult::Reject(reject) = vector_store::upsert_knowledge_vector(
+                &mut **guard,
+                &collection,
+                &entry.entry_id,
+                *revision,
+                &identity,
+                vector,
+            )
+            .await
+            {
+                let _ = guard.rollback().await;
+                return SpokeResult::Reject(reject);
+            }
+            stored_knowledge += 1;
+        }
+        let current_sections: Vec<(String, String, String)> = match sqlx::query_as(
+            "SELECT s.entry_id, s.section_id, s.fingerprint \
+             FROM sections s \
+             JOIN section_index si \
+               ON si.collection = s.collection AND si.entry_id = s.entry_id \
+              AND si.section_id = s.section_id \
+             JOIN documents d \
+               ON d.collection = s.collection AND d.entry_id = s.entry_id \
+             JOIN projection_cursors c \
+               ON c.collection = d.collection AND c.entry_id = d.entry_id \
+             WHERE s.collection = ?1 AND c.index_ready = 1 \
+               AND c.projected_version = d.version \
+               AND c.projected_commit = d.commit_sha \
+               AND c.compiler_version = d.compiler",
+        )
+        .bind(&collection)
+        .fetch_all(&mut **guard)
+        .await
+        {
+            Ok(rows) => rows,
+            Err(error) => {
+                let _ = guard.rollback().await;
+                return retryable_internal(format!(
+                    "projected section fingerprints could not be read: {error}"
+                ));
+            }
+        };
+        let live_sections: std::collections::HashMap<(String, String), String> = current_sections
+            .into_iter()
+            .map(|(entry_id, section_id, fingerprint)| ((entry_id, section_id), fingerprint))
+            .collect();
+        let mut stored_sections = 0usize;
+        for ((entry_id, section_id, fingerprint, _), vector) in
+            sections.iter().zip(&section_vectors)
+        {
+            let fresh = live_sections
+                .get(&(entry_id.clone(), section_id.clone()))
+                .is_some_and(|live| live == fingerprint);
+            if !fresh {
+                continue;
+            }
+            if let SpokeResult::Reject(reject) = vector_store::upsert_document_vector(
+                &mut **guard,
+                &collection,
+                entry_id,
+                section_id,
+                fingerprint,
+                &identity,
+                vector,
+            )
+            .await
+            {
+                let _ = guard.rollback().await;
+                return SpokeResult::Reject(reject);
+            }
+            stored_sections += 1;
+        }
+        let identity_hash = match vector_store::identity_hash(
+            &identity.provider_id,
+            &identity.model_id,
+            &identity.model_version,
+            identity.dim,
+        ) {
+            SpokeResult::Ok(hash) => hash,
+            SpokeResult::Reject(reject) => {
+                let _ = guard.rollback().await;
+                return SpokeResult::Reject(reject);
+            }
+        };
+        let current_records: Vec<(String, i64)> = match sqlx::query_as(
+            "SELECT r.record_id, r.revision \
+             FROM memory_records r \
+             LEFT JOIN memory_subjects s \
+               ON s.space_id = r.space_id AND s.subject_id = r.subject_id \
+             WHERE r.space_id = ?1 AND r.tombstone_json IS NULL \
+               AND COALESCE(s.status, 'active') <> 'archived'",
+        )
+        .bind(self.row.id.as_str())
+        .fetch_all(&mut **guard)
+        .await
+        {
+            Ok(rows) => rows,
+            Err(error) => {
+                let _ = guard.rollback().await;
+                return retryable_internal(format!(
+                    "live memory record revisions could not be read: {error}"
+                ));
+            }
+        };
+        let live_records: std::collections::HashMap<String, u64> = current_records
+            .into_iter()
+            .map(|(record_id, revision)| (record_id, u64::try_from(revision).unwrap_or(1).max(1)))
+            .collect();
+        let mut stored_records = 0usize;
+        for ((record_id, revision, _), vector) in records.iter().zip(&record_vectors) {
+            if live_records.get(record_id) != Some(revision) {
+                continue;
+            }
+            if let SpokeResult::Reject(reject) = vector_store::upsert_record_vector(
+                &mut **guard,
+                record_id,
+                &identity_hash,
+                *revision,
+                vector,
+            )
+            .await
+            {
+                let _ = guard.rollback().await;
+                return SpokeResult::Reject(reject);
+            }
+            stored_records += 1;
+        }
+        if let Err(error) = guard.commit().await {
+            return retryable_internal(format!("vector reindex commit failed: {error}"));
+        }
+        SpokeResult::Ok(ReindexVectorsReport {
+            document_sections: stored_sections,
+            knowledge_entries: stored_knowledge,
+            memory_records: stored_records,
+            batches,
+        })
+    }
+
+    /// The host embedder and its serving identity, when both exist.
+    fn embedder_identity(&self) -> Option<(Arc<dyn Embedder>, EmbeddingIdentity)> {
+        let embedder = self.providers.embedder.clone()?;
+        let identity = embedder.identity()?.clone();
+        Some((embedder, identity))
+    }
+
+    /// Embed every text in bounded batches outside any transaction.
+    async fn embed_all(
+        &self,
+        embedder: &Arc<dyn Embedder>,
+        identity: &EmbeddingIdentity,
+        texts: &[String],
+    ) -> SpokeResult<(Vec<Vec<f32>>, usize)> {
+        let mut vectors = Vec::with_capacity(texts.len());
+        let mut batches = 0usize;
+        for chunk in texts.chunks(VECTOR_EMBED_BATCH) {
+            batches += 1;
+            let batch = embedder.embed_batch(chunk).await;
+            let batch = match batch {
+                Ok(batch) => batch,
+                Err(error) => return SpokeResult::Reject(workflow_reject(error)),
+            };
+            if batch.len() != chunk.len() {
+                return SpokeResult::Reject(workflow_reject(SpiError::EmbeddingFailed(format!(
+                    "provider returned {} vectors for {} texts",
+                    batch.len(),
+                    chunk.len()
+                ))));
+            }
+            for vector in batch {
+                if vector.len() != identity.dim {
+                    return SpokeResult::Reject(workflow_reject(SpiError::EmbeddingFailed(
+                        format!(
+                            "provider returned dimension {} for a {}-dimension identity",
+                            vector.len(),
+                            identity.dim
+                        ),
+                    )));
+                }
+                if vector.iter().any(|value| !value.is_finite())
+                    || vector.iter().all(|value| *value == 0.0)
+                {
+                    return SpokeResult::Reject(workflow_reject(SpiError::EmbeddingFailed(
+                        "provider returned an unusable vector".to_string(),
+                    )));
+                }
+                vectors.push(vector);
+            }
+        }
+        SpokeResult::Ok((vectors, batches))
+    }
+
+    /// Best-effort post-write vector cache fill for one knowledge entry; never fails the write.
+    async fn auto_fill_knowledge(&self, entry: &KnowledgeEntry) {
+        let Some((embedder, identity)) = self.embedder_identity() else {
+            return;
+        };
+        let revision = entry.revision.unwrap_or(1).max(1);
+        let text = knowledge_entry_text(entry);
+        let Ok(vectors) = embedder.embed_batch(std::slice::from_ref(&text)).await else {
+            return;
+        };
+        let Some(vector) = vectors.into_iter().next() else {
+            return;
+        };
+        if vector.len() != identity.dim {
+            return;
+        }
+        let Ok(mut lease) = self.connection.acquire().await else {
+            return;
+        };
+        let Ok(mut guard) = TransactionGuard::begin(&mut lease, "BEGIN IMMEDIATE").await else {
+            return;
+        };
+        let current: Result<Option<i64>, sqlx::Error> = sqlx::query_scalar(
+            "SELECT revision FROM knowledge_entries \
+             WHERE collection = ?1 AND entry_id = ?2 \
+               AND superseded_by IS NULL AND revoked_at IS NULL",
+        )
+        .bind(&self.row.knowledge.collection)
+        .bind(&entry.entry_id)
+        .fetch_optional(&mut **guard)
+        .await;
+        let fresh = current
+            .ok()
+            .flatten()
+            .and_then(|current| u64::try_from(current).ok().map(|current| current.max(1)))
+            == Some(revision);
+        if !fresh {
+            let _ = guard.rollback().await;
+            return;
+        }
+        let stored = matches!(
+            vector_store::upsert_knowledge_vector(
+                &mut **guard,
+                &self.row.knowledge.collection,
+                &entry.entry_id,
+                revision,
+                &identity,
+                &vector,
+            )
+            .await,
+            SpokeResult::Ok(())
+        );
+        if stored {
+            let _ = guard.commit().await;
+        } else {
+            let _ = guard.rollback().await;
+        }
+    }
+
+    /// Best-effort post-write vector cache fill for one memory record; never fails the write.
+    async fn auto_fill_memory_record(&self, record_id: &str) {
+        let Some((embedder, identity)) = self.embedder_identity() else {
+            return;
+        };
+        let identity_hash = match vector_store::identity_hash(
+            &identity.provider_id,
+            &identity.model_id,
+            &identity.model_version,
+            identity.dim,
+        ) {
+            SpokeResult::Ok(hash) => hash,
+            SpokeResult::Reject(_) => return,
+        };
+        let Ok(mut lease) = self.connection.acquire().await else {
+            return;
+        };
+        let mut guard = match TransactionGuard::begin(&mut lease, "BEGIN DEFERRED").await {
+            Ok(guard) => guard,
+            Err(_) => return,
+        };
+        let row: Result<Option<(i64, String)>, sqlx::Error> = sqlx::query_as(
+            "SELECT revision, content_json FROM memory_records \
+             WHERE record_id = ?1 AND space_id = ?2 AND tombstone_json IS NULL",
+        )
+        .bind(record_id)
+        .bind(self.row.id.as_str())
+        .fetch_optional(&mut **guard)
+        .await;
+        let _ = guard.rollback().await;
+        drop(lease);
+        let Ok(Some((revision, content))) = row else {
+            return;
+        };
+        let revision = u64::try_from(revision).unwrap_or(1).max(1);
+        let text = serde_json::from_str::<Value>(&content)
+            .ok()
+            .and_then(|value| value.get("text").and_then(Value::as_str).map(str::to_owned))
+            .unwrap_or(content);
+        let Ok(vectors) = embedder.embed_batch(std::slice::from_ref(&text)).await else {
+            return;
+        };
+        let Some(vector) = vectors.into_iter().next() else {
+            return;
+        };
+        if vector.len() != identity.dim {
+            return;
+        }
+        let Ok(mut lease) = self.connection.acquire().await else {
+            return;
+        };
+        let Ok(mut guard) = TransactionGuard::begin(&mut lease, "BEGIN IMMEDIATE").await else {
+            return;
+        };
+        let current: Result<Option<i64>, sqlx::Error> = sqlx::query_scalar(
+            "SELECT r.revision FROM memory_records r \
+             LEFT JOIN memory_subjects s \
+               ON s.space_id = r.space_id AND s.subject_id = r.subject_id \
+             WHERE r.record_id = ?1 AND r.space_id = ?2 AND r.tombstone_json IS NULL \
+               AND COALESCE(s.status, 'active') <> 'archived'",
+        )
+        .bind(record_id)
+        .bind(self.row.id.as_str())
+        .fetch_optional(&mut **guard)
+        .await;
+        let fresh = current
+            .ok()
+            .flatten()
+            .and_then(|current| u64::try_from(current).ok().map(|current| current.max(1)))
+            == Some(revision);
+        if !fresh {
+            let _ = guard.rollback().await;
+            return;
+        }
+        let stored = matches!(
+            vector_store::upsert_record_vector(
+                &mut **guard,
+                record_id,
+                &identity_hash,
+                revision,
+                &vector,
+            )
+            .await,
+            SpokeResult::Ok(())
+        );
+        if stored {
+            let _ = guard.commit().await;
+        } else {
+            let _ = guard.rollback().await;
+        }
+    }
+
+    /// Best-effort post-write vector fill for the written document's projected sections.
+    async fn auto_fill_documents(&self, entry_id: &str) {
+        let Some((embedder, identity)) = self.embedder_identity() else {
+            return;
+        };
+        let Some(port) = self.knowledge_port() else {
+            return;
+        };
+        let scope = match self.authenticated_scope() {
+            SpokeResult::Ok(scope) => scope,
+            SpokeResult::Reject(_) => return,
+        };
+        let collection = self.row.knowledge.collection.clone();
+        if let SpokeResult::Reject(_) = port.ensure(&scope, &collection).await {
+            return;
+        }
+        let mut lease = match self.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return,
+        };
+        let mut guard = match TransactionGuard::begin(&mut lease, "BEGIN DEFERRED").await {
+            Ok(guard) => guard,
+            Err(_) => return,
+        };
+        let sections: Vec<(String, String, String)> = match sqlx::query(
+            "SELECT s.section_id, s.fingerprint, si.text \
+             FROM sections s \
+             JOIN section_index si \
+               ON si.collection = s.collection AND si.entry_id = s.entry_id \
+              AND si.section_id = s.section_id \
+             JOIN documents d \
+               ON d.collection = s.collection AND d.entry_id = s.entry_id \
+             JOIN projection_cursors c \
+               ON c.collection = d.collection AND c.entry_id = d.entry_id \
+             WHERE s.collection = ?1 AND s.entry_id = ?2 AND c.index_ready = 1 \
+               AND c.projected_version = d.version \
+               AND c.projected_commit = d.commit_sha \
+               AND c.compiler_version = d.compiler \
+             ORDER BY s.byte_start, s.section_id",
+        )
+        .bind(&collection)
+        .bind(entry_id)
+        .fetch_all(&mut **guard)
+        .await
+        {
+            Ok(rows) => rows
+                .into_iter()
+                .map(|row| (row.get(0), row.get(1), row.get(2)))
+                .collect(),
+            Err(_) => {
+                let _ = guard.rollback().await;
+                return;
+            }
+        };
+        let _ = guard.rollback().await;
+        drop(lease);
+        if sections.is_empty() {
+            return;
+        }
+        let texts: Vec<String> = sections.iter().map(|(_, _, text)| text.clone()).collect();
+        let (vectors, _) = match self.embed_all(&embedder, &identity, &texts).await {
+            SpokeResult::Ok(outcome) => outcome,
+            SpokeResult::Reject(_) => return,
+        };
+        let Ok(mut lease) = self.connection.acquire().await else {
+            return;
+        };
+        let Ok(mut guard) = TransactionGuard::begin(&mut lease, "BEGIN IMMEDIATE").await else {
+            return;
+        };
+        let current: Result<Vec<(String, String)>, sqlx::Error> = sqlx::query_as(
+            "SELECT s.section_id, s.fingerprint \
+             FROM sections s \
+             JOIN section_index si \
+               ON si.collection = s.collection AND si.entry_id = s.entry_id \
+              AND si.section_id = s.section_id \
+             JOIN documents d \
+               ON d.collection = s.collection AND d.entry_id = s.entry_id \
+             JOIN projection_cursors c \
+               ON c.collection = d.collection AND c.entry_id = d.entry_id \
+             WHERE s.collection = ?1 AND s.entry_id = ?2 AND c.index_ready = 1 \
+               AND c.projected_version = d.version \
+               AND c.projected_commit = d.commit_sha \
+               AND c.compiler_version = d.compiler",
+        )
+        .bind(&collection)
+        .bind(entry_id)
+        .fetch_all(&mut **guard)
+        .await;
+        let Ok(current) = current else {
+            let _ = guard.rollback().await;
+            return;
+        };
+        let live: std::collections::HashMap<String, String> = current.into_iter().collect();
+        let mut failed = false;
+        for ((section_id, fingerprint, _), vector) in sections.iter().zip(&vectors) {
+            if live.get(section_id) != Some(fingerprint) {
+                continue;
+            }
+            if matches!(
+                vector_store::upsert_document_vector(
+                    &mut **guard,
+                    &collection,
+                    entry_id,
+                    section_id,
+                    fingerprint,
+                    &identity,
+                    vector,
+                )
+                .await,
+                SpokeResult::Reject(_)
+            ) {
+                failed = true;
+                break;
+            }
+        }
+        if failed {
+            let _ = guard.rollback().await;
+        } else {
+            let _ = guard.commit().await;
+        }
     }
 
     /// The standard view of one primary-collection entry named by its opaque v1 id. The Mind is
@@ -4383,6 +5709,9 @@ impl Mind {
         if let SpokeResult::Reject(reject) = validate_idempotency_key(idempotency_key) {
             return SpokeResult::Reject(reject);
         }
+        if let SpokeResult::Reject(reject) = lint_review_decision(decision) {
+            return SpokeResult::Reject(reject);
+        }
         let space = SpaceId::new(self.row.id.as_str());
         let caller = principal(&self.caller);
         let adapter = self.adapter.clone();
@@ -4419,11 +5748,18 @@ impl Mind {
             )
             .await
         {
-            SpokeResult::Ok((response, receipt, replayed)) => SpokeResult::Ok(MemoryWriteOutcome {
-                response,
-                receipt,
-                replayed,
-            }),
+            SpokeResult::Ok((response, receipt, replayed)) => {
+                if !replayed {
+                    for record_id in response_record_ids(&response) {
+                        self.auto_fill_memory_record(&record_id).await;
+                    }
+                }
+                SpokeResult::Ok(MemoryWriteOutcome {
+                    response,
+                    receipt,
+                    replayed,
+                })
+            }
             SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
         }
     }
@@ -4746,8 +6082,8 @@ mod tests {
     async fn store_section_vector(fixture: &SearchFixture, entry_id: &str, vector: &[f32]) {
         let identity = search_identity();
         let mut lease = fixture.store.connection().acquire().await.expect("conn");
-        let section_id: String = sqlx::query_scalar(
-            "SELECT section_id FROM sections \
+        let (section_id, section_fingerprint): (String, String) = sqlx::query_as(
+            "SELECT section_id, fingerprint FROM sections \
              WHERE collection = ?1 AND entry_id = ?2 \
                AND kind NOT IN ('rule', 'rule.waivable', 'procedure') \
              ORDER BY byte_start, section_id LIMIT 1",
@@ -4757,13 +6093,22 @@ mod tests {
         .fetch_one(&mut *lease)
         .await
         .expect("a non-reserved projected section");
+        let hash = ok(vector_store::identity_hash(
+            &identity.provider_id,
+            &identity.model_id,
+            &identity.model_version,
+            identity.dim,
+        ));
         sqlx::query(
-            "INSERT INTO vectors (collection, entry_id, section_id, provider, model, \
-             model_version, dimensions, embedding) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT OR REPLACE INTO vectors (collection, entry_id, section_id, \
+             section_fingerprint, identity_hash, provider, model, model_version, dimensions, \
+             embedding) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         )
         .bind(&fixture.collection)
         .bind(entry_id)
         .bind(&section_id)
+        .bind(&section_fingerprint)
+        .bind(hash)
         .bind(&identity.provider_id)
         .bind(&identity.model_id)
         .bind(&identity.model_version)

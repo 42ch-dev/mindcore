@@ -32,9 +32,11 @@ candidate-set re-derivation and per-hit re-authorization as `AdmittedReadBinding
 `ProjectionReadBinding`'s admitted search accepts the optional `VectorQuery` and sets
 `RetrievalInput.query = vector.cloned()` for `SqliteRetrieval::search_admitted`, so the lexical and
 vector channels fuse only over the admitted visible set and pinned `(entry, version)` pairs.
-`vector = None` preserves the lexical ranking unchanged. A vector row under another identity never
-matches; a grant revocation, withheld document, moved projection or deauthorized candidate keeps
-the same refusal as the lexical path.
+The candidate statement joins `vectors` on the query identity's canonical `identity_hash`, and the
+vector channel reports `Served` only when at least one admitted candidate's stored row matches that
+exact identity and ranks. `vector = None` preserves the lexical ranking unchanged. A vector row
+under another identity never matches; a grant revocation, withheld document, moved projection or
+deauthorized candidate keeps the same refusal as the lexical path.
 
 ## Invariants
 
@@ -78,8 +80,10 @@ the same refusal as the lexical path.
   bounded `container` L1 child navigation, the bounded document `outline`) and its release
   transaction. `Mind::search` in `crates/mindcore-runtime/src/mind.rs` embeds the query when an
   embedder with serving identity is configured and routes the resulting `VectorQuery` through
-  `search_with_vector`; `Mind::search_with_vector` supplies the vector explicitly. Both keep the
-  admitted set, live grant, digest revalidation and `SearchHit` ordering semantics.
+  `search_with_vector`; `Mind::search_with_vector` supplies the vector explicitly, and
+  `Mind::reindex_vectors` fills the identity-partitioned document-section, Knowledge and memory
+  vector caches through the host embedder. All keep the admitted set, live grant, digest
+  revalidation and `SearchHit` ordering semantics.
 - `crates/mindcore-sqlite/src/knowledge.rs` (`knowledge_list_retired`, `knowledge_history_chain`) and
   `crates/mindcore-runtime/src/mind.rs` (`Mind::knowledge_list_retired`,
   `Mind::knowledge_history_chain`) — the kernel-native retired-row and supersession-history reads.

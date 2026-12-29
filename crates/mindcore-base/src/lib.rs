@@ -13,3 +13,4 @@ pub mod ir;
 pub mod knowledge;
 pub mod memory;
 pub mod tokenize;
+pub mod write_lint;

@@ -61,6 +61,16 @@ table `mind_profiles` (`0025_mind_profiles.sql`); perspective-contract access ch
 `ingest_chunks` (`access_json`, `access_digest`) and `ingest_batches` (`0026_ingest_perspective.sql`);
 and opaque `extensions_json` columns (defaulting to `'{}'`) on `memory_candidates` and
 `memory_records` (`0027_memory_extensions.sql`, see `tooling/migrations/migrations.lock.json`).
+`0028_knowledge_vectors.sql` rebuilds the derived document-section cache `vectors` with a
+`section_fingerprint TEXT NOT NULL` column carrying the projected section fingerprint the
+embedding was computed for, and a canonical `identity_hash TEXT NOT NULL` in its primary key
+`(collection, entry_id, section_id, identity_hash)`; a stored section vector is usable only while
+its `section_fingerprint` equals the current `sections.fingerprint`. It also creates
+`knowledge_vectors` keyed `(collection, entry_id, identity_hash)` with the entry `revision`, the
+identity's provider/model/version/dim fields, a blob-length check `length(embedding) = 4 * dim`,
+and the `knowledge_vectors_identity` index. `memory_embedding_vectors` keeps its existing shape.
+The rebuilt `vectors` table drops the previous derived cache rows; the earlier migration files are
+immutable, and a store written by the previous published set reopens through the appended file.
 
 `MindStore::open` applies the embedded set with `PRAGMA foreign_keys` on, so every foreign key is enforced from the first write. `minds` is created by the second file, so both of its foreign keys reference tables the first file created. The set's one forward reference, `knowledge_entries` naming `cognition_records`, resolves when that table is created, since no row can be written before the migration finishes. The protocol memory tables carry no fixture-only foreign keys: the Nexus writer guards, outbox/immutability triggers, `nexus_writer_*` UDFs and the three `core_*` tables remain caller-owned and are not installed here.
 
@@ -115,9 +125,9 @@ The published set is `tooling/migrations/migrations.lock.json` at the latest rel
   `crates/mindcore-sqlite/src/derived_views.rs`; the adoption seam is
   `crates/mindcore-base/src/knowledge.rs` (`AdoptionWritePort`) with the SQLite implementation in
   `crates/mindcore-sqlite/src/knowledge.rs`.
-- Readers of the tables it creates: `crates/mindcore-sqlite/src/repository.rs` (`SqliteMemoryRepository`, the ten older `memory_*` tables), `crates/mindcore-runtime/src/spoke/transfer/` (the four transfer-plane tables, plus the subject and content-free receipt scans the bundle builder performs), `crates/mindcore-sqlite/src/knowledge.rs` and `crates/mindcore-sqlite/src/cognition.rs` (`knowledge_entries`, `cognition_records`), `crates/mindcore-runtime/src/history_dedup.rs` (`history_dedup`, through the tenant's `ConnectionHandle` (`TenantDb.connection`) it selects from the key's principal and acquires per call, with its namespace resolved per call by `registered_collection` on that same lease), `crates/mindcore-sqlite/src/vectors.rs` (`memory_embedding_vectors`), `crates/mindcore-sqlite/src/minds.rs` (`minds`).
+- Readers of the tables it creates: `crates/mindcore-sqlite/src/repository.rs` (`SqliteMemoryRepository`, the ten older `memory_*` tables), `crates/mindcore-runtime/src/spoke/transfer/` (the four transfer-plane tables, plus the subject and content-free receipt scans the bundle builder performs), `crates/mindcore-sqlite/src/knowledge.rs` and `crates/mindcore-sqlite/src/cognition.rs` (`knowledge_entries`, `cognition_records`), `crates/mindcore-runtime/src/history_dedup.rs` (`history_dedup`, through the tenant's `ConnectionHandle` (`TenantDb.connection`) it selects from the key's principal and acquires per call, with its namespace resolved per call by `registered_collection` on that same lease), `crates/mindcore-sqlite/src/vectors.rs` (`vectors`, `knowledge_vectors`, `memory_embedding_vectors`), `crates/mindcore-sqlite/src/retrieval.rs` (`vectors` under the query identity hash), and `crates/mindcore-sqlite/src/minds.rs` (`minds`).
 - Open-path tests that seed rows through `MindStore::open`: `crates/mindcore-sqlite/tests/store_bootstrap.rs` and the seed helpers beside them.
-- `crates/mindcore-sqlite/tests/minds.rs`, and `crates/mindcore-sqlite/tests/store_migrations.rs`, the latter proving that the appended file applies to a database written by the previous published set.
+- `crates/mindcore-sqlite/tests/minds.rs`, and `crates/mindcore-sqlite/tests/store_migrations.rs`, the latter proving that the appended file applies to a database written by the previous published set, including the `0028_knowledge_vectors.sql` rebuild of `vectors` and the new `knowledge_vectors` table.
 - Decision records: `.agents/adr/implemented/architecture/2026-11-21-single-migration-store-bootstrap.md`, and `.agents/adr/implemented/architecture/2026-11-25-mind-is-one-memory-space.md`, the decision record of the registry and the appended file.
 
 ## Change obligations

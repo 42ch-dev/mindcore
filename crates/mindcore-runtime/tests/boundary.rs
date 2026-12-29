@@ -409,7 +409,8 @@ fn unexpected_write_declarations(root: &Path) -> Vec<String> {
             "knowledge_put knowledge_put_carrier knowledge_delete_document knowledge_write_receipt \
              memory_write_receipt document_write_receipt \
              create_record update_record promote_record delete_record write_document \
-             write_document_with_receipt adopt_with_receipt admit_adoption",
+             write_document_with_receipt adopt_with_receipt admit_adoption \
+             lint_write cognition_append",
         ),
         // The Mind profile's one write, approved by the locked task contract: the runtime entry
         // owns the one `BEGIN IMMEDIATE` transaction and the store operation writes the profile
@@ -444,7 +445,11 @@ fn unexpected_write_declarations(root: &Path) -> Vec<String> {
         ("mindcore-sqlite/src/repository.rs", "delete_import_chunks insert_export insert_export_chunk insert_import insert_import_chunk insert_space"),
         ("mindcore-sqlite/src/store.rs", "pool"),
         ("mindcore-sqlite/src/tenants.rs", "commit pool regular_file_leaf"),
-        ("mindcore-sqlite/src/vectors.rs", "delete_identity_vectors delete_record_vectors"),
+        (
+            "mindcore-sqlite/src/vectors.rs",
+            "delete_document_vector delete_document_identity_vectors delete_knowledge_vector \
+             delete_knowledge_identity_vectors delete_identity_vectors delete_record_vectors",
+        ),
         ("mindcore-runtime/src/knowledge/store/batch.rs", "publish_batch"),
         ("mindcore-runtime/src/knowledge/store/lineage.rs", "write"),
         ("mindcore-runtime/src/knowledge/store/mod.rs", "cas_delete publish_batch_typed publish_batch_typed_sync publish_sync settle_pending"),

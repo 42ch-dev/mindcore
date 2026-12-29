@@ -10,7 +10,8 @@
 //!
 //! Ranking is reciprocal-rank fusion (`mod-default-rrf`) of the lexical channel (BM25 over the
 //! projected `section_index` token rows) and the optional vector channel (cosine over `vectors`
-//! rows, using the caller's query vector under its pinned embedding identity). No provider is
+//! rows whose stored section fingerprint matches the current projected section, using the
+//! caller's query vector under its pinned embedding identity). No provider is
 //! called: without a query vector, or without a comparable row, the vector channel reports
 //! [`ChannelReadiness::Unavailable`](mindcore_spi::retrieval::ChannelReadiness::Unavailable) and
 //! the lexical ranking is fused alone. Ties break on document identity, then section position,
@@ -32,7 +33,7 @@ use sqlx::Row;
 
 use crate::connection::{ConnectionHandle, ConnectionLease};
 
-use crate::vectors::{checked_components, decode_vector};
+use crate::vectors::{checked_components, decode_vector, identity_hash};
 
 /// BM25's term-frequency saturation and length normalisation — the pairing `hybrid_scores` uses.
 const BM25_K1: f64 = 1.2;
@@ -52,11 +53,13 @@ const RRF_K: f64 = 60.0;
 /// loads a candidate's embedding. `?3` is the caller's admitted `(entry, version)` pairs, or NULL
 /// for a caller that ranks a whole collection: when it is present the statement reads exactly
 /// those documents, so a hidden or unauthorized row is never materialized, its tokens never move
-/// the statistics and its vector is never loaded.
+/// the statistics and its vector is never loaded. `?4` is the query identity's canonical hash;
+/// the join reads only that identity's partition, so a same-dimension row under another identity
+/// is never loaded into the candidate row.
 const CANDIDATES: &str = "\
 SELECT s.entry_id, s.section_id, s.kind, s.byte_start, s.byte_end, s.span_digest, \
        d.path, d.version, si.tokens, \
-       v.provider, v.model, v.model_version, v.dimensions, \
+       v.identity_hash, v.provider, v.model, v.model_version, v.dimensions, \
        CASE WHEN ?2 THEN v.embedding END AS embedding \
 FROM sections s \
 JOIN section_index si \
@@ -68,6 +71,7 @@ JOIN projection_cursors c \
   ON c.collection = d.collection AND c.entry_id = d.entry_id \
 LEFT JOIN vectors v \
   ON v.collection = s.collection AND v.entry_id = s.entry_id AND v.section_id = s.section_id \
+ AND v.identity_hash = ?4 AND v.section_fingerprint = s.fingerprint \
 WHERE s.collection = ?1 \
   AND c.index_ready = 1 \
   AND c.projected_version = d.version \
@@ -182,6 +186,18 @@ async fn search(
             return SpokeResult::Reject(reject);
         }
     }
+    let query_hash = match &input.query {
+        Some(query) => match identity_hash(
+            &query.identity.provider_id,
+            &query.identity.model_id,
+            &query.identity.model_version,
+            query.identity.dim,
+        ) {
+            SpokeResult::Ok(hash) => Some(hash),
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        },
+        None => None,
+    };
     let mut lease = match acquire(connection).await {
         SpokeResult::Ok(lease) => lease,
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
@@ -191,6 +207,7 @@ async fn search(
         .bind(collection)
         .bind(input.query.is_some())
         .bind(pinned)
+        .bind(query_hash)
         .fetch_all(&mut *lease)
         .await
     {
@@ -370,6 +387,19 @@ fn vector_similarity(
     row: &sqlx::sqlite::SqliteRow,
     query: &VectorQuery,
 ) -> SpokeResult<Option<f64>> {
+    let stored_hash: Option<String> = match row.try_get("identity_hash") {
+        Ok(stored_hash) => stored_hash,
+        Err(error) => return storage("the vector identity hash could not be read", &error),
+    };
+    let expected_hash = match identity_hash(
+        &query.identity.provider_id,
+        &query.identity.model_id,
+        &query.identity.model_version,
+        query.identity.dim,
+    ) {
+        SpokeResult::Ok(hash) => hash,
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
     let provider: Option<String> = match row.try_get("provider") {
         Ok(provider) => provider,
         Err(error) => return storage("the vector provider could not be read", &error),
@@ -390,7 +420,8 @@ fn vector_similarity(
         Ok(embedding) => embedding,
         Err(error) => return storage("the vector embedding could not be read", &error),
     };
-    let comparable = provider.as_deref() == Some(query.identity.provider_id.as_str())
+    let comparable = stored_hash.as_deref() == Some(expected_hash.as_str())
+        && provider.as_deref() == Some(query.identity.provider_id.as_str())
         && model.as_deref() == Some(query.identity.model_id.as_str())
         && model_version.as_deref() == Some(query.identity.model_version.as_str())
         && dimensions.and_then(|dimensions| usize::try_from(dimensions).ok())

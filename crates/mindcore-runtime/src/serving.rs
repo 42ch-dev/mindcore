@@ -1085,12 +1085,13 @@ impl MindcoreSurface {
     }
 
     /// Retire one serving identity: clear its in-memory query slot, then delete its stored
-    /// partition.
+    /// partitions.
     ///
     /// This is the one supported host entry, so rotating identity never means remembering both
-    /// halves. Returns how many stored vectors were deleted — zero for an identity with no rows —
-    /// and another identity keeps its rows and its query slot. An identity with no dimension is
-    /// refused as `InvalidInput`.
+    /// halves. All three stored partitions — memory records, document sections and knowledge
+    /// entries — are deleted in one transaction, and the returned count is their total: zero for
+    /// an identity with no rows. Another identity keeps its rows and its query slot. An identity
+    /// with no dimension is refused as `InvalidInput`.
     ///
     /// Call it between recalls: the surface does not drain a recall already in flight for
     /// `identity`, and a fill that commits afterwards re-creates rows this call deleted.
@@ -1112,7 +1113,36 @@ impl MindcoreSurface {
             Ok(lease) => lease,
             Err(_) => return admission_storage_unavailable(),
         };
-        vectors::delete_identity_vectors(&mut *lease, &hash).await
+        let mut guard = match TransactionGuard::begin(&mut lease, "BEGIN IMMEDIATE").await {
+            Ok(guard) => guard,
+            Err(_) => return admission_storage_unavailable(),
+        };
+        let memory = match vectors::delete_identity_vectors(&mut **guard, &hash).await {
+            SpokeResult::Ok(deleted) => deleted,
+            SpokeResult::Reject(reject) => {
+                let _ = guard.rollback().await;
+                return SpokeResult::Reject(reject);
+            }
+        };
+        let documents = match vectors::delete_document_identity_vectors(&mut **guard, &hash).await {
+            SpokeResult::Ok(deleted) => deleted,
+            SpokeResult::Reject(reject) => {
+                let _ = guard.rollback().await;
+                return SpokeResult::Reject(reject);
+            }
+        };
+        let knowledge = match vectors::delete_knowledge_identity_vectors(&mut **guard, &hash).await
+        {
+            SpokeResult::Ok(deleted) => deleted,
+            SpokeResult::Reject(reject) => {
+                let _ = guard.rollback().await;
+                return SpokeResult::Reject(reject);
+            }
+        };
+        if guard.commit().await.is_err() {
+            return admission_storage_unavailable();
+        }
+        SpokeResult::Ok(memory.saturating_add(documents).saturating_add(knowledge))
     }
 
     /// Install every served tool handler on `responder`.

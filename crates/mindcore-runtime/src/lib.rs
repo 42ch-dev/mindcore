@@ -73,8 +73,9 @@ pub use journal::journal_dir;
 pub use mind::Deliberation;
 #[cfg(feature = "spoke")]
 pub use mind::{
-    Capture, KnowledgePutOutcome, KnowledgeRetireOutcome, MemoryWriteOutcome, MemoryWriteReceipt,
-    MemoryWriteReceiptState, Mind, Recall,
+    Capture, CognitionAppendOutcome, CognitionAppendRequest, KnowledgePutOutcome,
+    KnowledgeRetireOutcome, MemoryWriteOutcome, MemoryWriteReceipt, MemoryWriteReceiptState, Mind,
+    Recall, ReindexVectorsReport, WriteLintRequest,
 };
 #[cfg(feature = "spoke")]
 pub use mindcore_base::boundary::CallerId;
@@ -82,6 +83,8 @@ pub use mindcore_base::boundary::CallerId;
 pub use mindcore_base::ids::MindId;
 #[cfg(feature = "spoke")]
 pub use mindcore_base::knowledge::KnowledgeScope;
+#[cfg(feature = "spoke")]
+pub use mindcore_base::write_lint::{WriteLintReport, WriteLintViolation};
 // The host-setup surface `Mind::open_authenticated` already takes: a host that links only this
 // crate builds its tenant, store and repository cache without naming the crates underneath.
 #[cfg(feature = "spoke")]
@@ -97,6 +100,8 @@ pub use crate::spoke::Cognition;
 pub use crate::spoke::reject::{
     is_read_only_secondary, read_only_secondary_reject, store_error_to_reject, READ_ONLY_SECONDARY,
 };
+#[cfg(feature = "spoke")]
+pub use mindcore_sqlite::vectors::identity_hash;
 #[cfg(feature = "spoke")]
 pub use mindcore_sqlite::{
     directory_leaf, is_tenant_token, regular_file_leaf, storage_leaf, AccessMode,

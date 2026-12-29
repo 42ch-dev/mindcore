@@ -312,6 +312,11 @@ path = "tests/tenant_repos.rs"
 required-features = ["spoke"]
 
 [[test]]
+name = "vector_reindex"
+path = "tests/vector_reindex.rs"
+required-features = ["spoke"]
+
+[[test]]
 name = "viewer_baseline"
 path = "tests/viewer_baseline.rs"
 required-features = ["spoke"]
@@ -320,6 +325,11 @@ required-features = ["spoke"]
 name = "workflows"
 path = "tests/workflows.rs"
 required-features = ["spoke", "deliberation"]
+
+[[test]]
+name = "write_lint_and_cognition"
+path = "tests/write_lint_and_cognition.rs"
+required-features = ["spoke"]
 
 [[test]]
 name = "write_split"
