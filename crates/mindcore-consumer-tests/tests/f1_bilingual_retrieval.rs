@@ -457,7 +457,7 @@ async fn f1_20_case_bilingual_retrieval_uses_served_hybrid_pipeline() {
         "reindex embedded document sections: {report:?}"
     );
     assert!(
-        report.knowledge_entries >= fact_summaries.len() + 1,
+        report.knowledge_entries > fact_summaries.len(),
         "reindex embedded knowledge entries including the carrier: {report:?}"
     );
     assert_eq!(
@@ -769,7 +769,7 @@ async fn f1_20_case_bilingual_retrieval_uses_served_hybrid_pipeline() {
             .position(|id| id == &case.target_id)
             .map(|index| index + 1);
         let top1 = rank == Some(1);
-        let top3 = matches!(rank, Some(1 | 2 | 3));
+        let top3 = matches!(rank, Some(1..=3));
         top1_hits += usize::from(top1);
         top3_hits += usize::from(top3);
         if case.vector_only && top3 {
