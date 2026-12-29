@@ -106,5 +106,9 @@
   {
     "file": "0027_memory_extensions.sql",
     "sha256": "4d205d9482e72d6b58b4fe16c544e71e316b78066531d77c58688d2c2a48a6a0"
+  },
+  {
+    "file": "0028_knowledge_vectors.sql",
+    "sha256": "56bdc16400ef48b8d8036911b109b425730d7987fc5e1087a31d17e6db526f5a"
   }
 ]

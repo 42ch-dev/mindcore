@@ -1133,3 +1133,37 @@ async fn bm25_ranks_english_cjk_single_char_and_mixed_queries() {
         "mixed ASCII+CJK match outranks ASCII-only partial match"
     );
 }
+
+/// A stored row is comparable only when its `identity_hash` is the query identity's canonical
+/// hash; a row with the same provider/model/version/dim tuple but a different partition hash is
+/// never loaded or fused, and the vector channel stays unavailable when it was the only row.
+#[tokio::test]
+async fn a_vector_with_another_identity_hash_is_not_compared() {
+    let temp = TempDir::new().expect("temporary root");
+    let connection = store(&temp, "identity_hash").await.connection();
+    seed(
+        &connection,
+        &projection(
+            "mind_a",
+            "spec.a",
+            &[vector_note("s1", r#"{"alpha":[0]}"#, vec![1.0, 0.0], "m")],
+        ),
+    )
+    .await;
+    // Stamp a foreign partition hash onto the stored row while keeping the same 4-tuple and
+    // bytes: only the canonical identity hash may unlock the vector channel.
+    sqlx::query("UPDATE vectors SET identity_hash = ?1")
+        .bind("0".repeat(64))
+        .execute(&mut *connection.acquire().await.expect("a lease"))
+        .await
+        .expect("repartition the fixture vector");
+    let admitted = visible(&[("spec.a", &["s1"])]);
+    let response = search(
+        &SqliteRetrieval::new(connection),
+        "mind_a",
+        &vector_input(PROBE_QUERY, 5, 8, admitted, vec![1.0, 0.0], "m"),
+    )
+    .await;
+    assert_eq!(response.readiness.vector, ChannelReadiness::Unavailable);
+    assert_eq!(response.candidates.len(), 1);
+}

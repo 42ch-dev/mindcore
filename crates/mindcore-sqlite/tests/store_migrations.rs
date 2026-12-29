@@ -1215,3 +1215,139 @@ async fn a_database_before_memory_extensions_defaults_and_enforces_object_check(
 
     store.close().await;
 }
+
+/// A store written before `0028` reopens, keeps its authoritative rows, drops the old
+/// identity-less derived vector cache, and gains the identity-partitioned `vectors` shape and
+/// `knowledge_vectors` table.
+///
+/// Mutation: drop the `vectors` rebuild from `0028` and the old columns remain; omit
+/// `knowledge_vectors` and its usability check fails; remove a preserved row and the snapshot
+/// check fails.
+#[tokio::test]
+async fn a_database_before_knowledge_vectors_takes_0028() {
+    let temp = tempfile::tempdir().expect("private temporary root");
+    let path = temp.path().join("mindcore.db");
+
+    let embedded = sqlx::migrate!("./migrations");
+    assert_published_bytes(&embedded);
+    let expected = embedded_versions(&embedded);
+    let previous = sqlx::migrate::Migrator {
+        migrations: std::borrow::Cow::Owned(
+            embedded
+                .migrations
+                .iter()
+                .filter(|migration| migration.version <= 27)
+                .cloned()
+                .collect(),
+        ),
+        ignore_missing: true,
+        ..embedded
+    };
+    let mut connection = raw_connection(&path).await;
+    previous
+        .run(&mut connection)
+        .await
+        .expect("write a 0027 database");
+    sqlx::query(
+        "INSERT INTO knowledge_entries \
+         (collection, entry_id, revision, payload, created_at, updated_at) \
+         VALUES ('mind:spc_wren', 'entry_v28', 3, '{\"title\":\"Kept\"}', \
+                 '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+    )
+    .execute(&mut connection)
+    .await
+    .expect("seed a knowledge entry");
+    sqlx::query(
+        "INSERT INTO vectors \
+         (collection, entry_id, section_id, provider, model, model_version, dimensions, embedding) \
+         VALUES ('mind:spc_wren', 'doc_v28', 's1', 'p', 'm', '1', 1, x'0000803f')",
+    )
+    .execute(&mut connection)
+    .await
+    .expect("seed an old derived vector row");
+    connection.close().await.expect("close the raw connection");
+
+    let store = MindStore::open(&path)
+        .await
+        .expect("a 0027 database takes migration 0028");
+    let applied: Vec<i64> =
+        sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(&mut *hold(&store).await)
+            .await
+            .expect("read the applied set");
+    assert_eq!(applied, expected, "every appended file applied");
+
+    let kept: (String, i64, String) = sqlx::query_as(
+        "SELECT payload, revision, updated_at FROM knowledge_entries \
+         WHERE collection = 'mind:spc_wren' AND entry_id = 'entry_v28'",
+    )
+    .fetch_one(&mut *hold(&store).await)
+    .await
+    .expect("the knowledge entry survives 0028");
+    assert_eq!(
+        kept,
+        (
+            "{\"title\":\"Kept\"}".to_string(),
+            3,
+            "2026-12-01T00:00:00Z".to_string()
+        )
+    );
+
+    let columns: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM pragma_table_info('vectors') ORDER BY cid",
+    )
+    .fetch_all(&mut *hold(&store).await)
+    .await
+    .expect("read the rebuilt vectors columns");
+    assert_eq!(
+        columns,
+        vec![
+            "collection",
+            "entry_id",
+            "section_id",
+            "identity_hash",
+            "provider",
+            "model",
+            "model_version",
+            "dimensions",
+            "embedding",
+        ],
+        "vectors carries the identity partition column"
+    );
+    let dropped: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM vectors")
+        .fetch_one(&mut *hold(&store).await)
+        .await
+        .expect("count the rebuilt vector cache");
+    assert_eq!(dropped, 0, "the derived cache rows are dropped on rebuild");
+
+    let hash = "a".repeat(64);
+    sqlx::query(
+        "INSERT INTO vectors \
+         (collection, entry_id, section_id, identity_hash, provider, model, model_version, \
+          dimensions, embedding) \
+         VALUES ('mind:spc_wren', 'doc_v28', 's1', ?, 'p', 'm', '1', 1, x'0000803f')",
+    )
+    .bind(&hash)
+    .execute(&mut *hold(&store).await)
+    .await
+    .expect("the rebuilt vectors table accepts identity-partitioned rows");
+    sqlx::query(
+        "INSERT INTO knowledge_vectors \
+         (collection, entry_id, identity_hash, revision, provider_id, model_id, model_version, \
+          dim, embedding) \
+         VALUES ('mind:spc_wren', 'entry_v28', ?, 3, 'p', 'm', '1', 1, x'0000803f')",
+    )
+    .bind(&hash)
+    .execute(&mut *hold(&store).await)
+    .await
+    .expect("the knowledge_vectors table is usable after upgrade");
+    let stored: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM knowledge_vectors WHERE collection = 'mind:spc_wren' \
+         AND entry_id = 'entry_v28' AND revision = 3",
+    )
+    .fetch_one(&mut *hold(&store).await)
+    .await
+    .expect("read the knowledge vector row");
+    assert_eq!(stored, 1);
+    store.close().await;
+}

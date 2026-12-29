@@ -359,7 +359,7 @@ pub async fn read_document_in(
 
     let vectors = match sqlx::query(
         "SELECT section_id, provider, model, model_version, dimensions, embedding \
-         FROM vectors WHERE collection = ? AND entry_id = ? ORDER BY section_id",
+         FROM vectors WHERE collection = ? AND entry_id = ? ORDER BY section_id, identity_hash",
     )
     .bind(collection)
     .bind(entry_id)
@@ -702,6 +702,60 @@ pub async fn replace_document(
     }
 }
 
+/// Replace one document's derived rows while preserving its existing section vectors when the
+/// supplied rows carry none.
+///
+/// This is the catch-up/reindex path: a step that recompiles content writes no embeddings, yet
+/// the identity-partitioned `vectors` rows already stored for sections that survive the
+/// replacement keep their exact `identity_hash` partition. When `rows.vectors` is non-empty the
+/// supplied set wins unchanged.
+pub async fn replace_document_preserving_vectors(
+    connection: &ConnectionHandle,
+    predecessor: Option<&CursorFence>,
+    rows: &ProjectionRows,
+) -> SpokeResult<bool> {
+    if !rows.vectors.is_empty() {
+        return replace_document(connection, predecessor, rows).await;
+    }
+    let mut preserved = ok!(acquire(connection).await);
+    let document = &rows.document;
+    let stored = sqlx::query(
+        "SELECT section_id, provider, model, model_version, dimensions, embedding \
+         FROM vectors WHERE collection = ? AND entry_id = ? ORDER BY section_id, identity_hash",
+    )
+    .bind(&document.collection)
+    .bind(&document.entry_id)
+    .fetch_all(&mut *preserved)
+    .await;
+    drop(preserved);
+    let stored = match stored {
+        Ok(rows) => rows,
+        Err(error) => return storage("the existing section vectors could not be read", &error),
+    };
+    let live: std::collections::BTreeSet<&str> =
+        rows.sections.iter().map(|section| section.section_id.as_str()).collect();
+    let mut vectors = Vec::with_capacity(stored.len());
+    for row in &stored {
+        let section_id: String = row.get(0);
+        if !live.contains(section_id.as_str()) {
+            continue;
+        }
+        vectors.push(VectorRow {
+            section_id,
+            provider: row.get(1),
+            model: row.get(2),
+            model_version: row.get(3),
+            dimensions: ok!(offset(row.get::<i64, _>(4), "dimensions")),
+            embedding: row.get(5),
+        });
+    }
+    let preserved_rows = ProjectionRows {
+        vectors,
+        ..rows.clone()
+    };
+    replace_document(connection, predecessor, &preserved_rows).await
+}
+
 /// Record the compiler version the projection was last rebuilt for (`projection-engine.md` §3.2).
 ///
 /// A rebuild marker, not an epoch: it fences no write and never appears in a receipt, so only the
@@ -814,19 +868,31 @@ async fn write_rows(conn: &mut SqliteConnection, rows: &ProjectionRows) -> Spoke
     }
 
     for vector in &rows.vectors {
+        let dimensions = ok!(stored_integer(vector.dimensions, "dimensions"));
+        let dim = match usize::try_from(vector.dimensions) {
+            Ok(dim) => dim,
+            Err(_) => return invalid(format!("dimensions {} are not representable", vector.dimensions)),
+        };
+        let hash = ok!(crate::vectors::identity_hash(
+            &vector.provider,
+            &vector.model,
+            &vector.model_version,
+            dim,
+        ));
         let written = sqlx::query(
             "INSERT INTO vectors \
-             (collection, entry_id, section_id, provider, model, model_version, dimensions, \
-              embedding) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+             (collection, entry_id, section_id, identity_hash, provider, model, model_version, \
+              dimensions, embedding) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&document.collection)
         .bind(&document.entry_id)
         .bind(&vector.section_id)
+        .bind(hash)
         .bind(&vector.provider)
         .bind(&vector.model)
         .bind(&vector.model_version)
-        .bind(ok!(stored_integer(vector.dimensions, "dimensions")))
+        .bind(dimensions)
         .bind(&vector.embedding)
         .execute(&mut *conn)
         .await;

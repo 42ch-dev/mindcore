@@ -154,6 +154,7 @@ async fn the_seven_derived_tables_carry_the_declared_columns() {
                 "collection",
                 "entry_id",
                 "section_id",
+                "identity_hash",
                 "provider",
                 "model",
                 "model_version",
