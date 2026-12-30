@@ -6,7 +6,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::task::Poll;
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use mindcore_nshm::{
@@ -415,6 +415,117 @@ async fn a_deliberate_step_deadline_finishes_with_a_bounded_refusal() {
         cognition.is_none(),
         "a timed-out deliberation writes nothing"
     );
+    host.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_timed_out_call_accepts_a_late_answer_only_once() {
+    let (host, carrier) = host().await;
+    host.client
+        .with_mut(|client| client.set_providers(None, Some(Arc::new(AutoPolicy)), None));
+    let handle = open_handle(&host.client).await;
+    let mut input = deliberate_input(&carrier);
+    input.timeout_ms = 50;
+
+    let step = tokio::time::timeout(
+        Duration::from_secs(5),
+        MindHandle::deliberate_step(handle.clone(), input),
+    )
+    .await
+    .expect("deliberateStep answers within the guard")
+    .expect("the run publishes its pending call");
+    let call_id = step.request.expect("a pending call").call_id;
+
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let first = MindHandle::deliberate_answer(
+        handle.clone(),
+        DeliberateAnswerInput {
+            call_id: call_id.clone(),
+            verdict: promote_verdict(),
+        },
+    )
+    .await
+    .expect("the first late answer observes the finished refusal");
+    assert_eq!(first.kind, ReasonerStepKind::Finished);
+    let error = first.error.expect("a timeout finishes with a refusal");
+    assert_eq!(
+        error
+            .details
+            .as_ref()
+            .and_then(|details| details.get("kind")),
+        Some(&json!("deadline_exceeded"))
+    );
+
+    let (_, _, details) = refusal(
+        MindHandle::deliberate_answer(
+            handle.clone(),
+            DeliberateAnswerInput {
+                call_id,
+                verdict: promote_verdict(),
+            },
+        )
+        .await
+        .expect_err("a repeated late answer refuses"),
+    );
+    assert_eq!(details["reason"], "NO_PENDING_REASONER_CALL");
+    host.shutdown().await;
+}
+
+#[tokio::test]
+async fn dropping_deliberate_step_and_answer_futures_cancels_and_allows_a_new_start() {
+    let (host, carrier) = host().await;
+    host.client
+        .with_mut(|client| client.set_providers(None, Some(Arc::new(AutoPolicy)), None));
+    let handle = open_handle(&host.client).await;
+
+    {
+        let mut pending = Box::pin(MindHandle::deliberate_step(
+            handle.clone(),
+            deliberate_input(&carrier),
+        ));
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        assert!(
+            matches!(pending.as_mut().poll(&mut cx), Poll::Pending),
+            "the first poll awaits the first reasoner step"
+        );
+        drop(pending);
+    }
+
+    let step = tokio::time::timeout(
+        Duration::from_secs(5),
+        MindHandle::deliberate_step(handle.clone(), deliberate_input(&carrier)),
+    )
+    .await
+    .expect("a subsequent start answers within the guard")
+    .expect("a dropped step future leaves no active run behind");
+    assert_eq!(step.kind, ReasonerStepKind::Needs);
+    let call_id = step.request.expect("a pending call").call_id;
+    {
+        let mut pending = Box::pin(MindHandle::deliberate_answer(
+            handle.clone(),
+            DeliberateAnswerInput {
+                call_id,
+                verdict: promote_verdict(),
+            },
+        ));
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        assert!(
+            matches!(pending.as_mut().poll(&mut cx), Poll::Pending),
+            "the first poll awaits the next event"
+        );
+        drop(pending);
+    }
+
+    let next = tokio::time::timeout(
+        Duration::from_secs(5),
+        MindHandle::deliberate_step(handle.clone(), deliberate_input(&carrier)),
+    )
+    .await
+    .expect("a start after a dropped answer answers within the guard")
+    .expect("a dropped answer future leaves no active run behind");
+    assert_eq!(next.kind, ReasonerStepKind::Needs);
     host.shutdown().await;
 }
 

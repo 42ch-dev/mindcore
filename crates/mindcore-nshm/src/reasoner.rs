@@ -9,6 +9,7 @@
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
 
@@ -133,12 +134,22 @@ pub struct DeliberateStep {
     pub error: Option<MindcoreRefusal>,
 }
 
+/// Process-wide monotonic sequence making every reasoner `callId` unique across runs/handles.
+static NEXT_CALL_ID: AtomicU64 = AtomicU64::new(0);
+
+/// Allocates one process-unique reasoner call id.
+fn next_call_id() -> String {
+    format!(
+        "call-{}",
+        NEXT_CALL_ID.fetch_add(1, AtomicOrdering::SeqCst) + 1
+    )
+}
+
 /// The shared state one bridged run publishes steps and results through.
 struct RunState {
     pending: Option<ReasonerStepRequest>,
     reply: Option<JsonValue>,
     terminal: Option<RunOutcome>,
-    call_seq: u64,
     cancelled: bool,
     /// The call whose reasoner future was dropped, so its late answer observes cancellation.
     dropped_call: Option<String>,
@@ -161,7 +172,6 @@ impl Bridge {
                 pending: None,
                 reply: None,
                 terminal: None,
-                call_seq: 0,
                 cancelled: false,
                 dropped_call: None,
                 step_wakers: Vec::new(),
@@ -225,6 +235,7 @@ impl Bridge {
             let mut state = self.lock();
             let Some(pending) = &state.pending else {
                 if state.cancelled && state.dropped_call.as_deref() == Some(call_id) {
+                    state.dropped_call = None;
                     return Ok(());
                 }
                 return Err(invalid_input(
@@ -291,8 +302,7 @@ impl Reasoner for ChannelReasoner {
                             "a reasoner call is already pending".to_owned(),
                         ));
                     }
-                    state.call_seq += 1;
-                    let call_id = format!("call-{}", state.call_seq);
+                    let call_id = next_call_id();
                     state.pending = Some(ReasonerStepRequest {
                         call_id: call_id.clone(),
                         task_kind: task_kind_name(request.task_kind),

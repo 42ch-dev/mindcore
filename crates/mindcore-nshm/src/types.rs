@@ -3,7 +3,7 @@
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Waker};
 
 use mindcore_runtime::minds::{CreateMind, Mind as MindRecord, MindStatus};
@@ -221,7 +221,15 @@ struct ClientState {
     /// `true` once SQLite is `ReadWrite`, the writable `GitDocumentStore` is open, AND
     /// `activation::activate` has succeeded for this client.
     writer_ready: Arc<AtomicBool>,
+    /// Every open handle's active-run slot; client close/drop cancels each live one.
+    active_runs: ActiveSlots,
 }
+
+/// One handle's active bridged reasoner run slot.
+type ActiveSlot = Arc<Mutex<Option<ActiveRun>>>;
+
+/// The weak registry of a client's open handles' active-run slots.
+type ActiveSlots = Arc<Mutex<Vec<Weak<Mutex<Option<ActiveRun>>>>>>;
 
 /// An owning client: one authority database, one tenant and one fixed
 /// authenticated principal, shared by every Mind handle it opens.
@@ -258,6 +266,7 @@ impl Drop for MindcoreClient {
         // they exit and free the file claim on their own, and a host that needs the claim gone
         // before it returns awaits `close`.
         if let Some(state) = self.state.take() {
+            cancel_registered(&state.active_runs);
             request_close(state.tenant.connection.close());
             request_close(state.store.connection().close());
         }
@@ -378,6 +387,7 @@ impl MindcoreClient {
                 journal,
                 adoption,
                 writer_ready,
+                active_runs: Arc::new(Mutex::new(Vec::new())),
             })),
             providers: MindProviders::default(),
         })
@@ -573,6 +583,7 @@ impl MindcoreClient {
             Arc::clone(&state.writer_ready),
             state.journal.is_some(),
             closed,
+            Arc::clone(&state.active_runs),
         ))
     }
 
@@ -654,6 +665,7 @@ impl MindcoreClient {
             Arc::clone(&state.writer_ready),
             state.journal.is_some(),
             closed,
+            Arc::clone(&state.active_runs),
         ))
     }
 
@@ -674,6 +686,7 @@ impl MindcoreClient {
         let Some(state) = state else {
             return Ok(());
         };
+        cancel_registered(&state.active_runs);
         // Both handles are clone-safe and idempotent, so a caller arriving while the first still
         // waits for the worker is served that same acknowledgement instead of a premature answer.
         let tenant = state.tenant.connection.close().await;
@@ -744,7 +757,8 @@ struct BridgeRun {
     mind_id: String,
     store: Arc<MindStore>,
     context: OpenContext,
-    active: Arc<Mutex<Option<ActiveRun>>>,
+    active: ActiveSlot,
+    bridge: Arc<Bridge>,
 }
 
 /// The one active bridged reasoner run of one handle.
@@ -775,7 +789,7 @@ pub struct MindHandle {
     /// The owning client's flag: closing the client closes every handle it opened.
     client_closed: Arc<AtomicBool>,
     /// The one active bridged reasoner run, if one is waiting for steps or an answer.
-    active: Arc<Mutex<Option<ActiveRun>>>,
+    active: ActiveSlot,
     closed: bool,
 }
 
@@ -1039,17 +1053,20 @@ impl MindHandle {
             store,
             context,
             active,
+            bridge,
             ..
-        } = Self::bridged_run_context(&this)?;
-        let bridge = Arc::new(Bridge::new(RunKind::Deliberate));
+        } = Self::bridged_run_context(&this, RunKind::Deliberate)?;
+        let guard = BridgeGuard::arm(Arc::clone(&active), Arc::clone(&bridge));
         let bridge_for_task = Arc::clone(&bridge);
         let task = background(async move {
             let outcome =
                 run_deliberate(store, context, mind_id, input, Arc::clone(&bridge_for_task)).await;
             bridge_for_task.finish(RunOutcome::Deliberate(outcome));
         });
-        store_run(&active, &bridge, Box::new(move || task.abort()));
-        Ok(deliberate_step_of(bridge.next_event().await))
+        install_abort(&active, &bridge, Box::new(move || task.abort()));
+        let event = bridge.next_event().await;
+        guard.disarm();
+        Ok(deliberate_step_of(event))
     }
 
     /// Answers the pending reasoner call of the active bridged deliberation run and answers the
@@ -1062,9 +1079,11 @@ impl MindHandle {
         this: Instance<Self>,
         input: DeliberateAnswerInput,
     ) -> Result<DeliberateStep, JsError> {
-        let bridge = Self::active_bridge(&this)?;
-        let step = answer_event(&bridge, &input.call_id, input.verdict).await?;
-        Ok(deliberate_step_of(step))
+        let (bridge, active) = Self::active_bridge(&this)?;
+        let guard = BridgeGuard::arm(active, Arc::clone(&bridge));
+        let result = answer_event(&bridge, &input.call_id, input.verdict).await;
+        guard.disarm();
+        Ok(deliberate_step_of(result?))
     }
 
     /// Reads this Mind's committed cognition, or `null` for a Mind that has judged nothing.
@@ -1323,8 +1342,9 @@ impl MindHandle {
             store,
             context,
             active,
-        } = Self::bridged_run_context(&this)?;
-        let bridge = Arc::new(Bridge::new(RunKind::Absorb));
+            bridge,
+        } = Self::bridged_run_context(&this, RunKind::Absorb)?;
+        let guard = BridgeGuard::arm(Arc::clone(&active), Arc::clone(&bridge));
         let store = Arc::clone(&store);
         let bridge_for_task = Arc::clone(&bridge);
         let task = background(async move {
@@ -1339,8 +1359,10 @@ impl MindHandle {
             .await;
             bridge_for_task.finish(RunOutcome::Absorb(outcome));
         });
-        store_run(&active, &bridge, Box::new(move || task.abort()));
-        Ok(absorb_step_of(bridge.next_event().await))
+        install_abort(&active, &bridge, Box::new(move || task.abort()));
+        let event = bridge.next_event().await;
+        guard.disarm();
+        Ok(absorb_step_of(event))
     }
 
     /// Answers the pending reasoner call of the active bridged absorb run and answers the next
@@ -1352,9 +1374,11 @@ impl MindHandle {
         this: Instance<Self>,
         input: AbsorbAnswerInput,
     ) -> Result<AbsorbStep, JsError> {
-        let bridge = Self::active_bridge(&this)?;
-        let step = answer_event(&bridge, &input.call_id, input.verdict).await?;
-        Ok(absorb_step_of(step))
+        let (bridge, active) = Self::active_bridge(&this)?;
+        let guard = BridgeGuard::arm(active, Arc::clone(&bridge));
+        let result = answer_event(&bridge, &input.call_id, input.verdict).await;
+        guard.disarm();
+        Ok(absorb_step_of(result?))
     }
 
     /// Copies one shared entry into this Mind under a required caller key.
@@ -1508,38 +1532,39 @@ impl MindHandle {
         cancel_active(&self.active);
     }
 
-    /// The live authority and open context a bridged run needs before spawning its task.
-    fn bridged_run_context(this: &Instance<Self>) -> Result<BridgeRun, JsError> {
+    /// The live authority, open context and atomically reserved active slot a bridged run needs.
+    fn bridged_run_context(this: &Instance<Self>, kind: RunKind) -> Result<BridgeRun, JsError> {
         let (_, principal_id, mind_id) = Self::writable_writer(this)?;
-        this.with(|handle| {
-            let mut slot = handle
-                .active
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            if slot.as_ref().is_some_and(|run| !run.bridge.is_finished()) {
-                return Err(invalid_input(
-                    "REASONER_RUN_IN_PROGRESS",
-                    "one bridged reasoner run is already active on this handle",
-                ));
+        let (active, store, context) = this.with(|handle| {
+            (
+                Arc::clone(&handle.active),
+                Arc::clone(&handle.store),
+                handle.open.clone(),
+            )
+        });
+        let (bridge, previous) = reserve_run(&active, kind)?;
+        if let Some(mut run) = previous {
+            cancel_run(&run.bridge);
+            if let Some(abort) = run.abort.take() {
+                abort();
             }
-            *slot = None;
-            drop(slot);
-            Ok(BridgeRun {
-                principal_id,
-                mind_id,
-                store: Arc::clone(&handle.store),
-                context: handle.open.clone(),
-                active: Arc::clone(&handle.active),
-            })
+        }
+        Ok(BridgeRun {
+            principal_id,
+            mind_id,
+            store,
+            context,
+            active,
+            bridge,
         })
     }
 
     /// The active bridged reasoner run's bridge; a finished run holds no pending call.
-    fn active_bridge(this: &Instance<Self>) -> Result<Arc<Bridge>, JsError> {
+    fn active_bridge(this: &Instance<Self>) -> Result<(Arc<Bridge>, ActiveSlot), JsError> {
         Self::live(this)?;
         this.with(|handle| {
-            handle
-                .active
+            let active = Arc::clone(&handle.active);
+            let bridge = active
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
                 .as_ref()
@@ -1549,7 +1574,8 @@ impl MindHandle {
                         "NO_PENDING_REASONER_CALL",
                         "no reasoner call is waiting for an answer",
                     )
-                })
+                })?;
+            Ok((bridge, active))
         })
     }
 
@@ -1658,7 +1684,16 @@ impl MindHandle {
         writer_ready: Arc<AtomicBool>,
         has_journal: bool,
         client_closed: Arc<AtomicBool>,
+        active_runs: ActiveSlots,
     ) -> Self {
+        let active = Arc::new(Mutex::new(None));
+        {
+            let mut slots = active_runs
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            slots.retain(|weak| weak.strong_count() > 0);
+            slots.push(Arc::downgrade(&active));
+        }
         Self {
             info,
             principal_id,
@@ -1668,34 +1703,54 @@ impl MindHandle {
             writer_ready,
             has_journal,
             client_closed,
-            active: Arc::new(Mutex::new(None)),
+            active,
             closed: false,
         }
     }
 }
 
-/// Installs one run in the handle's single active slot, aborting any previous finished run.
-fn store_run(
-    active: &Arc<Mutex<Option<ActiveRun>>>,
-    bridge: &Arc<Bridge>,
-    abort: Box<dyn FnOnce() + Send>,
-) {
-    let previous = {
-        let mut slot = active.lock().unwrap_or_else(|error| error.into_inner());
-        slot.replace(ActiveRun {
-            bridge: Arc::clone(bridge),
-            abort: Some(abort),
-        })
-    };
-    if let Some(mut run) = previous
-        && let Some(abort) = run.abort.take()
+/// Atomically checks the active slot and reserves it for a fresh bridge of `kind`.
+///
+/// A concurrent start refuses `REASONER_RUN_IN_PROGRESS` instead of replacing an unfinished run.
+fn reserve_run(
+    active: &ActiveSlot,
+    kind: RunKind,
+) -> Result<(Arc<Bridge>, Option<ActiveRun>), JsError> {
+    let mut slot = active.lock().unwrap_or_else(|error| error.into_inner());
+    if slot.as_ref().is_some_and(|run| !run.bridge.is_finished()) {
+        return Err(invalid_input(
+            "REASONER_RUN_IN_PROGRESS",
+            "one bridged reasoner run is already active on this handle",
+        ));
+    }
+    let previous = slot.take();
+    let bridge = Arc::new(Bridge::new(kind));
+    *slot = Some(ActiveRun {
+        bridge: Arc::clone(&bridge),
+        abort: None,
+    });
+    Ok((bridge, previous))
+}
+
+/// Installs the spawned task's abort handle on the already-reserved active run.
+///
+/// If the reservation was cancelled or closed while the task was starting, the task is aborted
+/// immediately instead of leaving an orphan run.
+fn install_abort(active: &ActiveSlot, bridge: &Arc<Bridge>, abort: Box<dyn FnOnce() + Send>) {
+    let mut abort = Some(abort);
     {
+        let mut slot = active.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(run) = slot.as_mut().filter(|run| Arc::ptr_eq(&run.bridge, bridge)) {
+            run.abort = abort.take();
+        }
+    }
+    if let Some(abort) = abort {
         abort();
     }
 }
 
 /// Wakes one run's pending waiters and aborts its task when the handle closes or drops.
-fn cancel_active(active: &Arc<Mutex<Option<ActiveRun>>>) {
+fn cancel_active(active: &ActiveSlot) {
     let run = active
         .lock()
         .unwrap_or_else(|error| error.into_inner())
@@ -1708,10 +1763,85 @@ fn cancel_active(active: &Arc<Mutex<Option<ActiveRun>>>) {
     }
 }
 
+/// Cancels every live handle's active run when its owning client closes or drops.
+fn cancel_registered(active_runs: &ActiveSlots) {
+    let live = {
+        let mut slots = active_runs
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut live = Vec::with_capacity(slots.len());
+        slots.retain(|weak| match weak.upgrade() {
+            Some(active) => {
+                live.push(active);
+                true
+            }
+            None => false,
+        });
+        live
+    };
+    for active in live {
+        cancel_active(&active);
+    }
+}
+
 /// Drops the handle's active run so an abandoned handle wakes its waiters and its task stops.
 impl Drop for MindHandle {
     fn drop(&mut self) {
         cancel_active(&self.active);
+    }
+}
+
+/// Cancels a bridge run and aborts its task if the host driver future is dropped early.
+struct BridgeGuard {
+    active: ActiveSlot,
+    bridge: Arc<Bridge>,
+    armed: bool,
+}
+
+impl BridgeGuard {
+    /// Arms a guard for one host driver call.
+    fn arm(active: ActiveSlot, bridge: Arc<Bridge>) -> Self {
+        Self {
+            active,
+            bridge,
+            armed: true,
+        }
+    }
+
+    /// Disarms the guard on normal return so dropping the returned value does not cancel.
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for BridgeGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let run = {
+            let mut slot = self
+                .active
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if slot
+                .as_ref()
+                .is_some_and(|run| Arc::ptr_eq(&run.bridge, &self.bridge))
+            {
+                slot.take()
+            } else {
+                None
+            }
+        };
+        match run {
+            Some(mut run) => {
+                cancel_run(&run.bridge);
+                if let Some(abort) = run.abort.take() {
+                    abort();
+                }
+            }
+            None => cancel_run(&self.bridge),
+        }
     }
 }
 
@@ -1916,6 +2046,49 @@ mod tests {
         assert_eq!(
             effective_access_mode_kind(AccessMode::ReadOnly, true),
             AccessModeKind::ReadOnly
+        );
+    }
+
+    #[test]
+    fn a_barrier_synchronized_pair_of_starts_reserves_exactly_one_bridge() {
+        let active = Arc::new(Mutex::new(None));
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let threads: Vec<_> = (0..2)
+            .map(|_| {
+                let active = Arc::clone(&active);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    reserve_run(&active, RunKind::Absorb).map(|(bridge, _)| bridge)
+                })
+            })
+            .collect();
+        let results: Vec<_> = threads
+            .into_iter()
+            .map(|thread| thread.join().expect("the start thread joins"))
+            .collect();
+        let wins = results.iter().filter(|result| result.is_ok()).count();
+        assert_eq!(wins, 1, "exactly one simultaneous start must win");
+        let error = results
+            .into_iter()
+            .find_map(Result::err)
+            .expect("the losing start refuses");
+        let JsError::Fields(fields) = error else {
+            panic!("expected structured refusal, got {error:?}");
+        };
+        assert_eq!(
+            fields
+                .field("details")
+                .and_then(|details| details.get("reason")),
+            Some(&JsonValue::String("REASONER_RUN_IN_PROGRESS".to_owned()))
+        );
+        cancel_active(&active);
+        assert!(
+            active
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .is_none(),
+            "cleanup cancels the winning run"
         );
     }
 
