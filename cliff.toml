@@ -45,26 +45,27 @@ commit_parsers = [
   { message = "(?i)iteration/v0-iter", skip = true },
   # Plan merge-only integration lines (no product delta)
   { message = "(?i)merge\\(plan\\)", skip = true },
+  # Breaking changes are classified first, including breaking chore/refactor/style/test
   { footer = "BREAKING[ -]CHANGE:", group = "Breaking" },
   { message = "^[A-Za-z0-9_-]+(\\([^)]*\\))?!:", group = "Breaking" },
-  { message = "^chore\\(release\\)", skip = true },
-  { message = "^chore\\(plan\\)", skip = true },
-  { message = "^chore\\(deps", skip = true },
-  { message = "^merge:", skip = true },
-  { message = "^[Mm]erge ", skip = true },
+  # Internal fixups dress up as fixes but carry no user-facing defect
+  { message = "^fix\\((test|ci|lint|clippy|fmt)([^)]*)\\)", skip = true },
+  { message = "^fix(\\([^)]*\\))?:\\s*(test|ci|lint|clippy|fmt)\\b", skip = true },
   { message = "^feat", group = "Added" },
   { message = "^fix", group = "Fixed" },
   { message = "^docs?", group = "Documentation" },
   { message = "^perf", group = "Changed" },
-  { message = "^refactor", group = "Changed" },
-  { message = "^style", group = "Changed" },
-  { message = "^test", group = "Changed" },
   { message = "^revert", group = "Changed" },
-  { message = "^ci", group = "Internal" },
-  { message = "^chore", group = "Internal" },
-  { message = "^build", group = "Internal" },
+  { message = "^merge:", skip = true },
+  { message = "^[Mm]erge ", skip = true },
+  { message = "^chore", skip = true },
+  { message = "^ci", skip = true },
+  { message = "^build", skip = true },
+  { message = "^test", skip = true },
+  { message = "^style", skip = true },
+  { message = "^refactor", skip = true },
   # Catch-all: nothing renders under an empty heading.
-  { message = ".*", group = "Internal" },
+  { message = ".*", skip = true },
 ]
-filter_commits = false
+filter_commits = true
 fail_on_unmatched_commit = false

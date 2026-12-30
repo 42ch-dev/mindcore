@@ -356,7 +356,7 @@ jobs:
       # Every test here builds its own throwaway repository, so no tags or
       # history are needed from this checkout.
       - name: Test the release checkers
-        run: node --test tooling/semver/check.test.mjs tooling/migrations/check.test.mjs tooling/release/reconcile-intents.test.mjs tooling/eval/manifest.test.mjs tooling/eval/build-corpus.test.mjs tooling/eval/validate-questions.test.mjs tooling/eval/pilot-40.test.mjs
+        run: node --test tooling/semver/check.test.mjs tooling/migrations/check.test.mjs tooling/release/reconcile-intents.test.mjs tooling/release/refresh-nsh-api.test.mjs tooling/eval/manifest.test.mjs tooling/eval/build-corpus.test.mjs tooling/eval/validate-questions.test.mjs tooling/eval/pilot-40.test.mjs
       - name: Test the docs-only classifier
         run: node --test tooling/ci/docs-only.test.mjs
       - name: Test the affected-package selector
