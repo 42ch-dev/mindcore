@@ -1,5 +1,107 @@
 # Changelog
 
+## [0.6.0] - 2026-12-30
+
+### Added
+
+- **sqlite:** Add migration 0028 identity-partitioned vector store
+
+- **runtime:** Rank frame knowledge and fill vector caches
+
+- **runtime:** Add shared Write Lint and controlled cognition append
+
+- **runtime:** Re-export canonical vector identity hash
+
+- **cli:** Add write lint precheck, cognition append, and LLM-friendly MCP schemas
+
+- **cli:** Add opt-in embed feature, embed config, reindex and mind_reindex_vectors
+
+- **nshm:** Expose search, vector reindex, write lint and cognition append
+
+- **nshm:** Add pull-based reasoner step/answer bridge
+
+- **viewer:** Order preview knowledge by frame and backfill vectors
+
+### Changed
+
+- **mind-viewer:** Stabilize nsh test writer ownership and mount waits
+
+- **knowledge:** Lock pin exclusion digest and cursor parity
+
+- **runtime:** Allowlist T1 vector delete declarations
+
+- **runtime:** Add Write Lint engine and cognition append contract tests
+
+- **consumer-tests:** Add F1 bilingual retrieval journey and sync specs
+
+- Format Track 1 owned files
+
+- **consumer-tests:** Update empirical probe section vector insert for identity hash
+
+- Format runtime identity_hash re-export
+
+- **consumer-tests:** Resolve clippy lints in F1 retrieval test
+
+- **spi:** Keep frame test helper free of frame type
+
+- **cli:** Add F2 blank-agent MCP closure and embed loopback test
+
+- **nshm:** Prove real reindex backfill flips frame vector readiness to served
+
+### Documentation
+
+- **readme:** Restore optional embed installs and update source alignment
+
+- **cli:** Sync skill, spec, and docs for Living Mind surface
+
+- **nshm,viewer:** Update tracked specs and DESIGN for additive surface, reasoner bridge and preview backfill
+
+- **mind-viewer:** Align borrowed client access-mode description
+
+- Align README, guides, and crate docs with current source
+
+- Correct search_with_vector fallback wording in README
+
+- Clarify search fallback conditions in README
+
+### Fixed
+
+- **debt:** Resolve T1 Rust and docs debt issues
+
+- **spi:** Use sort_by_key for fact knowledge ordering
+
+- **runtime:** Remove redundant closure in vector reindex
+
+- **runtime:** Preserve zero-candidate blank memory capture path
+
+- **write-lint:** Scan knowledge fields and align lint_write parity
+
+- **kernel:** Address PR #311 CI, inspector and mgr verification findings
+
+- **kernel:** Close Dual QC, inspector and mgr findings for PR #311
+
+- **kernel:** Close auto-fill transaction leak, retire index and spec accuracy
+
+- **cli:** Close Track 2 verifier gaps G1-G5
+
+- **cli:** Honor knowledge shorthand content and short-circuit mcp execute
+
+- **nshm:** Harden reasoner bridge concurrency, call ids and cancellation
+
+- **mind-viewer:** Skip read-only vector backfill and make failure copy mode-accurate
+
+- **nshm:** Re-check handle liveness after reserving a bridge start slot
+
+- **mind-viewer:** Check borrowed client access mode before preview backfill
+
+### Internal
+
+- **nshm:** Refresh nsh-api record and declaration assertions
+
+- **embed-nshm:** Refresh nsh-api record for v0.6 exports
+
+- **mind-viewer:** Bump agents-hub-nshm to 0.6.0
+
 ## [0.5.0] - 2026-12-29
 
 ### Highlights since `v0.4.0`
