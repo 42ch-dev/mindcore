@@ -532,7 +532,7 @@ test('--lanes runs only the affected native lanes per trigger set', (t) => {
 
   const runtime = parseLanes(lanesFor(t, ['crates/mindcore-runtime/src/lib.rs']).stdout);
   assert.equal(runtime['run-nshm'], 'true');
-  assert.equal(runtime['run-windows'], 'false');
+  assert.equal(runtime['run-windows'], 'true');
   assert.equal(runtime['run-sqlx-check'], 'true');
 
   const fixture = parseLanes(lanesFor(t, ['fixtures/native-shell-consumer/nsh.json']).stdout);

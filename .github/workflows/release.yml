@@ -212,12 +212,13 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          # Release-scoped namespace: the shared `release-semver-` prefix is
-          # never used by pull-request CI, and only a merged main release saves
-          # it, so an untrusted branch cache cannot flow into the release gate.
-          shared-key: release-semver-${{ hashFiles('Cargo.lock') }}
+          # Read-only restore of the main-saved lint cache. Pull-request runs
+          # can restore caches from the base branch (main), but a release run
+          # never writes: its ref is refs/pull/<N>/merge, which no later
+          # release could read. `save-if: false` keeps the gate restore-only.
+          shared-key: lint-${{ hashFiles('.sqlx/**', 'crates/mindcore-sqlite/migrations/**') }}
           cache-workspace-crates: true
-          save-if: ${{ github.event.pull_request.merged == true && github.event.pull_request.base.ref == 'main' }}
+          save-if: false
           cache-on-failure: true
 
       - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
@@ -458,30 +459,20 @@ jobs:
         uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
         with:
           tool: mold
+      # Read-only restore of the main-saved Native Shell Cargo cache (saved by
+      # main's CI nshm lane); a release run never writes a cache entry.
       - name: Restore Cargo cache
-        id: cargo-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-          key: ${{ runner.os }}-release-cargo-${{ hashFiles('Cargo.lock') }}
+          key: ${{ runner.os }}-nsh-cargo-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-release-cargo-
+            ${{ runner.os }}-nsh-cargo-
 
       - name: Verify mindcore-base
         run: ./tooling/release/verify-crate.sh mindcore-base
-      # Cache writes are acceleration only and main-scoped: only a merged
-      # main release saves this release namespace.
-      - name: Save Cargo cache
-        if: github.event.pull_request.merged == true && github.event.pull_request.base.ref == 'main' && steps.cargo-cache.outputs.cache-hit != 'true'
-        continue-on-error: true
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
 
   publish-base:
     name: publish-base
@@ -540,28 +531,20 @@ jobs:
         uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
         with:
           tool: mold
+      # Read-only restore of the main-saved Native Shell Cargo cache (saved by
+      # main's CI nshm lane); a release run never writes a cache entry.
       - name: Restore Cargo cache
-        id: cargo-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-          key: ${{ runner.os }}-release-cargo-${{ hashFiles('Cargo.lock') }}
+          key: ${{ runner.os }}-nsh-cargo-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-release-cargo-
+            ${{ runner.os }}-nsh-cargo-
 
       - name: Verify mindcore-spi
         run: ./tooling/release/verify-crate.sh mindcore-spi
-      - name: Save Cargo cache
-        if: github.event.pull_request.merged == true && github.event.pull_request.base.ref == 'main' && steps.cargo-cache.outputs.cache-hit != 'true'
-        continue-on-error: true
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
 
   publish-spi:
     name: publish-spi
@@ -618,28 +601,20 @@ jobs:
         uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
         with:
           tool: mold
+      # Read-only restore of the main-saved Native Shell Cargo cache (saved by
+      # main's CI nshm lane); a release run never writes a cache entry.
       - name: Restore Cargo cache
-        id: cargo-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-          key: ${{ runner.os }}-release-cargo-${{ hashFiles('Cargo.lock') }}
+          key: ${{ runner.os }}-nsh-cargo-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-release-cargo-
+            ${{ runner.os }}-nsh-cargo-
 
       - name: Verify mindcore-embed
         run: ./tooling/release/verify-crate.sh mindcore-embed
-      - name: Save Cargo cache
-        if: github.event.pull_request.merged == true && github.event.pull_request.base.ref == 'main' && steps.cargo-cache.outputs.cache-hit != 'true'
-        continue-on-error: true
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
 
   publish-embed:
     name: publish-embed
@@ -696,28 +671,20 @@ jobs:
         uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
         with:
           tool: mold
+      # Read-only restore of the main-saved Native Shell Cargo cache (saved by
+      # main's CI nshm lane); a release run never writes a cache entry.
       - name: Restore Cargo cache
-        id: cargo-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-          key: ${{ runner.os }}-release-cargo-${{ hashFiles('Cargo.lock') }}
+          key: ${{ runner.os }}-nsh-cargo-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-release-cargo-
+            ${{ runner.os }}-nsh-cargo-
 
       - name: Verify mindcore-sqlite
         run: ./tooling/release/verify-crate.sh mindcore-sqlite
-      - name: Save Cargo cache
-        if: github.event.pull_request.merged == true && github.event.pull_request.base.ref == 'main' && steps.cargo-cache.outputs.cache-hit != 'true'
-        continue-on-error: true
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
 
   publish-sqlite:
     name: publish-sqlite
@@ -818,28 +785,20 @@ jobs:
         uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
         with:
           tool: mold
+      # Read-only restore of the main-saved Native Shell Cargo cache (saved by
+      # main's CI nshm lane); a release run never writes a cache entry.
       - name: Restore Cargo cache
-        id: cargo-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-          key: ${{ runner.os }}-release-cargo-${{ hashFiles('Cargo.lock') }}
+          key: ${{ runner.os }}-nsh-cargo-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-release-cargo-
+            ${{ runner.os }}-nsh-cargo-
 
       - name: Verify mindcore-runtime
         run: ./tooling/release/verify-crate.sh mindcore-runtime
-      - name: Save Cargo cache
-        if: github.event.pull_request.merged == true && github.event.pull_request.base.ref == 'main' && steps.cargo-cache.outputs.cache-hit != 'true'
-        continue-on-error: true
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
 
   publish-runtime:
     name: publish-runtime
@@ -896,28 +855,20 @@ jobs:
         uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
         with:
           tool: mold
+      # Read-only restore of the main-saved Native Shell Cargo cache (saved by
+      # main's CI nshm lane); a release run never writes a cache entry.
       - name: Restore Cargo cache
-        id: cargo-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-          key: ${{ runner.os }}-release-cargo-${{ hashFiles('Cargo.lock') }}
+          key: ${{ runner.os }}-nsh-cargo-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-release-cargo-
+            ${{ runner.os }}-nsh-cargo-
 
       - name: Verify mindcore-nshm
         run: ./tooling/release/verify-crate.sh mindcore-nshm
-      - name: Save Cargo cache
-        if: github.event.pull_request.merged == true && github.event.pull_request.base.ref == 'main' && steps.cargo-cache.outputs.cache-hit != 'true'
-        continue-on-error: true
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
 
   publish-nshm:
     name: publish-nshm
@@ -974,28 +925,20 @@ jobs:
         uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
         with:
           tool: mold
+      # Read-only restore of the main-saved Native Shell Cargo cache (saved by
+      # main's CI nshm lane); a release run never writes a cache entry.
       - name: Restore Cargo cache
-        id: cargo-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-          key: ${{ runner.os }}-release-cargo-${{ hashFiles('Cargo.lock') }}
+          key: ${{ runner.os }}-nsh-cargo-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-release-cargo-
+            ${{ runner.os }}-nsh-cargo-
 
       - name: Verify mindcore-embed-nshm
         run: ./tooling/release/verify-crate.sh mindcore-embed-nshm
-      - name: Save Cargo cache
-        if: github.event.pull_request.merged == true && github.event.pull_request.base.ref == 'main' && steps.cargo-cache.outputs.cache-hit != 'true'
-        continue-on-error: true
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
 
   publish-embed-nshm:
     name: publish-embed-nshm
@@ -1052,28 +995,20 @@ jobs:
         uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
         with:
           tool: mold
+      # Read-only restore of the main-saved Native Shell Cargo cache (saved by
+      # main's CI nshm lane); a release run never writes a cache entry.
       - name: Restore Cargo cache
-        id: cargo-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-          key: ${{ runner.os }}-release-cargo-${{ hashFiles('Cargo.lock') }}
+          key: ${{ runner.os }}-nsh-cargo-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-release-cargo-
+            ${{ runner.os }}-nsh-cargo-
 
       - name: Verify mindcore-cli
         run: ./tooling/release/verify-crate.sh mindcore-cli
-      - name: Save Cargo cache
-        if: github.event.pull_request.merged == true && github.event.pull_request.base.ref == 'main' && steps.cargo-cache.outputs.cache-hit != 'true'
-        continue-on-error: true
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
 
   publish-cli:
     name: publish-cli

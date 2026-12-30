@@ -49,6 +49,7 @@ const WINDOWS_PREFIXES = [
   'crates/mindcore-base/',
   'crates/mindcore-spi/',
   'crates/mindcore-sqlite/',
+  'crates/mindcore-runtime/',
   'crates/mindcore-cli/',
 ];
 const NSHM_FILES = new Set(['Cargo.toml', 'Cargo.lock', '.github/workflows/ci.yml']);

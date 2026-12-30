@@ -20,7 +20,7 @@ Releases run through two workflows, `.github/workflows/new-release.yml` and `.gi
 
 `semver-static`, `semver-plan`, `semver-crate`, `nsh-compat-gate` and the `semver-gate` aggregate run with `contents: read`, no `id-token`, and check out the merge commit without persisted Git credentials.
 `cargo semver-checks` builds dependencies, and their build scripts must never run with a token that can write repository refs.
-`semver-crate` restores a release-scoped Rust cache that only a merged main release writes, and `nsh-compat-gate` restores the Native Shell Cargo registry/git cache without writing it.
+`semver-crate` restores the main-saved lint Rust cache read-only, and `nsh-compat-gate` and the verify jobs restore the main-saved Native Shell Cargo registry/git cache without writing any cache entry.
 
 ## Refresh and gate Native Shell API compatibility
 
@@ -254,7 +254,7 @@ If a new public crate is added without trusted publisher registration, its `publ
 Verification and upload run in separate jobs so build scripts never share a process with publish credentials.
 Unsetting `CARGO_REGISTRY_TOKEN` and `ACTIONS_ID_TOKEN_REQUEST_*` with `env -u` is insufficient because the parent shell still holds them.
 
-- Each `verify-*` job runs `verify-crate.sh` with `contents: read`, no `id-token`, and `persist-credentials: false`, using mold, debug-info-free builds and a main-scoped Cargo registry/git cache restore.
+- Each `verify-*` job runs `verify-crate.sh` with `contents: read`, no `id-token`, and `persist-credentials: false`, using mold, debug-info-free builds and a read-only restore of the main-saved Cargo registry/git cache.
 - Each `publish-*` job has `contents: read` and `id-token: write`, checks out with `persist-credentials: false`, receives the minted token only for its upload step, and runs with `--no-verify` so no dependency build script executes with credentials.
 
 ## Verify published crates

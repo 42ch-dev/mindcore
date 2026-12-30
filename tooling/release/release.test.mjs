@@ -1809,12 +1809,10 @@ describe("release gate and credential isolation", () => {
     const block = blocks.get("semver-crate");
     assert.match(block, /matrix:\n\s+crate: \$\{\{ fromJSON\(needs\.semver-plan\.outputs\.crates\) \}\}/);
     assert.ok(block.includes("Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0"));
-    assert.ok(block.includes("shared-key: release-semver-${{ hashFiles('Cargo.lock') }}"));
     assert.ok(
-      block.includes(
-        "save-if: ${{ github.event.pull_request.merged == true && github.event.pull_request.base.ref == 'main' }}",
-      ),
+      block.includes("shared-key: lint-${{ hashFiles('.sqlx/**', 'crates/mindcore-sqlite/migrations/**') }}"),
     );
+    assert.ok(block.includes("save-if: false"), "the gate restores the main-saved cache read-only");
     assert.ok(block.includes("tool: mold"));
     assert.ok(block.includes('node tooling/semver/check.mjs --blocking --crate "${{ matrix.crate }}"'));
   });
@@ -1828,26 +1826,28 @@ describe("release gate and credential isolation", () => {
       assert.ok(block.includes('SQLX_OFFLINE: "true"'), name);
       assert.ok(block.includes("tool: mold"), name);
       assert.ok(block.includes("actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9"), name);
-      assert.ok(block.includes("key: ${{ runner.os }}-release-cargo-${{ hashFiles('Cargo.lock') }}"), name);
-      assert.ok(block.includes("restore-keys: |\n            ${{ runner.os }}-release-cargo-"), name);
-      assert.ok(
-        block.includes(
-          "if: github.event.pull_request.merged == true && github.event.pull_request.base.ref == 'main' && steps.cargo-cache.outputs.cache-hit != 'true'",
-        ),
-        name,
-      );
-      assert.ok(block.includes("actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9"), name);
+      assert.ok(block.includes("key: ${{ runner.os }}-nsh-cargo-${{ hashFiles('Cargo.lock') }}"), name);
+      assert.ok(block.includes("restore-keys: |\n            ${{ runner.os }}-nsh-cargo-"), name);
+      assert.ok(!block.includes("actions/cache/save@"), `${name} never writes a cache entry`);
     }
   });
 
-  it("scopes every release cache save to a merged main release", () => {
+  it("keeps every release cache restore read-only and main-scoped", () => {
+    // A release run's ref is refs/pull/<N>/merge, so it can only read the
+    // base-branch caches main's CI saved; it must never write a cache entry.
+    assert.ok(!workflow.includes("actions/cache/save@"), "release never saves an actions/cache entry");
     for (const [name, block] of blocks) {
-      if (block.includes("actions/cache/save@") || block.includes("Swatinem/rust-cache@")) {
-        assert.match(
-          block,
-          /merged == true && github\.event\.pull_request\.base\.ref == 'main'/,
-          `${name} cache save must be main-scoped`,
-        );
+      if (block.includes("Swatinem/rust-cache@")) {
+        assert.ok(block.includes("save-if: false"), `${name} rust-cache is restore-only`);
+      }
+      for (const step of workflowSteps(block)) {
+        if (step.includes("actions/cache/restore@")) {
+          assert.ok(
+            step.includes("key: ${{ runner.os }}-nsh-cargo-${{ hashFiles('Cargo.lock') }}"),
+            `${name} restores the main-saved nsh Cargo cache`,
+          );
+          assert.ok(!step.includes("actions/cache/save@"), `${name} restore step never saves`);
+        }
       }
     }
   });

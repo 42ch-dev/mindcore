@@ -69,8 +69,8 @@ jobs:
 #     fixtures/native-shell-consumer/, Cargo.toml, Cargo.lock, .cargo/, .sqlx/
 #     or .github/workflows/ci.yml;
 #   - `run-windows` is true only when the change touches
-#     crates/mindcore-{base,spi,sqlite,cli}/, Cargo.toml, Cargo.lock, .cargo/,
-#     .sqlx/ or .github/workflows/ci.yml;
+#     crates/mindcore-{base,spi,sqlite,runtime,cli}/, Cargo.toml, Cargo.lock,
+#     .cargo/, .sqlx/ or .github/workflows/ci.yml;
 #   - `run-sqlx-check` is false only when no SQL, migration, Rust, .sqlx or
 #     Cargo input changed.
 # A push to main, a nightly schedule, a rollout absence (the base does not
