@@ -3,7 +3,7 @@
   "packages": [
     {
       "name": "mindcore-nshm",
-      "version": "0.5.0",
+      "version": "0.6.0",
       "path": "../../crates/mindcore-nshm",
       "module": "mindcore"
     }

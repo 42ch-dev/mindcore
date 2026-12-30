@@ -1,5 +1,42 @@
 # Changelog
 
+## [0.6.0] - 2026-12-30
+
+### Highlights since `v0.5.0`
+
+- **Quickstart optional embed installs and embed README source alignment ([#303](https://github.com/42ch-dev/mindcore/pull/303)):**
+  - Added the optional `cargo add mindcore-embed` / `nsh add mindcore-embed-nshm` installs to the bilingual Quickstart (`README.md`, `README.zh-CN.md`) and updated both embed crate READMEs to present-tense source alignment.
+
+- **Track 4 debt and flake cleanup ([#304](https://github.com/42ch-dev/mindcore/pull/304)):**
+  - Stabilized `apps/mind-viewer` `nsh test` writer ownership and mount waits, and aligned CLI/SPI/reference/sqlite/runtime contracts across 13 debt and flake issues (including MCP custom tool-name collisions, provenance validation, pin/cursor parity, and Windows lock identity).
+
+- **Track 1 kernel vector indexing, ranked `MindFrame` knowledge and shared Write Lint ([#311](https://github.com/42ch-dev/mindcore/pull/311)):**
+  - Added identity-partitioned document/memory/knowledge vector indexing through `Mind::reindex_vectors()` and post-write auto-fill, and ranked `MindFrame.fact_knowledge` with matching `VectorQuery` identity and honest `retrieval_readiness`.
+  - Added the shared zero-LLM Write Lint engine with structured `WRITE_LINT_FAILED` violations (`rule`/`field`/`message`/`hint`) and read-only `Mind::lint_write`, plus idempotent `Mind::cognition_append` with mandatory provenance and evidence existence checks.
+  - Added SQLite migration `0028_knowledge_vectors.sql` (identity-partitioned `vectors` and `knowledge_vectors`) and the F1 20-case bilingual retrieval test through real APIs and a loopback `HttpEmbedder`.
+
+- **Track 3 additive Native Shell exports, Reasoner bridge and Mind Viewer preview backfill ([#312](https://github.com/42ch-dev/mindcore/pull/312)):**
+  - Exported additive `search`, `reindexVectors`, `lintWrite` and `cognitionAppend` on `mindcore-nshm`, and a pull-based `Reasoner` step/answer bridge for `absorb` and `deliberate` with per-handle run ownership, unique call ids and cancellation.
+  - Refreshed both `nsh-api` records, ordered Mind Viewer context-preview knowledge hits by query-ranked `frame.facts`, and added mode-accurate vector backfill before frame assembly so an enabled embedder reaches `retrievalReadiness.vector === "served"`.
+
+- **Track 2 CLI and MCP Living Mind surface ([#313](https://github.com/42ch-dev/mindcore/pull/313)):**
+  - Added admin-gated `mindcore cognition append` and `mind_cognition_append`, top-level `WRITE_LINT_FAILED` (exit 2) with read-only `lint-write`, `--dry-run` on external writes and the default `mind_lint_write` MCP tool, plus complete JSON Schemas and shorthand inputs for `mind_knowledge_put`, `mind_cognition_append` and `mind_review`.
+  - Added the opt-in `embed` Cargo feature (default OFF) with non-credential `--embed-endpoint` / `--embed-model`, deferred probe, CLI `reindex` and `mind_reindex_vectors`; the default build stays network-free.
+
+- **Documentation alignment with the v0.6 source surface ([#314](https://github.com/42ch-dev/mindcore/pull/314)):**
+  - Aligned the bilingual `README.md` / `README.zh-CN.md`, English Diataxis guides (`docs/quickstart.md`, `docs/concepts.md`, `docs/cli-mcp.md`, `docs/for-agents.md`, and others), `llms.txt` and crate READMEs with semantic retrieval, Write Lint, CLI/MCP tool tiers, the opt-in embed feature and the Native Shell Reasoner bridge.
+
+- **Mind Viewer `agents-hub-nshm` `0.6.0` ([#315](https://github.com/42ch-dev/mindcore/pull/315)):**
+  - Upgraded `apps/mind-viewer` `agents-hub-nshm` to `0.6.0` and adapted the generated `usage` frame, optional `trustReason` mapping and preflight refusal table while preserving existing behavior.
+
+### Upgrade & compatibility notes
+
+- **New SQLite migration:** `0028_knowledge_vectors.sql` rebuilds the derived `vectors` cache with the `identity_hash` partition and adds the `knowledge_vectors` cache (`0001`-`0027` unchanged; `tooling/migrations/migrations.lock.json` updated). Existing derived rows are dropped and repopulated by `Mind::reindex_vectors()` or post-write auto-fill.
+- **`mindcore-nshm` API record:** `crates/mindcore-nshm/nsh-api/since.txt` stamps the additive `0.6.0` declarations (`search`, `reindexVectors`, `lintWrite`, `cognitionAppend`, Reasoner bridge types and supporting views); all published `0.2.0` and `0.4.0-rc.1` rows are preserved verbatim.
+- **`mindcore-embed-nshm` API record:** `crates/mindcore-embed-nshm/nsh-api/since.txt` stamps the additive `0.6.0` declarations; all published `0.5.0` rows are preserved verbatim.
+- **`mindcore-cli` `embed` feature remains opt-in (default OFF):** the default build stays network-free; `reindex` and `mind_reindex_vectors` are advertised only when compiled with `--features embed` and configured.
+- **Workspace and Native Shell pins:** workspace and internal `mindcore-*` pins align to `0.6.0`, `apps/mind-viewer` pins `agents-hub-nshm` at `0.6.0` in `nsh.{json,lock}`, and `fixtures/native-shell-consumer/nsh.{json,lock}` aligns to `0.6.0`.
+
 ## [0.5.0] - 2026-12-29
 
 ### Highlights since `v0.4.0`
