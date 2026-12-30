@@ -43,6 +43,6 @@ futures-executor = "0.3"
 thiserror = "2"
 sqlx = { version = "0.9", default-features = false, features = ["sqlite", "macros", "migrate"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
-spoke-schemas = "0.20.0"
-spoke-operations = "0.20.0"
-spoke-connect = "0.20.0"
+spoke-schemas = "0.20.2"
+spoke-operations = "0.20.2"
+spoke-connect = "0.20.2"
