@@ -40,9 +40,9 @@ required-features = ["deliberation"]
 chrono.workspace = true
 clap = { version = "4", features = ["derive", "env"] }
 futures-executor.workspace = true
-mindcore-base = { path = "../mindcore-base", version = "0.6.0" }
-mindcore-embed = { path = "../mindcore-embed", version = "0.6.0", default-features = false, features = ["http"], optional = true }
-mindcore-runtime = { path = "../mindcore-runtime", version = "0.6.0", default-features = false, features = ["spoke"] }
+mindcore-base = { path = "../mindcore-base", version = "0.6.1" }
+mindcore-embed = { path = "../mindcore-embed", version = "0.6.1", default-features = false, features = ["http"], optional = true }
+mindcore-runtime = { path = "../mindcore-runtime", version = "0.6.1", default-features = false, features = ["spoke"] }
 serde.workspace = true
 serde_json.workspace = true
 
