@@ -679,14 +679,9 @@ impl MindcoreClient {
         if this.is_disposed() {
             return Err(disposed("MindcoreClient"));
         }
-        let state = this.with_mut(|client| {
-            client.closed.store(true, Ordering::SeqCst);
-            client.state.clone()
-        });
-        let Some(state) = state else {
+        let Some(state) = Self::mark_closed(&this) else {
             return Ok(());
         };
-        cancel_registered(&state.active_runs);
         // Both handles are clone-safe and idempotent, so a caller arriving while the first still
         // waits for the worker is served that same acknowledgement instead of a premature answer.
         let tenant = state.tenant.connection.close().await;
@@ -701,6 +696,19 @@ impl MindcoreClient {
             this.with_mut(|client| client.state = None);
         }
         released.map_err(|error| store_refusal("STORE_CLOSE_FAILED", error))
+    }
+
+    /// Marks this client closed and cancels every live handle's active bridge run, returning its
+    /// state so `close` can await the workers.
+    fn mark_closed(this: &Instance<Self>) -> Option<Arc<ClientState>> {
+        let state = this.with_mut(|client| {
+            client.closed.store(true, Ordering::SeqCst);
+            client.state.clone()
+        });
+        if let Some(state) = &state {
+            cancel_registered(&state.active_runs);
+        }
+        state
     }
 
     /// The live authority of `this`, refusing a disposed or closed client without borrowing one.
@@ -1542,12 +1550,18 @@ impl MindHandle {
                 handle.open.clone(),
             )
         });
+        #[cfg(test)]
+        seam::run();
         let (bridge, previous) = reserve_run(&active, kind)?;
         if let Some(mut run) = previous {
             cancel_run(&run.bridge);
             if let Some(abort) = run.abort.take() {
                 abort();
             }
+        }
+        if let Err(error) = Self::live(this) {
+            release_bridge_run(&active, &bridge);
+            return Err(error);
         }
         Ok(BridgeRun {
             principal_id,
@@ -1709,6 +1723,29 @@ impl MindHandle {
     }
 }
 
+/// Test-only hook between a bridge start's live check and its active-slot reservation.
+#[cfg(test)]
+mod seam {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static BEFORE_RESERVE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    }
+
+    /// Installs the next action to run before reserving a bridged run slot.
+    pub(super) fn set(action: impl FnOnce() + 'static) {
+        BEFORE_RESERVE.with(|slot| *slot.borrow_mut() = Some(Box::new(action)));
+    }
+
+    /// Runs and consumes the installed action, if any.
+    pub(super) fn run() {
+        let action = BEFORE_RESERVE.with(|slot| slot.borrow_mut().take());
+        if let Some(action) = action {
+            action();
+        }
+    }
+}
+
 /// Atomically checks the active slot and reserves it for a fresh bridge of `kind`.
 ///
 /// A concurrent start refuses `REASONER_RUN_IN_PROGRESS` instead of replacing an unfinished run.
@@ -1746,6 +1783,30 @@ fn install_abort(active: &ActiveSlot, bridge: &Arc<Bridge>, abort: Box<dyn FnOnc
     }
     if let Some(abort) = abort {
         abort();
+    }
+}
+
+/// Cancels a reserved run and releases its active slot when it is still the active bridge.
+fn release_bridge_run(active: &ActiveSlot, bridge: &Arc<Bridge>) {
+    let run = {
+        let mut slot = active.lock().unwrap_or_else(|error| error.into_inner());
+        if slot
+            .as_ref()
+            .is_some_and(|run| Arc::ptr_eq(&run.bridge, bridge))
+        {
+            slot.take()
+        } else {
+            None
+        }
+    };
+    match run {
+        Some(mut run) => {
+            cancel_run(&run.bridge);
+            if let Some(abort) = run.abort.take() {
+                abort();
+            }
+        }
+        None => cancel_run(bridge),
     }
 }
 
@@ -1816,31 +1877,8 @@ impl BridgeGuard {
 
 impl Drop for BridgeGuard {
     fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-        let run = {
-            let mut slot = self
-                .active
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            if slot
-                .as_ref()
-                .is_some_and(|run| Arc::ptr_eq(&run.bridge, &self.bridge))
-            {
-                slot.take()
-            } else {
-                None
-            }
-        };
-        match run {
-            Some(mut run) => {
-                cancel_run(&run.bridge);
-                if let Some(abort) = run.abort.take() {
-                    abort();
-                }
-            }
-            None => cancel_run(&self.bridge),
+        if self.armed {
+            release_bridge_run(&self.active, &self.bridge);
         }
     }
 }
@@ -2090,6 +2128,120 @@ mod tests {
                 .is_none(),
             "cleanup cancels the winning run"
         );
+    }
+
+    fn close_race_input(key: &str, text: &str) -> crate::write::AbsorbWriteRequest {
+        crate::write::AbsorbWriteRequest {
+            idempotency_key: key.to_owned(),
+            subject: "subject_one".to_owned(),
+            text: text.to_owned(),
+            context: None,
+            kind_hint: None,
+            extensions: Some(serde_json::json!({
+                "mindcore": {
+                    "source_id": format!("docs/{key}"),
+                    "quote_span": { "start": 0, "end": text.len() },
+                }
+            })),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_client_close_between_live_check_and_reserve_refuses_the_start_and_allows_reopen() {
+        let dir = TempDir::new().expect("temp dir");
+        let root = dir.path().join("authority");
+        let options = || OpenClientOptions {
+            authority_root: root.display().to_string(),
+            tenant: "tenant_one".to_owned(),
+            principal_id: "caller_one".to_owned(),
+            journal_dir: None,
+            adoption_route: None,
+            mode: None,
+        };
+        let client = Instance::new(MindcoreClient::open(options()).await.expect("client opens"));
+        let mind = MindcoreClient::create_mind(
+            client.clone(),
+            Some(CreateMindOptions {
+                mind_id: Some("mind_close_race".to_owned()),
+                display_name: None,
+            }),
+        )
+        .await
+        .expect("Mind created");
+        let handle = Instance::new(
+            MindcoreClient::open_mind(client.clone(), mind.id.clone())
+                .await
+                .expect("handle opens"),
+        );
+        MindHandle::ensure_subject(
+            handle.clone(),
+            crate::write::EnsureSubjectInput {
+                subject_id: "subject_one".to_owned(),
+            },
+        )
+        .await
+        .expect("subject registers");
+
+        let closing = client.clone();
+        seam::set(move || {
+            let _ = MindcoreClient::mark_closed(&closing);
+        });
+
+        let error =
+            MindHandle::absorb_step(handle.clone(), close_race_input("close-race", "redwood"))
+                .await
+                .expect_err("a client closed between the live check and reserve refuses the start");
+        let JsError::Fields(fields) = error else {
+            panic!("expected structured refusal, got {error:?}");
+        };
+        assert_eq!(
+            fields
+                .field("details")
+                .and_then(|details| details.get("reason")),
+            Some(&JsonValue::String("HANDLE_CLOSED".to_owned()))
+        );
+        assert!(
+            handle.with(|handle| handle
+                .active
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .is_none()),
+            "the refused start leaves no active run"
+        );
+        drop(handle);
+
+        MindcoreClient::close(client.clone())
+            .await
+            .expect("client closes");
+        let reopened = Instance::new(
+            MindcoreClient::open(options())
+                .await
+                .expect("client reopens"),
+        );
+        let reopened_handle = Instance::new(
+            MindcoreClient::open_mind(reopened.clone(), mind.id.clone())
+                .await
+                .expect("reopened handle opens"),
+        );
+        MindHandle::ensure_subject(
+            reopened_handle.clone(),
+            crate::write::EnsureSubjectInput {
+                subject_id: "subject_one".to_owned(),
+            },
+        )
+        .await
+        .expect("subject stays registered");
+        let step = MindHandle::absorb_step(
+            reopened_handle.clone(),
+            close_race_input("after-close-race", "willow"),
+        )
+        .await
+        .expect("a valid handle starts after the refused race");
+        assert_eq!(step.kind, crate::reasoner::ReasonerStepKind::Needs);
+        reopened_handle.with_mut(|handle| handle.close());
+        MindcoreClient::close(reopened)
+            .await
+            .expect("reopened client closes");
     }
 
     #[tokio::test]
