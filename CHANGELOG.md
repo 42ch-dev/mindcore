@@ -1,5 +1,77 @@
 # Changelog
 
+## [0.6.1] - 2026-12-30
+
+### Added
+
+- **sqlite:** Add migration 0028 identity-partitioned vector store
+
+- **runtime:** Rank frame knowledge and fill vector caches
+
+- **runtime:** Add shared Write Lint and controlled cognition append
+
+- **runtime:** Re-export canonical vector identity hash
+
+- **cli:** Add write lint precheck, cognition append, and LLM-friendly MCP schemas
+
+- **cli:** Add opt-in embed feature, embed config, reindex and mind_reindex_vectors
+
+- **nshm:** Expose search, vector reindex, write lint and cognition append
+
+- **nshm:** Add pull-based reasoner step/answer bridge
+
+- **viewer:** Order preview knowledge by frame and backfill vectors
+
+- **release:** Automate nsh-api refresh, changelog filtering, and verify DAG ([#317](https://github.com/42ch-dev/mindcore/issues/317))
+
+### Documentation
+
+- **readme:** Restore optional embed installs and update source alignment
+
+- **cli:** Sync skill, spec, and docs for Living Mind surface
+
+- **nshm,viewer:** Update tracked specs and DESIGN for additive surface, reasoner bridge and preview backfill
+
+- **mind-viewer:** Align borrowed client access-mode description
+
+- Align README, guides, and crate docs with current source
+
+- Correct search_with_vector fallback wording in README
+
+- Clarify search fallback conditions in README
+
+### Fixed
+
+- **debt:** Resolve T1 Rust and docs debt issues
+
+- **spi:** Use sort_by_key for fact knowledge ordering
+
+- **runtime:** Remove redundant closure in vector reindex
+
+- **runtime:** Preserve zero-candidate blank memory capture path
+
+- **write-lint:** Scan knowledge fields and align lint_write parity
+
+- **kernel:** Address PR #311 CI, inspector and mgr verification findings
+
+- **kernel:** Close Dual QC, inspector and mgr findings for PR #311
+
+- **kernel:** Close auto-fill transaction leak, retire index and spec accuracy
+
+- **cli:** Close Track 2 verifier gaps G1-G5
+
+- **cli:** Honor knowledge shorthand content and short-circuit mcp execute
+
+- **nshm:** Harden reasoner bridge concurrency, call ids and cancellation
+
+- **mind-viewer:** Skip read-only vector backfill and make failure copy mode-accurate
+
+- **nshm:** Re-check handle liveness after reserving a bridge start slot
+
+- **mind-viewer:** Check borrowed client access mode before preview backfill
+
+- **release:** Disable persisted checkout credentials ([#319](https://github.com/42ch-dev/mindcore/issues/319))
+
 ## [0.6.0] - 2026-12-30
 
 ### Highlights since `v0.5.0`

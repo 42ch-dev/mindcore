@@ -11,19 +11,19 @@
     },
     {
       "name": "mind-viewer-folder-source",
-      "version": "0.6.0",
+      "version": "0.6.1",
       "path": "ext/folder-source",
       "module": "folder-source"
     },
     {
       "name": "mindcore-embed-nshm",
-      "version": "0.6.0",
+      "version": "0.6.1",
       "path": "../../crates/mindcore-embed-nshm",
       "module": "mindcore-embed"
     },
     {
       "name": "mindcore-nshm",
-      "version": "0.6.0",
+      "version": "0.6.1",
       "path": "../../crates/mindcore-nshm",
       "module": "mindcore"
     }
