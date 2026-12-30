@@ -386,6 +386,25 @@ describe("refresh-nsh-api", () => {
     assert.equal(record.since, null);
   });
 
+  it("fails closed when git cannot read the repository instead of deleting since.txt", () => {
+    const repo = makeRepo();
+    rmSync(join(repo.root, ".git"), { recursive: true, force: true });
+    const before = readFileSync(
+      join(repo.root, "crates/mindcore-nshm/nsh-api/since.txt"),
+      "utf8",
+    );
+
+    const result = runScript(repo);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /git|repository/i);
+    assert.equal(
+      readFileSync(join(repo.root, "crates/mindcore-nshm/nsh-api/since.txt"), "utf8"),
+      before,
+      "the provisional since.txt must not be deleted",
+    );
+    assert.equal(readLog(repo).length, 0, "nsh must not run");
+  });
+
   it("fails closed in a shallow clone when the stable baseline tag is hidden", () => {
     const repo = makeRepo();
     const shallow = shallowClone(repo);

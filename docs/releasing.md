@@ -23,6 +23,7 @@ Releases run through two workflows, `.github/workflows/new-release.yml` and `.gi
 `tooling/release/refresh-nsh-api.mjs` owns the `nsh-api/` compatibility ledger for every crate in `PUBLISHABLE` that carries `crates/<crate>/nsh-api/`.
 
 `new-release.yml` installs the pinned Rust toolchain, restores the Cargo registry cache, and installs the pinned `nsh` archive (version and SHA-256 from `NSH_VERSION` and `NSH_ARCHIVE_SHA256` in `.github/workflows/ci.yml`) before it opens a release pull request.
+`new-release.yml` strips the persisted checkout credential before the refresh because the refresh builds the nshm, and authenticates only the `Push release branch` step.
 Right after `bump-version.mjs` it runs `refresh-nsh-api.mjs`, which for each discovered crate:
 
 1. Finds the baseline with `baselineTag` in `tooling/git/baseline.mjs`: the newest stable `v*` tag. Prerelease tags are Git-only and never a baseline.

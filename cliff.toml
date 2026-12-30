@@ -49,7 +49,7 @@ commit_parsers = [
   { footer = "BREAKING[ -]CHANGE:", group = "Breaking" },
   { message = "^[A-Za-z0-9_-]+(\\([^)]*\\))?!:", group = "Breaking" },
   # Internal fixups dress up as fixes but carry no user-facing defect
-  { message = "^fix\\((test|ci|lint|clippy|fmt)([^)]*)\\)", skip = true },
+  { message = "^fix\\((test|ci|lint|clippy|fmt)s?\\b([^)]*)\\)", skip = true },
   { message = "^fix(\\([^)]*\\))?:\\s*(test|ci|lint|clippy|fmt)\\b", skip = true },
   { message = "^feat", group = "Added" },
   { message = "^fix", group = "Fixed" },

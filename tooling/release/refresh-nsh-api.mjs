@@ -94,6 +94,18 @@ function restoreSince(root, crateDir, crateRoot) {
         `no stable baseline tag in a shallow clone; refusing to discard ${crateDir}/nsh-api/since.txt. ${SHALLOW_HINT}`,
       );
     }
+    const inside = git(root, ["rev-parse", "--is-inside-work-tree"]);
+    if (inside === null || inside.trim() !== "true") {
+      throw fail(
+        `cannot read the git repository at ${root}; refusing to reset ${crateDir}/nsh-api/since.txt`,
+      );
+    }
+    const tags = git(root, ["tag", "--list", "v*"]);
+    if (tags === null) {
+      throw fail(
+        `cannot read git tags at ${root}; refusing to reset ${crateDir}/nsh-api/since.txt`,
+      );
+    }
     rmSync(sincePath, { force: true });
     console.log(`refresh-nsh-api: no stable baseline tag; ${crateDir} starts at the current version`);
     return;

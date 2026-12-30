@@ -1449,6 +1449,7 @@ describe("automated changelog", () => {
       "fix(ci): hide-fix-ci-noise",
       "fix(clippy): hide-fix-clippy-noise",
       "fix(test): hide-fix-test-noise",
+      "fix(tests): hide-plural-tests-fix",
       "fix(lint): hide-fix-lint-noise",
       "fix(fmt): hide-fix-fmt-noise",
       "fix: ci cleanup hide-fix-body-ci",
@@ -1457,12 +1458,21 @@ describe("automated changelog", () => {
     ]) {
       cliffCommit(root, message);
     }
+    cliffCommit(root, "fix(client): keep client fix");
+    cliffCommit(root, "fix(citations): keep citations fix");
+    cliffCommit(root, "fix(testing): keep testing fix");
+    cliffCommit(root, "fix(cipher): keep cipher fix");
     cliffCommit(root, "feat: visible feature");
 
     const output = cliffRender(root);
+    const groups = cliffGroups(output);
     assert.match(output, /Visible feature/);
     assert.doesNotMatch(output, /hide-/);
     assert.doesNotMatch(output, /### Internal/);
+    assert.match(groups.Fixed, /Keep client fix/);
+    assert.match(groups.Fixed, /Keep citations fix/);
+    assert.match(groups.Fixed, /Keep testing fix/);
+    assert.match(groups.Fixed, /Keep cipher fix/);
   });
 
   it("groups breaking changes first, including footers and internal types", { skip }, () => {
