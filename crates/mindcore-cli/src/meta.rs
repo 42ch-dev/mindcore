@@ -8,7 +8,8 @@ pub const SKILL_REASONER_MD: &str = include_str!("../SKILL_REASONER.md");
 /// `deliberation` feature.
 pub const SKILL_DELIBERATION_MD: &str = include_str!("../SKILL_DELIBERATION.md");
 
-/// CLI subcommands advertised only by a composed binary with the matching provider installed.
+/// CLI subcommands advertised only when the matching provider is installed (`absorb`, `deliberate`)
+/// or, for `reindex`, when the `embed` feature is compiled and an embedder is configured.
 pub const CAPABILITY_GATED_SUBCOMMANDS: &[&str] = &["absorb", "deliberate", "reindex"];
 
 /// Environment variable names supported by the CLI and MCP server.

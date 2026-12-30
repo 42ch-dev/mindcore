@@ -4,19 +4,23 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use clap::{CommandFactory, Parser};
 use mindcore_base::boundary::CallerId;
 use mindcore_cli::cli::Cli;
 use mindcore_cli::mcp;
 use mindcore_cli::meta::{
     ADMIN_MCP_TOOLS, ALL_ENV_VARS, CAPABILITY_GATED_SUBCOMMANDS, DEFAULT_MCP_TOOLS,
+    ENV_EMBED_ENDPOINT, ENV_EMBED_MODEL, SKILL_EMBED_MD, SKILL_MD,
 };
+use mindcore_cli::MindcoreCliBuilder;
 use mindcore_runtime::ingest::SourceDocument;
 use mindcore_runtime::minds::{self, CreateMind};
 use mindcore_runtime::{
-    activation, journal_dir, AccessMode, Capture, HostServices, KnowledgeEntry,
-    MemoryCandidatesReviewDecision, MemoryRecordsGetRequest, MemorySubjectsEnsureRequest, Mind,
-    MindStore, OpenMode, Principal, SpokeResult, TenantAuthorities, TenantRepos,
+    activation, journal_dir, AccessMode, Capture, Embedder, EmbeddingIdentity, HostServices,
+    KnowledgeEntry, MemoryCandidatesReviewDecision, MemoryRecordsGetRequest,
+    MemorySubjectsEnsureRequest, Mind, MindStore, OpenMode, Principal, SpiError, SpokeResult,
+    TenantAuthorities, TenantRepos,
 };
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -29,6 +33,20 @@ const DOC_BYTES: &str = "# Policy\n\nConcurrent WAL reads stay lock-free.\n";
 
 fn bin() -> Command {
     Command::new(env!("CARGO_BIN_EXE_mindcore"))
+}
+
+/// Minimal injected embedder for advertisement gating assertions (never called).
+struct NoopEmbedder;
+
+#[async_trait]
+impl Embedder for NoopEmbedder {
+    fn identity(&self) -> Option<&EmbeddingIdentity> {
+        None
+    }
+
+    async fn embed_batch(&self, _texts: &[String]) -> Result<Vec<Vec<f32>>, SpiError> {
+        Ok(Vec::new())
+    }
 }
 
 fn expect_ok<T>(result: SpokeResult<T>, ctx: &str) -> T {
@@ -258,6 +276,32 @@ fn skill_flag_and_drift_guard() {
     for env in &clap_envs {
         assert!(skill.contains(env), "SKILL.md is missing env var '{env}'");
     }
+    assert!(skill.contains(ENV_EMBED_ENDPOINT));
+    assert!(skill.contains(ENV_EMBED_MODEL));
+    let embed_envs = [ENV_EMBED_ENDPOINT, ENV_EMBED_MODEL];
+    if cfg!(feature = "embed") {
+        for env in embed_envs {
+            assert!(
+                ALL_ENV_VARS.contains(&env),
+                "embed build ALL_ENV_VARS missing '{env}'"
+            );
+            assert!(
+                clap_envs.contains(env),
+                "embed build clap args missing env '{env}'"
+            );
+        }
+    } else {
+        for env in embed_envs {
+            assert!(
+                !ALL_ENV_VARS.contains(&env),
+                "default ALL_ENV_VARS must not include '{env}'"
+            );
+            assert!(
+                !clap_envs.contains(env),
+                "default clap args must not expose '{env}'"
+            );
+        }
+    }
 
     // 3. Every MCP tool (default AND admin) from tool_registry() must match meta constants & appear in SKILL.md.
     let registry = mcp::tool_registry();
@@ -273,8 +317,8 @@ fn skill_flag_and_drift_guard() {
         .collect();
     assert_eq!(reg_default, DEFAULT_MCP_TOOLS);
     assert_eq!(reg_admin, ADMIN_MCP_TOOLS);
-    assert_eq!(reg_default.len(), 14);
-    assert_eq!(reg_admin.len(), 9);
+    assert_eq!(reg_default.len(), 15);
+    assert_eq!(reg_admin.len(), 10);
     for spec in &registry {
         assert!(
             skill.contains(spec.name),
@@ -282,8 +326,15 @@ fn skill_flag_and_drift_guard() {
             spec.name
         );
     }
+    assert!(!reg_default.contains(&"mind_reindex_vectors"));
+    assert!(!reg_admin.contains(&"mind_reindex_vectors"));
+    assert!(skill.contains("mind_reindex_vectors"));
     // Capability-gated commands and tools are never advertised by the default binary at all.
+    // `reindex` is documented as opt-in/embed-only; its actual CLI/MCP advertisement is gated below.
     for gated in CAPABILITY_GATED_SUBCOMMANDS {
+        if *gated == "reindex" {
+            continue;
+        }
         assert!(
             !skill.contains(gated),
             "default SKILL.md advertises uninstalled capability '{gated}'"
@@ -295,6 +346,37 @@ fn skill_flag_and_drift_guard() {
     assert!(!reg_default.contains(&"mind_deliberate"));
     assert!(!reg_admin.contains(&"mind_absorb"));
     assert!(!reg_admin.contains(&"mind_deliberate"));
+
+    // 4. Embed-gated advertisement: `reindex` / `mind_reindex_vectors` are only advertised when
+    // compiled with `embed` and an embedder is installed/configured.
+    let help = bin().arg("--help").output().expect("run --help");
+    assert!(help.status.success());
+    let help_text = String::from_utf8(help.stdout).expect("utf8 help");
+    assert!(
+        !help_text.contains("reindex"),
+        "unconfigured --help must not advertise reindex: {help_text}"
+    );
+    let bare = MindcoreCliBuilder::new().build();
+    assert!(!bare.installed_reindex());
+    assert!(!bare
+        .tool_registry()
+        .iter()
+        .any(|tool| tool.name == "mind_reindex_vectors"));
+    assert_eq!(bare.skill_text(), SKILL_MD);
+    let injected = MindcoreCliBuilder::new()
+        .embedder(Arc::new(NoopEmbedder))
+        .build();
+    assert_eq!(injected.installed_reindex(), cfg!(feature = "embed"));
+    let injected_has_reindex_tool = injected
+        .tool_registry()
+        .iter()
+        .any(|tool| tool.name == "mind_reindex_vectors" && tool.admin_only);
+    assert_eq!(injected_has_reindex_tool, cfg!(feature = "embed"));
+    if cfg!(feature = "embed") {
+        assert!(injected.skill_text().contains(SKILL_EMBED_MD.trim_end()));
+    } else {
+        assert_eq!(injected.skill_text(), SKILL_MD);
+    }
     assert!(
         !skill.contains("0.2.0-rc."),
         "SKILL.md must not contain scalar release version pins"
