@@ -27,12 +27,12 @@ required-features = ["deliberation"]
 [dependencies]
 mindcore-base = { path = "../mindcore-base", version = "0.6.1" }
 mindcore-runtime = { path = "../mindcore-runtime", version = "0.6.1", default-features = false, features = ["spoke"] }
-nsh-core = "0.11.1"
+nsh-core = "0.12.0"
 serde_json.workspace = true
 
 [dev-dependencies]
 # The declaration test reads the set's TypeScript; a build without it generates none.
-nsh-core = { version = "0.11.1", features = ["declarations"] }
+nsh-core = { version = "0.12.0", features = ["declarations"] }
 # The lifecycle journey drives the client on an executor like the engine's own.
 tokio = { workspace = true, features = ["sync"] }
 tempfile = "3.27.0"

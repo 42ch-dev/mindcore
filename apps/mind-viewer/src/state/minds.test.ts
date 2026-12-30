@@ -48,8 +48,11 @@ test("create, refuse an invalid definition, finish an unfinished creation and re
 
     const shipping = await open("../../App.tsx", { platform: "macos", storage: { authorityRoot: ROOT } });
     apps.push(shipping);
-    await shipping.waitFor("text:重试");
-    expect(shipping.shows("id:create-submit")).toBe(false);
+    // nsh 0.12 gives a headless app its own temporary data directory, so the shipping
+    // app opens that host store instead of failing for want of an authority root.
+    await shipping.waitFor("id:create-submit", { timeout: 180_000 });
+    expect(shipping.shows("id:create-submit")).toBe(true);
+    expect(shipping.texts()).toContain("新建 Mind");
 
     // ---- No Mind: the empty rail and the four fields, with no example and no person-only copy.
     const first = await launch();
