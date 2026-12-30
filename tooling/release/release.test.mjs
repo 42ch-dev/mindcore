@@ -1688,3 +1688,182 @@ it("new release workflow keeps checkout credentials off disk", () => {
     ["fetch", "push"],
   );
 });
+
+/** Split a workflow into job-id -> job text blocks. */
+function workflowJobBlocks(workflow) {
+  const lines = workflow.split("\n");
+  const jobsStart = lines.findIndex((line) => /^jobs:\s*$/.test(line));
+  assert.notEqual(jobsStart, -1, "workflow has no jobs section");
+  const blocks = new Map();
+  let current = null;
+  let buffer = [];
+  const flush = () => {
+    if (current !== null) blocks.set(current, buffer.join("\n"));
+  };
+  for (let index = jobsStart + 1; index < lines.length; index += 1) {
+    const line = lines[index];
+    if (/^\S/.test(line)) break;
+    const job = /^  ([A-Za-z0-9_-]+):\s*(?:#.*)?$/.exec(line);
+    if (job) {
+      flush();
+      current = job[1];
+      buffer = [line];
+      continue;
+    }
+    if (current !== null) buffer.push(line);
+  }
+  flush();
+  return blocks;
+}
+
+/** Split a job block into step chunks. */
+function workflowSteps(block) {
+  return block.split(/(?=^      - )/m).slice(1);
+}
+
+describe("release gate and credential isolation", () => {
+  const workflow = readFileSync(join(REPO_ROOT, ".github/workflows/release.yml"), "utf8");
+  const blocks = workflowJobBlocks(workflow);
+  const jobs = workflowJobNeeds(workflow);
+  const stem = (crate) => crate.replace(/^mindcore-/, "");
+  const gateJobs = ["semver-static", "semver-plan", "semver-crate", "nsh-compat-gate", "semver-gate"];
+  const verifyJobs = PUBLISHABLE.map((crate) => `verify-${stem(crate)}`);
+  const publishJobs = PUBLISHABLE.map((crate) => `publish-${stem(crate)}`);
+
+  it("keeps every gate and verify job read-only and credential-free", () => {
+    for (const name of [...gateJobs, ...verifyJobs]) {
+      const block = blocks.get(name);
+      assert.ok(block, `${name} job present`);
+      assert.match(block, /^    permissions:\n      contents: read$/m, `${name} permissions`);
+      assert.doesNotMatch(block, /^\s+id-token:\s*write\s*$/m, `${name} must not mint an OIDC token`);
+      for (const step of workflowSteps(block)) {
+        if (step.includes("uses: actions/checkout@")) {
+          assert.match(step, /persist-credentials: false/, `${name} checkout drops persisted credentials`);
+        }
+      }
+    }
+  });
+
+  it("keeps every publish job credential-isolated with id-token, --no-verify and no persisted checkout credentials", () => {
+    const publishScript = readFileSync(join(REPO_ROOT, "tooling/release/publish-crate.sh"), "utf8");
+    assert.ok(publishScript.includes('cargo publish -p "${PKG}" --locked --no-verify'));
+    for (const name of publishJobs) {
+      const block = blocks.get(name);
+      assert.ok(block, `${name} job present`);
+      assert.match(
+        block,
+        /^    permissions:\n      contents: read\n      id-token: write$/m,
+        `${name} OIDC permission`,
+      );
+      for (const step of workflowSteps(block)) {
+        if (step.includes("uses: actions/checkout@")) {
+          assert.match(step, /persist-credentials: false/, `${name} checkout drops persisted credentials`);
+        }
+      }
+      const publishStep = workflowSteps(block).find((step) => step.includes("publish-crate.sh"));
+      assert.ok(publishStep, `${name} uploads through publish-crate.sh`);
+      assert.doesNotMatch(publishStep, /--verify\b(?!-)/, `${name} must not run a verification build with credentials`);
+    }
+  });
+
+  it("splits the gate into parallel jobs behind the semver-gate aggregator", () => {
+    assert.deepEqual(jobs.get("semver-gate"), [
+      "prepare",
+      "semver-static",
+      "semver-plan",
+      "semver-crate",
+      "nsh-compat-gate",
+    ]);
+    assert.deepEqual(jobs.get("bind"), ["prepare", "semver-gate"]);
+    assert.ok(jobs.get("finalize").includes("semver-gate"));
+    const aggregator = blocks.get("semver-gate");
+    assert.match(aggregator, /if: >\s*\n\s*always\(\) &&\s*\n\s*!cancelled\(\)/);
+    assert.match(aggregator, /require_skipped semver-plan/);
+    assert.match(aggregator, /require_skipped semver-crate/);
+    assert.match(aggregator, /require_skipped nsh-compat-gate/);
+    assert.match(aggregator, /require_success semver-static/);
+  });
+
+  it("runs the static manifest and migration-lock checks for every release", () => {
+    const block = blocks.get("semver-static");
+    assert.ok(block.includes("node tooling/semver/check.mjs --static"));
+    assert.ok(block.includes("node tooling/migrations/check.mjs --write-lock"));
+    assert.ok(block.includes("git diff --exit-code -- tooling/migrations/migrations.lock.json"));
+    assert.doesNotMatch(block, /contains\(needs\.prepare\.outputs\.version, '-'\)/);
+  });
+
+  it("runs the Native Shell compatibility check in a parallel stable-only gate with the nsh Cargo cache", () => {
+    const block = blocks.get("nsh-compat-gate");
+    assert.match(block, /contains\(needs\.prepare\.outputs\.version, '-'\)/);
+    assert.ok(block.includes("actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9"));
+    assert.ok(block.includes("key: ${{ runner.os }}-nsh-cargo-${{ hashFiles('Cargo.lock') }}"));
+    assert.ok(block.includes("node tooling/release/refresh-nsh-api.mjs --check"));
+    assert.ok(!block.includes("semver-checks"));
+    assert.ok(!block.includes("actions/cache/save@"), "the gate restores only");
+  });
+
+  it("plans and runs changed crates in a parallel cached semver matrix", () => {
+    const plan = blocks.get("semver-plan");
+    assert.ok(plan.includes("node tooling/semver/check.mjs --list-crates"));
+    assert.match(plan, /contains\(needs\.prepare\.outputs\.version, '-'\)/);
+    const block = blocks.get("semver-crate");
+    assert.match(block, /matrix:\n\s+crate: \$\{\{ fromJSON\(needs\.semver-plan\.outputs\.crates\) \}\}/);
+    assert.ok(block.includes("Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0"));
+    assert.ok(block.includes("shared-key: release-semver-${{ hashFiles('Cargo.lock') }}"));
+    assert.ok(
+      block.includes(
+        "save-if: ${{ github.event.pull_request.merged == true && github.event.pull_request.base.ref == 'main' }}",
+      ),
+    );
+    assert.ok(block.includes("tool: mold"));
+    assert.ok(block.includes('node tooling/semver/check.mjs --blocking --crate "${{ matrix.crate }}"'));
+  });
+
+  it("accelerates every verify job with mold, no debug info and a main-scoped Cargo cache", () => {
+    for (const name of verifyJobs) {
+      const block = blocks.get(name);
+      assert.ok(block, `${name} job present`);
+      assert.ok(block.includes('CARGO_PROFILE_DEV_DEBUG: "0"'), name);
+      assert.ok(block.includes('RUSTFLAGS: "-C link-arg=-fuse-ld=mold"'), name);
+      assert.ok(block.includes('SQLX_OFFLINE: "true"'), name);
+      assert.ok(block.includes("tool: mold"), name);
+      assert.ok(block.includes("actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9"), name);
+      assert.ok(block.includes("key: ${{ runner.os }}-release-cargo-${{ hashFiles('Cargo.lock') }}"), name);
+      assert.ok(block.includes("restore-keys: |\n            ${{ runner.os }}-release-cargo-"), name);
+      assert.ok(
+        block.includes(
+          "if: github.event.pull_request.merged == true && github.event.pull_request.base.ref == 'main' && steps.cargo-cache.outputs.cache-hit != 'true'",
+        ),
+        name,
+      );
+      assert.ok(block.includes("actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9"), name);
+    }
+  });
+
+  it("scopes every release cache save to a merged main release", () => {
+    for (const [name, block] of blocks) {
+      if (block.includes("actions/cache/save@") || block.includes("Swatinem/rust-cache@")) {
+        assert.match(
+          block,
+          /merged == true && github\.event\.pull_request\.base\.ref == 'main'/,
+          `${name} cache save must be main-scoped`,
+        );
+      }
+    }
+  });
+
+  it("pins every action in every workflow to a full commit SHA", () => {
+    for (const file of readdirSync(join(REPO_ROOT, ".github/workflows")).filter((entry) =>
+      entry.endsWith(".yml"),
+    )) {
+      const text = readFileSync(join(REPO_ROOT, ".github/workflows", file), "utf8");
+      for (const match of text.matchAll(/^\s*-?\s*uses:\s*([^\s#]+)/gm)) {
+        assert.match(
+          match[1],
+          /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_./-]+@[0-9a-f]{40}$/,
+          `${file}: unpinned action ${match[1]}`,
+        );
+      }
+    }
+  });
+});

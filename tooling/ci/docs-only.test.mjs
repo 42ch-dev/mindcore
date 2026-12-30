@@ -463,3 +463,142 @@ test('the embedded fallback classifies with the same allowlist', (t) => {
   assert.notEqual(result.status, 0);
   assert.equal(result.stdout, '');
 });
+
+// Lane flags: the same base-trusted classifier also emits the CI lane verdicts
+// on top of `is-docs-only`. Every flag is fail-closed on an empty change.
+function parseLanes(stdout) {
+  const lanes = {};
+  for (const line of stdout.trim().split('\n')) {
+    const [key, value] = line.split('=');
+    lanes[key] = value;
+  }
+  return lanes;
+}
+
+function lanesFor(t, files, { sameCommit = false } = {}) {
+  const s = withCode(t);
+  if (sameCommit) return s.run(['--lanes', s.base, s.base]);
+  for (const path of files) s.write(path, path.endsWith('.rs') ? 'pub fn changed() {}\n' : 'body\n');
+  const head = s.commit('scenario');
+  return s.run(['--lanes', s.base, head]);
+}
+
+test('--lanes reports every lane false for a pure-documentation change', (t) => {
+  const result = lanesFor(t, ['README.md', 'docs/guide.md']);
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(parseLanes(result.stdout), {
+    'is-docs-only': 'true',
+    'run-lint': 'false',
+    'run-tests': 'false',
+    'run-nshm': 'false',
+    'run-windows': 'false',
+    'run-sqlx-check': 'false',
+  });
+});
+
+test('--lanes skips the Rust lanes for a workflow/tooling-only change', (t) => {
+  for (const files of [['tooling/ci/tool.mjs'], ['.github/workflows/release.yml']]) {
+    const result = lanesFor(t, files);
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(parseLanes(result.stdout), {
+      'is-docs-only': 'false',
+      'run-lint': 'false',
+      'run-tests': 'false',
+      'run-nshm': 'false',
+      'run-windows': 'false',
+      'run-sqlx-check': 'false',
+    });
+  }
+});
+
+test('--lanes runs nshm and windows when ci.yml changes', (t) => {
+  const result = lanesFor(t, ['.github/workflows/ci.yml']);
+  assert.equal(result.status, 0, result.stderr);
+  const lanes = parseLanes(result.stdout);
+  assert.equal(lanes['run-lint'], 'false');
+  assert.equal(lanes['run-tests'], 'false');
+  assert.equal(lanes['run-nshm'], 'true');
+  assert.equal(lanes['run-windows'], 'true');
+  assert.equal(lanes['run-sqlx-check'], 'false');
+});
+
+test('--lanes runs only the affected native lanes per trigger set', (t) => {
+  const cli = parseLanes(lanesFor(t, ['crates/mindcore-cli/src/lib.rs']).stdout);
+  assert.equal(cli['run-lint'], 'true');
+  assert.equal(cli['run-tests'], 'true');
+  assert.equal(cli['run-nshm'], 'false');
+  assert.equal(cli['run-windows'], 'true');
+  assert.equal(cli['run-sqlx-check'], 'true');
+
+  const runtime = parseLanes(lanesFor(t, ['crates/mindcore-runtime/src/lib.rs']).stdout);
+  assert.equal(runtime['run-nshm'], 'true');
+  assert.equal(runtime['run-windows'], 'false');
+  assert.equal(runtime['run-sqlx-check'], 'true');
+
+  const fixture = parseLanes(lanesFor(t, ['fixtures/native-shell-consumer/nsh.json']).stdout);
+  assert.equal(fixture['run-nshm'], 'true');
+  assert.equal(fixture['run-windows'], 'false');
+  assert.equal(fixture['run-sqlx-check'], 'false');
+
+  const migration = parseLanes(lanesFor(t, ['crates/mindcore-sqlite/migrations/0001.sql']).stdout);
+  assert.equal(migration['run-nshm'], 'true');
+  assert.equal(migration['run-windows'], 'true');
+  assert.equal(migration['run-sqlx-check'], 'true');
+
+  const cargo = parseLanes(lanesFor(t, ['Cargo.toml']).stdout);
+  assert.equal(cargo['run-nshm'], 'true');
+  assert.equal(cargo['run-windows'], 'true');
+  assert.equal(cargo['run-sqlx-check'], 'true');
+
+  const nonDocs = parseLanes(lanesFor(t, ['docs/tool.mjs']).stdout);
+  assert.equal(nonDocs['is-docs-only'], 'false');
+  assert.equal(nonDocs['run-lint'], 'true');
+  assert.equal(nonDocs['run-tests'], 'true');
+  assert.equal(nonDocs['run-nshm'], 'false');
+  assert.equal(nonDocs['run-windows'], 'false');
+  assert.equal(nonDocs['run-sqlx-check'], 'false');
+});
+
+test('--lanes fails closed on an empty change', (t) => {
+  const result = lanesFor(t, [], { sameCommit: true });
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(parseLanes(result.stdout), {
+    'is-docs-only': 'false',
+    'run-lint': 'true',
+    'run-tests': 'true',
+    'run-nshm': 'true',
+    'run-windows': 'true',
+    'run-sqlx-check': 'true',
+  });
+});
+
+test('the gate --lanes mode runs the base classifier and validates six flags', (t) => {
+  const s = withTrustedBase(t);
+  s.write('tooling/ci/tool.mjs');
+  const head = s.commit('tooling change');
+  const result = s.runGate(['--lanes', s.base, head]);
+  assert.equal(result.status, 0, result.stderr);
+  const lanes = parseLanes(result.stdout);
+  assert.equal(Object.keys(lanes).length, 6);
+  assert.equal(lanes['run-lint'], 'false');
+
+  // A base without the classifier fails closed and prints nothing.
+  const missing = withCode(t);
+  missing.write('README.md');
+  const missingHead = missing.commit('docs');
+  const failed = missing.runGate(['--lanes', missing.base, missingHead]);
+  assert.notEqual(failed.status, 0);
+  assert.equal(failed.stdout, '');
+});
+
+test('the gate --lanes mode rejects a malformed classifier answer', (t) => {
+  const s = withCode(t);
+  s.write('tooling/ci/docs-only.mjs', '#!/usr/bin/env node\nconsole.log("is-docs-only=true");\n');
+  const base = s.commit('base classifier prints one flag');
+  s.write('README.md');
+  const head = s.commit('docs');
+  const result = s.runGate(['--lanes', base, head]);
+  assert.notEqual(result.status, 0);
+  assert.equal(result.stdout, '');
+  assert.match(result.stderr, /unexpected lane result/);
+});

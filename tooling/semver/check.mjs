@@ -243,7 +243,269 @@ function publishableAtBaseline(rootDir, tag, crate) {
   return publishesToCratesIo(parseToml(manifest).package?.publish);
 }
 
-export function main(rootDir = repoRoot(), { blocking: forceBlocking = false, staticOnly = false } = {}) {
+// The numeric core of a stable baseline tag, or null when it is not `vX.Y.Z`.
+function tagCore(tag) {
+  const match = /^v(\d+)\.(\d+)\.(\d+)$/.exec(tag);
+  if (!match) return null;
+  return { major: Number(match[1]), minor: Number(match[2]), patch: Number(match[3]) };
+}
+
+function workspaceVersion(rootDir) {
+  const root = readManifest(join(rootDir, 'Cargo.toml'), []);
+  const version = root?.workspace?.package?.version;
+  return typeof version === 'string' ? version : null;
+}
+
+// Strategy B: docs/semver.md permits breaking changes on a major bump and, while
+// pre-stable, on a 0.x minor bump. Those releases skip the API diff cleanly; a
+// patch (0.Y.Z1 -> 0.Y.Z2) or a >=1.0.0 minor/patch release still owes a
+// compatible API and runs the diff. Anything unparseable fails closed (null).
+export function semverSkipReason(currentVersion, tag) {
+  if (typeof currentVersion !== 'string' || typeof tag !== 'string') return null;
+  const baseline = tagCore(tag);
+  const current = /^(\d+)\.(\d+)\.(\d+)(?:[-+]|$)/.exec(currentVersion);
+  if (!baseline || !current) return null;
+  const major = Number(current[1]);
+  const minor = Number(current[2]);
+  if (major > baseline.major) {
+    return `major bump ${tag} -> ${currentVersion} permits breaking changes; API diff skipped`;
+  }
+  if (baseline.major === 0 && major === 0 && minor > baseline.minor) {
+    return `0.x minor bump ${tag} -> ${currentVersion} is the pre-stable breaking release (docs/semver.md); API diff skipped`;
+  }
+  return null;
+}
+
+// Workspace member roots declared in the root manifest. The array is usually
+// multi-line, which the single-line parseToml above cannot fold into one value,
+// so read the raw `members = [...]` array.
+function workspaceMemberRoots(rootTomlText) {
+  const match = /(?:^|\n)members\s*=\s*\[([\s\S]*?)\]/.exec(rootTomlText);
+  if (!match) return null;
+  const members = [...match[1].matchAll(/"([^"]+)"/g)].map((entry) => entry[1]);
+  return members.length > 0 ? members : null;
+}
+
+// Dependency names declared by a crate manifest, across every table. Renamed
+// dependencies resolve to their `package = "..."` crate name.
+function dependencyNames(toml) {
+  const names = [];
+  const collect = (deps) => {
+    for (const [key, spec] of Object.entries(deps ?? {})) {
+      const text = typeof spec === 'string' ? spec : '';
+      const renamed = /package\s*=\s*"([^"]+)"/.exec(text);
+      names.push(renamed ? renamed[1] : key);
+    }
+  };
+  collect(toml.dependencies);
+  collect(toml['build-dependencies']);
+  collect(toml['dev-dependencies']);
+  for (const section of Object.values(toml.target ?? {})) {
+    collect(section?.dependencies);
+    collect(section?.['build-dependencies']);
+    collect(section?.['dev-dependencies']);
+  }
+  return names;
+}
+
+// Normalize the version literals a release bump rewrites, so a version-only
+// manifest change does not look like a crate change.
+function normalizeManifestVersions(text, versions) {
+  let out = text;
+  for (const version of versions) {
+    if (typeof version !== 'string' || version === '') continue;
+    const escaped = version.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    out = out.replace(
+      new RegExp(`(\\bversion\\s*=\\s*)"${escaped}"`, 'g'),
+      '$1"<workspace-version>"',
+    );
+  }
+  return out;
+}
+
+// Normalize only the workspace members' own version fields and member-version
+// dependency entries in Cargo.lock; an external package version change must
+// still surface as a lockfile change.
+function normalizeLockfile(text, memberNames, versions) {
+  const versionSet = new Set(versions.filter((value) => typeof value === 'string'));
+  let current = null;
+  return text
+    .split('\n')
+    .map((line) => {
+      const name = /^name = "([^"]+)"$/.exec(line);
+      if (name) {
+        current = name[1];
+        return line;
+      }
+      const version = /^version = "([^"]+)"$/.exec(line);
+      if (version && current !== null && memberNames.has(current)) {
+        return 'version = "<workspace-version>"';
+      }
+      let out = line;
+      for (const member of memberNames) {
+        for (const value of versionSet) {
+          out = out.split(`"${member} ${value}"`).join(`"${member}"`);
+        }
+      }
+      return out;
+    })
+    .join('\n');
+}
+
+// Paths that cannot alter any publishable crate's Rust API. Anything else
+// outside a workspace member is ambiguous and selects every publishable crate.
+const NON_API_PREFIXES = ['.github/', 'tooling/', 'docs/', '.agents/', 'apps/', 'fixtures/'];
+const NON_API_FILES = new Set(['CHANGELOG.md', 'CONTRIBUTING.md', 'LICENSE', 'llms.txt']);
+
+function isNonApiPath(path) {
+  return (
+    NON_API_FILES.has(path) ||
+    NON_API_PREFIXES.some((prefix) => path.startsWith(prefix)) ||
+    (!path.includes('/') && path.startsWith('README') && path.endsWith('.md'))
+  );
+}
+
+// Fail-closed changed-crate selection: a publishable crate is checked when its
+// own files changed since `tag`, or when a workspace crate it transitively
+// depends on changed. Any ambiguity (Git failure, unreadable manifest, an
+// unknown root path, a lockfile or workspace-config change) selects every
+// publishable crate.
+export function selectSemverCrates(rootDir, tag) {
+  const all = [...PUBLISHABLE];
+  try {
+    const diff = git(rootDir, ['diff', '--name-only', '--no-renames', '-z', tag, 'HEAD']);
+    if (diff === null) return all;
+    const paths = diff.split('\0').filter((path) => path !== '');
+    if (paths.length === 0) return all;
+
+    const headRootText = readFileSync(join(rootDir, 'Cargo.toml'), 'utf8');
+    const tagRootText = git(rootDir, ['show', `${tag}:Cargo.toml`]);
+    if (tagRootText === null) return all;
+    const headRoot = parseToml(headRootText);
+    const tagRoot = parseToml(tagRootText);
+    const headVersion = headRoot.workspace?.package?.version;
+    const tagVersion = tagRoot.workspace?.package?.version;
+    if (typeof headVersion !== 'string' || typeof tagVersion !== 'string') return all;
+    const versions = [headVersion, tagVersion];
+
+    const memberRoots = workspaceMemberRoots(headRootText);
+    if (!memberRoots) return all;
+    const memberNameByRoot = new Map();
+    const manifestByMember = new Map();
+    for (const memberRoot of memberRoots) {
+      let text;
+      try {
+        text = readFileSync(join(rootDir, memberRoot, 'Cargo.toml'), 'utf8');
+      } catch {
+        return all;
+      }
+      const toml = parseToml(text);
+      const name = typeof toml.package?.name === 'string' ? toml.package.name : null;
+      if (!name) return all;
+      memberNameByRoot.set(memberRoot, name);
+      manifestByMember.set(name, toml);
+    }
+    const memberNames = new Set(memberNameByRoot.values());
+
+    // Workspace dependency graph among members (all dependency kinds: an
+    // over-selection is safe, a missed consumer is not).
+    const dependencies = new Map();
+    for (const [name, toml] of manifestByMember) {
+      const edges = new Set();
+      for (const dep of dependencyNames(toml)) {
+        if (memberNames.has(dep)) edges.add(dep);
+      }
+      dependencies.set(name, edges);
+    }
+    const reach = (name) => {
+      const seen = new Set();
+      const stack = [name];
+      while (stack.length > 0) {
+        const current = stack.pop();
+        if (seen.has(current)) continue;
+        seen.add(current);
+        for (const dep of dependencies.get(current) ?? []) stack.push(dep);
+      }
+      return seen;
+    };
+
+    const changed = new Set();
+    let global = false;
+    for (const path of paths) {
+      if (path === 'Cargo.toml') {
+        if (normalizeManifestVersions(headRootText, versions) !== normalizeManifestVersions(tagRootText, versions)) {
+          global = true;
+          break;
+        }
+        continue;
+      }
+      if (path === 'Cargo.lock') {
+        const headLock = readFileSync(join(rootDir, 'Cargo.lock'), 'utf8');
+        const tagLock = git(rootDir, ['show', `${tag}:Cargo.lock`]);
+        if (tagLock === null) {
+          global = true;
+          break;
+        }
+        if (normalizeLockfile(headLock, memberNames, versions) !== normalizeLockfile(tagLock, memberNames, versions)) {
+          global = true;
+          break;
+        }
+        continue;
+      }
+      if (path.startsWith('.cargo/') || path.startsWith('.sqlx/')) {
+        global = true;
+        break;
+      }
+      let owner = null;
+      for (const [root, name] of memberNameByRoot) {
+        if (path === root || path.startsWith(`${root}/`)) {
+          if (owner === null || root.length > owner.root.length) owner = { root, name };
+        }
+      }
+      if (owner === null) {
+        if (isNonApiPath(path)) continue;
+        global = true;
+        break;
+      }
+      if (path === `${owner.root}/Cargo.toml`) {
+        const headManifest = readFileSync(join(rootDir, path), 'utf8');
+        const tagManifest = git(rootDir, ['show', `${tag}:${path}`]);
+        if (tagManifest === null) {
+          changed.add(owner.name);
+          continue;
+        }
+        if (normalizeManifestVersions(headManifest, versions) !== normalizeManifestVersions(tagManifest, versions)) {
+          changed.add(owner.name);
+        }
+        continue;
+      }
+      changed.add(owner.name);
+    }
+    if (global) return all;
+    if (changed.size === 0) return [];
+
+    const selected = [];
+    for (const crate of PUBLISHABLE) {
+      if (!memberNames.has(crate)) return all;
+      const reachable = reach(crate);
+      if ([...reachable].some((name) => changed.has(name))) selected.push(crate);
+    }
+    return selected;
+  } catch {
+    return all;
+  }
+}
+
+export function main(
+  rootDir = repoRoot(),
+  { blocking: forceBlocking = false, staticOnly = false, crates = [], listCrates = false } = {},
+) {
+  for (const crate of crates) {
+    if (!PUBLISHABLE.includes(crate)) {
+      console.error(`error: unknown publishable crate ${JSON.stringify(crate)}`);
+      return 1;
+    }
+  }
   const errors = checkManifests(rootDir);
   if (errors.length) {
     for (const error of errors) console.error(`error: ${error}`);
@@ -258,7 +520,8 @@ export function main(rootDir = repoRoot(), { blocking: forceBlocking = false, st
       console.error(`error: ${SHALLOW_HINT}`);
       return 1;
     }
-    console.log('no baseline tag; API diff check skipped');
+    if (listCrates) process.stdout.write('[]\n');
+    else console.log('no baseline tag; API diff check skipped');
     return 0;
   }
 
@@ -268,6 +531,32 @@ export function main(rootDir = repoRoot(), { blocking: forceBlocking = false, st
         'release. Fetch the tags and their history (actions/checkout: fetch-depth: 0).',
     );
     return 1;
+  }
+
+  // Strategy B: a breaking-permitted bump skips the API diff cleanly; the
+  // static checks above already ran.
+  const skipReason = semverSkipReason(workspaceVersion(rootDir), tag);
+  if (skipReason) {
+    if (listCrates) process.stdout.write('[]\n');
+    else console.log(skipReason);
+    return 0;
+  }
+
+  const selected = crates.length > 0 ? crates : selectSemverCrates(rootDir, tag);
+  if (listCrates) {
+    const publishable = [];
+    for (const crate of selected) {
+      let atBaseline;
+      try {
+        atBaseline = publishableAtBaseline(rootDir, tag, crate);
+      } catch (error) {
+        console.error(`error: ${error.message}; the API diff needs a readable baseline`);
+        return 1;
+      }
+      if (atBaseline) publishable.push(crate);
+    }
+    process.stdout.write(`${JSON.stringify(publishable)}\n`);
+    return 0;
   }
 
   if (!hasSemverChecks(rootDir)) {
@@ -288,8 +577,12 @@ export function main(rootDir = repoRoot(), { blocking: forceBlocking = false, st
   if (!blocking) {
     console.log(`API diff against ${tag} is non-blocking until a release tag lands`);
   }
+  if (selected.length === 0) {
+    console.log(`no publishable crate changed since ${tag}; API diff skipped`);
+    return 0;
+  }
 
-  for (const crate of PUBLISHABLE) {
+  for (const crate of selected) {
     let publishable;
     try {
       publishable = publishableAtBaseline(rootDir, tag, crate);
@@ -333,24 +626,46 @@ function repoRoot() {
 }
 
 // CLI: `--blocking` forces the API diff to block off a tag commit; `--static`
-// skips the API diff entirely. The two are contradictory — `--blocking` exists
-// to make the diff decide the exit status, and `--static` never runs it — so
-// passing both is a usage error rather than a silently weakened release gate.
-// Any other argument is a usage error.
+// skips the API diff entirely; `--crate <name>` restricts the diff to named
+// publishable crates; `--list-crates` prints the fail-closed changed-crate
+// selection as a JSON array for the release matrix. `--static` is
+// contradictory with every mode that runs or plans the diff, so those
+// combinations are usage errors rather than silently weakened gates.
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const args = process.argv.slice(2);
-  const unknown = args.filter((arg) => arg !== '--blocking' && arg !== '--static');
-  if (unknown.length) {
-    console.error(
-      `Usage: node tooling/semver/check.mjs [--blocking] [--static]\nunknown argument: ${unknown[0]}`,
-    );
+  let blocking = false;
+  let staticOnly = false;
+  let listCrates = false;
+  const crates = [];
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index];
+    if (arg === '--blocking') blocking = true;
+    else if (arg === '--static') staticOnly = true;
+    else if (arg === '--list-crates') listCrates = true;
+    else if (arg === '--crate') {
+      const value = args[index + 1];
+      if (value === undefined || value.startsWith('--')) {
+        console.error('Usage: node tooling/semver/check.mjs [--blocking] [--static] [--crate <name>]... [--list-crates]\n--crate requires a crate name');
+        process.exit(1);
+      }
+      crates.push(value);
+      index += 1;
+    } else if (arg.startsWith('--crate=')) {
+      crates.push(arg.slice('--crate='.length));
+    } else {
+      console.error(
+        `Usage: node tooling/semver/check.mjs [--blocking] [--static] [--crate <name>]... [--list-crates]\nunknown argument: ${arg}`,
+      );
+      process.exit(1);
+    }
+  }
+  if (staticOnly && (blocking || crates.length > 0 || listCrates)) {
+    console.error('Usage: node tooling/semver/check.mjs [--blocking] [--static] [--crate <name>]... [--list-crates]\n--static is mutually exclusive with --blocking, --crate and --list-crates');
     process.exit(1);
   }
-  if (args.includes('--blocking') && args.includes('--static')) {
-    console.error('Usage: node tooling/semver/check.mjs [--blocking] [--static]\n--blocking and --static are mutually exclusive');
+  if (listCrates && crates.length > 0) {
+    console.error('Usage: node tooling/semver/check.mjs [--blocking] [--static] [--crate <name>]... [--list-crates]\n--list-crates and --crate are mutually exclusive');
     process.exit(1);
   }
-  process.exit(
-    main(undefined, { blocking: args.includes('--blocking'), staticOnly: args.includes('--static') }),
-  );
+  process.exit(main(undefined, { blocking, staticOnly, crates, listCrates }));
 }

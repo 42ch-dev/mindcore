@@ -2,7 +2,7 @@
 
 `mindcore` follows the versioning policy on this page. This document is the single source of truth for how version numbers move. Storage compatibility is defined in [Storage compatibility](storage-compatibility.md).
 
-`tooling/semver/check.mjs` checks the static rules and the API diff. CI runs the static rules only (`--static`) on every push and pull request. The API diff runs in `release.yml`'s read-only `semver-gate` job, before `bind` creates the version's intent tag and the first crate uploads. Reviewers check the dependency-follow rules and the choice between a minor and a patch bump on the release pull request. The checkers do not classify changes for you.
+`tooling/semver/check.mjs` checks the static rules and the API diff. CI runs the static rules only (`--static`) on every push and pull request. The release workflow runs the static rules and the migration-lock check for every release (stable and prerelease), and runs the API diff only for stable releases whose version bump still owes a compatible API, before `bind` creates the version's intent tag and the first crate uploads. Reviewers check the dependency-follow rules and the choice between a minor and a patch bump on the release pull request. The checkers do not classify changes for you.
 
 ## Publish scope
 
@@ -81,7 +81,7 @@ Every static rule applies to the crates listed in `PUBLISHABLE` in `tooling/semv
 
 ### API diff checks
 
-Once a stable `v*` tag exists, `node tooling/semver/check.mjs` runs `cargo semver-checks check-release -p <crate> --baseline-rev <tag>` for each publishable crate.
+Once a stable `v*` tag exists, `node tooling/semver/check.mjs` runs `cargo semver-checks check-release -p <crate> --baseline-rev <tag>` for each publishable crate that owes a compatible API.
 
 These baseline rules apply:
 
@@ -90,10 +90,16 @@ These baseline rules apply:
 - A crate that the baseline kept private (`publish = false` or absent from that tree) is skipped until its first upload.
 - A partial upload is not a baseline. A version whose cohort did not complete has no `v<version>` tag, so no automated diff compares against it. Reviewers check that compatibility manually.
 
+Strategy B — breaking-permitted bumps and changed-crate selection:
+
+- A major bump, or a pre-stable minor bump (the breaking release while the workspace is pre-stable), permits breaking changes under the pre-stable rules above. `check.mjs` skips `cargo semver-checks` cleanly for those bumps and still runs the static manifest rules.
+- A patch bump within the same minor line, or a minor or patch bump after stability, still owes a compatible API. For those bumps, `selectSemverCrates` selects only publishable crates whose own files or transitive workspace or lockfile dependencies changed since the baseline tag. Version-only release churn (the workspace version, internal dependency pins and workspace package entries in `Cargo.lock`) is normalized away. Any ambiguity — a Git failure, an unreadable manifest, an unknown root path, a workspace-configuration change or an external lockfile change — fails closed to every publishable crate.
+- `--crate <name>` restricts a run to the named publishable crates, and `--list-crates` prints the fail-closed changed-crate selection as a JSON array. The release workflow plans the selection once, then runs `--blocking --crate <crate>` per selected crate in parallel behind the `semver-gate` aggregate.
+
 These blocking and clone rules apply:
 
 - Without `--blocking`, the API diff fails the build only on a release tag commit. Off a tag commit, violations appear as non-blocking warnings. A breaking change can then land on `main` and be enforced by a release pull request's version bump.
-- With `--blocking`, the API diff fails anywhere. `release.yml`'s `semver-gate` job passes `--blocking` to check the merged release pull request before `finalize` creates the tag.
+- With `--blocking`, the API diff fails anywhere. `release.yml`'s `semver-crate` matrix passes `--blocking` per changed crate to check the merged release pull request before `semver-gate` lets `bind` create the intent tag and `finalize` create the release tag.
 - CI passes `--static` and never runs the diff. Running the diff builds rustdoc JSON for the current and baseline trees of every published crate, and its off-tag verdict repeats the release gate warning.
 - A shallow clone that hides every `v*` tag fails with an error instead of passing. Fetch the tags and their history (`actions/checkout` with `fetch-depth: 0`).
 - When no stable `v*` tag exists (in a fresh repository, or when history holds only prerelease tags), the script prints `no baseline tag; API diff check skipped` and passes.
@@ -101,6 +107,6 @@ These blocking and clone rules apply:
 
 ### Prerelease gate behavior
 
-`semver-gate` skips `tooling/semver/check.mjs` (including the API diff) for a prerelease version (one with a `-` suffix). A prerelease is tagged and released from Git, never uploads to crates.io, claims no registry version, and owes no compatible API to a registry version.
+For a prerelease version (one with a `-` suffix), the release gate runs only `semver-static` (`tooling/semver/check.mjs --static`) and the migration-lock check. The stable-only API diff jobs (`semver-plan`, `semver-crate`) and `nsh-compat-gate` stay skipped, and the `semver-gate` aggregator accepts their skips only when the static gate succeeded. A prerelease is tagged and released from Git, never uploads to crates.io, claims no registry version, and owes no compatible API to a registry version.
 
 The migration-lock gate (`tooling/migrations/check.mjs`) still runs on the merged release pull request before tagging, because the tag records the locked set. Stable releases run both gates.
