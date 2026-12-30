@@ -11,8 +11,10 @@ import {
   withCuratedBody,
 } from "./render-changelog.mjs";
 import { replaceNshLockVersions, replaceNshManifestVersions } from "./bump-version.mjs";
+import { parseToml, PUBLISHABLE } from "../semver/check.mjs";
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = join(SCRIPT_DIR, "../..");
 
 const CARGO_TOML = `[workspace]
 resolver = "2"
@@ -1355,5 +1357,323 @@ describe("git-cliff", () => {
     assert.match(changelog, /Release candidate fix/);
     assert.doesNotMatch(changelog.split("## [0.2.0-alpha.1]")[0], /Alpha feature/);
     assert.match(changelog, /## \[0\.2\.0-alpha\.1\] - 2026-12-05/);
+  });
+});
+
+const cliffProbe = spawnSync("git-cliff", ["--version"], { encoding: "utf8" });
+const cliffAvailable = cliffProbe.status === 0;
+const cliffSkip =
+  cliffAvailable || process.env.REQUIRE_GIT_CLIFF === "1" ? false : "git-cliff is not installed";
+
+let cliffCommitSeq = 0;
+
+/**
+ * A throwaway Git repository carrying this repository's `cliff.toml`.
+ *
+ * @returns {string}
+ */
+function initCliffFixture() {
+  const root = mkdtempSync(join(tmpdir(), "mindcore-cliff-"));
+  tempDirs.push(root);
+  git(root, ["init", "--quiet", "--initial-branch", "main"]);
+  for (const [key, value] of [
+    ["user.name", "release-test"],
+    ["user.email", "release-test@example.invalid"],
+    ["commit.gpgsign", "false"],
+    ["tag.gpgsign", "false"],
+  ]) {
+    git(root, ["config", key, value]);
+  }
+  writeFileSync(join(root, "cliff.toml"), readFileSync(join(REPO_ROOT, "cliff.toml"), "utf8"));
+  return root;
+}
+
+/**
+ * @param {string} root
+ * @param {string} message
+ */
+function cliffCommit(root, message) {
+  cliffCommitSeq += 1;
+  writeFileSync(join(root, "file.txt"), `${cliffCommitSeq}\n`);
+  git(root, ["add", "--all"]);
+  git(root, ["commit", "--quiet", "-m", message]);
+}
+
+/**
+ * @param {string} root
+ * @param {string} [tag]
+ * @returns {string}
+ */
+function cliffRender(root, tag = "v0.2.0") {
+  const result = spawnSync(
+    "git-cliff",
+    ["--config", join(root, "cliff.toml"), "--tag", tag, "--unreleased"],
+    { cwd: root, encoding: "utf8" },
+  );
+  assert.equal(result.status, 0, result.stderr);
+  return result.stdout;
+}
+
+/**
+ * Split a rendered section into its `### <group>` bodies.
+ *
+ * @param {string} markdown
+ * @returns {Record<string, string>}
+ */
+function cliffGroups(markdown) {
+  const groups = {};
+  for (const part of markdown.split(/^### /m).slice(1)) {
+    const [heading, ...rest] = part.split("\n");
+    groups[heading.trim()] = rest.join("\n");
+  }
+  return groups;
+}
+
+describe("automated changelog", () => {
+  const skip = cliffSkip;
+
+  it("filters internal noise commits", { skip }, () => {
+    assert.ok(cliffAvailable, "REQUIRE_GIT_CLIFF=1 but `git-cliff --version` did not succeed");
+    const root = initCliffFixture();
+    cliffCommit(root, "feat: baseline feature");
+    git(root, ["tag", "v0.1.0"]);
+    for (const message of [
+      "chore: hide-chore-noise",
+      "ci: hide-ci-noise",
+      "build: hide-build-noise",
+      "test: hide-test-noise",
+      "style: hide-style-noise",
+      "refactor: hide-refactor-noise",
+      "merge: hide-merge-noise",
+      "Merge branch 'hide-merge-branch'",
+      "fix(ci): hide-fix-ci-noise",
+      "fix(clippy): hide-fix-clippy-noise",
+      "fix(test): hide-fix-test-noise",
+      "fix(tests): hide-plural-tests-fix",
+      "fix(lint): hide-fix-lint-noise",
+      "fix(fmt): hide-fix-fmt-noise",
+      "fix: ci cleanup hide-fix-body-ci",
+      "fix(cli): clippy cleanup hide-fix-body-clippy",
+      "custom: hide-catch-all-noise",
+    ]) {
+      cliffCommit(root, message);
+    }
+    cliffCommit(root, "fix(client): keep client fix");
+    cliffCommit(root, "fix(citations): keep citations fix");
+    cliffCommit(root, "fix(testing): keep testing fix");
+    cliffCommit(root, "fix(cipher): keep cipher fix");
+    cliffCommit(root, "feat: visible feature");
+
+    const output = cliffRender(root);
+    const groups = cliffGroups(output);
+    assert.match(output, /Visible feature/);
+    assert.doesNotMatch(output, /hide-/);
+    assert.doesNotMatch(output, /### Internal/);
+    assert.match(groups.Fixed, /Keep client fix/);
+    assert.match(groups.Fixed, /Keep citations fix/);
+    assert.match(groups.Fixed, /Keep testing fix/);
+    assert.match(groups.Fixed, /Keep cipher fix/);
+  });
+
+  it("groups breaking changes first, including footers and internal types", { skip }, () => {
+    assert.ok(cliffAvailable, "REQUIRE_GIT_CLIFF=1 but `git-cliff --version` did not succeed");
+    const root = initCliffFixture();
+    cliffCommit(root, "feat: baseline feature");
+    git(root, ["tag", "v0.1.0"]);
+    cliffCommit(root, "feat!: breaking feat");
+    cliffCommit(root, "fix(core)!: breaking fix");
+    cliffCommit(root, "chore: footer breaking chore\n\nBREAKING CHANGE: forced migration");
+    cliffCommit(root, "refactor: footer breaking refactor\n\nBREAKING-CHANGE: another forced migration");
+    cliffCommit(root, "feat: normal added");
+    cliffCommit(root, "fix: normal fixed");
+
+    const groups = cliffGroups(cliffRender(root));
+    assert.ok(groups.Breaking, "Breaking group missing");
+    assert.match(groups.Breaking, /Breaking feat/);
+    assert.match(groups.Breaking, /Breaking fix/);
+    assert.match(groups.Breaking, /Footer breaking chore/);
+    assert.match(groups.Breaking, /Footer breaking refactor/);
+    assert.match(groups.Added, /Normal added/);
+    assert.doesNotMatch(groups.Added, /Breaking/);
+    assert.match(groups.Fixed, /Normal fixed/);
+    assert.doesNotMatch(groups.Fixed, /Breaking/);
+    assert.equal(groups.Internal, undefined, "no Internal heading may render");
+  });
+
+  it("maps user-facing commit types to their changelog groups", { skip }, () => {
+    assert.ok(cliffAvailable, "REQUIRE_GIT_CLIFF=1 but `git-cliff --version` did not succeed");
+    const root = initCliffFixture();
+    cliffCommit(root, "feat: baseline feature");
+    git(root, ["tag", "v0.1.0"]);
+    cliffCommit(root, "feat: added feature");
+    cliffCommit(root, "fix: fixed defect");
+    cliffCommit(root, "docs: documented thing");
+    cliffCommit(root, "perf: faster path");
+    cliffCommit(root, "revert: reverted change");
+
+    const groups = cliffGroups(cliffRender(root));
+    assert.match(groups.Added, /Added feature/);
+    assert.doesNotMatch(groups.Added, /Fixed defect|Documented thing|Faster path|Reverted change/);
+    assert.match(groups.Fixed, /Fixed defect/);
+    assert.match(groups.Documentation, /Documented thing/);
+    assert.match(groups.Changed, /Faster path/);
+    assert.match(groups.Changed, /Reverted change/);
+  });
+
+  it("renders the placeholder when only noise commits changed and extracts it", { skip }, () => {
+    assert.ok(cliffAvailable, "REQUIRE_GIT_CLIFF=1 but `git-cliff --version` did not succeed");
+    const root = initCliffFixture();
+    writeFileSync(join(root, "CHANGELOG.md"), "# Changelog\n\n## [Unreleased]\n");
+    cliffCommit(root, "feat: baseline feature");
+    git(root, ["tag", "v0.1.0"]);
+    cliffCommit(root, "chore: hide-chore-noise");
+    cliffCommit(root, "ci: hide-ci-noise");
+
+    const result = run(root, "render-changelog.mjs", ["0.2.0"]);
+    assert.equal(result.status, 0, result.stderr);
+    const changelog = readFileSync(join(root, "CHANGELOG.md"), "utf8");
+    assert.match(changelog, /^## \[0\.2\.0\] - \d{4}-\d{2}-\d{2}/m);
+    assert.match(changelog, /_No user-visible changes\._/);
+    assert.doesNotMatch(changelog, /hide-/);
+    assert.doesNotMatch(changelog, /###/, "must not render empty group headings");
+    assert.doesNotMatch(changelog, /\n{3,}/, "must not leave extra blank lines");
+
+    const extracted = run(root, "extract-changelog-notes.mjs", ["0.2.0"]);
+    assert.equal(extracted.status, 0, extracted.stderr);
+    assert.equal(extracted.stdout.trim(), "_No user-visible changes._");
+  });
+
+  it("moves the curated Unreleased body into the new section and keeps older sections", { skip }, () => {
+    assert.ok(cliffAvailable, "REQUIRE_GIT_CLIFF=1 but `git-cliff --version` did not succeed");
+    const root = initCliffFixture();
+    writeFileSync(
+      join(root, "CHANGELOG.md"),
+      `# Changelog
+
+## [Unreleased]
+
+Curated migration note: rename \`a\` to \`b\`.
+
+## [0.1.0] - 2026-01-01
+
+Hand-written body.
+
+### Added
+
+- Initial.
+`,
+    );
+    cliffCommit(root, "feat: baseline feature");
+    git(root, ["tag", "v0.1.0"]);
+    cliffCommit(root, "feat: generated feature");
+
+    const result = run(root, "render-changelog.mjs", ["0.2.0"]);
+    assert.equal(result.status, 0, result.stderr);
+    const changelog = readFileSync(join(root, "CHANGELOG.md"), "utf8");
+    assert.ok(!changelog.includes("## [Unreleased]"), changelog);
+    assert.match(
+      changelog,
+      /^## \[0\.2\.0\] - \d{4}-\d{2}-\d{2}\n\nCurated migration note: rename `a` to `b`\.\n\n### Added\n\n- Generated feature/m,
+    );
+    assert.match(changelog, /## \[0\.1\.0\] - 2026-01-01\n\nHand-written body\./);
+    assert.match(changelog, /- Initial\./);
+    assert.doesNotMatch(changelog, /\n{3,}/, "must not leave extra blank lines");
+  });
+});
+
+/**
+ * Parse the `needs` edges of every job in a GitHub Actions workflow.
+ *
+ * @param {string} workflow
+ * @returns {Map<string, string[]>}
+ */
+function workflowJobNeeds(workflow) {
+  const lines = workflow.split("\n");
+  const jobsStart = lines.findIndex((line) => /^jobs:\s*$/.test(line));
+  assert.notEqual(jobsStart, -1, "workflow has no jobs section");
+  const jobs = new Map();
+  let current = null;
+  for (let index = jobsStart + 1; index < lines.length; index += 1) {
+    const line = lines[index];
+    if (/^\S/.test(line)) break;
+    const job = /^  ([A-Za-z0-9_-]+):\s*(?:#.*)?$/.exec(line);
+    if (job) {
+      current = job[1];
+      jobs.set(current, []);
+      continue;
+    }
+    if (!current) continue;
+    const inline = /^    needs:\s*(.*)$/.exec(line);
+    if (!inline) continue;
+    const value = inline[1].trim();
+    if (value === "") {
+      for (let next = index + 1; next < lines.length; next += 1) {
+        const item = /^\s+-\s+(.+?)\s*$/.exec(lines[next]);
+        if (!item) break;
+        jobs.get(current).push(item[1]);
+        index = next;
+      }
+    } else if (value.startsWith("[") && value.endsWith("]")) {
+      for (const entry of value.slice(1, -1).split(",")) {
+        const name = entry.trim();
+        if (name) jobs.get(current).push(name);
+      }
+    } else {
+      jobs.get(current).push(value);
+    }
+  }
+  return jobs;
+}
+
+/**
+ * @param {Map<string, string[]>} jobs
+ * @param {string} name
+ * @returns {Set<string>}
+ */
+function needsClosure(jobs, name) {
+  const seen = new Set();
+  const visit = (job) => {
+    for (const need of jobs.get(job) ?? []) {
+      if (seen.has(need)) continue;
+      seen.add(need);
+      visit(need);
+    }
+  };
+  visit(name);
+  return seen;
+}
+
+describe("release pipeline DAG", () => {
+  const jobs = workflowJobNeeds(
+    readFileSync(join(REPO_ROOT, ".github/workflows/release.yml"), "utf8"),
+  );
+
+  it("waits for every internal dependency's publish job before verify-*", () => {
+    const jobStem = (crate) => crate.replace(/^mindcore-/, "");
+    for (const crate of PUBLISHABLE) {
+      const manifest = parseToml(
+        readFileSync(join(REPO_ROOT, "crates", crate, "Cargo.toml"), "utf8"),
+      );
+      const dependencies = Object.keys(manifest.dependencies ?? {}).filter((name) =>
+        name.startsWith("mindcore-"),
+      );
+      const closure = needsClosure(jobs, `verify-${jobStem(crate)}`);
+      for (const dependency of dependencies) {
+        assert.ok(
+          PUBLISHABLE.includes(dependency),
+          `${crate} depends on ${dependency}, which is not in PUBLISHABLE`,
+        );
+        assert.ok(
+          closure.has(`publish-${jobStem(dependency)}`),
+          `verify-${jobStem(crate)} must transitively wait for publish-${jobStem(dependency)}`,
+        );
+      }
+    }
+  });
+
+  it("makes verify-cli wait on publish-embed and publish-runtime", () => {
+    const needs = new Set(jobs.get("verify-cli") ?? []);
+    assert.ok(needs.has("publish-embed"), "verify-cli must need publish-embed");
+    assert.ok(needs.has("publish-runtime"), "verify-cli must need publish-runtime");
   });
 });

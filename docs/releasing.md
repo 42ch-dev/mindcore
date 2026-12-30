@@ -3,13 +3,13 @@
 Releases run through two workflows, `.github/workflows/new-release.yml` and `.github/workflows/release.yml`.
 
 1. Dispatch `new-release.yml` (`workflow_dispatch`).
-   It bumps the workspace version, updates internal dependency pins, renders the changelog section, and opens a pull request labelled `release`.
+   It bumps the workspace version, updates internal dependency pins, refreshes the Native Shell API compatibility record with the pinned Rust toolchain, pinned `nsh` CLI, and Cargo cache, renders the changelog section, and opens a pull request labelled `release`.
    This is the only release path, including same-core prereleases prepared by an agent.
    See [Anticipated versions and agent prereleases](#anticipated-versions-and-agent-prereleases).
 2. Review and merge that pull request with the `release` label.
 3. Wait for `release.yml` to run on the merge commit.
    `prepare` resolves the version, validates the `CHANGELOG.md` section, and reconciles earlier release intents.
-   `semver-gate` checks the merged commit's API diff and migration lock.
+   `semver-gate` checks the merged commit's API diff, the Native Shell API compatibility record (stable releases only), and migration lock.
    `bind` creates the `release-v<version>` intent tag on that merge commit only after `semver-gate` passes.
    If the gate rejects the commit, no current-version intent tag and no stable tag are created, though reconciliation may already have backfilled an older migration marker.
    The verify and publish chain in `.github/workflows/release.yml` uploads the publishable cohort in dependency order, and `tag-sqlite` marks the published migration set right after the SQLite upload.
@@ -17,6 +17,31 @@ Releases run through two workflows, `.github/workflows/new-release.yml` and `.gi
 
 `semver-gate` runs with `contents: read` and checks out the merge commit without persisted Git credentials.
 `cargo semver-checks` builds dependencies, and their build scripts must never run with a token that can write repository refs.
+
+## Refresh and gate Native Shell API compatibility
+
+`tooling/release/refresh-nsh-api.mjs` owns the `nsh-api/` compatibility ledger for every crate in `PUBLISHABLE` that carries `crates/<crate>/nsh-api/`.
+
+`new-release.yml` installs the pinned Rust toolchain, restores the Cargo registry cache, and installs the pinned `nsh` archive (version and SHA-256 from `NSH_VERSION` and `NSH_ARCHIVE_SHA256` in `.github/workflows/ci.yml`) before it opens a release pull request.
+`new-release.yml` strips the persisted checkout credential before the refresh because the refresh builds the nshm, and authenticates only the `Push release branch` step.
+Right after `bump-version.mjs` it runs `refresh-nsh-api.mjs`, which for each discovered crate:
+
+1. Finds the baseline with `baselineTag` in `tooling/git/baseline.mjs`: the newest stable `v*` tag. Prerelease tags are Git-only and never a baseline.
+2. Restores `<crate>/nsh-api/since.txt` from that tag byte for byte. When there is no stable baseline tag, or the crate directory did not exist at the baseline, it removes a provisional `since.txt` so `record` starts the ledger at the current version. A Git lookup failure, or an existing crate at the baseline without `since.txt`, fails the job.
+3. Runs `nsh compat record <crate>` with `SQLX_OFFLINE=true`, stamps new entries with the crate's current version, and removes the stray `<crate>/.nsh/` directory `nsh` creates.
+4. Runs `nsh compat check <crate>` with `SQLX_OFFLINE=true`; any non-zero exit or tool error fails the job, and `.nsh/` is removed in a `finally` path even on failure.
+
+The release pull request stages `crates/*/nsh-api/` alongside the version bump.
+
+`semver-gate` repeats the check on stable releases only: right after `tooling/semver/check.mjs --blocking`, it installs the same pinned `nsh` CLI and runs `refresh-nsh-api.mjs --check`. The check-only mode performs no restore, record, or ledger write; it runs `nsh compat check` for each discovered crate fail-closed and cleans stray `.nsh/` directories.
+A prerelease skips these stable-only steps.
+
+Baseline semantics:
+
+- `nsh compat check` compares the working tree against the published baseline on the registry and checks that the ledger is fresh and packaged.
+- A crate with no published baseline (an unpublished crate or an unpublished version line) is a note and exits zero; an unreadable baseline or a tool or network error exits non-zero and fails the gate.
+- Prereleases are Git-only, so every release pull request still refreshes `since.txt` with the prerelease version when `new-release.yml` runs, and a prerelease `compat check` still fails closed on tool or network errors.
+- A stable target restores the stable baseline, re-records the ledger as the stable version, and must pass the compatibility check before any tag or upload exists.
 
 ## Understand baselines and prereleases
 
@@ -130,9 +155,20 @@ A blank dispatch takes the next patch of a stable version or the core of a prere
 After a prerelease, a blank dispatch resolves the current version to its core.
 An agent must not dispatch a stable cut or merge its release pull request without owner authorization.
 
+## Generate the changelog automatically
+
+`new-release.yml` renders `CHANGELOG.md` with `git-cliff` using `cliff.toml`, and `tooling/release/render-changelog.mjs` splices only the new section into the committed file.
+
+- `cliff.toml` sets `filter_commits = true` and drops internal noise: `chore`, `ci`, `build`, `test`, `style`, `refactor`, merge commits, internal `fix` fixups scoped or prefixed with `test`, `ci`, `lint`, `clippy`, or `fmt`, Morning Star process ids, plan merges, and unmatched commits.
+- Breaking changes are classified first, both from a `BREAKING CHANGE:` or `BREAKING-CHANGE:` footer and from a `!` type or scope marker, so a breaking internal commit still surfaces under `Breaking` instead of being filtered.
+- User-facing groups are `Breaking`, `Added` (`feat`), `Fixed` (`fix`), `Changed` (`perf`, `revert`), and `Documentation` (`docs`).
+- A curated `## [Unreleased]` body moves verbatim into the new version section, before generated groups; older sections are kept verbatim and the emptied `Unreleased` section is dropped.
+- When the range has only internal noise (or no commits), the section carries `_No user-visible changes._` instead of empty headings.
+- `tooling/release/extract-changelog-notes.mjs` reads that version section as the GitHub Release body; an absent or empty section fails `prepare` and `finalize`.
+
 ## Follow the publish order
 
-`PUBLISHABLE` in `tooling/semver/check.mjs` is the authoritative publish order, mirrored by the jobs in `.github/workflows/release.yml`. crates.io resolves a dependency only after it is published, so each public crate pins the registry versions of the internal crates it depends on.
+`PUBLISHABLE` in `tooling/semver/check.mjs` is the authoritative publish order, mirrored by the jobs in `.github/workflows/release.yml`. crates.io resolves a dependency only after it is published, so each public crate pins the registry versions of the internal crates it depends on. `tooling/release/release.test.mjs` statically checks that every publishable crate's internal dependency has its `publish-*` job in `verify-<crate>`'s transitive `needs`.
 
 - `mindcore-base` has no internal dependency.
 - `mindcore-spi` depends on `mindcore-base`.
@@ -141,7 +177,7 @@ An agent must not dispatch a stable cut or merge its release pull request withou
 - `mindcore-runtime` depends on `mindcore-base`, `mindcore-spi`, and `mindcore-sqlite`. The knowledge, SPOKE, deliberation, and serving layers are Cargo features of `mindcore-runtime`, not separate crates.
 - `mindcore-nshm` depends on `mindcore-base` and `mindcore-runtime`. Its `verify-nshm` and `publish-nshm` jobs wait on `publish-runtime`.
 - `mindcore-embed-nshm` depends on `mindcore-embed`, `mindcore-nshm`, and `mindcore-spi`. Its `verify-embed-nshm` and `publish-embed-nshm` jobs wait on `publish-embed` and `publish-nshm`.
-- `mindcore-cli` ships the `mindcore` binary and depends on `mindcore-base` and `mindcore-runtime` (with an optional `mindcore-embed` dependency for its `embed` feature). Its `verify-cli` and `publish-cli` jobs wait on `publish-runtime`, and `PUBLISHABLE` lists it last.
+- `mindcore-cli` ships the `mindcore` binary and depends on `mindcore-base` and `mindcore-runtime` (with an optional `mindcore-embed` dependency for its `embed` feature). Its `verify-cli` and `publish-cli` jobs wait on `publish-embed` and `publish-runtime`, and `PUBLISHABLE` lists it last.
 
 `finalize` requires `publish-embed`, `publish-nshm`, `publish-embed-nshm`, and `publish-cli` to succeed. The `needs` chain stops downstream jobs on the first failure, but the leaf pairs (`verify-nshm` with `publish-nshm`, `verify-embed-nshm` with `publish-embed-nshm`, and `verify-cli` with `publish-cli`) run independently once their prerequisites finish. A failure in one leaf withholds `finalize` without stopping other uploads.
 

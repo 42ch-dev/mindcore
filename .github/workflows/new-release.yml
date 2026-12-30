@@ -105,6 +105,54 @@ jobs:
           echo "PR #${EXISTING} already open; left its branch, title and body alone."
           echo "number=${EXISTING}" >> "$GITHUB_OUTPUT"
 
+      # The refresh step builds the nshm through `nsh`, so the release branch
+      # needs the same pinned toolchain, CLI bytes and Cargo cache as CI.
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        if: steps.pr.outputs.number == ''
+        with:
+          toolchain: stable
+
+      - name: Restore Native Shell Cargo cache
+        id: nsh-cargo-cache
+        if: steps.pr.outputs.number == ''
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-nsh-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-nsh-cargo-
+
+      # The archive comes from the release tag URL and is matched against the
+      # digest below before extraction: no unpinned remote code runs here.
+      - name: Install Native Shell CLI
+        if: steps.pr.outputs.number == ''
+        env:
+          NSH_VERSION: "v0.11.1"
+          # SHA-256 of the release's `nsh-linux-x86_64.tar.gz`, as published in the
+          # `nsh-linux-x86_64.tar.gz.sha256` asset next to it. The downloaded bytes
+          # must match this file before anything is extracted, so a re-tagged or
+          # altered release fails the job instead of running.
+          NSH_ARCHIVE_SHA256: "2458511b198e31e2c561a5ca4ac34bc84d0f4bcf3359eff6980d3c23385087b5"
+        run: |
+          set -euo pipefail
+          asset=nsh-linux-x86_64.tar.gz
+          archive="$RUNNER_TEMP/$asset"
+          curl -fsSL --retry 3 --retry-all-errors \
+            "https://github.com/longbridge/nsh/releases/download/$NSH_VERSION/$asset" -o "$archive"
+          printf '%s  %s\n' "$NSH_ARCHIVE_SHA256" "$archive" | sha256sum -c -
+          # The CLI finds its runtimes next to bin/nsh, so the tree stays whole.
+          install -d "$HOME/.nsh"
+          tar -xzf "$archive" -C "$HOME/.nsh" --strip-components=1
+          printf '%s\n' "$HOME/.nsh/bin" >> "$GITHUB_PATH"
+          # The digest proves the bytes, not the version they carry.
+          version=$("$HOME/.nsh/bin/nsh" --version)
+          printf 'installed %s\n' "$version"
+          read -r _ actual _ <<< "$version"
+          [ "$actual" = "${NSH_VERSION#v}" ] ||
+            { printf '::error::expected nsh %s, got %s\n' "${NSH_VERSION#v}" "$version"; exit 1; }
+
       - name: Create release branch and bump
         if: steps.pr.outputs.number == ''
         env:
@@ -115,6 +163,11 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git checkout -B "$BRANCH" origin/main
+          # `nsh` builds the nshm through Cargo; strip the checkout's persisted
+          # credential before any dependency build runs, and authenticate only the
+          # push step below.
+          git config --local --unset-all http.https://github.com/.extraheader || true
+          git config --local --unset-all credential.helper || true
 
           case "$VERSION" in
             *-*) IS_PRERELEASE=true ;;
@@ -122,6 +175,10 @@ jobs:
           esac
           PREV_VERSION="$(node tooling/release/next-version.mjs --current)"
           node tooling/release/bump-version.mjs "$VERSION"
+          # Restore the stable baseline ledger before record stamps new entries:
+          # a provisional since.txt from an earlier bump must never survive. The
+          # checkout credential is already stripped, so this build holds no token.
+          SQLX_OFFLINE=true node tooling/release/refresh-nsh-api.mjs
 
           # Keep a section that is already committed as reviewed. Copy the
           # prepared stable notes when cutting from that stable core (still
@@ -162,8 +219,8 @@ jobs:
 
           # The bump rewrites the internal dependency requirements in the member
           # manifests, the workspace version, and Native Shell consumer pins, so
-          # stage them all.
-          git add Cargo.toml Cargo.lock CHANGELOG.md crates/*/Cargo.toml \
+          # stage them all; the compatibility refresh may add or extend nsh-api/.
+          git add Cargo.toml Cargo.lock CHANGELOG.md crates/*/Cargo.toml crates/*/nsh-api/ \
             apps/mind-viewer/ext/folder-source/Cargo.toml \
             fixtures/native-shell-consumer/nsh.json \
             fixtures/native-shell-consumer/nsh.lock \
@@ -171,10 +228,21 @@ jobs:
             apps/mind-viewer/nsh.lock \
             tooling/migrations/migrations.lock.json
           git commit -m "chore(release): bump version to ${VERSION}"
-          # A dispatch whose PR was closed leaves the branch behind, so replace it;
-          # learn the remote tip first or the lease has no expected value.
-          git fetch origin "$BRANCH" 2>/dev/null || true
-          git push --force-with-lease origin "$BRANCH"
+
+      # A dispatch whose PR was closed leaves the branch behind, so replace it;
+      # learn the remote tip first or the lease has no expected value.
+      - name: Push release branch
+        if: steps.pr.outputs.number == ''
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          BRANCH="release/${VERSION}"
+          # Auth is restored only for this push; no Cargo or nsh runs here.
+          auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          git -c http.https://github.com/.extraheader="$auth" fetch origin "$BRANCH" 2>/dev/null || true
+          git -c http.https://github.com/.extraheader="$auth" push --force-with-lease origin "$BRANCH"
 
       - name: Create pull request
         if: steps.pr.outputs.number == ''
@@ -197,3 +265,15 @@ jobs:
           gh pr create --base main --head "release/${VERSION}" \
             --title "chore(release): bump version to ${VERSION}" \
             --body-file "$BODY_FILE" --label release
+
+      - name: Save Native Shell Cargo cache
+        # A failed branch step skips the save by the default `success()` condition.
+        # Cache is acceleration only; a cache-service failure must not block the PR.
+        continue-on-error: true
+        if: steps.pr.outputs.number == '' && steps.nsh-cargo-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ steps.nsh-cargo-cache.outputs.cache-primary-key }}

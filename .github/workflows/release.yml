@@ -121,6 +121,41 @@ jobs:
         env:
           SQLX_OFFLINE: "true"
 
+      # Check the Native Shell compatibility ledger in the same window: after
+      # the policy diff, before any tag or upload. Prereleases never reach
+      # crates.io, so they skip both the CLI install and the check.
+      - name: Install Native Shell CLI
+        if: ${{ !contains(steps.version.outputs.version, '-') }}
+        env:
+          NSH_VERSION: "v0.11.1"
+          # SHA-256 of the release's `nsh-linux-x86_64.tar.gz`, as published in the
+          # `nsh-linux-x86_64.tar.gz.sha256` asset next to it. The downloaded bytes
+          # must match this file before anything is extracted, so a re-tagged or
+          # altered release fails the gate instead of running.
+          NSH_ARCHIVE_SHA256: "2458511b198e31e2c561a5ca4ac34bc84d0f4bcf3359eff6980d3c23385087b5"
+        run: |
+          set -euo pipefail
+          asset=nsh-linux-x86_64.tar.gz
+          archive="$RUNNER_TEMP/$asset"
+          curl -fsSL --retry 3 --retry-all-errors \
+            "https://github.com/longbridge/nsh/releases/download/$NSH_VERSION/$asset" -o "$archive"
+          printf '%s  %s\n' "$NSH_ARCHIVE_SHA256" "$archive" | sha256sum -c -
+          # The CLI finds its runtimes next to bin/nsh, so the tree stays whole.
+          install -d "$HOME/.nsh"
+          tar -xzf "$archive" -C "$HOME/.nsh" --strip-components=1
+          printf '%s\n' "$HOME/.nsh/bin" >> "$GITHUB_PATH"
+          # The digest proves the bytes, not the version they carry.
+          version=$("$HOME/.nsh/bin/nsh" --version)
+          printf 'installed %s\n' "$version"
+          read -r _ actual _ <<< "$version"
+          [ "$actual" = "${NSH_VERSION#v}" ] ||
+            { printf '::error::expected nsh %s, got %s\n' "${NSH_VERSION#v}" "$version"; exit 1; }
+      - name: Native Shell API compatibility check
+        if: ${{ !contains(steps.version.outputs.version, '-') }}
+        env:
+          SQLX_OFFLINE: "true"
+        run: node tooling/release/refresh-nsh-api.mjs --check
+
       # The lock must already cover every migration in the tagged commit, for a
       # prerelease too: a prerelease is Git-only but still ships the migration
       # set, and its tag must not record an unlocked one.
@@ -155,10 +190,10 @@ jobs:
   # runs `--no-verify`, so no dependency build script shares its job.
   #
   # The `needs` chain keeps that order: base, spi, embed, sqlite, runtime, and
-  # then nshm, cli (both waiting on publish-runtime) and embed-nshm (waiting on
-  # publish-embed and publish-nshm) — with `tag-sqlite` between sqlite and
-  # runtime, so the published migration set is tagged before anything that
-  # depends on it moves on.
+  # then nshm (waiting on publish-runtime), cli (waiting on publish-embed and
+  # publish-runtime) and embed-nshm (waiting on publish-embed and publish-nshm)
+  # — with `tag-sqlite` between sqlite and runtime, so the published migration
+  # set is tagged before anything that depends on it moves on.
   # `mindcore-daemon`, `mindcore-reference` and the test-only
   # `mindcore-consumer-tests` are `publish = false` and have no job here.
 
@@ -604,7 +639,7 @@ jobs:
 
   verify-cli:
     name: verify-cli
-    needs: [prepare, publish-runtime]
+    needs: [prepare, publish-embed, publish-runtime]
     if: >
       needs.prepare.result == 'success' &&
       !contains(needs.prepare.outputs.version, '-')
