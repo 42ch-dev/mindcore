@@ -77,7 +77,7 @@ export function Rail(props: {
         testID="rail-list"
         role="list"
         accessibilityLabel="Mind 列表"
-        style={{ flex: 1, minWidth: 0, minHeight: 0 }}
+        style={{ flex: 1, minWidth: narrow() ? 60 : 0, minHeight: 0 }}
         contentStyle={{ flexDirection: narrow() ? "row" : "column", gap: narrow() ? 4 : 2 }}
       >
         <Each of={props.minds} key={(mind) => mind.id}>
