@@ -14,9 +14,14 @@ on:
 
 # One release at a time for the whole repository, not one per pull request: the
 # intent tag below binds a version to one merge commit, and a second run of the
-# same version must observe that binding instead of racing it.
+# same version must observe that binding instead of racing it. A closed PR
+# without the release label gets its own group so it never waits behind or
+# cancels an active release.
 concurrency:
-  group: release-main
+  group: >-
+    ${{ (github.event.pull_request.merged == true &&
+    contains(github.event.pull_request.labels.*.name, 'release')) &&
+    'release-main' || format('release-noop-{0}', github.run_id) }}
   cancel-in-progress: false
 
 permissions:
