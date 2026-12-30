@@ -17,6 +17,7 @@ import {
 import { openClient } from "./minds";
 import { createEmbedderStore, DEFAULT_EMBEDDER_ENDPOINT, DEFAULT_EMBEDDER_MODEL } from "./embedder";
 import { loadFamily, type ReadingItem } from "./reading";
+import { reindexStatusCopy } from "../ui/ContextPreview";
 
 const VECTOR = {
   vector: [1, 0, 0],
@@ -33,11 +34,17 @@ function fakeHandle(options: {
   recordsList?: (input: unknown) => Promise<unknown>;
   knowledgeHistory?: (entryId: string) => Promise<unknown>;
   listRetiredKnowledge?: (limit: number, cursor?: string | null) => Promise<unknown>;
+  m2?: unknown[];
+  facts?: unknown[];
+  reindexVectors?: () => Promise<unknown>;
+  knowledgeGet?: (entryId: string) => Promise<unknown>;
 }) {
   const frames: Record<string, unknown>[] = [];
+  const stats = { reindexCalls: 0, events: [] as string[] };
   const handle = {
     principalId: "local_viewer",
     frames,
+    stats,
     async recordsList(input: unknown) {
       if (options.recordsList) return options.recordsList(input);
       const scope = input as { profileSubject?: boolean; limit?: number };
@@ -50,6 +57,7 @@ function fakeHandle(options: {
       return { name: "白湖科考站", tags: [], aliases: [], description: null, savedAt: "2026-12-28T00:00:00Z" };
     },
     async assembleMindFrame(input: Record<string, unknown>) {
+      stats.events.push("assembleMindFrame");
       frames.push(input);
       const retrieval = input["retrieval"] as { query?: unknown };
       const vector = retrieval?.query != null && options.vectorServed !== false ? "served" : "unavailable";
@@ -61,7 +69,15 @@ function fakeHandle(options: {
         m1Proc: [
           { collection: "c", entryId: "proc_1", sectionId: "p", kind: "procedure", body: { text: "软流程。" } },
         ],
-        m2: [],
+        m2: options.m2 ?? [
+          {
+            source: "memory",
+            record_id: "rec_1",
+            body: { text: "记忆一。" },
+            version: 2,
+            anchor: { quote_span: { as_of: "10 月 24 日" } },
+          },
+        ],
         mDelta: "",
         modHints: [],
         completenessFlags: {
@@ -103,11 +119,21 @@ function fakeHandle(options: {
             ],
           },
         },
-        facts: [
+        facts: options.facts ?? [
           { source: "knowledge", entry_id: "ke_1", section_id: "", source_id: "a.md", version: 1 },
           { source: "knowledge", entry_id: "ke_2", section_id: "", source_id: "b.md", version: 1 },
         ],
       };
+    },
+    async reindexVectors() {
+      stats.reindexCalls++;
+      stats.events.push("reindexVectors");
+      if (options.reindexVectors) return options.reindexVectors();
+      return { documentSections: 0, knowledgeEntries: 0, memoryRecords: 0, batches: 0 };
+    },
+    async knowledgeGet(entryId: string) {
+      if (options.knowledgeGet) return options.knowledgeGet(entryId);
+      throw new Error(`unexpected knowledgeGet for ${entryId}`);
     },
     async recallContext() {
       return {
@@ -135,6 +161,17 @@ function fakeHandle(options: {
             modules: {},
             evidence: [],
           },
+          {
+            entryId: "ke_pack_only",
+            entryType: "fact",
+            canonicalName: "record",
+            status: "confirmed",
+            body: { summary: "包外知识不应出现。" },
+            sourceAnchor: null,
+            extensions: {},
+            modules: {},
+            evidence: [],
+          },
         ],
         records: [
           {
@@ -145,6 +182,16 @@ function fakeHandle(options: {
             content: { text: "记忆一。" },
             provenance: { extensions: { mindcore: { quote_span: { as_of: "10 月 24 日" } } } },
             extensions: { mindcore: { provenance_kind: "manual_note" } },
+            evidence: [],
+          },
+          {
+            recordId: "rec_unanchored",
+            subjectId: "subj_preview",
+            kind: "fact",
+            revision: 1,
+            content: { text: "未入帧记忆补充。" },
+            provenance: { extensions: { mindcore: { quote_span: { as_of: "10 月 26 日" } } } },
+            extensions: {},
             evidence: [],
           },
         ],
@@ -224,6 +271,7 @@ test("loadContextPreview injects retrieval.query on bridge success and reports h
     fallbackReason: null,
     endpoint: "http://127.0.0.1:11434/v1/embeddings",
     readiness: { lexical: "served", vector: "served", truncated: 0 },
+    reindexed: "done",
   });
 
   // Three layers: hard constraints (rule + procedure), cognition selection, deduped hits.
@@ -233,7 +281,12 @@ test("loadContextPreview injects retrieval.query on bridge success and reports h
     { key: "cognition:cog_1", text: "当前判断。", source: "cognition", path: null, date: "10 月 22 日" },
   ]);
   const keys = preview.budgetedHits.map((item) => item.key);
-  expect(keys).toEqual(["knowledge:ke_1", "knowledge:ke_2", "memory:rec_1"]);
+  expect(keys).toEqual([
+    "memory:rec_1",
+    "memory:rec_unanchored",
+    "knowledge:ke_1",
+    "knowledge:ke_2",
+  ]);
   expect(new Set(keys).size).toBe(keys.length);
   expect(preview.budgetedHits.find((item) => item.key === "knowledge:ke_1")?.manual).toBe(true);
   expect(preview.budgetedHits.find((item) => item.key === "memory:rec_1")?.manual).toBe(true);
@@ -306,9 +359,10 @@ test("loadContextPreview falls back to keyword when the bridge fails or returns 
     fallbackReason: "unreachable",
     endpoint: "http://127.0.0.1:1/e",
     readiness: { lexical: "served", vector: "unavailable", truncated: 0 },
+    reindexed: "done",
   });
   // The content still arrives on fallback.
-  expect(failed.budgetedHits.length).toBe(3);
+  expect(failed.budgetedHits.length).toBe(4);
 
   const throwingHandle = fakeHandle({});
   const thrown = await loadContextPreview(
@@ -325,11 +379,13 @@ test("loadContextPreview falls back to keyword when the bridge fails or returns 
     fallbackReason: "unreachable",
     endpoint: null,
     readiness: { lexical: "served", vector: "unavailable", truncated: 0 },
+    reindexed: "done",
   });
 
   // No bridge: keyword mode without claiming a fallback.
   const quietHandle = fakeHandle({});
   const quiet = await loadContextPreview("mind_1", "夜间", "compact", { client: fakeClient(quietHandle) });
+  expect(quietHandle.stats.reindexCalls).toBe(0);
   expect(quiet.retrieval).toEqual({
     mode: "keyword",
     enabled: false,
@@ -337,6 +393,7 @@ test("loadContextPreview falls back to keyword when the bridge fails or returns 
     fallbackReason: null,
     endpoint: null,
     readiness: { lexical: "served", vector: "unavailable", truncated: 0 },
+    reindexed: "skipped",
   });
 
   // Empty query never calls the bridge and never claims a fallback.
@@ -350,6 +407,7 @@ test("loadContextPreview falls back to keyword when the bridge fails or returns 
     { embedder: { embedQuery: async () => { calls++; return VECTOR; } } },
   );
   expect(calls).toBe(0);
+  expect(emptyHandle.stats.reindexCalls).toBe(0);
   expect(empty.retrieval).toEqual({
     mode: "keyword",
     enabled: true,
@@ -357,6 +415,7 @@ test("loadContextPreview falls back to keyword when the bridge fails or returns 
     fallbackReason: null,
     endpoint: null,
     readiness: { lexical: "served", vector: "unavailable", truncated: 0 },
+    reindexed: "skipped",
   });
   expect((emptyHandle.frames[0]?.["retrieval"] as Record<string, unknown>)["query"]).toBeUndefined();
 });
@@ -378,6 +437,7 @@ test("loadContextPreview reports vector-unavailable fallback when the embed succ
     fallbackReason: "vector-unavailable",
     endpoint: "http://127.0.0.1:11434/v1/embeddings",
     readiness: { lexical: "served", vector: "unavailable", truncated: 0 },
+    reindexed: "done",
   });
 
   const omittedHandle = fakeHandle({ omitReadiness: true });
@@ -395,7 +455,215 @@ test("loadContextPreview reports vector-unavailable fallback when the embed succ
     fallbackReason: "vector-unavailable",
     endpoint: null,
     readiness: null,
+    reindexed: "done",
   });
+});
+
+test("loadContextPreview backfills vectors before assembly, supplements unanchored Memory, and keeps frame Knowledge order", async () => {
+  const knowledgeGets: string[] = [];
+  const handle = fakeHandle({
+    m2: [
+      {
+        source: "memory",
+        record_id: "rec_2",
+        body: { text: "记忆二来自帧。" },
+        version: 1,
+        anchor: { quote_span: { as_of: "10 月 25 日" } },
+      },
+      {
+        source: "memory",
+        record_id: "rec_1",
+        body: { text: "记忆一来自帧。" },
+        version: 2,
+        anchor: { quote_span: { as_of: "10 月 24 日" } },
+      },
+    ],
+    facts: [
+      { source: "knowledge", entry_id: "ke_2" },
+      { source: "knowledge", entry_id: "ke_1" },
+      { source: "knowledge", entry_id: "ke_unpacked" },
+    ],
+    knowledgeGet: async (entryId) => {
+      knowledgeGets.push(entryId);
+      return {
+        entryId,
+        entryType: "fact",
+        canonicalName: "record",
+        status: "confirmed",
+        body: { summary: "内核直读的知识摘要。" },
+        sourceAnchor: { quote_span: { as_of: "10 月 20 日" } },
+        extensions: { mindcore: { provenance_kind: "manual_note" } },
+        modules: {},
+        evidence: [],
+      };
+    },
+  });
+
+  const preview = await loadContextPreview(
+    "mind_1",
+    "夜间",
+    "standard",
+    { client: fakeClient(handle) },
+    { embedder: { embedQuery: async () => VECTOR }, embedderEndpoint: "http://127.0.0.1:11434/v1/embeddings" },
+  );
+
+  expect(handle.stats.reindexCalls).toBe(1);
+  expect(handle.stats.events.indexOf("reindexVectors")).toBeLessThan(handle.stats.events.indexOf("assembleMindFrame"));
+  expect(knowledgeGets).toEqual(["ke_unpacked"]);
+  expect(preview.retrieval).toEqual({
+    mode: "hybrid",
+    enabled: true,
+    fallback: false,
+    fallbackReason: null,
+    endpoint: "http://127.0.0.1:11434/v1/embeddings",
+    readiness: { lexical: "served", vector: "served", truncated: 0 },
+    reindexed: "done",
+  });
+  const hits = preview.budgetedHits;
+  // m2 Memory (rec_2, rec_1) then pack.records supplement (rec_unanchored), then frame.facts order.
+  expect(hits.map((item) => item.key)).toEqual([
+    "memory:rec_2",
+    "memory:rec_1",
+    "memory:rec_unanchored",
+    "knowledge:ke_2",
+    "knowledge:ke_1",
+    "knowledge:ke_unpacked",
+  ]);
+  expect(hits.some((item) => item.key === "knowledge:ke_pack_only")).toBe(false);
+  expect(hits.map((item) => item.text)).not.toContain("包外知识不应出现。");
+  expect(hits[0]).toMatchObject({ text: "记忆二来自帧。", date: "10 月 25 日" });
+  expect(hits[1]).toMatchObject({ text: "记忆一来自帧。", date: "10 月 24 日", manual: true });
+  expect(hits[2]).toMatchObject({ text: "未入帧记忆补充。", date: "10 月 26 日" });
+  expect(hits[5]).toMatchObject({
+    text: "内核直读的知识摘要。",
+    date: "10 月 20 日",
+    manual: true,
+  });
+});
+
+test("loadContextPreview tolerates reindexVectors failure and preserves keyword fallback", async () => {
+  const handle = fakeHandle({
+    vectorServed: false,
+    reindexVectors: async () => {
+      throw new Error("reindex write refused");
+    },
+  });
+  const preview = await loadContextPreview(
+    "mind_1",
+    "夜间",
+    "standard",
+    { client: fakeClient(handle) },
+    { embedder: { embedQuery: async () => VECTOR } },
+  );
+
+  expect(handle.stats.reindexCalls).toBe(1);
+  expect(preview.retrieval).toEqual({
+    mode: "keyword",
+    enabled: true,
+    fallback: true,
+    fallbackReason: "vector-unavailable",
+    endpoint: null,
+    readiness: { lexical: "served", vector: "unavailable", truncated: 0 },
+    reindexed: "failed",
+  });
+  expect(preview.budgetedHits.length).toBe(4);
+  expect(reindexStatusCopy(preview.retrieval)).toBe("语义向量回填失败，当前按关键词匹配");
+
+  const cachedHandle = fakeHandle({
+    vectorServed: true,
+    reindexVectors: async () => {
+      throw new Error("reindex transient failure");
+    },
+  });
+  const cached = await loadContextPreview(
+    "mind_1",
+    "夜间",
+    "standard",
+    { client: fakeClient(cachedHandle) },
+    { embedder: { embedQuery: async () => VECTOR } },
+  );
+  expect(cachedHandle.stats.reindexCalls).toBe(1);
+  expect(cached.retrieval).toEqual({
+    mode: "hybrid",
+    enabled: true,
+    fallback: false,
+    fallbackReason: null,
+    endpoint: null,
+    readiness: { lexical: "served", vector: "served", truncated: 0 },
+    reindexed: "failed",
+  });
+  expect(reindexStatusCopy(cached.retrieval)).toBe("语义向量回填失败，当前继续使用已有向量");
+  expect(reindexStatusCopy({ ...cached.retrieval, reindexed: "done" })).toBe("语义向量已回填");
+  expect(reindexStatusCopy({ ...cached.retrieval, reindexed: "skipped" })).toBe(null);
+
+  const unreachableHandle = fakeHandle({
+    reindexVectors: async () => {
+      throw new Error("reindex unreachable");
+    },
+  });
+  const unreachable = await loadContextPreview(
+    "mind_1",
+    "夜间",
+    "standard",
+    { client: fakeClient(unreachableHandle) },
+    { embedder: { embedQuery: async () => { throw new Error("embed unreachable"); } } },
+  );
+  expect(unreachable.retrieval.reindexed).toBe("failed");
+  expect(unreachable.retrieval.mode).toBe("keyword");
+  expect(unreachable.retrieval.fallbackReason).toBe("unreachable");
+});
+
+test("loadContextPreview skips reindexVectors for read_only clients and still backfills writable modes", async () => {
+  const readOnlyHandle = fakeHandle({});
+  const readOnly = await loadContextPreview(
+    "mind_1",
+    "夜间",
+    "standard",
+    { client: fakeClient(readOnlyHandle, "read_only") },
+    { embedder: { embedQuery: async () => VECTOR } },
+  );
+  expect(readOnlyHandle.stats.reindexCalls).toBe(0);
+  expect(readOnlyHandle.stats.events).not.toContain("reindexVectors");
+  expect(readOnly.retrieval.reindexed).toBe("skipped");
+  expect(reindexStatusCopy(readOnly.retrieval)).toBe(null);
+
+  for (const mode of ["read_write", "shared_sqlite"]) {
+    const writableHandle = fakeHandle({});
+    const writable = await loadContextPreview(
+      "mind_1",
+      "夜间",
+      "standard",
+      { client: fakeClient(writableHandle, mode) },
+      { embedder: { embedQuery: async () => VECTOR } },
+    );
+    expect(writableHandle.stats.reindexCalls).toBe(1);
+    expect(writable.retrieval.reindexed).toBe("done");
+  }
+});
+
+test("loadContextPreview skips reindexVectors when useClient borrows a read_only client", async () => {
+  const readOnlyHandle = fakeHandle({});
+  const readOnly = await loadContextPreview(
+    "mind_1",
+    "夜间",
+    "standard",
+    { useClient: async (work) => work(fakeClient(readOnlyHandle, "read_only")) },
+    { embedder: { embedQuery: async () => VECTOR } },
+  );
+  expect(readOnlyHandle.stats.reindexCalls).toBe(0);
+  expect(readOnlyHandle.stats.events).not.toContain("reindexVectors");
+  expect(readOnly.retrieval.reindexed).toBe("skipped");
+
+  const sharedHandle = fakeHandle({});
+  const shared = await loadContextPreview(
+    "mind_1",
+    "夜间",
+    "standard",
+    { useClient: async (work) => work(fakeClient(sharedHandle, "shared_sqlite")) },
+    { embedder: { embedQuery: async () => VECTOR } },
+  );
+  expect(sharedHandle.stats.reindexCalls).toBe(1);
+  expect(shared.retrieval.reindexed).toBe("done");
 });
 
 test("loadContextPreview short-circuits an unreachable store bridge to keyword fallback without native embed", async () => {
@@ -427,6 +695,7 @@ test("loadContextPreview short-circuits an unreachable store bridge to keyword f
     enabled: true,
     fallback: true,
     fallbackReason: "unreachable",
+    reindexed: "done",
   });
   expect((handle.frames[0]?.["retrieval"] as Record<string, unknown>)["query"]).toBeUndefined();
 });

@@ -4,6 +4,7 @@ import { Text, View } from "nsh";
 import type {
   ContextBudgetPreset,
   ContextPreviewItem,
+  ContextPreviewRetrieval,
   ContextPreviewSource,
   ContextPreviewView,
 } from "../state/workbench";
@@ -129,6 +130,16 @@ export interface ContextPreviewProps {
   failed: boolean;
   preview: ContextPreviewView | null;
   onOpenSemanticSettings?: () => void;
+}
+
+export function reindexStatusCopy(retrieval: ContextPreviewRetrieval): string | null {
+  if (retrieval.reindexed === "done") return "语义向量已回填";
+  if (retrieval.reindexed === "failed") {
+    return retrieval.mode === "hybrid"
+      ? "语义向量回填失败，当前继续使用已有向量"
+      : "语义向量回填失败，当前按关键词匹配";
+  }
+  return null;
 }
 
 export function ContextPreview(props: ContextPreviewProps) {
@@ -312,6 +323,25 @@ export function ContextPreview(props: ContextPreviewProps) {
               </Text>
             </View>
           </View>
+        )}
+      </If>
+
+      <If
+        when={
+          !props.loading && !props.failed && props.preview
+            ? reindexStatusCopy(props.preview.retrieval)
+            : null
+        }
+      >
+        {(text) => (
+          <Text
+            testID="context-reindex-status"
+            role="status"
+            accessibilityLiveRegion="polite"
+            style={noteStyle}
+          >
+            {text()}
+          </Text>
         )}
       </If>
 

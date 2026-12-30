@@ -193,11 +193,19 @@ fn the_write_surface_is_declared() {
         "export interface RecordWriteReceipt",
         "export interface UpdateRecordWriteResult",
         "export interface DeleteRecordWriteResult",
+        "export interface WriteLintInput",
+        "export interface WriteLintReportView",
+        "export interface WriteLintViolationView",
+        "export interface CognitionAppendInput",
+        "export interface CognitionAppendResultView",
+        "export type WriteLintKind = \"memory\" | \"knowledge\" | \"cognition\" | \"document\";",
         "writeDocument(input: DocumentWriteRequest): Promise<KnowledgePutWriteResult>;",
         "writeReceipt(query: WriteReceiptQuery): Promise<WriteReceipt>;",
+        "lintWrite(input: WriteLintInput): Promise<WriteLintReportView>;",
+        "cognitionAppend(input: CognitionAppendInput): Promise<CognitionAppendResultView>;",
         // The state and operation vocabularies are the wire's own strings.
         "export type WriteReceiptState = \"committed\" | \"incomplete\" | \"in_flight\" | \"unknown\" | \"failed\";",
-        "export type WriteOperationKind = \"memory.capture\" | \"memory.candidates.review\" | \"memory.absorb\" | \"knowledge.put\" | \"knowledge.put_carrier\" | \"knowledge.supersede\" | \"knowledge.revoke\" | \"knowledge.adopt\" | \"knowledge.document.write\";",
+        "export type WriteOperationKind = \"memory.capture\" | \"memory.candidates.review\" | \"memory.absorb\" | \"knowledge.put\" | \"knowledge.put_carrier\" | \"knowledge.supersede\" | \"knowledge.revoke\" | \"knowledge.adopt\" | \"knowledge.document.write\" | \"cognition.append\";",
         "candidateIds: (string)[];",
         "recordIds: (string)[];",
         "classified: number;",
@@ -300,6 +308,12 @@ fn the_production_surface_is_declared() {
         "startIngest(input: StartIngestRequest): Promise<IngestStep>;",
         "ingestStep(runId: string): Promise<IngestStep>;",
         "ingestAnswer(input: IngestAnswerInput): Promise<IngestStep>;",
+        "absorbStep(input: AbsorbWriteRequest): Promise<AbsorbStep>;",
+        "absorbAnswer(input: AbsorbAnswerInput): Promise<AbsorbStep>;",
+        "export interface AbsorbStep",
+        "export interface AbsorbAnswerInput",
+        "export interface ReasonerStepRequest",
+        "export type ReasonerStepKind = \"needs\" | \"finished\";",
         "ingestStatus(runId: string): Promise<IngestStatusView>;",
         "listIngestRuns(): Promise<(IngestRunSummary)[]>;",
         "runContributions(runId: string): Promise<RunContributions>;",
@@ -308,6 +322,10 @@ fn the_production_surface_is_declared() {
         "export type IngestStepKind = \"needs\" | \"finished\";",
         "export type RoleReplyKind = \"output\" | \"failed\";",
         "export type DocumentProgressState = \"settled\" | \"pending\" | \"uncertain\" | \"nothing_to_infer\" | \"failed\";",
+        "search(query: string, limit: number, vector?: FrameVectorQuery | null): Promise<(SearchHitView)[]>;",
+        "reindexVectors(): Promise<ReindexVectorsReportView>;",
+        "export interface SearchHitView",
+        "export interface ReindexVectorsReportView",
     ] {
         assert!(dts.contains(expected), "missing `{expected}`");
     }
@@ -454,6 +472,44 @@ fn the_production_surface_is_declared() {
             "DeleteRecordWriteResult",
             "recordId: string; tombstoned: boolean; receipt: RecordWriteReceipt;",
         ),
+        (
+            "WriteLintViolationView",
+            "rule: string; field: string; message: string; hint: string;",
+        ),
+        (
+            "WriteLintReportView",
+            "ok: boolean; violations: (WriteLintViolationView)[];",
+        ),
+        (
+            "CognitionAppendInput",
+            "record: unknown; expectedCarrierRevision: number; idempotencyKey: string;",
+        ),
+        (
+            "CognitionAppendResultView",
+            "recordId: string; carrierRevision: number; appendSeq: number;
+             receipt: WriteReceipt; replayed: boolean;",
+        ),
+        (
+            "ReasonerStepRequest",
+            "callId: string; taskKind: string; systemPrompt: string;
+             userPayload: string; outputSchema: unknown;",
+        ),
+        (
+            "AbsorbStep",
+            "kind: ReasonerStepKind; request?: ReasonerStepRequest | null;
+             result?: AbsorbWriteResult | null; error?: MindcoreRefusal | null;",
+        ),
+        ("AbsorbAnswerInput", "callId: string; verdict: unknown;"),
+        (
+            "SearchHitView",
+            "collection: string; entryId: string; version: number; sectionId: string;
+             spanStart: number; spanEnd: number; spanDigest: string; score: number;",
+        ),
+        (
+            "ReindexVectorsReportView",
+            "documentSections: number; knowledgeEntries: number;
+             memoryRecords: number; batches: number;",
+        ),
     ] {
         assert_interface_fields(dts, name, fields);
     }
@@ -471,6 +527,10 @@ fn the_deliberation_surface_is_declared() {
         "export interface DeliberateOutcomeView",
         "export type DeliberateOutcomeKind = \"settled\" | \"needs_review\" | \"no_change\";",
         "deliberate(input: DeliberateInput): Promise<DeliberateOutcomeView>;",
+        "deliberateStep(input: DeliberateInput): Promise<DeliberateStep>;",
+        "deliberateAnswer(input: DeliberateAnswerInput): Promise<DeliberateStep>;",
+        "export interface DeliberateStep",
+        "export interface DeliberateAnswerInput",
     ] {
         assert!(dts.contains(expected), "missing `{expected}` in:\n{dts}");
     }
@@ -485,6 +545,12 @@ fn the_deliberation_surface_is_declared() {
             "outcome: DeliberateOutcomeKind; verdict: unknown; record?: unknown | null; \
              draft?: unknown | null; mindStateVersion?: number | null; judgment: unknown;",
         ),
+        (
+            "DeliberateStep",
+            "kind: ReasonerStepKind; request?: ReasonerStepRequest | null;
+             result?: DeliberateOutcomeView | null; error?: MindcoreRefusal | null;",
+        ),
+        ("DeliberateAnswerInput", "callId: string; verdict: unknown;"),
     ] {
         assert_interface_fields(dts, name, fields);
     }

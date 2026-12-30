@@ -17,11 +17,11 @@
 
 use mindcore_runtime::ingest::SourceDocument;
 use mindcore_runtime::{
-    AbsorbCandidateOutcome, Capture, KnowledgeAdoptRequest, KnowledgeAdoptResponse, KnowledgeEntry,
-    KnowledgeRetireOutcome, MemoryCandidatesReviewDecision, MemoryGrantsGrantRequest,
-    MemoryGrantsListRequest, MemoryGrantsRevokeRequest, MemoryRecordsDeleteRequest,
-    MemoryRecordsUpdateRequest, MemorySubjectsEnsureRequest, MemoryWriteReceipt,
-    MemoryWriteReceiptState, Mind, Receipt, ReceiptOutcome,
+    AbsorbCandidateOutcome, Capture, CognitionAppendRequest, KnowledgeAdoptRequest,
+    KnowledgeAdoptResponse, KnowledgeEntry, KnowledgeRetireOutcome, MemoryCandidatesReviewDecision,
+    MemoryGrantsGrantRequest, MemoryGrantsListRequest, MemoryGrantsRevokeRequest,
+    MemoryRecordsDeleteRequest, MemoryRecordsUpdateRequest, MemorySubjectsEnsureRequest,
+    MemoryWriteReceipt, MemoryWriteReceiptState, Mind, Receipt, ReceiptOutcome, WriteLintRequest,
 };
 use nsh_core::JsonValue;
 use nsh_core::element::{JsError, JsObject, PropEnum};
@@ -86,6 +86,9 @@ pub enum WriteOperationKind {
     /// `writeDocument`: one `spec.` document through the document gate.
     #[prop(rename = "knowledge.document.write")]
     KnowledgeDocumentWrite,
+    /// `cognitionAppend`: one validated cognition record appended to the carrier.
+    #[prop(rename = "cognition.append")]
+    CognitionAppend,
 }
 
 impl WriteOperationKind {
@@ -176,6 +179,95 @@ pub struct WriteReceiptQuery {
     pub idempotency_key: String,
     /// The digest the caller holds, verified against the receipt when supplied.
     pub request_digest: Option<String>,
+}
+
+/// What one `lintWrite` call judges.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
+pub enum WriteLintKind {
+    /// A memory capture's content and optional extensions.
+    #[prop(rename = "memory")]
+    Memory,
+    /// A Knowledge entry about to be put.
+    #[prop(rename = "knowledge")]
+    Knowledge,
+    /// A cognition record about to be appended.
+    #[prop(rename = "cognition")]
+    Cognition,
+    /// A source document about to be written or imported.
+    #[prop(rename = "document")]
+    Document,
+}
+
+/// One Write Lint precheck request.
+#[derive(Debug, Clone, JsObject)]
+#[prop(exact)]
+pub struct WriteLintInput {
+    /// The kind of write the request judges.
+    pub kind: WriteLintKind,
+    /// The subject a memory capture belongs to.
+    pub subject: Option<String>,
+    /// The context a memory capture is placed in.
+    pub context: Option<String>,
+    /// The memory content, exactly as the wire carries it.
+    pub content: Option<JsonValue>,
+    /// The memory extensions bag, passed through unchanged.
+    pub extensions: Option<JsonValue>,
+    /// The Knowledge entry, exactly as the wire carries it; required for `knowledge`.
+    pub entry: Option<JsonValue>,
+    /// The cognition record, exactly as the wire carries it; required for `cognition`.
+    pub record: Option<JsonValue>,
+    /// The document text; required for `document`.
+    pub text: Option<String>,
+}
+
+/// One stable Write Lint violation.
+#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+pub struct WriteLintViolationView {
+    /// The stable rule name.
+    pub rule: String,
+    /// The field the rule names.
+    pub field: String,
+    /// The human-readable message; secret values are never echoed.
+    pub message: String,
+    /// The actionable hint for fixing the violation.
+    pub hint: String,
+}
+
+/// One Write Lint report: `ok` when no violation was found.
+#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+pub struct WriteLintReportView {
+    /// Whether the input is free of violations.
+    pub ok: bool,
+    /// The stable violations, sorted by `(field, rule)`.
+    pub violations: Vec<WriteLintViolationView>,
+}
+
+/// One controlled cognition append request.
+#[derive(Debug, Clone, JsObject)]
+#[prop(exact)]
+pub struct CognitionAppendInput {
+    /// The validated cognition record; identity and holder are checked before appending.
+    pub record: JsonValue,
+    /// The carrier revision the caller observed before this append.
+    pub expected_carrier_revision: u64,
+    /// The caller key; `1` to `128` bytes and no control characters.
+    pub idempotency_key: String,
+}
+
+/// One controlled cognition append's answer: the appended record identity, the carrier's new
+/// revision and append sequence, the receipt filed under the caller's key and the replay flag.
+#[derive(Debug, Clone, JsObject)]
+pub struct CognitionAppendResultView {
+    /// The record id the append assigned.
+    pub record_id: String,
+    /// The carrier's new revision after the append.
+    pub carrier_revision: u64,
+    /// The carrier's append sequence for this record.
+    pub append_seq: u64,
+    /// The receipt the append settled under the caller's key.
+    pub receipt: WriteReceipt,
+    /// Whether this call replayed a previously persisted receipt without appending.
+    pub replayed: bool,
 }
 
 /// One capture to write: the subject's text under the caller's key.
@@ -578,6 +670,101 @@ pub struct GrantRevokeResult {
     pub revoked: bool,
     /// Its revision after the call.
     pub revision: u64,
+}
+
+/// Runs the read-only Write Lint precheck over one request; nothing is written.
+pub(crate) async fn lint_write(
+    mind: &Mind,
+    input: WriteLintInput,
+) -> Result<WriteLintReportView, JsError> {
+    let request = match input.kind {
+        WriteLintKind::Memory => WriteLintRequest::Memory {
+            subject: input.subject.unwrap_or_default(),
+            context: input.context,
+            content: input.content.unwrap_or(JsonValue::Null),
+            extensions: input.extensions,
+        },
+        WriteLintKind::Knowledge => {
+            let entry = input.entry.ok_or_else(|| {
+                invalid_input(
+                    "WRITE_LINT_INPUT_INVALID",
+                    "`entry` is required for a knowledge lint",
+                )
+            })?;
+            let entry: KnowledgeEntry =
+                decoded(serde_json::from_value(entry), "the knowledge entry")?;
+            WriteLintRequest::Knowledge {
+                entry: Box::new(entry),
+            }
+        }
+        WriteLintKind::Cognition => {
+            let record = input.record.ok_or_else(|| {
+                invalid_input(
+                    "WRITE_LINT_INPUT_INVALID",
+                    "`record` is required for a cognition lint",
+                )
+            })?;
+            WriteLintRequest::Cognition {
+                record: Box::new(record),
+            }
+        }
+        WriteLintKind::Document => {
+            let text = input.text.ok_or_else(|| {
+                invalid_input(
+                    "WRITE_LINT_INPUT_INVALID",
+                    "`text` is required for a document lint",
+                )
+            })?;
+            WriteLintRequest::Document { text }
+        }
+    };
+    let report = resolve(mind.lint_write(request).await)?;
+    Ok(WriteLintReportView {
+        ok: report.ok,
+        violations: report
+            .violations
+            .into_iter()
+            .map(|violation| WriteLintViolationView {
+                rule: violation.rule,
+                field: violation.field,
+                message: violation.message,
+                hint: violation.hint,
+            })
+            .collect(),
+    })
+}
+
+/// Appends one validated cognition record under the caller's key and answers its receipt.
+pub(crate) async fn cognition_append(
+    mind: &Mind,
+    principal_id: &str,
+    mind_id: &str,
+    input: CognitionAppendInput,
+) -> Result<CognitionAppendResultView, JsError> {
+    validate_key(&input.idempotency_key)?;
+    let outcome = resolve(
+        mind.cognition_append(CognitionAppendRequest {
+            record: input.record,
+            expected_carrier_revision: input.expected_carrier_revision,
+            idempotency_key: input.idempotency_key.clone(),
+        })
+        .await,
+    )?;
+    let receipt = memory_receipt(
+        principal_id,
+        mind_id,
+        WriteOperationKind::CognitionAppend,
+        &input.idempotency_key,
+        outcome.receipt,
+        outcome.replayed,
+    );
+    Ok(CognitionAppendResultView {
+        record_id: outcome.record_id,
+        carrier_revision: outcome.carrier_revision,
+        append_seq: outcome.append_seq,
+        receipt,
+        replayed: outcome.replayed,
+    })
 }
 
 /// Registers one subject in this Mind's space.
@@ -1432,6 +1619,14 @@ fn published_result(
                 .map(|entry_id| vec![entry_id.to_owned()])
                 .unwrap_or_default(),
             result.get("revision").and_then(JsonValue::as_u64),
+        ),
+        WriteOperationKind::CognitionAppend => (
+            result
+                .get("record_id")
+                .and_then(JsonValue::as_str)
+                .map(|record_id| vec![record_id.to_owned()])
+                .unwrap_or_default(),
+            result.get("carrier_revision").and_then(JsonValue::as_u64),
         ),
         _ => (Vec::new(), None),
     }
