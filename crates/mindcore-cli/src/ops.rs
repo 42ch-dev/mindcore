@@ -2270,14 +2270,8 @@ pub fn build_knowledge_entry_from_args(
             .map_err(|err| CliError::invalid_input(format!("invalid KnowledgeEntry: {err}")));
     }
     let canonical_name = resolve_canonical_name(args)?;
-    let summary_arg = opt_string_arg(args, "summary")?;
-    let content_arg = resolve_text_arg(args, "content", "text")?;
-    let (summary, extra_content) = match (summary_arg, content_arg) {
-        (Some(summary), Some(content)) => (Some(summary), Some(content)),
-        (Some(summary), None) => (Some(summary), None),
-        (None, Some(content)) => (Some(content), None),
-        (None, None) => (None, None),
-    };
+    let summary = opt_string_arg(args, "summary")?;
+    let content = resolve_text_arg(args, "content", "text")?;
     let entry_type = opt_string_arg(args, "entry_type")?.unwrap_or_else(|| "fact".to_owned());
     let status = opt_string_arg(args, "status")?.unwrap_or_else(|| "confirmed".to_owned());
     let schema_version = opt_u64_arg(args, "schema_version")?.unwrap_or(1);
@@ -2306,7 +2300,7 @@ pub fn build_knowledge_entry_from_args(
     if !tags.is_empty() {
         body.insert("tags".to_owned(), json!(tags));
     }
-    if let Some(content) = extra_content {
+    if let Some(content) = content {
         body.insert("state".to_owned(), json!({ "content": content }));
     }
     let entry_json = json!({
@@ -2691,6 +2685,28 @@ mod tests {
         assert_eq!(again.entry_id, expected_id);
         let other_key = build_knowledge_entry_from_args(&args, "key-2").expect("other key");
         assert_ne!(other_key.entry_id, expected_id);
+    }
+
+    #[test]
+    fn knowledge_shorthand_keeps_summary_and_content_in_distinct_body_fields() {
+        let content_only = json!({
+            "canonical_name": "Content Only Entry",
+            "content": "content-only body",
+        });
+        let entry = build_knowledge_entry_from_args(&content_only, "key").expect("entry");
+        assert_eq!(entry.body.summary, None);
+        assert_eq!(
+            entry.body.state.get("content"),
+            Some(&json!("content-only body"))
+        );
+
+        let summary_only = json!({
+            "canonical_name": "Summary Only Entry",
+            "summary": "summary-only body",
+        });
+        let entry = build_knowledge_entry_from_args(&summary_only, "key").expect("entry");
+        assert_eq!(entry.body.summary.as_deref(), Some("summary-only body"));
+        assert!(entry.body.state.is_empty());
     }
 
     #[test]

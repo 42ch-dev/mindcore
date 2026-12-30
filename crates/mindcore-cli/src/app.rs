@@ -424,6 +424,9 @@ impl MindcoreApp {
             return Err(CliError::invalid_input(conflict));
         }
         self.gate_reindex(conn, &command)?;
+        if matches!(command, Command::Mcp) {
+            return Err(CliError::mcp_requires_serve_stdio());
+        }
         let effective = self.clone().with_runtime(self.runtime_for(conn)?);
         crate::execute_command_with(conn, command, &effective)
     }

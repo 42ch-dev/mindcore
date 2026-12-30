@@ -1840,3 +1840,65 @@ fn execute_mcp_returns_structured_error_without_opening_a_mind() {
         err.message
     );
 }
+
+#[cfg(feature = "embed")]
+#[test]
+fn execute_mcp_short_circuits_before_probing_embed_endpoint() {
+    use std::net::{Shutdown, TcpListener};
+    use std::time::{Duration, Instant};
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind listener");
+    let addr = listener.local_addr().expect("listener addr");
+    listener
+        .set_nonblocking(true)
+        .expect("nonblocking listener");
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_seen = Arc::clone(&hits);
+    // A regression would connect to this listener; close the stream so the probe fails fast
+    // instead of waiting on a response.
+    let probe_guard = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_millis(300);
+        while Instant::now() < deadline {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    hits_seen.fetch_add(1, Ordering::SeqCst);
+                    let _ = stream.shutdown(Shutdown::Both);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let app = MindcoreCliBuilder::new().build();
+    let conn = ConnectionArgs {
+        authority_root: None,
+        journal_dir: None,
+        tenant: None,
+        mind_id: None,
+        principal_id: None,
+        mode: ModeArg::Auto,
+        json: true,
+        allow_admin_writes: false,
+        embed_endpoint: Some(format!("http://{addr}/v1/embeddings")),
+        embed_model: Some("probe-guard-model".to_owned()),
+    };
+    let err = app
+        .execute(&conn, CliCommand::Mcp)
+        .expect_err("mcp must not execute inline");
+    assert_eq!(err.code, "INVALID_INPUT");
+    assert_eq!(err.exit_code, 2);
+    assert!(
+        err.message.contains("serve_stdio"),
+        "error must direct library callers to serve_stdio: {}",
+        err.message
+    );
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "execute(Command::Mcp) must not probe the embed endpoint before returning"
+    );
+    probe_guard.join().expect("probe guard thread");
+}
