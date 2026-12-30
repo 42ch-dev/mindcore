@@ -21,33 +21,42 @@ The repository groups its code, checks, and contracts into these areas:
 
 ## Checks
 
-Run the checks that CI executes:
+Run these local checks to cover what CI runs:
 
 ```sh
 cargo fmt --all -- --check
+node tooling/semver/check.mjs --static
+node tooling/migrations/check.mjs
 SQLX_OFFLINE=true cargo clippy --locked --workspace --all-targets -- -D warnings
+SQLX_OFFLINE=true cargo clippy --locked -p mindcore-nshm --features deliberation --all-targets -- -D warnings
 SQLX_OFFLINE=true cargo test --locked --workspace
+SQLX_OFFLINE=true cargo test --locked -p mindcore-nshm --features deliberation
+SQLX_OFFLINE=true cargo test --locked -p mindcore-embed -p mindcore-embed-nshm
 SQLX_OFFLINE=true cargo test --locked -p mindcore-cli
-SQLX_OFFLINE=true cargo check --locked -p mindcore-nshm --features deliberation
 node --test tooling/ci/*.test.mjs
+node --test tooling/semver/check.test.mjs tooling/migrations/check.test.mjs tooling/release/reconcile-intents.test.mjs
 bun test tooling/ci/viewer-imports.test.mjs
 bun tooling/ci/viewer-imports.mjs apps/mind-viewer
 bun test fixtures/viewer-loopback-provider/responder.test.mjs
 (cd fixtures/native-shell-consumer && SQLX_OFFLINE=true nsh check && SQLX_OFFLINE=true nsh test)
 ```
 
-The CI aggregate requires the `nshm` fixture lane. Use the Native Shell CLI version pinned in `.github/workflows/ci.yml`. That lane checks and tests the consumer fixture without deploying it.
+CI's `tests` lane executes unit and integration tests with `cargo nextest run --profile ci` in two disjoint partitions (narrowed to affected packages on pull requests and merge queue entries through `tooling/ci/affected.mjs`) and runs doctests separately with `cargo test --doc`. It runs `mindcore-nshm --features deliberation` and the `mindcore-embed` and `mindcore-embed-nshm` suites in separate nextest invocations because the default workspace run skips their feature-gated or outer tests. CI's `windows` lane runs `cargo test --locked -p mindcore-cli` and `cargo test --locked -p mindcore-sqlite --tests`. CI's `tooling` and `corpus` lanes also run the migration, SemVer, and release script tests under `tooling/`. The `corpus` lane runs `tooling/release/release.test.mjs` with `REQUIRE_GIT_CLIFF=1` and `git-cliff` installed, plus `mstar-harness lint` on `.agents/specs` and `.agents/adr`.
+
+On pull requests and merge queue entries, pure documentation changes (the allowlist in `tooling/ci/docs-only.mjs`, checked by `tooling/ci/docs-only-gate.sh` from the base commit) skip the `lint`, `tooling`, `tests`, `nshm`, and `windows` lanes. The `rust` aggregate check requires all five lanes to succeed or to be skipped behind a proven docs-only verdict. The `corpus` lane runs on every event, including documentation-only pull requests.
+
+The CI `nshm` lane runs `nsh check` and `nsh test` in parallel legs in `fixtures/native-shell-consumer`. Use the Native Shell CLI version pinned by `NSH_VERSION` in `.github/workflows/ci.yml`. That lane checks and tests the consumer fixture without deploying it.
 
 CI also builds the additive feature matrix:
 
-- `mindcore-runtime` builds with `--no-default-features --features knowledge`, with `--features spoke`, with `--features serving`, and with its default features.
-- `mindcore-nshm` builds with its default (persistence-only) features and with `--features deliberation`.
+- `mindcore-runtime` builds with `--no-default-features --features knowledge`, with `--no-default-features --features spoke`, with `--no-default-features --features serving`, and with its default features. It also compiles the knowledge-only and spoke-only test targets with `cargo test --no-run`.
+- `mindcore-nshm` builds with `default = []` (which includes the pull-based `absorbStep` and `absorbAnswer` Reasoner bridge) and with `--features deliberation` (which adds `deliberate`, `deliberateStep`, `deliberateAnswer`, and the Rust-only `MindcoreClient::set_providers`).
 
-The `knowledge` and `spoke` dependency closures must stay free of the optional dependencies those features exclude.
+The `knowledge` and `spoke` dependency closures must stay free of the optional dependencies those features exclude, and `mindcore-nshm`'s default closure must stay free of `spoke-connect` and `libp2p`. The `windows` lane also checks `mindcore-cli`'s normal dependency closure for `spoke-connect`, `libp2p`, and `tokio` and fails if any of them appears.
 
-CI checks `mindcore-embed` feature combinations and `mindcore-embed-nshm` with `cargo check`, `clippy`, and `nextest`. A `cargo tree` check fails CI if a core crate closure contains `mindcore-embed`, `mindcore-embed-nshm`, `ureq`, `reqwest`, `hyper`, or `rustls`.
+CI checks `mindcore-embed` feature combinations and `mindcore-embed-nshm` with `cargo check`, `clippy`, and `nextest`. A `cargo tree` check fails CI if a core crate closure (`mindcore-base`, `mindcore-spi`, `mindcore-sqlite`, `mindcore-runtime`, `mindcore-nshm`, or default-feature `mindcore-cli`) contains `mindcore-embed`, `mindcore-embed-nshm`, `ureq`, `reqwest`, `hyper`, or `rustls`.
 
-`tooling/ci/test-supervisor.sh` bounds CI test execution and captures diagnostics before terminating a hung process tree. CI compiles workspace tests with `--no-run` under a separate compile budget, then runs the unchanged suite under its own execution deadline. Fix hangs at the owning test or synchronization boundary. Do not skip a test or extend the deadline as a waiver.
+`tooling/ci/test-supervisor.sh` bounds CI test execution and captures diagnostics before terminating a hung process tree. CI compiles the selected tests with `--no-run` under a separate compile budget, then runs them under nextest with its own execution deadline. Fix hangs at the owning test or synchronization boundary. Do not skip a test or extend the deadline as a waiver.
 
 ### SQLx offline cache
 
@@ -101,7 +110,8 @@ When you change the runtime facade or the Native Shell module, keep the shipped 
 
 - [`facade.md`](../.agents/specs/architecture/facade.md) defines the runtime facade surface, unified `MindFrame` reads, search, and capture provenance.
 - [`knowledge-layered-read-contract.md`](../.agents/specs/architecture/knowledge-layered-read-contract.md) defines layered Knowledge reads, `recall_context` packing, and retired and history reads.
-- [`native-shell-module.md`](../.agents/specs/architecture/native-shell-module.md) defines the Native Shell module and its mirrored client and handle methods.
+- [`native-shell-module.md`](../.agents/specs/architecture/native-shell-module.md) defines the Native Shell module, its client and handle methods, and its pull-based Reasoner bridge.
+- [`embedding-vector-store.md`](../.agents/specs/data/embedding-vector-store.md) defines canonical embedding identities, vector cache schemas and freshness, `reindex_vectors` and auto-fill behavior, and identity retirement.
 - [Storage compatibility](storage-compatibility.md) defines settlement, transaction, and publisher-mode guarantees.
 
 ## Morning Star process state

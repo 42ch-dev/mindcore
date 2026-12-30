@@ -32,7 +32,7 @@ Keeping a partial upload compatible is a maintainer review responsibility.
 No manual publish step exists.
 Publishing starts automatically after the release pull request merges.
 Any SemVer prerelease (`<core>-<identifier>`) skips both the API diff and the verify and publish chain, so it never reaches crates.io or claims a version there.
-The migration-lock step still runs for prereleases, because a tagged prerelease ships the same migration set as a stable release.
+The migration-lock step still runs for prereleases, because a tagged prerelease records the locked migration set it carries from Git even though it never uploads to crates.io.
 Stable versions are always gated.
 
 `finalize` creates `v<version>` only after the whole cohort publishes.
@@ -141,7 +141,7 @@ An agent must not dispatch a stable cut or merge its release pull request withou
 - `mindcore-runtime` depends on `mindcore-base`, `mindcore-spi`, and `mindcore-sqlite`. The knowledge, SPOKE, deliberation, and serving layers are Cargo features of `mindcore-runtime`, not separate crates.
 - `mindcore-nshm` depends on `mindcore-base` and `mindcore-runtime`. Its `verify-nshm` and `publish-nshm` jobs wait on `publish-runtime`.
 - `mindcore-embed-nshm` depends on `mindcore-embed`, `mindcore-nshm`, and `mindcore-spi`. Its `verify-embed-nshm` and `publish-embed-nshm` jobs wait on `publish-embed` and `publish-nshm`.
-- `mindcore-cli` ships the `mindcore` binary and depends on `mindcore-base` and `mindcore-runtime`. Its `verify-cli` and `publish-cli` jobs wait on `publish-runtime`, and `PUBLISHABLE` lists it last.
+- `mindcore-cli` ships the `mindcore` binary and depends on `mindcore-base` and `mindcore-runtime` (with an optional `mindcore-embed` dependency for its `embed` feature). Its `verify-cli` and `publish-cli` jobs wait on `publish-runtime`, and `PUBLISHABLE` lists it last.
 
 `finalize` requires `publish-embed`, `publish-nshm`, `publish-embed-nshm`, and `publish-cli` to succeed. The `needs` chain stops downstream jobs on the first failure, but the leaf pairs (`verify-nshm` with `publish-nshm`, `verify-embed-nshm` with `publish-embed-nshm`, and `verify-cli` with `publish-cli`) run independently once their prerequisites finish. A failure in one leaf withholds `finalize` without stopping other uploads.
 
@@ -200,11 +200,6 @@ Every crate in `PUBLISHABLE` (defined in `tooling/semver/check.mjs`) is claimed 
 
 - The knowledge, SPOKE, and deliberation layers ship as additive Cargo features of `mindcore-runtime` rather than separate crates.
 - The CLI crate is named `mindcore-cli` because an unrelated third-party package already occupies `mindcore` on crates.io, while its `[[bin]]` target keeps the name `mindcore`.
-
-Check crates.io and the repository [releases](https://github.com/42ch-dev/mindcore/releases) and [tags](https://github.com/42ch-dev/mindcore/tags) for shipped versions.
-`Cargo.toml` holds the current workspace version and `CHANGELOG.md` holds prepared sections, shipped or not, and neither grants release authority.
-A prerelease of a prepared core is dispatched through `new-release.yml`, tagged from Git, and never uploaded.
-The later stable cut remains the owner's action through the same dispatch.
 
 `tooling/release/bump-version.mjs` allows only forward moves for stable targets and higher-core prereleases.
 For a same-core prerelease (inferred from `-` or forced with `--prerelease`), neither `v<core>` nor `v<target>` may be tagged.
