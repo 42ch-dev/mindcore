@@ -84,3 +84,27 @@ test('new-release keeps its single group and cancels superseded dispatches', () 
   assert.equal(field(block, 'group'), 'new-release');
   assert.equal(field(block, 'cancel-in-progress'), 'true');
 });
+
+test('lane and gate jobs stay inside their workflow concurrency groups', () => {
+  for (const name of ['ci', 'release']) {
+    const workflow = readFileSync(join(WORKFLOWS, `${name}.yml`), 'utf8');
+    const jobsIndex = workflow.indexOf('\njobs:\n');
+    assert.notEqual(jobsIndex, -1, `${name}.yml has a jobs section`);
+    const jobsBody = workflow.slice(jobsIndex);
+    // No job overrides the top-level group: every job of an event shares it.
+    assert.doesNotMatch(
+      jobsBody,
+      /^ {4}concurrency:/m,
+      `${name}.yml must not add a job-level concurrency override`,
+    );
+  }
+  // The release gate split did not add a second cancellation policy: the single
+  // release-main group still never cancels an active release.
+  const release = concurrencyBlock('release');
+  assert.equal(field(release, 'cancel-in-progress'), 'false');
+  assert.match(field(release, 'group'), /&& 'release-main'/);
+  // CI still cancels superseded pull-request runs only within the same PR.
+  const ci = concurrencyBlock('ci');
+  assert.equal(field(ci, 'cancel-in-progress'), 'true');
+  assert.match(field(ci, 'group'), /format\('ci-pr-\{0\}', github\.event\.pull_request\.number\)/);
+});

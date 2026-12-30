@@ -74,17 +74,26 @@ jobs:
       - name: Reconcile earlier release intents
         run: node tooling/release/reconcile-intents.mjs
 
-  # Runs after `prepare`: reconciliation happens first, and no upload may precede this gate.
-  # Binding the version comes after it (`bind`), so a rejected gate leaves no intent or tag.
-  semver-gate:
-    name: semver-gate
+  # Runs after `prepare`: reconciliation happens first, and no upload may precede
+  # the gate. Binding the version comes after `semver-gate` (`bind`), so a
+  # rejected gate leaves no intent or tag.
+  #
+  # The gate is split into parallel read-only jobs so a release pays only for
+  # the checks it owes: `semver-static` (sub-second manifest rules + migration
+  # lock, every release), `semver-plan` + `semver-crate` (the changed-crate API
+  # diff matrix, stable releases with a compatible-version bump only) and
+  # `nsh-compat-gate` (Native Shell ledger, stable releases only). The
+  # lightweight `semver-gate` aggregator keeps the `bind`/`finalize` edge and
+  # the prerelease skip behavior.
+  semver-static:
+    name: semver-static
     needs: prepare
     if: >
       github.event.pull_request.merged == true &&
-      contains(github.event.pull_request.labels.*.name, 'release')
+      contains(github.event.pull_request.labels.*.name, 'release') &&
+      needs.prepare.result == 'success'
     runs-on: ubuntu-latest
-    # Read-only: `cargo semver-checks` builds dependencies, and this job must
-    # not run their build scripts with a token that can write repository refs.
+    # Read-only: static checks and the migration lock never write repository refs.
     permissions:
       contents: read
     steps:
@@ -99,38 +108,174 @@ jobs:
           node-version: 24.18.1
           package-manager-cache: false
 
-      - name: Resolve version
-        id: version
+      # Sub-second static manifest rules; the API diff runs only when the
+      # version bump still owes a compatible API (see `semver-plan`).
+      - name: SemVer static policy check
+        run: node tooling/semver/check.mjs --static
+
+      # The lock must already cover every migration in the tagged commit, for a
+      # prerelease too: a prerelease is Git-only but still ships the migration
+      # set, and its tag must not record an unlocked one.
+      # --write-lock is a no-op when it does; when a migration landed after the
+      # release PR opened, it writes the missing entry and the diff fails the
+      # gate instead of tagging a migration the next check would not protect.
+      - name: Migration lock is complete
+        run: |
+          node tooling/migrations/check.mjs --write-lock
+          git diff --exit-code -- tooling/migrations/migrations.lock.json
+
+  semver-plan:
+    name: semver-plan
+    needs: prepare
+    # Prereleases never upload, so they claim no registry version and owe no
+    # compatible API to one; the stable-only diff jobs stay skipped.
+    if: >
+      github.event.pull_request.merged == true &&
+      contains(github.event.pull_request.labels.*.name, 'release') &&
+      needs.prepare.result == 'success' &&
+      !contains(needs.prepare.outputs.version, '-')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      crates: ${{ steps.plan.outputs.crates }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 24.18.1
+          package-manager-cache: false
+
+      # Strategy B: a 0.x minor (or major) bump permits breaking changes and
+      # prints `[]`; otherwise this is the fail-closed changed-crate list for
+      # the parallel matrix. The script carries the same baseline/static checks
+      # as a direct run, so a broken baseline fails here before any tag exists.
+      - name: Plan the API diff
+        id: plan
+        env:
+          SQLX_OFFLINE: "true"
         run: |
           set -euo pipefail
-          echo "version=$(node tooling/release/next-version.mjs --current)" >> "$GITHUB_OUTPUT"
+          crates="$(node tooling/semver/check.mjs --list-crates)"
+          printf 'crates=%s\n' "$crates" >> "$GITHUB_OUTPUT"
+          printf 'API diff crates: %s\n' "$crates"
+
+  semver-crate:
+    name: semver-crate (${{ matrix.crate }})
+    needs: [prepare, semver-plan]
+    if: >
+      needs.prepare.result == 'success' &&
+      needs.semver-plan.result == 'success' &&
+      !contains(needs.prepare.outputs.version, '-') &&
+      needs.semver-plan.outputs.crates != '[]' &&
+      needs.semver-plan.outputs.crates != ''
+    runs-on: ubuntu-latest
+    # Read-only: `cargo semver-checks` builds dependencies, and this job must
+    # not run their build scripts with a token that can write repository refs.
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        crate: ${{ fromJSON(needs.semver-plan.outputs.crates) }}
+    env:
+      SQLX_OFFLINE: "true"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 24.18.1
+          package-manager-cache: false
 
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        if: ${{ !contains(steps.version.outputs.version, '-') }}
         with:
           toolchain: stable
+
+      # Installs mold and its `ld.mold` name into PATH; precedes rust-cache so
+      # the cache step records the toolchain environment.
+      - name: Install mold
+        uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
+        with:
+          tool: mold
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          # Read-only restore of the main-saved lint cache. Pull-request runs
+          # can restore caches from the base branch (main), but a release run
+          # never writes: its ref is refs/pull/<N>/merge, which no later
+          # release could read. `save-if: false` keeps the gate restore-only.
+          shared-key: lint-${{ hashFiles('.sqlx/**', 'crates/mindcore-sqlite/migrations/**') }}
+          cache-workspace-crates: true
+          save-if: false
+          cache-on-failure: true
+
       - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
-        if: ${{ !contains(steps.version.outputs.version, '-') }}
         with:
           tool: cargo-semver-checks
 
       # Before the tag exists: a rejected release must leave no tag behind, or
       # the next patch would diff against an API that never shipped. HEAD is not
       # a tag commit yet, so `--blocking` forces the API diff to apply; the
-      # baseline is the newest released stable tag. `fetch-depth: 0` above
-      # already carries every tag, so no fetch runs here: this checkout holds no
-      # credential to fetch with.
-      - name: SemVer policy check
-        if: ${{ !contains(steps.version.outputs.version, '-') }}
-        run: node tooling/semver/check.mjs --blocking
-        env:
-          SQLX_OFFLINE: "true"
+      # baseline is the newest released stable tag. `--crate` restricts the run
+      # to this matrix leg; the script still runs the static rules first.
+      - name: SemVer policy check (${{ matrix.crate }})
+        run: node tooling/semver/check.mjs --blocking --crate "${{ matrix.crate }}"
 
-      # Check the Native Shell compatibility ledger in the same window: after
-      # the policy diff, before any tag or upload. Prereleases never reach
-      # crates.io, so they skip both the CLI install and the check.
+  nsh-compat-gate:
+    name: nsh-compat-gate
+    needs: prepare
+    # Prereleases never reach crates.io, so they skip the CLI install and check.
+    if: >
+      github.event.pull_request.merged == true &&
+      contains(github.event.pull_request.labels.*.name, 'release') &&
+      needs.prepare.result == 'success' &&
+      !contains(needs.prepare.outputs.version, '-')
+    runs-on: ubuntu-latest
+    # Read-only: the compatibility check builds the nshm and must not hold a
+    # token that can write repository refs.
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 24.18.1
+          package-manager-cache: false
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+
+      # Same registry/git cache the Native Shell CI lane uses; restore-only, so
+      # a gate job never writes a cache entry.
+      - name: Restore Native Shell Cargo cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-nsh-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-nsh-cargo-
+
       - name: Install Native Shell CLI
-        if: ${{ !contains(steps.version.outputs.version, '-') }}
         env:
           NSH_VERSION: "v0.12.0"
           # SHA-256 of the release's `nsh-linux-x86_64.tar.gz`, as published in the
@@ -155,30 +300,74 @@ jobs:
           read -r _ actual _ <<< "$version"
           [ "$actual" = "${NSH_VERSION#v}" ] ||
             { printf '::error::expected nsh %s, got %s\n' "${NSH_VERSION#v}" "$version"; exit 1; }
+
       - name: Native Shell API compatibility check
-        if: ${{ !contains(steps.version.outputs.version, '-') }}
         env:
           SQLX_OFFLINE: "true"
         run: node tooling/release/refresh-nsh-api.mjs --check
 
-      # The lock must already cover every migration in the tagged commit, for a
-      # prerelease too: a prerelease is Git-only but still ships the migration
-      # set, and its tag must not record an unlocked one.
-      # --write-lock is a no-op when it does; when a migration landed after the
-      # release PR opened, it writes the missing entry and the diff fails the
-      # gate instead of tagging a migration the next check would not protect.
-      - name: Migration lock is complete
-        run: |
-          node tooling/migrations/check.mjs --write-lock
-          git diff --exit-code -- tooling/migrations/migrations.lock.json
-
-      # A prerelease never uploads, so it claims no registry version and owes no
-      # compatible API to one.
-      - name: Skip SemVer policy check
-        if: ${{ contains(steps.version.outputs.version, '-') }}
+  # Aggregates the parallel gate jobs and keeps the `bind`/`finalize` edge.
+  # `always()` lets it judge failed or skipped prerequisites instead of being
+  # skipped along with them; a prerelease must have skipped the stable-only
+  # jobs and still have passed the static manifest + migration-lock gate.
+  semver-gate:
+    name: semver-gate
+    needs: [prepare, semver-static, semver-plan, semver-crate, nsh-compat-gate]
+    if: >
+      always() &&
+      !cancelled() &&
+      github.event.pull_request.merged == true &&
+      contains(github.event.pull_request.labels.*.name, 'release') &&
+      needs.prepare.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Require every release gate
         env:
-          VERSION: ${{ steps.version.outputs.version }}
-        run: echo "::notice::${VERSION} is a prerelease and never uploads; the API diff gate is skipped."
+          VERSION: ${{ needs.prepare.outputs.version }}
+          STATIC_RESULT: ${{ needs.semver-static.result }}
+          PLAN_RESULT: ${{ needs.semver-plan.result }}
+          CRATES: ${{ needs.semver-plan.outputs.crates }}
+          CRATE_RESULT: ${{ needs.semver-crate.result }}
+          NSH_RESULT: ${{ needs.nsh-compat-gate.result }}
+        run: |
+          set -uo pipefail
+          failed=0
+          require_success() {
+            if [ "$2" != success ]; then
+              printf '::error::%s did not succeed (result: %s)\n' "$1" "$2"
+              failed=1
+            fi
+          }
+          require_skipped() {
+            if [ "$2" != skipped ]; then
+              printf '::error::%s was expected to be skipped (result: %s)\n' "$1" "$2"
+              failed=1
+            fi
+          }
+          require_success semver-static "$STATIC_RESULT"
+          case "$VERSION" in
+            *-*)
+              # A prerelease never uploads, so it claims no registry version and
+              # owes no compatible API to one.
+              require_skipped semver-plan "$PLAN_RESULT"
+              require_skipped semver-crate "$CRATE_RESULT"
+              require_skipped nsh-compat-gate "$NSH_RESULT"
+              ;;
+            *)
+              require_success semver-plan "$PLAN_RESULT"
+              require_success nsh-compat-gate "$NSH_RESULT"
+              if [ "$CRATES" = "[]" ] || [ -z "$CRATES" ]; then
+                require_skipped semver-crate "$CRATE_RESULT"
+              else
+                require_success semver-crate "$CRATE_RESULT"
+              fi
+              ;;
+          esac
+          [ "$failed" -eq 0 ] || exit 1
+          printf 'release gate passed (version: %s, crates: %s)\n' "$VERSION" "${CRATES:-none}"
 
   # The public cohort publishes in the topological order of its internal
   # dependencies — each manifest pins the registry version of the crates it
@@ -253,6 +442,10 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    env:
+      SQLX_OFFLINE: "true"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -262,6 +455,21 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
+      - name: Install mold
+        uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
+        with:
+          tool: mold
+      # Read-only restore of the main-saved Native Shell Cargo cache (saved by
+      # main's CI nshm lane); a release run never writes a cache entry.
+      - name: Restore Cargo cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-nsh-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-nsh-cargo-
 
       - name: Verify mindcore-base
         run: ./tooling/release/verify-crate.sh mindcore-base
@@ -281,6 +489,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.merge_commit_sha }}
           fetch-depth: 0
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
@@ -305,6 +514,10 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    env:
+      SQLX_OFFLINE: "true"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -314,6 +527,21 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
+      - name: Install mold
+        uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
+        with:
+          tool: mold
+      # Read-only restore of the main-saved Native Shell Cargo cache (saved by
+      # main's CI nshm lane); a release run never writes a cache entry.
+      - name: Restore Cargo cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-nsh-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-nsh-cargo-
 
       - name: Verify mindcore-spi
         run: ./tooling/release/verify-crate.sh mindcore-spi
@@ -333,6 +561,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.merge_commit_sha }}
           fetch-depth: 0
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
@@ -355,6 +584,10 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    env:
+      SQLX_OFFLINE: "true"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -364,6 +597,21 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
+      - name: Install mold
+        uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
+        with:
+          tool: mold
+      # Read-only restore of the main-saved Native Shell Cargo cache (saved by
+      # main's CI nshm lane); a release run never writes a cache entry.
+      - name: Restore Cargo cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-nsh-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-nsh-cargo-
 
       - name: Verify mindcore-embed
         run: ./tooling/release/verify-crate.sh mindcore-embed
@@ -406,6 +654,10 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    env:
+      SQLX_OFFLINE: "true"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -415,6 +667,21 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
+      - name: Install mold
+        uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
+        with:
+          tool: mold
+      # Read-only restore of the main-saved Native Shell Cargo cache (saved by
+      # main's CI nshm lane); a release run never writes a cache entry.
+      - name: Restore Cargo cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-nsh-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-nsh-cargo-
 
       - name: Verify mindcore-sqlite
         run: ./tooling/release/verify-crate.sh mindcore-sqlite
@@ -434,6 +701,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.merge_commit_sha }}
           fetch-depth: 0
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
@@ -500,6 +768,10 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    env:
+      SQLX_OFFLINE: "true"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -509,6 +781,21 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
+      - name: Install mold
+        uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
+        with:
+          tool: mold
+      # Read-only restore of the main-saved Native Shell Cargo cache (saved by
+      # main's CI nshm lane); a release run never writes a cache entry.
+      - name: Restore Cargo cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-nsh-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-nsh-cargo-
 
       - name: Verify mindcore-runtime
         run: ./tooling/release/verify-crate.sh mindcore-runtime
@@ -528,6 +815,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.merge_commit_sha }}
           fetch-depth: 0
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
@@ -550,6 +838,10 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    env:
+      SQLX_OFFLINE: "true"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -559,6 +851,21 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
+      - name: Install mold
+        uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
+        with:
+          tool: mold
+      # Read-only restore of the main-saved Native Shell Cargo cache (saved by
+      # main's CI nshm lane); a release run never writes a cache entry.
+      - name: Restore Cargo cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-nsh-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-nsh-cargo-
 
       - name: Verify mindcore-nshm
         run: ./tooling/release/verify-crate.sh mindcore-nshm
@@ -578,6 +885,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.merge_commit_sha }}
           fetch-depth: 0
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
@@ -600,6 +908,10 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    env:
+      SQLX_OFFLINE: "true"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -609,6 +921,21 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
+      - name: Install mold
+        uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
+        with:
+          tool: mold
+      # Read-only restore of the main-saved Native Shell Cargo cache (saved by
+      # main's CI nshm lane); a release run never writes a cache entry.
+      - name: Restore Cargo cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-nsh-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-nsh-cargo-
 
       - name: Verify mindcore-embed-nshm
         run: ./tooling/release/verify-crate.sh mindcore-embed-nshm
@@ -651,6 +978,10 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    env:
+      SQLX_OFFLINE: "true"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -660,6 +991,21 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
+      - name: Install mold
+        uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
+        with:
+          tool: mold
+      # Read-only restore of the main-saved Native Shell Cargo cache (saved by
+      # main's CI nshm lane); a release run never writes a cache entry.
+      - name: Restore Cargo cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-nsh-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-nsh-cargo-
 
       - name: Verify mindcore-cli
         run: ./tooling/release/verify-crate.sh mindcore-cli

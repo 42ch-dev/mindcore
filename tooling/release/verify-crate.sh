@@ -15,4 +15,8 @@ if [[ $# -ne 1 ]]; then
   exit 2
 fi
 
+# The packaged verification build compiles the committed SQLx offline cache; a
+# missing SQLX_OFFLINE would send sqlx's macros looking for a live database.
+export SQLX_OFFLINE="${SQLX_OFFLINE:-true}"
+
 cargo publish -p "$1" --locked --dry-run

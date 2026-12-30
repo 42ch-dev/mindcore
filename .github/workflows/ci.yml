@@ -57,11 +57,29 @@ jobs:
 # classifier, or any other path is not pure documentation. While the gate itself
 # is being rolled out the base does not carry it yet; the job then applies the
 # same allowlist from this workflow definition, never from a file in the head's
-# tree. `lint`, `tooling`, `tests`, `nshm` and `windows` each skip only when the detector's
-# job succeeded and its output is exactly `true`; a failed, cancelled or skipped
-# detector, or a missing output, runs them. `rust` keeps the required check name
-# and is now only an aggregate: it needs all six jobs and succeeds solely when
-# every lane succeeded, or when every lane was skipped behind that proven verdict.
+# tree.
+#
+# On top of `is-docs-only`, the base classifier emits lane flags so a pull
+# request pays only for the lanes its changed paths can affect:
+#   - `run-lint`/`run-tests` are false for a workflow/tooling-only change
+#     (`.github/` and `tooling/`); every other non-documentation change runs
+#     them, and `tooling` (with actionlint) plus `corpus` still run;
+#   - `run-nshm` is true only when the change touches the Native Shell inputs:
+#     crates/mindcore-{base,spi,sqlite,runtime,nshm}/,
+#     fixtures/native-shell-consumer/, Cargo.toml, Cargo.lock, .cargo/, .sqlx/
+#     or .github/workflows/ci.yml;
+#   - `run-windows` is true only when the change touches
+#     crates/mindcore-{base,spi,sqlite,runtime,cli}/, Cargo.toml, Cargo.lock,
+#     .cargo/, .sqlx/ or .github/workflows/ci.yml;
+#   - `run-sqlx-check` is false only when no SQL, migration, Rust, .sqlx or
+#     Cargo input changed.
+# A push to main, a nightly schedule, a rollout absence (the base does not
+# carry the lane-aware gate), a failed/cancelled/skipped detector, a malformed
+# answer or a missing output runs every lane in full. Each lane skips only when
+# the detector's job succeeded and its flag is exactly `false` (or
+# `is-docs-only` is exactly `true`). `rust` keeps the required check name and
+# is only an aggregate: it needs all six jobs and accepts a skipped lane only
+# behind that proven base-trusted verdict.
 #
 # This job runs on a pull request and on a merge-queue entry, the two events that
 # carry a base/head SHA pair: the pull-request payload supplies the head GitHub
@@ -74,6 +92,11 @@ jobs:
     timeout-minutes: 10
     outputs:
       is-docs-only: ${{ steps.check.outputs.is-docs-only }}
+      run-lint: ${{ steps.check.outputs.run-lint }}
+      run-tests: ${{ steps.check.outputs.run-tests }}
+      run-nshm: ${{ steps.check.outputs.run-nshm }}
+      run-windows: ${{ steps.check.outputs.run-windows }}
+      run-sqlx-check: ${{ steps.check.outputs.run-sqlx-check }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -98,9 +121,38 @@ jobs:
         # itself is being rolled out the base does not have it yet: the fallback
         # below then applies the same judgement from this workflow definition,
         # never from a file in the pull request's tree, and stops being executed
-        # once the base carries the gate.
+        # once the base carries the gate. The lane flags come only from the
+        # base's lane-aware gate; without it, or on any malformed answer, every
+        # lane runs.
         run: |
           set -euo pipefail
+          lanes_ok=false
+          if lanes="$(bash tooling/ci/docs-only-gate.sh --lanes "$BASE_SHA" "$HEAD_SHA" 2>/dev/null)"; then
+            valid=true
+            seen=""
+            count=0
+            while IFS='=' read -r key value; do
+              case "$key" in
+                is-docs-only | run-lint | run-tests | run-nshm | run-windows | run-sqlx-check) ;;
+                *) valid=false ;;
+              esac
+              case "$value" in
+                true | false) ;;
+                *) valid=false ;;
+              esac
+              case " $seen " in
+                *" $key "*) valid=false ;;
+              esac
+              seen="$seen $key"
+              count=$((count + 1))
+            done <<< "$lanes"
+            [ "$count" -eq 6 ] || valid=false
+            if [ "$valid" = true ]; then lanes_ok=true; fi
+          fi
+          if [ "$lanes_ok" = true ]; then
+            printf '%s\n' "$lanes" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           if [ -f tooling/ci/docs-only-gate.sh ]; then
             result="$(bash tooling/ci/docs-only-gate.sh "$BASE_SHA" "$HEAD_SHA")"
           else
@@ -142,6 +194,7 @@ jobs:
             )"
           fi
           printf 'is-docs-only=%s\n' "$result" >> "$GITHUB_OUTPUT"
+          printf 'run-lint=true\nrun-tests=true\nrun-nshm=true\nrun-windows=true\nrun-sqlx-check=true\n' >> "$GITHUB_OUTPUT"
   # The three lanes below — `lint`, `tooling` and `tests` — are independent: none
   # needs another, so a code change starts all of them at once. `lint` and `tests`
   # each own a Rust cache namespace; see the cache steps for why they cannot
@@ -150,9 +203,10 @@ jobs:
   lint:
     needs: docs-only
     # A prerequisite that fails or is skipped must still let the lane run;
-    # `!cancelled()` sees to that and gives way only to a cancelled run, and the
-    # `result` guard keeps a failed detector from turning into a skip.
-    if: "!cancelled() && (github.event_name == 'push' || needs.docs-only.result != 'success' || needs.docs-only.outputs.is-docs-only != 'true')"
+    # `!cancelled()` sees to that and gives way only to a cancelled run. A skip
+    # needs the detector's success and a proven `false` flag (or `true`
+    # is-docs-only); a missing output keeps the lane running.
+    if: "!cancelled() && (github.event_name == 'push' || github.event_name == 'schedule' || needs.docs-only.result != 'success' || (needs.docs-only.outputs.is-docs-only != 'true' && needs.docs-only.outputs.run-lint != 'false'))"
     runs-on: ubuntu-latest
     timeout-minutes: 45
     # RUSTFLAGS belongs to this lane's own cache key: rust-cache hashes the
@@ -207,15 +261,43 @@ jobs:
           # without this the entry freezes at an old Cargo.lock and every run recompiles.
           cache-on-failure: true
       - run: cargo fmt --all -- --check
+      # Resolve the sqlx crate version and compiler identity before the cache
+      # lookup: the sqlx-cli binary is keyed by OS + SQLX_VERSION + rustc, so a
+      # sqlx or toolchain change installs the matching CLI instead of reusing
+      # a stale one.
+      - name: Resolve sqlx version and compiler identity
+        id: sqlx
+        run: |
+          set -euo pipefail
+          SQLX_VERSION="$(cargo metadata --locked --format-version 1 \
+            | jq -r '[.packages[] | select(.name == "sqlx")] | if length == 1 then .[0].version else error("expected exactly one resolved sqlx package") end')"
+          identity="$(rustc -vV | sed -n 's/^release: //p; s/^commit-hash: //p' | paste -sd-)"
+          {
+            echo "version=${SQLX_VERSION}"
+            echo "rustc=${identity}"
+          } >> "$GITHUB_OUTPUT"
+      - name: Restore sqlx-cli cache
+        id: sqlx-cli-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/sqlx
+          key: ${{ runner.os }}-sqlx-cli-${{ steps.sqlx.outputs.version }}-${{ steps.sqlx.outputs.rustc }}
       - name: sqlx offline cache freshness
+        # A pull request that proves no SQL, migration, Rust, .sqlx or Cargo
+        # input changed cannot stale the offline cache; pushes, schedules and
+        # any missing flag still run it.
+        if: needs.docs-only.result != 'success' || needs.docs-only.outputs.run-sqlx-check != 'false'
+        env:
+          SQLX_VERSION: ${{ steps.sqlx.outputs.version }}
+          SQLX_CLI_CACHE_HIT: ${{ steps.sqlx-cli-cache.outputs.cache-hit }}
         run: |
           set -o pipefail
           # sqlx-cli generates the .sqlx cache that the locked sqlx crate consumes; both
           # ship in one release, so install sqlx-cli at the sqlx crate version the
           # workspace resolves (cargo metadata); Cargo.lock has no sqlx-cli entry.
-          SQLX_VERSION="$(cargo metadata --locked --format-version 1 \
-            | jq -r '[.packages[] | select(.name == "sqlx")] | if length == 1 then .[0].version else error("expected exactly one resolved sqlx package") end')"
-          cargo install sqlx-cli --version "=$SQLX_VERSION" --locked --no-default-features --features sqlite
+          if [ "$SQLX_CLI_CACHE_HIT" != "true" ] || [ ! -x "$HOME/.cargo/bin/sqlx" ]; then
+            cargo install sqlx-cli --version "=$SQLX_VERSION" --locked --no-default-features --features sqlite
+          fi
           fixture_dir="$(mktemp -d)"
           trap 'rm -rf "$fixture_dir"' EXIT
           # Every migration, in order: a query against a table an appended
@@ -232,6 +314,14 @@ jobs:
             git diff --stat -- .sqlx/
             exit 1
           fi
+      - name: Save sqlx-cli cache
+        # Only main writes the binary cache; a pull request restores its own
+        # branch cache or installs, and never evicts main's entry.
+        if: github.ref == 'refs/heads/main' && steps.sqlx-cli-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/sqlx
+          key: ${{ steps.sqlx-cli-cache.outputs.cache-primary-key }}
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 24.18.1
@@ -271,7 +361,6 @@ jobs:
               exit 1
             fi
           }
-          cargo check --locked -p mindcore-runtime --no-default-features --features knowledge
           # `set -e` does not abort on a failed substitution passed as an argument, so each
           # tree is captured in an assignment first; a failed `cargo tree` exits here.
           tree="$(cargo tree --locked -p mindcore-runtime --no-default-features --features knowledge -e normal)" || exit 1
@@ -284,10 +373,11 @@ jobs:
             "knowledge direct dependencies must not contain mindcore-base, spoke-schemas or spoke-operations" \
             "mindcore-base|spoke-schemas|spoke-operations" \
             "$tree"
-          # Guards that knowledge-only test targets compile; spoke-requiring targets are declared
-          # required-features = ["spoke"] so `cargo test` skips them instead of failing to compile.
+          # `cargo test --no-run` builds the library plus every test target for the
+          # same feature set, so it also guards that the knowledge-only test targets
+          # compile; spoke-requiring targets are declared required-features =
+          # ["spoke"] so `cargo test` skips them instead of failing to compile.
           cargo test --locked -p mindcore-runtime --no-default-features --features knowledge --no-run
-          cargo check --locked -p mindcore-runtime --no-default-features --features spoke
           # Guards that spoke-only test targets compile: suites using deliberation-only symbols
           # declare required-features = ["spoke", "deliberation"].
           cargo test --locked -p mindcore-runtime --no-default-features --features spoke --no-run
@@ -332,17 +422,18 @@ jobs:
           SQLX_OFFLINE: "true"
         run: |
           set -euo pipefail
-          cargo check --locked -p mindcore-embed
+          # The default-feature builds of both crates are covered by the clippy
+          # invocation below; every other unique feature combination is checked
+          # explicitly here.
           cargo check --locked -p mindcore-embed --no-default-features
           cargo check --locked -p mindcore-embed --no-default-features --features http
           cargo check --locked -p mindcore-embed --no-default-features --features local-discover
           cargo check --locked -p mindcore-embed --features local-embedded
-          cargo check --locked -p mindcore-embed-nshm
           cargo clippy --locked -p mindcore-embed -p mindcore-embed-nshm --all-targets --no-deps -- -D warnings
 
   tooling:
     needs: docs-only
-    if: "!cancelled() && (github.event_name == 'push' || needs.docs-only.result != 'success' || needs.docs-only.outputs.is-docs-only != 'true')"
+    if: "!cancelled() && (github.event_name == 'push' || github.event_name == 'schedule' || needs.docs-only.result != 'success' || needs.docs-only.outputs.is-docs-only != 'true')"
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
@@ -352,6 +443,11 @@ jobs:
       # file before anything is extracted, so a re-tagged or altered release
       # fails the lane instead of running.
       BUN_ARCHIVE_SHA256: "94559b3b528995a49452f9f2404cec74f2efd7d06e0a000a8cd214b02c3666eb"
+      ACTIONLINT_VERSION: "1.7.12"
+      # SHA-256 of the release's `actionlint_<version>_linux_amd64.tar.gz`, as
+      # published in `actionlint_<version>_checksums.txt` next to it. The
+      # downloaded bytes must match this file before anything is extracted.
+      ACTIONLINT_ARCHIVE_SHA256: "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -363,6 +459,28 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
+      # The archive comes from the release tag URL and is matched against the
+      # digest above before extraction: no unpinned remote code runs here.
+      - name: Install actionlint
+        run: |
+          set -euo pipefail
+          asset="actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          archive="$RUNNER_TEMP/$asset"
+          curl -fsSL --retry 3 --retry-all-errors \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/${asset}" -o "$archive"
+          printf '%s  %s\n' "$ACTIONLINT_ARCHIVE_SHA256" "$archive" | sha256sum -c -
+          install -d "$RUNNER_TEMP/actionlint"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/actionlint" actionlint
+          printf '%s\n' "$RUNNER_TEMP/actionlint" >> "$GITHUB_PATH"
+          # The digest proves the bytes, not the version they carry.
+          version=$("$RUNNER_TEMP/actionlint/actionlint" -version | head -n1)
+          printf 'installed actionlint %s\n' "$version"
+          case "$version" in
+            *"${ACTIONLINT_VERSION}"*) ;;
+            *) printf '::error::expected actionlint %s, got %s\n' "${ACTIONLINT_VERSION}" "$version"; exit 1 ;;
+          esac
+      - name: Lint GitHub Actions workflows
+        run: actionlint .github/workflows/*.yml
       # Every test here builds its own throwaway repository, so no tags or
       # history are needed from this checkout.
       - name: Test the release checkers
@@ -414,7 +532,7 @@ jobs:
 
   tests:
     needs: docs-only
-    if: "!cancelled() && (github.event_name == 'push' || needs.docs-only.result != 'success' || needs.docs-only.outputs.is-docs-only != 'true')"
+    if: "!cancelled() && (github.event_name == 'push' || github.event_name == 'schedule' || needs.docs-only.result != 'success' || (needs.docs-only.outputs.is-docs-only != 'true' && needs.docs-only.outputs.run-tests != 'false'))"
     runs-on: ubuntu-latest
     timeout-minutes: 60
     # Every event runs the selected binaries as two disjoint nextest partitions
@@ -427,6 +545,13 @@ jobs:
       fail-fast: false
       matrix:
         leg: [shard-1, shard-2]
+        include:
+          # Embed adapter tests stay on shard-1; the mindcore-nshm deliberation
+          # tests moved to shard-2 so the two legs carry a balanced workload.
+          - leg: shard-1
+            extra_junit: target/nextest/ci/junit-embed.xml
+          - leg: shard-2
+            extra_junit: target/nextest/ci/junit-deliberation.xml
     # Same value as `lint`, which compiles the same crates; each lane's own
     # cache key hashes it. See the cache comment there.
     env:
@@ -485,13 +610,9 @@ jobs:
           cache-workspace-crates: false
           save-if: ${{ github.ref == 'refs/heads/main' && matrix.leg == 'shard-2' }}
           cache-on-failure: true
-      # The supervisor's deadline diagnostics attach gdb to every cargo/test
-      # process to name the blocked thread; without it a timeout reports no
-      # stack. Installed after the cache restore so it cannot perturb the key.
-      - name: Install gdb
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq gdb
+      # gdb is not installed unconditionally: the supervisor's deadline
+      # diagnostics record its absence and still fail the run on the deadline,
+      # so no shard pays the apt update/install cost on every run.
       # Installed after the cache restore so nothing it adds can influence a
       # cache key. The pin has to satisfy .config/nextest.toml's required
       # version, which the runner enforces.
@@ -570,10 +691,11 @@ jobs:
           bash tooling/ci/test-supervisor.sh cargo nextest run --locked "${cargo_args[@]}" "${run_args[@]}"
       # `deliberation` is opt-in, so the default-feature workspace legs above
       # never compile `tests/deliberation.rs` or the feature-on declarations.
-      # Run the package with the feature on in its own invocation and keep its
-      # JUnit report apart from shard-1's.
+      # Run the package with the feature on in its own invocation on shard-2
+      # (shard-1 carries the embed adapter tests and doctests) and keep its
+      # JUnit report apart from the shard's workspace report.
       - name: mindcore-nshm deliberation tests
-        if: always() && !cancelled() && matrix.leg != 'shard-2'
+        if: always() && !cancelled() && matrix.leg == 'shard-2'
         env:
           AFFECTED_ARGS: ${{ steps.affected.outputs.args }}
           CI_TEST_DIAGNOSTICS_DIR: ${{ runner.temp }}/mindcore-test-diagnostics-deliberation
@@ -642,8 +764,7 @@ jobs:
           name: nextest-junit-${{ github.run_attempt }}-${{ matrix.leg }}
           path: |
             target/nextest/ci/junit.xml
-            target/nextest/ci/junit-deliberation.xml
-            target/nextest/ci/junit-embed.xml
+            ${{ matrix.extra_junit }}
           if-no-files-found: warn
           retention-days: 7
 
@@ -653,7 +774,7 @@ jobs:
   # the machine-owned versions this workflow decides.
   nshm:
     needs: docs-only
-    if: "!cancelled() && (github.event_name == 'push' || needs.docs-only.result != 'success' || needs.docs-only.outputs.is-docs-only != 'true')"
+    if: "!cancelled() && (github.event_name == 'push' || github.event_name == 'schedule' || needs.docs-only.result != 'success' || (needs.docs-only.outputs.is-docs-only != 'true' && needs.docs-only.outputs.run-nshm != 'false'))"
     runs-on: ubuntu-latest
     timeout-minutes: 30
     # One leg per command, on every event. Both commands build the same nshm
@@ -797,7 +918,7 @@ jobs:
   # and the mindcore-cli normal-dependency red-line check.
   windows:
     needs: docs-only
-    if: "!cancelled() && (github.event_name == 'push' || needs.docs-only.result != 'success' || needs.docs-only.outputs.is-docs-only != 'true')"
+    if: "!cancelled() && (github.event_name == 'push' || github.event_name == 'schedule' || needs.docs-only.result != 'success' || (needs.docs-only.outputs.is-docs-only != 'true' && needs.docs-only.outputs.run-windows != 'false'))"
     runs-on: windows-latest
     timeout-minutes: 30
     env:
@@ -849,6 +970,10 @@ jobs:
         env:
           DOCS_ONLY_RESULT: ${{ needs.docs-only.result }}
           DOCS_ONLY: ${{ needs.docs-only.outputs.is-docs-only }}
+          RUN_LINT: ${{ needs.docs-only.outputs.run-lint }}
+          RUN_TESTS: ${{ needs.docs-only.outputs.run-tests }}
+          RUN_NSHM: ${{ needs.docs-only.outputs.run-nshm }}
+          RUN_WINDOWS: ${{ needs.docs-only.outputs.run-windows }}
           LINT_RESULT: ${{ needs.lint.result }}
           TOOLING_RESULT: ${{ needs.tooling.result }}
           TESTS_RESULT: ${{ needs.tests.result }}
@@ -857,8 +982,11 @@ jobs:
         run: |
           set -uo pipefail
           # Only the detector's own success proves the narrow documentation
-          # allowlist; a failed or skipped detector proves nothing, so the lanes
-          # must then have run and passed.
+          # allowlist or a lane flag; a failed or skipped detector proves
+          # nothing, so the lanes must then have run and passed. A skipped lane
+          # is accepted only when the detector succeeded and either
+          # is-docs-only is exactly `true` or the lane's own base-trusted flag
+          # is exactly `false`; a missing flag never excuses a skip.
           proven_docs_only=false
           if [ "$DOCS_ONLY_RESULT" = success ] && [ "$DOCS_ONLY" = true ]; then
             proven_docs_only=true
@@ -867,13 +995,16 @@ jobs:
           require_lane() {
             lane=$1
             result=$2
+            flag=${3:-}
             case "$result" in
               success) ;;
               skipped)
-                if [ "$proven_docs_only" = true ]; then
-                  return 0
+                if [ "$DOCS_ONLY_RESULT" = success ]; then
+                  if [ "$DOCS_ONLY" = true ] || [ "$flag" = false ]; then
+                    return 0
+                  fi
                 fi
-                printf '::error::%s was skipped without a proven docs-only verdict\n' "$lane"
+                printf '::error::%s was skipped without a proven base-trusted flag (is-docs-only: %s, flag: %s)\n' "$lane" "$DOCS_ONLY" "$flag"
                 failed=1
                 ;;
               *)
@@ -882,11 +1013,11 @@ jobs:
                 ;;
             esac
           }
-          require_lane lint "$LINT_RESULT"
+          require_lane lint "$LINT_RESULT" "$RUN_LINT"
           require_lane tooling "$TOOLING_RESULT"
-          require_lane tests "$TESTS_RESULT"
-          require_lane nshm "$NSHM_RESULT"
-          require_lane windows "$WINDOWS_RESULT"
+          require_lane tests "$TESTS_RESULT" "$RUN_TESTS"
+          require_lane nshm "$NSHM_RESULT" "$RUN_NSHM"
+          require_lane windows "$WINDOWS_RESULT" "$RUN_WINDOWS"
           [ "$failed" -eq 0 ] || exit 1
           printf 'every lane succeeded (docs-only: %s)\n' "$proven_docs_only"
 

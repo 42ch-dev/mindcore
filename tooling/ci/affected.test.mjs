@@ -610,3 +610,151 @@ test('the nshm lane runs check and test as isolated cached legs', () => {
   assert.ok(rust.includes('WINDOWS_RESULT: ${{ needs.windows.result }}'));
   assert.ok(rust.includes('require_lane windows "$WINDOWS_RESULT"'));
 });
+
+// Job blocks of a workflow, keyed by job id, for the lane-gating assertions.
+function workflowJobs(workflow) {
+  const lines = workflow.split('\n');
+  const jobsStart = lines.findIndex((line) => /^jobs:\s*$/.test(line));
+  assert.notEqual(jobsStart, -1);
+  const jobs = new Map();
+  let current = null;
+  let buffer = [];
+  const flush = () => {
+    if (current !== null) jobs.set(current, buffer.join('\n'));
+  };
+  for (let index = jobsStart + 1; index < lines.length; index += 1) {
+    const line = lines[index];
+    if (line.trim() === '' || /^#/.test(line)) continue;
+    if (/^\S/.test(line)) break;
+    const job = /^  ([A-Za-z0-9_-]+):\s*(?:#.*)?$/.exec(line);
+    if (job) {
+      flush();
+      current = job[1];
+      buffer = [line];
+      continue;
+    }
+    if (current !== null) buffer.push(line);
+  }
+  flush();
+  return jobs;
+}
+
+test('the docs-only job emits base-trusted lane flags and fails closed on rollout absence', () => {
+  const workflow = readFileSync(join(ROOT, '.github/workflows/ci.yml'), 'utf8');
+  const job = workflowJobs(workflow).get('docs-only');
+  assert.ok(job, 'docs-only job found');
+  for (const flag of ['is-docs-only', 'run-lint', 'run-tests', 'run-nshm', 'run-windows', 'run-sqlx-check']) {
+    assert.ok(job.includes(`${flag}: \${{ steps.check.outputs.${flag} }}`), `${flag} output`);
+  }
+  assert.ok(job.includes('bash tooling/ci/docs-only-gate.sh --lanes "$BASE_SHA" "$HEAD_SHA"'));
+  // Rollout absence / malformed answer: every lane flag is true.
+  assert.ok(
+    job.includes("printf 'run-lint=true\\nrun-tests=true\\nrun-nshm=true\\nrun-windows=true\\nrun-sqlx-check=true\\n' >> \"$GITHUB_OUTPUT\""),
+  );
+  assert.ok(job.includes('[ "$count" -eq 6 ] || valid=false'));
+});
+
+test('every gated lane skips only behind the detector success and its false flag', () => {
+  const workflow = readFileSync(join(ROOT, '.github/workflows/ci.yml'), 'utf8');
+  const jobs = workflowJobs(workflow);
+  for (const [lane, flag] of [
+    ['lint', 'run-lint'],
+    ['tests', 'run-tests'],
+    ['nshm', 'run-nshm'],
+    ['windows', 'run-windows'],
+  ]) {
+    const condition = jobs.get(lane).split('\n').find((line) => line.trim().startsWith('if: "!cancelled()'));
+    assert.ok(condition, `${lane} condition`);
+    assert.ok(condition.includes("github.event_name == 'push' || github.event_name == 'schedule'"), lane);
+    assert.ok(condition.includes("needs.docs-only.result != 'success'"), lane);
+    assert.ok(condition.includes("needs.docs-only.outputs.is-docs-only != 'true'"), lane);
+    assert.ok(condition.includes(`needs.docs-only.outputs.${flag} != 'false'`), lane);
+  }
+  const tooling = jobs.get('tooling').split('\n').find((line) => line.trim().startsWith('if: "!cancelled()'));
+  assert.ok(tooling.includes("github.event_name == 'push' || github.event_name == 'schedule'"));
+  assert.ok(tooling.includes("needs.docs-only.outputs.is-docs-only != 'true'"));
+});
+
+test('the rust aggregate accepts a skipped lane only behind a base-trusted verdict', () => {
+  const workflow = readFileSync(join(ROOT, '.github/workflows/ci.yml'), 'utf8');
+  const rust = workflowJobs(workflow).get('rust');
+  assert.match(rust, /needs: \[docs-only, lint, tooling, tests, nshm, windows\]/);
+  for (const env of ['RUN_LINT', 'RUN_TESTS', 'RUN_NSHM', 'RUN_WINDOWS']) {
+    assert.ok(rust.includes(`${env}: \${{ needs.docs-only.outputs.${env.toLowerCase().replace('_', '-')} }}`), env);
+  }
+  assert.ok(rust.includes('if [ "$DOCS_ONLY_RESULT" = success ]; then'));
+  assert.ok(rust.includes('if [ "$DOCS_ONLY" = true ] || [ "$flag" = false ]; then'));
+  assert.ok(rust.includes('require_lane lint "$LINT_RESULT" "$RUN_LINT"'));
+  assert.ok(rust.includes('require_lane tests "$TESTS_RESULT" "$RUN_TESTS"'));
+  assert.ok(rust.includes('require_lane nshm "$NSHM_RESULT" "$RUN_NSHM"'));
+  assert.ok(rust.includes('require_lane windows "$WINDOWS_RESULT" "$RUN_WINDOWS"'));
+});
+
+test('the tests shards balance deliberation on shard-2 and embed/doctests on shard-1', () => {
+  const workflow = readFileSync(join(ROOT, '.github/workflows/ci.yml'), 'utf8');
+  const job = workflowJobs(workflow).get('tests');
+  const step = (name) => {
+    const block = job.split(STEP_START).find((part) => part.startsWith(`      - name: ${name}\n`));
+    assert.ok(block, `${name} step found`);
+    return block;
+  };
+  assert.match(step('mindcore-nshm deliberation tests'), /matrix\.leg == 'shard-2'/);
+  assert.match(step('Embed adapter tests'), /matrix\.leg != 'shard-2'/);
+  assert.match(step('Doctests'), /matrix\.leg == 'shard-1'/);
+  assert.match(job, /- leg: shard-1\n\s+extra_junit: target\/nextest\/ci\/junit-embed\.xml/);
+  assert.match(job, /- leg: shard-2\n\s+extra_junit: target\/nextest\/ci\/junit-deliberation\.xml/);
+  const upload = step('Upload nextest report');
+  assert.ok(upload.includes('target/nextest/ci/junit.xml'));
+  assert.ok(upload.includes('${{ matrix.extra_junit }}'));
+  // No unconditional gdb install remains on the test shards.
+  assert.ok(!job.includes('Install gdb'));
+  assert.ok(!job.includes('apt-get install'));
+});
+
+test('the tooling lane lints workflows with a digest-verified actionlint', () => {
+  const workflow = readFileSync(join(ROOT, '.github/workflows/ci.yml'), 'utf8');
+  const job = workflowJobs(workflow).get('tooling');
+  assert.ok(job.includes('ACTIONLINT_VERSION: "1.7.12"'));
+  assert.ok(job.includes('ACTIONLINT_ARCHIVE_SHA256: "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"'));
+  assert.ok(job.includes('printf \'%s  %s\\n\' "$ACTIONLINT_ARCHIVE_SHA256" "$archive" | sha256sum -c -'));
+  assert.ok(job.includes('actionlint .github/workflows/*.yml'));
+});
+
+test('the lint lane caches sqlx-cli on main, skips freshness by scope and drops duplicate checks', () => {
+  const workflow = readFileSync(join(ROOT, '.github/workflows/ci.yml'), 'utf8');
+  const job = workflowJobs(workflow).get('lint');
+  assert.ok(job.includes('actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9'));
+  assert.ok(job.includes('actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9'));
+  assert.ok(
+    job.includes(
+      "key: ${{ runner.os }}-sqlx-cli-${{ steps.sqlx.outputs.version }}-${{ steps.sqlx.outputs.rustc }}",
+    ),
+  );
+  assert.ok(job.includes("if: github.ref == 'refs/heads/main' && steps.sqlx-cli-cache.outputs.cache-hit != 'true'"));
+  assert.ok(
+    job.includes("if: needs.docs-only.result != 'success' || needs.docs-only.outputs.run-sqlx-check != 'false'"),
+  );
+  // Strictly redundant cargo checks are gone; every unique feature combination,
+  // --no-run compilation and tree red line stays.
+  assert.ok(!job.includes('cargo check --locked -p mindcore-runtime --no-default-features --features knowledge\n'));
+  assert.ok(!job.includes('cargo check --locked -p mindcore-runtime --no-default-features --features spoke\n'));
+  assert.ok(!job.includes('cargo check --locked -p mindcore-embed\n'));
+  assert.ok(!job.includes('cargo check --locked -p mindcore-embed-nshm\n'));
+  for (const kept of [
+    'cargo test --locked -p mindcore-runtime --no-default-features --features knowledge --no-run',
+    'cargo test --locked -p mindcore-runtime --no-default-features --features spoke --no-run',
+    'cargo check --locked -p mindcore-runtime --no-default-features --features serving',
+    'cargo check --locked -p mindcore-runtime',
+    'cargo check --locked -p mindcore-nshm',
+    'cargo check --locked -p mindcore-nshm --features deliberation',
+    'cargo check --locked -p mindcore-embed --no-default-features',
+    'cargo check --locked -p mindcore-embed --no-default-features --features http',
+    'cargo check --locked -p mindcore-embed --no-default-features --features local-discover',
+    'cargo check --locked -p mindcore-embed --features local-embedded',
+    'cargo clippy --locked -p mindcore-embed -p mindcore-embed-nshm --all-targets --no-deps -- -D warnings',
+    'cargo tree --locked -p mindcore-nshm -e normal',
+    'cargo tree --locked -p "$crate" -e normal',
+  ]) {
+    assert.ok(job.includes(kept), kept);
+  }
+});

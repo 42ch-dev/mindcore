@@ -9,14 +9,18 @@ Releases run through two workflows, `.github/workflows/new-release.yml` and `.gi
 2. Review and merge that pull request with the `release` label.
 3. Wait for `release.yml` to run on the merge commit.
    `prepare` resolves the version, validates the `CHANGELOG.md` section, and reconciles earlier release intents.
-   `semver-gate` checks the merged commit's API diff, the Native Shell API compatibility record (stable releases only), and migration lock.
+   The release gate is split into parallel read-only jobs behind the `semver-gate` aggregate:
+   `semver-static` runs the static manifest rules and the migration-lock check for every release (stable and prerelease);
+   `semver-plan` and the parallel `semver-crate` matrix run the API diff for stable releases on a compatible-version bump, checking only the publishable crates whose files or transitive dependencies changed since the baseline tag (Strategy B skips the diff cleanly on a breaking-permitted major or pre-stable minor bump);
+   `nsh-compat-gate` runs the Native Shell API compatibility record check for stable releases only.
    `bind` creates the `release-v<version>` intent tag on that merge commit only after `semver-gate` passes.
    If the gate rejects the commit, no current-version intent tag and no stable tag are created, though reconciliation may already have backfilled an older migration marker.
    The verify and publish chain in `.github/workflows/release.yml` uploads the publishable cohort in dependency order, and `tag-sqlite` marks the published migration set right after the SQLite upload.
    Only after the whole cohort publishes does `finalize` verify the source binding, create the annotated `v<version>` tag on the merge commit, and create the GitHub Release from that version's changelog section.
 
-`semver-gate` runs with `contents: read` and checks out the merge commit without persisted Git credentials.
+`semver-static`, `semver-plan`, `semver-crate`, `nsh-compat-gate` and the `semver-gate` aggregate run with `contents: read`, no `id-token`, and check out the merge commit without persisted Git credentials.
 `cargo semver-checks` builds dependencies, and their build scripts must never run with a token that can write repository refs.
+`semver-crate` restores the main-saved lint Rust cache read-only, and `nsh-compat-gate` and the verify jobs restore the main-saved Native Shell Cargo registry/git cache without writing any cache entry.
 
 ## Refresh and gate Native Shell API compatibility
 
@@ -33,8 +37,8 @@ Right after `bump-version.mjs` it runs `refresh-nsh-api.mjs`, which for each dis
 
 The release pull request stages `crates/*/nsh-api/` alongside the version bump.
 
-`semver-gate` repeats the check on stable releases only: right after `tooling/semver/check.mjs --blocking`, it installs the same pinned `nsh` CLI and runs `refresh-nsh-api.mjs --check`. The check-only mode performs no restore, record, or ledger write; it runs `nsh compat check` for each discovered crate fail-closed and cleans stray `.nsh/` directories.
-A prerelease skips these stable-only steps.
+`nsh-compat-gate` repeats the check in parallel on stable releases only: it restores the Native Shell Cargo registry/git cache, installs the same pinned `nsh` CLI, and runs `refresh-nsh-api.mjs --check`. The check-only mode performs no restore, record, or ledger write; it runs `nsh compat check` for each discovered crate fail-closed and cleans stray `.nsh/` directories.
+A prerelease skips this stable-only job, and the `semver-gate` aggregate accepts the skip only when `semver-static` succeeded.
 
 Baseline semantics:
 
@@ -195,9 +199,10 @@ Waiting prevents `mindcore-spi` from starting while `mindcore-base` is still unr
 A version already listed passes on the first check.
 
 The publish script does not run the SemVer check.
-`semver-gate` runs `node tooling/semver/check.mjs --blocking` on the merge commit before `bind` creates the intent tag and before the first crate uploads.
+`semver-plan` and the parallel `semver-crate` matrix run `node tooling/semver/check.mjs --blocking` per changed crate on the merge commit before the `semver-gate` aggregate lets `bind` create the intent tag and before the first crate uploads.
 `--blocking` is required because `HEAD` is not yet a tag commit there.
 Checking before tagging ensures a rejected release leaves no tag behind, so the next release still diffs against the last shipped version.
+A breaking-permitted major or pre-stable minor bump skips the API diff, so `semver-plan` selects no crate; `semver-static` still runs.
 
 ## Maintain the migration baseline
 
@@ -215,8 +220,8 @@ Reconciliation records no "skipped" verdict from it, leaves the intent unresolve
 
 Land breaking API changes in ordinary pull requests without bumping the workspace version.
 Off a tag commit, `tooling/semver/check.mjs` reports the `cargo semver-checks` diff as non-blocking, so ordinary pull requests merge.
-The release pull request's minor bump makes the change releasable.
-`semver-gate` then runs `tooling/semver/check.mjs --blocking` on the merged commit to verify the new version against the previous release before any tag exists.
+The release pull request's minor bump makes the change releasable: a breaking-permitted major or pre-stable minor bump skips the API diff and still runs the static manifest and migration-lock checks.
+A patch or a post-stability minor/patch bump still owes a compatible API; `semver-crate` checks only the changed publishable crates against the previous release before any tag exists.
 
 ## Check release preconditions
 
@@ -249,8 +254,8 @@ If a new public crate is added without trusted publisher registration, its `publ
 Verification and upload run in separate jobs so build scripts never share a process with publish credentials.
 Unsetting `CARGO_REGISTRY_TOKEN` and `ACTIONS_ID_TOKEN_REQUEST_*` with `env -u` is insufficient because the parent shell still holds them.
 
-- Each `verify-*` job runs `verify-crate.sh` with `contents: read`, no `id-token`, and `persist-credentials: false`.
-- Each `publish-*` job has `contents: read` and `id-token: write`, receives the minted token only for its upload step, and runs with `--no-verify` so no dependency build script executes with credentials.
+- Each `verify-*` job runs `verify-crate.sh` with `contents: read`, no `id-token`, and `persist-credentials: false`, using mold, debug-info-free builds and a read-only restore of the main-saved Cargo registry/git cache.
+- Each `publish-*` job has `contents: read` and `id-token: write`, checks out with `persist-credentials: false`, receives the minted token only for its upload step, and runs with `--no-verify` so no dependency build script executes with credentials.
 
 ## Verify published crates
 
