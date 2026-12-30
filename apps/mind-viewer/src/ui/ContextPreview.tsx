@@ -315,6 +315,29 @@ export function ContextPreview(props: ContextPreviewProps) {
         )}
       </If>
 
+      <If
+        when={
+          !props.loading && !props.failed
+            ? props.preview?.retrieval.reindexed === "done"
+              ? "语义向量已回填"
+              : props.preview?.retrieval.reindexed === "failed"
+                ? "语义向量回填失败，当前按关键词匹配"
+                : null
+            : null
+        }
+      >
+        {(text) => (
+          <Text
+            testID="context-reindex-status"
+            role="status"
+            accessibilityLiveRegion="polite"
+            style={noteStyle}
+          >
+            {text()}
+          </Text>
+        )}
+      </If>
+
       <Text style={noteStyle}>
         基于当前检索词模拟 Agent 实际收到的三层上下文，已排除旧版本与已撤回条目。
       </Text>

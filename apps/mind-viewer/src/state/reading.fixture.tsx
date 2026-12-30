@@ -207,6 +207,10 @@ function ContextPreviewFixture() {
   const embedder = createEmbedderStore();
   void embedder.load();
   const empty = scenario === "empty";
+  const reindexed: "done" | "failed" | "skipped" =
+    host.params.reindexed === "done" || host.params.reindexed === "failed" || host.params.reindexed === "skipped"
+      ? host.params.reindexed
+      : "skipped";
   const preview: ContextPreviewView = {
     preset: "compact",
     hardConstraints: empty
@@ -237,6 +241,7 @@ function ContextPreviewFixture() {
           fallbackReason: null,
           endpoint: typeof host.params.endpoint === "string" ? host.params.endpoint : "http://127.0.0.1:11434/v1/embeddings",
           readiness: { lexical: "served", vector: "served", truncated: 0 },
+          reindexed,
         }
       : scenario === "fallback"
         ? {
@@ -246,6 +251,7 @@ function ContextPreviewFixture() {
             fallbackReason: "unreachable",
             endpoint: "http://127.0.0.1:1/v1/embeddings",
             readiness: { lexical: "served", vector: "unavailable", truncated: 0 },
+            reindexed,
           }
         : scenario === "vector-fallback"
           ? {
@@ -255,6 +261,7 @@ function ContextPreviewFixture() {
               fallbackReason: "vector-unavailable",
               endpoint: "http://127.0.0.1:11434/v1/embeddings",
               readiness: { lexical: "served", vector: "unavailable", truncated: 0 },
+              reindexed,
             }
           : scenario === "enabled-empty"
             ? {
@@ -264,6 +271,7 @@ function ContextPreviewFixture() {
                 fallbackReason: null,
                 endpoint: "http://127.0.0.1:11434/v1/embeddings",
                 readiness: { lexical: "served", vector: "unavailable", truncated: 0 },
+                reindexed,
               }
             : {
                 mode: "keyword",
@@ -272,6 +280,7 @@ function ContextPreviewFixture() {
                 fallbackReason: null,
                 endpoint: null,
                 readiness: { lexical: "served", vector: "unavailable", truncated: 0 },
+                reindexed,
               },
   };
   return (

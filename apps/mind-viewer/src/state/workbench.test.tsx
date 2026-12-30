@@ -279,6 +279,7 @@ test("AC-3.1 & AC-3.2: search, cross-tab jump, context preview, candidate adopt/
     await app.waitFor("id:context-preview-panel");
     await app.press("id:context-budget-standard");
     await app.waitFor("id:context-budgeted-hits");
+    expect(app.shows("id:context-reindex-status")).toBe(false);
 
     // Open pending candidate queue, adopt one candidate, dismiss the other.
     await app.press("id:toggle-candidate-queue");

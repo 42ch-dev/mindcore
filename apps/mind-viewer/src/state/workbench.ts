@@ -53,6 +53,7 @@ export interface ContextPreviewRetrieval {
   fallbackReason: "unreachable" | "vector-unavailable" | null;
   endpoint: string | null;
   readiness: { lexical: string; vector: string; truncated: number } | null;
+  reindexed: "done" | "failed" | "skipped";
 }
 
 /** What the Agent Context Preview renders for one Mind, query, and budget preset. */
@@ -175,9 +176,8 @@ function settleAccess(access: ReadingAccess): ReadingAccess {
 }
 
 /**
- * Loads a deterministic Agent Context Preview using both `assembleMindFrame` (hard constraints,
- * cognition, admitted facts and completeness flags) and `recallContext` (ranked Memory records
- * and Knowledge facts).
+ * Loads a deterministic Agent Context Preview with Knowledge ordered by `frame.facts` and Memory
+ * from `frame.m2` supplemented by `recallContext` records (frame m2 omits unanchored Memory).
  */
 export async function loadContextPreview(
   mindId: string,
@@ -203,6 +203,16 @@ export async function loadContextPreview(
   }
 
   return withMindHandle(mindId, async (handle) => {
+    let reindexed: ContextPreviewRetrieval["reindexed"] = "skipped";
+    if (embedder && trimmedQuery.length > 0) {
+      try {
+        await handle.reindexVectors();
+        reindexed = "done";
+      } catch {
+        reindexed = "failed";
+      }
+    }
+
     const subject = await resolvePreviewSubject(handle, mindId);
     const now = new Date().toISOString();
     const recallInput = {
@@ -270,95 +280,104 @@ export async function loadContextPreview(
 
     const paths = new Map<string, string | null>();
     const budgetedHits: ContextPreviewItem[] = [];
-    const seenKnowledge = new Set<string>();
+    const packRecords = new Map<string, MemoryRecordView>();
+    for (const record of pack.records) {
+      if (!packRecords.has(record.recordId)) packRecords.set(record.recordId, record);
+    }
     const packKnowledge = new Map<string, KnowledgeEntryView>();
     for (const entry of pack.knowledge) {
-      packKnowledge.set(entry.entryId, entry);
+      if (!packKnowledge.has(entry.entryId)) packKnowledge.set(entry.entryId, entry);
     }
 
-    async function pushKnowledgeEntry(
-      entry: KnowledgeEntryView,
+    async function pushMemoryHit(
       key: string,
+      recordId: string,
+      frameItem: Record<string, unknown> | null,
+      record: MemoryRecordView | undefined,
     ): Promise<void> {
-      if (seenKnowledge.has(key)) return;
-      if (entry.entryType !== "fact") return;
-      const text = textMember(bag(entry.body), "summary");
+      const text =
+        (frameItem ? textMember(bag(frameItem["body"]), "text") : null) ??
+        (record ? textMember(bag(record.content), "text") : null);
       if (text === null || text.trim().length === 0) return;
-      seenKnowledge.add(key);
-      const path = await resolveFirstPath(handle, paths, entry.evidence ?? []);
-      const manual = isManualKnowledgeEntry(entry);
+      const anchor = frameItem?.["anchor"];
+      const path = record ? await resolveFirstPath(handle, paths, record.evidence ?? []) : null;
+      const manual = record
+        ? isManualMemoryRecord(record)
+        : isManualProvenance(bag(anchor)?.["extensions"]);
       budgetedHits.push({
         key,
         text,
-        source: "knowledge",
+        source: "memory",
         path,
-        date: quoteDate(entry.sourceAnchor),
+        date: quoteDate(record?.provenance) ?? quoteDate(anchor),
         ...(manual ? { manual: true } : {}),
       });
+      seenMemoryIds.add(recordId);
     }
 
-    // Admitted fact Knowledge items from the frame join `pack.knowledge` for their summary text.
+    // `frame.m2` omits unanchored Memory: emit frame Memory first, then ranked pack.records.
+    const seenMemoryIds = new Set<string>();
+    for (const rawItem of frame.m2) {
+      const item = bag(rawItem);
+      if (textMember(item, "source") !== "memory") continue;
+      const recordId = textMember(item, "record_id") ?? textMember(item, "recordId");
+      if (recordId === null || seenMemoryIds.has(recordId)) continue;
+      await pushMemoryHit(`memory:${recordId}`, recordId, item, packRecords.get(recordId));
+    }
+    for (const record of pack.records) {
+      if (seenMemoryIds.has(record.recordId)) continue;
+      await pushMemoryHit(`memory:${record.recordId}`, record.recordId, null, record);
+    }
+
+    // Knowledge hits follow `frame.facts` order; never append pack-external Knowledge entries.
+    const seenKnowledge = new Set<string>();
     for (const rawFact of frame.facts) {
       const fact = bag(rawFact);
       const entryId = textMember(fact, "entry_id") ?? textMember(fact, "entryId");
       if (entryId !== null) {
         const key = `knowledge:${entryId}`;
-        const entry = packKnowledge.get(entryId);
-        if (entry !== undefined) {
-          await pushKnowledgeEntry(entry, key);
-        } else {
-          const text = textMember(fact, "summary") ?? textMember(bag(fact?.["body"]), "summary");
-          if (text === null || text.trim().length === 0 || seenKnowledge.has(key)) continue;
-          seenKnowledge.add(key);
-          const manual = isManualFact(fact);
-          budgetedHits.push({
-            key,
-            text,
-            source: "knowledge",
-            path: null,
-            date: quoteDate(fact),
-            ...(manual ? { manual: true } : {}),
-          });
+        if (seenKnowledge.has(key)) continue;
+        let entry = packKnowledge.get(entryId);
+        if (entry === undefined) {
+          try {
+            entry = await handle.knowledgeGet(entryId);
+          } catch {
+            entry = undefined;
+          }
         }
+        const text =
+          (entry ? textMember(bag(entry.body), "summary") : null) ??
+          textMember(fact, "summary") ??
+          textMember(bag(fact?.["body"]), "summary");
+        if (text === null || text.trim().length === 0) continue;
+        seenKnowledge.add(key);
+        const path = entry ? await resolveFirstPath(handle, paths, entry.evidence ?? []) : null;
+        const manual = entry ? isManualKnowledgeEntry(entry) : isManualFact(fact);
+        budgetedHits.push({
+          key,
+          text,
+          source: "knowledge",
+          path,
+          date: quoteDate(entry?.sourceAnchor) ?? quoteDate(fact),
+          ...(manual ? { manual: true } : {}),
+        });
         continue;
       }
-      // A frame fact carrying its own text (no entry id) still joins the hits.
       const text =
-        textMember(fact, "text") ??
-        textMember(bag(fact?.["body"]), "text") ??
-        textMember(bag(fact?.["content"]), "text");
+        textMember(fact, "summary") ??
+        textMember(bag(fact?.["body"]), "summary") ??
+        textMember(fact, "text");
       if (text === null || text.trim().length === 0) continue;
-      const dedupe = textMember(fact, "source_id") ?? text;
-      const key = `knowledge:${dedupe}`;
+      const key = `knowledge:${textMember(fact, "source_id") ?? text}`;
       if (seenKnowledge.has(key)) continue;
       seenKnowledge.add(key);
-      const manual = isManualFact(fact);
       budgetedHits.push({
         key,
         text,
         source: "knowledge",
         path: null,
         date: quoteDate(fact),
-        ...(manual ? { manual: true } : {}),
-      });
-    }
-
-    for (const entry of pack.knowledge) {
-      await pushKnowledgeEntry(entry, `knowledge:${entry.entryId}`);
-    }
-
-    for (const record of pack.records) {
-      const text = textMember(bag(record.content), "text");
-      if (text === null || text.trim().length === 0) continue;
-      const path = await resolveFirstPath(handle, paths, record.evidence ?? []);
-      const manual = isManualMemoryRecord(record);
-      budgetedHits.push({
-        key: `memory:${record.recordId}`,
-        text,
-        source: "memory",
-        path,
-        date: quoteDate(record.provenance),
-        ...(manual ? { manual: true } : {}),
+        ...(isManualFact(fact) ? { manual: true } : {}),
       });
     }
 
@@ -398,6 +417,7 @@ export async function loadContextPreview(
         fallbackReason,
         endpoint: options.embedderEndpoint ?? null,
         readiness,
+        reindexed,
       },
     };
   }, access);

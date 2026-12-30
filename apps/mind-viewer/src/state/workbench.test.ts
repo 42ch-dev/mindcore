@@ -282,7 +282,9 @@ test("workbench end-to-end: context preview, candidate review, supersede/revoke,
       fallbackReason: null,
       endpoint: null,
       readiness: { lexical: "served", vector: "unavailable", truncated: 0 },
+      reindexed: "skipped",
     });
+    expect(standard.retrieval.reindexed).toBe("skipped");
     expect(standard.empty).toBe(false);
     expect(standard.budgetedHits.some((item) => item.text.includes(KNOWLEDGE_TEXT))).toBe(true);
     expect(standard.budgetedHits.some((item) => item.text.includes(MEMORY_TEXT))).toBe(true);
