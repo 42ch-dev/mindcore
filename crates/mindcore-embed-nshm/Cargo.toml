@@ -13,9 +13,9 @@ keywords = ["nshm"]
 
 [dependencies]
 nsh-core = "0.12.0"
-mindcore-embed = { path = "../mindcore-embed", version = "0.6.1" }
-mindcore-nshm = { path = "../mindcore-nshm", version = "0.6.1" }
-mindcore-spi = { path = "../mindcore-spi", version = "0.6.1", default-features = false }
+mindcore-embed = { path = "../mindcore-embed", version = "0.6.2" }
+mindcore-nshm = { path = "../mindcore-nshm", version = "0.6.2" }
+mindcore-spi = { path = "../mindcore-spi", version = "0.6.2", default-features = false }
 serde_json.workspace = true
 tokio = { workspace = true, features = ["rt"] }
 
