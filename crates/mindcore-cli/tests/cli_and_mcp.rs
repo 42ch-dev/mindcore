@@ -32,7 +32,10 @@ const DOC_ID: &str = "spec.policy";
 const DOC_BYTES: &str = "# Policy\n\nConcurrent WAL reads stay lock-free.\n";
 
 fn bin() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_mindcore"))
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_mindcore"));
+    cmd.env_remove(ENV_EMBED_ENDPOINT);
+    cmd.env_remove(ENV_EMBED_MODEL);
+    cmd
 }
 
 /// Minimal injected embedder for advertisement gating assertions (never called).
@@ -356,6 +359,21 @@ fn skill_flag_and_drift_guard() {
         !help_text.contains("reindex"),
         "unconfigured --help must not advertise reindex: {help_text}"
     );
+    if cfg!(feature = "embed") {
+        let configured_help = bin()
+            .env(ENV_EMBED_ENDPOINT, "http://127.0.0.1:9/v1/embeddings")
+            .env(ENV_EMBED_MODEL, "drift-model")
+            .arg("--help")
+            .output()
+            .expect("run configured --help");
+        assert!(configured_help.status.success());
+        let configured_help_text =
+            String::from_utf8(configured_help.stdout).expect("utf8 configured help");
+        assert!(
+            configured_help_text.contains("reindex"),
+            "configured --help must advertise reindex: {configured_help_text}"
+        );
+    }
     let bare = MindcoreCliBuilder::new().build();
     assert!(!bare.installed_reindex());
     assert!(!bare
@@ -608,6 +626,161 @@ mod embed_config {
             "unconfigured tools/list must not advertise mind_reindex_vectors: {listed:?}"
         );
         assert_eq!(responses[1]["error"]["code"], -32602);
+    }
+
+    #[test]
+    fn skill_and_help_advertise_from_pure_embed_config_without_probing() {
+        let endpoint = "http://127.0.0.1:9/v1/embeddings";
+        let model = "pure-config-model";
+
+        // Complete config via env: `--skill` appends the embed section and exits 0 without probing
+        // the unreachable endpoint.
+        let skill_env = bin()
+            .env(ENV_EMBED_ENDPOINT, endpoint)
+            .env(ENV_EMBED_MODEL, model)
+            .arg("--skill")
+            .output()
+            .expect("configured --skill");
+        assert!(skill_env.status.success());
+        let skill_env_text = String::from_utf8(skill_env.stdout).expect("utf8 skill");
+        assert!(skill_env_text.contains(SKILL_EMBED_MD.trim_end()));
+
+        // Complete config via flags behaves the same.
+        let skill_flags = bin()
+            .args([
+                "--embed-endpoint",
+                endpoint,
+                "--embed-model",
+                model,
+                "--skill",
+            ])
+            .output()
+            .expect("configured flags --skill");
+        assert!(skill_flags.status.success());
+        let skill_flags_text = String::from_utf8(skill_flags.stdout).expect("utf8 skill");
+        assert!(skill_flags_text.contains(SKILL_EMBED_MD.trim_end()));
+
+        // Partial config still prints the skill and exits 0, without the embed section.
+        let skill_partial = bin()
+            .env(ENV_EMBED_ENDPOINT, endpoint)
+            .env_remove(ENV_EMBED_MODEL)
+            .arg("--skill")
+            .output()
+            .expect("partial --skill");
+        assert!(skill_partial.status.success());
+        assert_eq!(
+            String::from_utf8(skill_partial.stdout).expect("utf8 skill"),
+            SKILL_MD
+        );
+
+        // `--help` advertises `reindex` when endpoint+model are configured (env or flags) and hides
+        // it for unconfigured/partial config.
+        let help_env = bin()
+            .env(ENV_EMBED_ENDPOINT, endpoint)
+            .env(ENV_EMBED_MODEL, model)
+            .arg("--help")
+            .output()
+            .expect("configured --help");
+        assert!(help_env.status.success());
+        assert!(String::from_utf8(help_env.stdout)
+            .expect("utf8 help")
+            .contains("reindex"));
+
+        let help_flags = bin()
+            .args([
+                "--embed-endpoint",
+                endpoint,
+                "--embed-model",
+                model,
+                "--help",
+            ])
+            .output()
+            .expect("configured flags --help");
+        assert!(help_flags.status.success());
+        assert!(String::from_utf8(help_flags.stdout)
+            .expect("utf8 help")
+            .contains("reindex"));
+
+        let help_partial = bin()
+            .env(ENV_EMBED_ENDPOINT, endpoint)
+            .env_remove(ENV_EMBED_MODEL)
+            .arg("--help")
+            .output()
+            .expect("partial --help");
+        assert!(help_partial.status.success());
+        assert!(!String::from_utf8(help_partial.stdout)
+            .expect("utf8 help")
+            .contains("reindex"));
+
+        // MCP tools/list advertises `mind_reindex_vectors` from pure config without probing; the
+        // probe error surfaces only when a tool call opens a Mind.
+        let seeded = seed_authority();
+        let env = base_env(&seeded);
+        let requests = [
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mind_status","arguments":{}}}"#,
+        ];
+        let responses = run_mcp_session_env(
+            &seeded.root,
+            &seeded.mind_id,
+            true,
+            &env,
+            &[(ENV_EMBED_ENDPOINT, endpoint), (ENV_EMBED_MODEL, model)],
+            &requests,
+        );
+        let listed: Vec<&str> = responses[0]["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert!(
+            listed.contains(&"mind_reindex_vectors"),
+            "configured tools/list must advertise mind_reindex_vectors without probing: {listed:?}"
+        );
+        assert_eq!(responses[1]["result"]["isError"], true);
+        let payload = parse_tool_payload(&responses[1], "deferred probe failure");
+        assert_eq!(payload["code"], "INVALID_INPUT");
+    }
+
+    #[test]
+    fn injected_embedder_still_rejects_partial_embed_cli_config() {
+        use mindcore_cli::cli::{Command as CliCommand, ConnectionArgs, ModeArg};
+
+        let app = MindcoreCliBuilder::new()
+            .embedder(Arc::new(NoopEmbedder))
+            .build();
+        let partial = |endpoint: Option<&str>, model: Option<&str>| ConnectionArgs {
+            authority_root: None,
+            journal_dir: None,
+            tenant: None,
+            mind_id: None,
+            principal_id: None,
+            mode: ModeArg::Auto,
+            json: true,
+            allow_admin_writes: false,
+            embed_endpoint: endpoint.map(str::to_owned),
+            embed_model: model.map(str::to_owned),
+        };
+
+        let err = app
+            .execute(
+                &partial(Some("http://127.0.0.1:9/v1/embeddings"), None),
+                CliCommand::Status,
+            )
+            .expect_err("endpoint-only config with injected embedder must fail");
+        assert_eq!(err.code, "INVALID_INPUT");
+        let err = app
+            .execute(&partial(None, Some("partial-model")), CliCommand::Status)
+            .expect_err("model-only config with injected embedder must fail");
+        assert_eq!(err.code, "INVALID_INPUT");
+
+        // Complete config validates without probing when an embedder is injected.
+        let complete = partial(
+            Some("http://127.0.0.1:9/v1/embeddings"),
+            Some("injected-model"),
+        );
+        assert!(app.runtime_for(&complete).is_ok());
     }
 }
 
@@ -4389,15 +4562,35 @@ fn mcp_shorthand_matches_raw_and_rejects_mixing() {
         }
     })
     .to_string();
+    let conflict_review = json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "tools/call",
+        "params": {
+            "name": "mind_review",
+            "arguments": {
+                "candidate_id": "c_other",
+                "action": "drop",
+                "rationale": "one reason",
+                "reason": "a different reason",
+                "idempotency_key": "rev-conflict-1"
+            }
+        }
+    })
+    .to_string();
     let raw_resps = run_mcp_session(
         &seeded.root,
         &seeded.mind_id,
         true,
-        &[&raw_review, &mixed_review],
+        &[&raw_review, &mixed_review, &conflict_review],
     );
     assert_eq!(raw_resps[0]["result"]["isError"], false, "{}", raw_resps[0]);
     assert_eq!(
         parse_tool_payload(&raw_resps[1], "mixed review decision")["code"],
+        "INVALID_INPUT"
+    );
+    assert_eq!(
+        parse_tool_payload(&raw_resps[2], "conflicting rationale/reason")["code"],
         "INVALID_INPUT"
     );
 

@@ -476,11 +476,11 @@ fn base_tool_registry() -> Vec<ToolSpec> {
                     },
                     "rationale": {
                         "type": "string",
-                        "description": "Shorthand drop rationale (alias: reason)."
+                        "description": "Shorthand drop rationale (alias: reason; must match reason when both are provided)."
                     },
                     "reason": {
                         "type": "string",
-                        "description": "Alias for rationale in shorthand drop decision."
+                        "description": "Alias for rationale in shorthand drop decision (must match rationale when both are provided)."
                     },
                     "content_override": {
                         "type": "object",
@@ -759,8 +759,7 @@ fn base_tool_registry() -> Vec<ToolSpec> {
                     },
                     "holder_id": {
                         "type": "string",
-                        "default": "ke_carrier",
-                        "description": "Shorthand holder entry id (default: the Mind's carrier entry)."
+                        "description": "Shorthand holder entry id (default: the Mind's carrier entry id, as reported by mind_status.carrier_entry_id)."
                     },
                     "target_id": {
                         "type": "string",
@@ -939,10 +938,7 @@ pub(crate) fn serve_app_with_limit<R: BufRead, W: Write>(
     app: &MindcoreApp,
     max_line_bytes: usize,
 ) -> std::io::Result<()> {
-    let runtime = app
-        .runtime_for(conn)
-        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err.message))?;
-    let effective = app.clone().with_runtime(runtime);
+    let effective = app.clone().configured_for(conn);
     let app = &effective;
     let mut buf = Vec::new();
     let mut drain = Vec::new();
@@ -1195,8 +1191,9 @@ fn dispatch_tool(
     app: &MindcoreApp,
 ) -> Result<Value, CliError> {
     let config = MindConfig::from_args(conn)?;
+    let runtime = app.runtime_for(conn)?;
     block_on(Box::pin(async {
-        let opened = open_mind_with(&config, app.runtime()).await?;
+        let opened = open_mind_with(&config, &runtime).await?;
         let mind = &opened.mind;
         let result = async {
             match name {
@@ -1384,7 +1381,7 @@ fn dispatch_tool(
                         },
                     )?
                 };
-                ops::frame(mind, arguments, app.providers()).await
+                ops::frame(mind, arguments, &runtime.providers).await
             }
             TOOL_READ_SOURCE => {
                 let entry_id = req_str(args, "entry_id")?;

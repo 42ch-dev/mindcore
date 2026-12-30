@@ -2,7 +2,7 @@
 
 `mindcore` is the standalone CLI, stdio JSON-RPC 2.0 MCP server, and embedded agent skill for interacting directly with a Mindcore tenant authority over SQLite + bare-Git storage (no sidecar daemon, no Node runtime, no network transport).
 
-Run `mindcore --skill` at any time to print this exact embedded specification from the running binary.
+Run `mindcore --skill` at any time to print the embedded specification from the running binary (capability sections are appended only when the matching capability is installed/configured).
 
 ## Environment Variables & Global Flags
 
@@ -20,7 +20,7 @@ No credentials are accepted or read. All connection parameters may be supplied a
 | `--embed-model <NAME>` | `MINDCORE_EMBED_MODEL` | No (only with `--features embed`) | Opt-in, non-credential embedding model name. Compiled only with the `embed` Cargo feature (not in `default`). Requires `--embed-endpoint`. |
 | `--json` | — | No | Emit structured JSON on stdout and structured JSON errors on stderr. |
 | `--allow-admin-writes` | — | No | **Flag-only.** Explicitly enables admin write subcommands and MCP admin tools. |
-| `--skill` | — | No | Print this embedded `SKILL.md` to stdout and exit `0`. |
+| `--skill` | — | No | Print this embedded `SKILL.md` to stdout and exit `0` (appends capability sections for installed/configured capabilities; never performs network I/O). |
 | `--version` | — | No | Print the binary version and exit `0`. |
 
 `MINDCORE_EMBED_ENDPOINT` and `MINDCORE_EMBED_MODEL` exist only under `--features embed` and configure a non-credential OpenAI-compatible embedder. The default build remains 100% network-free with no HTTP client; no API key or other credential is accepted.
@@ -86,7 +86,7 @@ Every `details.violations[]` item carries `rule`, `field`, `message`, and a reme
 | `provenance_invalid` | Fix `extensions.mindcore` typed provenance (`document_span`, `conversation_ref`, or `manual_note`) and its required coordinates/members. |
 | `evidence_unavailable` | Cite a memory or knowledge id that exists in this Mind and that this caller can live-read. |
 
-Read-only prechecks never write: `lint-write` (CLI), `--dry-run` on the external write commands, and `mind_lint_write` (MCP) call `Mind::lint_write` and report `{"ok": bool, "violations": [...]}`; when violations exist they exit `2` / return the same `WRITE_LINT_FAILED` payload.
+Read-only prechecks never write: `lint-write` (CLI), `--dry-run` on the external write commands, and `mind_lint_write` (MCP) call `Mind::lint_write` and write nothing. A clean precheck returns `{"ok": true, "violations": []}`; when violations exist the precheck returns the `WRITE_LINT_FAILED` error envelope (CLI exit `2`; MCP `isError: true`) whose `details.violations[]` carries `rule`, `field`, `message`, and `hint`.
 
 ## CLI Subcommands
 
@@ -129,7 +129,7 @@ Downstream consumers compose their own CLI + stdio MCP binary through the `mindc
 - `grant issue` — issue a grant (`--grantee`, `--capability` repeatable/comma-separated, optional `--subject`, `--context-id` repeatable/comma-separated, `--shared-access` requiring at least one `--context-id`, `--expires-at`, `--idempotency-key`).
 - `grant revoke` — revoke a grant (`--grant-id`, `--expected-revision`, `--idempotency-key`).
 - `review` — settle a pending memory candidate (`--candidate-id`, `--decision-json` or `--file`, `--idempotency-key`). Runs in `read_write` or pure-SQLite `shared_sqlite` when `--journal-dir` is omitted; attaching `--journal-dir` in `shared_sqlite` refuses `READ_ONLY_SECONDARY` (exit `3`).
-- `cognition append` — append one validated cognition record through `Mind::cognition_append` (`--record-json` or `--file`, `--expected-carrier-revision <u64>`, mandatory `--idempotency-key`, optional read-only `--dry-run`). Requires `--allow-admin-writes` and live SQLite grants; mandatory provenance, cited-evidence existence/readability, carrier revision, and idempotent replay are enforced by the runtime. Returns `{record_id, carrier_revision, append_seq, receipt, replayed}`; refusals surface `WRITE_LINT_FAILED`.
+- `cognition append` — append one validated cognition record through `Mind::cognition_append` (`--record-json` or `--file`, `--expected-carrier-revision <u64>`, mandatory `--idempotency-key`, optional read-only `--dry-run`). Requires `--allow-admin-writes` and live SQLite grants; mandatory provenance, cited-evidence existence/readability, carrier revision, and idempotent replay are enforced by the runtime. Returns `{record_id, carrier_revision, append_seq, receipt, replayed}`; refusals distinguish Write Lint/evidence failures (`WRITE_LINT_FAILED`), auth/gate failures (`ADMIN_WRITES_DISABLED`, `NOT_AUTHORIZED`), and schema/revision/idempotency failures (`INVALID_INPUT`, `REVISION_CONFLICT`/`STORED_REVISION_STALE`, `IDEMPOTENCY_CONFLICT`).
 - `knowledge put` — write a knowledge entry (`--entry-json` or `--file`, optional `--expected-base-revision`, `--idempotency-key`, optional read-only `--dry-run`).
 - `knowledge supersede` — mark a live knowledge entry superseded by another live entry (`--entry-id`, `--expected-base-revision`, `--superseding-entry-id`, `--idempotency-key`). Refuses carriers, reserved document entries, missing/retired entries, and stale revisions (`STORED_REVISION_STALE`).
 - `knowledge revoke` — withdraw a live knowledge entry without a successor (`--entry-id`, optional `--expected-base-revision`, `--idempotency-key`). Refuses carriers, reserved document entries, missing/retired entries, and stale revisions (`STORED_REVISION_STALE`).
@@ -144,12 +144,12 @@ Downstream consumers compose their own CLI + stdio MCP binary through the `mindc
 
 ### Opt-in Embed Feature (`--features embed`)
 
-The crate has an opt-in `embed` Cargo feature (not in `default`; default builds stay 100% network-free with no HTTP client). Build with `cargo build -p mindcore-cli --features embed`. Under `embed`, two non-credential global flags/env vars configure an OpenAI-compatible HTTP embedder: `--embed-endpoint` / `MINDCORE_EMBED_ENDPOINT` and `--embed-model` / `MINDCORE_EMBED_MODEL`. No API key or other credential is accepted. Both must be set; configuring only one returns `INVALID_INPUT`. When both are set, the embedder is probed once for its dimension and injected into the runtime providers, enabling vector reindex plus hybrid `search`, `frame`, and `recall-context`.
+The crate has an opt-in `embed` Cargo feature (not in `default`; default builds stay 100% network-free with no HTTP client). Build with `cargo build -p mindcore-cli --features embed`. Under `embed`, two non-credential global flags/env vars configure an OpenAI-compatible HTTP embedder: `--embed-endpoint` / `MINDCORE_EMBED_ENDPOINT` and `--embed-model` / `MINDCORE_EMBED_MODEL`. No API key or other credential is accepted. Both must be set; partial configuration returns `INVALID_INPUT` even when a host injected an `Embedder`. When both are set, the embedder is constructed and probed once for its dimension when a Mind is actually opened/executed (a CLI command or MCP tool call); `--help`, `--skill`, and `tools/list` advertisement use pure configuration and never contact the endpoint. The embedder enables vector reindex plus hybrid `search`, `frame`, and `recall-context`.
 
 - `reindex` — embed-only and capability-gated (admin-gated, requires `--allow-admin-writes` and a configured embedder): embed and store vectors for document sections, live knowledge entries, and live memory records under the configured embedding identity. Returns `{document_sections, knowledge_entries, memory_records, batches}`. Mirrors `Mind::reindex_vectors`. Advertised only when compiled with `embed` and configured; unconfigured -> `CAPABILITY_UNAVAILABLE`, feature absent -> unrecognized subcommand (`INVALID_INPUT`).
 - `mind_reindex_vectors` — embed-only, configured-only admin MCP tool (requires `--allow-admin-writes`; no arguments): same reindex operation over MCP, returning `{document_sections, knowledge_entries, memory_records, batches}`. Advertised in admin `tools/list` only when compiled with `embed` and configured; otherwise absent and `Unknown tool`.
 
-Advertisement rules: `--skill` appends the configured-embedder section only when `embed` is compiled and an embedder is configured (via endpoint + model flags/env or an injected `Embedder`). Without a configured embedder, `reindex` and `mind_reindex_vectors` are absent from `--help`, `--skill`, and `tools/list`.
+Advertisement rules: `--help` advertises `reindex`, `--skill` appends the configured-embedder section, and admin `tools/list` includes `mind_reindex_vectors` only when `embed` is compiled and an embedder is configured (via endpoint + model flags/env or an injected `Embedder`). Advertisement is computed from pure configuration with no network probe: `--skill` prints and exits `0` even with complete or partial embed configuration, and `tools/list` never probes; the probe happens when a command or tool call actually opens a Mind. Without a configured embedder, `reindex` and `mind_reindex_vectors` are absent from `--help`, `--skill`, and `tools/list`.
 
 ### MCP Server
 
@@ -198,8 +198,8 @@ Every admin call is still checked against live SQLite grants inside Mindcore. Ca
 `mind_knowledge_put`, `mind_cognition_append`, and `mind_review` advertise complete JSON Schemas with descriptions, enums, defaults, and required fields. Each accepts either a complete raw object (`entry`, `record`, or `decision`) or ergonomic shorthand fields; raw objects remain 100% backward compatible. Supplying raw and shorthand together returns `INVALID_INPUT`.
 
 - `mind_knowledge_put` shorthand: `canonical_name` (or `title`), `summary`, `content`/`text`, `entry_type` (default `"fact"`), `entry_id` (optional; deterministic `ke.<slug>-<hash>` from canonical_name + idempotency_key), `status` (default `"confirmed"`), `schema_version` (default `1`), `revision` (default `1`), `tags`, `source_id` (default `manual:<entry_id>`), `source_anchor`; requires `idempotency_key`.
-- `mind_cognition_append` shorthand: `statement`, `evidence` (array of id strings — `ke.*` defaults to `knowledge_entry`, `rec*` to `memory_record` — or `{kind,id}` objects), `record_id` (default deterministic `cog_<hash>`), `kind` (`"belief"`), `holder_id` (default the Mind carrier), `target_id` (default `prop_<record_id>`), `q_value` (default `0.8`), `assessor_id` (default current principal), `assessed_at`/`effective_at` (default now RFC 3339); requires `expected_carrier_revision` and `idempotency_key`. Cite only existing, live-readable evidence ids.
-- `mind_review` shorthand: `action` (`promote`, `fragment`, or `drop`) plus optional `rationale`/`reason`, `content_override`, `kind`, `fragments`; requires `candidate_id` and `idempotency_key`.
+- `mind_cognition_append` shorthand: `statement`, `evidence` (array of id strings — `ke.*` defaults to `knowledge_entry`, `rec*` to `memory_record` — or `{kind,id}` objects), `record_id` (default deterministic `cog_<hash>`), `kind` (`"belief"`), `holder_id` (default the Mind carrier entry id, reported as `carrier_entry_id` by `mind_status`), `target_id` (default `prop_<record_id>`), `q_value` (default `0.8`), `assessor_id` (default current principal), `assessed_at`/`effective_at` (default now RFC 3339; pass explicit timestamps when replaying, since idempotent replay requires identical record fields); requires `expected_carrier_revision` and `idempotency_key`. Cite only existing, live-readable evidence ids.
+- `mind_review` shorthand: `action` (`promote`, `fragment`, or `drop`) plus optional `rationale`/`reason`, `content_override`, `kind`, `fragments`; requires `candidate_id` and `idempotency_key`. When both `rationale` and `reason` are supplied they must match (`INVALID_INPUT` otherwise).
 
 Example MCP shorthand calls (cite an existing evidence id for `mind_cognition_append`):
 

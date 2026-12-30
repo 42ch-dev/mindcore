@@ -2545,10 +2545,19 @@ pub fn build_review_decision_from_args(
             decision.insert(field.to_owned(), value.clone());
         }
     }
-    if let Some(rationale) = opt_string_arg(args, "rationale")? {
+    let rationale = opt_string_arg(args, "rationale")?;
+    let reason = opt_string_arg(args, "reason")?;
+    let resolved = match (rationale, reason) {
+        (Some(a), Some(b)) if a != b => {
+            return Err(CliError::invalid_input(
+                "rationale and reason must match when both are provided",
+            ));
+        }
+        (Some(a), _) | (_, Some(a)) => Some(a),
+        (None, None) => None,
+    };
+    if let Some(rationale) = resolved {
         decision.insert("rationale".to_owned(), Value::String(rationale));
-    } else if let Some(reason) = opt_string_arg(args, "reason")? {
-        decision.insert("rationale".to_owned(), Value::String(reason));
     }
     serde_json::from_value(Value::Object(decision))
         .map_err(|err| CliError::invalid_input(format!("invalid review decision: {err}")))
@@ -2820,5 +2829,22 @@ mod tests {
         });
         let err = build_review_decision_from_args(&mixed).unwrap_err();
         assert_eq!(err.code, "INVALID_INPUT");
+        let matching_aliases = build_review_decision_from_args(&json!({
+            "action": "drop",
+            "rationale": "duplicate",
+            "reason": "duplicate"
+        }))
+        .expect("matching rationale and reason");
+        assert_eq!(
+            serde_json::to_value(&matching_aliases).expect("decision json"),
+            json!({"action": "drop", "rationale": "duplicate"})
+        );
+        let conflicting_aliases = build_review_decision_from_args(&json!({
+            "action": "drop",
+            "rationale": "duplicate",
+            "reason": "different"
+        }))
+        .unwrap_err();
+        assert_eq!(conflicting_aliases.code, "INVALID_INPUT");
     }
 }

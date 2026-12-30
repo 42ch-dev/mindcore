@@ -22,7 +22,10 @@ const DOC_ID: &str = "spec.policy";
 const DOC_BYTES: &str = "# Policy\n\nConcurrent WAL reads stay lock-free.\n";
 
 fn bin() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_mindcore"))
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_mindcore"));
+    cmd.env_remove("MINDCORE_EMBED_ENDPOINT");
+    cmd.env_remove("MINDCORE_EMBED_MODEL");
+    cmd
 }
 
 struct Fixture {
@@ -245,6 +248,78 @@ fn assert_write_lint_failed(resp: &Value, ctx: &str) -> Value {
     payload
 }
 
+/// Counts the blank-agent flow's scripted tool calls and every `INVALID_INPUT` envelope returned
+/// by them, parsed from the JSON-RPC response before any assertion can panic.
+struct BlankFlow {
+    calls: usize,
+    invalid_inputs: usize,
+}
+
+impl BlankFlow {
+    fn new() -> Self {
+        Self {
+            calls: 0,
+            invalid_inputs: 0,
+        }
+    }
+
+    fn call(
+        &mut self,
+        fixture: &Fixture,
+        principal: &str,
+        allow_admin: bool,
+        extra_env: &[(&str, &str)],
+        requests: &[String],
+    ) -> Vec<Value> {
+        let responses = run_mcp(fixture, principal, allow_admin, extra_env, requests);
+        for resp in &responses {
+            let Some(content) = resp["result"]["content"].as_array() else {
+                continue;
+            };
+            self.calls += 1;
+            if resp["result"]["isError"] != json!(true) {
+                continue;
+            }
+            let Some(text) = content.first().and_then(|item| item["text"].as_str()) else {
+                continue;
+            };
+            if let Ok(payload) = serde_json::from_str::<Value>(text) {
+                if payload["code"] == "INVALID_INPUT" {
+                    self.invalid_inputs += 1;
+                }
+            }
+        }
+        responses
+    }
+}
+
+fn assert_cli_error(
+    output: &std::process::Output,
+    expected_exit: i32,
+    expected_code: &str,
+    ctx: &str,
+) -> Value {
+    assert_eq!(
+        output.status.code(),
+        Some(expected_exit),
+        "{ctx}: wrong exit code; stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let err: Value = serde_json::from_slice(&output.stderr).unwrap_or_else(|e| {
+        panic!(
+            "{ctx}: stderr is not valid JSON ({e}): {}",
+            String::from_utf8_lossy(&output.stderr)
+        )
+    });
+    assert_eq!(
+        err["code"].as_str(),
+        Some(expected_code),
+        "{ctx}: unexpected error payload: {err}"
+    );
+    err
+}
+
 fn listed_names(resp: &Value) -> Vec<String> {
     resp["result"]["tools"]
         .as_array()
@@ -319,6 +394,29 @@ fn f2_blank_agent_mcp_closure_flow() {
         issue_grant(&fixture, "agent_worker", "recall", "f2-grant-worker-2");
     assert!(worker_recall_grant.starts_with("grt_"));
 
+    // --- 0. Blank agent reads the embedded skill before touching tools. ---
+    let skill_out = bin().arg("--skill").output().expect("run --skill");
+    assert!(
+        skill_out.status.success(),
+        "--skill failed: {}",
+        String::from_utf8_lossy(&skill_out.stderr)
+    );
+    let skill = String::from_utf8(skill_out.stdout).expect("utf8 skill");
+    for needle in [
+        "mind_capture",
+        "mind_knowledge_put",
+        "mind_cognition_append",
+        "mind_recall_context",
+        "mind_frame",
+        "WRITE_LINT_FAILED",
+        "Shorthand Inputs",
+    ] {
+        assert!(
+            skill.contains(needle),
+            "--skill output must document '{needle}'"
+        );
+    }
+
     // --- 1. tools/list advertises the new tools with complete JSON Schemas. ---
     let list_resp = run_mcp(
         &fixture,
@@ -359,6 +457,16 @@ fn f2_blank_agent_mcp_closure_flow() {
     );
     assert_eq!(cognition_schema["properties"]["kind"]["default"], "belief");
     assert_eq!(cognition_schema["properties"]["q_value"]["default"], 0.8);
+    assert!(
+        cognition_schema["properties"]["holder_id"]
+            .get("default")
+            .is_none(),
+        "holder_id must not hardcode a carrier default; the carrier entry id comes from mind_status"
+    );
+    assert!(cognition_schema["properties"]["holder_id"]["description"]
+        .as_str()
+        .unwrap_or("")
+        .contains("carrier_entry_id"));
     let knowledge_schema = &find_tool(&list_resp[0], "mind_knowledge_put")["inputSchema"];
     assert_eq!(
         knowledge_schema["properties"]["entry_type"]["default"],
@@ -377,10 +485,9 @@ fn f2_blank_agent_mcp_closure_flow() {
     assert!(!listed_names(&list_resp[0]).contains(&"mind_reindex_vectors".to_owned()));
 
     // --- 2. Blank-agent flow driven only through advertised tools. ---
-    // A blank agent sends its first call directly; we count INVALID_INPUT refusals across the
-    // scripted flow. Everything below is shaped from the schemas above, so no retry is expected.
-    let mut invalid_input_count = 0usize;
-
+    // A blank agent sends its first call directly; we count INVALID_INPUT refusals across every
+    // scripted call in the flow via BlankFlow and make the real call count explicit.
+    let mut flow = BlankFlow::new();
     let capture_req = tool_call(
         10,
         "mind_capture",
@@ -398,19 +505,13 @@ fn f2_blank_agent_mcp_closure_flow() {
     );
 
     // 2a. capture -> knowledge put shorthand -> cognition append -> recall/frame.
-    let capture_resp = run_mcp(
+    let capture_resp = flow.call(
         &fixture,
         OWNER,
         true,
         &[],
         std::slice::from_ref(&capture_req),
     );
-    if capture_resp[0]["result"]["isError"] == json!(true) {
-        let payload = tool_error_payload(&capture_resp[0], "mind_capture");
-        if payload["code"] == "INVALID_INPUT" {
-            invalid_input_count += 1;
-        }
-    }
     let captured = tool_payload(&capture_resp[0], "mind_capture");
     assert_eq!(captured["replayed"], false, "capture: {captured}");
     assert!(
@@ -432,13 +533,7 @@ fn f2_blank_agent_mcp_closure_flow() {
             "idempotency_key": "f2-kp-1"
         }),
     );
-    let put_resp = run_mcp(&fixture, OWNER, true, &[], std::slice::from_ref(&put_req));
-    if put_resp[0]["result"]["isError"] == json!(true) {
-        let payload = tool_error_payload(&put_resp[0], "mind_knowledge_put");
-        if payload["code"] == "INVALID_INPUT" {
-            invalid_input_count += 1;
-        }
-    }
+    let put_resp = flow.call(&fixture, OWNER, true, &[], std::slice::from_ref(&put_req));
     let put = tool_payload(&put_resp[0], "mind_knowledge_put");
     assert_eq!(put["entry"]["entry_id"], "ke.wal_concurrency");
     assert_eq!(put["entry"]["canonical_name"], "WAL Concurrency Policy");
@@ -457,23 +552,19 @@ fn f2_blank_agent_mcp_closure_flow() {
         "evidence": [evidence_id],
         "record_id": "cog_f2_wal",
         "q_value": 0.8,
+        "assessed_at": "2026-12-30T00:00:00Z",
+        "effective_at": "2026-12-30T00:00:00Z",
         "expected_carrier_revision": 1,
         "idempotency_key": "f2-cog-1"
     });
     let append_req = tool_call(12, "mind_cognition_append", append_args.clone());
-    let append_resp = run_mcp(
+    let append_resp = flow.call(
         &fixture,
         OWNER,
         true,
         &[],
         std::slice::from_ref(&append_req),
     );
-    if append_resp[0]["result"]["isError"] == json!(true) {
-        let payload = tool_error_payload(&append_resp[0], "mind_cognition_append");
-        if payload["code"] == "INVALID_INPUT" {
-            invalid_input_count += 1;
-        }
-    }
     let appended = tool_payload(&append_resp[0], "mind_cognition_append");
     assert_eq!(appended["record_id"], "cog_f2_wal");
     assert_eq!(appended["carrier_revision"], 2);
@@ -482,7 +573,7 @@ fn f2_blank_agent_mcp_closure_flow() {
     assert!(appended["receipt"]["receipt_id"].is_string());
 
     // 2d. Idempotent replay returns the recorded outcome.
-    let replay_resp = run_mcp(&fixture, OWNER, true, &[], &[append_req]);
+    let replay_resp = flow.call(&fixture, OWNER, true, &[], &[append_req]);
     let replayed = tool_payload(&replay_resp[0], "mind_cognition_append replay");
     assert_eq!(replayed["replayed"], true);
     assert_eq!(
@@ -508,7 +599,7 @@ fn f2_blank_agent_mcp_closure_flow() {
             "now": "2026-12-30T00:00:00Z"
         }),
     );
-    let read_resps = run_mcp(&fixture, OWNER, true, &[], &[recall_req, frame_req]);
+    let read_resps = flow.call(&fixture, OWNER, true, &[], &[recall_req, frame_req]);
     let pack = tool_payload(&read_resps[0], "mind_recall_context");
     assert!(
         pack["knowledge"]
@@ -553,7 +644,7 @@ fn f2_blank_agent_mcp_closure_flow() {
             "idempotency_key": "f2-cog-fab"
         }),
     );
-    let fabricated_resp = run_mcp(&fixture, OWNER, true, &[], &[fabricated_req]);
+    let fabricated_resp = flow.call(&fixture, OWNER, true, &[], &[fabricated_req]);
     let fabricated_err = assert_write_lint_failed(&fabricated_resp[0], "fabricated evidence");
     assert!(
         fabricated_err["details"]["violations"]
@@ -573,7 +664,7 @@ fn f2_blank_agent_mcp_closure_flow() {
             "idempotency_key": "f2-kp-secret"
         }),
     );
-    let secret_resp = run_mcp(&fixture, OWNER, true, &[], &[secret_req]);
+    let secret_resp = flow.call(&fixture, OWNER, true, &[], &[secret_req]);
     let secret_err = assert_write_lint_failed(&secret_resp[0], "secret knowledge");
     assert!(
         !secret_err.to_string().contains("1234567890"),
@@ -603,7 +694,7 @@ fn f2_blank_agent_mcp_closure_flow() {
             }
         }),
     );
-    let secret_capture_resp = run_mcp(&fixture, OWNER, true, &[], &[secret_capture_req]);
+    let secret_capture_resp = flow.call(&fixture, OWNER, true, &[], &[secret_capture_req]);
     assert_write_lint_failed(&secret_capture_resp[0], "secret capture");
 
     // Refusals wrote nothing: only the original knowledge entry and carrier exist.
@@ -637,22 +728,6 @@ fn f2_blank_agent_mcp_closure_flow() {
         1
     );
 
-    // First-call success: 10 scripted tool calls in the blank-agent flow, at most one
-    // INVALID_INPUT retry allowed (>= 90% first-call success).
-    const FLOW_CALLS: usize = 10;
-    assert!(
-        invalid_input_count <= 1,
-        "blank-agent flow needed {invalid_input_count} INVALID_INPUT retries across {FLOW_CALLS} calls (max 1)"
-    );
-    let success_rate = 100.0 * (FLOW_CALLS - invalid_input_count) as f64 / FLOW_CALLS as f64;
-    assert!(
-        success_rate >= 90.0,
-        "first-call success {success_rate:.1}% must stay at or above 90%"
-    );
-    println!(
-        "F2_BLANK_AGENT invalid_input_count={invalid_input_count} calls={FLOW_CALLS} first_call_success={success_rate:.1}%"
-    );
-
     // --- 4. Admin gating: mind_cognition_append hidden and refused without --allow-admin-writes. ---
     let denied_reqs = vec![
         r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#.to_owned(),
@@ -667,7 +742,7 @@ fn f2_blank_agent_mcp_closure_flow() {
             }),
         ),
     ];
-    let denied_resps = run_mcp(&fixture, OWNER, false, &[], &denied_reqs);
+    let denied_resps = flow.call(&fixture, OWNER, false, &[], &denied_reqs);
     let default_names = listed_names(&denied_resps[0]);
     assert!(!default_names.contains(&"mind_cognition_append".to_owned()));
     assert!(default_names.contains(&"mind_capture".to_owned()));
@@ -710,7 +785,7 @@ fn f2_blank_agent_mcp_closure_flow() {
             }
         }),
     );
-    let worker_resp = run_mcp(&fixture, "agent_worker", false, &[], &[worker_attempt]);
+    let worker_resp = flow.call(&fixture, "agent_worker", false, &[], &[worker_attempt]);
     let worker_err = tool_error_payload(&worker_resp[0], "revoked capture");
     assert_eq!(
         worker_err["code"], "NOT_AUTHORIZED",
@@ -748,10 +823,297 @@ fn f2_blank_agent_mcp_closure_flow() {
         "mind_lint_write",
         json!({ "kind": "knowledge", "canonical_name": "Lint Secret", "summary": "token ghp_1234567890abcdef" }),
     );
-    let lint_resps = run_mcp(&fixture, OWNER, false, &[], &[lint_ok_req, lint_bad_req]);
+    let lint_resps = flow.call(&fixture, OWNER, false, &[], &[lint_ok_req, lint_bad_req]);
     let lint_ok = tool_payload(&lint_resps[0], "mind_lint_write ok");
     assert_eq!(lint_ok, json!({ "ok": true, "violations": [] }));
     assert_write_lint_failed(&lint_resps[1], "mind_lint_write secret");
+
+    // First-call success across every scripted tool call: computed from the real call count and
+    // the real number of INVALID_INPUT envelopes counted by BlankFlow (max one retry, >= 90%).
+    let calls = flow.calls;
+    let invalid_input_count = flow.invalid_inputs;
+    assert!(
+        calls >= 6,
+        "blank-agent flow recorded too few calls: {calls}"
+    );
+    assert!(
+        invalid_input_count <= 1,
+        "blank-agent flow needed {invalid_input_count} INVALID_INPUT retries across {calls} calls (max 1)"
+    );
+    let success_rate = 100.0 * (calls - invalid_input_count) as f64 / calls as f64;
+    assert!(
+        success_rate >= 90.0,
+        "first-call success {success_rate:.1}% must stay at or above 90%"
+    );
+    println!(
+        "F2_BLANK_AGENT invalid_input_count={invalid_input_count} calls={calls} first_call_success={success_rate:.1}%"
+    );
+}
+
+/// AC-1: revoking a caller's live `knowledge_write` grant refuses `cognition append` (CLI) and
+/// `mind_cognition_append` (MCP) with `NOT_AUTHORIZED` and leaves the store unchanged.
+#[test]
+fn f2_cognition_append_revoked_knowledge_write_grant_is_refused() {
+    let fixture = bootstrap();
+    let owner_env = cli_env(&fixture.root, &fixture.mind_id, OWNER);
+
+    // Seed one live knowledge entry so the record cites existing evidence.
+    let evidence_entry = json!({
+        "entry_id": "ke.cog-evidence",
+        "entry_type": "fact",
+        "canonical_name": "Cog Evidence",
+        "status": "confirmed",
+        "schema_version": 1,
+        "revision": 1,
+        "body": { "summary": "the gate closes at dusk" },
+        "extensions": {},
+        "modules": {},
+        "source_anchor": {
+            "schema_version": 1,
+            "source_id": DOC_ID,
+            "extensions": { "mindcore": {} }
+        }
+    })
+    .to_string();
+    parse_json_stdout(
+        &bin()
+            .envs(owner_env.clone())
+            .args([
+                "--allow-admin-writes",
+                "--json",
+                "knowledge",
+                "put",
+                "--entry-json",
+                &evidence_entry,
+                "--idempotency-key",
+                "f2-cog-evidence-1",
+            ])
+            .output()
+            .expect("seed cognition evidence"),
+        "seed cognition evidence",
+    );
+
+    // Seed one owner cognition record so the carrier exists and its revision is observable.
+    let seed_record = json!({
+        "kind": "belief",
+        "order": 1,
+        "record_id": "cog_owner_seed",
+        "holder": {
+            "kind": "knowledge_entry",
+            "namespace": "mindcore",
+            "id": "ke_carrier"
+        },
+        "target": {
+            "carrier": {
+                "kind": "knowledge_entry",
+                "namespace": "mindcore",
+                "id": "ke_carrier"
+            },
+            "target_id": "prop_cog_owner_seed",
+            "kind": "proposition",
+            "text": "the gate closes at dusk"
+        },
+        "assessor": {
+            "kind": "principal",
+            "namespace": "mindcore",
+            "id": OWNER
+        },
+        "assessor_role": "holder_self_report",
+        "basis": {
+            "kind": "evidence",
+            "evidence": [{
+                "kind": "knowledge_entry",
+                "namespace": "mindcore",
+                "id": "ke.cog-evidence"
+            }]
+        },
+        "assessment_context": { "context_id": fixture.mind_id },
+        "assessed_at": "2026-12-30T00:00:00Z",
+        "effective_at": "2026-12-30T00:00:00Z",
+        "view": "current",
+        "q": {
+            "value": 0.8,
+            "assertion": "belief_attribution",
+            "method": "two_witness_reports",
+            "calibration": "uncalibrated"
+        },
+        "extensions": {}
+    })
+    .to_string();
+    parse_json_stdout(
+        &bin()
+            .envs(owner_env.clone())
+            .args([
+                "--allow-admin-writes",
+                "--json",
+                "cognition",
+                "append",
+                "--record-json",
+                &seed_record,
+                "--expected-carrier-revision",
+                "1",
+                "--idempotency-key",
+                "f2-cog-owner-seed",
+            ])
+            .output()
+            .expect("seed cognition record"),
+        "seed cognition record",
+    );
+
+    // The worker keeps a live `recall` grant so the Mind stays visible after revoking its
+    // `knowledge_write` grant, making the refusal an admission `NOT_AUTHORIZED`.
+    let (cog_write_grant_id, cog_write_grant_rev) = issue_grant(
+        &fixture,
+        "agent_cog",
+        "knowledge_write",
+        "f2-cog-grant-write-1",
+    );
+    let (cog_recall_grant, _) =
+        issue_grant(&fixture, "agent_cog", "recall", "f2-cog-grant-recall-1");
+    assert!(cog_recall_grant.starts_with("grt_"));
+
+    let before = parse_json_stdout(
+        &bin()
+            .envs(owner_env.clone())
+            .args(["cognition", "--json"])
+            .output()
+            .expect("cognition read before revoke"),
+        "cognition read before revoke",
+    );
+    let carrier_revision = before["carrier_revision"]
+        .as_u64()
+        .expect("carrier revision");
+    let record_count = before["records"].as_array().expect("records").len();
+
+    parse_json_stdout(
+        &bin()
+            .envs(owner_env.clone())
+            .args([
+                "--allow-admin-writes",
+                "--json",
+                "grant",
+                "revoke",
+                "--grant-id",
+                &cog_write_grant_id,
+                "--expected-revision",
+                &cog_write_grant_rev.to_string(),
+                "--idempotency-key",
+                "f2-cog-grant-revoke-1",
+            ])
+            .output()
+            .expect("revoke knowledge_write grant"),
+        "revoke knowledge_write grant",
+    );
+
+    let worker_env = cli_env(&fixture.root, &fixture.mind_id, "agent_cog");
+    let record = json!({
+        "kind": "belief",
+        "order": 1,
+        "record_id": "cog_revoked_writer",
+        "holder": {
+            "kind": "knowledge_entry",
+            "namespace": "mindcore",
+            "id": "ke_carrier"
+        },
+        "target": {
+            "carrier": {
+                "kind": "knowledge_entry",
+                "namespace": "mindcore",
+                "id": "ke_carrier"
+            },
+            "target_id": "prop_cog_revoked_writer",
+            "kind": "proposition",
+            "text": "the gate closes at dusk"
+        },
+        "assessor": {
+            "kind": "principal",
+            "namespace": "mindcore",
+            "id": "agent_cog"
+        },
+        "assessor_role": "holder_self_report",
+        "basis": {
+            "kind": "evidence",
+            "evidence": [{
+                "kind": "knowledge_entry",
+                "namespace": "mindcore",
+                "id": "ke.cog-evidence"
+            }]
+        },
+        "assessment_context": { "context_id": fixture.mind_id },
+        "assessed_at": "2026-12-30T00:00:00Z",
+        "effective_at": "2026-12-30T00:00:00Z",
+        "view": "current",
+        "q": {
+            "value": 0.8,
+            "assertion": "belief_attribution",
+            "method": "two_witness_reports",
+            "calibration": "uncalibrated"
+        },
+        "extensions": {}
+    });
+    let record_json = record.to_string();
+
+    // CLI refusal.
+    let cli_out = bin()
+        .envs(worker_env.clone())
+        .args([
+            "--allow-admin-writes",
+            "--json",
+            "cognition",
+            "append",
+            "--record-json",
+            &record_json,
+            "--expected-carrier-revision",
+            &carrier_revision.to_string(),
+            "--idempotency-key",
+            "f2-cog-revoked-cli",
+        ])
+        .output()
+        .expect("revoked cognition append cli");
+    assert_cli_error(
+        &cli_out,
+        3,
+        "NOT_AUTHORIZED",
+        "revoked cognition append cli",
+    );
+
+    // MCP refusal.
+    let mcp_call = tool_call(
+        1,
+        "mind_cognition_append",
+        json!({
+            "record": record,
+            "expected_carrier_revision": carrier_revision,
+            "idempotency_key": "f2-cog-revoked-mcp"
+        }),
+    );
+    let mcp_resps = run_mcp(
+        &fixture,
+        "agent_cog",
+        true,
+        &[],
+        std::slice::from_ref(&mcp_call),
+    );
+    let mcp_err = tool_error_payload(&mcp_resps[0], "revoked cognition append mcp");
+    assert_eq!(
+        mcp_err["code"], "NOT_AUTHORIZED",
+        "revoked cognition append must be NOT_AUTHORIZED: {mcp_err}"
+    );
+
+    // Store unchanged: carrier revision and record count stay at the pre-attempt state.
+    let after = parse_json_stdout(
+        &bin()
+            .envs(owner_env)
+            .args(["cognition", "--json"])
+            .output()
+            .expect("cognition read after revoke"),
+        "cognition read after revoke",
+    );
+    assert_eq!(after["carrier_revision"], before["carrier_revision"]);
+    assert_eq!(
+        after["records"].as_array().expect("records").len(),
+        record_count
+    );
 }
 
 #[cfg(feature = "embed")]

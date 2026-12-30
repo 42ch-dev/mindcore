@@ -9,7 +9,7 @@ The default build stays 100% network-free; the opt-in `embed` Cargo feature (not
 The binary runs on macOS, Linux, and Windows.
 The same crate is a composable Rust library: downstream consumers build their own CLI and stdio MCP binary with `MindcoreCliBuilder` / `MindcoreApp` and inject providers, server identity, a skill addendum, and custom MCP tools (see [Compose your own CLI and MCP binary](#compose-your-own-cli-and-mcp-binary)).
 
-To print the verbatim contract embedded in the binary, run `mindcore --skill` (source in [`crates/mindcore-cli/SKILL.md`](../crates/mindcore-cli/SKILL.md)).
+To print the embedded contract, run `mindcore --skill` (source in [`crates/mindcore-cli/SKILL.md`](../crates/mindcore-cli/SKILL.md); the default build prints it verbatim, while a configured `embed` build or composed binary appends capability sections from pure configuration without network I/O).
 Read the [Mindcore CLI specification](../.agents/specs/applications/mindcore-cli.md) for the normative contract on flags, exit codes, subcommands, library composition, and MCP configuration.
 Package metadata and resolved dependencies live in [`Cargo.toml`](../Cargo.toml), [`crates/mindcore-cli/Cargo.toml`](../crates/mindcore-cli/Cargo.toml), and [`Cargo.lock`](../Cargo.lock).
 
@@ -55,7 +55,7 @@ Pass connection parameters as global flags (before or after the subcommand) or s
 | `--embed-model <NAME>` | `MINDCORE_EMBED_MODEL` | No (only with `--features embed`) | Opt-in, non-credential embedding model name. Requires `--embed-endpoint`. |
 | `--json` | None | No | Emit structured JSON on stdout and a single JSON error line on stderr. |
 | `--allow-admin-writes` | None | No | **Flag-only.** Enables administrative write subcommands and MCP admin tools. Never read from environment variables. |
-| `--skill` | None | No | Print the embedded [`crates/mindcore-cli/SKILL.md`](../crates/mindcore-cli/SKILL.md) to stdout and exit `0`. |
+| `--skill` | None | No | Print the embedded [`crates/mindcore-cli/SKILL.md`](../crates/mindcore-cli/SKILL.md) to stdout and exit `0` (appends capability sections for installed/configured capabilities; never performs network I/O). |
 | `--version` | None | No | Print the binary version and exit `0`. |
 
 `MINDCORE_EMBED_ENDPOINT` and `MINDCORE_EMBED_MODEL` exist only in builds compiled with `--features embed` and configure a non-credential embedder; no API key or other credential is accepted.
@@ -147,7 +147,7 @@ When the binary is built with `--features embed` and a non-credential embedding 
 
 | Subcommand | Purpose | Key flags |
 | --- | --- | --- |
-| `reindex` | Embed and store vectors for document sections, live knowledge entries, and live memory records under the configured embedding identity. Returns `{document_sections, knowledge_entries, memory_records, batches}`. Advertised only when compiled with `embed` and configured. | `--allow-admin-writes`; global `--embed-endpoint` / `--embed-model` or `MINDCORE_EMBED_*` env vars. |
+| `reindex` | Embed and store vectors for document sections, live knowledge entries, and live memory records under the configured embedding identity. Returns `{document_sections, knowledge_entries, memory_records, batches}`. Advertised (`--help`, `--skill`, admin `tools/list`) only when compiled with `embed` and configured from pure configuration without probing the endpoint. | `--allow-admin-writes`; global `--embed-endpoint` / `--embed-model` or `MINDCORE_EMBED_*` env vars. |
 
 ### Server
 
@@ -194,7 +194,7 @@ Every external write (`capture` / `mind_capture`, `knowledge put` / `mind_knowle
 }
 ```
 
-Representative rules include `secret_leak`, `blank_content`, `placeholder_content`, `text_too_long`, `empty_shell_knowledge`, `unauthorized_field`, `illegal_control_char`, `provenance_invalid`, and `evidence_unavailable`; each hint tells the caller how to repair the write. Read-only prechecks never write: `lint-write`, `--dry-run` on the external write commands, and `mind_lint_write` call `Mind::lint_write` and report `{"ok": bool, "violations": [...]}`; when violations exist they exit `2` / return the same `WRITE_LINT_FAILED` payload.
+Representative rules include `secret_leak`, `blank_content`, `placeholder_content`, `text_too_long`, `empty_shell_knowledge`, `unauthorized_field`, `illegal_control_char`, `provenance_invalid`, and `evidence_unavailable`; each hint tells the caller how to repair the write. Read-only prechecks never write: `lint-write`, `--dry-run` on the external write commands, and `mind_lint_write` call `Mind::lint_write` and write nothing. A clean precheck returns `{"ok": true, "violations": []}`; when violations exist the precheck returns the `WRITE_LINT_FAILED` error envelope (exit `2`; MCP `isError: true`) with `details.violations[]`.
 
 ## Run the `mindcore mcp` stdio server
 
@@ -264,9 +264,9 @@ Live SQLite grants still govern every call.
 
 ## Opt-in embed feature
 
-The `mindcore-cli` crate has an opt-in `embed` Cargo feature (`default = []`, so it is not enabled by default) and optional `mindcore-embed` HTTP dependency. The default build links no HTTP client; building with `--features embed` enables non-credential `--embed-endpoint`/`--embed-model` (or `MINDCORE_EMBED_ENDPOINT`/`MINDCORE_EMBED_MODEL`) configuration and the `reindex` command plus `mind_reindex_vectors` tool. No API key or credential variable is accepted. Both endpoint and model must be set; partial configuration returns `INVALID_INPUT`. When both are set, the embedder is probed once for its dimension and injected into the runtime providers, enabling vector reindex plus hybrid `search`, `frame`, and `recall-context`.
+The `mindcore-cli` crate has an opt-in `embed` Cargo feature (`default = []`, so it is not enabled by default) and optional `mindcore-embed` HTTP dependency. The default build links no HTTP client; building with `--features embed` enables non-credential `--embed-endpoint`/`--embed-model` (or `MINDCORE_EMBED_ENDPOINT`/`MINDCORE_EMBED_MODEL`) configuration and the `reindex` command plus `mind_reindex_vectors` tool. No API key or credential variable is accepted. Both endpoint and model must be set; partial configuration returns `INVALID_INPUT` even when a host injected an `Embedder`. When both are set, the embedder is constructed and probed once for its dimension when a Mind is actually opened/executed (a CLI command or MCP tool call) and injected into the runtime providers; `--help`, `--skill`, and `tools/list` advertisement use pure configuration and never contact the endpoint. The embedder enables vector reindex plus hybrid `search`, `frame`, and `recall-context`.
 
-Advertisement follows the same truthful rules: `reindex` and `mind_reindex_vectors` are advertised only when compiled with `embed` and configured; `--skill` appends the configured-embedder section only then.
+Advertisement follows the same truthful rules: when compiled with `embed` and configured (endpoint + model or an injected `Embedder`), `--help` advertises `reindex`, `--skill` appends the configured-embedder section, and admin `tools/list` includes `mind_reindex_vectors`; all three compute advertisement from pure configuration without probing the endpoint, `--skill` prints and exits `0` even with complete or partial embed configuration, and unconfigured builds hide all of them.
 
 ### Configure an MCP client
 
@@ -381,4 +381,4 @@ mindcore --allow-admin-writes --json cognition append \
 ## Find the agent skill
 
 - `.agents/skills/mindcore/SKILL.md` is a thin repository entry point that tells agents to run `mindcore --skill`, so instructions never drift from the installed binary.
-- [`crates/mindcore-cli/SKILL.md`](../crates/mindcore-cli/SKILL.md) is the embedded source returned by `mindcore --skill` (the default binary prints it verbatim; a composed binary appends capability sections for installed providers and its `skill_addendum`), guarded by automated drift tests in `crates/mindcore-cli` under both the default and `--features embed` builds.
+- [`crates/mindcore-cli/SKILL.md`](../crates/mindcore-cli/SKILL.md) is the embedded source returned by `mindcore --skill` (the default binary prints it verbatim; a configured `embed` build or composed binary appends capability sections for installed providers and its `skill_addendum` from pure configuration without network I/O), guarded by automated drift tests in `crates/mindcore-cli` under both the default and `--features embed` builds.
