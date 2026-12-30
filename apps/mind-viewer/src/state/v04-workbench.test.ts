@@ -17,6 +17,7 @@ import {
 import { openClient } from "./minds";
 import { createEmbedderStore, DEFAULT_EMBEDDER_ENDPOINT, DEFAULT_EMBEDDER_MODEL } from "./embedder";
 import { loadFamily, type ReadingItem } from "./reading";
+import { reindexStatusCopy } from "../ui/ContextPreview";
 
 const VECTOR = {
   vector: [1, 0, 0],
@@ -566,6 +567,34 @@ test("loadContextPreview tolerates reindexVectors failure and preserves keyword 
     reindexed: "failed",
   });
   expect(preview.budgetedHits.length).toBe(4);
+  expect(reindexStatusCopy(preview.retrieval)).toBe("语义向量回填失败，当前按关键词匹配");
+
+  const cachedHandle = fakeHandle({
+    vectorServed: true,
+    reindexVectors: async () => {
+      throw new Error("reindex transient failure");
+    },
+  });
+  const cached = await loadContextPreview(
+    "mind_1",
+    "夜间",
+    "standard",
+    { client: fakeClient(cachedHandle) },
+    { embedder: { embedQuery: async () => VECTOR } },
+  );
+  expect(cachedHandle.stats.reindexCalls).toBe(1);
+  expect(cached.retrieval).toEqual({
+    mode: "hybrid",
+    enabled: true,
+    fallback: false,
+    fallbackReason: null,
+    endpoint: null,
+    readiness: { lexical: "served", vector: "served", truncated: 0 },
+    reindexed: "failed",
+  });
+  expect(reindexStatusCopy(cached.retrieval)).toBe("语义向量回填失败，当前继续使用已有向量");
+  expect(reindexStatusCopy({ ...cached.retrieval, reindexed: "done" })).toBe("语义向量已回填");
+  expect(reindexStatusCopy({ ...cached.retrieval, reindexed: "skipped" })).toBe(null);
 
   const unreachableHandle = fakeHandle({
     reindexVectors: async () => {
@@ -582,6 +611,34 @@ test("loadContextPreview tolerates reindexVectors failure and preserves keyword 
   expect(unreachable.retrieval.reindexed).toBe("failed");
   expect(unreachable.retrieval.mode).toBe("keyword");
   expect(unreachable.retrieval.fallbackReason).toBe("unreachable");
+});
+
+test("loadContextPreview skips reindexVectors for read_only clients and still backfills writable modes", async () => {
+  const readOnlyHandle = fakeHandle({});
+  const readOnly = await loadContextPreview(
+    "mind_1",
+    "夜间",
+    "standard",
+    { client: fakeClient(readOnlyHandle, "read_only") },
+    { embedder: { embedQuery: async () => VECTOR } },
+  );
+  expect(readOnlyHandle.stats.reindexCalls).toBe(0);
+  expect(readOnlyHandle.stats.events).not.toContain("reindexVectors");
+  expect(readOnly.retrieval.reindexed).toBe("skipped");
+  expect(reindexStatusCopy(readOnly.retrieval)).toBe(null);
+
+  for (const mode of ["read_write", "shared_sqlite"]) {
+    const writableHandle = fakeHandle({});
+    const writable = await loadContextPreview(
+      "mind_1",
+      "夜间",
+      "standard",
+      { client: fakeClient(writableHandle, mode) },
+      { embedder: { embedQuery: async () => VECTOR } },
+    );
+    expect(writableHandle.stats.reindexCalls).toBe(1);
+    expect(writable.retrieval.reindexed).toBe("done");
+  }
 });
 
 test("loadContextPreview short-circuits an unreachable store bridge to keyword fallback without native embed", async () => {

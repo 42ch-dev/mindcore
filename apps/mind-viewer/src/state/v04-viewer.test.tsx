@@ -564,6 +564,7 @@ for (const [width, height] of [[860, 760], [360, 680]] as const) {
       expect(app.shows("id:context-reindex-status")).toBe(false);
       expect(app.texts()).not.toContain("语义向量已回填");
       expect(app.texts()).not.toContain("语义向量回填失败，当前按关键词匹配");
+      expect(app.texts()).not.toContain("语义向量回填失败，当前继续使用已有向量");
     } finally {
       app.dispose();
     }
@@ -584,7 +585,27 @@ for (const [width, height] of [[860, 760], [360, 680]] as const) {
       app.dispose();
     }
 
-    // Failed: calm neutral fallback notice, no red/amber/blue.
+    // Hybrid failed: cached vectors still serve hybrid, so copy says existing vectors continue.
+    app = await open("./reading.fixture.tsx", {
+      platform: "macos", width, height,
+      host: { params: { mode: "context-preview", scenario: "hybrid", query: "夜间", reindexed: "failed" } },
+    });
+    try {
+      await app.waitFor("id:context-reindex-status");
+      expect(app.texts("id:context-reindex-status").join("")).toBe("语义向量回填失败，当前继续使用已有向量");
+      expect(app.accessibility("id:context-reindex-status")?.role).toBe("status");
+      expect(app.texts()).not.toContain("语义向量回填失败，当前按关键词匹配");
+      expect(app.texts()).toContain(
+        "当前使用语义与关键词混合检索 · 目标 http://127.0.0.1:11434/v1/embeddings",
+      );
+      assertPalette(app);
+      assertNoRawTokens(app);
+      assertWithinWindow(app, ["context-preview-panel", "context-reindex-status", "context-semantic-link"], width, height);
+    } finally {
+      app.dispose();
+    }
+
+    // Keyword failed: vector channel unavailable, calm keyword fallback notice, no red/amber/blue.
     app = await open("./reading.fixture.tsx", {
       platform: "macos", width, height,
       host: { params: { mode: "context-preview", scenario: "vector-fallback", query: "夜间", reindexed: "failed" } },
@@ -593,6 +614,7 @@ for (const [width, height] of [[860, 760], [360, 680]] as const) {
       await app.waitFor("id:context-reindex-status");
       expect(app.texts("id:context-reindex-status").join("")).toBe("语义向量回填失败，当前按关键词匹配");
       expect(app.accessibility("id:context-reindex-status")?.role).toBe("status");
+      expect(app.texts()).not.toContain("语义向量回填失败，当前继续使用已有向量");
       expect(app.texts()).toContain("语义向量暂未就绪，已回退为关键词匹配 · 检索与预览不受影响");
       assertPalette(app);
       assertNoRawTokens(app);

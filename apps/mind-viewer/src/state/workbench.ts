@@ -190,6 +190,7 @@ export async function loadContextPreview(
   const trimmedQuery = query.trim();
   const embedder = options.embedder;
   const enabled = Boolean(embedder);
+  const accessMode = normalizeAccessMode(access.client?.accessMode() ?? "");
 
   let vectorQuery: FrameVectorQueryLike | null = null;
   let embedFailed = false;
@@ -204,7 +205,7 @@ export async function loadContextPreview(
 
   return withMindHandle(mindId, async (handle) => {
     let reindexed: ContextPreviewRetrieval["reindexed"] = "skipped";
-    if (embedder && trimmedQuery.length > 0) {
+    if (embedder && trimmedQuery.length > 0 && accessMode !== "read_only") {
       try {
         await handle.reindexVectors();
         reindexed = "done";
