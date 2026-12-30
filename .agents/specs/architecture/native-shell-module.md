@@ -87,15 +87,17 @@ If another process still holds the companion writer lock, it rejects with `STORE
 In `"shared_sqlite"` mode, `MindHandle` gates writes fail-closed:
 
 - Single-transaction pure SQLite atomic writes — `ensureSubject`, `capture`, `issueGrant` and
-  `revokeGrant`, plus `review`, `updateRecord` and `deleteRecord` when `journalDir` is omitted
-  (still gated by live `review` or `records_write` grants) — run through `sqlite_writable_live` /
-  `sqlite_writable_writer` / `settle_writer` and succeed in both `"read_write"` and
-  `"shared_sqlite"`, refusing only `"read_only"` with `READ_ONLY_SECONDARY`.
+  `revokeGrant`, `reindexVectors` and `cognitionAppend`, plus `review`, `updateRecord` and
+  `deleteRecord` when `journalDir` is omitted (still gated by live `review`, `records_write` or
+  `knowledge_write` grants) — run through `sqlite_writable_live` / `sqlite_writable_writer` /
+  `settle_writer` and succeed in both `"read_write"` and `"shared_sqlite"`, refusing only
+  `"read_only"` with `READ_ONLY_SECONDARY`.
 - All other mutating methods — including `review`, `updateRecord` and `deleteRecord` when
   `journalDir` is configured (2-phase projection), bare-Git and multi-step operations (`absorb`,
   `adopt`, `knowledgePut`, `knowledgePutCarrier`, `supersedeKnowledge`, `revokeKnowledge`,
-  `writeDocument`, `createMind`), and `freeze`/`unfreeze` — stay `"read_write"`-only and refuse
-  with `READ_ONLY_SECONDARY` (`retry_class: "retryable"`) until `tryPromoteWriter()` succeeds.
+  `writeDocument`, `createMind`), the bridged `absorbStep` / `deliberateStep` entry points, and
+  `freeze`/`unfreeze` — stay `"read_write"`-only and refuse with `READ_ONLY_SECONDARY`
+  (`retry_class: "retryable"`) until `tryPromoteWriter()` succeeds.
 - `writeReceipt` serves persisted terminal receipts directly with zero writes; unsettled intent
   walks remain `"read_write"`-only.
 
@@ -150,6 +152,8 @@ recordsList(input: RecordsListInput): Promise<MemoryRecordsPageView>
 listCandidates(input: CandidatesListInput): Promise<MemoryCandidatesPageView>
 recallContext(input: RecallContextInput): Promise<ContextPackView>
 assembleMindFrame(input: AssembleMindFrameInput): Promise<MindFrameView>
+search(query: string, limit: number, vector?: FrameVectorQuery | null): Promise<SearchHitView[]>
+lintWrite(input: WriteLintInput): Promise<WriteLintReportView>
 ```
 
 - `KnowledgeListPageOptions` is `{ limit: number; cursor?: string | null }`; `limit` is `1..=512`.
@@ -210,6 +214,44 @@ assembleMindFrame(input: AssembleMindFrameInput): Promise<MindFrameView>
   `extensions`, `sourceAnchor` and `adoptionAnchor`; `MemoryRecordView` carries `scope`, `content`,
   `provenance`, `tombstone` and `extensions`. `CognitionView`, returned by `cognitionRead`, is the
   view that carries `mindState`.
+- `search` delegates to `Mind::search_with_vector` when `vector` is supplied and to `Mind::search`
+  when it is omitted (the latter uses the host embedder's query vector when installed and lexical
+  ranking alone otherwise); a supplied `vector` carries its own query embedding and exact serving
+  identity without calling the host embedder. It uses `Self::live`, so it runs in `"read_write"`,
+  `"shared_sqlite"` and `"read_only"`. `limit` must be at least `1` or the call refuses
+  `INVALID_INPUT` with `details.reason: "SEARCH_LIMIT_INVALID"`. An explicit `FrameVectorQuery`
+  (`{ vector, identity }` with `identity` a `FrameEmbeddingIdentity`) must carry finite vector
+  numbers and non-empty `providerId`, `modelId` and `modelVersion` strings or it refuses
+  `INVALID_INPUT` with `details.reason: "VECTOR_QUERY_INVALID"`. Each `SearchHitView` projects
+  `SearchHit.handle` (`DocumentRef` collection and `entry_id`, `version`, `section` as `sectionId`,
+  UTF-8 byte span `spanStart` inclusive / `spanEnd` exclusive, `spanDigest`) plus `score`; runtime
+  `SpokeReject` refusals cross unchanged through `resolve` / `reject_to_js_error`.
+- `lintWrite` is a read-only Write Lint precheck over `WriteLintInput` that writes nothing and runs
+  in every access mode (`Self::live`). `WriteLintInput` is `#[prop(exact)]` and carries `kind`
+  (`WriteLintKind`: `"memory" | "knowledge" | "cognition" | "document"`) plus optional `subject`,
+  `context`, `content`, `extensions`, `entry`, `record` and `text`. A `"knowledge"` lint requires
+  `entry` and decodes it as a `KnowledgeEntry`; a `"cognition"` lint requires `record`; a
+  `"document"` lint requires `text` (a missing required member refuses `INVALID_INPUT` with
+  `details.reason: "WRITE_LINT_INPUT_INVALID"`, and an undecodable `entry` refuses `INVALID_INPUT`
+  with `details.reason: "REQUEST_INVALID"`); a `"memory"` lint defaults an omitted `subject` to `""`
+  and `content` to `null`. It returns `WriteLintReportView { ok, violations }` whose
+  `WriteLintViolationView` rows carry `{ rule, field, message, hint }` sorted by `(field, rule)`
+  with secret values never echoed in `message`; a clean request answers `ok: true` and `[]`.
+  Authority lint refusals (such as a malformed cognition shape) cross through `resolve` unchanged.
+
+### The vector backfill surface
+
+```ts
+reindexVectors(): Promise<ReindexVectorsReportView>
+```
+
+`reindexVectors()` delegates to `Mind::reindex_vectors` and returns
+`ReindexVectorsReportView { documentSections, knowledgeEntries, memoryRecords, batches }`: the
+counts of document sections, live Knowledge entries and live Memory records embedded under the
+serving identity, and the provider batch calls made. It uses `sqlite_writable_live`, so it runs in
+`"read_write"` and `"shared_sqlite"` and refuses `"read_only"` with `READ_ONLY_SECONDARY`. Without a
+host embedder carrying a serving identity it is a zero-SQL, zero-provider no-op that answers all-zero
+counts.
 
 Cursors cross the boundary only as opaque `string | null`; no cursor field or parser is exported.
 The `kp1.` Knowledge codec and the Memory codec stay in the storage and provider crates, and a
@@ -223,9 +265,9 @@ enforces its own page bounds and forwards the refusals.
 
 `ensureSubject` is an unkeyed, naturally idempotent subject-provisioning transition and answers no
 `WriteReceipt`. The keyed writes — `capture`, `review`, `absorb`, `adopt`, `knowledgePut`,
-`knowledgePutCarrier`, `supersedeKnowledge`, `revokeKnowledge` and `writeDocument` — require an
-`idempotencyKey` (control-free bounded bytes) and answer the operation's result beside one uniform
-`WriteReceipt`.
+`knowledgePutCarrier`, `supersedeKnowledge`, `revokeKnowledge`, `writeDocument` and
+`cognitionAppend` — require an `idempotencyKey` (control-free bounded bytes) and answer the
+operation's result beside one uniform `WriteReceipt`.
 
 ```ts
 capture(input: CaptureWriteRequest): Promise<CaptureWriteResult>            // { candidateIds, classified, receipt }
@@ -239,6 +281,7 @@ revokeKnowledge(input: KnowledgeRevokeWriteRequest): Promise<KnowledgeRetireWrit
 updateRecord(input: UpdateRecordWriteRequest): Promise<UpdateRecordWriteResult>               // { recordId, revision, receipt }
 deleteRecord(input: DeleteRecordWriteRequest): Promise<DeleteRecordWriteResult>               // { recordId, tombstoned, receipt }
 writeDocument(input: DocumentWriteRequest): Promise<KnowledgePutWriteResult>
+cognitionAppend(input: CognitionAppendInput): Promise<CognitionAppendResultView> // { recordId, carrierRevision, appendSeq, receipt, replayed }
 writeReceipt(query: WriteReceiptQuery): Promise<WriteReceipt>
 issueGrant(input: GrantIssueInput): Promise<GrantIssueResult>
 listGrants(input?: GrantsListInput): Promise<GrantsListResult>
@@ -284,17 +327,34 @@ go through `writeDocument`, which reaches the document write entry. `supersedeKn
 `WriteOperationKind` `"knowledge.supersede"` / `"knowledge.revoke"`, refusing registered carriers,
 reserved `spec.` document entries, stale base revisions (`STORED_REVISION_STALE`) and mismatched
 idempotency digests (`IDEMPOTENCY_CONFLICT`). Retired entries disappear from `knowledgeListPage`,
-`recallContext` and `assembleMindFrame`. `issueGrant` and `revokeGrant`
-are keyed grant operations but answer no `WriteReceipt`; `listGrants` is a read. All three wrap the
-facade's issue/list/revoke with no grant cache of their own.
+`recallContext` and `assembleMindFrame`.
+
+`cognitionAppend(input)` delegates to `Mind::cognition_append` through `sqlite_writable_writer`
+(succeeding in `"read_write"` and `"shared_sqlite"`, refusing `"read_only"` with
+`READ_ONLY_SECONDARY`). `CognitionAppendInput` (`{ record, expectedCarrierRevision, idempotencyKey }`,
+`#[prop(exact)]`) appends the validated `record` (a JSON value whose identity and holder the
+authority checks) to the Mind's cognition carrier under live `knowledge_write` admission, Write
+Lint, cited-evidence existence and the `expectedCarrierRevision` fence in one transaction; any
+refusal leaves the store unchanged. It answers `CognitionAppendResultView`
+(`{ recordId, carrierRevision, appendSeq, receipt, replayed }`). The receipt is filed in
+`memory_receipts` under `WriteOperationKind::CognitionAppend` (`"cognition.append"`) through
+`memory_receipt`, with `published_result` mapping the stored receipt `result`'s `record_id` into
+`provenance.artifactIds` and `carrier_revision` into `provenance.committedRevision`. The same
+`idempotencyKey` with the same request replays the persisted outcome with `replayed: true`; the
+same key with a different request refuses `IDEMPOTENCY_CONFLICT`, and every authority refusal
+crosses unchanged through `resolve` / `parseRefusal`.
+
+`issueGrant` and `revokeGrant` are keyed grant operations but answer no `WriteReceipt`; `listGrants`
+is a read. All three wrap the facade's issue/list/revoke with no grant cache of their own.
 
 ### The feature-gated deliberation surface
 
 `MindHandle.deliberate(input)` is exported only when `mindcore-nshm` is built with its
 `deliberation` Cargo feature enabled. The default build (`default = []`) is persistence-only: it
 compiles neither the method nor its boundary DTOs, and its generated TypeScript declarations omit
-`deliberate`, `DeliberateInput`, `DeliberateEvidenceInput`, `DeliberateOutcomeKind`,
-`DeliberateOutcomeView` and `setProviders`.
+`deliberate`, `deliberateStep`, `deliberateAnswer`, `DeliberateInput`, `DeliberateEvidenceInput`,
+`DeliberateOutcomeKind`, `DeliberateOutcomeView`, `DeliberateStep`, `DeliberateAnswerInput` and
+`setProviders`.
 
 With the feature enabled, the method signature is:
 
@@ -334,6 +394,81 @@ TypeScript declarations. It takes `Option<Arc<dyn Reasoner>>`, `Option<Arc<dyn P
 snapshot with `mind.with_providers(...)` before returning the handle. Handles opened after
 `set_providers` use that snapshot; handles already open keep the providers they were opened with.
 
+### The pull-based Reasoner bridge
+
+JavaScript/TypeScript hosts can drive the `absorb` reasoner leg (default feature set) and the
+`deliberate` reasoner leg (feature `deliberation` only) without Rust-only provider injection. The
+existing `absorb` and `deliberate` methods and their no-reasoner behavior are unchanged.
+
+```ts
+absorbStep(input: AbsorbWriteRequest): Promise<AbsorbStep>
+absorbAnswer(input: AbsorbAnswerInput): Promise<AbsorbStep>
+// feature `deliberation` only:
+deliberateStep(input: DeliberateInput): Promise<DeliberateStep>
+deliberateAnswer(input: DeliberateAnswerInput): Promise<DeliberateStep>
+```
+
+- `ReasonerStepKind` is `"needs" | "finished"`. `ReasonerStepRequest` is
+  `{ callId, taskKind, systemPrompt, userPayload, outputSchema }`: `callId` is a fresh identity
+  minted per reasoning call within one run, `taskKind` is the `CognitiveTaskKind` wire name (such
+  as `"absorb"` or `"deliberate"`), `systemPrompt` and `userPayload` are the strings the workflow
+  passed to `Reasoner::reason_structured`, and `outputSchema` is the JSON schema value the verdict
+  must satisfy.
+- `AbsorbAnswerInput` and (feature-gated) `DeliberateAnswerInput` are `#[prop(exact)]`
+  `{ callId: string, verdict: unknown }`. `AbsorbStep` is
+  `{ kind: ReasonerStepKind; request?: ReasonerStepRequest; result?: AbsorbWriteResult; error?: MindcoreRefusal }`
+  and feature-gated `DeliberateStep` is the same shape with
+  `result?: DeliberateOutcomeView`. A `"needs"` step carries `request` and omits `result`/`error`;
+  a `"finished"` step omits `request` and carries either `result` (on success) or `error` (on
+  workflow failure, refusal or cancellation). `DeliberateStep`, `DeliberateAnswerInput`,
+  `deliberateStep` and `deliberateAnswer` are compiled only under `deliberation` and are exported
+  through `lib.rs` only under that feature.
+- `src/reasoner.rs` holds the crate-private `ChannelReasoner` and its `Bridge`: a `Mutex`-guarded
+  `RunState` storing the pending `ReasonerStepRequest`, a reply slot, the terminal `RunOutcome`,
+  a per-bridge call sequence, a cancelled flag, the dropped call id and step/reply waker lists.
+  Custom `Future` implementations (`WaitReply` for the reasoner leg, `NextEvent` for the host
+  driver) register wakers under the lock and wake them after releasing it. None of `Bridge`,
+  `ChannelReasoner` or `RunState` crosses the TypeScript boundary.
+- A `MindHandle` keeps an `OpenContext` (`Arc<TenantRepos>`, `Principal`, `MindProviders`,
+  optional journal `PathBuf`, optional `AdoptionRoute`) captured by `openMind`/`openMindAs` for
+  the handle's principal; all non-bridged methods keep using the handle's original `Arc<Mind>`.
+  Starting a bridged run opens a fresh `Mind` via `Mind::open_authenticated` with the same
+  journal publisher, adoption route and providers, replaces `providers.reasoner` with the run's
+  `ChannelReasoner`, and runs `write::absorb` (or `deliberate::deliberate`) on that fresh `Mind`
+  spawned through `nsh_core::prelude::background` (an existing `nsh-core` prelude export). No
+  Cargo dependency is added (`tokio` is not a direct `mindcore-nshm` dependency) and `Cargo.lock`
+  and `mindcore-runtime`/`mindcore-spi` are untouched.
+- One active bridged run per handle: the handle's `active` slot is shared by absorb and
+  deliberate bridges. A `step` call requires an exclusive `"read_write"` writer
+  (`writable_writer`), refuses `INVALID_INPUT` (`details.reason: "REASONER_RUN_IN_PROGRESS"`)
+  while a previous bridged run on that handle is unfinished, and otherwise replaces any
+  finished slot entry and spawns the new run. It resolves to the first `next_event` — either
+  the first `needs` step or an immediate `finished` step (for example when `open_authenticated`
+  refuses). Workflow and authority failures inside the spawned run do not reject the
+  `step`/`answer` Promise; they arrive as `kind: "finished"` with `error` (`MindcoreRefusal`
+  with `code`, `message` and optional `details`).
+- `answer` requires a live handle (`Self::live`) and delivers `verdict` only to the exact
+  pending `callId`: with no active bridge or no pending call it rejects `INVALID_INPUT` with
+  `details.reason: "NO_PENDING_REASONER_CALL"`; with a different pending `callId` it rejects
+  `INVALID_INPUT` with `details.reason: "REASONER_CALL_MISMATCH"`. Both mismatches leave the
+  run and its pending call undisturbed. A matching answer resumes the waiting
+  `ChannelReasoner` future and awaits the next `needs` step or the `finished` outcome.
+- Timeout and drop never hang a waiter. The deliberate deadline stays runtime-owned through
+  `HostServices.timer()`: expiry drops the in-flight `reason_structured` future, and
+  `Drop for WaitReply` clears the pending call/reply, marks the bridge cancelled and records
+  `dropped_call` while waking step waiters. The deadline itself finishes the run with
+  `kind: "finished"` and `error` carrying `INTERNAL_ERROR` with
+  `details.kind: "deadline_exceeded"` (`details.retry_class: "retryable"`), with no half-written cognition
+  record. An `answer` that still names that dropped `callId` is accepted without error and
+  immediately resolves to that `finished` refusal so a late caller observes the end of the
+  run; any further `answer` naming no pending call refuses `NO_PENDING_REASONER_CALL`.
+- `MindHandle.close()` and `Drop for MindHandle` run `cancel_active`, which cancels the bridge
+  and aborts its spawned task. A cancelled bridge's terminal outcome is `INTERNAL_ERROR` with
+  `details.reason: "REASONER_CANCELLED"` and `details.retry_class: "terminal"` (`"the reasoner
+  run was cancelled"`). After `close()`, bridged `step` and `answer` calls refuse
+  `INVALID_INPUT` with `details.reason: "HANDLE_CLOSED"`. All bridge state is per handle; the
+  module keeps no process-global registry.
+
 ### Errors
 
 Every fallible export answers `Result<T, JsError>`, so a consumer awaits typed values directly. One
@@ -362,6 +497,42 @@ signature so the generated declarations include them.
 required on every exported class, method and DTO field because the declaration generator warns on
 undocumented exports, and an undocumented boundary is a failed `nsh check`. Generated declarations
 are the only TypeScript contract: no hand-written `.d.ts` exists anywhere under the fixture.
+
+### The API compatibility records
+
+Both `crates/mindcore-nshm/nsh-api/` and `crates/mindcore-embed-nshm/nsh-api/` hold generated
+compatibility records (`types/*.d.ts` and `since.txt`) refreshed by `nsh compat record` in an
+isolated `HOME` over each crate's full Cargo feature set, and never hand-edited. Their declaration
+tests (`tests/declarations.rs` in each crate) assert an empty undocumented set (`undocumented == []`)
+and the expected declaration strings for both feature-on and default builds where applicable.
+
+- `crates/mindcore-nshm/nsh-api/` is recorded over all features including `deliberation` and is
+  packaged via `include` in `crates/mindcore-nshm/Cargo.toml`, so it covers `deliberate`,
+  `deliberateStep`/`deliberateAnswer`, `absorbStep`/`absorbAnswer` and the additive search,
+  backfill, lint and cognition-append exports together. `nsh compat check` therefore expects that
+  same feature set.
+- `crates/mindcore-embed-nshm/nsh-api/` is recorded for the `mindcore-embed` module. Because
+  `mindcore-embed-nshm` depends on `mindcore-nshm` with default features (`deliberation` off) and
+  its `attach` signature references `MindcoreClient`/`MindHandle`, its generated declarations and
+  `since.txt` include the transitive `MindHandle` additions (`search`, `reindexVectors`,
+  `lintWrite`, `cognitionAppend`, `absorbStep`/`absorbAnswer` and their DTOs) but omit the
+  `deliberation`-gated `deliberate`/`deliberateStep`/`deliberateAnswer` exports.
+
+Every existing `since.txt` row from earlier published releases is preserved verbatim (refreshes
+are append-only with zero deletions of prior rows); `nsh compat record` stamps only new
+declarations and members with the crate's current version.
+
+While the workspace stays at its preparation version (because `new-release.yml` alone bumps
+versions in `Cargo.toml`, and `Cargo.toml`/`Cargo.lock` are never edited to curate the record),
+that preparation version already names a published release carrying an older API record.
+Isolated `nsh compat check` on both crates is therefore expected before release to exit non-zero
+with `nsh-api-version-published` (`<version> is published with another API record`) and no other
+diagnostic — in particular not `nsh-api-stale` or an API removal. Release curation is one
+mechanical step: after the release workflow (`new-release.yml`) bumps the workspace version,
+remove the provisional preparation-version `since.txt` lines belonging to the newly added
+declarations in both crates and re-run isolated `nsh compat record` for both so those new rows
+are stamped with the bumped version; `nsh compat check` then compares against the prior published
+baseline and exits 0 without `nsh-api-version-published`.
 
 ### The consumer fixture
 
@@ -413,10 +584,12 @@ because `nsh-core` moves faster than the workspace, while `version`, `license`, 
   connection); `"read_only"` enforces zero-write containment (no directory creation, no SQLite
   migrations/WAL setup, no Git writes) and surfaces `READ_ONLY_SECONDARY` on writes; `"shared_sqlite"`
   (the `"auto"` fallback when another owner holds the writer lock) permits only single-transaction
-  pure SQLite atomic writes (`ensureSubject`, `capture`, `issueGrant`, `revokeGrant`, and `review`,
+  pure SQLite atomic writes (`ensureSubject`, `capture`, `issueGrant`, `revokeGrant`,
+  `reindexVectors`, `cognitionAppend`, and `review`,
   `updateRecord` and `deleteRecord` when `journalDir` is omitted) while keeping journal-attached
   `review`/`updateRecord`/`deleteRecord`, bare-Git, 2-phase projection, `supersedeKnowledge`,
-  `revokeKnowledge`, unsettled receipt walks, multi-step `ingest`, `createMind` and
+  `revokeKnowledge`, unsettled receipt walks, multi-step `ingest`, bridged `absorbStep` /
+  `deliberateStep` runs, `createMind` and
   `freeze`/`unfreeze` fail-closed on `READ_ONLY_SECONDARY` until
   `tryPromoteWriter()` succeeds. Each
   handle has one fixed principal; closing one handle never closes another's connection.
@@ -434,6 +607,16 @@ because `nsh-core` moves faster than the workspace, while `version`, `license`, 
   `futures-timer`, and no deliberation leg. Blocking store, Git and journal work is offloaded through
   the shared `HostServices`, and deadlines run on its timer, never through a process-global runtime
   or an extra timer thread.
+- One active bridged reasoner run per handle, one fresh `callId` per pending call and exact
+  `callId` matching on `answer`; concurrent runs refuse `REASONER_RUN_IN_PROGRESS` and stale or
+  mismatched answers refuse `NO_PENDING_REASONER_CALL` / `REASONER_CALL_MISMATCH` without
+  disturbing the run. Runtime deadlines, dropped reasoner futures and handle close/drop always
+  finish or cancel the bridge and wake every waiter (never hanging, never writing half a
+  cognition record on deadline/cancel), and use `nsh_core::prelude::background` without adding
+  a Cargo dependency.
+- The API compatibility records for both `mindcore-nshm` and `mindcore-embed-nshm` are generated
+  by `nsh compat record` over all features of each crate, never hand-edited, and preserve every
+  previously published `since.txt` row verbatim.
 - The fixture's only Mindcore import is `"mindcore"`, its `nsh.json` declares that one path
   dependency, and its lockfile pins module `mindcore`.
 
@@ -441,10 +624,19 @@ because `nsh-core` moves faster than the workspace, while `version`, `license`, 
 
 - `crates/mindcore-nshm/src/lib.rs` — the registration entry and the exported re-exports.
 - `crates/mindcore-nshm/src/types.rs` — `MindcoreClient` and `MindHandle`, the client composition,
-  the lifecycles, the getters and the `adopt`/`grant`/`writeReceipt` delegation.
-- `crates/mindcore-nshm/src/reads.rs` — the read projections and the page and plan bounds.
-- `crates/mindcore-nshm/src/write.rs` — the keyed write methods, receipt and provenance projection
-  and the principal-scoped receipt lookup.
+  the lifecycles, the getters, the `search`/`reindexVectors`/`lintWrite`/`cognitionAppend` and
+  bridged `step`/`answer` methods and run cancellation on close/drop, and the
+  `adopt`/`grant`/`writeReceipt` delegation.
+- `crates/mindcore-nshm/src/reads.rs` — the read projections, `SearchHitView`,
+  `ReindexVectorsReportView`, search/backfill execution, and the page and plan bounds.
+- `crates/mindcore-nshm/src/write.rs` — the keyed write methods including `cognitionAppend`,
+  `WriteOperationKind::CognitionAppend`, Write Lint input/report DTOs and `lintWrite`, receipt
+  and provenance projection (`memory_receipt`, `published_result`) and the principal-scoped
+  receipt lookup.
+- `crates/mindcore-nshm/src/reasoner.rs` — the crate-private `Bridge` and `ChannelReasoner`, the
+  `WaitReply`/`NextEvent` futures and cancellation mapping, plus the exported
+  `ReasonerStepKind`, `ReasonerStepRequest`, `AbsorbStep`, `AbsorbAnswerInput` and
+  feature-gated `DeliberateStep`/`DeliberateAnswerInput` DTOs and `OpenContext`.
 - `crates/mindcore-nshm/src/deliberate.rs` — the feature-gated deliberation boundary DTOs and
   outcome mapping.
 - `crates/mindcore-nshm/src/error.rs` — the refusal probe, the wire code enum and the shared
@@ -453,13 +645,18 @@ because `nsh-core` moves faster than the workspace, while `version`, `license`, 
 - `crates/mindcore-nshm/nsh-api/` — the API record produced by `nsh compat record` over all Cargo
   features (including `deliberation`) and packaged via `include` in
   `crates/mindcore-nshm/Cargo.toml`; `nsh compat check` therefore expects that same feature set.
+- `crates/mindcore-embed-nshm/nsh-api/` — the `mindcore-embed` API record produced by `nsh compat
+  record` over that crate's features, including the transitive default-feature `MindHandle`
+  declarations reachable through `attach`.
 - `crates/mindcore-nshm/Cargo.toml` — the features, the runtime dependency and the edition
   override.
-- `crates/mindcore-nshm/tests/{client_surface,declarations,deliberation,multiprocess_rw,paged_reads,write_contract}.rs`
-  — the lifecycle, declaration, feature-gated deliberation, multi-process open mode/promotion/error
-  mapping, paging and write-contract suites; the declaration test enables `nsh-core`'s
-  `declarations` feature and asserts an empty undocumented set, checking both feature-on and
-  default declaration sets.
+- `crates/mindcore-nshm/tests/{client_surface,declarations,deliberation,multiprocess_rw,paged_reads,write_contract,v06_exports,reasoner_bridge}.rs`
+  — the lifecycle, declaration, feature-gated deliberation (including `deliberateStep` /
+  `deliberateAnswer` and deadline cleanup), multi-process open mode/promotion/error mapping,
+  paging, write-contract, additive `v06_exports` and `reasoner_bridge` suites; the declaration
+  test enables `nsh-core`'s `declarations` feature and asserts an empty undocumented set,
+  checking both feature-on and default declaration sets. `crates/mindcore-embed-nshm/tests/declarations.rs`
+  checks the `mindcore-embed` declaration set and undocumented set.
 - `fixtures/native-shell-consumer/{nsh.json,nsh.lock,App.tsx,mindcore.test.tsx}` — the consumer
   proof.
 - `.github/workflows/ci.yml` — the `nshm` job that runs `nsh check` and `nsh test` in the fixture.
