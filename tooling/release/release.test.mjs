@@ -1677,3 +1677,14 @@ describe("release pipeline DAG", () => {
     assert.ok(needs.has("publish-runtime"), "verify-cli must need publish-runtime");
   });
 });
+
+it("new release workflow keeps checkout credentials off disk", () => {
+  const workflow = readFileSync(join(REPO_ROOT, ".github/workflows/new-release.yml"), "utf8");
+  assert.match(workflow, /uses: actions\/checkout@[^\n]+\n {8}with:\n(?: {10}[^\n]+\n)* {10}persist-credentials: false\n/);
+  assert.ok(!workflow.includes("git config --local --unset-all"));
+  const push = workflow.slice(workflow.indexOf("name: Push release branch"), workflow.indexOf("name: Create pull request"));
+  assert.deepEqual(
+    [...push.matchAll(/git -c http\.https:\/\/github\.com\/\.extraheader="\$auth" (fetch|push)\b/g)].map((m) => m[1]),
+    ["fetch", "push"],
+  );
+});

@@ -44,6 +44,7 @@ jobs:
         with:
           ref: main
           fetch-depth: 0
+          persist-credentials: false
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
@@ -163,12 +164,6 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git checkout -B "$BRANCH" origin/main
-          # `nsh` builds the nshm through Cargo; strip the checkout's persisted
-          # credential before any dependency build runs, and authenticate only the
-          # push step below.
-          git config --local --unset-all http.https://github.com/.extraheader || true
-          git config --local --unset-all credential.helper || true
-
           case "$VERSION" in
             *-*) IS_PRERELEASE=true ;;
             *) IS_PRERELEASE=false ;;
@@ -176,8 +171,8 @@ jobs:
           PREV_VERSION="$(node tooling/release/next-version.mjs --current)"
           node tooling/release/bump-version.mjs "$VERSION"
           # Restore the stable baseline ledger before record stamps new entries:
-          # a provisional since.txt from an earlier bump must never survive. The
-          # checkout credential is already stripped, so this build holds no token.
+          # a provisional since.txt from an earlier bump must never survive.
+          # Checkout never persists credentials on disk, so this build holds no token.
           SQLX_OFFLINE=true node tooling/release/refresh-nsh-api.mjs
 
           # Keep a section that is already committed as reviewed. Copy the
@@ -239,7 +234,7 @@ jobs:
         run: |
           set -euo pipefail
           BRANCH="release/${VERSION}"
-          # Auth is restored only for this push; no Cargo or nsh runs here.
+          # Auth applies only to these git calls; no Cargo or nsh runs here.
           auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
           git -c http.https://github.com/.extraheader="$auth" fetch origin "$BRANCH" 2>/dev/null || true
           git -c http.https://github.com/.extraheader="$auth" push --force-with-lease origin "$BRANCH"
