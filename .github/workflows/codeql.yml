@@ -19,6 +19,15 @@ on:
     - cron: '20 14 * * 1'
   workflow_dispatch:
 
+# Schedule and merge-queue runs are isolated from each other and from
+# push/workflow_dispatch; newer runs of the same kind and ref supersede older ones.
+concurrency:
+  group: >-
+    ${{ github.event_name == 'schedule' && format('codeql-schedule-{0}', github.ref)
+    || github.event_name == 'merge_group' && format('codeql-merge-group-{0}', github.event.merge_group.head_ref)
+    || format('codeql-{0}', github.ref) }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 

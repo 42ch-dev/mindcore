@@ -17,6 +17,16 @@ on:
   schedule:
     - cron: '17 3 * * *'
 
+# Only a newer run for the same pull request, merge-queue entry, main push or
+# nightly schedule supersedes an older one; distinct events never share a group.
+concurrency:
+  group: >-
+    ${{ github.event_name == 'schedule' && format('ci-schedule-{0}', github.ref)
+    || github.event_name == 'merge_group' && format('ci-merge-group-{0}', github.event.merge_group.head_ref)
+    || github.event_name == 'pull_request' && format('ci-pr-{0}', github.event.pull_request.number)
+    || format('ci-push-{0}', github.ref) }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
@@ -359,6 +369,8 @@ jobs:
         run: node --test tooling/semver/check.test.mjs tooling/migrations/check.test.mjs tooling/release/reconcile-intents.test.mjs tooling/release/refresh-nsh-api.test.mjs tooling/eval/manifest.test.mjs tooling/eval/build-corpus.test.mjs tooling/eval/validate-questions.test.mjs tooling/eval/pilot-40.test.mjs
       - name: Test the docs-only classifier
         run: node --test tooling/ci/docs-only.test.mjs
+      - name: Test the workflow concurrency invariants
+        run: node --test tooling/ci/workflows-concurrency.test.mjs
       - name: Test the affected-package selector
         run: node --test tooling/ci/affected.test.mjs
       - name: Test the consumer oracle freshness
