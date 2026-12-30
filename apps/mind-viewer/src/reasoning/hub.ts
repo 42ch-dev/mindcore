@@ -204,6 +204,9 @@ export function hubError(error: unknown): Error {
 }
 
 // Refusals raised before any prompt byte is written; anything else is a turn failure the library retries.
+// AgentsHub.refusalStage is stage-based and returns null for app-constructed, stage-less HubRefusal
+// errors (e.g. new HubRefusal("PRELUDE_MODEL_UNREADABLE", ...) and HubRefusal("CONSENT_MISSING", ...)),
+// so it is not equivalent to this code table; keep the table for preflight gating.
 const PREFLIGHT_REFUSALS: Record<string, true> = {
   CONSENT_MISSING: true,
   PRELUDE_STATE_MISSING: true,
@@ -303,6 +306,7 @@ function mapFailureReasons(
   return rows.map((row) => ({
     entry: row.entry,
     reason: isDiscoveryFailureReason(row.reason) ? row.reason : fallback,
+    ...(typeof row.trustReason === "string" ? { trustReason: row.trustReason } : {}),
   }));
 }
 
@@ -502,6 +506,8 @@ function safeFrame(frame: FrameView): SafeFrame {
       return { kind: "tool_call_update", seq: frame.seq };
     case "status":
       return { kind: "status", seq: frame.seq, message: frame.message };
+    case "usage":
+      return { kind: "other", seq: frame.seq };
     default: {
       const unknown = frame as { seq?: unknown };
       return { kind: "other", seq: typeof unknown.seq === "number" ? unknown.seq : 0 };

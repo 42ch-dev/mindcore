@@ -2,6 +2,7 @@
 // discovery mapping, exact model catalogs, session contracts, streaming frames,
 // refusal mapping, honest delivery and reclaim proof validation.
 import { expect, test } from "nsh/test";
+import { AgentsHub } from "agents-hub";
 import type {
   CapabilitySupport,
   CapabilitySupportView,
@@ -752,24 +753,39 @@ test("openSession always passes denyAll and a positive timeout", async () => {
 
 test("discovery defensively copies and sanitizes probeFailedReasons and untrustedReasons", () => {
   const probeFailedReasons: DiscoveryView["probeFailedReasons"] = [{ entry: "codex", reason: "probe_timeout" }];
-  const untrustedReasons: DiscoveryView["untrustedReasons"] = [{ entry: "omp", reason: "untrusted_executable" }];
+  const untrustedReasons: DiscoveryView["untrustedReasons"] = [
+    { entry: "omp", reason: "untrusted_executable", trustReason: "not_executable" },
+    { entry: "claude", reason: "untrusted_executable" },
+    { entry: "codex", reason: "untrusted_executable", trustReason: null },
+  ];
   const view = discovery({
     runtimes: [],
     adaptations: [],
     probeFailed: ["codex"],
     probeFailedReasons,
-    untrusted: ["omp"],
+    untrusted: ["omp", "claude", "codex"],
     untrustedReasons,
   });
   const mapped = mapDiscovery(view, (_runtime, profile) => binding({ profile }));
   expect(mapped.probeFailedReasons).toEqual([{ entry: "codex", reason: "probe_timeout" }]);
-  expect(mapped.untrustedReasons).toEqual([{ entry: "omp", reason: "untrusted_executable" }]);
+  expect(mapped.untrustedReasons).toEqual([
+    { entry: "omp", reason: "untrusted_executable", trustReason: "not_executable" },
+    { entry: "claude", reason: "untrusted_executable" },
+    { entry: "codex", reason: "untrusted_executable" },
+  ]);
+  expect("trustReason" in mapped.untrustedReasons[1]).toBe(false);
+  expect("trustReason" in mapped.untrustedReasons[2]).toBe(false);
   // Mutating the caller's discovery arrays or row objects must not affect the mapped snapshot.
   probeFailedReasons[0].entry = "mutated";
   probeFailedReasons.push({ entry: "extra", reason: "probe_exited" });
   untrustedReasons[0].entry = "mutated";
+  untrustedReasons[0].trustReason = "unreadable";
   expect(mapped.probeFailedReasons).toEqual([{ entry: "codex", reason: "probe_timeout" }]);
-  expect(mapped.untrustedReasons).toEqual([{ entry: "omp", reason: "untrusted_executable" }]);
+  expect(mapped.untrustedReasons).toEqual([
+    { entry: "omp", reason: "untrusted_executable", trustReason: "not_executable" },
+    { entry: "claude", reason: "untrusted_executable" },
+    { entry: "codex", reason: "untrusted_executable" },
+  ]);
 
   // Unknown reasons collapse to safe fallback categories.
   const bad = discovery({
@@ -821,6 +837,34 @@ test("new actionable refusal codes are turn causes, not preflight refusals, and 
   }
 });
 
+test("preflight refusal table matches AgentsHub stage alignment for app-constructed refusals", () => {
+  const preflightCodes = [
+    "CONSENT_MISSING",
+    "PRELUDE_STATE_MISSING",
+    "SEAL_SYSTEM_PROMPT_NOT_EMPTY",
+    "SEAL_TOOLS_NOT_EMPTY",
+    "SEAL_HISTORY_NOT_EMPTY",
+    "PRELUDE_MODEL_UNREADABLE",
+    "PRELUDE_MODEL_LIST_NOT_PINNED",
+    "HOST_AUTH_UNAVAILABLE",
+    "UNTRUSTED_FILE",
+    "NOT_INSTALLED",
+    "PROBE_FAILED",
+    "UNKNOWN_RUNTIME",
+    "UNSUPPORTED",
+    "CAPABILITY_UNPROVEN",
+    "INVALID_INPUT",
+    "SPAWN_FAILED",
+    "HANDLE_CLOSED",
+  ];
+  expect(preflightCodes.length).toBe(17);
+  for (const code of preflightCodes) expect(isPreflightRefusalCode(code)).toBe(true);
+  for (const code of ["RATE_LIMITED", "QUOTA_EXCEEDED", "MODEL_NOT_FOUND", "CONTEXT_OVERFLOW", "PROTOCOL_ERROR"]) {
+    expect(isPreflightRefusalCode(code)).toBe(false);
+  }
+  expect(AgentsHub.refusalStage(refusalError("PRELUDE_MODEL_UNREADABLE"))).toBe(null);
+});
+
 test("safeFrame strips tool_call_update metadata fields and plan text", async () => {
   const raw = new FakeRaw();
   raw.frames = [
@@ -836,6 +880,7 @@ test("safeFrame strips tool_call_update metadata fields and plan text", async ()
     },
     { kind: "plan", seq: 2, text: "secret-plan-body" },
     { kind: "text", seq: 3, delta: '{"ok":true}' },
+    { kind: "usage", seq: 4, usage: { inputTokens: 120, outputTokens: 45, costUsd: 0.0042 } },
   ];
   const session = new HubSession(raw, "pure_reasoning");
   const seen: SafeFrame[] = [];
@@ -847,6 +892,7 @@ test("safeFrame strips tool_call_update metadata fields and plan text", async ()
     { kind: "tool_call_update", seq: 1 },
     { kind: "plan", seq: 2 },
     { kind: "text", seq: 3, delta: '{"ok":true}' },
+    { kind: "other", seq: 4 },
   ]);
   const serialized = JSON.stringify([result.frames, seen]);
   for (const leaked of [
@@ -858,6 +904,7 @@ test("safeFrame strips tool_call_update metadata fields and plan text", async ()
     "exitCode",
     "diff",
     "137",
+    "inputTokens",
   ]) {
     expect(serialized).not.toContain(leaked);
   }
