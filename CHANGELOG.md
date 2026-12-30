@@ -2,105 +2,40 @@
 
 ## [0.6.0] - 2026-12-30
 
-### Added
+### Highlights since `v0.5.0`
 
-- **sqlite:** Add migration 0028 identity-partitioned vector store
+- **Quickstart optional embed installs and embed README source alignment ([#303](https://github.com/42ch-dev/mindcore/pull/303)):**
+  - Added the optional `cargo add mindcore-embed` / `nsh add mindcore-embed-nshm` installs to the bilingual Quickstart (`README.md`, `README.zh-CN.md`) and updated both embed crate READMEs to present-tense source alignment.
 
-- **runtime:** Rank frame knowledge and fill vector caches
+- **Track 4 debt and flake cleanup ([#304](https://github.com/42ch-dev/mindcore/pull/304)):**
+  - Stabilized `apps/mind-viewer` `nsh test` writer ownership and mount waits, and aligned CLI/SPI/reference/sqlite/runtime contracts across 13 debt and flake issues (including MCP custom tool-name collisions, provenance validation, pin/cursor parity, and Windows lock identity).
 
-- **runtime:** Add shared Write Lint and controlled cognition append
+- **Track 1 kernel vector indexing, ranked `MindFrame` knowledge and shared Write Lint ([#311](https://github.com/42ch-dev/mindcore/pull/311)):**
+  - Added identity-partitioned document/memory/knowledge vector indexing through `Mind::reindex_vectors()` and post-write auto-fill, and ranked `MindFrame.fact_knowledge` with matching `VectorQuery` identity and honest `retrieval_readiness`.
+  - Added the shared zero-LLM Write Lint engine with structured `WRITE_LINT_FAILED` violations (`rule`/`field`/`message`/`hint`) and read-only `Mind::lint_write`, plus idempotent `Mind::cognition_append` with mandatory provenance and evidence existence checks.
+  - Added SQLite migration `0028_knowledge_vectors.sql` (identity-partitioned `vectors` and `knowledge_vectors`) and the F1 20-case bilingual retrieval test through real APIs and a loopback `HttpEmbedder`.
 
-- **runtime:** Re-export canonical vector identity hash
+- **Track 3 additive Native Shell exports, Reasoner bridge and Mind Viewer preview backfill ([#312](https://github.com/42ch-dev/mindcore/pull/312)):**
+  - Exported additive `search`, `reindexVectors`, `lintWrite` and `cognitionAppend` on `mindcore-nshm`, and a pull-based `Reasoner` step/answer bridge for `absorb` and `deliberate` with per-handle run ownership, unique call ids and cancellation.
+  - Refreshed both `nsh-api` records, ordered Mind Viewer context-preview knowledge hits by query-ranked `frame.facts`, and added mode-accurate vector backfill before frame assembly so an enabled embedder reaches `retrievalReadiness.vector === "served"`.
 
-- **cli:** Add write lint precheck, cognition append, and LLM-friendly MCP schemas
+- **Track 2 CLI and MCP Living Mind surface ([#313](https://github.com/42ch-dev/mindcore/pull/313)):**
+  - Added admin-gated `mindcore cognition append` and `mind_cognition_append`, top-level `WRITE_LINT_FAILED` (exit 2) with read-only `lint-write`, `--dry-run` on external writes and the default `mind_lint_write` MCP tool, plus complete JSON Schemas and shorthand inputs for `mind_knowledge_put`, `mind_cognition_append` and `mind_review`.
+  - Added the opt-in `embed` Cargo feature (default OFF) with non-credential `--embed-endpoint` / `--embed-model`, deferred probe, CLI `reindex` and `mind_reindex_vectors`; the default build stays network-free.
 
-- **cli:** Add opt-in embed feature, embed config, reindex and mind_reindex_vectors
+- **Documentation alignment with the v0.6 source surface ([#314](https://github.com/42ch-dev/mindcore/pull/314)):**
+  - Aligned the bilingual `README.md` / `README.zh-CN.md`, English Diataxis guides (`docs/quickstart.md`, `docs/concepts.md`, `docs/cli-mcp.md`, `docs/for-agents.md`, and others), `llms.txt` and crate READMEs with semantic retrieval, Write Lint, CLI/MCP tool tiers, the opt-in embed feature and the Native Shell Reasoner bridge.
 
-- **nshm:** Expose search, vector reindex, write lint and cognition append
+- **Mind Viewer `agents-hub-nshm` `0.6.0` ([#315](https://github.com/42ch-dev/mindcore/pull/315)):**
+  - Upgraded `apps/mind-viewer` `agents-hub-nshm` to `0.6.0` and adapted the generated `usage` frame, optional `trustReason` mapping and preflight refusal table while preserving existing behavior.
 
-- **nshm:** Add pull-based reasoner step/answer bridge
+### Upgrade & compatibility notes
 
-- **viewer:** Order preview knowledge by frame and backfill vectors
-
-### Changed
-
-- **mind-viewer:** Stabilize nsh test writer ownership and mount waits
-
-- **knowledge:** Lock pin exclusion digest and cursor parity
-
-- **runtime:** Allowlist T1 vector delete declarations
-
-- **runtime:** Add Write Lint engine and cognition append contract tests
-
-- **consumer-tests:** Add F1 bilingual retrieval journey and sync specs
-
-- Format Track 1 owned files
-
-- **consumer-tests:** Update empirical probe section vector insert for identity hash
-
-- Format runtime identity_hash re-export
-
-- **consumer-tests:** Resolve clippy lints in F1 retrieval test
-
-- **spi:** Keep frame test helper free of frame type
-
-- **cli:** Add F2 blank-agent MCP closure and embed loopback test
-
-- **nshm:** Prove real reindex backfill flips frame vector readiness to served
-
-### Documentation
-
-- **readme:** Restore optional embed installs and update source alignment
-
-- **cli:** Sync skill, spec, and docs for Living Mind surface
-
-- **nshm,viewer:** Update tracked specs and DESIGN for additive surface, reasoner bridge and preview backfill
-
-- **mind-viewer:** Align borrowed client access-mode description
-
-- Align README, guides, and crate docs with current source
-
-- Correct search_with_vector fallback wording in README
-
-- Clarify search fallback conditions in README
-
-### Fixed
-
-- **debt:** Resolve T1 Rust and docs debt issues
-
-- **spi:** Use sort_by_key for fact knowledge ordering
-
-- **runtime:** Remove redundant closure in vector reindex
-
-- **runtime:** Preserve zero-candidate blank memory capture path
-
-- **write-lint:** Scan knowledge fields and align lint_write parity
-
-- **kernel:** Address PR #311 CI, inspector and mgr verification findings
-
-- **kernel:** Close Dual QC, inspector and mgr findings for PR #311
-
-- **kernel:** Close auto-fill transaction leak, retire index and spec accuracy
-
-- **cli:** Close Track 2 verifier gaps G1-G5
-
-- **cli:** Honor knowledge shorthand content and short-circuit mcp execute
-
-- **nshm:** Harden reasoner bridge concurrency, call ids and cancellation
-
-- **mind-viewer:** Skip read-only vector backfill and make failure copy mode-accurate
-
-- **nshm:** Re-check handle liveness after reserving a bridge start slot
-
-- **mind-viewer:** Check borrowed client access mode before preview backfill
-
-### Internal
-
-- **nshm:** Refresh nsh-api record and declaration assertions
-
-- **embed-nshm:** Refresh nsh-api record for v0.6 exports
-
-- **mind-viewer:** Bump agents-hub-nshm to 0.6.0
+- **New SQLite migration:** `0028_knowledge_vectors.sql` rebuilds the derived `vectors` cache with the `identity_hash` partition and adds the `knowledge_vectors` cache (`0001`-`0027` unchanged; `tooling/migrations/migrations.lock.json` updated). Existing derived rows are dropped and repopulated by `Mind::reindex_vectors()` or post-write auto-fill.
+- **`mindcore-nshm` API record:** `crates/mindcore-nshm/nsh-api/since.txt` stamps the additive `0.6.0` declarations (`search`, `reindexVectors`, `lintWrite`, `cognitionAppend`, Reasoner bridge types and supporting views); all published `0.2.0` and `0.4.0-rc.1` rows are preserved verbatim.
+- **`mindcore-embed-nshm` API record:** `crates/mindcore-embed-nshm/nsh-api/since.txt` stamps the additive `0.6.0` declarations; all published `0.5.0` rows are preserved verbatim.
+- **`mindcore-cli` `embed` feature remains opt-in (default OFF):** the default build stays network-free; `reindex` and `mind_reindex_vectors` are advertised only when compiled with `--features embed` and configured.
+- **Workspace and Native Shell pins:** workspace and internal `mindcore-*` pins align to `0.6.0`, `apps/mind-viewer` pins `agents-hub-nshm` at `0.6.0` in `nsh.{json,lock}`, and `fixtures/native-shell-consumer/nsh.{json,lock}` aligns to `0.6.0`.
 
 ## [0.5.0] - 2026-12-29
 
