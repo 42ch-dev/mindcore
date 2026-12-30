@@ -38,8 +38,72 @@ pub struct TenantConfig {
     pub allow_admin_writes: bool,
 }
 
+#[cfg(feature = "embed")]
+fn embed_args(args: &ConnectionArgs) -> (Option<&str>, Option<&str>) {
+    (
+        args.embed_endpoint
+            .as_deref()
+            .filter(|raw| !raw.trim().is_empty()),
+        args.embed_model
+            .as_deref()
+            .filter(|raw| !raw.trim().is_empty()),
+    )
+}
+
+/// Resolve the non-credential embedder configuration from CLI flags/env.
+///
+/// Both values configure one OpenAI-compatible HTTP embedder with no API key; one without the
+/// other is refused as invalid input.
+#[cfg(feature = "embed")]
+pub fn embed_config(args: &ConnectionArgs) -> Result<Option<(&str, &str)>, CliError> {
+    match embed_args(args) {
+        (Some(endpoint), Some(model)) => Ok(Some((endpoint, model))),
+        (Some(_), None) => Err(CliError::invalid_input(
+            "--embed-endpoint requires --embed-model (or MINDCORE_EMBED_MODEL)",
+        )),
+        (None, Some(_)) => Err(CliError::invalid_input(
+            "--embed-model requires --embed-endpoint (or MINDCORE_EMBED_ENDPOINT)",
+        )),
+        (None, None) => Ok(None),
+    }
+}
+
+/// Build the HTTP embedder when both endpoint and model are configured: probe once to learn the
+/// serving dimension, then rebuild with `dim: Some(dim)` so the identity is complete.
+#[cfg(feature = "embed")]
+pub fn embedder_from_args(
+    args: &ConnectionArgs,
+) -> Result<Option<Arc<dyn mindcore_runtime::Embedder>>, CliError> {
+    use mindcore_embed::{HttpEmbedder, HttpEmbedderConfig, Limits, ProviderPreset};
+
+    let Some((endpoint, model)) = embed_config(args)? else {
+        return Ok(None);
+    };
+    let config = |dim: Option<usize>| HttpEmbedderConfig {
+        endpoint: endpoint.to_owned(),
+        model: model.to_owned(),
+        provider: ProviderPreset::OpenAiCompat,
+        provider_id_override: None,
+        model_version: String::new(),
+        dim,
+        api_key: None,
+        limits: Limits::default(),
+        batch_size: 0,
+    };
+    let probe =
+        HttpEmbedder::new(config(None)).map_err(|err| CliError::invalid_input(err.to_string()))?;
+    let identity = probe
+        .probe()
+        .map_err(|err| CliError::invalid_input(format!("embedding probe failed: {err}")))?;
+    let embedder = HttpEmbedder::new(config(Some(identity.dim)))
+        .map_err(|err| CliError::invalid_input(err.to_string()))?;
+    Ok(Some(Arc::new(embedder)))
+}
+
 impl TenantConfig {
     pub fn from_args(args: &ConnectionArgs) -> Result<Self, CliError> {
+        #[cfg(feature = "embed")]
+        embed_config(args)?;
         let authority_root = args.authority_root.clone().ok_or_else(|| {
             CliError::invalid_input(format!(
                 "missing required --authority-root (or {ENV_AUTHORITY_ROOT})"

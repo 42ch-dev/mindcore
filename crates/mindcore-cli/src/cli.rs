@@ -7,6 +7,8 @@ use mindcore_runtime::OpenMode;
 use crate::meta::{
     ENV_AUTHORITY_ROOT, ENV_JOURNAL_DIR, ENV_MIND_ID, ENV_MODE, ENV_PRINCIPAL_ID, ENV_TENANT,
 };
+#[cfg(feature = "embed")]
+use crate::meta::{ENV_EMBED_ENDPOINT, ENV_EMBED_MODEL};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
 pub enum ModeArg {
@@ -73,6 +75,16 @@ pub struct ConnectionArgs {
     /// Flag-only by design: never controlled by environment variables.
     #[arg(long, global = true)]
     pub allow_admin_writes: bool,
+
+    /// OpenAI-compatible embeddings endpoint (non-credential; requires `--features embed`).
+    #[cfg(feature = "embed")]
+    #[arg(long, global = true, env = ENV_EMBED_ENDPOINT)]
+    pub embed_endpoint: Option<String>,
+
+    /// Embedding model name (non-credential; requires `--features embed`).
+    #[cfg(feature = "embed")]
+    #[arg(long, global = true, env = ENV_EMBED_MODEL)]
+    pub embed_model: Option<String>,
 }
 
 /// Single-binary Mindcore CLI, stdio MCP server, and embedded agent skill.
@@ -280,8 +292,51 @@ pub enum Command {
         command: KnowledgeCommand,
     },
 
-    /// Read the Mind's derived cognition records and `MindState`.
-    Cognition,
+    /// Read the Mind's derived cognition records and `MindState`, or append one record.
+    Cognition {
+        #[command(subcommand)]
+        command: Option<CognitionCommand>,
+    },
+
+    /// Read-only Write Lint precheck: judge one external write without writing anything.
+    #[command(name = "lint-write")]
+    LintWrite {
+        /// Write target kind: `memory`, `knowledge`, `cognition`, or `document`.
+        #[arg(long, value_enum)]
+        kind: LintWriteArg,
+
+        /// Memory capture content as a JSON object (e.g. `{"text":"..."}`).
+        #[arg(long, conflicts_with = "file")]
+        content_json: Option<String>,
+
+        /// `KnowledgeEntry` JSON string.
+        #[arg(long, conflicts_with = "file")]
+        entry_json: Option<String>,
+
+        /// Cognition record JSON string.
+        #[arg(long, conflicts_with = "file")]
+        record_json: Option<String>,
+
+        /// Source document text.
+        #[arg(long, conflicts_with = "file")]
+        text: Option<String>,
+
+        /// Path to a JSON or text file containing the payload (document text for `document`).
+        #[arg(long)]
+        file: Option<PathBuf>,
+
+        /// Subject identifier (memory kind).
+        #[arg(long)]
+        subject: Option<String>,
+
+        /// Context placement identifier (memory kind).
+        #[arg(long)]
+        context: Option<String>,
+
+        /// Optional JSON object for `extensions` (memory kind).
+        #[arg(long)]
+        extensions_json: Option<String>,
+    },
 
     /// Read pinned source documents and byte-range passages.
     Source {
@@ -342,6 +397,10 @@ pub enum Command {
         /// Opt-in: immediately promote captured candidate(s) (default: false; requires `--allow-admin-writes`, live `review` + `records_write` grants, and no `--journal-dir` in `shared_sqlite`).
         #[arg(long)]
         auto_promote: bool,
+
+        /// Read-only Write Lint precheck: print the report and return without writing (no admin flag needed).
+        #[arg(long)]
+        dry_run: bool,
     },
 
     /// Settle one capture through a host-injected Reasoner (advertised only when one is installed).
@@ -470,8 +529,47 @@ pub enum Command {
         digest: Option<String>,
     },
 
+    /// Admin write: embed and store vectors for documents, knowledge, and memory (requires
+    /// `--allow-admin-writes` and a configured embedder; only compiled with `--features embed`).
+    #[cfg(feature = "embed")]
+    Reindex,
+
     /// Run the stdio JSON-RPC 2.0 MCP server until stdin reaches EOF.
     Mcp,
+}
+
+#[derive(Clone, Debug, Subcommand)]
+pub enum CognitionCommand {
+    /// Admin write: append one validated cognition record (requires `--allow-admin-writes`).
+    Append {
+        /// Cognition record JSON string.
+        #[arg(long, conflicts_with = "file")]
+        record_json: Option<String>,
+
+        /// Path to a JSON file containing the cognition record.
+        #[arg(long, conflicts_with = "record_json")]
+        file: Option<PathBuf>,
+
+        /// Carrier revision the caller observed before this append.
+        #[arg(long)]
+        expected_carrier_revision: u64,
+
+        /// Mandatory idempotency key (1..=128 bytes, no control characters).
+        #[arg(long)]
+        idempotency_key: String,
+
+        /// Read-only Write Lint precheck: print the report and return without writing.
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum LintWriteArg {
+    Memory,
+    Knowledge,
+    Cognition,
+    Document,
 }
 
 #[derive(Clone, Debug, Subcommand)]
@@ -515,6 +613,10 @@ pub enum KnowledgeCommand {
         /// Mandatory idempotency key (1..=128 bytes, no control characters).
         #[arg(long)]
         idempotency_key: String,
+
+        /// Read-only Write Lint precheck: print the report and return without writing.
+        #[arg(long)]
+        dry_run: bool,
     },
 
     /// Admin write: supersede a knowledge entry with another live entry (requires `--allow-admin-writes`).
@@ -593,6 +695,10 @@ pub enum MemoryCommand {
         /// Path to a JSON file containing the replacement content object.
         #[arg(long, conflicts_with = "content_json")]
         file: Option<PathBuf>,
+
+        /// Read-only Write Lint precheck: print the report and return without writing.
+        #[arg(long)]
+        dry_run: bool,
     },
 
     /// Admin write: tombstone one live memory record (requires `--allow-admin-writes`).
@@ -668,6 +774,10 @@ pub enum SourceCommand {
         /// Mandatory request id / idempotency key (1..=128 bytes, no control characters).
         #[arg(long)]
         request_id: String,
+
+        /// Read-only Write Lint precheck: print the report and return without writing.
+        #[arg(long)]
+        dry_run: bool,
     },
 
     /// Admin write: import UTF-8 source files as a create-only batch (requires `--allow-admin-writes`).

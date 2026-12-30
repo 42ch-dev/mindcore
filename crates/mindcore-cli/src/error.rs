@@ -73,14 +73,19 @@ impl CliError {
     pub fn capability_unavailable(operation: &str) -> Self {
         let mut details = Map::new();
         details.insert("operation".to_owned(), Value::String(operation.to_owned()));
+        let provider = if operation == "reindex" {
+            "Embedder"
+        } else {
+            "Reasoner"
+        };
         details.insert(
             "required_provider".to_owned(),
-            Value::String("Reasoner".to_owned()),
+            Value::String(provider.to_owned()),
         );
         Self::new(
             "CAPABILITY_UNAVAILABLE",
             format!(
-                "'{operation}' is not installed in this binary; compose a MindcoreCliBuilder with an injected Reasoner provider to enable it"
+                "'{operation}' is not installed in this binary; compose a MindcoreCliBuilder with an injected {provider} provider to enable it"
             ),
             Some(Value::Object(details)),
             EXIT_INVALID_INPUT,
@@ -93,17 +98,27 @@ impl CliError {
             .as_ref()
             .and_then(|d| d.get("reason"))
             .and_then(Value::as_str);
+        let write_lint = reject
+            .details
+            .as_ref()
+            .and_then(|d| d.get("code"))
+            .and_then(Value::as_str)
+            == Some("WRITE_LINT_FAILED");
 
-        let (code, exit_code) = match reason {
-            Some("READ_ONLY_SECONDARY") => ("READ_ONLY_SECONDARY", EXIT_NOT_AUTHORIZED),
-            Some("NOT_INITIALIZED") => ("NOT_INITIALIZED", EXIT_NOT_FOUND),
-            Some("WRITER_LOCKED") => ("WRITER_LOCKED", EXIT_CONFLICT),
-            Some("SPACE_FROZEN") => ("SPACE_FROZEN", EXIT_CONFLICT),
-            Some("HARD_LINK_REFUSED") => ("HARD_LINK_REFUSED", EXIT_NOT_AUTHORIZED),
-            Some("MIGRATION_REQUIRED") => ("MIGRATION_REQUIRED", EXIT_CONFLICT),
-            Some("STORE_TIMEOUT") => ("STORE_TIMEOUT", EXIT_CONFLICT),
-            Some("STORE_ALREADY_OPEN") => ("STORE_ALREADY_OPEN", EXIT_CONFLICT),
-            _ => reject_mapping(reject.code),
+        let (code, exit_code) = if write_lint {
+            ("WRITE_LINT_FAILED", EXIT_INVALID_INPUT)
+        } else {
+            match reason {
+                Some("READ_ONLY_SECONDARY") => ("READ_ONLY_SECONDARY", EXIT_NOT_AUTHORIZED),
+                Some("NOT_INITIALIZED") => ("NOT_INITIALIZED", EXIT_NOT_FOUND),
+                Some("WRITER_LOCKED") => ("WRITER_LOCKED", EXIT_CONFLICT),
+                Some("SPACE_FROZEN") => ("SPACE_FROZEN", EXIT_CONFLICT),
+                Some("HARD_LINK_REFUSED") => ("HARD_LINK_REFUSED", EXIT_NOT_AUTHORIZED),
+                Some("MIGRATION_REQUIRED") => ("MIGRATION_REQUIRED", EXIT_CONFLICT),
+                Some("STORE_TIMEOUT") => ("STORE_TIMEOUT", EXIT_CONFLICT),
+                Some("STORE_ALREADY_OPEN") => ("STORE_ALREADY_OPEN", EXIT_CONFLICT),
+                _ => reject_mapping(reject.code),
+            }
         };
 
         Self::new(
@@ -214,6 +229,39 @@ mod tests {
             message: "msg".to_owned(),
             details,
         }
+    }
+
+    #[test]
+    fn maps_write_lint_failed_top_level_preserving_details() {
+        let mut details = Map::new();
+        details.insert(
+            "code".to_owned(),
+            Value::String("WRITE_LINT_FAILED".to_owned()),
+        );
+        details.insert(
+            "violations".to_owned(),
+            Value::Array(vec![serde_json::json!({
+                "rule": "secret_leak",
+                "field": "content.text",
+                "message": "content looks like a credential or secret",
+                "hint": "remove secrets and credentials before writing"
+            })]),
+        );
+        details.insert(
+            "retry_class".to_owned(),
+            Value::String("terminal".to_owned()),
+        );
+        let err = CliError::from_reject(SpokeReject {
+            code: SpokeRejectCode::InvalidInput,
+            message: "write failed lint checks".to_owned(),
+            details: Some(details),
+        });
+        assert_eq!(err.code, "WRITE_LINT_FAILED");
+        assert_eq!(err.exit_code, EXIT_INVALID_INPUT);
+        let details = err.details.expect("details preserved");
+        assert_eq!(details["code"], "WRITE_LINT_FAILED");
+        assert_eq!(details["retry_class"], "terminal");
+        assert_eq!(details["violations"][0]["rule"], "secret_leak");
     }
 
     #[test]

@@ -12,12 +12,14 @@ pub use context::RuntimeComposition;
 use std::io::{self, Write};
 use std::path::Path;
 
-use mindcore_runtime::{KnowledgeAdoptRequest, KnowledgeEntry, MemoryCandidatesReviewDecision};
+use mindcore_runtime::{
+    KnowledgeAdoptRequest, KnowledgeEntry, MemoryCandidatesReviewDecision, WriteLintRequest,
+};
 use serde_json::{json, Value};
 
 use crate::cli::{
-    CandidatesCommand, Command, GrantCommand, KnowledgeCommand, MemoryCommand, MindCommand,
-    SourceCommand, SubjectCommand,
+    CandidatesCommand, CognitionCommand, Command, GrantCommand, KnowledgeCommand, LintWriteArg,
+    MemoryCommand, MindCommand, SourceCommand, SubjectCommand,
 };
 use crate::context::{block_on, open_mind_with, open_store_with, MindConfig, TenantConfig};
 use crate::error::CliError;
@@ -52,6 +54,14 @@ pub(crate) fn execute_command_with(
         Command::Deliberate { .. } if !app.installed_deliberate() => {
             return Err(CliError::capability_unavailable("deliberate"));
         }
+        #[cfg(feature = "embed")]
+        Command::Reindex if !app.installed_reindex() => {
+            return Err(CliError::capability_unavailable("reindex"));
+        }
+        #[cfg(feature = "embed")]
+        Command::Reindex if !conn.allow_admin_writes => {
+            return Err(CliError::admin_writes_disabled("reindex"));
+        }
         Command::Review { .. } if !conn.allow_admin_writes => {
             return Err(CliError::admin_writes_disabled("review"));
         }
@@ -60,6 +70,11 @@ pub(crate) fn execute_command_with(
         }
         Command::WriteReceipt { .. } if !conn.allow_admin_writes => {
             return Err(CliError::admin_writes_disabled("write-receipt"));
+        }
+        Command::Cognition {
+            command: Some(CognitionCommand::Append { .. }),
+        } if !conn.allow_admin_writes => {
+            return Err(CliError::admin_writes_disabled("cognition append"));
         }
         Command::Knowledge {
             command: KnowledgeCommand::Put { .. },
@@ -107,7 +122,9 @@ pub(crate) fn execute_command_with(
             return Err(CliError::admin_writes_disabled("grant revoke"));
         }
         Command::Capture {
-            auto_promote: true, ..
+            auto_promote: true,
+            dry_run: false,
+            ..
         } if !conn.allow_admin_writes => {
             return Err(CliError::admin_writes_disabled("capture --auto-promote"));
         }
@@ -266,6 +283,7 @@ pub(crate) fn execute_command_with(
                         idempotency_key,
                         content_json,
                         file,
+                        dry_run,
                     } => {
                         let raw = read_json_input(
                             content_json.as_deref(),
@@ -273,15 +291,28 @@ pub(crate) fn execute_command_with(
                             "--content-json / --file",
                         )?;
                         let content = ops::parse_json_object(&raw, "--content-json / --file")?;
-                        ops::memory_update(
-                            mind,
-                            config.allow_admin_writes,
-                            &record_id,
-                            expected_revision,
-                            &idempotency_key,
-                            content,
-                        )
-                        .await
+                        if dry_run {
+                            ops::lint_write(
+                                mind,
+                                WriteLintRequest::Memory {
+                                    subject: String::new(),
+                                    context: None,
+                                    content,
+                                    extensions: None,
+                                },
+                            )
+                            .await
+                        } else {
+                            ops::memory_update(
+                                mind,
+                                config.allow_admin_writes,
+                                &record_id,
+                                expected_revision,
+                                &idempotency_key,
+                                content,
+                            )
+                            .await
+                        }
                     }
                     MemoryCommand::Delete {
                         record_id,
@@ -431,6 +462,7 @@ pub(crate) fn execute_command_with(
                         file,
                         expected_base_revision,
                         idempotency_key,
+                        dry_run,
                     } => {
                         let raw = read_json_input(
                             entry_json.as_deref(),
@@ -440,14 +472,24 @@ pub(crate) fn execute_command_with(
                         let entry: KnowledgeEntry = serde_json::from_str(&raw).map_err(|err| {
                             CliError::invalid_input(format!("invalid KnowledgeEntry JSON: {err}"))
                         })?;
-                        ops::knowledge_put(
-                            mind,
-                            config.allow_admin_writes,
-                            entry,
-                            expected_base_revision,
-                            &idempotency_key,
-                        )
-                        .await
+                        if dry_run {
+                            ops::lint_write(
+                                mind,
+                                WriteLintRequest::Knowledge {
+                                    entry: Box::new(entry),
+                                },
+                            )
+                            .await
+                        } else {
+                            ops::knowledge_put(
+                                mind,
+                                config.allow_admin_writes,
+                                entry,
+                                expected_base_revision,
+                                &idempotency_key,
+                            )
+                            .await
+                        }
                     }
                     KnowledgeCommand::Supersede {
                         entry_id,
@@ -486,7 +528,127 @@ pub(crate) fn execute_command_with(
                         ops::knowledge_history(mind, &entry_id).await
                     }
                 },
-                Command::Cognition => ops::cognition_read(mind).await,
+                Command::Cognition { command } => match command {
+                    None => ops::cognition_read(mind).await,
+                    Some(CognitionCommand::Append {
+                        record_json,
+                        file,
+                        expected_carrier_revision,
+                        idempotency_key,
+                        dry_run,
+                    }) => {
+                        let raw = read_json_input(
+                            record_json.as_deref(),
+                            file.as_deref(),
+                            "--record-json / --file",
+                        )?;
+                        let record = ops::parse_json_object(&raw, "--record-json / --file")?;
+                        if dry_run {
+                            ops::lint_write(
+                                mind,
+                                WriteLintRequest::Cognition {
+                                    record: Box::new(record),
+                                },
+                            )
+                            .await
+                        } else {
+                            ops::cognition_append(
+                                mind,
+                                config.allow_admin_writes,
+                                record,
+                                expected_carrier_revision,
+                                &idempotency_key,
+                            )
+                            .await
+                        }
+                    }
+                },
+                Command::LintWrite {
+                    kind,
+                    content_json,
+                    entry_json,
+                    record_json,
+                    text,
+                    file,
+                    subject,
+                    context,
+                    extensions_json,
+                } => {
+                    let request = match kind {
+                        LintWriteArg::Memory => {
+                            let raw = read_json_input(
+                                content_json.as_deref(),
+                                file.as_deref(),
+                                "--content-json / --file",
+                            )?;
+                            let content = ops::parse_json_object(&raw, "--content-json / --file")?;
+                            let extensions = match extensions_json.as_deref() {
+                                Some(raw) => {
+                                    Some(ops::parse_json_object(raw, "--extensions-json")?)
+                                }
+                                None => None,
+                            };
+                            WriteLintRequest::Memory {
+                                subject: subject.unwrap_or_default(),
+                                context,
+                                content,
+                                extensions,
+                            }
+                        }
+                        LintWriteArg::Knowledge => {
+                            let raw = read_json_input(
+                                entry_json.as_deref(),
+                                file.as_deref(),
+                                "--entry-json / --file",
+                            )?;
+                            let entry: KnowledgeEntry =
+                                serde_json::from_str(&raw).map_err(|err| {
+                                    CliError::invalid_input(format!(
+                                        "invalid KnowledgeEntry JSON: {err}"
+                                    ))
+                                })?;
+                            WriteLintRequest::Knowledge {
+                                entry: Box::new(entry),
+                            }
+                        }
+                        LintWriteArg::Cognition => {
+                            let raw = read_json_input(
+                                record_json.as_deref(),
+                                file.as_deref(),
+                                "--record-json / --file",
+                            )?;
+                            let record = ops::parse_json_object(&raw, "--record-json / --file")?;
+                            WriteLintRequest::Cognition {
+                                record: Box::new(record),
+                            }
+                        }
+                        LintWriteArg::Document => {
+                            let content = match (text, file) {
+                                (Some(text), None) => text,
+                                (None, Some(path)) => {
+                                    std::fs::read_to_string(&path).map_err(|err| {
+                                        CliError::invalid_input(format!(
+                                            "failed to read {}: {err}",
+                                            path.display()
+                                        ))
+                                    })?
+                                }
+                                (None, None) => {
+                                    return Err(CliError::invalid_input(
+                                        "document lint requires --text or --file",
+                                    ));
+                                }
+                                (Some(_), Some(_)) => {
+                                    return Err(CliError::invalid_input(
+                                        "--text and --file are mutually exclusive",
+                                    ));
+                                }
+                            };
+                            WriteLintRequest::Document { text: content }
+                        }
+                    };
+                    ops::lint_write(mind, request).await
+                }
                 Command::Source { command } => match command {
                     SourceCommand::Read { entry_id, version } => {
                         ops::read_source(mind, &entry_id, version).await
@@ -503,6 +665,7 @@ pub(crate) fn execute_command_with(
                         file,
                         expected_base_revision,
                         request_id,
+                        dry_run,
                     } => {
                         let content = match (text, file) {
                             (Some(text), None) => text,
@@ -525,17 +688,22 @@ pub(crate) fn execute_command_with(
                                 ));
                             }
                         };
-                        ops::source_write(
-                            mind,
-                            config.allow_admin_writes,
-                            SourceWriteParams {
-                                entry_id: &entry_id,
-                                content: &content,
-                                expected_base_revision,
-                                request_id: &request_id,
-                            },
-                        )
-                        .await
+                        if dry_run {
+                            ops::lint_write(mind, WriteLintRequest::Document { text: content })
+                                .await
+                        } else {
+                            ops::source_write(
+                                mind,
+                                config.allow_admin_writes,
+                                SourceWriteParams {
+                                    entry_id: &entry_id,
+                                    content: &content,
+                                    expected_base_revision,
+                                    request_id: &request_id,
+                                },
+                            )
+                            .await
+                        }
                     }
                     SourceCommand::Import { batch_id, files } => {
                         let mut documents = Vec::with_capacity(files.len());
@@ -570,6 +738,7 @@ pub(crate) fn execute_command_with(
                     source_ref,
                     extensions_json,
                     auto_promote,
+                    dry_run,
                 } => {
                     let content_val = match (content, content_json) {
                         (Some(text), None) => json!({ "text": text }),
@@ -600,6 +769,18 @@ pub(crate) fn execute_command_with(
                         Some(raw) => Some(ops::parse_rfc3339(raw, "occurred_at")?),
                         None => None,
                     };
+                    if dry_run {
+                        return ops::lint_write(
+                            mind,
+                            WriteLintRequest::Memory {
+                                subject,
+                                context,
+                                content: content_val,
+                                extensions: Some(extensions),
+                            },
+                        )
+                        .await;
+                    }
                     let params = CaptureParams {
                         subject: &subject,
                         content: content_val,
@@ -765,6 +946,8 @@ pub(crate) fn execute_command_with(
                     )
                     .await
                 }
+                #[cfg(feature = "embed")]
+                Command::Reindex => ops::reindex_vectors(mind).await,
                 Command::Mcp => Err(CliError::mcp_requires_serve_stdio()),
             }
         }

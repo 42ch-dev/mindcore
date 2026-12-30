@@ -47,8 +47,8 @@ use crate::context::RuntimeComposition;
 use crate::error::{CliError, EXIT_INTERNAL, EXIT_INVALID_INPUT};
 use crate::mcp::{self, ToolDescriptor};
 use crate::meta::{
-    ADMIN_MCP_TOOLS, DEFAULT_MCP_TOOLS, SKILL_DELIBERATION_MD, SKILL_MD, SKILL_REASONER_MD,
-    TOOL_ABSORB, TOOL_DELIBERATE,
+    ADMIN_MCP_TOOLS, DEFAULT_MCP_TOOLS, SKILL_DELIBERATION_MD, SKILL_EMBED_MD, SKILL_MD,
+    SKILL_REASONER_MD, TOOL_ABSORB, TOOL_DELIBERATE, TOOL_REINDEX_VECTORS,
 };
 
 /// Handler invoked for a consumer-supplied custom MCP tool.
@@ -208,6 +208,7 @@ impl MindcoreCliBuilder {
             mcp_command: self.mcp_command,
             skill_addendum: self.skill_addendum,
             custom_tools: self.custom_tools,
+            embed_configured: false,
         }
     }
 }
@@ -221,6 +222,9 @@ pub struct MindcoreApp {
     mcp_command: String,
     skill_addendum: Option<String>,
     custom_tools: Vec<CustomTool>,
+    /// Pure embed configuration (complete endpoint + model) for this invocation; never derived
+    /// from a network probe.
+    embed_configured: bool,
 }
 
 impl MindcoreApp {
@@ -231,6 +235,54 @@ impl MindcoreApp {
 
     pub fn runtime(&self) -> &RuntimeComposition {
         &self.runtime
+    }
+
+    /// The effective runtime for one invocation: the composed runtime plus an HTTP embedder built
+    /// from `--embed-endpoint`/`--embed-model` when both are configured and none is already injected.
+    /// Partial embed configuration is always refused, even when an embedder is already injected.
+    pub fn runtime_for(&self, conn: &ConnectionArgs) -> Result<RuntimeComposition, CliError> {
+        #[cfg(not(feature = "embed"))]
+        {
+            let _ = conn;
+            Ok(self.runtime.clone())
+        }
+        #[cfg(feature = "embed")]
+        {
+            let mut runtime = self.runtime.clone();
+            let configured = crate::context::embed_config(conn)?;
+            if configured.is_some() && runtime.providers.embedder.is_none() {
+                if let Some(embedder) = crate::context::embedder_from_args(conn)? {
+                    runtime.providers.embedder = Some(embedder);
+                }
+            }
+            Ok(runtime)
+        }
+    }
+
+    pub(crate) fn with_runtime(mut self, runtime: RuntimeComposition) -> Self {
+        self.runtime = runtime;
+        self
+    }
+
+    /// Bind the pure embed configuration from `conn` without probing the endpoint.
+    pub(crate) fn configured_for(self, conn: &ConnectionArgs) -> Self {
+        #[cfg(feature = "embed")]
+        {
+            let mut this = self;
+            this.embed_configured = crate::context::embed_config(conn).ok().flatten().is_some();
+            this
+        }
+        #[cfg(not(feature = "embed"))]
+        {
+            let _ = conn;
+            self
+        }
+    }
+
+    /// Whether `reindex` / `mind_reindex_vectors` is installed and configured.
+    pub fn installed_reindex(&self) -> bool {
+        cfg!(feature = "embed")
+            && (self.runtime.providers.embedder.is_some() || self.embed_configured)
     }
 
     pub fn providers(&self) -> &MindProviders {
@@ -294,17 +346,21 @@ impl MindcoreApp {
             || ADMIN_MCP_TOOLS.contains(&name)
             || name == TOOL_ABSORB
             || name == TOOL_DELIBERATE
+            || name == TOOL_REINDEX_VECTORS
     }
 
     /// The advertised MCP tool registry for this composition: built-in tools filtered by installed
     /// capabilities, plus custom tools. A custom tool colliding with a built-in or an earlier
     /// custom tool is omitted (fail-closed) so built-ins are never shadowed or duplicated.
     pub fn tool_registry(&self) -> Vec<ToolDescriptor> {
-        let mut specs: Vec<ToolDescriptor> =
-            mcp::tool_registry_for(self.installed_absorb(), self.installed_deliberate())
-                .into_iter()
-                .map(ToolDescriptor::from)
-                .collect();
+        let mut specs: Vec<ToolDescriptor> = mcp::tool_registry_for(
+            self.installed_absorb(),
+            self.installed_deliberate(),
+            self.installed_reindex(),
+        )
+        .into_iter()
+        .map(ToolDescriptor::from)
+        .collect();
         let mut seen: Vec<&str> = Vec::new();
         for tool in &self.custom_tools {
             if Self::is_builtin_tool(&tool.name) || seen.contains(&tool.name.as_str()) {
@@ -341,6 +397,9 @@ impl MindcoreApp {
         if self.installed_deliberate() {
             sections.push(SKILL_DELIBERATION_MD);
         }
+        if self.installed_reindex() {
+            sections.push(SKILL_EMBED_MD);
+        }
         if let Some(addendum) = &self.skill_addendum {
             sections.push(addendum.as_str());
         }
@@ -364,7 +423,33 @@ impl MindcoreApp {
         if let Some(conflict) = self.custom_tool_conflict() {
             return Err(CliError::invalid_input(conflict));
         }
-        crate::execute_command_with(conn, command, self)
+        self.gate_reindex(conn, &command)?;
+        if matches!(command, Command::Mcp) {
+            return Err(CliError::mcp_requires_serve_stdio());
+        }
+        let effective = self.clone().with_runtime(self.runtime_for(conn)?);
+        crate::execute_command_with(conn, command, &effective)
+    }
+
+    /// Fail fast on unconfigured `reindex` or a missing `--allow-admin-writes` before probing.
+    pub(crate) fn gate_reindex(
+        &self,
+        conn: &ConnectionArgs,
+        command: &Command,
+    ) -> Result<(), CliError> {
+        #[cfg(feature = "embed")]
+        if matches!(command, Command::Reindex) {
+            let configured =
+                self.installed_reindex() || crate::context::embed_config(conn)?.is_some();
+            if !configured {
+                return Err(CliError::capability_unavailable("reindex"));
+            }
+            if !conn.allow_admin_writes {
+                return Err(CliError::admin_writes_disabled("reindex"));
+            }
+        }
+        let _ = (conn, command);
+        Ok(())
     }
 
     /// Run the stdio JSON-RPC 2.0 MCP server with the default line-size limit.
@@ -402,8 +487,12 @@ impl MindcoreApp {
 
     /// Execute this application against explicit arguments (excluding the program name? no —
     /// same shape as `std::env::args`, the first element is the program name).
-    pub fn run_from(self, raw_args: Vec<String>) -> i32 {
+    pub fn run_from(mut self, raw_args: Vec<String>) -> i32 {
         let wants_json = raw_args.iter().any(|a| a == "--json");
+        #[cfg(feature = "embed")]
+        {
+            self.embed_configured = Self::embed_configured_in_raw(&raw_args);
+        }
 
         let cli = match self.parse_cli(&raw_args) {
             Ok(cli) => cli,
@@ -427,6 +516,8 @@ impl MindcoreApp {
             }
         };
 
+        self = self.configured_for(&cli.conn);
+
         if cli.skill {
             let mut out = io::stdout().lock();
             let text = self.skill_text();
@@ -442,7 +533,17 @@ impl MindcoreApp {
             return err.exit_code;
         };
 
+        if let Err(err) = self.gate_reindex(&cli.conn, &command) {
+            crate::emit_error(&err, cli.conn.json);
+            return err.exit_code;
+        }
+
         if matches!(command, Command::Mcp) {
+            #[cfg(feature = "embed")]
+            if let Err(err) = crate::context::embed_config(&cli.conn) {
+                crate::emit_error(&err, cli.conn.json);
+                return err.exit_code;
+            }
             let stdin = io::stdin();
             let stdout = io::stdout();
             let mut reader = stdin.lock();
@@ -455,6 +556,14 @@ impl MindcoreApp {
                     cli_err.exit_code
                 }
             };
+        }
+
+        match self.runtime_for(&cli.conn) {
+            Ok(runtime) => self = self.with_runtime(runtime),
+            Err(err) => {
+                crate::emit_error(&err, cli.conn.json);
+                return err.exit_code;
+            }
         }
 
         match self.execute(&cli.conn, command) {
@@ -474,6 +583,29 @@ impl MindcoreApp {
         }
     }
 
+    #[cfg(feature = "embed")]
+    fn embed_configured_in_raw(raw_args: &[String]) -> bool {
+        use crate::meta::{ENV_EMBED_ENDPOINT, ENV_EMBED_MODEL};
+        fn present(value: Option<&str>) -> bool {
+            value.is_some_and(|val| !val.trim().is_empty())
+        }
+        let mut endpoint = std::env::var(ENV_EMBED_ENDPOINT).ok();
+        let mut model = std::env::var(ENV_EMBED_MODEL).ok();
+        let mut iter = raw_args.iter().skip(1);
+        while let Some(arg) = iter.next() {
+            if arg == "--embed-endpoint" {
+                endpoint = iter.next().cloned();
+            } else if let Some(value) = arg.strip_prefix("--embed-endpoint=") {
+                endpoint = Some(value.to_owned());
+            } else if arg == "--embed-model" {
+                model = iter.next().cloned();
+            } else if let Some(value) = arg.strip_prefix("--embed-model=") {
+                model = Some(value.to_owned());
+            }
+        }
+        present(endpoint.as_deref()) && present(model.as_deref())
+    }
+
     fn parse_cli(&self, raw_args: &[String]) -> Result<Cli, clap::Error> {
         let mut cmd = Cli::command();
         if !self.installed_absorb() {
@@ -482,6 +614,10 @@ impl MindcoreApp {
         #[cfg(feature = "deliberation")]
         if !self.installed_deliberate() {
             cmd = cmd.mut_subcommand("deliberate", |sub| sub.hide(true));
+        }
+        #[cfg(feature = "embed")]
+        if !self.installed_reindex() {
+            cmd = cmd.mut_subcommand("reindex", |sub| sub.hide(true));
         }
         let matches = cmd.try_get_matches_from(raw_args)?;
         Cli::from_arg_matches(&matches)
