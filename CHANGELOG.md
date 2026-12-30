@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.6.2] - 2026-12-30
+
+_No user-visible changes._
+
 ## [0.6.1] - 2026-12-30
 
 ### Added
