@@ -8,10 +8,11 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use mindcore_nshm::{
-    CognitionAppendInput, CreateMindOptions, DocumentWriteRequest, FrameEmbeddingIdentity,
+    AssembleMindFrameInput, ChannelReadinessKind, CognitionAppendInput, CreateMindOptions,
+    DocumentWriteRequest, EnsureSubjectInput, FrameEmbeddingIdentity, FrameRetrievalInput,
     FrameVectorQuery, GrantIssueInput, KnowledgeListPageOptions, KnowledgePutWriteRequest,
-    MindHandle, MindcoreClient, OpenClientOptions, OpenModeKind, RecordsListInput, WriteLintInput,
-    WriteLintKind, WriteOperationKind, WriteReceiptQuery, WriteReceiptState,
+    MindHandle, MindcoreClient, OpenClientOptions, OpenModeKind, RecallInput, RecordsListInput,
+    WriteLintInput, WriteLintKind, WriteOperationKind, WriteReceiptQuery, WriteReceiptState,
 };
 use mindcore_runtime::{Embedder, EmbeddingIdentity, SpiError};
 use nsh_core::JsonValue;
@@ -361,6 +362,122 @@ async fn search_ranks_lexically_and_with_an_explicit_vector_and_validates_inputs
         .await
         .expect("another identity answers")
         .is_empty()
+    );
+
+    embedded.with_mut(|handle| handle.close());
+    handle.with_mut(|handle| handle.close());
+    shutdown(client).await;
+}
+
+#[tokio::test]
+async fn frame_vector_readiness_flips_to_served_after_reindex_backfill() {
+    let dir = TempDir::new().expect("a temporary root");
+    let root = dir.path().join("authority");
+    let client = open(&root).await;
+    create(&client, MIND).await;
+    let handle = open_handle(&client, MIND).await;
+    MindHandle::ensure_subject(
+        handle.clone(),
+        EnsureSubjectInput {
+            subject_id: SUBJECT.to_owned(),
+        },
+    )
+    .await
+    .expect("the subject registers");
+    MindHandle::knowledge_put(
+        handle.clone(),
+        KnowledgePutWriteRequest {
+            idempotency_key: "v06-backfill-fact".to_owned(),
+            entry: knowledge_entry_json(ENTRY, "the north gate closes at dusk"),
+            expected_base_revision: None,
+        },
+    )
+    .await
+    .expect("the fact is written");
+    MindHandle::write_document(
+        handle.clone(),
+        DocumentWriteRequest {
+            idempotency_key: "v06-backfill-doc".to_owned(),
+            entry_id: DOCUMENT.to_owned(),
+            bytes: DOCUMENT_BODY.to_owned(),
+            expected_base_revision: None,
+        },
+    )
+    .await
+    .expect("the document is written");
+
+    let input = || AssembleMindFrameInput {
+        recall: RecallInput {
+            subject: SUBJECT.to_owned(),
+            selection: json!({ "mode": "subject_all" }),
+            max_items: 10,
+            max_bytes: None,
+            query: None,
+            cursor: None,
+        },
+        counterparty_id: "cp_backfill".to_owned(),
+        scene_ctx: "vector readiness".to_owned(),
+        retrieval: FrameRetrievalInput {
+            text: "north gate closes at dusk".to_owned(),
+            query: Some(vector_query()),
+            k: 10,
+            per_document_cap: 5,
+        },
+        budget: 4096,
+        min_reserve: None,
+        now: "2026-12-26T12:00:00Z".to_owned(),
+        host_ext: None,
+        watermark: None,
+    };
+
+    // Before any embedder/backfill the vector channel has no comparable row under the query
+    // identity, so the frame reports it unavailable.
+    let before = MindHandle::assemble_mind_frame(handle.clone(), input())
+        .await
+        .expect("the pre-backfill frame assembles");
+    let readiness = before
+        .completeness_flags
+        .retrieval_readiness
+        .as_ref()
+        .expect("the frame reports retrieval readiness");
+    assert_eq!(readiness.lexical, ChannelReadinessKind::Served);
+    assert_eq!(readiness.vector, ChannelReadinessKind::Unavailable);
+
+    // Install the deterministic embedder, then backfill through the public reindex export.
+    client.with_mut(|client| client.set_embedder(Some(ScriptedEmbedder::new())));
+    let embedded = open_handle(&client, MIND).await;
+    let report = MindHandle::reindex_vectors(embedded.clone())
+        .await
+        .expect("reindex with an embedder answers a report");
+    assert!(
+        report.document_sections > 0,
+        "the document section is embedded: {report:?}"
+    );
+    assert!(
+        report.knowledge_entries > 0,
+        "the fact entry is embedded: {report:?}"
+    );
+    assert_eq!(report.memory_records, 0);
+    assert!(report.batches > 0, "provider batches were called");
+
+    // The same vector query now ranks the stored vectors under the matching identity.
+    let after = MindHandle::assemble_mind_frame(embedded.clone(), input())
+        .await
+        .expect("the post-backfill frame assembles");
+    let readiness = after
+        .completeness_flags
+        .retrieval_readiness
+        .as_ref()
+        .expect("the frame reports retrieval readiness");
+    assert_eq!(readiness.lexical, ChannelReadinessKind::Served);
+    assert_eq!(readiness.vector, ChannelReadinessKind::Served);
+    assert!(
+        after
+            .facts
+            .iter()
+            .any(|item| item.get("entry_id").and_then(JsonValue::as_str) == Some(ENTRY)),
+        "the fact is ranked into the frame: {:?}",
+        after.facts
     );
 
     embedded.with_mut(|handle| handle.close());
