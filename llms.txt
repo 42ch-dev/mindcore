@@ -1,28 +1,35 @@
 # Mindcore
 
-> Mindcore is a zero-network embedded Rust core that keeps a Mind's memory, knowledge, and cognition in separate records with provenance and exposes them through plain calls, a typed Native Shell module, a CLI and stdio MCP server, and a SPOKE Connect peer host.
+> Mindcore is a zero-network embedded Rust core that keeps a Mind's memory, knowledge, and cognition in separate records with provenance and deterministic Write Lint, with optional semantic retrieval over identity-partitioned vectors, exposed through plain Rust calls, a SPOKE Connect peer host, a typed Native Shell module with a pull-based Reasoner bridge, and a three-tier CLI and stdio MCP interface.
 
-Mindcore has no HTTP API and moves no data between stores. Every form reads and writes the same SQLite store through `mindcore-sqlite` under live-grant admission. Optional semantic embeddings and the canonical shared `EmbeddingIdentity` live in the outer `mindcore-embed` adapter crate.
+Mindcore has no HTTP API and moves no data between stores. Every form reads and writes the same SQLite store through `mindcore-sqlite` under live-grant admission. Optional semantic embeddings and the canonical shared `EmbeddingIdentity` live in the outer `mindcore-embed` adapter crate. On the CLI and stdio MCP, 15 least-privilege tools are on by default, admin writes require `--allow-admin-writes`, provider tools such as `mind_absorb`, `mind_deliberate`, and `mind_reindex_vectors` are capability-gated, and `--skill` prints the embedded agent skill.
 
 ## Consumer and embedding agents
 
-- [README](README.md): Product overview, install commands, and links to the main guides
+- [README](README.md): Product overview, install commands, highlights for semantic retrieval, Write Lint, CLI and MCP tool tiers, and the Native Shell Reasoner bridge
 - [README (Chinese)](README.zh-CN.md): Chinese mirror of the product overview
 - [Quick start with one Mind in process](docs/quickstart.md): Guided tutorial for creating a Mind, capturing, reviewing, recalling, writing the carrier, importing sources, and using the Native Shell module
-- [Concepts](docs/concepts.md): Record model, revisions, provenance, search, the unified MindFrame, and the trust boundary
-- [Use the CLI and stdio MCP server](docs/cli-mcp.md): Flags, environment variables, access modes, subcommands, MCP tools, and library composition
+- [Concepts](docs/concepts.md): Record model, revisions, provenance, lexical and vector search, the unified `MindFrame` with query-ranked `fact_knowledge` and `retrieval_readiness`, and the trust boundary
+- [Use the CLI and stdio MCP server](docs/cli-mcp.md): Flags, access modes, Write Lint prechecks (`lint-write`, `--dry-run`), default least-privilege tools, opt-in admin writes, capability-gated provider tools, the opt-in `embed` feature (`reindex` and `mind_reindex_vectors`), and `--skill`
 - [Serve a peer](docs/serving.md): SPOKE Connect host obligations, daemon configuration, and served-operation wiring
 - [Storage compatibility](docs/storage-compatibility.md): Multi-process locking, open matrix, schema refusals, and migration rules
 - [SemVer and storage compatibility policy](docs/semver.md): Publish scope, Cargo feature contract, and versioning rules
 - [Agent skill entry](.agents/skills/mindcore/SKILL.md): Thin entry point that delegates to `mindcore --skill` for the installed binary's embedded CLI and MCP specification
-- [mindcore-runtime README](crates/mindcore-runtime/README.md): Rust entry-point crate and Mind facade
-- [mindcore-nshm README](crates/mindcore-nshm/README.md): Native Shell and TypeScript module
-- [mindcore-cli README](crates/mindcore-cli/README.md): CLI and stdio MCP binary
-- [mindcore-base README](crates/mindcore-base/README.md): Domain types, IR, and cognition derivation with no I/O
-- [mindcore-spi README](crates/mindcore-spi/README.md): Workflow contracts and provider interfaces
-- [mindcore-embed README](crates/mindcore-embed/README.md): Canonical embedding identity, HTTP client, and loopback discovery
-- [mindcore-embed-nshm README](crates/mindcore-embed-nshm/README.md): Native Shell `mindcore-embed` module for optional semantic embeddings
-- [mindcore-sqlite README](crates/mindcore-sqlite/README.md): SQLite store, scoped ports, and embedded migrations
+- [mindcore-runtime README](crates/mindcore-runtime/README.md): Rust entry-point crate and `Mind` facade, including `Mind::lint_write`, `Mind::cognition_append`, `Mind::reindex_vectors`, and query-ranked `fact_knowledge`
+- [mindcore-nshm README](crates/mindcore-nshm/README.md): Native Shell and TypeScript module with `MindHandle` methods, `lintWrite`, `reindexVectors`, vector-aware `search`, and the pull-based Reasoner bridge (`absorbStep`/`absorbAnswer`, plus `deliberation`-gated `deliberateStep`/`deliberateAnswer`)
+- [mindcore-cli README](crates/mindcore-cli/README.md): CLI and stdio MCP binary with least-privilege defaults, opt-in admin writes, capability-gated provider tools, Write Lint, and embedded `--skill`
+- [mindcore-base README](crates/mindcore-base/README.md): Domain types, deterministic `write_lint` rules with no I/O, IR, and cognition derivation
+- [mindcore-spi README](crates/mindcore-spi/README.md): Workflow contracts, provider interfaces (`Embedder`, `Reasoner`), and retrieval SPI
+- [mindcore-embed README](crates/mindcore-embed/README.md): Canonical `EmbeddingIdentity`, HTTP client, loopback discovery, and CLI composition example
+- [mindcore-embed-nshm README](crates/mindcore-embed-nshm/README.md): Native Shell `mindcore-embed` module for optional semantic embeddings whose vectors can be passed to `search`
+- [mindcore-sqlite README](crates/mindcore-sqlite/README.md): SQLite store, scoped ports, identity-keyed vector tables, and embedded migrations
+
+## Normative specifications
+
+- [Embedding vector store specification](.agents/specs/data/embedding-vector-store.md): Identity-keyed document, knowledge, and memory vector partitions, exact-identity and freshness rules, and identity retirement
+- [Mindcore CLI specification](.agents/specs/applications/mindcore-cli.md): Normative CLI and stdio MCP contract for tool tiers, Write Lint refusals (`WRITE_LINT_FAILED`), dry-run prechecks, `embed` feature, and `--skill`
+- [Native Shell module specification](.agents/specs/architecture/native-shell-module.md): `MindHandle` lifecycle and methods and the pull-based Reasoner bridge step and answer contract
+- [Facade specification: operations](.agents/specs/architecture/facade.md#the-operations): `Mind` operations including `reindex_vectors`, `lint_write`, and `cognition_append`
 
 ## Repository contributors and agents
 

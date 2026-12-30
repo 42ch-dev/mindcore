@@ -20,6 +20,9 @@ Complete these steps in order:
 8. Import source documents, run production ingest, and resume an interrupted run.
 9. Drive the rest of the memory lifecycle for candidates, subjects, records, grants, and freeze.
 10. Adopt shared knowledge, write a document, search documents, and page past 512 rows.
+11. Precheck a write with Write Lint without persisting anything.
+12. Append one cognition record under a revision fence and an idempotency key.
+13. Backfill vectors and run semantic search with a serving embedder.
 
 ## Prerequisites
 
@@ -743,6 +746,172 @@ Two consumer tests exercise the full journey after a cold reopen:
 - [`crates/mindcore-consumer-tests/tests/knowledge_journey.rs`](../crates/mindcore-consumer-tests/tests/knowledge_journey.rs) runs the document write, 513 ordinary rows written through `knowledge_put`, search, the exact-once walk, cursor refusals, and a cold reopen. With the carrier and the adopted copy, that test holds 515 live rows.
 - [`crates/mindcore-consumer-tests/tests/consumer_mvp.rs`](../crates/mindcore-consumer-tests/tests/consumer_mvp.rs) runs the registry, source corpus and persisted report, lifecycle, grants and freeze, adoption, search, `recall_context`, `absorb`, and the existing consumption calls. `recall_context` runs after the 513-row phase and packs the same admitted rows that the page walked. It shares the page's set without hitting the bounded list ceiling, and it revalidates the Memory page and Knowledge snapshot together on release while `knowledge_list` keeps its 512-row refusal.
 
+## 11. Precheck a write with Write Lint
+
+Write Lint runs automatically on external writes, and `Mind::lint_write` runs the same checks ahead of time without writing anything. Use it to validate a payload in a form UI, in an agent tool loop, or in a batch preflight. It needs no `Embedder` and no `Reasoner`, and it works on `ReadOnly` handles as well as writers.
+
+Run a clean memory precheck and a document precheck that intentionally fails on placeholder text:
+
+```rust
+use mindcore_runtime::WriteLintRequest;
+
+let text = "the north gate is shut after dusk";
+let content = serde_json::json!({ "text": text });
+let extensions = serde_json::json!({
+    "mindcore": { "source_id": "docs/north-gate", "quote_span": { "start": 0, "end": text.len() } },
+});
+let clean = ok(
+    mind.lint_write(WriteLintRequest::Memory {
+        subject: "subj_wren".to_owned(),
+        context: None,
+        content,
+        extensions: Some(extensions),
+    })
+    .await,
+    "lint memory",
+);
+assert!(clean.ok && clean.violations.is_empty());
+
+let dirty = ok(
+    mind.lint_write(WriteLintRequest::Document { text: "TODO".to_owned() }).await,
+    "lint document",
+);
+assert!(!dirty.ok);
+assert_eq!(dirty.violations[0].rule, "placeholder_content");
+for violation in &dirty.violations {
+    println!("{} {}: {}", violation.rule, violation.field, violation.hint);
+}
+```
+
+You should see the two `assert!` checks pass and one `placeholder_content` violation line printed. Note the shape of `Mind::lint_write` compared with a real write:
+
+- Rule violations are data here: `lint_write` returns `SpokeResult::Ok(WriteLintReport { ok: false, violations })` rather than `SpokeResult::Reject`. Only structural or storage failures, such as an invalid cognition record shape or a database read error, return `Reject`.
+- Nothing is persisted. Memory, Knowledge, and Document requests run pure rules (`mindcore_base::write_lint`). A `Cognition { record }` request opens a deferred SQLite transaction, checks every id in `basis.evidence` for existence in this Mind and live readability by the caller, and rolls the transaction back. A missing or unreadable evidence id produces the same `evidence_unavailable` violation, never a leak of why it could not be read.
+- `WriteLintRequest::Knowledge` takes a typed `KnowledgeEntry` and `Cognition` takes a complete record `serde_json::Value`, not shorthand fields. Source documents (`Document`) have no `MAX_TEXT_BYTES` ceiling, and violation `message` strings never echo secrets.
+
+The CLI exposes the same precheck as `mindcore lint-write` and `--dry-run`, and MCP exposes `mind_lint_write`. See [Concepts: Write Lint](concepts.md#write-lint) and [`facade.md`](../.agents/specs/architecture/facade.md#the-operations) for the rule list and normative contract.
+
+## 12. Append one cognition record under a revision fence
+
+Step 6 appended to the carrier by reading the whole `KnowledgeEntry`, rebuilding its cognition module with `append_cognition_record`, and calling `knowledge_put_carrier`. When you are adding one record to an existing carrier, `Mind::cognition_append` does that atomically in one `BEGIN IMMEDIATE` transaction with a live `knowledge_write` check, without you rewriting the carrier payload or binding a journal publisher.
+
+The snippet builds a new record with the same shape as step 6, with its own `record_id`, `target_id`, and cited evidence, and cites the live Knowledge entry `ke_shared` that step 10 adopted into this Mind's collection. `holder` points at `mind.carrier_entry_id()`, and `view` stays `"current"`:
+
+```rust
+use mindcore_runtime::CognitionAppendRequest;
+
+let carrier = ok(
+    mind.knowledge_get(mind.carrier_entry_id(), None).await,
+    "read carrier revision",
+);
+let expected_carrier_revision = carrier.revision.expect("a stored carrier has a revision");
+
+let record = serde_json::json!({
+    "kind": "belief",
+    "order": 1,
+    "record_id": "cog_north_gate_append",
+    "holder": {
+        "kind": "knowledge_entry",
+        "namespace": "mindcore",
+        "id": mind.carrier_entry_id(),
+    },
+    "target": {
+        "carrier": {
+            "kind": "knowledge_entry",
+            "namespace": "mindcore",
+            "id": mind.carrier_entry_id(),
+        },
+        "target_id": "prop_north_gate_append",
+        "kind": "proposition",
+    },
+    "assessor": {
+        "kind": "principal",
+        "namespace": "mindcore",
+        "id": "caller_wren",
+    },
+    "assessor_role": "holder_self_report",
+    "basis": {
+        "kind": "evidence",
+        "evidence": [{ "kind": "knowledge_entry", "namespace": "mindcore", "id": "ke_shared" }],
+    },
+    "assessment_context": { "context_id": created.id.as_str() },
+    "assessed_at": "2026-01-01T00:30:00Z",
+    "effective_at": "2026-01-01T00:30:00Z",
+    "view": "current",
+    "q": {
+        "value": 0.8,
+        "assertion": "belief_attribution",
+        "method": "two_witness_reports",
+        "calibration": "uncalibrated",
+    },
+    "extensions": {},
+});
+
+let request = CognitionAppendRequest {
+    record: record.clone(),
+    expected_carrier_revision,
+    idempotency_key: "cog-append-north-gate".to_owned(),
+};
+let appended = ok(mind.cognition_append(request.clone()).await, "cognition append");
+assert_eq!(appended.carrier_revision, expected_carrier_revision + 1);
+assert!(!appended.replayed);
+
+let replayed = ok(mind.cognition_append(request).await, "replay cognition append");
+assert!(replayed.replayed);
+assert_eq!(replayed.record_id, appended.record_id);
+println!(
+    "{} seq={} at revision {}",
+    appended.record_id, appended.append_seq, appended.carrier_revision
+);
+```
+
+`CognitionAppendRequest` derives `Clone`, so `request.clone()` resends the exact same bytes for the replay. You should see all assertions pass and the replay return the same `record_id` with `replayed: true`. `cognition_read` now derives the appended record in its current-view `MindState` alongside step 6's record.
+
+The order of checks inside `cognition_append` explains why the replay and evidence guarantees hold:
+
+1. Live `knowledge_write` admission, key validation, and the idempotency receipt lookup under operation `cognition.append` run first. A same-key, same-request replay returns the persisted outcome before lint or evidence checks run, so a later revocation of cited evidence cannot break a committed replay. A different request under the same key returns `IDEMPOTENCY_CONFLICT`.
+2. For fresh work, Write Lint runs before `validate_cognition_record`, and cited evidence must exist and be live-readable by the caller. Missing or unreadable evidence fails with `WRITE_LINT_FAILED` (`evidence_unavailable` in `details.violations`).
+3. `append_cognition` enforces `expected_carrier_revision` against the stored carrier `revision` (a stale value refuses with `STORED_REVISION_STALE`) and checks that the record's `holder` is the carrier entry and `view` is `"current"`. It then inserts the row into `cognition_records`, advances `cognition_head_seq` and the outer carrier `revision`, and records the committed receipt. Any refusal rolls the whole transaction back.
+
+Unlike `knowledge_put_carrier`, `cognition_append` triggers no post-commit vector auto-fill for Knowledge entries. It runs in `ReadWrite` and `SharedSqlite` (`ensure_sqlite_writable`) and refuses `ReadOnly` with `READ_ONLY_SECONDARY`. See [Concepts: Controlled append](concepts.md#controlled-append) and [`cognition-record-storage.md`](../.agents/specs/data/cognition-record-storage.md) for the normative storage contract.
+
+## 13. Backfill vectors and run semantic search
+
+Semantic retrieval needs an `Embedder` supplied by the host. `mindcore-runtime` ships the trait (`mindcore_runtime::Embedder`) and calls `identity()` plus `embed_batch(&self, texts: &[String])` on it. Mindcore supplies no model. For an OpenAI-compatible HTTP embedder you can build `HttpEmbedder` from `mindcore-embed` (whose `identity()` becomes `Some` once its dimension is configured or learned), or supply your own `Embedder` implementation. See [`mindcore-embed/README.md`](../crates/mindcore-embed/README.md) for `HttpEmbedder` configuration.
+
+`Embedder` is an `Arc<dyn Embedder>` owned by your host. Attach it to a handle with `with_providers` and backfill vectors:
+
+```rust
+use mindcore_runtime::MindProviders;
+
+// `embedder` is your host's `Arc<dyn Embedder>` whose `identity()` returns `Some(...)`.
+let semantic_mind = mind.with_providers(MindProviders {
+    embedder: Some(embedder),
+    ..Default::default()
+});
+
+let report = ok(semantic_mind.reindex_vectors().await, "reindex vectors");
+println!(
+    "sections={} knowledge={} memory={} batches={}",
+    report.document_sections, report.knowledge_entries,
+    report.memory_records, report.batches,
+);
+
+for hit in ok(semantic_mind.search("silver birch bark", 10).await, "hybrid search") {
+    println!("{} {:.4}", hit.handle.document.entry_id, hit.score);
+}
+```
+
+You should see the backfill counts printed (non-zero for the documents, `ke_shared`, and live Memory records your caller can read when the embedder returns vectors) and then `spec.knowledge-note` or other matching document sections in the search output. `Mind::search` embeds the query text once outside any transaction and ranks under the embedder's exact identity, falling back to lexical ranking if the embedder reports `EmbeddingsUnavailable`.
+
+What happens around those two calls matters for cache behavior:
+
+- Reindex covers live, non-retired, non-`spec` Knowledge entries, index-ready projected document sections, and live non-tombstone, non-archived Memory records under live `knowledge_read` and `recall` grants. It embeds in batches of 32 outside transactions and commits only rows whose revision or section fingerprint is still current when the write transaction runs. Rows under other identities are left alone.
+- New single-item writes with `semantic_mind` (`write_document`, `knowledge_put`, `create_record`, `update_record`, `review`) auto-fill their vectors after commit on a best-effort basis. A cache failure never rolls back the durable write. Batch `import_documents` does not auto-fill document vectors, so call `reindex_vectors` after imports or after attaching a new embedder.
+- Without an embedder, or when `embedder.identity()` is `None`, `reindex_vectors` returns an all-zero report before any SQL or provider call (and before checking grants).
+
+If you already hold a query vector and its `EmbeddingIdentity` (for example, returned by your host's own query pipeline), call `search_with_vector(query, vector_query, limit)` with a `mindcore_runtime::VectorQuery` (`{ vector: Vec<f32>, identity: EmbeddingIdentity }`) to rank without calling the host embedder. A zero dimension, mismatched vector length, non-finite component, or all-zero vector returns `InvalidInput`. See [`embedding-vector-store.md`](../.agents/specs/data/embedding-vector-store.md) and [Concepts: Semantic retrieval and vectors](concepts.md#semantic-retrieval-and-vectors) for identity hashing, freshness, and frame `retrieval_readiness` rules.
+
 ## The Native Shell form
 
 `mindcore-nshm` is the only in-process TypeScript-host form. It registers one nshm specifier, `"mindcore"`. TSX imports only that specifier and compiles against the declarations that `nsh check` generates.
@@ -776,6 +945,136 @@ You should see the carrier entry id logged, and `await client.close()` releases 
 - [`crates/mindcore-nshm/README.md`](../crates/mindcore-nshm/README.md) documents integration, open modes, exported API, and Cargo features.
 - [`fixtures/native-shell-consumer/`](../fixtures/native-shell-consumer) is the headless consumer fixture. Run `nsh check` and `nsh test` from that directory to type-check it against the generated declarations and run it headless.
 - [`native-shell-module.md`](../.agents/specs/architecture/native-shell-module.md) is the normative module contract.
+
+### MindHandle methods for retrieval, lint, and cognition append
+
+All new TypeScript methods below are on `MindHandle` (the `handle` from `await client.openMind(...)` above), not on `MindcoreClient`. Their normative contracts are in [`native-shell-module.md`](../.agents/specs/architecture/native-shell-module.md).
+
+- `handle.search(query: string, limit: number, vector?: FrameVectorQuery | null): Promise<SearchHitView[]>` works in `read_write`, `shared_sqlite`, and `read_only`. `limit` must be at least `1`, or the call rejects `INVALID_INPUT` with `details.reason: "SEARCH_LIMIT_INVALID"`.
+  - With `vector` omitted or `null`, it calls `Mind::search`: a bound host embedder supplies the query vector, and ranking is lexical when no embedder is installed.
+  - With an explicit `vector`, it calls `Mind::search_with_vector` and never calls the host embedder. Pass `{ vector: number[], identity: { providerId: string, modelId: string, modelVersion: string, dim: number } }` with finite vector components and non-empty identity strings, or the call rejects `INVALID_INPUT` with `details.reason: "VECTOR_QUERY_INVALID"`.
+  - Each hit projects `{ collection, entryId, version, sectionId, spanStart, spanEnd, spanDigest, score }`.
+- `handle.reindexVectors(): Promise<ReindexVectorsReportView>` returns `{ documentSections, knowledgeEntries, memoryRecords, batches }`. It requires writable SQLite: `read_write` and `shared_sqlite` run it, and `read_only` rejects with top-level code `INTERNAL_ERROR` and `details.reason: "READ_ONLY_SECONDARY"`. Without a host embedder carrying a serving identity it returns an all-zero report with zero SQL and zero provider calls.
+- `handle.lintWrite(input: WriteLintInput): Promise<WriteLintReportView>` runs the read-only Write Lint precheck in every access mode. `kind` is `"memory"`, `"knowledge"`, `"cognition"`, or `"document"`. `knowledge` requires `entry` (a full `KnowledgeEntry` object), `cognition` requires `record` (a full cognition record), and `document` requires `text`. A missing required member rejects `INVALID_INPUT` with `details.reason: "WRITE_LINT_INPUT_INVALID"`. Unlike the CLI and MCP prechecks, a rule violation resolves the Promise with `{ ok: false, violations: [...] }` rather than throwing `WRITE_LINT_FAILED`. Only authority refusals (such as a cognition record that passes pure lint but fails shape validation) throw a rejection.
+- `handle.cognitionAppend(input: CognitionAppendInput): Promise<CognitionAppendResultView>` appends one record through `Mind::cognition_append` in `read_write` and `shared_sqlite` and rejects `read_only` with top-level code `INTERNAL_ERROR` and `details.reason: "READ_ONLY_SECONDARY"`. It answers `{ recordId, carrierRevision, appendSeq, receipt, replayed }`. Write Lint failure rejects `INVALID_INPUT` with `details.code: "WRITE_LINT_FAILED"`, and secret values never appear in the error.
+
+Run this TSX snippet on the `handle` from the example above before `await client.close()`:
+
+```tsx
+const lintReport = await handle.lintWrite({ kind: "document", text: "TODO" });
+console.log(lintReport.ok, lintReport.violations[0]?.rule); // false, "placeholder_content"
+
+// Replace with a Knowledge entry or memory record id that exists and is live-readable in this Mind.
+const evidenceId = "ke_existing";
+const record = {
+  kind: "belief", order: 1, record_id: "cog_gate", view: "current",
+  holder: { kind: "knowledge_entry", namespace: "mindcore", id: handle.carrierEntryId },
+  target: {
+    carrier: { kind: "knowledge_entry", namespace: "mindcore", id: handle.carrierEntryId },
+    target_id: "prop_gate_shut", kind: "proposition",
+  },
+  assessor: { kind: "principal", namespace: "mindcore", id: "caller_one" },
+  assessor_role: "holder_self_report",
+  // Use evidence kind "memory_record" if evidenceId is a memory record id.
+  basis: { kind: "evidence", evidence: [{ kind: "knowledge_entry", namespace: "mindcore", id: evidenceId }] },
+  assessment_context: { context_id: "ctx_gate_review" },
+  assessed_at: "2026-01-01T00:30:00Z", effective_at: "2026-01-01T00:30:00Z",
+  q: { value: 0.8, assertion: "belief_attribution", method: "two_witness_reports", calibration: "uncalibrated" },
+  extensions: {},
+};
+const precheck = await handle.lintWrite({ kind: "cognition", record });
+console.log(precheck.ok, precheck.violations); // ok is false with evidence_unavailable until evidenceId exists
+if (precheck.ok) {
+  const carrier = await handle.knowledgeGet(handle.carrierEntryId, null);
+  if (carrier.revision == null) throw new Error("carrier has no revision");
+  const appended = await handle.cognitionAppend({
+    record,
+    expectedCarrierRevision: carrier.revision,
+    idempotencyKey: "cog-append-1",
+  });
+  console.log(appended.recordId, appended.carrierRevision, appended.replayed);
+}
+
+const lexicalHits = await handle.search("north gate", 10);
+for (const hit of lexicalHits) console.log(hit.entryId, hit.sectionId, hit.score);
+```
+
+For cognition records, `lintWrite` checks cited evidence. With the placeholder `evidenceId` above, `precheck.ok` is `false` with rule `evidence_unavailable` and `cognitionAppend` is skipped. Substitute a live Knowledge or memory record id in this Mind to run the append branch. Note that `cognitionAppend` and `reindexVectors` refuse a handle opened in `"read_only"` mode, so open the handle with `mode: "read_write"` (or `"auto"`) to run writes.
+
+For TypeScript semantic retrieval, add `"mindcore-embed"` with `nsh add mindcore-embed-nshm` and use `attach` and `embed` from that module. Also call `reindexVectors()` on a writable handle opened after `attach` to populate the vector caches:
+
+```tsx
+import { attach, embed } from "mindcore-embed";
+import type { EmbedderConfig } from "mindcore-embed";
+
+// `config` is your EmbedderConfig. attach installs the embedder on the client before openMind.
+declare const config: EmbedderConfig;
+attach(client, config);
+
+const semanticHandle = await client.openMind(mind.id);
+await semanticHandle.reindexVectors();
+const hits = await semanticHandle.search("birch", 10); // uses the attached host embedder
+
+const queryVector = await embed(config, "birch"); // FrameVectorQueryView, or null on failure/disabled
+if (queryVector) {
+  const explicitHits = await semanticHandle.search("birch", 10, queryVector);
+  console.log(explicitHits.length);
+}
+```
+
+`embed(config, text)` returns a `FrameVectorQueryView` (`{ vector, identity }`) structurally compatible with `search`'s third argument, and returns `null` on failure or when semantic retrieval is disabled. From Rust, `MindcoreClient::set_embedder` (no Cargo feature) and the `deliberation`-gated `MindcoreClient::set_providers` set providers on the client. Handles opened afterward pick them up, while already-open handles keep their original providers. Neither setter is exported to JavaScript.
+
+### The pull-based Reasoner bridge
+
+A TypeScript host without a Rust-injected `Reasoner` can drive reasoner workflows by pulling model calls from the handle. The default `mindcore-nshm` build (no Cargo features) already includes the absorb bridge. It is not a persistence-only module:
+
+```ts
+absorbStep(input: AbsorbWriteRequest): Promise<AbsorbStep>
+absorbAnswer(input: AbsorbAnswerInput): Promise<AbsorbStep>
+// Available only when mindcore-nshm is built with features = ["deliberation"]:
+deliberateStep(input: DeliberateInput): Promise<DeliberateStep>
+deliberateAnswer(input: DeliberateAnswerInput): Promise<DeliberateStep>
+```
+
+Each step result has `kind: "needs" | "finished"`. A `"needs"` step carries `request: { callId, taskKind, systemPrompt, userPayload, outputSchema }`. Your host sends those fields to its model, then passes the model's JSON verdict to the matching `*Answer` call. A `"finished"` step carries either `result` on success or `error` (a `MindcoreRefusal` with `code`, `message`, and optional `details`). Alongside the bridge methods, the `deliberation` feature also enables `handle.deliberate(input)` and the feature's `deliberate` DTOs.
+
+Drive an absorb run in a loop until it finishes:
+
+```tsx
+let step = await handle.absorbStep({
+  idempotencyKey: "absorb-gate-1",
+  subject: "subj_project",
+  text: "the north gate is shut after dusk",
+  extensions: {
+    mindcore: { source_id: "docs/north-gate", quote_span: { start: 0, end: 33 } },
+  },
+});
+
+// hostReasoner: your host's model call. It receives taskKind, systemPrompt, userPayload,
+// and outputSchema and returns a JSON value matching outputSchema.
+declare const hostReasoner: (request: {
+  taskKind: string; systemPrompt: string; userPayload: string; outputSchema: unknown;
+}) => Promise<unknown>;
+
+while (step.kind === "needs" && step.request) {
+  const { callId, taskKind, systemPrompt, userPayload, outputSchema } = step.request;
+  const verdict = await hostReasoner({ taskKind, systemPrompt, userPayload, outputSchema });
+  step = await handle.absorbAnswer({ callId, verdict });
+}
+
+if (step.error) {
+  console.error(step.error.code, step.error.message);
+} else {
+  console.log(step.result?.outcomes, step.result?.receipt);
+}
+```
+
+Keep these bridge rules in mind:
+
+- `step` calls require an exclusive `"read_write"` writer handle (`writable_writer`), and a handle runs one active bridged absorb or deliberate run at a time. Starting a second run before the first finishes rejects `INVALID_INPUT` with `details.reason: "REASONER_RUN_IN_PROGRESS"`.
+- Workflow and authority failures inside the run (and cancellation) resolve the Promise as `kind: "finished"` with `error` rather than rejecting it. Open and handle misuse before the run starts can still reject.
+- Answer the exact pending `callId`. With no pending call, an answer rejects `INVALID_INPUT` with `details.reason: "NO_PENDING_REASONER_CALL"`; with a different pending call it rejects with `details.reason: "REASONER_CALL_MISMATCH"`. Both leave the active run undisturbed.
+- Closing or dropping the handle or client, or dropping a host driver future while it is still running, cancels the run and wakes waiters with `INTERNAL_ERROR`, `details.reason: "REASONER_CANCELLED"`, and `details.retry_class: "terminal"`. For a `deliberateStep` run, reaching the deadline from its `timeoutMs` budget finishes the run with `INTERNAL_ERROR`, `details.kind: "deadline_exceeded"`, and `details.retry_class: "retryable"`. Neither leaves a caller hanging. After `close()`, bridge calls reject `INVALID_INPUT` with `details.reason: "HANDLE_CLOSED"`. Read [`native-shell-module.md`](../.agents/specs/architecture/native-shell-module.md#the-pull-based-reasoner-bridge) for the exact timeout and drop contract.
 
 ## Run the full story
 

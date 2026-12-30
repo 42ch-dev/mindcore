@@ -18,7 +18,7 @@ Machine configuration owns version authority. `Cargo.toml` declares dependency r
 
 ## Cargo features
 
-The knowledge, SPOKE, and deliberation layers are additive Cargo features of `mindcore-runtime`, not separate crates. `mindcore-sqlite`, `mindcore-spi`, and `mindcore-nshm` define their own feature switches. Each crate's `Cargo.toml` declares its feature set and default features.
+The knowledge, SPOKE, and deliberation layers are additive Cargo features of `mindcore-runtime`, not separate crates. `mindcore-sqlite`, `mindcore-spi`, `mindcore-nshm`, `mindcore-embed`, and `mindcore-cli` define their own feature switches. Each crate's `Cargo.toml` declares its feature set and default features.
 
 `mindcore-runtime` defaults to `default = ["spoke", "deliberation"]`, which includes the `Mind` facade, the SPOKE protocol adapter, and the reasoner-driven settlement path with no transport. Set `default-features = false` to select a narrower or serving build:
 
@@ -31,7 +31,7 @@ The knowledge, SPOKE, and deliberation layers are additive Cargo features of `mi
 
 `tokio-completion` is the host-selected async executor adapter and stays off by default. `mindcore-sqlite` also defines `serving` (which adds `spoke-connect`) and `test-gates`. `mindcore-spi` enables `deliberation` by default and turns it off with `default-features = false`.
 
-`mindcore-nshm` has no default features. It depends on `mindcore-runtime` with `default-features = false, features = ["spoke"]`, so its default closure handles persistence only and links no transport. Its `deliberation` feature forwards `mindcore-runtime/deliberation` and exports `handle.deliberate`.
+`mindcore-nshm` sets `default = []`. It depends on `mindcore-runtime` with `default-features = false, features = ["spoke"]`, so its default closure links no transport and does not pull `mindcore-runtime/deliberation`. The default build is not persistence-only: it exports the pull-based absorb Reasoner bridge `handle.absorbStep` and `handle.absorbAnswer`. Its `deliberation` feature forwards `mindcore-runtime/deliberation` and adds `handle.deliberate`, `handle.deliberateStep`, and `handle.deliberateAnswer` with their DTOs, and gates the Rust-only `MindcoreClient::set_providers` seam. Neither selection adds a transport or HTTP client. The separate crate `mindcore-embed-nshm` defines no Cargo features of its own.
 
 `mindcore-embed` is the embedding adapter and canonical identity crate. `mindcore-embed-nshm` registers the Native Shell module `"mindcore-embed"` on top of `mindcore-embed`, `mindcore-nshm`, and `mindcore-spi`. `mindcore-embed` exposes additive Cargo features:
 
@@ -39,11 +39,15 @@ The knowledge, SPOKE, and deliberation layers are additive Cargo features of `mi
 - `local-discover` (default, implies `http`) exposes explicit opt-in, loopback-only `discover_local()` for Ollama and LM Studio.
 - `local-embedded` (off by default) exposes the `LocalEmbedder` extension trait without adding an ML dependency to the default build.
 
+`mindcore-cli` sets `default = []` and exposes two opt-in Cargo features:
+
+- `deliberation` forwards `mindcore-runtime/deliberation` and compiles the `deliberate` subcommand and `mind_deliberate` MCP tool, which still require an installed `Reasoner` at runtime. It adds no transport or HTTP client, and the binary stays network-free.
+- `embed` enables the optional `mindcore-embed` dependency with `default-features = false, features = ["http"]`, so it adds the HTTP `HttpEmbedder` without `mindcore-embed`'s default `local-discover` feature. It compiles non-credential `--embed-endpoint` and `--embed-model` flags (and `MINDCORE_EMBED_ENDPOINT` and `MINDCORE_EMBED_MODEL`), the admin `reindex` command, and the admin `mind_reindex_vectors` MCP tool. `embed` is not in `default`: a default `mindcore-cli` build links no HTTP client and stays network-free, and `embed` itself accepts no API key or credential.
+
 Feature names, implication chains, and each publishable crate's default feature set are part of the published contract:
 
-- Adding a feature or an additive implication is backwards-compatible. It adds public API, so it lands on a minor bump under pre-stable rules.
-- Removing or renaming a feature is a breaking change and lands on a minor bump while pre-stable. Changing a default feature set so a host using the default closure loses a module or links a new transport is also a breaking change.
-- The `test-scoring` probe in `mindcore-spi` and the `test-gates` hooks in `mindcore-runtime` and `mindcore-sqlite` are test-only. They are not part of a host's feature contract. `tooling/semver/check.mjs` rejects `test-scoring` in `mindcore-spi`.
+- Adding, removing, or renaming a feature and changing a default feature set are contract changes that land on a minor bump under pre-stable rules and never on a patch. Removing a feature, renaming a feature, and changing defaults are breaking under those pre-stable rules, including any default change that drops a module a default host links or links a new transport or HTTP client. An additive implication also lands on a minor bump while pre-stable.
+- The `test-scoring` probe in `mindcore-spi` and the `test-gates` hooks in `mindcore-runtime` and `mindcore-sqlite` are test-only. They are excluded from a host's feature contract and are never part of a publishable feature guarantee. `tooling/semver/check.mjs` rejects `test-scoring` in `mindcore-spi`.
 
 ## Pre-stable rules
 

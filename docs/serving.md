@@ -172,8 +172,8 @@ Lexical ranking uses `mindcore_base::tokenize` (CJK and ASCII tokenization) for 
 `tools.mindcore.assemble_mind_frame` returns the unified `MindFrame` payload, including typed `suppressed_reasons` (`SuppressionReason`) in `completeness_flags` and these optional soft-layer fields:
 
 - `cognition`: derived `MindState` JSON for the Mind's registered cognition carrier, omitted when no current-view judgment exists.
-- `fact_knowledge`: admitted non-carrier, non-spec Knowledge entries, omitted when empty (the registered carrier and `spec` entries are never placed here).
-- `completeness_flags.retrieval_readiness`: retrieval channel readiness for the frame's search, carrying `lexical` and `vector` readiness (`served` or `unavailable`) plus the `truncated` count removed by the per-document cap; omitted when the frame halted before search.
+- `fact_knowledge`: admitted non-carrier, non-spec Knowledge entries ranked by the frame's query, omitted when empty (the registered carrier and `spec` entries are never placed here). An empty query keeps deterministic `entry_id` order; a non-empty query ranks by BM25 and fuses reciprocal ranks with vector similarity when matching-identity knowledge vectors exist.
+- `completeness_flags.retrieval_readiness`: retrieval channel readiness for the frame's search, carrying `lexical` and `vector` readiness (`served` or `unavailable`) plus the `truncated` count removed by the per-document cap; omitted when the frame halted before search. `vector` is `served` only when section vectors or at least one `fact_knowledge` candidate actually ranked under the query vector and identity. A query vector with no matching rows never reports `served`.
 
 The soft layers share the request's remaining budget after `m2`, and an over-budget item is named in `completeness_flags.truncated` rather than cut. Absent optional fields serialize as absent so older frames round-trip unchanged. For the normative frame contract, read [`facade.md`](../.agents/specs/architecture/facade.md#the-handle) and [`serving-seam.md`](../.agents/specs/architecture/serving-seam.md).
 
@@ -347,10 +347,10 @@ It defines the host's current-view policy for a served `assemble` call carrying 
 
 ### Rotate an embedding identity
 
-Call `MindcoreSurface::retire_embedding_identity` between recalls.
-The method clears the engine's in-memory query slot and deletes the stored embeddings for that identity.
-Do not call it during active recalls, because an in-flight recall is not drained.
-A fill that commits afterward recreates the rows that the call deleted.
+Call `MindcoreSurface::retire_embedding_identity(&EmbeddingIdentity)` between recalls to retire an embedding identity.
+It returns `SpokeResult<u64>`: it clears that identity's in-memory query slot and deletes all rows for its `identity_hash` across all three disk partitions (`memory_embedding_vectors` for Memory records, `vectors` for document sections, and `knowledge_vectors` for Knowledge entries) in one transaction, returning the total row count deleted across the three tables. Rows belonging to other identities are untouched.
+
+The method does not drain in-flight recalls or in-flight vector fills. Call it only after the host has quiesced that identity's recall and fill producers: an already in-flight recall is not drained by the call, and a fill that commits afterward can recreate rows for the retired identity. A later write or `reindex_vectors` under that identity can also write fresh rows. For the normative storage and retirement rules, read [`embedding-vector-store.md`](../.agents/specs/data/embedding-vector-store.md).
 
 ## Configure the adoption route
 

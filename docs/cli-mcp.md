@@ -4,12 +4,11 @@ Use `mindcore` (built by the `mindcore-cli` crate) to access a Mindcore tenant a
 The single binary runs a CLI, a stdio JSON-RPC 2.0 MCP server, and an embedded agent skill.
 
 It needs no sidecar daemon, Unix socket, TCP port, or Node runtime.
-It links neither `libp2p`, `spoke-connect`, any HTTP client, nor Tokio, because it depends on `mindcore-base` and `mindcore-runtime` with `default-features = false, features = ["spoke"]` and polls on a single-threaded executor.
-The default build stays 100% network-free; the opt-in `embed` Cargo feature (not in `default`) adds an OpenAI-compatible HTTP embedder (`mindcore-embed`) and the `reindex` command plus `mind_reindex_vectors` tool.
+In its default build it links no `libp2p`, `spoke-connect`, HTTP client, or Tokio, because it depends on `mindcore-base` and `mindcore-runtime` with `default-features = false, features = ["spoke"]` and polls on a single-threaded executor. The default build is network-free. The opt-in `embed` Cargo feature (not in `default`) adds an OpenAI-compatible HTTP embedder (`mindcore-embed`) and the `reindex` command plus the `mind_reindex_vectors` tool.
 The binary runs on macOS, Linux, and Windows.
-The same crate is a composable Rust library: downstream consumers build their own CLI and stdio MCP binary with `MindcoreCliBuilder` / `MindcoreApp` and inject providers, server identity, a skill addendum, and custom MCP tools (see [Compose your own CLI and MCP binary](#compose-your-own-cli-and-mcp-binary)).
+The same crate is also a Rust library. Downstream consumers build their own CLI and stdio MCP binary with `MindcoreCliBuilder` and `MindcoreApp` and inject providers, server identity, a skill addendum, and custom MCP tools (see [Compose your own CLI and MCP binary](#compose-your-own-cli-and-mcp-binary)).
 
-To print the embedded contract, run `mindcore --skill` (source in [`crates/mindcore-cli/SKILL.md`](../crates/mindcore-cli/SKILL.md); the default build prints it verbatim, while a configured `embed` build or composed binary appends capability sections from pure configuration without network I/O).
+To print the embedded contract, run `mindcore --skill`. The source is [`crates/mindcore-cli/SKILL.md`](../crates/mindcore-cli/SKILL.md). A default build prints that file verbatim. A build or composed binary with a configured or injected capability appends the matching capability sections from pure configuration, with no network I/O.
 Read the [Mindcore CLI specification](../.agents/specs/applications/mindcore-cli.md) for the normative contract on flags, exit codes, subcommands, library composition, and MCP configuration.
 Package metadata and resolved dependencies live in [`Cargo.toml`](../Cargo.toml), [`crates/mindcore-cli/Cargo.toml`](../crates/mindcore-cli/Cargo.toml), and [`Cargo.lock`](../Cargo.lock).
 
@@ -102,7 +101,7 @@ These subcommands run under default least-privilege settings.
 | `candidates list` | List memory candidates awaiting review (requires live `review` grant). | `--subject`, `--status pending\|consumed`, `--limit`, `--cursor`. |
 | `frame` | Assemble a deterministic `MindFrame` via the authenticated frame composition. | `--request-json` or `--file` (complete replay payload), or ergonomic flags: `--subject`, `--counterparty-id`, `--scene-ctx`, `--query`, `--selection`, `--max-items`, `--k`, `--per-document-cap`, `--budget`, `--min-reserve`, `--now`, `--host-ext-json`, `--watermark-json`. |
 | `status` | Verify authority access, effective `access_mode`, `mind_status`, `carrier_entry_id`, `collection`, and `allow_admin_writes`. | Global flags only. |
-| `recall-context` | Pack a budgeted `ContextPack` of memory records and knowledge entries; the registered cognition carrier is excluded from the Knowledge slot and token charge. | `--subject`, `--selection` (default `{"mode":"subject_all"}`, with modes `subject_all`, `shared_only`, and `selected_contexts`), `--max-items` (default `20`), `--max-bytes`, `--query`, `--cursor`, `--max-tokens` (default `2048`), and optional `--knowledge-reserve` (byte reserve clamped to `--max-tokens`. Defaults to an equal bidirectional water-filling split, half to memory and half to Knowledge, when both exist, and unused bytes flow back to memory). |
+| `recall-context` | Pack a budgeted `ContextPack` of memory records and knowledge entries; the registered cognition carrier is excluded from the Knowledge slot and token charge. | `--subject`, `--selection` (default `{"mode":"subject_all"}`, with modes `subject_all`, `shared_only`, and `selected_contexts`), `--max-items` (default `20`), `--max-bytes`, `--query`, `--cursor`, `--max-tokens` (default `2048`), and optional `--knowledge-reserve` (Knowledge byte reserve clamped to `--max-tokens`. When omitted and both slots exist, defaults to an equal bidirectional water-filling split, and unused bytes flow back to memory). |
 | `recall` | Recall live memory records for a subject. | `--subject`, `--selection` (default `{"mode":"subject_all"}`), `--max-items` (default `20`), `--max-bytes`, `--query`, `--cursor`. |
 | `search` | Rank admitted document sections matching a query; hybrid ranking when an `Embedder` is installed, lexical fallback otherwise. | `--query`, `--limit` (default `10`). |
 | `knowledge list` | List admitted knowledge entries, with keyset pagination when `--limit` or `--cursor` is supplied (`--cursor` without `--limit` defaults page size to `50`). | `--limit`, `--cursor`. |
@@ -110,12 +109,12 @@ These subcommands run under default least-privilege settings.
 | `knowledge retired` | List retired (superseded or revoked) non-document knowledge entries. Output carries `entries` and `next_cursor`. | `--limit` (default `50`, `1..=512`), optional opaque `kr1.` `--cursor`. |
 | `knowledge history` | Walk one entry's persisted supersession history chain. Output carries `entry_id`, `nodes`, `cycle`, and `truncated`. | `--entry-id`. |
 | `cognition` | Read derived cognition records and `MindState`. | Global flags only. |
-| `lint-write` | Read-only Write Lint precheck for one external write without writing anything. Prints `{"ok": bool, "violations": [...]}`; non-empty violations exit `2` with `WRITE_LINT_FAILED` and per-violation hints. | `--kind memory\|knowledge\|cognition\|document`; payload `--content-json`, `--entry-json`, `--record-json`, `--text`, or `--file`; memory options `--subject`, `--context`, `--extensions-json`. |
+| `lint-write` | Read-only Write Lint precheck for one external write. Takes full JSON payloads only, with no shorthand flags. A clean input prints `{"ok": true, "violations": []}` and exits `0`; non-empty violations fail with the `WRITE_LINT_FAILED` error envelope (exit `2`, per-violation hints in `details.violations[]`) and write nothing. | `--kind memory\|knowledge\|cognition\|document`; payload `--content-json` (memory object), `--entry-json` (full `KnowledgeEntry`), `--record-json` (full cognition record object), `--text` (document text), or `--file`; memory options `--subject`, `--context`, `--extensions-json`. |
 | `source read` | Read a source document at the authorized head or a pinned version. | `--entry-id`, `--version`. |
 | `source passage` | Cut a UTF-8 byte-range passage from a pinned source document version. | `--entry-id`, `--version`, `--byte-start`, `--byte-end`. |
 | `absorb` | Settle one capture through a host-injected `Reasoner` (host-composed binaries only; never advertised by the default binary). | Same flags as `capture` without `--auto-promote`; settlement publishes through `--journal-dir` / `MINDCORE_JOURNAL_DIR`. |
 | `deliberate` | Deliberate one cognition target over explicit evidence (host-composed binaries with the `deliberation` Cargo feature and an injected `Reasoner`; never advertised by the default binary). | `--target-json` or `--file`, optional `--evidence-json` (JSON array of `{"id","text"}`, default `[]`), optional `--timeout-ms` (default `30000`); settlement publishes through `--journal-dir` / `MINDCORE_JOURNAL_DIR`. |
-| `capture` | Capture one memory with a mandatory idempotency key and typed provenance. `--source-kind` defaults to `document_span` (`--source-id` plus `--quote-span`). Stays pending by default. | `--subject`, `--content` or `--content-json`, `--context`, `--kind-hint`, `--occurred-at` (RFC 3339), `--idempotency-key` (`1..=128` bytes, no control characters), `--source-kind document_span\|conversation_ref\|manual_note` (default `document_span`), `--source-ref` (`conversation_id:turn_id:message_id` or JSON object with those fields for `conversation_ref`; `author_id:note` with first `:` splitting or JSON object with `author_id`/`note` for `manual_note`), or `--extensions-json` supplying `extensions.mindcore` provenance. Non-document `--source-kind` values accept complete `extensions.mindcore` members for the same `provenance_kind` without `--source-ref`, and a conflicting `provenance_kind` is refused (`INVALID_INPUT`). Non-document kinds refuse `--source-id`/`--quote-span` and byte fields with `INVALID_INPUT` and never fabricate byte spans. Opt-in `--auto-promote` requires `--allow-admin-writes`, pre-checks live `review` + `records_write` grants before capturing so authorization failure leaves no pending candidate, runs in `read_write` and pure-SQLite `shared_sqlite` when `--journal-dir` is omitted, and refuses `READ_ONLY_SECONDARY` in `read_only` or when `--journal-dir` is attached in `shared_sqlite`. Read-only `--dry-run` runs Write Lint and prints `{"ok": bool, "violations": [...]}` without writing (no admin flag needed). |
+| `capture` | Capture one memory with a mandatory idempotency key and typed provenance. `--source-kind` defaults to `document_span` (`--source-id` plus `--quote-span`). Stays pending by default. | `--subject`, `--content` or `--content-json`, `--context`, `--kind-hint`, `--occurred-at` (RFC 3339), `--idempotency-key` (`1..=128` bytes, no control characters), `--source-kind document_span\|conversation_ref\|manual_note` (default `document_span`), `--source-ref` (`conversation_id:turn_id:message_id` or JSON object with those fields for `conversation_ref`; `author_id:note` with first `:` splitting or JSON object with `author_id`/`note` for `manual_note`), or `--extensions-json` supplying `extensions.mindcore` provenance. Non-document `--source-kind` values accept complete `extensions.mindcore` members for the same `provenance_kind` without `--source-ref`, and a conflicting `provenance_kind` is refused (`INVALID_INPUT`). Non-document kinds refuse `--source-id`/`--quote-span` and byte fields with `INVALID_INPUT` and never fabricate byte spans. Opt-in `--auto-promote` requires `--allow-admin-writes`, pre-checks live `review` + `records_write` grants before capturing so authorization failure leaves no pending candidate, runs in `read_write` and pure-SQLite `shared_sqlite` when `--journal-dir` is omitted, and refuses `READ_ONLY_SECONDARY` in `read_only` or when `--journal-dir` is attached in `shared_sqlite`. Read-only `--dry-run` runs Write Lint and writes nothing. It prints `{"ok": true, "violations": []}` on a clean input and returns the `WRITE_LINT_FAILED` refusal when lint finds violations. No admin flag is needed, even with `--auto-promote`, and a dry-run never promotes. |
 
 ### Administrative writes
 
@@ -128,7 +127,7 @@ Even with the flag set, every call is checked against live SQLite grants.
 | `grant issue` | Issue a grant in the target Mind. | `--grantee`, `--capability` (repeatable or comma-separated), optional `--subject`, `--context-id` (repeatable or comma-separated), `--shared-access` (requires at least one `--context-id`), `--expires-at` (RFC 3339), `--idempotency-key`. |
 | `grant revoke` | Revoke an existing grant with optimistic concurrency check. | `--grant-id`, `--expected-revision`, `--idempotency-key`. |
 | `review` | Settle a pending memory candidate. | `--candidate-id`, `--decision-json` or `--file`, and `--idempotency-key` (pure-SQLite in `shared_sqlite` when `--journal-dir` is omitted; attaching `--journal-dir` in `shared_sqlite` refuses `READ_ONLY_SECONDARY`). |
-| `cognition append` | Append one validated cognition record through `Mind::cognition_append`; the runtime enforces live grants, idempotent replay, mandatory provenance, cited-evidence existence/live readability, carrier revision, and Write Lint. Returns `{record_id, carrier_revision, append_seq, receipt, replayed}`. `cognition` without a subcommand remains the read path. | `--record-json` or `--file`, `--expected-carrier-revision`, mandatory `--idempotency-key`, optional read-only `--dry-run`. |
+| `cognition append` | Append one validated cognition record through `Mind::cognition_append`. The runtime enforces live grants, idempotent replay, provenance, cited-evidence existence and live readability, the carrier revision fence, and Write Lint. Returns `{record_id, carrier_revision, append_seq, receipt, replayed}`. Takes a full cognition record JSON only, with no shorthand flags. `cognition` without a subcommand remains the read path. | `--record-json` (full record object) or `--file`, `--expected-carrier-revision` (must be `> 0` when not `--dry-run`), mandatory `--idempotency-key`, optional read-only `--dry-run`. |
 | `knowledge put` | Write a knowledge entry with an optional optimistic concurrency check. | `--entry-json` or `--file`, `--expected-base-revision`, `--idempotency-key`, optional read-only `--dry-run`. |
 | `knowledge supersede` | Mark a live knowledge entry superseded by another live entry. | `--entry-id`, `--expected-base-revision`, `--superseding-entry-id`, `--idempotency-key`. |
 | `knowledge revoke` | Withdraw a live knowledge entry without a successor. | `--entry-id`, optional `--expected-base-revision`, `--idempotency-key`. |
@@ -139,7 +138,12 @@ Even with the flag set, every call is checked against live SQLite grants.
 | `memory update` | Update one live memory record's content with optimistic concurrency. | `--record-id`, `--expected-revision`, `--idempotency-key`, `--content-json` or `--file` content JSON object, optional read-only `--dry-run` (`space_id` is forced by the runtime; requires live `records_write`). |
 | `memory delete` | Tombstone one live memory record with optimistic concurrency (content is emptied and the tombstone retained). | `--record-id`, `--expected-revision`, `--idempotency-key`, optional `--reason` (requires live `records_write`). |
 
-`--dry-run` on admin writes still requires `--allow-admin-writes` first; it runs the same Write Lint precheck and writes nothing.
+`--dry-run` is supported on `capture`, `knowledge put`, `cognition append`, `memory update`, and `source write` (`memory delete` has no `--dry-run`). It runs `Mind::lint_write` over the command's payload and writes nothing to SQLite or Git. A dry-run on `knowledge put` or `cognition append` also accepts only full JSON (`--entry-json` or `--record-json`), just like the real write.
+
+- Admin commands keep their admin gate on a dry-run. `knowledge put`, `cognition append`, `memory update`, and `source write` all check `--allow-admin-writes` before running `--dry-run` and fail with `ADMIN_WRITES_DISABLED` (exit `3`) without it.
+- `capture --dry-run` needs no admin flag. `capture --auto-promote --dry-run` is also exempt from `--allow-admin-writes` and never promotes.
+- Required flags and JSON still have to parse, including `--idempotency-key` and `--expected-carrier-revision` on `cognition append`. A dry-run skips write-side checks that do not belong to lint, such as idempotency-key byte validation, the `> 0` carrier revision check, and the current-revision fence. For `cognition append`, it also checks cited evidence for `evidence_unavailable` because that is part of `Mind::lint_write`.
+- A clean dry-run prints `{"ok": true, "violations": []}` and exits `0`. A dirty one returns the `WRITE_LINT_FAILED` envelope below with exit `2` and writes nothing.
 
 ### Embed-only reindex
 
@@ -147,7 +151,7 @@ When the binary is built with `--features embed` and a non-credential embedding 
 
 | Subcommand | Purpose | Key flags |
 | --- | --- | --- |
-| `reindex` | Embed and store vectors for document sections, live knowledge entries, and live memory records under the configured embedding identity. Returns `{document_sections, knowledge_entries, memory_records, batches}`. Advertised (`--help`, `--skill`, admin `tools/list`) only when compiled with `embed` and configured from pure configuration without probing the endpoint. | `--allow-admin-writes`; global `--embed-endpoint` / `--embed-model` or `MINDCORE_EMBED_*` env vars. |
+| `reindex` | Embed and store vectors for document sections, live knowledge entries, and live memory records under the configured embedding identity via `Mind::reindex_vectors`. Returns `{document_sections, knowledge_entries, memory_records, batches}`. Advertised in `--help`, `--skill`, and admin `tools/list` only when compiled with `embed` and configured from pure configuration without probing the endpoint. Invoking `reindex` while unconfigured fails with `CAPABILITY_UNAVAILABLE` (exit `2`). | `--allow-admin-writes` (checked after the configured gate); global `--embed-endpoint` and `--embed-model` or `MINDCORE_EMBED_ENDPOINT` and `MINDCORE_EMBED_MODEL`. |
 
 ### Server
 
@@ -166,14 +170,14 @@ When you pass `--json`, failures print one JSON line to `stderr` and leave `stdo
 | Exit code | Meaning | Representative codes |
 | --- | --- | --- |
 | `1` | Internal or unexpected error | `INTERNAL_ERROR`, `OUTCOME_UNCERTAIN` |
-| `2` | Invalid input or usage error | `INVALID_INPUT`, `INVALID_STATUS`, `CURSOR_INVALID`, `WRITE_LINT_FAILED` |
+| `2` | Invalid input or usage error | `INVALID_INPUT`, `INVALID_STATUS`, `CURSOR_INVALID`, `WRITE_LINT_FAILED`, `CAPABILITY_UNAVAILABLE` |
 | `3` | Authorization or permission refusal | `NOT_AUTHORIZED`, `READ_ONLY_SECONDARY`, `ADMIN_WRITES_DISABLED`, `SUBJECT_FENCED`, `HARD_LINK_REFUSED` |
 | `4` | Missing resource or uninitialized store | `NOT_FOUND`, `KNOWLEDGE_ENTRY_NOT_FOUND`, `NOT_INITIALIZED` |
 | `5` | Conflict, lock, or frozen state | `IDEMPOTENCY_CONFLICT`, `REVISION_CONFLICT`, `STORED_REVISION_STALE`, `SPACE_FROZEN`, `WRITER_LOCKED`, `KNOWLEDGE_ENTRY_ALREADY_EXISTS`, `CANDIDATE_CONSUMED`, `IMPORT_CONFLICT`, `SOURCE_RETIRED`, `MIGRATION_REQUIRED` |
 
 ### Write Lint refusals and read-only prechecks
 
-Every external write (`capture` / `mind_capture`, `knowledge put` / `mind_knowledge_put`, `source write` / `mind_source_write`, `cognition append` / `mind_cognition_append`, and `memory update` / `mind_memory_update`) runs the shared deterministic Write Lint. A refusal surfaces a top-level `code` of `WRITE_LINT_FAILED` with exit code `2`; MCP tool calls return `isError: true` with the same JSON error envelope. `details` keeps `code`, `retry_class`, and `violations[]`; every violation item carries `rule`, `field`, `message`, and a remediation `hint`, and secret values are never echoed:
+The write subcommands and MCP tools call into `Mind` operations that run the shared deterministic Write Lint (see [Concepts: Write Lint](concepts.md#write-lint) for the covered writes and rules). On the CLI, `capture`, `knowledge put`, `source write`, `source import`, `cognition append`, `memory update`, `review` overrides, and `absorb` on a composed binary all reach that gate, as do `mind_capture`, `mind_knowledge_put`, `mind_source_write`, `mind_cognition_append`, and `mind_memory_update` over MCP. A refused write surfaces top-level `code: "WRITE_LINT_FAILED"` and exit code `2` on the CLI. MCP tool calls return `isError: true` with the same JSON error envelope. `details` carries `code`, `retry_class`, and `violations[]`. Every violation item has `rule`, `field`, `message`, and a remediation `hint`, and secret values are never echoed:
 
 ```json
 {
@@ -194,7 +198,17 @@ Every external write (`capture` / `mind_capture`, `knowledge put` / `mind_knowle
 }
 ```
 
-Representative rules include `secret_leak`, `blank_content`, `placeholder_content`, `text_too_long`, `empty_shell_knowledge`, `unauthorized_field`, `illegal_control_char`, `provenance_invalid`, and `evidence_unavailable`; each hint tells the caller how to repair the write. Read-only prechecks never write: `lint-write`, `--dry-run` on the external write commands, and `mind_lint_write` call `Mind::lint_write` and write nothing. A clean precheck returns `{"ok": true, "violations": []}`; when violations exist the precheck returns the `WRITE_LINT_FAILED` error envelope (exit `2`; MCP `isError: true`) with `details.violations[]`.
+Representative rules include `secret_leak`, `blank_content`, `placeholder_content`, `text_too_long`, `empty_shell_knowledge`, `unauthorized_field`, `illegal_control_char`, `provenance_invalid`, and `evidence_unavailable`. Read the full rule contract in [`mind-model.md`](../.agents/specs/architecture/mind-model.md) and [`facade.md`](../.agents/specs/architecture/facade.md#the-operations).
+
+Three read-only prechecks call `Mind::lint_write` and write nothing: CLI `lint-write`, CLI `--dry-run` on the supported writes, and MCP `mind_lint_write`. None of them returns a dirty `{"ok": false, ...}` report on stdout:
+
+- A clean precheck returns `{"ok": true, "violations": []}` (CLI prints it to stdout and exits `0`, and MCP returns it with `isError: false`).
+- When violations exist, all three return the `WRITE_LINT_FAILED` refusal above: CLI exit `2` with stderr output (one JSON line under `--json`, stdout empty), and MCP `isError: true` with the JSON error envelope in `content[0].text`.
+- Structural input errors are also refused. Malformed JSON in `--entry-json` fails as `INVALID_INPUT` on CLI `lint-write`, and a malformed cognition record that passes pure lint rules fails record validation in `Mind::lint_write`.
+
+CLI `lint-write` takes full payloads only. It has no shorthand flags: `--kind knowledge` requires `--entry-json` (or `--file`) containing a complete `KnowledgeEntry` JSON object, `--kind cognition` requires `--record-json` (or `--file`) containing a complete cognition record object, and `--kind memory` requires `--content-json` (or `--file`) containing a memory content JSON object. `--kind document` takes `--text` or `--file`.
+
+MCP `mind_lint_write` accepts `content` (a string or JSON object), `entry`, `record`, or `text` for the matching `kind`, plus optional `subject`, `context`, and `extensions`. For `knowledge` and `cognition` it builds the entry or record from the same shorthand fields accepted by `mind_knowledge_put` and `mind_cognition_append`, then lints it. `mind_lint_write` is part of the default least-privilege tool set and does not require `--allow-admin-writes`.
 
 ## Run the `mindcore mcp` stdio server
 
@@ -224,7 +238,7 @@ These tools are exposed in `tools/list` for the default provider-free binary.
 12. `mind_source_passage`
 13. `mind_capture`, which requires `subject`, `content`, `idempotency_key`, and typed provenance (`source_kind` default `document_span` with `extensions.mindcore.{source_id, quote_span}`, or `conversation_ref`/`manual_note` via `source_ref`, JSON, or complete `extensions.mindcore` members for the same `provenance_kind` without `source_ref`; conflicting `provenance_kind` and byte fields for non-document kinds are refused); optional `auto_promote` boolean (default `false`) requires `--allow-admin-writes`, live `review` + `records_write` grants, runs in `read_write` or pure-SQLite `shared_sqlite` when `--journal-dir` is omitted, and refuses `READ_ONLY_SECONDARY` in `read_only` or when `--journal-dir` is attached in `shared_sqlite`
 14. `mind_candidates_list`, which mirrors CLI `candidates list` (`subject`, optional `status` `pending|consumed`, `limit`, `cursor`; requires a live `review` grant)
-15. `mind_lint_write`, a read-only Write Lint precheck (`kind` `memory|knowledge|cognition|document`; payload `content`, `entry`, `record`, or `text`, optional `subject`, `context`, `extensions`; shorthand knowledge/cognition fields accepted) that writes nothing, returns `{"ok": bool, "violations": [...]}`, and returns `WRITE_LINT_FAILED` with per-violation hints when violations exist
+15. `mind_lint_write`, a read-only Write Lint precheck (`kind` `memory|knowledge|cognition|document`; payload `content`, `entry`, `record`, or `text`, optional `subject`, `context`, `extensions`, and shorthand knowledge or cognition fields) that writes nothing. It returns `{"ok": true, "violations": []}` on a clean input and `WRITE_LINT_FAILED` with `isError: true` and per-violation hints when lint finds violations.
 
 ### Opt-in administrative write tools
 
@@ -244,7 +258,7 @@ Every call is still checked against live SQLite grants inside Mindcore.
 
 ### LLM-friendly schemas and shorthand inputs
 
-`mind_knowledge_put`, `mind_cognition_append`, and `mind_review` advertise complete JSON Schemas with descriptions, enums, defaults, and required fields. Each accepts a complete raw object (`entry`, `record`, or `decision`) or ergonomic shorthand fields; raw inputs remain backward compatible, and supplying both returns `INVALID_INPUT`.
+`mind_knowledge_put`, `mind_cognition_append`, and `mind_review` advertise complete JSON Schemas with descriptions, enums, defaults, and required fields. Each accepts a complete raw object (`entry`, `record`, or `decision`) or shorthand fields. Raw inputs remain compatible, and supplying both returns `INVALID_INPUT`. `mind_lint_write` also accepts shorthand knowledge and cognition fields so an agent can precheck the same shorthand payload it plans to write. This shorthand belongs to MCP only. On the CLI, `knowledge put` and `cognition append` take `--entry-json` and `--record-json` full JSON objects (or `--file`), and `lint-write` likewise takes full JSON with no shorthand flags.
 
 - `mind_knowledge_put` shorthand: `canonical_name` (or `title`), `summary`, `content`/`text`, `entry_type` (default `"fact"`), `entry_id` (optional; deterministic `ke.<slug>-<hash>` from canonical_name + idempotency_key), `status` (default `"confirmed"`), `schema_version` (default `1`), `revision` (default `1`), `tags`, `source_id` (default `manual:<entry_id>`), `source_anchor`; requires `idempotency_key`.
 - `mind_cognition_append` shorthand: `statement`, `evidence` (array of id strings or `{kind,id}` objects), `record_id` (deterministic default), `kind` (`"belief"`), `holder_id` (default the Mind carrier), `target_id` (default `prop_<record_id>`), `q_value` (default `0.8`), `assessor_id` (default current principal), `assessed_at`/`effective_at` (default now RFC 3339); requires `expected_carrier_revision` and `idempotency_key`.
@@ -264,9 +278,17 @@ Live SQLite grants still govern every call.
 
 ## Opt-in embed feature
 
-The `mindcore-cli` crate has an opt-in `embed` Cargo feature (`default = []`, so it is not enabled by default) and optional `mindcore-embed` HTTP dependency. The default build links no HTTP client; building with `--features embed` enables non-credential `--embed-endpoint`/`--embed-model` (or `MINDCORE_EMBED_ENDPOINT`/`MINDCORE_EMBED_MODEL`) configuration and the `reindex` command plus `mind_reindex_vectors` tool. No API key or credential variable is accepted. Both endpoint and model must be set; partial configuration returns `INVALID_INPUT` even when a host injected an `Embedder`. When both are set, the embedder is constructed and probed once for its dimension when a Mind is actually opened/executed (a CLI command or MCP tool call) and injected into the runtime providers; `--help`, `--skill`, and `tools/list` advertisement use pure configuration and never contact the endpoint. The embedder enables vector reindex plus hybrid `search`, `frame`, and `recall-context`.
+`mindcore-cli` declares `default = []` and an opt-in `embed` Cargo feature (`embed = ["dep:mindcore-embed"]`). The dependency uses `mindcore-embed` with `default-features = false, features = ["http"]`, so `embed` adds `HttpEmbedder` over `ureq` and rustls without `local-discover`. The default build links no HTTP client and performs no network I/O. `mindcore-cli` also has an opt-in `deliberation` feature (`deliberation = ["mindcore-runtime/deliberation"]`) that forwards the runtime's reasoner-driven settlement leg and stays network-free. See the feature table in [SemVer](semver.md#cargo-features).
 
-Advertisement follows the same truthful rules: when compiled with `embed` and configured (endpoint + model or an injected `Embedder`), `--help` advertises `reindex`, `--skill` appends the configured-embedder section, and admin `tools/list` includes `mind_reindex_vectors`; all three compute advertisement from pure configuration without probing the endpoint, `--skill` prints and exits `0` even with complete or partial embed configuration, and unconfigured builds hide all of them.
+Building with `--features embed` adds non-credential `--embed-endpoint` and `--embed-model` (or `MINDCORE_EMBED_ENDPOINT` and `MINDCORE_EMBED_MODEL`) plus `reindex` and `mind_reindex_vectors`. It accepts no API key or credential variable. Both endpoint and model must be set, and partial configuration returns `INVALID_INPUT` even when a host injected an `Embedder`. Binary `mcp` checks this before it starts serving stdio. When both values are set and the host injected no embedder, `mindcore` constructs the HTTP embedder and probes it once for its dimension when a Mind is opened or executed, then injects it into the runtime providers. An injected `Embedder` wins over flag configuration. The configured or injected embedder enables vector `reindex` (only with the `embed` feature), hybrid `search`, query vector embedding for `frame`, and hybrid `recall-context`.
+
+Advertisement follows what is installed without probing the endpoint:
+
+- `reindex` appears in `--help`, the embed section is appended by `--skill`, and `mind_reindex_vectors` appears in `tools/list` when `--allow-admin-writes` is set only when the binary is compiled with `embed` and an embedder is configured (complete endpoint and model) or injected into the composition. All three checks read pure configuration.
+- `--help` and `--skill` never probe or open a store. With partial embed configuration they still succeed (`--skill` exits `0`) and omit the embed capability.
+- When compiled without `embed`, all three surfaces hide the capability: `reindex` is not a compiled subcommand (an unknown subcommand returns `INVALID_INPUT`, exit `2`), and `mind_reindex_vectors` is absent from `tools/list` and returns `Unknown tool`.
+- When compiled with `embed` but unconfigured and with no injected embedder, all three surfaces also hide the capability: CLI `reindex` returns `CAPABILITY_UNAVAILABLE` (exit `2`), and MCP `mind_reindex_vectors` returns `Unknown tool`.
+- `mind_reindex_vectors` takes no arguments, is admin-only, and returns `{document_sections, knowledge_entries, memory_records, batches}` from `Mind::reindex_vectors`. See [Semantic retrieval and vectors](concepts.md#semantic-retrieval-and-vectors) and [`embedding-vector-store.md`](../.agents/specs/data/embedding-vector-store.md) for backfill freshness and admission rules.
 
 ### Configure an MCP client
 
@@ -314,7 +336,7 @@ let app = MindcoreCliBuilder::new()
 std::process::exit(app.run());
 ```
 
-`MindcoreCliBuilder` accepts the full `MindProviders` bundle (`embedder`, `reasoner`, `policy_hook`, `lens`), optional `IngestProviders`, `AdoptionRoute`, and `HostServices`, custom server name/version, an MCP executable command (`mcp_command`, separate from the `server_name` config key), a skill addendum, and any number of `CustomTool` handlers (each may be marked `.admin_only(true)`).
+`MindcoreCliBuilder` accepts the full `MindProviders` bundle (`embedder`, `reasoner`, `policy_hook`, `lens`), optional `IngestProviders`, `AdoptionRoute`, and `HostServices`, custom server name and version, an MCP executable command (`mcp_command`, separate from the `server_name` config key), a skill addendum, and any number of `CustomTool` handlers (each may be marked `.admin_only(true)`). For an embedder alone, `.embedder(Arc<dyn Embedder>)` is shorthand for setting `MindProviders.embedder`. An injected embedder is available regardless of whether `embed` was compiled, because `search`, `frame`, and `recall-context` take their embedder from `MindProviders`. Only `reindex` and `mind_reindex_vectors` require the `embed` Cargo feature on top of a configured or injected embedder.
 The runnable example is [`crates/mindcore-cli/examples/custom_provider_cli.rs`](../crates/mindcore-cli/examples/custom_provider_cli.rs), built with `cargo build -p mindcore-cli --examples --features deliberation`.
 
 Capabilities are advertised truthfully (`advertise-only-what-is-installed`):
@@ -325,7 +347,7 @@ Capabilities are advertised truthfully (`advertise-only-what-is-installed`):
 - Injecting a `Reasoner` with the opt-in `deliberation` Cargo feature unlocks `deliberate` and `mind_deliberate`. The feature forwards `mindcore-runtime/deliberation` and keeps every build 100% network-free (no HTTP client, no Tokio).
 - Injecting an `Embedder` makes `recall-context` hybrid-rank memory (embedder plus optional reasoner permutation), makes `frame` embed its retrieval text into the runtime retrieval channel as the query vector, and makes `search` run hybrid admitted document ranking; without an `Embedder`, `search` falls back to lexical ranking. See the [mindcore-embed README](../crates/mindcore-embed/README.md) for an embedder you can pass with `.embedder(...)` or `MindProviders`.
 - Reasoner-backed settlements (`absorb`, `deliberate`, `mind_absorb`, `mind_deliberate`) publish through a journal; configure `--journal-dir` or `MINDCORE_JOURNAL_DIR`.
-- The opt-in `embed` feature (not in `default`) adds non-credential `--embed-endpoint`/`--embed-model` configuration and advertises `reindex` / `mind_reindex_vectors` only when an embedder is configured; default builds stay network-free.
+- The opt-in `embed` feature (not in `default`) adds non-credential `--embed-endpoint` and `--embed-model` configuration and advertises `reindex` and `mind_reindex_vectors` only when an embedder is configured or injected. Default builds link no HTTP client and stay network-free. See [Opt-in embed feature](#opt-in-embed-feature).
 
 ## Run a quick workflow
 
@@ -359,24 +381,28 @@ mindcore --allow-admin-writes source write \
   --request-id src-write-1 --json
 ```
 
-Precheck a write without writing, append a cognition record, and (with `--features embed`) reindex vectors:
+Precheck writes without writing anything, or pass `--dry-run` on a write command:
 
 ```sh
+# Clean document precheck: prints {"ok": true, "violations": []} and exits 0.
 mindcore --json lint-write --kind document --text "Concurrent WAL reads stay lock-free."
+
+# Dirty document precheck: exits 2 and prints WRITE_LINT_FAILED on stderr (stdout stays empty).
+mindcore --json lint-write --kind document --text "TODO"
+
+# Capture dry-run: lints content and provenance, writes nothing, needs no admin flag.
 mindcore --json capture \
   --subject subj_project \
   --content "Precheck only." \
   --idempotency-key cap-dry \
   --source-id spec.policy \
   --quote-span '{"byte_start":0,"byte_end":8}' \
-  --dry-run --json
-mindcore --allow-admin-writes --json cognition append \
-  --record-json '{"kind":"belief"}' \
-  --expected-carrier-revision 1 \
-  --idempotency-key cog-001
-# Embed-only (requires `--features embed` and configured endpoint + model):
-# mindcore --allow-admin-writes --json reindex
+  --dry-run
+
+# Knowledge dry-run (admin-gated, full KnowledgeEntry JSON only) follows the same rules.
 ```
+
+To append a cognition record from the CLI, pass a complete record JSON in `--record-json` whose `holder` is `{ "kind": "knowledge_entry", "namespace": "mindcore", "id": "<carrier_entry_id>" }` and whose `view` is `"current"`. Read `carrier_entry_id` from `mindcore status --json`, and pass the carrier's current `revision` as `--expected-carrier-revision` (`> 0`). Appending requires `--allow-admin-writes` and live `knowledge_write`. With an `embed` build and configured endpoint and model, backfill vectors with `mindcore --allow-admin-writes --json reindex`. See [`facade.md`](../.agents/specs/architecture/facade.md#the-operations) and [`mindcore-cli.md`](../.agents/specs/applications/mindcore-cli.md) for the normative record and CLI contracts.
 
 ## Find the agent skill
 

@@ -16,6 +16,29 @@ This crate provides a SQLite Write-Ahead Logging storage adapter over one local 
 - Retired Knowledge storage helpers back `knowledge_list_retired` (keyset pages of superseded or revoked non-document rows) and `knowledge_history_chain` (bounded `superseded_by` / predecessor lineage with retained revision checkpoints, cycle and truncation flags); both are pure read transactions safe under `ReadOnly` and `SharedSqlite`. Hybrid lexical-plus-vector section retrieval fuses both channels by reciprocal rank (`retrieval::search`) over one admitted visible candidate set.
 - The crate ships immutable, append-only embedded migrations and an offline `.sqlx` query cache so consumers compile without `DATABASE_URL`.
 
+## Identity-partitioned vectors
+
+Vector caches are partitioned by canonical `identity_hash` so embeddings from different models or providers coexist in one database:
+
+- `vectors` stores document section embeddings with primary key `(collection, entry_id, section_id, identity_hash)`. A row is usable only when its 32-character `section_fingerprint` matches the current `sections.fingerprint`. `vectors` also has the `vectors_identity` index on `identity_hash`.
+- `knowledge_vectors` stores Knowledge entry embeddings with primary key `(collection, entry_id, identity_hash)`. Freshness is checked by `revision`, and the `knowledge_vectors_identity` index covers `identity_hash`.
+- `memory_embedding_vectors` stores Memory record embeddings with primary key `(record_id, identity_hash)`, `record_revision` freshness, and the `memory_embedding_vectors_identity` index on `identity_hash`.
+
+[`0028_knowledge_vectors.sql`](https://github.com/42ch-dev/mindcore/blob/main/crates/mindcore-sqlite/migrations/0028_knowledge_vectors.sql) drops and rebuilds `vectors` with `section_fingerprint` and `identity_hash` in its key, and creates `knowledge_vectors`. The earlier derived section vectors are disposable and are not migrated.
+
+`vectors::identity_hash(provider_id, model_id, model_version, dim)` computes the 64-character lowercase hex SHA-256 of the RFC 8785 JCS JSON object `{"dim":...,"model_id":...,"model_version":...,"provider_id":...}`. Strings are hashed as exact bytes with no trimming, case folding, or Unicode normalization. It rejects `dim == 0`, dimensions beyond the canonical JSON safe-integer range, and dimensions whose `4 * dim` blob length overflows `usize`. `mindcore-runtime` also re-exports this function as `identity_hash`.
+
+An upsert replaces the row for the same business key and identity and leaves other identities untouched. Section vector search joins on both `identity_hash` and the current `section_fingerprint`. Hybrid ranking fuses lexical and vector hits by reciprocal rank, and vector readiness is `served` only when an admitted row matches the exact identity and ranks.
+
+`vectors` provides identity and record delete helpers:
+
+- `delete_identity_vectors(executor, identity_hash)` deletes `memory_embedding_vectors` rows for one hash.
+- `delete_document_identity_vectors(executor, identity_hash)` deletes `vectors` rows for one hash.
+- `delete_knowledge_identity_vectors(executor, identity_hash)` deletes `knowledge_vectors` rows for one hash.
+- `delete_record_vectors(executor, record_id)` deletes all of one Memory record's vector rows across identities inside its tombstone transaction.
+
+For whole-identity retirement across all three tables, hosts call [`MindcoreSurface::retire_embedding_identity`](https://github.com/42ch-dev/mindcore/blob/main/crates/mindcore-runtime/README.md) on `mindcore-runtime`'s `MindcoreSurface` (with the `serving` feature) instead of running these helpers by hand. It clears the matching cached query vector and deletes the three partitions' rows for that hash in one transaction. It does not drain recalls or fills already in flight, so a fill that commits later can recreate rows.
+
 ## Cargo features
 
 The crate defines these Cargo features:

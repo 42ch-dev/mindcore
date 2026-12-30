@@ -1,6 +1,6 @@
 # mindcore-embed-nshm
 
-`mindcore-embed-nshm` provides the typed Native Shell module registered as `"mindcore-embed"`. It runs inside Native Shell and TypeScript hosts and calls `mindcore-embed` in process, with no daemon, socket, or extra transport.
+`mindcore-embed-nshm` provides the typed Native Shell module registered as `"mindcore-embed"`. It runs inside Native Shell and TypeScript hosts and calls `mindcore-embed` in process, with no daemon, socket, or extra transport. It defines no Cargo features.
 
 ## Integration
 
@@ -37,13 +37,19 @@ const ready = await probe(config);
 attach(client, config);
 
 const mind = await client.createMind({ displayName: "First" });
-await client.openMind(mind.id);
+const handle = await client.openMind(mind.id);
 
-// embed returns { vector, identity } or null on failure or when disabled.
+// embed returns a FrameVectorQueryView { vector, identity } or null on failure or when disabled.
 const query = await embed(config, "release policy");
 if (ready && query) {
-  console.log(query.identity.providerId, query.vector.length);
+  // Pass the result straight to search's third argument.
+  const hits = await handle.search("release policy", 10, query);
+  console.log(query.identity.providerId, hits.length);
 }
+// attach installed the host embedder for handles opened after it, so reindexVectors can
+// build vector caches and search without a vector uses that embedder.
+const backfill = await handle.reindexVectors();
+console.log(backfill.knowledgeEntries);
 
 // discoverLocal probes loopback Ollama and LM Studio servers only.
 const localServers = await discoverLocal();
@@ -57,8 +63,8 @@ await client.close();
 The module exports four flat functions:
 
 - `probe(config)` embeds a fixed probe text and returns `true` for a valid vector, caching the canonical serving identity for later `attach` calls; any failure returns `false`. It probes even while `enabled` is `false`.
-- `attach(client, config)` installs the optional embedder on a `MindcoreClient` before `openMind()` runs and is synchronous. It performs no network I/O on the engine thread. It installs an embedder only when `enabled` is `true`, the config is valid, and a canonical serving identity is already cached; otherwise it clears the embedder so retrieval stays lexical.
-- `embed(config, text)` embeds `text` and returns a `FrameVectorQueryView`, or `null` when semantic retrieval is disabled or the call fails. It caches a newly learned canonical serving identity.
+- `attach(client, config)` installs the optional embedder on a `MindcoreClient` before `openMind()` runs and is synchronous. It performs no network I/O on the engine thread. It installs an embedder only when `enabled` is `true`, the config is valid, and a canonical serving identity is already cached; otherwise it clears the embedder so retrieval stays lexical. Handles opened after `attach` use that embedder for `search(query, limit)` without an explicit `vector` and for `reindexVectors()` on `"mindcore"` `MindHandle` instances (`reindexVectors()` requires a writable SQLite access mode).
+- `embed(config, text)` embeds `text` and returns a `FrameVectorQueryView`, or `null` when semantic retrieval is disabled or the call fails. It caches a newly learned canonical serving identity. The returned view has the same `{ vector, identity }` shape as `search`'s `FrameVectorQuery` parameter on `MindHandle` from `"mindcore"`, so you can pass it directly as `handle.search(query, limit, view)`. That explicit vector ranks through the kernel's vector search under its exact identity without calling the host embedder.
 - `discoverLocal()` returns `DiscoveredLocalView[]` from explicit loopback-only discovery of Ollama and LM Studio. It probes up to a bounded number of listed models per server within an overall deadline and returns only the models a probe validated. It never probes a non-loopback host.
 
 `probe`, `embed`, and `discoverLocal` run their network calls off the engine thread. Every network, HTTP, parse, timeout, and vector-shape failure degrades to `null`, `false`, or a cleared embedder.
