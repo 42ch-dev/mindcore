@@ -10,8 +10,8 @@ use std::task::Poll;
 use std::time::Duration;
 
 use mindcore_nshm::{
-    CreateMindOptions, DeliberateEvidenceInput, DeliberateInput, DeliberateOutcomeKind, MindHandle,
-    MindcoreClient, OpenClientOptions,
+    CreateMindOptions, DeliberateAnswerInput, DeliberateEvidenceInput, DeliberateInput,
+    DeliberateOutcomeKind, MindHandle, MindcoreClient, OpenClientOptions, ReasonerStepKind,
 };
 use mindcore_runtime::{
     CognitiveTaskKind, DomainLens, LensOutput, PolicyDecision, PolicyHook, ProposalDraft, Reasoner,
@@ -263,6 +263,159 @@ fn refusal(error: JsError) -> (String, String, JsonValue) {
         }
     }
     (code.expect("a refusal code"), fields.message, details)
+}
+
+#[tokio::test]
+async fn deliberate_step_answers_one_promotion_to_a_settled_outcome() {
+    let (host, carrier) = host().await;
+    host.client
+        .with_mut(|client| client.set_providers(None, Some(Arc::new(AutoPolicy)), None));
+    let handle = open_handle(&host.client).await;
+
+    let step = tokio::time::timeout(
+        Duration::from_secs(5),
+        MindHandle::deliberate_step(handle.clone(), deliberate_input(&carrier)),
+    )
+    .await
+    .expect("deliberateStep answers within the guard")
+    .expect("the first step is a needs step");
+    assert_eq!(step.kind, ReasonerStepKind::Needs);
+    let request = step.request.expect("a needs step carries its call");
+    assert_eq!(request.task_kind, "deliberate");
+    let call_id = request.call_id.clone();
+
+    let (code, _, details) = refusal(
+        MindHandle::deliberate_answer(
+            handle.clone(),
+            DeliberateAnswerInput {
+                call_id: "call-wrong".to_owned(),
+                verdict: promote_verdict(),
+            },
+        )
+        .await
+        .expect_err("a mismatched call id refuses"),
+    );
+    assert_eq!(code, "INVALID_INPUT");
+    assert_eq!(details["reason"], "REASONER_CALL_MISMATCH");
+
+    let finished = tokio::time::timeout(
+        Duration::from_secs(5),
+        MindHandle::deliberate_answer(
+            handle.clone(),
+            DeliberateAnswerInput {
+                call_id,
+                verdict: promote_verdict(),
+            },
+        ),
+    )
+    .await
+    .expect("deliberateAnswer answers within the guard")
+    .expect("the answered call finishes the run");
+    assert_eq!(finished.kind, ReasonerStepKind::Finished);
+    assert!(finished.error.is_none());
+    let outcome = finished
+        .result
+        .expect("a finished deliberation carries its outcome");
+    assert_eq!(outcome.outcome, DeliberateOutcomeKind::Settled);
+    assert!(outcome.record.is_some());
+    let cognition = MindHandle::cognition_read(handle.clone())
+        .await
+        .expect("the cognition read succeeds")
+        .expect("a settled record exists");
+    assert_eq!(cognition.records.len(), 1);
+
+    // A finished run leaves no active bridge slot, so a fresh run starts cleanly and answers its
+    // validation refusal as a finished step.
+    let invalid = MindHandle::deliberate_step(
+        handle.clone(),
+        DeliberateInput {
+            timeout_ms: 0,
+            ..deliberate_input(&carrier)
+        },
+    )
+    .await
+    .expect("an invalid input still answers a finished step");
+    assert_eq!(invalid.kind, ReasonerStepKind::Finished);
+    let error = invalid.error.expect("a validation refusal is bounded");
+    assert_eq!(error.code, mindcore_nshm::SpokeRejectCode::InvalidInput);
+    assert_eq!(
+        error
+            .details
+            .as_ref()
+            .and_then(|details| details.get("reason")),
+        Some(&json!("TIMEOUT_INVALID"))
+    );
+
+    host.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_deliberate_step_deadline_finishes_with_a_bounded_refusal() {
+    let (host, carrier) = host().await;
+    host.client
+        .with_mut(|client| client.set_providers(None, Some(Arc::new(AutoPolicy)), None));
+    let handle = open_handle(&host.client).await;
+    let mut input = deliberate_input(&carrier);
+    input.timeout_ms = 50;
+
+    let step = tokio::time::timeout(
+        Duration::from_secs(5),
+        MindHandle::deliberate_step(handle.clone(), input),
+    )
+    .await
+    .expect("deliberateStep answers within the guard")
+    .expect("the run publishes its pending call");
+    assert_eq!(step.kind, ReasonerStepKind::Needs);
+    let call_id = step.request.expect("a pending call").call_id;
+
+    // Leaving the call unanswered lets the runtime deadline drop the reasoner future; the
+    // bridge finishes with a bounded refusal and wakes the next answer waiter.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let finished = tokio::time::timeout(
+        Duration::from_secs(5),
+        MindHandle::deliberate_answer(
+            handle.clone(),
+            DeliberateAnswerInput {
+                call_id,
+                verdict: promote_verdict(),
+            },
+        ),
+    )
+    .await
+    .expect("the deadline wakes the waiter within the guard")
+    .expect("the cancelled run answers a finished step");
+    assert_eq!(finished.kind, ReasonerStepKind::Finished);
+    let error = finished.error.expect("a timeout finishes with a refusal");
+    assert_eq!(error.code, mindcore_nshm::SpokeRejectCode::InternalError);
+    assert_eq!(
+        error
+            .details
+            .as_ref()
+            .and_then(|details| details.get("kind")),
+        Some(&json!("deadline_exceeded"))
+    );
+
+    // The handle holds no active run after the cancellation.
+    let (_, _, details) = refusal(
+        MindHandle::deliberate_answer(
+            handle.clone(),
+            DeliberateAnswerInput {
+                call_id: "call-gone".to_owned(),
+                verdict: promote_verdict(),
+            },
+        )
+        .await
+        .expect_err("the cancelled run holds no pending call"),
+    );
+    assert_eq!(details["reason"], "NO_PENDING_REASONER_CALL");
+    let cognition = MindHandle::cognition_read(handle.clone())
+        .await
+        .expect("the cognition read succeeds");
+    assert!(
+        cognition.is_none(),
+        "a timed-out deliberation writes nothing"
+    );
+    host.shutdown().await;
 }
 
 #[tokio::test]

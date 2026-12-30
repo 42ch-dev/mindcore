@@ -12,6 +12,7 @@ mod deliberate;
 mod error;
 mod production;
 mod reads;
+mod reasoner;
 mod services;
 mod types;
 mod write;
@@ -40,6 +41,9 @@ pub use reads::{
     MemoryRecordView, MemoryRecordsPageView, MindFrameView, RecallContextInput, RecallInput,
     RecordsListInput, ReindexVectorsReportView, RetrievalReadinessView, SearchHitView,
 };
+pub use reasoner::{AbsorbAnswerInput, AbsorbStep, ReasonerStepKind, ReasonerStepRequest};
+#[cfg(feature = "deliberation")]
+pub use reasoner::{DeliberateAnswerInput, DeliberateStep};
 pub use types::{
     AccessModeKind, AdoptionRouteOptions, CreateMindOptions, MindHandle, MindInfo, MindStatusKind,
     MindcoreClient, OpenClientOptions, OpenModeKind,
