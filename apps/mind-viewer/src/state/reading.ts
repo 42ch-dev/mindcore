@@ -186,20 +186,20 @@ export function countCrossTabHits(
 }
 
 /**
- * Runs `work` on one handle of `mindId`.
+ * Runs `work` on one handle of `mindId` and passes the client that opened it.
  *
  * A client the caller already holds is reused, so a window whose analysis owns the store keeps
  * reading; without one, this call opens the client and closes it afterwards.
  */
 export async function withMindHandle<T>(
   mindId: string,
-  work: (handle: MindHandle) => Promise<T>,
+  work: (handle: MindHandle, client: MindcoreClient) => Promise<T>,
   access: ReadingAccess,
 ): Promise<T> {
   async function read(client: MindcoreClient) {
     const handle = await client.openMind(mindId);
     try {
-      return await work(handle);
+      return await work(handle, client);
     } finally {
       handle.close();
     }

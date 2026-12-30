@@ -423,9 +423,12 @@ deliberateAnswer(input: DeliberateAnswerInput): Promise<DeliberateStep>
   workflow failure, refusal or cancellation). `DeliberateStep`, `DeliberateAnswerInput`,
   `deliberateStep` and `deliberateAnswer` are compiled only under `deliberation` and are exported
   through `lib.rs` only under that feature.
-- `src/reasoner.rs` holds the crate-private `ChannelReasoner` and its `Bridge`: a `Mutex`-guarded
-  `RunState` storing the pending `ReasonerStepRequest`, a reply slot, the terminal `RunOutcome`,
-  a per-bridge call sequence, a cancelled flag, the dropped call id and step/reply waker lists.
+- `src/reasoner.rs` holds the crate-private `ChannelReasoner` and its `Bridge`: one `Bridge` backs
+  one active run with its own `Mutex`-guarded `RunState` storing the pending
+  `ReasonerStepRequest`, a reply slot, the terminal `RunOutcome`, a cancelled flag, the dropped
+  call id and step/reply waker lists; run state lives on the handle's active slot rather than in
+  a process-global run registry. `callId` values are allocated from a process-wide monotonic
+  `AtomicU64` counter so they stay unique across runs and handles, not from a per-bridge sequence.
   Custom `Future` implementations (`WaitReply` for the reasoner leg, `NextEvent` for the host
   driver) register wakers under the lock and wake them after releasing it. None of `Bridge`,
   `ChannelReasoner` or `RunState` crosses the TypeScript boundary.
@@ -463,11 +466,19 @@ deliberateAnswer(input: DeliberateAnswerInput): Promise<DeliberateStep>
   immediately resolves to that `finished` refusal so a late caller observes the end of the
   run; any further `answer` naming no pending call refuses `NO_PENDING_REASONER_CALL`.
 - `MindHandle.close()` and `Drop for MindHandle` run `cancel_active`, which cancels the bridge
-  and aborts its spawned task. A cancelled bridge's terminal outcome is `INTERNAL_ERROR` with
+  and aborts its spawned task. Host driver futures (`step`/`answer` and their internal await
+  helpers) arm a crate-private `BridgeGuard` that is disarmed on normal return; dropping a host
+  driver future early while the guard is still armed releases that bridge from the handle's
+  active slot (when still current) and cancels and aborts its task, so an abandoned host future
+  never leaves an orphan run behind. `MindcoreClient.close()` and `Drop for MindcoreClient`
+  mark the client closed and cancel active bridge runs on live handles opened from that client
+  (tracked per client as weak references to handles' active slots) by cancelling and aborting
+  each active run. A cancelled bridge's terminal outcome is `INTERNAL_ERROR` with
   `details.reason: "REASONER_CANCELLED"` and `details.retry_class: "terminal"` (`"the reasoner
   run was cancelled"`). After `close()`, bridged `step` and `answer` calls refuse
-  `INVALID_INPUT` with `details.reason: "HANDLE_CLOSED"`. All bridge state is per handle; the
-  module keeps no process-global registry.
+  `INVALID_INPUT` with `details.reason: "HANDLE_CLOSED"`. All bridge run state is per handle
+  and each client tracks its own open handles' active slots weakly; the module keeps no
+  process-global run registry.
 
 ### Errors
 

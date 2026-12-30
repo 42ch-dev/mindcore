@@ -641,6 +641,31 @@ test("loadContextPreview skips reindexVectors for read_only clients and still ba
   }
 });
 
+test("loadContextPreview skips reindexVectors when useClient borrows a read_only client", async () => {
+  const readOnlyHandle = fakeHandle({});
+  const readOnly = await loadContextPreview(
+    "mind_1",
+    "夜间",
+    "standard",
+    { useClient: async (work) => work(fakeClient(readOnlyHandle, "read_only")) },
+    { embedder: { embedQuery: async () => VECTOR } },
+  );
+  expect(readOnlyHandle.stats.reindexCalls).toBe(0);
+  expect(readOnlyHandle.stats.events).not.toContain("reindexVectors");
+  expect(readOnly.retrieval.reindexed).toBe("skipped");
+
+  const sharedHandle = fakeHandle({});
+  const shared = await loadContextPreview(
+    "mind_1",
+    "夜间",
+    "standard",
+    { useClient: async (work) => work(fakeClient(sharedHandle, "shared_sqlite")) },
+    { embedder: { embedQuery: async () => VECTOR } },
+  );
+  expect(sharedHandle.stats.reindexCalls).toBe(1);
+  expect(shared.retrieval.reindexed).toBe("done");
+});
+
 test("loadContextPreview short-circuits an unreachable store bridge to keyword fallback without native embed", async () => {
   let embedCalls = 0;
   const store = createEmbedderStore({
