@@ -2953,6 +2953,9 @@ impl Mind {
                     {
                         committed.push((index, leg));
                     }
+                    Ok(Some(ReceiptRead::Evicted { status, .. })) if status == "committed" => {
+                        committed.push((index, leg));
+                    }
                     Ok(_) => {}
                     Err(_) => {
                         failed = true;
@@ -6955,6 +6958,72 @@ mod tests {
             .knowledge_revoke("ke_c", Some(1), "revoke-ke-c")
             .await);
         (store, created.id, handle)
+    }
+
+    #[tokio::test]
+    async fn committed_consolidate_legs_reports_retained_and_evicted_committed_receipts() {
+        let dir = TempDir::new().expect("temp dir");
+        let (store, mind_id, handle) = seeded(&dir.path().join("minds.db")).await;
+        let base = "consolidate-legs";
+        let put_key = |index: usize| consolidate_item_key(base, index, "knowledge_put");
+        for (index, (entry_id, name)) in [
+            ("ke_retained", "delta"),
+            ("ke_evicted", "epsilon"),
+            ("ke_failed", "zeta"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            ok(handle
+                .knowledge_put(entry(entry_id, name), None, &put_key(index))
+                .await);
+        }
+        assert_eq!(
+            ok(handle.committed_consolidate_legs(base).await),
+            vec![
+                (0, "knowledge_put"),
+                (1, "knowledge_put"),
+                (2, "knowledge_put"),
+            ]
+        );
+        for (index, status) in [(1, "committed"), (2, "failed")] {
+            sqlx::query(
+                "UPDATE memory_receipts SET status = ?, result_json = NULL, error_json = NULL \
+                 WHERE space_id = ? AND requester_principal_id = ? \
+                   AND op = 'knowledge.put' AND idempotency_key = ?",
+            )
+            .bind(status)
+            .bind(mind_id.as_str())
+            .bind(OWNER)
+            .bind(put_key(index))
+            .execute(&mut *store.connection().acquire().await.expect("conn"))
+            .await
+            .expect("reclaim the receipt body");
+        }
+        let mut lease = store.connection().acquire().await.expect("conn");
+        let mut guard = TransactionGuard::begin(&mut lease, "BEGIN DEFERRED")
+            .await
+            .expect("begin the receipt read");
+        let read = LocalExecutor::run(SqliteMemoryRepository.review_receipt(
+            &mut *guard,
+            &ReceiptKey {
+                space: SpaceId::new(mind_id.as_str()),
+                requester: handle.caller.clone(),
+                operation: KNOWLEDGE_PUT_OPERATION.to_owned(),
+                idempotency_key: put_key(1),
+            },
+        ))
+        .expect("review the evicted receipt");
+        let _ = guard.rollback().await;
+        drop(lease);
+        assert!(
+            matches!(read, Some(ReceiptRead::Evicted { ref status, .. }) if status == "committed"),
+            "a reclaimed committed receipt reads as evicted committed"
+        );
+        assert_eq!(
+            ok(handle.committed_consolidate_legs(base).await),
+            vec![(0, "knowledge_put"), (1, "knowledge_put")]
+        );
     }
 
     #[tokio::test]
