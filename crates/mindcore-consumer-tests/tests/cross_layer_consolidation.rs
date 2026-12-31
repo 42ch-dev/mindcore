@@ -131,9 +131,7 @@ fn str_vec(value: Option<&Value>) -> Vec<String> {
 }
 
 fn optional_str(row: &Value, key: &str) -> Option<String> {
-    row.get(key)
-        .and_then(Value::as_str)
-        .map(str::to_owned)
+    row.get(key).and_then(Value::as_str).map(str::to_owned)
 }
 
 fn load_fixture() -> EvalFixture {
@@ -161,7 +159,10 @@ fn load_fixture() -> EvalFixture {
         .expect("seed_knowledge array")
         .iter()
         .map(|row| SeedKnowledge {
-            entry_id: row["entry_id"].as_str().expect("knowledge entry_id").to_owned(),
+            entry_id: row["entry_id"]
+                .as_str()
+                .expect("knowledge entry_id")
+                .to_owned(),
             entry_type: row["entry_type"]
                 .as_str()
                 .expect("knowledge entry_type")
@@ -170,7 +171,10 @@ fn load_fixture() -> EvalFixture {
                 .as_str()
                 .expect("knowledge canonical_name")
                 .to_owned(),
-            summary: row["summary"].as_str().expect("knowledge summary").to_owned(),
+            summary: row["summary"]
+                .as_str()
+                .expect("knowledge summary")
+                .to_owned(),
             status: row["status"].as_str().expect("knowledge status").to_owned(),
             concept_tags: str_vec(row.get("concept_tags")),
         })
@@ -194,10 +198,8 @@ fn load_fixture() -> EvalFixture {
         .collect();
 
     let record_ids: BTreeSet<&str> = seed_records.iter().map(|r| r.id.as_str()).collect();
-    let knowledge_ids: BTreeSet<&str> = seed_knowledge
-        .iter()
-        .map(|k| k.entry_id.as_str())
-        .collect();
+    let knowledge_ids: BTreeSet<&str> =
+        seed_knowledge.iter().map(|k| k.entry_id.as_str()).collect();
 
     let backup_count = seed_records
         .iter()
@@ -218,7 +220,10 @@ fn load_fixture() -> EvalFixture {
     assert_eq!(backup_count, 3, "three convergent backup records");
     assert_eq!(deploy_count, 2, "two convergent deploy records");
     assert_eq!(retention_count, 2, "two conflicting retention records");
-    assert!(background_count >= 8, "at least eight background distractors");
+    assert!(
+        background_count >= 8,
+        "at least eight background distractors"
+    );
     assert!(
         knowledge_ids.contains("ke_stale_backup_policy"),
         "stale backup knowledge entry is seeded"
@@ -326,7 +331,10 @@ impl ConceptEmbedder {
                     concepts.insert(tag.clone());
                 }
             }
-            text_tags.insert(knowledge.canonical_name.clone(), knowledge.concept_tags.clone());
+            text_tags.insert(
+                knowledge.canonical_name.clone(),
+                knowledge.concept_tags.clone(),
+            );
             text_tags.insert(knowledge.summary.clone(), knowledge.concept_tags.clone());
         }
         for case in &fixture.cases {
@@ -842,13 +850,7 @@ async fn seed_baseline(
 async fn seeded_store(
     fixture: &EvalFixture,
     embedder: Option<Arc<dyn Embedder>>,
-) -> (
-    TempDir,
-    PathBuf,
-    MindStore,
-    String,
-    HashMap<String, String>,
-) {
+) -> (TempDir, PathBuf, MindStore, String, HashMap<String, String>) {
     let (dir, db_path, store, space_id) = new_mind_store().await;
     let journal = dir.path().join("journal");
     std::fs::create_dir_all(&journal).expect("the journal root");
@@ -921,8 +923,7 @@ fn assert_invalid_reasoner_output(reject: &SpokeReject) {
 #[tokio::test]
 async fn autonomous_distillation_supersession_and_cognition_without_boilerplate() {
     let fixture = load_fixture();
-    let embedder: Arc<dyn Embedder> =
-        Arc::new(ConceptEmbedder::from_fixture(&fixture));
+    let embedder: Arc<dyn Embedder> = Arc::new(ConceptEmbedder::from_fixture(&fixture));
     let (_dir, _db, store, space_id, seed_map) =
         seeded_store(&fixture, Some(embedder.clone())).await;
     let mind_id = MindId::new(space_id.clone());
@@ -939,13 +940,7 @@ async fn autonomous_distillation_supersession_and_cognition_without_boilerplate(
         .collect();
     let reply = items_reply(vec![
         distill_reply_item(distill_case, &seed_map),
-        cognition_reply_item(
-            cognition_case,
-            &seed_map,
-            &carrier_id,
-            &space_id,
-            record_id,
-        ),
+        cognition_reply_item(cognition_case, &seed_map, &carrier_id, &space_id, record_id),
     ]);
     let reasoner = Arc::new(ConsolidateReasoner::new(reply));
     // Default BoundedAutoPolicy, no lens, no journal_dir boilerplate.
@@ -1005,8 +1000,7 @@ async fn autonomous_distillation_supersession_and_cognition_without_boilerplate(
     let new_value = entry_value(new_entry);
     assert_eq!(new_value["entry_type"], json!("fact"));
     assert_eq!(new_value["status"], json!("confirmed"));
-    let consolidated_from = new_value["extensions"]["mindcore"]
-        ["consolidated_from_record_ids"]
+    let consolidated_from = new_value["extensions"]["mindcore"]["consolidated_from_record_ids"]
         .as_array()
         .expect("extensions.mindcore.consolidated_from_record_ids array");
     let cited_from_entry: Vec<String> = consolidated_from
@@ -1034,9 +1028,10 @@ async fn autonomous_distillation_supersession_and_cognition_without_boilerplate(
         .items
         .iter()
         .find_map(|item| match item {
-            ConsolidateItemOutcome::CognitionAppended { record_id, cited_ids } => {
-                Some((record_id.clone(), cited_ids.clone()))
-            }
+            ConsolidateItemOutcome::CognitionAppended {
+                record_id,
+                cited_ids,
+            } => Some((record_id.clone(), cited_ids.clone())),
             _ => None,
         })
         .expect("a CognitionAppended item");
@@ -1107,8 +1102,11 @@ async fn layer_three_prompt_extension_composes_without_weakening_layer_one() {
         expect_domain_lens: true,
     };
 
-    let (_dir, _db, store, space_id, seed_map) =
-        seeded_store(&fixture, Some(Arc::new(ConceptEmbedder::from_fixture(&fixture)) as Arc<dyn Embedder>)).await;
+    let (_dir, _db, store, space_id, seed_map) = seeded_store(
+        &fixture,
+        Some(Arc::new(ConceptEmbedder::from_fixture(&fixture)) as Arc<dyn Embedder>),
+    )
+    .await;
     let mind_id = MindId::new(space_id.clone());
     let distill_case = case(&fixture, "case_distill_backup");
     let reply = items_reply(vec![distill_reply_item(distill_case, &seed_map)]);
@@ -1194,7 +1192,10 @@ async fn human_review_policy_holds_as_escalated_without_writing() {
     assert!(report.settled_knowledge_ids.is_empty());
     assert!(report.superseded_knowledge_ids.is_empty());
     assert!(report.settled_cognition_ids.is_empty());
-    assert!(!report.items.is_empty(), "held proposals are still reported");
+    assert!(
+        !report.items.is_empty(),
+        "held proposals are still reported"
+    );
     assert!(
         report
             .items
@@ -1324,11 +1325,12 @@ async fn hallucinated_or_unreadable_citations_fail_closed() {
         let mut bad_item = distill_reply_item(distill_case, &seed_map);
         bad_item["cited_record_ids"] = json!(["rec_hallucinated_record"]);
         let reasoner = Arc::new(ConsolidateReasoner::new(items_reply(vec![bad_item])));
-        let handle = ok(Mind::open(&store, &CallerId::new(OWNER), &mind_id).await)
-            .with_providers(MindProviders {
+        let handle = ok(Mind::open(&store, &CallerId::new(OWNER), &mind_id).await).with_providers(
+            MindProviders {
                 reasoner: Some(reasoner),
                 ..MindProviders::default()
-            });
+            },
+        );
         let before_live = live_entry_ids(&ok(handle.knowledge_list().await));
         let reject = reject_of(
             handle
@@ -1352,11 +1354,12 @@ async fn hallucinated_or_unreadable_citations_fail_closed() {
         let mut bad_item = distill_reply_item(distill_case, &seed_map);
         bad_item["supersedes_entry_id"] = json!("ke_hallucinated_entry");
         let reasoner = Arc::new(ConsolidateReasoner::new(items_reply(vec![bad_item])));
-        let handle = ok(Mind::open(&store, &CallerId::new(OWNER), &mind_id).await)
-            .with_providers(MindProviders {
+        let handle = ok(Mind::open(&store, &CallerId::new(OWNER), &mind_id).await).with_providers(
+            MindProviders {
                 reasoner: Some(reasoner),
                 ..MindProviders::default()
-            });
+            },
+        );
         let before_live = live_entry_ids(&ok(handle.knowledge_list().await));
         let reject = reject_of(
             handle
@@ -1630,11 +1633,12 @@ async fn revoked_grants_refuse_and_read_only_returns_read_only_secondary() {
 
         let reply = items_reply(vec![distill_reply_item(distill_case, &seed_map)]);
         let reasoner = Arc::new(ConsolidateReasoner::new(reply));
-        let agent = ok(Mind::open(&store, &CallerId::new(AGENT), &mind_id).await)
-            .with_providers(MindProviders {
+        let agent = ok(Mind::open(&store, &CallerId::new(AGENT), &mind_id).await).with_providers(
+            MindProviders {
                 reasoner: Some(reasoner),
                 ..MindProviders::default()
-            });
+            },
+        );
         let revoke: MemoryGrantsRevokeRequest = serde_json::from_value(json!({
             "space_id": space_id,
             "grant_id": grant_id,
@@ -1830,13 +1834,7 @@ async fn lexical_degrade_without_embedder_and_embeddings_unavailable() {
             ..MindProviders::default()
         });
         let key = format!("consolidate-degrade-{label}");
-        let request = consolidate_request(
-            SUBJECT,
-            None,
-            32,
-            ConsolidateTarget::Both,
-            &key,
-        );
+        let request = consolidate_request(SUBJECT, None, 32, ConsolidateTarget::Both, &key);
         let report = ok(handle.consolidate(&request).await);
         assert!(
             !report.replayed,
