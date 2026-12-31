@@ -1,5 +1,6 @@
 //! The client, its Mind handles and the data they exchange with JS.
 
+use std::collections::HashSet;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -186,10 +187,11 @@ pub enum AccessModeKind {
     #[prop(rename = "read_write")]
     ReadWrite,
     /// The client shares SQLite for single-transaction atomic writes (`capture`, `ensureSubject`,
-    /// `issueGrant`, `revokeGrant`, and `review`, `updateRecord` and `deleteRecord` when
-    /// `journalDir` is omitted) while bare-Git, journal-attached `review`/`updateRecord`/
-    /// `deleteRecord`, 2-phase projection, `supersedeKnowledge`, `revokeKnowledge`, and
-    /// multi-step `ingest` writes refuse with `READ_ONLY_SECONDARY`.
+    /// `issueGrant`, `revokeGrant`, and `review`, `updateRecord`, `deleteRecord` and
+    /// `absorbPending` when `journalDir` is omitted) while bare-Git, journal-attached
+    /// `review`/`updateRecord`/`deleteRecord`/`absorbPending`, 2-phase projection,
+    /// `supersedeKnowledge`, `revokeKnowledge`, and multi-step `ingest` writes refuse with
+    /// `READ_ONLY_SECONDARY`.
     #[prop(rename = "shared_sqlite")]
     SharedSqlite,
     /// The client is a read-only secondary and refuses writes with `READ_ONLY_SECONDARY`.
@@ -415,6 +417,20 @@ impl MindcoreClient {
         let open_mode = open_mode_of(mode);
         let principal = host_principal(&principal_id, &tenant)?;
         let caller = CallerId::new(principal_id.clone());
+        // Validate every host option before any filesystem access. Layer 3 prompt extensions get
+        // the SPI validator's checks at open, so an invalid set never materializes the authority.
+        let mut providers = MindProviders::default();
+        if matches!(settlement_policy, Some(SettlementPolicyKind::HumanReview)) {
+            providers.policy_hook = Some(Arc::new(HumanReviewPolicy));
+        }
+        if let Some(extensions) = prompt_extensions {
+            validate_prompt_extensions(&extensions)?;
+            providers = providers.with_prompt_extensions(
+                extensions
+                    .into_iter()
+                    .map(PromptExtensionInput::into_extension),
+            );
+        }
 
         // One composition for the repository cache and the store: a handle opened over them must
         // name the same authority or the runtime refuses it.
@@ -457,17 +473,6 @@ impl MindcoreClient {
         if let Err(error) = refused {
             let _ = tenant_db.connection.close().await;
             return Err(error);
-        }
-        let mut providers = MindProviders::default();
-        if matches!(settlement_policy, Some(SettlementPolicyKind::HumanReview)) {
-            providers.policy_hook = Some(Arc::new(HumanReviewPolicy));
-        }
-        if let Some(extensions) = prompt_extensions {
-            providers = providers.with_prompt_extensions(
-                extensions
-                    .into_iter()
-                    .map(PromptExtensionInput::into_extension),
-            );
         }
 
         Ok(Self {
@@ -2181,6 +2186,53 @@ fn host_principal(principal_id: &str, tenant: &str) -> Result<Principal, JsError
             format!("the caller principal does not decode: {error}"),
         )
     })
+}
+
+/// Reserved identifier prefix owned by Layer 2 built-in prompt modules.
+const RESERVED_EXTENSION_PREFIX: &str = "mindcore.";
+
+/// Validates Layer 3 prompt extensions before any filesystem access, matching the SPI validator.
+fn validate_prompt_extensions(extensions: &[PromptExtensionInput]) -> Result<(), JsError> {
+    let mut seen = HashSet::with_capacity(extensions.len());
+    for extension in extensions {
+        let id = extension.id.trim();
+        if id.is_empty() {
+            return Err(invalid_input(
+                "PROMPT_EXTENSION_INVALID",
+                "prompt extension id must not be empty",
+            ));
+        }
+        if id
+            .to_ascii_lowercase()
+            .starts_with(RESERVED_EXTENSION_PREFIX)
+        {
+            return Err(invalid_input(
+                "PROMPT_EXTENSION_INVALID",
+                format!(
+                    "prompt extension id '{id}' uses reserved prefix '{RESERVED_EXTENSION_PREFIX}'"
+                ),
+            ));
+        }
+        if extension.title.trim().is_empty() {
+            return Err(invalid_input(
+                "PROMPT_EXTENSION_INVALID",
+                format!("prompt extension '{id}' title must not be empty"),
+            ));
+        }
+        if extension.content.trim().is_empty() {
+            return Err(invalid_input(
+                "PROMPT_EXTENSION_INVALID",
+                format!("prompt extension '{id}' content must not be empty"),
+            ));
+        }
+        if !seen.insert(id) {
+            return Err(invalid_input(
+                "PROMPT_EXTENSION_INVALID",
+                format!("duplicate prompt extension id '{id}'"),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// A host string an operation names a path, id or identity with.

@@ -2983,7 +2983,7 @@ test("settlementPolicy defaults to bounded_auto and human_review holds candidate
   }
 });
 
-test("promptExtensions reach bridged absorb prompts and invalid ones refuse", async () => {
+test("promptExtensions reach bridged absorb prompts and invalid ones refuse at open", async () => {
   const host = await openPromotionClient({
     promptExtensions: [
       {
@@ -3011,16 +3011,51 @@ test("promptExtensions reach bridged absorb prompts and invalid ones refuse", as
     await host.client.close();
   }
 
-  const invalid = await openPromotionClient({
-    promptExtensions: [{ id: "mindcore.reserved", title: "Reserved", content: "x" }],
-  });
-  try {
-    const step = await invalid.handle.absorbStep(captureBody("ext-fixture-bad", "birch"));
-    expect(step.kind).toBe("finished");
-    expect(step.error?.code).toBe("INVALID_INPUT");
-    invalid.handle.close();
-  } finally {
-    await invalid.client.close();
+  // The root's parent is a file: an invalid option must refuse before any filesystem attempt.
+  const invalidCases = [
+    {
+      extensions: [{ id: " ", title: "Blank", content: "x" }],
+      message: "id must not be empty",
+    },
+    {
+      extensions: [{ id: "MindCore.reserved", title: "Reserved", content: "x" }],
+      message: "reserved prefix",
+    },
+    {
+      extensions: [{ id: "acme.title", title: " ", content: "x" }],
+      message: "title must not be empty",
+    },
+    {
+      extensions: [{ id: "acme.empty", title: "Empty", content: " " }],
+      message: "content must not be empty",
+    },
+    {
+      extensions: [
+        { id: "acme.dup", title: "One", content: "first" },
+        { id: "acme.dup", title: "Two", content: "second" },
+      ],
+      message: "duplicate prompt extension id",
+    },
+  ];
+  for (const invalid of invalidCases) {
+    let thrown: unknown;
+    try {
+      await MindcoreClient.open({
+        authorityRoot: "nsh.json/authority",
+        tenant: TENANT,
+        principalId: "caller_one",
+        promptExtensions: invalid.extensions,
+      });
+    } catch (error) {
+      thrown = error;
+    }
+    const refusal = refusalOf(thrown);
+    expect(refusal.code).toBe("INVALID_INPUT");
+    expect(refusal.message).toContain(invalid.message);
+    expect(refusal.details).toEqual({
+      reason: "PROMPT_EXTENSION_INVALID",
+      retry_class: "terminal",
+    });
   }
 });
 

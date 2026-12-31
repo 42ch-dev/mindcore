@@ -591,17 +591,33 @@ async fn prompt_extensions_reach_the_bridged_prompt() {
 }
 
 #[tokio::test]
-async fn invalid_prompt_extensions_are_refused_not_ignored() {
+async fn invalid_prompt_extensions_refuse_at_open_before_the_authority_root_is_created() {
     let extension = |id: &str, title: &str, content: &str| PromptExtensionInput {
         id: id.to_owned(),
         title: title.to_owned(),
         content: content.to_owned(),
         task_kinds: None,
     };
-    let cases: Vec<(&str, Vec<PromptExtensionInput>)> = vec![
+    let cases: Vec<(&str, Vec<PromptExtensionInput>, &str)> = vec![
+        (
+            "empty-id",
+            vec![extension(" ", "Title", "content")],
+            "prompt extension id must not be empty",
+        ),
         (
             "reserved",
-            vec![extension("mindcore.evil", "Reserved", "content")],
+            vec![extension("MindCore.evil", "Reserved", "content")],
+            "prompt extension id 'MindCore.evil' uses reserved prefix 'mindcore.'",
+        ),
+        (
+            "empty-title",
+            vec![extension("acme.title", " ", "content")],
+            "prompt extension 'acme.title' title must not be empty",
+        ),
+        (
+            "empty-content",
+            vec![extension("acme.empty", "Empty", " ")],
+            "prompt extension 'acme.empty' content must not be empty",
         ),
         (
             "duplicate",
@@ -609,32 +625,40 @@ async fn invalid_prompt_extensions_are_refused_not_ignored() {
                 extension("acme.dup", "One", "first"),
                 extension("acme.dup", "Two", "second"),
             ],
+            "duplicate prompt extension id 'acme.dup'",
         ),
-        ("empty", vec![extension("acme.empty", "Empty", " ")]),
     ];
-    for (name, extensions) in cases {
-        let host = host_with(None, Some(extensions)).await;
-        let step = tokio::time::timeout(
-            Duration::from_secs(5),
-            MindHandle::absorb_step(host.handle.clone(), absorb_input(name, "birch")),
-        )
+    for (name, extensions, expected_message) in cases {
+        let dir = TempDir::new().expect("a temporary root");
+        let root = dir.path().join("authority");
+        let error = MindcoreClient::open(OpenClientOptions {
+            authority_root: root.display().to_string(),
+            tenant: TENANT.to_owned(),
+            principal_id: OWNER.to_owned(),
+            journal_dir: None,
+            adoption_route: None,
+            mode: None,
+            settlement_policy: None,
+            prompt_extensions: Some(extensions),
+        })
         .await
-        .expect("absorbStep answers within the guard")
-        .expect("an invalid extension finishes with a refusal");
-        assert_eq!(step.kind, ReasonerStepKind::Finished, "{name}");
-        assert!(step.request.is_none(), "{name}");
-        let error = step.error.expect("an invalid extension refuses");
-        assert_eq!(
-            error.code,
-            SpokeRejectCode::InvalidInput,
-            "{name}: {error:?}"
-        );
+        .expect_err("invalid prompt extensions refuse at open");
+        let JsError::Fields(fields) = error else {
+            panic!("expected a structured refusal, got {error:?}");
+        };
+        let code = fields
+            .field("code")
+            .and_then(JsonValue::as_str)
+            .expect("a refusal code");
+        assert_eq!(code, "INVALID_INPUT", "{name}");
+        assert_eq!(fields.message, expected_message, "{name}");
+        let details = fields.field("details").cloned().unwrap_or(JsonValue::Null);
+        assert_eq!(details["reason"], "PROMPT_EXTENSION_INVALID", "{name}");
+        assert_eq!(details["retry_class"], "terminal", "{name}");
         assert!(
-            error.message.contains("prompt extension"),
-            "{name}: {}",
-            error.message
+            !root.exists(),
+            "{name}: a refused open must not create the authority root"
         );
-        host.shutdown().await;
     }
 }
 
