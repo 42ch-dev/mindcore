@@ -8,12 +8,15 @@ use std::path::Path;
 use std::pin::Pin;
 use std::process::{Command as ProcessCommand, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use mindcore_cli::cli::{Command as CliCommand, ConnectionArgs, ModeArg, SourceKindArg};
+use clap::Parser as _;
+use mindcore_cli::cli::{
+    Cli as MindcoreCli, Command as CliCommand, ConnectionArgs, ModeArg, SourceKindArg,
+};
 use mindcore_cli::context::{open_mind_with, MindConfig, RuntimeComposition};
-use mindcore_cli::meta::{ADMIN_MCP_TOOLS, DEFAULT_MCP_TOOLS};
+use mindcore_cli::meta::{ADMIN_MCP_TOOLS, DEFAULT_MCP_TOOLS, SKILL_REASONER_MD};
 use mindcore_cli::ops::{self, InitParams};
 use mindcore_cli::{CustomTool, MindcoreApp, MindcoreCliBuilder};
 use mindcore_runtime::ingest::{
@@ -22,9 +25,9 @@ use mindcore_runtime::ingest::{
 use mindcore_runtime::{
     AdoptionRoute, BlockingJoin, Capture, CognitiveTaskKind, Completion, ContextPack, Embedder,
     EmbeddingIdentity, HostServices, KnowledgeEntry, KnowledgeScope,
-    MemoryCandidatesReviewDecision, MindProviders, MindStore, PolicyDecision, PolicyHook, Reasoner,
-    Recall, RetainedRecord, SettlementDraft, SpiError, SpokeResult, StructuredReasonRequest,
-    TenantAuthorities,
+    MemoryCandidatesReviewDecision, MindProviders, MindStore, OpenMode, PolicyDecision, PolicyHook,
+    PromptModule, Reasoner, Recall, RetainedRecord, SettlementDraft, SpiError, SpokeResult,
+    StructuredReasonRequest, TenantAuthorities,
 };
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -185,6 +188,77 @@ fn listed_tool_names(resp: &Value) -> Vec<String> {
         .collect()
 }
 
+fn conn_without_journal(root: &Path, allow_admin: bool, mode: ModeArg) -> ConnectionArgs {
+    let mut conn = conn_args(root, allow_admin);
+    conn.journal_dir = None;
+    conn.mode = mode;
+    conn
+}
+
+fn absorb_command(key: &str, content: &str) -> CliCommand {
+    CliCommand::Absorb {
+        subject: SUBJECT.to_owned(),
+        content: Some(content.to_owned()),
+        content_json: None,
+        context: None,
+        kind_hint: None,
+        occurred_at: None,
+        idempotency_key: key.to_owned(),
+        source_id: Some(DOC_ID.to_owned()),
+        quote_span: Some(r#"{"byte_start":0,"byte_end":12}"#.to_owned()),
+        source_kind: SourceKindArg::DocumentSpan,
+        source_ref: None,
+        extensions_json: None,
+    }
+}
+
+fn absorb_pending_command(max_candidates: usize, key: &str) -> CliCommand {
+    CliCommand::AbsorbPending {
+        subject: SUBJECT.to_owned(),
+        context: None,
+        max_candidates,
+        idempotency_key: key.to_owned(),
+    }
+}
+
+fn seed_pending(
+    config: &MindConfig,
+    runtime: &RuntimeComposition,
+    text: &str,
+    key: &str,
+) -> String {
+    futures_executor::block_on(async {
+        let opened = open_mind_with(config, runtime).await.expect("open mind");
+        let content = json!({"text": text});
+        let extensions = json!({
+            "mindcore": {
+                "source_id": "docs/test",
+                "quote_span": {"byte_start": 0, "byte_end": 4}
+            }
+        });
+        let capture = Capture {
+            subject: SUBJECT,
+            context: None,
+            content: &content,
+            occurred_at: None,
+            kind_hint: None,
+            idempotency_key: key,
+            extensions: Some(&extensions),
+        };
+        let outcome = match opened.mind.capture_with_receipt(&capture).await {
+            SpokeResult::Ok(outcome) => outcome,
+            SpokeResult::Reject(reject) => panic!("capture reject: {reject:?}"),
+        };
+        let response = serde_json::to_value(&outcome.response).expect("capture response");
+        let candidate = response["result"]["candidate_ids"][0]
+            .as_str()
+            .expect("candidate id")
+            .to_owned();
+        opened.close().await;
+        candidate
+    })
+}
+
 fn initialize_request(id: u64) -> Value {
     json!({
         "jsonrpc": "2.0",
@@ -295,6 +369,24 @@ impl Reasoner for TestReasoner {
                 "no test answer for {other:?}"
             ))),
         }
+    }
+}
+
+struct RecordingReasoner {
+    prompts: Arc<Mutex<Vec<String>>>,
+}
+
+#[async_trait]
+impl Reasoner for RecordingReasoner {
+    async fn reason_structured(
+        &self,
+        request: StructuredReasonRequest<'_>,
+    ) -> Result<Value, SpiError> {
+        self.prompts
+            .lock()
+            .expect("prompt log lock")
+            .push(request.system_prompt.to_owned());
+        TestReasoner.reason_structured(request).await
     }
 }
 
@@ -831,6 +923,7 @@ fn mind_candidates_list_matches_cli_candidates_list_and_default_tools_exclude_re
             .collect::<Vec<_>>()
     );
     assert!(!tools.contains(&"mind_absorb".to_owned()));
+    assert!(!tools.contains(&"mind_absorb_pending".to_owned()));
     assert!(!tools.contains(&"mind_deliberate".to_owned()));
     for admin in ADMIN_MCP_TOOLS {
         assert!(
@@ -888,6 +981,23 @@ fn default_binary_cli_does_not_advertise_reasoner_commands() {
     let err: Value = serde_json::from_slice(&absorb.stderr).expect("json error");
     assert_eq!(err["code"], "CAPABILITY_UNAVAILABLE");
 
+    let absorb_pending = cli(
+        &root,
+        mind,
+        false,
+        &[
+            "absorb-pending",
+            "--subject",
+            SUBJECT,
+            "--idempotency-key",
+            "ap-default",
+            "--json",
+        ],
+    );
+    assert_eq!(absorb_pending.status.code(), Some(2));
+    let err: Value = serde_json::from_slice(&absorb_pending.stderr).expect("json error");
+    assert_eq!(err["code"], "CAPABILITY_UNAVAILABLE");
+
     #[cfg(feature = "deliberation")]
     {
         let deliberate = cli(
@@ -931,9 +1041,11 @@ fn library_composition_advertises_installed_capabilities_and_custom_tools() {
     assert_eq!(bare_default, DEFAULT_MCP_TOOLS);
     assert_eq!(bare_admin, ADMIN_MCP_TOOLS);
     assert!(!bare_default.contains(&"mind_absorb"));
+    assert!(!bare_default.contains(&"mind_absorb_pending"));
     assert!(!bare_default.contains(&"mind_deliberate"));
     assert_eq!(bare.skill_text(), mindcore_cli::meta::SKILL_MD);
-    assert!(!bare.skill_text().contains("absorb"));
+    assert!(!bare.skill_text().contains(SKILL_REASONER_MD.trim_end()));
+    assert!(!bare.skill_text().contains("mind_absorb"));
     assert!(!bare.skill_text().contains("deliberate"));
 
     let bare_mcp = mcp_session_app(
@@ -943,6 +1055,7 @@ fn library_composition_advertises_installed_capabilities_and_custom_tools() {
             initialize_request(1),
             tools_list_request(2),
             tools_call_request(3, "mind_absorb", json!({})),
+            tools_call_request(4, "mind_absorb_pending", json!({})),
         ],
     );
     assert_eq!(bare_mcp[0]["result"]["serverInfo"]["name"], "mindcore");
@@ -957,6 +1070,11 @@ fn library_composition_advertises_installed_capabilities_and_custom_tools() {
         bare_mcp[2]["error"]["code"], -32602,
         "unknown tool: {}",
         bare_mcp[2]
+    );
+    assert_eq!(
+        bare_mcp[3]["error"]["code"], -32602,
+        "unknown tool: {}",
+        bare_mcp[3]
     );
 
     // Composed binary: inject reasoner + embedder + policy, custom server identity, skill addendum,
@@ -999,7 +1117,9 @@ fn library_composition_advertises_installed_capabilities_and_custom_tools() {
         .skill_text()
         .starts_with(mindcore_cli::meta::SKILL_MD));
     assert!(composed.skill_text().contains("absorb"));
+    assert!(composed.skill_text().contains("absorb-pending"));
     assert!(composed.skill_text().contains("mind_absorb"));
+    assert!(composed.skill_text().contains("mind_absorb_pending"));
     assert_eq!(
         composed.skill_text().contains("deliberate"),
         cfg!(feature = "deliberation")
@@ -1016,6 +1136,7 @@ fn library_composition_advertises_installed_capabilities_and_custom_tools() {
         .map(|tool| tool.name.as_str())
         .collect();
     assert!(composed_default.contains(&"mind_absorb"));
+    assert!(composed_default.contains(&"mind_absorb_pending"));
     assert!(composed_default.contains(&"acme_ping"));
     assert_eq!(
         composed_default.contains(&"mind_deliberate"),
@@ -1037,6 +1158,7 @@ fn library_composition_advertises_installed_capabilities_and_custom_tools() {
     assert_eq!(mcp[0]["result"]["serverInfo"]["version"], "acme-cli");
     let names = listed_tool_names(&mcp[1]);
     assert!(names.contains(&"mind_absorb".to_owned()));
+    assert!(names.contains(&"mind_absorb_pending".to_owned()));
     assert_eq!(
         names.contains(&"mind_deliberate".to_owned()),
         cfg!(feature = "deliberation")
@@ -1810,6 +1932,384 @@ fn custom_mcp_tools_cannot_shadow_builtins_or_duplicate_each_other() {
         .expect_err("duplicate custom tools fail closed");
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     assert!(err.to_string().contains("acme_twice"), "{err}");
+}
+
+#[test]
+fn builder_prompt_extensions_and_settlement_policies_reach_runtime() {
+    let temp = TempDir::new().expect("tempdir");
+    let root = temp.path().join("authority");
+    let conn = seed(&root);
+    let config = MindConfig::from_args(&conn).expect("mind config");
+    seed_anchored_record(
+        &config,
+        &RuntimeComposition::default(),
+        "the north gate is closed at dusk",
+        "evidence-record-1",
+    );
+
+    let prompts = Arc::new(Mutex::new(Vec::new()));
+    let app = MindcoreCliBuilder::new()
+        .reasoner(Arc::new(RecordingReasoner {
+            prompts: Arc::clone(&prompts),
+        }))
+        .prompt_extension(PromptModule {
+            id: "acme.one".to_owned(),
+            title: "Acme one".to_owned(),
+            content: "EXTENSION_ONE_MARKER".to_owned(),
+            task_kinds: Some(vec![CognitiveTaskKind::Absorb]),
+        })
+        .prompt_extensions([PromptModule {
+            id: "acme.two".to_owned(),
+            title: "Acme two".to_owned(),
+            content: "EXTENSION_TWO_MARKER".to_owned(),
+            task_kinds: None,
+        }])
+        .build();
+    let absorbed = app
+        .execute(
+            &conn,
+            absorb_command("abs-ext-1", "extension marker absorb"),
+        )
+        .expect("absorb with extensions");
+    assert_eq!(absorbed["response"][0]["status"], "settled");
+    let recorded = prompts.lock().expect("prompt log").clone();
+    assert!(
+        recorded.iter().any(|prompt| {
+            prompt.contains("[acme.one]")
+                && prompt.contains("EXTENSION_ONE_MARKER")
+                && prompt.contains("[acme.two]")
+                && prompt.contains("EXTENSION_TWO_MARKER")
+        }),
+        "absorb prompt must include Layer 3 extensions: {recorded:?}"
+    );
+
+    let review_app = MindcoreCliBuilder::new()
+        .reasoner(Arc::new(TestReasoner))
+        .human_review_policy()
+        .build();
+    let pending = review_app
+        .execute(&conn, absorb_command("abs-human-1", "human review holds"))
+        .expect("absorb under human review");
+    assert_eq!(
+        pending["response"][0]["status"], "pending",
+        "human_review_policy must hold candidates pending: {pending}"
+    );
+
+    let explicit = MindcoreCliBuilder::new()
+        .reasoner(Arc::new(TestReasoner))
+        .human_review_policy()
+        .policy_hook(Arc::new(AutoPolicy))
+        .build();
+    let settled = explicit
+        .execute(
+            &conn,
+            absorb_command("abs-explicit-1", "explicit hook settles"),
+        )
+        .expect("absorb with explicit policy hook");
+    assert_eq!(settled["response"][0]["status"], "settled");
+
+    let default_app = MindcoreCliBuilder::new()
+        .reasoner(Arc::new(TestReasoner))
+        .build();
+    let settled = default_app
+        .execute(
+            &conn,
+            absorb_command("abs-default-1", "default policy settles"),
+        )
+        .expect("absorb under default policy");
+    assert_eq!(settled["response"][0]["status"], "settled");
+
+    let helper_app = MindcoreCliBuilder::new()
+        .reasoner(Arc::new(TestReasoner))
+        .bounded_auto_policy()
+        .build();
+    let settled = helper_app
+        .execute(
+            &conn,
+            absorb_command("abs-helper-1", "helper policy settles"),
+        )
+        .expect("absorb under bounded auto helper");
+    assert_eq!(settled["response"][0]["status"], "settled");
+}
+
+#[test]
+fn absorb_pending_cli_and_mcp_validate_arguments_and_settle() {
+    let temp = TempDir::new().expect("tempdir");
+    let root = temp.path().join("authority");
+    let conn = seed(&root);
+    let config = MindConfig::from_args(&conn).expect("mind config");
+    seed_anchored_record(
+        &config,
+        &RuntimeComposition::default(),
+        "the north gate is closed at dusk",
+        "evidence-record-1",
+    );
+    seed_pending(
+        &config,
+        &RuntimeComposition::default(),
+        "first pending fact",
+        "pend-1",
+    );
+    seed_pending(
+        &config,
+        &RuntimeComposition::default(),
+        "second pending fact",
+        "pend-2",
+    );
+
+    let parsed = MindcoreCli::try_parse_from([
+        "mindcore",
+        "absorb-pending",
+        "--subject",
+        SUBJECT,
+        "--idempotency-key",
+        "ap-parsed",
+    ])
+    .expect("parse absorb-pending defaults");
+    match parsed.command {
+        Some(CliCommand::AbsorbPending {
+            subject,
+            context,
+            max_candidates,
+            idempotency_key,
+        }) => {
+            assert_eq!(subject, SUBJECT);
+            assert!(context.is_none());
+            assert_eq!(max_candidates, 32);
+            assert_eq!(idempotency_key, "ap-parsed");
+        }
+        other => panic!("unexpected parsed command: {other:?}"),
+    }
+    for raw in ["0", "257"] {
+        assert!(
+            MindcoreCli::try_parse_from([
+                "mindcore",
+                "absorb-pending",
+                "--subject",
+                SUBJECT,
+                "--idempotency-key",
+                "ap-parsed",
+                "--max-candidates",
+                raw,
+            ])
+            .is_err(),
+            "--max-candidates {raw} must be rejected"
+        );
+    }
+    assert!(
+        MindcoreCli::try_parse_from(["mindcore", "absorb-pending", "--subject", SUBJECT]).is_err(),
+        "--idempotency-key is mandatory"
+    );
+
+    let app = MindcoreCliBuilder::new()
+        .reasoner(Arc::new(TestReasoner))
+        .build();
+    for (max_candidates, key) in [(0, "ap-zero"), (257, "ap-too-many")] {
+        let err = app
+            .execute(&conn, absorb_pending_command(max_candidates, key))
+            .expect_err("out-of-range max candidates must refuse");
+        assert_eq!(err.code, "INVALID_INPUT", "{err:?}");
+        assert_eq!(err.exit_code, 2);
+    }
+    let err = app
+        .execute(&conn, absorb_pending_command(32, ""))
+        .expect_err("empty idempotency key must refuse");
+    assert_eq!(err.code, "INVALID_INPUT", "{err:?}");
+
+    let page1 = app
+        .execute(&conn, absorb_pending_command(1, "ap-page-1"))
+        .expect("absorb-pending page 1");
+    assert_eq!(page1["items"].as_array().map(Vec::len), Some(1));
+    assert_eq!(page1["has_more"], true);
+    assert_eq!(page1["items"][0]["status"], "settled");
+
+    let mcp = mcp_session_app(
+        &app,
+        &conn,
+        &[
+            initialize_request(1),
+            tools_list_request(2),
+            tools_call_request(
+                3,
+                "mind_absorb_pending",
+                json!({"subject": SUBJECT, "idempotency_key": "ap-mcp-1"}),
+            ),
+            tools_call_request(
+                4,
+                "mind_absorb_pending",
+                json!({"subject": SUBJECT, "idempotency_key": "ap-mcp-bad", "max_candidates": 0}),
+            ),
+            tools_call_request(
+                5,
+                "mind_absorb_pending",
+                json!({"subject": SUBJECT, "idempotency_key": "ap-mcp-bad2", "max_candidates": 257}),
+            ),
+            tools_call_request(6, "mind_absorb_pending", json!({"subject": SUBJECT})),
+        ],
+    );
+    let names = listed_tool_names(&mcp[1]);
+    assert!(names.contains(&"mind_absorb_pending".to_owned()));
+    assert_eq!(
+        mcp[2]["result"]["isError"], false,
+        "mcp absorb-pending: {}",
+        mcp[2]
+    );
+    let payload = tool_payload(&mcp[2]);
+    assert_eq!(payload["has_more"], false);
+    let items = payload["items"].as_array().expect("items array");
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["status"], "settled");
+    for idx in [3, 4, 5] {
+        assert_eq!(
+            mcp[idx]["result"]["isError"], true,
+            "call {idx}: {}",
+            mcp[idx]
+        );
+        assert_eq!(tool_payload(&mcp[idx])["code"], "INVALID_INPUT");
+    }
+}
+
+#[test]
+fn absorb_and_absorb_pending_pure_sqlite_read_write_and_shared_sqlite() {
+    let app = MindcoreCliBuilder::new()
+        .reasoner(Arc::new(TestReasoner))
+        .build();
+
+    // ReadWrite without --journal-dir uses pure SQLite settlement.
+    let temp = TempDir::new().expect("tempdir");
+    let root = temp.path().join("authority");
+    let _seed_conn = seed(&root);
+    let conn = conn_without_journal(&root, false, ModeArg::Auto);
+    let config = MindConfig::from_args(&conn).expect("mind config");
+    seed_anchored_record(
+        &config,
+        &RuntimeComposition::default(),
+        "the north gate is closed at dusk",
+        "rw-record-1",
+    );
+    seed_pending(
+        &config,
+        &RuntimeComposition::default(),
+        "pending rw fact",
+        "rw-pending-1",
+    );
+    let status = app.execute(&conn, CliCommand::Status).expect("status");
+    assert_eq!(status["access_mode"], "read_write");
+    let absorbed = app
+        .execute(&conn, absorb_command("rw-absorb-1", "pure sqlite absorb"))
+        .expect("read_write absorb without journal");
+    assert_eq!(absorbed["response"][0]["status"], "settled");
+    let pending = app
+        .execute(&conn, absorb_pending_command(32, "rw-pending-sweep-1"))
+        .expect("read_write absorb-pending without journal");
+    assert_eq!(pending["has_more"], false);
+    let items = pending["items"].as_array().expect("items array");
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["status"], "settled");
+
+    // SharedSqlite without --journal-dir succeeds; attaching --journal-dir keeps refusing.
+    let temp = TempDir::new().expect("tempdir");
+    let root = temp.path().join("authority");
+    let _seed_conn = seed(&root);
+    let conn = conn_without_journal(&root, false, ModeArg::Auto);
+    let config = MindConfig::from_args(&conn).expect("mind config");
+    seed_anchored_record(
+        &config,
+        &RuntimeComposition::default(),
+        "the south gate is closed at dawn",
+        "shared-record-1",
+    );
+    seed_pending(
+        &config,
+        &RuntimeComposition::default(),
+        "pending shared fact",
+        "shared-pending-1",
+    );
+    let holder = futures_executor::block_on(async {
+        let authorities = Arc::new(
+            match TenantAuthorities::open_with_mode(root.clone(), OpenMode::ReadWrite).await {
+                SpokeResult::Ok(authorities) => authorities,
+                SpokeResult::Reject(reject) => panic!("open holder: {reject:?}"),
+            },
+        );
+        let db = match authorities.for_tenant(TENANT).await {
+            SpokeResult::Ok(db) => db,
+            SpokeResult::Reject(reject) => panic!("holder tenant: {reject:?}"),
+        };
+        (authorities, db)
+    });
+    let status = app.execute(&conn, CliCommand::Status).expect("status");
+    assert_eq!(status["access_mode"], "shared_sqlite");
+
+    let journal_conn = conn_args(&root, false);
+    let err = app
+        .execute(
+            &journal_conn,
+            absorb_command("shared-journal-absorb", "refused"),
+        )
+        .expect_err("journal-attached absorb in shared_sqlite must refuse");
+    assert_eq!(err.code, "READ_ONLY_SECONDARY");
+    assert_eq!(err.exit_code, 3);
+    let err = app
+        .execute(
+            &journal_conn,
+            absorb_pending_command(32, "shared-journal-pending"),
+        )
+        .expect_err("journal-attached absorb-pending in shared_sqlite must refuse");
+    assert_eq!(err.code, "READ_ONLY_SECONDARY");
+    assert_eq!(err.exit_code, 3);
+
+    let absorbed = app
+        .execute(
+            &conn,
+            absorb_command("shared-absorb-1", "pure sqlite shared absorb"),
+        )
+        .expect("shared_sqlite absorb without journal");
+    assert_eq!(absorbed["response"][0]["status"], "settled");
+    let pending = app
+        .execute(&conn, absorb_pending_command(32, "shared-pending-sweep-1"))
+        .expect("shared_sqlite absorb-pending without journal");
+    assert_eq!(pending["has_more"], false);
+    let items = pending["items"].as_array().expect("items array");
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["status"], "settled");
+    drop(holder);
+}
+
+#[test]
+fn absorb_and_absorb_pending_refuse_read_only_mode() {
+    let temp = TempDir::new().expect("tempdir");
+    let root = temp.path().join("authority");
+    let _seed_conn = seed(&root);
+    let rw_conn = conn_without_journal(&root, false, ModeArg::Auto);
+    let config = MindConfig::from_args(&rw_conn).expect("mind config");
+    seed_anchored_record(
+        &config,
+        &RuntimeComposition::default(),
+        "the north gate is closed at dusk",
+        "ro-record-1",
+    );
+    seed_pending(
+        &config,
+        &RuntimeComposition::default(),
+        "pending ro fact",
+        "ro-pending-1",
+    );
+
+    let ro_conn = conn_without_journal(&root, false, ModeArg::ReadOnly);
+    let app = MindcoreCliBuilder::new()
+        .reasoner(Arc::new(TestReasoner))
+        .build();
+    let err = app
+        .execute(&ro_conn, absorb_command("ro-absorb-1", "read only absorb"))
+        .expect_err("read_only absorb must refuse");
+    assert_eq!(err.code, "READ_ONLY_SECONDARY");
+    assert_eq!(err.exit_code, 3);
+    let err = app
+        .execute(&ro_conn, absorb_pending_command(32, "ro-pending-sweep-1"))
+        .expect_err("read_only absorb-pending must refuse");
+    assert_eq!(err.code, "READ_ONLY_SECONDARY");
+    assert_eq!(err.exit_code, 3);
 }
 
 #[test]

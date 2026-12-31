@@ -57,10 +57,11 @@ Native Shell generates `pub fn registry() -> Registry` for Rust-side declaration
 
 `MindcoreClient.open(options: OpenClientOptions)` validates every option before touching the
 filesystem — non-empty control-free `authorityRoot` and `principalId`, a valid `tenant` token, a
-non-empty `journalDir` when one is given, and `mode?: OpenModeKind | null` (`"read_write" |
+non-empty `journalDir` when one is given, `mode?: OpenModeKind | null` (`"read_write" |
 "read_only" | "auto"`, default `"read_write"`; unsupported strings are rejected by the `nsh-core`
-prop-enum binding boundary and at compile time by TypeScript) — then checks containment before any
-open, lock, checkpoint or migration. For `"read_write"`, it validates and creates
+prop-enum binding boundary and at compile time by TypeScript), `settlementPolicy?:
+SettlementPolicyKind | null`, and `promptExtensions?: PromptExtensionInput[] | null` — then checks
+containment before any open, lock, checkpoint or migration. For `"read_write"`, it validates and creates
 `<authorityRoot>/tenants/<tenant>/`; for `"read_only"` and `"auto"`, it runs
 `validate_read_only_containment` so a missing root or tenant directory is never materialized ahead
 of `TenantAuthorities::open_with_mode` (zero-write containment). It opens the tenant authority once
@@ -68,6 +69,15 @@ and shares that single connection with `MindStore::from_tenant`, binding the ser
 over one shared `HostServices`. When the effective mode is `"read_only"`, it opens bare-Git
 knowledge through `repos.for_tenant_read_only` (`ReadOnlyStore::open_read_only`, zero Git writes)
 and skips `activation::activate`. It never creates the journal root.
+
+`settlementPolicy` is `"bounded_auto"` (the default when omitted: the policy hook stays unset and
+the runtime's `BoundedAutoPolicy` settles validated candidates autonomously) or `"human_review"`
+(the client installs `HumanReviewPolicy` as its policy hook so candidates stay `Pending`). Each
+`promptExtensions` entry is a Layer 3 `PromptExtensionInput` (`{ id, title, content, taskKinds? }`,
+with `CognitiveTaskKind` wire names `"absorb"`, `"deliberate"`, `"rerank"`, `"route"`,
+`"ingest_extract"`, and `"ingest_review"`; an absent `taskKinds` applies to every task kind) and is
+appended through `MindProviders::with_prompt_extensions` after the built-in methodology modules, so
+every handle opened from the client inherits the same policy hook and prompt extensions.
 
 `accessMode()` returns the client's effective mode (`"read_write"`, `"shared_sqlite"` or
 `"read_only"`), gated on `writer_ready` when SQLite holds `AccessMode::ReadWrite`: if SQLite is
@@ -87,17 +97,18 @@ If another process still holds the companion writer lock, it rejects with `STORE
 In `"shared_sqlite"` mode, `MindHandle` gates writes fail-closed:
 
 - Single-transaction pure SQLite atomic writes — `ensureSubject`, `capture`, `issueGrant` and
-  `revokeGrant`, `reindexVectors` and `cognitionAppend`, plus `review`, `updateRecord` and
-  `deleteRecord` when `journalDir` is omitted (still gated by live `review`, `records_write` or
-  `knowledge_write` grants) — run through `sqlite_writable_live` / `sqlite_writable_writer` /
-  `settle_writer` and succeed in both `"read_write"` and `"shared_sqlite"`, refusing only
-  `"read_only"` with `READ_ONLY_SECONDARY`.
-- All other mutating methods — including `review`, `updateRecord` and `deleteRecord` when
-  `journalDir` is configured (2-phase projection), bare-Git and multi-step operations (`absorb`,
-  `adopt`, `knowledgePut`, `knowledgePutCarrier`, `supersedeKnowledge`, `revokeKnowledge`,
-  `writeDocument`, `createMind`), the bridged `absorbStep` / `deliberateStep` entry points, and
-  `freeze`/`unfreeze` — stay `"read_write"`-only and refuse with `READ_ONLY_SECONDARY`
-  (`retry_class: "retryable"`) until `tryPromoteWriter()` succeeds.
+  `revokeGrant`, `reindexVectors` and `cognitionAppend`, plus `review`, `updateRecord`,
+  `deleteRecord` and `absorbPending` when `journalDir` is omitted (still gated by live `review`,
+  `records_write` or `knowledge_write` grants) — run through `sqlite_writable_live` /
+  `sqlite_writable_writer` / `settle_writer` and succeed in both `"read_write"` and
+  `"shared_sqlite"`, refusing only `"read_only"` with `READ_ONLY_SECONDARY`.
+- All other mutating methods — including `review`, `updateRecord`, `deleteRecord` and
+  `absorbPending` when `journalDir` is configured (2-phase projection), bare-Git and multi-step
+  operations (`absorb`, `adopt`, `knowledgePut`, `knowledgePutCarrier`, `supersedeKnowledge`,
+  `revokeKnowledge`, `writeDocument`, `createMind`), the bridged `absorbStep` /
+  `absorbPendingStep` / `deliberateStep` entry points, and `freeze`/`unfreeze` — stay
+  `"read_write"`-only and refuse with `READ_ONLY_SECONDARY` (`retry_class: "retryable"`) until
+  `tryPromoteWriter()` succeeds.
 - `writeReceipt` serves persisted terminal receipts directly with zero writes; unsettled intent
   walks remain `"read_write"`-only.
 
@@ -273,6 +284,7 @@ operation's result beside one uniform `WriteReceipt`.
 capture(input: CaptureWriteRequest): Promise<CaptureWriteResult>            // { candidateIds, classified, receipt }
 review(input: ReviewWriteRequest): Promise<ReviewWriteResult>               // { outcome, recordIds, receipt }
 absorb(input: AbsorbWriteRequest): Promise<AbsorbWriteResult>               // { outcomes, receipt }
+absorbPending(input: AbsorbPendingInput): Promise<AbsorbPendingReportView>  // { items, hasMore }
 adopt(input: AdoptWriteRequest): Promise<AdoptWriteResult>                  // { outcome, entry, receipt }
 knowledgePut(input: KnowledgePutWriteRequest): Promise<KnowledgePutWriteResult>        // { entry, receipt }
 knowledgePutCarrier(input: KnowledgePutCarrierWriteRequest): Promise<KnowledgePutWriteResult>
@@ -287,6 +299,19 @@ issueGrant(input: GrantIssueInput): Promise<GrantIssueResult>
 listGrants(input?: GrantsListInput): Promise<GrantsListResult>
 revokeGrant(input: GrantRevokeInput): Promise<GrantRevokeResult>
 ```
+
+`absorbPending` sweeps and settles already-pending candidates for one subject through
+`Mind::absorb_pending` with the Rust reasoner provider bound to handles opened from this client;
+without one it refuses `reasoner_unavailable`. `AbsorbPendingInput` (`#[prop(exact)]`) is
+`{ idempotencyKey, subject, context?, maxCandidates? }`: `idempotencyKey` is a control-free bounded
+caller key, `context` scopes the sweep when supplied, and `maxCandidates` defaults to `32` and must
+be `1..=256` (`INVALID_INPUT` with `details.reason: "MAX_CANDIDATES_INVALID"` otherwise). It answers
+`AbsorbPendingReportView { items, hasMore }`, where each `AbsorbPendingItemView` is
+`{ candidateId, outcome, escalation? }`, `outcome` is the projected `AbsorbCandidateView`, and
+`escalation` is an `AbsorbEscalationView { candidateId, rationale, citedRecordIds }` recorded when
+the reasoner escalates the candidate. It uses `settle_writer`, so it runs in `"read_write"` and
+pure-SQLite `"shared_sqlite"` when `journalDir` is omitted, and refuses `"read_only"` or a
+journal-bound `"shared_sqlite"` with `READ_ONLY_SECONDARY`.
 
 `WriteReceipt` carries `receiptId`, `idempotencyKey`, optional `requestDigest`, `state`
 (`committed | incomplete | in_flight | unknown | failed`), `replayed`, one `WriteProvenance` and the
@@ -396,13 +421,16 @@ snapshot with `mind.with_providers(...)` before returning the handle. Handles op
 
 ### The pull-based Reasoner bridge
 
-JavaScript/TypeScript hosts can drive the `absorb` reasoner leg (default feature set) and the
-`deliberate` reasoner leg (feature `deliberation` only) without Rust-only provider injection. The
-existing `absorb` and `deliberate` methods and their no-reasoner behavior are unchanged.
+JavaScript/TypeScript hosts can drive the `absorb` and `absorbPending` reasoner legs (default
+feature set) and the `deliberate` reasoner leg (feature `deliberation` only) without Rust-only
+provider injection. The existing `absorb` and `deliberate` methods and their no-reasoner behavior
+are unchanged; `absorbPending` follows the same provider rule.
 
 ```ts
 absorbStep(input: AbsorbWriteRequest): Promise<AbsorbStep>
 absorbAnswer(input: AbsorbAnswerInput): Promise<AbsorbStep>
+absorbPendingStep(input: AbsorbPendingInput): Promise<AbsorbPendingStep>
+absorbPendingAnswer(input: AbsorbAnswerInput): Promise<AbsorbPendingStep>
 // feature `deliberation` only:
 deliberateStep(input: DeliberateInput): Promise<DeliberateStep>
 deliberateAnswer(input: DeliberateAnswerInput): Promise<DeliberateStep>
@@ -413,11 +441,15 @@ deliberateAnswer(input: DeliberateAnswerInput): Promise<DeliberateStep>
   minted per reasoning call within one run, `taskKind` is the `CognitiveTaskKind` wire name (such
   as `"absorb"` or `"deliberate"`), `systemPrompt` and `userPayload` are the strings the workflow
   passed to `Reasoner::reason_structured`, and `outputSchema` is the JSON schema value the verdict
-  must satisfy.
+  must satisfy. `reasoner.rs::task_kind_name` derives that wire name from the serde snake_case
+  serialization of `CognitiveTaskKind` rather than an exhaustive match, so the existing names stay
+  stable and a future runtime variant needs no module change; an unexpected serialization failure
+  falls back to `"unknown"`.
 - `AbsorbAnswerInput` and (feature-gated) `DeliberateAnswerInput` are `#[prop(exact)]`
   `{ callId: string, verdict: unknown }`. `AbsorbStep` is
-  `{ kind: ReasonerStepKind; request?: ReasonerStepRequest; result?: AbsorbWriteResult; error?: MindcoreRefusal }`
-  and feature-gated `DeliberateStep` is the same shape with
+  `{ kind: ReasonerStepKind; request?: ReasonerStepRequest; result?: AbsorbWriteResult; error?: MindcoreRefusal }`,
+  `AbsorbPendingStep` is the same shape with `result?: AbsorbPendingReportView`, and
+  feature-gated `DeliberateStep` is the same shape with
   `result?: DeliberateOutcomeView`. A `"needs"` step carries `request` and omits `result`/`error`;
   a `"finished"` step omits `request` and carries either `result` (on success) or `error` (on
   workflow failure, refusal or cancellation). `DeliberateStep`, `DeliberateAnswerInput`,
@@ -437,12 +469,13 @@ deliberateAnswer(input: DeliberateAnswerInput): Promise<DeliberateStep>
   the handle's principal; all non-bridged methods keep using the handle's original `Arc<Mind>`.
   Starting a bridged run opens a fresh `Mind` via `Mind::open_authenticated` with the same
   journal publisher, adoption route and providers, replaces `providers.reasoner` with the run's
-  `ChannelReasoner`, and runs `write::absorb` (or `deliberate::deliberate`) on that fresh `Mind`
+  `ChannelReasoner`, and runs `write::absorb`, `write::absorb_pending` (or
+  `deliberate::deliberate`) on that fresh `Mind`
   spawned through `nsh_core::prelude::background` (an existing `nsh-core` prelude export). No
   Cargo dependency is added (`tokio` is not a direct `mindcore-nshm` dependency) and `Cargo.lock`
   and `mindcore-runtime`/`mindcore-spi` are untouched.
-- One active bridged run per handle: the handle's `active` slot is shared by absorb and
-  deliberate bridges. A `step` call requires an exclusive `"read_write"` writer
+- One active bridged run per handle: the handle's `active` slot is shared by absorb,
+  absorb-pending, and deliberate bridges. A `step` call requires an exclusive `"read_write"` writer
   (`writable_writer`), refuses `INVALID_INPUT` (`details.reason: "REASONER_RUN_IN_PROGRESS"`)
   while a previous bridged run on that handle is unfinished, and otherwise replaces any
   finished slot entry and spawns the new run. It resolves to the first `next_event` — either
@@ -519,8 +552,9 @@ and the expected declaration strings for both feature-on and default builds wher
 
 - `crates/mindcore-nshm/nsh-api/` is recorded over all features including `deliberation` and is
   packaged via `include` in `crates/mindcore-nshm/Cargo.toml`, so it covers `deliberate`,
-  `deliberateStep`/`deliberateAnswer`, `absorbStep`/`absorbAnswer` and the additive search,
-  backfill, lint and cognition-append exports together. `nsh compat check` therefore expects that
+  `deliberateStep`/`deliberateAnswer`, `absorbStep`/`absorbAnswer`,
+  `absorbPending`/`absorbPendingStep`/`absorbPendingAnswer` and their DTOs, plus the additive
+  search, backfill, lint and cognition-append exports together. `nsh compat check` therefore expects that
   same feature set.
 - `crates/mindcore-embed-nshm/nsh-api/` is recorded for the `mindcore-embed` module. Because
   `mindcore-embed-nshm` depends on `mindcore-nshm` with default features (`deliberation` off) and
@@ -600,10 +634,14 @@ because `nsh-core` moves faster than the workspace, while `version`, `license`, 
   `updateRecord` and `deleteRecord` when `journalDir` is omitted) while keeping journal-attached
   `review`/`updateRecord`/`deleteRecord`, bare-Git, 2-phase projection, `supersedeKnowledge`,
   `revokeKnowledge`, unsettled receipt walks, multi-step `ingest`, bridged `absorbStep` /
-  `deliberateStep` runs, `createMind` and
+  `absorbPendingStep` / `deliberateStep` runs, `createMind` and
   `freeze`/`unfreeze` fail-closed on `READ_ONLY_SECONDARY` until
   `tryPromoteWriter()` succeeds. Each
   handle has one fixed principal; closing one handle never closes another's connection.
+- `settlementPolicy` defaults to `"bounded_auto"` (`BoundedAutoPolicy` via the unset policy hook)
+  and `"human_review"` installs `HumanReviewPolicy`; `promptExtensions` are validated Layer 3
+  modules appended to every opened handle, and `task_kind_name` stays serde-derived with an
+  `"unknown"` fallback rather than an exhaustive match.
 - No grant is cached: admission is re-read live on every call, so a revocation applies to an
   already-open handle.
 - Cursors are opaque strings only. Page bounds are `1..=512` for Knowledge and `1..=100` for
@@ -634,20 +672,24 @@ because `nsh-core` moves faster than the workspace, while `version`, `license`, 
 ## Where it lives
 
 - `crates/mindcore-nshm/src/lib.rs` — the registration entry and the exported re-exports.
-- `crates/mindcore-nshm/src/types.rs` — `MindcoreClient` and `MindHandle`, the client composition,
-  the lifecycles, the getters, the `search`/`reindexVectors`/`lintWrite`/`cognitionAppend` and
-  bridged `step`/`answer` methods and run cancellation on close/drop, and the
-  `adopt`/`grant`/`writeReceipt` delegation.
+- `crates/mindcore-nshm/src/types.rs` — `MindcoreClient` and `MindHandle`, the client composition
+  (`settlementPolicy`, `promptExtensions`, `SettlementPolicyKind`, `PromptExtensionInput`,
+  `CognitiveTaskKind`), the lifecycles, the getters,
+  the `search`/`reindexVectors`/`lintWrite`/`cognitionAppend` and bridged `step`/`answer` methods
+  (including `absorbPending`/`absorbPendingStep`/`absorbPendingAnswer`) and run cancellation on
+  close/drop, and the `adopt`/`grant`/`writeReceipt` delegation.
 - `crates/mindcore-nshm/src/reads.rs` — the read projections, `SearchHitView`,
   `ReindexVectorsReportView`, search/backfill execution, and the page and plan bounds.
-- `crates/mindcore-nshm/src/write.rs` — the keyed write methods including `cognitionAppend`,
-  `WriteOperationKind::CognitionAppend`, Write Lint input/report DTOs and `lintWrite`, receipt
-  and provenance projection (`memory_receipt`, `published_result`) and the principal-scoped
-  receipt lookup.
+- `crates/mindcore-nshm/src/write.rs` — the keyed write methods including `absorbPending`,
+  `cognitionAppend`, `WriteOperationKind::CognitionAppend`, Write Lint input/report DTOs and
+  `lintWrite`, `AbsorbPendingInput`/`AbsorbPendingReportView`/`AbsorbPendingItemView`/
+  `AbsorbEscalationView`, receipt and provenance projection (`memory_receipt`,
+  `published_result`) and the principal-scoped receipt lookup.
 - `crates/mindcore-nshm/src/reasoner.rs` — the crate-private `Bridge` and `ChannelReasoner`, the
-  `WaitReply`/`NextEvent` futures and cancellation mapping, plus the exported
-  `ReasonerStepKind`, `ReasonerStepRequest`, `AbsorbStep`, `AbsorbAnswerInput` and
-  feature-gated `DeliberateStep`/`DeliberateAnswerInput` DTOs and `OpenContext`.
+  `WaitReply`/`NextEvent` futures and cancellation mapping, the serde-derived `task_kind_name`,
+  plus the exported `ReasonerStepKind`, `ReasonerStepRequest`, `AbsorbStep`, `AbsorbPendingStep`,
+  `AbsorbAnswerInput` and feature-gated `DeliberateStep`/`DeliberateAnswerInput` DTOs and
+  `OpenContext`.
 - `crates/mindcore-nshm/src/deliberate.rs` — the feature-gated deliberation boundary DTOs and
   outcome mapping.
 - `crates/mindcore-nshm/src/error.rs` — the refusal probe, the wire code enum and the shared

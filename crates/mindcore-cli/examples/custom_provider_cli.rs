@@ -17,7 +17,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use mindcore_cli::{CustomTool, MindcoreCliBuilder};
 use mindcore_runtime::{
-    CognitiveTaskKind, Embedder, EmbeddingIdentity, Reasoner, SpiError, StructuredReasonRequest,
+    CognitiveTaskKind, Embedder, EmbeddingIdentity, PromptModule, Reasoner, SpiError,
+    StructuredReasonRequest,
 };
 use serde_json::{json, Value};
 
@@ -114,14 +115,25 @@ impl Reasoner for DemoReasoner {
     }
 }
 
-fn main() {
-    let app = MindcoreCliBuilder::new()
+fn demo_app() -> mindcore_cli::MindcoreApp {
+    MindcoreCliBuilder::new()
         .server_name("acme-mind")
         .server_version("acme-cli")
         .embedder(Arc::new(HashEmbedder::new()))
         .reasoner(Arc::new(DemoReasoner))
+        // Zero-boilerplate settlement: `BoundedAutoPolicy` is the default whenever a
+        // `Reasoner` is installed. Call `.human_review_policy()` to hold drafts for review.
+        .bounded_auto_policy()
+        // Layer 3 extension appended after the built-in absorb methodology modules.
+        .prompt_extension(PromptModule {
+            id: "acme.gate_policy".to_owned(),
+            title: "Acme gate policy".to_owned(),
+            content: "Prefer promote for concrete gate-state facts backed by a cited record."
+                .to_owned(),
+            task_kinds: Some(vec![CognitiveTaskKind::Absorb]),
+        })
         .skill_addendum(
-            "## Host addendum\n\nThis composed binary injects a deterministic demo Embedder and Reasoner, so `recall-context` and `frame` use hybrid retrieval and `absorb` / `deliberate` are installed.",
+            "## Host addendum\n\nThis composed binary injects a deterministic demo Embedder and Reasoner with a Layer 3 `acme.gate_policy` prompt extension, so `recall-context` and `frame` use hybrid retrieval and `absorb` / `absorb-pending` / `deliberate` are installed.",
         )
         .custom_tool(CustomTool::new(
             "acme_ping",
@@ -129,6 +141,24 @@ fn main() {
             json!({ "type": "object", "properties": {}, "additionalProperties": false }),
             |_| Ok(json!({ "pong": true })),
         ))
-        .build();
-    std::process::exit(app.run());
+        .build()
+}
+
+fn main() {
+    std::process::exit(demo_app().run());
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn skill_text_advertises_reasoner_and_layer3_extension() {
+        let app = super::demo_app();
+        assert!(app.installed_absorb());
+        assert_eq!(app.providers().prompt_extensions.len(), 1);
+        assert_eq!(app.providers().prompt_extensions[0].id, "acme.gate_policy");
+        let skill = app.skill_text();
+        assert!(skill.contains("Installed Capability: Reasoner-Backed Settlement"));
+        assert!(skill.contains("mind_absorb_pending"));
+        assert!(skill.contains("acme.gate_policy"));
+    }
 }

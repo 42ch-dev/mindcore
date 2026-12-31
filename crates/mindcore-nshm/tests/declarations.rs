@@ -253,6 +253,60 @@ fn the_principal_and_grant_surface_is_declared() {
     }
 }
 
+#[test]
+fn the_promotion_and_pending_sweep_surface_is_declared() {
+    let set = declarations();
+    let dts = &set.declarations;
+    assert_eq!(set.undocumented, Vec::<String>::new());
+    for expected in [
+        "export type SettlementPolicyKind = \"bounded_auto\" | \"human_review\";",
+        "export type CognitiveTaskKind = \"absorb\" | \"deliberate\" | \"rerank\" | \"route\" | \"ingest_extract\" | \"ingest_review\";",
+        "export interface PromptExtensionInput",
+        "export interface AbsorbPendingInput",
+        "export interface AbsorbPendingStep",
+        "export interface AbsorbPendingReportView",
+        "export interface AbsorbPendingItemView",
+        "export interface AbsorbEscalationView",
+        "absorbPending(input: AbsorbPendingInput): Promise<AbsorbPendingReportView>;",
+        "absorbPendingStep(input: AbsorbPendingInput): Promise<AbsorbPendingStep>;",
+        "absorbPendingAnswer(input: AbsorbAnswerInput): Promise<AbsorbPendingStep>;",
+    ] {
+        assert!(dts.contains(expected), "missing `{expected}` in:\n{dts}");
+    }
+    for (name, fields) in [
+        (
+            "OpenClientOptions",
+            "settlementPolicy?: SettlementPolicyKind | null; promptExtensions?: (PromptExtensionInput)[] | null;",
+        ),
+        (
+            "PromptExtensionInput",
+            "id: string; title: string; content: string; taskKinds?: (CognitiveTaskKind)[] | null;",
+        ),
+        (
+            "AbsorbPendingInput",
+            "idempotencyKey: string; subject: string; context?: string | null; maxCandidates?: number | null;",
+        ),
+        (
+            "AbsorbPendingStep",
+            "kind: ReasonerStepKind; request?: ReasonerStepRequest | null; result?: AbsorbPendingReportView | null; error?: MindcoreRefusal | null;",
+        ),
+        (
+            "AbsorbPendingReportView",
+            "items: (AbsorbPendingItemView)[]; hasMore: boolean;",
+        ),
+        (
+            "AbsorbPendingItemView",
+            "candidateId: string; outcome: AbsorbCandidateView; escalation?: AbsorbEscalationView | null;",
+        ),
+        (
+            "AbsorbEscalationView",
+            "candidateId: string; rationale: string; citedRecordIds: (string)[];",
+        ),
+    ] {
+        assert_interface_fields(dts, name, fields);
+    }
+}
+
 fn assert_interface_fields(dts: &str, name: &str, fields: &str) {
     let normalized = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
     let header = format!("export interface {name} {{");
@@ -584,11 +638,15 @@ fn the_default_surface_omits_deliberation() {
     assert_eq!(set.undocumented, Vec::<String>::new());
     let dts = &set.declarations;
     for absent in [
-        "deliberate",
         "DeliberateEvidenceInput",
         "DeliberateInput",
         "DeliberateOutcomeView",
         "DeliberateOutcomeKind",
+        "DeliberateStep",
+        "DeliberateAnswerInput",
+        "deliberate(",
+        "deliberateStep(",
+        "deliberateAnswer(",
         "setProviders",
         "setEmbedder",
         "set_embedder",

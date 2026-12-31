@@ -153,7 +153,7 @@ The daemon assembles these operations and settings.
 | deliberation tool | `providers.reasoner` is `Some` | `tools.mindcore.deliberate` and the `spoke-judgment` capability (the `serving` feature already enables `deliberation`) |
 | knowledge tools | Always (`ServeFaces.knowledge: true`) | `tools.mindcore.read_container_view`, plus the six extension tools `tools.mindcore.knowledge_write_receipt`, `tools.mindcore.delete_knowledge_document`, `tools.mindcore.knowledge_publish_batch`, `tools.mindcore.knowledge_batch_identity`, `tools.mindcore.knowledge_history_get`, `tools.mindcore.assemble_mind_frame` |
 | host tools | None | No extra registration |
-| providers | None (`MindProviders::default()`) | No embedder, reasoner, policy hook, or domain lens |
+| providers | None (`MindProviders::default()`) | No embedder, reasoner, policy hook, domain lens, or Layer 3 prompt extensions |
 
 Because no provider is configured, the reference daemon advertises and composes no deliberation tool.
 
@@ -164,6 +164,7 @@ Because no provider is configured, the reference daemon advertises and composes 
 When a custom host injects a `Reasoner` through `ServeFaces.providers`, the surface registers and advertises `tools.mindcore.deliberate` and adds `spoke-judgment` to the manifest. On an in-process `Mind` handle, calling `Mind::deliberate` without a bound reasoner still refuses with `InternalError` and `details.kind = "reasoner_unavailable"`.
 
 To enable semantic ranking, reasoning, or a policy hook, assemble your own `MindcoreSurface` with your providers.
+With a `Reasoner` injected and no `policy_hook`, the runtime's `BoundedAutoPolicy` settles validated candidate drafts; install `HumanReviewPolicy` or a custom `PolicyHook` to hold or route them. Layer 3 `PromptExtension` modules attached to `MindProviders.prompt_extensions` are appended after the built-in methodology modules for the reasoner workflows that consume them (`absorb`, `absorb-pending`, and `deliberate`); extensions do not yet apply to `rerank`, `route`, or `ingest` prompts. See [`mindcore-cli.md`](../.agents/specs/applications/mindcore-cli.md) and [`native-shell-module.md`](../.agents/specs/architecture/native-shell-module.md) for the CLI and Native Shell settlement surfaces.
 An embedding host reaches `recall_context`, `absorb`, and `deliberate` in process through the `Mind` handle with its own bound providers.
 Neither the daemon nor `mindcore-runtime` supplies provider defaults; on an in-process `Mind` handle without a reasoner, `deliberate` still refuses with `InternalError` and `details.kind = "reasoner_unavailable"`.
 

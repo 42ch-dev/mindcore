@@ -1,6 +1,6 @@
 ## Installed Capability: Deliberation
 
-This composed binary installs a `Reasoner` with the `deliberation` Cargo feature, so the following capabilities are available. Settlements publish through the journal, so configure `MINDCORE_JOURNAL_DIR` (or `--journal-dir`).
+This composed binary installs a `Reasoner` with the `deliberation` Cargo feature, so the following capabilities are available. Settlement uses the pure-SQLite single-transaction path when `--journal-dir` / `MINDCORE_JOURNAL_DIR` is omitted (`read_write` and pure-SQLite `shared_sqlite`; `read_only` refuses `READ_ONLY_SECONDARY`); `--journal-dir` remains supported for the exclusive two-phase journal publisher path.
 
 ### CLI Subcommands
 

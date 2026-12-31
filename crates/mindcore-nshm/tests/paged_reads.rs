@@ -475,6 +475,8 @@ fn options(root: &Path, principal: &str) -> OpenClientOptions {
         journal_dir: None,
         adoption_route: None,
         mode: None,
+        settlement_policy: None,
+        prompt_extensions: None,
     }
 }
 
@@ -1906,6 +1908,8 @@ async fn recall_context_50_50_default_and_explicit_knowledge_reserve() {
             journal_dir: Some(journal.display().to_string()),
             adoption_route: None,
             mode: None,
+            settlement_policy: None,
+            prompt_extensions: None,
         })
         .await
         .expect("the client opens"),
@@ -2087,6 +2091,8 @@ async fn list_candidates_paginates_filters_enforces_grants_and_works_read_only()
             journal_dir: Some(journal.display().to_string()),
             adoption_route: None,
             mode: Some(OpenModeKind::ReadWrite),
+            settlement_policy: None,
+            prompt_extensions: None,
         })
         .await
         .expect("owner opens"),
@@ -2390,6 +2396,8 @@ async fn list_candidates_paginates_filters_enforces_grants_and_works_read_only()
             journal_dir: None,
             adoption_route: None,
             mode: Some(OpenModeKind::ReadOnly),
+            settlement_policy: None,
+            prompt_extensions: None,
         })
         .await
         .expect("read_only client opens"),
@@ -2425,6 +2433,8 @@ async fn assemble_mind_frame_is_deterministic_preserves_reserve_provenance_and_r
             journal_dir: Some(journal.display().to_string()),
             adoption_route: None,
             mode: Some(OpenModeKind::ReadWrite),
+            settlement_policy: None,
+            prompt_extensions: None,
         })
         .await
         .expect("owner opens"),
@@ -2633,6 +2643,8 @@ async fn assemble_mind_frame_is_deterministic_preserves_reserve_provenance_and_r
             journal_dir: None,
             adoption_route: None,
             mode: Some(OpenModeKind::ReadOnly),
+            settlement_policy: None,
+            prompt_extensions: None,
         })
         .await
         .expect("read_only client opens"),

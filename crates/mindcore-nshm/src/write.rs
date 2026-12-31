@@ -17,11 +17,12 @@
 
 use mindcore_runtime::ingest::SourceDocument;
 use mindcore_runtime::{
-    AbsorbCandidateOutcome, Capture, CognitionAppendRequest, KnowledgeAdoptRequest,
-    KnowledgeAdoptResponse, KnowledgeEntry, KnowledgeRetireOutcome, MemoryCandidatesReviewDecision,
-    MemoryGrantsGrantRequest, MemoryGrantsListRequest, MemoryGrantsRevokeRequest,
-    MemoryRecordsDeleteRequest, MemoryRecordsUpdateRequest, MemorySubjectsEnsureRequest,
-    MemoryWriteReceipt, MemoryWriteReceiptState, Mind, Receipt, ReceiptOutcome, WriteLintRequest,
+    AbsorbCandidateOutcome, AbsorbEscalation, AbsorbPendingItem, AbsorbPendingRequest, Capture,
+    CognitionAppendRequest, KnowledgeAdoptRequest, KnowledgeAdoptResponse, KnowledgeEntry,
+    KnowledgeRetireOutcome, MemoryCandidatesReviewDecision, MemoryGrantsGrantRequest,
+    MemoryGrantsListRequest, MemoryGrantsRevokeRequest, MemoryRecordsDeleteRequest,
+    MemoryRecordsUpdateRequest, MemorySubjectsEnsureRequest, MemoryWriteReceipt,
+    MemoryWriteReceiptState, Mind, Receipt, ReceiptOutcome, WriteLintRequest,
 };
 use nsh_core::JsonValue;
 use nsh_core::element::{JsError, JsObject, PropEnum};
@@ -35,6 +36,10 @@ use crate::types::validate_text;
 const MAX_KEY_BYTES: usize = 128;
 /// The wire name of the document gate's request-digest conflict.
 const REQUEST_DIGEST_MISMATCH: &str = "REQUEST_DIGEST_MISMATCH";
+/// The maximum pending candidates a sweep processes when `maxCandidates` is omitted.
+const DEFAULT_MAX_CANDIDATES: usize = 32;
+/// The largest pending-candidate sweep the authority accepts.
+const MAX_CANDIDATES: usize = 256;
 
 /// The state one write receipt reports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
@@ -359,6 +364,52 @@ pub struct AbsorbWriteResult {
     pub outcomes: Vec<AbsorbCandidateView>,
     /// The capture receipt the absorb settled under the caller's key.
     pub receipt: WriteReceipt,
+}
+
+/// How the host asks for one pending-candidate sweep.
+#[derive(Debug, Clone, JsObject)]
+#[prop(exact)]
+pub struct AbsorbPendingInput {
+    /// The caller key; `1` to `128` bytes and no control characters.
+    pub idempotency_key: String,
+    /// The subject whose pending candidates are swept.
+    pub subject: String,
+    /// The capture context filter; absent sweeps every context.
+    pub context: Option<String>,
+    /// The maximum pending candidates to process (`1` to `256`); absent uses `32`.
+    pub max_candidates: Option<usize>,
+}
+
+/// Structured escalation detail for a candidate held for human attention.
+#[derive(Debug, Clone, JsObject)]
+pub struct AbsorbEscalationView {
+    /// The pending candidate id requiring human attention.
+    pub candidate_id: String,
+    /// Why the candidate was escalated.
+    pub rationale: String,
+    /// Record ids from the prompted evidence page cited by the escalation.
+    pub cited_record_ids: Vec<String>,
+}
+
+/// One pending candidate's sweep outcome.
+#[derive(Debug, Clone, JsObject)]
+pub struct AbsorbPendingItemView {
+    /// The pending candidate id that was processed.
+    pub candidate_id: String,
+    /// The resulting absorb outcome.
+    pub outcome: AbsorbCandidateView,
+    /// Present when the reasoner returned `escalate`.
+    #[prop(skip_none)]
+    pub escalation: Option<AbsorbEscalationView>,
+}
+
+/// One pending sweep's answer: its items and whether more remain.
+#[derive(Debug, Clone, JsObject)]
+pub struct AbsorbPendingReportView {
+    /// Outcomes for each pending candidate processed, in order.
+    pub items: Vec<AbsorbPendingItemView>,
+    /// Whether additional pending candidates remain beyond `maxCandidates`.
+    pub has_more: bool,
 }
 
 /// One shared entry to adopt into this Mind.
@@ -1107,6 +1158,39 @@ pub(crate) async fn absorb(
     })
 }
 
+/// Sweeps and settles already-pending candidates for one subject through this Mind's reasoner.
+pub(crate) async fn absorb_pending(
+    mind: &Mind,
+    input: AbsorbPendingInput,
+) -> Result<AbsorbPendingReportView, JsError> {
+    validate_key(&input.idempotency_key)?;
+    validate_text(&input.subject, "SUBJECT_INVALID", "the subject")?;
+    let max_candidates = input.max_candidates.unwrap_or(DEFAULT_MAX_CANDIDATES);
+    if !(1..=MAX_CANDIDATES).contains(&max_candidates) {
+        return Err(invalid_input(
+            "MAX_CANDIDATES_INVALID",
+            format!("`maxCandidates` is 1 to {MAX_CANDIDATES}"),
+        ));
+    }
+    let report = resolve(
+        mind.absorb_pending(&AbsorbPendingRequest {
+            subject_id: &input.subject,
+            context: input.context.as_deref(),
+            max_candidates,
+            idempotency_key: &input.idempotency_key,
+        })
+        .await,
+    )?;
+    Ok(AbsorbPendingReportView {
+        items: report
+            .items
+            .into_iter()
+            .map(AbsorbPendingItemView::of)
+            .collect(),
+        has_more: report.has_more,
+    })
+}
+
 /// Copies one shared entry into this Mind under the caller's key.
 pub(crate) async fn adopt(
     mind: &Mind,
@@ -1668,6 +1752,28 @@ fn published(outcomes: &[WriteTargetOutcome]) -> (Vec<String>, Option<u64>) {
         .collect();
     let revision = outcomes.iter().find_map(|outcome| outcome.version);
     (artifacts, revision)
+}
+
+impl AbsorbEscalationView {
+    /// The boundary shape of one recorded escalation.
+    fn of(escalation: AbsorbEscalation) -> Self {
+        Self {
+            candidate_id: escalation.candidate_id,
+            rationale: escalation.rationale,
+            cited_record_ids: escalation.cited_record_ids,
+        }
+    }
+}
+
+impl AbsorbPendingItemView {
+    /// The boundary shape of one processed pending candidate.
+    fn of(item: AbsorbPendingItem) -> Self {
+        Self {
+            candidate_id: item.candidate_id,
+            outcome: AbsorbCandidateView::of(item.outcome),
+            escalation: item.escalation.map(AbsorbEscalationView::of),
+        }
+    }
 }
 
 impl AbsorbCandidateView {

@@ -18,6 +18,58 @@ export interface AbsorbCandidateView {
   recordIds: (string)[];
 }
 
+/** Structured escalation detail for a candidate held for human attention. */
+export interface AbsorbEscalationView {
+  /** The pending candidate id requiring human attention. */
+  candidateId: string;
+  /** Why the candidate was escalated. */
+  rationale: string;
+  /** Record ids from the prompted evidence page cited by the escalation. */
+  citedRecordIds: (string)[];
+}
+
+/** How the host asks for one pending-candidate sweep. */
+export interface AbsorbPendingInput {
+  /** The caller key; `1` to `128` bytes and no control characters. */
+  idempotencyKey: string;
+  /** The subject whose pending candidates are swept. */
+  subject: string;
+  /** The capture context filter; absent sweeps every context. */
+  context?: string | null;
+  /** The maximum pending candidates to process (`1` to `256`); absent uses `32`. */
+  maxCandidates?: number | null;
+}
+
+/** One pending candidate's sweep outcome. */
+export interface AbsorbPendingItemView {
+  /** The pending candidate id that was processed. */
+  candidateId: string;
+  /** The resulting absorb outcome. */
+  outcome: AbsorbCandidateView;
+  /** Present when the reasoner returned `escalate`. */
+  escalation?: AbsorbEscalationView | null;
+}
+
+/** One pending sweep's answer: its items and whether more remain. */
+export interface AbsorbPendingReportView {
+  /** Outcomes for each pending candidate processed, in order. */
+  items: (AbsorbPendingItemView)[];
+  /** Whether additional pending candidates remain beyond `maxCandidates`. */
+  hasMore: boolean;
+}
+
+/** One bridged pending-candidate sweep's next reasoner step or finished report. */
+export interface AbsorbPendingStep {
+  /** Whether this step needs an answer or finishes the run. */
+  kind: ReasonerStepKind;
+  /** The call to answer, present only for a `needs` step. */
+  request?: ReasonerStepRequest | null;
+  /** The finished pending sweep report, present only when the run succeeded. */
+  result?: AbsorbPendingReportView | null;
+  /** The finished refusal, present only when the run failed or was cancelled. */
+  error?: MindcoreRefusal | null;
+}
+
 /** One bridged absorb run's next reasoner step or finished result. */
 export interface AbsorbStep {
   /** Whether this step needs an answer or finishes the run. */
@@ -202,6 +254,9 @@ export interface CognitionView {
   /** The derived `MindState` wire value for this read. */
   mindState: unknown;
 }
+
+/** The cognitive task a Layer 3 prompt extension applies to. */
+export type CognitiveTaskKind = "absorb" | "deliberate" | "rerank" | "route" | "ingest_extract" | "ingest_review";
 
 /** One packed context as JS reads it. */
 export interface ContextPackView {
@@ -976,6 +1031,10 @@ export interface OpenClientOptions {
   adoptionRoute?: AdoptionRouteOptions | null;
   /** How to open the tenant authority: `"read_write"` (default when omitted), `"read_only"`, or `"auto"`. */
   mode?: OpenModeKind | null;
+  /** How validated memory candidates settle: `"bounded_auto"` (default) or `"human_review"`. */
+  settlementPolicy?: SettlementPolicyKind | null;
+  /** Layer 3 prompt extensions validated and appended after built-in methodology modules. */
+  promptExtensions?: (PromptExtensionInput)[] | null;
 }
 
 /** Requested tenant-authority open mode. */
@@ -1040,6 +1099,18 @@ export interface ProfileView {
   profileDigest: string;
   /** The RFC 3339 instant the authority wrote the definition at. */
   savedAt: string;
+}
+
+/** One Layer 3 prompt extension attached to every handle the client opens. */
+export interface PromptExtensionInput {
+  /** Stable module identifier; built-ins reserve the `mindcore.` prefix. */
+  id: string;
+  /** Short human-readable heading for the module. */
+  title: string;
+  /** Declarative guidance text for the module. */
+  content: string;
+  /** Optional task-kind filter; absent applies to every cognitive task kind. */
+  taskKinds?: (CognitiveTaskKind)[] | null;
 }
 
 /** Whether a bridged run needs an answer or finished. */
@@ -1229,6 +1300,9 @@ export interface SearchHitView {
   /** The ranked hit score. */
   score: number;
 }
+
+/** How the opened client settles validated memory candidates. */
+export type SettlementPolicyKind = "bounded_auto" | "human_review";
 
 /** One source as the host supplies it: the exact UTF-8 text and an optional relative display path. */
 export interface SourceDocumentInput {
@@ -1522,10 +1596,16 @@ export declare class MindHandle {
   deleteRecord(input: DeleteRecordWriteRequest): Promise<DeleteRecordWriteResult>;
   /** Captures and settles one subject's text under a required caller key. Absorb shares the capture receipt, so a key that captured and then absorbs replays that one record set under either call. */
   absorb(input: AbsorbWriteRequest): Promise<AbsorbWriteResult>;
+  /** Sweeps and settles already-pending candidates for one subject of this Mind. Calls `Mind::absorb_pending` directly with the Rust reasoner provider bound to handles opened from this client; without one the workflow refuses `reasoner_unavailable`. */
+  absorbPending(input: AbsorbPendingInput): Promise<AbsorbPendingReportView>;
   /** Starts one bridged absorb run and answers its first reasoner step or finished result. The handle installs a pull-based reasoner that publishes each structured call as a `needs` step; the caller answers with `absorbAnswer` and reads the next step or the finished result. One active bridged run per handle: a second `absorbStep` before the first finishes refuses `REASONER_RUN_IN_PROGRESS`. A cancelled or dropped run finishes with a bounded refusal and never hangs. Each call uses a fresh `callId`; an answer naming another id refuses `INVALID_INPUT` (`NO_PENDING_REASONER_CALL` or `REASONER_CALL_MISMATCH`). */
   absorbStep(input: AbsorbWriteRequest): Promise<AbsorbStep>;
   /** Answers the pending reasoner call of the active bridged absorb run and answers the next step or finished result. A call id that is not the pending call refuses `INVALID_INPUT` (`NO_PENDING_REASONER_CALL` or `REASONER_CALL_MISMATCH`) without disturbing the run. */
   absorbAnswer(input: AbsorbAnswerInput): Promise<AbsorbStep>;
+  /** Starts one bridged pending-candidate sweep and answers its first reasoner step or finished report. One active bridged run per handle: a second bridged start before the first finishes refuses `REASONER_RUN_IN_PROGRESS`. Each call uses a fresh `callId`. */
+  absorbPendingStep(input: AbsorbPendingInput): Promise<AbsorbPendingStep>;
+  /** Answers the pending reasoner call of the active bridged pending sweep and answers the next step or finished report. A call id that is not the pending call refuses `INVALID_INPUT` (`NO_PENDING_REASONER_CALL` or `REASONER_CALL_MISMATCH`) without disturbing the run. */
+  absorbPendingAnswer(input: AbsorbAnswerInput): Promise<AbsorbPendingStep>;
   /** Copies one shared entry into this Mind under a required caller key. It needs the client's own `adoptionRoute`: the request names the source entry, and the source scope and collection are the host's configuration, so a revoked handle or a client opened without one answers the fixed `NOT_AUTHORIZED` before any request field — the caller key included — is judged. A repeated key replays the original adoption answer; a distinct key aimed at a copy that already exists answers `already_present` instead of writing a second one. */
   adopt(input: AdoptWriteRequest): Promise<AdoptWriteResult>;
   /** Writes one entry into this Mind's Knowledge collection under a required caller key. A repeated key carrying the same request replays the stored entry and the original receipt (`replayed: true`) without writing; the same key carrying another request refuses `IDEMPOTENCY_CONFLICT` with `details.reason = "REQUEST_DIGEST_MISMATCH"`. A `spec.` id or the `spec` entry type belongs to `writeDocument`. */

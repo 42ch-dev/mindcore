@@ -1,6 +1,6 @@
 ---
 kind: "goals"
-sync_commit: "eecfbc9f7a5d57e50fdaa4d3d09e0cddf5b68c40"
+sync_commit: "228d9977b467a6fae2f7b572bea0a21a156c997c"
 covered_paths:
   - "README.md"
   - "CONCEPTS.md"

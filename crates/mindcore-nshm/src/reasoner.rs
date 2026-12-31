@@ -23,13 +23,17 @@ use nsh_core::element::{JsError, JsObject, PropEnum};
 #[cfg(feature = "deliberation")]
 use crate::deliberate::{DeliberateInput, DeliberateOutcomeView};
 use crate::error::{MindcoreRefusal, SpokeRejectCode, invalid_input, resolve};
-use crate::write::{AbsorbWriteRequest, AbsorbWriteResult};
+use crate::write::{
+    AbsorbPendingInput, AbsorbPendingReportView, AbsorbWriteRequest, AbsorbWriteResult,
+};
 
 /// The workflow one bridged run drives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RunKind {
     /// An absorb run.
     Absorb,
+    /// A pending-candidate sweep run.
+    AbsorbPending,
     /// A deliberation run.
     #[cfg(feature = "deliberation")]
     Deliberate,
@@ -39,7 +43,9 @@ pub(crate) enum RunKind {
 #[derive(Debug, Clone)]
 pub(crate) enum RunOutcome {
     /// An absorb run finished with its result or refusal.
-    Absorb(Result<AbsorbWriteResult, MindcoreRefusal>),
+    Absorb(Box<Result<AbsorbWriteResult, MindcoreRefusal>>),
+    /// A pending-candidate sweep finished with its report or refusal.
+    AbsorbPending(Box<Result<AbsorbPendingReportView, MindcoreRefusal>>),
     /// A deliberation run finished with its outcome or refusal.
     #[cfg(feature = "deliberation")]
     Deliberate(Result<DeliberateOutcomeView, MindcoreRefusal>),
@@ -101,6 +107,22 @@ pub struct AbsorbStep {
     /// The finished absorb result, present only when the run succeeded.
     #[prop(skip_none)]
     pub result: Option<AbsorbWriteResult>,
+    /// The finished refusal, present only when the run failed or was cancelled.
+    #[prop(skip_none)]
+    pub error: Option<MindcoreRefusal>,
+}
+
+/// One bridged pending-candidate sweep's next reasoner step or finished report.
+#[derive(Debug, Clone, JsObject)]
+pub struct AbsorbPendingStep {
+    /// Whether this step needs an answer or finishes the run.
+    pub kind: ReasonerStepKind,
+    /// The call to answer, present only for a `needs` step.
+    #[prop(skip_none)]
+    pub request: Option<ReasonerStepRequest>,
+    /// The finished pending sweep report, present only when the run succeeded.
+    #[prop(skip_none)]
+    pub result: Option<AbsorbPendingReportView>,
     /// The finished refusal, present only when the run failed or was cancelled.
     #[prop(skip_none)]
     pub error: Option<MindcoreRefusal>,
@@ -431,23 +453,20 @@ fn cancelled_outcome(kind: RunKind) -> RunOutcome {
         })),
     };
     match kind {
-        RunKind::Absorb => RunOutcome::Absorb(Err(refusal)),
+        RunKind::Absorb => RunOutcome::Absorb(Box::new(Err(refusal))),
+        RunKind::AbsorbPending => RunOutcome::AbsorbPending(Box::new(Err(refusal))),
         #[cfg(feature = "deliberation")]
         RunKind::Deliberate => RunOutcome::Deliberate(Err(refusal)),
     }
 }
 
-/// The wire name of one cognitive task kind.
+/// The wire name of one cognitive task kind, derived from its serde snake_case name so a future
+/// variant needs no change here; an unexpected serialization failure falls back to `"unknown"`.
 fn task_kind_name(kind: CognitiveTaskKind) -> String {
-    match kind {
-        CognitiveTaskKind::Absorb => "absorb",
-        CognitiveTaskKind::Deliberate => "deliberate",
-        CognitiveTaskKind::Rerank => "rerank",
-        CognitiveTaskKind::Route => "route",
-        CognitiveTaskKind::IngestExtract => "ingest_extract",
-        CognitiveTaskKind::IngestReview => "ingest_review",
-    }
-    .to_owned()
+    serde_json::to_value(kind)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .unwrap_or_else(|| "unknown".to_owned())
 }
 
 /// One JS error as the boundary refusal the step's finished answer carries.
@@ -500,20 +519,62 @@ pub(crate) fn absorb_step_of(event: StepEvent) -> AbsorbStep {
             error: None,
         },
         StepEvent::Finished(outcome) => match *outcome {
-            RunOutcome::Absorb(Ok(result)) => AbsorbStep {
-                kind: ReasonerStepKind::Finished,
-                request: None,
-                result: Some(result),
-                error: None,
+            RunOutcome::Absorb(outcome) => match *outcome {
+                Ok(result) => AbsorbStep {
+                    kind: ReasonerStepKind::Finished,
+                    request: None,
+                    result: Some(result),
+                    error: None,
+                },
+                Err(error) => AbsorbStep {
+                    kind: ReasonerStepKind::Finished,
+                    request: None,
+                    result: None,
+                    error: Some(error),
+                },
             },
-            RunOutcome::Absorb(Err(error)) => AbsorbStep {
+            RunOutcome::AbsorbPending(_) => AbsorbStep {
                 kind: ReasonerStepKind::Finished,
                 request: None,
                 result: None,
-                error: Some(error),
+                error: Some(unexpected_outcome_refusal()),
             },
             #[cfg(feature = "deliberation")]
             RunOutcome::Deliberate(_) => AbsorbStep {
+                kind: ReasonerStepKind::Finished,
+                request: None,
+                result: None,
+                error: Some(unexpected_outcome_refusal()),
+            },
+        },
+    }
+}
+
+/// The boundary step shape of one pending-candidate sweep event.
+pub(crate) fn absorb_pending_step_of(event: StepEvent) -> AbsorbPendingStep {
+    match event {
+        StepEvent::Request(request) => AbsorbPendingStep {
+            kind: ReasonerStepKind::Needs,
+            request: Some(request),
+            result: None,
+            error: None,
+        },
+        StepEvent::Finished(outcome) => match *outcome {
+            RunOutcome::AbsorbPending(outcome) => match *outcome {
+                Ok(result) => AbsorbPendingStep {
+                    kind: ReasonerStepKind::Finished,
+                    request: None,
+                    result: Some(result),
+                    error: None,
+                },
+                Err(error) => AbsorbPendingStep {
+                    kind: ReasonerStepKind::Finished,
+                    request: None,
+                    result: None,
+                    error: Some(error),
+                },
+            },
+            _ => AbsorbPendingStep {
                 kind: ReasonerStepKind::Finished,
                 request: None,
                 result: None,
@@ -546,7 +607,7 @@ pub(crate) fn deliberate_step_of(event: StepEvent) -> DeliberateStep {
                 result: None,
                 error: Some(error),
             },
-            RunOutcome::Absorb(_) => DeliberateStep {
+            RunOutcome::Absorb(_) | RunOutcome::AbsorbPending(_) => DeliberateStep {
                 kind: ReasonerStepKind::Finished,
                 request: None,
                 result: None,
@@ -557,7 +618,6 @@ pub(crate) fn deliberate_step_of(event: StepEvent) -> DeliberateStep {
 }
 
 /// The refusal an impossible cross-kind outcome maps to instead of panicking.
-#[cfg(feature = "deliberation")]
 pub(crate) fn unexpected_outcome_refusal() -> MindcoreRefusal {
     MindcoreRefusal {
         code: SpokeRejectCode::InternalError,
@@ -624,6 +684,20 @@ pub(crate) async fn run_absorb(
         .map_err(refusal_from_js)
 }
 
+/// Runs one pending-candidate sweep over a fresh `Mind` whose reasoner is `bridge`.
+pub(crate) async fn run_absorb_pending(
+    store: Arc<MindStore>,
+    context: OpenContext,
+    mind_id: String,
+    input: AbsorbPendingInput,
+    bridge: Arc<Bridge>,
+) -> Result<AbsorbPendingReportView, MindcoreRefusal> {
+    let mind = context.open_with_bridge(&store, &mind_id, &bridge).await?;
+    crate::write::absorb_pending(&mind, input)
+        .await
+        .map_err(refusal_from_js)
+}
+
 /// Runs one deliberation over a fresh `Mind` whose reasoner is `bridge`.
 #[cfg(feature = "deliberation")]
 pub(crate) async fn run_deliberate(
@@ -637,4 +711,23 @@ pub(crate) async fn run_deliberate(
     crate::deliberate::deliberate(&mind, input)
         .await
         .map_err(refusal_from_js)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn task_kind_wire_names_match_existing_contract() {
+        for (kind, expected) in [
+            (CognitiveTaskKind::Absorb, "absorb"),
+            (CognitiveTaskKind::Deliberate, "deliberate"),
+            (CognitiveTaskKind::Rerank, "rerank"),
+            (CognitiveTaskKind::Route, "route"),
+            (CognitiveTaskKind::IngestExtract, "ingest_extract"),
+            (CognitiveTaskKind::IngestReview, "ingest_review"),
+        ] {
+            assert_eq!(task_kind_name(kind), expected);
+        }
+    }
 }

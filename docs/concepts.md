@@ -4,7 +4,7 @@ Agent systems often blur observation, adopted knowledge, and current belief into
 
 ![Mindcore architecture: daemon, Native Shell module, and CLI call mindcore-runtime over mindcore-spi and the spoke feature, backed by mindcore-sqlite and mindcore-base](assets/architecture.svg)
 
-Mind Viewer (`apps/mind-viewer`) is a Native Shell host of the `"mindcore"` module rather than a separate kernel. `mindcore-sqlite` enforces one cross-process `ReadWrite` writer under a companion lock while `ReadOnly` readers share the file and `SharedSqlite` handles run single-transaction pure-SQLite writes concurrently. Publisher-less record updates and deletions also settle in one SQLite transaction without a journal publisher, as described in [Storage compatibility](storage-compatibility.md).
+Mind Viewer (`apps/mind-viewer`) is a Native Shell host of the `"mindcore"` module rather than a separate kernel. `mindcore-sqlite` enforces one cross-process `ReadWrite` writer under a companion lock while `ReadOnly` readers share the file and `SharedSqlite` handles run single-transaction pure-SQLite writes concurrently. Settlement without a journal publisher — `review`, `absorb`, `absorb-pending`, `update_record`, and `delete_record` — also commits in one SQLite transaction, as described in [Storage compatibility](storage-compatibility.md).
 
 ## Three records, three questions
 
@@ -42,6 +42,17 @@ Keyed writes carry a caller key of `1..=128` control-free bytes: `capture`, `rev
 `ensure_subject` takes no caller key and is naturally idempotent. `freeze` and `unfreeze` are SPOKE space-status operations whose request DTOs require `idempotency_key`, and they answer their own response types outside the facade's `WriteReceipt` set. See [Idempotent writes and receipts](../.agents/specs/architecture/facade.md#idempotent-writes-and-receipts).
 
 A replayed failure returns its original code, message, and retry class. An unrecognized recorded code becomes one generic terminal `InternalError`. Because the same key can only replay that failure, it never implies that a second attempt could produce a different result.
+
+### Autonomous settlement and prompt extensions
+
+Capture stages candidates and `review` settles them explicitly. With a `Reasoner` bound, `absorb` settles one capture through it and `absorb_pending` sweeps already-pending candidates for a subject in bounded pages (`max_candidates`, answered with `has_more`). Each swept item is settled, left pending, dropped, or escalated with a `rationale` and the record ids it cited. The workflow contract lives in [`facade.md`](../.agents/specs/architecture/facade.md).
+
+The host's settlement policy decides what happens to a validated draft:
+
+- `BoundedAutoPolicy` is the default when no policy hook is bound: it answers `AutoSettle` for every validated draft, after schema, citation, and domain-lens validation and under the usual live grants, compare-and-swap, receipts, and Write Lint.
+- `HumanReviewPolicy` answers `RequireHumanReview`, so candidates stay `Pending` for a person to decide. A custom `PolicyHook` can replace either.
+
+Hosts can attach Layer 3 `PromptExtension` modules (`id`, `title`, `content`, optional `task_kinds`). Built-in methodology layers stay immutable; extensions are validated and appended after them, so a host guides the reasoner without forking the built-in prompt. Modules are guidance text only and never bypass validation, admission, or the policy hook. The CLI and Native Shell surfaces are specified in [`mindcore-cli.md`](../.agents/specs/applications/mindcore-cli.md) and [`native-shell-module.md`](../.agents/specs/architecture/native-shell-module.md).
 
 ### Provenance is typed
 

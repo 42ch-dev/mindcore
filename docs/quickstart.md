@@ -380,6 +380,9 @@ Two other workflow operations share this handle and `MindProviders`:
   - Without a reasoner, every fresh candidate stays `Pending`. That decision is durable, so a later replay reports it.
   - `absorb` commits its capture before any provider or policy work runs. It guarantees a capture receipt, pending state, and replay rather than an engine deadline. If a provider stalls, the durable capture remains for replay.
   - On revalidation, `absorb` checks only the revisions cited by its decision and the admission and compare-and-swap state of its settlement. A change to an uncited record does not refuse it. If a cited record loses admission, `absorb` returns that admission refusal code.
+  - With no `PolicyHook` bound, the runtime's `BoundedAutoPolicy` settles every validated draft. Bind `HumanReviewPolicy` through `.policy_hook(...)` (Rust) or `settlementPolicy: "human_review"` (Native Shell) to hold candidates `Pending`.
+  - Host `PromptExtension` modules travel in `MindProviders.prompt_extensions` (built with `with_prompt_extension` / `with_prompt_extensions`) and are appended after the built-in methodology modules, so a host can shape reasoner guidance without forking the prompt.
+- **`absorb_pending`.** Sweeps and settles already-pending candidates for one subject through the injected reasoner. It takes `AbsorbPendingRequest { subject_id, context, max_candidates, idempotency_key }` (`max_candidates` defaults to `32` and stays within `1..=256`) and returns `AbsorbPendingReport { items, has_more }`; each `AbsorbPendingItem` carries the candidate id, its `AbsorbCandidateOutcome`, and an optional `AbsorbEscalation { candidate_id, rationale, cited_record_ids }`. It requires a bound `Reasoner`; without one the workflow refuses `reasoner_unavailable`. Without a journal publisher bound on the handle, both `absorb` and `absorb_pending` settle in one SQLite transaction under `ReadWrite` and `SharedSqlite`; `ReadOnly` refuses `READ_ONLY_SECONDARY`.
 
 ## 8. Import sources, produce a Mind, and resume an interrupted run
 
@@ -943,6 +946,7 @@ You should see the carrier entry id logged, and `await client.close()` releases 
 
 - Optional semantic embeddings for TypeScript hosts come from `mindcore-embed-nshm`. Add it with `nsh add mindcore-embed-nshm` to register the `"mindcore-embed"` specifier, which exports `attach`, `embed`, `probe`, and `discoverLocal` with the same canonical `EmbeddingIdentity` as Rust consumers. See [`crates/mindcore-embed-nshm/README.md`](../crates/mindcore-embed-nshm/README.md) for `EmbedderConfig` fields and a TSX example.
 - [`crates/mindcore-nshm/README.md`](../crates/mindcore-nshm/README.md) documents integration, open modes, exported API, and Cargo features.
+- `OpenClientOptions` also accepts `settlementPolicy?: "bounded_auto" | "human_review"` (default `"bounded_auto"`; `"human_review"` installs `HumanReviewPolicy` so candidates stay pending) and `promptExtensions?: PromptExtensionInput[]` (`{ id, title, content, taskKinds? }`, appended as Layer 3 modules to every handle the client opens).
 - [`fixtures/native-shell-consumer/`](../fixtures/native-shell-consumer) is the headless consumer fixture. Run `nsh check` and `nsh test` from that directory to type-check it against the generated declarations and run it headless.
 - [`native-shell-module.md`](../.agents/specs/architecture/native-shell-module.md) is the normative module contract.
 
@@ -1031,6 +1035,8 @@ A TypeScript host without a Rust-injected `Reasoner` can drive reasoner workflow
 ```ts
 absorbStep(input: AbsorbWriteRequest): Promise<AbsorbStep>
 absorbAnswer(input: AbsorbAnswerInput): Promise<AbsorbStep>
+absorbPendingStep(input: AbsorbPendingInput): Promise<AbsorbPendingStep>
+absorbPendingAnswer(input: AbsorbAnswerInput): Promise<AbsorbPendingStep>
 // Available only when mindcore-nshm is built with features = ["deliberation"]:
 deliberateStep(input: DeliberateInput): Promise<DeliberateStep>
 deliberateAnswer(input: DeliberateAnswerInput): Promise<DeliberateStep>
@@ -1071,7 +1077,8 @@ if (step.error) {
 
 Keep these bridge rules in mind:
 
-- `step` calls require an exclusive `"read_write"` writer handle (`writable_writer`), and a handle runs one active bridged absorb or deliberate run at a time. Starting a second run before the first finishes rejects `INVALID_INPUT` with `details.reason: "REASONER_RUN_IN_PROGRESS"`.
+- `step` calls require an exclusive `"read_write"` writer handle (`writable_writer`), and a handle runs one active bridged absorb, absorb-pending, or deliberate run at a time. Starting a second run before the first finishes rejects `INVALID_INPUT` with `details.reason: "REASONER_RUN_IN_PROGRESS"`.
+- `absorbPendingStep` / `absorbPendingAnswer` drive `Mind::absorb_pending` the same way and finish with an `AbsorbPendingReportView` (`{ items, hasMore }`, each item carrying `candidateId`, `outcome`, and optional `escalation: { candidateId, rationale, citedRecordIds }`). `handle.absorbPending(input)` calls `Mind::absorb_pending` directly when a Rust `Reasoner` is bound; without one it rejects with `code: "INTERNAL_ERROR"` and `details.kind: "reasoner_unavailable"`.
 - Workflow and authority failures inside the run (and cancellation) resolve the Promise as `kind: "finished"` with `error` rather than rejecting it. Open and handle misuse before the run starts can still reject.
 - Answer the exact pending `callId`. With no pending call, an answer rejects `INVALID_INPUT` with `details.reason: "NO_PENDING_REASONER_CALL"`; with a different pending call it rejects with `details.reason: "REASONER_CALL_MISMATCH"`. Both leave the active run undisturbed.
 - Closing or dropping the handle or client, or dropping a host driver future while it is still running, cancels the run and wakes waiters with `INTERNAL_ERROR`, `details.reason: "REASONER_CANCELLED"`, and `details.retry_class: "terminal"`. For a `deliberateStep` run, reaching the deadline from its `timeoutMs` budget finishes the run with `INTERNAL_ERROR`, `details.kind: "deadline_exceeded"`, and `details.retry_class: "retryable"`. Neither leaves a caller hanging. After `close()`, bridge calls reject `INVALID_INPUT` with `details.reason: "HANDLE_CLOSED"`. Read [`native-shell-module.md`](../.agents/specs/architecture/native-shell-module.md#the-pull-based-reasoner-bridge) for the exact timeout and drop contract.

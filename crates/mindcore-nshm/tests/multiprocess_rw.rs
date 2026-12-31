@@ -34,6 +34,8 @@ fn opts_with_journal(
         journal_dir: journal.map(|p| p.display().to_string()),
         adoption_route: None,
         mode,
+        settlement_policy: None,
+        prompt_extensions: None,
     }
 }
 

@@ -1,7 +1,7 @@
 ---
 name: mindcore
 description: Use when interacting with a Mindcore tenant authority via the `mindcore` CLI or stdio MCP server (`mindcore mcp`). Delegates to `mindcore --skill` for the authoritative contract.
-sync_commit: "eecfbc9f7a5d57e50fdaa4d3d09e0cddf5b68c40"
+sync_commit: "dbb1759e4bd28eddd645ca1643f500c278bdf8e7"
 covered_paths:
   - "crates/mindcore-cli/SKILL.md"
   - "docs/cli-mcp.md"

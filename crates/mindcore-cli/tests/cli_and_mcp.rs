@@ -11,7 +11,8 @@ use mindcore_cli::cli::Cli;
 use mindcore_cli::mcp;
 use mindcore_cli::meta::{
     ADMIN_MCP_TOOLS, ALL_ENV_VARS, CAPABILITY_GATED_SUBCOMMANDS, DEFAULT_MCP_TOOLS,
-    ENV_EMBED_ENDPOINT, ENV_EMBED_MODEL, SKILL_EMBED_MD, SKILL_MD,
+    ENV_EMBED_ENDPOINT, ENV_EMBED_MODEL, SKILL_DELIBERATION_MD, SKILL_EMBED_MD, SKILL_MD,
+    SKILL_REASONER_MD,
 };
 use mindcore_cli::MindcoreCliBuilder;
 use mindcore_runtime::ingest::SourceDocument;
@@ -334,8 +335,12 @@ fn skill_flag_and_drift_guard() {
     assert!(skill.contains("mind_reindex_vectors"));
     // Capability-gated commands and tools are never advertised by the default binary at all.
     // `reindex` is documented as opt-in/embed-only; its actual CLI/MCP advertisement is gated below.
+    // The base skill may explain how to reach Reasoner-backed settlement, but the installed
+    // capability sections themselves must be appended only when a Reasoner is installed.
+    assert!(!skill.contains(SKILL_REASONER_MD.trim_end()));
+    assert!(!skill.contains(SKILL_DELIBERATION_MD.trim_end()));
     for gated in CAPABILITY_GATED_SUBCOMMANDS {
-        if *gated == "reindex" {
+        if matches!(*gated, "reindex" | "absorb" | "absorb-pending") {
             continue;
         }
         assert!(
