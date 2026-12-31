@@ -17,12 +17,13 @@ use mindcore_runtime::minds::{self, CreateMind};
 use mindcore_runtime::{
     builtin_consolidate_modules, compose_consolidate_prompt, journal_dir, AccessMode, CallerId,
     CognitionAppendOutcome, CognitionAppendRequest, CognitiveTaskKind, ConsolidateItemOutcome,
-    ConsolidateRequest, ConsolidateTarget, DomainLens, Embedder, EmbeddingIdentity,
+    ConsolidateRequest, ConsolidateTarget, DomainLens, Embedder, EmbeddingIdentity, HostServices,
     HumanReviewPolicy, KnowledgeEntry, LensOutput, MemoryGrantsGrantRequest,
     MemoryGrantsRevokeRequest, MemoryRecordsCreateRequest, MemorySubjectsEnsureRequest, Mind,
-    MindId, MindProviders, MindStore, OpenMode, PolicyDecision, PolicyHook, PromptExtension,
-    ProposalDraft, Reasoner, Recall, SettlementDraft, SpiError, SpokeReject, SpokeRejectCode,
-    SpokeResult, StructuredReasonRequest, CONSOLIDATE_METHODOLOGY, READ_ONLY_SECONDARY,
+    MindId, MindProviders, MindStore, OpenMode, PolicyDecision, PolicyHook, Principal,
+    PromptExtension, ProposalDraft, Reasoner, Recall, SettlementDraft, SpiError, SpokeReject,
+    SpokeRejectCode, SpokeResult, StructuredReasonRequest, TenantAuthorities, TenantRepos,
+    CONSOLIDATE_METHODOLOGY, READ_ONLY_SECONDARY,
 };
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -311,6 +312,7 @@ struct ConceptEmbedder {
     identity: EmbeddingIdentity,
     concept_axes: BTreeMap<String, usize>,
     text_tags: HashMap<String, Vec<String>>,
+    calls: AtomicUsize,
 }
 
 impl ConceptEmbedder {
@@ -374,7 +376,12 @@ impl ConceptEmbedder {
             },
             concept_axes,
             text_tags,
+            calls: AtomicUsize::new(0),
         }
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
     }
 
     fn embed_text(&self, text: &str) -> Vec<f32> {
@@ -421,6 +428,7 @@ impl Embedder for ConceptEmbedder {
     }
 
     async fn embed_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, SpiError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
         Ok(texts.iter().map(|t| self.embed_text(t)).collect())
     }
 }
@@ -863,6 +871,54 @@ async fn seeded_store(
     (dir, db_path, store, space_id, seed_map)
 }
 
+/// Seed the fixture into a tenant-bound store so a handle can open the authenticated
+/// composition `search` and `assemble_frame` require.
+async fn seeded_authenticated_store(
+    fixture: &EvalFixture,
+    embedder: Option<Arc<dyn Embedder>>,
+) -> (
+    TempDir,
+    MindStore,
+    Arc<TenantRepos>,
+    Principal,
+    String,
+    HashMap<String, String>,
+) {
+    let dir = TempDir::new().expect("tempdir");
+    let authorities = Arc::new(ok(TenantAuthorities::open(dir.path().join("root")).await));
+    let tenant = ok(authorities.for_tenant("acme").await);
+    let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
+    ok(repos.for_tenant("acme").await);
+    ok(mindcore_runtime::activation::activate(&tenant.connection).await);
+    let store = MindStore::from_tenant(&tenant, HostServices::single_threaded());
+    let created = ok(minds::create(
+        &store,
+        &CreateMind {
+            mind_id: None,
+            display_name: Some("Consolidate Eval".to_owned()),
+            owner: CallerId::new(OWNER),
+        },
+    )
+    .await);
+    let space_id = created.id.as_str().to_owned();
+    let owner = ok(Mind::open(&store, &CallerId::new(OWNER), &created.id).await);
+    let ensure: MemorySubjectsEnsureRequest = serde_json::from_value(json!({
+        "space_id": space_id,
+        "subject_id": SUBJECT,
+    }))
+    .expect("ensure subject request");
+    ok(owner.ensure_subject(&ensure).await);
+    let principal: Principal = serde_json::from_value(json!({
+        "principal_id": OWNER,
+        "extensions": { "mindcore": { "tenant": "acme" } },
+    }))
+    .expect("principal");
+    let journal = dir.path().join("journal");
+    std::fs::create_dir_all(&journal).expect("the journal root");
+    let seed_map = seed_baseline(&store, &space_id, fixture, embedder, &journal).await;
+    (dir, store, repos, principal, space_id, seed_map)
+}
+
 fn consolidate_request<'a>(
     subject: &'a str,
     context: Option<&'a str>,
@@ -928,9 +984,9 @@ fn assert_invalid_reasoner_output(reject: &SpokeReject) {
 #[tokio::test]
 async fn autonomous_distillation_supersession_and_cognition_without_boilerplate() {
     let fixture = load_fixture();
-    let embedder: Arc<dyn Embedder> = Arc::new(ConceptEmbedder::from_fixture(&fixture));
+    let embedder: Arc<ConceptEmbedder> = Arc::new(ConceptEmbedder::from_fixture(&fixture));
     let (_dir, _db, store, space_id, seed_map) =
-        seeded_store(&fixture, Some(embedder.clone())).await;
+        seeded_store(&fixture, Some(embedder.clone() as Arc<dyn Embedder>)).await;
     let mind_id = MindId::new(space_id.clone());
     let base = ok(Mind::open(&store, &CallerId::new(OWNER), &mind_id).await);
     let carrier_id = base.carrier_entry_id().to_owned();
@@ -950,11 +1006,12 @@ async fn autonomous_distillation_supersession_and_cognition_without_boilerplate(
     let reasoner = Arc::new(ConsolidateReasoner::new(reply));
     // Default BoundedAutoPolicy, no lens, no journal_dir boilerplate.
     let handle = base.with_providers(MindProviders {
-        embedder: Some(embedder),
+        embedder: Some(embedder.clone() as Arc<dyn Embedder>),
         reasoner: Some(reasoner.clone()),
         ..MindProviders::default()
     });
 
+    let embedder_calls_before = embedder.calls();
     let report = ok(handle
         .consolidate(&consolidate_request(
             SUBJECT,
@@ -976,6 +1033,31 @@ async fn autonomous_distillation_supersession_and_cognition_without_boilerplate(
     );
     assert!(!report.settled_cognition_ids.is_empty());
     assert_eq!(reasoner.calls(), 1);
+    assert!(
+        embedder.calls() > embedder_calls_before,
+        "consolidation must embed the live page through the host embedder"
+    );
+    let payload: Value =
+        serde_json::from_str(&reasoner.last_user_payload()).expect("user payload is JSON");
+    let clusters = payload["clusters"]
+        .as_array()
+        .expect("consolidation payload carries clusters");
+    let backup_record_ids: BTreeSet<&str> = ["seed_backup_01", "seed_backup_02", "seed_backup_03"]
+        .into_iter()
+        .map(|seed_id| seed_map[seed_id].as_str())
+        .collect();
+    assert!(
+        clusters.iter().any(|cluster| {
+            let members: BTreeSet<&str> = cluster["record_ids"]
+                .as_array()
+                .expect("cluster record_ids array")
+                .iter()
+                .filter_map(Value::as_str)
+                .collect();
+            backup_record_ids.is_subset(&members)
+        }),
+        "the three backup seed records must land in one vector cluster: {payload}"
+    );
 
     let (new_entry_id, cited_record_ids) = report
         .items
@@ -1638,9 +1720,11 @@ async fn revoked_grants_refuse_and_read_only_returns_read_only_secondary() {
 
         let reply = items_reply(vec![distill_reply_item(distill_case, &seed_map)]);
         let reasoner = Arc::new(ConsolidateReasoner::new(reply));
+        let embedder = Arc::new(ConceptEmbedder::from_fixture(&fixture));
         let agent = ok(Mind::open(&store, &CallerId::new(AGENT), &mind_id).await).with_providers(
             MindProviders {
-                reasoner: Some(reasoner),
+                embedder: Some(embedder.clone() as Arc<dyn Embedder>),
+                reasoner: Some(reasoner.clone()),
                 ..MindProviders::default()
             },
         );
@@ -1671,6 +1755,16 @@ async fn revoked_grants_refuse_and_read_only_returns_read_only_secondary() {
                 SpokeRejectCode::NotAuthorized | SpokeRejectCode::NotFound
             ),
             "revoking {missing_cap} must refuse authorization: {reject:?}"
+        );
+        assert_eq!(
+            reasoner.calls(),
+            0,
+            "revoking {missing_cap} must refuse before any provider call"
+        );
+        assert_eq!(
+            embedder.calls(),
+            0,
+            "revoking {missing_cap} must refuse before the embedder runs"
         );
         assert_no_knowledge_or_cognition_writes(&owner, &before_live).await;
     }
@@ -1724,11 +1818,10 @@ async fn revoked_grants_refuse_and_read_only_returns_read_only_secondary() {
 async fn reads_remain_pure() {
     let fixture = load_fixture();
     let embedder: Arc<dyn Embedder> = Arc::new(ConceptEmbedder::from_fixture(&fixture));
-    let (_dir, _db, store, space_id, seed_map) =
-        seeded_store(&fixture, Some(embedder.clone())).await;
-    let mind_id = MindId::new(space_id.clone());
-    let base = ok(Mind::open(&store, &CallerId::new(OWNER), &mind_id).await);
-    let carrier_id = base.carrier_entry_id().to_owned();
+    let (_dir, store, repos, principal, space_id, seed_map) =
+        seeded_authenticated_store(&fixture, Some(embedder.clone())).await;
+    let handle = ok(Mind::open_authenticated(&store, principal, &space_id, &repos).await);
+    let carrier_id = handle.carrier_entry_id().to_owned();
     let distill_case = case(&fixture, "case_distill_backup");
     let cognition_case = case(&fixture, "case_append_cognition_backup");
     let reply = items_reply(vec![
@@ -1742,7 +1835,7 @@ async fn reads_remain_pure() {
         ),
     ]);
     let reasoner = Arc::new(ConsolidateReasoner::new(reply));
-    let handle = base.with_providers(MindProviders {
+    let handle = handle.with_providers(MindProviders {
         embedder: Some(embedder),
         reasoner: Some(reasoner.clone()),
         ..MindProviders::default()
@@ -1767,8 +1860,8 @@ async fn reads_remain_pure() {
     let _ = ok(handle
         .recall_context(&recall, NonZeroUsize::new(512).unwrap())
         .await);
-    let _ = handle.search("staging database backups", 10).await;
-    let _ = handle
+    let _ = ok(handle.search("staging database backups", 10).await);
+    let _ = ok(handle
         .assemble_frame(json!({
             "mind_id": space_id,
             "memory": {
@@ -1785,7 +1878,7 @@ async fn reads_remain_pure() {
             "min_reserve": 0,
             "now": "2026-12-31T00:00:00Z",
         }))
-        .await;
+        .await);
     let _ = ok(handle.cognition_read().await);
 
     assert_eq!(

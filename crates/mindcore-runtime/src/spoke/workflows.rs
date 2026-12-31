@@ -49,9 +49,9 @@ use spoke_schemas::{
 
 use crate::spoke::admission;
 use crate::spoke::reject::Reject;
-use crate::spoke::{principal_id, MemoryAdapter, MemoryStage, Tx, KNOWLEDGE_READ};
 #[cfg(feature = "deliberation")]
-use crate::spoke::{KNOWLEDGE_WRITE, RECALL};
+use crate::spoke::RECALL;
+use crate::spoke::{principal_id, MemoryAdapter, MemoryStage, Tx, KNOWLEDGE_READ, KNOWLEDGE_WRITE};
 
 /// Publishes one intent's file targets and confirms them: `Ok(())` only when
 /// every target's exact bytes landed at its path.
@@ -1032,9 +1032,9 @@ impl MemoryWorkflowBinding {
     }
 
     /// One authorized consolidation read on the caller's transaction: ACL-first live `recall` +
-    /// `knowledge_read`, then the bounded live Memory page, the admitted live non-spec
-    /// non-carrier Knowledge entries, the carrier's current-view cognition and derived
-    /// `MindState`.
+    /// `knowledge_read` + `knowledge_write`, then the bounded live Memory page, the admitted
+    /// live non-spec non-carrier Knowledge entries, the carrier's current-view cognition and
+    /// derived `MindState`.
     async fn consolidate_snapshot_in(
         &self,
         transaction: &mut Tx<'_>,
@@ -1056,7 +1056,12 @@ impl MemoryWorkflowBinding {
             None => PlacementSelection::SubjectAll,
         };
         self.adapter
-            .require_space_grants(transaction, principal, space_id, &[KNOWLEDGE_READ])
+            .require_space_grants(
+                transaction,
+                principal,
+                space_id,
+                &[KNOWLEDGE_READ, KNOWLEDGE_WRITE],
+            )
             .await?;
         self.require_consolidate_recall(transaction, principal, space_id, subject_id, &placement)
             .await?;
