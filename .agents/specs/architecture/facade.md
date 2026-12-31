@@ -76,7 +76,7 @@ destination are the host's and the Mind's, never request-selected.
 | `capture(&Capture)` | the memory adapter's `capture` with the Mind's id as `space_id`; Write Lint over `content.text`, the preserved `content.structured` and `content.cognition` subtrees (secret, control-character and length rules recursively over strings and keys) and typed provenance before the transaction opens; post-commit memory vector auto-fill is best-effort | one `BEGIN IMMEDIATE`, committed | the adapter's own, over the caller-named subject and placement |
 | `absorb(&Capture)` / `absorb_with_receipt(&Capture)` | `SpiMindWorkflows::absorb` over the same `MemoryCaptureRequest` `capture` sends, with the Mind's id as `space_id`, the handle's lens, `prompt_extensions` and providers, and its publisher when bound; Write Lint runs over the same capture content, preserved `structured`/`cognition` subtrees and typed provenance before the workflow's capture transaction opens; guards entry with `ensure_settle_writable()`; uses `mindcore-memory-promote-v1` three-layer prompts and hybrid vector neighborhood recall (`absorb_hybrid_snapshot`, falling back lexically when no embedder, identity, or embeddings are available); accepts strictly in-scope `promote \| update \| fragment \| drop \| escalate` (`dismiss` alias for `drop`) and forbids automatic cross-scope `promote_record` | the workflow's own: the capture transaction, outside-tx embedder/reasoner calls, settlement via pure-SQLite single `BEGIN IMMEDIATE` when no publisher is bound (`ReadWrite` and `SharedSqlite`; `ReadOnly` refuses `READ_ONLY_SECONDARY`) or publisher-bound staging + settlement (`ReadWrite`-only), and durable `mindcore.absorb.decision` markers (carrying `pending_candidate_ids` and structured `escalations` when escalated) | the same capture admission `capture` runs, ACL-first admitted neighbor reads (`admitted_live_records`), then each settlement's own |
 | `absorb_pending(&AbsorbPendingRequest)` | `SpiMindWorkflows::absorb_pending` sweeping already-pending candidates for one subject (optional `context` filter), bounded to `max_candidates` in `1..=256`, evaluated sequentially with deterministic per-candidate idempotency keys derived from `request.idempotency_key`; returns `AbsorbPendingReport { items, has_more }`; guards entry with `ensure_settle_writable()`; uses the same three-layer `mindcore-memory-promote-v1` prompt, hybrid vector neighborhood, and `BoundedAutoPolicy` default (`HumanReviewPolicy` opt-in) | the workflow's own: live pending-candidate list read, outside-tx embedder/reasoner calls per candidate, pure-SQLite single `BEGIN IMMEDIATE` settlement when no publisher is bound (`ReadWrite`/`SharedSqlite`; `ReadOnly` refuses `READ_ONLY_SECONDARY`) or publisher-bound `ReadWrite`-only settlement, and durable `mindcore.absorb.escalation` markers for escalated candidates only (replayed via `recorded_candidate_escalation` without re-invoking the reasoner; `mindcore.absorb.decision` markers remain owned by the `absorb` capture path) | live grant admission on `list_pending_candidates`, ACL-first neighbor reads per candidate, and each settlement's own admission |
-| `consolidate(&ConsolidateRequest)` | explicit-trigger Memory → Knowledge / Cognition consolidation: `SpiMindWorkflows::consolidate` over an ACL-first `consolidate_snapshot` (bounded live subject Memory records, live non-spec non-carrier Knowledge entries, current cognition, derived `MindState`, carrier revision, `has_more`), outside-tx hybrid embedding (`consolidate_vectors` plus fresh vectors) and greedy clustering with lexical degrade, closed-schema Reasoner reply validation, `DomainLens::validate_proposal`, and `PolicyHook` settlement (`BoundedAutoPolicy` default, `HumanReviewPolicy` holds each write-producing item as `Escalated`, `Reject` refuses `PolicyRejected`); `Mind::consolidate` settles each proposal only through `knowledge_put`, `knowledge_supersede`, and `cognition_append` under deterministic per-item keys, guards entry with `ensure_settle_writable()`, and records a top-level `mindcore.consolidate` receipt | the workflow's own: the snapshot read transaction (rolled back), outside-tx embedder and reasoner calls, each settlement write boundary's own `BEGIN IMMEDIATE`, and the top-level receipt transaction; pure-SQLite `ReadWrite` and `SharedSqlite` when no publisher is bound (`ReadOnly` refuses `READ_ONLY_SECONDARY`), exclusive `ReadWrite` when a publisher is bound | snapshot `recall` coverage for the request's placement plus space-wide `knowledge_read`; each settlement's own live `knowledge_write` admission; zero cross-scope widening |
+| `consolidate(&ConsolidateRequest)` | explicit-trigger Memory → Knowledge / Cognition consolidation: `SpiMindWorkflows::consolidate` over an ACL-first `consolidate_snapshot` (bounded live subject Memory records, live non-spec non-carrier Knowledge entries, current cognition, derived `MindState`, carrier revision carried through `ConsolidatePlan`, `has_more`), outside-tx hybrid embedding (`consolidate_vectors` plus fresh vectors) and greedy clustering with lexical degrade, closed-schema Reasoner reply validation, `DomainLens::validate_proposal`, and `PolicyHook` settlement (`BoundedAutoPolicy` default, `HumanReviewPolicy` holds each write-producing item as `Escalated`, `Reject` refuses `PolicyRejected`); `Mind::consolidate` applies a target-specific pre-provider write-mode guard, settles each proposal only through the public `knowledge_put`, `knowledge_supersede`, and `cognition_append` boundaries under deterministic per-item keys (no private bypass), and records a top-level `mindcore.consolidate` receipt only after all items settle | the workflow's own: the snapshot read transaction (rolled back), outside-tx embedder and reasoner calls, each settlement write boundary's own `BEGIN IMMEDIATE` (items settle sequentially in separate transactions, not one plan-wide transaction), and the top-level receipt transaction; pre-provider guard: `ReadOnly` refuses `READ_ONLY_SECONDARY` for every target, publisher-less `SharedSqlite` admits `Cognition` only and refuses `Knowledge`/`Both`, publisher-less `ReadWrite` admits all targets, publisher-bound handles stay exclusive `ReadWrite` | snapshot live `recall` coverage for the request's placement plus space-wide `knowledge_read` and `knowledge_write` before any provider call; each settlement's own live `knowledge_write` admission; zero cross-scope widening |
 | `review(candidate_id, decision, key)` | the candidate's revision and status read as metadata; `review_candidate` staged in one `BEGIN IMMEDIATE` with Write Lint over new override or fragment content before any record is inserted (already-staged candidate payloads were linted at capture/absorb and are not re-linted); with a bound publisher, the staged intent read on it, publication off the async worker before the staging commits, and `settle_journal` on a second transaction; without a publisher, pure-SQLite atomic settlement inside the same `BEGIN IMMEDIATE` (permitted under both `ReadWrite` and `SharedSqlite`); post-commit memory vector auto-fill is best-effort and an idempotent replay triggers no provider work | the fold below; publisher-bound handles stay exclusive `ReadWrite`-only (`READ_ONLY_SECONDARY` under `SharedSqlite`) | the adapter's own: `review` and `records_write` over the candidate |
 | `recall(&Recall)` | the memory adapter's `recall`; `max_items` is that adapter's own page bound (`max_page_size`, `1..=100`), never the Knowledge collection's | one read transaction, rolled back | the adapter's own, over the caller-named selection |
 | `recall_context(&Recall, max_tokens)` / `recall_context_with_plan(&Recall, max_tokens, &KnowledgeReadPlan)` | `SpiMindWorkflows::recall_context` over the same `MemoryRecallRequest` `recall` sends, with the Mind's id as `space_id` and the handle's providers; the Knowledge slot is pinned, then released page by page (below) | the workflow's own: the recall snapshot and its vector read, then the projection fill; the release is one transaction that re-reads the page, streams the admitted Knowledge set and verifies the pin before it commits the fills | the recall snapshot's own admission and withhold, rebuilt on each snapshot read, and the release's own re-read of the admitted rows and the covering `knowledge_read` grants |
@@ -225,7 +225,8 @@ settled_cognition_ids, escalations, has_more, replayed }`, where each `Consolida
 
 `SpiMindWorkflows::consolidate` owns the provider phase and writes nothing. Its binding leg
 consists of `WorkflowBinding::consolidate_snapshot` — one read transaction under live `recall`
-coverage for the request's placement and space-wide `knowledge_read` admission, serving the
+coverage for the request's placement and space-wide `knowledge_read` and `knowledge_write`
+admission required before any provider call, serving the
 bounded live subject Memory page (one extra record past `max_records` yields `has_more`), live
 non-spec non-carrier Knowledge entries, the carrier's current-view cognition records, the derived
 `MindState` summary when present, and the carrier revision — and `WorkflowBinding::consolidate_vectors`,
@@ -260,20 +261,32 @@ accepts validated items; `HumanReviewPolicy` turns each into an `Escalated` item
 `proposed_action` and writes nothing; `PolicyDecision::Reject` refuses `PolicyRejected` with zero
 writes. `escalate` and `no_change` settle nothing and are not policy-held.
 
-`Mind::consolidate` settles each proposal sequentially through the existing single write
+`Mind::consolidate` applies a target-specific pre-provider write-mode guard before any embedder or
+Reasoner call: `ReadOnly` refuses `READ_ONLY_SECONDARY` for every target; without a bound journal
+publisher, `SharedSqlite` admits `ConsolidateTarget::Cognition` (matching `cognition_append`) and
+refuses `READ_ONLY_SECONDARY` for `Knowledge` and `Both` (matching `knowledge_put`/
+`knowledge_supersede`), while `ReadWrite` admits all targets; with a bound publisher, only
+exclusive `ReadWrite` is admitted. It settles each proposal sequentially through the public write
 boundaries only: `knowledge_put` for a distilled entry, `knowledge_supersede` for a named stale
-entry after its successor commits, and `cognition_append` under `expected_carrier_revision` CAS,
-with each subsequent append using the carrier revision the prior append returned. Per-item keys
-are deterministic (`<key>:consolidate:<index>:<leg>`, hashed when the composed key would exceed
-the key domain), and Write Lint, live-citation checks, live `knowledge_write` admission, and
-per-write receipts remain those boundaries' own. Before any provider call, the top-level
-`mindcore.consolidate` receipt is probed under the caller's key and the JCS SHA-256 digest of
-`{space_id, subject_id, context, max_records, target}`: a matching committed receipt replays the
-recorded report with `replayed: true`, zero provider calls, and zero writes; a different digest
-under the same key refuses `IDEMPOTENCY_CONFLICT`. The full report is recorded as a committed
-receipt after all items settle; a mid-plan refusal returns that refusal without reporting success,
-earlier items remain idempotently replayable under their per-item keys, and an uncertain receipt
-commit answers `OUTCOME_UNCERTAIN`.
+entry after its successor commits, and `cognition_append` under `expected_carrier_revision` CAS —
+the first append uses the snapshot's `carrier_revision` carried through `ConsolidatePlan` (not
+re-read after the Reasoner), each subsequent append uses the revision the prior append returned,
+and a stale revision refuses with zero further writes. No private bypass exists: Write Lint,
+live-citation checks, live `knowledge_write` admission, and per-write receipts remain those
+boundaries' own, and the public `knowledge_put` / `knowledge_supersede` exclusive-`ReadWrite`
+guards are unchanged. Per-item keys are deterministic
+(`<key>:consolidate:<index>:<leg>`, hashed when the composed key would exceed the key domain),
+and items settle in separate transactions rather than one plan-wide `BEGIN IMMEDIATE`. Before any
+provider call, the top-level `mindcore.consolidate` receipt is probed under the caller's key and
+the JCS SHA-256 digest of `{space_id, subject_id, context, max_records, target}`: a matching
+committed receipt replays the recorded report with `replayed: true`, zero provider calls, and
+zero writes; a different digest under the same key refuses `IDEMPOTENCY_CONFLICT`. The full
+report is recorded as a committed receipt only after all items settle; a mid-plan refusal returns
+that refusal without reporting success, and an uncertain receipt commit answers
+`OUTCOME_UNCERTAIN`. A same-key retry after an earlier leg committed replays that committed
+cognition or supersede leg cleanly when the Reasoner output matches (no duplicate writes); changed
+Reasoner output fails closed with `IDEMPOTENCY_CONFLICT` (no data corruption; a new key is
+required).
 
 ### Idempotent writes and receipts
 
@@ -881,7 +894,7 @@ host that needs it embeds the adapter or the served surface directly.
 - Record mutations and candidate dismissal settle through the one fold; a `Ready` answer commits
   its own transaction, so a no-op promotion's receipt is durable before it answers.
 - `review`, `review_with_receipt`, `dismiss_candidate`, `update_record`, `delete_record`,
-  `absorb`, `absorb_pending` and `consolidate` allow `AccessMode::SharedSqlite` (via
+  `absorb` and `absorb_pending` allow `AccessMode::SharedSqlite` (via
   `ensure_sqlite_writable()` inside `ensure_settle_writable()`) if and only if no journal
   publisher is attached, settling fresh
   work atomically inside one `BEGIN IMMEDIATE` transaction under live `review` admission (`review`
@@ -965,15 +978,22 @@ host that needs it embeds the adapter or the served surface directly.
 - A subjectless `deliberate` settles only on space-level admission and writes its record with the
   Mind's id as the assessment context.
 - `consolidate` is explicit-only: no read path consolidates or writes. Its snapshot requires live
-  `recall` coverage for the requested placement and live space-wide `knowledge_read`; every
-  settlement write requires live `knowledge_write`, writes only through `knowledge_put`,
-  `knowledge_supersede`, and `cognition_append`, and never widens scope beyond the request's
-  subject and Mind. The closed reply is all-or-nothing: any invalid item yields zero proposals.
-  Replaying a committed `mindcore.consolidate` key returns the recorded report with `replayed:
-  true` and zero provider calls; another request under that key refuses `IDEMPOTENCY_CONFLICT`.
-  `ReadOnly` refuses `READ_ONLY_SECONDARY`; without a journal publisher `ReadWrite` and
-  `SharedSqlite` settle in pure SQLite with no journal directory; with a publisher only exclusive
-  `ReadWrite` is admitted.
+  `recall` coverage for the requested placement plus live space-wide `knowledge_read` and
+  `knowledge_write` grants before any provider call; each settlement write goes only through the
+  public `knowledge_put`, `knowledge_supersede` and `cognition_append` boundaries (Write Lint,
+  live-citation checks, grants, receipts, idempotency and CAS stay theirs) and never widens scope
+  beyond the request's subject and Mind. Cognition appends CAS on the snapshot's `carrier_revision`
+  carried through `ConsolidatePlan` as `expected_carrier_revision`; a stale revision refuses with
+  zero further writes. The closed reply is all-or-nothing: any invalid item yields zero proposals.
+  Items settle sequentially in separate transactions under deterministic per-item keys, and the
+  top-level `mindcore.consolidate` receipt is recorded only after all items settle; replaying a
+  committed key returns the recorded report with `replayed: true` and zero provider calls and
+  writes; another request under that key refuses `IDEMPOTENCY_CONFLICT`. The pre-provider
+  write-mode guard refuses `READ_ONLY_SECONDARY` under `ReadOnly` for every target; without a
+  journal publisher, `SharedSqlite` admits `Cognition` only and refuses `Knowledge` and `Both`,
+  while `ReadWrite` admits all targets; with a publisher only exclusive `ReadWrite` is admitted.
+  A same-key retry after an earlier leg committed replays that leg when the Reasoner output
+  matches and fails closed `IDEMPOTENCY_CONFLICT` when it changed.
 - `journal_dir` derives its temporary name from a stable hash of the target path, so retries of the
   same target reuse one temporary name and a crashed earlier attempt's leftover is overwritten
   rather than accumulated. A target naming `prior` is compare-and-swap: the current bytes' digest
@@ -1076,7 +1096,8 @@ host that needs it embeds the adapter or the served surface directly.
   updates § `Idempotent writes and receipts`, the operations table rows and the invariants in the
   same change.
 - Changing explicit cross-layer consolidation — its snapshot scope, clustering, closed schema,
-  prompt layers, settlement keys, top-level receipt digest, or target bounds — updates
+  prompt layers, settlement keys, pre-provider write-mode guard, retry replay, top-level receipt
+  digest, or target bounds — updates
   § `Explicit cross-layer consolidation`, the `consolidate` operations row and the consolidation
   invariant in the same change.
 - Changing the Write Lint rule set, `WRITE_LINT_FAILED` details shape or Cognition evidence check
