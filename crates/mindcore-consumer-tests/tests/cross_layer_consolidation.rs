@@ -822,6 +822,11 @@ async fn seed_baseline(
         seed_map.insert(seed.id.clone(), record_id);
     }
     for knowledge in &fixture.seed_knowledge {
+        assert_eq!(
+            knowledge.entry_type, "fact",
+            "seed knowledge entry {} is a fact",
+            knowledge.entry_id
+        );
         let entry = knowledge_fact_entry(
             &knowledge.entry_id,
             &knowledge.canonical_name,
