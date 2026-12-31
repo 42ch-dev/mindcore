@@ -1473,7 +1473,7 @@ impl MindHandle {
                 Arc::clone(&bridge_for_task),
             )
             .await;
-            bridge_for_task.finish(RunOutcome::Absorb(outcome));
+            bridge_for_task.finish(RunOutcome::Absorb(Box::new(outcome)));
         });
         install_abort(&active, &bridge, Box::new(move || task.abort()));
         let event = bridge.next_event().await;
@@ -1520,7 +1520,7 @@ impl MindHandle {
             let outcome =
                 run_absorb_pending(store, context, mind_id, input, Arc::clone(&bridge_for_task))
                     .await;
-            bridge_for_task.finish(RunOutcome::AbsorbPending(outcome));
+            bridge_for_task.finish(RunOutcome::AbsorbPending(Box::new(outcome)));
         });
         install_abort(&active, &bridge, Box::new(move || task.abort()));
         let event = bridge.next_event().await;

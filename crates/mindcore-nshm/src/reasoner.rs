@@ -43,9 +43,9 @@ pub(crate) enum RunKind {
 #[derive(Debug, Clone)]
 pub(crate) enum RunOutcome {
     /// An absorb run finished with its result or refusal.
-    Absorb(Result<AbsorbWriteResult, MindcoreRefusal>),
+    Absorb(Box<Result<AbsorbWriteResult, MindcoreRefusal>>),
     /// A pending-candidate sweep finished with its report or refusal.
-    AbsorbPending(Result<AbsorbPendingReportView, MindcoreRefusal>),
+    AbsorbPending(Box<Result<AbsorbPendingReportView, MindcoreRefusal>>),
     /// A deliberation run finished with its outcome or refusal.
     #[cfg(feature = "deliberation")]
     Deliberate(Result<DeliberateOutcomeView, MindcoreRefusal>),
@@ -453,8 +453,8 @@ fn cancelled_outcome(kind: RunKind) -> RunOutcome {
         })),
     };
     match kind {
-        RunKind::Absorb => RunOutcome::Absorb(Err(refusal)),
-        RunKind::AbsorbPending => RunOutcome::AbsorbPending(Err(refusal)),
+        RunKind::Absorb => RunOutcome::Absorb(Box::new(Err(refusal))),
+        RunKind::AbsorbPending => RunOutcome::AbsorbPending(Box::new(Err(refusal))),
         #[cfg(feature = "deliberation")]
         RunKind::Deliberate => RunOutcome::Deliberate(Err(refusal)),
     }
@@ -519,17 +519,19 @@ pub(crate) fn absorb_step_of(event: StepEvent) -> AbsorbStep {
             error: None,
         },
         StepEvent::Finished(outcome) => match *outcome {
-            RunOutcome::Absorb(Ok(result)) => AbsorbStep {
-                kind: ReasonerStepKind::Finished,
-                request: None,
-                result: Some(result),
-                error: None,
-            },
-            RunOutcome::Absorb(Err(error)) => AbsorbStep {
-                kind: ReasonerStepKind::Finished,
-                request: None,
-                result: None,
-                error: Some(error),
+            RunOutcome::Absorb(outcome) => match *outcome {
+                Ok(result) => AbsorbStep {
+                    kind: ReasonerStepKind::Finished,
+                    request: None,
+                    result: Some(result),
+                    error: None,
+                },
+                Err(error) => AbsorbStep {
+                    kind: ReasonerStepKind::Finished,
+                    request: None,
+                    result: None,
+                    error: Some(error),
+                },
             },
             RunOutcome::AbsorbPending(_) => AbsorbStep {
                 kind: ReasonerStepKind::Finished,
@@ -558,17 +560,19 @@ pub(crate) fn absorb_pending_step_of(event: StepEvent) -> AbsorbPendingStep {
             error: None,
         },
         StepEvent::Finished(outcome) => match *outcome {
-            RunOutcome::AbsorbPending(Ok(result)) => AbsorbPendingStep {
-                kind: ReasonerStepKind::Finished,
-                request: None,
-                result: Some(result),
-                error: None,
-            },
-            RunOutcome::AbsorbPending(Err(error)) => AbsorbPendingStep {
-                kind: ReasonerStepKind::Finished,
-                request: None,
-                result: None,
-                error: Some(error),
+            RunOutcome::AbsorbPending(outcome) => match *outcome {
+                Ok(result) => AbsorbPendingStep {
+                    kind: ReasonerStepKind::Finished,
+                    request: None,
+                    result: Some(result),
+                    error: None,
+                },
+                Err(error) => AbsorbPendingStep {
+                    kind: ReasonerStepKind::Finished,
+                    request: None,
+                    result: None,
+                    error: Some(error),
+                },
             },
             _ => AbsorbPendingStep {
                 kind: ReasonerStepKind::Finished,
