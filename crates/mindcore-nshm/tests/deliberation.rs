@@ -4,14 +4,16 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use mindcore_nshm::{
-    CreateMindOptions, DeliberateAnswerInput, DeliberateEvidenceInput, DeliberateInput,
-    DeliberateOutcomeKind, MindHandle, MindcoreClient, OpenClientOptions, ReasonerStepKind,
+    AbsorbPendingInput, CaptureWriteRequest, CreateMindOptions, DeliberateAnswerInput,
+    DeliberateEvidenceInput, DeliberateInput, DeliberateOutcomeKind, EnsureSubjectInput,
+    MindHandle, MindcoreClient, OpenClientOptions, PromptExtensionInput, ReasonerStepKind,
+    SettlementPolicyKind,
 };
 use mindcore_runtime::{
     CognitiveTaskKind, DomainLens, LensOutput, PolicyDecision, PolicyHook, ProposalDraft, Reasoner,
@@ -43,6 +45,13 @@ impl Host {
 }
 
 async fn host() -> (Host, String) {
+    host_with(None, None).await
+}
+
+async fn host_with(
+    settlement_policy: Option<SettlementPolicyKind>,
+    prompt_extensions: Option<Vec<PromptExtensionInput>>,
+) -> (Host, String) {
     let dir = TempDir::new().expect("a temporary root");
     let root = dir.path().join("authority");
     let client = Instance::new(
@@ -53,6 +62,8 @@ async fn host() -> (Host, String) {
             journal_dir: None,
             adoption_route: None,
             mode: None,
+            settlement_policy,
+            prompt_extensions,
         })
         .await
         .expect("the client opens"),
@@ -115,6 +126,36 @@ fn promote_verdict() -> Value {
             }
         }
     })
+}
+
+/// A reasoner that answers every absorb call with one verdict and records the composed prompt.
+struct AbsorbReasoner {
+    verdict: Value,
+    prompts: Arc<Mutex<Vec<String>>>,
+}
+
+impl Reasoner for AbsorbReasoner {
+    fn reason_structured<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        request: StructuredReasonRequest<'life1>,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, SpiError>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        assert_eq!(request.task_kind, CognitiveTaskKind::Absorb);
+        self.prompts
+            .lock()
+            .expect("prompt log")
+            .push(request.system_prompt.to_owned());
+        let verdict = self.verdict.clone();
+        Box::pin(async move { Ok(verdict) })
+    }
+}
+
+fn absorb_promote_verdict() -> Value {
+    json!({"action": "promote", "evidence_ids": []})
 }
 
 struct FixedReasoner {
@@ -809,5 +850,127 @@ async fn a_none_recommendation_returns_no_change_without_writing() {
         .await
         .expect("the cognition read succeeds");
     assert!(cognition.is_none(), "no_change writes nothing");
+    host.shutdown().await;
+}
+
+async fn seed_subject_and_capture(handle: &Instance<MindHandle>, key: &str, text: &str) -> String {
+    MindHandle::ensure_subject(
+        handle.clone(),
+        EnsureSubjectInput {
+            subject_id: "subject_one".to_owned(),
+        },
+    )
+    .await
+    .expect("the subject registers");
+    let captured = MindHandle::capture(
+        handle.clone(),
+        CaptureWriteRequest {
+            idempotency_key: key.to_owned(),
+            subject: "subject_one".to_owned(),
+            text: text.to_owned(),
+            context: None,
+            kind_hint: None,
+            extensions: Some(json!({
+                "mindcore": {
+                    "source_id": format!("docs/{key}"),
+                    "quote_span": { "start": 0, "end": text.len() },
+                }
+            })),
+        },
+    )
+    .await
+    .expect("the capture succeeds");
+    assert_eq!(captured.candidate_ids.len(), 1);
+    captured.candidate_ids[0].clone()
+}
+
+#[tokio::test]
+async fn direct_absorb_pending_settles_with_the_bound_reasoner_and_prompt_extensions() {
+    let (host, _) = host_with(
+        None,
+        Some(vec![PromptExtensionInput {
+            id: "acme.guide".to_owned(),
+            title: "Acme guide".to_owned(),
+            content: "DIRECT_EXTENSION_MARKER".to_owned(),
+            task_kinds: Some(vec![mindcore_nshm::CognitiveTaskKind::Absorb]),
+        }]),
+    )
+    .await;
+    let prompts = Arc::new(Mutex::new(Vec::new()));
+    host.client.with_mut(|client| {
+        client.set_providers(
+            Some(Arc::new(AbsorbReasoner {
+                verdict: absorb_promote_verdict(),
+                prompts: Arc::clone(&prompts),
+            })),
+            None,
+            None,
+        )
+    });
+    let handle = open_handle(&host.client).await;
+    let candidate_id = seed_subject_and_capture(&handle, "direct-pending", "silver birch").await;
+
+    let report = MindHandle::absorb_pending(
+        handle.clone(),
+        AbsorbPendingInput {
+            idempotency_key: "direct-sweep".to_owned(),
+            subject: "subject_one".to_owned(),
+            context: None,
+            max_candidates: None,
+        },
+    )
+    .await
+    .expect("direct absorbPending succeeds with a bound reasoner");
+    assert!(!report.has_more);
+    assert_eq!(report.items.len(), 1);
+    assert_eq!(report.items[0].candidate_id, candidate_id);
+    assert_eq!(report.items[0].outcome.state, "settled");
+    assert_eq!(report.items[0].outcome.record_ids.len(), 1);
+    assert!(report.items[0].escalation.is_none());
+    let recorded = prompts.lock().expect("prompt log").clone();
+    assert!(
+        recorded.iter().any(|prompt| {
+            prompt.contains("[acme.guide]") && prompt.contains("DIRECT_EXTENSION_MARKER")
+        }),
+        "absorb prompt must carry the Layer 3 extension: {recorded:?}"
+    );
+    drop(handle);
+    host.shutdown().await;
+}
+
+#[tokio::test]
+async fn explicit_rust_settlement_policy_wins_over_the_open_option() {
+    let (host, _) = host_with(Some(SettlementPolicyKind::HumanReview), None).await;
+    host.client.with_mut(|client| {
+        client.set_providers(
+            Some(Arc::new(AbsorbReasoner {
+                verdict: absorb_promote_verdict(),
+                prompts: Arc::new(Mutex::new(Vec::new())),
+            })),
+            Some(Arc::new(AutoPolicy)),
+            None,
+        )
+    });
+    let handle = open_handle(&host.client).await;
+    let candidate_id = seed_subject_and_capture(&handle, "rust-policy", "red alder").await;
+
+    let report = MindHandle::absorb_pending(
+        handle.clone(),
+        AbsorbPendingInput {
+            idempotency_key: "rust-policy-sweep".to_owned(),
+            subject: "subject_one".to_owned(),
+            context: None,
+            max_candidates: None,
+        },
+    )
+    .await
+    .expect("direct absorbPending succeeds under the explicit policy");
+    assert_eq!(report.items.len(), 1);
+    assert_eq!(report.items[0].candidate_id, candidate_id);
+    assert_eq!(
+        report.items[0].outcome.state, "settled",
+        "explicit Rust policy must win over the open human_review option"
+    );
+    drop(handle);
     host.shutdown().await;
 }

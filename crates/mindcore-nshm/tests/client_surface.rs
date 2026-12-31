@@ -26,6 +26,8 @@ fn options(root: &Path) -> OpenClientOptions {
         journal_dir: None,
         adoption_route: None,
         mode: None,
+        settlement_policy: None,
+        prompt_extensions: None,
     }
 }
 

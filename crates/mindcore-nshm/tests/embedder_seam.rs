@@ -89,6 +89,8 @@ async fn seeded_host() -> Seeded {
             journal_dir: None,
             adoption_route: None,
             mode: None,
+            settlement_policy: None,
+            prompt_extensions: None,
         })
         .await
         .expect("the client opens"),

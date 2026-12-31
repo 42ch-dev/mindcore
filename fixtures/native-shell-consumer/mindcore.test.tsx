@@ -2,7 +2,7 @@
 // generates: no internal crate, no hand-written `.d.ts`, no window, no network, no provider.
 import { expect, test } from "nsh/test";
 import { MindcoreClient } from "mindcore";
-import type { IngestStep, MemoryRecordView, MindHandle, RoleRequest } from "mindcore";
+import type { IngestStep, MemoryRecordView, MindHandle, OpenClientOptions, RoleRequest } from "mindcore";
 import {
   BASELINE,
   Script,
@@ -86,6 +86,17 @@ function captureBody(key: string, text: string) {
       },
     },
   };
+}
+
+type PromotionOptions = Pick<OpenClientOptions, "settlementPolicy" | "promptExtensions">;
+
+/** One client, Mind and subject opened for a promotion-surface test of its own. */
+async function openPromotionClient(extra: PromotionOptions = {}) {
+  const client = await MindcoreClient.open({ ...ownerOptions(), ...extra });
+  const mind = await client.createMind({ displayName: "Promotion" });
+  const handle = await client.openMind(mind.id);
+  await handle.ensureSubject({ subjectId: "subject_one" });
+  return { client, handle };
 }
 
 test("an empty caller is refused before the authority root is touched", async () => {
@@ -2931,5 +2942,165 @@ test("pure-SQLite review works without journalDir and refuses read_only", async 
     }
   } finally {
     await ro.close();
+  }
+});
+
+test("settlementPolicy defaults to bounded_auto and human_review holds candidates pending", async () => {
+  const auto = await openPromotionClient();
+  try {
+    const step = await auto.handle.absorbStep(captureBody("policy-auto-1", "silver birch"));
+    expect(step.kind).toBe("needs");
+    const request = step.request;
+    if (!request) throw new Error("expected a reasoner request");
+    expect(request.taskKind).toBe("absorb");
+    const finished = await auto.handle.absorbAnswer({
+      callId: request.callId,
+      verdict: { action: "promote", evidence_ids: [] },
+    });
+    expect(finished.kind).toBe("finished");
+    expect(finished.result?.outcomes[0]?.state).toBe("settled");
+    auto.handle.close();
+  } finally {
+    await auto.client.close();
+  }
+
+  const review = await openPromotionClient({ settlementPolicy: "human_review" });
+  try {
+    const step = await review.handle.absorbStep(captureBody("policy-human-1", "oak"));
+    expect(step.kind).toBe("needs");
+    const request = step.request;
+    if (!request) throw new Error("expected a reasoner request");
+    const finished = await review.handle.absorbAnswer({
+      callId: request.callId,
+      verdict: { action: "promote", evidence_ids: [] },
+    });
+    expect(finished.kind).toBe("finished");
+    expect(finished.result?.outcomes[0]?.state).toBe("pending");
+    expect(finished.result?.outcomes[0]?.recordIds).toEqual([]);
+    review.handle.close();
+  } finally {
+    await review.client.close();
+  }
+});
+
+test("promptExtensions reach bridged absorb prompts and invalid ones refuse", async () => {
+  const host = await openPromotionClient({
+    promptExtensions: [
+      {
+        id: "acme.guide",
+        title: "Acme guide",
+        content: "FIXTURE_EXTENSION_MARKER",
+        taskKinds: ["absorb"],
+      },
+    ],
+  });
+  try {
+    const step = await host.handle.absorbStep(captureBody("ext-fixture-1", "cedar"));
+    expect(step.kind).toBe("needs");
+    const request = step.request;
+    if (!request) throw new Error("expected a reasoner request");
+    expect(request.systemPrompt).toContain("[acme.guide]");
+    expect(request.systemPrompt).toContain("FIXTURE_EXTENSION_MARKER");
+    const finished = await host.handle.absorbAnswer({
+      callId: request.callId,
+      verdict: { action: "promote", evidence_ids: [] },
+    });
+    expect(finished.kind).toBe("finished");
+    host.handle.close();
+  } finally {
+    await host.client.close();
+  }
+
+  const invalid = await openPromotionClient({
+    promptExtensions: [{ id: "mindcore.reserved", title: "Reserved", content: "x" }],
+  });
+  try {
+    const step = await invalid.handle.absorbStep(captureBody("ext-fixture-bad", "birch"));
+    expect(step.kind).toBe("finished");
+    expect(step.error?.code).toBe("INVALID_INPUT");
+    invalid.handle.close();
+  } finally {
+    await invalid.client.close();
+  }
+});
+
+test("absorbPendingStep and absorbPendingAnswer sweep pending candidates with escalation", async () => {
+  const host = await openPromotionClient();
+  try {
+    const first = await host.handle.absorb(captureBody("pending-fixture-1", "hazel"));
+    const second = await host.handle.absorb(captureBody("pending-fixture-2", "rowan"));
+    expect(first.outcomes[0]?.state).toBe("pending");
+    expect(second.outcomes[0]?.state).toBe("pending");
+    const pending = new Set([
+      first.outcomes[0]?.candidateId ?? "",
+      second.outcomes[0]?.candidateId ?? "",
+    ]);
+
+    const firstStep = await host.handle.absorbPendingStep({
+      idempotencyKey: "sweep-fixture-1",
+      subject: "subject_one",
+      maxCandidates: 1,
+    });
+    expect(firstStep.kind).toBe("needs");
+    const firstRequest = firstStep.request;
+    if (!firstRequest) throw new Error("expected a reasoner request");
+    expect(firstRequest.taskKind).toBe("absorb");
+    const firstFinished = await host.handle.absorbPendingAnswer({
+      callId: firstRequest.callId,
+      verdict: { action: "promote", evidence_ids: [] },
+    });
+    expect(firstFinished.kind).toBe("finished");
+    const firstReport = firstFinished.result;
+    if (!firstReport) throw new Error("expected a pending sweep report");
+    expect(firstReport.hasMore).toBe(true);
+    expect(firstReport.items.length).toBe(1);
+    const settled = firstReport.items[0];
+    expect(pending.has(settled.candidateId)).toBe(true);
+    expect(settled.outcome.state).toBe("settled");
+    expect(settled.outcome.recordIds.length).toBe(1);
+    expect(settled.escalation ?? null).toBeNull();
+    const citedId = settled.outcome.recordIds[0];
+    pending.delete(settled.candidateId);
+
+    const secondStep = await host.handle.absorbPendingStep({
+      idempotencyKey: "sweep-fixture-2",
+      subject: "subject_one",
+    });
+    expect(secondStep.kind).toBe("needs");
+    const secondRequest = secondStep.request;
+    if (!secondRequest) throw new Error("expected a reasoner request");
+    const secondFinished = await host.handle.absorbPendingAnswer({
+      callId: secondRequest.callId,
+      verdict: {
+        action: "escalate",
+        rationale: "needs a human decision",
+        evidence_ids: [citedId],
+      },
+    });
+    expect(secondFinished.kind).toBe("finished");
+    const secondReport = secondFinished.result;
+    if (!secondReport) throw new Error("expected a pending sweep report");
+    expect(secondReport.hasMore).toBe(false);
+    expect(secondReport.items.length).toBe(1);
+    const escalated = secondReport.items[0];
+    expect([...pending]).toEqual([escalated.candidateId]);
+    expect(escalated.outcome.state).toBe("pending");
+    const escalation = escalated.escalation;
+    if (!escalation) throw new Error("expected an escalation view");
+    expect(escalation.candidateId).toBe(escalated.candidateId);
+    expect(escalation.rationale).toBe("needs a human decision");
+    expect(escalation.citedRecordIds).toEqual([citedId]);
+
+    const directRefusal = await refused(
+      host.handle.absorbPending({
+        idempotencyKey: "direct-fixture",
+        subject: "subject_one",
+      }),
+    );
+    expect(directRefusal.code).toBe("INTERNAL_ERROR");
+    expect(directRefusal.details).toEqual({ kind: "reasoner_unavailable" });
+    host.handle.close();
+  } finally {
+    await host.client.close();
   }
 });

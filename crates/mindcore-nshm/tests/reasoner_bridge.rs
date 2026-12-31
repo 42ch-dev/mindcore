@@ -1,14 +1,17 @@
 //! The JS-drivable pull-based reasoner bridge on the default build: `absorbStep`/`absorbAnswer`
 //! drive a fresh capture through one reasoner verdict to a committed receipt.
 
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::path::Path;
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use mindcore_nshm::{
-    AbsorbAnswerInput, AbsorbWriteRequest, CreateMindOptions, EnsureSubjectInput, MindHandle,
-    MindcoreClient, OpenClientOptions, ReasonerStepKind, WriteOperationKind, WriteReceiptState,
+    AbsorbAnswerInput, AbsorbPendingInput, AbsorbWriteRequest, CognitiveTaskKind,
+    CreateMindOptions, EnsureSubjectInput, MindHandle, MindcoreClient, OpenClientOptions,
+    PromptExtensionInput, ReasonerStepKind, SettlementPolicyKind, SpokeRejectCode,
+    WriteOperationKind, WriteReceiptState,
 };
 use nsh_core::JsonValue;
 use nsh_core::element::{Instance, JsError};
@@ -41,7 +44,11 @@ impl Host {
     }
 }
 
-async fn open(root: &Path) -> Instance<MindcoreClient> {
+async fn open_with(
+    root: &Path,
+    settlement_policy: Option<SettlementPolicyKind>,
+    prompt_extensions: Option<Vec<PromptExtensionInput>>,
+) -> Instance<MindcoreClient> {
     Instance::new(
         MindcoreClient::open(OpenClientOptions {
             authority_root: root.display().to_string(),
@@ -50,6 +57,8 @@ async fn open(root: &Path) -> Instance<MindcoreClient> {
             journal_dir: None,
             adoption_route: None,
             mode: None,
+            settlement_policy,
+            prompt_extensions,
         })
         .await
         .expect("the client opens"),
@@ -57,9 +66,16 @@ async fn open(root: &Path) -> Instance<MindcoreClient> {
 }
 
 async fn host() -> Host {
+    host_with(None, None).await
+}
+
+async fn host_with(
+    settlement_policy: Option<SettlementPolicyKind>,
+    prompt_extensions: Option<Vec<PromptExtensionInput>>,
+) -> Host {
     let dir = TempDir::new().expect("a temporary root");
     let root = dir.path().join("authority");
-    let client = open(&root).await;
+    let client = open_with(&root, settlement_policy, prompt_extensions).await;
     MindcoreClient::create_mind(
         client.clone(),
         Some(CreateMindOptions {
@@ -500,4 +516,309 @@ async fn closing_the_client_cancels_a_pending_reasoner_call_and_refuses_the_hand
     assert_eq!(details["reason"], "HANDLE_CLOSED");
     drop(handle);
     drop(client);
+}
+
+#[tokio::test]
+async fn human_review_settlement_policy_holds_the_answered_candidate_pending() {
+    let host = host_with(Some(SettlementPolicyKind::HumanReview), None).await;
+    let step = tokio::time::timeout(
+        Duration::from_secs(5),
+        MindHandle::absorb_step(host.handle.clone(), absorb_input("human-1", "oak")),
+    )
+    .await
+    .expect("absorbStep answers within the guard")
+    .expect("the first step is a needs step");
+    assert_eq!(step.kind, ReasonerStepKind::Needs);
+    let call_id = step.request.expect("a needs step carries its call").call_id;
+    let finished = tokio::time::timeout(
+        Duration::from_secs(5),
+        MindHandle::absorb_answer(
+            host.handle.clone(),
+            AbsorbAnswerInput {
+                call_id,
+                verdict: json!({"action": "promote", "evidence_ids": []}),
+            },
+        ),
+    )
+    .await
+    .expect("absorbAnswer answers within the guard")
+    .expect("the answered call finishes the run");
+    assert_eq!(finished.kind, ReasonerStepKind::Finished);
+    let result = finished
+        .result
+        .expect("a finished absorb carries its result");
+    assert_eq!(result.outcomes.len(), 1);
+    assert_eq!(result.outcomes[0].state, "pending");
+    assert!(result.outcomes[0].record_ids.is_empty());
+    host.shutdown().await;
+}
+
+#[tokio::test]
+async fn prompt_extensions_reach_the_bridged_prompt() {
+    let host = host_with(
+        None,
+        Some(vec![PromptExtensionInput {
+            id: "acme.guide".to_owned(),
+            title: "Acme guide".to_owned(),
+            content: "EXTENSION_MARKER_ACME".to_owned(),
+            task_kinds: Some(vec![CognitiveTaskKind::Absorb]),
+        }]),
+    )
+    .await;
+    let step = tokio::time::timeout(
+        Duration::from_secs(5),
+        MindHandle::absorb_step(host.handle.clone(), absorb_input("ext-1", "cedar")),
+    )
+    .await
+    .expect("absorbStep answers within the guard")
+    .expect("the first step is a needs step");
+    assert_eq!(step.kind, ReasonerStepKind::Needs);
+    let request = step.request.expect("a needs step carries its call");
+    assert_eq!(request.task_kind, "absorb");
+    assert!(request.system_prompt.contains("[acme.guide]"));
+    assert!(request.system_prompt.contains("EXTENSION_MARKER_ACME"));
+    let finished = MindHandle::absorb_answer(
+        host.handle.clone(),
+        AbsorbAnswerInput {
+            call_id: request.call_id,
+            verdict: json!({"action": "promote", "evidence_ids": []}),
+        },
+    )
+    .await
+    .expect("the answered call finishes the run");
+    assert_eq!(finished.kind, ReasonerStepKind::Finished);
+    host.shutdown().await;
+}
+
+#[tokio::test]
+async fn invalid_prompt_extensions_are_refused_not_ignored() {
+    let extension = |id: &str, title: &str, content: &str| PromptExtensionInput {
+        id: id.to_owned(),
+        title: title.to_owned(),
+        content: content.to_owned(),
+        task_kinds: None,
+    };
+    let cases: Vec<(&str, Vec<PromptExtensionInput>)> = vec![
+        (
+            "reserved",
+            vec![extension("mindcore.evil", "Reserved", "content")],
+        ),
+        (
+            "duplicate",
+            vec![
+                extension("acme.dup", "One", "first"),
+                extension("acme.dup", "Two", "second"),
+            ],
+        ),
+        ("empty", vec![extension("acme.empty", "Empty", " ")]),
+    ];
+    for (name, extensions) in cases {
+        let host = host_with(None, Some(extensions)).await;
+        let step = tokio::time::timeout(
+            Duration::from_secs(5),
+            MindHandle::absorb_step(host.handle.clone(), absorb_input(name, "birch")),
+        )
+        .await
+        .expect("absorbStep answers within the guard")
+        .expect("an invalid extension finishes with a refusal");
+        assert_eq!(step.kind, ReasonerStepKind::Finished, "{name}");
+        assert!(step.request.is_none(), "{name}");
+        let error = step.error.expect("an invalid extension refuses");
+        assert_eq!(
+            error.code,
+            SpokeRejectCode::InvalidInput,
+            "{name}: {error:?}"
+        );
+        assert!(
+            error.message.contains("prompt extension"),
+            "{name}: {}",
+            error.message
+        );
+        host.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn absorb_pending_step_reports_items_has_more_and_escalation() {
+    let host = host().await;
+    let first = MindHandle::absorb(host.handle.clone(), absorb_input("pending-a", "hazel"))
+        .await
+        .expect("plain absorb leaves pending candidates");
+    let second = MindHandle::absorb(host.handle.clone(), absorb_input("pending-b", "rowan"))
+        .await
+        .expect("plain absorb leaves pending candidates");
+    assert_eq!(first.outcomes[0].state, "pending");
+    assert_eq!(second.outcomes[0].state, "pending");
+    let pending: BTreeSet<String> = [first, second]
+        .into_iter()
+        .flat_map(|written| {
+            written
+                .outcomes
+                .into_iter()
+                .map(|outcome| outcome.candidate_id)
+        })
+        .collect();
+    assert_eq!(pending.len(), 2);
+
+    let step = tokio::time::timeout(
+        Duration::from_secs(5),
+        MindHandle::absorb_pending_step(
+            host.handle.clone(),
+            AbsorbPendingInput {
+                idempotency_key: "sweep-1".to_owned(),
+                subject: SUBJECT.to_owned(),
+                context: None,
+                max_candidates: Some(1),
+            },
+        ),
+    )
+    .await
+    .expect("absorbPendingStep answers within the guard")
+    .expect("the first step is a needs step");
+    assert_eq!(step.kind, ReasonerStepKind::Needs);
+    let request = step.request.expect("a needs step carries its call");
+    assert_eq!(request.task_kind, "absorb");
+    let (code, details) = refused(
+        MindHandle::absorb_pending_step(
+            host.handle.clone(),
+            AbsorbPendingInput {
+                idempotency_key: "sweep-1-active".to_owned(),
+                subject: SUBJECT.to_owned(),
+                context: None,
+                max_candidates: None,
+            },
+        )
+        .await
+        .expect_err("one active bridged run per handle"),
+    );
+    assert_eq!(code, "INVALID_INPUT");
+    assert_eq!(details["reason"], "REASONER_RUN_IN_PROGRESS");
+
+    let finished = tokio::time::timeout(
+        Duration::from_secs(5),
+        MindHandle::absorb_pending_answer(
+            host.handle.clone(),
+            AbsorbAnswerInput {
+                call_id: request.call_id,
+                verdict: json!({"action": "promote", "evidence_ids": []}),
+            },
+        ),
+    )
+    .await
+    .expect("absorbPendingAnswer answers within the guard")
+    .expect("the answered call finishes the run");
+    assert_eq!(finished.kind, ReasonerStepKind::Finished);
+    let report = finished
+        .result
+        .expect("a finished sweep carries its report");
+    assert!(report.has_more, "one of two pending candidates remains");
+    assert_eq!(report.items.len(), 1);
+    let settled = &report.items[0];
+    assert!(pending.contains(&settled.candidate_id));
+    assert_eq!(settled.outcome.state, "settled");
+    assert_eq!(settled.outcome.record_ids.len(), 1);
+    assert!(settled.escalation.is_none());
+    let cited_id = settled.outcome.record_ids[0].clone();
+    let remaining = pending
+        .iter()
+        .find(|candidate| **candidate != settled.candidate_id)
+        .expect("the second pending candidate");
+
+    let step = tokio::time::timeout(
+        Duration::from_secs(5),
+        MindHandle::absorb_pending_step(
+            host.handle.clone(),
+            AbsorbPendingInput {
+                idempotency_key: "sweep-2".to_owned(),
+                subject: SUBJECT.to_owned(),
+                context: None,
+                max_candidates: None,
+            },
+        ),
+    )
+    .await
+    .expect("absorbPendingStep answers within the guard")
+    .expect("the second step is a needs step");
+    let request = step.request.expect("a needs step carries its call");
+    let finished = tokio::time::timeout(
+        Duration::from_secs(5),
+        MindHandle::absorb_pending_answer(
+            host.handle.clone(),
+            AbsorbAnswerInput {
+                call_id: request.call_id,
+                verdict: json!({
+                    "action": "escalate",
+                    "rationale": "contradicts the kept record",
+                    "evidence_ids": [cited_id],
+                }),
+            },
+        ),
+    )
+    .await
+    .expect("absorbPendingAnswer answers within the guard")
+    .expect("the answered call finishes the run");
+    assert_eq!(finished.kind, ReasonerStepKind::Finished);
+    let report = finished
+        .result
+        .expect("a finished sweep carries its report");
+    assert!(!report.has_more);
+    assert_eq!(report.items.len(), 1);
+    let escalated = &report.items[0];
+    assert_eq!(escalated.candidate_id, *remaining);
+    assert_eq!(escalated.outcome.state, "pending");
+    let escalation = escalated.escalation.as_ref().expect("an escalation view");
+    assert_eq!(escalation.candidate_id, *remaining);
+    assert_eq!(escalation.rationale, "contradicts the kept record");
+    assert_eq!(escalation.cited_record_ids, vec![cited_id]);
+    host.shutdown().await;
+}
+
+#[tokio::test]
+async fn absorb_pending_rejects_out_of_range_bounds_and_direct_calls_without_a_reasoner() {
+    let host = host().await;
+    for (key, max_candidates) in [("bad-zero", Some(0)), ("bad-high", Some(257))] {
+        let step = tokio::time::timeout(
+            Duration::from_secs(5),
+            MindHandle::absorb_pending_step(
+                host.handle.clone(),
+                AbsorbPendingInput {
+                    idempotency_key: key.to_owned(),
+                    subject: SUBJECT.to_owned(),
+                    context: None,
+                    max_candidates,
+                },
+            ),
+        )
+        .await
+        .expect("absorbPendingStep answers within the guard")
+        .expect("an out-of-range bound finishes with a refusal");
+        assert_eq!(step.kind, ReasonerStepKind::Finished);
+        let error = step.error.expect("an out-of-range bound refuses");
+        assert_eq!(error.code, SpokeRejectCode::InvalidInput);
+        assert_eq!(
+            error
+                .details
+                .as_ref()
+                .and_then(|details| details.get("reason"))
+                .and_then(JsonValue::as_str),
+            Some("MAX_CANDIDATES_INVALID")
+        );
+    }
+
+    let (code, details) = refused(
+        MindHandle::absorb_pending(
+            host.handle.clone(),
+            AbsorbPendingInput {
+                idempotency_key: "direct-no-provider".to_owned(),
+                subject: SUBJECT.to_owned(),
+                context: None,
+                max_candidates: None,
+            },
+        )
+        .await
+        .expect_err("direct absorbPending needs a Rust reasoner provider"),
+    );
+    assert_eq!(code, "INTERNAL_ERROR");
+    assert_eq!(details["kind"], "reasoner_unavailable");
+    host.shutdown().await;
 }

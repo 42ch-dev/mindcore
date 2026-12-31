@@ -41,15 +41,19 @@ pub use reads::{
     MemoryRecordView, MemoryRecordsPageView, MindFrameView, RecallContextInput, RecallInput,
     RecordsListInput, ReindexVectorsReportView, RetrievalReadinessView, SearchHitView,
 };
-pub use reasoner::{AbsorbAnswerInput, AbsorbStep, ReasonerStepKind, ReasonerStepRequest};
+pub use reasoner::{
+    AbsorbAnswerInput, AbsorbPendingStep, AbsorbStep, ReasonerStepKind, ReasonerStepRequest,
+};
 #[cfg(feature = "deliberation")]
 pub use reasoner::{DeliberateAnswerInput, DeliberateStep};
 pub use types::{
-    AccessModeKind, AdoptionRouteOptions, CreateMindOptions, MindHandle, MindInfo, MindStatusKind,
-    MindcoreClient, OpenClientOptions, OpenModeKind,
+    AccessModeKind, AdoptionRouteOptions, CognitiveTaskKind, CreateMindOptions, MindHandle,
+    MindInfo, MindStatusKind, MindcoreClient, OpenClientOptions, OpenModeKind,
+    PromptExtensionInput, SettlementPolicyKind,
 };
 pub use write::{
-    AbsorbCandidateView, AbsorbWriteRequest, AbsorbWriteResult, AdoptWriteRequest,
+    AbsorbCandidateView, AbsorbEscalationView, AbsorbPendingInput, AbsorbPendingItemView,
+    AbsorbPendingReportView, AbsorbWriteRequest, AbsorbWriteResult, AdoptWriteRequest,
     AdoptWriteResult, CaptureWriteRequest, CaptureWriteResult, CognitionAppendInput,
     CognitionAppendResultView, DeleteRecordWriteRequest, DeleteRecordWriteResult,
     DocumentWriteRequest, EnsureSubjectInput, GrantIssueInput, GrantIssueResult, GrantRevokeInput,

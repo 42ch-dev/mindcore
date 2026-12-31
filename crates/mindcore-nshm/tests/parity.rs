@@ -201,6 +201,8 @@ async fn open_client(root: &Path, journal: &Path) -> Instance<MindcoreClient> {
             journal_dir: Some(journal.display().to_string()),
             adoption_route: None,
             mode: None,
+            settlement_policy: None,
+            prompt_extensions: None,
         })
         .await
         .expect("the client opens"),

@@ -14,18 +14,18 @@ use mindcore_runtime::{
 };
 #[cfg(feature = "deliberation")]
 use mindcore_runtime::{DomainLens, PolicyHook, Reasoner};
-use mindcore_runtime::{Embedder, MindProviders};
+use mindcore_runtime::{Embedder, HumanReviewPolicy, MindProviders, PromptModule};
 use nsh_core::JsonValue;
 use nsh_core::element::{Instance, JsError, JsObject, PropEnum, class};
 use nsh_core::prelude::background;
 
 use crate::reasoner::{
-    AbsorbAnswerInput, AbsorbStep, Bridge, OpenContext, RunKind, RunOutcome, StepEvent,
-    absorb_step_of,
+    AbsorbAnswerInput, AbsorbPendingStep, AbsorbStep, Bridge, OpenContext, RunKind, RunOutcome,
+    StepEvent, absorb_pending_step_of, absorb_step_of,
 };
 #[cfg(feature = "deliberation")]
 use crate::reasoner::{DeliberateAnswerInput, DeliberateStep, deliberate_step_of, run_deliberate};
-use crate::reasoner::{cancel_run, deliver_answer, run_absorb};
+use crate::reasoner::{cancel_run, deliver_answer, run_absorb, run_absorb_pending};
 
 #[cfg(feature = "deliberation")]
 use crate::deliberate::{DeliberateInput, DeliberateOutcomeView};
@@ -48,16 +48,95 @@ use crate::reads::{
 };
 use crate::services::host_services;
 use crate::write::{
-    AbsorbWriteRequest, AbsorbWriteResult, AdoptWriteRequest, AdoptWriteResult,
-    CaptureWriteRequest, CaptureWriteResult, CognitionAppendInput, CognitionAppendResultView,
-    DeleteRecordWriteRequest, DeleteRecordWriteResult, DocumentWriteRequest, EnsureSubjectInput,
-    GrantIssueInput, GrantIssueResult, GrantRevokeInput, GrantRevokeResult, GrantsListInput,
-    GrantsListResult, KnowledgePutCarrierWriteRequest, KnowledgePutWriteRequest,
-    KnowledgePutWriteResult, KnowledgeRetireWriteResult, KnowledgeRevokeWriteRequest,
-    KnowledgeSupersedeWriteRequest, ReviewWriteRequest, ReviewWriteResult, SubjectInfo,
-    UpdateRecordWriteRequest, UpdateRecordWriteResult, WriteLintInput, WriteLintReportView,
-    WriteReceipt, WriteReceiptQuery,
+    AbsorbPendingInput, AbsorbPendingReportView, AbsorbWriteRequest, AbsorbWriteResult,
+    AdoptWriteRequest, AdoptWriteResult, CaptureWriteRequest, CaptureWriteResult,
+    CognitionAppendInput, CognitionAppendResultView, DeleteRecordWriteRequest,
+    DeleteRecordWriteResult, DocumentWriteRequest, EnsureSubjectInput, GrantIssueInput,
+    GrantIssueResult, GrantRevokeInput, GrantRevokeResult, GrantsListInput, GrantsListResult,
+    KnowledgePutCarrierWriteRequest, KnowledgePutWriteRequest, KnowledgePutWriteResult,
+    KnowledgeRetireWriteResult, KnowledgeRevokeWriteRequest, KnowledgeSupersedeWriteRequest,
+    ReviewWriteRequest, ReviewWriteResult, SubjectInfo, UpdateRecordWriteRequest,
+    UpdateRecordWriteResult, WriteLintInput, WriteLintReportView, WriteReceipt, WriteReceiptQuery,
 };
+
+/// How the opened client settles validated memory candidates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
+pub enum SettlementPolicyKind {
+    /// Settle every validated candidate autonomously (`BoundedAutoPolicy`, the default).
+    #[prop(rename = "bounded_auto")]
+    BoundedAuto,
+    /// Hold every settlement for human review (`HumanReviewPolicy`).
+    #[prop(rename = "human_review")]
+    HumanReview,
+}
+
+/// The cognitive task a Layer 3 prompt extension applies to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
+pub enum CognitiveTaskKind {
+    /// Salience classification and decision proposal for captured candidates.
+    #[prop(rename = "absorb")]
+    Absorb,
+    /// Verdict synthesis over supplied evidence toward a cognition record.
+    #[prop(rename = "deliberate")]
+    Deliberate,
+    /// Reordering an authorized candidate set for recall.
+    #[prop(rename = "rerank")]
+    Rerank,
+    /// Selecting which authorized memory items the main model is shown for the current turn.
+    #[prop(rename = "route")]
+    Route,
+    /// Extracting anchored claims from one admitted source chunk.
+    #[prop(rename = "ingest_extract")]
+    IngestExtract,
+    /// Deciding each extracted claim of one chunk.
+    #[prop(rename = "ingest_review")]
+    IngestReview,
+}
+
+impl CognitiveTaskKind {
+    /// The runtime task kind this wire value names.
+    fn into_runtime(self) -> mindcore_runtime::CognitiveTaskKind {
+        match self {
+            Self::Absorb => mindcore_runtime::CognitiveTaskKind::Absorb,
+            Self::Deliberate => mindcore_runtime::CognitiveTaskKind::Deliberate,
+            Self::Rerank => mindcore_runtime::CognitiveTaskKind::Rerank,
+            Self::Route => mindcore_runtime::CognitiveTaskKind::Route,
+            Self::IngestExtract => mindcore_runtime::CognitiveTaskKind::IngestExtract,
+            Self::IngestReview => mindcore_runtime::CognitiveTaskKind::IngestReview,
+        }
+    }
+}
+
+/// One Layer 3 prompt extension attached to every handle the client opens.
+#[derive(Debug, Clone, JsObject)]
+#[prop(exact)]
+pub struct PromptExtensionInput {
+    /// Stable module identifier; built-ins reserve the `mindcore.` prefix.
+    pub id: String,
+    /// Short human-readable heading for the module.
+    pub title: String,
+    /// Declarative guidance text for the module.
+    pub content: String,
+    /// Optional task-kind filter; absent applies to every cognitive task kind.
+    pub task_kinds: Option<Vec<CognitiveTaskKind>>,
+}
+
+impl PromptExtensionInput {
+    /// The runtime prompt module this input names.
+    fn into_extension(self) -> PromptModule {
+        PromptModule {
+            id: self.id,
+            title: self.title,
+            content: self.content,
+            task_kinds: self.task_kinds.map(|kinds| {
+                kinds
+                    .into_iter()
+                    .map(CognitiveTaskKind::into_runtime)
+                    .collect()
+            }),
+        }
+    }
+}
 
 /// How the host opens an owning client: one authority root, one tenant and the
 /// caller identity every call of that client runs under.
@@ -79,6 +158,10 @@ pub struct OpenClientOptions {
     /// How to open the tenant authority: `"read_write"` (default when omitted), `"read_only"`, or
     /// `"auto"`.
     pub mode: Option<OpenModeKind>,
+    /// How validated memory candidates settle: `"bounded_auto"` (default) or `"human_review"`.
+    pub settlement_policy: Option<SettlementPolicyKind>,
+    /// Layer 3 prompt extensions validated and appended after built-in methodology modules.
+    pub prompt_extensions: Option<Vec<PromptExtensionInput>>,
 }
 
 /// Requested tenant-authority open mode.
@@ -305,6 +388,8 @@ impl MindcoreClient {
             journal_dir: journal,
             adoption_route,
             mode,
+            settlement_policy,
+            prompt_extensions,
         } = options;
         validate_text(
             &authority_root,
@@ -373,6 +458,17 @@ impl MindcoreClient {
             let _ = tenant_db.connection.close().await;
             return Err(error);
         }
+        let mut providers = MindProviders::default();
+        if matches!(settlement_policy, Some(SettlementPolicyKind::HumanReview)) {
+            providers.policy_hook = Some(Arc::new(HumanReviewPolicy));
+        }
+        if let Some(extensions) = prompt_extensions {
+            providers = providers.with_prompt_extensions(
+                extensions
+                    .into_iter()
+                    .map(PromptExtensionInput::into_extension),
+            );
+        }
 
         Ok(Self {
             principal_id,
@@ -389,7 +485,7 @@ impl MindcoreClient {
                 writer_ready,
                 active_runs: Arc::new(Mutex::new(Vec::new())),
             })),
-            providers: MindProviders::default(),
+            providers,
         })
     }
 
@@ -1332,6 +1428,18 @@ impl MindHandle {
         crate::write::absorb(&mind, &principal_id, &mind_id, input).await
     }
 
+    /// Sweeps and settles already-pending candidates for one subject of this Mind.
+    ///
+    /// Calls `Mind::absorb_pending` directly with the Rust reasoner provider bound to handles
+    /// opened from this client; without one the workflow refuses `reasoner_unavailable`.
+    pub async fn absorb_pending(
+        this: Instance<Self>,
+        input: AbsorbPendingInput,
+    ) -> Result<AbsorbPendingReportView, JsError> {
+        let (mind, _, _) = Self::settle_writer(&this)?;
+        crate::write::absorb_pending(&mind, input).await
+    }
+
     /// Starts one bridged absorb run and answers its first reasoner step or finished result.
     ///
     /// The handle installs a pull-based reasoner that publishes each structured call as a `needs`
@@ -1387,6 +1495,53 @@ impl MindHandle {
         let result = answer_event(&bridge, &input.call_id, input.verdict).await;
         guard.disarm();
         Ok(absorb_step_of(result?))
+    }
+
+    /// Starts one bridged pending-candidate sweep and answers its first reasoner step or finished
+    /// report.
+    ///
+    /// One active bridged run per handle: a second bridged start before the first finishes
+    /// refuses `REASONER_RUN_IN_PROGRESS`. Each call uses a fresh `callId`.
+    pub async fn absorb_pending_step(
+        this: Instance<Self>,
+        input: AbsorbPendingInput,
+    ) -> Result<AbsorbPendingStep, JsError> {
+        let BridgeRun {
+            mind_id,
+            store,
+            context,
+            active,
+            bridge,
+            ..
+        } = Self::bridged_run_context(&this, RunKind::AbsorbPending)?;
+        let guard = BridgeGuard::arm(Arc::clone(&active), Arc::clone(&bridge));
+        let bridge_for_task = Arc::clone(&bridge);
+        let task = background(async move {
+            let outcome =
+                run_absorb_pending(store, context, mind_id, input, Arc::clone(&bridge_for_task))
+                    .await;
+            bridge_for_task.finish(RunOutcome::AbsorbPending(outcome));
+        });
+        install_abort(&active, &bridge, Box::new(move || task.abort()));
+        let event = bridge.next_event().await;
+        guard.disarm();
+        Ok(absorb_pending_step_of(event))
+    }
+
+    /// Answers the pending reasoner call of the active bridged pending sweep and answers the next
+    /// step or finished report.
+    ///
+    /// A call id that is not the pending call refuses `INVALID_INPUT` (`NO_PENDING_REASONER_CALL`
+    /// or `REASONER_CALL_MISMATCH`) without disturbing the run.
+    pub async fn absorb_pending_answer(
+        this: Instance<Self>,
+        input: AbsorbAnswerInput,
+    ) -> Result<AbsorbPendingStep, JsError> {
+        let (bridge, active) = Self::active_bridge(&this)?;
+        let guard = BridgeGuard::arm(active, Arc::clone(&bridge));
+        let result = answer_event(&bridge, &input.call_id, input.verdict).await;
+        guard.disarm();
+        Ok(absorb_pending_step_of(result?))
     }
 
     /// Copies one shared entry into this Mind under a required caller key.
@@ -2157,6 +2312,8 @@ mod tests {
             journal_dir: None,
             adoption_route: None,
             mode: None,
+            settlement_policy: None,
+            prompt_extensions: None,
         };
         let client = Instance::new(MindcoreClient::open(options()).await.expect("client opens"));
         let mind = MindcoreClient::create_mind(
@@ -2255,6 +2412,8 @@ mod tests {
                 journal_dir: None,
                 adoption_route: None,
                 mode: Some(OpenModeKind::ReadWrite),
+                settlement_policy: None,
+                prompt_extensions: None,
             })
             .await
             .expect("client opens"),
