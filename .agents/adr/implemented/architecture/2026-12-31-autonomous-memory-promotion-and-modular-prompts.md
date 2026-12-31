@@ -65,7 +65,7 @@ Mirroring [`../feature/2026-12-27-option2a-record-mutation.md`](../feature/2026-
 
 - `Mind::absorb_pending(&AbsorbPendingRequest)` sweeps already-pending candidates for one subject (optionally filtered by `context`), bounded to `max_candidates` in `1..=256`, returning `AbsorbPendingReport { items, has_more }`.
 - Candidates are evaluated sequentially outside transactions using deterministic per-candidate idempotency keys derived from `request.idempotency_key`, with live grant admission enforced on `list_pending_candidates` and on every settlement write.
-- Pending/held candidate sets continue to write durable `mindcore.absorb.decision` markers (`2026-12-21-absorb-decision-log.md`). When a Reasoner returns `escalate`, the candidate remains `pending` and a durable `mindcore.absorb.escalation` marker (`state: "applied"`, empty `targets`) records the structured `AbsorbEscalation` (`candidate_id`, `rationale`, `cited_record_ids`).
+- `mindcore.absorb.decision` markers (`2026-12-21-absorb-decision-log.md`) remain owned exclusively by the `absorb` capture path, recording `pending_candidate_ids` plus structured `escalations` when escalated. `Mind::absorb_pending` writes no `mindcore.absorb.decision` marker for policy-held sweeps; when a Reasoner returns `escalate`, the candidate remains `pending` and a durable `mindcore.absorb.escalation` marker (`state: "applied"`, empty `targets`, idempotently short-circuited on same-key replay via `recorded_candidate_escalation` without re-invoking the Reasoner) records the structured `AbsorbEscalation` (`candidate_id`, `rationale`, `cited_record_ids`) for escalated candidates only.
 
 ### 6. Falsifier evaluation and Wave 2 scope
 
