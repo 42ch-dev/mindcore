@@ -234,8 +234,10 @@ which reads stored `memory_embedding_vectors` rows for that page under the embed
 identity and expected page facts (a moved page refuses `RevisionConflict`). Both have refusing
 `CapabilityPortMissing` defaults and are not gated behind the `deliberation` feature. With a
 serving embedder identity, record texts are embedded outside any transaction and records are
-grouped by greedy cosine clustering; a missing embedder, absent identity, `EmbeddingsUnavailable`,
-or a binding without vector support degrades to deterministic lexical-overlap clustering.
+grouped by greedy cosine clustering, preferring stored `memory_embedding_vectors` rows and falling
+back to the fresh embeddings from the same call when stored vectors are absent or unavailable; a
+missing embedder, absent serving identity, or `EmbeddingsUnavailable` degrades to deterministic
+lexical-overlap clustering.
 
 The Reasoner is called once with the composed three-layer `mindcore-consolidate-v1` system prompt
 (`compose_consolidate_prompt`, `builtin_consolidate_modules`) and a `user_payload` carrying the
