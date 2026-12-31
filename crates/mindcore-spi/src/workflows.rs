@@ -1759,7 +1759,7 @@ impl SpiMindWorkflows {
                                 rationale: None,
                                 supersedes_entry_id: supersedes_entry_id.as_deref(),
                                 cited_ids: &cited_refs,
-                                entry: Some(&entry),
+                                entry: Some(entry.as_ref()),
                                 record: None,
                             },
                             &admitted_slice,
@@ -1768,7 +1768,7 @@ impl SpiMindWorkflows {
                     }
                     match policy
                         .evaluate_settlement(SettlementDraft::ConsolidateKnowledge {
-                            proposed: &entry,
+                            proposed: entry.as_ref(),
                         })
                         .await?
                     {
@@ -1803,7 +1803,7 @@ impl SpiMindWorkflows {
                                 supersedes_entry_id: None,
                                 cited_ids: &cited_refs,
                                 entry: None,
-                                record: Some(&record),
+                                record: Some(record.as_ref()),
                             },
                             &admitted_slice,
                         )
@@ -1811,7 +1811,7 @@ impl SpiMindWorkflows {
                     }
                     match policy
                         .evaluate_settlement(SettlementDraft::ConsolidateCognition {
-                            proposed: &record,
+                            proposed: record.as_ref(),
                         })
                         .await?
                     {
@@ -2343,12 +2343,12 @@ fn consolidate_schema() -> Value {
 /// One validated consolidation item before policy and lens evaluation.
 enum ConsolidateItem {
     Distill {
-        entry: KnowledgeEntry,
+        entry: Box<KnowledgeEntry>,
         cited_record_ids: Vec<String>,
         supersedes_entry_id: Option<String>,
     },
     Append {
-        record: CognitionRecord,
+        record: Box<CognitionRecord>,
         cited_ids: Vec<String>,
     },
     Escalate {
@@ -2688,7 +2688,7 @@ fn consolidate_items(
                         ))
                     })?;
                 accepted.push(ConsolidateItem::Distill {
-                    entry,
+                    entry: Box::new(entry),
                     cited_record_ids,
                     supersedes_entry_id,
                 });
@@ -2759,7 +2759,10 @@ fn consolidate_items(
                             "the proposed cognition record does not decode: {error}"
                         ))
                     })?;
-                accepted.push(ConsolidateItem::Append { record, cited_ids });
+                accepted.push(ConsolidateItem::Append {
+                    record: Box::new(record),
+                    cited_ids,
+                });
             }
             "escalate" => {
                 let rationale = required_text(object, "rationale")?;

@@ -735,7 +735,7 @@ pub enum ConsolidateProposal {
     /// Distill cited Memory records into one Knowledge entry, optionally superseding a stale entry.
     DistillKnowledge {
         /// The stamped Knowledge entry to settle.
-        entry: KnowledgeEntry,
+        entry: Box<KnowledgeEntry>,
         /// The Memory record ids the entry cites.
         cited_record_ids: Vec<String>,
         /// The live Knowledge entry id this entry supersedes, when named.
@@ -744,7 +744,7 @@ pub enum ConsolidateProposal {
     /// Append one reasoner-provided cognition record.
     AppendCognition {
         /// The validated cognition record to append.
-        record: CognitionRecord,
+        record: Box<CognitionRecord>,
         /// The evidence ids the record cites.
         cited_ids: Vec<String>,
     },

@@ -2620,7 +2620,10 @@ impl Mind {
                 } => {
                     let put_key =
                         consolidate_item_key(request.idempotency_key, index, "knowledge_put");
-                    let put = match self.knowledge_put(entry.clone(), None, &put_key).await {
+                    let put = match self
+                        .knowledge_put(entry.as_ref().clone(), None, &put_key)
+                        .await
+                    {
                         SpokeResult::Ok(outcome) => outcome,
                         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
                     };
