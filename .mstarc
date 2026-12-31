@@ -5,3 +5,5 @@ harness_dir=.mstar
 knowledge_dir=.agents/knowledge
 specs_dir=.agents/specs
 adr_dir=.agents/adr
+decisions_dir=.agents/decisions
+design_system_check=bun tooling/ci/viewer-imports.mjs apps/mind-viewer

@@ -191,9 +191,33 @@ components:
     rounded: "{rounded.sm}"
     padding: "8px 12px"
     borderColor: "{colors.gray-600}"
+
+geometry:
+  bodyTypography: "{typography.copy-14}"
+  controlHeights:
+    compact: 26px
+    sm: 30px
+    md: 34px
+    input: 36px
+  rowHeights:
+    item: 30px
+    railMind: 38px
+    railTrigger: 32px
+  tabHeight: 30px
+
+surfacePatterns:
+  window: "background-100 sheet inside background-300 outer paper, rounded.md"
+  panel: "background-200 sunken region (rail, definition, run bar, context preview), 1px gray-400 or gray-600 border, rounded.sm"
+  dialog: "background-100 modal up to 680px/620px/520px wide over ink-overlay, rounded.md, animation none"
+  evidenceCard: "background-100 nested card inside sunken panel holding selectable text only, 1px gray-400 border"
+  activeRow: "background-100 current Mind row on separator outline, or 2px green-700 left edge on judgment and hard-constraint cards"
+
+designSystem:
+  consumerRoots:
+    - src/ui
 ---
 
-<!-- COMPLETENESS_LEVEL: 2 — last audited 2026-12-27 -->
+<!-- COMPLETENESS_LEVEL: 2 — last audited 2026-12-31 -->
 
 # Mind Viewer
 

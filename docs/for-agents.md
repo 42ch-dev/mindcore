@@ -10,13 +10,14 @@ The repository groups its code, checks, and contracts into these areas:
 - `apps/` holds reference applications built on Native Shell and `mindcore-nshm`, including Mind Viewer.
 - `tooling/` holds CI and release gates, including the migration lock, SemVer checker, and docs-only classifier. `fixtures/` holds versioned wire fixtures used by tests.
 - `docs/` holds the English Diátaxis user guides.
-- `.agents/` holds tracked results (specs, ADRs, and knowledge) shared across clones. `.mstar/` holds local Morning Star process artifacts and stays gitignored.
+- `.agents/` holds tracked results — specs (`.agents/specs/`), ADRs (`.agents/adr/`), knowledge (`.agents/knowledge/`), decisions (`.agents/decisions/`), and project-local skills (`.agents/skills/`) — shared across clones. `.mstar/` holds local Morning Star process artifacts and stays gitignored.
 
 ## Mind Viewer
 
 `apps/mind-viewer` is a reference workbench built on Native Shell and `mindcore-nshm`, with optional embeddings from the `"mindcore-embed"` module (`mindcore-embed-nshm`).
 
 - Read the [Mind Viewer specification](../.agents/specs/applications/mind-viewer.md) for its architecture, consent tiers, UI contracts, and `mindcore-embed` boundaries.
+- [`apps/mind-viewer/DESIGN.md`](../apps/mind-viewer/DESIGN.md) defines the single light theme contract (no `DESIGN.dark.md`). Validate changes with `mstar-harness lint apps/mind-viewer --type design-md`.
 - `tooling/ci/viewer-imports.mjs` enforces the import, capability, and dependency rules in CI. Run it with `bun tooling/ci/viewer-imports.mjs apps/mind-viewer`.
 
 ## Checks
@@ -33,15 +34,24 @@ SQLX_OFFLINE=true cargo test --locked --workspace
 SQLX_OFFLINE=true cargo test --locked -p mindcore-nshm --features deliberation
 SQLX_OFFLINE=true cargo test --locked -p mindcore-embed -p mindcore-embed-nshm
 SQLX_OFFLINE=true cargo test --locked -p mindcore-cli
-node --test tooling/ci/*.test.mjs
+node --test tooling/ci/docs-only.test.mjs tooling/ci/workflows-concurrency.test.mjs tooling/ci/affected.test.mjs tooling/ci/viewer-oracle.test.mjs
 node --test tooling/semver/check.test.mjs tooling/migrations/check.test.mjs tooling/release/reconcile-intents.test.mjs
 bun test tooling/ci/viewer-imports.test.mjs
 bun tooling/ci/viewer-imports.mjs apps/mind-viewer
 bun test fixtures/viewer-loopback-provider/responder.test.mjs
+mstar-harness lint .agents/specs --type specs
+mstar-harness lint .agents/adr --type adr
+mstar-harness lint --type decisions
+mstar-harness lint --type repo-skills
+mstar-harness lint apps/mind-viewer --type design-md
+mstar-harness audit health
+mstar-harness audit drift --include-decisions
 (cd fixtures/native-shell-consumer && SQLX_OFFLINE=true nsh check && SQLX_OFFLINE=true nsh test)
 ```
 
-CI's `tests` lane executes unit and integration tests with `cargo nextest run --profile ci` in two disjoint partitions (narrowed to affected packages on pull requests and merge queue entries through `tooling/ci/affected.mjs`) and runs doctests separately with `cargo test --doc`. It runs `mindcore-nshm --features deliberation` and the `mindcore-embed` and `mindcore-embed-nshm` suites in separate nextest invocations because the default workspace run skips their feature-gated or outer tests. CI's `windows` lane runs `cargo test --locked -p mindcore-cli` and `cargo test --locked -p mindcore-sqlite --tests`. CI's `tooling` and `corpus` lanes also run the migration, SemVer, and release script tests under `tooling/`. The `corpus` lane runs `tooling/release/release.test.mjs` with `REQUIRE_GIT_CLIFF=1` and `git-cliff` installed, plus `mstar-harness lint` on `.agents/specs` and `.agents/adr`.
+Note that `viewer-imports.test.mjs` runs under Bun rather than `node --test`, so the CI test list names the Node test files explicitly.
+
+CI's `tests` lane executes unit and integration tests with `cargo nextest run --profile ci` in two disjoint partitions (narrowed to affected packages on pull requests and merge queue entries through `tooling/ci/affected.mjs`) and runs doctests separately with `cargo test --doc`. It runs `mindcore-nshm --features deliberation` and the `mindcore-embed` and `mindcore-embed-nshm` suites in separate nextest invocations because the default workspace run skips their feature-gated or outer tests. CI's `windows` lane runs `cargo test --locked -p mindcore-cli` and `cargo test --locked -p mindcore-sqlite --tests`. CI's `tooling` and `corpus` lanes also run the migration, SemVer, and release script tests under `tooling/`. The `corpus` lane runs `tooling/release/release.test.mjs` with `REQUIRE_GIT_CLIFF=1` and `git-cliff` installed, plus `mstar-harness lint` for `specs`, `adr`, `decisions`, `repo-skills`, and `design-md`; the pinned CLI version lives in `.github/workflows/ci.yml`.
 
 On pull requests and merge queue entries, pure documentation changes (the allowlist in `tooling/ci/docs-only.mjs`, checked by `tooling/ci/docs-only-gate.sh` from the base commit) skip the `lint`, `tooling`, `tests`, `nshm`, and `windows` lanes. The `rust` aggregate check requires all five lanes to succeed or to be skipped behind a proven docs-only verdict. The `corpus` lane runs on every event, including documentation-only pull requests.
 
@@ -100,7 +110,18 @@ Follow these documentation rules in every change:
 
 ## Decisions and specs
 
-When a change selects one option among real alternatives (such as a type boundary, a persistence choice, or a dependency), record an ADR under `.agents/adr/`.
+The repository keeps a four-layer tracked corpus under `.agents/`:
+
+- `{SPECS_DIR}` (`.agents/specs/`) holds current-state system and application specifications.
+- `{ADR_DIR}` (`.agents/adr/`) records one option chosen among real alternatives (such as a type boundary, a persistence choice, or a dependency).
+- `{KNOWLEDGE_DIR}` (`.agents/knowledge/`) captures reusable operational and engineering knowledge.
+- `{DECISIONS_DIR}` (`.agents/decisions/`) holds decision rules, tradeoff principles, subsystem goals, autonomy tiers, and boundary precedents.
+
+[`.agents/skills/project-decision/SKILL.md`](../.agents/skills/project-decision/SKILL.md) is the fixed zero-CLI static router into those decision rules. Maintain the corpus with the self-regulating audit commands:
+
+- `mstar-harness audit health` checks corpus health.
+- `mstar-harness audit drift --include-decisions` checks drift against Git history (including decisions).
+- `mstar-harness audit decision-eval init|lint|score` manages decision evaluation fixtures and scoring.
 
 When a change alters the schema, a write path, or the carrier shape, follow the rules in [Change obligations](../.agents/specs/architecture/mind-model.md#change-obligations).
 

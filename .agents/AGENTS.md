@@ -5,11 +5,24 @@
   overrides them (resolve the live values with `mstar harness paths`):
   {HARNESS_DIR} = .mstar/; {PLAN_DIR} = .mstar/plans/; {SDD_DIR} = .mstar/sdd/<plan-id>/;
   {ITERATION_DIR} = .mstar/iterations/; {KNOWLEDGE_DIR} = .agents/knowledge/;
-  {SPECS_DIR} = .agents/specs/; {ADR_DIR} = .agents/adr/; {WORKFLOW_DIR} = .mstar/workflows/;
+  {SPECS_DIR} = .agents/specs/; {ADR_DIR} = .agents/adr/; {DECISIONS_DIR} = .agents/decisions/;
+  {WORKFLOW_DIR} = .mstar/workflows/;
   {NOTES_DIR} = .mstar/notes/ (SSOT: skills/mstar-conventions; .mstarc declares the layout).
 - Process vs results: process artifacts (plans/, iterations/, sdd/, status.json, workflows/,
   notes/) stay under {HARNESS_DIR} and are gitignored; results (this file, {KNOWLEDGE_DIR},
-  {SPECS_DIR}, {ADR_DIR}) are tracked and shared across clones.
+  {SPECS_DIR}, {ADR_DIR}, {DECISIONS_DIR}) are tracked and shared across clones.
+- Project-local skills: `.agents/skills/` holds four regular-directory skills committed with the
+  repository — `project-decision`, `design-system`, `corpus-discovery`, and `mindcore` (zero
+  plugin skills).
+- Decision OS & Design System governance:
+  - `mstar-harness lint --type decisions`, `mstar-harness lint --type repo-skills`, and
+    `mstar-harness lint apps/mind-viewer --type design-md` are enforced in the `corpus` lane of
+    `.github/workflows/ci.yml`, which owns the pinned CLI version.
+  - Self-regulating maintenance workflow: `mstar-harness audit health`,
+    `mstar-harness audit drift --include-decisions`, and
+    `mstar-harness audit decision-eval init|lint|score`.
+  - `apps/mind-viewer/DESIGN.md` keeps a single light theme (no `DESIGN.dark.md`), and
+    `.agents/skills/project-decision/SKILL.md` is a fixed zero-CLI static router.
 - Done: only @project-manager may set Done; implementers set InReview.
 - Upstream changes are the owner's decision: when a task requires modifying or improving an
   upstream project or dependency, state the reason and a concrete proposal, then defer to the
@@ -36,14 +49,14 @@
   workflow fallbacks.
 - Version authority: machine configuration is the only source of dependency, host, toolchain
   and release versions — `Cargo.toml`, `Cargo.lock`, workflow/toolchain files and release tags.
-  README, `docs/`, specs, ADR and knowledge MUST NOT copy scalar version pins, version-derived
-  counts, copied membership lists or version-pinned source line numbers. Name the symbol or behavior
-  and link the owning machine file. Historical release identity belongs to the repository's
-  tags/releases, not a restated number. Upstream `mstar lint` enforces this with its
-  version-pin rules (`lint.markdown.version-pin`, `lint.specs.version-pin`,
-  `lint.adr.version-pin`); until this repository wires that lint into CI, authors and
-  reviewers enforce it manually, and a documentation comparison check must not become a
-  second authority.
+  README, `docs/`, specs, ADR, knowledge and decisions MUST NOT copy scalar version pins,
+  version-derived counts, copied membership lists or version-pinned source line numbers. Name the
+  symbol or behavior and link the owning machine file. Historical release identity belongs to the
+  repository's tags/releases, not a restated number. The `corpus` lane in
+  `.github/workflows/ci.yml` runs `mstar-harness lint` for `specs`, `adr`, `decisions`,
+  `repo-skills` and `design-md`; upstream `mstar lint` also provides markdown version-pin checks
+  (`lint.markdown.version-pin`), and where markdown lint is not wired into CI, authors and
+  reviewers enforce it manually so no documentation comparison check becomes a second authority.
 - Do not restate `CONTRIBUTING.md` or `CHANGELOG.md` in either README; link to them.
 - SemVer & storage-compatibility policy → `docs/semver.md` (machine-checked by
   `tooling/semver/check.mjs` in CI).
