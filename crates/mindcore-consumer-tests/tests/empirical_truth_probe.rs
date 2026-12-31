@@ -419,6 +419,7 @@ impl DomainLens for ProbeLens {
         let cited = match draft {
             ProposalDraft::Absorb { cited_ids, .. } => *cited_ids,
             ProposalDraft::Cognition { cited_ids, .. } => *cited_ids,
+            ProposalDraft::Consolidate { cited_ids, .. } => *cited_ids,
         };
         if cited.iter().any(|id| !admitted.contains(id)) {
             return Err("a cited id is not admitted".to_owned());

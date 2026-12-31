@@ -21,9 +21,9 @@ use chrono::{SecondsFormat, Utc};
 use mindcore_base::ir::ReviewReceiptIr;
 use serde::Serialize;
 use serde_json::{json, Map, Value};
-#[cfg(feature = "deliberation")]
-use spoke_operations::validate_cognition_record;
-use spoke_operations::{jcs_sha256_hex, SpokeReject, SpokeRejectCode, SpokeResult};
+use spoke_operations::{
+    jcs_sha256_hex, validate_cognition_record, SpokeReject, SpokeRejectCode, SpokeResult,
+};
 #[cfg(feature = "deliberation")]
 use spoke_schemas::data::cognition::CognitionReference;
 use spoke_schemas::data::memory_candidate::{ConsumedCandidate, Outcome, PendingCandidate};
@@ -38,14 +38,18 @@ use crate::judgment::deliberate_judgment;
 use crate::prompts::compose_absorb_prompt;
 #[cfg(feature = "deliberation")]
 use crate::prompts::compose_deliberate_prompt;
+use crate::prompts::{compose_consolidate_prompt, CONSOLIDATE_METHODOLOGY};
+use crate::CognitionRecord;
 use crate::{
     AbsorbCandidateOutcome, AbsorbEscalation, AbsorbPendingItem, AbsorbPendingReport,
-    AbsorbPendingRequest, BoundedAutoPolicy, CognitiveTaskKind, ContextPack, DomainLens, Embedder,
-    EmbeddingIdentity, HostServices, LensOutput, MindCapabilities, MindWorkflows, PolicyDecision,
-    PolicyHook, ProposalDraft, Reasoner, SettlementDraft, SpiError, StructuredReasonRequest,
+    AbsorbPendingRequest, BoundedAutoPolicy, CognitiveTaskKind, ConsolidateEscalation,
+    ConsolidatePlan, ConsolidateProposal, ConsolidateRequest, ConsolidateSnapshot,
+    ConsolidateTarget, ContextPack, DomainLens, Embedder, EmbeddingIdentity, HostServices,
+    LensOutput, MindCapabilities, MindWorkflows, PolicyDecision, PolicyHook, ProposalDraft,
+    Reasoner, SettlementDraft, SpiError, StructuredReasonRequest,
 };
 #[cfg(feature = "deliberation")]
-use crate::{CognitionRecord, DeliberateOutcome, DeliberateRequest, Evidence, Recommendation};
+use crate::{DeliberateOutcome, DeliberateRequest, Evidence, Recommendation};
 
 /// BM25 term-frequency saturation and length normalisation (the standard
 /// defaults; the scoring runs in memory over the bounded recall page only).
@@ -425,6 +429,50 @@ pub trait WorkflowBinding: Send + Sync {
         identity: &EmbeddingIdentity,
         fills: &[RecordFill],
     ) -> Result<(), SpiError>;
+
+    /// Read one consolidation snapshot: bounded live subject Memory records,
+    /// live non-spec non-carrier Knowledge entries, derived cognition and the
+    /// carrier revision, on one transaction.
+    ///
+    /// Declared without the deliberation feature gate so the CLI default
+    /// feature set compiles the consolidation contract; a binding that does
+    /// not serve the leg answers a `CapabilityPortMissing` refusal.
+    async fn consolidate_snapshot(
+        &self,
+        _principal: &Principal,
+        _space_id: &str,
+        _subject_id: &str,
+        _context: Option<&str>,
+        _max_records: usize,
+    ) -> Result<ConsolidateSnapshot, SpiError> {
+        Err(SpiError::Settlement(SpokeReject {
+            code: SpokeRejectCode::CapabilityPortMissing,
+            message: "consolidation snapshot is unavailable on this workflow binding".to_owned(),
+            details: None,
+        }))
+    }
+
+    /// Read the stored record vectors for the consolidation page under
+    /// `identity`, one entry per `expected` page row.
+    ///
+    /// Declared with a refusing default for the same additive-feature reason
+    /// as [`Self::consolidate_snapshot`].
+    async fn consolidate_vectors(
+        &self,
+        _principal: &Principal,
+        _space_id: &str,
+        _subject_id: &str,
+        _context: Option<&str>,
+        _max_records: usize,
+        _identity: &EmbeddingIdentity,
+        _expected: &[PageFact],
+    ) -> Result<PageVectors, SpiError> {
+        Err(SpiError::Settlement(SpokeReject {
+            code: SpokeRejectCode::CapabilityPortMissing,
+            message: "consolidation vectors are unavailable on this workflow binding".to_owned(),
+            details: None,
+        }))
+    }
 
     /// Read one deliberation snapshot: the subject's authorized memory page
     /// and the caller's admitted holder carrier, on one transaction.
@@ -1569,6 +1617,8 @@ impl SpiMindWorkflows {
         }
     }
 
+                            proposals
+                                .push(ConsolidateProposal::AppendCognition { record, cited_ids });
     /// Derive a validated verdict over the supplied evidence and settle the
     /// record it promotes onto the holder's cognition carrier.
     ///
@@ -1958,6 +2008,22 @@ pub(crate) fn task_prompt(
     prompt
 }
 
+        return Err(invalid_verdict("the consolidation reply carries no items"));
+                    .ok_or_else(|| {
+                        invalid_verdict("a distill_knowledge item names no entry_type")
+                    })?;
+                                invalid_verdict("supersedes_entry_id must be a nonempty string")
+                let entry: KnowledgeEntry =
+                    serde_json::from_value(entry_value).map_err(|error| {
+                        invalid_verdict(format!(
+                            "the distilled knowledge entry does not decode: {error}"
+                        ))
+                    })?;
+                let record_value = object
+                    .get("record")
+                    .ok_or_else(|| invalid_verdict("an append_cognition item carries no record"))?;
+                        .ok_or_else(|| invalid_verdict("a basis.evidence entry names no id"))?;
+                    return Err(invalid_verdict("basis.evidence ids do not match cited_ids"));
 /// Output schema handed to the deliberate reasoner. The workflow validates
 /// the reply and every cited id itself; the inner record is validated by the
 /// pinned cognition schema after the workflow stamps its own fields.

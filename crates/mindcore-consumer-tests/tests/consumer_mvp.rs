@@ -420,6 +420,7 @@ impl DomainLens for WorkflowLens {
             mindcore_runtime::CognitiveTaskKind::Route => "the current turn",
             mindcore_runtime::CognitiveTaskKind::IngestExtract => "a quote span",
             mindcore_runtime::CognitiveTaskKind::IngestReview => "a quote span",
+            mindcore_runtime::CognitiveTaskKind::Consolidate => "a durable fact",
         };
         LensOutput {
             persona_and_stance: "a careful reader",
@@ -437,6 +438,7 @@ impl DomainLens for WorkflowLens {
         let cited = match draft {
             ProposalDraft::Absorb { cited_ids, .. } => *cited_ids,
             ProposalDraft::Cognition { cited_ids, .. } => *cited_ids,
+            ProposalDraft::Consolidate { cited_ids, .. } => *cited_ids,
         };
         if cited.iter().any(|id| !admitted.contains(id)) {
             return Err("a cited id is not admitted".to_owned());

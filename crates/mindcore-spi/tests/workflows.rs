@@ -15,18 +15,20 @@ use mindcore_base::ir::{ReceiptState, ReviewReceiptIr};
 use serde_json::{json, Value};
 
 use mindcore_spi::{
-    builtin_absorb_modules, compose_absorb_prompt, compose_deliberate_prompt, pack_knowledge,
-    page_fact, snapshot_fact, AbsorbCandidateOutcome, AbsorbEscalation, AbsorbPendingRequest,
+    builtin_absorb_modules, builtin_consolidate_modules, compose_absorb_prompt,
+    compose_consolidate_prompt, compose_deliberate_prompt, pack_knowledge, page_fact,
+    snapshot_fact, AbsorbCandidateOutcome, AbsorbEscalation, AbsorbPendingRequest,
     AbsorbPromptComposer, AbsorbSnapshot, Blocking, BlockingOutcome, BoundedAutoPolicy,
     CandidateLifecycle, CaptureOutcome, CapturedCandidate, CitedRecord, CognitiveTaskKind,
-    DeadlineTimer, DefaultPolicy, DeliberateOutcome, DeliberateRequest, DeliberateSnapshot,
-    DomainLens, Embedder, EmbeddingIdentity, Evidence, HostServices, HumanReviewPolicy,
-    KnowledgePack, KnowledgePin, KnowledgeReadPlan, LensOutput, MindCapabilities, NoEmbeddings,
-    PageFact, PageVector, PageVectors, PolicyDecision, PolicyHook, PromptExtension, PromptLayer,
-    PromptModule, ProposalDraft, Reasoner, RecallSnapshot, Recommendation, RecordFill,
-    SettledRecord, SettledRevision, SettlementDraft, SnapshotFact, SpiError, SpiMindWorkflows,
-    StructuredReasonRequest, Timer, WorkflowBinding, DELIBERATE_METHODOLOGY,
-    MEMORY_PROMOTE_METHODOLOGY,
+    ConsolidateEscalation, ConsolidatePlan, ConsolidateProposal, ConsolidateRequest,
+    ConsolidateSnapshot, ConsolidateTarget, DeadlineTimer, DefaultPolicy, DeliberateOutcome,
+    DeliberateRequest, DeliberateSnapshot, DomainLens, Embedder, EmbeddingIdentity, Evidence,
+    HostServices, HumanReviewPolicy, KnowledgePack, KnowledgePin, KnowledgeReadPlan, LensOutput,
+    MindCapabilities, NoEmbeddings, PageFact, PageVector, PageVectors, PolicyDecision, PolicyHook,
+    PromptExtension, PromptLayer, PromptModule, ProposalDraft, Reasoner, RecallSnapshot,
+    Recommendation, RecordFill, SettledRecord, SettledRevision, SettlementDraft, SnapshotFact,
+    SpiError, SpiMindWorkflows, StructuredReasonRequest, Timer, WorkflowBinding,
+    CONSOLIDATE_METHODOLOGY, DELIBERATE_METHODOLOGY, MEMORY_PROMOTE_METHODOLOGY,
 };
 use spoke_operations::{validate_judgment_typed, SpokeRejectCode};
 use spoke_schemas::data::cognition::{CognitionReference, CognitionTarget};
@@ -1877,6 +1879,12 @@ impl PolicyHook for RecordingPolicy {
                 json!({ "kind": "update", "proposed": proposed })
             }
             SettlementDraft::Cognition { .. } => json!({ "kind": "cognition" }),
+            SettlementDraft::ConsolidateKnowledge { proposed } => {
+                json!({ "kind": "consolidate_knowledge", "proposed": proposed })
+            }
+            SettlementDraft::ConsolidateCognition { proposed } => {
+                json!({ "kind": "consolidate_cognition", "proposed": proposed })
+            }
         };
         self.seen.lock().expect("seen").push(seen);
         Ok(self.decision.clone())
@@ -6573,3 +6581,78 @@ async fn default_policy_symbol_remains_available_and_holds_for_human_review() {
     ));
     assert_eq!(recorded2.reviews.lock().expect("reviews").len(), 1);
 }
+
+) -> (
+    Result<ConsolidatePlan, SpiError>,
+    Option<ObservedConsolidate>,
+) {
+    let lens = ConsolidateLens {
+        reject_action: None,
+    };
+    let composed =
+        compose_consolidate_prompt(Some(&lens), &[extension]).expect("layered consolidate prompt");
+    let (result, observed) =
+        run_consolidate(consolidate_snapshot(), reply, &request, None, None, None).await;
+    let payload: Value = serde_json::from_str(&observed.user_payload).expect("payload is JSON");
+    assert_eq!(
+        payload["knowledge_entries"][0]["canonical_name"],
+        "ke_stale"
+    );
+                value["source_anchor"]["extensions"]["mindcore"]["consolidated_from_record_ids"],
+            "unknown action",
+            ConsolidateTarget::Both,
+            items_reply(vec![json!({"action": "promote"})]),
+        ),
+        (
+            "extra item key",
+            ConsolidateTarget::Both,
+            items_reply(vec![extra_key]),
+        ),
+        (
+            "hallucinated record",
+            ConsolidateTarget::Both,
+            items_reply(vec![hallucinated_record]),
+        ),
+        (
+            "unknown supersedes",
+            ConsolidateTarget::Both,
+            items_reply(vec![unknown_supersede]),
+        ),
+        (
+            "spec supersedes",
+            ConsolidateTarget::Both,
+            items_reply(vec![spec_supersede]),
+        ),
+        (
+            "non-fact entry type",
+            ConsolidateTarget::Both,
+            items_reply(vec![non_fact]),
+        ),
+        (
+            "empty canonical name",
+            ConsolidateTarget::Both,
+            items_reply(vec![empty_name]),
+        ),
+        (
+            "empty summary",
+            ConsolidateTarget::Both,
+            items_reply(vec![empty_summary]),
+        ),
+        (
+        let (result, _) =
+            run_consolidate(consolidate_snapshot(), reply, &request, None, None, None).await;
+    let accepting = ConsolidateLens {
+        reject_action: None,
+    };
+            assert_eq!(
+                escalation.proposed_action.as_deref(),
+                Some("distill_knowledge")
+            );
+            assert_eq!(
+                escalation.proposed_action.as_deref(),
+                Some("append_cognition")
+            );
+    assert!(matches!(
+        plan.proposals.as_slice(),
+        [ConsolidateProposal::NoChange]
+    ));
