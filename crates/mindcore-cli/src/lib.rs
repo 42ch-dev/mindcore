@@ -25,9 +25,9 @@ use crate::context::{block_on, open_mind_with, open_store_with, MindConfig, Tena
 use crate::error::CliError;
 use crate::meta::ENV_MIND_ID;
 use crate::ops::{
-    AbsorbPendingParams, AutoPromoteContext, CandidatesListParams, CaptureParams, FrameParams,
-    GrantIssueParams, GrantListParams, InitParams, RecallContextParams, RecallParams,
-    SourceWriteParams, WriteReceiptParams,
+    AbsorbPendingParams, AutoPromoteContext, CandidatesListParams, CaptureParams,
+    ConsolidateParams, FrameParams, GrantIssueParams, GrantListParams, InitParams,
+    RecallContextParams, RecallParams, SourceWriteParams, WriteReceiptParams,
 };
 
 /// Execute the default provider-free `mindcore` CLI against process arguments and return the
@@ -52,6 +52,9 @@ pub(crate) fn execute_command_with(
         }
         Command::AbsorbPending { .. } if !app.installed_absorb() => {
             return Err(CliError::capability_unavailable("absorb-pending"));
+        }
+        Command::Consolidate { .. } if !app.installed_absorb() => {
+            return Err(CliError::capability_unavailable("consolidate"));
         }
         #[cfg(feature = "deliberation")]
         Command::Deliberate { .. } if !app.installed_deliberate() => {
@@ -883,6 +886,28 @@ pub(crate) fn execute_command_with(
                             subject: &subject,
                             context: context.as_deref(),
                             max_candidates,
+                            idempotency_key: &idempotency_key,
+                        },
+                    )
+                    .await
+                }
+                Command::Consolidate {
+                    subject,
+                    context,
+                    max_records,
+                    target,
+                    idempotency_key,
+                } => {
+                    if !app.installed_absorb() {
+                        return Err(CliError::capability_unavailable("consolidate"));
+                    }
+                    ops::consolidate(
+                        mind,
+                        ConsolidateParams {
+                            subject: &subject,
+                            context: context.as_deref(),
+                            max_records,
+                            target: target.into(),
                             idempotency_key: &idempotency_key,
                         },
                     )

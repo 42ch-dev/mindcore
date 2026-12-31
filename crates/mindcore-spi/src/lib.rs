@@ -6,8 +6,8 @@
 //! `mindcore-base` domain core, and serde/async infrastructure: no `mindcore-*` storage crate,
 //! no Nexus, no network or model SDK enters the contract surface.
 //!
-//! [`SpiMindWorkflows`] implements `recall_context`, `absorb` and `deliberate`
-//! over a DTO-only [`WorkflowBinding`].
+//! [`SpiMindWorkflows`] implements `recall_context`, `absorb`, `consolidate`
+//! and `deliberate` over a DTO-only [`WorkflowBinding`].
 //! [`PromptReasoner`] is the only included capability bridge: it adapts a
 //! text-prompt executor closure (the Nexus `PromptExecutor` seam, bound by the
 //! caller) to [`Reasoner`].
@@ -45,8 +45,9 @@ pub use knowledge::{
 };
 pub use mindcore_base::knowledge::AdoptionWritePort;
 pub use prompts::{
-    builtin_absorb_modules, compose_absorb_prompt, compose_deliberate_prompt, AbsorbPromptComposer,
-    ComposedPrompt, PromptExtension, PromptLayer, PromptModule, DELIBERATE_METHODOLOGY,
+    builtin_absorb_modules, builtin_consolidate_modules, compose_absorb_prompt,
+    compose_consolidate_prompt, compose_deliberate_prompt, AbsorbPromptComposer, ComposedPrompt,
+    PromptExtension, PromptLayer, PromptModule, CONSOLIDATE_METHODOLOGY, DELIBERATE_METHODOLOGY,
     MEMORY_PROMOTE_METHODOLOGY,
 };
 pub use retrieval::{
@@ -186,6 +187,8 @@ pub enum CognitiveTaskKind {
     Absorb,
     /// Verdict synthesis over supplied evidence toward a cognition record.
     Deliberate,
+    /// Cross-layer consolidation from Memory records into Knowledge and Cognition.
+    Consolidate,
     /// Reordering an authorized candidate set for recall.
     Rerank,
     /// Selecting which authorized memory items the main model is shown for the
@@ -299,6 +302,16 @@ pub enum SettlementDraft<'a> {
         /// The cognition record under review.
         proposed: &'a CognitionRecord,
     },
+    /// A validated consolidation decision over the prompted snapshot.
+    ConsolidateKnowledge {
+        /// The distilled knowledge entry the workflow would settle.
+        proposed: &'a KnowledgeEntry,
+    },
+    /// A proposed cognition record synthesized by consolidation.
+    ConsolidateCognition {
+        /// The cognition record the workflow would append.
+        proposed: &'a CognitionRecord,
+    },
 }
 
 /// The policy verdict for a [`SettlementDraft`].
@@ -314,6 +327,9 @@ pub enum SettlementDraft<'a> {
 /// `memory.records.update` with `memory.candidates.dismiss`; the other two
 /// verdicts resolve exactly as they do for a review draft.
 /// For a cognition draft, rejection surfaces as [`SpiError::PolicyRejected`].
+/// For a consolidation draft, [`AutoSettle`] returns the validated proposal,
+/// [`RequireHumanReview`] converts it into a structured escalation, and
+/// [`Reject`] surfaces as [`SpiError::PolicyRejected`].
 ///
 /// [`AutoSettle`]: Self::AutoSettle
 /// [`RequireHumanReview`]: Self::RequireHumanReview
@@ -458,6 +474,21 @@ pub enum ProposalDraft<'a> {
         /// The supplied evidence ids and visible record ids the verdict cites.
         cited_ids: &'a [&'a str],
     },
+    /// One validated consolidation item over the prompted snapshot.
+    Consolidate {
+        /// The decision: `distill_knowledge`, `append_cognition`, `escalate`, or `no_change`.
+        action: &'a str,
+        /// The validated rationale; `Some` for `escalate`, so a lens can key a redline on it.
+        rationale: Option<&'a str>,
+        /// The live Knowledge entry a distillation would supersede, when named.
+        supersedes_entry_id: Option<&'a str>,
+        /// The admitted evidence ids the item cites.
+        cited_ids: &'a [&'a str],
+        /// The stamped Knowledge entry a distillation would settle.
+        entry: Option<&'a KnowledgeEntry>,
+        /// The reasoner-provided cognition record an append would settle.
+        record: Option<&'a CognitionRecord>,
+    },
 }
 
 /// Domain lens: declarative prompt fragments keyed by task kind.
@@ -483,7 +514,9 @@ pub trait DomainLens: Send + Sync {
 /// An absent embedder or [`SpiError::EmbeddingsUnavailable`] selects lexical
 /// recall; other provider errors are never silently downgraded. `absorb`
 /// without a reasoner keeps the deterministic classifier path; `deliberate`
-/// without one returns [`SpiError::ReasonerUnavailable`]. `services` is the
+/// and `consolidate` without one return [`SpiError::ReasonerUnavailable`].
+/// An absent embedder or [`SpiError::EmbeddingsUnavailable`] selects lexical
+/// clustering for `consolidate`. `services` is the
 /// host's own timer and worker seam: it is passed in, never looked up, so one
 /// call never mixes two hosts' execution ownership.
 pub struct MindCapabilities<'a> {
@@ -581,6 +614,158 @@ pub struct AbsorbPendingReport {
     pub items: Vec<AbsorbPendingItem>,
     /// Whether additional pending candidates remain beyond `max_candidates`.
     pub has_more: bool,
+}
+
+/// Which cross-layer targets an explicit consolidation call may write to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConsolidateTarget {
+    /// Distill Memory records into Knowledge entries.
+    Knowledge,
+    /// Synthesize Memory and Knowledge into Cognition records.
+    Cognition,
+    /// Both Knowledge and Cognition.
+    Both,
+}
+
+/// One explicit consolidation request over a subject's live Memory records.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConsolidateRequest<'a> {
+    /// Subject whose live Memory records are consolidated.
+    pub subject_id: &'a str,
+    /// Optional capture/source context filter passed to the binding.
+    pub context: Option<&'a str>,
+    /// Maximum number of records to read (`1..=256`).
+    pub max_records: usize,
+    /// Which layers this call may write to.
+    pub target: ConsolidateTarget,
+    /// Caller-supplied idempotency key for the whole call.
+    pub idempotency_key: &'a str,
+}
+
+/// Structured escalation detail produced when consolidation cannot settle an item.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConsolidateEscalation {
+    /// Explanation of the ambiguity, contradiction, or redline conflict.
+    pub rationale: String,
+    /// Admitted evidence ids cited by the escalation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cited_ids: Vec<String>,
+    /// The action that could not settle, when policy held it for review.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposed_action: Option<String>,
+}
+
+/// One item outcome in a [`ConsolidateReport`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ConsolidateItemOutcome {
+    /// Memory records were distilled into a new live Knowledge entry.
+    KnowledgeDistilled {
+        /// The distilled entry id.
+        entry_id: String,
+        /// The Memory record ids cited by the distillation.
+        cited_record_ids: Vec<String>,
+    },
+    /// A stale Knowledge entry was superseded by a distilled successor.
+    KnowledgeSuperseded {
+        /// The successor entry id.
+        entry_id: String,
+        /// The retired entry id.
+        superseded_entry_id: String,
+        /// The Memory record ids cited by the distillation.
+        cited_record_ids: Vec<String>,
+    },
+    /// A cognition record was appended for the subject.
+    CognitionAppended {
+        /// The appended record id.
+        record_id: String,
+        /// The evidence ids cited by the record.
+        cited_ids: Vec<String>,
+    },
+    /// The item was held as a structured escalation.
+    Escalated {
+        /// The escalation detail.
+        escalation: ConsolidateEscalation,
+    },
+    /// The item proposed no durable change.
+    NoChange,
+}
+
+/// Summary returned by an explicit consolidation call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConsolidateReport {
+    /// Item outcomes in reasoner order.
+    pub items: Vec<ConsolidateItemOutcome>,
+    /// Newly settled live Knowledge entry ids.
+    pub settled_knowledge_ids: Vec<String>,
+    /// Knowledge entry ids retired by supersession.
+    pub superseded_knowledge_ids: Vec<String>,
+    /// Newly appended cognition record ids.
+    pub settled_cognition_ids: Vec<String>,
+    /// Structured escalations, including items held by policy.
+    pub escalations: Vec<ConsolidateEscalation>,
+    /// Whether more live Memory records remain beyond `max_records`.
+    pub has_more: bool,
+    /// Whether this call replayed an earlier recorded outcome.
+    pub replayed: bool,
+}
+
+/// One authorized consolidation read: live Memory records, live Knowledge entries,
+/// derived cognition and the carrier revision the snapshot served.
+#[derive(Debug, Clone)]
+pub struct ConsolidateSnapshot {
+    /// The bounded live subject Memory records, in adapter order.
+    pub records: Vec<RetainedRecord>,
+    /// Live non-spec non-carrier Knowledge entries visible to consolidation.
+    pub knowledge: Vec<KnowledgeEntry>,
+    /// The carrier's current-view cognition records, in carrier order.
+    pub cognition: Vec<Value>,
+    /// A derived MindState summary, when the binding serves one.
+    pub mind_state: Option<Value>,
+    /// The carrier revision the read served; a settlement CAS expects it.
+    pub carrier_revision: u64,
+    /// Whether additional live subject records remain beyond the page.
+    pub has_more: bool,
+}
+
+/// One validated consolidation proposal, before any storage write.
+#[derive(Debug, Clone)]
+pub enum ConsolidateProposal {
+    /// Distill cited Memory records into one Knowledge entry, optionally superseding a stale entry.
+    DistillKnowledge {
+        /// The stamped Knowledge entry to settle.
+        entry: Box<KnowledgeEntry>,
+        /// The Memory record ids the entry cites.
+        cited_record_ids: Vec<String>,
+        /// The live Knowledge entry id this entry supersedes, when named.
+        supersedes_entry_id: Option<String>,
+    },
+    /// Append one reasoner-provided cognition record.
+    AppendCognition {
+        /// The validated cognition record to append.
+        record: Box<CognitionRecord>,
+        /// The evidence ids the record cites.
+        cited_ids: Vec<String>,
+    },
+    /// Hold the item as a structured escalation without writing.
+    Escalated {
+        /// The escalation detail.
+        escalation: ConsolidateEscalation,
+    },
+    /// Propose no durable change.
+    NoChange,
+}
+
+/// The validated plan [`SpiMindWorkflows::consolidate`] returns without writes.
+#[derive(Debug, Clone)]
+pub struct ConsolidatePlan {
+    /// Validated proposals in reasoner order.
+    pub proposals: Vec<ConsolidateProposal>,
+    /// Whether more live Memory records remain beyond `max_records`.
+    pub has_more: bool,
+    /// The carrier revision the snapshot served; cognition settlement CAS expects it.
+    pub carrier_revision: u64,
 }
 
 /// One piece of supplied evidence, already admitted to the caller's scope.

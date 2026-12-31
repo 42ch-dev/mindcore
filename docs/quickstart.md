@@ -383,6 +383,25 @@ Two other workflow operations share this handle and `MindProviders`:
   - With no `PolicyHook` bound, the runtime's `BoundedAutoPolicy` settles every validated draft. Bind `HumanReviewPolicy` through `.policy_hook(...)` (Rust) or `settlementPolicy: "human_review"` (Native Shell) to hold candidates `Pending`.
   - Host `PromptExtension` modules travel in `MindProviders.prompt_extensions` (built with `with_prompt_extension` / `with_prompt_extensions`) and are appended after the built-in methodology modules, so a host can shape reasoner guidance without forking the prompt.
 - **`absorb_pending`.** Sweeps and settles already-pending candidates for one subject through the injected reasoner. It takes `AbsorbPendingRequest { subject_id, context, max_candidates, idempotency_key }` (`max_candidates` defaults to `32` and stays within `1..=256`) and returns `AbsorbPendingReport { items, has_more }`; each `AbsorbPendingItem` carries the candidate id, its `AbsorbCandidateOutcome`, and an optional `AbsorbEscalation { candidate_id, rationale, cited_record_ids }`. It requires a bound `Reasoner`; without one the workflow refuses `reasoner_unavailable`. Without a journal publisher bound on the handle, both `absorb` and `absorb_pending` settle in one SQLite transaction under `ReadWrite` and `SharedSqlite`; `ReadOnly` refuses `READ_ONLY_SECONDARY`.
+- **`consolidate`.** Explicitly consolidates one subject's stable Memory records into Knowledge and Cognition through the injected reasoner; reads stay pure. It takes `ConsolidateRequest { subject_id, context, max_records, target, idempotency_key }` (`max_records` in `1..=256`, `target` `ConsolidateTarget::{Knowledge, Cognition, Both}`) and returns `ConsolidateReport { items, settled_knowledge_ids, superseded_knowledge_ids, settled_cognition_ids, escalations, has_more, replayed }`. It requires a bound `Reasoner` (without one the workflow refuses `reasoner_unavailable`), writes only through the public `knowledge_put`, `knowledge_supersede`, and `cognition_append` boundaries under deterministic per-item keys (settling per item in separate transactions), defaults to `BoundedAutoPolicy` (bind `HumanReviewPolicy` to hold each write-producing item as `Escalated` with zero writes), and replays the recorded report with zero provider calls when the same key and request repeat; after a partial failure, a same-key retry replays an already-committed leg when the Reasoner output matches and fails closed `IDEMPOTENCY_CONFLICT` when it changed. Without a journal publisher, `ReadWrite` admits all targets while `SharedSqlite` admits only `ConsolidateTarget::Cognition` and refuses `Knowledge`/`Both` `READ_ONLY_SECONDARY`; `ReadOnly` refuses `READ_ONLY_SECONDARY` for every target.
+
+```rust
+use mindcore_runtime::{ConsolidateRequest, ConsolidateTarget};
+
+let report = ok(
+    mind.consolidate(&ConsolidateRequest {
+        subject_id: "subj_project",
+        context: None,
+        max_records: 32,
+        target: ConsolidateTarget::Both,
+        idempotency_key: "consolidate-001",
+    })
+    .await,
+    "consolidate",
+);
+```
+
+On a composed CLI binary with an installed `Reasoner`, the same call is `mindcore consolidate --subject subj_project --max-records 32 --target both --idempotency-key consolidate-001 --json`; the default binary hides and refuses `consolidate`. See [Explicit cross-layer consolidation](../.agents/specs/architecture/facade.md#explicit-cross-layer-consolidation).
 
 ## 8. Import sources, produce a Mind, and resume an interrupted run
 

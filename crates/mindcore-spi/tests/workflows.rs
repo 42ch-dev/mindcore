@@ -15,18 +15,20 @@ use mindcore_base::ir::{ReceiptState, ReviewReceiptIr};
 use serde_json::{json, Value};
 
 use mindcore_spi::{
-    builtin_absorb_modules, compose_absorb_prompt, compose_deliberate_prompt, pack_knowledge,
-    page_fact, snapshot_fact, AbsorbCandidateOutcome, AbsorbEscalation, AbsorbPendingRequest,
+    builtin_absorb_modules, builtin_consolidate_modules, compose_absorb_prompt,
+    compose_consolidate_prompt, compose_deliberate_prompt, pack_knowledge, page_fact,
+    snapshot_fact, AbsorbCandidateOutcome, AbsorbEscalation, AbsorbPendingRequest,
     AbsorbPromptComposer, AbsorbSnapshot, Blocking, BlockingOutcome, BoundedAutoPolicy,
     CandidateLifecycle, CaptureOutcome, CapturedCandidate, CitedRecord, CognitiveTaskKind,
-    DeadlineTimer, DefaultPolicy, DeliberateOutcome, DeliberateRequest, DeliberateSnapshot,
-    DomainLens, Embedder, EmbeddingIdentity, Evidence, HostServices, HumanReviewPolicy,
-    KnowledgePack, KnowledgePin, KnowledgeReadPlan, LensOutput, MindCapabilities, NoEmbeddings,
-    PageFact, PageVector, PageVectors, PolicyDecision, PolicyHook, PromptExtension, PromptLayer,
-    PromptModule, ProposalDraft, Reasoner, RecallSnapshot, Recommendation, RecordFill,
-    SettledRecord, SettledRevision, SettlementDraft, SnapshotFact, SpiError, SpiMindWorkflows,
-    StructuredReasonRequest, Timer, WorkflowBinding, DELIBERATE_METHODOLOGY,
-    MEMORY_PROMOTE_METHODOLOGY,
+    ConsolidateEscalation, ConsolidatePlan, ConsolidateProposal, ConsolidateRequest,
+    ConsolidateSnapshot, ConsolidateTarget, DeadlineTimer, DefaultPolicy, DeliberateOutcome,
+    DeliberateRequest, DeliberateSnapshot, DomainLens, Embedder, EmbeddingIdentity, Evidence,
+    HostServices, HumanReviewPolicy, KnowledgePack, KnowledgePin, KnowledgeReadPlan, LensOutput,
+    MindCapabilities, NoEmbeddings, PageFact, PageVector, PageVectors, PolicyDecision, PolicyHook,
+    PromptExtension, PromptLayer, PromptModule, ProposalDraft, Reasoner, RecallSnapshot,
+    Recommendation, RecordFill, SettledRecord, SettledRevision, SettlementDraft, SnapshotFact,
+    SpiError, SpiMindWorkflows, StructuredReasonRequest, Timer, WorkflowBinding,
+    CONSOLIDATE_METHODOLOGY, DELIBERATE_METHODOLOGY, MEMORY_PROMOTE_METHODOLOGY,
 };
 use spoke_operations::{validate_judgment_typed, SpokeRejectCode};
 use spoke_schemas::data::cognition::{CognitionReference, CognitionTarget};
@@ -1877,6 +1879,12 @@ impl PolicyHook for RecordingPolicy {
                 json!({ "kind": "update", "proposed": proposed })
             }
             SettlementDraft::Cognition { .. } => json!({ "kind": "cognition" }),
+            SettlementDraft::ConsolidateKnowledge { proposed } => {
+                json!({ "kind": "consolidate_knowledge", "proposed": proposed })
+            }
+            SettlementDraft::ConsolidateCognition { proposed } => {
+                json!({ "kind": "consolidate_cognition", "proposed": proposed })
+            }
         };
         self.seen.lock().expect("seen").push(seen);
         Ok(self.decision.clone())
@@ -6572,4 +6580,1073 @@ async fn default_policy_symbol_remains_available_and_holds_for_human_review() {
         [AbsorbCandidateOutcome::Settled { .. }]
     ));
     assert_eq!(recorded2.reviews.lock().expect("reviews").len(), 1);
+}
+
+// ---------------------------------------------------------------------------
+// Consolidation SPI contract
+// ---------------------------------------------------------------------------
+
+fn consolidate_snapshot() -> ConsolidateSnapshot {
+    let mut stale = entry("ke_stale", "Staging database backups run weekly.");
+    stale.entry_type = "fact".to_string();
+    ConsolidateSnapshot {
+        records: vec![
+            record(
+                "rec_backup_1",
+                "The staging database archives nightly WAL segments to object storage.",
+                1,
+            ),
+            record(
+                "rec_backup_2",
+                "Nightly WAL archives are written encrypted to object storage.",
+                2,
+            ),
+            record(
+                "rec_office",
+                "Visitor parking passes expire at the end of each business day.",
+                3,
+            ),
+        ],
+        knowledge: vec![stale],
+        cognition: vec![json!({ "record_id": "cog_existing" })],
+        mind_state: Some(json!({ "summary": "derived state" })),
+        carrier_revision: 4,
+        has_more: false,
+    }
+}
+
+fn consolidate_request(target: ConsolidateTarget) -> ConsolidateRequest<'static> {
+    ConsolidateRequest {
+        subject_id: "subj_1",
+        context: Some("ctx_a"),
+        max_records: 32,
+        target,
+        idempotency_key: "consolidate-key-1",
+    }
+}
+
+fn distill_reply_item(cited: &[&str]) -> Value {
+    json!({
+        "action": "distill_knowledge",
+        "canonical_name": "Staging database backup policy",
+        "summary": "Staging PostgreSQL backups archive WAL segments nightly to encrypted object storage.",
+        "entry_type": "fact",
+        "cited_record_ids": cited,
+    })
+}
+
+fn belief_record_value(record_id: &str, cited: &[&str]) -> Value {
+    let evidence: Vec<Value> = cited
+        .iter()
+        .map(|id| {
+            json!({
+                "kind": "memory_record",
+                "namespace": "mindcore",
+                "id": id,
+            })
+        })
+        .collect();
+    json!({
+        "kind": "belief",
+        "order": 1,
+        "record_id": record_id,
+        "holder": {
+            "kind": "knowledge_entry",
+            "namespace": "mindcore",
+            "id": "ke_carrier",
+        },
+        "target": {
+            "carrier": {
+                "kind": "knowledge_entry",
+                "namespace": "mindcore",
+                "id": "ke_carrier",
+            },
+            "target_id": "prop_consolidated",
+            "kind": "proposition",
+            "text": "Backup retention is stable.",
+        },
+        "assessor": {
+            "kind": "principal",
+            "namespace": "mindcore",
+            "id": "prn_1",
+        },
+        "assessor_role": "holder_self_report",
+        "basis": {
+            "kind": "evidence",
+            "evidence": evidence,
+        },
+        "assessment_context": { "context_id": "spc_1" },
+        "assessed_at": "2026-12-31T00:00:00Z",
+        "effective_at": "2026-12-31T00:00:00Z",
+        "view": "current",
+        "q": {
+            "value": 0.8,
+            "assertion": "belief_attribution",
+            "method": "two_witness_reports",
+            "calibration": "uncalibrated",
+        },
+        "extensions": {},
+    })
+}
+
+fn append_reply_item(record_id: &str, cited: &[&str]) -> Value {
+    json!({
+        "action": "append_cognition",
+        "record": belief_record_value(record_id, cited),
+        "cited_ids": cited,
+    })
+}
+
+fn escalate_reply_item(rationale: &str, cited: &[&str]) -> Value {
+    json!({
+        "action": "escalate",
+        "rationale": rationale,
+        "cited_ids": cited,
+    })
+}
+
+fn no_change_reply_item() -> Value {
+    json!({ "action": "no_change" })
+}
+
+fn items_reply(items: Vec<Value>) -> Value {
+    json!({ "items": items })
+}
+
+#[derive(Clone)]
+struct ObservedConsolidate {
+    task_kind: CognitiveTaskKind,
+    system_prompt: String,
+    user_payload: String,
+}
+
+struct ConsolidateReasoner {
+    reply: Value,
+    last: Mutex<Option<ObservedConsolidate>>,
+}
+
+impl ConsolidateReasoner {
+    fn new(reply: Value) -> Self {
+        Self {
+            reply,
+            last: Mutex::new(None),
+        }
+    }
+}
+
+#[async_trait]
+impl Reasoner for ConsolidateReasoner {
+    async fn reason_structured(
+        &self,
+        request: StructuredReasonRequest<'_>,
+    ) -> Result<Value, SpiError> {
+        *self.last.lock().expect("last consolidate") = Some(ObservedConsolidate {
+            task_kind: request.task_kind,
+            system_prompt: request.system_prompt.to_string(),
+            user_payload: request.user_payload.to_string(),
+        });
+        Ok(self.reply.clone())
+    }
+}
+
+struct ConsolidateLens {
+    reject_action: Option<&'static str>,
+}
+
+impl DomainLens for ConsolidateLens {
+    fn describe(&self, task_kind: CognitiveTaskKind) -> LensOutput<'_> {
+        assert_eq!(task_kind, CognitiveTaskKind::Consolidate);
+        LensOutput {
+            persona_and_stance: "Cautious consolidation archivist.",
+            salience_criteria: "Retain durable operational commitments.",
+            evidence_bar: "Cite live memory records for every distillation.",
+            redlines: &["Never store credentials."],
+        }
+    }
+
+    fn validate_proposal(
+        &self,
+        draft: &ProposalDraft<'_>,
+        admitted: &[&str],
+    ) -> Result<(), String> {
+        let ProposalDraft::Consolidate {
+            action, cited_ids, ..
+        } = draft
+        else {
+            panic!("consolidate lens saw a non-consolidate draft");
+        };
+        if self.reject_action == Some(*action) {
+            return Err(format!("lens refuses {action}"));
+        }
+        for id in *cited_ids {
+            if !admitted.contains(id) {
+                return Err(format!("lens does not admit {id}"));
+            }
+        }
+        Ok(())
+    }
+}
+
+struct RejectingConsolidatePolicy;
+
+#[async_trait]
+impl PolicyHook for RejectingConsolidatePolicy {
+    async fn evaluate_settlement(
+        &self,
+        _draft: SettlementDraft<'_>,
+    ) -> Result<PolicyDecision, SpiError> {
+        Ok(PolicyDecision::Reject {
+            reason: "policy refuses consolidation".to_string(),
+        })
+    }
+}
+
+struct ConsolidateEmbedder {
+    identity: EmbeddingIdentity,
+}
+
+#[async_trait]
+impl Embedder for ConsolidateEmbedder {
+    fn identity(&self) -> Option<&EmbeddingIdentity> {
+        Some(&self.identity)
+    }
+
+    async fn embed_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, SpiError> {
+        Ok(texts
+            .iter()
+            .map(|text| {
+                if text.to_ascii_lowercase().contains("wal") {
+                    vec![1.0, 0.0]
+                } else {
+                    vec![0.0, 1.0]
+                }
+            })
+            .collect())
+    }
+}
+
+struct ConsolidateBinding {
+    snapshot: ConsolidateSnapshot,
+    vector_reads: AtomicUsize,
+}
+
+impl ConsolidateBinding {
+    fn new(snapshot: ConsolidateSnapshot) -> Self {
+        Self {
+            snapshot,
+            vector_reads: AtomicUsize::new(0),
+        }
+    }
+}
+
+#[async_trait]
+impl WorkflowBinding for ConsolidateBinding {
+    async fn recall_snapshot(
+        &self,
+        _principal: &Principal,
+        _request: &MemoryRecallRequest,
+        _plan: &KnowledgeReadPlan,
+    ) -> Result<RecallSnapshot, SpiError> {
+        unserved()
+    }
+
+    async fn recall_vectors(
+        &self,
+        _principal: &Principal,
+        _request: &MemoryRecallRequest,
+        _identity: &EmbeddingIdentity,
+        _expected: &[PageFact],
+    ) -> Result<PageVectors, SpiError> {
+        unserved()
+    }
+
+    async fn capture(
+        &self,
+        _principal: &Principal,
+        _request: &MemoryCaptureRequest,
+        _body: &Value,
+    ) -> Result<CaptureOutcome, SpiError> {
+        unserved()
+    }
+
+    async fn record_absorb_pending(
+        &self,
+        _principal: &Principal,
+        _request: &MemoryCaptureRequest,
+        _body: &Value,
+        _pending_candidate_ids: &[&str],
+    ) -> Result<(), SpiError> {
+        unserved()
+    }
+
+    async fn absorb_snapshot(
+        &self,
+        _principal: &Principal,
+        _space_id: &str,
+        _candidate_id: &str,
+        _max_items: u64,
+    ) -> Result<AbsorbSnapshot, SpiError> {
+        unserved()
+    }
+
+    async fn review_candidate(
+        &self,
+        _principal: &Principal,
+        _request: &MemoryCandidatesReviewRequest,
+        _cited: &[CitedRecord],
+    ) -> Result<Vec<SettledRevision>, SpiError> {
+        unserved()
+    }
+
+    async fn update_candidate(
+        &self,
+        _principal: &Principal,
+        _space_id: &str,
+        _update: &MemoryRecordsUpdateRequest,
+        _dismiss: &MemoryCandidatesDismissRequest,
+        _cited: &[CitedRecord],
+    ) -> Result<Vec<SettledRevision>, SpiError> {
+        unserved()
+    }
+
+    async fn recorded_update(
+        &self,
+        _principal: &Principal,
+        _space_id: &str,
+        _idempotency_key: &str,
+    ) -> Result<Option<String>, SpiError> {
+        unserved()
+    }
+
+    async fn settled_record(
+        &self,
+        _principal: &Principal,
+        _space_id: &str,
+        _record_id: &str,
+    ) -> Result<Option<SettledRecord>, SpiError> {
+        unserved()
+    }
+
+    async fn settle_recall(
+        &self,
+        _principal: &Principal,
+        _request: &MemoryRecallRequest,
+        _identity: Option<&EmbeddingIdentity>,
+        _expected: &SnapshotFact,
+        _fills: &[RecordFill],
+        _plan: &KnowledgeReadPlan,
+        _knowledge_budget: usize,
+    ) -> Result<KnowledgePack, SpiError> {
+        unserved()
+    }
+
+    async fn fill_record_vectors(
+        &self,
+        _principal: &Principal,
+        _space_id: &str,
+        _identity: &EmbeddingIdentity,
+        _fills: &[RecordFill],
+    ) -> Result<(), SpiError> {
+        unserved()
+    }
+
+    async fn consolidate_snapshot(
+        &self,
+        _principal: &Principal,
+        _space_id: &str,
+        _subject_id: &str,
+        _context: Option<&str>,
+        _max_records: usize,
+    ) -> Result<ConsolidateSnapshot, SpiError> {
+        Ok(self.snapshot.clone())
+    }
+
+    async fn consolidate_vectors(
+        &self,
+        _principal: &Principal,
+        _space_id: &str,
+        _subject_id: &str,
+        _context: Option<&str>,
+        _max_records: usize,
+        _identity: &EmbeddingIdentity,
+        expected: &[PageFact],
+    ) -> Result<PageVectors, SpiError> {
+        self.vector_reads.fetch_add(1, Ordering::SeqCst);
+        let records = self.snapshot.records.clone();
+        assert_eq!(
+            page_fact(&records),
+            expected,
+            "the test page must align with the expected facts"
+        );
+        Ok(records
+            .into_iter()
+            .map(|record| PageVector {
+                record,
+                vector: None,
+            })
+            .collect())
+    }
+}
+
+async fn run_consolidate(
+    snapshot: ConsolidateSnapshot,
+    reply: Value,
+    request: &ConsolidateRequest<'_>,
+    lens: Option<&dyn DomainLens>,
+    policy_hook: Option<&dyn PolicyHook>,
+    embedder: Option<&dyn Embedder>,
+) -> (
+    Result<ConsolidatePlan, SpiError>,
+    Option<ObservedConsolidate>,
+) {
+    let workflows = SpiMindWorkflows::new(ConsolidateBinding::new(snapshot));
+    let reasoner = ConsolidateReasoner::new(reply);
+    let caps = MindCapabilities {
+        embedder,
+        reasoner: Some(&reasoner),
+        policy_hook,
+        ..bare_caps()
+    };
+    let result = workflows
+        .consolidate(&principal(), "spc_1", request, lens, &caps)
+        .await;
+    let observed = reasoner.last.lock().expect("observed").clone();
+    (result, observed)
+}
+
+#[test]
+fn consolidate_prompt_layers_and_task_kind_serde() {
+    assert_eq!(
+        serde_json::to_value(CognitiveTaskKind::Consolidate).expect("task kind serializes"),
+        json!("consolidate")
+    );
+    let builtins = builtin_consolidate_modules();
+    let ids: Vec<&str> = builtins.iter().map(|module| module.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec![
+            "mindcore.consolidation_distillation_and_supersession",
+            "mindcore.consolidation_cognition_synthesis",
+            "mindcore.consolidation_atomicity_and_non_duplication",
+            "mindcore.consolidation_escalation_criteria",
+        ]
+    );
+    for module in &builtins {
+        assert!(module.applies_to(CognitiveTaskKind::Consolidate));
+        assert_eq!(
+            module.task_kinds.as_deref(),
+            Some(&[CognitiveTaskKind::Consolidate][..])
+        );
+    }
+    let base = compose_consolidate_prompt(None, &[]).expect("base consolidate prompt");
+    assert_eq!(base.methodology, CONSOLIDATE_METHODOLOGY);
+    assert_eq!(base.task_kind, CognitiveTaskKind::Consolidate);
+    assert_eq!(base.builtin_modules.len(), builtins.len());
+    assert!(!base.has_domain_lens);
+    assert!(base.rendered.contains(CONSOLIDATE_METHODOLOGY));
+    assert!(base.rendered.contains("Strict in-scope invariant"));
+    assert!(base.rendered.contains("Precedence invariant"));
+    for module in &builtins {
+        assert!(base.rendered.contains(&module.id));
+    }
+
+    let lens = ConsolidateLens {
+        reject_action: None,
+    };
+    let extension = PromptExtension::new(
+        "acme.consolidate_eval",
+        "Consolidate evaluation guidance",
+        "Prefer durable operational facts and cite every supporting record.",
+    )
+    .for_task_kinds([CognitiveTaskKind::Consolidate]);
+    let composed =
+        compose_consolidate_prompt(Some(&lens), &[extension]).expect("layered consolidate prompt");
+    assert!(composed.has_domain_lens);
+    assert_eq!(composed.extensions.len(), 1);
+    assert!(composed.rendered.contains("[acme.consolidate_eval]"));
+    assert!(composed
+        .rendered
+        .contains("Prefer durable operational facts and cite every supporting record."));
+    assert!(composed.rendered.contains("## Domain guidance"));
+    assert!(composed.rendered.contains("Precedence invariant"));
+    assert!(composed.rendered.contains("Strict in-scope invariant"));
+}
+
+#[tokio::test]
+async fn consolidate_accepts_all_four_closed_actions() {
+    let mut distill = distill_reply_item(&["rec_backup_1", "rec_backup_2"]);
+    distill["supersedes_entry_id"] = json!("ke_stale");
+    let reply = items_reply(vec![
+        distill,
+        append_reply_item("cog_new", &["rec_backup_1", "rec_backup_2"]),
+        escalate_reply_item("Records disagree on retention.", &["rec_backup_1"]),
+        no_change_reply_item(),
+    ]);
+    let request = consolidate_request(ConsolidateTarget::Both);
+    let (result, observed) =
+        run_consolidate(consolidate_snapshot(), reply, &request, None, None, None).await;
+    let plan = result.expect("all four actions validate");
+    let observed = observed.expect("reasoner observed");
+    assert_eq!(observed.task_kind, CognitiveTaskKind::Consolidate);
+    assert!(observed.system_prompt.contains(CONSOLIDATE_METHODOLOGY));
+    let payload: Value = serde_json::from_str(&observed.user_payload).expect("payload is JSON");
+    assert_eq!(payload["subject_id"], "subj_1");
+    assert_eq!(payload["context"], "ctx_a");
+    assert_eq!(payload["target"], "both");
+    assert_eq!(payload["max_records"], 32);
+    assert_eq!(payload["knowledge_entries"][0]["entry_id"], "ke_stale");
+    assert_eq!(
+        payload["knowledge_entries"][0]["canonical_name"],
+        "ke_stale"
+    );
+    assert_eq!(payload["knowledge_entries"][0]["revision"], 1);
+    assert_eq!(payload["cognition"][0]["record_id"], "cog_existing");
+    assert_eq!(payload["mind_state"]["summary"], "derived state");
+    let payload_text = observed.user_payload.as_str();
+    for (id, text) in [
+        (
+            "rec_backup_1",
+            "The staging database archives nightly WAL segments to object storage.",
+        ),
+        (
+            "rec_backup_2",
+            "Nightly WAL archives are written encrypted to object storage.",
+        ),
+        (
+            "rec_office",
+            "Visitor parking passes expire at the end of each business day.",
+        ),
+    ] {
+        assert!(payload_text.contains(id));
+        assert!(payload_text.contains(text));
+    }
+
+    assert_eq!(plan.proposals.len(), 4);
+    assert!(!plan.has_more);
+    match &plan.proposals[0] {
+        ConsolidateProposal::DistillKnowledge {
+            entry,
+            cited_record_ids,
+            supersedes_entry_id,
+        } => {
+            let digest = blake3::hash(b"spc_1|subj_1|consolidate-key-1|0")
+                .to_hex()
+                .to_string();
+            assert_eq!(entry.entry_id, format!("ke_consolidate_{}", &digest[..16]));
+            assert_eq!(entry.entry_type, "fact");
+            assert_eq!(entry.status, "confirmed");
+            assert_eq!(
+                entry.canonical_name.as_str(),
+                "Staging database backup policy"
+            );
+            assert_eq!(
+                entry.body.summary.as_deref(),
+                Some(
+                    "Staging PostgreSQL backups archive WAL segments nightly to encrypted object storage."
+                )
+            );
+            let value = serde_json::to_value(entry).expect("entry prints");
+            assert_eq!(value["schema_version"], 1);
+            assert_eq!(value["source_anchor"]["source_id"], "memory:rec_backup_1");
+            assert_eq!(
+                value["source_anchor"]["extensions"]["mindcore"]["consolidated_from_record_ids"],
+                json!(["rec_backup_1", "rec_backup_2"])
+            );
+            assert_eq!(
+                value["extensions"]["mindcore"]["consolidated_from_record_ids"],
+                json!(["rec_backup_1", "rec_backup_2"])
+            );
+            assert_eq!(
+                value["extensions"]["mindcore"]["consolidation_methodology"],
+                CONSOLIDATE_METHODOLOGY
+            );
+            assert_eq!(
+                value["extensions"]["mindcore"]["consolidation_key"],
+                "consolidate-key-1"
+            );
+            assert_eq!(
+                *cited_record_ids,
+                vec!["rec_backup_1".to_string(), "rec_backup_2".to_string()]
+            );
+            assert_eq!(supersedes_entry_id.as_deref(), Some("ke_stale"));
+        }
+        other => panic!("expected a distillation, got {other:?}"),
+    }
+    match &plan.proposals[1] {
+        ConsolidateProposal::AppendCognition { record, cited_ids } => {
+            let value = serde_json::to_value(record).expect("record prints");
+            assert_eq!(value["record_id"], "cog_new");
+            assert_eq!(
+                value["basis"]["evidence"]
+                    .as_array()
+                    .expect("basis evidence")
+                    .len(),
+                2
+            );
+            assert_eq!(
+                *cited_ids,
+                vec!["rec_backup_1".to_string(), "rec_backup_2".to_string()]
+            );
+        }
+        other => panic!("expected an appended cognition, got {other:?}"),
+    }
+    match &plan.proposals[2] {
+        ConsolidateProposal::Escalated { escalation } => {
+            assert_eq!(
+                escalation,
+                &ConsolidateEscalation {
+                    rationale: "Records disagree on retention.".to_string(),
+                    cited_ids: vec!["rec_backup_1".to_string()],
+                    proposed_action: None,
+                }
+            );
+        }
+        other => panic!("expected an escalation, got {other:?}"),
+    }
+    assert!(matches!(plan.proposals[3], ConsolidateProposal::NoChange));
+}
+
+#[tokio::test]
+async fn consolidate_rejects_closed_schema_violations() {
+    let mut extra_key = distill_reply_item(&["rec_backup_1"]);
+    extra_key["extra"] = json!(true);
+    let mut unknown_supersede = distill_reply_item(&["rec_backup_1"]);
+    unknown_supersede["supersedes_entry_id"] = json!("ke_missing");
+    let mut spec_supersede = distill_reply_item(&["rec_backup_1"]);
+    spec_supersede["supersedes_entry_id"] = json!("spec.notes");
+    let mut non_fact = distill_reply_item(&["rec_backup_1"]);
+    non_fact["entry_type"] = json!("location");
+    let mut empty_name = distill_reply_item(&["rec_backup_1"]);
+    empty_name["canonical_name"] = json!("   ");
+    let mut empty_summary = distill_reply_item(&["rec_backup_1"]);
+    empty_summary["summary"] = json!("");
+    let mut hallucinated_record = distill_reply_item(&["rec_missing"]);
+    hallucinated_record["cited_record_ids"] = json!(["rec_missing"]);
+    let mut hallucinated_cognition = append_reply_item("cog_new", &["rec_backup_1"]);
+    hallucinated_cognition["cited_ids"] = json!(["rec_missing"]);
+    hallucinated_cognition["record"]["basis"]["evidence"] = json!([{
+        "kind": "memory_record",
+        "namespace": "mindcore",
+        "id": "rec_missing",
+    }]);
+    let mut mismatched_basis = append_reply_item("cog_new", &["rec_backup_1"]);
+    mismatched_basis["cited_ids"] = json!(["rec_backup_2"]);
+    let mut malformed_record = append_reply_item("cog_new", &["rec_backup_1"]);
+    malformed_record["record"]["kind"] = json!("not_a_cognition_kind");
+    let oversize = items_reply(vec![no_change_reply_item(); 33]);
+
+    let cases: Vec<(&str, ConsolidateTarget, Value)> = vec![
+        (
+            "unknown action",
+            ConsolidateTarget::Both,
+            items_reply(vec![json!({"action": "promote"})]),
+        ),
+        (
+            "extra item key",
+            ConsolidateTarget::Both,
+            items_reply(vec![extra_key]),
+        ),
+        (
+            "extra top-level key",
+            ConsolidateTarget::Both,
+            json!({ "items": [no_change_reply_item()], "extra": true }),
+        ),
+        ("empty items", ConsolidateTarget::Both, items_reply(vec![])),
+        (
+            "hallucinated record",
+            ConsolidateTarget::Both,
+            items_reply(vec![hallucinated_record]),
+        ),
+        (
+            "unknown supersedes",
+            ConsolidateTarget::Both,
+            items_reply(vec![unknown_supersede]),
+        ),
+        (
+            "spec supersedes",
+            ConsolidateTarget::Both,
+            items_reply(vec![spec_supersede]),
+        ),
+        (
+            "non-fact entry type",
+            ConsolidateTarget::Both,
+            items_reply(vec![non_fact]),
+        ),
+        (
+            "empty canonical name",
+            ConsolidateTarget::Both,
+            items_reply(vec![empty_name]),
+        ),
+        (
+            "empty summary",
+            ConsolidateTarget::Both,
+            items_reply(vec![empty_summary]),
+        ),
+        (
+            "empty record citations",
+            ConsolidateTarget::Both,
+            items_reply(vec![distill_reply_item(&[])]),
+        ),
+        (
+            "empty escalate rationale",
+            ConsolidateTarget::Both,
+            items_reply(vec![escalate_reply_item("  ", &["rec_backup_1"])]),
+        ),
+        (
+            "hallucinated cognition citation",
+            ConsolidateTarget::Both,
+            items_reply(vec![hallucinated_cognition]),
+        ),
+        (
+            "mismatched basis evidence",
+            ConsolidateTarget::Both,
+            items_reply(vec![mismatched_basis]),
+        ),
+        (
+            "malformed cognition record",
+            ConsolidateTarget::Both,
+            items_reply(vec![malformed_record]),
+        ),
+        (
+            "distill under cognition target",
+            ConsolidateTarget::Cognition,
+            items_reply(vec![distill_reply_item(&["rec_backup_1"])]),
+        ),
+        (
+            "cognition under knowledge target",
+            ConsolidateTarget::Knowledge,
+            items_reply(vec![append_reply_item("cog_new", &["rec_backup_1"])]),
+        ),
+        ("oversize items", ConsolidateTarget::Both, oversize),
+    ];
+    for (name, target, reply) in cases {
+        let request = consolidate_request(target);
+        let (result, _) =
+            run_consolidate(consolidate_snapshot(), reply, &request, None, None, None).await;
+        assert!(
+            matches!(result, Err(SpiError::InvalidReasonerOutput(_))),
+            "{name}: expected invalid reasoner output, got {result:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn consolidate_lens_accepts_and_rejects() {
+    let request = consolidate_request(ConsolidateTarget::Both);
+    let rejecting = ConsolidateLens {
+        reject_action: Some("distill_knowledge"),
+    };
+    let distill_reply = items_reply(vec![distill_reply_item(&["rec_backup_1"])]);
+    let (result, _) = run_consolidate(
+        consolidate_snapshot(),
+        distill_reply.clone(),
+        &request,
+        Some(&rejecting),
+        None,
+        None,
+    )
+    .await;
+    assert!(matches!(
+        result,
+        Err(SpiError::PolicyRejected(reason)) if reason == "lens refuses distill_knowledge"
+    ));
+
+    let accepting = ConsolidateLens {
+        reject_action: None,
+    };
+    let (result, _) = run_consolidate(
+        consolidate_snapshot(),
+        items_reply(vec![append_reply_item("cog_new", &["rec_backup_2"])]),
+        &request,
+        Some(&accepting),
+        None,
+        None,
+    )
+    .await;
+    assert!(matches!(
+        result.expect("lens accepts"),
+        ConsolidatePlan { proposals, .. }
+            if matches!(proposals.as_slice(), [ConsolidateProposal::AppendCognition { .. }])
+    ));
+
+    let (result, _) = run_consolidate(
+        consolidate_snapshot(),
+        items_reply(vec![escalate_reply_item(
+            "Needs review.",
+            &["rec_backup_1", "ke_stale"],
+        )]),
+        &request,
+        Some(&accepting),
+        None,
+        None,
+    )
+    .await;
+    assert!(result.is_ok(), "knowledge ids are admitted to the lens");
+}
+
+#[tokio::test]
+async fn consolidate_policy_default_human_review_and_reject() {
+    let request = consolidate_request(ConsolidateTarget::Both);
+    let reply = items_reply(vec![
+        distill_reply_item(&["rec_backup_1"]),
+        append_reply_item("cog_new", &["rec_backup_1"]),
+    ]);
+    let (result, _) = run_consolidate(
+        consolidate_snapshot(),
+        reply.clone(),
+        &request,
+        None,
+        None,
+        None,
+    )
+    .await;
+    let plan = result.expect("default bounded auto policy");
+    assert!(matches!(
+        plan.proposals.as_slice(),
+        [
+            ConsolidateProposal::DistillKnowledge { .. },
+            ConsolidateProposal::AppendCognition { .. }
+        ]
+    ));
+
+    let human = HumanReviewPolicy;
+    let (result, _) = run_consolidate(
+        consolidate_snapshot(),
+        reply.clone(),
+        &request,
+        None,
+        Some(&human),
+        None,
+    )
+    .await;
+    let plan = result.expect("human review holds proposals");
+    assert_eq!(plan.proposals.len(), 2);
+    match &plan.proposals[0] {
+        ConsolidateProposal::Escalated { escalation } => {
+            assert!(escalation.rationale.contains("human review"));
+            assert_eq!(
+                escalation.proposed_action.as_deref(),
+                Some("distill_knowledge")
+            );
+            assert_eq!(escalation.cited_ids, vec!["rec_backup_1".to_string()]);
+        }
+        other => panic!("expected a held distillation, got {other:?}"),
+    }
+    match &plan.proposals[1] {
+        ConsolidateProposal::Escalated { escalation } => {
+            assert_eq!(
+                escalation.proposed_action.as_deref(),
+                Some("append_cognition")
+            );
+            assert_eq!(escalation.cited_ids, vec!["rec_backup_1".to_string()]);
+        }
+        other => panic!("expected a held cognition, got {other:?}"),
+    }
+
+    let rejecting = RejectingConsolidatePolicy;
+    let (result, _) = run_consolidate(
+        consolidate_snapshot(),
+        reply,
+        &request,
+        None,
+        Some(&rejecting),
+        None,
+    )
+    .await;
+    assert!(matches!(
+        result,
+        Err(SpiError::PolicyRejected(reason)) if reason == "policy refuses consolidation"
+    ));
+
+    let (result, _) = run_consolidate(
+        consolidate_snapshot(),
+        items_reply(vec![
+            escalate_reply_item("Needs review.", &["rec_backup_1"]),
+            no_change_reply_item(),
+        ]),
+        &request,
+        None,
+        Some(&rejecting),
+        None,
+    )
+    .await;
+    let plan = result.expect("escalate and no_change are not policy drafts");
+    assert!(matches!(
+        plan.proposals.as_slice(),
+        [
+            ConsolidateProposal::Escalated { .. },
+            ConsolidateProposal::NoChange
+        ]
+    ));
+}
+
+#[tokio::test]
+async fn consolidate_degrades_to_lexical_clustering_without_embedder() {
+    let request = consolidate_request(ConsolidateTarget::Both);
+    let (result, observed) = run_consolidate(
+        consolidate_snapshot(),
+        items_reply(vec![no_change_reply_item()]),
+        &request,
+        None,
+        None,
+        None,
+    )
+    .await;
+    let plan = result.expect("lexical degradation completes");
+    assert!(matches!(
+        plan.proposals.as_slice(),
+        [ConsolidateProposal::NoChange]
+    ));
+    let payload: Value =
+        serde_json::from_str(&observed.expect("observed").user_payload).expect("payload JSON");
+    let clusters = payload["clusters"].as_array().expect("clusters array");
+    assert_eq!(clusters.len(), 2);
+    let mut cluster_ids: Vec<Vec<String>> = clusters
+        .iter()
+        .map(|cluster| {
+            cluster["record_ids"]
+                .as_array()
+                .expect("record ids")
+                .iter()
+                .map(|id| id.as_str().expect("id").to_string())
+                .collect()
+        })
+        .collect();
+    cluster_ids.sort();
+    let mut expected = vec![
+        vec!["rec_backup_1".to_string(), "rec_backup_2".to_string()],
+        vec!["rec_office".to_string()],
+    ];
+    expected.sort();
+    assert_eq!(cluster_ids, expected);
+    let flattened: Vec<&str> = cluster_ids.iter().flatten().map(String::as_str).collect();
+    assert_eq!(flattened.len(), 3);
+    for record_id in ["rec_backup_1", "rec_backup_2", "rec_office"] {
+        assert_eq!(
+            flattened.iter().filter(|id| **id == record_id).count(),
+            1,
+            "{record_id} must appear in exactly one cluster"
+        );
+    }
+}
+
+#[tokio::test]
+async fn consolidate_groups_clusters_by_cosine_similarity_with_embedder() {
+    let request = consolidate_request(ConsolidateTarget::Both);
+    let embedder = ConsolidateEmbedder {
+        identity: EmbeddingIdentity {
+            provider_id: "test".to_string(),
+            model_id: "concept".to_string(),
+            model_version: "v1".to_string(),
+            dim: 2,
+        },
+    };
+    let (result, observed) = run_consolidate(
+        consolidate_snapshot(),
+        items_reply(vec![no_change_reply_item()]),
+        &request,
+        None,
+        None,
+        Some(&embedder),
+    )
+    .await;
+    result.expect("embedding clustering completes");
+    let payload: Value =
+        serde_json::from_str(&observed.expect("observed").user_payload).expect("payload JSON");
+    let clusters = payload["clusters"].as_array().expect("clusters array");
+    assert_eq!(clusters.len(), 2);
+    let backup_cluster = clusters
+        .iter()
+        .find(|cluster| {
+            cluster["record_ids"]
+                .as_array()
+                .expect("record ids")
+                .iter()
+                .any(|id| id == "rec_backup_1")
+        })
+        .expect("backup cluster");
+    let backup_ids = backup_cluster["record_ids"]
+        .as_array()
+        .expect("record ids")
+        .iter()
+        .map(|id| id.as_str().expect("id").to_string())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        backup_ids,
+        vec!["rec_backup_1".to_string(), "rec_backup_2".to_string()]
+    );
+}
+
+#[tokio::test]
+async fn consolidate_validates_request_and_requires_reasoner() {
+    let request = consolidate_request(ConsolidateTarget::Both);
+    let binding = ConsolidateBinding::new(consolidate_snapshot());
+    let workflows = SpiMindWorkflows::new(binding);
+    let caps = bare_caps();
+    assert!(matches!(
+        workflows
+            .consolidate(&principal(), "spc_1", &request, None, &caps)
+            .await,
+        Err(SpiError::ReasonerUnavailable)
+    ));
+
+    let reasoner = ConsolidateReasoner::new(items_reply(vec![no_change_reply_item()]));
+    let caps = MindCapabilities {
+        reasoner: Some(&reasoner),
+        ..bare_caps()
+    };
+    for invalid in [
+        ConsolidateRequest {
+            subject_id: "   ",
+            ..request.clone()
+        },
+        ConsolidateRequest {
+            idempotency_key: "",
+            ..request.clone()
+        },
+        ConsolidateRequest {
+            max_records: 0,
+            ..request.clone()
+        },
+        ConsolidateRequest {
+            max_records: 257,
+            ..request.clone()
+        },
+    ] {
+        let workflows = SpiMindWorkflows::new(ConsolidateBinding::new(consolidate_snapshot()));
+        assert!(matches!(
+            workflows
+                .consolidate(&principal(), "spc_1", &invalid, None, &caps)
+                .await,
+            Err(SpiError::InvalidInput(_))
+        ));
+    }
+}
+
+#[tokio::test]
+async fn default_consolidation_legs_refuse_with_capability_port_missing() {
+    let binding = RefusingBinding(SpiError::InvalidInput("refused".to_string()));
+    let principal = principal();
+    let error = binding
+        .consolidate_snapshot(&principal, "spc_1", "subj_1", None, 32)
+        .await
+        .expect_err("default snapshot leg refuses");
+    assert!(matches!(
+        error,
+        SpiError::Settlement(refusal) if refusal.code == SpokeRejectCode::CapabilityPortMissing
+    ));
+    let identity = EmbeddingIdentity {
+        provider_id: "test".to_string(),
+        model_id: "model".to_string(),
+        model_version: "v1".to_string(),
+        dim: 2,
+    };
+    let error = binding
+        .consolidate_vectors(&principal, "spc_1", "subj_1", None, 32, &identity, &[])
+        .await
+        .expect_err("default vectors leg refuses");
+    assert!(matches!(
+        error,
+        SpiError::Settlement(refusal) if refusal.code == SpokeRejectCode::CapabilityPortMissing
+    ));
 }

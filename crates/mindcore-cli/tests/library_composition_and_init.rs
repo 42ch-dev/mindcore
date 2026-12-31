@@ -13,7 +13,8 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use clap::Parser as _;
 use mindcore_cli::cli::{
-    Cli as MindcoreCli, Command as CliCommand, ConnectionArgs, ModeArg, SourceKindArg,
+    Cli as MindcoreCli, Command as CliCommand, ConnectionArgs, ConsolidateTargetArg, ModeArg,
+    SourceKindArg,
 };
 use mindcore_cli::context::{open_mind_with, MindConfig, RuntimeComposition};
 use mindcore_cli::meta::{ADMIN_MCP_TOOLS, DEFAULT_MCP_TOOLS, SKILL_REASONER_MD};
@@ -23,8 +24,8 @@ use mindcore_runtime::ingest::{
     IngestProviders, PolicyBinding, PolicyDescriptor, ProviderBinding, RoleBindingDescriptor,
 };
 use mindcore_runtime::{
-    AdoptionRoute, BlockingJoin, Capture, CognitiveTaskKind, Completion, ContextPack, Embedder,
-    EmbeddingIdentity, HostServices, KnowledgeEntry, KnowledgeScope,
+    AdoptionRoute, BlockingJoin, Capture, CognitiveTaskKind, Completion, ConsolidateTarget,
+    ContextPack, Embedder, EmbeddingIdentity, HostServices, KnowledgeEntry, KnowledgeScope,
     MemoryCandidatesReviewDecision, MindProviders, MindStore, OpenMode, PolicyDecision, PolicyHook,
     PromptModule, Reasoner, Recall, RetainedRecord, SettlementDraft, SpiError, SpokeResult,
     StructuredReasonRequest, TenantAuthorities,
@@ -221,6 +222,20 @@ fn absorb_pending_command(max_candidates: usize, key: &str) -> CliCommand {
     }
 }
 
+fn consolidate_command(max_records: usize, target: ConsolidateTarget, key: &str) -> CliCommand {
+    CliCommand::Consolidate {
+        subject: SUBJECT.to_owned(),
+        context: None,
+        max_records,
+        target: match target {
+            ConsolidateTarget::Knowledge => ConsolidateTargetArg::Knowledge,
+            ConsolidateTarget::Cognition => ConsolidateTargetArg::Cognition,
+            ConsolidateTarget::Both => ConsolidateTargetArg::Both,
+        },
+        idempotency_key: key.to_owned(),
+    }
+}
+
 fn seed_pending(
     config: &MindConfig,
     runtime: &RuntimeComposition,
@@ -343,6 +358,28 @@ impl Reasoner for TestReasoner {
                         SpiError::InvalidReasonerOutput("absorb page had no record".to_owned())
                     })?;
                 Ok(json!({"action": "promote", "evidence_ids": [record_id]}))
+            }
+            CognitiveTaskKind::Consolidate => {
+                let target = payload
+                    .get("target")
+                    .and_then(Value::as_str)
+                    .unwrap_or("both");
+                if target == "cognition" {
+                    return Ok(json!({"items": [{"action": "no_change"}]}));
+                }
+                let record_id = payload
+                    .pointer("/clusters/0/records/0/record_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        SpiError::InvalidReasonerOutput("consolidate page had no record".to_owned())
+                    })?;
+                Ok(json!({"items": [{
+                    "action": "distill_knowledge",
+                    "canonical_name": "consolidated_gate_policy",
+                    "summary": "the north gate is closed at dusk",
+                    "entry_type": "fact",
+                    "cited_record_ids": [record_id]
+                }]}))
             }
             CognitiveTaskKind::Deliberate => Ok(json!({
                 "recommendation": {"kind": "promote", "target_kind": "belief"},
@@ -952,6 +989,10 @@ fn default_binary_cli_does_not_advertise_reasoner_commands() {
         !help_text.contains("deliberate"),
         "--help leaked deliberate: {help_text}"
     );
+    assert!(
+        !help_text.contains("consolidate"),
+        "--help leaked consolidate: {help_text}"
+    );
 
     let temp = TempDir::new().expect("tempdir");
     let root = temp.path().join("authority");
@@ -998,6 +1039,23 @@ fn default_binary_cli_does_not_advertise_reasoner_commands() {
     let err: Value = serde_json::from_slice(&absorb_pending.stderr).expect("json error");
     assert_eq!(err["code"], "CAPABILITY_UNAVAILABLE");
 
+    let consolidate = cli(
+        &root,
+        mind,
+        false,
+        &[
+            "consolidate",
+            "--subject",
+            SUBJECT,
+            "--idempotency-key",
+            "cons-default",
+            "--json",
+        ],
+    );
+    assert_eq!(consolidate.status.code(), Some(2));
+    let err: Value = serde_json::from_slice(&consolidate.stderr).expect("json error");
+    assert_eq!(err["code"], "CAPABILITY_UNAVAILABLE");
+
     #[cfg(feature = "deliberation")]
     {
         let deliberate = cli(
@@ -1042,10 +1100,12 @@ fn library_composition_advertises_installed_capabilities_and_custom_tools() {
     assert_eq!(bare_admin, ADMIN_MCP_TOOLS);
     assert!(!bare_default.contains(&"mind_absorb"));
     assert!(!bare_default.contains(&"mind_absorb_pending"));
+    assert!(!bare_default.contains(&"mind_consolidate"));
     assert!(!bare_default.contains(&"mind_deliberate"));
     assert_eq!(bare.skill_text(), mindcore_cli::meta::SKILL_MD);
     assert!(!bare.skill_text().contains(SKILL_REASONER_MD.trim_end()));
     assert!(!bare.skill_text().contains("mind_absorb"));
+    assert!(!bare.skill_text().contains("mind_consolidate"));
     assert!(!bare.skill_text().contains("deliberate"));
 
     let bare_mcp = mcp_session_app(
@@ -1056,6 +1116,7 @@ fn library_composition_advertises_installed_capabilities_and_custom_tools() {
             tools_list_request(2),
             tools_call_request(3, "mind_absorb", json!({})),
             tools_call_request(4, "mind_absorb_pending", json!({})),
+            tools_call_request(5, "mind_consolidate", json!({})),
         ],
     );
     assert_eq!(bare_mcp[0]["result"]["serverInfo"]["name"], "mindcore");
@@ -1075,6 +1136,11 @@ fn library_composition_advertises_installed_capabilities_and_custom_tools() {
         bare_mcp[3]["error"]["code"], -32602,
         "unknown tool: {}",
         bare_mcp[3]
+    );
+    assert_eq!(
+        bare_mcp[4]["error"]["code"], -32602,
+        "unknown tool: {}",
+        bare_mcp[4]
     );
 
     // Composed binary: inject reasoner + embedder + policy, custom server identity, skill addendum,
@@ -1120,6 +1186,8 @@ fn library_composition_advertises_installed_capabilities_and_custom_tools() {
     assert!(composed.skill_text().contains("absorb-pending"));
     assert!(composed.skill_text().contains("mind_absorb"));
     assert!(composed.skill_text().contains("mind_absorb_pending"));
+    assert!(composed.skill_text().contains("consolidate"));
+    assert!(composed.skill_text().contains("mind_consolidate"));
     assert_eq!(
         composed.skill_text().contains("deliberate"),
         cfg!(feature = "deliberation")
@@ -1137,6 +1205,7 @@ fn library_composition_advertises_installed_capabilities_and_custom_tools() {
         .collect();
     assert!(composed_default.contains(&"mind_absorb"));
     assert!(composed_default.contains(&"mind_absorb_pending"));
+    assert!(composed_default.contains(&"mind_consolidate"));
     assert!(composed_default.contains(&"acme_ping"));
     assert_eq!(
         composed_default.contains(&"mind_deliberate"),
@@ -1159,6 +1228,7 @@ fn library_composition_advertises_installed_capabilities_and_custom_tools() {
     let names = listed_tool_names(&mcp[1]);
     assert!(names.contains(&"mind_absorb".to_owned()));
     assert!(names.contains(&"mind_absorb_pending".to_owned()));
+    assert!(names.contains(&"mind_consolidate".to_owned()));
     assert_eq!(
         names.contains(&"mind_deliberate".to_owned()),
         cfg!(feature = "deliberation")
@@ -1498,6 +1568,224 @@ fn composed_reasoner_unlocks_absorb_and_deliberate_cli_and_mcp() {
             mcp_deliberate[1]
         );
         assert_eq!(tool_payload(&mcp_deliberate[1])["status"], "settled");
+    }
+}
+
+#[test]
+fn composed_reasoner_unlocks_consolidate_cli_and_mcp() {
+    let temp = TempDir::new().expect("tempdir");
+    let root = temp.path().join("authority");
+    let conn = seed(&root);
+    let config = MindConfig::from_args(&conn).expect("mind config");
+    seed_anchored_record(
+        &config,
+        &RuntimeComposition::default(),
+        "the north gate is closed at dusk",
+        "evidence-record-1",
+    );
+
+    // CLI parse: defaults (max-records 32, target both) and target enum values.
+    let parsed = MindcoreCli::try_parse_from([
+        "mindcore",
+        "consolidate",
+        "--subject",
+        SUBJECT,
+        "--idempotency-key",
+        "cons-parsed",
+    ])
+    .expect("parse consolidate defaults");
+    match parsed.command {
+        Some(CliCommand::Consolidate {
+            subject,
+            context,
+            max_records,
+            target,
+            idempotency_key,
+        }) => {
+            assert_eq!(subject, SUBJECT);
+            assert!(context.is_none());
+            assert_eq!(max_records, 32);
+            assert_eq!(target, ConsolidateTargetArg::Both);
+            assert_eq!(idempotency_key, "cons-parsed");
+        }
+        other => panic!("unexpected parsed command: {other:?}"),
+    }
+    for (raw, expected) in [
+        ("knowledge", ConsolidateTargetArg::Knowledge),
+        ("cognition", ConsolidateTargetArg::Cognition),
+        ("both", ConsolidateTargetArg::Both),
+    ] {
+        let parsed = MindcoreCli::try_parse_from([
+            "mindcore",
+            "consolidate",
+            "--subject",
+            SUBJECT,
+            "--idempotency-key",
+            "cons-target",
+            "--target",
+            raw,
+        ])
+        .expect("parse consolidate target");
+        match parsed.command {
+            Some(CliCommand::Consolidate { target, .. }) => assert_eq!(target, expected),
+            other => panic!("unexpected parsed command: {other:?}"),
+        }
+    }
+    for raw in ["0", "257"] {
+        assert!(
+            MindcoreCli::try_parse_from([
+                "mindcore",
+                "consolidate",
+                "--subject",
+                SUBJECT,
+                "--idempotency-key",
+                "cons-parsed",
+                "--max-records",
+                raw,
+            ])
+            .is_err(),
+            "--max-records {raw} must be rejected"
+        );
+    }
+    assert!(
+        MindcoreCli::try_parse_from(["mindcore", "consolidate", "--subject", SUBJECT]).is_err(),
+        "--idempotency-key is mandatory"
+    );
+
+    let app = MindcoreCliBuilder::new()
+        .reasoner(Arc::new(TestReasoner))
+        .policy_hook(Arc::new(AutoPolicy))
+        .build();
+
+    for (max_records, key) in [(0, "cons-zero"), (257, "cons-too-many")] {
+        let err = app
+            .execute(
+                &conn,
+                consolidate_command(max_records, ConsolidateTarget::Both, key),
+            )
+            .expect_err("out-of-range max records must refuse");
+        assert_eq!(err.code, "INVALID_INPUT", "{err:?}");
+        assert_eq!(err.exit_code, 2);
+    }
+
+    let report = app
+        .execute(
+            &conn,
+            consolidate_command(32, ConsolidateTarget::Both, "cons-cli-1"),
+        )
+        .expect("cli consolidate");
+    assert_eq!(report["replayed"], false);
+    assert_eq!(report["items"][0]["kind"], "knowledge_distilled");
+    let settled = report["settled_knowledge_ids"]
+        .as_array()
+        .expect("settled knowledge ids");
+    assert_eq!(settled.len(), 1);
+    assert_eq!(report["superseded_knowledge_ids"], json!([]));
+    assert_eq!(report["settled_cognition_ids"], json!([]));
+    assert_eq!(report["escalations"], json!([]));
+    assert_eq!(report["has_more"], false);
+
+    let replay = app
+        .execute(
+            &conn,
+            consolidate_command(32, ConsolidateTarget::Both, "cons-cli-1"),
+        )
+        .expect("cli consolidate replay");
+    assert_eq!(replay["replayed"], true);
+    assert_eq!(
+        replay["settled_knowledge_ids"],
+        report["settled_knowledge_ids"]
+    );
+
+    let knowledge = app
+        .execute(
+            &conn,
+            consolidate_command(32, ConsolidateTarget::Knowledge, "cons-cli-knowledge"),
+        )
+        .expect("cli consolidate knowledge target");
+    assert_eq!(knowledge["replayed"], false);
+    assert_eq!(knowledge["items"][0]["kind"], "knowledge_distilled");
+
+    let cognition = app
+        .execute(
+            &conn,
+            consolidate_command(32, ConsolidateTarget::Cognition, "cons-cli-cognition"),
+        )
+        .expect("cli consolidate cognition target");
+    assert_eq!(cognition["replayed"], false);
+    assert_eq!(cognition["items"][0]["kind"], "no_change");
+
+    let mcp = mcp_session_app(
+        &app,
+        &conn,
+        &[
+            tools_list_request(1),
+            tools_call_request(
+                2,
+                "mind_consolidate",
+                json!({"subject": SUBJECT, "idempotency_key": "cons-mcp-1"}),
+            ),
+            tools_call_request(
+                3,
+                "mind_consolidate",
+                json!({"subject": SUBJECT, "idempotency_key": "cons-mcp-1"}),
+            ),
+            tools_call_request(
+                4,
+                "mind_consolidate",
+                json!({"subject": SUBJECT, "idempotency_key": "cons-mcp-zero", "max_records": 0}),
+            ),
+            tools_call_request(
+                5,
+                "mind_consolidate",
+                json!({"subject": SUBJECT, "idempotency_key": "cons-mcp-large", "max_records": 257}),
+            ),
+            tools_call_request(
+                6,
+                "mind_consolidate",
+                json!({"subject": SUBJECT, "idempotency_key": "cons-mcp-cog", "target": "cognition"}),
+            ),
+            tools_call_request(
+                7,
+                "mind_consolidate",
+                json!({"subject": SUBJECT, "idempotency_key": "cons-mcp-bad", "target": "bogus"}),
+            ),
+            tools_call_request(8, "mind_consolidate", json!({"subject": SUBJECT})),
+        ],
+    );
+    assert!(listed_tool_names(&mcp[0]).contains(&"mind_consolidate".to_owned()));
+    assert_eq!(
+        mcp[1]["result"]["isError"], false,
+        "mcp consolidate: {}",
+        mcp[1]
+    );
+    let first = tool_payload(&mcp[1]);
+    assert_eq!(first["replayed"], false);
+    assert_eq!(first["items"][0]["kind"], "knowledge_distilled");
+    assert_eq!(
+        first["settled_knowledge_ids"].as_array().map(Vec::len),
+        Some(1)
+    );
+    assert_eq!(mcp[2]["result"]["isError"], false, "mcp replay: {}", mcp[2]);
+    let replayed = tool_payload(&mcp[2]);
+    assert_eq!(replayed["replayed"], true);
+    assert_eq!(
+        replayed["settled_knowledge_ids"],
+        first["settled_knowledge_ids"]
+    );
+    assert_eq!(
+        mcp[5]["result"]["isError"], false,
+        "mcp cognition: {}",
+        mcp[5]
+    );
+    assert_eq!(tool_payload(&mcp[5])["items"][0]["kind"], "no_change");
+    for idx in [3, 4, 6, 7] {
+        assert_eq!(
+            mcp[idx]["result"]["isError"], true,
+            "expected refusal: {}",
+            mcp[idx]
+        );
+        assert_eq!(tool_payload(&mcp[idx])["code"], "INVALID_INPUT");
     }
 }
 

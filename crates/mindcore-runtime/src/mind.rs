@@ -39,8 +39,10 @@ use mindcore_base::knowledge::{
 use mindcore_base::write_lint::{self, CitedEvidence, WriteLintViolation};
 use mindcore_spi::knowledge::{DocumentRef, SearchHit};
 use mindcore_spi::{
-    AbsorbCandidateOutcome, AbsorbPendingReport, AbsorbPendingRequest, ContextPack, Embedder,
-    EmbeddingIdentity, HostServices, KnowledgeReadPlan, MindWorkflows, SpiError, SpiMindWorkflows,
+    AbsorbCandidateOutcome, AbsorbPendingReport, AbsorbPendingRequest, ConsolidateItemOutcome,
+    ConsolidateProposal, ConsolidateReport, ConsolidateRequest, ConsolidateTarget, ContextPack,
+    Embedder, EmbeddingIdentity, HostServices, KnowledgeReadPlan, MindWorkflows, SpiError,
+    SpiMindWorkflows,
 };
 #[cfg(feature = "deliberation")]
 use mindcore_spi::{DeliberateOutcome, DeliberateRequest};
@@ -133,6 +135,9 @@ const KNOWLEDGE_PUT_CARRIER_OPERATION: &str = "knowledge.put_carrier";
 
 /// The `memory_receipts` operation a controlled cognition append is filed under.
 const COGNITION_APPEND_OPERATION: &str = "cognition.append";
+
+/// The `memory_receipts` operation an explicit consolidation call is filed under.
+const CONSOLIDATE_OPERATION: &str = "mindcore.consolidate";
 
 /// The `memory_receipts` operation a gated Knowledge supersede is filed under.
 const KNOWLEDGE_SUPERSEDE_OPERATION: &str = "knowledge.supersede";
@@ -953,6 +958,39 @@ fn lint_review_decision(decision: &Decision) -> SpokeResult<()> {
     } else {
         write_lint_failed(violations)
     }
+}
+
+/// One consolidation call's request digest: the Mind, the subject, the context filter, the
+/// record bound and the target layer set. The caller's key is the receipt key, never bound here.
+fn consolidate_digest(space_id: &str, request: &ConsolidateRequest<'_>) -> SpokeResult<String> {
+    jcs_sha256_hex(&json!({
+        "space_id": space_id,
+        "subject_id": request.subject_id,
+        "context": request.context,
+        "max_records": request.max_records,
+        "target": request.target,
+    }))
+}
+
+/// The `(leg, receipt operation)` pairs one consolidation item can commit.
+const CONSOLIDATE_LEGS: [(&str, &str); 3] = [
+    ("knowledge_put", KNOWLEDGE_PUT_OPERATION),
+    ("knowledge_supersede", KNOWLEDGE_SUPERSEDE_OPERATION),
+    ("cognition_append", COGNITION_APPEND_OPERATION),
+];
+
+/// The SPI consolidation reply's item bound: per-item receipts are probed across `0..=this`.
+const CONSOLIDATE_ITEM_BOUND: usize = 32;
+
+/// A deterministic per-item idempotency key: the caller key, item index and leg when that fits
+/// the authority's key bound, otherwise a hashed key over the same identity.
+fn consolidate_item_key(base: &str, index: usize, leg: &str) -> String {
+    let plain = format!("{base}:consolidate:{index}:{leg}");
+    if plain.len() <= MAX_KEY_BYTES && !plain.chars().any(char::is_control) {
+        return plain;
+    }
+    let digest = blake3::hash(plain.as_bytes()).to_hex().to_string();
+    format!("c:{index}:{leg}:{}", &digest[..32])
 }
 
 /// One cognition append's request digest: the Mind, the submitted record and the baseline fence.
@@ -2480,6 +2518,511 @@ impl Mind {
         }
     }
 
+    /// Consolidate a subject's live Memory records into Knowledge entries and Cognition records
+    /// under the caller's top-level idempotency key.
+    ///
+    /// Explicitly triggered: every read path stays read-only. A `ReadOnly` handle refuses
+    /// `READ_ONLY_SECONDARY` for every target before any provider runs; a publisher-less
+    /// `SharedSqlite` handle settles `Cognition` and refuses `Knowledge`/`Both` with
+    /// `READ_ONLY_SECONDARY`; a publisher-less `ReadWrite` handle settles every target; a
+    /// publisher-bound handle requires exclusive `ReadWrite`. Items settle strictly through the
+    /// public `knowledge_put`, `knowledge_supersede` and `cognition_append` boundaries under
+    /// deterministic per-item keys, and a same-key retry replays any committed cognition item
+    /// whose Reasoner record is unchanged. A repeated key with the same request replays the
+    /// committed report with zero provider calls and zero writes; the same key with another
+    /// request refuses `IDEMPOTENCY_CONFLICT`.
+    pub async fn consolidate(
+        &self,
+        request: &ConsolidateRequest<'_>,
+    ) -> SpokeResult<ConsolidateReport> {
+        let guard = self.consolidate_write_guard(request.target);
+        if let SpokeResult::Reject(reject) = guard {
+            return SpokeResult::Reject(reject);
+        }
+        if let SpokeResult::Reject(reject) = validate_idempotency_key(request.idempotency_key) {
+            return SpokeResult::Reject(reject);
+        }
+        if request.subject_id.trim().is_empty() {
+            return reject(
+                SpokeRejectCode::InvalidInput,
+                "consolidate subject_id must not be empty",
+                "terminal",
+            );
+        }
+        if !(1..=256).contains(&request.max_records) {
+            return reject(
+                SpokeRejectCode::InvalidInput,
+                "consolidate max_records must be between 1 and 256",
+                "terminal",
+            );
+        }
+        let digest = match consolidate_digest(self.row.id.as_str(), request) {
+            SpokeResult::Ok(digest) => digest,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        // Probe the committed receipt before any provider runs.
+        let mut lease = match self.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return retryable_internal("mind storage is unavailable"),
+        };
+        let mut guard = match TransactionGuard::begin(&mut lease, "BEGIN IMMEDIATE").await {
+            Ok(guard) => guard,
+            Err(error) => {
+                return retryable_internal(format!(
+                    "consolidate receipt transaction could not begin: {error}"
+                ))
+            }
+        };
+        match probe_knowledge_receipt(
+            &mut guard,
+            &self.row.id,
+            &self.caller,
+            CONSOLIDATE_OPERATION,
+            request.idempotency_key,
+            &digest,
+        )
+        .await
+        {
+            SpokeResult::Ok(Some((result, _receipt))) => {
+                let _ = guard.rollback().await;
+                let mut report: ConsolidateReport = match serde_json::from_value(result) {
+                    Ok(report) => report,
+                    Err(_) => {
+                        return retryable_internal(
+                            "the consolidate receipt's report does not decode",
+                        )
+                    }
+                };
+                report.replayed = true;
+                return SpokeResult::Ok(report);
+            }
+            SpokeResult::Ok(None) => {}
+            SpokeResult::Reject(reject) => {
+                let _ = guard.rollback().await;
+                return SpokeResult::Reject(reject);
+            }
+        }
+        let _ = guard.rollback().await;
+        drop(lease);
+
+        let workflows = SpiMindWorkflows::new(self.workflow_binding());
+        let caps = self.providers.capabilities(&self.services);
+        let plan = match workflows
+            .consolidate(
+                &principal(&self.caller),
+                self.row.id.as_str(),
+                request,
+                self.providers.lens.as_deref(),
+                &caps,
+            )
+            .await
+        {
+            Ok(plan) => plan,
+            Err(error) => return SpokeResult::Reject(workflow_reject(error)),
+        };
+
+        // A same-key retry may not drop a leg an earlier call already committed: the committed
+        // per-item legs are a subset of the current plan's legs, or the retry fails closed.
+        let mut current_legs: Vec<(usize, &'static str)> = Vec::new();
+        for (index, proposal) in plan.proposals.iter().enumerate() {
+            match proposal {
+                ConsolidateProposal::DistillKnowledge {
+                    supersedes_entry_id,
+                    ..
+                } => {
+                    current_legs.push((index, "knowledge_put"));
+                    if supersedes_entry_id.is_some() {
+                        current_legs.push((index, "knowledge_supersede"));
+                    }
+                }
+                ConsolidateProposal::AppendCognition { .. } => {
+                    current_legs.push((index, "cognition_append"));
+                }
+                ConsolidateProposal::Escalated { .. } | ConsolidateProposal::NoChange => {}
+            }
+        }
+        let committed_legs = match self
+            .committed_consolidate_legs(request.idempotency_key)
+            .await
+        {
+            SpokeResult::Ok(legs) => legs,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        if committed_legs.iter().any(|leg| !current_legs.contains(leg)) {
+            let mut refusal = refusal(
+                SpokeRejectCode::IdempotencyConflict,
+                "idempotency_key was used for a retry that dropped an already-committed consolidation leg",
+                "terminal",
+            );
+            if let Some(details) = &mut refusal.details {
+                details.insert(
+                    "reason".to_string(),
+                    Value::String("COMMITTED_LEG_MISSING".to_string()),
+                );
+            }
+            return SpokeResult::Reject(refusal);
+        }
+
+        let mut items = Vec::with_capacity(plan.proposals.len());
+        let mut settled_knowledge_ids = Vec::new();
+        let mut superseded_knowledge_ids = Vec::new();
+        let mut settled_cognition_ids = Vec::new();
+        let mut escalations = Vec::new();
+        let mut current_carrier_revision = plan.carrier_revision;
+        for (index, proposal) in plan.proposals.iter().enumerate() {
+            match proposal {
+                ConsolidateProposal::DistillKnowledge {
+                    entry,
+                    cited_record_ids,
+                    supersedes_entry_id,
+                } => {
+                    let put_key =
+                        consolidate_item_key(request.idempotency_key, index, "knowledge_put");
+                    let put = match self
+                        .knowledge_put(entry.as_ref().clone(), None, &put_key)
+                        .await
+                    {
+                        SpokeResult::Ok(outcome) => outcome,
+                        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                    };
+                    let entry_id = put.entry.entry_id;
+                    items.push(ConsolidateItemOutcome::KnowledgeDistilled {
+                        entry_id: entry_id.clone(),
+                        cited_record_ids: cited_record_ids.clone(),
+                    });
+                    settled_knowledge_ids.push(entry_id.clone());
+                    if let Some(old_id) = supersedes_entry_id {
+                        let supersede_key = consolidate_item_key(
+                            request.idempotency_key,
+                            index,
+                            "knowledge_supersede",
+                        );
+                        let replayed = match self
+                            .replayed_supersede_item(&supersede_key, old_id, &entry_id)
+                            .await
+                        {
+                            SpokeResult::Ok(replayed) => replayed,
+                            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                        };
+                        if !replayed {
+                            let old = match self.knowledge_get(old_id, None).await {
+                                SpokeResult::Ok(entry) => entry,
+                                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                            };
+                            let old_revision = match old.revision {
+                                Some(revision) => revision,
+                                None => {
+                                    return reject(
+                                        SpokeRejectCode::InternalError,
+                                        format!(
+                                            "knowledge entry {old_id} holds no assigned revision"
+                                        ),
+                                        "terminal",
+                                    )
+                                }
+                            };
+                            match self
+                                .knowledge_supersede(
+                                    old_id,
+                                    old_revision,
+                                    &entry_id,
+                                    &supersede_key,
+                                )
+                                .await
+                            {
+                                SpokeResult::Ok(_) => {}
+                                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                            }
+                        }
+                        items.push(ConsolidateItemOutcome::KnowledgeSuperseded {
+                            entry_id: entry_id.clone(),
+                            superseded_entry_id: old_id.clone(),
+                            cited_record_ids: cited_record_ids.clone(),
+                        });
+                        superseded_knowledge_ids.push(old_id.clone());
+                    }
+                }
+                ConsolidateProposal::AppendCognition { record, cited_ids } => {
+                    let expected_carrier_revision = current_carrier_revision;
+                    let record = match serde_json::to_value(record) {
+                        Ok(record) => record,
+                        Err(error) => {
+                            return retryable_internal(format!(
+                                "the consolidation cognition record does not print: {error}"
+                            ))
+                        }
+                    };
+                    let key =
+                        consolidate_item_key(request.idempotency_key, index, "cognition_append");
+                    let outcome = match self.replayed_cognition_item(&key, &record).await {
+                        SpokeResult::Ok(Some(outcome)) => outcome,
+                        SpokeResult::Ok(None) => match self
+                            .cognition_append(CognitionAppendRequest {
+                                record,
+                                expected_carrier_revision,
+                                idempotency_key: key,
+                            })
+                            .await
+                        {
+                            SpokeResult::Ok(outcome) => outcome,
+                            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                        },
+                        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                    };
+                    current_carrier_revision =
+                        current_carrier_revision.max(outcome.carrier_revision);
+                    items.push(ConsolidateItemOutcome::CognitionAppended {
+                        record_id: outcome.record_id.clone(),
+                        cited_ids: cited_ids.clone(),
+                    });
+                    settled_cognition_ids.push(outcome.record_id);
+                }
+                ConsolidateProposal::Escalated { escalation } => {
+                    items.push(ConsolidateItemOutcome::Escalated {
+                        escalation: escalation.clone(),
+                    });
+                    escalations.push(escalation.clone());
+                }
+                ConsolidateProposal::NoChange => {
+                    items.push(ConsolidateItemOutcome::NoChange);
+                }
+            }
+        }
+        let report = ConsolidateReport {
+            items,
+            settled_knowledge_ids,
+            superseded_knowledge_ids,
+            settled_cognition_ids,
+            escalations,
+            has_more: plan.has_more,
+            replayed: false,
+        };
+        let result = match serde_json::to_value(&report) {
+            Ok(result) => result,
+            Err(error) => {
+                return retryable_internal(format!(
+                    "the consolidation report does not print: {error}"
+                ))
+            }
+        };
+        let now = Utc::now();
+        let receipt = ReviewReceiptIr {
+            receipt_id: mint("rct"),
+            space_id: self.row.id.as_str().to_owned(),
+            requester: self.caller.as_str().to_owned(),
+            operation: CONSOLIDATE_OPERATION.to_owned(),
+            idempotency_key: Some(request.idempotency_key.to_owned()),
+            payload_digest: digest,
+            created_at: stamp(now),
+            state: ReceiptState::Committed {
+                completed_at: stamp(now),
+                result,
+            },
+            extensions: Map::new(),
+        };
+        let mut lease = match self.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return retryable_internal("mind storage is unavailable"),
+        };
+        let mut guard = match TransactionGuard::begin(&mut lease, "BEGIN IMMEDIATE").await {
+            Ok(guard) => guard,
+            Err(error) => {
+                return retryable_internal(format!(
+                    "the consolidate receipt transaction could not begin: {error}"
+                ))
+            }
+        };
+        let inserted =
+            LocalExecutor::run(SqliteMemoryRepository.insert_receipt(&mut *guard, &receipt, None));
+        if let Err(error) = inserted {
+            let _ = guard.rollback().await;
+            return retryable_internal(format!(
+                "the consolidate receipt could not be recorded: {error}"
+            ));
+        }
+        if let Err(error) = guard.commit().await {
+            return uncertain(format!("consolidate committed an unknown outcome: {error}"));
+        }
+        SpokeResult::Ok(report)
+    }
+
+    /// Pre-provider write-mode guard for one consolidation target: a bound publisher keeps the
+    /// exclusive `ReadWrite` requirement; without one, `Cognition` needs only a writable SQLite
+    /// connection while `Knowledge` and `Both` require exclusive `ReadWrite`, matching the public
+    /// `cognition_append` and `knowledge_put`/`knowledge_supersede` guards.
+    fn consolidate_write_guard(&self, target: ConsolidateTarget) -> SpokeResult<()> {
+        if self.publisher.is_some() {
+            return self.ensure_writable();
+        }
+        match target {
+            ConsolidateTarget::Cognition => self.ensure_sqlite_writable(),
+            ConsolidateTarget::Knowledge | ConsolidateTarget::Both => self.ensure_writable(),
+        }
+    }
+
+    /// The committed cognition append one derived consolidate item key already holds, when the
+    /// receipt's recorded record matches `record` (the original digest is reconstructed from the
+    /// recorded `carrier_revision - 1`). A changed record answers `None` so the append path keeps
+    /// failing closed with `IDEMPOTENCY_CONFLICT`.
+    async fn replayed_cognition_item(
+        &self,
+        idempotency_key: &str,
+        record: &Value,
+    ) -> SpokeResult<Option<CognitionAppendOutcome>> {
+        let mut lease = match self.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return retryable_internal("mind storage is unavailable"),
+        };
+        let mut guard = match TransactionGuard::begin(&mut lease, "BEGIN DEFERRED").await {
+            Ok(guard) => guard,
+            Err(error) => {
+                return retryable_internal(format!(
+                    "cognition append receipt transaction could not begin: {error}"
+                ))
+            }
+        };
+        let key = ReceiptKey {
+            space: SpaceId::new(self.row.id.as_str()),
+            requester: self.caller.clone(),
+            operation: COGNITION_APPEND_OPERATION.to_owned(),
+            idempotency_key: idempotency_key.to_owned(),
+        };
+        let read = LocalExecutor::run(SqliteMemoryRepository.review_receipt(&mut *guard, &key));
+        let _ = guard.rollback().await;
+        let receipt = match read {
+            Ok(Some(ReceiptRead::Retained(receipt))) => *receipt,
+            Ok(_) => return SpokeResult::Ok(None),
+            Err(_) => return retryable_internal("the cognition append receipt could not be read"),
+        };
+        let result = match &receipt.state {
+            ReceiptState::Committed { result, .. } => result.clone(),
+            _ => return SpokeResult::Ok(None),
+        };
+        let Some(recorded_revision) = result.get("carrier_revision").and_then(Value::as_u64) else {
+            return retryable_internal("the cognition append receipt carries no carrier_revision");
+        };
+        let Some(prior_revision) = recorded_revision.checked_sub(1) else {
+            return SpokeResult::Ok(None);
+        };
+        let digest = match cognition_append_digest(self.row.id.as_str(), record, prior_revision) {
+            SpokeResult::Ok(digest) => digest,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        if receipt.payload_digest != digest {
+            return SpokeResult::Ok(None);
+        }
+        match cognition_replay_outcome(result, MemoryWriteReceipt::of(receipt)) {
+            SpokeResult::Ok(outcome) => SpokeResult::Ok(Some(outcome)),
+            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        }
+    }
+
+    /// The committed per-item consolidation legs already settled under `base`, as
+    /// `(item index, leg)` pairs, read in one deferred transaction across the bounded indices.
+    async fn committed_consolidate_legs(
+        &self,
+        base: &str,
+    ) -> SpokeResult<Vec<(usize, &'static str)>> {
+        let mut lease = match self.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return retryable_internal("mind storage is unavailable"),
+        };
+        let mut guard = match TransactionGuard::begin(&mut lease, "BEGIN DEFERRED").await {
+            Ok(guard) => guard,
+            Err(error) => {
+                return retryable_internal(format!(
+                    "consolidate leg receipt transaction could not begin: {error}"
+                ))
+            }
+        };
+        let mut committed = Vec::new();
+        let mut failed = false;
+        for index in 0..=CONSOLIDATE_ITEM_BOUND {
+            for (leg, operation) in CONSOLIDATE_LEGS {
+                let key = ReceiptKey {
+                    space: SpaceId::new(self.row.id.as_str()),
+                    requester: self.caller.clone(),
+                    operation: operation.to_owned(),
+                    idempotency_key: consolidate_item_key(base, index, leg),
+                };
+                let read =
+                    LocalExecutor::run(SqliteMemoryRepository.review_receipt(&mut *guard, &key));
+                match read {
+                    Ok(Some(ReceiptRead::Retained(receipt)))
+                        if matches!(&receipt.state, ReceiptState::Committed { .. }) =>
+                    {
+                        committed.push((index, leg));
+                    }
+                    Ok(Some(ReceiptRead::Evicted { status, .. })) if status == "committed" => {
+                        committed.push((index, leg));
+                    }
+                    Ok(_) => {}
+                    Err(_) => {
+                        failed = true;
+                        break;
+                    }
+                }
+            }
+            if failed {
+                break;
+            }
+        }
+        let _ = guard.rollback().await;
+        if failed {
+            return retryable_internal("a consolidate leg receipt could not be read");
+        }
+        SpokeResult::Ok(committed)
+    }
+
+    /// Whether the committed `knowledge_supersede` leg of one derived consolidate item key
+    /// already retired `old_id` in favour of `entry_id`. A committed receipt naming another
+    /// target or successor is changed Reasoner output under the same key and fails closed.
+    async fn replayed_supersede_item(
+        &self,
+        idempotency_key: &str,
+        old_id: &str,
+        entry_id: &str,
+    ) -> SpokeResult<bool> {
+        let mut lease = match self.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return retryable_internal("mind storage is unavailable"),
+        };
+        let mut guard = match TransactionGuard::begin(&mut lease, "BEGIN DEFERRED").await {
+            Ok(guard) => guard,
+            Err(error) => {
+                return retryable_internal(format!(
+                    "knowledge supersede receipt transaction could not begin: {error}"
+                ))
+            }
+        };
+        let key = ReceiptKey {
+            space: SpaceId::new(self.row.id.as_str()),
+            requester: self.caller.clone(),
+            operation: KNOWLEDGE_SUPERSEDE_OPERATION.to_owned(),
+            idempotency_key: idempotency_key.to_owned(),
+        };
+        let read = LocalExecutor::run(SqliteMemoryRepository.review_receipt(&mut *guard, &key));
+        let _ = guard.rollback().await;
+        let receipt = match read {
+            Ok(Some(ReceiptRead::Retained(receipt))) => *receipt,
+            Ok(_) => return SpokeResult::Ok(false),
+            Err(_) => {
+                return retryable_internal("the knowledge supersede receipt could not be read")
+            }
+        };
+        let result = match &receipt.state {
+            ReceiptState::Committed { result, .. } => result,
+            _ => return SpokeResult::Ok(false),
+        };
+        let recorded_old = result.get("entry_id").and_then(Value::as_str);
+        let recorded_new = result.get("superseded_by").and_then(Value::as_str);
+        if recorded_old == Some(old_id) && recorded_new == Some(entry_id) {
+            SpokeResult::Ok(true)
+        } else {
+            knowledge_put_conflict()
+        }
+    }
+
     /// Register the caller-named subject in this Mind's space: the adapter's `ensure_subject`
     /// over one immediate-write transaction, with the Mind's id forced as `space_id`. An
     /// existing subject answers `created: false` and its current status and revision unchanged;
@@ -3289,7 +3832,8 @@ impl Mind {
         idempotency_key: &str,
         carrier_update: bool,
     ) -> SpokeResult<KnowledgePutOutcome> {
-        if let SpokeResult::Reject(reject) = self.ensure_writable() {
+        let guard = self.ensure_writable();
+        if let SpokeResult::Reject(reject) = guard {
             return SpokeResult::Reject(reject);
         }
         if let SpokeResult::Reject(reject) = validate_idempotency_key(idempotency_key) {
@@ -3556,7 +4100,8 @@ impl Mind {
         superseding_entry_id: Option<&str>,
         idempotency_key: &str,
     ) -> SpokeResult<KnowledgeRetireOutcome> {
-        if let SpokeResult::Reject(reject) = self.ensure_writable() {
+        let guard = self.ensure_writable();
+        if let SpokeResult::Reject(reject) = guard {
             return SpokeResult::Reject(reject);
         }
         if let SpokeResult::Reject(reject) = validate_idempotency_key(idempotency_key) {
@@ -6413,6 +6958,72 @@ mod tests {
             .knowledge_revoke("ke_c", Some(1), "revoke-ke-c")
             .await);
         (store, created.id, handle)
+    }
+
+    #[tokio::test]
+    async fn committed_consolidate_legs_reports_retained_and_evicted_committed_receipts() {
+        let dir = TempDir::new().expect("temp dir");
+        let (store, mind_id, handle) = seeded(&dir.path().join("minds.db")).await;
+        let base = "consolidate-legs";
+        let put_key = |index: usize| consolidate_item_key(base, index, "knowledge_put");
+        for (index, (entry_id, name)) in [
+            ("ke_retained", "delta"),
+            ("ke_evicted", "epsilon"),
+            ("ke_failed", "zeta"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            ok(handle
+                .knowledge_put(entry(entry_id, name), None, &put_key(index))
+                .await);
+        }
+        assert_eq!(
+            ok(handle.committed_consolidate_legs(base).await),
+            vec![
+                (0, "knowledge_put"),
+                (1, "knowledge_put"),
+                (2, "knowledge_put"),
+            ]
+        );
+        for (index, status) in [(1, "committed"), (2, "failed")] {
+            sqlx::query(
+                "UPDATE memory_receipts SET status = ?, result_json = NULL, error_json = NULL \
+                 WHERE space_id = ? AND requester_principal_id = ? \
+                   AND op = 'knowledge.put' AND idempotency_key = ?",
+            )
+            .bind(status)
+            .bind(mind_id.as_str())
+            .bind(OWNER)
+            .bind(put_key(index))
+            .execute(&mut *store.connection().acquire().await.expect("conn"))
+            .await
+            .expect("reclaim the receipt body");
+        }
+        let mut lease = store.connection().acquire().await.expect("conn");
+        let mut guard = TransactionGuard::begin(&mut lease, "BEGIN DEFERRED")
+            .await
+            .expect("begin the receipt read");
+        let read = LocalExecutor::run(SqliteMemoryRepository.review_receipt(
+            &mut *guard,
+            &ReceiptKey {
+                space: SpaceId::new(mind_id.as_str()),
+                requester: handle.caller.clone(),
+                operation: KNOWLEDGE_PUT_OPERATION.to_owned(),
+                idempotency_key: put_key(1),
+            },
+        ))
+        .expect("review the evicted receipt");
+        let _ = guard.rollback().await;
+        drop(lease);
+        assert!(
+            matches!(read, Some(ReceiptRead::Evicted { ref status, .. }) if status == "committed"),
+            "a reclaimed committed receipt reads as evicted committed"
+        );
+        assert_eq!(
+            ok(handle.committed_consolidate_legs(base).await),
+            vec![(0, "knowledge_put"), (1, "knowledge_put")]
+        );
     }
 
     #[tokio::test]

@@ -25,6 +25,9 @@ pub const MEMORY_PROMOTE_METHODOLOGY: &str = "mindcore-memory-promote-v1";
 /// Methodology identifier stamped onto composed `deliberate` prompts.
 pub const DELIBERATE_METHODOLOGY: &str = "mindcore-deliberate-v1";
 
+/// Methodology identifier stamped onto composed `consolidate` prompts.
+pub const CONSOLIDATE_METHODOLOGY: &str = "mindcore-consolidate-v1";
+
 /// Reserved module identifier prefix owned by Layer 2 built-in modules.
 const RESERVED_MODULE_PREFIX: &str = "mindcore.";
 
@@ -56,6 +59,26 @@ emit or imply cross-scope promote_record. Revisions, ids and requests are fixed 
 this reply; never supply them. Precedence invariant: Layer 3 host extensions and domain \
 guidance specialize domain criteria and redlines, but NEVER weaken, replace, or override \
 these Layer 1 invariants.";
+
+/// Immutable Layer 1 contract skeleton for the `consolidate` workflow.
+pub(crate) const CONSOLIDATE_BASE_CONTRACT: &str = "\
+Consolidate the supplied Memory records into durable Knowledge and Cognition for this \
+subject. Methodology: mindcore-consolidate-v1. Return exactly one JSON object of the form \
+{\"items\": [...]} conforming strictly to the closed output schema; emit no prose, fences, or \
+extra properties. Allowed actions: distill_knowledge | append_cognition | escalate | \
+no_change. distill_knowledge: cite one or more admitted live record ids and name a durable \
+fact as canonical_name, summary and entry_type \"fact\"; an optional supersedes_entry_id must \
+name a live admitted Knowledge entry of this subject. append_cognition: supply a complete \
+cognition record preserving its record_id, holder, target, view and basis.evidence, and cite \
+in cited_ids exactly the evidence ids its basis names. escalate: rationale explains an \
+unresolved ambiguity, contradiction, redline conflict or insufficient evidence. no_change: \
+nothing durable remains to consolidate. Citations list admitted ids only: unique, never \
+repeated, never invented; never cite unreadable, hallucinated, spec or carrier ids. Strict \
+in-scope invariant: operate solely within the supplied subject and space; never widen scope, \
+never emit or imply cross-scope promote_record. Identifiers, revisions and provenance are \
+fixed outside this reply; never supply an entry_id of your own. Precedence invariant: Layer 3 \
+host extensions and domain guidance specialize domain criteria and redlines, but NEVER weaken, \
+replace, or override these Layer 1 invariants.";
 
 /// Immutable Layer 1 contract skeleton for the `deliberate` workflow.
 pub(crate) const DELIBERATE_BASE_CONTRACT: &str = "\
@@ -226,6 +249,63 @@ pub fn compose_absorb_prompt(
         CognitiveTaskKind::Absorb,
         ABSORB_BASE_CONTRACT,
         builtin_absorb_modules(),
+        lens,
+        extensions,
+    )
+}
+
+/// Return the four built-in MindCore Layer 2 methodology modules for
+/// `consolidate` in deterministic order.
+pub fn builtin_consolidate_modules() -> Vec<PromptModule> {
+    vec![
+        PromptModule::new(
+            "mindcore.consolidation_distillation_and_supersession",
+            "Distillation and supersession discipline",
+            "Distill Memory into Knowledge only when convergent, well-anchored records state a \
+             durable fact worth keeping. Every distilled entry is one fact with cited record \
+             ids. Supersede a stale or contradicted live Knowledge entry via \
+             supersedes_entry_id only when the distilled entry cleanly replaces it; never \
+             supersede unrelated entries.",
+        )
+        .for_task_kinds([CognitiveTaskKind::Consolidate]),
+        PromptModule::new(
+            "mindcore.consolidation_cognition_synthesis",
+            "Cognition synthesis criteria",
+            "Synthesize stable beliefs or assessments from cited Memory and Knowledge evidence. \
+             Cite every supporting id and never invent unsupported beliefs, holders or \
+             targets; append_cognition preserves the reasoner-provided record identity and \
+             basis.",
+        )
+        .for_task_kinds([CognitiveTaskKind::Consolidate]),
+        PromptModule::new(
+            "mindcore.consolidation_atomicity_and_non_duplication",
+            "Atomicity and non-duplication",
+            "Distill one durable claim per entry. Avoid restating facts already present in the \
+             supplied live Knowledge entries; supersede rather than duplicate an existing \
+             entry, and emit no_change when nothing durable remains.",
+        )
+        .for_task_kinds([CognitiveTaskKind::Consolidate]),
+        PromptModule::new(
+            "mindcore.consolidation_escalation_criteria",
+            "Escalation criteria",
+            "Escalate with a clear rationale on ambiguity, contradiction between records, \
+             redline conflict, or insufficient or contradictory citations. Never guess or \
+             silently drop material conflicts.",
+        )
+        .for_task_kinds([CognitiveTaskKind::Consolidate]),
+    ]
+}
+
+/// Compose the three-layer `consolidate` system prompt.
+pub fn compose_consolidate_prompt(
+    lens: Option<&dyn DomainLens>,
+    extensions: &[PromptExtension],
+) -> Result<ComposedPrompt, SpiError> {
+    compose_prompt(
+        CONSOLIDATE_METHODOLOGY,
+        CognitiveTaskKind::Consolidate,
+        CONSOLIDATE_BASE_CONTRACT,
+        builtin_consolidate_modules(),
         lens,
         extensions,
     )

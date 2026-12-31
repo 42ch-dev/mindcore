@@ -8,12 +8,13 @@ use mindcore_runtime::minds::{self, CreateMind, Mind as MindRecord, MindStatus};
 use mindcore_runtime::scoped_read::write_receipt_value;
 use mindcore_runtime::{
     activation, AbsorbCandidateOutcome, AbsorbPendingReport, AbsorbPendingRequest, AccessMode,
-    Capture, Cognition, CognitionAppendRequest, ContextPack, KnowledgeAdoptRequest, KnowledgeEntry,
-    KnowledgeReadPlan, MemoryCandidatesListRequest, MemoryCandidatesReviewDecision,
-    MemoryGrantsGrantRequest, MemoryGrantsListRequest, MemoryGrantsRevokeRequest,
-    MemoryRecordsDeleteRequest, MemoryRecordsUpdateRequest, MemorySubjectsEnsureRequest,
-    MemoryWriteReceipt, MemoryWriteReceiptState, Mind, MindId, MindProviders, Recall, SearchHit,
-    SpiError, SpokeRejectCode, SpokeResult, WriteLintReport, WriteLintRequest,
+    Capture, Cognition, CognitionAppendRequest, ConsolidateReport, ConsolidateRequest,
+    ConsolidateTarget, ContextPack, KnowledgeAdoptRequest, KnowledgeEntry, KnowledgeReadPlan,
+    MemoryCandidatesListRequest, MemoryCandidatesReviewDecision, MemoryGrantsGrantRequest,
+    MemoryGrantsListRequest, MemoryGrantsRevokeRequest, MemoryRecordsDeleteRequest,
+    MemoryRecordsUpdateRequest, MemorySubjectsEnsureRequest, MemoryWriteReceipt,
+    MemoryWriteReceiptState, Mind, MindId, MindProviders, Recall, SearchHit, SpiError,
+    SpokeRejectCode, SpokeResult, WriteLintReport, WriteLintRequest,
 };
 #[cfg(feature = "deliberation")]
 use mindcore_runtime::{CognitionTarget, DeliberateOutcome, Deliberation, Evidence};
@@ -108,6 +109,14 @@ pub struct AbsorbPendingParams<'a> {
     pub subject: &'a str,
     pub context: Option<&'a str>,
     pub max_candidates: usize,
+    pub idempotency_key: &'a str,
+}
+
+pub struct ConsolidateParams<'a> {
+    pub subject: &'a str,
+    pub context: Option<&'a str>,
+    pub max_records: usize,
+    pub target: ConsolidateTarget,
     pub idempotency_key: &'a str,
 }
 
@@ -1498,6 +1507,34 @@ fn absorb_pending_report_to_json(report: &AbsorbPendingReport) -> Value {
     json!({
         "items": items,
         "has_more": report.has_more,
+    })
+}
+
+/// Consolidate one subject's live Memory records into Knowledge and Cognition through the
+/// injected reasoner (`Mind::consolidate`), returning the report JSON.
+pub async fn consolidate(mind: &Mind, params: ConsolidateParams<'_>) -> Result<Value, CliError> {
+    validate_idempotency_key(params.idempotency_key)?;
+    if !(1..=256).contains(&params.max_records) {
+        return Err(CliError::invalid_input(
+            "max-records must be between 1 and 256",
+        ));
+    }
+    let request = ConsolidateRequest {
+        subject_id: params.subject,
+        context: params.context,
+        max_records: params.max_records,
+        target: params.target,
+        idempotency_key: params.idempotency_key,
+    };
+    match mind.consolidate(&request).await {
+        SpokeResult::Ok(report) => consolidate_report_to_json(&report),
+        SpokeResult::Reject(reject) => Err(CliError::from_reject(reject)),
+    }
+}
+
+fn consolidate_report_to_json(report: &ConsolidateReport) -> Result<Value, CliError> {
+    serde_json::to_value(report).map_err(|err| {
+        CliError::internal(format!("failed to serialize consolidation report: {err}"))
     })
 }
 

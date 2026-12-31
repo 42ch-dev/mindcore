@@ -20,8 +20,8 @@ use mindcore_runtime::minds::{self, CreateMind};
 use mindcore_runtime::{
     activation, journal_dir, AccessMode, Capture, Embedder, EmbeddingIdentity, HostServices,
     KnowledgeEntry, MemoryCandidatesReviewDecision, MemoryRecordsGetRequest,
-    MemorySubjectsEnsureRequest, Mind, MindStore, OpenMode, Principal, SpiError, SpokeResult,
-    TenantAuthorities, TenantRepos,
+    MemorySubjectsEnsureRequest, Mind, MindStore, OpenMode, Principal, Reasoner, SpiError,
+    SpokeResult, StructuredReasonRequest, TenantAuthorities, TenantRepos,
 };
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -50,6 +50,19 @@ impl Embedder for NoopEmbedder {
 
     async fn embed_batch(&self, _texts: &[String]) -> Result<Vec<Vec<f32>>, SpiError> {
         Ok(Vec::new())
+    }
+}
+
+/// Minimal injected reasoner for advertisement gating assertions (never called).
+struct NoopReasoner;
+
+#[async_trait]
+impl Reasoner for NoopReasoner {
+    async fn reason_structured(
+        &self,
+        _request: StructuredReasonRequest<'_>,
+    ) -> Result<Value, SpiError> {
+        Err(SpiError::ReasonerUnavailable)
     }
 }
 
@@ -340,7 +353,10 @@ fn skill_flag_and_drift_guard() {
     assert!(!skill.contains(SKILL_REASONER_MD.trim_end()));
     assert!(!skill.contains(SKILL_DELIBERATION_MD.trim_end()));
     for gated in CAPABILITY_GATED_SUBCOMMANDS {
-        if matches!(*gated, "reindex" | "absorb" | "absorb-pending") {
+        if matches!(
+            *gated,
+            "reindex" | "absorb" | "absorb-pending" | "consolidate"
+        ) {
             continue;
         }
         assert!(
@@ -349,10 +365,13 @@ fn skill_flag_and_drift_guard() {
         );
     }
     assert!(!skill.contains("mind_absorb"));
+    assert!(!skill.contains("mind_consolidate"));
     assert!(!skill.contains("mind_deliberate"));
     assert!(!reg_default.contains(&"mind_absorb"));
+    assert!(!reg_default.contains(&"mind_consolidate"));
     assert!(!reg_default.contains(&"mind_deliberate"));
     assert!(!reg_admin.contains(&"mind_absorb"));
+    assert!(!reg_admin.contains(&"mind_consolidate"));
     assert!(!reg_admin.contains(&"mind_deliberate"));
 
     // 4. Embed-gated advertisement: `reindex` / `mind_reindex_vectors` are only advertised when
@@ -363,6 +382,10 @@ fn skill_flag_and_drift_guard() {
     assert!(
         !help_text.contains("reindex"),
         "unconfigured --help must not advertise reindex: {help_text}"
+    );
+    assert!(
+        !help_text.contains("consolidate"),
+        "default --help must not advertise consolidate: {help_text}"
     );
     if cfg!(feature = "embed") {
         let configured_help = bin()
@@ -404,6 +427,18 @@ fn skill_flag_and_drift_guard() {
         !skill.contains("0.2.0-rc."),
         "SKILL.md must not contain scalar release version pins"
     );
+
+    // 5. Composed with a Reasoner: `consolidate` / `mind_consolidate` are advertised.
+    let composed = MindcoreCliBuilder::new()
+        .reasoner(Arc::new(NoopReasoner))
+        .build();
+    assert!(composed
+        .tool_registry()
+        .iter()
+        .any(|tool| tool.name == "mind_consolidate" && !tool.admin_only));
+    let composed_skill = composed.skill_text();
+    assert!(composed_skill.contains("consolidate"));
+    assert!(composed_skill.contains("mind_consolidate"));
 }
 
 #[cfg(feature = "embed")]

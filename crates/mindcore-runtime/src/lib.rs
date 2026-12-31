@@ -166,6 +166,12 @@ pub use mindcore_spi::{
     Embedder, EmbeddingIdentity, HumanReviewPolicy, LensOutput, PromptExtension, PromptLayer,
     PromptModule, ProposalDraft, Recommendation, MEMORY_PROMOTE_METHODOLOGY,
 };
+#[cfg(feature = "spoke")]
+pub use mindcore_spi::{
+    builtin_consolidate_modules, compose_consolidate_prompt, ConsolidateEscalation,
+    ConsolidateItemOutcome, ConsolidateReport, ConsolidateRequest, ConsolidateTarget,
+    CONSOLIDATE_METHODOLOGY,
+};
 #[cfg(feature = "deliberation")]
 pub use mindcore_spi::{DeliberateOutcome, Evidence};
 // The execution seams a host composes once: it names its own timer and worker, and no

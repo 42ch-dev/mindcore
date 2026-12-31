@@ -1,7 +1,7 @@
 use std::io::{BufRead, Read, Write};
 use std::num::{NonZeroU64, NonZeroUsize};
 
-use mindcore_runtime::{KnowledgeAdoptRequest, WriteLintRequest};
+use mindcore_runtime::{ConsolidateTarget, KnowledgeAdoptRequest, WriteLintRequest};
 use serde_json::{json, Value};
 
 use crate::app::MindcoreApp;
@@ -10,16 +10,16 @@ use crate::context::{block_on, open_mind_with, MindConfig};
 use crate::error::CliError;
 use crate::meta::{
     TOOL_ABSORB, TOOL_ABSORB_PENDING, TOOL_ADOPT, TOOL_CANDIDATES_LIST, TOOL_CAPTURE,
-    TOOL_COGNITION_APPEND, TOOL_COGNITION_READ, TOOL_DELIBERATE, TOOL_FRAME, TOOL_KNOWLEDGE_GET,
-    TOOL_KNOWLEDGE_HISTORY, TOOL_KNOWLEDGE_LIST, TOOL_KNOWLEDGE_PUT, TOOL_KNOWLEDGE_RETIRED,
-    TOOL_KNOWLEDGE_REVOKE, TOOL_KNOWLEDGE_SUPERSEDE, TOOL_LINT_WRITE, TOOL_MEMORY_DELETE,
-    TOOL_MEMORY_UPDATE, TOOL_READ_SOURCE, TOOL_RECALL, TOOL_RECALL_CONTEXT, TOOL_REINDEX_VECTORS,
-    TOOL_REVIEW, TOOL_SEARCH, TOOL_SOURCE_PASSAGE, TOOL_SOURCE_WRITE, TOOL_STATUS,
-    TOOL_WRITE_RECEIPT,
+    TOOL_COGNITION_APPEND, TOOL_COGNITION_READ, TOOL_CONSOLIDATE, TOOL_DELIBERATE, TOOL_FRAME,
+    TOOL_KNOWLEDGE_GET, TOOL_KNOWLEDGE_HISTORY, TOOL_KNOWLEDGE_LIST, TOOL_KNOWLEDGE_PUT,
+    TOOL_KNOWLEDGE_RETIRED, TOOL_KNOWLEDGE_REVOKE, TOOL_KNOWLEDGE_SUPERSEDE, TOOL_LINT_WRITE,
+    TOOL_MEMORY_DELETE, TOOL_MEMORY_UPDATE, TOOL_READ_SOURCE, TOOL_RECALL, TOOL_RECALL_CONTEXT,
+    TOOL_REINDEX_VECTORS, TOOL_REVIEW, TOOL_SEARCH, TOOL_SOURCE_PASSAGE, TOOL_SOURCE_WRITE,
+    TOOL_STATUS, TOOL_WRITE_RECEIPT,
 };
 use crate::ops::{
-    self, AbsorbPendingParams, AutoPromoteContext, CaptureParams, FrameParams, RecallContextParams,
-    RecallParams, SourceWriteParams, WriteReceiptParams,
+    self, AbsorbPendingParams, AutoPromoteContext, CaptureParams, ConsolidateParams, FrameParams,
+    RecallContextParams, RecallParams, SourceWriteParams, WriteReceiptParams,
 };
 
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
@@ -122,6 +122,31 @@ pub(crate) fn tool_registry_for(absorb: bool, deliberate: bool, reindex: bool) -
                         "minimum": 1,
                         "maximum": 256,
                         "default": 32
+                    },
+                    "idempotency_key": { "type": "string" }
+                },
+                "required": ["subject", "idempotency_key"]
+            }),
+        });
+        specs.push(ToolSpec {
+            name: TOOL_CONSOLIDATE,
+            description: "Consolidate stable memory records into knowledge and cognition through the injected Reasoner (advertised only when a Reasoner is installed).",
+            admin_only: false,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "subject": { "type": "string" },
+                    "context": { "type": "string" },
+                    "max_records": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 256,
+                        "default": 32
+                    },
+                    "target": {
+                        "type": "string",
+                        "enum": ["knowledge", "cognition", "both"],
+                        "default": "both"
                     },
                     "idempotency_key": { "type": "string" }
                 },
@@ -1715,6 +1740,40 @@ fn dispatch_tool(
                         subject,
                         context,
                         max_candidates,
+                        idempotency_key,
+                    },
+                )
+                .await
+            }
+            TOOL_CONSOLIDATE => {
+                let subject = req_str(args, "subject")?;
+                let context = opt_str(args, "context")?;
+                let idempotency_key = req_str(args, "idempotency_key")?;
+                let max_records = match opt_u64(args, "max_records")? {
+                    Some(raw) => usize::try_from(raw).map_err(|_| {
+                        CliError::invalid_input(
+                            "field 'max_records' must be between 1 and 256",
+                        )
+                    })?,
+                    None => 32,
+                };
+                let target = match opt_str(args, "target")? {
+                    None | Some("both") => ConsolidateTarget::Both,
+                    Some("knowledge") => ConsolidateTarget::Knowledge,
+                    Some("cognition") => ConsolidateTarget::Cognition,
+                    Some(other) => {
+                        return Err(CliError::invalid_input(format!(
+                            "invalid target '{other}': expected knowledge, cognition, or both"
+                        )));
+                    }
+                };
+                ops::consolidate(
+                    mind,
+                    ConsolidateParams {
+                        subject,
+                        context,
+                        max_records,
+                        target,
                         idempotency_key,
                     },
                 )
