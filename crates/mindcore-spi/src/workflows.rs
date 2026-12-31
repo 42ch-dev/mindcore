@@ -1874,6 +1874,7 @@ impl SpiMindWorkflows {
         Ok(ConsolidatePlan {
             proposals,
             has_more: snapshot.has_more,
+            carrier_revision: snapshot.carrier_revision,
         })
     }
 

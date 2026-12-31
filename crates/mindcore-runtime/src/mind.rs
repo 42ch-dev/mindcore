@@ -2610,7 +2610,7 @@ impl Mind {
         let mut superseded_knowledge_ids = Vec::new();
         let mut settled_cognition_ids = Vec::new();
         let mut escalations = Vec::new();
-        let mut current_carrier_revision: Option<u64> = None;
+        let mut current_carrier_revision = plan.carrier_revision;
         for (index, proposal) in plan.proposals.iter().enumerate() {
             match proposal {
                 ConsolidateProposal::DistillKnowledge {
@@ -2621,7 +2621,7 @@ impl Mind {
                     let put_key =
                         consolidate_item_key(request.idempotency_key, index, "knowledge_put");
                     let put = match self
-                        .knowledge_put(entry.as_ref().clone(), None, &put_key)
+                        .knowledge_put_inner(entry.as_ref().clone(), None, &put_key, false, true)
                         .await
                     {
                         SpokeResult::Ok(outcome) => outcome,
@@ -2654,7 +2654,14 @@ impl Mind {
                             "knowledge_supersede",
                         );
                         match self
-                            .knowledge_supersede(old_id, old_revision, &entry_id, &supersede_key)
+                            .knowledge_retire_inner(
+                                KNOWLEDGE_SUPERSEDE_OPERATION,
+                                old_id,
+                                Some(old_revision),
+                                Some(&entry_id),
+                                &supersede_key,
+                                true,
+                            )
                             .await
                         {
                             SpokeResult::Ok(_) => {}
@@ -2669,13 +2676,7 @@ impl Mind {
                     }
                 }
                 ConsolidateProposal::AppendCognition { record, cited_ids } => {
-                    if current_carrier_revision.is_none() {
-                        match self.carrier_revision().await {
-                            SpokeResult::Ok(revision) => current_carrier_revision = Some(revision),
-                            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-                        }
-                    }
-                    let expected_carrier_revision = current_carrier_revision.unwrap_or_default();
+                    let expected_carrier_revision = current_carrier_revision;
                     let record = match serde_json::to_value(record) {
                         Ok(record) => record,
                         Err(error) => {
@@ -2697,7 +2698,7 @@ impl Mind {
                         SpokeResult::Ok(outcome) => outcome,
                         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
                     };
-                    current_carrier_revision = Some(outcome.carrier_revision);
+                    current_carrier_revision = outcome.carrier_revision;
                     items.push(ConsolidateItemOutcome::CognitionAppended {
                         record_id: outcome.record_id.clone(),
                         cited_ids: cited_ids.clone(),
@@ -2771,33 +2772,6 @@ impl Mind {
             return uncertain(format!("consolidate committed an unknown outcome: {error}"));
         }
         SpokeResult::Ok(report)
-    }
-
-    /// The carrier's current revision, read on its own short transaction.
-    async fn carrier_revision(&self) -> SpokeResult<u64> {
-        let mut lease = match self.connection.acquire().await {
-            Ok(lease) => lease,
-            Err(_) => return retryable_internal("mind storage is unavailable"),
-        };
-        let mut guard = match TransactionGuard::begin(&mut lease, "BEGIN DEFERRED").await {
-            Ok(guard) => guard,
-            Err(error) => {
-                return retryable_internal(format!(
-                    "carrier revision transaction could not begin: {error}"
-                ))
-            }
-        };
-        let header = read_carrier_header(
-            &mut **guard,
-            &self.row.knowledge.collection,
-            &self.row.carrier_entry_id,
-        )
-        .await;
-        let _ = guard.rollback().await;
-        match header {
-            SpokeResult::Ok(header) => SpokeResult::Ok(header.revision),
-            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
-        }
     }
 
     /// Register the caller-named subject in this Mind's space: the adapter's `ensure_subject`
@@ -3583,7 +3557,7 @@ impl Mind {
         expected_base_revision: Option<u64>,
         idempotency_key: &str,
     ) -> SpokeResult<KnowledgePutOutcome> {
-        self.knowledge_put_inner(entry, expected_base_revision, idempotency_key, false)
+        self.knowledge_put_inner(entry, expected_base_revision, idempotency_key, false, false)
             .await
     }
 
@@ -3598,7 +3572,7 @@ impl Mind {
         expected_base_revision: Option<u64>,
         idempotency_key: &str,
     ) -> SpokeResult<KnowledgePutOutcome> {
-        self.knowledge_put_inner(entry, expected_base_revision, idempotency_key, true)
+        self.knowledge_put_inner(entry, expected_base_revision, idempotency_key, true, false)
             .await
     }
 
@@ -3608,8 +3582,14 @@ impl Mind {
         expected_base_revision: Option<u64>,
         idempotency_key: &str,
         carrier_update: bool,
+        settle_shared: bool,
     ) -> SpokeResult<KnowledgePutOutcome> {
-        if let SpokeResult::Reject(reject) = self.ensure_writable() {
+        let guard = if settle_shared {
+            self.ensure_settle_writable().0
+        } else {
+            self.ensure_writable()
+        };
+        if let SpokeResult::Reject(reject) = guard {
             return SpokeResult::Reject(reject);
         }
         if let SpokeResult::Reject(reject) = validate_idempotency_key(idempotency_key) {
@@ -3840,6 +3820,7 @@ impl Mind {
             Some(expected_base_revision),
             Some(superseding_entry_id),
             idempotency_key,
+            false,
         )
         .await
     }
@@ -3864,6 +3845,7 @@ impl Mind {
             expected_base_revision,
             None,
             idempotency_key,
+            false,
         )
         .await
     }
@@ -3875,8 +3857,14 @@ impl Mind {
         expected_base_revision: Option<u64>,
         superseding_entry_id: Option<&str>,
         idempotency_key: &str,
+        settle_shared: bool,
     ) -> SpokeResult<KnowledgeRetireOutcome> {
-        if let SpokeResult::Reject(reject) = self.ensure_writable() {
+        let guard = if settle_shared {
+            self.ensure_settle_writable().0
+        } else {
+            self.ensure_writable()
+        };
+        if let SpokeResult::Reject(reject) = guard {
             return SpokeResult::Reject(reject);
         }
         if let SpokeResult::Reject(reject) = validate_idempotency_key(idempotency_key) {

@@ -16,13 +16,13 @@ use async_trait::async_trait;
 use mindcore_runtime::minds::{self, CreateMind};
 use mindcore_runtime::{
     builtin_consolidate_modules, compose_consolidate_prompt, journal_dir, AccessMode, CallerId,
-    CognitiveTaskKind, ConsolidateItemOutcome, ConsolidateRequest, ConsolidateTarget, DomainLens,
-    Embedder, EmbeddingIdentity, HumanReviewPolicy, KnowledgeEntry, LensOutput,
-    MemoryGrantsGrantRequest, MemoryGrantsRevokeRequest, MemoryRecordsCreateRequest,
-    MemorySubjectsEnsureRequest, Mind, MindId, MindProviders, MindStore, PolicyDecision,
-    PolicyHook, PromptExtension, ProposalDraft, Reasoner, Recall, SettlementDraft, SpiError,
-    SpokeReject, SpokeRejectCode, SpokeResult, StructuredReasonRequest, CONSOLIDATE_METHODOLOGY,
-    READ_ONLY_SECONDARY,
+    CognitionAppendOutcome, CognitionAppendRequest, CognitiveTaskKind, ConsolidateItemOutcome,
+    ConsolidateRequest, ConsolidateTarget, DomainLens, Embedder, EmbeddingIdentity,
+    HumanReviewPolicy, KnowledgeEntry, LensOutput, MemoryGrantsGrantRequest,
+    MemoryGrantsRevokeRequest, MemoryRecordsCreateRequest, MemorySubjectsEnsureRequest, Mind,
+    MindId, MindProviders, MindStore, OpenMode, PolicyDecision, PolicyHook, PromptExtension,
+    ProposalDraft, Reasoner, Recall, SettlementDraft, SpiError, SpokeReject, SpokeRejectCode,
+    SpokeResult, StructuredReasonRequest, CONSOLIDATE_METHODOLOGY, READ_ONLY_SECONDARY,
 };
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -1986,4 +1986,320 @@ async fn max_records_bounds_and_target_restriction() {
         "target Cognition with distillation action must fail closed: {reject:?}"
     );
     assert_no_knowledge_or_cognition_writes(&handle, &before_live).await;
+}
+
+// ---------------------------------------------------------------------------
+// 13. Stale carrier revision refuses cognition append (CAS)
+// ---------------------------------------------------------------------------
+
+struct StaleCarrierReasoner {
+    db_path: PathBuf,
+    mind_id: MindId,
+    space_id: String,
+    carrier_id: String,
+    evidence_ids: Vec<String>,
+    reply: Value,
+    calls: AtomicUsize,
+    appended: Mutex<Option<CognitionAppendOutcome>>,
+}
+
+impl StaleCarrierReasoner {
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl Reasoner for StaleCarrierReasoner {
+    async fn reason_structured(
+        &self,
+        request: StructuredReasonRequest<'_>,
+    ) -> Result<Value, SpiError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(
+            request.task_kind,
+            CognitiveTaskKind::Consolidate,
+            "consolidate must dispatch CognitiveTaskKind::Consolidate"
+        );
+        let shared_store = MindStore::open_with_mode(&self.db_path, OpenMode::Auto)
+            .await
+            .expect("open shared store");
+        assert_eq!(shared_store.access_mode(), AccessMode::SharedSqlite);
+        let shared = ok(Mind::open(&shared_store, &CallerId::new(OWNER), &self.mind_id).await);
+        let current = ok(shared.knowledge_get(&self.carrier_id, None).await)
+            .revision
+            .expect("carrier holds an assigned revision");
+        let record = belief_record(
+            &self.carrier_id,
+            &self.space_id,
+            "cog_out_of_band_stale",
+            &self.evidence_ids,
+            "Out-of-band cognition appended while the reasoner runs.",
+        );
+        let outcome = ok(shared
+            .cognition_append(CognitionAppendRequest {
+                record,
+                expected_carrier_revision: current,
+                idempotency_key: "consolidate-stale-out-of-band-1".to_owned(),
+            })
+            .await);
+        *self.appended.lock().expect("append lock") = Some(outcome);
+        Ok(self.reply.clone())
+    }
+}
+
+#[tokio::test]
+async fn stale_carrier_revision_refuses_cognition_append() {
+    let fixture = load_fixture();
+    let (_dir, db_path, store, space_id, seed_map) = seeded_store(&fixture, None).await;
+    let mind_id = MindId::new(space_id.clone());
+    let base = ok(Mind::open(&store, &CallerId::new(OWNER), &mind_id).await);
+    let carrier_id = base.carrier_entry_id().to_owned();
+    let cognition_case = case(&fixture, "case_append_cognition_backup");
+    let evidence_ids = cited_record_ids(cognition_case, &seed_map);
+    let reply = items_reply(vec![cognition_reply_item(
+        cognition_case,
+        &seed_map,
+        &carrier_id,
+        &space_id,
+        "cog_consolidate_stale",
+    )]);
+    let reasoner = Arc::new(StaleCarrierReasoner {
+        db_path,
+        mind_id,
+        space_id,
+        carrier_id,
+        evidence_ids,
+        reply,
+        calls: AtomicUsize::new(0),
+        appended: Mutex::new(None),
+    });
+    let handle = base.with_providers(MindProviders {
+        reasoner: Some(reasoner.clone()),
+        ..MindProviders::default()
+    });
+    let before_live = live_entry_ids(&ok(handle.knowledge_list().await));
+
+    let reject = match handle
+        .consolidate(&consolidate_request(
+            SUBJECT,
+            None,
+            32,
+            ConsolidateTarget::Both,
+            "consolidate-stale-carrier-1",
+        ))
+        .await
+    {
+        SpokeResult::Reject(reject) => reject,
+        SpokeResult::Ok(report) => {
+            panic!("stale carrier revision must be refused, got report: {report:?}")
+        }
+    };
+    assert_eq!(
+        reject.code,
+        SpokeRejectCode::StoredRevisionStale,
+        "stale carrier revision must refuse STORED_REVISION_STALE: {reject:?}"
+    );
+    assert_eq!(reasoner.calls(), 1, "reasoner must run once");
+    assert!(
+        reasoner.appended.lock().expect("append lock").is_some(),
+        "the out-of-band append committed at the observed carrier revision"
+    );
+    assert_eq!(
+        live_entry_ids(&ok(handle.knowledge_list().await)),
+        before_live,
+        "a stale-CAS refusal must write no knowledge entries"
+    );
+    let cognition = ok(handle.cognition_read().await).expect("out-of-band cognition is present");
+    let record_ids: BTreeSet<String> = cognition
+        .records
+        .iter()
+        .filter_map(|record| record["record_id"].as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(
+        record_ids,
+        BTreeSet::from(["cog_out_of_band_stale".to_owned()]),
+        "only the out-of-band cognition record may remain"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 14. Cross-subject scope isolation
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn cross_scope_isolation_between_subjects() {
+    let fixture = load_fixture();
+    let (_dir, _db, store, space_id, seed_map) = seeded_store(&fixture, None).await;
+    let mind_id = MindId::new(space_id.clone());
+    let journal = _dir.path().join("journal");
+    std::fs::create_dir_all(&journal).expect("the journal root");
+    let handle = ok(Mind::open(&store, &CallerId::new(OWNER), &mind_id).await)
+        .with_journal_publisher(journal_dir(&journal));
+    let ensure_alt: MemorySubjectsEnsureRequest = serde_json::from_value(json!({
+        "space_id": space_id,
+        "subject_id": SUBJECT_ALT,
+    }))
+    .expect("ensure alt subject");
+    ok(handle.ensure_subject(&ensure_alt).await);
+    let alt_text = "Alt subject keeps its own release checklist for the staging cluster.";
+    let alt_create: MemoryRecordsCreateRequest = serde_json::from_value(json!({
+        "space_id": space_id,
+        "subject_id": SUBJECT_ALT,
+        "kind": "fact",
+        "content": { "text": alt_text },
+        "scope": { "visibility": "shared" },
+        "idempotency_key": "consolidate-alt-seed-1",
+    }))
+    .expect("alt record create");
+    let alt_record_id = value_of!(&ok(handle.create_record(&alt_create).await))["result"]
+        ["record_id"]
+        .as_str()
+        .expect("alt record id")
+        .to_owned();
+
+    let selection = json!({ "mode": "subject_all" });
+    let recall_subject = Recall {
+        subject: SUBJECT,
+        selection: &selection,
+        max_items: 32,
+        max_bytes: None,
+        query: None,
+        cursor: None,
+    };
+    let subject_before = value_of!(&ok(handle.recall(&recall_subject).await))["records"].clone();
+    let foreign_id = seed_map["seed_backup_01"].clone();
+    let bad_reply = items_reply(vec![json!({
+        "action": "distill_knowledge",
+        "canonical_name": "Foreign subject leak",
+        "summary": "Cross-subject citations must never be admitted.",
+        "entry_type": "fact",
+        "cited_record_ids": [foreign_id],
+    })]);
+    let bad_reasoner = Arc::new(ConsolidateReasoner::new(bad_reply));
+    let bad_handle = handle.with_providers(MindProviders {
+        reasoner: Some(bad_reasoner.clone()),
+        ..MindProviders::default()
+    });
+    let before_live = live_entry_ids(&ok(bad_handle.knowledge_list().await));
+
+    let reject = reject_of(
+        bad_handle
+            .consolidate(&consolidate_request(
+                SUBJECT_ALT,
+                None,
+                32,
+                ConsolidateTarget::Both,
+                "consolidate-cross-scope-bad-1",
+            ))
+            .await,
+    );
+    assert_invalid_reasoner_output(&reject);
+    assert_no_knowledge_or_cognition_writes(&bad_handle, &before_live).await;
+    let payload = bad_reasoner.last_user_payload();
+    assert!(
+        payload.contains(&alt_record_id) && payload.contains(alt_text),
+        "the reasoner payload must carry the admitted alt-subject record"
+    );
+    for seed in &fixture.seed_records {
+        assert!(
+            !payload.contains(&seed_map[&seed.id]),
+            "reasoner payload leaked a {SUBJECT} record id for {}",
+            seed.id
+        );
+        assert!(
+            !payload.contains(&seed.text),
+            "reasoner payload leaked a {SUBJECT} record text for {}",
+            seed.id
+        );
+    }
+
+    let good_reply = items_reply(vec![json!({
+        "action": "distill_knowledge",
+        "canonical_name": "Alt subject release checklist",
+        "summary": alt_text,
+        "entry_type": "fact",
+        "cited_record_ids": [alt_record_id],
+    })]);
+    let good_reasoner = Arc::new(ConsolidateReasoner::new(good_reply));
+    let good_handle = ok(Mind::open(&store, &CallerId::new(OWNER), &mind_id).await).with_providers(
+        MindProviders {
+            reasoner: Some(good_reasoner.clone()),
+            ..MindProviders::default()
+        },
+    );
+    let report = ok(good_handle
+        .consolidate(&consolidate_request(
+            SUBJECT_ALT,
+            None,
+            32,
+            ConsolidateTarget::Both,
+            "consolidate-cross-scope-good-1",
+        ))
+        .await);
+    assert_eq!(good_reasoner.calls(), 1);
+    assert_eq!(report.settled_knowledge_ids.len(), 1);
+    let new_entry_id = report.settled_knowledge_ids[0].clone();
+    let knowledge = ok(good_handle.knowledge_list().await);
+    let new_entry = knowledge
+        .iter()
+        .find(|entry| entry.entry_id == new_entry_id)
+        .expect("distilled alt knowledge entry is live");
+    let value = entry_value(new_entry);
+    let cited: Vec<String> = value["extensions"]["mindcore"]["consolidated_from_record_ids"]
+        .as_array()
+        .expect("consolidated_from_record_ids array")
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(cited, vec![alt_record_id]);
+    let subject_after =
+        value_of!(&ok(good_handle.recall(&recall_subject).await))["records"].clone();
+    assert_eq!(
+        subject_after, subject_before,
+        "{SUBJECT} records must remain unchanged by an alt-subject consolidation"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 15. SharedSqlite consolidation without a journal publisher
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn shared_sqlite_consolidate_without_publisher() {
+    let fixture = load_fixture();
+    let (_dir, db_path, _store, space_id, seed_map) = seeded_store(&fixture, None).await;
+    let shared_store = MindStore::open_with_mode(&db_path, OpenMode::Auto)
+        .await
+        .expect("open shared store");
+    assert_eq!(shared_store.access_mode(), AccessMode::SharedSqlite);
+    let mind_id = MindId::new(space_id);
+    let distill_case = case(&fixture, "case_distill_backup");
+    let reasoner = Arc::new(ConsolidateReasoner::new(items_reply(vec![
+        distill_reply_item(distill_case, &seed_map),
+    ])));
+    let handle = ok(Mind::open(&shared_store, &CallerId::new(OWNER), &mind_id).await)
+        .with_providers(MindProviders {
+            reasoner: Some(reasoner.clone()),
+            ..MindProviders::default()
+        });
+    let report = ok(handle
+        .consolidate(&consolidate_request(
+            SUBJECT,
+            None,
+            32,
+            ConsolidateTarget::Both,
+            "consolidate-shared-sqlite-1",
+        ))
+        .await);
+    assert!(
+        !report.replayed,
+        "fresh SharedSqlite consolidation is not a replay"
+    );
+    assert!(
+        !report.settled_knowledge_ids.is_empty(),
+        "SharedSqlite consolidation settles knowledge without a publisher"
+    );
+    assert_eq!(reasoner.calls(), 1, "reasoner must be called exactly once");
 }

@@ -764,6 +764,8 @@ pub struct ConsolidatePlan {
     pub proposals: Vec<ConsolidateProposal>,
     /// Whether more live Memory records remain beyond `max_records`.
     pub has_more: bool,
+    /// The carrier revision the snapshot served; cognition settlement CAS expects it.
+    pub carrier_revision: u64,
 }
 
 /// One piece of supplied evidence, already admitted to the caller's scope.
