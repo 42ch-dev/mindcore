@@ -1,6 +1,5 @@
 //! The client, its Mind handles and the data they exchange with JS.
 
-use std::collections::HashSet;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,7 +14,9 @@ use mindcore_runtime::{
 };
 #[cfg(feature = "deliberation")]
 use mindcore_runtime::{DomainLens, PolicyHook, Reasoner};
-use mindcore_runtime::{Embedder, HumanReviewPolicy, MindProviders, PromptModule};
+use mindcore_runtime::{
+    Embedder, HumanReviewPolicy, MindProviders, PromptModule, SpiError, compose_absorb_prompt,
+};
 use nsh_core::JsonValue;
 use nsh_core::element::{Instance, JsError, JsObject, PropEnum, class};
 use nsh_core::prelude::background;
@@ -424,12 +425,19 @@ impl MindcoreClient {
             providers.policy_hook = Some(Arc::new(HumanReviewPolicy));
         }
         if let Some(extensions) = prompt_extensions {
-            validate_prompt_extensions(&extensions)?;
-            providers = providers.with_prompt_extensions(
-                extensions
-                    .into_iter()
-                    .map(PromptExtensionInput::into_extension),
-            );
+            let extensions: Vec<PromptModule> = extensions
+                .into_iter()
+                .map(PromptExtensionInput::into_extension)
+                .collect();
+            if let Err(error) = compose_absorb_prompt(None, &extensions) {
+                return Err(match error {
+                    SpiError::InvalidInput(message) => {
+                        invalid_input("PROMPT_EXTENSION_INVALID", message)
+                    }
+                    other => invalid_input("PROMPT_EXTENSION_INVALID", other.to_string()),
+                });
+            }
+            providers = providers.with_prompt_extensions(extensions);
         }
 
         // One composition for the repository cache and the store: a handle opened over them must
@@ -2186,53 +2194,6 @@ fn host_principal(principal_id: &str, tenant: &str) -> Result<Principal, JsError
             format!("the caller principal does not decode: {error}"),
         )
     })
-}
-
-/// Reserved identifier prefix owned by Layer 2 built-in prompt modules.
-const RESERVED_EXTENSION_PREFIX: &str = "mindcore.";
-
-/// Validates Layer 3 prompt extensions before any filesystem access, matching the SPI validator.
-fn validate_prompt_extensions(extensions: &[PromptExtensionInput]) -> Result<(), JsError> {
-    let mut seen = HashSet::with_capacity(extensions.len());
-    for extension in extensions {
-        let id = extension.id.trim();
-        if id.is_empty() {
-            return Err(invalid_input(
-                "PROMPT_EXTENSION_INVALID",
-                "prompt extension id must not be empty",
-            ));
-        }
-        if id
-            .to_ascii_lowercase()
-            .starts_with(RESERVED_EXTENSION_PREFIX)
-        {
-            return Err(invalid_input(
-                "PROMPT_EXTENSION_INVALID",
-                format!(
-                    "prompt extension id '{id}' uses reserved prefix '{RESERVED_EXTENSION_PREFIX}'"
-                ),
-            ));
-        }
-        if extension.title.trim().is_empty() {
-            return Err(invalid_input(
-                "PROMPT_EXTENSION_INVALID",
-                format!("prompt extension '{id}' title must not be empty"),
-            ));
-        }
-        if extension.content.trim().is_empty() {
-            return Err(invalid_input(
-                "PROMPT_EXTENSION_INVALID",
-                format!("prompt extension '{id}' content must not be empty"),
-            ));
-        }
-        if !seen.insert(id) {
-            return Err(invalid_input(
-                "PROMPT_EXTENSION_INVALID",
-                format!("duplicate prompt extension id '{id}'"),
-            ));
-        }
-    }
-    Ok(())
 }
 
 /// A host string an operation names a path, id or identity with.
