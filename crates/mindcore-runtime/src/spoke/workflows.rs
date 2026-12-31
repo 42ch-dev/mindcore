@@ -12,37 +12,38 @@ use async_trait::async_trait;
 use chrono::Utc;
 use mindcore_base::boundary::CallerId;
 #[cfg(feature = "deliberation")]
-use mindcore_base::cognition::carrier_records;
-#[cfg(feature = "deliberation")]
 use mindcore_base::cognition::CARRIER_NAMESPACE;
-use mindcore_base::ids::{SpaceId, SubjectId};
+use mindcore_base::cognition::{carrier_records, derive_mind_state, mind_state_value, MindError};
+use mindcore_base::ids::{ContextId, SpaceId, SubjectId};
 use mindcore_base::ir::{
-    CandidateState, MemoryGrantRow, MemoryJournalRow, MemoryRepository, ReceiptKey, ReceiptRead,
-    ReceiptState,
+    CandidateState, MemoryGrantRow, MemoryJournalRow, MemoryRepository, PlacementSelection,
+    ReceiptKey, ReceiptRead, ReceiptState,
 };
 #[cfg(feature = "deliberation")]
 use mindcore_spi::DeliberateSnapshot;
 use mindcore_spi::{
     page_fact, AbsorbEscalation, AbsorbSnapshot, CandidateLifecycle, CaptureOutcome,
-    CapturedCandidate, CitedRecord, EmbeddingIdentity, KnowledgePack, KnowledgePin,
-    KnowledgeReadPlan, PageFact, PageVector, PageVectors, RecallSnapshot, RecordFill,
+    CapturedCandidate, CitedRecord, ConsolidateSnapshot, EmbeddingIdentity, KnowledgePack,
+    KnowledgePin, KnowledgeReadPlan, PageFact, PageVector, PageVectors, RecallSnapshot, RecordFill,
     SettledRecord, SettledRevision, SnapshotFact, SpiError, WorkflowBinding,
 };
 #[cfg(feature = "deliberation")]
-use mindcore_sqlite::{append_cognition, read_carrier_header, read_entry, StoreError};
+use mindcore_sqlite::{append_cognition, read_carrier_header, StoreError};
 use mindcore_sqlite::{
-    knowledge_pin, knowledge_release, vectors, ConnectionHandle, ConnectionLease,
-    KnowledgePinQuery, KnowledgeReleaseQuery, SqliteMemoryRepository, TransactionGuard,
-    SERVED_KNOWLEDGE_LIST_LIMIT,
+    knowledge_pin, knowledge_release, list_entries_in, read_entry, vectors, ConnectionHandle,
+    ConnectionLease, KnowledgePinQuery, KnowledgeReleaseQuery, SqliteMemoryRepository,
+    TransactionGuard, SERVED_KNOWLEDGE_LIST_LIMIT,
 };
 use serde_json::{json, Map, Value};
-use spoke_operations::{SpokeReject, SpokeRejectCode, SpokeResult};
+use spoke_operations::{
+    filter_knowledge_entries_by_scope, SpokeReject, SpokeRejectCode, SpokeResult,
+};
 #[cfg(feature = "deliberation")]
 use spoke_schemas::data::cognition::{CognitionReference, CognitionReferenceKind};
 use spoke_schemas::data::memory_candidate::PlacementScope;
 use spoke_schemas::{
-    MemoryCandidate, MemoryCandidatesDismissRequest, MemoryCandidatesReviewRequest,
-    MemoryCaptureRequest, MemoryRecallRequest, MemoryRecordsUpdateRequest, Principal,
+    KnowledgeEntry, MemoryCandidate, MemoryCandidatesDismissRequest, MemoryCandidatesReviewRequest,
+    MemoryCaptureRequest, MemoryGrant, MemoryRecallRequest, MemoryRecordsUpdateRequest, Principal,
     RetainedRecord, Scope,
 };
 
@@ -51,8 +52,6 @@ use crate::spoke::reject::Reject;
 use crate::spoke::{principal_id, MemoryAdapter, MemoryStage, Tx, KNOWLEDGE_READ};
 #[cfg(feature = "deliberation")]
 use crate::spoke::{KNOWLEDGE_WRITE, RECALL};
-#[cfg(feature = "deliberation")]
-use spoke_schemas::MemoryGrant;
 
 /// Publishes one intent's file targets and confirms them: `Ok(())` only when
 /// every target's exact bytes landed at its path.
@@ -71,6 +70,13 @@ const ABSORB_RRF_K: f64 = 60.0;
 
 /// Maximum `(record_id, revision)` pairs passed to one `read_record_vectors` call.
 const VECTOR_READ_CHUNK: usize = 512;
+
+/// The memory capability consolidation's bounded page read is admitted under.
+const CONSOLIDATE_RECALL: &str = "recall";
+
+/// The reserved document entry type and id prefix consolidation never exposes as knowledge.
+const CONSOLIDATE_DOCUMENT_TYPE: &str = "spec";
+const CONSOLIDATE_DOCUMENT_PREFIX: &str = "spec.";
 
 /// One admitted Mind as the registry row the `space_id` names: the collection its knowledge lives
 /// in and the carrier entry inside it.
@@ -624,7 +630,6 @@ impl MemoryWorkflowBinding {
     }
 
     /// Every live-admission candidate of `space_id`, read on `tx`.
-    #[cfg(feature = "deliberation")]
     async fn space_grants(
         &self,
         tx: &mut Tx<'_>,
@@ -1001,6 +1006,166 @@ impl MemoryWorkflowBinding {
             "recall transaction could not commit: {error}"
         )))
     }
+
+    /// The caller's live `recall` coverage for one consolidation page: the same selection
+    /// requirement `memory.recall` admits on, rechecked on the caller's transaction first.
+    async fn require_consolidate_recall(
+        &self,
+        transaction: &mut Tx<'_>,
+        principal: &Principal,
+        space_id: &str,
+        subject_id: &str,
+        placement: &PlacementSelection,
+    ) -> Result<(), SpiError> {
+        let space = SpaceId::new(space_id.to_string());
+        let grants = self.space_grants(transaction, space_id).await?;
+        let requirement =
+            admission::selection_requirement(CONSOLIDATE_RECALL, subject_id, placement);
+        let caller = principal_id(principal);
+        if !admission::covered(&grants, caller, space.as_str(), Utc::now(), &requirement) {
+            return Err(not_authorized(format!(
+                "principal {caller} holds no live {CONSOLIDATE_RECALL} grant covering subject \
+                 {subject_id}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// One authorized consolidation read on the caller's transaction: ACL-first live `recall` +
+    /// `knowledge_read`, then the bounded live Memory page, the admitted live non-spec
+    /// non-carrier Knowledge entries, the carrier's current-view cognition and derived
+    /// `MindState`.
+    async fn consolidate_snapshot_in(
+        &self,
+        transaction: &mut Tx<'_>,
+        principal: &Principal,
+        space_id: &str,
+        subject_id: &str,
+        context: Option<&str>,
+        max_records: usize,
+    ) -> Result<ConsolidateSnapshot, SpiError> {
+        let (collection, carrier_entry_id) = self
+            .carrier_location(transaction, space_id)
+            .await?
+            .ok_or_else(|| SpiError::Settlement(Reject::admission_refusal().into_spoke()))?;
+        let placement = match context {
+            Some(context_id) => PlacementSelection::SelectedContexts {
+                context_ids: vec![ContextId::new(context_id)],
+                include_shared: true,
+            },
+            None => PlacementSelection::SubjectAll,
+        };
+        self.adapter
+            .require_space_grants(transaction, principal, space_id, &[KNOWLEDGE_READ])
+            .await?;
+        self.require_consolidate_recall(transaction, principal, space_id, subject_id, &placement)
+            .await?;
+        let limit = max_records.max(1).saturating_add(1);
+        let page_size = limit.min(crate::spoke::policy::MAX_PAGE_SIZE_BOUND.get() as usize) as u64;
+        let selection = match context {
+            Some(context_id) => json!({
+                "mode": "selected_contexts",
+                "context_ids": [context_id],
+                "include_shared": true,
+            }),
+            None => json!({ "mode": "subject_all" }),
+        };
+        let mut records: Vec<RetainedRecord> = Vec::with_capacity(limit);
+        let mut cursor: Option<String> = None;
+        loop {
+            let mut request = json!({
+                "space_id": space_id,
+                "subject_id": subject_id,
+                "selection": selection,
+                "budget": { "max_items": page_size },
+            });
+            if let Some(cursor) = &cursor {
+                request["cursor"] = json!(cursor);
+            }
+            let body = ready(
+                self.adapter.recall(transaction, principal, request).await,
+                "memory.recall",
+            )?;
+            let Value::Object(object) = body else {
+                return Err(internal(
+                    "memory.recall ready stage is not a response object".to_string(),
+                ));
+            };
+            let next_cursor = object
+                .get("next_cursor")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let page_records = decode_records(Value::Object(object))?;
+            records.extend(
+                page_records
+                    .into_iter()
+                    .filter(|record| matches!(record, RetainedRecord::LiveRecord(_))),
+            );
+            if records.len() > max_records {
+                break;
+            }
+            match next_cursor {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+        let has_more = records.len() > max_records;
+        if has_more {
+            records.truncate(max_records);
+        }
+        let entries = match list_entries_in(&mut *transaction, &collection).await {
+            SpokeResult::Ok(entries) => entries,
+            SpokeResult::Reject(reject) => return Err(SpiError::Settlement(reject)),
+        };
+        let scope = match &self.knowledge_scope {
+            Some(scope) => scope.clone(),
+            None => crate::base_scope(space_id.to_string()),
+        };
+        let admitted = match filter_knowledge_entries_by_scope(&entries, &scope) {
+            SpokeResult::Ok(admitted) => admitted,
+            SpokeResult::Reject(reject) => return Err(SpiError::Settlement(reject)),
+        };
+        let knowledge: Vec<KnowledgeEntry> = admitted
+            .into_iter()
+            .filter(|entry| {
+                entry.entry_id != carrier_entry_id
+                    && entry.entry_type != CONSOLIDATE_DOCUMENT_TYPE
+                    && !entry.entry_id.starts_with(CONSOLIDATE_DOCUMENT_PREFIX)
+            })
+            .cloned()
+            .collect();
+        let carrier = match read_entry(&mut *transaction, &collection, &carrier_entry_id).await {
+            SpokeResult::Ok(carrier) => carrier,
+            SpokeResult::Reject(reject) => return Err(SpiError::Settlement(reject)),
+        };
+        let carrier_revision = carrier.revision.ok_or_else(|| {
+            internal(format!(
+                "carrier {carrier_entry_id} holds no assigned revision"
+            ))
+        })?;
+        let cognition = carrier_records(&carrier);
+        let mind_state = match derive_mind_state(&carrier) {
+            Ok(view) => Some(mind_state_value(&view, space_id).map_err(|error| {
+                internal(format!(
+                    "the mind state of {carrier_entry_id} cannot be projected: {error}"
+                ))
+            })?),
+            Err(MindError::NoRecords) => None,
+            Err(error) => {
+                return Err(internal(format!(
+                    "carrier {carrier_entry_id} cannot be derived: {error}"
+                )))
+            }
+        };
+        Ok(ConsolidateSnapshot {
+            records,
+            knowledge,
+            cognition,
+            mind_state,
+            carrier_revision,
+            has_more,
+        })
+    }
 }
 
 #[async_trait]
@@ -1095,6 +1260,104 @@ impl WorkflowBinding for MemoryWorkflowBinding {
         .await;
         finish_transaction!(transaction, page, |_, error| internal(format!(
             "vector read transaction could not commit: {error}"
+        )))
+    }
+
+    async fn consolidate_snapshot(
+        &self,
+        principal: &Principal,
+        space_id: &str,
+        subject_id: &str,
+        context: Option<&str>,
+        max_records: usize,
+    ) -> Result<ConsolidateSnapshot, SpiError> {
+        let mut lease = self.lease().await?;
+        let mut transaction = Self::begin(&mut lease, "BEGIN").await?;
+        let snapshot = self
+            .consolidate_snapshot_in(
+                &mut transaction,
+                principal,
+                space_id,
+                subject_id,
+                context,
+                max_records,
+            )
+            .await;
+        finish_transaction!(transaction, snapshot, |_, error| internal(format!(
+            "consolidation snapshot transaction could not commit: {error}"
+        )))
+    }
+
+    async fn consolidate_vectors(
+        &self,
+        principal: &Principal,
+        space_id: &str,
+        subject_id: &str,
+        context: Option<&str>,
+        max_records: usize,
+        identity: &EmbeddingIdentity,
+        expected: &[PageFact],
+    ) -> Result<PageVectors, SpiError> {
+        let identity_hash = vector_identity(identity)?;
+        let mut lease = self.lease().await?;
+        let mut transaction = Self::begin(&mut lease, "BEGIN").await?;
+        let page = async {
+            let snapshot = self
+                .consolidate_snapshot_in(
+                    &mut transaction,
+                    principal,
+                    space_id,
+                    subject_id,
+                    context,
+                    max_records,
+                )
+                .await?;
+            if page_fact(&snapshot.records) != expected {
+                return Err(revision_conflict(
+                    "the authorized consolidation page moved while the query was embedded; retry \
+                     the consolidation",
+                ));
+            }
+            let live_pairs: Vec<(&str, u64)> = snapshot
+                .records
+                .iter()
+                .filter_map(|record| match record {
+                    RetainedRecord::LiveRecord(live) => {
+                        Some((live.record_id.as_str(), live.revision.get()))
+                    }
+                    RetainedRecord::TombstonedRecord(_) => None,
+                })
+                .collect();
+            let stored = match vectors::read_record_vectors(
+                &mut **transaction,
+                &identity_hash,
+                &live_pairs,
+                identity.dim,
+            )
+            .await
+            {
+                SpokeResult::Ok(vectors) => vectors,
+                SpokeResult::Reject(reject) => return Err(SpiError::Settlement(reject)),
+            };
+            let mut stored = stored.into_iter();
+            let rows = snapshot
+                .records
+                .into_iter()
+                .map(|record| {
+                    let vector = match &record {
+                        RetainedRecord::LiveRecord(_) => {
+                            stored.next().expect("one lookup per live record")
+                        }
+                        RetainedRecord::TombstonedRecord(_) => None,
+                    };
+                    PageVector { record, vector }
+                })
+                .collect();
+            Ok(rows)
+        }
+        .await;
+        finish_transaction!(transaction, page, |_, error| internal(format!(
+            "consolidation vector read transaction could not commit: {error}"
         )))
     }
 

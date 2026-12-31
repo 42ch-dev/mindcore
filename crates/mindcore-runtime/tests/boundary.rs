@@ -910,6 +910,9 @@ fn four_write_boundaries_are_present() {
                 // Sweeps already-pending candidates for one subject through the same outside-tx
                 // hybrid snapshot, lens, policy and settlement seam as `absorb`.
                 "absorb_pending",
+                // Reads one bounded, ACL-admitted snapshot and returns validated proposals
+                // without writing; `Mind::consolidate` settles them through existing writes.
+                "consolidate",
                 "deliberate",
                 "route_recall",
                 "page_fact",
