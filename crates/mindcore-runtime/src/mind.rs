@@ -2640,31 +2640,47 @@ impl Mind {
                     });
                     settled_knowledge_ids.push(entry_id.clone());
                     if let Some(old_id) = supersedes_entry_id {
-                        let old = match self.knowledge_get(old_id, None).await {
-                            SpokeResult::Ok(entry) => entry,
-                            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-                        };
-                        let old_revision = match old.revision {
-                            Some(revision) => revision,
-                            None => {
-                                return reject(
-                                    SpokeRejectCode::InternalError,
-                                    format!("knowledge entry {old_id} holds no assigned revision"),
-                                    "terminal",
-                                )
-                            }
-                        };
                         let supersede_key = consolidate_item_key(
                             request.idempotency_key,
                             index,
                             "knowledge_supersede",
                         );
-                        match self
-                            .knowledge_supersede(old_id, old_revision, &entry_id, &supersede_key)
+                        let replayed = match self
+                            .replayed_supersede_item(&supersede_key, old_id, &entry_id)
                             .await
                         {
-                            SpokeResult::Ok(_) => {}
+                            SpokeResult::Ok(replayed) => replayed,
                             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                        };
+                        if !replayed {
+                            let old = match self.knowledge_get(old_id, None).await {
+                                SpokeResult::Ok(entry) => entry,
+                                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                            };
+                            let old_revision = match old.revision {
+                                Some(revision) => revision,
+                                None => {
+                                    return reject(
+                                        SpokeRejectCode::InternalError,
+                                        format!(
+                                            "knowledge entry {old_id} holds no assigned revision"
+                                        ),
+                                        "terminal",
+                                    )
+                                }
+                            };
+                            match self
+                                .knowledge_supersede(
+                                    old_id,
+                                    old_revision,
+                                    &entry_id,
+                                    &supersede_key,
+                                )
+                                .await
+                            {
+                                SpokeResult::Ok(_) => {}
+                                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                            }
                         }
                         items.push(ConsolidateItemOutcome::KnowledgeSuperseded {
                             entry_id: entry_id.clone(),
@@ -2846,6 +2862,55 @@ impl Mind {
         match cognition_replay_outcome(result, MemoryWriteReceipt::of(receipt)) {
             SpokeResult::Ok(outcome) => SpokeResult::Ok(Some(outcome)),
             SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        }
+    }
+
+    /// Whether the committed `knowledge_supersede` leg of one derived consolidate item key
+    /// already retired `old_id` in favour of `entry_id`. A committed receipt naming another
+    /// target or successor is changed Reasoner output under the same key and fails closed.
+    async fn replayed_supersede_item(
+        &self,
+        idempotency_key: &str,
+        old_id: &str,
+        entry_id: &str,
+    ) -> SpokeResult<bool> {
+        let mut lease = match self.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return retryable_internal("mind storage is unavailable"),
+        };
+        let mut guard = match TransactionGuard::begin(&mut lease, "BEGIN DEFERRED").await {
+            Ok(guard) => guard,
+            Err(error) => {
+                return retryable_internal(format!(
+                    "knowledge supersede receipt transaction could not begin: {error}"
+                ))
+            }
+        };
+        let key = ReceiptKey {
+            space: SpaceId::new(self.row.id.as_str()),
+            requester: self.caller.clone(),
+            operation: KNOWLEDGE_SUPERSEDE_OPERATION.to_owned(),
+            idempotency_key: idempotency_key.to_owned(),
+        };
+        let read = LocalExecutor::run(SqliteMemoryRepository.review_receipt(&mut *guard, &key));
+        let _ = guard.rollback().await;
+        let receipt = match read {
+            Ok(Some(ReceiptRead::Retained(receipt))) => *receipt,
+            Ok(_) => return SpokeResult::Ok(false),
+            Err(_) => {
+                return retryable_internal("the knowledge supersede receipt could not be read")
+            }
+        };
+        let result = match &receipt.state {
+            ReceiptState::Committed { result, .. } => result,
+            _ => return SpokeResult::Ok(false),
+        };
+        let recorded_old = result.get("entry_id").and_then(Value::as_str);
+        let recorded_new = result.get("superseded_by").and_then(Value::as_str);
+        if recorded_old == Some(old_id) && recorded_new == Some(entry_id) {
+            SpokeResult::Ok(true)
+        } else {
+            knowledge_put_conflict()
         }
     }
 

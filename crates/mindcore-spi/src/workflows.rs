@@ -474,6 +474,19 @@ pub trait WorkflowBinding: Send + Sync {
         }))
     }
 
+    /// The `superseded_by` successor of a retired entry in `space_id`'s knowledge collection,
+    /// or `None` when the row is missing or still live. Consolidation uses it to accept a
+    /// same-key retry whose Reasoner output still names a target this key's committed leg
+    /// already retired. A binding that does not serve the leg answers `Ok(None)`.
+    async fn retired_knowledge_superseded_by(
+        &self,
+        _principal: &Principal,
+        _space_id: &str,
+        _entry_id: &str,
+    ) -> Result<Option<String>, SpiError> {
+        Ok(None)
+    }
+
     /// Read one deliberation snapshot: the subject's authorized memory page
     /// and the caller's admitted holder carrier, on one transaction.
     ///
@@ -1737,8 +1750,27 @@ impl SpiMindWorkflows {
                 output_schema: &schema,
             })
             .await?;
-        let items = consolidate_items(&reply, request, space_id, &snapshot)?;
-        let admitted = admitted_consolidate_ids(&live_records, &snapshot.knowledge);
+        let items = consolidate_items(
+            &reply,
+            request,
+            space_id,
+            &snapshot,
+            self.binding.as_ref(),
+            principal,
+        )
+        .await?;
+        let mut admitted = admitted_consolidate_ids(&live_records, &snapshot.knowledge);
+        for item in &items {
+            if let ConsolidateItem::Distill {
+                supersedes_entry_id: Some(id),
+                ..
+            } = item
+            {
+                if !admitted.iter().any(|known| known == id) {
+                    admitted.push(id.clone());
+                }
+            }
+        }
         let admitted_slice: Vec<&str> = admitted.iter().map(String::as_str).collect();
         let fallback = BoundedAutoPolicy;
         let policy: &dyn PolicyHook = caps.policy_hook.unwrap_or(&fallback);
@@ -2528,11 +2560,13 @@ fn admitted_consolidate_ids(
 
 /// Validate the closed consolidation reply and stamp every accepted item.
 /// Any malformed item fails the whole reply closed with zero proposals.
-fn consolidate_items(
+async fn consolidate_items(
     reply: &Value,
     request: &ConsolidateRequest<'_>,
     space_id: &str,
     snapshot: &ConsolidateSnapshot,
+    binding: &dyn WorkflowBinding,
+    principal: &Principal,
 ) -> Result<Vec<ConsolidateItem>, SpiError> {
     let live_ids: HashSet<String> = snapshot
         .records
@@ -2632,23 +2666,6 @@ fn consolidate_items(
                         "distill_knowledge must cite at least one record",
                     ));
                 }
-                let supersedes_entry_id = match object.get("supersedes_entry_id") {
-                    None => None,
-                    Some(value) => {
-                        let id = value
-                            .as_str()
-                            .filter(|id| !id.trim().is_empty())
-                            .ok_or_else(|| {
-                                invalid_verdict("supersedes_entry_id must be a nonempty string")
-                            })?;
-                        if id.starts_with("spec.") || !knowledge_ids.contains(id) {
-                            return Err(invalid_verdict(format!(
-                                "supersedes_entry_id {id} is not a live admitted knowledge entry"
-                            )));
-                        }
-                        Some(id.to_string())
-                    }
-                };
                 let digest = blake3::hash(
                     format!(
                         "{space_id}|{}|{}|{index}",
@@ -2658,6 +2675,34 @@ fn consolidate_items(
                 );
                 let hex = digest.to_hex().to_string();
                 let entry_id = format!("ke_consolidate_{}", &hex[..16]);
+                let supersedes_entry_id = match object.get("supersedes_entry_id") {
+                    None => None,
+                    Some(value) => {
+                        let id = value
+                            .as_str()
+                            .filter(|id| !id.trim().is_empty())
+                            .ok_or_else(|| {
+                                invalid_verdict("supersedes_entry_id must be a nonempty string")
+                            })?;
+                        if id.starts_with("spec.") {
+                            return Err(invalid_verdict(format!(
+                                "supersedes_entry_id {id} is not a live admitted knowledge entry"
+                            )));
+                        }
+                        if !knowledge_ids.contains(id) {
+                            let retired_to = binding
+                                .retired_knowledge_superseded_by(principal, space_id, id)
+                                .await?;
+                            if retired_to.as_deref() != Some(entry_id.as_str()) {
+                                return Err(invalid_verdict(format!(
+                                    "supersedes_entry_id {id} is not a live admitted knowledge \
+                                     entry"
+                                )));
+                            }
+                        }
+                        Some(id.to_string())
+                    }
+                };
                 let entry_value = json!({
                     "schema_version": 1,
                     "entry_id": entry_id,

@@ -30,9 +30,9 @@ use mindcore_spi::{
 #[cfg(feature = "deliberation")]
 use mindcore_sqlite::{append_cognition, read_carrier_header, StoreError};
 use mindcore_sqlite::{
-    knowledge_pin, knowledge_release, list_entries_in, read_entry, vectors, ConnectionHandle,
-    ConnectionLease, KnowledgePinQuery, KnowledgeReleaseQuery, SqliteMemoryRepository,
-    TransactionGuard, SERVED_KNOWLEDGE_LIST_LIMIT,
+    knowledge_pin, knowledge_release, list_entries_in, read_entry, retirement_successors_of,
+    vectors, ConnectionHandle, ConnectionLease, KnowledgePinQuery, KnowledgeReleaseQuery,
+    SqliteMemoryRepository, TransactionGuard, SERVED_KNOWLEDGE_LIST_LIMIT,
 };
 use serde_json::{json, Map, Value};
 use spoke_operations::{
@@ -1290,6 +1290,34 @@ impl WorkflowBinding for MemoryWorkflowBinding {
             .await;
         finish_transaction!(transaction, snapshot, |_, error| internal(format!(
             "consolidation snapshot transaction could not commit: {error}"
+        )))
+    }
+
+    async fn retired_knowledge_superseded_by(
+        &self,
+        principal: &Principal,
+        space_id: &str,
+        entry_id: &str,
+    ) -> Result<Option<String>, SpiError> {
+        let mut lease = self.lease().await?;
+        let mut transaction = Self::begin(&mut lease, "BEGIN").await?;
+        let answer = async {
+            let collection = self
+                .carrier_collection(&mut transaction, space_id)
+                .await?
+                .ok_or_else(|| SpiError::Settlement(Reject::admission_refusal().into_spoke()))?;
+            self.adapter
+                .require_space_grants(&mut transaction, principal, space_id, &[KNOWLEDGE_READ])
+                .await?;
+            match retirement_successors_of(&mut transaction, &collection, entry_id).await {
+                SpokeResult::Ok(Some(successors)) => Ok(successors.into_iter().next()),
+                SpokeResult::Ok(None) => Ok(None),
+                SpokeResult::Reject(reject) => Err(SpiError::Settlement(reject)),
+            }
+        }
+        .await;
+        finish_transaction!(transaction, answer, |_, error| internal(format!(
+            "retired knowledge lookup transaction could not commit: {error}"
         )))
     }
 

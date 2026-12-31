@@ -2764,3 +2764,242 @@ async fn partial_success_same_key_retry_replays_cleanly() {
         "only the replayed record, the out-of-band bump and the newly settled record exist"
     );
 }
+
+// ---------------------------------------------------------------------------
+// 17. Partial-success same-key retry replays the committed supersede leg
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn partial_success_same_key_retry_replays_committed_supersede() {
+    let fixture = load_fixture();
+    let (_dir, db_path, store, space_id, seed_map) = seeded_store(&fixture, None).await;
+    let mind_id = MindId::new(space_id.clone());
+    let base = ok(Mind::open(&store, &CallerId::new(OWNER), &mind_id).await);
+    let carrier_id = base.carrier_entry_id().to_owned();
+    let before_live = live_entry_ids(&ok(base.knowledge_list().await));
+    assert!(
+        before_live.contains("ke_stale_backup_policy"),
+        "the stale backup entry starts live"
+    );
+    let distill_case = case(&fixture, "case_distill_backup");
+    let cognition_case = case(&fixture, "case_append_cognition_backup");
+    let reply = items_reply(vec![
+        distill_reply_item(distill_case, &seed_map),
+        cognition_reply_item(
+            cognition_case,
+            &seed_map,
+            &carrier_id,
+            &space_id,
+            "cog_supersede_retry",
+        ),
+    ]);
+    let mut changed_case = distill_case.clone();
+    changed_case.supersedes_entry_id = Some("ke_unrelated_office_policy".to_owned());
+    let changed_reply = items_reply(vec![
+        distill_reply_item(&changed_case, &seed_map),
+        cognition_reply_item(
+            cognition_case,
+            &seed_map,
+            &carrier_id,
+            &space_id,
+            "cog_supersede_retry",
+        ),
+    ]);
+    let evidence_ids = cited_record_ids(cognition_case, &seed_map);
+    let embedder = Arc::new(CarrierBumpingEmbedder::from_fixture(
+        &fixture,
+        db_path,
+        mind_id.clone(),
+        space_id.clone(),
+        carrier_id,
+        evidence_ids,
+    ));
+    let key = "consolidate-supersede-retry-1";
+    let request = consolidate_request(SUBJECT, None, 32, ConsolidateTarget::Both, key);
+    let reasoner = Arc::new(ConsolidateReasoner::new(reply.clone()));
+    let handle = ok(Mind::open(&store, &CallerId::new(OWNER), &mind_id).await).with_providers(
+        MindProviders {
+            embedder: Some(embedder.clone() as Arc<dyn Embedder>),
+            reasoner: Some(reasoner.clone()),
+            ..MindProviders::default()
+        },
+    );
+
+    // First call settles the distill+supersede item, then fails the later cognition item stale
+    // because the out-of-band carrier bump during the distilled entry's auto-fill moved the
+    // carrier revision; no top-level receipt commits.
+    let reject = reject_of(handle.consolidate(&request).await);
+    assert_eq!(
+        reject.code,
+        SpokeRejectCode::StoredRevisionStale,
+        "the later cognition item must fail its stale carrier CAS: {reject:?}"
+    );
+    assert_eq!(reasoner.calls(), 1, "reasoner must run once");
+    let live_after_first = live_entry_ids(&ok(handle.knowledge_list().await));
+    let new_entry_ids: BTreeSet<String> =
+        live_after_first.difference(&before_live).cloned().collect();
+    assert_eq!(
+        new_entry_ids.len(),
+        1,
+        "the distilled knowledge entry committed before the later item failed"
+    );
+    let new_entry_id = new_entry_ids.into_iter().next().expect("new entry id");
+    assert!(
+        !live_after_first.contains("ke_stale_backup_policy"),
+        "the supersede leg retired the stale entry"
+    );
+    let retired_after_first = ok(handle
+        .knowledge_list_retired(NonZeroU32::new(16).unwrap(), None)
+        .await)
+    .entries;
+    assert_eq!(
+        retired_after_first.len(),
+        1,
+        "only the superseded entry is retired"
+    );
+    assert_eq!(retired_after_first[0].entry_id, "ke_stale_backup_policy");
+    assert_eq!(
+        retired_after_first[0].superseded_by.as_deref(),
+        Some(new_entry_id.as_str()),
+        "the retired entry points to the distilled successor"
+    );
+    let mut records_after_first: Vec<String> = ok(handle.cognition_read().await)
+        .expect("cognition present after the out-of-band bump")
+        .records
+        .iter()
+        .filter_map(|record| record["record_id"].as_str().map(str::to_owned))
+        .collect();
+    records_after_first.sort();
+    assert_eq!(
+        records_after_first,
+        vec!["cog_partial_out_of_band".to_owned()],
+        "only the out-of-band bump committed before the later item failed"
+    );
+
+    // A changed Reasoner output under the same key fails closed with IDEMPOTENCY_CONFLICT
+    // (and proves the top-level receipt is absent: a matching request would otherwise replay).
+    let changed_reasoner = Arc::new(ConsolidateReasoner::new(changed_reply));
+    let changed_handle = ok(Mind::open(&store, &CallerId::new(OWNER), &mind_id).await)
+        .with_providers(MindProviders {
+            embedder: Some(embedder.clone() as Arc<dyn Embedder>),
+            reasoner: Some(changed_reasoner.clone()),
+            ..MindProviders::default()
+        });
+    let conflict = reject_of(changed_handle.consolidate(&request).await);
+    assert_eq!(
+        conflict.code,
+        SpokeRejectCode::IdempotencyConflict,
+        "changed Reasoner output under the same key must fail closed: {conflict:?}"
+    );
+    assert_eq!(changed_reasoner.calls(), 1, "reasoner must run once");
+    let live_after_conflict = live_entry_ids(&ok(changed_handle.knowledge_list().await));
+    assert_eq!(
+        live_after_conflict, live_after_first,
+        "the conflicting retry must write nothing"
+    );
+    let retired_after_conflict = ok(changed_handle
+        .knowledge_list_retired(NonZeroU32::new(16).unwrap(), None)
+        .await)
+    .entries;
+    assert_eq!(
+        retired_after_conflict.len(),
+        1,
+        "the conflicting retry must retire nothing"
+    );
+    assert_eq!(
+        ok(changed_handle.cognition_read().await)
+            .expect("cognition present")
+            .records
+            .len(),
+        1,
+        "the conflicting retry must append no cognition record"
+    );
+
+    // Retrying the same key and request with the same Reasoner output replays the committed
+    // knowledge put and supersede receipts (no knowledge_get on the retired entry) and settles
+    // the remaining cognition item.
+    let retry_reasoner = Arc::new(ConsolidateReasoner::new(reply));
+    let retry_handle = ok(Mind::open(&store, &CallerId::new(OWNER), &mind_id).await)
+        .with_providers(MindProviders {
+            embedder: Some(embedder.clone() as Arc<dyn Embedder>),
+            reasoner: Some(retry_reasoner.clone()),
+            ..MindProviders::default()
+        });
+    let report = ok(retry_handle.consolidate(&request).await);
+    assert!(
+        !report.replayed,
+        "a retry after a partial failure is a fresh settlement, not a top-level replay"
+    );
+    assert_eq!(retry_reasoner.calls(), 1, "reasoner must run once");
+    assert_eq!(
+        report.settled_knowledge_ids,
+        vec![new_entry_id.clone()],
+        "the report lists the replayed knowledge entry"
+    );
+    assert_eq!(
+        report.superseded_knowledge_ids,
+        vec!["ke_stale_backup_policy".to_owned()],
+        "the report lists the replayed superseded entry"
+    );
+    assert!(
+        matches!(
+            &report.items[0],
+            ConsolidateItemOutcome::KnowledgeDistilled { entry_id, .. }
+                if *entry_id == new_entry_id
+        ),
+        "the replayed knowledge item settles in the report"
+    );
+    assert!(
+        matches!(
+            &report.items[1],
+            ConsolidateItemOutcome::KnowledgeSuperseded {
+                entry_id,
+                superseded_entry_id,
+                ..
+            } if *entry_id == new_entry_id && superseded_entry_id == "ke_stale_backup_policy"
+        ),
+        "the replayed supersede item settles in the report"
+    );
+    assert!(
+        matches!(
+            &report.items[2],
+            ConsolidateItemOutcome::CognitionAppended { record_id, .. }
+                if record_id == "cog_supersede_retry"
+        ),
+        "the later cognition item settles in the report"
+    );
+    let live_after_retry = live_entry_ids(&ok(retry_handle.knowledge_list().await));
+    assert_eq!(
+        live_after_retry, live_after_first,
+        "the replayed put must not mint a duplicate knowledge entry"
+    );
+    let retired_after_retry = ok(retry_handle
+        .knowledge_list_retired(NonZeroU32::new(16).unwrap(), None)
+        .await)
+    .entries;
+    assert_eq!(
+        retired_after_retry.len(),
+        1,
+        "the replayed supersede must not retire another entry"
+    );
+    assert_eq!(
+        retired_after_retry[0].superseded_by.as_deref(),
+        Some(new_entry_id.as_str()),
+        "the retired entry still points to the same distilled successor"
+    );
+    let mut record_ids: Vec<String> = ok(retry_handle.cognition_read().await)
+        .expect("cognition present")
+        .records
+        .iter()
+        .filter_map(|record| record["record_id"].as_str().map(str::to_owned))
+        .collect();
+    record_ids.sort();
+    assert_eq!(
+        record_ids,
+        vec![
+            "cog_partial_out_of_band".to_owned(),
+            "cog_supersede_retry".to_owned()
+        ],
+        "only the out-of-band bump and the newly settled cognition record exist"
+    );
+}
