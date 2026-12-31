@@ -968,6 +968,7 @@ fn library_composition_advertises_installed_capabilities_and_custom_tools() {
             reasoner: Some(Arc::new(TestReasoner)),
             policy_hook: Some(Arc::new(AutoPolicy)),
             lens: None,
+            ..MindProviders::default()
         })
         .server_name("acme-mind")
         .server_version("acme-cli")

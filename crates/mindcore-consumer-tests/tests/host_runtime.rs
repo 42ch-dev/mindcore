@@ -261,6 +261,7 @@ fn runtime_only_bare_deadline_refusal() {
         reasoner: Some(&reasoner),
         router: None,
         policy_hook: Some(&policy),
+        prompt_extensions: &[],
         services: &services,
     };
     let principal: Principal = serde_json::from_value(json!({

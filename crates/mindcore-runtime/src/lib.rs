@@ -160,8 +160,11 @@ pub use mindcore_spi::{
 // embedder, reasoner and lens without naming `mindcore-spi` or the workflow binding.
 #[cfg(feature = "spoke")]
 pub use mindcore_spi::{
-    AbsorbCandidateOutcome, CognitiveTaskKind, ContextPack, DomainLens, Embedder,
-    EmbeddingIdentity, LensOutput, ProposalDraft, Recommendation,
+    builtin_absorb_modules, compose_absorb_prompt, AbsorbCandidateOutcome, AbsorbEscalation,
+    AbsorbPendingItem, AbsorbPendingReport, AbsorbPendingRequest, AbsorbPromptComposer,
+    BoundedAutoPolicy, CognitiveTaskKind, ComposedPrompt, ContextPack, DefaultPolicy, DomainLens,
+    Embedder, EmbeddingIdentity, HumanReviewPolicy, LensOutput, PromptExtension, PromptLayer,
+    PromptModule, ProposalDraft, Recommendation, MEMORY_PROMOTE_METHODOLOGY,
 };
 #[cfg(feature = "deliberation")]
 pub use mindcore_spi::{DeliberateOutcome, Evidence};

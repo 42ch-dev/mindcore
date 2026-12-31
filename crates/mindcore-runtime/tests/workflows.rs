@@ -20,8 +20,8 @@ use mindcore_base::knowledge::KnowledgeScope;
 use mindcore_runtime::spoke::{MemoryAdapter, MemoryStage, MemoryWorkflowBinding};
 use mindcore_spi::{
     AbsorbCandidateOutcome, CognitiveTaskKind, Embedder, EmbeddingIdentity, HostServices,
-    MindCapabilities, PolicyDecision, PolicyHook, Reasoner, SettlementDraft, SpiError,
-    SpiMindWorkflows, StructuredReasonRequest, WorkflowBinding,
+    HumanReviewPolicy, MindCapabilities, PolicyDecision, PolicyHook, Reasoner, SettlementDraft,
+    SpiError, SpiMindWorkflows, StructuredReasonRequest, WorkflowBinding,
 };
 use mindcore_sqlite::{
     ConnectionHandle, MindStore, ScopedKnowledgeStore, SqliteMemoryRepository,
@@ -43,6 +43,7 @@ fn bare_caps() -> MindCapabilities<'static> {
         reasoner: None,
         router: None,
         policy_hook: None,
+        prompt_extensions: &[],
         services: bare_services(),
     }
 }
@@ -2008,6 +2009,57 @@ async fn default_policy_leaves_the_candidate_pending() {
         .await
         .expect("absorb");
 
+    let [AbsorbCandidateOutcome::Settled {
+        candidate_id,
+        record_ids,
+    }] = outcomes.as_slice()
+    else {
+        panic!("expected default BoundedAutoPolicy to settle candidate, got {outcomes:?}");
+    };
+    assert_eq!(record_ids.len(), 1);
+    assert_eq!(harness.candidate_status(candidate_id).await, "consumed");
+    assert_eq!(harness.count_from("memory_records").await, 2);
+    assert_eq!(
+        harness
+            .count_from("memory_receipts WHERE op = 'memory.candidates.review'")
+            .await,
+        1
+    );
+    assert_eq!(
+        harness
+            .count_from("memory_journal WHERE state = 'pending'")
+            .await,
+        0
+    );
+}
+
+#[tokio::test]
+async fn human_review_policy_leaves_the_candidate_pending() {
+    let harness = granted_harness().await;
+    let workflows = harness.absorb_binding();
+    let reasoner = FixedReasoner::new(
+        json!({ "action": "promote", "evidence_ids": ["rec_gate"] }),
+        &harness.connection,
+    );
+    let policy = HumanReviewPolicy;
+    let caps = MindCapabilities {
+        services: bare_services(),
+        router: None,
+        reasoner: Some(&reasoner),
+        policy_hook: Some(&policy),
+        ..bare_caps()
+    };
+
+    let outcomes = workflows
+        .absorb(
+            &principal(),
+            &capture("cap_review_human", "the north gate is closed at dusk"),
+            None,
+            &caps,
+        )
+        .await
+        .expect("absorb");
+
     let [AbsorbCandidateOutcome::Pending { candidate_id }] = outcomes.as_slice() else {
         panic!("expected one pending candidate, got {outcomes:?}");
     };
@@ -2378,59 +2430,168 @@ async fn a_binding_without_a_publisher_refuses_before_staging_anything() {
         SpiMindWorkflows::new(MemoryWorkflowBinding::new(harness.connection.clone(), true));
     let policy = AutoPolicy;
 
-    for (verdict, key, text) in [
-        (
-            json!({ "action": "promote", "evidence_ids": ["rec_gate"] }),
-            "cap_no_publisher",
-            "the north gate is closed at dusk",
-        ),
-        (
-            json!({
-                "action": "update",
-                "record_id": "rec_gate",
-                "evidence_ids": ["rec_gate"]
-            }),
-            "cap_no_publisher_update",
-            "the north gate shuts at dusk",
-        ),
-    ] {
-        let reasoner = FixedReasoner::new(verdict, &harness.connection);
-        let caps = MindCapabilities {
-            services: bare_services(),
-            router: None,
-            reasoner: Some(&reasoner),
-            policy_hook: Some(&policy),
-            ..bare_caps()
-        };
+    let promote_reasoner = FixedReasoner::new(
+        json!({ "action": "promote", "evidence_ids": ["rec_gate"] }),
+        &harness.connection,
+    );
+    let promote_caps = MindCapabilities {
+        services: bare_services(),
+        router: None,
+        reasoner: Some(&promote_reasoner),
+        policy_hook: Some(&policy),
+        ..bare_caps()
+    };
+    let promoted = workflows
+        .absorb(
+            &principal(),
+            &capture("cap_no_publisher", "the north gate is closed at dusk"),
+            None,
+            &promote_caps,
+        )
+        .await
+        .expect("publisher-less promote settles atomically in SQLite");
+    assert!(matches!(
+        promoted.as_slice(),
+        [AbsorbCandidateOutcome::Settled { record_ids, .. }] if record_ids.len() == 1
+    ));
 
-        let error = workflows
-            .absorb(&principal(), &capture(key, text), None, &caps)
-            .await
-            .expect_err("a binding without a publisher must refuse");
-
-        assert!(matches!(error, SpiError::InvalidInput(_)));
-    }
+    let update_reasoner = FixedReasoner::new(
+        json!({
+            "action": "update",
+            "record_id": "rec_gate",
+            "evidence_ids": ["rec_gate"]
+        }),
+        &harness.connection,
+    );
+    let update_caps = MindCapabilities {
+        services: bare_services(),
+        router: None,
+        reasoner: Some(&update_reasoner),
+        policy_hook: Some(&policy),
+        ..bare_caps()
+    };
+    let updated = workflows
+        .absorb(
+            &principal(),
+            &capture("cap_no_publisher_update", "the north gate shuts at dusk"),
+            None,
+            &update_caps,
+        )
+        .await
+        .expect("publisher-less update settles atomically in SQLite");
+    assert!(matches!(
+        updated.as_slice(),
+        [AbsorbCandidateOutcome::Settled { record_ids, .. }] if record_ids == &vec!["rec_gate".to_string()]
+    ));
 
     assert_eq!(
         harness
             .stored_record("rec_gate")
             .await
             .expect("seeded record"),
-        (1, "the north gate is closed".to_string())
+        (2, "the north gate shuts at dusk".to_string())
     );
-    assert_eq!(harness.count_from("memory_records").await, 1);
-    assert_eq!(harness.count_from("memory_journal").await, 0);
+    assert_eq!(harness.count_from("memory_records").await, 2);
     assert_eq!(
         harness
-            .count_from("memory_receipts WHERE op != 'memory.capture'")
+            .count_from("memory_journal WHERE state = 'pending'")
+            .await,
+        0,
+        "no pending journal rows remain after pure-SQLite atomic settlement"
+    );
+    assert_eq!(
+        harness
+            .count_from("memory_candidates WHERE status = 'pending'")
             .await,
         0
     );
+    assert!(
+        std::fs::read_dir(harness.root.join("journal")).is_err()
+            || std::fs::read_dir(harness.root.join("journal"))
+                .expect("journal dir")
+                .next()
+                .is_none(),
+        "no external projection files are written in pure-SQLite mode"
+    );
+}
+
+#[tokio::test]
+async fn publisher_less_binding_reports_uncertain_on_retained_pending_receipt() {
+    let harness = granted_harness().await;
+    let failing_workflows = SpiMindWorkflows::new(
+        MemoryWorkflowBinding::new(harness.connection.clone(), true)
+            .with_publisher(|_| Err(SpiError::InvalidInput("disk offline".to_string()))),
+    );
+    let reasoner = FixedReasoner::new(
+        json!({ "action": "promote", "evidence_ids": ["rec_gate"] }),
+        &harness.connection,
+    );
+    let caps = MindCapabilities {
+        services: bare_services(),
+        router: None,
+        reasoner: Some(&reasoner),
+        ..bare_caps()
+    };
+    let req = capture("cap_retained_uncertain", "the north gate stays bolted");
+    let first_err = failing_workflows
+        .absorb(&principal(), &req, None, &caps)
+        .await
+        .expect_err("failing publisher leaves a retained pending receipt");
+    assert!(
+        matches!(
+            &first_err,
+            SpiError::Settlement(reject) if reject.code == SpokeRejectCode::OutcomeUncertain
+        ),
+        "expected OutcomeUncertain, got {first_err:?}"
+    );
     assert_eq!(
         harness
-            .count_from("memory_candidates WHERE status = 'pending' AND revision = 1")
+            .count_from("memory_journal WHERE state = 'pending'")
             .await,
-        2
+        1
+    );
+
+    let (candidate_id,): (String,) =
+        sqlx::query_as("SELECT candidate_id FROM memory_candidates")
+            .fetch_one(
+                &mut *harness
+                    .connection
+                    .acquire()
+                    .await
+                    .expect("tenant connection"),
+            )
+            .await
+            .expect("captured candidate id");
+    let (pending_key,): (String,) =
+        sqlx::query_as("SELECT idempotency_key FROM memory_journal WHERE state = 'pending'")
+            .fetch_one(
+                &mut *harness
+                    .connection
+                    .acquire()
+                    .await
+                    .expect("tenant connection"),
+            )
+            .await
+            .expect("pending journal idempotency key");
+    let review_req: spoke_schemas::MemoryCandidatesReviewRequest = serde_json::from_value(json!({
+        "space_id": SPACE,
+        "candidate_id": candidate_id,
+        "expected_revision": 1,
+        "idempotency_key": pending_key,
+        "decision": { "action": "promote" },
+    }))
+    .expect("review request");
+    let binding = MemoryWorkflowBinding::new(harness.connection.clone(), true);
+    let binding_err = binding
+        .review_candidate(&principal(), &review_req, &[])
+        .await
+        .expect_err("pure-SQLite binding must not silently settle a prior pending receipt");
+    assert!(
+        matches!(
+            &binding_err,
+            SpiError::Settlement(reject) if reject.code == SpokeRejectCode::OutcomeUncertain
+        ),
+        "expected OutcomeUncertain on retained pending receipt, got {binding_err:?}"
     );
 }
 
@@ -2572,6 +2733,7 @@ async fn a_replay_never_settles_what_a_policy_left_pending() {
         &harness.connection,
     );
 
+    let human_review = HumanReviewPolicy;
     let held = workflows
         .absorb(
             &principal(),
@@ -2581,6 +2743,7 @@ async fn a_replay_never_settles_what_a_policy_left_pending() {
                 services: bare_services(),
                 router: None,
                 reasoner: Some(&reasoner),
+                policy_hook: Some(&human_review),
                 ..bare_caps()
             },
         )
@@ -2640,6 +2803,7 @@ async fn a_held_then_externally_resolved_capture_replays_as_pending() {
         &harness.connection,
     );
 
+    let human_review = HumanReviewPolicy;
     let held = workflows
         .absorb(
             &principal(),
@@ -2649,6 +2813,7 @@ async fn a_held_then_externally_resolved_capture_replays_as_pending() {
                 services: bare_services(),
                 router: None,
                 reasoner: Some(&reasoner),
+                policy_hook: Some(&human_review),
                 ..bare_caps()
             },
         )
@@ -3538,6 +3703,39 @@ async fn default_policy_holds_the_verdict_without_writing() {
 
     assert!(matches!(
         outcome,
+        mindcore_spi::DeliberateOutcome::Settled { .. }
+    ));
+    let (revision, payload) = stored_carrier(&harness).await;
+    assert_eq!(revision, 2, "the default BoundedAutoPolicy settles the verdict");
+    assert!(
+        payload.get("modules").is_some(),
+        "the cognition record reached the carrier"
+    );
+}
+
+#[tokio::test]
+async fn human_review_policy_holds_the_verdict_without_writing() {
+    let harness = deliberate_harness().await;
+    let reasoner = DeliberateReasoner::new(
+        promote_verdict(),
+        DeliberateEffect::None,
+        &harness.connection,
+    );
+    let policy = HumanReviewPolicy;
+    let caps = MindCapabilities {
+        services: bare_services(),
+        router: None,
+        reasoner: Some(&reasoner),
+        policy_hook: Some(&policy),
+        ..bare_caps()
+    };
+
+    let outcome = deliberate(&harness, &caps, long_timeout())
+        .await
+        .expect("deliberate");
+
+    assert!(matches!(
+        outcome,
         mindcore_spi::DeliberateOutcome::NeedsReview { .. }
     ));
     let (revision, payload) = stored_carrier(&harness).await;
@@ -3870,6 +4068,7 @@ async fn promote_with(
         reasoner: Some(&reasoner),
         policy_hook: Some(&policy),
         embedder,
+        ..bare_caps()
     };
     workflows
         .absorb(&principal(), &capture(key, text), None, &caps)
@@ -3904,8 +4103,11 @@ async fn a_settled_capture_warms_one_row_for_the_live_record() {
     };
     assert_eq!(
         embedder.embedded(),
-        vec!["the north gate is closed at dusk".to_string()],
-        "the warm embeds the exact live record text"
+        vec![
+            "the north gate is closed at dusk".to_string(),
+            "the north gate is closed at dusk".to_string(),
+        ],
+        "the hybrid query and post-settlement warm each embed the exact text"
     );
     let rows = harness.vector_rows().await;
     assert_eq!(rows.len(), 1, "one settled record, one row");
@@ -3979,6 +4181,7 @@ async fn an_updated_settlement_warms_the_new_revision() {
         reasoner: Some(&reasoner),
         policy_hook: Some(&policy),
         embedder: Some(&embedder),
+        ..bare_caps()
     };
 
     let outcomes = workflows
@@ -3997,8 +4200,11 @@ async fn an_updated_settlement_warms_the_new_revision() {
     assert_eq!(record_ids, &["rec_gate".to_string()]);
     assert_eq!(
         embedder.embedded(),
-        vec!["the north gate is closed at dusk".to_string()],
-        "the warm embeds the updated live text"
+        vec![
+            "the north gate is closed at dusk".to_string(),
+            "the north gate is closed at dusk".to_string(),
+        ],
+        "the hybrid query and post-settlement warm each embed the exact text"
     );
     let rows = harness.vector_rows().await;
     assert_eq!(rows.len(), 1);
@@ -4010,6 +4216,7 @@ async fn an_updated_settlement_warms_the_new_revision() {
 async fn a_provider_failure_after_settlement_leaves_a_miss() {
     struct FailingEmbedder {
         identity: EmbeddingIdentity,
+        calls: AtomicUsize,
     }
 
     #[async_trait]
@@ -4018,7 +4225,12 @@ async fn a_provider_failure_after_settlement_leaves_a_miss() {
             Some(&self.identity)
         }
 
-        async fn embed_batch(&self, _texts: &[String]) -> Result<Vec<Vec<f32>>, SpiError> {
+        async fn embed_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, SpiError> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                // First call serves the hybrid absorb query embedding.
+                return Ok(texts.iter().map(|_| vec![1.0, 0.0]).collect());
+            }
+            // Second call fails during the post-settlement vector warm.
             Err(SpiError::EmbeddingFailed("provider down".to_string()))
         }
     }
@@ -4031,6 +4243,7 @@ async fn a_provider_failure_after_settlement_leaves_a_miss() {
             model_version: "1".to_string(),
             dim: 2,
         },
+        calls: AtomicUsize::new(0),
     };
 
     let outcomes = promote_with(
@@ -4093,8 +4306,39 @@ async fn a_revision_moved_during_the_warm_keeps_no_row() {
 
 #[tokio::test]
 async fn a_subject_withheld_during_the_warm_keeps_no_row() {
+    struct WarmWithholdEmbedder {
+        identity: EmbeddingIdentity,
+        connection: ConnectionHandle,
+        calls: AtomicUsize,
+        texts: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl Embedder for WarmWithholdEmbedder {
+        fn identity(&self) -> Option<&EmbeddingIdentity> {
+            Some(&self.identity)
+        }
+
+        async fn embed_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, SpiError> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            self.texts
+                .lock()
+                .expect("embedded texts")
+                .extend(texts.iter().cloned());
+            if call == 1 {
+                withhold_subject(&self.connection).await;
+            }
+            Ok(texts.iter().map(|_| vec![1.0, 0.0]).collect())
+        }
+    }
+
     let harness = granted_harness().await;
-    let embedder = harness.embedder(SideEffect::PendingIntent);
+    let embedder = WarmWithholdEmbedder {
+        identity: axes_identity("1"),
+        connection: harness.connection.clone(),
+        calls: AtomicUsize::new(0),
+        texts: Mutex::new(Vec::new()),
+    };
 
     let outcomes = promote_with(
         &harness,
@@ -4112,9 +4356,12 @@ async fn a_subject_withheld_during_the_warm_keeps_no_row() {
         panic!("expected one settled candidate, got {outcomes:?}");
     };
     assert_eq!(
-        embedder.embedded(),
-        vec!["the north gate is closed at dusk".to_string()],
-        "the provider ran after the settlement's live read served the record"
+        embedder.texts.lock().expect("embedded texts").clone(),
+        vec![
+            "the north gate is closed at dusk".to_string(),
+            "the north gate is closed at dusk".to_string(),
+        ],
+        "the hybrid query and post-settlement warm each ran"
     );
     assert_eq!(
         harness.stored_record(&record_ids[0]).await,
@@ -5307,5 +5554,372 @@ async fn a_request_naming_neither_subject_nor_context_is_refused_before_the_verd
         harness.count_from("cognition_records").await,
         0,
         "the refused request wrote nothing"
+    );
+}
+
+#[tokio::test]
+async fn absorb_hybrid_snapshot_surfaces_paraphrase_beyond_32_lexical_records() {
+    let harness = Harness::open().await;
+    harness.grant(&["capture", "recall", "review", "records_write"]).await;
+
+    // Seed one older paraphrase with zero keyword overlap against the candidate text.
+    harness
+        .record(
+            "rec_buried",
+            "alpine summit requires oxygen canisters",
+            "2026-11-01T00:00:00.000Z",
+        )
+        .await;
+    // Seed 35 newer records so lexical/recency alone pushes rec_buried past the 32-item page.
+    for idx in 0..35 {
+        harness
+            .record(
+                &format!("rec_noise_{idx:02}"),
+                &format!("unrelated ledger entry number {idx}"),
+                &format!("2026-11-20T09:{:02}:00.000Z", idx),
+            )
+            .await;
+    }
+
+    let identity = axes_identity("hybrid-1");
+    let id_hash = match mindcore_sqlite::vectors::identity_hash(
+        &identity.provider_id,
+        &identity.model_id,
+        &identity.model_version,
+        identity.dim,
+    ) {
+        SpokeResult::Ok(hash) => hash,
+        SpokeResult::Reject(reject) => panic!("identity hash: {reject:?}"),
+    };
+    {
+        let mut conn = harness.connection.acquire().await.expect("tenant conn");
+        assert!(matches!(
+            mindcore_sqlite::vectors::upsert_record_vector(
+                &mut *conn,
+                "rec_buried",
+                &id_hash,
+                1,
+                &[0.0, 1.0],
+            )
+            .await,
+            SpokeResult::Ok(())
+        ));
+        for idx in 0..35 {
+            assert!(matches!(
+                mindcore_sqlite::vectors::upsert_record_vector(
+                    &mut *conn,
+                    &format!("rec_noise_{idx:02}"),
+                    &id_hash,
+                    1,
+                    &[1.0, 0.0],
+                )
+                .await,
+                SpokeResult::Ok(())
+            ));
+        }
+    }
+
+    struct ParaphraseEmbedder(EmbeddingIdentity);
+    #[async_trait]
+    impl Embedder for ParaphraseEmbedder {
+        fn identity(&self) -> Option<&EmbeddingIdentity> {
+            Some(&self.0)
+        }
+        async fn embed_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, SpiError> {
+            Ok(texts.iter().map(|_| vec![0.0, 1.0]).collect())
+        }
+    }
+
+    struct CapturePayloadReasoner(Arc<Mutex<Option<Value>>>);
+    #[async_trait]
+    impl Reasoner for CapturePayloadReasoner {
+        async fn reason_structured(
+            &self,
+            request: StructuredReasonRequest<'_>,
+        ) -> Result<Value, SpiError> {
+            let payload: Value = serde_json::from_str(request.user_payload).expect("payload json");
+            *self.0.lock().expect("payload slot") = Some(payload);
+            Ok(json!({
+                "action": "drop",
+                "rationale": "duplicate paraphrase already stored",
+                "evidence_ids": ["rec_buried"]
+            }))
+        }
+    }
+
+    let seen_payload = Arc::new(Mutex::new(None));
+    let embedder = ParaphraseEmbedder(identity);
+    let reasoner = CapturePayloadReasoner(Arc::clone(&seen_payload));
+    let caps = MindCapabilities {
+        embedder: Some(&embedder),
+        reasoner: Some(&reasoner),
+        ..bare_caps()
+    };
+    let workflows =
+        SpiMindWorkflows::new(MemoryWorkflowBinding::new(harness.connection.clone(), true));
+
+    let outcomes = workflows
+        .absorb(
+            &principal(),
+            &capture("cap_hybrid_paraphrase", "high peaks need breathing tanks"),
+            None,
+            &caps,
+        )
+        .await
+        .expect("hybrid absorb succeeds");
+    assert!(matches!(
+        outcomes.as_slice(),
+        [AbsorbCandidateOutcome::Dropped { .. }]
+    ));
+    let payload = seen_payload
+        .lock()
+        .expect("payload")
+        .clone()
+        .expect("reasoner called");
+    let records = payload["records"].as_array().expect("records array");
+    let ids: Vec<&str> = records
+        .iter()
+        .filter_map(|r| r["record_id"].as_str())
+        .collect();
+    assert_eq!(
+        ids.first().copied(),
+        Some("rec_buried"),
+        "hybrid vector ranking must surface zero-keyword-overlap paraphrase first, got {ids:?}"
+    );
+}
+
+#[tokio::test]
+async fn absorb_hybrid_snapshot_falls_back_cleanly_on_unavailable_or_no_identity() {
+    let harness = granted_harness().await;
+    struct NoIdentityEmbedder;
+    #[async_trait]
+    impl Embedder for NoIdentityEmbedder {
+        fn identity(&self) -> Option<&EmbeddingIdentity> {
+            None
+        }
+        async fn embed_batch(&self, _texts: &[String]) -> Result<Vec<Vec<f32>>, SpiError> {
+            panic!("embed_batch must not run when identity is None")
+        }
+    }
+
+    let no_id = NoIdentityEmbedder;
+    let unavailable = UnavailableEmbedder(axes_identity("unavail-1"));
+    let workflows =
+        SpiMindWorkflows::new(MemoryWorkflowBinding::new(harness.connection.clone(), true));
+
+    for (idx, embedder) in [
+        None,
+        Some(&no_id as &dyn Embedder),
+        Some(&unavailable as &dyn Embedder),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let reasoner = FixedReasoner::new(
+            json!({ "action": "promote", "evidence_ids": ["rec_gate"] }),
+            &harness.connection,
+        );
+        let caps = MindCapabilities {
+            embedder,
+            reasoner: Some(&reasoner),
+            ..bare_caps()
+        };
+        let outcomes = workflows
+            .absorb(
+                &principal(),
+                &capture(
+                    &format!("cap_fallback_{idx}"),
+                    &format!("the north gate fallback note {idx}"),
+                ),
+                None,
+                &caps,
+            )
+            .await
+            .expect("lexical fallback absorb succeeds");
+        assert!(matches!(
+            outcomes.as_slice(),
+            [AbsorbCandidateOutcome::Settled { record_ids, .. }] if record_ids.len() == 1
+        ));
+    }
+}
+
+#[tokio::test]
+async fn absorb_hybrid_snapshot_enforces_acl_and_withholding() {
+    let harness = granted_harness().await;
+    let workflows =
+        SpiMindWorkflows::new(MemoryWorkflowBinding::new(harness.connection.clone(), true));
+    let capture_req = capture("cap_acl_hybrid", "the north gate stays shut");
+    let captured = MemoryWorkflowBinding::new(harness.connection.clone(), true)
+        .capture(
+            &principal(),
+            &capture_req,
+            &serde_json::to_value(&capture_req).expect("body"),
+        )
+        .await
+        .expect("capture");
+    let candidate_id = captured.candidates[0].candidate_id.clone();
+
+    withhold_subject(&harness.connection).await;
+    let withheld_err = MemoryWorkflowBinding::new(harness.connection.clone(), true)
+        .absorb_hybrid_snapshot(
+            &principal(),
+            SPACE,
+            &candidate_id,
+            &axes_identity("acl-1"),
+            &[1.0, 0.0],
+            32,
+        )
+        .await
+        .expect_err("withheld subject must refuse hybrid snapshot");
+    assert!(matches!(withheld_err, SpiError::Settlement(_)));
+
+    // Clear unsettled intent and revoke recall grant.
+    sqlx::query("DELETE FROM memory_journal")
+        .execute(&mut *harness.connection.acquire().await.expect("conn"))
+        .await
+        .expect("clear journal");
+    revoke_recall_grant(&harness.connection).await;
+    let acl_err = MemoryWorkflowBinding::new(harness.connection.clone(), true)
+        .absorb_hybrid_snapshot(
+            &principal(),
+            SPACE,
+            &candidate_id,
+            &axes_identity("acl-1"),
+            &[1.0, 0.0],
+            32,
+        )
+        .await
+        .expect_err("revoked recall grant must refuse hybrid snapshot");
+    assert!(matches!(
+        acl_err,
+        SpiError::Settlement(reject) if reject.code == SpokeRejectCode::NotAuthorized
+    ));
+    let _ = workflows;
+}
+
+#[tokio::test]
+async fn absorb_fragment_and_escalate_end_to_end_and_replay_stable() {
+    let harness = granted_harness().await;
+    let workflows =
+        SpiMindWorkflows::new(MemoryWorkflowBinding::new(harness.connection.clone(), true));
+
+    // Fragment end-to-end: 2+ atomic facts settle into 2 records.
+    let frag_reasoner = FixedReasoner::new(
+        json!({
+            "action": "fragment",
+            "fragments": [
+                { "kind": "fact", "text": "the north gate closes at dusk" },
+                { "kind": "fact", "text": "the south gate opens at dawn" }
+            ],
+            "evidence_ids": ["rec_gate"]
+        }),
+        &harness.connection,
+    );
+    let frag_caps = MindCapabilities {
+        reasoner: Some(&frag_reasoner),
+        ..bare_caps()
+    };
+    let frag_req = capture("cap_frag", "north gate closes at dusk and south gate opens at dawn");
+    let frag_outcomes = workflows
+        .absorb(&principal(), &frag_req, None, &frag_caps)
+        .await
+        .expect("fragment absorb");
+    let [AbsorbCandidateOutcome::Settled { record_ids, .. }] = frag_outcomes.as_slice() else {
+        panic!("expected fragmented settlement, got {frag_outcomes:?}");
+    };
+    assert_eq!(record_ids.len(), 2);
+    assert_eq!(harness.count_from("memory_records").await, 3);
+    assert_eq!(
+        harness
+            .count_from("memory_journal WHERE state = 'pending'")
+            .await,
+        0
+    );
+
+    // Escalate end-to-end: stays pending with durable 2-key decision marker & stable replay.
+    let esc_reasoner = FixedReasoner::new(
+        json!({
+            "action": "escalate",
+            "rationale": "contradicts existing gate schedule",
+            "evidence_ids": ["rec_gate"]
+        }),
+        &harness.connection,
+    );
+    let esc_caps = MindCapabilities {
+        reasoner: Some(&esc_reasoner),
+        ..bare_caps()
+    };
+    let esc_req = capture("cap_esc", "the north gate never closes");
+    let esc_outcomes = workflows
+        .absorb(&principal(), &esc_req, None, &esc_caps)
+        .await
+        .expect("escalate absorb");
+    let [AbsorbCandidateOutcome::Pending { candidate_id }] = esc_outcomes.as_slice() else {
+        panic!("expected escalated candidate to stay pending, got {esc_outcomes:?}");
+    };
+    assert_eq!(harness.candidate_status(candidate_id).await, "pending");
+    let marker: (String,) = sqlx::query_as(
+        "SELECT result_json FROM memory_journal WHERE op = 'mindcore.absorb.decision' \
+         AND idempotency_key = 'cap_esc'",
+    )
+    .fetch_one(&mut *harness.connection.acquire().await.expect("conn"))
+    .await
+    .expect("escalation decision marker");
+    let marker_json: Value = serde_json::from_str(&marker.0).expect("marker json");
+    assert_eq!(marker_json["pending_candidate_ids"], json!([candidate_id]));
+    assert_eq!(
+        marker_json["escalations"][0]["candidate_id"],
+        json!(candidate_id)
+    );
+    assert_eq!(
+        marker_json["escalations"][0]["rationale"],
+        json!("contradicts existing gate schedule")
+    );
+    // Replay must validate the 2-key marker and return Pending without invoking the reasoner.
+    let replay_outcomes = workflows
+        .absorb(&principal(), &esc_req, None, &bare_caps())
+        .await
+        .expect("escalate replay succeeds");
+    assert_eq!(replay_outcomes, esc_outcomes);
+}
+
+#[tokio::test]
+async fn absorb_fragment_rejects_bad_content_via_write_lint() {
+    let harness = granted_harness().await;
+    let workflows =
+        SpiMindWorkflows::new(MemoryWorkflowBinding::new(harness.connection.clone(), true));
+    let bad_reasoner = FixedReasoner::new(
+        json!({
+            "action": "fragment",
+            "fragments": [
+                { "kind": "fact", "text": "the north gate closes at dusk" },
+                { "kind": "fact", "text": "secret\u{0000}control" }
+            ],
+            "evidence_ids": ["rec_gate"]
+        }),
+        &harness.connection,
+    );
+    let caps = MindCapabilities {
+        reasoner: Some(&bad_reasoner),
+        ..bare_caps()
+    };
+    let res = workflows
+        .absorb(
+            &principal(),
+            &capture("cap_bad_frag", "two facts with one invalid short fragment"),
+            None,
+            &caps,
+        )
+        .await;
+    assert!(
+        matches!(res, Err(SpiError::Settlement(ref r)) if r.code == SpokeRejectCode::InvalidInput),
+        "expected WriteLint refusal for bad fragment content, got {res:?}"
+    );
+    assert_eq!(harness.count_from("memory_records").await, 1);
+    assert_eq!(
+        harness
+            .count_from("memory_journal WHERE state = 'pending'")
+            .await,
+        0
     );
 }

@@ -9,7 +9,8 @@ use std::sync::Arc;
 use serde_json::{Map, Value};
 
 use mindcore_spi::{
-    DomainLens, Embedder, HostServices, MindCapabilities, PolicyHook, Reasoner, SpiError,
+    DomainLens, Embedder, HostServices, MindCapabilities, PolicyHook, PromptExtension, Reasoner,
+    SpiError,
 };
 use spoke_operations::{SpokeReject, SpokeRejectCode};
 
@@ -27,6 +28,8 @@ pub struct MindProviders {
     pub policy_hook: Option<Arc<dyn PolicyHook>>,
     /// Domain lens applied to absorb and deliberate.
     pub lens: Option<Arc<dyn DomainLens>>,
+    /// Layer 3 prompt extensions validated and appended after built-in methodology modules.
+    pub prompt_extensions: Vec<PromptExtension>,
 }
 
 impl Default for MindProviders {
@@ -37,11 +40,27 @@ impl Default for MindProviders {
             reasoner: None,
             policy_hook: None,
             lens: None,
+            prompt_extensions: Vec::new(),
         }
     }
 }
 
 impl MindProviders {
+    /// Append one Layer 3 prompt extension to this provider set.
+    pub fn with_prompt_extension(mut self, extension: PromptExtension) -> Self {
+        self.prompt_extensions.push(extension);
+        self
+    }
+
+    /// Append Layer 3 prompt extensions to this provider set.
+    pub fn with_prompt_extensions(
+        mut self,
+        extensions: impl IntoIterator<Item = PromptExtension>,
+    ) -> Self {
+        self.prompt_extensions.extend(extensions);
+        self
+    }
+
     /// Borrow these capabilities into one workflow call's caps, over the execution seams the
     /// handle or surface composed from its store.
     pub(crate) fn capabilities<'a>(&'a self, services: &'a HostServices) -> MindCapabilities<'a> {
@@ -50,6 +69,7 @@ impl MindProviders {
             embedder: self.embedder.as_deref(),
             reasoner: self.reasoner.as_deref(),
             policy_hook: self.policy_hook.as_deref(),
+            prompt_extensions: &self.prompt_extensions,
             services,
         }
     }

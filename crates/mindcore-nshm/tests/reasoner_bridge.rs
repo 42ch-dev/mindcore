@@ -196,9 +196,9 @@ async fn absorb_step_publishes_the_call_and_answers_the_committed_result() {
         WriteOperationKind::MemoryAbsorb
     );
     assert_eq!(result.outcomes.len(), 1);
-    // The default policy holds every settlement for human review, so the verdict leaves the
-    // candidate pending even though the capture receipt committed.
-    assert_eq!(result.outcomes[0].state, "pending");
+    // The default BoundedAutoPolicy auto-settles via pure-SQLite atomic settlement.
+    assert_eq!(result.outcomes[0].state, "settled");
+    assert_eq!(result.outcomes[0].record_ids.len(), 1);
 
     // No pending call remains once the run finished.
     let (code, details) = refused(

@@ -39,7 +39,8 @@ use mindcore_base::knowledge::{
 use mindcore_base::write_lint::{self, CitedEvidence, WriteLintViolation};
 use mindcore_spi::knowledge::{DocumentRef, SearchHit};
 use mindcore_spi::{
-    AbsorbCandidateOutcome, ContextPack, Embedder, EmbeddingIdentity, HostServices,
+    AbsorbCandidateOutcome, AbsorbPendingReport, AbsorbPendingRequest, ContextPack, Embedder,
+    EmbeddingIdentity, HostServices,
     KnowledgeReadPlan, MindWorkflows, SpiError, SpiMindWorkflows,
 };
 #[cfg(feature = "deliberation")]
@@ -2410,7 +2411,8 @@ impl Mind {
         &self,
         capture: &Capture<'_>,
     ) -> SpokeResult<MemoryWriteOutcome<Vec<AbsorbCandidateOutcome>>> {
-        if let SpokeResult::Reject(reject) = self.ensure_writable() {
+        let (guard, _) = self.ensure_settle_writable();
+        if let SpokeResult::Reject(reject) = guard {
             return SpokeResult::Reject(reject);
         }
         if let SpokeResult::Reject(reject) = validate_idempotency_key(capture.idempotency_key) {
@@ -2442,6 +2444,39 @@ impl Mind {
                 receipt: MemoryWriteReceipt::of(receipt),
                 replayed,
             }),
+            Err(error) => SpokeResult::Reject(workflow_reject(error)),
+        }
+    }
+
+    /// Sweep and evaluate already-pending candidates for one subject in this Mind.
+    ///
+    /// Uses pure-SQLite atomic settlement under `ReadWrite` and `SharedSqlite` when no external
+    /// publisher is bound, stays `ReadWrite`-only when a publisher is bound, and refuses
+    /// `ReadOnly` with `READ_ONLY_SECONDARY`.
+    pub async fn absorb_pending(
+        &self,
+        request: &AbsorbPendingRequest<'_>,
+    ) -> SpokeResult<AbsorbPendingReport> {
+        let (guard, _) = self.ensure_settle_writable();
+        if let SpokeResult::Reject(reject) = guard {
+            return SpokeResult::Reject(reject);
+        }
+        if let SpokeResult::Reject(reject) = validate_idempotency_key(request.idempotency_key) {
+            return SpokeResult::Reject(reject);
+        }
+        let workflows = SpiMindWorkflows::new(self.workflow_binding());
+        let caps = self.providers.capabilities(&self.services);
+        match workflows
+            .absorb_pending(
+                &principal(&self.caller),
+                self.row.id.as_str(),
+                request,
+                self.providers.lens.as_deref(),
+                &caps,
+            )
+            .await
+        {
+            Ok(report) => SpokeResult::Ok(report),
             Err(error) => SpokeResult::Reject(workflow_reject(error)),
         }
     }
