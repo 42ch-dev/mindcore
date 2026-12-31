@@ -40,8 +40,9 @@ use mindcore_base::write_lint::{self, CitedEvidence, WriteLintViolation};
 use mindcore_spi::knowledge::{DocumentRef, SearchHit};
 use mindcore_spi::{
     AbsorbCandidateOutcome, AbsorbPendingReport, AbsorbPendingRequest, ConsolidateItemOutcome,
-    ConsolidateProposal, ConsolidateReport, ConsolidateRequest, ContextPack, Embedder,
-    EmbeddingIdentity, HostServices, KnowledgeReadPlan, MindWorkflows, SpiError, SpiMindWorkflows,
+    ConsolidateProposal, ConsolidateReport, ConsolidateRequest, ConsolidateTarget, ContextPack,
+    Embedder, EmbeddingIdentity, HostServices, KnowledgeReadPlan, MindWorkflows, SpiError,
+    SpiMindWorkflows,
 };
 #[cfg(feature = "deliberation")]
 use mindcore_spi::{DeliberateOutcome, DeliberateRequest};
@@ -2510,16 +2511,21 @@ impl Mind {
     /// Consolidate a subject's live Memory records into Knowledge entries and Cognition records
     /// under the caller's top-level idempotency key.
     ///
-    /// Explicitly triggered: every read path stays read-only. `ReadOnly` refuses
-    /// `READ_ONLY_SECONDARY` before any provider runs; without an external publisher
-    /// pure-SQLite `ReadWrite` and `SharedSqlite` handles settle atomically. A repeated key with
-    /// the same request replays the committed report with zero provider calls and zero writes;
-    /// the same key with another request refuses `IDEMPOTENCY_CONFLICT`.
+    /// Explicitly triggered: every read path stays read-only. A `ReadOnly` handle refuses
+    /// `READ_ONLY_SECONDARY` for every target before any provider runs; a publisher-less
+    /// `SharedSqlite` handle settles `Cognition` and refuses `Knowledge`/`Both` with
+    /// `READ_ONLY_SECONDARY`; a publisher-less `ReadWrite` handle settles every target; a
+    /// publisher-bound handle requires exclusive `ReadWrite`. Items settle strictly through the
+    /// public `knowledge_put`, `knowledge_supersede` and `cognition_append` boundaries under
+    /// deterministic per-item keys, and a same-key retry replays any committed cognition item
+    /// whose Reasoner record is unchanged. A repeated key with the same request replays the
+    /// committed report with zero provider calls and zero writes; the same key with another
+    /// request refuses `IDEMPOTENCY_CONFLICT`.
     pub async fn consolidate(
         &self,
         request: &ConsolidateRequest<'_>,
     ) -> SpokeResult<ConsolidateReport> {
-        let (guard, _) = self.ensure_settle_writable();
+        let guard = self.consolidate_write_guard(request.target);
         if let SpokeResult::Reject(reject) = guard {
             return SpokeResult::Reject(reject);
         }
@@ -2621,7 +2627,7 @@ impl Mind {
                     let put_key =
                         consolidate_item_key(request.idempotency_key, index, "knowledge_put");
                     let put = match self
-                        .knowledge_put_inner(entry.as_ref().clone(), None, &put_key, false, true)
+                        .knowledge_put(entry.as_ref().clone(), None, &put_key)
                         .await
                     {
                         SpokeResult::Ok(outcome) => outcome,
@@ -2654,14 +2660,7 @@ impl Mind {
                             "knowledge_supersede",
                         );
                         match self
-                            .knowledge_retire_inner(
-                                KNOWLEDGE_SUPERSEDE_OPERATION,
-                                old_id,
-                                Some(old_revision),
-                                Some(&entry_id),
-                                &supersede_key,
-                                true,
-                            )
+                            .knowledge_supersede(old_id, old_revision, &entry_id, &supersede_key)
                             .await
                         {
                             SpokeResult::Ok(_) => {}
@@ -2687,18 +2686,23 @@ impl Mind {
                     };
                     let key =
                         consolidate_item_key(request.idempotency_key, index, "cognition_append");
-                    let outcome = match self
-                        .cognition_append(CognitionAppendRequest {
-                            record,
-                            expected_carrier_revision,
-                            idempotency_key: key,
-                        })
-                        .await
-                    {
-                        SpokeResult::Ok(outcome) => outcome,
+                    let outcome = match self.replayed_cognition_item(&key, &record).await {
+                        SpokeResult::Ok(Some(outcome)) => outcome,
+                        SpokeResult::Ok(None) => match self
+                            .cognition_append(CognitionAppendRequest {
+                                record,
+                                expected_carrier_revision,
+                                idempotency_key: key,
+                            })
+                            .await
+                        {
+                            SpokeResult::Ok(outcome) => outcome,
+                            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                        },
                         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
                     };
-                    current_carrier_revision = outcome.carrier_revision;
+                    current_carrier_revision =
+                        current_carrier_revision.max(outcome.carrier_revision);
                     items.push(ConsolidateItemOutcome::CognitionAppended {
                         record_id: outcome.record_id.clone(),
                         cited_ids: cited_ids.clone(),
@@ -2772,6 +2776,77 @@ impl Mind {
             return uncertain(format!("consolidate committed an unknown outcome: {error}"));
         }
         SpokeResult::Ok(report)
+    }
+
+    /// Pre-provider write-mode guard for one consolidation target: a bound publisher keeps the
+    /// exclusive `ReadWrite` requirement; without one, `Cognition` needs only a writable SQLite
+    /// connection while `Knowledge` and `Both` require exclusive `ReadWrite`, matching the public
+    /// `cognition_append` and `knowledge_put`/`knowledge_supersede` guards.
+    fn consolidate_write_guard(&self, target: ConsolidateTarget) -> SpokeResult<()> {
+        if self.publisher.is_some() {
+            return self.ensure_writable();
+        }
+        match target {
+            ConsolidateTarget::Cognition => self.ensure_sqlite_writable(),
+            ConsolidateTarget::Knowledge | ConsolidateTarget::Both => self.ensure_writable(),
+        }
+    }
+
+    /// The committed cognition append one derived consolidate item key already holds, when the
+    /// receipt's recorded record matches `record` (the original digest is reconstructed from the
+    /// recorded `carrier_revision - 1`). A changed record answers `None` so the append path keeps
+    /// failing closed with `IDEMPOTENCY_CONFLICT`.
+    async fn replayed_cognition_item(
+        &self,
+        idempotency_key: &str,
+        record: &Value,
+    ) -> SpokeResult<Option<CognitionAppendOutcome>> {
+        let mut lease = match self.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return retryable_internal("mind storage is unavailable"),
+        };
+        let mut guard = match TransactionGuard::begin(&mut lease, "BEGIN DEFERRED").await {
+            Ok(guard) => guard,
+            Err(error) => {
+                return retryable_internal(format!(
+                    "cognition append receipt transaction could not begin: {error}"
+                ))
+            }
+        };
+        let key = ReceiptKey {
+            space: SpaceId::new(self.row.id.as_str()),
+            requester: self.caller.clone(),
+            operation: COGNITION_APPEND_OPERATION.to_owned(),
+            idempotency_key: idempotency_key.to_owned(),
+        };
+        let read = LocalExecutor::run(SqliteMemoryRepository.review_receipt(&mut *guard, &key));
+        let _ = guard.rollback().await;
+        let receipt = match read {
+            Ok(Some(ReceiptRead::Retained(receipt))) => *receipt,
+            Ok(_) => return SpokeResult::Ok(None),
+            Err(_) => return retryable_internal("the cognition append receipt could not be read"),
+        };
+        let result = match &receipt.state {
+            ReceiptState::Committed { result, .. } => result.clone(),
+            _ => return SpokeResult::Ok(None),
+        };
+        let Some(recorded_revision) = result.get("carrier_revision").and_then(Value::as_u64) else {
+            return retryable_internal("the cognition append receipt carries no carrier_revision");
+        };
+        let Some(prior_revision) = recorded_revision.checked_sub(1) else {
+            return SpokeResult::Ok(None);
+        };
+        let digest = match cognition_append_digest(self.row.id.as_str(), record, prior_revision) {
+            SpokeResult::Ok(digest) => digest,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        if receipt.payload_digest != digest {
+            return SpokeResult::Ok(None);
+        }
+        match cognition_replay_outcome(result, MemoryWriteReceipt::of(receipt)) {
+            SpokeResult::Ok(outcome) => SpokeResult::Ok(Some(outcome)),
+            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        }
     }
 
     /// Register the caller-named subject in this Mind's space: the adapter's `ensure_subject`
@@ -3557,7 +3632,7 @@ impl Mind {
         expected_base_revision: Option<u64>,
         idempotency_key: &str,
     ) -> SpokeResult<KnowledgePutOutcome> {
-        self.knowledge_put_inner(entry, expected_base_revision, idempotency_key, false, false)
+        self.knowledge_put_inner(entry, expected_base_revision, idempotency_key, false)
             .await
     }
 
@@ -3572,7 +3647,7 @@ impl Mind {
         expected_base_revision: Option<u64>,
         idempotency_key: &str,
     ) -> SpokeResult<KnowledgePutOutcome> {
-        self.knowledge_put_inner(entry, expected_base_revision, idempotency_key, true, false)
+        self.knowledge_put_inner(entry, expected_base_revision, idempotency_key, true)
             .await
     }
 
@@ -3582,13 +3657,8 @@ impl Mind {
         expected_base_revision: Option<u64>,
         idempotency_key: &str,
         carrier_update: bool,
-        settle_shared: bool,
     ) -> SpokeResult<KnowledgePutOutcome> {
-        let guard = if settle_shared {
-            self.ensure_settle_writable().0
-        } else {
-            self.ensure_writable()
-        };
+        let guard = self.ensure_writable();
         if let SpokeResult::Reject(reject) = guard {
             return SpokeResult::Reject(reject);
         }
@@ -3820,7 +3890,6 @@ impl Mind {
             Some(expected_base_revision),
             Some(superseding_entry_id),
             idempotency_key,
-            false,
         )
         .await
     }
@@ -3845,7 +3914,6 @@ impl Mind {
             expected_base_revision,
             None,
             idempotency_key,
-            false,
         )
         .await
     }
@@ -3857,13 +3925,8 @@ impl Mind {
         expected_base_revision: Option<u64>,
         superseding_entry_id: Option<&str>,
         idempotency_key: &str,
-        settle_shared: bool,
     ) -> SpokeResult<KnowledgeRetireOutcome> {
-        let guard = if settle_shared {
-            self.ensure_settle_writable().0
-        } else {
-            self.ensure_writable()
-        };
+        let guard = self.ensure_writable();
         if let SpokeResult::Reject(reject) = guard {
             return SpokeResult::Reject(reject);
         }

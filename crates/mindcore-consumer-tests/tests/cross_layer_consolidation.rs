@@ -2367,32 +2367,400 @@ async fn shared_sqlite_consolidate_without_publisher() {
         .await
         .expect("open shared store");
     assert_eq!(shared_store.access_mode(), AccessMode::SharedSqlite);
-    let mind_id = MindId::new(space_id);
+    let mind_id = MindId::new(space_id.clone());
+    let base = ok(Mind::open(&shared_store, &CallerId::new(OWNER), &mind_id).await);
+    let carrier_id = base.carrier_entry_id().to_owned();
     let distill_case = case(&fixture, "case_distill_backup");
-    let reasoner = Arc::new(ConsolidateReasoner::new(items_reply(vec![
-        distill_reply_item(distill_case, &seed_map),
-    ])));
-    let handle = ok(Mind::open(&shared_store, &CallerId::new(OWNER), &mind_id).await)
+    let cognition_case = case(&fixture, "case_append_cognition_backup");
+    let cognition_reply = items_reply(vec![cognition_reply_item(
+        cognition_case,
+        &seed_map,
+        &carrier_id,
+        &space_id,
+        "cog_shared_sqlite",
+    )]);
+    let distill_reply = items_reply(vec![distill_reply_item(distill_case, &seed_map)]);
+
+    // Publisher-less SharedSqlite settles Cognition (cognition_append's SQLite guard).
+    let cognition_reasoner = Arc::new(ConsolidateReasoner::new(cognition_reply.clone()));
+    let cognition_handle = ok(Mind::open(&shared_store, &CallerId::new(OWNER), &mind_id).await)
         .with_providers(MindProviders {
-            reasoner: Some(reasoner.clone()),
+            reasoner: Some(cognition_reasoner.clone()),
             ..MindProviders::default()
         });
-    let report = ok(handle
+    let report = ok(cognition_handle
         .consolidate(&consolidate_request(
             SUBJECT,
             None,
             32,
-            ConsolidateTarget::Both,
-            "consolidate-shared-sqlite-1",
+            ConsolidateTarget::Cognition,
+            "consolidate-shared-sqlite-cognition-1",
         ))
         .await);
     assert!(
         !report.replayed,
-        "fresh SharedSqlite consolidation is not a replay"
+        "fresh SharedSqlite Cognition consolidation is not a replay"
     );
     assert!(
-        !report.settled_knowledge_ids.is_empty(),
-        "SharedSqlite consolidation settles knowledge without a publisher"
+        !report.settled_cognition_ids.is_empty(),
+        "SharedSqlite consolidation settles cognition without a publisher"
     );
-    assert_eq!(reasoner.calls(), 1, "reasoner must be called exactly once");
+    assert_eq!(
+        cognition_reasoner.calls(),
+        1,
+        "reasoner must be called exactly once"
+    );
+
+    // Publisher-less SharedSqlite refuses Knowledge and Both before any provider call
+    // (knowledge_put/knowledge_supersede's exclusive-writer guard).
+    for target in [ConsolidateTarget::Knowledge, ConsolidateTarget::Both] {
+        let reasoner = Arc::new(ConsolidateReasoner::new(distill_reply.clone()));
+        let handle = ok(Mind::open(&shared_store, &CallerId::new(OWNER), &mind_id).await)
+            .with_providers(MindProviders {
+                reasoner: Some(reasoner.clone()),
+                ..MindProviders::default()
+            });
+        let reject = reject_of(
+            handle
+                .consolidate(&consolidate_request(
+                    SUBJECT,
+                    None,
+                    32,
+                    target,
+                    &format!("consolidate-shared-sqlite-{target:?}-1"),
+                ))
+                .await,
+        );
+        assert_eq!(
+            details_str(&reject, "reason").as_deref(),
+            Some(READ_ONLY_SECONDARY),
+            "publisher-less SharedSqlite {target:?} must refuse READ_ONLY_SECONDARY: {reject:?}"
+        );
+        assert_eq!(
+            reasoner.calls(),
+            0,
+            "SharedSqlite {target:?} refusal must precede provider calls"
+        );
+    }
+
+    // ReadOnly refuses every target before any provider call.
+    let ro_store = MindStore::open_read_only(&db_path)
+        .await
+        .expect("open read-only store");
+    assert_eq!(ro_store.access_mode(), AccessMode::ReadOnly);
+    for (target, reply) in [
+        (ConsolidateTarget::Knowledge, distill_reply.clone()),
+        (ConsolidateTarget::Cognition, cognition_reply.clone()),
+        (ConsolidateTarget::Both, distill_reply.clone()),
+    ] {
+        let reasoner = Arc::new(ConsolidateReasoner::new(reply));
+        let handle = ok(Mind::open(&ro_store, &CallerId::new(OWNER), &mind_id).await)
+            .with_providers(MindProviders {
+                reasoner: Some(reasoner.clone()),
+                ..MindProviders::default()
+            });
+        let reject = reject_of(
+            handle
+                .consolidate(&consolidate_request(
+                    SUBJECT,
+                    None,
+                    32,
+                    target,
+                    &format!("consolidate-read-only-{target:?}-1"),
+                ))
+                .await,
+        );
+        assert_eq!(
+            details_str(&reject, "reason").as_deref(),
+            Some(READ_ONLY_SECONDARY),
+            "ReadOnly {target:?} must refuse READ_ONLY_SECONDARY: {reject:?}"
+        );
+        assert_eq!(
+            reasoner.calls(),
+            0,
+            "ReadOnly {target:?} refusal must precede provider calls"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 16. Partial-success same-key retry replays the committed cognition leg
+// ---------------------------------------------------------------------------
+
+/// Concept-space embedder that, on the first single-text batch (the distilled entry's post-write
+/// auto-fill), appends an out-of-band cognition record through a shared-SQLite handle so the
+/// next cognition item's CAS observes a stale carrier revision.
+struct CarrierBumpingEmbedder {
+    concept: ConceptEmbedder,
+    db_path: PathBuf,
+    mind_id: MindId,
+    space_id: String,
+    carrier_id: String,
+    evidence_ids: Vec<String>,
+    bumped: AtomicUsize,
+}
+
+impl CarrierBumpingEmbedder {
+    fn from_fixture(
+        fixture: &EvalFixture,
+        db_path: PathBuf,
+        mind_id: MindId,
+        space_id: String,
+        carrier_id: String,
+        evidence_ids: Vec<String>,
+    ) -> Self {
+        Self {
+            concept: ConceptEmbedder::from_fixture(fixture),
+            db_path,
+            mind_id,
+            space_id,
+            carrier_id,
+            evidence_ids,
+            bumped: AtomicUsize::new(0),
+        }
+    }
+}
+
+#[async_trait]
+impl Embedder for CarrierBumpingEmbedder {
+    fn identity(&self) -> Option<&EmbeddingIdentity> {
+        Some(&self.concept.identity)
+    }
+
+    async fn embed_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, SpiError> {
+        let vectors: Vec<Vec<f32>> = texts.iter().map(|t| self.concept.embed_text(t)).collect();
+        if texts.len() == 1 && self.bumped.swap(1, Ordering::SeqCst) == 0 {
+            let shared_store = MindStore::open_with_mode(&self.db_path, OpenMode::Auto)
+                .await
+                .expect("open shared store");
+            assert_eq!(shared_store.access_mode(), AccessMode::SharedSqlite);
+            let shared = ok(Mind::open(&shared_store, &CallerId::new(OWNER), &self.mind_id).await);
+            let current = ok(shared.knowledge_get(&self.carrier_id, None).await)
+                .revision
+                .expect("carrier carries a revision");
+            let record = belief_record(
+                &self.carrier_id,
+                &self.space_id,
+                "cog_partial_out_of_band",
+                &self.evidence_ids,
+                "Out-of-band cognition appended during settlement.",
+            );
+            ok(shared
+                .cognition_append(CognitionAppendRequest {
+                    record,
+                    expected_carrier_revision: current,
+                    idempotency_key: "consolidate-partial-out-of-band-1".to_owned(),
+                })
+                .await);
+        }
+        Ok(vectors)
+    }
+}
+
+#[tokio::test]
+async fn partial_success_same_key_retry_replays_cleanly() {
+    let fixture = load_fixture();
+    let (_dir, db_path, store, space_id, seed_map) = seeded_store(&fixture, None).await;
+    let mind_id = MindId::new(space_id.clone());
+    let base = ok(Mind::open(&store, &CallerId::new(OWNER), &mind_id).await);
+    let carrier_id = base.carrier_entry_id().to_owned();
+    let before_live = live_entry_ids(&ok(base.knowledge_list().await));
+    let distill_case = case(&fixture, "case_distill_deploy");
+    let cognition_case = case(&fixture, "case_append_cognition_backup");
+    let reply = items_reply(vec![
+        cognition_reply_item(
+            cognition_case,
+            &seed_map,
+            &carrier_id,
+            &space_id,
+            "cog_partial_first",
+        ),
+        distill_reply_item(distill_case, &seed_map),
+        cognition_reply_item(
+            cognition_case,
+            &seed_map,
+            &carrier_id,
+            &space_id,
+            "cog_partial_second",
+        ),
+    ]);
+    let changed_reply = items_reply(vec![
+        cognition_reply_item(
+            cognition_case,
+            &seed_map,
+            &carrier_id,
+            &space_id,
+            "cog_partial_first_changed",
+        ),
+        distill_reply_item(distill_case, &seed_map),
+        cognition_reply_item(
+            cognition_case,
+            &seed_map,
+            &carrier_id,
+            &space_id,
+            "cog_partial_second",
+        ),
+    ]);
+    let evidence_ids = cited_record_ids(cognition_case, &seed_map);
+    let embedder = Arc::new(CarrierBumpingEmbedder::from_fixture(
+        &fixture,
+        db_path,
+        mind_id.clone(),
+        space_id.clone(),
+        carrier_id,
+        evidence_ids,
+    ));
+    let key = "consolidate-partial-retry-1";
+    let request = consolidate_request(SUBJECT, None, 32, ConsolidateTarget::Both, key);
+    let reasoner = Arc::new(ConsolidateReasoner::new(reply.clone()));
+    let handle = ok(Mind::open(&store, &CallerId::new(OWNER), &mind_id).await).with_providers(
+        MindProviders {
+            embedder: Some(embedder.clone() as Arc<dyn Embedder>),
+            reasoner: Some(reasoner.clone()),
+            ..MindProviders::default()
+        },
+    );
+
+    // First call settles the append_cognition item, then fails the later cognition item stale
+    // because the out-of-band carrier bump moved the revision; no top-level receipt commits.
+    let reject = reject_of(handle.consolidate(&request).await);
+    assert_eq!(
+        reject.code,
+        SpokeRejectCode::StoredRevisionStale,
+        "the later cognition item must fail its stale carrier CAS: {reject:?}"
+    );
+    assert_eq!(reasoner.calls(), 1, "reasoner must run once");
+    let mut records_after_first: Vec<String> = ok(handle.cognition_read().await)
+        .expect("cognition present after partial settlement")
+        .records
+        .iter()
+        .filter_map(|record| record["record_id"].as_str().map(str::to_owned))
+        .collect();
+    records_after_first.sort();
+    assert_eq!(
+        records_after_first,
+        vec![
+            "cog_partial_first".to_owned(),
+            "cog_partial_out_of_band".to_owned()
+        ],
+        "only the first cognition item and the out-of-band bump committed before the later item failed"
+    );
+    let live_after_first = live_entry_ids(&ok(handle.knowledge_list().await));
+    assert_eq!(
+        live_after_first.len(),
+        before_live.len() + 1,
+        "the distilled knowledge item committed before the later item failed"
+    );
+
+    // A changed Reasoner output under the same key fails closed with IDEMPOTENCY_CONFLICT
+    // (and proves the top-level receipt is absent: a matching request would otherwise replay).
+    let changed_reasoner = Arc::new(ConsolidateReasoner::new(changed_reply));
+    let changed_handle = ok(Mind::open(&store, &CallerId::new(OWNER), &mind_id).await)
+        .with_providers(MindProviders {
+            embedder: Some(embedder.clone() as Arc<dyn Embedder>),
+            reasoner: Some(changed_reasoner.clone()),
+            ..MindProviders::default()
+        });
+    let conflict = reject_of(changed_handle.consolidate(&request).await);
+    assert_eq!(
+        conflict.code,
+        SpokeRejectCode::IdempotencyConflict,
+        "changed Reasoner output under the same key must fail closed: {conflict:?}"
+    );
+    assert_eq!(changed_reasoner.calls(), 1, "reasoner must run once");
+    let live_after_conflict = live_entry_ids(&ok(changed_handle.knowledge_list().await));
+    assert_eq!(
+        live_after_conflict, live_after_first,
+        "the conflicting retry must write nothing"
+    );
+    assert_eq!(
+        ok(changed_handle.cognition_read().await)
+            .expect("cognition present")
+            .records
+            .len(),
+        2,
+        "the conflicting retry must append no cognition record"
+    );
+
+    // Retrying the same key and request with the same Reasoner output replays the committed
+    // cognition item, replays the committed knowledge put, and settles the remaining item.
+    let retry_reasoner = Arc::new(ConsolidateReasoner::new(reply));
+    let retry_handle = ok(Mind::open(&store, &CallerId::new(OWNER), &mind_id).await)
+        .with_providers(MindProviders {
+            embedder: Some(embedder.clone() as Arc<dyn Embedder>),
+            reasoner: Some(retry_reasoner.clone()),
+            ..MindProviders::default()
+        });
+    let report = ok(retry_handle.consolidate(&request).await);
+    assert!(
+        !report.replayed,
+        "a retry after a partial failure is a fresh settlement, not a top-level replay"
+    );
+    assert_eq!(retry_reasoner.calls(), 1, "reasoner must run once");
+    assert_eq!(
+        report.settled_cognition_ids,
+        vec![
+            "cog_partial_first".to_owned(),
+            "cog_partial_second".to_owned()
+        ],
+        "the report lists both the replayed and the newly settled cognition ids"
+    );
+    assert_eq!(
+        report.settled_knowledge_ids.len(),
+        1,
+        "the report lists the replayed knowledge entry"
+    );
+    assert!(
+        matches!(
+            &report.items[0],
+            ConsolidateItemOutcome::CognitionAppended { record_id, .. }
+                if record_id == "cog_partial_first"
+        ),
+        "the replayed cognition outcome names the committed record"
+    );
+    assert!(
+        matches!(
+            &report.items[1],
+            ConsolidateItemOutcome::KnowledgeDistilled { .. }
+        ),
+        "the replayed knowledge item settles in the report"
+    );
+    assert!(
+        matches!(
+            &report.items[2],
+            ConsolidateItemOutcome::CognitionAppended { record_id, .. }
+                if record_id == "cog_partial_second"
+        ),
+        "the later cognition item settles in the report"
+    );
+    let live_after_retry = live_entry_ids(&ok(retry_handle.knowledge_list().await));
+    assert!(
+        live_after_retry.contains(&report.settled_knowledge_ids[0]),
+        "the settled knowledge entry is live"
+    );
+    let records = ok(retry_handle.cognition_read().await)
+        .expect("cognition present")
+        .records;
+    let mut record_ids: Vec<String> = records
+        .iter()
+        .filter_map(|record| record["record_id"].as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(
+        record_ids
+            .iter()
+            .filter(|id| *id == "cog_partial_first")
+            .count(),
+        1,
+        "the already-settled cognition record is replayed once, never duplicated"
+    );
+    record_ids.sort();
+    assert_eq!(
+        record_ids,
+        vec![
+            "cog_partial_first".to_owned(),
+            "cog_partial_out_of_band".to_owned(),
+            "cog_partial_second".to_owned()
+        ],
+        "only the replayed record, the out-of-band bump and the newly settled record exist"
+    );
 }
