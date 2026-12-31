@@ -285,10 +285,15 @@ committed receipt replays the recorded report with `replayed: true`, zero provid
 zero writes; a different digest under the same key refuses `IDEMPOTENCY_CONFLICT`. The full
 report is recorded as a committed receipt only after all items settle; a mid-plan refusal returns
 that refusal without reporting success, and an uncertain receipt commit answers
-`OUTCOME_UNCERTAIN`. A same-key retry after an earlier leg committed replays that committed
-cognition or supersede leg cleanly when the Reasoner output matches (no duplicate writes); changed
-Reasoner output fails closed with `IDEMPOTENCY_CONFLICT` (no data corruption; a new key is
-required).
+`OUTCOME_UNCERTAIN`. A same-key retry after an earlier leg committed first reads the committed
+per-item leg set (`knowledge_put`, `knowledge_supersede`, `cognition_append` receipts across the
+bounded item indices) and compares it with the current plan's leg set before settling any item: if
+the plan drops an already-committed leg (including a dropped `knowledge_supersede` or
+`cognition_append` leg, or a replacement with a non-writing item), the retry fails closed with
+`IDEMPOTENCY_CONFLICT` (`details.reason = COMMITTED_LEG_MISSING`) and writes nothing further. When
+the leg set matches, committed legs replay cleanly when the Reasoner output matches (no duplicate
+writes); changed record or entry content still fails closed with `IDEMPOTENCY_CONFLICT` (no data
+corruption; a new key is required).
 
 ### Idempotent writes and receipts
 
@@ -994,8 +999,12 @@ host that needs it embeds the adapter or the served surface directly.
   write-mode guard refuses `READ_ONLY_SECONDARY` under `ReadOnly` for every target; without a
   journal publisher, `SharedSqlite` admits `Cognition` only and refuses `Knowledge` and `Both`,
   while `ReadWrite` admits all targets; with a publisher only exclusive `ReadWrite` is admitted.
-  A same-key retry after an earlier leg committed replays that leg when the Reasoner output
-  matches and fails closed `IDEMPOTENCY_CONFLICT` when it changed.
+  A same-key retry after an earlier leg committed verifies the committed per-item leg set against
+  the current plan before settling any item: a plan that drops an already-committed leg (including
+  `knowledge_supersede` or `cognition_append`) or replaces it with a non-writing item fails closed
+  `IDEMPOTENCY_CONFLICT` (`details.reason = COMMITTED_LEG_MISSING`) with zero further writes;
+  otherwise a matching leg set and Reasoner output replay committed legs and changed output fails
+  closed `IDEMPOTENCY_CONFLICT`.
 - `journal_dir` derives its temporary name from a stable hash of the target path, so retries of the
   same target reuse one temporary name and a crashed earlier attempt's leftover is overwritten
   rather than accumulated. A target naming `prior` is compare-and-swap: the current bytes' digest
