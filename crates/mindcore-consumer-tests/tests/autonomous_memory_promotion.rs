@@ -1897,7 +1897,8 @@ impl Reasoner for ActionByTextReasoner {
 
 #[tokio::test]
 async fn idempotent_replay_for_settled_dropped_escalated_and_absorb_pending() {
-    let (_dir, store, space_id) = new_mind_store().await;
+    let (dir, store, space_id) = new_mind_store().await;
+    let db_path = dir.path().join("mind.sqlite3");
     let mind_id = mindcore_runtime::MindId::new(space_id.clone());
     let reasoner = Arc::new(ActionByTextReasoner {
         calls: AtomicUsize::new(0),
@@ -1951,7 +1952,8 @@ async fn idempotent_replay_for_settled_dropped_escalated_and_absorb_pending() {
         other => panic!("expected Pending escalated candidate, got {other:?}"),
     };
 
-    // Sweep pending candidate twice with the same idempotency key: remains Pending with zero new records.
+    // Sweep pending candidate twice with the same idempotency key: remains Pending with zero new records,
+    // durable escalation marker persisted once, and replay short-circuits without calling Reasoner.
     let report1 = ok(handle
         .absorb_pending(&AbsorbPendingRequest {
             subject_id: SUBJECT,
@@ -1966,9 +1968,64 @@ async fn idempotent_replay_for_settled_dropped_escalated_and_absorb_pending() {
         report1.items[0].outcome,
         AbsorbCandidateOutcome::Pending { .. }
     ));
-    assert!(report1.items[0].escalation.is_some());
+    let first_esc = report1.items[0]
+        .escalation
+        .clone()
+        .expect("first absorb_pending returns escalation");
+    let calls_after_ap_first = reasoner.calls.load(Ordering::SeqCst);
 
-    let report2 = ok(handle
+    let query_escalation_rows = || -> Vec<Value> {
+        let output = std::process::Command::new("sqlite3")
+            .arg("-noheader")
+            .arg("-batch")
+            .arg(&db_path)
+            .arg("SELECT result_json FROM memory_journal WHERE op = 'mindcore.absorb.escalation';")
+            .output()
+            .expect("invoke sqlite3 CLI to inspect memory_journal");
+        assert!(
+            output.status.success(),
+            "sqlite3 query failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout)
+            .expect("sqlite3 stdout utf-8")
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| serde_json::from_str::<Value>(line).expect("decode escalation json"))
+            .collect()
+    };
+
+    let esc_rows = query_escalation_rows();
+    assert_eq!(esc_rows.len(), 1, "one durable escalation marker row");
+    assert_eq!(
+        esc_rows[0]["rationale"].as_str(),
+        Some(first_esc.rationale.as_str())
+    );
+
+    // Replace with a non-deterministic reasoner that would emit a different rationale if invoked.
+    struct PanicOrDifferentReasoner(AtomicUsize);
+    #[async_trait]
+    impl Reasoner for PanicOrDifferentReasoner {
+        async fn reason_structured(
+            &self,
+            _request: StructuredReasonRequest<'_>,
+        ) -> Result<Value, SpiError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({
+                "action": "escalate",
+                "rationale": "DIFFERENT second rationale that must never be returned",
+                "evidence_ids": [],
+            }))
+        }
+    }
+    let second_reasoner = Arc::new(PanicOrDifferentReasoner(AtomicUsize::new(0)));
+    let replay_handle = ok(Mind::open(&store, &CallerId::new(OWNER), &mind_id).await)
+        .with_providers(MindProviders {
+            reasoner: Some(second_reasoner.clone()),
+            ..MindProviders::default()
+        });
+
+    let report2 = ok(replay_handle
         .absorb_pending(&AbsorbPendingRequest {
             subject_id: SUBJECT,
             context: None,
@@ -1976,11 +2033,29 @@ async fn idempotent_replay_for_settled_dropped_escalated_and_absorb_pending() {
             idempotency_key: "ap-replay-1",
         })
         .await);
+    assert_eq!(
+        second_reasoner.0.load(Ordering::SeqCst),
+        0,
+        "same-key absorb_pending replay must not invoke Reasoner"
+    );
+    assert_eq!(
+        reasoner.calls.load(Ordering::SeqCst),
+        calls_after_ap_first,
+        "original Reasoner call count unchanged on replay"
+    );
     assert_eq!(report2.items.len(), 1);
     assert!(matches!(
         report2.items[0].outcome,
         AbsorbCandidateOutcome::Pending { .. }
     ));
+    assert_eq!(
+        report2.items[0].escalation.as_ref(),
+        Some(&first_esc),
+        "replay returns the exact persisted escalation rationale"
+    );
+
+    let esc_rows_after = query_escalation_rows();
+    assert_eq!(esc_rows_after.len(), 1, "replay adds no duplicate marker");
 
     let records = list_live_records(&handle, &space_id, json!({ "mode": "subject_all" })).await;
     assert_eq!(records.len(), 1, "replays never duplicate records");

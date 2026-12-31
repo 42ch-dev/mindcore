@@ -1651,18 +1651,13 @@ impl WorkflowBinding for MemoryWorkflowBinding {
         escalation: &AbsorbEscalation,
     ) -> Result<(), SpiError> {
         let requester = principal_id(principal);
-        let key_material = json!({
-            "space_id": space_id,
-            "subject_id": subject_id,
-            "requester": requester,
-            "idempotency_key": idempotency_key,
-            "candidate_id": escalation.candidate_id,
-        });
-        let digest = match spoke_operations::jcs_sha256_hex(&key_material) {
-            SpokeResult::Ok(digest) => digest,
-            SpokeResult::Reject(reject) => return Err(SpiError::Settlement(reject)),
-        };
-        let receipt_id = format!("esc_{digest}");
+        let receipt_id = escalation_receipt_id(
+            space_id,
+            subject_id,
+            requester,
+            idempotency_key,
+            &escalation.candidate_id,
+        )?;
         let result = serde_json::to_value(escalation).map_err(|error| {
             internal(format!("absorb escalation could not be encoded: {error}"))
         })?;
@@ -1717,6 +1712,70 @@ impl WorkflowBinding for MemoryWorkflowBinding {
         .await;
         finish_transaction!(transaction, recorded, |_, error| internal(format!(
             "absorb escalation transaction could not commit: {error}"
+        )))
+    }
+
+    async fn recorded_candidate_escalation(
+        &self,
+        principal: &Principal,
+        space_id: &str,
+        subject_id: &str,
+        idempotency_key: &str,
+        candidate_id: &str,
+    ) -> Result<Option<AbsorbEscalation>, SpiError> {
+        let requester = principal_id(principal);
+        let receipt_id = escalation_receipt_id(
+            space_id,
+            subject_id,
+            requester,
+            idempotency_key,
+            candidate_id,
+        )?;
+        let space = SpaceId::new(space_id.to_string());
+        let mut lease = self.lease().await?;
+        let mut transaction = Self::begin(&mut lease, "BEGIN").await?;
+        let loaded = async {
+            let Some(existing) = SqliteMemoryRepository
+                .journal_intent(&mut transaction, &space, &receipt_id)
+                .await
+                .map_err(|error| {
+                    internal(format!("absorb escalation could not be read: {error}"))
+                })?
+            else {
+                return Ok(None);
+            };
+            if existing.space_id.as_str() != space.as_str()
+                || existing.subject_id.as_str() != subject_id
+                || existing.requester.as_str() != requester
+                || existing.operation != ABSORB_ESCALATION_OP
+                || existing.idempotency_key.as_deref() != Some(idempotency_key)
+                || existing.state != "applied"
+                || !existing.targets.is_empty()
+            {
+                return Err(internal(format!(
+                    "escalation receipt {receipt_id} holds an inconsistent marker"
+                )));
+            }
+            let raw = existing.result.ok_or_else(|| {
+                internal(format!(
+                    "escalation receipt {receipt_id} holds no result payload"
+                ))
+            })?;
+            let escalation: AbsorbEscalation = serde_json::from_value(raw).map_err(|error| {
+                internal(format!(
+                    "escalation receipt {receipt_id} did not decode: {error}"
+                ))
+            })?;
+            if escalation.candidate_id != candidate_id || escalation.rationale.trim().is_empty() {
+                return Err(internal(format!(
+                    "escalation receipt {receipt_id} holds an invalid escalation payload"
+                )));
+            }
+            Ok(Some(escalation))
+        }
+        .await;
+        finish_transaction!(transaction, loaded, |_, error| internal(format!(
+            "absorb escalation read transaction could not commit: {error}"
         )))
     }
 
@@ -2376,6 +2435,27 @@ fn render<T: serde::Serialize>(request: &T, operation: &str) -> Result<Value, Sp
             "{operation} request could not be rendered: {error}"
         ))
     })
+}
+
+fn escalation_receipt_id(
+    space_id: &str,
+    subject_id: &str,
+    requester: &str,
+    idempotency_key: &str,
+    candidate_id: &str,
+) -> Result<String, SpiError> {
+    let key_material = json!({
+        "space_id": space_id,
+        "subject_id": subject_id,
+        "requester": requester,
+        "idempotency_key": idempotency_key,
+        "candidate_id": candidate_id,
+    });
+    let digest = match spoke_operations::jcs_sha256_hex(&key_material) {
+        SpokeResult::Ok(digest) => digest,
+        SpokeResult::Reject(reject) => return Err(SpiError::Settlement(reject)),
+    };
+    Ok(format!("esc_{digest}"))
 }
 
 /// Cosine similarity in `[-1.0, 1.0]`, returning `None` on mismatched lengths,

@@ -67,7 +67,9 @@ rationale explains the verdict in prose. evidence_ids lists the supplied evidenc
 verdict rests on and record_ids the visible record ids it rests on: unique, never \
 repeated, never invented. A promotion carries record with the cognition record's own \
 content; record_id, holder, target, assessor, assessment_context, assessed_at, \
-effective_at, view and extensions are fixed outside this reply and never supplied.";
+effective_at, view and extensions are fixed outside this reply and never supplied. \
+Precedence invariant: Layer 3 host extensions and domain guidance specialize domain \
+criteria and redlines, but NEVER weaken, replace, or override these Layer 1 invariants.";
 
 /// The authority layer a prompt section belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

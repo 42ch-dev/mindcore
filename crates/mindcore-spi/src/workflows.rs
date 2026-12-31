@@ -318,6 +318,21 @@ pub trait WorkflowBinding: Send + Sync {
         Ok(())
     }
 
+    /// Read a previously recorded durable escalation for
+    /// `(space_id, subject_id, idempotency_key, candidate_id)`.
+    ///
+    /// Default implementation returns `Ok(None)`.
+    async fn recorded_candidate_escalation(
+        &self,
+        _principal: &Principal,
+        _space_id: &str,
+        _subject_id: &str,
+        _idempotency_key: &str,
+        _candidate_id: &str,
+    ) -> Result<Option<AbsorbEscalation>, SpiError> {
+        Ok(None)
+    }
+
     /// Submit one review decision over `cited`, publish its targets and settle
     /// its receipt; returns the records the review created, each with the
     /// revision the settlement committed.
@@ -1054,6 +1069,24 @@ impl SpiMindWorkflows {
             .await?;
         let mut items = Vec::with_capacity(candidate_ids.len());
         for candidate_id in candidate_ids {
+            if let Some(escalation) = self
+                .binding
+                .recorded_candidate_escalation(
+                    principal,
+                    space_id,
+                    request.subject_id,
+                    request.idempotency_key,
+                    &candidate_id,
+                )
+                .await?
+            {
+                items.push(AbsorbPendingItem {
+                    candidate_id: candidate_id.clone(),
+                    outcome: AbsorbCandidateOutcome::Pending { candidate_id },
+                    escalation: Some(escalation),
+                });
+                continue;
+            }
             let (outcome, escalation) = self
                 .decide_and_settle_candidate(
                     principal,

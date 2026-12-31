@@ -6094,6 +6094,24 @@ impl WorkflowBinding for FullAbsorbDouble {
         ));
         Ok(())
     }
+    async fn recorded_candidate_escalation(
+        &self,
+        _principal: &Principal,
+        _space_id: &str,
+        subject_id: &str,
+        idempotency_key: &str,
+        candidate_id: &str,
+    ) -> Result<Option<AbsorbEscalation>, SpiError> {
+        Ok(self
+            .recorded_escalations
+            .lock()
+            .expect("esc")
+            .iter()
+            .find(|(s, k, esc)| {
+                s == subject_id && k == idempotency_key && esc.candidate_id == candidate_id
+            })
+            .map(|(_, _, esc)| esc.clone()))
+    }
     async fn review_candidate(
         &self,
         _principal: &Principal,
@@ -6454,8 +6472,59 @@ async fn absorb_pending_validates_inputs_and_processes_sequentially_with_escalat
     assert_eq!(report.items[1].escalation.as_ref(), Some(&expected_esc));
     assert_eq!(
         recorded_escalations.lock().expect("esc").as_slice(),
-        [("subj_1".to_string(), "sweep_1".to_string(), expected_esc)]
+        [(
+            "subj_1".to_string(),
+            "sweep_1".to_string(),
+            expected_esc.clone()
+        )]
     );
+}
+
+#[tokio::test]
+async fn absorb_pending_short_circuits_recorded_escalation_without_calling_reasoner() {
+    let mut double = FullAbsorbDouble::new(pending_candidate());
+    double.listed_ids = vec!["cnd_2".to_string()];
+    double.list_has_more = false;
+    let stored = AbsorbEscalation {
+        candidate_id: "cnd_2".to_string(),
+        rationale: "stored contradiction".to_string(),
+        cited_record_ids: vec!["rec_lex".to_string()],
+    };
+    double.recorded_escalations.lock().expect("esc").push((
+        "subj_1".to_string(),
+        "sweep_replay".to_string(),
+        stored.clone(),
+    ));
+    let workflows = SpiMindWorkflows::new(double);
+
+    let reasoner = SequentialReasoner {
+        verdicts: Mutex::new(std::collections::VecDeque::new()),
+    };
+    let caps = MindCapabilities {
+        services: bare_services(),
+        reasoner: Some(&reasoner),
+        ..bare_caps()
+    };
+    let req = AbsorbPendingRequest {
+        subject_id: "subj_1",
+        context: None,
+        max_candidates: 2,
+        idempotency_key: "sweep_replay",
+    };
+
+    let report = workflows
+        .absorb_pending(&principal(), "spc_1", &req, None, &caps)
+        .await
+        .expect("absorb_pending short-circuits recorded escalation");
+    assert!(!report.has_more);
+    assert_eq!(report.items.len(), 1);
+    assert_eq!(
+        report.items[0].outcome,
+        AbsorbCandidateOutcome::Pending {
+            candidate_id: "cnd_2".to_string(),
+        }
+    );
+    assert_eq!(report.items[0].escalation.as_ref(), Some(&stored));
 }
 
 #[tokio::test]
