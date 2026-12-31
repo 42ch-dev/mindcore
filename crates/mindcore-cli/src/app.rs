@@ -24,8 +24,8 @@
 //!
 //! Capabilities are advertised truthfully (`advertise-only-what-is-installed`):
 //!
-//! - `absorb` / `absorb-pending` and `mind_absorb` / `mind_absorb_pending` are advertised only
-//!   when a `Reasoner` is installed.
+//! - `absorb` / `absorb-pending` / `consolidate` and `mind_absorb` / `mind_absorb_pending` /
+//!   `mind_consolidate` are advertised only when a `Reasoner` is installed.
 //! - `deliberate` / `mind_deliberate` are advertised only when a `Reasoner` is installed and the
 //!   `deliberation` Cargo feature is enabled.
 //! - A consumer-injected `Embedder` enables hybrid memory ranking in `recall-context`, hybrid
@@ -50,7 +50,8 @@ use crate::error::{CliError, EXIT_INTERNAL, EXIT_INVALID_INPUT};
 use crate::mcp::{self, ToolDescriptor};
 use crate::meta::{
     ADMIN_MCP_TOOLS, DEFAULT_MCP_TOOLS, SKILL_DELIBERATION_MD, SKILL_EMBED_MD, SKILL_MD,
-    SKILL_REASONER_MD, TOOL_ABSORB, TOOL_ABSORB_PENDING, TOOL_DELIBERATE, TOOL_REINDEX_VECTORS,
+    SKILL_REASONER_MD, TOOL_ABSORB, TOOL_ABSORB_PENDING, TOOL_CONSOLIDATE, TOOL_DELIBERATE,
+    TOOL_REINDEX_VECTORS,
 };
 
 /// Handler invoked for a consumer-supplied custom MCP tool.
@@ -329,7 +330,8 @@ impl MindcoreApp {
         &self.mcp_command
     }
 
-    /// Whether a `Reasoner` is installed (advertises `absorb`/`absorb-pending` and MCP tools).
+    /// Whether a `Reasoner` is installed (advertises `absorb`/`absorb-pending`/`consolidate` and
+    /// MCP tools).
     pub fn installed_absorb(&self) -> bool {
         self.runtime.providers.reasoner.is_some()
     }
@@ -373,6 +375,7 @@ impl MindcoreApp {
             || ADMIN_MCP_TOOLS.contains(&name)
             || name == TOOL_ABSORB
             || name == TOOL_ABSORB_PENDING
+            || name == TOOL_CONSOLIDATE
             || name == TOOL_DELIBERATE
             || name == TOOL_REINDEX_VECTORS
     }
@@ -639,6 +642,7 @@ impl MindcoreApp {
         if !self.installed_absorb() {
             cmd = cmd.mut_subcommand("absorb", |sub| sub.hide(true));
             cmd = cmd.mut_subcommand("absorb-pending", |sub| sub.hide(true));
+            cmd = cmd.mut_subcommand("consolidate", |sub| sub.hide(true));
         }
         #[cfg(feature = "deliberation")]
         if !self.installed_deliberate() {

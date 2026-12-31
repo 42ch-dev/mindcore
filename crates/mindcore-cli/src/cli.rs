@@ -2,7 +2,7 @@ use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use mindcore_runtime::OpenMode;
+use mindcore_runtime::{ConsolidateTarget, OpenMode};
 
 use crate::meta::{
     ENV_AUTHORITY_ROOT, ENV_JOURNAL_DIR, ENV_MIND_ID, ENV_MODE, ENV_PRINCIPAL_ID, ENV_TENANT,
@@ -110,6 +110,35 @@ fn parse_max_candidates(raw: &str) -> Result<usize, String> {
         Ok(value)
     } else {
         Err("max-candidates must be between 1 and 256".to_owned())
+    }
+}
+
+fn parse_max_records(raw: &str) -> Result<usize, String> {
+    let value: usize = raw
+        .parse()
+        .map_err(|_| "max-records must be an integer in 1..=256".to_owned())?;
+    if (1..=256).contains(&value) {
+        Ok(value)
+    } else {
+        Err("max-records must be between 1 and 256".to_owned())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub enum ConsolidateTargetArg {
+    Knowledge,
+    Cognition,
+    #[default]
+    Both,
+}
+
+impl From<ConsolidateTargetArg> for ConsolidateTarget {
+    fn from(value: ConsolidateTargetArg) -> Self {
+        match value {
+            ConsolidateTargetArg::Knowledge => ConsolidateTarget::Knowledge,
+            ConsolidateTargetArg::Cognition => ConsolidateTarget::Cognition,
+            ConsolidateTargetArg::Both => ConsolidateTarget::Both,
+        }
     }
 }
 
@@ -479,6 +508,30 @@ pub enum Command {
         /// Maximum number of pending candidates to process (1..=256).
         #[arg(long, default_value_t = 32, value_parser = parse_max_candidates)]
         max_candidates: usize,
+
+        /// Mandatory idempotency key (1..=128 bytes, no control characters).
+        #[arg(long)]
+        idempotency_key: String,
+    },
+
+    /// Consolidate stable Memory records into Knowledge and Cognition through a host-injected
+    /// Reasoner (advertised only when one is installed).
+    Consolidate {
+        /// Subject whose live Memory records are consolidated.
+        #[arg(long)]
+        subject: String,
+
+        /// Optional capture/source context filter.
+        #[arg(long)]
+        context: Option<String>,
+
+        /// Maximum number of live Memory records to read (1..=256).
+        #[arg(long, default_value_t = 32, value_parser = parse_max_records)]
+        max_records: usize,
+
+        /// Which layers this call may write to.
+        #[arg(long, value_enum, default_value_t = ConsolidateTargetArg::Both)]
+        target: ConsolidateTargetArg,
 
         /// Mandatory idempotency key (1..=128 bytes, no control characters).
         #[arg(long)]

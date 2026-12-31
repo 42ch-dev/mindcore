@@ -9,10 +9,15 @@ pub const SKILL_REASONER_MD: &str = include_str!("../SKILL_REASONER.md");
 pub const SKILL_DELIBERATION_MD: &str = include_str!("../SKILL_DELIBERATION.md");
 
 /// CLI subcommands advertised only when the matching provider is installed (`absorb`,
-/// `absorb-pending`, `deliberate`) or, for `reindex`, when the `embed` feature is compiled and an
-/// embedder is configured.
-pub const CAPABILITY_GATED_SUBCOMMANDS: &[&str] =
-    &["absorb", "absorb-pending", "deliberate", "reindex"];
+/// `absorb-pending`, `consolidate`, `deliberate`) or, for `reindex`, when the `embed` feature is
+/// compiled and an embedder is configured.
+pub const CAPABILITY_GATED_SUBCOMMANDS: &[&str] = &[
+    "absorb",
+    "absorb-pending",
+    "consolidate",
+    "deliberate",
+    "reindex",
+];
 
 /// Environment variable names supported by the CLI and MCP server.
 pub const ENV_AUTHORITY_ROOT: &str = "MINDCORE_AUTHORITY_ROOT";
@@ -83,6 +88,7 @@ pub const TOOL_COGNITION_APPEND: &str = "mind_cognition_append";
 /// matching provider (a `Reasoner`; `mind_deliberate` also requires the `deliberation` feature).
 pub const TOOL_ABSORB: &str = "mind_absorb";
 pub const TOOL_ABSORB_PENDING: &str = "mind_absorb_pending";
+pub const TOOL_CONSOLIDATE: &str = "mind_consolidate";
 pub const TOOL_DELIBERATE: &str = "mind_deliberate";
 /// Admin tool advertised only when the `embed` feature is compiled and an embedder is configured.
 pub const TOOL_REINDEX_VECTORS: &str = "mind_reindex_vectors";
