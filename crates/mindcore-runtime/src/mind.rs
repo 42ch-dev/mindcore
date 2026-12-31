@@ -972,6 +972,16 @@ fn consolidate_digest(space_id: &str, request: &ConsolidateRequest<'_>) -> Spoke
     }))
 }
 
+/// The `(leg, receipt operation)` pairs one consolidation item can commit.
+const CONSOLIDATE_LEGS: [(&str, &str); 3] = [
+    ("knowledge_put", KNOWLEDGE_PUT_OPERATION),
+    ("knowledge_supersede", KNOWLEDGE_SUPERSEDE_OPERATION),
+    ("cognition_append", COGNITION_APPEND_OPERATION),
+];
+
+/// The SPI consolidation reply's item bound: per-item receipts are probed across `0..=this`.
+const CONSOLIDATE_ITEM_BOUND: usize = 32;
+
 /// A deterministic per-item idempotency key: the caller key, item index and leg when that fits
 /// the authority's key bound, otherwise a hashed key over the same identity.
 fn consolidate_item_key(base: &str, index: usize, leg: &str) -> String {
@@ -2611,6 +2621,48 @@ impl Mind {
             Err(error) => return SpokeResult::Reject(workflow_reject(error)),
         };
 
+        // A same-key retry may not drop a leg an earlier call already committed: the committed
+        // per-item legs are a subset of the current plan's legs, or the retry fails closed.
+        let mut current_legs: Vec<(usize, &'static str)> = Vec::new();
+        for (index, proposal) in plan.proposals.iter().enumerate() {
+            match proposal {
+                ConsolidateProposal::DistillKnowledge {
+                    supersedes_entry_id,
+                    ..
+                } => {
+                    current_legs.push((index, "knowledge_put"));
+                    if supersedes_entry_id.is_some() {
+                        current_legs.push((index, "knowledge_supersede"));
+                    }
+                }
+                ConsolidateProposal::AppendCognition { .. } => {
+                    current_legs.push((index, "cognition_append"));
+                }
+                ConsolidateProposal::Escalated { .. } | ConsolidateProposal::NoChange => {}
+            }
+        }
+        let committed_legs = match self
+            .committed_consolidate_legs(request.idempotency_key)
+            .await
+        {
+            SpokeResult::Ok(legs) => legs,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        if committed_legs.iter().any(|leg| !current_legs.contains(leg)) {
+            let mut refusal = refusal(
+                SpokeRejectCode::IdempotencyConflict,
+                "idempotency_key was used for a retry that dropped an already-committed consolidation leg",
+                "terminal",
+            );
+            if let Some(details) = &mut refusal.details {
+                details.insert(
+                    "reason".to_string(),
+                    Value::String("COMMITTED_LEG_MISSING".to_string()),
+                );
+            }
+            return SpokeResult::Reject(refusal);
+        }
+
         let mut items = Vec::with_capacity(plan.proposals.len());
         let mut settled_knowledge_ids = Vec::new();
         let mut superseded_knowledge_ids = Vec::new();
@@ -2863,6 +2915,60 @@ impl Mind {
             SpokeResult::Ok(outcome) => SpokeResult::Ok(Some(outcome)),
             SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
         }
+    }
+
+    /// The committed per-item consolidation legs already settled under `base`, as
+    /// `(item index, leg)` pairs, read in one deferred transaction across the bounded indices.
+    async fn committed_consolidate_legs(
+        &self,
+        base: &str,
+    ) -> SpokeResult<Vec<(usize, &'static str)>> {
+        let mut lease = match self.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return retryable_internal("mind storage is unavailable"),
+        };
+        let mut guard = match TransactionGuard::begin(&mut lease, "BEGIN DEFERRED").await {
+            Ok(guard) => guard,
+            Err(error) => {
+                return retryable_internal(format!(
+                    "consolidate leg receipt transaction could not begin: {error}"
+                ))
+            }
+        };
+        let mut committed = Vec::new();
+        let mut failed = false;
+        for index in 0..=CONSOLIDATE_ITEM_BOUND {
+            for (leg, operation) in CONSOLIDATE_LEGS {
+                let key = ReceiptKey {
+                    space: SpaceId::new(self.row.id.as_str()),
+                    requester: self.caller.clone(),
+                    operation: operation.to_owned(),
+                    idempotency_key: consolidate_item_key(base, index, leg),
+                };
+                let read =
+                    LocalExecutor::run(SqliteMemoryRepository.review_receipt(&mut *guard, &key));
+                match read {
+                    Ok(Some(ReceiptRead::Retained(receipt)))
+                        if matches!(&receipt.state, ReceiptState::Committed { .. }) =>
+                    {
+                        committed.push((index, leg));
+                    }
+                    Ok(_) => {}
+                    Err(_) => {
+                        failed = true;
+                        break;
+                    }
+                }
+            }
+            if failed {
+                break;
+            }
+        }
+        let _ = guard.rollback().await;
+        if failed {
+            return retryable_internal("a consolidate leg receipt could not be read");
+        }
+        SpokeResult::Ok(committed)
     }
 
     /// Whether the committed `knowledge_supersede` leg of one derived consolidate item key

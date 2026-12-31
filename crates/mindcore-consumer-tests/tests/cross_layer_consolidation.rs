@@ -2415,8 +2415,10 @@ async fn shared_sqlite_consolidate_without_publisher() {
     // (knowledge_put/knowledge_supersede's exclusive-writer guard).
     for target in [ConsolidateTarget::Knowledge, ConsolidateTarget::Both] {
         let reasoner = Arc::new(ConsolidateReasoner::new(distill_reply.clone()));
+        let embedder = Arc::new(ConceptEmbedder::from_fixture(&fixture));
         let handle = ok(Mind::open(&shared_store, &CallerId::new(OWNER), &mind_id).await)
             .with_providers(MindProviders {
+                embedder: Some(embedder.clone() as Arc<dyn Embedder>),
                 reasoner: Some(reasoner.clone()),
                 ..MindProviders::default()
             });
@@ -2441,6 +2443,11 @@ async fn shared_sqlite_consolidate_without_publisher() {
             0,
             "SharedSqlite {target:?} refusal must precede provider calls"
         );
+        assert_eq!(
+            embedder.calls(),
+            0,
+            "SharedSqlite {target:?} refusal must precede embedder calls"
+        );
     }
 
     // ReadOnly refuses every target before any provider call.
@@ -2454,8 +2461,10 @@ async fn shared_sqlite_consolidate_without_publisher() {
         (ConsolidateTarget::Both, distill_reply.clone()),
     ] {
         let reasoner = Arc::new(ConsolidateReasoner::new(reply));
+        let embedder = Arc::new(ConceptEmbedder::from_fixture(&fixture));
         let handle = ok(Mind::open(&ro_store, &CallerId::new(OWNER), &mind_id).await)
             .with_providers(MindProviders {
+                embedder: Some(embedder.clone() as Arc<dyn Embedder>),
                 reasoner: Some(reasoner.clone()),
                 ..MindProviders::default()
             });
@@ -2479,6 +2488,131 @@ async fn shared_sqlite_consolidate_without_publisher() {
             reasoner.calls(),
             0,
             "ReadOnly {target:?} refusal must precede provider calls"
+        );
+        assert_eq!(
+            embedder.calls(),
+            0,
+            "ReadOnly {target:?} refusal must precede embedder calls"
+        );
+    }
+}
+
+#[tokio::test]
+async fn publisher_bound_consolidate_refuses_shared_sqlite_and_read_only() {
+    let fixture = load_fixture();
+    let (dir, db_path, _writer, space_id, seed_map) = seeded_store(&fixture, None).await;
+    let mind_id = MindId::new(space_id.clone());
+    let base = ok(Mind::open(
+        &MindStore::open_with_mode(&db_path, OpenMode::Auto)
+            .await
+            .expect("open shared store"),
+        &CallerId::new(OWNER),
+        &mind_id,
+    )
+    .await);
+    let carrier_id = base.carrier_entry_id().to_owned();
+    let distill_case = case(&fixture, "case_distill_backup");
+    let cognition_case = case(&fixture, "case_append_cognition_backup");
+    let distill_reply = items_reply(vec![distill_reply_item(distill_case, &seed_map)]);
+    let cognition_reply = items_reply(vec![cognition_reply_item(
+        cognition_case,
+        &seed_map,
+        &carrier_id,
+        &space_id,
+        "cog_publisher_bound_refusal",
+    )]);
+    let journal = dir.path().join("journal");
+
+    // A publisher-bound handle requires the exclusive ReadWrite writer lock: a SharedSqlite
+    // secondary store refuses every target before any provider call.
+    let shared_store = MindStore::open_with_mode(&db_path, OpenMode::Auto)
+        .await
+        .expect("open shared store");
+    assert_eq!(shared_store.access_mode(), AccessMode::SharedSqlite);
+    for (target, reply) in [
+        (ConsolidateTarget::Both, distill_reply.clone()),
+        (ConsolidateTarget::Cognition, cognition_reply.clone()),
+    ] {
+        let reasoner = Arc::new(ConsolidateReasoner::new(reply));
+        let embedder = Arc::new(ConceptEmbedder::from_fixture(&fixture));
+        let handle = ok(Mind::open(&shared_store, &CallerId::new(OWNER), &mind_id).await)
+            .with_journal_publisher(journal_dir(&journal))
+            .with_providers(MindProviders {
+                embedder: Some(embedder.clone() as Arc<dyn Embedder>),
+                reasoner: Some(reasoner.clone()),
+                ..MindProviders::default()
+            });
+        let reject = reject_of(
+            handle
+                .consolidate(&consolidate_request(
+                    SUBJECT,
+                    None,
+                    32,
+                    target,
+                    &format!("consolidate-publisher-bound-shared-{target:?}-1"),
+                ))
+                .await,
+        );
+        assert_eq!(
+            details_str(&reject, "reason").as_deref(),
+            Some(READ_ONLY_SECONDARY),
+            "publisher-bound SharedSqlite {target:?} must refuse READ_ONLY_SECONDARY: {reject:?}"
+        );
+        assert_eq!(
+            reasoner.calls(),
+            0,
+            "publisher-bound SharedSqlite {target:?} refusal must precede provider calls"
+        );
+        assert_eq!(
+            embedder.calls(),
+            0,
+            "publisher-bound SharedSqlite {target:?} refusal must precede embedder calls"
+        );
+    }
+
+    // The same bound-publisher requirement refuses a ReadOnly store before any provider call.
+    let ro_store = MindStore::open_read_only(&db_path)
+        .await
+        .expect("open read-only store");
+    assert_eq!(ro_store.access_mode(), AccessMode::ReadOnly);
+    for (target, reply) in [
+        (ConsolidateTarget::Both, distill_reply),
+        (ConsolidateTarget::Cognition, cognition_reply),
+    ] {
+        let reasoner = Arc::new(ConsolidateReasoner::new(reply));
+        let embedder = Arc::new(ConceptEmbedder::from_fixture(&fixture));
+        let handle = ok(Mind::open(&ro_store, &CallerId::new(OWNER), &mind_id).await)
+            .with_journal_publisher(journal_dir(&journal))
+            .with_providers(MindProviders {
+                embedder: Some(embedder.clone() as Arc<dyn Embedder>),
+                reasoner: Some(reasoner.clone()),
+                ..MindProviders::default()
+            });
+        let reject = reject_of(
+            handle
+                .consolidate(&consolidate_request(
+                    SUBJECT,
+                    None,
+                    32,
+                    target,
+                    &format!("consolidate-publisher-bound-ro-{target:?}-1"),
+                ))
+                .await,
+        );
+        assert_eq!(
+            details_str(&reject, "reason").as_deref(),
+            Some(READ_ONLY_SECONDARY),
+            "publisher-bound ReadOnly {target:?} must refuse READ_ONLY_SECONDARY: {reject:?}"
+        );
+        assert_eq!(
+            reasoner.calls(),
+            0,
+            "publisher-bound ReadOnly {target:?} refusal must precede provider calls"
+        );
+        assert_eq!(
+            embedder.calls(),
+            0,
+            "publisher-bound ReadOnly {target:?} refusal must precede embedder calls"
         );
     }
 }
@@ -3001,5 +3135,290 @@ async fn partial_success_same_key_retry_replays_committed_supersede() {
             "cog_supersede_retry".to_owned()
         ],
         "only the out-of-band bump and the newly settled cognition record exist"
+    );
+}
+
+#[tokio::test]
+async fn partial_success_same_key_retry_rejects_dropped_supersede() {
+    let fixture = load_fixture();
+    let (_dir, db_path, store, space_id, seed_map) = seeded_store(&fixture, None).await;
+    let mind_id = MindId::new(space_id.clone());
+    let base = ok(Mind::open(&store, &CallerId::new(OWNER), &mind_id).await);
+    let carrier_id = base.carrier_entry_id().to_owned();
+    let before_live = live_entry_ids(&ok(base.knowledge_list().await));
+    let distill_case = case(&fixture, "case_distill_backup");
+    let cognition_case = case(&fixture, "case_append_cognition_backup");
+    let reply = items_reply(vec![
+        distill_reply_item(distill_case, &seed_map),
+        cognition_reply_item(
+            cognition_case,
+            &seed_map,
+            &carrier_id,
+            &space_id,
+            "cog_drop_supersede",
+        ),
+    ]);
+    let mut dropped_case = distill_case.clone();
+    dropped_case.supersedes_entry_id = None;
+    let dropped_reply = items_reply(vec![
+        distill_reply_item(&dropped_case, &seed_map),
+        cognition_reply_item(
+            cognition_case,
+            &seed_map,
+            &carrier_id,
+            &space_id,
+            "cog_drop_supersede",
+        ),
+    ]);
+    let evidence_ids = cited_record_ids(cognition_case, &seed_map);
+    let embedder = Arc::new(CarrierBumpingEmbedder::from_fixture(
+        &fixture,
+        db_path,
+        mind_id.clone(),
+        space_id.clone(),
+        carrier_id,
+        evidence_ids,
+    ));
+    let key = "consolidate-drop-supersede-retry-1";
+    let request = consolidate_request(SUBJECT, None, 32, ConsolidateTarget::Both, key);
+    let reasoner = Arc::new(ConsolidateReasoner::new(reply));
+    let handle = ok(Mind::open(&store, &CallerId::new(OWNER), &mind_id).await).with_providers(
+        MindProviders {
+            embedder: Some(embedder.clone() as Arc<dyn Embedder>),
+            reasoner: Some(reasoner.clone()),
+            ..MindProviders::default()
+        },
+    );
+
+    // First call commits the distill+supersede item, then fails the later cognition item stale
+    // because the out-of-band carrier bump moved the carrier revision; no top-level receipt
+    // commits.
+    let reject = reject_of(handle.consolidate(&request).await);
+    assert_eq!(
+        reject.code,
+        SpokeRejectCode::StoredRevisionStale,
+        "the later cognition item must fail its stale carrier CAS: {reject:?}"
+    );
+    assert_eq!(reasoner.calls(), 1, "reasoner must run once");
+    let live_after_first = live_entry_ids(&ok(handle.knowledge_list().await));
+    assert_eq!(
+        live_after_first.len(),
+        before_live.len(),
+        "the distilled knowledge item replaced the superseded stale entry"
+    );
+    assert_eq!(
+        live_after_first.difference(&before_live).count(),
+        1,
+        "one new distilled entry committed before the later item failed"
+    );
+    assert!(
+        !live_after_first.contains("ke_stale_backup_policy"),
+        "the supersede leg retired the stale entry"
+    );
+    let retired_after_first = ok(handle
+        .knowledge_list_retired(NonZeroU32::new(16).unwrap(), None)
+        .await)
+    .entries;
+    assert_eq!(
+        retired_after_first.len(),
+        1,
+        "only the superseded entry is retired"
+    );
+    assert_eq!(retired_after_first[0].entry_id, "ke_stale_backup_policy");
+    let mut records_after_first: Vec<String> = ok(handle.cognition_read().await)
+        .expect("cognition present after the out-of-band bump")
+        .records
+        .iter()
+        .filter_map(|record| record["record_id"].as_str().map(str::to_owned))
+        .collect();
+    records_after_first.sort();
+    assert_eq!(
+        records_after_first,
+        vec!["cog_partial_out_of_band".to_owned()],
+        "only the out-of-band bump committed before the later item failed"
+    );
+
+    // Retrying the same key with a reply that drops supersedes_entry_id must fail closed with
+    // IDEMPOTENCY_CONFLICT and write nothing.
+    let dropped_reasoner = Arc::new(ConsolidateReasoner::new(dropped_reply));
+    let dropped_handle = ok(Mind::open(&store, &CallerId::new(OWNER), &mind_id).await)
+        .with_providers(MindProviders {
+            embedder: Some(embedder.clone() as Arc<dyn Embedder>),
+            reasoner: Some(dropped_reasoner.clone()),
+            ..MindProviders::default()
+        });
+    let conflict = reject_of(dropped_handle.consolidate(&request).await);
+    assert_eq!(
+        conflict.code,
+        SpokeRejectCode::IdempotencyConflict,
+        "a dropped committed supersede leg must fail closed: {conflict:?}"
+    );
+    assert_eq!(
+        details_str(&conflict, "reason").as_deref(),
+        Some("COMMITTED_LEG_MISSING"),
+        "the refusal names the dropped committed leg: {conflict:?}"
+    );
+    assert_eq!(dropped_reasoner.calls(), 1, "reasoner must run once");
+    assert_eq!(
+        live_entry_ids(&ok(dropped_handle.knowledge_list().await)),
+        live_after_first,
+        "the refused retry must write no knowledge entry"
+    );
+    let retired_after_conflict = ok(dropped_handle
+        .knowledge_list_retired(NonZeroU32::new(16).unwrap(), None)
+        .await)
+    .entries;
+    assert_eq!(
+        retired_after_conflict.len(),
+        1,
+        "the refused retry must retire nothing"
+    );
+    assert_eq!(retired_after_conflict[0].entry_id, "ke_stale_backup_policy");
+    let mut records_after_conflict: Vec<String> = ok(dropped_handle.cognition_read().await)
+        .expect("cognition present")
+        .records
+        .iter()
+        .filter_map(|record| record["record_id"].as_str().map(str::to_owned))
+        .collect();
+    records_after_conflict.sort();
+    assert_eq!(
+        records_after_conflict, records_after_first,
+        "the refused retry must append no cognition record"
+    );
+}
+
+#[tokio::test]
+async fn partial_success_same_key_retry_rejects_dropped_cognition() {
+    let fixture = load_fixture();
+    let (_dir, db_path, store, space_id, seed_map) = seeded_store(&fixture, None).await;
+    let mind_id = MindId::new(space_id.clone());
+    let base = ok(Mind::open(&store, &CallerId::new(OWNER), &mind_id).await);
+    let carrier_id = base.carrier_entry_id().to_owned();
+    let before_live = live_entry_ids(&ok(base.knowledge_list().await));
+    let distill_case = case(&fixture, "case_distill_deploy");
+    let cognition_case = case(&fixture, "case_append_cognition_backup");
+    let reply = items_reply(vec![
+        cognition_reply_item(
+            cognition_case,
+            &seed_map,
+            &carrier_id,
+            &space_id,
+            "cog_drop_first",
+        ),
+        distill_reply_item(distill_case, &seed_map),
+        cognition_reply_item(
+            cognition_case,
+            &seed_map,
+            &carrier_id,
+            &space_id,
+            "cog_drop_second",
+        ),
+    ]);
+    let dropped_reply = items_reply(vec![
+        distill_reply_item(distill_case, &seed_map),
+        cognition_reply_item(
+            cognition_case,
+            &seed_map,
+            &carrier_id,
+            &space_id,
+            "cog_drop_second",
+        ),
+    ]);
+    let evidence_ids = cited_record_ids(cognition_case, &seed_map);
+    let embedder = Arc::new(CarrierBumpingEmbedder::from_fixture(
+        &fixture,
+        db_path,
+        mind_id.clone(),
+        space_id.clone(),
+        carrier_id,
+        evidence_ids,
+    ));
+    let key = "consolidate-drop-cognition-retry-1";
+    let request = consolidate_request(SUBJECT, None, 32, ConsolidateTarget::Both, key);
+    let reasoner = Arc::new(ConsolidateReasoner::new(reply));
+    let handle = ok(Mind::open(&store, &CallerId::new(OWNER), &mind_id).await).with_providers(
+        MindProviders {
+            embedder: Some(embedder.clone() as Arc<dyn Embedder>),
+            reasoner: Some(reasoner.clone()),
+            ..MindProviders::default()
+        },
+    );
+
+    // First call commits the first cognition item and the distilled knowledge item, then fails
+    // the later cognition item stale because the out-of-band carrier bump moved the carrier
+    // revision; no top-level receipt commits.
+    let reject = reject_of(handle.consolidate(&request).await);
+    assert_eq!(
+        reject.code,
+        SpokeRejectCode::StoredRevisionStale,
+        "the later cognition item must fail its stale carrier CAS: {reject:?}"
+    );
+    assert_eq!(reasoner.calls(), 1, "reasoner must run once");
+    let live_after_first = live_entry_ids(&ok(handle.knowledge_list().await));
+    assert_eq!(
+        live_after_first.len(),
+        before_live.len() + 1,
+        "the distilled knowledge item committed before the later item failed"
+    );
+    let mut records_after_first: Vec<String> = ok(handle.cognition_read().await)
+        .expect("cognition present after partial settlement")
+        .records
+        .iter()
+        .filter_map(|record| record["record_id"].as_str().map(str::to_owned))
+        .collect();
+    records_after_first.sort();
+    assert_eq!(
+        records_after_first,
+        vec![
+            "cog_drop_first".to_owned(),
+            "cog_partial_out_of_band".to_owned()
+        ],
+        "the first cognition item and the out-of-band bump committed before the later item failed"
+    );
+
+    // Retrying the same key with a reply that omits the committed cognition item must fail
+    // closed with IDEMPOTENCY_CONFLICT and write nothing.
+    let dropped_reasoner = Arc::new(ConsolidateReasoner::new(dropped_reply));
+    let dropped_handle = ok(Mind::open(&store, &CallerId::new(OWNER), &mind_id).await)
+        .with_providers(MindProviders {
+            embedder: Some(embedder.clone() as Arc<dyn Embedder>),
+            reasoner: Some(dropped_reasoner.clone()),
+            ..MindProviders::default()
+        });
+    let conflict = reject_of(dropped_handle.consolidate(&request).await);
+    assert_eq!(
+        conflict.code,
+        SpokeRejectCode::IdempotencyConflict,
+        "a dropped committed cognition leg must fail closed: {conflict:?}"
+    );
+    assert_eq!(
+        details_str(&conflict, "reason").as_deref(),
+        Some("COMMITTED_LEG_MISSING"),
+        "the refusal names the dropped committed leg: {conflict:?}"
+    );
+    assert_eq!(dropped_reasoner.calls(), 1, "reasoner must run once");
+    assert_eq!(
+        live_entry_ids(&ok(dropped_handle.knowledge_list().await)),
+        live_after_first,
+        "the refused retry must write no knowledge entry"
+    );
+    let retired_after_conflict = ok(dropped_handle
+        .knowledge_list_retired(NonZeroU32::new(16).unwrap(), None)
+        .await)
+    .entries;
+    assert!(
+        retired_after_conflict.is_empty(),
+        "the refused retry must retire nothing"
+    );
+    let mut records_after_conflict: Vec<String> = ok(dropped_handle.cognition_read().await)
+        .expect("cognition present")
+        .records
+        .iter()
+        .filter_map(|record| record["record_id"].as_str().map(str::to_owned))
+        .collect();
+    records_after_conflict.sort();
+    assert_eq!(
+        records_after_conflict, records_after_first,
+        "the refused retry must append no cognition record"
     );
 }
