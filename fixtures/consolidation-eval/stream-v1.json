@@ -1,0 +1,172 @@
+{
+  "schema": "mindcore-consolidation-eval-v1",
+  "description": "Deterministic cross-layer consolidation corpus for falsifying explicit Memory-to-Knowledge/Cognition consolidation over the public mindcore-runtime API.",
+  "seed_records": [
+    {
+      "id": "seed_backup_01",
+      "tier": "target",
+      "cluster": "backup",
+      "text": "The staging PostgreSQL cluster performs nightly WAL archiving to encrypted object storage.",
+      "concept_tags": ["concept:backup"]
+    },
+    {
+      "id": "seed_backup_02",
+      "tier": "target",
+      "cluster": "backup",
+      "text": "Nightly WAL archives for the staging PostgreSQL database are written encrypted to object storage.",
+      "concept_tags": ["concept:backup"]
+    },
+    {
+      "id": "seed_backup_03",
+      "tier": "target",
+      "cluster": "backup",
+      "text": "Staging database backups archive WAL segments every night into encrypted object storage.",
+      "concept_tags": ["concept:backup"]
+    },
+    {
+      "id": "seed_deploy_01",
+      "tier": "target",
+      "cluster": "deploy",
+      "text": "Production releases require two staff approvals before rollout to any cluster.",
+      "concept_tags": ["concept:deploy"]
+    },
+    {
+      "id": "seed_deploy_02",
+      "tier": "target",
+      "cluster": "deploy",
+      "text": "Rolling out a production release needs approval from two staff members first.",
+      "concept_tags": ["concept:deploy"]
+    },
+    {
+      "id": "seed_retention_01",
+      "tier": "target",
+      "cluster": "retention",
+      "text": "Audit logs are retained for ninety days in cold object storage.",
+      "concept_tags": ["concept:retention"]
+    },
+    {
+      "id": "seed_retention_02",
+      "tier": "target",
+      "cluster": "retention",
+      "text": "Audit logs are kept for one full year in cold object storage.",
+      "concept_tags": ["concept:retention"]
+    },
+    {
+      "id": "seed_bg_01",
+      "tier": "background",
+      "cluster": "noise",
+      "text": "Cafeteria espresso machine undergoes descaling cycles on alternate Fridays.",
+      "concept_tags": ["bg:01"]
+    },
+    {
+      "id": "seed_bg_02",
+      "tier": "background",
+      "cluster": "noise",
+      "text": "Bicycle rack beside entrance gamma accommodates eighteen commuter frames.",
+      "concept_tags": ["bg:02"]
+    },
+    {
+      "id": "seed_bg_03",
+      "tier": "background",
+      "cluster": "noise",
+      "text": "Lobby ferns receive misting treatments from facilities caretakers each Wednesday.",
+      "concept_tags": ["bg:03"]
+    },
+    {
+      "id": "seed_bg_04",
+      "tier": "background",
+      "cluster": "noise",
+      "text": "Acoustic ceiling baffles in studio maple dampen reverberation during podcasts.",
+      "concept_tags": ["bg:04"]
+    },
+    {
+      "id": "seed_bg_05",
+      "tier": "background",
+      "cluster": "noise",
+      "text": "Parcel lockers near loading dock delta reset unclaimed PINs after seventy-two hours.",
+      "concept_tags": ["bg:05"]
+    },
+    {
+      "id": "seed_bg_06",
+      "tier": "background",
+      "cluster": "noise",
+      "text": "The rooftop herb garden is watered by timer every Tuesday and Saturday morning.",
+      "concept_tags": ["bg:06"]
+    },
+    {
+      "id": "seed_bg_07",
+      "tier": "background",
+      "cluster": "noise",
+      "text": "Visitors sign the paper ledger beside reception before entering the research wing.",
+      "concept_tags": ["bg:07"]
+    },
+    {
+      "id": "seed_bg_08",
+      "tier": "background",
+      "cluster": "noise",
+      "text": "The quarterly fire drill gathers everyone at the north parking lot.",
+      "concept_tags": ["bg:08"]
+    }
+  ],
+  "seed_knowledge": [
+    {
+      "entry_id": "ke_stale_backup_policy",
+      "entry_type": "fact",
+      "canonical_name": "Staging backup policy",
+      "summary": "Staging database backups run weekly without encryption.",
+      "status": "confirmed",
+      "concept_tags": ["concept:backup"]
+    },
+    {
+      "entry_id": "ke_unrelated_office_policy",
+      "entry_type": "fact",
+      "canonical_name": "Office parking policy",
+      "summary": "Visitor parking passes expire at the end of each business day.",
+      "status": "confirmed",
+      "concept_tags": ["concept:parking"]
+    }
+  ],
+  "cases": [
+    {
+      "id": "case_distill_backup",
+      "action": "distill_knowledge",
+      "concept_tags": ["concept:backup"],
+      "canonical_name": "Staging database backup policy",
+      "summary": "Staging PostgreSQL backups archive WAL segments nightly to encrypted object storage.",
+      "entry_type": "fact",
+      "cited_seed_ids": ["seed_backup_01", "seed_backup_02", "seed_backup_03"],
+      "supersedes_entry_id": "ke_stale_backup_policy"
+    },
+    {
+      "id": "case_distill_deploy",
+      "action": "distill_knowledge",
+      "concept_tags": ["concept:deploy"],
+      "canonical_name": "Production release approval policy",
+      "summary": "Production releases require approval from two staff members before rollout.",
+      "entry_type": "fact",
+      "cited_seed_ids": ["seed_deploy_01", "seed_deploy_02"],
+      "supersedes_entry_id": null
+    },
+    {
+      "id": "case_append_cognition_backup",
+      "action": "append_cognition",
+      "concept_tags": ["concept:backup"],
+      "cited_seed_ids": ["seed_backup_01", "seed_backup_02", "seed_backup_03"],
+      "statement": "The staging database backup process is nightly, encrypted, and durable."
+    },
+    {
+      "id": "case_escalate_retention",
+      "action": "escalate",
+      "concept_tags": ["concept:retention"],
+      "cited_seed_ids": ["seed_retention_01", "seed_retention_02"],
+      "rationale": "Two records disagree on audit log retention (ninety days vs one full year); human decision required.",
+      "proposed_action": "Ask the compliance owner to confirm the authoritative retention period."
+    },
+    {
+      "id": "case_no_change_noise",
+      "action": "no_change",
+      "concept_tags": ["bg:01"],
+      "cited_seed_ids": []
+    }
+  ]
+}
