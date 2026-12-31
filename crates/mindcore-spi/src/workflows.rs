@@ -1617,8 +1617,266 @@ impl SpiMindWorkflows {
         }
     }
 
+    /// Consolidate a subject's live Memory records into validated Knowledge
+    /// and Cognition proposals without writing storage.
+    ///
+    /// Requires a reasoner and valid Layer 3 extensions, reads one bounded
+    /// snapshot, clusters records semantically when a serving embedder is
+    /// available (lexical/recency otherwise), asks the reasoner once under the
+    /// closed output schema, and validates every proposal against the
+    /// snapshot, the domain lens and the policy hook.
+    pub async fn consolidate(
+        &self,
+        principal: &Principal,
+        space_id: &str,
+        request: &ConsolidateRequest<'_>,
+        lens: Option<&dyn DomainLens>,
+        caps: &MindCapabilities<'_>,
+    ) -> Result<ConsolidatePlan, SpiError> {
+        let Some(reasoner) = caps.reasoner else {
+            return Err(SpiError::ReasonerUnavailable);
+        };
+        if request.subject_id.trim().is_empty() {
+            return Err(SpiError::InvalidInput(
+                "consolidate subject_id must not be empty".to_string(),
+            ));
+        }
+        if request.idempotency_key.trim().is_empty() {
+            return Err(SpiError::InvalidInput(
+                "consolidate idempotency_key must not be empty".to_string(),
+            ));
+        }
+        if !(1..=256).contains(&request.max_records) {
+            return Err(SpiError::InvalidInput(
+                "consolidate max_records must be between 1 and 256".to_string(),
+            ));
+        }
+        let composed = compose_consolidate_prompt(lens, caps.prompt_extensions)?;
+        let snapshot = self
+            .binding
+            .consolidate_snapshot(
+                principal,
+                space_id,
+                request.subject_id,
+                request.context,
+                request.max_records,
+            )
+            .await?;
+        let live_records: Vec<&RetainedRecord> = snapshot
+            .records
+            .iter()
+            .filter(|record| matches!(record, RetainedRecord::LiveRecord(_)))
+            .collect();
+        let vectors = consolidate_record_vectors(
+            self.binding.as_ref(),
+            principal,
+            space_id,
+            request,
+            &snapshot,
+            &live_records,
+            caps,
+        )
+        .await?;
+        let clusters = consolidate_clusters(&live_records, vectors.as_deref());
+        let cluster_values: Vec<Value> = clusters
+            .iter()
+            .enumerate()
+            .map(|(index, members)| {
+                let record_ids: Vec<&str> = members
+                    .iter()
+                    .map(|member| record_id(live_records[*member]))
+                    .collect();
+                let records: Vec<Value> = members
+                    .iter()
+                    .map(|member| {
+                        let record = live_records[*member];
+                        json!({
+                            "record_id": record_id(record),
+                            "text": record_text(record),
+                            "revision": record_revision(record),
+                        })
+                    })
+                    .collect();
+                json!({
+                    "cluster_id": format!("cluster_{}", index + 1),
+                    "record_ids": record_ids,
+                    "records": records,
+                })
+            })
+            .collect();
+        let knowledge_entries: Vec<Value> = snapshot
+            .knowledge
+            .iter()
+            .map(|entry| {
+                json!({
+                    "entry_id": entry.entry_id,
+                    "entry_type": entry.entry_type,
+                    "canonical_name": entry.canonical_name.as_str(),
+                    "summary": entry.body.summary.as_deref(),
+                    "revision": entry.revision,
+                })
+            })
+            .collect();
+        let payload = json!({
+            "subject_id": request.subject_id,
+            "context": request.context,
+            "target": request.target,
+            "max_records": request.max_records,
+            "clusters": cluster_values,
+            "knowledge_entries": knowledge_entries,
+            "cognition": snapshot.cognition,
+            "mind_state": snapshot.mind_state,
+        })
+        .to_string();
+        let schema = consolidate_schema();
+        let reply = reasoner
+            .reason_structured(StructuredReasonRequest {
+                task_kind: CognitiveTaskKind::Consolidate,
+                system_prompt: &composed.rendered,
+                user_payload: &payload,
+                output_schema: &schema,
+            })
+            .await?;
+        let items = consolidate_items(&reply, request, space_id, &snapshot)?;
+        let admitted = admitted_consolidate_ids(&live_records, &snapshot.knowledge);
+        let admitted_slice: Vec<&str> = admitted.iter().map(String::as_str).collect();
+        let fallback = BoundedAutoPolicy;
+        let policy: &dyn PolicyHook = caps.policy_hook.unwrap_or(&fallback);
+        let mut proposals = Vec::with_capacity(items.len());
+        for item in items {
+            match item {
+                ConsolidateItem::Distill {
+                    entry,
+                    cited_record_ids,
+                    supersedes_entry_id,
+                } => {
+                    let cited_refs: Vec<&str> =
+                        cited_record_ids.iter().map(String::as_str).collect();
+                    if let Some(lens) = lens {
+                        lens.validate_proposal(
+                            &ProposalDraft::Consolidate {
+                                action: "distill_knowledge",
+                                rationale: None,
+                                supersedes_entry_id: supersedes_entry_id.as_deref(),
+                                cited_ids: &cited_refs,
+                                entry: Some(&entry),
+                                record: None,
+                            },
+                            &admitted_slice,
+                        )
+                        .map_err(SpiError::PolicyRejected)?;
+                    }
+                    match policy
+                        .evaluate_settlement(SettlementDraft::ConsolidateKnowledge {
+                            proposed: &entry,
+                        })
+                        .await?
+                    {
+                        PolicyDecision::AutoSettle => {
+                            proposals.push(ConsolidateProposal::DistillKnowledge {
+                                entry,
+                                cited_record_ids,
+                                supersedes_entry_id,
+                            });
+                        }
+                        PolicyDecision::RequireHumanReview { reason } => {
+                            proposals.push(ConsolidateProposal::Escalated {
+                                escalation: ConsolidateEscalation {
+                                    rationale: reason,
+                                    cited_ids: cited_record_ids,
+                                    proposed_action: Some("distill_knowledge".to_string()),
+                                },
+                            });
+                        }
+                        PolicyDecision::Reject { reason } => {
+                            return Err(SpiError::PolicyRejected(reason));
+                        }
+                    }
+                }
+                ConsolidateItem::Append { record, cited_ids } => {
+                    let cited_refs: Vec<&str> = cited_ids.iter().map(String::as_str).collect();
+                    if let Some(lens) = lens {
+                        lens.validate_proposal(
+                            &ProposalDraft::Consolidate {
+                                action: "append_cognition",
+                                rationale: None,
+                                supersedes_entry_id: None,
+                                cited_ids: &cited_refs,
+                                entry: None,
+                                record: Some(&record),
+                            },
+                            &admitted_slice,
+                        )
+                        .map_err(SpiError::PolicyRejected)?;
+                    }
+                    match policy
+                        .evaluate_settlement(SettlementDraft::ConsolidateCognition {
+                            proposed: &record,
+                        })
+                        .await?
+                    {
+                        PolicyDecision::AutoSettle => {
                             proposals
                                 .push(ConsolidateProposal::AppendCognition { record, cited_ids });
+                        }
+                        PolicyDecision::RequireHumanReview { reason } => {
+                            proposals.push(ConsolidateProposal::Escalated {
+                                escalation: ConsolidateEscalation {
+                                    rationale: reason,
+                                    cited_ids,
+                                    proposed_action: Some("append_cognition".to_string()),
+                                },
+                            });
+                        }
+                        PolicyDecision::Reject { reason } => {
+                            return Err(SpiError::PolicyRejected(reason));
+                        }
+                    }
+                }
+                ConsolidateItem::Escalate { escalation } => {
+                    let cited_refs: Vec<&str> =
+                        escalation.cited_ids.iter().map(String::as_str).collect();
+                    if let Some(lens) = lens {
+                        lens.validate_proposal(
+                            &ProposalDraft::Consolidate {
+                                action: "escalate",
+                                rationale: Some(&escalation.rationale),
+                                supersedes_entry_id: None,
+                                cited_ids: &cited_refs,
+                                entry: None,
+                                record: None,
+                            },
+                            &admitted_slice,
+                        )
+                        .map_err(SpiError::PolicyRejected)?;
+                    }
+                    proposals.push(ConsolidateProposal::Escalated { escalation });
+                }
+                ConsolidateItem::NoChange => {
+                    if let Some(lens) = lens {
+                        lens.validate_proposal(
+                            &ProposalDraft::Consolidate {
+                                action: "no_change",
+                                rationale: None,
+                                supersedes_entry_id: None,
+                                cited_ids: &[],
+                                entry: None,
+                                record: None,
+                            },
+                            &admitted_slice,
+                        )
+                        .map_err(SpiError::PolicyRejected)?;
+                    }
+                    proposals.push(ConsolidateProposal::NoChange);
+                }
+            }
+        }
+        Ok(ConsolidatePlan {
+            proposals,
+            has_more: snapshot.has_more,
+        })
+    }
+
     /// Derive a validated verdict over the supplied evidence and settle the
     /// record it promotes onto the holder's cognition carrier.
     ///
@@ -2008,22 +2266,555 @@ pub(crate) fn task_prompt(
     prompt
 }
 
+/// Closed output schema for consolidation: one object with an `items` array
+/// of 1..=32 closed items.
+fn consolidate_schema() -> Value {
+    let strings = json!({ "type": "array", "items": { "type": "string" } });
+    let required_strings = json!({
+        "type": "array",
+        "minItems": 1,
+        "items": { "type": "string" },
+    });
+    json!({
+        "type": "object",
+        "properties": {
+            "items": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": CONSOLIDATE_MAX_ITEMS,
+                "items": {
+                    "oneOf": [
+                        {
+                            "type": "object",
+                            "properties": {
+                                "action": { "const": "distill_knowledge" },
+                                "canonical_name": { "type": "string" },
+                                "summary": { "type": "string" },
+                                "entry_type": { "const": "fact" },
+                                "cited_record_ids": required_strings.clone(),
+                                "supersedes_entry_id": { "type": "string" },
+                            },
+                            "required": [
+                                "action",
+                                "canonical_name",
+                                "summary",
+                                "entry_type",
+                                "cited_record_ids",
+                            ],
+                            "additionalProperties": false,
+                        },
+                        {
+                            "type": "object",
+                            "properties": {
+                                "action": { "const": "append_cognition" },
+                                "record": { "type": "object" },
+                                "cited_ids": required_strings.clone(),
+                            },
+                            "required": ["action", "record", "cited_ids"],
+                            "additionalProperties": false,
+                        },
+                        {
+                            "type": "object",
+                            "properties": {
+                                "action": { "const": "escalate" },
+                                "rationale": { "type": "string" },
+                                "cited_ids": strings,
+                            },
+                            "required": ["action", "rationale", "cited_ids"],
+                            "additionalProperties": false,
+                        },
+                        {
+                            "type": "object",
+                            "properties": {
+                                "action": { "const": "no_change" },
+                            },
+                            "required": ["action"],
+                            "additionalProperties": false,
+                        },
+                    ],
+                },
+            },
+        },
+        "required": ["items"],
+        "additionalProperties": false,
+    })
+}
+
+/// One validated consolidation item before policy and lens evaluation.
+enum ConsolidateItem {
+    Distill {
+        entry: KnowledgeEntry,
+        cited_record_ids: Vec<String>,
+        supersedes_entry_id: Option<String>,
+    },
+    Append {
+        record: CognitionRecord,
+        cited_ids: Vec<String>,
+    },
+    Escalate {
+        escalation: ConsolidateEscalation,
+    },
+    NoChange,
+}
+
+const CONSOLIDATE_MAX_ITEMS: usize = 32;
+const CONSOLIDATE_SIMILARITY_THRESHOLD: f64 = 0.75;
+const CONSOLIDATE_LEXICAL_THRESHOLD: f64 = 0.25;
+
+/// Embed the live consolidation page outside any transaction and prefer the
+/// stored vectors the binding serves; `None` degrades to lexical clustering.
+async fn consolidate_record_vectors(
+    binding: &dyn WorkflowBinding,
+    principal: &Principal,
+    space_id: &str,
+    request: &ConsolidateRequest<'_>,
+    snapshot: &ConsolidateSnapshot,
+    live_records: &[&RetainedRecord],
+    caps: &MindCapabilities<'_>,
+) -> Result<Option<Vec<Option<Vec<f32>>>>, SpiError> {
+    let Some(embedder) = caps.embedder else {
+        return Ok(None);
+    };
+    if live_records.is_empty() {
+        return Ok(None);
+    }
+    let Some(identity) = embedder.identity() else {
+        return Ok(None);
+    };
+    let texts: Vec<String> = live_records
+        .iter()
+        .map(|record| record_text(record).to_string())
+        .collect();
+    let fresh = match embedder.embed_batch(&texts).await {
+        Ok(vectors) => Some(checked_vectors(vectors, texts.len(), identity)?),
+        Err(SpiError::EmbeddingsUnavailable) => None,
+        Err(error) => return Err(error),
+    };
+    let Some(fresh) = fresh else {
+        return Ok(None);
+    };
+    let expected = page_fact(&snapshot.records);
+    let stored = match binding
+        .consolidate_vectors(
+            principal,
+            space_id,
+            request.subject_id,
+            request.context,
+            request.max_records,
+            identity,
+            &expected,
+        )
+        .await
+    {
+        Ok(page) => {
+            let aligned = page
+                .iter()
+                .map(|row| {
+                    (
+                        record_id(&row.record).to_string(),
+                        record_revision(&row.record),
+                    )
+                })
+                .eq(expected.iter().cloned());
+            if !aligned {
+                return Err(revision_conflict());
+            }
+            Some(page)
+        }
+        Err(SpiError::EmbeddingsUnavailable) => None,
+        Err(SpiError::Settlement(reject))
+            if reject.code == SpokeRejectCode::CapabilityPortMissing =>
+        {
+            None
+        }
+        Err(error) => return Err(error),
+    };
+    let stored_by_id: HashMap<String, Option<Vec<f32>>> = stored
+        .unwrap_or_default()
+        .into_iter()
+        .map(|row| (record_id(&row.record).to_string(), row.vector))
+        .collect();
+    let mut vectors = Vec::with_capacity(live_records.len());
+    for (index, record) in live_records.iter().enumerate() {
+        let vector = stored_by_id
+            .get(record_id(record))
+            .cloned()
+            .flatten()
+            .or_else(|| fresh.get(index).cloned());
+        vectors.push(vector);
+    }
+    Ok(Some(vectors))
+}
+
+/// Deterministic greedy topic clustering: cosine similarity when vectors are
+/// available, token overlap otherwise. Every record lands in exactly one cluster.
+fn consolidate_clusters(
+    records: &[&RetainedRecord],
+    vectors: Option<&[Option<Vec<f32>>]>,
+) -> Vec<Vec<usize>> {
+    let token_sets: Vec<HashSet<String>> = records
+        .iter()
+        .map(|record| terms_of(record_text(record)).into_iter().collect())
+        .collect();
+    let mut clusters: Vec<Vec<usize>> = Vec::new();
+    let mut representatives: Vec<usize> = Vec::new();
+    for index in 0..records.len() {
+        let mut matched = None;
+        for (cluster_index, representative) in representatives.iter().enumerate() {
+            let similar = match vectors.and_then(|vectors| {
+                match (
+                    vectors.get(index).and_then(Option::as_deref),
+                    vectors.get(*representative).and_then(Option::as_deref),
+                ) {
+                    (Some(left), Some(right)) => Some(cosine(left, right)),
+                    _ => None,
+                }
+            }) {
+                Some(similarity) => similarity >= CONSOLIDATE_SIMILARITY_THRESHOLD,
+                None => {
+                    lexical_similarity(&token_sets[index], &token_sets[*representative])
+                        >= CONSOLIDATE_LEXICAL_THRESHOLD
+                }
+            };
+            if similar {
+                matched = Some(cluster_index);
+                break;
+            }
+        }
+        match matched {
+            Some(cluster_index) => clusters[cluster_index].push(index),
+            None => {
+                representatives.push(index);
+                clusters.push(vec![index]);
+            }
+        }
+    }
+    clusters
+}
+
+fn lexical_similarity(left: &HashSet<String>, right: &HashSet<String>) -> f64 {
+    if left.is_empty() || right.is_empty() {
+        return 0.0;
+    }
+    let intersection = left.intersection(right).count() as f64;
+    let union = (left.len() + right.len()) as f64 - intersection;
+    if union == 0.0 {
+        0.0
+    } else {
+        intersection / union
+    }
+}
+
+/// The union of admitted live Memory record ids and admitted Knowledge entry ids.
+fn admitted_consolidate_ids(
+    live_records: &[&RetainedRecord],
+    knowledge: &[KnowledgeEntry],
+) -> Vec<String> {
+    let mut ids = Vec::new();
+    for record in live_records {
+        let id = record_id(record);
+        if !ids.iter().any(|known| known == id) {
+            ids.push(id.to_string());
+        }
+    }
+    for entry in knowledge {
+        if !ids.iter().any(|known| known == &entry.entry_id) {
+            ids.push(entry.entry_id.clone());
+        }
+    }
+    ids
+}
+
+/// Validate the closed consolidation reply and stamp every accepted item.
+/// Any malformed item fails the whole reply closed with zero proposals.
+fn consolidate_items(
+    reply: &Value,
+    request: &ConsolidateRequest<'_>,
+    space_id: &str,
+    snapshot: &ConsolidateSnapshot,
+) -> Result<Vec<ConsolidateItem>, SpiError> {
+    let live_ids: HashSet<String> = snapshot
+        .records
+        .iter()
+        .filter(|record| matches!(record, RetainedRecord::LiveRecord(_)))
+        .map(|record| record_id(record).to_string())
+        .collect();
+    let knowledge_ids: HashSet<&str> = snapshot
+        .knowledge
+        .iter()
+        .map(|entry| entry.entry_id.as_str())
+        .collect();
+    let admitted_evidence: HashSet<String> = live_ids
+        .iter()
+        .cloned()
+        .chain(knowledge_ids.iter().map(|id| (*id).to_string()))
+        .collect();
+    let object = reply
+        .as_object()
+        .ok_or_else(|| invalid_verdict("the consolidation reply is not an object"))?;
+    if let Some(unexpected) = object.keys().find(|member| member.as_str() != "items") {
+        return Err(invalid_verdict(format!(
+            "the consolidation reply carries {unexpected}"
+        )));
+    }
+    let items = object
+        .get("items")
+        .and_then(Value::as_array)
+        .ok_or_else(|| invalid_verdict("the consolidation reply names no items array"))?;
+    if items.is_empty() {
         return Err(invalid_verdict("the consolidation reply carries no items"));
+    }
+    if items.len() > CONSOLIDATE_MAX_ITEMS {
+        return Err(invalid_verdict(format!(
+            "the consolidation reply carries {} items; the limit is {CONSOLIDATE_MAX_ITEMS}",
+            items.len()
+        )));
+    }
+    let mut accepted = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        let object = item
+            .as_object()
+            .ok_or_else(|| invalid_verdict("a consolidation item is not an object"))?;
+        let action = object
+            .get("action")
+            .and_then(Value::as_str)
+            .ok_or_else(|| invalid_verdict("a consolidation item names no action"))?;
+        let allowed: &[&str] = match action {
+            "distill_knowledge" => &[
+                "action",
+                "canonical_name",
+                "summary",
+                "entry_type",
+                "cited_record_ids",
+                "supersedes_entry_id",
+            ],
+            "append_cognition" => &["action", "record", "cited_ids"],
+            "escalate" => &["action", "rationale", "cited_ids"],
+            "no_change" => &["action"],
+            other => {
+                return Err(invalid_verdict(format!(
+                    "{other} is not a consolidation action"
+                )))
+            }
+        };
+        if let Some(unexpected) = object
+            .keys()
+            .find(|member| !allowed.contains(&member.as_str()))
+        {
+            return Err(invalid_verdict(format!(
+                "a {action} item carries {unexpected}"
+            )));
+        }
+        match action {
+            "distill_knowledge" => {
+                if matches!(request.target, ConsolidateTarget::Cognition) {
+                    return Err(invalid_verdict(
+                        "distill_knowledge is not allowed for target cognition",
+                    ));
+                }
+                let canonical_name = required_text(object, "canonical_name")?;
+                let summary = required_text(object, "summary")?;
+                let entry_type = object
+                    .get("entry_type")
+                    .and_then(Value::as_str)
                     .ok_or_else(|| {
                         invalid_verdict("a distill_knowledge item names no entry_type")
                     })?;
+                if entry_type != "fact" {
+                    return Err(invalid_verdict(format!(
+                        "distill_knowledge entry_type must be fact, not {entry_type}"
+                    )));
+                }
+                let cited_record_ids = citations(object, "cited_record_ids", &live_ids)?;
+                if cited_record_ids.is_empty() {
+                    return Err(invalid_verdict(
+                        "distill_knowledge must cite at least one record",
+                    ));
+                }
+                let supersedes_entry_id = match object.get("supersedes_entry_id") {
+                    None => None,
+                    Some(value) => {
+                        let id = value
+                            .as_str()
+                            .filter(|id| !id.trim().is_empty())
+                            .ok_or_else(|| {
                                 invalid_verdict("supersedes_entry_id must be a nonempty string")
+                            })?;
+                        if id.starts_with("spec.") || !knowledge_ids.contains(id) {
+                            return Err(invalid_verdict(format!(
+                                "supersedes_entry_id {id} is not a live admitted knowledge entry"
+                            )));
+                        }
+                        Some(id.to_string())
+                    }
+                };
+                let digest = blake3::hash(
+                    format!(
+                        "{space_id}|{}|{}|{index}",
+                        request.subject_id, request.idempotency_key
+                    )
+                    .as_bytes(),
+                );
+                let hex = digest.to_hex().to_string();
+                let entry_id = format!("ke_consolidate_{}", &hex[..16]);
+                let entry_value = json!({
+                    "schema_version": 1,
+                    "entry_id": entry_id,
+                    "entry_type": "fact",
+                    "canonical_name": canonical_name,
+                    "status": "confirmed",
+                    "body": { "summary": summary },
+                    "source_anchor": {
+                        "schema_version": 1,
+                        "source_id": format!("memory:{}", cited_record_ids[0]),
+                        "extensions": {
+                            "mindcore": {
+                                "consolidated_from_record_ids": &cited_record_ids,
+                            },
+                        },
+                    },
+                    "extensions": {
+                        "mindcore": {
+                            "consolidated_from_record_ids": &cited_record_ids,
+                            "consolidation_methodology": CONSOLIDATE_METHODOLOGY,
+                            "consolidation_key": request.idempotency_key,
+                        },
+                    },
+                });
                 let entry: KnowledgeEntry =
                     serde_json::from_value(entry_value).map_err(|error| {
                         invalid_verdict(format!(
                             "the distilled knowledge entry does not decode: {error}"
                         ))
                     })?;
+                accepted.push(ConsolidateItem::Distill {
+                    entry,
+                    cited_record_ids,
+                    supersedes_entry_id,
+                });
+            }
+            "append_cognition" => {
+                if matches!(request.target, ConsolidateTarget::Knowledge) {
+                    return Err(invalid_verdict(
+                        "append_cognition is not allowed for target knowledge",
+                    ));
+                }
+                let cited_ids = citations(object, "cited_ids", &admitted_evidence)?;
+                if cited_ids.is_empty() {
+                    return Err(invalid_verdict(
+                        "append_cognition must cite at least one id",
+                    ));
+                }
                 let record_value = object
                     .get("record")
                     .ok_or_else(|| invalid_verdict("an append_cognition item carries no record"))?;
+                let record_object = record_value.as_object().ok_or_else(|| {
+                    invalid_verdict("the append_cognition record is not an object")
+                })?;
+                record_object
+                    .get("record_id")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.trim().is_empty())
+                    .ok_or_else(|| {
+                        invalid_verdict("the append_cognition record names no record_id")
+                    })?;
+                let evidence = record_object
+                    .get("basis")
+                    .and_then(|basis| basis.get("evidence"))
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| {
+                        invalid_verdict(
+                            "the append_cognition record carries no basis.evidence array",
+                        )
+                    })?;
+                let mut evidence_ids = HashSet::with_capacity(evidence.len());
+                for reference in evidence {
+                    let id = reference
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.trim().is_empty())
                         .ok_or_else(|| invalid_verdict("a basis.evidence entry names no id"))?;
+                    if !evidence_ids.insert(id.to_string()) {
+                        return Err(invalid_verdict(format!(
+                            "basis.evidence id {id} appears twice"
+                        )));
+                    }
+                }
+                let cited_set: HashSet<String> = cited_ids.iter().cloned().collect();
+                if evidence_ids != cited_set {
                     return Err(invalid_verdict("basis.evidence ids do not match cited_ids"));
+                }
+                match validate_cognition_record(record_value) {
+                    SpokeResult::Ok(()) => {}
+                    SpokeResult::Reject(reject) => {
+                        return Err(invalid_verdict(format!(
+                            "the proposed cognition record was rejected ({}): {}",
+                            reject.code, reject.message
+                        )))
+                    }
+                }
+                let record: CognitionRecord = serde_json::from_value(record_value.clone())
+                    .map_err(|error| {
+                        invalid_verdict(format!(
+                            "the proposed cognition record does not decode: {error}"
+                        ))
+                    })?;
+                accepted.push(ConsolidateItem::Append { record, cited_ids });
+            }
+            "escalate" => {
+                let rationale = required_text(object, "rationale")?;
+                let cited_ids = citations(object, "cited_ids", &admitted_evidence)?;
+                accepted.push(ConsolidateItem::Escalate {
+                    escalation: ConsolidateEscalation {
+                        rationale: rationale.to_string(),
+                        cited_ids,
+                        proposed_action: None,
+                    },
+                });
+            }
+            "no_change" => accepted.push(ConsolidateItem::NoChange),
+            _ => unreachable!("matched above"),
+        }
+    }
+    Ok(accepted)
+}
+
+fn required_text<'a>(object: &'a Map<String, Value>, field: &str) -> Result<&'a str, SpiError> {
+    object
+        .get(field)
+        .and_then(Value::as_str)
+        .filter(|text| !text.trim().is_empty())
+        .ok_or_else(|| invalid_verdict(format!("a consolidation item carries no valid {field}")))
+}
+
+fn citations(
+    object: &Map<String, Value>,
+    field: &str,
+    admitted: &HashSet<String>,
+) -> Result<Vec<String>, SpiError> {
+    let values = object
+        .get(field)
+        .and_then(Value::as_array)
+        .ok_or_else(|| invalid_verdict(format!("a consolidation item names no {field} array")))?;
+    let mut ids: Vec<String> = Vec::with_capacity(values.len());
+    for value in values {
+        let id = value
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| invalid_verdict(format!("a {field} entry is not a nonempty string")))?;
+        if !admitted.contains(id) {
+            return Err(invalid_verdict(format!(
+                "{field} id {id} is not admitted to this consolidation"
+            )));
+        }
+        if ids.iter().any(|known| known == id) {
+            return Err(invalid_verdict(format!("{field} id {id} appears twice")));
+        }
+        ids.push(id.to_string());
+    }
+    Ok(ids)
+}
+
 /// Output schema handed to the deliberate reasoner. The workflow validates
 /// the reply and every cited id itself; the inner record is validated by the
 /// pinned cognition schema after the workflow stamps its own fields.
