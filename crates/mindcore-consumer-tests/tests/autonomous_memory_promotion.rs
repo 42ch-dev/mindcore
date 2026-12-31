@@ -2321,3 +2321,522 @@ fn modular_prompt_layers_and_extensions_contract() {
     let err = compose_absorb_prompt(None, &[dup1, dup2]).expect_err("duplicate id rejected");
     assert!(matches!(err, SpiError::InvalidInput(_)));
 }
+
+// ---------------------------------------------------------------------------
+// Additional HI-b / HI-g Black-Box Invariant Tests (absorb_pending & ACL)
+// ---------------------------------------------------------------------------
+
+struct ContextScopeReasoner {
+    calls: AtomicUsize,
+}
+
+#[async_trait]
+impl Reasoner for ContextScopeReasoner {
+    async fn reason_structured(
+        &self,
+        request: StructuredReasonRequest<'_>,
+    ) -> Result<Value, SpiError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let payload: Value = serde_json::from_str(request.user_payload).expect("payload JSON");
+        let text = payload["candidate"]["text"].as_str().unwrap_or_default();
+        if text.contains("FRAGMENT_CTX") {
+            Ok(json!({
+                "action": "fragment",
+                "fragments": [
+                    { "kind": "fact", "text": "Context fragment alpha stays scoped to ctx_private." },
+                    { "kind": "fact", "text": "Context fragment beta stays scoped to ctx_private." }
+                ],
+                "evidence_ids": [],
+            }))
+        } else if text.contains("ESCALATE_CTX") {
+            Ok(json!({
+                "action": "escalate",
+                "rationale": "Context-scoped ambiguity awaiting human decision.",
+                "evidence_ids": [],
+            }))
+        } else {
+            Ok(json!({
+                "action": "promote",
+                "evidence_ids": [],
+            }))
+        }
+    }
+}
+
+#[tokio::test]
+async fn absorb_pending_context_scope_never_widens_to_shared() {
+    let (_dir, store, space_id) = new_mind_store().await;
+    let mind_id = mindcore_runtime::MindId::new(space_id.clone());
+    let reasoner = Arc::new(ContextScopeReasoner {
+        calls: AtomicUsize::new(0),
+    });
+    let handle = ok(Mind::open(&store, &CallerId::new(OWNER), &mind_id).await).with_providers(
+        MindProviders {
+            reasoner: Some(reasoner),
+            ..MindProviders::default()
+        },
+    );
+
+    let staged = [
+        ("ap-ctx-promote", "PROMOTE_CTX private note for room oak."),
+        (
+            "ap-ctx-fragment",
+            "FRAGMENT_CTX private note holding two claims.",
+        ),
+        (
+            "ap-ctx-escalate",
+            "ESCALATE_CTX ambiguous private policy conflict.",
+        ),
+    ];
+    let mut escalated_cid = None;
+    for (key, text) in staged {
+        let content = json!({ "text": text });
+        let ext = make_extensions("manual_note", key, text);
+        let resp = value_of!(&ok(handle
+            .capture(&Capture {
+                subject: SUBJECT,
+                context: Some("ctx_private"),
+                content: &content,
+                occurred_at: None,
+                kind_hint: None,
+                idempotency_key: key,
+                extensions: Some(&ext),
+            })
+            .await));
+        if key == "ap-ctx-escalate" {
+            escalated_cid = resp["result"]["candidate_ids"][0]
+                .as_str()
+                .map(str::to_owned);
+        }
+    }
+    let escalated_cid = escalated_cid.expect("escalated candidate id");
+
+    let report = ok(handle
+        .absorb_pending(&AbsorbPendingRequest {
+            subject_id: SUBJECT,
+            context: Some("ctx_private"),
+            max_candidates: 10,
+            idempotency_key: "ap-ctx-scope-sweep",
+        })
+        .await);
+    assert!(!report.has_more);
+    assert_eq!(report.items.len(), 3);
+
+    let mut settled_record_counts = Vec::new();
+    let mut pending_escalated = Vec::new();
+    for item in &report.items {
+        match &item.outcome {
+            AbsorbCandidateOutcome::Settled { record_ids, .. } => {
+                settled_record_counts.push(record_ids.len());
+                assert!(item.escalation.is_none());
+            }
+            AbsorbCandidateOutcome::Pending { candidate_id } => {
+                assert_eq!(candidate_id, &escalated_cid);
+                let esc = item
+                    .escalation
+                    .as_ref()
+                    .expect("escalated item carries durable escalation detail");
+                assert_eq!(esc.candidate_id, escalated_cid);
+                assert!(!esc.rationale.is_empty());
+                pending_escalated.push(candidate_id.clone());
+            }
+            other => panic!("unexpected outcome in context sweep: {other:?}"),
+        }
+    }
+    settled_record_counts.sort_unstable();
+    assert_eq!(
+        settled_record_counts,
+        vec![1, 2],
+        "expected one promoted record and two fragmented records"
+    );
+    assert_eq!(pending_escalated, vec![escalated_cid.clone()]);
+
+    // Zero leakage to shared_only recall.
+    let shared_sel = json!({ "mode": "shared_only" });
+    let shared_pack = value_of!(&ok(handle
+        .recall(&Recall {
+            subject: SUBJECT,
+            selection: &shared_sel,
+            max_items: 20,
+            max_bytes: None,
+            query: None,
+            cursor: None,
+        })
+        .await));
+    assert!(
+        shared_pack["records"]
+            .as_array()
+            .expect("records")
+            .is_empty(),
+        "absorb_pending on ctx_private must never widen promoted/fragmented/escalated items to shared"
+    );
+
+    // All three retained records remain visible exclusively inside ctx_private.
+    let ctx_sel = json!({
+        "mode": "selected_contexts",
+        "context_ids": ["ctx_private"],
+        "include_shared": false,
+    });
+    let ctx_pack = value_of!(&ok(handle
+        .recall(&Recall {
+            subject: SUBJECT,
+            selection: &ctx_sel,
+            max_items: 20,
+            max_bytes: None,
+            query: None,
+            cursor: None,
+        })
+        .await));
+    let ctx_texts: BTreeSet<&str> = ctx_pack["records"]
+        .as_array()
+        .expect("records")
+        .iter()
+        .filter_map(|r| r["content"]["text"].as_str())
+        .collect();
+    assert_eq!(ctx_texts.len(), 3);
+    assert!(ctx_texts.contains("PROMOTE_CTX private note for room oak."));
+    assert!(ctx_texts.contains("Context fragment alpha stays scoped to ctx_private."));
+    assert!(ctx_texts.contains("Context fragment beta stays scoped to ctx_private."));
+
+    // Escalated candidate remains Pending with its escalation marker across idempotent replay.
+    let cand = value_of!(&ok(handle
+        .get_candidate(&candidate_get_req(&space_id, &escalated_cid))
+        .await));
+    assert_eq!(cand["candidate"]["status"].as_str(), Some("pending"));
+
+    let replay = ok(handle
+        .absorb_pending(&AbsorbPendingRequest {
+            subject_id: SUBJECT,
+            context: Some("ctx_private"),
+            max_candidates: 10,
+            idempotency_key: "ap-ctx-scope-sweep",
+        })
+        .await);
+    assert_eq!(replay.items.len(), 1);
+    assert_eq!(replay.items[0].candidate_id, escalated_cid);
+    assert!(matches!(
+        replay.items[0].outcome,
+        AbsorbCandidateOutcome::Pending { .. }
+    ));
+    assert!(replay.items[0].escalation.is_some());
+}
+
+struct SharedAxisEmbedder {
+    identity: EmbeddingIdentity,
+}
+
+impl SharedAxisEmbedder {
+    fn new() -> Self {
+        Self {
+            identity: EmbeddingIdentity {
+                provider_id: "eval-isolation".to_owned(),
+                model_id: "shared-axis-embedder".to_owned(),
+                model_version: "1".to_owned(),
+                dim: 16,
+            },
+        }
+    }
+
+    fn embed_text(&self, text: &str) -> Vec<f32> {
+        let mut vec = vec![0.0_f32; 16];
+        if text.contains("HARBOR_TOKEN") {
+            vec[0] = 1.0;
+            return vec;
+        }
+        let digest = blake3::hash(text.as_bytes());
+        let bytes = digest.as_bytes();
+        for i in 1..16 {
+            vec[i] = if (bytes[i] & 1) == 0 { 1.0 } else { -1.0 };
+        }
+        normalize(vec)
+    }
+}
+
+#[async_trait]
+impl Embedder for SharedAxisEmbedder {
+    fn identity(&self) -> Option<&EmbeddingIdentity> {
+        Some(&self.identity)
+    }
+
+    async fn embed_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, SpiError> {
+        Ok(texts.iter().map(|t| self.embed_text(t)).collect())
+    }
+}
+
+struct PayloadSpyReasoner {
+    seen_record_ids: Mutex<Vec<String>>,
+    calls: AtomicUsize,
+}
+
+#[async_trait]
+impl Reasoner for PayloadSpyReasoner {
+    async fn reason_structured(
+        &self,
+        request: StructuredReasonRequest<'_>,
+    ) -> Result<Value, SpiError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let payload: Value = serde_json::from_str(request.user_payload).expect("payload JSON");
+        let mut seen = self.seen_record_ids.lock().expect("seen lock");
+        for record in payload["records"].as_array().expect("records array") {
+            if let Some(id) = record["record_id"].as_str() {
+                seen.push(id.to_owned());
+            }
+        }
+        Ok(json!({ "action": "promote", "evidence_ids": [] }))
+    }
+}
+
+#[tokio::test]
+async fn dual_subject_and_dual_mind_acl_isolation_for_absorb_and_absorb_pending() {
+    const OWNER_B: &str = "caller_other_owner";
+    const SUBJECT_B: &str = "subj_eval_b";
+    const CAPTURE_ONLY: &str = "caller_capture_only";
+
+    let (dir, store, mind_a_id_str) = new_mind_store().await;
+    let mind_a_id = mindcore_runtime::MindId::new(mind_a_id_str.clone());
+    let created_b = ok(minds::create(
+        &store,
+        &CreateMind {
+            mind_id: None,
+            display_name: Some("Mind B".to_owned()),
+            owner: CallerId::new(OWNER_B),
+        },
+    )
+    .await);
+    let mind_b_id_str = created_b.id.as_str().to_owned();
+    let mind_b_id = created_b.id.clone();
+
+    let embedder: Arc<dyn Embedder> = Arc::new(SharedAxisEmbedder::new());
+
+    // Ensure Subject B in Mind A and Subject A (same id as Mind A's subject) in Mind B.
+    let seeder_a = ok(Mind::open(&store, &CallerId::new(OWNER), &mind_a_id).await)
+        .with_journal_publisher(journal_dir(dir.path()))
+        .with_providers(MindProviders {
+            embedder: Some(Arc::clone(&embedder)),
+            ..MindProviders::default()
+        });
+    let ensure_sub_b: MemorySubjectsEnsureRequest = serde_json::from_value(json!({
+        "space_id": mind_a_id_str,
+        "subject_id": SUBJECT_B,
+    }))
+    .expect("ensure subject b");
+    ok(seeder_a.ensure_subject(&ensure_sub_b).await);
+
+    let mind_b_journal = dir.path().join("mind_b");
+    std::fs::create_dir_all(&mind_b_journal).expect("create mind_b journal dir");
+    let seeder_b = ok(Mind::open(&store, &CallerId::new(OWNER_B), &mind_b_id).await)
+        .with_journal_publisher(journal_dir(mind_b_journal))
+        .with_providers(MindProviders {
+            embedder: Some(Arc::clone(&embedder)),
+            ..MindProviders::default()
+        });
+    let ensure_mind_b_sub: MemorySubjectsEnsureRequest = serde_json::from_value(json!({
+        "space_id": mind_b_id_str,
+        "subject_id": SUBJECT,
+    }))
+    .expect("ensure subject in mind b");
+    ok(seeder_b.ensure_subject(&ensure_mind_b_sub).await);
+
+    // Seed identical high-similarity concept vectors in Subject B (Mind A) and Mind B.
+    let subj_b_text = "HARBOR_TOKEN secret fact exclusive to subject B.";
+    let subj_b_create: MemoryRecordsCreateRequest = serde_json::from_value(json!({
+        "space_id": mind_a_id_str,
+        "subject_id": SUBJECT_B,
+        "kind": "fact",
+        "content": { "text": subj_b_text },
+        "scope": { "visibility": "shared" },
+        "idempotency_key": "iso-seed-subj-b",
+    }))
+    .expect("create subj b record");
+    let subj_b_rec_id = value_of!(&ok(seeder_a.create_record(&subj_b_create).await))["result"]
+        ["record_id"]
+        .as_str()
+        .expect("subj_b_rec_id")
+        .to_owned();
+    assert_eq!(ok(seeder_a.reindex_vectors().await).memory_records, 1);
+
+    let mind_b_text = "HARBOR_TOKEN secret fact exclusive to mind B.";
+    let mind_b_create: MemoryRecordsCreateRequest = serde_json::from_value(json!({
+        "space_id": mind_b_id_str,
+        "subject_id": SUBJECT,
+        "kind": "fact",
+        "content": { "text": mind_b_text },
+        "scope": { "visibility": "shared" },
+        "idempotency_key": "iso-seed-mind-b",
+    }))
+    .expect("create mind b record");
+    let mind_b_rec_id = value_of!(&ok(seeder_b.create_record(&mind_b_create).await))["result"]
+        ["record_id"]
+        .as_str()
+        .expect("mind_b_rec_id")
+        .to_owned();
+    assert_eq!(ok(seeder_b.reindex_vectors().await).memory_records, 1);
+
+    // Run both absorb and absorb_pending on Mind A / Subject A with matching concept vector.
+    let spy = Arc::new(PayloadSpyReasoner {
+        seen_record_ids: Mutex::new(Vec::new()),
+        calls: AtomicUsize::new(0),
+    });
+    let mind_a = ok(Mind::open(&store, &CallerId::new(OWNER), &mind_a_id).await).with_providers(
+        MindProviders {
+            embedder: Some(Arc::clone(&embedder)),
+            reasoner: Some(spy.clone()),
+            ..MindProviders::default()
+        },
+    );
+
+    let abs_text = "HARBOR_TOKEN candidate absorbed in mind A subject A.";
+    let abs_content = json!({ "text": abs_text });
+    let abs_ext = make_extensions("manual_note", "iso-abs-a", abs_text);
+    ok(mind_a
+        .absorb(&Capture {
+            subject: SUBJECT,
+            context: None,
+            content: &abs_content,
+            occurred_at: None,
+            kind_hint: None,
+            idempotency_key: "iso-abs-a",
+            extensions: Some(&abs_ext),
+        })
+        .await);
+
+    let pend_text = "HARBOR_TOKEN pending candidate in mind A subject A.";
+    let pend_content = json!({ "text": pend_text });
+    let pend_ext = make_extensions("manual_note", "iso-pend-a", pend_text);
+    ok(mind_a
+        .capture(&Capture {
+            subject: SUBJECT,
+            context: None,
+            content: &pend_content,
+            occurred_at: None,
+            kind_hint: None,
+            idempotency_key: "iso-pend-a",
+            extensions: Some(&pend_ext),
+        })
+        .await);
+    let report = ok(mind_a
+        .absorb_pending(&AbsorbPendingRequest {
+            subject_id: SUBJECT,
+            context: None,
+            max_candidates: 10,
+            idempotency_key: "iso-ap-a",
+        })
+        .await);
+    assert_eq!(report.items.len(), 1);
+    assert!(matches!(
+        report.items[0].outcome,
+        AbsorbCandidateOutcome::Settled { .. }
+    ));
+
+    assert_eq!(spy.calls.load(Ordering::SeqCst), 2);
+    let seen = spy.seen_record_ids.lock().expect("seen lock").clone();
+    assert!(
+        !seen.contains(&subj_b_rec_id),
+        "Subject B record leaked into Subject A reasoner payload: {seen:?}"
+    );
+    assert!(
+        !seen.contains(&mind_b_rec_id),
+        "Mind B record leaked into Mind A reasoner payload: {seen:?}"
+    );
+
+    // Subject B in Mind A and Mind B remain completely untouched.
+    let list_subj_b: MemoryRecordsListRequest = serde_json::from_value(json!({
+        "space_id": mind_a_id_str,
+        "subject_id": SUBJECT_B,
+        "selection": { "mode": "subject_all" },
+        "limit": 100,
+    }))
+    .expect("list subject b");
+    let subj_b_rows = value_of!(&ok(seeder_a.list_records(&list_subj_b).await))["records"]
+        .as_array()
+        .expect("records")
+        .clone();
+    assert_eq!(subj_b_rows.len(), 1);
+    assert_eq!(
+        subj_b_rows[0]["record_id"].as_str(),
+        Some(subj_b_rec_id.as_str())
+    );
+    assert_eq!(
+        subj_b_rows[0]["content"]["text"].as_str(),
+        Some(subj_b_text)
+    );
+
+    let mind_b_rows =
+        list_live_records(&seeder_b, &mind_b_id_str, json!({ "mode": "subject_all" })).await;
+    assert_eq!(mind_b_rows.len(), 1);
+    assert_eq!(
+        mind_b_rows[0]["record_id"].as_str(),
+        Some(mind_b_rec_id.as_str())
+    );
+    assert_eq!(
+        mind_b_rows[0]["content"]["text"].as_str(),
+        Some(mind_b_text)
+    );
+
+    // ACL isolation on Mind B: Mind A's owner cannot even open Mind B (anti-enumeration NotFound).
+    assert_eq!(
+        reject_of(Mind::open(&store, &CallerId::new(OWNER), &mind_b_id).await).code,
+        SpokeRejectCode::NotFound
+    );
+
+    // A caller holding only `capture` on Mind B is refused on both absorb and absorb_pending
+    // with zero new durable records written in Mind B.
+    ok(seeder_b
+        .issue_grant(&grant_req(
+            &mind_b_id_str,
+            CAPTURE_ONLY,
+            &["capture"],
+            "iso-mind-b-cap-only",
+        ))
+        .await);
+    let limited_b = ok(Mind::open(&store, &CallerId::new(CAPTURE_ONLY), &mind_b_id).await)
+        .with_providers(MindProviders {
+            embedder: Some(embedder),
+            reasoner: Some(Arc::new(ScriptedReasoner {
+                response: json!({ "action": "promote", "evidence_ids": [] }),
+                calls: AtomicUsize::new(0),
+            })),
+            ..MindProviders::default()
+        });
+    let unauth_text = "HARBOR_TOKEN unauthorized write attempt in mind B.";
+    let unauth_content = json!({ "text": unauth_text });
+    let unauth_ext = make_extensions("manual_note", "iso-unauth-b", unauth_text);
+    let abs_b_reject = reject_of(
+        limited_b
+            .absorb(&Capture {
+                subject: SUBJECT,
+                context: None,
+                content: &unauth_content,
+                occurred_at: None,
+                kind_hint: None,
+                idempotency_key: "iso-unauth-abs-b",
+                extensions: Some(&unauth_ext),
+            })
+            .await,
+    );
+    assert_eq!(abs_b_reject.code, SpokeRejectCode::NotFound);
+
+    let ap_b_reject = reject_of(
+        limited_b
+            .absorb_pending(&AbsorbPendingRequest {
+                subject_id: SUBJECT,
+                context: None,
+                max_candidates: 10,
+                idempotency_key: "iso-unauth-ap-b",
+            })
+            .await,
+    );
+    assert_eq!(ap_b_reject.code, SpokeRejectCode::NotAuthorized);
+
+    let mind_b_rows_after =
+        list_live_records(&seeder_b, &mind_b_id_str, json!({ "mode": "subject_all" })).await;
+    assert_eq!(
+        mind_b_rows_after.len(),
+        1,
+        "unauthorized caller on Mind B must write zero records"
+    );
+    assert_eq!(
+        mind_b_rows_after[0]["record_id"].as_str(),
+        Some(mind_b_rec_id.as_str())
+    );
+}
