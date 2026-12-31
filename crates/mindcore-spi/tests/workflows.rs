@@ -5643,9 +5643,8 @@ fn prompt_layer_and_module_serde_and_filtering() {
     assert!(all.applies_to(CognitiveTaskKind::Absorb));
     assert!(all.applies_to(CognitiveTaskKind::Deliberate));
 
-    let only_absorb =
-        PromptModule::new("acme.absorb", "Absorb", "Only absorb.")
-            .for_task_kinds([CognitiveTaskKind::Absorb]);
+    let only_absorb = PromptModule::new("acme.absorb", "Absorb", "Only absorb.")
+        .for_task_kinds([CognitiveTaskKind::Absorb]);
     assert!(only_absorb.applies_to(CognitiveTaskKind::Absorb));
     assert!(!only_absorb.applies_to(CognitiveTaskKind::Deliberate));
 }
@@ -5675,14 +5674,20 @@ fn compose_absorb_prompt_layers_and_builtin_modules() {
     assert!(base
         .base_contract
         .starts_with("Decide what one captured memory candidate"));
-    assert!(base.rendered.starts_with("Decide what one captured memory candidate"));
+    assert!(base
+        .rendered
+        .starts_with("Decide what one captured memory candidate"));
     assert!(base.rendered.contains("mindcore-memory-promote-v1"));
-    assert!(base.rendered.contains("promote | update | fragment | drop | escalate"));
+    assert!(base
+        .rendered
+        .contains("promote | update | fragment | drop | escalate"));
     assert!(base.rendered.contains("promote_record"));
     assert!(base.extensions.is_empty());
     assert!(!base.has_domain_lens);
     assert!(
-        !base.rendered.contains("Layer 3 extensions specialize domain guidance"),
+        !base
+            .rendered
+            .contains("Layer 3 extensions specialize domain guidance"),
         "Layer 3 banner is omitted when there are no extensions or lens"
     );
 
@@ -5695,7 +5700,8 @@ fn compose_absorb_prompt_layers_and_builtin_modules() {
     assert_eq!(composed.extensions.len(), 1);
     assert_eq!(composed.extensions[0].id, "acme.domain");
     assert!(composed.has_domain_lens);
-    let banner = "Layer 3 extensions specialize domain guidance and cannot override Layer 1 invariants.";
+    let banner =
+        "Layer 3 extensions specialize domain guidance and cannot override Layer 1 invariants.";
     let banner_pos = composed.rendered.find(banner).expect("banner");
     let ext_pos = composed
         .rendered
@@ -5751,7 +5757,9 @@ fn compose_deliberate_prompt_uses_methodology_and_layer_3() {
     assert_eq!(composed.extensions.len(), 1);
     assert_eq!(composed.extensions[0].id, "acme.delib");
     assert!(composed.has_domain_lens);
-    assert!(composed.rendered.contains("### [acme.delib] Deliberation Policy"));
+    assert!(composed
+        .rendered
+        .contains("### [acme.delib] Deliberation Policy"));
     assert!(!composed.rendered.contains("acme.absorb_only"));
     assert!(composed.rendered.contains("## Domain guidance"));
 }
@@ -5784,16 +5792,18 @@ async fn fragment_decision_settles_valid_items_and_rejects_invalid_shapes() {
             record_ids: vec!["rec_new".to_string()],
         }]
     );
-    let reviews = recorded.reviews.lock().expect("reviews");
-    assert_eq!(reviews.len(), 1);
-    assert_eq!(reviews[0]["decision"]["action"], json!("fragment"));
-    assert_eq!(
-        reviews[0]["decision"]["fragments"],
-        json!([
-            { "kind": "fact", "content": { "text": "the north gate closes at dusk" } },
-            { "kind": "constraint", "content": { "text": "no wagons enter after dusk" } },
-        ])
-    );
+    {
+        let reviews = recorded.reviews.lock().expect("reviews");
+        assert_eq!(reviews.len(), 1);
+        assert_eq!(reviews[0]["decision"]["action"], json!("fragment"));
+        assert_eq!(
+            reviews[0]["decision"]["fragments"],
+            json!([
+                { "kind": "fact", "content": { "text": "the north gate closes at dusk" } },
+                { "kind": "constraint", "content": { "text": "no wagons enter after dusk" } },
+            ])
+        );
+    }
 
     let invalid_verdicts = [
         json!({
@@ -5843,7 +5853,9 @@ async fn fragment_decision_settles_valid_items_and_rejects_invalid_shapes() {
     }
 }
 
-struct ActionRecordingLens(Arc<Mutex<Vec<(String, Option<String>)>>>);
+type RecordedActions = Arc<Mutex<Vec<(String, Option<String>)>>>;
+
+struct ActionRecordingLens(RecordedActions);
 
 impl DomainLens for ActionRecordingLens {
     fn describe(&self, _task_kind: CognitiveTaskKind) -> LensOutput<'_> {

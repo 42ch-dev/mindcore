@@ -40,8 +40,7 @@ use mindcore_base::write_lint::{self, CitedEvidence, WriteLintViolation};
 use mindcore_spi::knowledge::{DocumentRef, SearchHit};
 use mindcore_spi::{
     AbsorbCandidateOutcome, AbsorbPendingReport, AbsorbPendingRequest, ContextPack, Embedder,
-    EmbeddingIdentity, HostServices,
-    KnowledgeReadPlan, MindWorkflows, SpiError, SpiMindWorkflows,
+    EmbeddingIdentity, HostServices, KnowledgeReadPlan, MindWorkflows, SpiError, SpiMindWorkflows,
 };
 #[cfg(feature = "deliberation")]
 use mindcore_spi::{DeliberateOutcome, DeliberateRequest};

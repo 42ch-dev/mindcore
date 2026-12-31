@@ -111,10 +111,7 @@ impl PromptModule {
     }
 
     /// Restrict this module to the specified cognitive task kinds.
-    pub fn for_task_kinds(
-        mut self,
-        kinds: impl IntoIterator<Item = CognitiveTaskKind>,
-    ) -> Self {
+    pub fn for_task_kinds(mut self, kinds: impl IntoIterator<Item = CognitiveTaskKind>) -> Self {
         self.task_kinds = Some(kinds.into_iter().collect());
         self
     }
@@ -309,7 +306,10 @@ fn compose_prompt(
     if !matching_builtins.is_empty() {
         rendered.push_str("\n\n## Methodology modules\n");
         for module in &matching_builtins {
-            rendered.push_str(&format!("\n### [{}] {}\n{}\n", module.id, module.title, module.content));
+            rendered.push_str(&format!(
+                "\n### [{}] {}\n{}\n",
+                module.id, module.title, module.content
+            ));
         }
     }
 
@@ -317,7 +317,10 @@ fn compose_prompt(
     if !matching_extensions.is_empty() || has_domain_lens {
         rendered.push_str(&format!("\n\n{LAYER_3_PRECEDENCE_HEADER}\n"));
         for ext in &matching_extensions {
-            rendered.push_str(&format!("\n### [{}] {}\n{}\n", ext.id, ext.title, ext.content));
+            rendered.push_str(&format!(
+                "\n### [{}] {}\n{}\n",
+                ext.id, ext.title, ext.content
+            ));
         }
         if let Some(lens) = lens {
             render_domain_guidance(&mut rendered, lens.describe(task_kind));

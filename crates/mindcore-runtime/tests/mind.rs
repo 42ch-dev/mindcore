@@ -9849,9 +9849,7 @@ async fn absorb_pending_covers_actions_pagination_replay_refusals_and_shared_sql
         ) -> Result<Value, mindcore_spi::SpiError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             let payload: Value = serde_json::from_str(request.user_payload).expect("payload json");
-            let text = payload["candidate"]["text"]
-                .as_str()
-                .unwrap_or_default();
+            let text = payload["candidate"]["text"].as_str().unwrap_or_default();
             let first_rec_id = payload["records"]
                 .as_array()
                 .and_then(|arr| arr.first())
@@ -9919,14 +9917,13 @@ async fn absorb_pending_covers_actions_pagination_replay_refusals_and_shared_sql
         .await
         .expect("open shared store");
     assert_eq!(shared_store.access_mode(), AccessMode::SharedSqlite);
-    let shared_handle = ok(Mind::open(&shared_store, &owner, &created.id).await).with_providers(
-        MindProviders {
+    let shared_handle =
+        ok(Mind::open(&shared_store, &owner, &created.id).await).with_providers(MindProviders {
             reasoner: Some(Arc::new(ScriptedAbsorbPendingReasoner {
                 calls: Arc::clone(&calls),
             })),
             ..MindProviders::default()
-        },
-    );
+        });
     let page1_escalated = page1
         .items
         .iter()

@@ -2551,17 +2551,16 @@ async fn publisher_less_binding_reports_uncertain_on_retained_pending_receipt() 
         1
     );
 
-    let (candidate_id,): (String,) =
-        sqlx::query_as("SELECT candidate_id FROM memory_candidates")
-            .fetch_one(
-                &mut *harness
-                    .connection
-                    .acquire()
-                    .await
-                    .expect("tenant connection"),
-            )
-            .await
-            .expect("captured candidate id");
+    let (candidate_id,): (String,) = sqlx::query_as("SELECT candidate_id FROM memory_candidates")
+        .fetch_one(
+            &mut *harness
+                .connection
+                .acquire()
+                .await
+                .expect("tenant connection"),
+        )
+        .await
+        .expect("captured candidate id");
     let (pending_key,): (String,) =
         sqlx::query_as("SELECT idempotency_key FROM memory_journal WHERE state = 'pending'")
             .fetch_one(
@@ -3706,7 +3705,10 @@ async fn default_policy_holds_the_verdict_without_writing() {
         mindcore_spi::DeliberateOutcome::Settled { .. }
     ));
     let (revision, payload) = stored_carrier(&harness).await;
-    assert_eq!(revision, 2, "the default BoundedAutoPolicy settles the verdict");
+    assert_eq!(
+        revision, 2,
+        "the default BoundedAutoPolicy settles the verdict"
+    );
     assert!(
         payload.get("modules").is_some(),
         "the cognition record reached the carrier"
@@ -5560,7 +5562,9 @@ async fn a_request_naming_neither_subject_nor_context_is_refused_before_the_verd
 #[tokio::test]
 async fn absorb_hybrid_snapshot_surfaces_paraphrase_beyond_32_lexical_records() {
     let harness = Harness::open().await;
-    harness.grant(&["capture", "recall", "review", "records_write"]).await;
+    harness
+        .grant(&["capture", "recall", "review", "records_write"])
+        .await;
 
     // Seed one older paraphrase with zero keyword overlap against the candidate text.
     harness
@@ -5819,7 +5823,10 @@ async fn absorb_fragment_and_escalate_end_to_end_and_replay_stable() {
         reasoner: Some(&frag_reasoner),
         ..bare_caps()
     };
-    let frag_req = capture("cap_frag", "north gate closes at dusk and south gate opens at dawn");
+    let frag_req = capture(
+        "cap_frag",
+        "north gate closes at dusk and south gate opens at dawn",
+    );
     let frag_outcomes = workflows
         .absorb(&principal(), &frag_req, None, &frag_caps)
         .await

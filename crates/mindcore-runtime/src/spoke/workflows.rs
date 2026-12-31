@@ -1834,11 +1834,7 @@ impl WorkflowBinding for MemoryWorkflowBinding {
                         .update_record(&mut transaction, principal, render(update, "update")?)
                         .await,
                     self.adapter
-                        .dismiss_candidate(
-                            &mut transaction,
-                            principal,
-                            render(dismiss, "dismiss")?,
-                        )
+                        .dismiss_candidate(&mut transaction, principal, render(dismiss, "dismiss")?)
                         .await,
                 ] {
                     match stage {
@@ -2495,12 +2491,13 @@ async fn absorb_decision(
             if !valid_shape {
                 (None, None)
             } else {
-                let pending = result
-                    .remove("pending_candidate_ids")
-                    .and_then(|value| match value {
-                        Value::Array(ids) if ids.iter().all(Value::is_string) => Some(ids),
-                        _ => None,
-                    });
+                let pending =
+                    result
+                        .remove("pending_candidate_ids")
+                        .and_then(|value| match value {
+                            Value::Array(ids) if ids.iter().all(Value::is_string) => Some(ids),
+                            _ => None,
+                        });
                 let escalations = result.remove("escalations");
                 (pending, escalations)
             }
@@ -2548,17 +2545,21 @@ async fn absorb_decision(
                 )));
             };
             if !obj.keys().all(|k| {
-                matches!(k.as_str(), "candidate_id" | "rationale" | "cited_record_ids")
+                matches!(
+                    k.as_str(),
+                    "candidate_id" | "rationale" | "cited_record_ids"
+                )
             }) {
                 return Err(internal(format!(
                     "capture receipt {receipt_id} holds an absorb escalation with unknown fields"
                 )));
             }
-            let escalation: AbsorbEscalation = serde_json::from_value(item.clone()).map_err(|_| {
-                internal(format!(
-                    "capture receipt {receipt_id} holds an invalid absorb escalation"
-                ))
-            })?;
+            let escalation: AbsorbEscalation =
+                serde_json::from_value(item.clone()).map_err(|_| {
+                    internal(format!(
+                        "capture receipt {receipt_id} holds an invalid absorb escalation"
+                    ))
+                })?;
             if !pending_set.contains(escalation.candidate_id.as_str())
                 || escalation.rationale.trim().is_empty()
             {
