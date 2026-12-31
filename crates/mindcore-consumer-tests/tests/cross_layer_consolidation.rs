@@ -8,14 +8,14 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::num::{NonZeroU32, NonZeroUsize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use mindcore_runtime::minds::{self, CreateMind};
 use mindcore_runtime::{
-    builtin_consolidate_modules, compose_consolidate_prompt, AccessMode, CallerId,
+    builtin_consolidate_modules, compose_consolidate_prompt, journal_dir, AccessMode, CallerId,
     CognitiveTaskKind, ConsolidateItemOutcome, ConsolidateRequest, ConsolidateTarget, DomainLens,
     Embedder, EmbeddingIdentity, HumanReviewPolicy, KnowledgeEntry, LensOutput,
     MemoryGrantsGrantRequest, MemoryGrantsRevokeRequest, MemoryRecordsCreateRequest,
@@ -782,10 +782,12 @@ async fn seed_baseline(
     space_id: &str,
     fixture: &EvalFixture,
     embedder: Option<Arc<dyn Embedder>>,
+    journal: &Path,
 ) -> HashMap<String, String> {
     let embedder_present = embedder.is_some();
     let mind_id = MindId::new(space_id.to_owned());
-    let mut seeder = ok(Mind::open(store, &CallerId::new(OWNER), &mind_id).await);
+    let mut seeder = ok(Mind::open(store, &CallerId::new(OWNER), &mind_id).await)
+        .with_journal_publisher(journal_dir(journal));
     if let Some(embedder) = embedder {
         seeder = seeder.with_providers(MindProviders {
             embedder: Some(embedder),
@@ -848,7 +850,9 @@ async fn seeded_store(
     HashMap<String, String>,
 ) {
     let (dir, db_path, store, space_id) = new_mind_store().await;
-    let seed_map = seed_baseline(&store, &space_id, fixture, embedder).await;
+    let journal = dir.path().join("journal");
+    std::fs::create_dir_all(&journal).expect("the journal root");
+    let seed_map = seed_baseline(&store, &space_id, fixture, embedder, &journal).await;
     (dir, db_path, store, space_id, seed_map)
 }
 
@@ -1754,8 +1758,8 @@ async fn reads_remain_pure() {
     let _ = ok(handle
         .recall_context(&recall, NonZeroUsize::new(512).unwrap())
         .await);
-    let _ = ok(handle.search("staging database backups", 10).await);
-    let _ = ok(handle
+    let _ = handle.search("staging database backups", 10).await;
+    let _ = handle
         .assemble_frame(json!({
             "mind_id": space_id,
             "memory": {
@@ -1772,7 +1776,7 @@ async fn reads_remain_pure() {
             "min_reserve": 0,
             "now": "2026-12-31T00:00:00Z",
         }))
-        .await);
+        .await;
     let _ = ok(handle.cognition_read().await);
 
     assert_eq!(
@@ -1825,12 +1829,13 @@ async fn lexical_degrade_without_embedder_and_embeddings_unavailable() {
             reasoner: Some(reasoner.clone()),
             ..MindProviders::default()
         });
+        let key = format!("consolidate-degrade-{label}");
         let request = consolidate_request(
             SUBJECT,
             None,
             32,
             ConsolidateTarget::Both,
-            &format!("consolidate-degrade-{label}"),
+            &key,
         );
         let report = ok(handle.consolidate(&request).await);
         assert!(
