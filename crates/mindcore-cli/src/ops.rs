@@ -7,13 +7,13 @@ use mindcore_runtime::ingest::{SourceDocument, SourceDocumentInput};
 use mindcore_runtime::minds::{self, CreateMind, Mind as MindRecord, MindStatus};
 use mindcore_runtime::scoped_read::write_receipt_value;
 use mindcore_runtime::{
-    activation, AbsorbCandidateOutcome, AccessMode, Capture, Cognition, CognitionAppendRequest,
-    ContextPack, KnowledgeAdoptRequest, KnowledgeEntry, KnowledgeReadPlan,
-    MemoryCandidatesListRequest, MemoryCandidatesReviewDecision, MemoryGrantsGrantRequest,
-    MemoryGrantsListRequest, MemoryGrantsRevokeRequest, MemoryRecordsDeleteRequest,
-    MemoryRecordsUpdateRequest, MemorySubjectsEnsureRequest, MemoryWriteReceipt,
-    MemoryWriteReceiptState, Mind, MindId, MindProviders, Recall, SearchHit, SpiError,
-    SpokeRejectCode, SpokeResult, WriteLintReport, WriteLintRequest,
+    activation, AbsorbCandidateOutcome, AbsorbPendingReport, AbsorbPendingRequest, AccessMode,
+    Capture, Cognition, CognitionAppendRequest, ContextPack, KnowledgeAdoptRequest, KnowledgeEntry,
+    KnowledgeReadPlan, MemoryCandidatesListRequest, MemoryCandidatesReviewDecision,
+    MemoryGrantsGrantRequest, MemoryGrantsListRequest, MemoryGrantsRevokeRequest,
+    MemoryRecordsDeleteRequest, MemoryRecordsUpdateRequest, MemorySubjectsEnsureRequest,
+    MemoryWriteReceipt, MemoryWriteReceiptState, Mind, MindId, MindProviders, Recall, SearchHit,
+    SpiError, SpokeRejectCode, SpokeResult, WriteLintReport, WriteLintRequest,
 };
 #[cfg(feature = "deliberation")]
 use mindcore_runtime::{CognitionTarget, DeliberateOutcome, Deliberation, Evidence};
@@ -102,6 +102,13 @@ pub struct FrameParams<'a> {
     pub now: Option<DateTime<Utc>>,
     pub host_ext: Option<Value>,
     pub watermark: Option<Value>,
+}
+
+pub struct AbsorbPendingParams<'a> {
+    pub subject: &'a str,
+    pub context: Option<&'a str>,
+    pub max_candidates: usize,
+    pub idempotency_key: &'a str,
 }
 
 pub struct AutoPromoteContext<'a> {
@@ -1425,29 +1432,73 @@ pub async fn absorb(mind: &Mind, params: CaptureParams<'_>) -> Result<Value, Cli
 }
 
 fn absorb_outcomes_to_json(outcomes: &[AbsorbCandidateOutcome]) -> Value {
-    Value::Array(
-        outcomes
-            .iter()
-            .map(|outcome| match outcome {
-                AbsorbCandidateOutcome::Settled {
-                    candidate_id,
-                    record_ids,
-                } => json!({
-                    "status": "settled",
-                    "candidate_id": candidate_id,
-                    "record_ids": record_ids,
-                }),
-                AbsorbCandidateOutcome::Pending { candidate_id } => json!({
-                    "status": "pending",
-                    "candidate_id": candidate_id,
-                }),
-                AbsorbCandidateOutcome::Dropped { candidate_id } => json!({
-                    "status": "dropped",
-                    "candidate_id": candidate_id,
-                }),
-            })
-            .collect(),
-    )
+    Value::Array(outcomes.iter().map(absorb_outcome_to_json).collect())
+}
+
+fn absorb_outcome_to_json(outcome: &AbsorbCandidateOutcome) -> Value {
+    match outcome {
+        AbsorbCandidateOutcome::Settled {
+            candidate_id,
+            record_ids,
+        } => json!({
+            "status": "settled",
+            "candidate_id": candidate_id,
+            "record_ids": record_ids,
+        }),
+        AbsorbCandidateOutcome::Pending { candidate_id } => json!({
+            "status": "pending",
+            "candidate_id": candidate_id,
+        }),
+        AbsorbCandidateOutcome::Dropped { candidate_id } => json!({
+            "status": "dropped",
+            "candidate_id": candidate_id,
+        }),
+    }
+}
+
+/// Sweep and settle pending candidates for one subject through the injected reasoner.
+pub async fn absorb_pending(
+    mind: &Mind,
+    params: AbsorbPendingParams<'_>,
+) -> Result<Value, CliError> {
+    validate_idempotency_key(params.idempotency_key)?;
+    if !(1..=256).contains(&params.max_candidates) {
+        return Err(CliError::invalid_input(
+            "max-candidates must be between 1 and 256",
+        ));
+    }
+    let request = AbsorbPendingRequest {
+        subject_id: params.subject,
+        context: params.context,
+        max_candidates: params.max_candidates,
+        idempotency_key: params.idempotency_key,
+    };
+    match mind.absorb_pending(&request).await {
+        SpokeResult::Ok(report) => Ok(absorb_pending_report_to_json(&report)),
+        SpokeResult::Reject(reject) => Err(CliError::from_reject(reject)),
+    }
+}
+
+fn absorb_pending_report_to_json(report: &AbsorbPendingReport) -> Value {
+    let items: Vec<Value> = report
+        .items
+        .iter()
+        .map(|item| {
+            let mut value = absorb_outcome_to_json(&item.outcome);
+            if let Some(escalation) = &item.escalation {
+                value["escalation"] = json!({
+                    "candidate_id": escalation.candidate_id,
+                    "rationale": escalation.rationale,
+                    "cited_record_ids": escalation.cited_record_ids,
+                });
+            }
+            value
+        })
+        .collect();
+    json!({
+        "items": items,
+        "has_more": report.has_more,
+    })
 }
 
 /// Deliberate one cognition target over explicit evidence through the runtime's

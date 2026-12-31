@@ -102,6 +102,17 @@ pub struct Cli {
     pub command: Option<Command>,
 }
 
+fn parse_max_candidates(raw: &str) -> Result<usize, String> {
+    let value: usize = raw
+        .parse()
+        .map_err(|_| "max-candidates must be an integer in 1..=256".to_owned())?;
+    if (1..=256).contains(&value) {
+        Ok(value)
+    } else {
+        Err("max-candidates must be between 1 and 256".to_owned())
+    }
+}
+
 #[derive(Clone, Debug, Subcommand)]
 pub enum Command {
     /// Idempotently create the authority root, tenant, Mind, and default subject, and emit a
@@ -452,6 +463,26 @@ pub enum Command {
         /// Optional JSON object merged into wire `extensions`.
         #[arg(long)]
         extensions_json: Option<String>,
+    },
+
+    /// Sweep and settle already-pending candidates for one subject through a host-injected
+    /// Reasoner (advertised only when one is installed).
+    AbsorbPending {
+        /// Subject whose pending candidates will be listed and evaluated.
+        #[arg(long)]
+        subject: String,
+
+        /// Optional capture/source context filter.
+        #[arg(long)]
+        context: Option<String>,
+
+        /// Maximum number of pending candidates to process (1..=256).
+        #[arg(long, default_value_t = 32, value_parser = parse_max_candidates)]
+        max_candidates: usize,
+
+        /// Mandatory idempotency key (1..=128 bytes, no control characters).
+        #[arg(long)]
+        idempotency_key: String,
     },
 
     /// Deliberate one cognition target over explicit evidence (requires a host-injected Reasoner

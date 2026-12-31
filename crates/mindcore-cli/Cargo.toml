@@ -35,6 +35,7 @@ path = "src/main.rs"
 name = "custom_provider_cli"
 path = "examples/custom_provider_cli.rs"
 required-features = ["deliberation"]
+test = true
 
 [dependencies]
 chrono.workspace = true

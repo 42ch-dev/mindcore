@@ -25,9 +25,9 @@ use crate::context::{block_on, open_mind_with, open_store_with, MindConfig, Tena
 use crate::error::CliError;
 use crate::meta::ENV_MIND_ID;
 use crate::ops::{
-    AutoPromoteContext, CandidatesListParams, CaptureParams, FrameParams, GrantIssueParams,
-    GrantListParams, InitParams, RecallContextParams, RecallParams, SourceWriteParams,
-    WriteReceiptParams,
+    AbsorbPendingParams, AutoPromoteContext, CandidatesListParams, CaptureParams, FrameParams,
+    GrantIssueParams, GrantListParams, InitParams, RecallContextParams, RecallParams,
+    SourceWriteParams, WriteReceiptParams,
 };
 
 /// Execute the default provider-free `mindcore` CLI against process arguments and return the
@@ -49,6 +49,9 @@ pub(crate) fn execute_command_with(
         Command::Mcp => return Err(CliError::mcp_requires_serve_stdio()),
         Command::Absorb { .. } if !app.installed_absorb() => {
             return Err(CliError::capability_unavailable("absorb"));
+        }
+        Command::AbsorbPending { .. } if !app.installed_absorb() => {
+            return Err(CliError::capability_unavailable("absorb-pending"));
         }
         #[cfg(feature = "deliberation")]
         Command::Deliberate { .. } if !app.installed_deliberate() => {
@@ -861,6 +864,26 @@ pub(crate) fn execute_command_with(
                             occurred_at,
                             idempotency_key: &idempotency_key,
                             extensions,
+                        },
+                    )
+                    .await
+                }
+                Command::AbsorbPending {
+                    subject,
+                    context,
+                    max_candidates,
+                    idempotency_key,
+                } => {
+                    if !app.installed_absorb() {
+                        return Err(CliError::capability_unavailable("absorb-pending"));
+                    }
+                    ops::absorb_pending(
+                        mind,
+                        AbsorbPendingParams {
+                            subject: &subject,
+                            context: context.as_deref(),
+                            max_candidates,
+                            idempotency_key: &idempotency_key,
                         },
                     )
                     .await

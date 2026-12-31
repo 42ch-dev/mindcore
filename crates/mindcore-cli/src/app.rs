@@ -24,7 +24,8 @@
 //!
 //! Capabilities are advertised truthfully (`advertise-only-what-is-installed`):
 //!
-//! - `absorb` / `mind_absorb` are advertised only when a `Reasoner` is installed.
+//! - `absorb` / `absorb-pending` and `mind_absorb` / `mind_absorb_pending` are advertised only
+//!   when a `Reasoner` is installed.
 //! - `deliberate` / `mind_deliberate` are advertised only when a `Reasoner` is installed and the
 //!   `deliberation` Cargo feature is enabled.
 //! - A consumer-injected `Embedder` enables hybrid memory ranking in `recall-context`, hybrid
@@ -38,7 +39,8 @@ use clap::error::ErrorKind;
 use clap::{CommandFactory, FromArgMatches};
 use mindcore_runtime::ingest::IngestProviders;
 use mindcore_runtime::{
-    AdoptionRoute, DomainLens, Embedder, HostServices, MindProviders, PolicyHook, Reasoner,
+    AdoptionRoute, BoundedAutoPolicy, DomainLens, Embedder, HostServices, HumanReviewPolicy,
+    MindProviders, PolicyHook, PromptExtension, Reasoner,
 };
 use serde_json::Value;
 
@@ -48,7 +50,7 @@ use crate::error::{CliError, EXIT_INTERNAL, EXIT_INVALID_INPUT};
 use crate::mcp::{self, ToolDescriptor};
 use crate::meta::{
     ADMIN_MCP_TOOLS, DEFAULT_MCP_TOOLS, SKILL_DELIBERATION_MD, SKILL_EMBED_MD, SKILL_MD,
-    SKILL_REASONER_MD, TOOL_ABSORB, TOOL_DELIBERATE, TOOL_REINDEX_VECTORS,
+    SKILL_REASONER_MD, TOOL_ABSORB, TOOL_ABSORB_PENDING, TOOL_DELIBERATE, TOOL_REINDEX_VECTORS,
 };
 
 /// Handler invoked for a consumer-supplied custom MCP tool.
@@ -142,6 +144,31 @@ impl MindcoreCliBuilder {
     /// Inject a settlement `PolicyHook`.
     pub fn policy_hook(mut self, policy_hook: Arc<dyn PolicyHook>) -> Self {
         self.runtime.providers.policy_hook = Some(policy_hook);
+        self
+    }
+
+    /// Hold every settlement for human review via `HumanReviewPolicy`.
+    pub fn human_review_policy(self) -> Self {
+        self.policy_hook(Arc::new(HumanReviewPolicy))
+    }
+
+    /// Explicitly select the default autonomous `BoundedAutoPolicy`.
+    pub fn bounded_auto_policy(self) -> Self {
+        self.policy_hook(Arc::new(BoundedAutoPolicy))
+    }
+
+    /// Append one Layer 3 `PromptExtension` applied to every Mind this composition opens.
+    pub fn prompt_extension(mut self, extension: PromptExtension) -> Self {
+        self.runtime.providers = self.runtime.providers.with_prompt_extension(extension);
+        self
+    }
+
+    /// Append Layer 3 `PromptExtension` modules applied to every Mind this composition opens.
+    pub fn prompt_extensions(
+        mut self,
+        extensions: impl IntoIterator<Item = PromptExtension>,
+    ) -> Self {
+        self.runtime.providers = self.runtime.providers.with_prompt_extensions(extensions);
         self
     }
 
@@ -302,7 +329,7 @@ impl MindcoreApp {
         &self.mcp_command
     }
 
-    /// Whether a `Reasoner` is installed (advertises `absorb` / `mind_absorb`).
+    /// Whether a `Reasoner` is installed (advertises `absorb`/`absorb-pending` and MCP tools).
     pub fn installed_absorb(&self) -> bool {
         self.runtime.providers.reasoner.is_some()
     }
@@ -345,6 +372,7 @@ impl MindcoreApp {
         DEFAULT_MCP_TOOLS.contains(&name)
             || ADMIN_MCP_TOOLS.contains(&name)
             || name == TOOL_ABSORB
+            || name == TOOL_ABSORB_PENDING
             || name == TOOL_DELIBERATE
             || name == TOOL_REINDEX_VECTORS
     }
@@ -610,6 +638,7 @@ impl MindcoreApp {
         let mut cmd = Cli::command();
         if !self.installed_absorb() {
             cmd = cmd.mut_subcommand("absorb", |sub| sub.hide(true));
+            cmd = cmd.mut_subcommand("absorb-pending", |sub| sub.hide(true));
         }
         #[cfg(feature = "deliberation")]
         if !self.installed_deliberate() {
