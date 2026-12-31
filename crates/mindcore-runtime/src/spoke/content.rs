@@ -13,6 +13,7 @@ use spoke_operations::{
     validate_memory_recall, validate_memory_records_create, validate_memory_records_list,
     validate_memory_records_update, SpokeRejectCode, SpokeResult,
 };
+use spoke_schemas::data::memory_candidate::PlacementScope;
 use spoke_schemas::{
     MemoryCandidatesDismissRequest, MemoryCandidatesDismissResponse, MemoryCandidatesGetRequest,
     MemoryCandidatesGetResponse, MemoryCandidatesListRequest, MemoryCandidatesListResponse,
@@ -24,7 +25,7 @@ use spoke_schemas::{
     MemoryRecordsDeleteResponse, MemoryRecordsGetRequest, MemoryRecordsGetResponse,
     MemoryRecordsListRequest, MemoryRecordsListResponse, MemoryRecordsPromoteRequest,
     MemoryRecordsPromoteResponse, MemoryRecordsUpdateRequest, MemoryRecordsUpdateResponse,
-    Principal,
+    Principal, RetainedRecord,
 };
 use std::collections::HashMap;
 
@@ -1617,6 +1618,130 @@ impl MemoryAdapter {
         settle(self.recall_body(tx, principal, request, now).await)
     }
 
+    /// Return the subject's live, ACL- and withholding-admitted records for `scope`,
+    /// ordered deterministically by `created_at DESC, record_id ASC`.
+    pub(crate) async fn admitted_live_records(
+        &self,
+        tx: &mut Tx<'_>,
+        principal: &Principal,
+        space_id: &str,
+        subject_id: &str,
+        scope: &PlacementScope,
+    ) -> SpokeResult<Vec<RetainedRecord>> {
+        settle(
+            self.admitted_live_records_body(tx, principal, space_id, subject_id, scope)
+                .await,
+        )
+    }
+
+    async fn admitted_live_records_body(
+        &self,
+        tx: &mut Tx<'_>,
+        principal: &Principal,
+        space_id: &str,
+        subject_id: &str,
+        scope: &PlacementScope,
+    ) -> AResult<Vec<RetainedRecord>> {
+        let selection_wire = match scope {
+            PlacementScope::Shared => json!({ "selection": { "mode": "shared_only" } }),
+            PlacementScope::Context(context_id) => json!({
+                "selection": {
+                    "mode": "selected_contexts",
+                    "context_ids": [context_id],
+                    "include_shared": true,
+                }
+            }),
+        };
+        let selection_object = wire::object(&selection_wire, "absorb placement selection")?;
+        let (placement, filter) = read_selection(selection_object)?;
+        let space = SpaceId::new(space_id.to_string());
+        let principal_id = principal_id(principal);
+        let (_, _, mut records) = self
+            .load_admitted_live_records(
+                tx,
+                principal_id,
+                &space,
+                subject_id,
+                placement,
+                filter,
+                Utc::now(),
+            )
+            .await?;
+        records.sort_by(|left, right| {
+            right
+                .created_at
+                .cmp(&left.created_at)
+                .then_with(|| left.record_id.cmp(&right.record_id))
+        });
+        records
+            .iter()
+            .map(|record| {
+                serde_json::from_value(project::record_body(record)).map_err(|error| {
+                    Reject::internal(format!("admitted record did not decode: {error}"))
+                })
+            })
+            .collect()
+    }
+
+    /// Single authorization path shared by `recall_body` and `admitted_live_records`:
+    /// admission, recall coverage, unsettled-intent withholding, archived-subject check,
+    /// and per-record grant filtering.
+    #[allow(clippy::too_many_arguments)]
+    async fn load_admitted_live_records(
+        &self,
+        tx: &mut Tx<'_>,
+        principal_id: &str,
+        space: &SpaceId,
+        subject_id: &str,
+        placement: PlacementSelection,
+        filter: Option<Vec<String>>,
+        now: DateTime<Utc>,
+    ) -> AResult<(Vec<MemoryGrantRow>, Option<String>, Vec<MemoryRecordIr>)> {
+        let rows = admission::admit_mind_at(tx, principal_id, space, now).await?;
+        let wire_grants = admission::live_wire_grants(&rows, now)?;
+        if !admission::covered(
+            &wire_grants,
+            principal_id,
+            space.as_str(),
+            now,
+            &admission::selection_requirement("recall", subject_id, &placement),
+        ) {
+            return Err(Reject::not_authorized(format!(
+                "principal {principal_id} holds no recall grant covering the selection"
+            )));
+        }
+        self.withhold_if_unsettled(tx, space, subject_id).await?;
+        let subject = admission::subject(&self.repository, tx, space, subject_id).await?;
+        let subject_status = subject.as_ref().map(|row| row.status.clone());
+        let archived = subject_status.as_deref() == Some("archived");
+        let selection = RecordSelection {
+            placement,
+            provenance_filter: filter,
+            kinds: Vec::new(),
+            include_tombstoned: false,
+        };
+        let records: Vec<MemoryRecordIr> = if archived {
+            Vec::new()
+        } else {
+            self.repository
+                .list_records(tx, space, subject_id, &selection)
+                .await?
+                .into_iter()
+                .filter(|record| {
+                    let scope = Scope::from(&record.scope);
+                    admission::covered(
+                        &wire_grants,
+                        principal_id,
+                        space.as_str(),
+                        now,
+                        &scope.requirement("recall", subject_id),
+                    )
+                })
+                .collect()
+        };
+        Ok((rows, subject_status, records))
+    }
+
     async fn recall_body(
         &self,
         tx: &mut Tx<'_>,
@@ -1635,49 +1760,17 @@ impl MemoryAdapter {
         let space = SpaceId::new(request.space_id.to_string());
         let subject_id = request.subject_id.to_string();
         let (placement, filter) = read_selection(object)?;
-        let rows = admission::admit_mind_at(tx, principal_id, &space, now).await?;
-        let wire_grants = admission::live_wire_grants(&rows, now)?;
-        if !admission::covered(
-            &wire_grants,
-            principal_id,
-            space.as_str(),
-            now,
-            &admission::selection_requirement("recall", subject_id.as_str(), &placement),
-        ) {
-            return Err(Reject::not_authorized(format!(
-                "principal {principal_id} holds no recall grant covering the selection"
-            )));
-        }
-        self.withhold_if_unsettled(tx, &space, subject_id.as_str())
+        let (rows, subject_status, records) = self
+            .load_admitted_live_records(
+                tx,
+                principal_id,
+                &space,
+                subject_id.as_str(),
+                placement,
+                filter,
+                now,
+            )
             .await?;
-        let subject = admission::subject(&self.repository, tx, &space, subject_id.as_str()).await?;
-        let subject_status = subject.as_ref().map(|row| row.status.clone());
-        let archived = subject_status.as_deref() == Some("archived");
-        let selection = RecordSelection {
-            placement,
-            provenance_filter: filter,
-            kinds: Vec::new(),
-            include_tombstoned: false,
-        };
-        let records: Vec<MemoryRecordIr> = if archived {
-            Vec::new()
-        } else {
-            self.repository
-                .list_records(tx, &space, subject_id.as_str(), &selection)
-                .await?
-                .into_iter()
-                .filter(|record| {
-                    let scope = Scope::from(&record.scope);
-                    admission::covered(
-                        &wire_grants,
-                        principal_id,
-                        space.as_str(),
-                        now,
-                        &scope.requirement("recall", subject_id.as_str()),
-                    )
-                })
-                .collect()
-        };
         let terms = request
             .query
             .as_deref()

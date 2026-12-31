@@ -5,6 +5,7 @@
 //! call reads and returns, so an embedder, reasoner or policy hook runs with no
 //! transaction open and the workflow can revalidate afterwards.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -22,10 +23,10 @@ use mindcore_base::ir::{
 #[cfg(feature = "deliberation")]
 use mindcore_spi::DeliberateSnapshot;
 use mindcore_spi::{
-    page_fact, AbsorbSnapshot, CandidateLifecycle, CaptureOutcome, CapturedCandidate, CitedRecord,
-    EmbeddingIdentity, KnowledgePack, KnowledgePin, KnowledgeReadPlan, PageFact, PageVector,
-    PageVectors, RecallSnapshot, RecordFill, SettledRecord, SettledRevision, SnapshotFact,
-    SpiError, WorkflowBinding,
+    page_fact, AbsorbEscalation, AbsorbSnapshot, CandidateLifecycle, CaptureOutcome,
+    CapturedCandidate, CitedRecord, EmbeddingIdentity, KnowledgePack, KnowledgePin,
+    KnowledgeReadPlan, PageFact, PageVector, PageVectors, RecallSnapshot, RecordFill,
+    SettledRecord, SettledRevision, SnapshotFact, SpiError, WorkflowBinding,
 };
 #[cfg(feature = "deliberation")]
 use mindcore_sqlite::{append_cognition, read_carrier_header, read_entry, StoreError};
@@ -61,6 +62,15 @@ type JournalPublisher = dyn Fn(&[Value]) -> Result<(), SpiError> + Send + Sync;
 /// carries no targets and settles nothing: it only tells a capture replay that
 /// this capture's absorb run decided `Pending` for the ids it names.
 const ABSORB_DECISION_OP: &str = "mindcore.absorb.decision";
+
+/// The journal op of a durable escalation marker recorded during `absorb_pending`.
+const ABSORB_ESCALATION_OP: &str = "mindcore.absorb.escalation";
+
+/// Reciprocal Rank Fusion smoothing constant for hybrid absorb ranking.
+const ABSORB_RRF_K: f64 = 60.0;
+
+/// Maximum `(record_id, revision)` pairs passed to one `read_record_vectors` call.
+const VECTOR_READ_CHUNK: usize = 512;
 
 /// One admitted Mind as the registry row the `space_id` names: the collection its knowledge lives
 /// in and the carrier entry inside it.
@@ -433,15 +443,37 @@ impl MemoryWorkflowBinding {
         Ok(settled)
     }
 
-    /// The host publisher, or the typed refusal a settlement leg owes before it
-    /// stages anything: a binding that cannot publish must not commit an intent.
-    fn publisher(&self) -> Result<&Arc<JournalPublisher>, SpiError> {
-        self.publisher.as_ref().ok_or_else(|| {
-            SpiError::InvalidInput(
-                "this workflow binding has no publisher, so it cannot settle a journal intent"
-                    .to_string(),
-            )
-        })
+    /// Collect settled revisions from an already-committed `Ready` receipt body.
+    async fn ready_revisions(
+        &self,
+        transaction: &mut Tx<'_>,
+        space: &SpaceId,
+        body: &Value,
+    ) -> Result<Vec<SettledRevision>, SpiError> {
+        let mut settled = Vec::new();
+        for record_id in result_record_ids(body.get("result")) {
+            let Some(record) = SqliteMemoryRepository
+                .record(transaction, space, record_id)
+                .await
+                .map_err(|error| {
+                    internal(format!(
+                        "settled record {record_id} could not be read: {error}"
+                    ))
+                })?
+            else {
+                continue;
+            };
+            let Some(revision) = record.revision.as_u64() else {
+                return Err(internal(format!(
+                    "settled record {record_id} carries no integer revision"
+                )));
+            };
+            settled.push(SettledRevision {
+                record_id: record_id.to_string(),
+                revision,
+            });
+        }
+        Ok(settled)
     }
 
     /// Revalidate every cited record on `transaction`: the same authorized,
@@ -1161,7 +1193,25 @@ impl WorkflowBinding for MemoryWorkflowBinding {
         body: &Value,
         pending_candidate_ids: &[&str],
     ) -> Result<(), SpiError> {
-        if pending_candidate_ids.is_empty() {
+        self.record_absorb_pending_with_escalations(
+            principal,
+            request,
+            body,
+            pending_candidate_ids,
+            &[],
+        )
+        .await
+    }
+
+    async fn record_absorb_pending_with_escalations(
+        &self,
+        principal: &Principal,
+        request: &MemoryCaptureRequest,
+        body: &Value,
+        pending_candidate_ids: &[&str],
+        escalations: &[AbsorbEscalation],
+    ) -> Result<(), SpiError> {
+        if pending_candidate_ids.is_empty() && escalations.is_empty() {
             return Ok(());
         }
         let op = MemoryAdapter::op(
@@ -1215,6 +1265,29 @@ impl WorkflowBinding for MemoryWorkflowBinding {
                     receipt.receipt_id
                 )));
             }
+            let pending_set: HashSet<&str> = pending.iter().map(String::as_str).collect();
+            for escalation in escalations {
+                if !pending_set.contains(escalation.candidate_id.as_str()) {
+                    return Err(internal(format!(
+                        "absorb escalation names candidate {} outside pending set",
+                        escalation.candidate_id
+                    )));
+                }
+                if escalation.rationale.trim().is_empty() {
+                    return Err(internal(format!(
+                        "absorb escalation for candidate {} carries an empty rationale",
+                        escalation.candidate_id
+                    )));
+                }
+            }
+            let marker_result = if escalations.is_empty() {
+                json!({ "pending_candidate_ids": pending })
+            } else {
+                json!({
+                    "pending_candidate_ids": pending,
+                    "escalations": escalations,
+                })
+            };
             let now = crate::spoke::policy::timestamp(op.now);
             let marker = MemoryJournalRow {
                 seq: 0,
@@ -1226,7 +1299,7 @@ impl WorkflowBinding for MemoryWorkflowBinding {
                 idempotency_key: Some(request.idempotency_key.to_string()),
                 state: "applied".to_string(),
                 targets: Vec::new(),
-                result: Some(json!({ "pending_candidate_ids": pending })),
+                result: Some(marker_result),
                 created_at: now.clone(),
                 updated_at: now,
             };
@@ -1325,14 +1398,435 @@ impl WorkflowBinding for MemoryWorkflowBinding {
         )))
     }
 
+    async fn absorb_hybrid_snapshot(
+        &self,
+        principal: &Principal,
+        space_id: &str,
+        candidate_id: &str,
+        identity: &EmbeddingIdentity,
+        query_vector: &[f32],
+        max_items: u64,
+    ) -> Result<AbsorbSnapshot, SpiError> {
+        let identity_hash = vector_identity(identity)?;
+        let mut lease = self.lease().await?;
+        let mut transaction = Self::begin(&mut lease, "BEGIN").await?;
+        let snapshot = async {
+            let body = ready(
+                self.adapter
+                    .get_candidate(
+                        &mut transaction,
+                        principal,
+                        json!({ "space_id": space_id, "candidate_id": candidate_id }),
+                    )
+                    .await,
+                "memory.candidates.get",
+            )?;
+            let candidate: MemoryCandidate =
+                serde_json::from_value(body.get("candidate").cloned().ok_or_else(|| {
+                    internal("memory.candidates.get carries no candidate".to_string())
+                })?)
+                .map_err(|error| {
+                    internal(format!(
+                        "memory.candidates.get candidate does not decode: {error}"
+                    ))
+                })?;
+            let MemoryCandidate::PendingCandidate(pending) = &candidate else {
+                return Ok(AbsorbSnapshot {
+                    candidate,
+                    records: Vec::new(),
+                });
+            };
+            let live_records = match self
+                .adapter
+                .admitted_live_records(
+                    &mut transaction,
+                    principal,
+                    space_id,
+                    pending.subject_id.as_str(),
+                    &pending.capture_scope,
+                )
+                .await
+            {
+                SpokeResult::Ok(records) => records,
+                SpokeResult::Reject(reject) => return Err(SpiError::Settlement(reject)),
+            };
+            if live_records.is_empty() || max_items == 0 {
+                return Ok(AbsorbSnapshot {
+                    candidate,
+                    records: Vec::new(),
+                });
+            }
+            let live_pairs: Vec<(&str, u64)> = live_records
+                .iter()
+                .filter_map(|record| match record {
+                    RetainedRecord::LiveRecord(live) => {
+                        Some((live.record_id.as_str(), live.revision.get()))
+                    }
+                    RetainedRecord::TombstonedRecord(_) => None,
+                })
+                .collect();
+            let mut stored_vectors: Vec<Option<Vec<f32>>> = Vec::with_capacity(live_pairs.len());
+            for chunk in live_pairs.chunks(VECTOR_READ_CHUNK) {
+                match vectors::read_record_vectors(
+                    &mut **transaction,
+                    &identity_hash,
+                    chunk,
+                    identity.dim,
+                )
+                .await
+                {
+                    SpokeResult::Ok(chunk_vecs) => stored_vectors.extend(chunk_vecs),
+                    SpokeResult::Reject(reject) => return Err(SpiError::Settlement(reject)),
+                }
+            }
+            // `admitted_live_records` already returns records ordered by
+            // `created_at DESC, record_id ASC`, so index `idx` is that exact tie-breaker.
+            let query_text = pending.proposed.content.text.trim();
+            let terms = crate::spoke::policy::query_terms(query_text);
+            let mut lex_hits: Vec<(usize, usize)> = Vec::new();
+            let mut vec_hits: Vec<(usize, f64, &str)> = Vec::new();
+            let mut vector_iter = stored_vectors.into_iter();
+            for (idx, record) in live_records.iter().enumerate() {
+                let RetainedRecord::LiveRecord(live) = record else {
+                    continue;
+                };
+                let lex_score = crate::spoke::policy::recall_score(&live.content.text, &terms);
+                if lex_score > 0 {
+                    lex_hits.push((idx, lex_score));
+                }
+                if let Some(stored_vec) = vector_iter.next().flatten() {
+                    if let Some(sim) = cosine_sim(query_vector, &stored_vec) {
+                        if sim > 0.0 {
+                            vec_hits.push((idx, sim, live.record_id.as_str()));
+                        }
+                    }
+                }
+            }
+            // Lexical rank 1..=L: score DESC, then created_at DESC / record_id ASC (`idx ASC`).
+            lex_hits.sort_by(|(l_idx, l_score), (r_idx, r_score)| {
+                r_score.cmp(l_score).then_with(|| l_idx.cmp(r_idx))
+            });
+            // Vector rank 1..=V: cosine DESC, then record_id ASC.
+            vec_hits.sort_by(|(_, l_sim, l_id), (_, r_sim, r_id)| {
+                r_sim.total_cmp(l_sim).then_with(|| l_id.cmp(r_id))
+            });
+            let mut rrf_scores: Vec<f64> = vec![0.0; live_records.len()];
+            for (rank0, (idx, _)) in lex_hits.into_iter().enumerate() {
+                rrf_scores[idx] += 1.0 / (ABSORB_RRF_K + (rank0 + 1) as f64);
+            }
+            for (rank0, (idx, _, _)) in vec_hits.into_iter().enumerate() {
+                rrf_scores[idx] += 1.0 / (ABSORB_RRF_K + (rank0 + 1) as f64);
+            }
+            let mut order: Vec<usize> = (0..live_records.len()).collect();
+            order.sort_by(|&l_idx, &r_idx| {
+                rrf_scores[r_idx]
+                    .total_cmp(&rrf_scores[l_idx])
+                    .then_with(|| l_idx.cmp(&r_idx))
+            });
+            let limit = usize::try_from(max_items).unwrap_or(usize::MAX);
+            let mut slots: Vec<Option<RetainedRecord>> =
+                live_records.into_iter().map(Some).collect();
+            let mut seen_ids: HashSet<String> = HashSet::with_capacity(limit.min(slots.len()));
+            let mut records: Vec<RetainedRecord> = Vec::with_capacity(limit.min(slots.len()));
+            for idx in order {
+                if records.len() >= limit {
+                    break;
+                }
+                if let Some(record) = slots[idx].take() {
+                    let id = match &record {
+                        RetainedRecord::LiveRecord(live) => live.record_id.as_str().to_string(),
+                        RetainedRecord::TombstonedRecord(tomb) => {
+                            tomb.record_id.as_str().to_string()
+                        }
+                    };
+                    if seen_ids.insert(id) {
+                        records.push(record);
+                    }
+                }
+            }
+            Ok(AbsorbSnapshot { candidate, records })
+        }
+        .await;
+        finish_transaction!(transaction, snapshot, |_, error| internal(format!(
+            "absorb hybrid read transaction could not commit: {error}"
+        )))
+    }
+
+    async fn list_pending_candidates(
+        &self,
+        principal: &Principal,
+        space_id: &str,
+        subject_id: &str,
+        context: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<String>, bool), SpiError> {
+        if limit == 0 {
+            return Ok((Vec::new(), false));
+        }
+        let max_page = crate::spoke::policy::MAX_PAGE_SIZE_BOUND.get();
+        let mut lease = self.lease().await?;
+        let mut transaction = Self::begin(&mut lease, "BEGIN").await?;
+        let listed = async {
+            let mut collected: Vec<String> = Vec::with_capacity(limit);
+            let mut cursor: Option<String> = None;
+            let mut has_more = false;
+            loop {
+                let page_limit = if context.is_some() {
+                    max_page
+                } else {
+                    let remaining_plus_one = (limit - collected.len()).saturating_add(1) as u64;
+                    remaining_plus_one.min(max_page)
+                };
+                let mut req = json!({
+                    "space_id": space_id,
+                    "subject_id": subject_id,
+                    "status": "pending",
+                    "limit": page_limit,
+                });
+                if let Some(cursor_val) = &cursor {
+                    req["cursor"] = json!(cursor_val);
+                }
+                let body = ready(
+                    self.adapter
+                        .list_candidates(&mut transaction, principal, req)
+                        .await,
+                    "memory.candidates.list",
+                )?;
+                let candidates = body
+                    .get("candidates")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| {
+                        internal("memory.candidates.list carries no candidates array".to_string())
+                    })?;
+                for raw_candidate in candidates {
+                    let candidate: MemoryCandidate = serde_json::from_value(raw_candidate.clone())
+                        .map_err(|error| {
+                            internal(format!(
+                                "memory.candidates.list candidate does not decode: {error}"
+                            ))
+                        })?;
+                    if !candidate_matches_context(&candidate, context) {
+                        continue;
+                    }
+                    let MemoryCandidate::PendingCandidate(pending) = candidate else {
+                        continue;
+                    };
+                    if collected.len() >= limit {
+                        has_more = true;
+                        break;
+                    }
+                    collected.push(pending.candidate_id.as_str().to_string());
+                }
+                if has_more {
+                    break;
+                }
+                let next_cursor = body
+                    .get("next_cursor")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                match next_cursor {
+                    Some(next) if context.is_none() && collected.len() >= limit => {
+                        let _ = next;
+                        has_more = true;
+                        break;
+                    }
+                    Some(next) => cursor = Some(next),
+                    None => break,
+                }
+            }
+            Ok((collected, has_more))
+        }
+        .await;
+        finish_transaction!(transaction, listed, |_, error| internal(format!(
+            "list pending candidates transaction could not commit: {error}"
+        )))
+    }
+
+    async fn record_candidate_escalation(
+        &self,
+        principal: &Principal,
+        space_id: &str,
+        subject_id: &str,
+        idempotency_key: &str,
+        escalation: &AbsorbEscalation,
+    ) -> Result<(), SpiError> {
+        let requester = principal_id(principal);
+        let receipt_id = escalation_receipt_id(
+            space_id,
+            subject_id,
+            requester,
+            idempotency_key,
+            &escalation.candidate_id,
+        )?;
+        let result = serde_json::to_value(escalation).map_err(|error| {
+            internal(format!("absorb escalation could not be encoded: {error}"))
+        })?;
+        let space = SpaceId::new(space_id.to_string());
+        let now = crate::spoke::policy::timestamp(Utc::now());
+        let marker = MemoryJournalRow {
+            seq: 0,
+            receipt_id: receipt_id.clone(),
+            space_id: space.clone(),
+            subject_id: SubjectId::new(subject_id.to_string()),
+            requester: CallerId::new(requester),
+            operation: ABSORB_ESCALATION_OP.to_string(),
+            idempotency_key: Some(idempotency_key.to_string()),
+            state: "applied".to_string(),
+            targets: Vec::new(),
+            result: Some(result),
+            created_at: now.clone(),
+            updated_at: now,
+        };
+        let mut lease = self.lease().await?;
+        let mut transaction = Self::begin(&mut lease, "BEGIN IMMEDIATE").await?;
+        let recorded = async {
+            match SqliteMemoryRepository
+                .journal_intent(&mut transaction, &space, &receipt_id)
+                .await
+                .map_err(|error| {
+                    internal(format!("absorb escalation could not be read: {error}"))
+                })? {
+                Some(existing)
+                    if existing.subject_id != marker.subject_id
+                        || existing.requester != marker.requester
+                        || existing.operation != marker.operation
+                        || existing.idempotency_key != marker.idempotency_key
+                        || existing.state != marker.state
+                        || !existing.targets.is_empty()
+                        || existing.result.as_ref() != marker.result.as_ref() =>
+                {
+                    return Err(internal(format!(
+                        "escalation receipt {receipt_id} holds an inconsistent marker"
+                    )))
+                }
+                Some(_) => {}
+                None => SqliteMemoryRepository
+                    .insert_journal_intent(&mut transaction, &marker)
+                    .await
+                    .map_err(|error| {
+                        internal(format!("absorb escalation could not be written: {error}"))
+                    })?,
+            }
+            Ok(())
+        }
+        .await;
+        finish_transaction!(transaction, recorded, |_, error| internal(format!(
+            "absorb escalation transaction could not commit: {error}"
+        )))
+    }
+
+    async fn recorded_candidate_escalation(
+        &self,
+        principal: &Principal,
+        space_id: &str,
+        subject_id: &str,
+        idempotency_key: &str,
+        candidate_id: &str,
+    ) -> Result<Option<AbsorbEscalation>, SpiError> {
+        let requester = principal_id(principal);
+        let receipt_id = escalation_receipt_id(
+            space_id,
+            subject_id,
+            requester,
+            idempotency_key,
+            candidate_id,
+        )?;
+        let space = SpaceId::new(space_id.to_string());
+        let mut lease = self.lease().await?;
+        let mut transaction = Self::begin(&mut lease, "BEGIN").await?;
+        let loaded = async {
+            let Some(existing) = SqliteMemoryRepository
+                .journal_intent(&mut transaction, &space, &receipt_id)
+                .await
+                .map_err(|error| {
+                    internal(format!("absorb escalation could not be read: {error}"))
+                })?
+            else {
+                return Ok(None);
+            };
+            if existing.space_id.as_str() != space.as_str()
+                || existing.subject_id.as_str() != subject_id
+                || existing.requester.as_str() != requester
+                || existing.operation != ABSORB_ESCALATION_OP
+                || existing.idempotency_key.as_deref() != Some(idempotency_key)
+                || existing.state != "applied"
+                || !existing.targets.is_empty()
+            {
+                return Err(internal(format!(
+                    "escalation receipt {receipt_id} holds an inconsistent marker"
+                )));
+            }
+            let raw = existing.result.ok_or_else(|| {
+                internal(format!(
+                    "escalation receipt {receipt_id} holds no result payload"
+                ))
+            })?;
+            let escalation: AbsorbEscalation = serde_json::from_value(raw).map_err(|error| {
+                internal(format!(
+                    "escalation receipt {receipt_id} did not decode: {error}"
+                ))
+            })?;
+            if escalation.candidate_id != candidate_id || escalation.rationale.trim().is_empty() {
+                return Err(internal(format!(
+                    "escalation receipt {receipt_id} holds an invalid escalation payload"
+                )));
+            }
+            Ok(Some(escalation))
+        }
+        .await;
+        finish_transaction!(transaction, loaded, |_, error| internal(format!(
+            "absorb escalation read transaction could not commit: {error}"
+        )))
+    }
+
     async fn review_candidate(
         &self,
         principal: &Principal,
         request: &MemoryCandidatesReviewRequest,
         cited: &[CitedRecord],
     ) -> Result<Vec<SettledRevision>, SpiError> {
-        let publisher = self.publisher()?;
         let space = SpaceId::new(request.space_id.to_string());
+        let Some(publisher) = self.publisher.as_ref() else {
+            let mut lease = self.lease().await?;
+            let mut transaction = Self::begin(&mut lease, "BEGIN IMMEDIATE").await?;
+            let settled = async {
+                self.revalidate_cited(&mut transaction, principal, &request.space_id, cited)
+                    .await?;
+                match self
+                    .adapter
+                    .review_candidate(&mut transaction, principal, render(request, "review")?)
+                    .await
+                {
+                    SpokeResult::Ok(MemoryStage::JournalPending { receipt_id, .. }) => {
+                        let intent = self
+                            .staged_intent(&mut transaction, &space, &receipt_id)
+                            .await?;
+                        let settled = self
+                            .staged_revisions(&mut transaction, &space, &intent)
+                            .await?;
+                        match self
+                            .adapter
+                            .settle_journal(&mut transaction, &space, &receipt_id)
+                            .await
+                        {
+                            SpokeResult::Ok(_) => Ok(settled),
+                            SpokeResult::Reject(reject) => Err(SpiError::Settlement(reject)),
+                        }
+                    }
+                    SpokeResult::Ok(MemoryStage::Ready(body)) => {
+                        self.ready_revisions(&mut transaction, &space, &body).await
+                    }
+                    SpokeResult::Ok(other) => Err(internal(format!(
+                        "expected a journaled or ready stage, got {other:?}"
+                    ))),
+                    SpokeResult::Reject(reject) => Err(SpiError::Settlement(reject)),
+                }
+            }
+            .await;
+            return finish_transaction!(transaction, settled, |_, error| {
+                uncertain_commit("review settlement", error)
+            });
+        };
         let mut lease = self.lease().await?;
         let mut transaction = Self::begin(&mut lease, "BEGIN").await?;
         let staged = async {
@@ -1385,8 +1879,66 @@ impl WorkflowBinding for MemoryWorkflowBinding {
         dismiss: &MemoryCandidatesDismissRequest,
         cited: &[CitedRecord],
     ) -> Result<Vec<SettledRevision>, SpiError> {
-        let publisher = self.publisher()?;
         let space = SpaceId::new(space_id.to_string());
+        let Some(publisher) = self.publisher.as_ref() else {
+            let mut lease = self.lease().await?;
+            let mut transaction = Self::begin(&mut lease, "BEGIN IMMEDIATE").await?;
+            let settled = async {
+                self.revalidate_cited(&mut transaction, principal, space_id, cited)
+                    .await?;
+                let mut to_settle = Vec::with_capacity(2);
+                let mut settled = Vec::new();
+                for stage in [
+                    self.adapter
+                        .update_record(&mut transaction, principal, render(update, "update")?)
+                        .await,
+                    self.adapter
+                        .dismiss_candidate(&mut transaction, principal, render(dismiss, "dismiss")?)
+                        .await,
+                ] {
+                    match stage {
+                        SpokeResult::Ok(MemoryStage::JournalPending { receipt_id, .. }) => {
+                            let intent = self
+                                .staged_intent(&mut transaction, &space, &receipt_id)
+                                .await?;
+                            settled.extend(
+                                self.staged_revisions(&mut transaction, &space, &intent)
+                                    .await?,
+                            );
+                            to_settle.push(receipt_id);
+                        }
+                        SpokeResult::Ok(MemoryStage::Ready(body)) => {
+                            settled.extend(
+                                self.ready_revisions(&mut transaction, &space, &body)
+                                    .await?,
+                            );
+                        }
+                        SpokeResult::Ok(other) => {
+                            return Err(internal(format!(
+                                "expected a journaled or ready stage, got {other:?}"
+                            )));
+                        }
+                        SpokeResult::Reject(reject) => {
+                            return Err(SpiError::Settlement(reject));
+                        }
+                    }
+                }
+                for receipt_id in to_settle {
+                    if let SpokeResult::Reject(reject) = self
+                        .adapter
+                        .settle_journal(&mut transaction, &space, &receipt_id)
+                        .await
+                    {
+                        return Err(SpiError::Settlement(reject));
+                    }
+                }
+                Ok(settled)
+            }
+            .await;
+            return finish_transaction!(transaction, settled, |_, error| {
+                uncertain_commit("update settlement", error)
+            });
+        };
         let mut lease = self.lease().await?;
         let mut transaction = Self::begin(&mut lease, "BEGIN").await?;
         let staged = async {
@@ -1885,6 +2437,67 @@ fn render<T: serde::Serialize>(request: &T, operation: &str) -> Result<Value, Sp
     })
 }
 
+fn escalation_receipt_id(
+    space_id: &str,
+    subject_id: &str,
+    requester: &str,
+    idempotency_key: &str,
+    candidate_id: &str,
+) -> Result<String, SpiError> {
+    let key_material = json!({
+        "space_id": space_id,
+        "subject_id": subject_id,
+        "requester": requester,
+        "idempotency_key": idempotency_key,
+        "candidate_id": candidate_id,
+    });
+    let digest = match spoke_operations::jcs_sha256_hex(&key_material) {
+        SpokeResult::Ok(digest) => digest,
+        SpokeResult::Reject(reject) => return Err(SpiError::Settlement(reject)),
+    };
+    Ok(format!("esc_{digest}"))
+}
+
+/// Cosine similarity in `[-1.0, 1.0]`, returning `None` on mismatched lengths,
+/// zero norms, or non-finite values.
+fn cosine_sim(left: &[f32], right: &[f32]) -> Option<f64> {
+    if left.len() != right.len() || left.is_empty() {
+        return None;
+    }
+    let mut dot = 0.0f64;
+    let mut left_norm = 0.0f64;
+    let mut right_norm = 0.0f64;
+    for (l, r) in left.iter().zip(right.iter()) {
+        let l = f64::from(*l);
+        let r = f64::from(*r);
+        if !l.is_finite() || !r.is_finite() {
+            return None;
+        }
+        dot += l * r;
+        left_norm += l * l;
+        right_norm += r * r;
+    }
+    let denom = left_norm.sqrt() * right_norm.sqrt();
+    if denom == 0.0 || !denom.is_finite() {
+        return None;
+    }
+    let sim = (dot / denom).clamp(-1.0, 1.0);
+    sim.is_finite().then_some(sim)
+}
+
+fn candidate_matches_context(candidate: &MemoryCandidate, context: Option<&str>) -> bool {
+    let Some(expected) = context else {
+        return true;
+    };
+    match candidate {
+        MemoryCandidate::PendingCandidate(pending) => match &pending.capture_scope {
+            PlacementScope::Context(ctx) => ctx.as_str() == expected,
+            PlacementScope::Shared => false,
+        },
+        MemoryCandidate::ConsumedCandidate(_) => false,
+    }
+}
+
 /// The candidate's own placement, read back as the recall selection it admits.
 fn selection(scope: &PlacementScope) -> Value {
     match scope {
@@ -1945,18 +2558,32 @@ async fn absorb_decision(
     };
     let requester = body.get("requester_principal_id").and_then(Value::as_str);
     let key = body.get("idempotency_key").and_then(Value::as_str);
-    let pending = marker
-        .result
-        .and_then(|result| match result {
-            Value::Object(mut result) if result.len() == 1 => {
-                result.remove("pending_candidate_ids")
+    let (pending, escalations) = match marker.result {
+        Some(Value::Object(mut result)) => {
+            let valid_shape = match result.len() {
+                1 => result.contains_key("pending_candidate_ids"),
+                2 => {
+                    result.contains_key("pending_candidate_ids")
+                        && result.contains_key("escalations")
+                }
+                _ => false,
+            };
+            if !valid_shape {
+                (None, None)
+            } else {
+                let pending =
+                    result
+                        .remove("pending_candidate_ids")
+                        .and_then(|value| match value {
+                            Value::Array(ids) if ids.iter().all(Value::is_string) => Some(ids),
+                            _ => None,
+                        });
+                let escalations = result.remove("escalations");
+                (pending, escalations)
             }
-            _ => None,
-        })
-        .and_then(|value| match value {
-            Value::Array(ids) if ids.iter().all(Value::is_string) => Some(ids),
-            _ => None,
-        });
+        }
+        _ => (None, None),
+    };
     if marker.operation != ABSORB_DECISION_OP
         || marker.state != "applied"
         || !marker.targets.is_empty()
@@ -1983,6 +2610,44 @@ async fn absorb_decision(
         return Err(internal(format!(
             "absorb decision {receipt_id} is not a nonempty receipt-ordered part of the capture receipt"
         )));
+    }
+    if let Some(raw_escalations) = escalations {
+        let pending_set: HashSet<&str> = pending.iter().filter_map(Value::as_str).collect();
+        let Some(items) = raw_escalations.as_array() else {
+            return Err(internal(format!(
+                "capture receipt {receipt_id} holds a malformed absorb escalation list"
+            )));
+        };
+        for item in items {
+            let Some(obj) = item.as_object() else {
+                return Err(internal(format!(
+                    "capture receipt {receipt_id} holds a non-object absorb escalation"
+                )));
+            };
+            if !obj.keys().all(|k| {
+                matches!(
+                    k.as_str(),
+                    "candidate_id" | "rationale" | "cited_record_ids"
+                )
+            }) {
+                return Err(internal(format!(
+                    "capture receipt {receipt_id} holds an absorb escalation with unknown fields"
+                )));
+            }
+            let escalation: AbsorbEscalation =
+                serde_json::from_value(item.clone()).map_err(|_| {
+                    internal(format!(
+                        "capture receipt {receipt_id} holds an invalid absorb escalation"
+                    ))
+                })?;
+            if !pending_set.contains(escalation.candidate_id.as_str())
+                || escalation.rationale.trim().is_empty()
+            {
+                return Err(internal(format!(
+                    "capture receipt {receipt_id} holds an absorb escalation outside pending_candidate_ids or with empty rationale"
+                )));
+            }
+        }
     }
     Ok(Some(pending))
 }

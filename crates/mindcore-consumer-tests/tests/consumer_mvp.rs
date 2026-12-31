@@ -566,6 +566,7 @@ fn workflow_providers(reasoner: Arc<WorkflowReasoner>, embedder: bool) -> MindPr
         reasoner: Some(reasoner),
         policy_hook: Some(Arc::new(AutoPolicy)),
         lens: Some(Arc::new(WorkflowLens)),
+        ..MindProviders::default()
     }
 }
 

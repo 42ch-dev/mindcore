@@ -2901,6 +2901,7 @@ mod tests {
             reasoner: None,
             router: None,
             policy_hook: None,
+            prompt_extensions: &[],
             services: bare_services(),
         }
     }

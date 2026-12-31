@@ -10,9 +10,9 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 
 use mindcore_spi::{
-    adopt_knowledge_entry, AdoptionOutcome, AdoptionWritePort, CognitiveTaskKind, DefaultPolicy,
-    Embedder, NoEmbeddings, PolicyDecision, PolicyHook, PromptReasoner, Reasoner, SettlementDraft,
-    SpiError, StructuredReasonRequest,
+    adopt_knowledge_entry, AdoptionOutcome, AdoptionWritePort, BoundedAutoPolicy,
+    CognitiveTaskKind, DefaultPolicy, Embedder, HumanReviewPolicy, NoEmbeddings, PolicyDecision,
+    PolicyHook, PromptReasoner, Reasoner, SettlementDraft, SpiError, StructuredReasonRequest,
 };
 use spoke_operations::{spoke_reject, KnowledgeEntryPort, SpokeRejectCode, SpokeResult};
 use spoke_schemas::ops::memory_candidates_review_request::Decision;
@@ -142,6 +142,63 @@ async fn default_policy_holds_every_draft_for_human_review() {
         PolicyDecision::RequireHumanReview { .. } => {}
         other => panic!("DefaultPolicy must hold the draft, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn bounded_auto_policy_auto_settles_every_draft() {
+    let policy = BoundedAutoPolicy;
+    let candidate = pending_candidate();
+    let record = belief_record();
+
+    for proposed in [
+        decision(json!({ "action": "promote" })),
+        decision(json!({
+            "action": "fragment",
+            "fragments": [
+                { "kind": "note", "content": { "text": "first fragment" } },
+                { "kind": "note", "content": { "text": "second fragment" } }
+            ]
+        })),
+        decision(json!({ "action": "drop", "rationale": "not worth keeping" })),
+    ] {
+        let verdict = policy
+            .evaluate_settlement(SettlementDraft::CandidateReview {
+                candidate: &candidate,
+                proposed: &proposed,
+            })
+            .await
+            .expect("candidate review evaluates");
+        assert_eq!(verdict, PolicyDecision::AutoSettle);
+    }
+
+    let verdict = policy
+        .evaluate_settlement(SettlementDraft::Cognition { proposed: &record })
+        .await
+        .expect("cognition review evaluates");
+    assert_eq!(verdict, PolicyDecision::AutoSettle);
+}
+
+#[tokio::test]
+async fn human_review_policy_holds_every_draft_for_human_review() {
+    let policy = HumanReviewPolicy;
+    let candidate = pending_candidate();
+    let record = belief_record();
+
+    let proposed = decision(json!({ "action": "promote" }));
+    let verdict = policy
+        .evaluate_settlement(SettlementDraft::CandidateReview {
+            candidate: &candidate,
+            proposed: &proposed,
+        })
+        .await
+        .expect("candidate review evaluates");
+    assert!(matches!(verdict, PolicyDecision::RequireHumanReview { .. }));
+
+    let verdict = policy
+        .evaluate_settlement(SettlementDraft::Cognition { proposed: &record })
+        .await
+        .expect("cognition review evaluates");
+    assert!(matches!(verdict, PolicyDecision::RequireHumanReview { .. }));
 }
 
 #[tokio::test]

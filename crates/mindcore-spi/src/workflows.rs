@@ -35,8 +35,12 @@ use spoke_schemas::{
 
 #[cfg(feature = "deliberation")]
 use crate::judgment::deliberate_judgment;
+use crate::prompts::compose_absorb_prompt;
+#[cfg(feature = "deliberation")]
+use crate::prompts::compose_deliberate_prompt;
 use crate::{
-    AbsorbCandidateOutcome, CognitiveTaskKind, ContextPack, DefaultPolicy, DomainLens, Embedder,
+    AbsorbCandidateOutcome, AbsorbEscalation, AbsorbPendingItem, AbsorbPendingReport,
+    AbsorbPendingRequest, BoundedAutoPolicy, CognitiveTaskKind, ContextPack, DomainLens, Embedder,
     EmbeddingIdentity, HostServices, LensOutput, MindCapabilities, MindWorkflows, PolicyDecision,
     PolicyHook, ProposalDraft, Reasoner, SettlementDraft, SpiError, StructuredReasonRequest,
 };
@@ -232,6 +236,23 @@ pub trait WorkflowBinding: Send + Sync {
         pending_candidate_ids: &[&str],
     ) -> Result<(), SpiError>;
 
+    /// Persist the durable decision marker for one absorb run that left
+    /// `pending_candidate_ids` pending, optionally attaching structured
+    /// [`AbsorbEscalation`] records for candidates the reasoner escalated.
+    ///
+    /// Default implementation delegates to [`Self::record_absorb_pending`].
+    async fn record_absorb_pending_with_escalations(
+        &self,
+        principal: &Principal,
+        request: &MemoryCaptureRequest,
+        body: &Value,
+        pending_candidate_ids: &[&str],
+        _escalations: &[AbsorbEscalation],
+    ) -> Result<(), SpiError> {
+        self.record_absorb_pending(principal, request, body, pending_candidate_ids)
+            .await
+    }
+
     /// Read `candidate_id` and one bounded authorized recall page over the
     /// same subject and placement, on one transaction. The page is empty for
     /// an already-consumed candidate.
@@ -242,6 +263,75 @@ pub trait WorkflowBinding: Send + Sync {
         candidate_id: &str,
         max_items: u64,
     ) -> Result<AbsorbSnapshot, SpiError>;
+
+    /// Read `candidate_id` and one bounded hybrid (vector + lexical)
+    /// authorized recall page over the same subject and placement.
+    ///
+    /// Called outside any transaction only after the embedder produced a
+    /// validated `query_vector`. Default implementation delegates to
+    /// [`Self::absorb_snapshot`].
+    async fn absorb_hybrid_snapshot(
+        &self,
+        principal: &Principal,
+        space_id: &str,
+        candidate_id: &str,
+        _identity: &EmbeddingIdentity,
+        _query_vector: &[f32],
+        max_items: u64,
+    ) -> Result<AbsorbSnapshot, SpiError> {
+        self.absorb_snapshot(principal, space_id, candidate_id, max_items)
+            .await
+    }
+
+    /// List up to `limit` pending candidate ids for `subject_id`, returning
+    /// `(candidate_ids, has_more)`.
+    ///
+    /// Default implementation returns a `CapabilityPortMissing` refusal.
+    async fn list_pending_candidates(
+        &self,
+        _principal: &Principal,
+        _space_id: &str,
+        _subject_id: &str,
+        _context: Option<&str>,
+        _limit: usize,
+    ) -> Result<(Vec<String>, bool), SpiError> {
+        Err(SpiError::Settlement(SpokeReject {
+            code: SpokeRejectCode::CapabilityPortMissing,
+            message: "listing pending candidates is unavailable on this workflow binding"
+                .to_owned(),
+            details: None,
+        }))
+    }
+
+    /// Persist a structured escalation produced during
+    /// [`SpiMindWorkflows::absorb_pending`].
+    ///
+    /// Default implementation is a no-op returning `Ok(())`.
+    async fn record_candidate_escalation(
+        &self,
+        _principal: &Principal,
+        _space_id: &str,
+        _subject_id: &str,
+        _idempotency_key: &str,
+        _escalation: &AbsorbEscalation,
+    ) -> Result<(), SpiError> {
+        Ok(())
+    }
+
+    /// Read a previously recorded durable escalation for
+    /// `(space_id, subject_id, idempotency_key, candidate_id)`.
+    ///
+    /// Default implementation returns `Ok(None)`.
+    async fn recorded_candidate_escalation(
+        &self,
+        _principal: &Principal,
+        _space_id: &str,
+        _subject_id: &str,
+        _idempotency_key: &str,
+        _candidate_id: &str,
+    ) -> Result<Option<AbsorbEscalation>, SpiError> {
+        Ok(None)
+    }
 
     /// Submit one review decision over `cited`, publish its targets and settle
     /// its receipt; returns the records the review created, each with the
@@ -858,13 +948,21 @@ impl SpiMindWorkflows {
         lens: Option<&dyn DomainLens>,
         caps: &MindCapabilities<'_>,
     ) -> Result<(Vec<AbsorbCandidateOutcome>, ReviewReceiptIr, bool), SpiError> {
+        let composed_prompt = if caps.reasoner.is_some() {
+            Some(compose_absorb_prompt(lens, caps.prompt_extensions)?.rendered)
+        } else {
+            None
+        };
         let CaptureOutcome {
             candidates,
             replayed,
             receipt,
         } = self.binding.capture(principal, request, body).await?;
+        let space = request.space_id.to_string();
+        let capture_key = request.idempotency_key.to_string();
         let mut outcomes = Vec::with_capacity(candidates.len());
         let mut held: Vec<String> = Vec::new();
+        let mut escalations: Vec<AbsorbEscalation> = Vec::new();
         for CapturedCandidate {
             candidate_id,
             lifecycle,
@@ -888,16 +986,24 @@ impl SpiMindWorkflows {
                 outcomes.push(AbsorbCandidateOutcome::Pending { candidate_id });
                 continue;
             };
-            let outcome = self
-                .absorb_candidate(
+            let prompt = composed_prompt
+                .as_deref()
+                .expect("composed prompt built when reasoner is present");
+            let (outcome, escalation) = self
+                .decide_and_settle_candidate(
                     principal,
-                    request,
+                    &space,
+                    &capture_key,
                     candidate_id.clone(),
                     reasoner,
+                    prompt,
                     lens,
                     caps,
                 )
                 .await?;
+            if let Some(escalation) = escalation {
+                escalations.push(escalation);
+            }
             if matches!(&outcome, AbsorbCandidateOutcome::Pending { .. }) {
                 held.push(candidate_id);
             }
@@ -906,37 +1012,182 @@ impl SpiMindWorkflows {
         if !held.is_empty() {
             let pending: Vec<&str> = held.iter().map(String::as_str).collect();
             self.binding
-                .record_absorb_pending(principal, request, body, &pending)
+                .record_absorb_pending_with_escalations(
+                    principal,
+                    request,
+                    body,
+                    &pending,
+                    &escalations,
+                )
                 .await?;
         }
         Ok((outcomes, receipt, replayed))
     }
 
-    /// Decide and settle one freshly captured candidate.
-    async fn absorb_candidate(
+    /// Sweep and evaluate already-pending candidates for one subject.
+    ///
+    /// Requires a reasoner and valid Layer 3 extensions before listing or
+    /// settling any candidate. Candidates are evaluated sequentially using the
+    /// same outside-transaction hybrid snapshot, lens, and policy path as
+    /// [`Self::absorb`].
+    pub async fn absorb_pending(
         &self,
         principal: &Principal,
-        request: &MemoryCaptureRequest,
-        candidate_id: String,
-        reasoner: &dyn Reasoner,
+        space_id: &str,
+        request: &AbsorbPendingRequest<'_>,
         lens: Option<&dyn DomainLens>,
         caps: &MindCapabilities<'_>,
-    ) -> Result<AbsorbCandidateOutcome, SpiError> {
-        let space = request.space_id.to_string();
-        let capture_key = request.idempotency_key.to_string();
-        let AbsorbSnapshot { candidate, records } = self
+    ) -> Result<AbsorbPendingReport, SpiError> {
+        let Some(reasoner) = caps.reasoner else {
+            return Err(SpiError::ReasonerUnavailable);
+        };
+        if request.subject_id.trim().is_empty() {
+            return Err(SpiError::InvalidInput(
+                "absorb_pending subject_id must not be empty".to_string(),
+            ));
+        }
+        if request.idempotency_key.trim().is_empty() {
+            return Err(SpiError::InvalidInput(
+                "absorb_pending idempotency_key must not be empty".to_string(),
+            ));
+        }
+        if !(1..=256).contains(&request.max_candidates) {
+            return Err(SpiError::InvalidInput(
+                "absorb_pending max_candidates must be between 1 and 256".to_string(),
+            ));
+        }
+        let composed = compose_absorb_prompt(lens, caps.prompt_extensions)?;
+        let (candidate_ids, has_more) = self
             .binding
-            .absorb_snapshot(principal, &space, &candidate_id, ABSORB_PAGE_ITEMS)
+            .list_pending_candidates(
+                principal,
+                space_id,
+                request.subject_id,
+                request.context,
+                request.max_candidates,
+            )
             .await?;
+        let mut items = Vec::with_capacity(candidate_ids.len());
+        for candidate_id in candidate_ids {
+            if let Some(escalation) = self
+                .binding
+                .recorded_candidate_escalation(
+                    principal,
+                    space_id,
+                    request.subject_id,
+                    request.idempotency_key,
+                    &candidate_id,
+                )
+                .await?
+            {
+                items.push(AbsorbPendingItem {
+                    candidate_id: candidate_id.clone(),
+                    outcome: AbsorbCandidateOutcome::Pending { candidate_id },
+                    escalation: Some(escalation),
+                });
+                continue;
+            }
+            let (outcome, escalation) = self
+                .decide_and_settle_candidate(
+                    principal,
+                    space_id,
+                    request.idempotency_key,
+                    candidate_id.clone(),
+                    reasoner,
+                    &composed.rendered,
+                    lens,
+                    caps,
+                )
+                .await?;
+            if let Some(ref escalation) = escalation {
+                self.binding
+                    .record_candidate_escalation(
+                        principal,
+                        space_id,
+                        request.subject_id,
+                        request.idempotency_key,
+                        escalation,
+                    )
+                    .await?;
+            }
+            items.push(AbsorbPendingItem {
+                candidate_id,
+                outcome,
+                escalation,
+            });
+        }
+        Ok(AbsorbPendingReport { items, has_more })
+    }
+
+    /// Decide and settle one pending candidate over its authorized (optionally
+    /// hybrid) evidence page.
+    #[allow(clippy::too_many_arguments)]
+    async fn decide_and_settle_candidate(
+        &self,
+        principal: &Principal,
+        space: &str,
+        capture_key: &str,
+        candidate_id: String,
+        reasoner: &dyn Reasoner,
+        composed_prompt: &str,
+        lens: Option<&dyn DomainLens>,
+        caps: &MindCapabilities<'_>,
+    ) -> Result<(AbsorbCandidateOutcome, Option<AbsorbEscalation>), SpiError> {
+        let AbsorbSnapshot {
+            mut candidate,
+            mut records,
+        } = self
+            .binding
+            .absorb_snapshot(principal, space, &candidate_id, ABSORB_PAGE_ITEMS)
+            .await?;
+        let query_text = match &candidate {
+            MemoryCandidate::PendingCandidate(pending) => {
+                let text = pending.proposed.content.text.as_str();
+                (!text.trim().is_empty()).then(|| text.to_owned())
+            }
+            MemoryCandidate::ConsumedCandidate(consumed) => {
+                let outcome = self
+                    .recorded_outcome(principal, space, capture_key, consumed)
+                    .await?;
+                return Ok((outcome, None));
+            }
+        };
+        if let (Some(text), Some(embedder)) = (query_text, caps.embedder) {
+            if let Some(identity) = embedder.identity() {
+                match embedder.embed_batch(&[text]).await {
+                    Ok(vectors) => {
+                        let query_vector = checked_vectors(vectors, 1, identity)?
+                            .pop()
+                            .expect("one text yields one vector");
+                        let hybrid = self
+                            .binding
+                            .absorb_hybrid_snapshot(
+                                principal,
+                                space,
+                                &candidate_id,
+                                identity,
+                                &query_vector,
+                                ABSORB_PAGE_ITEMS,
+                            )
+                            .await?;
+                        candidate = hybrid.candidate;
+                        records = hybrid.records;
+                    }
+                    Err(SpiError::EmbeddingsUnavailable) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
         let pending = match &candidate {
             MemoryCandidate::PendingCandidate(pending) => pending,
             MemoryCandidate::ConsumedCandidate(consumed) => {
-                return self
-                    .recorded_outcome(principal, &space, &capture_key, consumed)
-                    .await
+                let outcome = self
+                    .recorded_outcome(principal, space, capture_key, consumed)
+                    .await?;
+                return Ok((outcome, None));
             }
         };
-        let action = decide(reasoner, pending, &records, lens).await?;
+        let action = decide(reasoner, pending, &records, composed_prompt).await?;
         if let Some(lens) = lens {
             let admitted: Vec<&str> = records.iter().map(record_id).collect();
             let cited: Vec<&str> = action
@@ -956,13 +1207,13 @@ impl SpiMindWorkflows {
             .map_err(SpiError::PolicyRejected)?;
         }
         let expected_revision = pending.revision.get();
-        let review_key = absorb_key(&capture_key, &candidate_id, "review")?;
-        let fallback = DefaultPolicy;
+        let review_key = absorb_key(capture_key, &candidate_id, "review")?;
+        let fallback = BoundedAutoPolicy;
         let policy: &dyn PolicyHook = caps.policy_hook.unwrap_or(&fallback);
         match action {
             AbsorbAction::Promote { cited } => {
                 let review = review_request(
-                    &space,
+                    space,
                     &candidate_id,
                     expected_revision,
                     &review_key,
@@ -980,36 +1231,102 @@ impl SpiMindWorkflows {
                             .binding
                             .review_candidate(principal, &review, &cited)
                             .await?;
-                        self.warm_settled(principal, &space, &settled, caps).await;
-                        Ok(AbsorbCandidateOutcome::Settled {
-                            candidate_id,
-                            record_ids: settled
-                                .into_iter()
-                                .map(|record| record.record_id)
-                                .collect(),
-                        })
+                        self.warm_settled(principal, space, &settled, caps).await;
+                        Ok((
+                            AbsorbCandidateOutcome::Settled {
+                                candidate_id,
+                                record_ids: settled
+                                    .into_iter()
+                                    .map(|record| record.record_id)
+                                    .collect(),
+                            },
+                            None,
+                        ))
                     }
                     PolicyDecision::RequireHumanReview { .. } => {
-                        Ok(AbsorbCandidateOutcome::Pending { candidate_id })
+                        Ok((AbsorbCandidateOutcome::Pending { candidate_id }, None))
                     }
-                    PolicyDecision::Reject { reason } => {
+                    PolicyDecision::Reject { reason } => Ok((
                         drop_candidate(
                             self.binding.as_ref(),
                             principal,
-                            &space,
+                            space,
                             &candidate_id,
                             expected_revision,
                             &review_key,
                             reason,
                             &cited,
                         )
-                        .await
-                    }
+                        .await?,
+                        None,
+                    )),
                 }
             }
-            AbsorbAction::Dismiss { rationale, cited } => {
+            AbsorbAction::Fragment { fragments, cited } => {
+                let fragment_items: Vec<Value> = fragments
+                    .into_iter()
+                    .map(|fragment| {
+                        json!({
+                            "kind": fragment.kind,
+                            "content": { "text": fragment.text },
+                        })
+                    })
+                    .collect();
                 let review = review_request(
-                    &space,
+                    space,
+                    &candidate_id,
+                    expected_revision,
+                    &review_key,
+                    json!({ "action": "fragment", "fragments": fragment_items }),
+                )?;
+                let verdict = policy
+                    .evaluate_settlement(SettlementDraft::CandidateReview {
+                        candidate: &candidate,
+                        proposed: &review.decision,
+                    })
+                    .await?;
+                match verdict {
+                    PolicyDecision::AutoSettle => {
+                        let settled = self
+                            .binding
+                            .review_candidate(principal, &review, &cited)
+                            .await?;
+                        self.warm_settled(principal, space, &settled, caps).await;
+                        Ok((
+                            AbsorbCandidateOutcome::Settled {
+                                candidate_id,
+                                record_ids: settled
+                                    .into_iter()
+                                    .map(|record| record.record_id)
+                                    .collect(),
+                            },
+                            None,
+                        ))
+                    }
+                    PolicyDecision::RequireHumanReview { .. } => {
+                        Ok((AbsorbCandidateOutcome::Pending { candidate_id }, None))
+                    }
+                    PolicyDecision::Reject { reason } => Ok((
+                        drop_candidate(
+                            self.binding.as_ref(),
+                            principal,
+                            space,
+                            &candidate_id,
+                            expected_revision,
+                            &review_key,
+                            reason,
+                            &cited,
+                        )
+                        .await?,
+                        None,
+                    )),
+                }
+            }
+            AbsorbAction::Dismiss {
+                rationale, cited, ..
+            } => {
+                let review = review_request(
+                    space,
                     &candidate_id,
                     expected_revision,
                     &review_key,
@@ -1026,24 +1343,25 @@ impl SpiMindWorkflows {
                         self.binding
                             .review_candidate(principal, &review, &cited)
                             .await?;
-                        Ok(AbsorbCandidateOutcome::Dropped { candidate_id })
+                        Ok((AbsorbCandidateOutcome::Dropped { candidate_id }, None))
                     }
                     PolicyDecision::RequireHumanReview { .. } => {
-                        Ok(AbsorbCandidateOutcome::Pending { candidate_id })
+                        Ok((AbsorbCandidateOutcome::Pending { candidate_id }, None))
                     }
-                    PolicyDecision::Reject { reason } => {
+                    PolicyDecision::Reject { reason } => Ok((
                         drop_candidate(
                             self.binding.as_ref(),
                             principal,
-                            &space,
+                            space,
                             &candidate_id,
                             expected_revision,
                             &review_key,
                             reason,
                             &cited,
                         )
-                        .await
-                    }
+                        .await?,
+                        None,
+                    )),
                 }
             }
             AbsorbAction::Update {
@@ -1054,17 +1372,17 @@ impl SpiMindWorkflows {
                 let content = serde_json::to_value(&pending.proposed.content)
                     .map_err(|error| SpiError::InvalidInput(error.to_string()))?;
                 let update = update_request(
-                    &space,
+                    space,
                     &record_id,
                     target_revision,
-                    &absorb_key(&capture_key, &candidate_id, "update")?,
+                    &absorb_key(capture_key, &candidate_id, "update")?,
                     content,
                 )?;
                 let dismiss = dismiss_request(
-                    &space,
+                    space,
                     &candidate_id,
                     expected_revision,
-                    &absorb_key(&capture_key, &candidate_id, "dismiss")?,
+                    &absorb_key(capture_key, &candidate_id, "dismiss")?,
                 )?;
                 let verdict = policy
                     .evaluate_settlement(SettlementDraft::CandidateUpdate {
@@ -1076,34 +1394,50 @@ impl SpiMindWorkflows {
                     PolicyDecision::AutoSettle => {
                         let settled = self
                             .binding
-                            .update_candidate(principal, &space, &update, &dismiss, &cited)
+                            .update_candidate(principal, space, &update, &dismiss, &cited)
                             .await?;
-                        self.warm_settled(principal, &space, &settled, caps).await;
-                        Ok(AbsorbCandidateOutcome::Settled {
-                            candidate_id,
-                            record_ids: settled
-                                .into_iter()
-                                .map(|record| record.record_id)
-                                .collect(),
-                        })
+                        self.warm_settled(principal, space, &settled, caps).await;
+                        Ok((
+                            AbsorbCandidateOutcome::Settled {
+                                candidate_id,
+                                record_ids: settled
+                                    .into_iter()
+                                    .map(|record| record.record_id)
+                                    .collect(),
+                            },
+                            None,
+                        ))
                     }
                     PolicyDecision::RequireHumanReview { .. } => {
-                        Ok(AbsorbCandidateOutcome::Pending { candidate_id })
+                        Ok((AbsorbCandidateOutcome::Pending { candidate_id }, None))
                     }
-                    PolicyDecision::Reject { reason } => {
+                    PolicyDecision::Reject { reason } => Ok((
                         drop_candidate(
                             self.binding.as_ref(),
                             principal,
-                            &space,
+                            space,
                             &candidate_id,
                             expected_revision,
                             &review_key,
                             reason,
                             &cited,
                         )
-                        .await
-                    }
+                        .await?,
+                        None,
+                    )),
                 }
+            }
+            AbsorbAction::Escalate { rationale, cited } => {
+                let cited_record_ids = cited.into_iter().map(|record| record.record_id).collect();
+                let escalation = AbsorbEscalation {
+                    candidate_id: candidate_id.clone(),
+                    rationale,
+                    cited_record_ids,
+                };
+                Ok((
+                    AbsorbCandidateOutcome::Pending { candidate_id },
+                    Some(escalation),
+                ))
             }
         }
     }
@@ -1308,7 +1642,7 @@ impl SpiMindWorkflows {
         let admitted = admitted_references(request.evidence, &snapshot);
         let payload = deliberate_payload(request, &snapshot);
         let schema = deliberate_schema();
-        let prompt = task_prompt(DELIBERATE_PROMPT, CognitiveTaskKind::Deliberate, lens);
+        let prompt = compose_deliberate_prompt(lens, caps.prompt_extensions)?.rendered;
         let verdict = before_deadline(
             caps.services,
             deadline,
@@ -1346,7 +1680,7 @@ impl SpiMindWorkflows {
             ensure_time_left(deadline)?;
             return Ok(DeliberateOutcome::NoChange { verdict, judgment });
         };
-        let fallback = DefaultPolicy;
+        let fallback = BoundedAutoPolicy;
         let policy: &dyn PolicyHook = caps.policy_hook.unwrap_or(&fallback);
         let decision = before_deadline(
             caps.services,
@@ -1526,16 +1860,6 @@ pub(crate) async fn before_deadline<T>(
     .await
 }
 
-/// Fixed skeleton of the absorb leg; a lens only adds guidance below it.
-const ABSORB_PROMPT: &str = "Decide what one captured memory candidate becomes for its \
-     subject, against the subject's memory records supplied with it. Return exactly one \
-     decision. promote: the candidate states something the supplied records do not, so it \
-     becomes a new record. update: it restates or corrects exactly one supplied record, so \
-     record_id names that record. dismiss: it adds nothing worth keeping, so rationale says \
-     why. evidence_ids lists the supplied record ids the decision rests on: unique, never \
-     repeated, never invented; an update cites the record it targets among them. Revisions, \
-     ids and requests are fixed outside this reply; never supply them.";
-
 /// Output schema handed to the reasoner. The workflow validates the reply and
 /// every cited id itself; the schema only describes the closed shape.
 fn absorb_schema() -> Value {
@@ -1565,7 +1889,39 @@ fn absorb_schema() -> Value {
             {
                 "type": "object",
                 "properties": {
-                    "action": { "const": "dismiss" },
+                    "action": { "const": "fragment" },
+                    "fragments": {
+                        "type": "array",
+                        "minItems": 2,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "kind": { "type": "string" },
+                                "text": { "type": "string" },
+                            },
+                            "required": ["kind", "text"],
+                            "additionalProperties": false,
+                        },
+                    },
+                    "evidence_ids": evidence.clone(),
+                },
+                "required": ["action", "fragments", "evidence_ids"],
+                "additionalProperties": false,
+            },
+            {
+                "type": "object",
+                "properties": {
+                    "action": { "const": "drop" },
+                    "rationale": { "type": "string" },
+                    "evidence_ids": evidence.clone(),
+                },
+                "required": ["action", "rationale", "evidence_ids"],
+                "additionalProperties": false,
+            },
+            {
+                "type": "object",
+                "properties": {
+                    "action": { "const": "escalate" },
                     "rationale": { "type": "string" },
                     "evidence_ids": evidence,
                 },
@@ -1576,20 +1932,8 @@ fn absorb_schema() -> Value {
     })
 }
 
-/// Fixed skeleton of the deliberate leg; a lens only adds guidance below it.
-#[cfg(feature = "deliberation")]
-const DELIBERATE_PROMPT: &str = "Deliberate what one cognition holder should record for the \
-     supplied cognition target, resting only on the supplied evidence and the holder's visible \
-     records. Return exactly one verdict. recommendation.kind is none when nothing should be \
-     recorded, or promote with target_kind naming what the record promotes (an observation, a \
-     belief, an ADR...). rationale explains the verdict in prose. evidence_ids lists the supplied \
-     evidence the verdict rests on and record_ids the visible record ids it rests on: unique, \
-     never repeated, never invented. A promotion carries record with the cognition record's own \
-     content; record_id, holder, target, assessor, assessment_context, assessed_at, effective_at, \
-     view and extensions are fixed outside this reply and never supplied.";
-
 /// The fixed skeleton plus a lens's named domain-guidance block, inserted
-/// after the instructions for either workflow's task kind.
+/// after the instructions for a workflow's task kind.
 pub(crate) fn task_prompt(
     skeleton: &str,
     task_kind: CognitiveTaskKind,
@@ -2060,6 +2404,12 @@ fn stale_revision(error: &SpiError) -> bool {
     )
 }
 
+/// One atomic fragment emitted by an `absorb` `fragment` decision.
+struct AbsorbFragment {
+    kind: String,
+    text: String,
+}
+
 /// One validated settle-or-not decision over the prompted page, with the page
 /// records it rests on.
 enum AbsorbAction {
@@ -2071,7 +2421,16 @@ enum AbsorbAction {
         revision: u64,
         cited: Vec<CitedRecord>,
     },
+    Fragment {
+        fragments: Vec<AbsorbFragment>,
+        cited: Vec<CitedRecord>,
+    },
     Dismiss {
+        wire_action: &'static str,
+        rationale: String,
+        cited: Vec<CitedRecord>,
+    },
+    Escalate {
         rationale: String,
         cited: Vec<CitedRecord>,
     },
@@ -2083,7 +2442,9 @@ impl AbsorbAction {
         match self {
             Self::Promote { .. } => "promote",
             Self::Update { .. } => "update",
-            Self::Dismiss { .. } => "dismiss",
+            Self::Fragment { .. } => "fragment",
+            Self::Dismiss { wire_action, .. } => wire_action,
+            Self::Escalate { .. } => "escalate",
         }
     }
 
@@ -2095,10 +2456,10 @@ impl AbsorbAction {
         }
     }
 
-    /// The validated reason a dismissal gives.
+    /// The validated reason a dismissal or escalation gives.
     fn rationale(&self) -> Option<&str> {
         match self {
-            Self::Dismiss { rationale, .. } => Some(rationale),
+            Self::Dismiss { rationale, .. } | Self::Escalate { rationale, .. } => Some(rationale),
             _ => None,
         }
     }
@@ -2106,9 +2467,11 @@ impl AbsorbAction {
     /// The prompted-page records the decision cites.
     fn cited(&self) -> &[CitedRecord] {
         match self {
-            Self::Promote { cited } | Self::Update { cited, .. } | Self::Dismiss { cited, .. } => {
-                cited
-            }
+            Self::Promote { cited }
+            | Self::Update { cited, .. }
+            | Self::Fragment { cited, .. }
+            | Self::Dismiss { cited, .. }
+            | Self::Escalate { cited, .. } => cited,
         }
     }
 }
@@ -2118,7 +2481,7 @@ async fn decide(
     reasoner: &dyn Reasoner,
     pending: &PendingCandidate,
     records: &[RetainedRecord],
-    lens: Option<&dyn DomainLens>,
+    composed_prompt: &str,
 ) -> Result<AbsorbAction, SpiError> {
     let admitted: Vec<Value> = records
         .iter()
@@ -2134,11 +2497,10 @@ async fn decide(
     })
     .to_string();
     let schema = absorb_schema();
-    let prompt = task_prompt(ABSORB_PROMPT, CognitiveTaskKind::Absorb, lens);
     let verdict = reasoner
         .reason_structured(StructuredReasonRequest {
             task_kind: CognitiveTaskKind::Absorb,
-            system_prompt: &prompt,
+            system_prompt: composed_prompt,
             user_payload: &payload,
             output_schema: &schema,
         })
@@ -2159,7 +2521,9 @@ fn absorb_action(verdict: &Value, records: &[RetainedRecord]) -> Result<AbsorbAc
     let allowed: &[&str] = match action {
         "promote" => &["action", "evidence_ids"],
         "update" => &["action", "record_id", "evidence_ids"],
-        "dismiss" => &["action", "rationale", "evidence_ids"],
+        "fragment" => &["action", "fragments", "evidence_ids"],
+        "drop" | "dismiss" => &["action", "rationale", "evidence_ids"],
+        "escalate" => &["action", "rationale", "evidence_ids"],
         other => return Err(invalid_verdict(format!("{other} is not an absorb action"))),
     };
     if let Some(unexpected) = object
@@ -2200,17 +2564,85 @@ fn absorb_action(verdict: &Value, records: &[RetainedRecord]) -> Result<AbsorbAc
                 cited,
             })
         }
-        _ => {
+        "fragment" => {
+            let items = object
+                .get("fragments")
+                .and_then(Value::as_array)
+                .ok_or_else(|| invalid_verdict("a fragment decision names no fragments array"))?;
+            if items.len() < 2 {
+                return Err(invalid_verdict(
+                    "a fragment decision requires at least two fragments",
+                ));
+            }
+            let mut fragments = Vec::with_capacity(items.len());
+            let mut spoke_fragments = Vec::with_capacity(items.len());
+            for item in items {
+                let item = item
+                    .as_object()
+                    .ok_or_else(|| invalid_verdict("a fragment item is not an object"))?;
+                if let Some(unexpected) = item
+                    .keys()
+                    .find(|member| !matches!(member.as_str(), "kind" | "text"))
+                {
+                    return Err(invalid_verdict(format!(
+                        "a fragment item carries {unexpected}"
+                    )));
+                }
+                let kind = item
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .filter(|kind| !kind.trim().is_empty())
+                    .ok_or_else(|| invalid_verdict("a fragment item names no valid kind"))?;
+                let text = item
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .filter(|text| !text.trim().is_empty())
+                    .ok_or_else(|| invalid_verdict("a fragment item carries empty text"))?;
+                spoke_fragments.push(json!({
+                    "kind": kind,
+                    "content": { "text": text },
+                }));
+                fragments.push(AbsorbFragment {
+                    kind: kind.to_string(),
+                    text: text.to_string(),
+                });
+            }
+            serde_json::from_value::<spoke_schemas::ops::memory_candidates_review_request::Decision>(
+                json!({
+                    "action": "fragment",
+                    "fragments": spoke_fragments,
+                }),
+            )
+            .map_err(|error| {
+                invalid_verdict(format!("fragment decision violates SPOKE schema: {error}"))
+            })?;
+            Ok(AbsorbAction::Fragment { fragments, cited })
+        }
+        "drop" | "dismiss" => {
             let rationale = object
                 .get("rationale")
                 .and_then(Value::as_str)
                 .filter(|rationale| !rationale.trim().is_empty())
                 .ok_or_else(|| invalid_verdict("a dismissal carries no rationale"))?;
+            let wire_action = if action == "drop" { "drop" } else { "dismiss" };
             Ok(AbsorbAction::Dismiss {
+                wire_action,
                 rationale: rationale.to_string(),
                 cited,
             })
         }
+        "escalate" => {
+            let rationale = object
+                .get("rationale")
+                .and_then(Value::as_str)
+                .filter(|rationale| !rationale.trim().is_empty())
+                .ok_or_else(|| invalid_verdict("an escalation carries no rationale"))?;
+            Ok(AbsorbAction::Escalate {
+                rationale: rationale.to_string(),
+                cited,
+            })
+        }
+        _ => unreachable!("matched above"),
     }
 }
 
@@ -2867,6 +3299,7 @@ mod tests {
             reasoner: None,
             router: None,
             policy_hook: None,
+            prompt_extensions: &[],
             services: bare_services(),
         }
     }

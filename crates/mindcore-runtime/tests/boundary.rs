@@ -907,6 +907,9 @@ fn four_write_boundaries_are_present() {
                 // The same run answering the capture receipt it holds: the receipt its own
                 // transaction read, never a post-write lookup, so it crosses no boundary either.
                 "absorb_with_body_and_receipt",
+                // Sweeps already-pending candidates for one subject through the same outside-tx
+                // hybrid snapshot, lens, policy and settlement seam as `absorb`.
+                "absorb_pending",
                 "deliberate",
                 "route_recall",
                 "page_fact",

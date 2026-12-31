@@ -40,11 +40,19 @@ Two inputs are the host's and the handle never invents them, as on the served su
 publisher record mutations and multi-step `ingest` settle through, supplied with
 `with_journal_publisher` (`journal_dir(root)` is the one publisher the crate offers), and the
 providers `recall_context`, `absorb` and `deliberate` work with, supplied with `with_providers`.
-When no publisher is attached, `review`, `review_with_receipt`, `dismiss_candidate`,
+When no publisher is attached, `absorb`, `absorb_pending`, `review`, `review_with_receipt`, `dismiss_candidate`,
 `update_record` and `delete_record` run in pure-SQLite mode (below) and settle fresh work
 atomically inside one SQLite transaction; `create_record`, `promote_record` and multi-step
 `ingest` still require a publisher, and `deliberate` without a reasoner is refused with the
 workflow's own refusal, while `recall_context` and `absorb` degrade instead (below).
+`MindProviders` carries `embedder`, `reasoner`, `policy_hook`, `lens` and `prompt_extensions`
+(populated via `with_prompt_extension` / `with_prompt_extensions` for validated Layer 3 modular
+prompt composition alongside `DomainLens`). When a `Reasoner` is installed and `policy_hook` is
+`None`, `SpiMindWorkflows` defaults to `BoundedAutoPolicy` for both `absorb` and `deliberate`;
+hosts wanting human-gated settlement inject `HumanReviewPolicy` explicitly (or compatibility
+wrapper `DefaultPolicy`, which delegates to `HumanReviewPolicy`), returning `Pending` (for
+`absorb`) or `DeliberateOutcome::NeedsReview` (for `deliberate`) without writing while preserving
+`DomainLens`, citation revalidation, and CAS invariants.
 
 A third is the production run's collaborator set, supplied with `with_ingest_providers`: the
 extractor and reviewer `Reasoner`s and the settlement `PolicyHook`. Their trait and request types
@@ -65,7 +73,8 @@ destination are the host's and the Mind's, never request-selected.
 | Operation | Composes | Transaction | Grants re-checked |
 |---|---|---|---|
 | `capture(&Capture)` | the memory adapter's `capture` with the Mind's id as `space_id`; Write Lint over `content.text`, the preserved `content.structured` and `content.cognition` subtrees (secret, control-character and length rules recursively over strings and keys) and typed provenance before the transaction opens; post-commit memory vector auto-fill is best-effort | one `BEGIN IMMEDIATE`, committed | the adapter's own, over the caller-named subject and placement |
-| `absorb(&Capture)` | `SpiMindWorkflows::absorb` over the same `MemoryCaptureRequest` `capture` sends, with the Mind's id as `space_id`, the handle's lens and providers, and its publisher when bound; Write Lint runs over the same capture content, preserved `structured`/`cognition` subtrees and typed provenance before the workflow's capture transaction opens | the workflow's own: the capture transaction, each settlement on the capture and review boundaries' transactions, and one durable pending-decision marker | the same capture admission `capture` runs, then each settlement's own |
+| `absorb(&Capture)` / `absorb_with_receipt(&Capture)` | `SpiMindWorkflows::absorb` over the same `MemoryCaptureRequest` `capture` sends, with the Mind's id as `space_id`, the handle's lens, `prompt_extensions` and providers, and its publisher when bound; Write Lint runs over the same capture content, preserved `structured`/`cognition` subtrees and typed provenance before the workflow's capture transaction opens; guards entry with `ensure_settle_writable()`; uses `mindcore-memory-promote-v1` three-layer prompts and hybrid vector neighborhood recall (`absorb_hybrid_snapshot`, falling back lexically when no embedder, identity, or embeddings are available); accepts strictly in-scope `promote \| update \| fragment \| drop \| escalate` (`dismiss` alias for `drop`) and forbids automatic cross-scope `promote_record` | the workflow's own: the capture transaction, outside-tx embedder/reasoner calls, settlement via pure-SQLite single `BEGIN IMMEDIATE` when no publisher is bound (`ReadWrite` and `SharedSqlite`; `ReadOnly` refuses `READ_ONLY_SECONDARY`) or publisher-bound staging + settlement (`ReadWrite`-only), and durable `mindcore.absorb.decision` markers (carrying `pending_candidate_ids` and structured `escalations` when escalated) | the same capture admission `capture` runs, ACL-first admitted neighbor reads (`admitted_live_records`), then each settlement's own |
+| `absorb_pending(&AbsorbPendingRequest)` | `SpiMindWorkflows::absorb_pending` sweeping already-pending candidates for one subject (optional `context` filter), bounded to `max_candidates` in `1..=256`, evaluated sequentially with deterministic per-candidate idempotency keys derived from `request.idempotency_key`; returns `AbsorbPendingReport { items, has_more }`; guards entry with `ensure_settle_writable()`; uses the same three-layer `mindcore-memory-promote-v1` prompt, hybrid vector neighborhood, and `BoundedAutoPolicy` default (`HumanReviewPolicy` opt-in) | the workflow's own: live pending-candidate list read, outside-tx embedder/reasoner calls per candidate, pure-SQLite single `BEGIN IMMEDIATE` settlement when no publisher is bound (`ReadWrite`/`SharedSqlite`; `ReadOnly` refuses `READ_ONLY_SECONDARY`) or publisher-bound `ReadWrite`-only settlement, and durable `mindcore.absorb.escalation` markers for escalated candidates only (replayed via `recorded_candidate_escalation` without re-invoking the reasoner; `mindcore.absorb.decision` markers remain owned by the `absorb` capture path) | live grant admission on `list_pending_candidates`, ACL-first neighbor reads per candidate, and each settlement's own admission |
 | `review(candidate_id, decision, key)` | the candidate's revision and status read as metadata; `review_candidate` staged in one `BEGIN IMMEDIATE` with Write Lint over new override or fragment content before any record is inserted (already-staged candidate payloads were linted at capture/absorb and are not re-linted); with a bound publisher, the staged intent read on it, publication off the async worker before the staging commits, and `settle_journal` on a second transaction; without a publisher, pure-SQLite atomic settlement inside the same `BEGIN IMMEDIATE` (permitted under both `ReadWrite` and `SharedSqlite`); post-commit memory vector auto-fill is best-effort and an idempotent replay triggers no provider work | the fold below; publisher-bound handles stay exclusive `ReadWrite`-only (`READ_ONLY_SECONDARY` under `SharedSqlite`) | the adapter's own: `review` and `records_write` over the candidate |
 | `recall(&Recall)` | the memory adapter's `recall`; `max_items` is that adapter's own page bound (`max_page_size`, `1..=100`), never the Knowledge collection's | one read transaction, rolled back | the adapter's own, over the caller-named selection |
 | `recall_context(&Recall, max_tokens)` / `recall_context_with_plan(&Recall, max_tokens, &KnowledgeReadPlan)` | `SpiMindWorkflows::recall_context` over the same `MemoryRecallRequest` `recall` sends, with the Mind's id as `space_id` and the handle's providers; the Knowledge slot is pinned, then released page by page (below) | the workflow's own: the recall snapshot and its vector read, then the projection fill; the release is one transaction that re-reads the page, streams the admitted Knowledge set and verifies the pin before it commits the fills | the recall snapshot's own admission and withhold, rebuilt on each snapshot read, and the release's own re-read of the admitted rows and the covering `knowledge_read` grants |
@@ -801,12 +810,13 @@ host that needs it embeds the adapter or the served surface directly.
   revocation and the replay of an already-committed key — stays available under it.
 - Record mutations and candidate dismissal settle through the one fold; a `Ready` answer commits
   its own transaction, so a no-op promotion's receipt is durable before it answers.
-- `review`, `review_with_receipt`, `dismiss_candidate`, `update_record` and `delete_record` allow
-  `AccessMode::SharedSqlite` (via `ensure_sqlite_writable()`) if and only if no journal publisher
-  is attached, settling fresh work atomically inside one `BEGIN IMMEDIATE` transaction under live
-  `review` admission (`review` + `records_write` for `review`) or live `records_write` admission
-  for record mutation, preserving `expected_revision` (`RevisionConflict` on a stale revision) and
-  idempotent receipt replay. When a publisher is attached they keep `ensure_writable()` and refuse
+- `review`, `review_with_receipt`, `dismiss_candidate`, `update_record`, `delete_record`,
+  `absorb` and `absorb_pending` allow `AccessMode::SharedSqlite` (via `ensure_sqlite_writable()`
+  inside `ensure_settle_writable()`) if and only if no journal publisher is attached, settling fresh
+  work atomically inside one `BEGIN IMMEDIATE` transaction under live `review` admission (`review`
+  + `records_write` for `review`) or live `records_write` admission for record mutation,
+  preserving `expected_revision` (`RevisionConflict` on a stale revision) and idempotent receipt
+  replay. When a publisher is attached they keep `ensure_writable()` and refuse
   `READ_ONLY_SECONDARY` under `SharedSqlite`; `AccessMode::ReadOnly` refuses in both cases.
   Retained unsettled receipts from a prior publisher-bound run still refuse `OUTCOME_UNCERTAIN`
   without a publisher. Pending candidates remain invisible to `recall` and `recall_context` until
@@ -921,8 +931,11 @@ host that needs it embeds the adapter or the served surface directly.
 ## Where it lives
 
 - `crates/mindcore-runtime/src/mind.rs` — the handle, its operations and the `review` fold.
+- `crates/mindcore-runtime/src/providers.rs` — `MindProviders` (including `prompt_extensions`, `with_prompt_extension`, and `with_prompt_extensions`) and `workflow_reject`.
+- `crates/mindcore-spi/src/prompts.rs` — three-layer `mindcore-memory-promote-v1` and `mindcore-deliberate-v1` modular prompt composition and Layer 3 validation.
 - `crates/mindcore-runtime/src/journal.rs` — `journal_dir`, the crate's one journal publisher.
 - `crates/mindcore-runtime/src/ingest.rs` — source import/read and the run/status/resume surface.
+- `crates/mindcore-consumer-tests/tests/autonomous_memory_promotion.rs` and `fixtures/promotion-eval/stream-v1.json` — the deterministic concept-space synthetic falsifier comparing legacy, lexical-auto, blind auto-promote, and autonomous default arms over public APIs (real-LLM and real-stream baselines remain unverified at this layer).
 - `crates/mindcore-consumer-tests/tests/f1_bilingual_retrieval.rs` — the hermetic 20-query EN/ZH
   hybrid retrieval journey over documents, Knowledge and memory written through public APIs, with a
   loopback OpenAI-compatible `HttpEmbedder` and `Mind::reindex_vectors`:

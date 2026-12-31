@@ -20,6 +20,7 @@ pub mod host;
 #[cfg(feature = "deliberation")]
 pub mod judgment;
 pub mod knowledge;
+pub mod prompts;
 pub mod retrieval;
 pub mod routing;
 pub mod workflows;
@@ -43,6 +44,11 @@ pub use knowledge::{
     Violation,
 };
 pub use mindcore_base::knowledge::AdoptionWritePort;
+pub use prompts::{
+    builtin_absorb_modules, compose_absorb_prompt, compose_deliberate_prompt, AbsorbPromptComposer,
+    ComposedPrompt, PromptExtension, PromptLayer, PromptModule, DELIBERATE_METHODOLOGY,
+    MEMORY_PROMOTE_METHODOLOGY,
+};
 pub use retrieval::{
     ChannelReadiness, RetrievalCandidate, RetrievalChannel, RetrievalInput, RetrievalReadiness,
     RetrievalResponse, RuleHead, RuleSuppression, RuleVersionFence, Suppression, VectorQuery,
@@ -69,7 +75,7 @@ pub use workflows::{
 use std::future::Future;
 
 use async_trait::async_trait;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use spoke_operations::SpokeReject;
 #[cfg(feature = "deliberation")]
@@ -173,7 +179,7 @@ impl Embedder for NoEmbeddings {
 /// The cognitive task a structured reasoning request serves.
 ///
 /// Serialized snake_case in the wire envelope built by [`PromptReasoner`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CognitiveTaskKind {
     /// Salience classification and decision proposal for captured candidates.
@@ -338,10 +344,46 @@ pub trait PolicyHook: Send + Sync {
     ) -> Result<PolicyDecision, SpiError>;
 }
 
-/// Conservative default used when no hook is injected.
+/// Default autonomous settlement policy used when no hook is injected.
 ///
-/// Returns `RequireHumanReview` for every draft: it has no trusted risk
-/// classifier on which to base an automatic grant.
+/// Returns [`PolicyDecision::AutoSettle`] for every validated draft: schema,
+/// citation, and [`DomainLens::validate_proposal`] checks still run before
+/// policy, and storage writes still enforce live grants, CAS, and receipts.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BoundedAutoPolicy;
+
+#[async_trait]
+impl PolicyHook for BoundedAutoPolicy {
+    async fn evaluate_settlement(
+        &self,
+        _draft: SettlementDraft<'_>,
+    ) -> Result<PolicyDecision, SpiError> {
+        Ok(PolicyDecision::AutoSettle)
+    }
+}
+
+/// Conservative policy that holds every settlement draft for human review.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HumanReviewPolicy;
+
+#[async_trait]
+impl PolicyHook for HumanReviewPolicy {
+    async fn evaluate_settlement(
+        &self,
+        _draft: SettlementDraft<'_>,
+    ) -> Result<PolicyDecision, SpiError> {
+        Ok(PolicyDecision::RequireHumanReview {
+            reason: "human review policy holds every settlement for human review".to_string(),
+        })
+    }
+}
+
+/// Conservative legacy default policy retained for `0.x` compatibility.
+///
+/// Delegates every draft to [`HumanReviewPolicy`]. Note that
+/// [`SpiMindWorkflows`] now defaults to [`BoundedAutoPolicy`] when
+/// [`MindCapabilities::policy_hook`] is `None`; inject [`HumanReviewPolicy`]
+/// or `DefaultPolicy` explicitly to hold every settlement for human review.
 #[derive(Debug, Clone, Copy)]
 pub struct DefaultPolicy;
 
@@ -349,11 +391,9 @@ pub struct DefaultPolicy;
 impl PolicyHook for DefaultPolicy {
     async fn evaluate_settlement(
         &self,
-        _draft: SettlementDraft<'_>,
+        draft: SettlementDraft<'_>,
     ) -> Result<PolicyDecision, SpiError> {
-        Ok(PolicyDecision::RequireHumanReview {
-            reason: "default policy holds every settlement for human review".to_string(),
-        })
+        HumanReviewPolicy.evaluate_settlement(draft).await
     }
 }
 
@@ -398,12 +438,12 @@ pub enum Recommendation {
 pub enum ProposalDraft<'a> {
     /// One validated absorb decision over the prompted record page.
     Absorb {
-        /// The decision: `promote`, `update` or `dismiss`.
+        /// The decision: `promote`, `update`, `fragment`, `drop`, `dismiss`, or `escalate`.
         action: &'a str,
         /// The record an `update` decision replaces.
         target_record_id: Option<&'a str>,
-        /// The validated dismissal rationale; `Some` exactly for a `dismiss`,
-        /// so a lens can key a redline on what the dismissal claims.
+        /// The validated rationale; `Some` for `drop`, `dismiss`, or `escalate`,
+        /// so a lens can key a redline on what the decision claims.
         rationale: Option<&'a str>,
         /// The page ids the decision cites.
         cited_ids: &'a [&'a str],
@@ -454,8 +494,11 @@ pub struct MindCapabilities<'a> {
     /// Active-recall routing capability, when the host provides one. No
     /// default installs a router.
     pub router: Option<&'a dyn ActiveRecallRouter>,
-    /// Settlement policy hook; [`DefaultPolicy`] when `None`.
+    /// Settlement policy hook; [`BoundedAutoPolicy`] when `None`.
     pub policy_hook: Option<&'a dyn PolicyHook>,
+    /// Optional Layer 3 prompt extensions validated and appended after built-in
+    /// methodology modules on `absorb` and `deliberate`.
+    pub prompt_extensions: &'a [PromptExtension],
     /// The host's timer and blocking seams, composed at the host boundary.
     pub services: &'a HostServices,
 }
@@ -492,6 +535,52 @@ pub enum AbsorbCandidateOutcome {
         /// The dropped candidate id.
         candidate_id: String,
     },
+}
+
+/// Structured escalation detail produced when an `absorb` decision selects
+/// `escalate` instead of settling or dropping a candidate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AbsorbEscalation {
+    /// The pending candidate id requiring human attention.
+    pub candidate_id: String,
+    /// Explanation of the contradiction, ambiguity, or redline conflict.
+    pub rationale: String,
+    /// Record ids from the prompted evidence page cited by the escalation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cited_record_ids: Vec<String>,
+}
+
+/// Request to sweep and absorb already-pending candidates for one subject.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AbsorbPendingRequest<'a> {
+    /// Subject whose pending candidates will be listed and evaluated.
+    pub subject_id: &'a str,
+    /// Optional capture/source context filter passed to the binding.
+    pub context: Option<&'a str>,
+    /// Maximum number of pending candidates to process (`1..=256`).
+    pub max_candidates: usize,
+    /// Base idempotency key used to derive deterministic per-candidate leg keys.
+    pub idempotency_key: &'a str,
+}
+
+/// Outcome of one pending candidate processed by [`SpiMindWorkflows::absorb_pending`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AbsorbPendingItem {
+    /// The candidate id that was processed.
+    pub candidate_id: String,
+    /// The resulting absorb outcome.
+    pub outcome: AbsorbCandidateOutcome,
+    /// Present when the reasoner returned `escalate`.
+    pub escalation: Option<AbsorbEscalation>,
+}
+
+/// Summary returned by [`SpiMindWorkflows::absorb_pending`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AbsorbPendingReport {
+    /// Outcomes for each pending candidate processed in order.
+    pub items: Vec<AbsorbPendingItem>,
+    /// Whether additional pending candidates remain beyond `max_candidates`.
+    pub has_more: bool,
 }
 
 /// One piece of supplied evidence, already admitted to the caller's scope.

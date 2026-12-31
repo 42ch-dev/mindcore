@@ -9788,3 +9788,318 @@ async fn an_unrelated_grant_receipt_refusal_is_identical_across_lookup_states() 
     assert_eq!(absent, expected, "absent key refusal");
     assert_eq!(reclaimed, expected, "reclaimed key refusal");
 }
+
+#[tokio::test]
+async fn absorb_pending_covers_actions_pagination_replay_refusals_and_shared_sqlite() {
+    use mindcore_runtime::{AbsorbPendingRequest, READ_ONLY_SECONDARY};
+    use mindcore_sqlite::{AccessMode, OpenMode};
+
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("mind.sqlite3");
+    let store = MindStore::open(&db_path).await.expect("open store");
+    let owner = CallerId::new(OWNER);
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    ensure_subject(&store, created.id.as_str()).await;
+
+    let base_handle = ok(Mind::open(&store, &owner, &created.id).await);
+
+    // Without a reasoner, absorb_pending fails with ReasonerUnavailable (mapped to InternalError).
+    let no_reasoner_err = reject_of(
+        base_handle
+            .absorb_pending(&AbsorbPendingRequest {
+                subject_id: SUBJECT,
+                context: None,
+                max_candidates: 10,
+                idempotency_key: "ap-no-reasoner",
+            })
+            .await,
+    );
+    assert_eq!(no_reasoner_err.code, SpokeRejectCode::InternalError);
+    assert_eq!(
+        no_reasoner_err
+            .details
+            .as_ref()
+            .and_then(|d| d.get("kind"))
+            .and_then(Value::as_str),
+        Some("reasoner_unavailable")
+    );
+
+    // Seed 5 pending candidates via plain no-reasoner capture.
+    let contents = [
+        ("cap-p1", "first pending fact about harbor", None),
+        ("cap-p2", "second pending fact about bridge", Some("ctx_a")),
+        ("cap-p3", "third pending fact about tower and bell", None),
+        ("cap-p4", "fourth pending noise thank you", None),
+        ("cap-p5", "fifth pending contradiction about harbor", None),
+    ];
+    for (key, text, ctx) in contents {
+        let mut cap = capture(key, text);
+        cap.context = ctx;
+        ok(base_handle.capture(&cap).await);
+    }
+
+    struct ScriptedAbsorbPendingReasoner {
+        calls: Arc<AtomicUsize>,
+    }
+    #[async_trait::async_trait]
+    impl mindcore_spi::Reasoner for ScriptedAbsorbPendingReasoner {
+        async fn reason_structured(
+            &self,
+            request: mindcore_spi::StructuredReasonRequest<'_>,
+        ) -> Result<Value, mindcore_spi::SpiError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let payload: Value = serde_json::from_str(request.user_payload).expect("payload json");
+            let text = payload["candidate"]["text"].as_str().unwrap_or_default();
+            let first_rec_id = payload["records"]
+                .as_array()
+                .and_then(|arr| arr.first())
+                .and_then(|r| r["record_id"].as_str())
+                .map(str::to_string);
+            if text.contains("first pending") {
+                Ok(json!({ "action": "promote", "evidence_ids": [] }))
+            } else if text.contains("second pending") {
+                let rec = first_rec_id.expect("at least one record for update");
+                Ok(json!({ "action": "update", "record_id": rec, "evidence_ids": [rec] }))
+            } else if text.contains("third pending") {
+                Ok(json!({
+                    "action": "fragment",
+                    "fragments": [
+                        { "kind": "fact", "text": "the tower stands on the hill" },
+                        { "kind": "fact", "text": "the bell rings at noon" }
+                    ],
+                    "evidence_ids": []
+                }))
+            } else if text.contains("fourth pending") {
+                Ok(json!({ "action": "drop", "rationale": "transient noise", "evidence_ids": [] }))
+            } else {
+                Ok(json!({
+                    "action": "escalate",
+                    "rationale": "conflicts with harbor schedule",
+                    "evidence_ids": first_rec_id.into_iter().collect::<Vec<_>>()
+                }))
+            }
+        }
+    }
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let handle = ok(Mind::open(&store, &owner, &created.id).await).with_providers(MindProviders {
+        reasoner: Some(Arc::new(ScriptedAbsorbPendingReasoner {
+            calls: Arc::clone(&calls),
+        })),
+        ..MindProviders::default()
+    });
+
+    // Seed one live record so the `update` branch always has a target regardless of candidate order.
+    let seeded_handle = ok(Mind::open(&store, &owner, &created.id).await)
+        .with_journal_publisher(journal_dir(dir.path()));
+    ok(seeded_handle
+        .create_record(&record_create(
+            created.id.as_str(),
+            "seed-rec-1",
+            "seeded harbor baseline fact",
+        ))
+        .await);
+
+    // Page 1: max_candidates = 2 -> has_more = true.
+    let page1 = ok(handle
+        .absorb_pending(&AbsorbPendingRequest {
+            subject_id: SUBJECT,
+            context: None,
+            max_candidates: 2,
+            idempotency_key: "ap-sweep-1",
+        })
+        .await);
+    assert!(page1.has_more);
+    assert_eq!(page1.items.len(), 2);
+
+    // SharedSqlite pure-SQLite settlement runs remaining 3.
+    let shared_store = MindStore::open_with_mode(&db_path, OpenMode::Auto)
+        .await
+        .expect("open shared store");
+    assert_eq!(shared_store.access_mode(), AccessMode::SharedSqlite);
+    let shared_handle =
+        ok(Mind::open(&shared_store, &owner, &created.id).await).with_providers(MindProviders {
+            reasoner: Some(Arc::new(ScriptedAbsorbPendingReasoner {
+                calls: Arc::clone(&calls),
+            })),
+            ..MindProviders::default()
+        });
+    let page1_escalated = page1
+        .items
+        .iter()
+        .filter(|item| item.escalation.is_some())
+        .count();
+    let page2 = ok(shared_handle
+        .absorb_pending(&AbsorbPendingRequest {
+            subject_id: SUBJECT,
+            context: None,
+            max_candidates: 10,
+            idempotency_key: "ap-sweep-2",
+        })
+        .await);
+    assert!(!page2.has_more);
+    assert_eq!(page2.items.len(), 3 + page1_escalated);
+
+    // Verify all 5 actions ran across page 1 + page 2 (order-independent, deduplicated by candidate_id).
+    let mut by_candidate = std::collections::BTreeMap::new();
+    for item in page1.items.iter().chain(page2.items.iter()) {
+        by_candidate.insert(item.candidate_id.as_str(), item);
+    }
+    assert_eq!(by_candidate.len(), 5);
+    let mut single_settled = 0usize;
+    let mut fragment_settled = 0usize;
+    let mut dropped = 0usize;
+    let mut escalated = 0usize;
+    for item in by_candidate.values() {
+        match &item.outcome {
+            mindcore_spi::AbsorbCandidateOutcome::Settled { record_ids, .. }
+                if record_ids.len() == 1 =>
+            {
+                single_settled += 1;
+            }
+            mindcore_spi::AbsorbCandidateOutcome::Settled { record_ids, .. }
+                if record_ids.len() == 2 =>
+            {
+                fragment_settled += 1;
+            }
+            mindcore_spi::AbsorbCandidateOutcome::Dropped { .. } => {
+                dropped += 1;
+            }
+            mindcore_spi::AbsorbCandidateOutcome::Pending { .. } => {
+                assert_eq!(
+                    item.escalation.as_ref().map(|e| e.rationale.as_str()),
+                    Some("conflicts with harbor schedule")
+                );
+                escalated += 1;
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+    }
+    assert_eq!(single_settled, 2, "promote + update");
+    assert_eq!(fragment_settled, 1, "fragment");
+    assert_eq!(dropped, 1, "drop");
+    assert_eq!(escalated, 1, "escalate");
+
+    // Durable escalation marker persisted in memory_journal.
+    let (esc_count,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM memory_journal WHERE op = 'mindcore.absorb.escalation' \
+         AND state = 'applied' AND targets_json = '[]'",
+    )
+    .fetch_one(&mut *store.connection().acquire().await.expect("conn"))
+    .await
+    .expect("escalation count");
+    assert_eq!(esc_count, 1 + page1_escalated as i64);
+
+    // Zero pending journal rows left.
+    let (pending_journal,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM memory_journal WHERE state = 'pending'")
+            .fetch_one(&mut *store.connection().acquire().await.expect("conn"))
+            .await
+            .expect("pending journal count");
+    assert_eq!(pending_journal, 0);
+
+    // Idempotent replay of the escalation sweep leaves the escalation row count unchanged.
+    let replay = ok(shared_handle
+        .absorb_pending(&AbsorbPendingRequest {
+            subject_id: SUBJECT,
+            context: None,
+            max_candidates: 10,
+            idempotency_key: "ap-sweep-2",
+        })
+        .await);
+    assert_eq!(replay.items.len(), 1);
+    assert_eq!(
+        replay.items[0]
+            .escalation
+            .as_ref()
+            .map(|e| e.rationale.as_str()),
+        Some("conflicts with harbor schedule")
+    );
+    let (esc_count_after,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM memory_journal WHERE op = 'mindcore.absorb.escalation'",
+    )
+    .fetch_one(&mut *store.connection().acquire().await.expect("conn"))
+    .await
+    .expect("escalation count after replay");
+    assert_eq!(esc_count_after, esc_count);
+
+    // Mind::absorb works without journal_dir in both ReadWrite and SharedSqlite.
+    let rw_absorb = ok(handle
+        .absorb(&capture("cap-rw-pure", "first pending fact via rw absorb"))
+        .await);
+    assert!(matches!(
+        rw_absorb.as_slice(),
+        [mindcore_spi::AbsorbCandidateOutcome::Settled { record_ids, .. }] if record_ids.len() == 1
+    ));
+    let shared_absorb = ok(shared_handle
+        .absorb(&capture(
+            "cap-shared-pure",
+            "first pending fact via shared absorb",
+        ))
+        .await);
+    assert!(matches!(
+        shared_absorb.as_slice(),
+        [mindcore_spi::AbsorbCandidateOutcome::Settled { record_ids, .. }] if record_ids.len() == 1
+    ));
+
+    // ReadOnly refuses both absorb and absorb_pending with READ_ONLY_SECONDARY.
+    let ro_store = MindStore::open_read_only(&db_path)
+        .await
+        .expect("open read-only store");
+    let ro_handle = ok(Mind::open(&ro_store, &owner, &created.id).await);
+    let ro_pending_err = reject_of(
+        ro_handle
+            .absorb_pending(&AbsorbPendingRequest {
+                subject_id: SUBJECT,
+                context: None,
+                max_candidates: 5,
+                idempotency_key: "ap-ro",
+            })
+            .await,
+    );
+    assert_eq!(
+        ro_pending_err
+            .details
+            .as_ref()
+            .and_then(|d| d.get("reason"))
+            .and_then(Value::as_str),
+        Some(READ_ONLY_SECONDARY)
+    );
+    let ro_absorb_err = reject_of(
+        ro_handle
+            .absorb(&capture("cap-ro", "read only absorb refused"))
+            .await,
+    );
+    assert_eq!(
+        ro_absorb_err
+            .details
+            .as_ref()
+            .and_then(|d| d.get("reason"))
+            .and_then(Value::as_str),
+        Some(READ_ONLY_SECONDARY)
+    );
+
+    // Live grant revocation refuses absorb_pending.
+    sqlx::query("UPDATE memory_grants SET revoked_at = '2020-01-01T00:00:00Z' WHERE space_id = ?")
+        .bind(created.id.as_str())
+        .execute(&mut *store.connection().acquire().await.expect("conn"))
+        .await
+        .expect("revoke grants");
+    let revoked_err = reject_of(
+        handle
+            .absorb_pending(&AbsorbPendingRequest {
+                subject_id: SUBJECT,
+                context: None,
+                max_candidates: 5,
+                idempotency_key: "ap-revoked",
+            })
+            .await,
+    );
+    assert!(
+        matches!(
+            revoked_err.code,
+            SpokeRejectCode::NotAuthorized | SpokeRejectCode::NotFound
+        ),
+        "expected auth refusal after grant revocation, got {revoked_err:?}"
+    );
+}

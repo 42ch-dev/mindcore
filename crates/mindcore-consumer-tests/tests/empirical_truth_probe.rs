@@ -961,6 +961,7 @@ async fn run_unified_assembly_category() -> usize {
             reasoner: Some(Arc::new(ProbeReasoner)),
             policy_hook: Some(Arc::new(AutoSettle)),
             lens: Some(Arc::new(ProbeLens)),
+            ..MindProviders::default()
         })
         .await;
     let collection = handle.row().knowledge.collection.clone();

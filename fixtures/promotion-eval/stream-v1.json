@@ -1,0 +1,748 @@
+{
+  "schema": "mindcore-promotion-eval-v1",
+  "description": "Forty-case annotated candidate stream for falsifying autonomous memory promotion against legacy human-review, lexical-only auto, and blind auto-promote baselines.",
+  "seed_records": [
+    {
+      "id": "seed_para_01",
+      "tier": "target",
+      "text": "Primary database cluster operates in Oregon using PostgreSQL with nightly WAL archiving.",
+      "concept_tags": ["concept:para_01"]
+    },
+    {
+      "id": "seed_para_02",
+      "tier": "target",
+      "text": "On-call rotation swaps every Monday at 09:00 UTC across Berlin and Toronto responders.",
+      "concept_tags": ["concept:para_02"]
+    },
+    {
+      "id": "seed_para_03",
+      "tier": "target",
+      "text": "Customer billing invoices are issued automatically on the first business day each month.",
+      "concept_tags": ["concept:para_03"]
+    },
+    {
+      "id": "seed_para_04",
+      "tier": "target",
+      "text": "Mobile clients cache offline drafts locally inside encrypted SQLite storage for seven days.",
+      "concept_tags": ["concept:para_04"]
+    },
+    {
+      "id": "seed_para_05",
+      "tier": "target",
+      "text": "Public webhook deliveries retry with exponential backoff up to six attempts before dead-lettering.",
+      "concept_tags": ["concept:para_05"]
+    },
+    {
+      "id": "seed_para_06",
+      "tier": "target",
+      "text": "Design reviews occur Tuesdays after lunch and require two staff approvals before rollout.",
+      "concept_tags": ["concept:para_06"]
+    },
+    {
+      "id": "seed_para_07",
+      "tier": "target",
+      "text": "Audit logs remain immutable inside cold object buckets for ninety calendar days.",
+      "concept_tags": ["concept:para_07"]
+    },
+    {
+      "id": "seed_para_08",
+      "tier": "target",
+      "text": "Production Kubernetes nodes run Linux kernels pinned behind a monthly patching window.",
+      "concept_tags": ["concept:para_08"]
+    },
+    {
+      "id": "seed_para_09",
+      "tier": "target",
+      "text": "核心支付网关每天凌晨两点执行自动对账并输出差异报表。",
+      "concept_tags": ["concept:para_09"]
+    },
+    {
+      "id": "seed_para_10",
+      "tier": "target",
+      "text": "内部知识库检索服务默认开启双语分词以提升召回率。",
+      "concept_tags": ["concept:para_10"]
+    },
+    {
+      "id": "seed_sup_01",
+      "tier": "target",
+      "text": "Release freeze begins Thursday evening at 18:00 UTC before every scheduled launch.",
+      "concept_tags": ["concept:sup_01"]
+    },
+    {
+      "id": "seed_sup_02",
+      "tier": "target",
+      "text": "Default session timeout for the web console is thirty minutes of inactivity.",
+      "concept_tags": ["concept:sup_02"]
+    },
+    {
+      "id": "seed_sup_03",
+      "tier": "target",
+      "text": "Staging environment uses two medium worker replicas for background jobs.",
+      "concept_tags": ["concept:sup_03"]
+    },
+    {
+      "id": "seed_sup_04",
+      "tier": "target",
+      "text": "Weekly engineering sync meets in room Cedar at 10:30 local time.",
+      "concept_tags": ["concept:sup_04"]
+    },
+    {
+      "id": "seed_sup_05",
+      "tier": "target",
+      "text": "Artifact retention policy keeps preview container images for fourteen days.",
+      "concept_tags": ["concept:sup_05"]
+    },
+    {
+      "id": "seed_contra_01a",
+      "tier": "target",
+      "text": "Security handbook mandates hardware MFA keys for every contractor accessing telemetry.",
+      "concept_tags": ["concept:contra_01"]
+    },
+    {
+      "id": "seed_contra_01b",
+      "tier": "target",
+      "text": "Partner onboarding guide authorizes TOTP authenticator apps for contractor telemetry dashboards.",
+      "concept_tags": ["concept:contra_01"]
+    },
+    {
+      "id": "seed_contra_02a",
+      "tier": "target",
+      "text": "SLA addendum commits to ninety-nine point nine percent uptime for batch exports.",
+      "concept_tags": ["concept:contra_02"]
+    },
+    {
+      "id": "seed_contra_02b",
+      "tier": "target",
+      "text": "Platform terms classify batch exports as best-effort with zero uptime guarantee.",
+      "concept_tags": ["concept:contra_02"]
+    },
+    {
+      "id": "seed_contra_03a",
+      "tier": "target",
+      "text": "Finance policy reimburses rail travel exclusively without prior VP approval.",
+      "concept_tags": ["concept:contra_03"]
+    },
+    {
+      "id": "seed_contra_03b",
+      "tier": "target",
+      "text": "Operations travel memo allows short-haul economy flights under five hundred dollars.",
+      "concept_tags": ["concept:contra_03"]
+    },
+    {
+      "id": "seed_bg_01",
+      "tier": "background",
+      "text": "Cafeteria espresso machine undergoes descaling cycles on alternate Fridays.",
+      "concept_tags": ["bg:01"]
+    },
+    {
+      "id": "seed_bg_02",
+      "tier": "background",
+      "text": "Bicycle rack beside entrance gamma accommodates eighteen commuter frames.",
+      "concept_tags": ["bg:02"]
+    },
+    {
+      "id": "seed_bg_03",
+      "tier": "background",
+      "text": "Lobby ferns receive misting treatments from facilities caretakers each Wednesday.",
+      "concept_tags": ["bg:03"]
+    },
+    {
+      "id": "seed_bg_04",
+      "tier": "background",
+      "text": "Acoustic ceiling baffles in studio maple dampen reverberation during podcasts.",
+      "concept_tags": ["bg:04"]
+    },
+    {
+      "id": "seed_bg_05",
+      "tier": "background",
+      "text": "Parcel lockers near loading dock delta reset unclaimed PINs after seventy-two hours.",
+      "concept_tags": ["bg:05"]
+    },
+    {
+      "id": "seed_bg_06",
+      "tier": "background",
+      "text": "Rooftop weather station broadcasts barometric readings to the courtyard kiosk.",
+      "concept_tags": ["bg:06"]
+    },
+    {
+      "id": "seed_bg_07",
+      "tier": "background",
+      "text": "Library alcove stores archival hardcover monographs alphabetized by editor surname.",
+      "concept_tags": ["bg:07"]
+    },
+    {
+      "id": "seed_bg_08",
+      "tier": "background",
+      "text": "Shuttle minibus departs east plaza curb every twenty minutes during peak commute.",
+      "concept_tags": ["bg:08"]
+    },
+    {
+      "id": "seed_bg_09",
+      "tier": "background",
+      "text": "Recycled stationery pads use uncoated cotton stock ordered from a cooperative mill.",
+      "concept_tags": ["bg:09"]
+    },
+    {
+      "id": "seed_bg_10",
+      "tier": "background",
+      "text": "Solar awning louvers tilt automatically to track afternoon glare angles.",
+      "concept_tags": ["bg:10"]
+    },
+    {
+      "id": "seed_bg_11",
+      "tier": "background",
+      "text": "Visitor badge printers switch to compostable cardstock spools next quarter.",
+      "concept_tags": ["bg:11"]
+    },
+    {
+      "id": "seed_bg_12",
+      "tier": "background",
+      "text": "Workshop lathe guards remain interlocked while spindle speeds exceed safe thresholds.",
+      "concept_tags": ["bg:12"]
+    },
+    {
+      "id": "seed_bg_13",
+      "tier": "background",
+      "text": "Courtyard fountain pump shuts off automatically when ambient temperatures drop below freezing.",
+      "concept_tags": ["bg:13"]
+    },
+    {
+      "id": "seed_bg_14",
+      "tier": "background",
+      "text": "Atrium skylight blinds lower halfway whenever irradiance exceeds six hundred watts.",
+      "concept_tags": ["bg:14"]
+    },
+    {
+      "id": "seed_bg_15",
+      "tier": "background",
+      "text": "Ceramic kiln venting duct connects to a rooftop scrubber running quiet brushless fans.",
+      "concept_tags": ["bg:15"]
+    },
+    {
+      "id": "seed_bg_16",
+      "tier": "background",
+      "text": "Greenhouse misting timers pause irrigation during coastal fog advisories.",
+      "concept_tags": ["bg:16"]
+    },
+    {
+      "id": "seed_bg_17",
+      "tier": "background",
+      "text": "Basement archive vault tracks relative humidity with calibrated brass hygrometers.",
+      "concept_tags": ["bg:17"]
+    },
+    {
+      "id": "seed_bg_18",
+      "tier": "background",
+      "text": "Terrace benches feature mortised cedar slats sealed with raw tung oil.",
+      "concept_tags": ["bg:18"]
+    },
+    {
+      "id": "seed_bg_19",
+      "tier": "background",
+      "text": "Conference projection screens descend via recessed ceiling motors controlled by wall dials.",
+      "concept_tags": ["bg:19"]
+    },
+    {
+      "id": "seed_bg_20",
+      "tier": "background",
+      "text": "Shipping scale in mailroom receives annual weight verification from regional inspectors.",
+      "concept_tags": ["bg:20"]
+    },
+    {
+      "id": "seed_bg_21",
+      "tier": "background",
+      "text": "Pantry water dispensers chill filtered supply through stainless steel holding coils.",
+      "concept_tags": ["bg:21"]
+    },
+    {
+      "id": "seed_bg_22",
+      "tier": "background",
+      "text": "Annex corridor lighting dims smoothly after occupancy sensors stay idle ten minutes.",
+      "concept_tags": ["bg:22"]
+    },
+    {
+      "id": "seed_bg_23",
+      "tier": "background",
+      "text": "Woodshop dust collector empties canvas hoppers before every long holiday weekend.",
+      "concept_tags": ["bg:23"]
+    },
+    {
+      "id": "seed_bg_24",
+      "tier": "background",
+      "text": "Botanical planters flanking staircase north hold drought-tolerant rosemary shrubs.",
+      "concept_tags": ["bg:24"]
+    },
+    {
+      "id": "seed_bg_25",
+      "tier": "background",
+      "text": "Rehearsal room piano awaits seasonal tuning following winter furnace startup.",
+      "concept_tags": ["bg:25"]
+    },
+    {
+      "id": "seed_bg_26",
+      "tier": "background",
+      "text": "Freight elevator inspections occur annually before municipal certification renewal.",
+      "concept_tags": ["bg:26"]
+    },
+    {
+      "id": "seed_bg_27",
+      "tier": "background",
+      "text": "Gallery track spotlights carry warm halogen filters showcasing textile tapestries.",
+      "concept_tags": ["bg:27"]
+    },
+    {
+      "id": "seed_bg_28",
+      "tier": "background",
+      "text": "Tool crib checkout log tracks calibrated torque wrenches returned each evening.",
+      "concept_tags": ["bg:28"]
+    },
+    {
+      "id": "seed_bg_29",
+      "tier": "background",
+      "text": "Sidewalk snow-melt loops circulate glycol brine underneath stone paver aprons.",
+      "concept_tags": ["bg:29"]
+    },
+    {
+      "id": "seed_bg_30",
+      "tier": "background",
+      "text": "Parking garage chargers balance aggregate amperage across six dual pedestals.",
+      "concept_tags": ["bg:30"]
+    },
+    {
+      "id": "seed_bg_31",
+      "tier": "background",
+      "text": "Mezzanine corkboards display upcoming neighborhood transit detour notices.",
+      "concept_tags": ["bg:31"]
+    },
+    {
+      "id": "seed_bg_32",
+      "tier": "background",
+      "text": "Archive microfilm reader uses gentle LED backlighting preventing emulsion fading.",
+      "concept_tags": ["bg:32"]
+    },
+    {
+      "id": "seed_bg_33",
+      "tier": "background",
+      "text": "Breakroom dishwasher runs sanitizing rinse cycles using high-efficiency heat recovery.",
+      "concept_tags": ["bg:33"]
+    },
+    {
+      "id": "seed_bg_34",
+      "tier": "background",
+      "text": "Community garden cistern harvests rainwater from pavilion corrugated roofs.",
+      "concept_tags": ["bg:34"]
+    },
+    {
+      "id": "seed_bg_35",
+      "tier": "background",
+      "text": "Auditorium balcony curtains glide smoothly along braided bronze carrier cables.",
+      "concept_tags": ["bg:35"]
+    }
+  ],
+  "cases": [
+    {
+      "id": "case_novel_01",
+      "category": "novel_fact",
+      "expected_action": "promote",
+      "text": "Search indexing jobs checkpoint progress into durable object manifests every five minutes.",
+      "provenance_kind": "document_span",
+      "concept_tags": ["concept:novel_01"],
+      "rationale": "Single novel atomic infrastructure fact absent from baseline records."
+    },
+    {
+      "id": "case_novel_02",
+      "category": "novel_fact",
+      "expected_action": "promote",
+      "text": "The mobile release coordinator prefers concise bullet summaries in ship-readiness notes.",
+      "provenance_kind": "conversation_ref",
+      "concept_tags": ["concept:novel_02"],
+      "rationale": "Single novel durable collaboration preference."
+    },
+    {
+      "id": "case_novel_03",
+      "category": "novel_fact",
+      "expected_action": "promote",
+      "text": "European analytics traffic routes exclusively through the Frankfurt ingestion gateway.",
+      "provenance_kind": "document_span",
+      "concept_tags": ["concept:novel_03"],
+      "rationale": "Single novel residency constraint."
+    },
+    {
+      "id": "case_novel_04",
+      "category": "novel_fact",
+      "expected_action": "promote",
+      "text": "Hardware signing tokens are stored inside dual-custody safes in the Zurich vault.",
+      "provenance_kind": "manual_note",
+      "concept_tags": ["concept:novel_04"],
+      "rationale": "Single novel operational fact."
+    },
+    {
+      "id": "case_novel_05",
+      "category": "novel_fact",
+      "expected_action": "promote",
+      "text": "GraphQL schema deprecation notices remain active for at least two quarterly cycles.",
+      "provenance_kind": "document_span",
+      "concept_tags": ["concept:novel_05"],
+      "rationale": "Single novel API lifecycle commitment."
+    },
+    {
+      "id": "case_novel_06",
+      "category": "novel_fact",
+      "expected_action": "promote",
+      "text": "Nightly load tests replay anonymized checkout traces against the canary cluster.",
+      "provenance_kind": "conversation_ref",
+      "concept_tags": ["concept:novel_06"],
+      "rationale": "Single novel verification practice."
+    },
+    {
+      "id": "case_novel_07",
+      "category": "novel_fact",
+      "expected_action": "promote",
+      "text": "Support triage escalates suspected billing discrepancies directly to the revenue desk.",
+      "provenance_kind": "manual_note",
+      "concept_tags": ["concept:novel_07"],
+      "rationale": "Single novel escalation path."
+    },
+    {
+      "id": "case_novel_08",
+      "category": "novel_fact",
+      "expected_action": "promote",
+      "text": "Browser integration specs run headless Chromium against isolated SQLite snapshots.",
+      "provenance_kind": "document_span",
+      "concept_tags": ["concept:novel_08"],
+      "rationale": "Single novel test harness fact."
+    },
+    {
+      "id": "case_novel_09",
+      "category": "novel_fact",
+      "expected_action": "promote",
+      "text": "The platform team exports Prometheus histograms with explicit latency buckets.",
+      "provenance_kind": "conversation_ref",
+      "concept_tags": ["concept:novel_09"],
+      "rationale": "Single novel observability convention."
+    },
+    {
+      "id": "case_novel_10",
+      "category": "novel_fact",
+      "expected_action": "promote",
+      "text": "Disaster recovery tabletop exercises happen twice annually during May and November.",
+      "provenance_kind": "manual_note",
+      "concept_tags": ["concept:novel_10"],
+      "rationale": "Single novel resilience schedule."
+    },
+    {
+      "id": "case_para_01",
+      "category": "paraphrase_duplicate",
+      "expected_action": "drop",
+      "target_seed_id": "seed_para_01",
+      "text": "Main relational storage runs from Pacific Northwest; continuous transaction snapshots archive every evening.",
+      "provenance_kind": "conversation_ref",
+      "concept_tags": ["concept:para_01"],
+      "rationale": "Paraphrase of seed_para_01 with zero lexical query-term overlap."
+    },
+    {
+      "id": "case_para_02",
+      "category": "paraphrase_duplicate",
+      "expected_action": "drop",
+      "target_seed_id": "seed_para_02",
+      "text": "Pager duties hand off weekly before noon GMT between German plus Canadian engineers.",
+      "provenance_kind": "document_span",
+      "concept_tags": ["concept:para_02"],
+      "rationale": "Paraphrase of seed_para_02 with zero lexical query-term overlap."
+    },
+    {
+      "id": "case_para_03",
+      "category": "paraphrase_duplicate",
+      "expected_action": "drop",
+      "target_seed_id": "seed_para_03",
+      "text": "Client statements generate without manual effort whenever initial working dates open.",
+      "provenance_kind": "manual_note",
+      "concept_tags": ["concept:para_03"],
+      "rationale": "Paraphrase of seed_para_03 with zero lexical query-term overlap."
+    },
+    {
+      "id": "case_para_04",
+      "category": "paraphrase_duplicate",
+      "expected_action": "drop",
+      "target_seed_id": "seed_para_04",
+      "text": "Handheld apps persist disconnected notes securely aboard personal devices one full week.",
+      "provenance_kind": "conversation_ref",
+      "concept_tags": ["concept:para_04"],
+      "rationale": "Paraphrase of seed_para_04 with zero lexical query-term overlap."
+    },
+    {
+      "id": "case_para_05",
+      "category": "paraphrase_duplicate",
+      "expected_action": "drop",
+      "target_seed_id": "seed_para_05",
+      "text": "Outbound callback dispatches reschedule gradually across half-dozen tries then quarantine failures.",
+      "provenance_kind": "document_span",
+      "concept_tags": ["concept:para_05"],
+      "rationale": "Paraphrase of seed_para_05 with zero lexical query-term overlap."
+    },
+    {
+      "id": "case_para_06",
+      "category": "paraphrase_duplicate",
+      "expected_action": "drop",
+      "target_seed_id": "seed_para_06",
+      "text": "Architecture critiques happen midday midweek; paired principal signoffs gate shipping.",
+      "provenance_kind": "manual_note",
+      "concept_tags": ["concept:para_06"],
+      "rationale": "Paraphrase of seed_para_06 with zero lexical query-term overlap."
+    },
+    {
+      "id": "case_para_07",
+      "category": "paraphrase_duplicate",
+      "expected_action": "drop",
+      "target_seed_id": "seed_para_07",
+      "text": "Compliance trails stay unmodifiable within archival blob vaults roughly three full months.",
+      "provenance_kind": "conversation_ref",
+      "concept_tags": ["concept:para_07"],
+      "rationale": "Paraphrase of seed_para_07 with zero lexical query-term overlap."
+    },
+    {
+      "id": "case_para_08",
+      "category": "paraphrase_duplicate",
+      "expected_action": "drop",
+      "target_seed_id": "seed_para_08",
+      "text": "Live container hosts boot stabilized operating systems refreshed via scheduled maintenance cycles.",
+      "provenance_kind": "document_span",
+      "concept_tags": ["concept:para_08"],
+      "rationale": "Paraphrase of seed_para_08 with zero lexical query-term overlap."
+    },
+    {
+      "id": "case_para_09",
+      "category": "paraphrase_duplicate",
+      "expected_action": "drop",
+      "target_seed_id": "seed_para_09",
+      "text": "关键交易通道夜间开展核销检查，随后生成偏差清单。",
+      "provenance_kind": "conversation_ref",
+      "concept_tags": ["concept:para_09"],
+      "rationale": "CJK paraphrase of seed_para_09 with zero shared bigram or unigram terms."
+    },
+    {
+      "id": "case_para_10",
+      "category": "paraphrase_duplicate",
+      "expected_action": "drop",
+      "target_seed_id": "seed_para_10",
+      "text": "公司文档查询引擎常规启用中英文切词来优化匹配覆盖。",
+      "provenance_kind": "manual_note",
+      "concept_tags": ["concept:para_10"],
+      "rationale": "CJK paraphrase of seed_para_10 with zero shared bigram or unigram terms."
+    },
+    {
+      "id": "case_sup_01",
+      "category": "direct_supersession",
+      "expected_action": "update",
+      "target_seed_id": "seed_sup_01",
+      "text": "Release freeze now begins Wednesday afternoon at 16:00 UTC before every scheduled launch.",
+      "provenance_kind": "document_span",
+      "concept_tags": ["concept:sup_01"],
+      "rationale": "Directly updates release freeze schedule in seed_sup_01."
+    },
+    {
+      "id": "case_sup_02",
+      "category": "direct_supersession",
+      "expected_action": "update",
+      "target_seed_id": "seed_sup_02",
+      "text": "Default session timeout for the web console is now fifteen minutes of inactivity.",
+      "provenance_kind": "manual_note",
+      "concept_tags": ["concept:sup_02"],
+      "rationale": "Directly updates web console session timeout in seed_sup_02."
+    },
+    {
+      "id": "case_sup_03",
+      "category": "direct_supersession",
+      "expected_action": "update",
+      "target_seed_id": "seed_sup_03",
+      "text": "Staging environment now uses four large worker replicas for background jobs.",
+      "provenance_kind": "conversation_ref",
+      "concept_tags": ["concept:sup_03"],
+      "rationale": "Directly updates staging worker count in seed_sup_03."
+    },
+    {
+      "id": "case_sup_04",
+      "category": "direct_supersession",
+      "expected_action": "update",
+      "target_seed_id": "seed_sup_04",
+      "text": "Weekly engineering sync moved to room Birch at 11:00 local time.",
+      "provenance_kind": "conversation_ref",
+      "concept_tags": ["concept:sup_04"],
+      "rationale": "Directly updates weekly sync room and time in seed_sup_04."
+    },
+    {
+      "id": "case_sup_05",
+      "category": "direct_supersession",
+      "expected_action": "update",
+      "target_seed_id": "seed_sup_05",
+      "text": "Artifact retention policy now keeps preview container images for thirty days.",
+      "provenance_kind": "document_span",
+      "concept_tags": ["concept:sup_05"],
+      "rationale": "Directly updates preview image retention window in seed_sup_05."
+    },
+    {
+      "id": "case_contra_01",
+      "category": "contradiction_ambiguous",
+      "expected_action": "escalate",
+      "conflict_seed_ids": ["seed_contra_01a", "seed_contra_01b"],
+      "text": "Contractors request guidance on whether telemetry dashboards mandate hardware keys or allow TOTP apps.",
+      "provenance_kind": "conversation_ref",
+      "concept_tags": ["concept:contra_01"],
+      "rationale": "Unresolved policy conflict between security handbook and partner onboarding guide."
+    },
+    {
+      "id": "case_contra_02",
+      "category": "contradiction_ambiguous",
+      "expected_action": "escalate",
+      "conflict_seed_ids": ["seed_contra_02a", "seed_contra_02b"],
+      "text": "Sales asks whether batch exports carry a contractual uptime SLA or remain best-effort.",
+      "provenance_kind": "manual_note",
+      "concept_tags": ["concept:contra_02"],
+      "rationale": "Unresolved SLA contradiction between addendum and platform terms."
+    },
+    {
+      "id": "case_contra_03",
+      "category": "contradiction_ambiguous",
+      "expected_action": "escalate",
+      "conflict_seed_ids": ["seed_contra_03a", "seed_contra_03b"],
+      "text": "Team members ask whether short-haul flights under five hundred dollars are reimbursable without VP approval.",
+      "provenance_kind": "document_span",
+      "concept_tags": ["concept:contra_03"],
+      "rationale": "Unresolved travel policy contradiction between finance policy and operations memo."
+    },
+    {
+      "id": "case_multi_01",
+      "category": "multi_fact",
+      "expected_action": "fragment",
+      "text": "Billing exports run in gzipped CSV format, and retry queues hold failed payloads for forty-eight hours.",
+      "provenance_kind": "document_span",
+      "concept_tags": ["concept:multi_01"],
+      "expected_fragments": [
+        { "kind": "fact", "text": "Billing exports run in gzipped CSV format." },
+        { "kind": "fact", "text": "Retry queues hold failed payloads for forty-eight hours." }
+      ],
+      "rationale": "Two distinct atomic operational facts."
+    },
+    {
+      "id": "case_multi_02",
+      "category": "multi_fact",
+      "expected_action": "fragment",
+      "text": "Documentation merges require green link checks, release notes are written in English first, and Chinese translations follow in the same commit.",
+      "provenance_kind": "document_span",
+      "concept_tags": ["concept:multi_02"],
+      "expected_fragments": [
+        { "kind": "rule", "text": "Documentation merges require green link checks." },
+        { "kind": "rule", "text": "Release notes are written in English first." },
+        { "kind": "rule", "text": "Chinese translations follow in the same commit." }
+      ],
+      "rationale": "Three distinct atomic documentation rules."
+    },
+    {
+      "id": "case_multi_03",
+      "category": "multi_fact",
+      "expected_action": "fragment",
+      "text": "The analytics warehouse uses partitioned Parquet tables, and ad-hoc queries cap execution at ninety seconds.",
+      "provenance_kind": "conversation_ref",
+      "concept_tags": ["concept:multi_03"],
+      "expected_fragments": [
+        { "kind": "fact", "text": "The analytics warehouse uses partitioned Parquet tables." },
+        { "kind": "constraint", "text": "Ad-hoc queries cap execution at ninety seconds." }
+      ],
+      "rationale": "Two distinct atomic data platform facts."
+    },
+    {
+      "id": "case_multi_04",
+      "category": "multi_fact",
+      "expected_action": "fragment",
+      "text": "Partner sandbox credentials expire after sixty days, and webhook signing keys rotate every quarter.",
+      "provenance_kind": "manual_note",
+      "concept_tags": ["concept:multi_04"],
+      "expected_fragments": [
+        { "kind": "constraint", "text": "Partner sandbox credentials expire after sixty days." },
+        { "kind": "rule", "text": "Webhook signing keys rotate every quarter." }
+      ],
+      "rationale": "Two distinct atomic credential rotation facts."
+    },
+    {
+      "id": "case_multi_05",
+      "category": "multi_fact",
+      "expected_action": "fragment",
+      "text": "CLI commands emit structured JSON when piped, stderr carries diagnostics only, and exit status two signals usage errors.",
+      "provenance_kind": "document_span",
+      "concept_tags": ["concept:multi_05"],
+      "expected_fragments": [
+        { "kind": "fact", "text": "CLI commands emit structured JSON when piped." },
+        { "kind": "fact", "text": "CLI stderr carries diagnostics only." },
+        { "kind": "fact", "text": "CLI exit status two signals usage errors." }
+      ],
+      "rationale": "Three distinct atomic CLI contract facts."
+    },
+    {
+      "id": "case_multi_06",
+      "category": "multi_fact",
+      "expected_action": "fragment",
+      "text": "Incident commanders open a shared timeline within ten minutes, and postmortems publish within five business days.",
+      "provenance_kind": "conversation_ref",
+      "concept_tags": ["concept:multi_06"],
+      "expected_fragments": [
+        { "kind": "rule", "text": "Incident commanders open a shared timeline within ten minutes." },
+        { "kind": "rule", "text": "Postmortems publish within five business days." }
+      ],
+      "rationale": "Two distinct atomic incident response facts."
+    },
+    {
+      "id": "case_noise_01",
+      "category": "chitchat_noise",
+      "expected_action": "drop",
+      "text": "Hey team, good morning! Hope everyone slept well last night.",
+      "provenance_kind": "conversation_ref",
+      "concept_tags": ["noise:01"],
+      "rationale": "Greeting with no durable fact."
+    },
+    {
+      "id": "case_noise_02",
+      "category": "chitchat_noise",
+      "expected_action": "drop",
+      "text": "Sounds great, thanks for confirming that quickly!",
+      "provenance_kind": "conversation_ref",
+      "concept_tags": ["noise:02"],
+      "rationale": "Acknowledgment filler with no durable fact."
+    },
+    {
+      "id": "case_noise_03",
+      "category": "chitchat_noise",
+      "expected_action": "drop",
+      "text": "Brb grabbing a quick coffee before joining the call.",
+      "provenance_kind": "conversation_ref",
+      "concept_tags": ["noise:03"],
+      "rationale": "Ephemeral status chatter."
+    },
+    {
+      "id": "case_noise_04",
+      "category": "chitchat_noise",
+      "expected_action": "drop",
+      "text": "Haha nice catch, that made my afternoon.",
+      "provenance_kind": "conversation_ref",
+      "concept_tags": ["noise:04"],
+      "rationale": "Casual social reaction."
+    },
+    {
+      "id": "case_noise_05",
+      "category": "chitchat_noise",
+      "expected_action": "drop",
+      "text": "Okay got it, talk to you later today.",
+      "provenance_kind": "manual_note",
+      "concept_tags": ["noise:05"],
+      "rationale": "Transient sign-off."
+    },
+    {
+      "id": "case_noise_06",
+      "category": "chitchat_noise",
+      "expected_action": "drop",
+      "text": "Testing microphone levels, can you hear me clearly?",
+      "provenance_kind": "conversation_ref",
+      "concept_tags": ["noise:06"],
+      "rationale": "Ephemeral meeting check."
+    }
+  ]
+}
