@@ -33,6 +33,7 @@ fn bare_caps() -> MindCapabilities<'static> {
         reasoner: None,
         router: None,
         policy_hook: None,
+        prompt_extensions: &[],
         services: bare_services(),
     }
 }

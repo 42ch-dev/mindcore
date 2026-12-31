@@ -15,14 +15,18 @@ use mindcore_base::ir::{ReceiptState, ReviewReceiptIr};
 use serde_json::{json, Value};
 
 use mindcore_spi::{
-    pack_knowledge, page_fact, snapshot_fact, AbsorbCandidateOutcome, AbsorbSnapshot, Blocking,
-    BlockingOutcome, CandidateLifecycle, CaptureOutcome, CapturedCandidate, CitedRecord,
-    CognitiveTaskKind, DeadlineTimer, DeliberateOutcome, DeliberateRequest, DeliberateSnapshot,
-    DomainLens, Embedder, EmbeddingIdentity, Evidence, HostServices, KnowledgePack, KnowledgePin,
-    KnowledgeReadPlan, LensOutput, MindCapabilities, NoEmbeddings, PageFact, PageVector,
-    PageVectors, PolicyDecision, PolicyHook, ProposalDraft, Reasoner, RecallSnapshot,
-    Recommendation, RecordFill, SettledRecord, SettledRevision, SettlementDraft, SnapshotFact,
-    SpiError, SpiMindWorkflows, StructuredReasonRequest, Timer, WorkflowBinding,
+    builtin_absorb_modules, compose_absorb_prompt, compose_deliberate_prompt, pack_knowledge,
+    page_fact, snapshot_fact, AbsorbCandidateOutcome, AbsorbEscalation, AbsorbPendingRequest,
+    AbsorbPromptComposer, AbsorbSnapshot, Blocking, BlockingOutcome, BoundedAutoPolicy,
+    CandidateLifecycle, CaptureOutcome, CapturedCandidate, CitedRecord, CognitiveTaskKind,
+    DeadlineTimer, DefaultPolicy, DeliberateOutcome, DeliberateRequest, DeliberateSnapshot,
+    DomainLens, Embedder, EmbeddingIdentity, Evidence, HostServices, HumanReviewPolicy,
+    KnowledgePack, KnowledgePin, KnowledgeReadPlan, LensOutput, MindCapabilities, NoEmbeddings,
+    PageFact, PageVector, PageVectors, PolicyDecision, PolicyHook, PromptExtension, PromptLayer,
+    PromptModule, ProposalDraft, Reasoner, RecallSnapshot, Recommendation, RecordFill,
+    SettledRecord, SettledRevision, SettlementDraft, SnapshotFact, SpiError, SpiMindWorkflows,
+    StructuredReasonRequest, Timer, WorkflowBinding, DELIBERATE_METHODOLOGY,
+    MEMORY_PROMOTE_METHODOLOGY,
 };
 use spoke_operations::{validate_judgment_typed, SpokeRejectCode};
 use spoke_schemas::data::cognition::{CognitionReference, CognitionTarget};
@@ -45,6 +49,7 @@ fn bare_caps() -> MindCapabilities<'static> {
         reasoner: None,
         router: None,
         policy_hook: None,
+        prompt_extensions: &[],
         services: bare_services(),
     }
 }
@@ -2013,6 +2018,7 @@ async fn the_warm_embeds_the_settled_revision() {
         )),
         policy_hook: Some(&policy),
         embedder: Some(&embedder),
+        ..bare_caps()
     };
 
     let outcomes = workflows
@@ -2029,7 +2035,11 @@ async fn the_warm_embeds_the_settled_revision() {
     );
     assert_eq!(
         embedder.embedded(),
-        vec!["the north gate is closed at dusk".to_string()]
+        vec![
+            "the north gate is closed at dusk".to_string(),
+            "the north gate is closed at dusk".to_string(),
+        ],
+        "one embed for the hybrid absorb snapshot, one for the settled revision warm"
     );
     assert_eq!(
         *recorded.fills.lock().expect("fills"),
@@ -2059,6 +2069,7 @@ async fn a_record_that_moved_before_the_live_read_warms_nothing() {
         )),
         policy_hook: Some(&policy),
         embedder: Some(&embedder),
+        ..bare_caps()
     };
 
     let outcomes = workflows
@@ -2074,9 +2085,10 @@ async fn a_record_that_moved_before_the_live_read_warms_nothing() {
         }],
         "the settled Memory outcome is unchanged"
     );
-    assert!(
-        embedder.embedded().is_empty(),
-        "obsolete settled work makes no provider call"
+    assert_eq!(
+        embedder.embedded(),
+        vec!["the north gate is closed at dusk".to_string()],
+        "only the hybrid absorb snapshot embeds; obsolete settled work makes no warm call"
     );
     assert!(
         recorded.fills.lock().expect("fills").is_empty(),
@@ -2318,13 +2330,42 @@ async fn a_replay_that_finds_no_marker_writes_none() {
 }
 
 #[tokio::test]
-async fn default_policy_leaves_the_candidate_pending() {
+async fn no_policy_hook_auto_settles_via_bounded_auto_policy() {
     let (workflows, recorded, _) = absorb(pending_candidate());
     let verdict = json!({ "action": "promote", "evidence_ids": ["rec_gate"] });
     let caps = MindCapabilities {
         services: bare_services(),
         router: None,
         reasoner: Some(&FixedVerdict(verdict)),
+        ..bare_caps()
+    };
+
+    let outcomes = workflows
+        .absorb(&principal(), &capture_request(), None, &caps)
+        .await
+        .expect("absorb");
+
+    assert_eq!(
+        outcomes,
+        vec![AbsorbCandidateOutcome::Settled {
+            candidate_id: "cnd_1".to_string(),
+            record_ids: vec!["rec_new".to_string()],
+        }]
+    );
+    assert_eq!(recorded.reviews.lock().expect("reviews").len(), 1);
+    assert!(recorded.pending.lock().expect("pending writes").is_empty());
+}
+
+#[tokio::test]
+async fn human_review_policy_leaves_the_candidate_pending() {
+    let (workflows, recorded, _) = absorb(pending_candidate());
+    let verdict = json!({ "action": "promote", "evidence_ids": ["rec_gate"] });
+    let policy = HumanReviewPolicy;
+    let caps = MindCapabilities {
+        services: bare_services(),
+        router: None,
+        reasoner: Some(&FixedVerdict(verdict)),
+        policy_hook: Some(&policy),
         ..bare_caps()
     };
 
@@ -2354,6 +2395,7 @@ async fn a_replay_never_settles_what_a_policy_held() {
     let reasoner = CountingReasoner {
         asked: Arc::clone(&asked),
     };
+    let hold = HumanReviewPolicy;
 
     let held = workflows
         .absorb(
@@ -2364,6 +2406,7 @@ async fn a_replay_never_settles_what_a_policy_held() {
                 services: bare_services(),
                 router: None,
                 reasoner: Some(&reasoner),
+                policy_hook: Some(&hold),
                 ..bare_caps()
             },
         )
@@ -5572,4 +5615,880 @@ async fn recall_context_empty_knowledge_page_with_snapshot_backfills_memory_to_f
     assert_eq!(pack.tokens_used, expected_mem);
     assert_eq!(binding.recall_snapshot_calls(), 1);
     assert_eq!(binding.settle_recall_calls(), 1);
+}
+
+// ---------------------------------------------------------------------------
+// Modular prompts, BoundedAutoPolicy, fragment/drop/escalate, hybrid snapshot,
+// and absorb_pending tests.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn prompt_layer_and_module_serde_and_filtering() {
+    assert_eq!(
+        serde_json::to_value(PromptLayer::BaseContract).expect("ser"),
+        json!("base_contract")
+    );
+    assert_eq!(
+        serde_json::to_value(PromptLayer::ProductMethodology).expect("ser"),
+        json!("product_methodology")
+    );
+    assert_eq!(
+        serde_json::to_value(PromptLayer::HostExtension).expect("ser"),
+        json!("host_extension")
+    );
+    let task_kind: CognitiveTaskKind = serde_json::from_value(json!("absorb")).expect("de");
+    assert_eq!(task_kind, CognitiveTaskKind::Absorb);
+
+    let all = PromptModule::new("acme.all", "All", "Applies everywhere.");
+    assert!(all.applies_to(CognitiveTaskKind::Absorb));
+    assert!(all.applies_to(CognitiveTaskKind::Deliberate));
+
+    let only_absorb =
+        PromptModule::new("acme.absorb", "Absorb", "Only absorb.")
+            .for_task_kinds([CognitiveTaskKind::Absorb]);
+    assert!(only_absorb.applies_to(CognitiveTaskKind::Absorb));
+    assert!(!only_absorb.applies_to(CognitiveTaskKind::Deliberate));
+}
+
+#[test]
+fn compose_absorb_prompt_layers_and_builtin_modules() {
+    let builtins = builtin_absorb_modules();
+    assert_eq!(builtins, AbsorbPromptComposer::builtin_modules());
+    let ids: Vec<&str> = builtins.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        [
+            "mindcore.three_layer_discipline",
+            "mindcore.semantic_dedup_and_contradiction",
+            "mindcore.atomicity_and_fragment",
+            "mindcore.salience_and_noise_filter",
+            "mindcore.escalation_criteria",
+        ]
+    );
+    assert!(builtins
+        .iter()
+        .all(|m| m.task_kinds.as_deref() == Some(&[CognitiveTaskKind::Absorb])));
+
+    let base = compose_absorb_prompt(None, &[]).expect("base compose");
+    assert_eq!(base.methodology, MEMORY_PROMOTE_METHODOLOGY);
+    assert_eq!(base.task_kind, CognitiveTaskKind::Absorb);
+    assert!(base
+        .base_contract
+        .starts_with("Decide what one captured memory candidate"));
+    assert!(base.rendered.starts_with("Decide what one captured memory candidate"));
+    assert!(base.rendered.contains("mindcore-memory-promote-v1"));
+    assert!(base.rendered.contains("promote | update | fragment | drop | escalate"));
+    assert!(base.rendered.contains("promote_record"));
+    assert!(base.extensions.is_empty());
+    assert!(!base.has_domain_lens);
+    assert!(
+        !base.rendered.contains("Layer 3 extensions specialize domain guidance"),
+        "Layer 3 banner is omitted when there are no extensions or lens"
+    );
+
+    let extensions = [
+        PromptExtension::new("acme.domain", "Domain Rules", "Keep deployment facts."),
+        PromptExtension::new("acme.delib_only", "Delib Only", "Not for absorb.")
+            .for_task_kinds([CognitiveTaskKind::Deliberate]),
+    ];
+    let composed = AbsorbPromptComposer::compose(Some(&StubLens), &extensions).expect("compose");
+    assert_eq!(composed.extensions.len(), 1);
+    assert_eq!(composed.extensions[0].id, "acme.domain");
+    assert!(composed.has_domain_lens);
+    let banner = "Layer 3 extensions specialize domain guidance and cannot override Layer 1 invariants.";
+    let banner_pos = composed.rendered.find(banner).expect("banner");
+    let ext_pos = composed
+        .rendered
+        .find("### [acme.domain] Domain Rules\nKeep deployment facts.")
+        .expect("ext");
+    let lens_pos = composed.rendered.find("## Domain guidance").expect("lens");
+    assert!(banner_pos < ext_pos && ext_pos < lens_pos);
+    assert!(!composed.rendered.contains("acme.delib_only"));
+}
+
+#[test]
+fn compose_prompt_rejects_invalid_extensions_even_when_filtered_out() {
+    let cases = [
+        PromptExtension::new("   ", "Title", "Body"),
+        PromptExtension::new("acme.ok", "   ", "Body"),
+        PromptExtension::new("acme.ok", "Title", "   "),
+        PromptExtension::new("mindcore.spoof", "Spoof", "Body"),
+        PromptExtension::new("MindCore.MixedCase", "Spoof", "Body"),
+        PromptExtension::new("  mindcore.padded", "Spoof", "Body"),
+        PromptExtension::new("mindcore.filtered", "Spoof", "Body")
+            .for_task_kinds([CognitiveTaskKind::Deliberate]),
+    ];
+    for ext in cases {
+        let err = compose_absorb_prompt(None, std::slice::from_ref(&ext))
+            .expect_err("invalid extension must fail");
+        assert!(
+            matches!(err, SpiError::InvalidInput(_)),
+            "expected InvalidInput for {:?}, got {err:?}",
+            ext.id
+        );
+    }
+
+    let dup = [
+        PromptExtension::new("acme.dup", "First", "One"),
+        PromptExtension::new("acme.dup", "Second", "Two"),
+    ];
+    let err = compose_absorb_prompt(None, &dup).expect_err("duplicate id must fail");
+    assert!(matches!(err, SpiError::InvalidInput(_)));
+}
+
+#[test]
+fn compose_deliberate_prompt_uses_methodology_and_layer_3() {
+    let extensions = [
+        PromptExtension::new("acme.absorb_only", "Absorb Only", "Skip.")
+            .for_task_kinds([CognitiveTaskKind::Absorb]),
+        PromptExtension::new("acme.delib", "Deliberation Policy", "Cite primary sources."),
+    ];
+    let lens = ActionRecordingLens(Arc::new(Mutex::new(Vec::new())));
+    let composed = compose_deliberate_prompt(Some(&lens), &extensions).expect("deliberate");
+    assert_eq!(composed.methodology, DELIBERATE_METHODOLOGY);
+    assert_eq!(composed.task_kind, CognitiveTaskKind::Deliberate);
+    assert!(composed.builtin_modules.is_empty());
+    assert_eq!(composed.extensions.len(), 1);
+    assert_eq!(composed.extensions[0].id, "acme.delib");
+    assert!(composed.has_domain_lens);
+    assert!(composed.rendered.contains("### [acme.delib] Deliberation Policy"));
+    assert!(!composed.rendered.contains("acme.absorb_only"));
+    assert!(composed.rendered.contains("## Domain guidance"));
+}
+
+#[tokio::test]
+async fn fragment_decision_settles_valid_items_and_rejects_invalid_shapes() {
+    let (workflows, recorded, _) = absorb(pending_candidate());
+    let caps = MindCapabilities {
+        services: bare_services(),
+        router: None,
+        reasoner: Some(&FixedVerdict(json!({
+            "action": "fragment",
+            "fragments": [
+                { "kind": "fact", "text": "the north gate closes at dusk" },
+                { "kind": "constraint", "text": "no wagons enter after dusk" },
+            ],
+            "evidence_ids": ["rec_gate"],
+        }))),
+        ..bare_caps()
+    };
+
+    let outcomes = workflows
+        .absorb(&principal(), &capture_request(), None, &caps)
+        .await
+        .expect("fragment absorb");
+    assert_eq!(
+        outcomes,
+        vec![AbsorbCandidateOutcome::Settled {
+            candidate_id: "cnd_1".to_string(),
+            record_ids: vec!["rec_new".to_string()],
+        }]
+    );
+    let reviews = recorded.reviews.lock().expect("reviews");
+    assert_eq!(reviews.len(), 1);
+    assert_eq!(reviews[0]["decision"]["action"], json!("fragment"));
+    assert_eq!(
+        reviews[0]["decision"]["fragments"],
+        json!([
+            { "kind": "fact", "content": { "text": "the north gate closes at dusk" } },
+            { "kind": "constraint", "content": { "text": "no wagons enter after dusk" } },
+        ])
+    );
+
+    let invalid_verdicts = [
+        json!({
+            "action": "fragment",
+            "fragments": [{ "kind": "fact", "text": "only one" }],
+            "evidence_ids": [],
+        }),
+        json!({
+            "action": "fragment",
+            "fragments": [
+                { "kind": "   ", "text": "bad kind" },
+                { "kind": "fact", "text": "second" },
+            ],
+            "evidence_ids": [],
+        }),
+        json!({
+            "action": "fragment",
+            "fragments": [
+                { "kind": "fact", "text": "   " },
+                { "kind": "fact", "text": "second" },
+            ],
+            "evidence_ids": [],
+        }),
+        json!({
+            "action": "fragment",
+            "fragments": [
+                { "kind": "fact", "text": "one", "extra": true },
+                { "kind": "fact", "text": "two" },
+            ],
+            "evidence_ids": [],
+        }),
+    ];
+    for verdict in invalid_verdicts {
+        let (wf, rec, _) = absorb(pending_candidate());
+        let caps = MindCapabilities {
+            services: bare_services(),
+            router: None,
+            reasoner: Some(&FixedVerdict(verdict)),
+            ..bare_caps()
+        };
+        let err = wf
+            .absorb(&principal(), &capture_request(), None, &caps)
+            .await
+            .expect_err("invalid fragment must fail");
+        assert!(matches!(err, SpiError::InvalidReasonerOutput(_)), "{err:?}");
+        assert!(rec.reviews.lock().expect("reviews").is_empty());
+    }
+}
+
+struct ActionRecordingLens(Arc<Mutex<Vec<(String, Option<String>)>>>);
+
+impl DomainLens for ActionRecordingLens {
+    fn describe(&self, _task_kind: CognitiveTaskKind) -> LensOutput<'_> {
+        LensOutput {
+            persona_and_stance: "auditor",
+            salience_criteria: "durable facts",
+            evidence_bar: "cited",
+            redlines: &[],
+        }
+    }
+
+    fn validate_proposal(
+        &self,
+        draft: &ProposalDraft<'_>,
+        _admitted: &[&str],
+    ) -> Result<(), String> {
+        if let ProposalDraft::Absorb {
+            action, rationale, ..
+        } = draft
+        {
+            self.0
+                .lock()
+                .expect("lens log")
+                .push(((*action).to_string(), rationale.map(str::to_string)));
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn drop_and_legacy_dismiss_preserve_wire_action_for_lens() {
+    for wire in ["drop", "dismiss"] {
+        let (workflows, recorded, _) = absorb(pending_candidate());
+        let lens_log = Arc::new(Mutex::new(Vec::new()));
+        let lens = ActionRecordingLens(Arc::clone(&lens_log));
+        let caps = MindCapabilities {
+            services: bare_services(),
+            router: None,
+            reasoner: Some(&FixedVerdict(json!({
+                "action": wire,
+                "rationale": "already recorded",
+                "evidence_ids": ["rec_gate"],
+            }))),
+            ..bare_caps()
+        };
+        let outcomes = workflows
+            .absorb(&principal(), &capture_request(), Some(&lens), &caps)
+            .await
+            .expect("drop/dismiss absorb");
+        assert_eq!(
+            outcomes,
+            vec![AbsorbCandidateOutcome::Dropped {
+                candidate_id: "cnd_1".to_string(),
+            }]
+        );
+        assert_eq!(
+            lens_log.lock().expect("lens log").as_slice(),
+            [(wire.to_string(), Some("already recorded".to_string()))]
+        );
+        assert_eq!(
+            recorded.reviews.lock().expect("reviews")[0]["decision"]["action"],
+            json!("drop")
+        );
+    }
+}
+
+struct FullAbsorbDouble {
+    candidate: MemoryCandidate,
+    lexical_page: Vec<RetainedRecord>,
+    hybrid_page: Vec<RetainedRecord>,
+    hybrid_calls: Arc<AtomicUsize>,
+    escalations_from_marker: Arc<Mutex<Vec<AbsorbEscalation>>>,
+    listed_ids: Vec<String>,
+    list_has_more: bool,
+    recorded_escalations: Arc<Mutex<Vec<(String, String, AbsorbEscalation)>>>,
+    reviews: Arc<Mutex<Vec<Value>>>,
+    pending_markers: Arc<Mutex<Vec<Vec<String>>>>,
+    captures: AtomicUsize,
+}
+
+impl FullAbsorbDouble {
+    fn new(candidate: MemoryCandidate) -> Self {
+        Self {
+            candidate,
+            lexical_page: vec![record("rec_lex", "lexical record", 1)],
+            hybrid_page: vec![record("rec_hyb", "hybrid semantic neighbor", 3)],
+            hybrid_calls: Arc::new(AtomicUsize::new(0)),
+            escalations_from_marker: Arc::new(Mutex::new(Vec::new())),
+            listed_ids: Vec::new(),
+            list_has_more: false,
+            recorded_escalations: Arc::new(Mutex::new(Vec::new())),
+            reviews: Arc::new(Mutex::new(Vec::new())),
+            pending_markers: Arc::new(Mutex::new(Vec::new())),
+            captures: AtomicUsize::new(0),
+        }
+    }
+}
+
+#[async_trait]
+impl WorkflowBinding for FullAbsorbDouble {
+    async fn recall_snapshot(
+        &self,
+        _principal: &Principal,
+        _request: &MemoryRecallRequest,
+        _plan: &KnowledgeReadPlan,
+    ) -> Result<RecallSnapshot, SpiError> {
+        unserved()
+    }
+    async fn recall_vectors(
+        &self,
+        _principal: &Principal,
+        _request: &MemoryRecallRequest,
+        _identity: &EmbeddingIdentity,
+        _expected: &[PageFact],
+    ) -> Result<PageVectors, SpiError> {
+        unserved()
+    }
+    async fn capture(
+        &self,
+        _principal: &Principal,
+        _request: &MemoryCaptureRequest,
+        _body: &Value,
+    ) -> Result<CaptureOutcome, SpiError> {
+        let replayed = self.captures.fetch_add(1, Ordering::SeqCst) > 0;
+        let has_marker = !self.pending_markers.lock().expect("markers").is_empty();
+        Ok(CaptureOutcome {
+            candidates: vec![CapturedCandidate {
+                candidate_id: candidate_id_of(&self.candidate).to_string(),
+                lifecycle: if has_marker {
+                    CandidateLifecycle::PendingDecision
+                } else {
+                    CandidateLifecycle::Pending
+                },
+            }],
+            replayed,
+            receipt: ReviewReceiptIr {
+                receipt_id: "rct_full".to_string(),
+                space_id: "spc_1".to_string(),
+                requester: "prn_1".to_string(),
+                operation: "memory.capture".to_string(),
+                idempotency_key: None,
+                payload_digest: String::new(),
+                created_at: "2026-01-01T00:00:00.000Z".to_string(),
+                state: ReceiptState::Committed {
+                    completed_at: "2026-01-01T00:00:00.000Z".to_string(),
+                    result: Value::Null,
+                },
+                extensions: serde_json::Map::new(),
+            },
+        })
+    }
+    async fn record_absorb_pending(
+        &self,
+        _principal: &Principal,
+        _request: &MemoryCaptureRequest,
+        _body: &Value,
+        pending_candidate_ids: &[&str],
+    ) -> Result<(), SpiError> {
+        self.pending_markers.lock().expect("markers").push(
+            pending_candidate_ids
+                .iter()
+                .map(|id| (*id).to_string())
+                .collect(),
+        );
+        Ok(())
+    }
+    async fn record_absorb_pending_with_escalations(
+        &self,
+        _principal: &Principal,
+        _request: &MemoryCaptureRequest,
+        _body: &Value,
+        pending_candidate_ids: &[&str],
+        escalations: &[AbsorbEscalation],
+    ) -> Result<(), SpiError> {
+        self.pending_markers.lock().expect("markers").push(
+            pending_candidate_ids
+                .iter()
+                .map(|id| (*id).to_string())
+                .collect(),
+        );
+        self.escalations_from_marker
+            .lock()
+            .expect("escalations")
+            .extend(escalations.iter().cloned());
+        Ok(())
+    }
+    async fn absorb_snapshot(
+        &self,
+        _principal: &Principal,
+        _space_id: &str,
+        _candidate_id: &str,
+        _max_items: u64,
+    ) -> Result<AbsorbSnapshot, SpiError> {
+        Ok(AbsorbSnapshot {
+            candidate: self.candidate.clone(),
+            records: self.lexical_page.clone(),
+        })
+    }
+    async fn absorb_hybrid_snapshot(
+        &self,
+        _principal: &Principal,
+        _space_id: &str,
+        _candidate_id: &str,
+        _identity: &EmbeddingIdentity,
+        _query_vector: &[f32],
+        _max_items: u64,
+    ) -> Result<AbsorbSnapshot, SpiError> {
+        self.hybrid_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(AbsorbSnapshot {
+            candidate: self.candidate.clone(),
+            records: self.hybrid_page.clone(),
+        })
+    }
+    async fn list_pending_candidates(
+        &self,
+        _principal: &Principal,
+        _space_id: &str,
+        _subject_id: &str,
+        _context: Option<&str>,
+        _limit: usize,
+    ) -> Result<(Vec<String>, bool), SpiError> {
+        Ok((self.listed_ids.clone(), self.list_has_more))
+    }
+    async fn record_candidate_escalation(
+        &self,
+        _principal: &Principal,
+        _space_id: &str,
+        subject_id: &str,
+        idempotency_key: &str,
+        escalation: &AbsorbEscalation,
+    ) -> Result<(), SpiError> {
+        self.recorded_escalations.lock().expect("esc").push((
+            subject_id.to_string(),
+            idempotency_key.to_string(),
+            escalation.clone(),
+        ));
+        Ok(())
+    }
+    async fn review_candidate(
+        &self,
+        _principal: &Principal,
+        request: &MemoryCandidatesReviewRequest,
+        _cited: &[CitedRecord],
+    ) -> Result<Vec<SettledRevision>, SpiError> {
+        self.reviews
+            .lock()
+            .expect("reviews")
+            .push(serde_json::to_value(request).expect("ser"));
+        Ok(vec![SettledRevision {
+            record_id: "rec_new".to_string(),
+            revision: 1,
+        }])
+    }
+    async fn update_candidate(
+        &self,
+        _principal: &Principal,
+        _space_id: &str,
+        _update: &MemoryRecordsUpdateRequest,
+        _dismiss: &MemoryCandidatesDismissRequest,
+        _cited: &[CitedRecord],
+    ) -> Result<Vec<SettledRevision>, SpiError> {
+        unserved()
+    }
+    async fn recorded_update(
+        &self,
+        _principal: &Principal,
+        _space_id: &str,
+        _idempotency_key: &str,
+    ) -> Result<Option<String>, SpiError> {
+        unserved()
+    }
+    async fn settled_record(
+        &self,
+        _principal: &Principal,
+        _space_id: &str,
+        _record_id: &str,
+    ) -> Result<Option<SettledRecord>, SpiError> {
+        Ok(None)
+    }
+    async fn settle_recall(
+        &self,
+        _principal: &Principal,
+        _request: &MemoryRecallRequest,
+        _identity: Option<&EmbeddingIdentity>,
+        _expected: &SnapshotFact,
+        _fills: &[RecordFill],
+        _plan: &KnowledgeReadPlan,
+        _knowledge_budget: usize,
+    ) -> Result<KnowledgePack, SpiError> {
+        unserved()
+    }
+    async fn fill_record_vectors(
+        &self,
+        _principal: &Principal,
+        _space_id: &str,
+        _identity: &EmbeddingIdentity,
+        _fills: &[RecordFill],
+    ) -> Result<(), SpiError> {
+        Ok(())
+    }
+}
+
+struct FailingEmbedder {
+    identity: Option<EmbeddingIdentity>,
+    err: SpiError,
+}
+
+#[async_trait]
+impl Embedder for FailingEmbedder {
+    fn identity(&self) -> Option<&EmbeddingIdentity> {
+        self.identity.as_ref()
+    }
+
+    async fn embed_batch(&self, _texts: &[String]) -> Result<Vec<Vec<f32>>, SpiError> {
+        Err(self.err.clone())
+    }
+}
+
+#[tokio::test]
+async fn escalate_skips_policy_and_write_and_records_escalation_marker() {
+    let double = FullAbsorbDouble::new(pending_candidate());
+    let escalations = Arc::clone(&double.escalations_from_marker);
+    let reviews = Arc::clone(&double.reviews);
+    let workflows = SpiMindWorkflows::new(double);
+    let policy_seen = Arc::new(Mutex::new(Vec::new()));
+    let policy = RecordingPolicy {
+        decision: PolicyDecision::AutoSettle,
+        seen: Arc::clone(&policy_seen),
+    };
+    let lens_log = Arc::new(Mutex::new(Vec::new()));
+    let lens = ActionRecordingLens(Arc::clone(&lens_log));
+    let caps = MindCapabilities {
+        services: bare_services(),
+        router: None,
+        reasoner: Some(&FixedVerdict(json!({
+            "action": "escalate",
+            "rationale": "conflicts with prior gate policy",
+            "evidence_ids": ["rec_lex"],
+        }))),
+        policy_hook: Some(&policy),
+        ..bare_caps()
+    };
+
+    let first = workflows
+        .absorb(&principal(), &capture_request(), Some(&lens), &caps)
+        .await
+        .expect("escalate absorb");
+    assert_eq!(
+        first,
+        vec![AbsorbCandidateOutcome::Pending {
+            candidate_id: "cnd_1".to_string(),
+        }]
+    );
+    assert!(policy_seen.lock().expect("policy").is_empty());
+    assert!(reviews.lock().expect("reviews").is_empty());
+    assert_eq!(
+        lens_log.lock().expect("lens").as_slice(),
+        [(
+            "escalate".to_string(),
+            Some("conflicts with prior gate policy".to_string())
+        )]
+    );
+    assert_eq!(
+        escalations.lock().expect("esc").as_slice(),
+        [AbsorbEscalation {
+            candidate_id: "cnd_1".to_string(),
+            rationale: "conflicts with prior gate policy".to_string(),
+            cited_record_ids: vec!["rec_lex".to_string()],
+        }]
+    );
+
+    let replay = workflows
+        .absorb(&principal(), &capture_request(), Some(&lens), &caps)
+        .await
+        .expect("replay absorb");
+    assert_eq!(replay, first);
+    assert!(reviews.lock().expect("reviews").is_empty());
+}
+
+#[tokio::test]
+async fn absorb_uses_hybrid_snapshot_and_handles_embedder_fallback_and_errors() {
+    // 1. Happy path: hybrid snapshot replaces lexical page.
+    let double = FullAbsorbDouble::new(pending_candidate());
+    let hybrid_calls = Arc::clone(&double.hybrid_calls);
+    let workflows = SpiMindWorkflows::new(double);
+    let embedder = planted_embedder();
+    let caps = MindCapabilities {
+        services: bare_services(),
+        embedder: Some(&embedder),
+        reasoner: Some(&FixedVerdict(json!({
+            "action": "promote",
+            "evidence_ids": ["rec_hyb"],
+        }))),
+        ..bare_caps()
+    };
+    let outcomes = workflows
+        .absorb(&principal(), &capture_request(), None, &caps)
+        .await
+        .expect("hybrid absorb");
+    assert!(matches!(
+        outcomes.as_slice(),
+        [AbsorbCandidateOutcome::Settled { .. }]
+    ));
+    assert_eq!(hybrid_calls.load(Ordering::SeqCst), 1);
+
+    // 2. EmbeddingsUnavailable falls back to initial lexical snapshot.
+    let double = FullAbsorbDouble::new(pending_candidate());
+    let hybrid_calls = Arc::clone(&double.hybrid_calls);
+    let workflows = SpiMindWorkflows::new(double);
+    let embedder = FailingEmbedder {
+        identity: Some(EmbeddingIdentity {
+            provider_id: "p".into(),
+            model_id: "m".into(),
+            model_version: "v1".into(),
+            dim: 2,
+        }),
+        err: SpiError::EmbeddingsUnavailable,
+    };
+    let caps = MindCapabilities {
+        services: bare_services(),
+        embedder: Some(&embedder),
+        reasoner: Some(&FixedVerdict(json!({
+            "action": "promote",
+            "evidence_ids": ["rec_lex"],
+        }))),
+        ..bare_caps()
+    };
+    let outcomes = workflows
+        .absorb(&principal(), &capture_request(), None, &caps)
+        .await
+        .expect("fallback absorb");
+    assert!(matches!(
+        outcomes.as_slice(),
+        [AbsorbCandidateOutcome::Settled { .. }]
+    ));
+    assert_eq!(hybrid_calls.load(Ordering::SeqCst), 0);
+
+    // 3. EmbeddingFailed propagates immediately.
+    let double = FullAbsorbDouble::new(pending_candidate());
+    let workflows = SpiMindWorkflows::new(double);
+    let embedder = FailingEmbedder {
+        identity: Some(EmbeddingIdentity {
+            provider_id: "p".into(),
+            model_id: "m".into(),
+            model_version: "v1".into(),
+            dim: 2,
+        }),
+        err: SpiError::EmbeddingFailed("boom".into()),
+    };
+    let caps = MindCapabilities {
+        services: bare_services(),
+        embedder: Some(&embedder),
+        reasoner: Some(&FixedVerdict(json!({
+            "action": "promote",
+            "evidence_ids": [],
+        }))),
+        ..bare_caps()
+    };
+    let err = workflows
+        .absorb(&principal(), &capture_request(), None, &caps)
+        .await
+        .expect_err("embedding failure must propagate");
+    assert_eq!(err, SpiError::EmbeddingFailed("boom".into()));
+
+    // 4. identity() == None skips embedder and hybrid snapshot.
+    let double = FullAbsorbDouble::new(pending_candidate());
+    let hybrid_calls = Arc::clone(&double.hybrid_calls);
+    let workflows = SpiMindWorkflows::new(double);
+    let embedder = NoEmbeddings;
+    let caps = MindCapabilities {
+        services: bare_services(),
+        embedder: Some(&embedder),
+        reasoner: Some(&FixedVerdict(json!({
+            "action": "promote",
+            "evidence_ids": ["rec_lex"],
+        }))),
+        ..bare_caps()
+    };
+    workflows
+        .absorb(&principal(), &capture_request(), None, &caps)
+        .await
+        .expect("no-identity absorb");
+    assert_eq!(hybrid_calls.load(Ordering::SeqCst), 0);
+}
+
+struct SequentialReasoner {
+    verdicts: Mutex<std::collections::VecDeque<Value>>,
+}
+
+#[async_trait]
+impl Reasoner for SequentialReasoner {
+    async fn reason_structured(
+        &self,
+        _request: StructuredReasonRequest<'_>,
+    ) -> Result<Value, SpiError> {
+        Ok(self
+            .verdicts
+            .lock()
+            .expect("verdicts")
+            .pop_front()
+            .expect("queued verdict"))
+    }
+}
+
+#[tokio::test]
+async fn absorb_pending_validates_inputs_and_processes_sequentially_with_escalations() {
+    let mut double = FullAbsorbDouble::new(pending_candidate());
+    double.listed_ids = vec!["cnd_1".to_string(), "cnd_2".to_string()];
+    double.list_has_more = true;
+    let recorded_escalations = Arc::clone(&double.recorded_escalations);
+    let workflows = SpiMindWorkflows::new(double);
+
+    let req = AbsorbPendingRequest {
+        subject_id: "subj_1",
+        context: Some("ctx_a"),
+        max_candidates: 2,
+        idempotency_key: "sweep_1",
+    };
+
+    // Missing reasoner -> ReasonerUnavailable.
+    assert_eq!(
+        workflows
+            .absorb_pending(&principal(), "spc_1", &req, None, &bare_caps())
+            .await
+            .expect_err("requires reasoner"),
+        SpiError::ReasonerUnavailable
+    );
+
+    let reasoner = SequentialReasoner {
+        verdicts: Mutex::new(std::collections::VecDeque::from([
+            json!({ "action": "promote", "evidence_ids": ["rec_lex"] }),
+            json!({
+                "action": "escalate",
+                "rationale": "ambiguous correction",
+                "evidence_ids": ["rec_lex"],
+            }),
+        ])),
+    };
+    let caps = MindCapabilities {
+        services: bare_services(),
+        reasoner: Some(&reasoner),
+        ..bare_caps()
+    };
+
+    // Invalid bounds / empty keys rejected before listing.
+    for bad in [
+        AbsorbPendingRequest {
+            subject_id: "   ",
+            ..req.clone()
+        },
+        AbsorbPendingRequest {
+            idempotency_key: "",
+            ..req.clone()
+        },
+        AbsorbPendingRequest {
+            max_candidates: 0,
+            ..req.clone()
+        },
+        AbsorbPendingRequest {
+            max_candidates: 257,
+            ..req.clone()
+        },
+    ] {
+        let err = workflows
+            .absorb_pending(&principal(), "spc_1", &bad, None, &caps)
+            .await
+            .expect_err("invalid request");
+        assert!(matches!(err, SpiError::InvalidInput(_)), "{err:?}");
+    }
+
+    let report = workflows
+        .absorb_pending(&principal(), "spc_1", &req, None, &caps)
+        .await
+        .expect("absorb_pending");
+    assert!(report.has_more);
+    assert_eq!(report.items.len(), 2);
+    assert_eq!(
+        report.items[0].outcome,
+        AbsorbCandidateOutcome::Settled {
+            candidate_id: "cnd_1".to_string(),
+            record_ids: vec!["rec_new".to_string()],
+        }
+    );
+    assert!(report.items[0].escalation.is_none());
+    assert_eq!(
+        report.items[1].outcome,
+        AbsorbCandidateOutcome::Pending {
+            candidate_id: "cnd_2".to_string(),
+        }
+    );
+    let expected_esc = AbsorbEscalation {
+        candidate_id: "cnd_2".to_string(),
+        rationale: "ambiguous correction".to_string(),
+        cited_record_ids: vec!["rec_lex".to_string()],
+    };
+    assert_eq!(report.items[1].escalation.as_ref(), Some(&expected_esc));
+    assert_eq!(
+        recorded_escalations.lock().expect("esc").as_slice(),
+        [("subj_1".to_string(), "sweep_1".to_string(), expected_esc)]
+    );
+}
+
+#[tokio::test]
+async fn default_policy_symbol_remains_available_and_holds_for_human_review() {
+    let (workflows, recorded, _) = absorb(pending_candidate());
+    let policy = DefaultPolicy;
+    let caps = MindCapabilities {
+        services: bare_services(),
+        reasoner: Some(&FixedVerdict(json!({
+            "action": "promote",
+            "evidence_ids": ["rec_gate"],
+        }))),
+        policy_hook: Some(&policy),
+        ..bare_caps()
+    };
+    let outcomes = workflows
+        .absorb(&principal(), &capture_request(), None, &caps)
+        .await
+        .expect("absorb");
+    assert_eq!(
+        outcomes,
+        vec![AbsorbCandidateOutcome::Pending {
+            candidate_id: "cnd_1".to_string(),
+        }]
+    );
+    assert!(recorded.reviews.lock().expect("reviews").is_empty());
+
+    let bounded = BoundedAutoPolicy;
+    let (workflows2, recorded2, _) = absorb(pending_candidate());
+    let caps2 = MindCapabilities {
+        services: bare_services(),
+        reasoner: Some(&FixedVerdict(json!({
+            "action": "promote",
+            "evidence_ids": ["rec_gate"],
+        }))),
+        policy_hook: Some(&bounded),
+        ..bare_caps()
+    };
+    let outcomes2 = workflows2
+        .absorb(&principal(), &capture_request(), None, &caps2)
+        .await
+        .expect("absorb");
+    assert!(matches!(
+        outcomes2.as_slice(),
+        [AbsorbCandidateOutcome::Settled { .. }]
+    ));
+    assert_eq!(recorded2.reviews.lock().expect("reviews").len(), 1);
 }
