@@ -1309,25 +1309,16 @@ async fn tombstoning_a_record_prunes_its_vector_rows() {
             "2026-11-20T09:00:01.000Z",
         )
         .await;
-    let (workflows, embedder) = harness.binding(SideEffect::None);
-    workflows
-        .recall_context(
-            &principal(),
-            &request(Some("north gate"), 10),
-            budget(),
-            &MindCapabilities {
-                services: bare_services(),
-                router: None,
-                embedder: Some(&embedder),
-                ..bare_caps()
-            },
-        )
-        .await
-        .expect("recall warms the vector");
+    seed_vectors(
+        &harness,
+        &axes_identity("1"),
+        &[("rec_a", 1, "the north gate is closed")],
+    )
+    .await;
     assert_eq!(
         harness.vector_rows().await.len(),
         1,
-        "the recall fills the live record's vector"
+        "the live record starts with a warmed vector"
     );
 
     let adapter = MemoryAdapter::new(false);
@@ -4492,7 +4483,42 @@ async fn vector_page() -> (Harness, SpiMindWorkflows) {
     (harness, workflows)
 }
 
-/// One cold recall that leaves the query slot and every page vector warm.
+/// Seed the stored vectors a write-path warm would have installed.
+async fn seed_vectors(harness: &Harness, identity: &EmbeddingIdentity, rows: &[(&str, u64, &str)]) {
+    let hash = match mindcore_sqlite::vectors::identity_hash(
+        &identity.provider_id,
+        &identity.model_id,
+        &identity.model_version,
+        identity.dim,
+    ) {
+        SpokeResult::Ok(hash) => hash,
+        SpokeResult::Reject(reject) => panic!("identity hashes: {}", reject.message),
+    };
+    let mut lease = harness
+        .connection
+        .acquire()
+        .await
+        .expect("the tenant's connection");
+    let mut tx = lease
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin vector seed");
+    for (record_id, revision, text) in rows {
+        let vector = axis_vector(text);
+        match mindcore_sqlite::vectors::upsert_record_vector(
+            &mut *tx, record_id, &hash, *revision, &vector,
+        )
+        .await
+        {
+            SpokeResult::Ok(()) => {}
+            SpokeResult::Reject(reject) => panic!("seed vector: {}", reject.message),
+        }
+    }
+    tx.commit().await.expect("commit vector seed");
+    drop(lease);
+}
+
+/// One cold recall that embeds the query and leaves the page order stable.
 async fn warm_page(workflows: &SpiMindWorkflows, embedder: &AxisEmbedder) {
     workflows
         .recall_context(
@@ -4508,6 +4534,16 @@ async fn warm_page(workflows: &SpiMindWorkflows, embedder: &AxisEmbedder) {
 #[tokio::test]
 async fn an_identical_warm_recall_makes_no_provider_call() {
     let (harness, workflows) = vector_page().await;
+    seed_vectors(
+        &harness,
+        &axes_identity("1"),
+        &[
+            ("rec_a", 1, "the north gate is closed"),
+            ("rec_b", 1, "the market opens at dawn"),
+            ("rec_c", 1, "north gate guards sleep"),
+        ],
+    )
+    .await;
     let embedder = AxisEmbedder::new("1");
 
     let first = workflows
@@ -4521,20 +4557,11 @@ async fn an_identical_warm_recall_makes_no_provider_call() {
         .expect("pack");
     assert_eq!(
         embedder.embedded(),
-        [
-            "north gate",
-            "the north gate is closed",
-            "north gate guards sleep",
-            "the market opens at dawn",
-        ],
-        "a cold recall embeds the query and every page text"
+        ["north gate"],
+        "a cold query embeds only its own text; stored vectors are reused"
     );
     assert_eq!(record_ids(&first), ["rec_a", "rec_c", "rec_b"]);
-    assert_eq!(
-        harness.vector_rows().await.len(),
-        3,
-        "every miss is filled once"
-    );
+    assert_eq!(harness.vector_rows().await.len(), 3);
 
     let second = workflows
         .recall_context(
@@ -4548,20 +4575,30 @@ async fn an_identical_warm_recall_makes_no_provider_call() {
 
     assert_eq!(
         embedder.embedded().len(),
-        4,
+        1,
         "a warm identical recall makes no provider call"
     );
     assert_eq!(record_ids(&second), record_ids(&first));
     assert_eq!(
         harness.vector_rows().await.len(),
         3,
-        "a warm page is never refilled"
+        "a queried recall never writes the vector table"
     );
 }
 
 #[tokio::test]
 async fn a_new_query_reuses_the_current_record_vectors() {
     let (harness, workflows) = vector_page().await;
+    seed_vectors(
+        &harness,
+        &axes_identity("1"),
+        &[
+            ("rec_a", 1, "the north gate is closed"),
+            ("rec_b", 1, "the market opens at dawn"),
+            ("rec_c", 1, "north gate guards sleep"),
+        ],
+    )
+    .await;
     let embedder = AxisEmbedder::new("1");
     warm_page(&workflows, &embedder).await;
 
@@ -4576,7 +4613,7 @@ async fn a_new_query_reuses_the_current_record_vectors() {
         .expect("pack");
 
     assert_eq!(
-        embedder.embedded()[4..],
+        embedder.embedded()[1..],
         ["market dawn"],
         "a new query embeds its own text only"
     );
@@ -4587,8 +4624,17 @@ async fn a_new_query_reuses_the_current_record_vectors() {
 #[tokio::test]
 async fn a_stale_revision_embeds_only_that_record() {
     let (harness, workflows) = vector_page().await;
+    seed_vectors(
+        &harness,
+        &axes_identity("1"),
+        &[
+            ("rec_a", 1, "the north gate is closed"),
+            ("rec_b", 1, "the market opens at dawn"),
+            ("rec_c", 1, "north gate guards sleep"),
+        ],
+    )
+    .await;
     let embedder = AxisEmbedder::new("1");
-    warm_page(&workflows, &embedder).await;
 
     sqlx::query(
         "UPDATE memory_records SET revision = revision + 1, content_json = ? WHERE record_id = ?",
@@ -4616,23 +4662,39 @@ async fn a_stale_revision_embeds_only_that_record() {
         .expect("pack");
 
     assert_eq!(
-        embedder.embedded()[4..],
-        ["north gate guards wake"],
+        embedder.embedded(),
+        ["north gate", "north gate guards wake"],
         "only the moved revision is embedded"
     );
     let rows = harness.vector_rows().await;
-    assert_eq!(rows.len(), 3, "the stale row is replaced, not duplicated");
+    assert_eq!(
+        rows.len(),
+        3,
+        "a queried recall leaves the table size stable"
+    );
     let rec_c = rows
         .iter()
         .find(|row| row.0 == "rec_c")
         .expect("the moved record's row");
-    assert_eq!(rec_c.2, 2, "the row carries the live revision");
+    assert_eq!(
+        rec_c.2, 1,
+        "a queried recall does not rewrite the cached row"
+    );
 }
 
 #[tokio::test]
 async fn a_cold_unavailable_query_leaves_a_pre_populated_table_untouched() {
     let (harness, workflows) = vector_page().await;
-    warm_page(&workflows, &AxisEmbedder::new("1")).await;
+    seed_vectors(
+        &harness,
+        &axes_identity("1"),
+        &[
+            ("rec_a", 1, "the north gate is closed"),
+            ("rec_b", 1, "the market opens at dawn"),
+            ("rec_c", 1, "north gate guards sleep"),
+        ],
+    )
+    .await;
     let before = harness.vector_rows().await;
     assert_eq!(before.len(), 3);
 
@@ -4898,6 +4960,16 @@ async fn a_refused_recall_keeps_no_query_vector() {
 #[tokio::test]
 async fn a_release_that_cannot_reserve_its_write_serves_nothing() {
     let (harness, _) = vector_page().await;
+    seed_vectors(
+        &harness,
+        &axes_identity("1"),
+        &[
+            ("rec_a", 1, "the north gate is closed"),
+            ("rec_b", 1, "the market opens at dawn"),
+            ("rec_c", 1, "north gate guards sleep"),
+        ],
+    )
+    .await;
     // The harness already owns this file: the binding shares its connection, and the competing
     // writer is a raw connection beside it rather than a second MindStore.
     let workflows =
@@ -4919,7 +4991,7 @@ async fn a_release_that_cannot_reserve_its_write_serves_nothing() {
         .expect("stage the revocation");
 
     let embedder = AxisEmbedder::new("1");
-    let error = workflows
+    let pack = workflows
         .recall_context(
             &principal(),
             &request(Some("north gate"), 10),
@@ -4927,36 +4999,9 @@ async fn a_release_that_cannot_reserve_its_write_serves_nothing() {
             &embedding_caps(&embedder),
         )
         .await
-        .expect_err("a release that cannot reserve its write must not serve the page");
-
-    let SpiError::Settlement(reject) = error else {
-        panic!("expected a settlement refusal, got {error:?}");
-    };
-    assert_eq!(reject.code, SpokeRejectCode::InternalError);
-    let cause = reject
-        .message
-        .strip_prefix("recall release transaction could not begin: ")
-        .unwrap_or_else(|| {
-            panic!(
-                "the begin failure names the release leg exactly: {}",
-                reject.message
-            )
-        });
-    assert!(
-        !cause.contains("settlement rejected"),
-        "the SQLite cause is not wrapped in a second settlement: {}",
-        reject.message
-    );
-    assert!(
-        !cause.contains("a transaction could not begin"),
-        "the SQLite cause is not wrapped in the generic begin wording: {}",
-        reject.message
-    );
-    assert!(
-        cause.contains("locked"),
-        "the begin failure must carry SQLite's lock condition: {}",
-        reject.message
-    );
+        .expect("a read-only release serves the page beside a competing writer");
+    assert_eq!(record_ids(&pack), ["rec_a", "rec_c", "rec_b"]);
+    assert_eq!(harness.vector_rows().await.len(), 3);
 
     sqlx::query("ROLLBACK")
         .execute(&mut holder)
@@ -4964,7 +5009,7 @@ async fn a_release_that_cannot_reserve_its_write_serves_nothing() {
         .expect("release the write reservation");
     holder.close().await.expect("close the competing writer");
 
-    workflows
+    let retried = workflows
         .recall_context(
             &principal(),
             &request(Some("north gate"), 10),
@@ -4973,10 +5018,11 @@ async fn a_release_that_cannot_reserve_its_write_serves_nothing() {
         )
         .await
         .expect("the retried recall");
+    assert_eq!(record_ids(&retried), record_ids(&pack));
     assert_eq!(
-        embedder.embedded()[4],
-        "north gate",
-        "the refused recall cached no query vector"
+        embedder.embedded(),
+        ["north gate"],
+        "the queried recall embeds only its query and never takes a write reservation"
     );
 }
 
@@ -5009,6 +5055,13 @@ async fn a_moved_page_conflicts_before_its_stored_vector_is_read() {
 #[tokio::test]
 async fn a_retired_identity_never_serves_another_partition() {
     let (harness, workflows) = vector_page().await;
+    let page = [
+        ("rec_a", 1, "the north gate is closed"),
+        ("rec_b", 1, "the market opens at dawn"),
+        ("rec_c", 1, "north gate guards sleep"),
+    ];
+    seed_vectors(&harness, &axes_identity("1"), &page).await;
+    seed_vectors(&harness, &axes_identity("2"), &page).await;
     let retired_embedder = AxisEmbedder::new("1");
     warm_page(&workflows, &retired_embedder).await;
 
@@ -5026,8 +5079,8 @@ async fn a_retired_identity_never_serves_another_partition() {
         .expect("pack");
     assert_eq!(
         other.embedded().len(),
-        4,
-        "another identity embeds the query and every record"
+        1,
+        "another identity embeds its query and reuses its stored vectors"
     );
     assert_eq!(
         harness.vector_rows().await.len(),
@@ -5124,6 +5177,17 @@ async fn a_reloaded_page_ranks_exactly_like_fresh_embeddings() {
             "2026-11-20T09:00:00.000Z",
         )
         .await;
+    seed_vectors(
+        &harness,
+        &axes_identity("1"),
+        &[
+            ("rec_a", 1, "the north gate is closed"),
+            ("rec_b", 1, "the market opens at dawn"),
+            ("rec_c", 1, "the north gate is closed"),
+            ("rec_d", 1, "north gate guards sleep"),
+        ],
+    )
+    .await;
     let workflows =
         SpiMindWorkflows::new(MemoryWorkflowBinding::new(harness.connection.clone(), true));
     let embedder = AxisEmbedder::new("1");
@@ -5201,8 +5265,8 @@ async fn a_reloaded_page_ranks_exactly_like_fresh_embeddings() {
     assert_eq!(reloaded.tokens_used, fresh.tokens_used);
     assert_eq!(
         embedder.embedded().len(),
-        6,
-        "only the cold query is embedded for the reloaded page"
+        2,
+        "only the cold query is embedded for each engine's reloaded page"
     );
 }
 

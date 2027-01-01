@@ -844,6 +844,7 @@ async fn run_secondary_child() {
             target: &target,
             evidence: &[],
             timeout: Duration::from_secs(5),
+            idempotency_key: None,
         })
         .await,
         "mind.deliberate",

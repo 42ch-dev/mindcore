@@ -482,6 +482,44 @@ impl MemoryWorkflowBinding {
         Ok(settled)
     }
 
+    /// Refuse an update candidate whose subject or placement differs from the target record.
+    async fn revalidate_update_placement(
+        &self,
+        transaction: &mut Tx<'_>,
+        space: &SpaceId,
+        candidate_id: &str,
+        record_id: &str,
+    ) -> Result<(), SpiError> {
+        let candidate = SqliteMemoryRepository
+            .candidate_head(transaction, space, candidate_id)
+            .await
+            .map_err(|error| internal(format!("update candidate could not be read: {error}")))?;
+        let record = SqliteMemoryRepository
+            .record_head(transaction, space, record_id)
+            .await
+            .map_err(|error| internal(format!("update record head could not be read: {error}")))?;
+        let (Some(candidate), Some(record)) = (candidate, record) else {
+            return Err(SpiError::Settlement(
+                Reject::terminal(
+                    SpokeRejectCode::InvalidInput,
+                    "update candidate or target record is missing",
+                )
+                .into_spoke(),
+            ));
+        };
+        if candidate.subject_id != record.subject_id || candidate.capture_scope != record.scope {
+            return Err(SpiError::Settlement(
+                Reject::terminal(
+                    SpokeRejectCode::InvalidInput,
+                    "update candidate placement does not match the target record",
+                )
+                .detail("reason", json!("PLACEMENT_MISMATCH"))
+                .into_spoke(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Revalidate every cited record on `transaction`: the same authorized,
     /// settled record at the revision the prompt page served, or the whole
     /// staging rolls back.
@@ -1169,6 +1207,11 @@ impl MemoryWorkflowBinding {
             mind_state,
             carrier_revision,
             has_more,
+            carrier_holder: Some(json!({
+                "kind": "knowledge_entry",
+                "namespace": "mindcore",
+                "id": carrier_entry_id,
+            })),
         })
     }
 }
@@ -1954,28 +1997,51 @@ impl WorkflowBinding for MemoryWorkflowBinding {
             idempotency_key,
             &escalation.candidate_id,
         )?;
-        let result = serde_json::to_value(escalation).map_err(|error| {
-            internal(format!("absorb escalation could not be encoded: {error}"))
-        })?;
         let space = SpaceId::new(space_id.to_string());
         let now = crate::spoke::policy::timestamp(Utc::now());
-        let marker = MemoryJournalRow {
-            seq: 0,
-            receipt_id: receipt_id.clone(),
-            space_id: space.clone(),
-            subject_id: SubjectId::new(subject_id.to_string()),
-            requester: CallerId::new(requester),
-            operation: ABSORB_ESCALATION_OP.to_string(),
-            idempotency_key: Some(idempotency_key.to_string()),
-            state: "applied".to_string(),
-            targets: Vec::new(),
-            result: Some(result),
-            created_at: now.clone(),
-            updated_at: now,
-        };
         let mut lease = self.lease().await?;
         let mut transaction = Self::begin(&mut lease, "BEGIN IMMEDIATE").await?;
         let recorded = async {
+            self.adapter
+                .require_space_grants(&mut transaction, principal, space_id, &["recall"])
+                .await?;
+            let Some(candidate) = SqliteMemoryRepository
+                .candidate(&mut transaction, &space, &escalation.candidate_id)
+                .await
+                .map_err(|error| {
+                    internal(format!(
+                        "absorb escalation candidate could not be read: {error}"
+                    ))
+                })?
+            else {
+                return Ok(());
+            };
+            if !matches!(candidate.state, CandidateState::Pending { .. }) {
+                return Ok(());
+            }
+            let mut result = serde_json::to_value(escalation).map_err(|error| {
+                internal(format!("absorb escalation could not be encoded: {error}"))
+            })?;
+            if let Some(object) = result.as_object_mut() {
+                object.insert(
+                    "candidate_revision".to_string(),
+                    json!(candidate.revision.as_u64().unwrap_or(0)),
+                );
+            }
+            let marker = MemoryJournalRow {
+                seq: 0,
+                receipt_id: receipt_id.clone(),
+                space_id: space.clone(),
+                subject_id: SubjectId::new(subject_id.to_string()),
+                requester: CallerId::new(requester),
+                operation: ABSORB_ESCALATION_OP.to_string(),
+                idempotency_key: Some(idempotency_key.to_string()),
+                state: "applied".to_string(),
+                targets: Vec::new(),
+                result: Some(result),
+                created_at: now.clone(),
+                updated_at: now,
+            };
             match SqliteMemoryRepository
                 .journal_intent(&mut transaction, &space, &receipt_id)
                 .await
@@ -2057,15 +2123,39 @@ impl WorkflowBinding for MemoryWorkflowBinding {
                     "escalation receipt {receipt_id} holds no result payload"
                 ))
             })?;
-            let escalation: AbsorbEscalation = serde_json::from_value(raw).map_err(|error| {
-                internal(format!(
-                    "escalation receipt {receipt_id} did not decode: {error}"
-                ))
-            })?;
+            let recorded_revision = raw.get("candidate_revision").and_then(Value::as_u64);
+            let escalation: AbsorbEscalation =
+                serde_json::from_value(raw.clone()).map_err(|error| {
+                    internal(format!(
+                        "escalation receipt {receipt_id} did not decode: {error}"
+                    ))
+                })?;
             if escalation.candidate_id != candidate_id || escalation.rationale.trim().is_empty() {
                 return Err(internal(format!(
                     "escalation receipt {receipt_id} holds an invalid escalation payload"
                 )));
+            }
+            self.adapter
+                .require_space_grants(&mut transaction, principal, space_id, &["recall"])
+                .await?;
+            let Some(candidate) = SqliteMemoryRepository
+                .candidate(&mut transaction, &space, candidate_id)
+                .await
+                .map_err(|error| {
+                    internal(format!(
+                        "absorb escalation candidate could not be read: {error}"
+                    ))
+                })?
+            else {
+                return Ok(None);
+            };
+            if !matches!(candidate.state, CandidateState::Pending { .. }) {
+                return Ok(None);
+            }
+            if recorded_revision
+                .is_some_and(|revision| revision != candidate.revision.as_u64().unwrap_or(0))
+            {
+                return Ok(None);
             }
             Ok(Some(escalation))
         }
@@ -2176,10 +2266,21 @@ impl WorkflowBinding for MemoryWorkflowBinding {
         cited: &[CitedRecord],
     ) -> Result<Vec<SettledRevision>, SpiError> {
         let space = SpaceId::new(space_id.to_string());
+        let target_record_id = match update {
+            MemoryRecordsUpdateRequest::Variant0 { record_id, .. }
+            | MemoryRecordsUpdateRequest::Variant1 { record_id, .. } => record_id.as_str(),
+        };
         let Some(publisher) = self.publisher.as_ref() else {
             let mut lease = self.lease().await?;
             let mut transaction = Self::begin(&mut lease, "BEGIN IMMEDIATE").await?;
             let settled = async {
+                self.revalidate_update_placement(
+                    &mut transaction,
+                    &space,
+                    dismiss.candidate_id.as_str(),
+                    target_record_id,
+                )
+                .await?;
                 self.revalidate_cited(&mut transaction, principal, space_id, cited)
                     .await?;
                 let mut to_settle = Vec::with_capacity(2);
@@ -2238,6 +2339,13 @@ impl WorkflowBinding for MemoryWorkflowBinding {
         let mut lease = self.lease().await?;
         let mut transaction = Self::begin(&mut lease, "BEGIN").await?;
         let staged = async {
+            self.revalidate_update_placement(
+                &mut transaction,
+                &space,
+                dismiss.candidate_id.as_str(),
+                target_record_id,
+            )
+            .await?;
             self.revalidate_cited(&mut transaction, principal, space_id, cited)
                 .await?;
             let update_receipt = journal_pending(
@@ -2326,31 +2434,21 @@ impl WorkflowBinding for MemoryWorkflowBinding {
         &self,
         principal: &Principal,
         request: &MemoryRecallRequest,
-        identity: Option<&EmbeddingIdentity>,
+        _identity: Option<&EmbeddingIdentity>,
         expected: &SnapshotFact,
-        fills: &[RecordFill],
+        _fills: &[RecordFill],
         plan: &KnowledgeReadPlan,
         knowledge_budget: usize,
     ) -> Result<KnowledgePack, SpiError> {
-        let identity_hash = identity
-            .filter(|_| !fills.is_empty())
-            .and_then(|identity| vector_identity(identity).ok());
         let mut lease = self.lease().await?;
-        // The release leg answers SQLite's own begin cause: `Self::begin` would add the generic
-        // begin wording, and its settlement Display would add a second refusal around it.
-        let mut transaction = TransactionGuard::begin(
-            &mut lease,
-            match identity_hash {
-                Some(_) => "BEGIN IMMEDIATE",
-                None => "BEGIN",
-            },
-        )
-        .await
-        .map_err(|error| {
-            internal(format!(
-                "recall release transaction could not begin: {error}"
-            ))
-        })?;
+        let mut transaction =
+            TransactionGuard::begin(&mut lease, "BEGIN")
+                .await
+                .map_err(|error| {
+                    internal(format!(
+                        "recall release transaction could not begin: {error}"
+                    ))
+                })?;
         let released = async {
             let records = self
                 .authorized_page(&mut transaction, principal, request)
@@ -2360,43 +2458,17 @@ impl WorkflowBinding for MemoryWorkflowBinding {
                     "the authorized page moved while provider work ran; retry the recall",
                 ));
             }
-            let knowledge = self
-                .release_knowledge(
-                    &mut transaction,
-                    principal,
-                    request,
-                    &expected.1,
-                    plan,
-                    knowledge_budget,
-                )
-                .await?;
-            if let Some(identity_hash) = identity_hash.as_deref() {
-                for fill in fills {
-                    let live = records.iter().any(|record| match record {
-                        RetainedRecord::LiveRecord(live) => {
-                            live.record_id.as_str() == fill.record.record_id
-                                && live.revision.get() == fill.record.revision
-                        }
-                        RetainedRecord::TombstonedRecord(_) => false,
-                    });
-                    if !live {
-                        continue;
-                    }
-                    let _ = vectors::upsert_record_vector(
-                        &mut **transaction,
-                        &fill.record.record_id,
-                        identity_hash,
-                        fill.record.revision,
-                        &fill.vector,
-                    )
-                    .await;
-                }
-            }
-            Ok(knowledge)
+            self.release_knowledge(
+                &mut transaction,
+                principal,
+                request,
+                &expected.1,
+                plan,
+                knowledge_budget,
+            )
+            .await
         }
         .await;
-        // The release leg is best effort: a vector it could not write never fails the recall, but
-        // a commit the database did not answer still retires the connection instead of reusing it.
         match released {
             Ok(knowledge) => {
                 let _ = transaction.commit().await;
@@ -2583,6 +2655,7 @@ impl WorkflowBinding for MemoryWorkflowBinding {
         cited: &[CitedRecord],
         deadline: std::time::Instant,
     ) -> Result<u64, SpiError> {
+        lint_cognition_record(&record)?;
         self.require_bound_carrier(space_id, holder)?;
         // The handle's own acquisition window is the caller's deadline, never a ceiling the
         // configured timeout could quietly replace: a lease that does not arrive before it answers
@@ -2685,6 +2758,24 @@ impl WorkflowBinding for MemoryWorkflowBinding {
             error
         ))
     }
+}
+
+/// Run canonical Write Lint over a cognition record before it commits.
+#[cfg(feature = "deliberation")]
+fn lint_cognition_record(record: &Value) -> Result<(), SpiError> {
+    let violations = mindcore_base::write_lint::lint_cognition_record(record);
+    if violations.is_empty() {
+        return Ok(());
+    }
+    let report = mindcore_base::write_lint::WriteLintReport::from_violations(violations);
+    let violations =
+        serde_json::to_value(&report.violations).unwrap_or_else(|_| Value::Array(Vec::new()));
+    Err(SpiError::Settlement(
+        Reject::terminal(SpokeRejectCode::InvalidInput, "write failed lint checks")
+            .detail("code", json!(mindcore_base::write_lint::WRITE_LINT_FAILED))
+            .detail("violations", violations)
+            .into_spoke(),
+    ))
 }
 
 /// The ready body of one adapter operation, or its refusal.

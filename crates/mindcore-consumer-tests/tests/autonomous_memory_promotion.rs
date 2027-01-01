@@ -1741,6 +1741,8 @@ async fn live_grant_revocation_refuses_absorb_and_absorb_pending() {
                     context: None,
                     max_candidates: 10,
                     idempotency_key: "ap-after-revoke",
+                    cursor: None,
+                    skip_escalated: false,
                 })
                 .await,
         );
@@ -2230,6 +2232,8 @@ async fn idempotent_replay_for_settled_dropped_escalated_and_absorb_pending() {
             context: None,
             max_candidates: 10,
             idempotency_key: "ap-replay-1",
+            cursor: None,
+            skip_escalated: false,
         })
         .await);
     assert_eq!(report1.items.len(), 1);
@@ -2301,6 +2305,8 @@ async fn idempotent_replay_for_settled_dropped_escalated_and_absorb_pending() {
             context: None,
             max_candidates: 10,
             idempotency_key: "ap-replay-1",
+            cursor: None,
+            skip_escalated: false,
         })
         .await);
     assert_eq!(
@@ -2415,6 +2421,8 @@ async fn shared_sqlite_pure_settlement_and_read_only_refusal() {
             context: None,
             max_candidates: 10,
             idempotency_key: "shared-ap",
+            cursor: None,
+            skip_escalated: false,
         })
         .await);
     assert_eq!(pending_report.items.len(), 1);
@@ -2465,6 +2473,8 @@ async fn shared_sqlite_pure_settlement_and_read_only_refusal() {
             context: None,
             max_candidates: 10,
             idempotency_key: "ro-ap",
+            cursor: None,
+            skip_escalated: false,
         })
         .await,
     );
@@ -2762,6 +2772,8 @@ async fn absorb_pending_context_scope_never_widens_to_shared() {
             context: Some("ctx_private"),
             max_candidates: 10,
             idempotency_key: "ap-ctx-scope-sweep",
+            cursor: None,
+            skip_escalated: false,
         })
         .await);
     assert!(!report.has_more);
@@ -2855,6 +2867,8 @@ async fn absorb_pending_context_scope_never_widens_to_shared() {
             context: Some("ctx_private"),
             max_candidates: 10,
             idempotency_key: "ap-ctx-scope-sweep",
+            cursor: None,
+            skip_escalated: false,
         })
         .await);
     assert_eq!(replay.items.len(), 1);
@@ -3065,6 +3079,8 @@ async fn dual_subject_and_dual_mind_acl_isolation_for_absorb_and_absorb_pending(
             context: None,
             max_candidates: 10,
             idempotency_key: "iso-ap-a",
+            cursor: None,
+            skip_escalated: false,
         })
         .await);
     assert_eq!(report.items.len(), 1);
@@ -3168,6 +3184,8 @@ async fn dual_subject_and_dual_mind_acl_isolation_for_absorb_and_absorb_pending(
                 context: None,
                 max_candidates: 10,
                 idempotency_key: "iso-unauth-ap-b",
+                cursor: None,
+                skip_escalated: false,
             })
             .await,
     );

@@ -2142,6 +2142,7 @@ async fn deliberate(
             target,
             evidence: &evidence,
             timeout: std::time::Duration::from_secs(5),
+            idempotency_key: None,
         })
         .await
 }
@@ -2388,6 +2389,7 @@ async fn attaching_providers_keeps_the_timer_the_store_composed() {
             target: &target,
             evidence: &evidence,
             timeout: std::time::Duration::from_millis(25),
+            idempotency_key: None,
         }),
     )
     .await
@@ -8479,24 +8481,18 @@ async fn recall_context_ranks_knowledge_by_query_and_preserves_snapshot_revalida
     );
 
     // Knowledge mutation between pin and ranked release still triggers RevisionConflict.
-    struct MoveKnowledgeReasoner {
+    struct MoveKnowledgeEmbedder {
+        identity: EmbeddingIdentity,
         connection: ConnectionHandle,
         collection: String,
     }
     #[async_trait::async_trait]
-    impl mindcore_spi::Reasoner for MoveKnowledgeReasoner {
-        async fn reason_structured(
-            &self,
-            request: mindcore_spi::StructuredReasonRequest<'_>,
-        ) -> Result<Value, SpiError> {
-            let payload: Value =
-                serde_json::from_str(request.user_payload).expect("rerank payload");
-            let ids: Vec<Value> = payload["records"]
-                .as_array()
-                .expect("prompted page")
-                .iter()
-                .map(|record| record["record_id"].clone())
-                .collect();
+    impl Embedder for MoveKnowledgeEmbedder {
+        fn identity(&self) -> Option<&EmbeddingIdentity> {
+            Some(&self.identity)
+        }
+
+        async fn embed_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, SpiError> {
             sqlx::query(
                 "UPDATE knowledge_entries SET revision = revision + 1 \
                  WHERE collection = ? AND entry_id = 'z_target_zh'",
@@ -8505,18 +8501,27 @@ async fn recall_context_ranks_knowledge_by_query_and_preserves_snapshot_revalida
             .execute(&mut *self.connection.acquire().await.expect("conn"))
             .await
             .expect("bump knowledge revision");
-            Ok(json!({ "record_ids": ids }))
+            Ok(texts
+                .iter()
+                .map(|text| vec![1.0, text.len() as f32])
+                .collect())
         }
     }
     std::fs::create_dir_all(fixture._dir.path().join("journal")).expect("create journal root");
     let moving_handle = handle
         .with_journal_publisher(journal_dir(fixture._dir.path()))
         .with_providers(MindProviders {
-            embedder: Some(Arc::new(FixedEmbedder::new())),
-            reasoner: Some(Arc::new(MoveKnowledgeReasoner {
+            embedder: Some(Arc::new(MoveKnowledgeEmbedder {
+                identity: EmbeddingIdentity {
+                    provider_id: "test".to_string(),
+                    model_id: "moving".to_string(),
+                    model_version: "1".to_string(),
+                    dim: 2,
+                },
                 connection: fixture.store.connection(),
                 collection,
             })),
+            reasoner: None,
             ..MindProviders::default()
         });
     let _ = ok(moving_handle
@@ -9207,8 +9212,8 @@ async fn workflow_recall_context_packs_the_open_minds_page_and_carrier_collectio
     );
     assert_eq!(
         asked.load(Ordering::SeqCst),
-        1,
-        "the injected reasoner reranked the page"
+        0,
+        "queried recall makes zero Reasoner calls"
     );
 }
 
@@ -9257,11 +9262,36 @@ async fn workflow_recall_context_refuses_a_page_that_moved_during_rerank() {
     let owner = CallerId::new(OWNER);
     let created = ok(minds::create(&store, &request(OWNER)).await);
     ensure_subject(&store, created.id.as_str()).await;
+    struct MovingPageEmbedder {
+        identity: EmbeddingIdentity,
+        connection: ConnectionHandle,
+    }
+    #[async_trait::async_trait]
+    impl Embedder for MovingPageEmbedder {
+        fn identity(&self) -> Option<&EmbeddingIdentity> {
+            Some(&self.identity)
+        }
+
+        async fn embed_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, SpiError> {
+            sqlx::query("UPDATE memory_records SET revision = revision + 1")
+                .execute(&mut *self.connection.acquire().await.expect("conn"))
+                .await
+                .expect("move the page during provider work");
+            Ok(texts
+                .iter()
+                .map(|text| vec![1.0, text.len() as f32])
+                .collect())
+        }
+    }
     let providers = MindProviders {
-        embedder: Some(Arc::new(FixedEmbedder::new())),
-        reasoner: Some(Arc::new(RerankReasoner {
-            move_records: Some(store.connection()),
-            asked: Arc::new(AtomicUsize::new(0)),
+        embedder: Some(Arc::new(MovingPageEmbedder {
+            identity: EmbeddingIdentity {
+                provider_id: "test".to_string(),
+                model_id: "moving-page".to_string(),
+                model_version: "1".to_string(),
+                dim: 2,
+            },
+            connection: store.connection(),
         })),
         ..MindProviders::default()
     };
@@ -9811,6 +9841,8 @@ async fn absorb_pending_covers_actions_pagination_replay_refusals_and_shared_sql
                 context: None,
                 max_candidates: 10,
                 idempotency_key: "ap-no-reasoner",
+                cursor: None,
+                skip_escalated: false,
             })
             .await,
     );
@@ -9827,7 +9859,7 @@ async fn absorb_pending_covers_actions_pagination_replay_refusals_and_shared_sql
     // Seed 5 pending candidates via plain no-reasoner capture.
     let contents = [
         ("cap-p1", "first pending fact about harbor", None),
-        ("cap-p2", "second pending fact about bridge", Some("ctx_a")),
+        ("cap-p2", "second pending fact about bridge", None),
         ("cap-p3", "third pending fact about tower and bell", None),
         ("cap-p4", "fourth pending noise thank you", None),
         ("cap-p5", "fifth pending contradiction about harbor", None),
@@ -9907,6 +9939,8 @@ async fn absorb_pending_covers_actions_pagination_replay_refusals_and_shared_sql
             context: None,
             max_candidates: 2,
             idempotency_key: "ap-sweep-1",
+            cursor: None,
+            skip_escalated: false,
         })
         .await);
     assert!(page1.has_more);
@@ -9935,6 +9969,8 @@ async fn absorb_pending_covers_actions_pagination_replay_refusals_and_shared_sql
             context: None,
             max_candidates: 10,
             idempotency_key: "ap-sweep-2",
+            cursor: None,
+            skip_escalated: false,
         })
         .await);
     assert!(!page2.has_more);
@@ -10005,6 +10041,8 @@ async fn absorb_pending_covers_actions_pagination_replay_refusals_and_shared_sql
             context: None,
             max_candidates: 10,
             idempotency_key: "ap-sweep-2",
+            cursor: None,
+            skip_escalated: false,
         })
         .await);
     assert_eq!(replay.items.len(), 1);
@@ -10054,6 +10092,8 @@ async fn absorb_pending_covers_actions_pagination_replay_refusals_and_shared_sql
                 context: None,
                 max_candidates: 5,
                 idempotency_key: "ap-ro",
+                cursor: None,
+                skip_escalated: false,
             })
             .await,
     );
@@ -10092,6 +10132,8 @@ async fn absorb_pending_covers_actions_pagination_replay_refusals_and_shared_sql
                 context: None,
                 max_candidates: 5,
                 idempotency_key: "ap-revoked",
+                cursor: None,
+                skip_escalated: false,
             })
             .await,
     );

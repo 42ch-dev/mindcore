@@ -1178,6 +1178,8 @@ pub(crate) async fn absorb_pending(
             context: input.context.as_deref(),
             max_candidates,
             idempotency_key: &input.idempotency_key,
+            cursor: None,
+            skip_escalated: false,
         })
         .await,
     )?;

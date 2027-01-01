@@ -420,6 +420,7 @@ impl DomainLens for ProbeLens {
             ProposalDraft::Absorb { cited_ids, .. } => *cited_ids,
             ProposalDraft::Cognition { cited_ids, .. } => *cited_ids,
             ProposalDraft::Consolidate { cited_ids, .. } => *cited_ids,
+            _ => &[],
         };
         if cited.iter().any(|id| !admitted.contains(id)) {
             return Err("a cited id is not admitted".to_owned());
@@ -1049,6 +1050,7 @@ async fn run_unified_assembly_category() -> usize {
             target: &target,
             evidence: &evidence,
             timeout: Duration::from_secs(5),
+            idempotency_key: None,
         })
         .await);
     assert!(

@@ -54,7 +54,7 @@ fn validated(result: SpokeResult<()>) -> AResult<()> {
     }
 }
 
-/// Run the shared memory content lint over new review override or fragment content.
+/// Run canonical Write Lint over content staged into a Memory row.
 fn lint_review_content(content: &Value) -> AResult<()> {
     let violations = mindcore_base::write_lint::lint_memory_content(content);
     if violations.is_empty() {
@@ -251,6 +251,20 @@ where
                 "extensions.mindcore.provenance_kind must be a string: document_span, conversation_ref or manual_note",
             ))
         }
+    };
+    let kind = if kind == MANUAL_NOTE
+        && namespace
+            .get("source_id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| !id.is_empty())
+        && namespace
+            .get("quote_span")
+            .and_then(quote_span_coordinates)
+            .is_some()
+    {
+        DOCUMENT_SPAN
+    } else {
+        kind
     };
     match kind {
         DOCUMENT_SPAN => {
@@ -540,6 +554,7 @@ impl MemoryAdapter {
                 .get("content")
                 .ok_or_else(|| Reject::invalid("content is required"))?,
         )?;
+        lint_review_content(&content)?;
         let text = content
             .get("text")
             .and_then(Value::as_str)
@@ -911,6 +926,7 @@ impl MemoryAdapter {
                 .get("content")
                 .ok_or_else(|| Reject::invalid("content is required"))?,
         )?;
+        lint_review_content(&content)?;
         let kind = wire::required(object, "kind")?.to_string();
         let mut record_wire = json!({
             "schema_version": project::SCHEMA_VERSION,
@@ -1292,7 +1308,9 @@ impl MemoryAdapter {
             .as_object_mut()
             .expect("record projection is an object");
         if let Some(content) = object.get("content") {
-            members.insert("content".to_string(), content_wire(content)?);
+            let normalized = content_wire(content)?;
+            lint_review_content(&normalized)?;
+            members.insert("content".to_string(), normalized);
         }
         if let Some(kind) = object.get("kind").and_then(Value::as_str) {
             members.insert("kind".to_string(), json!(kind));
@@ -2216,19 +2234,10 @@ impl MemoryAdapter {
             Decision::Fragment { items } => items.clone(),
             Decision::Drop => Vec::new(),
         };
-        // Already-staged candidate payloads were linted at capture/absorb; review writes new
-        // content only through a promote override or fragment items, and those run Write Lint.
-        match decision {
-            Decision::Promote {
-                content: Some(override_content),
-                ..
-            } => lint_review_content(override_content)?,
-            Decision::Fragment { items } => {
-                for (_, content) in items {
-                    lint_review_content(content)?;
-                }
-            }
-            Decision::Promote { content: None, .. } | Decision::Drop => {}
+        // Every candidate payload staged into a record runs the canonical Write Lint here, so
+        // Connect absorb and review cannot bypass the facade's content gate.
+        for (_, content) in &candidates {
+            lint_review_content(content)?;
         }
         let mut effects = Vec::with_capacity(candidates.len());
         let mut record_ids = Vec::with_capacity(candidates.len());
@@ -2823,6 +2832,7 @@ impl MemoryAdapter {
                     occurred_at,
                     extensions,
                 } => {
+                    lint_review_content(&content)?;
                     let candidate_wire = candidate_wire(
                         &content,
                         kind_hint.as_deref(),

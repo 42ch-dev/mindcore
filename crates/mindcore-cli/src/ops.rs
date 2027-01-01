@@ -1481,6 +1481,8 @@ pub async fn absorb_pending(
         context: params.context,
         max_candidates: params.max_candidates,
         idempotency_key: params.idempotency_key,
+        cursor: None,
+        skip_escalated: false,
     };
     match mind.absorb_pending(&request).await {
         SpokeResult::Ok(report) => Ok(absorb_pending_report_to_json(&report)),
@@ -1525,6 +1527,7 @@ pub async fn consolidate(mind: &Mind, params: ConsolidateParams<'_>) -> Result<V
         max_records: params.max_records,
         target: params.target,
         idempotency_key: params.idempotency_key,
+        cursor: None,
     };
     match mind.consolidate(&request).await {
         SpokeResult::Ok(report) => consolidate_report_to_json(&report),
@@ -1594,6 +1597,7 @@ pub async fn deliberate(
             target: &target,
             evidence: &evidence,
             timeout: std::time::Duration::from_millis(timeout_ms),
+            idempotency_key: None,
         })
         .await
     {

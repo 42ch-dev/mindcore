@@ -1343,7 +1343,7 @@ async fn current_read_refusal_propagates() {
 }
 
 #[tokio::test]
-async fn reasoner_permutation_reranks_the_hybrid_page() {
+async fn queried_recall_ignores_the_reasoner_and_keeps_hybrid_order() {
     let page = snapshot(
         vec![
             record("rec_b", "the market opens at dawn", 1),
@@ -1388,12 +1388,12 @@ async fn reasoner_permutation_reranks_the_hybrid_page() {
             },
         )
         .await
-        .expect("reranked pack");
-    assert_eq!(ids(&pack), ["rec_b", "rec_c", "rec_a"]);
+        .expect("queried pack");
+    assert_eq!(ids(&pack), ids(&without_reasoner));
 }
 
 #[tokio::test]
-async fn reasoner_may_not_widen_or_repeat_the_page() {
+async fn queried_recall_ignores_a_malformed_reasoner_reply() {
     let page = snapshot(
         vec![
             record("rec_a", "the north gate is closed", 1),
@@ -1407,7 +1407,7 @@ async fn reasoner_may_not_widen_or_repeat_the_page() {
     };
     let workflows = SpiMindWorkflows::new(StubBinding::new(vec![page]));
 
-    let error = workflows
+    let pack = workflows
         .recall_context(
             &principal(),
             &request(Some("north gate")),
@@ -1421,9 +1421,9 @@ async fn reasoner_may_not_widen_or_repeat_the_page() {
             },
         )
         .await
-        .expect_err("a widened permutation must be refused");
+        .expect("queried recall does not invoke the reasoner");
 
-    assert!(matches!(error, SpiError::InvalidReasonerOutput(_)));
+    assert_eq!(ids(&pack), ["rec_a", "rec_b"]);
 }
 
 fn pending_candidate() -> MemoryCandidate {
@@ -1885,6 +1885,7 @@ impl PolicyHook for RecordingPolicy {
             SettlementDraft::ConsolidateCognition { proposed } => {
                 json!({ "kind": "consolidate_cognition", "proposed": proposed })
             }
+            _ => json!({ "kind": "other" }),
         };
         self.seen.lock().expect("seen").push(seen);
         Ok(self.decision.clone())
@@ -6399,6 +6400,8 @@ async fn absorb_pending_validates_inputs_and_processes_sequentially_with_escalat
         context: Some("ctx_a"),
         max_candidates: 2,
         idempotency_key: "sweep_1",
+        cursor: None,
+        skip_escalated: false,
     };
 
     // Missing reasoner -> ReasonerUnavailable.
@@ -6518,6 +6521,8 @@ async fn absorb_pending_short_circuits_recorded_escalation_without_calling_reaso
         context: None,
         max_candidates: 2,
         idempotency_key: "sweep_replay",
+        cursor: None,
+        skip_escalated: false,
     };
 
     let report = workflows
@@ -6612,6 +6617,7 @@ fn consolidate_snapshot() -> ConsolidateSnapshot {
         mind_state: Some(json!({ "summary": "derived state" })),
         carrier_revision: 4,
         has_more: false,
+        carrier_holder: None,
     }
 }
 
@@ -6622,6 +6628,7 @@ fn consolidate_request(target: ConsolidateTarget) -> ConsolidateRequest<'static>
         max_records: 32,
         target,
         idempotency_key: "consolidate-key-1",
+        cursor: None,
     }
 }
 
@@ -7128,6 +7135,7 @@ async fn consolidate_accepts_all_four_closed_actions() {
             entry,
             cited_record_ids,
             supersedes_entry_id,
+            expected_superseded_revision,
         } => {
             let digest = blake3::hash(b"spc_1|subj_1|consolidate-key-1|0")
                 .to_hex()
@@ -7169,6 +7177,7 @@ async fn consolidate_accepts_all_four_closed_actions() {
                 vec!["rec_backup_1".to_string(), "rec_backup_2".to_string()]
             );
             assert_eq!(supersedes_entry_id.as_deref(), Some("ke_stale"));
+            assert_eq!(*expected_superseded_revision, Some(1));
         }
         other => panic!("expected a distillation, got {other:?}"),
     }
@@ -7198,6 +7207,7 @@ async fn consolidate_accepts_all_four_closed_actions() {
                     rationale: "Records disagree on retention.".to_string(),
                     cited_ids: vec!["rec_backup_1".to_string()],
                     proposed_action: None,
+                    proposed_draft: None,
                 }
             );
         }
