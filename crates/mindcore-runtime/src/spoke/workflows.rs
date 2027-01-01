@@ -1956,6 +1956,12 @@ impl WorkflowBinding for MemoryWorkflowBinding {
         cursor: Option<&str>,
         skip_escalated: bool,
     ) -> Result<(Vec<String>, bool, Option<String>), SpiError> {
+        let resume = match cursor {
+            Some(raw) => Some(decode_absorb_pending_cursor(
+                raw, space_id, subject_id, context,
+            )?),
+            None => None,
+        };
         if limit == 0 {
             return Ok((Vec::new(), false, None));
         }
@@ -2009,19 +2015,15 @@ impl WorkflowBinding for MemoryWorkflowBinding {
                 }
             }
             let mut collected: Vec<String> = Vec::with_capacity(limit);
-            let mut page_cursor = cursor.map(str::to_string);
-            let mut continuation: Option<String> = None;
-            loop {
-                let remaining = limit - collected.len();
-                if remaining == 0 {
-                    break;
-                }
-                let page_limit = (remaining as u64).min(max_page);
+            let mut last_collected: Option<(String, String)> = None;
+            let mut has_more = false;
+            let mut page_cursor: Option<String> = None;
+            'pages: loop {
                 let mut req = json!({
                     "space_id": space_id,
                     "subject_id": subject_id,
                     "status": "pending",
-                    "limit": page_limit,
+                    "limit": max_page,
                 });
                 if let Some(cursor_val) = &page_cursor {
                     req["cursor"] = json!(cursor_val);
@@ -2039,6 +2041,29 @@ impl WorkflowBinding for MemoryWorkflowBinding {
                         internal("memory.candidates.list carries no candidates array".to_string())
                     })?;
                 for raw_candidate in candidates {
+                    let candidate_id = raw_candidate
+                        .get("candidate_id")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| {
+                            internal("memory.candidates.list candidate carries no id".to_string())
+                        })?
+                        .to_string();
+                    let created_at = raw_candidate
+                        .get("created_at")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| {
+                            internal(
+                                "memory.candidates.list candidate carries no created_at"
+                                    .to_string(),
+                            )
+                        })?
+                        .to_string();
+                    let key = (created_at, candidate_id);
+                    if resume.as_ref().is_some_and(|resume| key <= *resume)
+                        || last_collected.as_ref().is_some_and(|last| key <= *last)
+                    {
+                        continue;
+                    }
                     let candidate: MemoryCandidate = serde_json::from_value(raw_candidate.clone())
                         .map_err(|error| {
                             internal(format!(
@@ -2051,31 +2076,40 @@ impl WorkflowBinding for MemoryWorkflowBinding {
                     let MemoryCandidate::PendingCandidate(pending) = candidate else {
                         continue;
                     };
-                    let candidate_id = pending.candidate_id.as_str().to_string();
                     if skip_escalated
-                        && escalated.contains(&(candidate_id.clone(), pending.revision.get()))
+                        && escalated.contains(&(key.1.clone(), pending.revision.get()))
                     {
                         continue;
                     }
-                    collected.push(candidate_id);
+                    if collected.len() >= limit {
+                        has_more = true;
+                        break 'pages;
+                    }
+                    collected.push(key.1.clone());
+                    last_collected = Some(key);
                 }
-                let next_cursor = body
+                match body
                     .get("next_cursor")
                     .and_then(Value::as_str)
-                    .map(str::to_string);
-                match next_cursor {
-                    Some(next) if collected.len() >= limit => {
-                        continuation = Some(next);
-                        break;
-                    }
+                    .map(str::to_string)
+                {
                     Some(next) => page_cursor = Some(next),
-                    None => {
-                        continuation = None;
-                        break;
-                    }
+                    None => break 'pages,
                 }
             }
-            let has_more = continuation.is_some();
+            let continuation = if has_more {
+                last_collected.as_ref().map(|(created_at, candidate_id)| {
+                    encode_absorb_pending_cursor(
+                        space_id,
+                        subject_id,
+                        context,
+                        created_at,
+                        candidate_id,
+                    )
+                })
+            } else {
+                None
+            };
             Ok((collected, has_more, continuation))
         }
         .await;
@@ -3125,6 +3159,63 @@ fn candidate_matches_context(candidate: &MemoryCandidate, context: Option<&str>)
         },
         MemoryCandidate::ConsumedCandidate(_) => false,
     }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AbsorbPendingCursor {
+    v: u8,
+    op: String,
+    space_id: String,
+    subject_id: String,
+    context: Option<String>,
+    created_at: String,
+    candidate_id: String,
+}
+
+fn encode_absorb_pending_cursor(
+    space_id: &str,
+    subject_id: &str,
+    context: Option<&str>,
+    created_at: &str,
+    candidate_id: &str,
+) -> String {
+    serde_json::to_string(&json!({
+        "v": 1,
+        "op": "absorb_pending",
+        "space_id": space_id,
+        "subject_id": subject_id,
+        "context": context,
+        "created_at": created_at,
+        "candidate_id": candidate_id,
+    }))
+    .expect("an absorb_pending cursor always serializes")
+}
+
+fn decode_absorb_pending_cursor(
+    raw: &str,
+    space_id: &str,
+    subject_id: &str,
+    context: Option<&str>,
+) -> Result<(String, String), SpiError> {
+    let invalid = |message: &str| {
+        SpiError::Settlement(Reject::terminal(SpokeRejectCode::CursorInvalid, message).into_spoke())
+    };
+    let decoded: AbsorbPendingCursor = serde_json::from_str(raw)
+        .map_err(|_| invalid("absorb_pending cursor is not a valid cursor"))?;
+    if decoded.v != 1
+        || decoded.op != "absorb_pending"
+        || decoded.space_id != space_id
+        || decoded.subject_id != subject_id
+        || decoded.context.as_deref() != context
+        || decoded.created_at.is_empty()
+        || decoded.candidate_id.is_empty()
+    {
+        return Err(invalid(
+            "absorb_pending cursor does not belong to this request",
+        ));
+    }
+    Ok((decoded.created_at, decoded.candidate_id))
 }
 
 /// The candidate's own placement, read back as the recall selection it admits.

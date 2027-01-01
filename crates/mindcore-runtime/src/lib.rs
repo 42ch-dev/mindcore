@@ -75,7 +75,7 @@ pub use mind::Deliberation;
 pub use mind::{
     Capture, CognitionAppendOutcome, CognitionAppendRequest, KnowledgePutOutcome,
     KnowledgeRetireOutcome, MemoryWriteOutcome, MemoryWriteReceipt, MemoryWriteReceiptState, Mind,
-    MindEscalation, Recall, ReindexVectorsReport, WriteLintRequest,
+    MindEscalation, Recall, ReindexVectorsReport, RetentionCompactionReport, WriteLintRequest,
 };
 #[cfg(feature = "spoke")]
 pub use mindcore_base::boundary::CallerId;
@@ -106,7 +106,7 @@ pub use mindcore_sqlite::vectors::identity_hash;
 pub use mindcore_sqlite::{
     directory_leaf, is_tenant_token, regular_file_leaf, storage_leaf, AccessMode,
     KnowledgeEntryPage, KnowledgeHistoryChain, KnowledgeHistoryNode, KnowledgeRetiredEntry,
-    KnowledgeRetiredPage, MindStore, OpenMode, TenantAuthorities, TenantDb,
+    KnowledgeRetiredPage, MindStore, OpenMode, RetentionStats, TenantAuthorities, TenantDb,
 };
 #[cfg(feature = "spoke")]
 pub use mindcore_sqlite::{SchemaRefusal, SchemaRefusalKind, StoreError};

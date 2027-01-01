@@ -78,7 +78,9 @@ use std::future::Future;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use spoke_operations::{SpokeReject, SpokeRejectCode};
+use spoke_operations::SpokeReject;
+#[cfg(feature = "deliberation")]
+use spoke_operations::SpokeRejectCode;
 #[cfg(feature = "deliberation")]
 use spoke_schemas::data::cognition::{CognitionReference, CognitionTarget};
 use spoke_schemas::ops::memory_candidates_review_request::Decision;

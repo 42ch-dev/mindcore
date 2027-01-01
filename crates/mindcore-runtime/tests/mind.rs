@@ -2643,6 +2643,210 @@ async fn a_space_level_verdict_settles_with_the_mind_context_and_derives_its_sta
     );
 }
 
+struct CountingVerdictReasoner {
+    calls: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl mindcore_spi::Reasoner for CountingVerdictReasoner {
+    async fn reason_structured(
+        &self,
+        request: mindcore_spi::StructuredReasonRequest<'_>,
+    ) -> Result<Value, SpiError> {
+        assert_eq!(
+            request.task_kind,
+            mindcore_spi::CognitiveTaskKind::Deliberate
+        );
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(prior_basis_verdict())
+    }
+}
+
+#[cfg(feature = "deliberation")]
+#[tokio::test]
+async fn keyed_deliberate_records_its_receipt_and_replays_without_the_reasoner() {
+    let dir = TempDir::new().expect("temporary root");
+    let authorities = Arc::new(ok(mindcore_sqlite::TenantAuthorities::open(
+        dir.path().join("tenants"),
+    )
+    .await));
+    let authority = ok(authorities.for_tenant("acme").await);
+    let store = MindStore::from_tenant(
+        &authority,
+        mindcore_runtime::HostServices::single_threaded(),
+    );
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    let repos = Arc::new(mindcore_runtime::spoke::entry::TenantRepos::new(
+        Arc::clone(&authorities),
+    ));
+    let principal: mindcore_runtime::Principal = serde_json::from_value(json!({
+        "principal_id": OWNER,
+        "extensions": {"mindcore": {"tenant": "acme"}},
+    }))
+    .expect("the host principal");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let handle = ok(Mind::open_authenticated(&store, principal, created.id.as_str(), &repos).await)
+        .with_providers(MindProviders {
+            reasoner: Some(Arc::new(CountingVerdictReasoner {
+                calls: Arc::clone(&calls),
+            })),
+            policy_hook: Some(Arc::new(AutoPolicy)),
+            ..MindProviders::default()
+        })
+        .with_journal_publisher(journal_dir(dir.path().join("journal")));
+    let target = cognition_target(&created.carrier_entry_id);
+    let evidence = [mindcore_spi::Evidence {
+        id: "ev_gate",
+        text: "the north gate is closed at dusk",
+    }];
+    let deliberation = Deliberation {
+        target: &target,
+        evidence: &evidence,
+        timeout: std::time::Duration::from_secs(5),
+        idempotency_key: Some("del-key-1"),
+    };
+
+    let first = ok(handle.deliberate(&deliberation).await);
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "one reasoner call settles the keyed deliberation"
+    );
+    let first_record_id = match &first {
+        mindcore_spi::DeliberateOutcome::Settled { record, .. } => {
+            serde_json::to_value(record).expect("record json")["record_id"].clone()
+        }
+        other => panic!("expected a settled deliberation, got {other:?}"),
+    };
+
+    let replay = ok(handle.deliberate(&deliberation).await);
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "a same-key replay invokes no reasoner"
+    );
+    let replay_record_id = match &replay {
+        mindcore_spi::DeliberateOutcome::Settled { record, .. } => {
+            serde_json::to_value(record).expect("record json")["record_id"].clone()
+        }
+        other => panic!("expected a settled replay, got {other:?}"),
+    };
+    assert_eq!(first_record_id, replay_record_id);
+
+    let receipt = ok(handle
+        .memory_write_receipt("mindcore.deliberate", "del-key-1")
+        .await)
+    .expect("keyed deliberate recorded a receipt under its key");
+    match receipt.state {
+        mindcore_runtime::MemoryWriteReceiptState::Committed { .. } => {}
+        other => panic!("expected a committed deliberate receipt, got {other:?}"),
+    }
+}
+
+fn journal_row(space: &str, subject: &str, op: &str, state: &str, stamp: &str) -> MemoryJournalRow {
+    MemoryJournalRow {
+        seq: 0,
+        receipt_id: mint("rct"),
+        space_id: SpaceId::new(space),
+        subject_id: SubjectId::new(subject),
+        requester: CallerId::new(OWNER),
+        operation: op.to_string(),
+        idempotency_key: None,
+        state: state.to_string(),
+        targets: Vec::new(),
+        result: None,
+        created_at: stamp.to_string(),
+        updated_at: stamp.to_string(),
+    }
+}
+
+#[tokio::test]
+async fn retention_stats_counts_only_applied_escalation_markers_and_prune_keeps_unsettled_rows() {
+    let (_dir, store) = fixture().await;
+    let owner = CallerId::new(OWNER);
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    let old = (Utc::now() - chrono::Duration::days(40))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let rows = [
+        journal_row(
+            created.id.as_str(),
+            "subj_retention",
+            "mindcore.absorb.escalation",
+            "applied",
+            &old,
+        ),
+        journal_row(
+            created.id.as_str(),
+            "subj_retention",
+            "mindcore.absorb.escalation",
+            "pending",
+            &old,
+        ),
+        journal_row(
+            created.id.as_str(),
+            "subj_retention",
+            "mindcore.consolidate.escalation",
+            "quarantined",
+            &old,
+        ),
+        journal_row(
+            created.id.as_str(),
+            "subj_retention",
+            "mindcore.deliberate.escalation",
+            "deferred",
+            &old,
+        ),
+        journal_row(
+            created.id.as_str(),
+            "subj_retention",
+            "mindcore.absorb.decision",
+            "applied",
+            &old,
+        ),
+    ];
+    let mut lease = store.connection().acquire().await.expect("conn");
+    let mut tx = lease.transaction().await.expect("begin");
+    for row in &rows {
+        SqliteMemoryRepository
+            .insert_journal_intent(&mut tx, row)
+            .await
+            .expect("insert journal row");
+    }
+    tx.commit().await.expect("commit");
+    drop(lease);
+
+    let handle = ok(Mind::open(&store, &owner, &created.id).await);
+    let stats = ok(handle.retention_stats().await);
+    assert_eq!(
+        stats.escalation_markers, 1,
+        "only the applied escalation row counts as a marker"
+    );
+    assert_eq!(
+        stats.applied_journal_rows, 2,
+        "applied rows count every applied op"
+    );
+    assert_eq!(
+        stats.unsettled_journal_rows, 3,
+        "pending, quarantined and deferred rows are unsettled"
+    );
+
+    let report = ok(handle.compact_retention(Utc::now()).await);
+    assert_eq!(
+        report.applied_journal_rows_pruned, 1,
+        "only the over-cutoff applied non-protected row is pruned"
+    );
+    let stats = ok(handle.retention_stats().await);
+    assert_eq!(
+        stats.escalation_markers, 1,
+        "the applied escalation marker survives compaction"
+    );
+    assert_eq!(
+        stats.unsettled_journal_rows, 3,
+        "non-applied escalation rows survive compaction"
+    );
+    assert_eq!(stats.applied_journal_rows, 1);
+}
+
 #[tokio::test]
 async fn an_intent_that_arrives_after_the_snapshot_refuses_the_commit() {
     let (_dir, store) = fixture().await;
@@ -9841,6 +10045,164 @@ async fn an_unrelated_grant_receipt_refusal_is_identical_across_lookup_states() 
     assert_eq!(retained, expected, "retained receipt refusal");
     assert_eq!(absent, expected, "absent key refusal");
     assert_eq!(reclaimed, expected, "reclaimed key refusal");
+}
+
+struct CountingDropReasoner {
+    calls: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl mindcore_spi::Reasoner for CountingDropReasoner {
+    async fn reason_structured(
+        &self,
+        _request: mindcore_spi::StructuredReasonRequest<'_>,
+    ) -> Result<Value, SpiError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(json!({
+            "action": "drop",
+            "rationale": "cursor regression fixture",
+            "evidence_ids": []
+        }))
+    }
+}
+
+#[tokio::test]
+async fn absorb_pending_rejects_malformed_and_cross_scope_cursors_without_calling_the_reasoner() {
+    use mindcore_runtime::AbsorbPendingRequest;
+
+    let dir = TempDir::new().expect("tempdir");
+    let store = MindStore::open(&dir.path().join("mind.sqlite3"))
+        .await
+        .expect("open store");
+    let owner = CallerId::new(OWNER);
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    let other = ok(minds::create(
+        &store,
+        &CreateMind {
+            mind_id: Some(MindId::new("mind_cursor_other")),
+            display_name: Some("Other".to_string()),
+            owner: CallerId::new(OWNER),
+        },
+    )
+    .await);
+
+    let base = ok(Mind::open(&store, &owner, &created.id).await);
+    ensure_subject(&store, created.id.as_str()).await;
+    ensure_subject(&store, other.id.as_str()).await;
+    for (key, text) in [
+        ("cursor-a-1", "first pending candidate in the primary space"),
+        (
+            "cursor-a-2",
+            "second pending candidate in the primary space",
+        ),
+    ] {
+        ok(base.capture(&capture(key, text)).await);
+    }
+    let other_base = ok(Mind::open(&store, &owner, &other.id).await);
+    for (key, text) in [
+        ("cursor-b-1", "first pending candidate in the other space"),
+        ("cursor-b-2", "second pending candidate in the other space"),
+    ] {
+        ok(other_base.capture(&capture(key, text)).await);
+    }
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let open_with_reasoner = |mind_id: &MindId| {
+        let calls = Arc::clone(&calls);
+        let owner = owner.clone();
+        let store = &store;
+        let mind_id = mind_id.clone();
+        async move {
+            ok(Mind::open(store, &owner, &mind_id).await).with_providers(MindProviders {
+                reasoner: Some(Arc::new(CountingDropReasoner { calls })),
+                ..MindProviders::default()
+            })
+        }
+    };
+    let handle = open_with_reasoner(&created.id).await;
+    let other_handle = open_with_reasoner(&other.id).await;
+
+    let page = ok(handle
+        .absorb_pending(&AbsorbPendingRequest {
+            subject_id: SUBJECT,
+            context: None,
+            max_candidates: 1,
+            idempotency_key: "ap-cursor-a",
+            cursor: None,
+            skip_escalated: false,
+        })
+        .await);
+    let cursor = page
+        .next_cursor
+        .expect("a second pending candidate yields a next_cursor");
+    let other_page = ok(other_handle
+        .absorb_pending(&AbsorbPendingRequest {
+            subject_id: SUBJECT,
+            context: None,
+            max_candidates: 1,
+            idempotency_key: "ap-cursor-b",
+            cursor: None,
+            skip_escalated: false,
+        })
+        .await);
+    let other_cursor = other_page
+        .next_cursor
+        .expect("the other space also yields a next_cursor");
+
+    let calls_before = calls.load(Ordering::SeqCst);
+    for (key, target, subject, context, raw) in [
+        (
+            "ap-reject-malformed",
+            &handle,
+            SUBJECT,
+            None,
+            "not-a-cursor",
+        ),
+        (
+            "ap-reject-other-space",
+            &handle,
+            SUBJECT,
+            None,
+            other_cursor.as_str(),
+        ),
+        (
+            "ap-reject-subject",
+            &handle,
+            "subj_other",
+            None,
+            cursor.as_str(),
+        ),
+        (
+            "ap-reject-context",
+            &handle,
+            SUBJECT,
+            Some("other"),
+            cursor.as_str(),
+        ),
+    ] {
+        let reject = reject_of(
+            target
+                .absorb_pending(&AbsorbPendingRequest {
+                    subject_id: subject,
+                    context,
+                    max_candidates: 1,
+                    idempotency_key: key,
+                    cursor: Some(raw),
+                    skip_escalated: false,
+                })
+                .await,
+        );
+        assert_eq!(
+            reject.code,
+            SpokeRejectCode::CursorInvalid,
+            "{key} must fail closed with CURSOR_INVALID"
+        );
+    }
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        calls_before,
+        "rejected cursors never invoke the reasoner"
+    );
 }
 
 #[tokio::test]

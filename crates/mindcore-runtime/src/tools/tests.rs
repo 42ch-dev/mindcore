@@ -1609,6 +1609,7 @@ async fn advertised_input_schemas_match_the_decoded_arguments() {
                 tokens_used: 0,
             })),
             ABSORB => fake.reply_absorb(Ok(Vec::new())),
+            ABSORB_PENDING | CONSOLIDATE => {}
             DELIBERATE => fake.reply_deliberate(Ok(DeliberateOutcome::NoChange {
                 verdict: json!({}),
                 judgment: judgment(),
@@ -1624,11 +1625,26 @@ async fn advertised_input_schemas_match_the_decoded_arguments() {
         if capability_id == DELIBERATE {
             arguments["timeout_ms"] = json!(30_000);
         }
-        expect_ok(
-            tool.call(capability_id, "peer-driver", arguments.clone())
-                .await,
-            &format!("{capability_id}: the manifest's own minimal argument"),
-        );
+        if matches!(capability_id, ABSORB_PENDING | CONSOLIDATE) {
+            // The manifest's minimal argument decodes, then the absent served Mind refuses it:
+            // an InvalidInput here would mean the advertised schema and the decoder disagree.
+            let reject = expect_reject(
+                tool.call(capability_id, "peer-driver", arguments.clone())
+                    .await,
+                &format!("{capability_id}: the manifest's own minimal argument"),
+            );
+            assert_eq!(
+                reject.code,
+                SpokeRejectCode::InternalError,
+                "{capability_id}: {reject:?}"
+            );
+        } else {
+            expect_ok(
+                tool.call(capability_id, "peer-driver", arguments.clone())
+                    .await,
+                &format!("{capability_id}: the manifest's own minimal argument"),
+            );
+        }
 
         let required: Vec<String> = input["required"]
             .as_array()
@@ -1693,6 +1709,29 @@ async fn advertised_input_schemas_match_the_decoded_arguments() {
             .is_none(),
         "a refused member is never advertised"
     );
+}
+
+/// The self-loop tools need a served Mind: a workflow-only assembly refuses them rather than
+/// inventing one.
+#[tokio::test]
+async fn self_loop_tools_refuse_without_a_served_mind() {
+    let tool = tools(Arc::new(Fake::default())).await;
+    for capability_id in [ABSORB_PENDING, CONSOLIDATE] {
+        let reject = expect_reject(
+            tool.call(
+                capability_id,
+                "peer-driver",
+                json!({
+                    "space_id": "spc_1",
+                    "subject_id": "subj_1",
+                    "idempotency_key": "k",
+                }),
+            )
+            .await,
+            "a self-loop tool without a served Mind",
+        );
+        assert_eq!(reject.code, SpokeRejectCode::InternalError);
+    }
 }
 
 /// The same response with the required `judgment` member removed: the schema must not accept it.
