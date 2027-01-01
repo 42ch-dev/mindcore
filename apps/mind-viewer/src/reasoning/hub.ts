@@ -13,7 +13,10 @@ import type {
   DiscoveryFailureView,
   DiscoveryView,
   FrameView,
+  HarnessCatalogEntryView,
+  HarnessIconView,
   HostAuthStatus,
+  IconPathView,
   ModelCatalogView,
   ProfileBindingView,
   ProviderKind,
@@ -31,6 +34,9 @@ export type SessionProfile = SessionProfileView;
 export type HostAuth = HostAuthStatus;
 export type Delivery = "blocked" | "sent";
 export type { DiscoveryFailureReason, DiscoveryFailureView };
+export type HarnessCatalogEntry = HarnessCatalogEntryView;
+export type HarnessIcon = HarnessIconView;
+export type HarnessIconPath = IconPathView;
 
 /** Sanitized failure causes propagated to run status UI without raw refusal codes. */
 export type TurnFailureCause =
@@ -716,4 +722,44 @@ export async function openSession(
     throw hubError(error);
   }
   return new HubSession(raw, options.profile);
+}
+
+// Static brand wrappers: resolved from the generated manifest without opening or discovering a hub.
+function copyHarnessEntry(entry: HarnessCatalogEntryView): HarnessCatalogEntry {
+  return {
+    ...entry,
+    aliases: [...entry.aliases],
+    transports: [...entry.transports],
+    profiles: [...entry.profiles],
+    accentColor: { ...entry.accentColor },
+  };
+}
+
+function copyHarnessIcon(icon: HarnessIconView): HarnessIcon {
+  return {
+    ...icon,
+    paths: icon.paths.map((path) => ({ ...path })),
+  };
+}
+
+/** Returns a defensive copy of the static harness presentation catalog. */
+export function harnessCatalog(): HarnessCatalogEntry[] {
+  return AgentsHub.harnessCatalog().map(copyHarnessEntry);
+}
+
+/** Returns a defensive copy of one harness entry resolved by id or alias, or null when unknown. */
+export function harnessMeta(idOrAlias: string): HarnessCatalogEntry | null {
+  const meta = AgentsHub.harnessMeta(idOrAlias);
+  return meta === null ? null : copyHarnessEntry(meta);
+}
+
+/** Returns a defensive copy of one harness icon resolved by id or alias, or null when unknown. */
+export function harnessIcon(idOrAlias: string): HarnessIcon | null {
+  const icon = AgentsHub.harnessIcon(idOrAlias);
+  return icon === null ? null : copyHarnessIcon(icon);
+}
+
+/** Returns a defensive copy of a harness icon, falling back to a monogram for unknown ids. */
+export function harnessIconOrFallback(idOrAlias: string, displayName?: string | null): HarnessIcon {
+  return copyHarnessIcon(AgentsHub.harnessIconOrFallback(idOrAlias, displayName ?? null));
 }
