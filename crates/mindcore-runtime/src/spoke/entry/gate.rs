@@ -302,6 +302,29 @@ pub(crate) async fn write_declared_with_replay(
     }
     match steps(connection, store, request, services, anchors).await {
         SpokeResult::Ok((Receipt::Unknown, _)) => unsettled(),
+        SpokeResult::Ok((receipt, replayed)) => {
+            let published = matches!(
+                &receipt,
+                Receipt::Committed(outcomes) | Receipt::Incomplete(outcomes)
+                    if outcomes.iter().any(|outcome| outcome.published)
+            );
+            if published {
+                if let Some(collection) = request
+                    .targets
+                    .first()
+                    .map(|target| target.collection.as_str())
+                {
+                    // Best-effort: the publication is already committed, so a refused catch-up
+                    // never changes the answer; the next read surfaces the stale projection and
+                    // explicit recovery repairs it.
+                    let _ = crate::spoke::served_knowledge::catch_up_and_refresh(
+                        connection, store, collection,
+                    )
+                    .await;
+                }
+            }
+            SpokeResult::Ok((receipt, replayed))
+        }
         other => other,
     }
 }

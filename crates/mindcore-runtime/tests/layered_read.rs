@@ -344,6 +344,28 @@ impl Harness {
             catch_up_collection(&self.connection, self.store.as_ref(), collection).await,
             "the projection walk",
         );
+        let connection = self.connection.clone();
+        expect_ok(
+            mindcore_runtime::spoke::entry::evidence::refresh(
+                &self.connection,
+                self.store.as_ref(),
+                &[],
+                |document, version| {
+                    let connection = connection.clone();
+                    let document = document.clone();
+                    async move {
+                        mindcore_runtime::spoke::entry::evidence::projected_shape(
+                            &connection,
+                            &document,
+                            version,
+                        )
+                        .await
+                    }
+                },
+            )
+            .await,
+            "the derived refresh",
+        );
     }
 
     /// Write `entry_id`'s own entry row with `owner-private` disclosure, the way the write gate

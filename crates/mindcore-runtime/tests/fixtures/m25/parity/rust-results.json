@@ -132,15 +132,22 @@
         "value": {
           "card": {
             "canonical_path": "docs",
-            "children": 3,
+            "children": 4,
             "depth": 1,
             "kind": null,
             "name": "docs",
             "node_kind": "collection",
             "parent": null,
-            "summary": "docs: 3 document(s)"
+            "summary": "docs: 4 document(s)"
           },
           "children": [
+            {
+              "canonical_path": "docs/spec.delete",
+              "entry_id": "spec.delete",
+              "kind": null,
+              "node_kind": "document",
+              "version": 1
+            },
             {
               "canonical_path": "docs/spec.p3.md",
               "entry_id": "spec.p3",

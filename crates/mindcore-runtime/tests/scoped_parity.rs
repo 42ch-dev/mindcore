@@ -793,8 +793,8 @@ async fn advance_document(
         .publish(&attempt, &staged)
         .await
         .map_err(|error| format!("a published revision advance: {error:?}"))?;
-    match catch_up_collection(connection, store.as_ref(), &collection).await {
-        SpokeResult::Ok(_) => {}
+    match project_and_refresh(connection, store.as_ref(), &collection).await {
+        SpokeResult::Ok(()) => {}
         SpokeResult::Reject(reject) => {
             return Err(format!(
                 "the projection walk after the revision advance: {reject:?}"
@@ -802,6 +802,41 @@ async fn advance_document(
         }
     }
     Ok(())
+}
+
+/// Project and refresh one collection after an out-of-band publish: the explicit recovery a
+/// read now expects instead of performing it itself.
+async fn project_and_refresh(
+    connection: &ConnectionHandle,
+    store: &mindcore_runtime::knowledge::store::GitDocumentStore,
+    collection: &str,
+) -> SpokeResult<()> {
+    if let SpokeResult::Reject(reject) = catch_up_collection(connection, store, collection).await {
+        return SpokeResult::Reject(reject);
+    }
+    let owned = connection.clone();
+    match mindcore_runtime::spoke::entry::evidence::refresh(
+        connection,
+        store,
+        &[],
+        |document, version| {
+            let connection = owned.clone();
+            let document = document.clone();
+            async move {
+                mindcore_runtime::spoke::entry::evidence::projected_shape(
+                    &connection,
+                    &document,
+                    version,
+                )
+                .await
+            }
+        },
+    )
+    .await
+    {
+        SpokeResult::Ok(_) => SpokeResult::Ok(()),
+        SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+    }
 }
 
 /// One stored knowledge row's payload, as the store holds it.
@@ -1436,7 +1471,7 @@ async fn publish_document(
     tx.commit().await.expect("commit the disclosure row");
     drop(lease);
     expect_ok(
-        catch_up_collection(connection, store, collection).await,
+        project_and_refresh(connection, store, collection).await,
         "the projection walk",
     );
 }

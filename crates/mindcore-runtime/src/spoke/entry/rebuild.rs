@@ -7,10 +7,12 @@
 //! serving never drops a projection it could have caught up.
 //!
 //! The drop is by name ([`projection::drop_derived`]), so an authoritative table is unreachable
-//! even by mistake; the replay is [`catch_up_collection`] over the store's own collection
+//! even by mistake; the replay is [`catch_up_collection_walk`] over the store's own collection
 //! inventory, so every head has no cursor left to fence against and is adopted from its root.
 //! Because the drop takes the cursors with it, a rebuild also clears the `desync` window: the
-//! refusal is a cursor-only state, and a rebuild has none left to refuse.
+//! refusal is a cursor-only state, and a rebuild has none left to refuse. The replay runs without
+//! the walk's refresh because the per-document evidence pass below and the gap-aware discharge own
+//! the refresh obligations.
 
 use std::collections::BTreeSet;
 
@@ -19,7 +21,7 @@ use mindcore_sqlite::projection;
 use mindcore_sqlite::ConnectionHandle;
 use spoke_operations::{spoke_reject, SpokeRejectCode, SpokeResult};
 
-use super::catchup::{catch_up_collection, CatchUpOutcome, CollectionOutcome};
+use super::catchup::{catch_up_collection_walk, CatchUpOutcome, CollectionOutcome};
 use super::evidence;
 
 /// What one rebuild did: the derived tables it emptied and what each collection's replay
@@ -40,9 +42,9 @@ pub struct RebuildOutcome {
 /// Drop the derived set by name, then replay every head from its root (§5.3).
 ///
 /// The store's collection inventory is read after the drop, and the replay is the same
-/// collection-scope invocation a search runs (§4.1, §5.2), so a rebuilt row is the row the walk
-/// would have written at the active compiler version — invariant 1's "a function of the chain"
-/// is what makes the two agree.
+/// collection-scope walk explicit recovery runs (§4.1, §5.2), so a rebuilt row is the row the
+/// walk would have written at the active compiler version — invariant 1's "a function of the
+/// chain" is what makes the two agree.
 ///
 /// The replay restores only the projection's half of the dropped set: `finding_evidence` is
 /// dropped with the rest, its `cited_*` shapes with it, so the walk alone leaves every document
@@ -86,7 +88,7 @@ pub async fn rebuild(
     // Every document the replay advanced, at the version the replay recorded.
     let mut advanced: Vec<(String, String, u64)> = Vec::new();
     for collection in &collections {
-        match catch_up_collection(connection, store, collection).await {
+        match catch_up_collection_walk(connection, store, collection).await {
             SpokeResult::Ok(outcome) => {
                 for (document, answer) in &outcome.documents {
                     if let CatchUpOutcome::Applied { advanced: moved } = answer {

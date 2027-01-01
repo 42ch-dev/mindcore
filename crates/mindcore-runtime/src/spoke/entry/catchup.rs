@@ -12,15 +12,16 @@
 //!
 //! The seam opens no repository of its own (compass D11): its caller resolves the tenant's warmed
 //! store through `TenantRepos` once it knows a head exists, so a document with no head is
-//! never the reason a leaf is created. And nothing here calls the derived plan (compass D16):
-//! [`CatchUpOutcome`] is the whole answer, and `Applied` carries every `(document, version)` the
-//! walk moved, which is the list the derived refresh hangs off.
+//! never the reason a leaf is created. And [`catch_up`] itself calls no derived plan (compass
+//! D16): [`CatchUpOutcome`] is the whole answer, and `Applied` carries every `(document, version)`
+//! the walk moved, which is the list the derived refresh hangs off.
 //!
 //! [`catch_up_collection`] is the collection-scope invocation of §4.1 and §5.2: it enumerates the
-//! collection's head refs once and drives one [`catch_up`] per head, so a head published before
-//! any cursor row existed is adopted by a replay from its root. The enumeration is counted
-//! separately from the replay it triggers (AC5): the count is the discovery cost a later
-//! measurement reports, and no instrumentation is needed to recover it.
+//! collection's head refs once, drives one [`catch_up`] per head, so a head published before any
+//! cursor row existed is adopted by a replay from its root, and then refreshes the derived
+//! evidence for everything the walk advanced, discharging `projection_refresh_pending`. The
+//! enumeration is counted separately from the replay it triggers (AC5): the count is the discovery
+//! cost a later measurement reports, and no instrumentation is needed to recover it.
 
 use std::collections::BTreeMap;
 
@@ -341,8 +342,9 @@ pub struct CollectionOutcome {
     pub documents: Vec<(DocumentRef, CatchUpOutcome)>,
 }
 
-/// Ensure a whole collection is projected: enumerate its head refs once, adopt every head with no
-/// cursor, and catch up every lagging one (§4.1, §5.2).
+/// Ensure a whole collection is projected and its derived evidence refreshed: enumerate its head
+/// refs once, adopt every head with no cursor, catch up every lagging one, then refresh the
+/// derived lineage for everything the walk advanced (§4.1, §5.2).
 ///
 /// The enumeration is the discovery side and the per-document walk is the replay side; the two are
 /// counted apart, so a head published before any cursor row existed is found and replayed from its
@@ -352,7 +354,51 @@ pub struct CollectionOutcome {
 /// a read that names it catches it up directly (§4.2). A `Desync` is carried in `documents` rather
 /// than aborting the collection — §2.2 refuses one document, not the invocation — while a storage
 /// refusal propagates, because a listing that failed is not an empty collection.
+///
+/// The refresh discharges every obligation the walk recorded in `projection_refresh_pending`, so
+/// explicit recovery never leaves a pending row behind. An anchor the refresh cannot classify
+/// refuses with `evidence_unclassifiable`, as a read's refresh does. The explicit rebuild runs
+/// [`catch_up_collection_walk`] instead, because it classifies every document itself and owns its
+/// own discharge rules.
 pub async fn catch_up_collection(
+    connection: &ConnectionHandle,
+    store: &GitDocumentStore,
+    collection: &str,
+) -> SpokeResult<CollectionOutcome> {
+    let outcome = match catch_up_collection_walk(connection, store, collection).await {
+        SpokeResult::Ok(outcome) => outcome,
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    let mut advanced = Vec::new();
+    for (_, answer) in &outcome.documents {
+        if let CatchUpOutcome::Applied { advanced: moved } = answer {
+            advanced.extend(moved.clone());
+        }
+    }
+    match super::evidence::refresh(connection, store, &advanced, |document, version| {
+        let connection = connection.clone();
+        let document = document.clone();
+        async move { super::evidence::projected_shape(&connection, &document, version).await }
+    })
+    .await
+    {
+        SpokeResult::Ok(rebuilt) => match super::evidence::unclassifiable(
+            rebuilt
+                .iter()
+                .flat_map(|rebuilt| rebuilt.unclassifiable.iter()),
+        ) {
+            Some(reject) => SpokeResult::Reject(reject),
+            None => SpokeResult::Ok(outcome),
+        },
+        SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+    }
+}
+
+/// The walk half of [`catch_up_collection`], without the derived refresh: enumerate the
+/// collection's head refs once, adopt every head with no cursor, and catch up every lagging one
+/// (§4.1). The explicit rebuild calls this because its per-document evidence pass and its
+/// gap-aware discharge own the refresh obligations.
+pub(crate) async fn catch_up_collection_walk(
     connection: &ConnectionHandle,
     store: &GitDocumentStore,
     collection: &str,
