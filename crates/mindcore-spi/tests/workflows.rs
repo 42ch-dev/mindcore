@@ -1343,7 +1343,7 @@ async fn current_read_refusal_propagates() {
 }
 
 #[tokio::test]
-async fn reasoner_permutation_reranks_the_hybrid_page() {
+async fn queried_recall_ignores_the_reasoner_and_keeps_hybrid_order() {
     let page = snapshot(
         vec![
             record("rec_b", "the market opens at dawn", 1),
@@ -1388,12 +1388,12 @@ async fn reasoner_permutation_reranks_the_hybrid_page() {
             },
         )
         .await
-        .expect("reranked pack");
-    assert_eq!(ids(&pack), ["rec_b", "rec_c", "rec_a"]);
+        .expect("queried pack");
+    assert_eq!(ids(&pack), ids(&without_reasoner));
 }
 
 #[tokio::test]
-async fn reasoner_may_not_widen_or_repeat_the_page() {
+async fn queried_recall_ignores_a_malformed_reasoner_reply() {
     let page = snapshot(
         vec![
             record("rec_a", "the north gate is closed", 1),
@@ -1407,7 +1407,7 @@ async fn reasoner_may_not_widen_or_repeat_the_page() {
     };
     let workflows = SpiMindWorkflows::new(StubBinding::new(vec![page]));
 
-    let error = workflows
+    let pack = workflows
         .recall_context(
             &principal(),
             &request(Some("north gate")),
@@ -1421,9 +1421,9 @@ async fn reasoner_may_not_widen_or_repeat_the_page() {
             },
         )
         .await
-        .expect_err("a widened permutation must be refused");
+        .expect("queried recall does not invoke the reasoner");
 
-    assert!(matches!(error, SpiError::InvalidReasonerOutput(_)));
+    assert_eq!(ids(&pack), ["rec_a", "rec_b"]);
 }
 
 fn pending_candidate() -> MemoryCandidate {
@@ -1885,6 +1885,7 @@ impl PolicyHook for RecordingPolicy {
             SettlementDraft::ConsolidateCognition { proposed } => {
                 json!({ "kind": "consolidate_cognition", "proposed": proposed })
             }
+            _ => json!({ "kind": "other" }),
         };
         self.seen.lock().expect("seen").push(seen);
         Ok(self.decision.clone())
@@ -2693,6 +2694,7 @@ impl DeliberateDouble {
                 records: vec![record("rec_gate", "the north gate is closed", revision)],
                 cognition: Vec::new(),
                 carrier_revision: 1,
+                mind_state: None,
             },
             snapshots: Arc::new(AtomicUsize::new(0)),
             results: Mutex::new(std::collections::VecDeque::new()),
@@ -6084,8 +6086,11 @@ impl WorkflowBinding for FullAbsorbDouble {
         _subject_id: &str,
         _context: Option<&str>,
         _limit: usize,
-    ) -> Result<(Vec<String>, bool), SpiError> {
-        Ok((self.listed_ids.clone(), self.list_has_more))
+        _cursor: Option<&str>,
+        _skip_escalated: bool,
+    ) -> Result<(Vec<String>, bool, Option<String>), SpiError> {
+        let next_cursor = self.list_has_more.then(|| "cursor_next".to_string());
+        Ok((self.listed_ids.clone(), self.list_has_more, next_cursor))
     }
     async fn record_candidate_escalation(
         &self,
@@ -6399,6 +6404,8 @@ async fn absorb_pending_validates_inputs_and_processes_sequentially_with_escalat
         context: Some("ctx_a"),
         max_candidates: 2,
         idempotency_key: "sweep_1",
+        cursor: None,
+        skip_escalated: false,
     };
 
     // Missing reasoner -> ReasonerUnavailable.
@@ -6518,6 +6525,8 @@ async fn absorb_pending_short_circuits_recorded_escalation_without_calling_reaso
         context: None,
         max_candidates: 2,
         idempotency_key: "sweep_replay",
+        cursor: None,
+        skip_escalated: false,
     };
 
     let report = workflows
@@ -6612,6 +6621,7 @@ fn consolidate_snapshot() -> ConsolidateSnapshot {
         mind_state: Some(json!({ "summary": "derived state" })),
         carrier_revision: 4,
         has_more: false,
+        carrier_holder: None,
     }
 }
 
@@ -6622,6 +6632,7 @@ fn consolidate_request(target: ConsolidateTarget) -> ConsolidateRequest<'static>
         max_records: 32,
         target,
         idempotency_key: "consolidate-key-1",
+        cursor: None,
     }
 }
 
@@ -6957,8 +6968,9 @@ impl WorkflowBinding for ConsolidateBinding {
         _subject_id: &str,
         _context: Option<&str>,
         _max_records: usize,
-    ) -> Result<ConsolidateSnapshot, SpiError> {
-        Ok(self.snapshot.clone())
+        _cursor: Option<&str>,
+    ) -> Result<(ConsolidateSnapshot, Option<String>), SpiError> {
+        Ok((self.snapshot.clone(), None))
     }
 
     async fn consolidate_vectors(
@@ -6968,6 +6980,7 @@ impl WorkflowBinding for ConsolidateBinding {
         _subject_id: &str,
         _context: Option<&str>,
         _max_records: usize,
+        _cursor: Option<&str>,
         _identity: &EmbeddingIdentity,
         expected: &[PageFact],
     ) -> Result<PageVectors, SpiError> {
@@ -7128,8 +7141,9 @@ async fn consolidate_accepts_all_four_closed_actions() {
             entry,
             cited_record_ids,
             supersedes_entry_id,
+            expected_superseded_revision,
         } => {
-            let digest = blake3::hash(b"spc_1|subj_1|consolidate-key-1|0")
+            let digest = blake3::hash(b"spc_1|subj_1|rec_backup_1,rec_backup_2")
                 .to_hex()
                 .to_string();
             assert_eq!(entry.entry_id, format!("ke_consolidate_{}", &digest[..16]));
@@ -7169,6 +7183,7 @@ async fn consolidate_accepts_all_four_closed_actions() {
                 vec!["rec_backup_1".to_string(), "rec_backup_2".to_string()]
             );
             assert_eq!(supersedes_entry_id.as_deref(), Some("ke_stale"));
+            assert_eq!(*expected_superseded_revision, Some(1));
         }
         other => panic!("expected a distillation, got {other:?}"),
     }
@@ -7198,6 +7213,7 @@ async fn consolidate_accepts_all_four_closed_actions() {
                     rationale: "Records disagree on retention.".to_string(),
                     cited_ids: vec!["rec_backup_1".to_string()],
                     proposed_action: None,
+                    proposed_draft: None,
                 }
             );
         }
@@ -7628,7 +7644,7 @@ async fn default_consolidation_legs_refuse_with_capability_port_missing() {
     let binding = RefusingBinding(SpiError::InvalidInput("refused".to_string()));
     let principal = principal();
     let error = binding
-        .consolidate_snapshot(&principal, "spc_1", "subj_1", None, 32)
+        .consolidate_snapshot(&principal, "spc_1", "subj_1", None, 32, None)
         .await
         .expect_err("default snapshot leg refuses");
     assert!(matches!(
@@ -7642,7 +7658,16 @@ async fn default_consolidation_legs_refuse_with_capability_port_missing() {
         dim: 2,
     };
     let error = binding
-        .consolidate_vectors(&principal, "spc_1", "subj_1", None, 32, &identity, &[])
+        .consolidate_vectors(
+            &principal,
+            "spc_1",
+            "subj_1",
+            None,
+            32,
+            None,
+            &identity,
+            &[],
+        )
         .await
         .expect_err("default vectors leg refuses");
     assert!(matches!(

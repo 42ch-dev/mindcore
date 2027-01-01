@@ -302,6 +302,16 @@ path = "tests/scoped_read.rs"
 required-features = ["spoke"]
 
 [[test]]
+name = "self_loop_convergence"
+path = "tests/self_loop_convergence.rs"
+required-features = ["spoke", "deliberation"]
+
+[[test]]
+name = "self_loop_safety"
+path = "tests/self_loop_safety.rs"
+required-features = ["spoke", "deliberation"]
+
+[[test]]
 name = "served_knowledge"
 path = "tests/served_knowledge.rs"
 required-features = ["spoke"]

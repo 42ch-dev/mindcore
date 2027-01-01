@@ -64,21 +64,21 @@ pub use routing::{
     ShortIdEntry, ShortIdTable, CONTRACT_DIGEST, DECISION_SCHEMA_TEMPLATE, DIRECTIVE_GRAMMAR,
     PROMPT_SKELETON, VALIDATOR_VERSION,
 };
-#[cfg(feature = "deliberation")]
-pub use workflows::DeliberateSnapshot;
 pub use workflows::{
     pack_knowledge, page_fact, snapshot_fact, AbsorbSnapshot, CandidateLifecycle, CaptureOutcome,
     CapturedCandidate, CitedRecord, KnowledgePack, KnowledgePin, KnowledgeReadPlan, PageFact,
     PageVector, PageVectors, RecallSnapshot, RecordFill, SettledRecord, SettledRevision,
     SnapshotFact, SpiMindWorkflows, WorkflowBinding,
 };
+#[cfg(feature = "deliberation")]
+pub use workflows::{CognitionCommit, CognitionReceipt, DeliberateSnapshot};
 
 use std::future::Future;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use spoke_operations::SpokeReject;
+use spoke_operations::{SpokeReject, SpokeRejectCode};
 #[cfg(feature = "deliberation")]
 use spoke_schemas::data::cognition::{CognitionReference, CognitionTarget};
 use spoke_schemas::ops::memory_candidates_review_request::Decision;
@@ -182,6 +182,7 @@ impl Embedder for NoEmbeddings {
 /// Serialized snake_case in the wire envelope built by [`PromptReasoner`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum CognitiveTaskKind {
     /// Salience classification and decision proposal for captured candidates.
     Absorb,
@@ -278,6 +279,7 @@ where
 
 /// One settlement awaiting policy evaluation, borrowed from the workflow.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum SettlementDraft<'a> {
     /// An existing pending candidate with the decision the workflow proposes
     /// to submit to `memory.candidates.review`.
@@ -451,6 +453,7 @@ pub enum Recommendation {
 /// storage handle or an unfiltered evidence set. Every id it cites already
 /// passed the workflow's reference check against the admitted snapshot.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub enum ProposalDraft<'a> {
     /// One validated absorb decision over the prompted record page.
     Absorb {
@@ -594,6 +597,10 @@ pub struct AbsorbPendingRequest<'a> {
     pub max_candidates: usize,
     /// Base idempotency key used to derive deterministic per-candidate leg keys.
     pub idempotency_key: &'a str,
+    /// Opaque keyset cursor from a previous report's `next_cursor`.
+    pub cursor: Option<&'a str>,
+    /// Skip pending candidates that already hold a durable escalation marker.
+    pub skip_escalated: bool,
 }
 
 /// Outcome of one pending candidate processed by [`SpiMindWorkflows::absorb_pending`].
@@ -614,6 +621,8 @@ pub struct AbsorbPendingReport {
     pub items: Vec<AbsorbPendingItem>,
     /// Whether additional pending candidates remain beyond `max_candidates`.
     pub has_more: bool,
+    /// Opaque keyset cursor for the next page, when `has_more` is set.
+    pub next_cursor: Option<String>,
 }
 
 /// Which cross-layer targets an explicit consolidation call may write to.
@@ -641,6 +650,8 @@ pub struct ConsolidateRequest<'a> {
     pub target: ConsolidateTarget,
     /// Caller-supplied idempotency key for the whole call.
     pub idempotency_key: &'a str,
+    /// Opaque keyset cursor from a previous report's `next_cursor`.
+    pub cursor: Option<&'a str>,
 }
 
 /// Structured escalation detail produced when consolidation cannot settle an item.
@@ -654,6 +665,9 @@ pub struct ConsolidateEscalation {
     /// The action that could not settle, when policy held it for review.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proposed_action: Option<String>,
+    /// The held write proposal draft, when policy held a settlement for review.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposed_draft: Option<Value>,
 }
 
 /// One item outcome in a [`ConsolidateReport`].
@@ -709,6 +723,8 @@ pub struct ConsolidateReport {
     pub has_more: bool,
     /// Whether this call replayed an earlier recorded outcome.
     pub replayed: bool,
+    /// Opaque keyset cursor for the next page, when `has_more` is set.
+    pub next_cursor: Option<String>,
 }
 
 /// One authorized consolidation read: live Memory records, live Knowledge entries,
@@ -727,6 +743,8 @@ pub struct ConsolidateSnapshot {
     pub carrier_revision: u64,
     /// Whether additional live subject records remain beyond the page.
     pub has_more: bool,
+    /// The authoritative carrier holder reference, when the binding serves one.
+    pub carrier_holder: Option<Value>,
 }
 
 /// One validated consolidation proposal, before any storage write.
@@ -740,6 +758,8 @@ pub enum ConsolidateProposal {
         cited_record_ids: Vec<String>,
         /// The live Knowledge entry id this entry supersedes, when named.
         supersedes_entry_id: Option<String>,
+        /// The target Knowledge revision the snapshot observed, when superseding.
+        expected_superseded_revision: Option<u64>,
     },
     /// Append one reasoner-provided cognition record.
     AppendCognition {
@@ -766,6 +786,10 @@ pub struct ConsolidatePlan {
     pub has_more: bool,
     /// The carrier revision the snapshot served; cognition settlement CAS expects it.
     pub carrier_revision: u64,
+    /// Live snapshot Memory `(record_id, revision)` pairs for write-leg revalidation.
+    pub record_revisions: Vec<(String, u64)>,
+    /// Opaque keyset cursor for the next live Memory page, when `has_more` is set.
+    pub next_cursor: Option<String>,
 }
 
 /// One piece of supplied evidence, already admitted to the caller's scope.
@@ -813,7 +837,7 @@ pub struct DeliberateRequest<'a> {
 /// this attempt (`spoke-judgment`): the portable projection of the same verdict,
 /// its target and its revision-pinned citations.
 #[cfg(feature = "deliberation")]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum DeliberateOutcome {
     /// The verdict settled and a `MindState` was derived.
     Settled {
@@ -877,6 +901,28 @@ pub trait MindWorkflows: Send + Sync {
         lens: Option<&dyn DomainLens>,
         caps: &MindCapabilities<'_>,
     ) -> Result<DeliberateOutcome, SpiError>;
+
+    /// [`Self::deliberate`] filing its settled outcome under `receipt_key` and its
+    /// request digest in the same transaction as the cognition append. A workflow
+    /// without a keyed settlement leg refuses a supplied key.
+    #[cfg(feature = "deliberation")]
+    async fn deliberate_with_receipt(
+        &self,
+        principal: &Principal,
+        request: DeliberateRequest<'_>,
+        lens: Option<&dyn DomainLens>,
+        caps: &MindCapabilities<'_>,
+        receipt_key: Option<(mindcore_base::ir::ReceiptKey, String)>,
+    ) -> Result<DeliberateOutcome, SpiError> {
+        if receipt_key.is_some() {
+            return Err(SpiError::Settlement(SpokeReject {
+                code: SpokeRejectCode::CapabilityPortMissing,
+                message: "keyed deliberation is unavailable on this workflow".to_owned(),
+                details: None,
+            }));
+        }
+        self.deliberate(principal, request, lens, caps).await
+    }
 
     /// Assemble a routed pack: the frame's substrate plus one router call over
     /// the authorized soft candidates.

@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use mindcore_base::vectors::cosine;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use spoke_operations::{SpokeReject, SpokeRejectCode, SpokeResult};
@@ -1045,20 +1046,6 @@ fn lexical_scores(candidates: &[FactKnowledgeCandidate], terms: &[String]) -> Ve
         }
     }
     scores
-}
-
-fn cosine(left: &[f32], right: &[f32]) -> f64 {
-    let mut dot = 0.0f64;
-    let mut left_norm = 0.0f64;
-    let mut right_norm = 0.0f64;
-    for (left, right) in left.iter().zip(right) {
-        let left = f64::from(*left);
-        let right = f64::from(*right);
-        dot += left * right;
-        left_norm += left * left;
-        right_norm += right * right;
-    }
-    (dot / (left_norm.sqrt() * right_norm.sqrt())).clamp(-1.0, 1.0)
 }
 
 /// The section identity the flags name: `[collection, entry_id, section_id]`.

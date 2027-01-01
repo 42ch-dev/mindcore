@@ -1851,22 +1851,26 @@ fn composed_embedder_wires_hybrid_recall_frame_and_search_with_lexical_fallback(
     assert!(second.contains("lunch menu"), "second record: {second}");
     assert!(calls.load(Ordering::SeqCst) > calls_before_cli);
 
-    // Frame: with the embedder, retrieval.query is attached under the embedder identity, so the
-    // frame watermark reports stored record vectors under that identity. Without it, none.
+    // P3 read purity: a queried frame runs no SQLite write, so no record vector rows exist yet;
+    // the watermark names both live records with no stored identity.
     let calls_before_frame = calls.load(Ordering::SeqCst);
-    let hybrid_frame = app
+    let pure_frame = app
         .execute(&conn, frame_command(query))
         .expect("composed frame");
     assert!(calls.load(Ordering::SeqCst) > calls_before_frame);
-    let hybrid_vectors = hybrid_frame["watermark"]["memory_vectors"]
+    let pure_vectors = pure_frame["watermark"]["memory_vectors"]
         .as_array()
         .expect("memory_vectors");
-    assert!(!hybrid_vectors.is_empty());
+    assert_eq!(
+        pure_vectors.len(),
+        2,
+        "the frame names both live records: {pure_vectors:?}"
+    );
     assert!(
-        hybrid_vectors
+        pure_vectors
             .iter()
-            .any(|entry| entry.get(1).is_some_and(Value::is_string)),
-        "composed frame must carry record vectors under the embedder identity: {hybrid_vectors:?}"
+            .all(|entry| entry.get(1).is_none_or(Value::is_null)),
+        "queried recall and frame write no record vectors: {pure_vectors:?}"
     );
     let bare_frame = bare
         .execute(&conn, frame_command(query))
@@ -1879,6 +1883,35 @@ fn composed_embedder_wires_hybrid_recall_frame_and_search_with_lexical_fallback(
             .iter()
             .all(|entry| entry.get(1).is_none_or(Value::is_null)),
         "provider-free frame must carry no record vectors: {bare_vectors:?}"
+    );
+
+    // Vectors enter only through an explicit write path: reindex_vectors under the embedder.
+    let report = futures_executor::block_on(async {
+        let opened = open_mind_with(&config, composed_runtime)
+            .await
+            .expect("open mind for reindex");
+        let report = match opened.mind.reindex_vectors().await {
+            SpokeResult::Ok(report) => report,
+            SpokeResult::Reject(reject) => panic!("reindex reject: {reject:?}"),
+        };
+        opened.close().await;
+        report
+    });
+    assert_eq!(
+        report.memory_records, 2,
+        "explicit reindex embeds every live record"
+    );
+    let hybrid_frame = app
+        .execute(&conn, frame_command(query))
+        .expect("composed frame after reindex");
+    let hybrid_vectors = hybrid_frame["watermark"]["memory_vectors"]
+        .as_array()
+        .expect("memory_vectors");
+    assert!(
+        hybrid_vectors
+            .iter()
+            .any(|entry| entry.get(1).is_some_and(Value::is_string)),
+        "composed frame must carry record vectors under the embedder identity after reindex_vectors: {hybrid_vectors:?}"
     );
 
     // Search is embedder-aware: with the injected embedder the query is embedded and the matching

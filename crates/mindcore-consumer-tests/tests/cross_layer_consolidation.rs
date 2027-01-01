@@ -932,6 +932,7 @@ fn consolidate_request<'a>(
         max_records,
         target,
         idempotency_key: key,
+        cursor: None,
     }
 }
 

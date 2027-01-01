@@ -107,6 +107,7 @@ pub(crate) async fn deliberate(
         target: &target,
         evidence: &admitted,
         timeout: Duration::from_millis(u64::from(timeout_ms)),
+        idempotency_key: None,
     };
     let outcome = resolve(mind.deliberate(&deliberation).await)?;
     DeliberateOutcomeView::of(outcome)

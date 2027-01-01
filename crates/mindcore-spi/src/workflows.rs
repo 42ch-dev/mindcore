@@ -18,7 +18,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 #[cfg(feature = "deliberation")]
 use chrono::{SecondsFormat, Utc};
+#[cfg(feature = "deliberation")]
+use mindcore_base::ir::ReceiptKey;
 use mindcore_base::ir::ReviewReceiptIr;
+use mindcore_base::vectors::cosine;
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 use spoke_operations::{
@@ -26,7 +29,12 @@ use spoke_operations::{
 };
 #[cfg(feature = "deliberation")]
 use spoke_schemas::data::cognition::CognitionReference;
-use spoke_schemas::data::memory_candidate::{ConsumedCandidate, Outcome, PendingCandidate};
+use spoke_schemas::data::memory_candidate::{
+    ConsumedCandidate, Outcome, PendingCandidate, PlacementScope,
+};
+use spoke_schemas::retained_record::PlacementScope as RetainedPlacementScope;
+#[cfg(feature = "deliberation")]
+use spoke_schemas::Judgment;
 use spoke_schemas::{
     KnowledgeEntry, MemoryCandidate, MemoryCandidatesDismissRequest, MemoryCandidatesReviewRequest,
     MemoryCaptureRequest, MemoryRecallRequest, MemoryRecordsUpdateRequest, Principal,
@@ -55,12 +63,6 @@ use crate::{DeliberateOutcome, DeliberateRequest, Evidence, Recommendation};
 /// defaults; the scoring runs in memory over the bounded recall page only).
 const BM25_K1: f64 = 1.2;
 const BM25_B: f64 = 0.75;
-
-/// Fixed skeleton of the rerank leg; a lens contributes nothing here because
-/// reranking adds no domain judgement to the pack.
-const RERANK_PROMPT: &str = "Rank the supplied memory records by how directly each \
-     one serves the query. Return every record_id exactly once, most relevant \
-     first, in record_ids. Do not add, remove or repeat ids.";
 
 /// One authorized read snapshot: the single SPOKE recall page plus the pinned
 /// state of the caller's admitted knowledge set, read on one transaction.
@@ -288,9 +290,13 @@ pub trait WorkflowBinding: Send + Sync {
     }
 
     /// List up to `limit` pending candidate ids for `subject_id`, returning
-    /// `(candidate_ids, has_more)`.
+    /// `(candidate_ids, has_more, next_cursor)`.
+    ///
+    /// `cursor` is the opaque keyset cursor from a previous report's `next_cursor`;
+    /// `skip_escalated` skips candidates that already hold a durable escalation marker.
     ///
     /// Default implementation returns a `CapabilityPortMissing` refusal.
+    #[allow(clippy::too_many_arguments)]
     async fn list_pending_candidates(
         &self,
         _principal: &Principal,
@@ -298,7 +304,9 @@ pub trait WorkflowBinding: Send + Sync {
         _subject_id: &str,
         _context: Option<&str>,
         _limit: usize,
-    ) -> Result<(Vec<String>, bool), SpiError> {
+        _cursor: Option<&str>,
+        _skip_escalated: bool,
+    ) -> Result<(Vec<String>, bool, Option<String>), SpiError> {
         Err(SpiError::Settlement(SpokeReject {
             code: SpokeRejectCode::CapabilityPortMissing,
             message: "listing pending candidates is unavailable on this workflow binding"
@@ -437,6 +445,7 @@ pub trait WorkflowBinding: Send + Sync {
     /// Declared without the deliberation feature gate so the CLI default
     /// feature set compiles the consolidation contract; a binding that does
     /// not serve the leg answers a `CapabilityPortMissing` refusal.
+    #[allow(clippy::too_many_arguments)]
     async fn consolidate_snapshot(
         &self,
         _principal: &Principal,
@@ -444,7 +453,8 @@ pub trait WorkflowBinding: Send + Sync {
         _subject_id: &str,
         _context: Option<&str>,
         _max_records: usize,
-    ) -> Result<ConsolidateSnapshot, SpiError> {
+        _cursor: Option<&str>,
+    ) -> Result<(ConsolidateSnapshot, Option<String>), SpiError> {
         Err(SpiError::Settlement(SpokeReject {
             code: SpokeRejectCode::CapabilityPortMissing,
             message: "consolidation snapshot is unavailable on this workflow binding".to_owned(),
@@ -457,6 +467,7 @@ pub trait WorkflowBinding: Send + Sync {
     ///
     /// Declared with a refusing default for the same additive-feature reason
     /// as [`Self::consolidate_snapshot`].
+    #[allow(clippy::too_many_arguments)]
     async fn consolidate_vectors(
         &self,
         _principal: &Principal,
@@ -464,6 +475,7 @@ pub trait WorkflowBinding: Send + Sync {
         _subject_id: &str,
         _context: Option<&str>,
         _max_records: usize,
+        _cursor: Option<&str>,
         _identity: &EmbeddingIdentity,
         _expected: &[PageFact],
     ) -> Result<PageVectors, SpiError> {
@@ -548,6 +560,42 @@ pub trait WorkflowBinding: Send + Sync {
     ) -> Result<u64, SpiError> {
         Err(deliberation_unavailable())
     }
+
+    /// Append `record` and, when `receipt` is given, file the keyed receipt in the
+    /// same write transaction. A receipt already committed under `receipt.key` answers
+    /// its stored outcome without appending a second record.
+    ///
+    /// Declared with a refusing default for the same additive-feature reason as
+    /// [`Self::deliberate_snapshot`].
+    #[cfg(feature = "deliberation")]
+    async fn cognition_outcome_with_receipt(
+        &self,
+        principal: &Principal,
+        space_id: &str,
+        subject_id: Option<&str>,
+        holder: &CognitionReference,
+        expected_carrier_revision: u64,
+        record: Value,
+        cited: &[CitedRecord],
+        deadline: std::time::Instant,
+        receipt: Option<&CognitionReceipt>,
+    ) -> Result<CognitionCommit, SpiError> {
+        if receipt.is_some() {
+            return Err(deliberation_unavailable());
+        }
+        self.commit_cognition(
+            principal,
+            space_id,
+            subject_id,
+            holder,
+            expected_carrier_revision,
+            record,
+            cited,
+            deadline,
+        )
+        .await
+        .map(|mind_state_version| CognitionCommit::Committed { mind_state_version })
+    }
 }
 
 /// The refusal a binding that does not serve the reasoner-driven settlement leg answers with.
@@ -558,6 +606,35 @@ fn deliberation_unavailable() -> SpiError {
         message: "deliberation is unavailable on this workflow binding".to_owned(),
         details: None,
     })
+}
+
+/// The keyed receipt one settled cognition append records in its transaction.
+#[cfg(feature = "deliberation")]
+#[derive(Debug, Clone)]
+pub struct CognitionReceipt {
+    /// The receipt key the deliberation request is filed under.
+    pub key: ReceiptKey,
+    /// The digest of the request the receipt binds.
+    pub payload_digest: String,
+    /// The validated verdict of the settled attempt.
+    pub verdict: Value,
+    /// The settled cognition record.
+    pub record: CognitionRecord,
+    /// The validated judgment of the settled attempt.
+    pub judgment: Judgment,
+}
+
+/// What one keyed cognition commit did.
+#[cfg(feature = "deliberation")]
+#[derive(Debug, Clone)]
+pub enum CognitionCommit {
+    /// The append committed and left the `MindState` at this version.
+    Committed {
+        /// Version of the committed source the derived `MindState` descends from.
+        mind_state_version: u64,
+    },
+    /// A prior settlement under the same key already committed this outcome; nothing appended.
+    Replayed(Box<DeliberateOutcome>),
 }
 
 /// One deliberation read: the subject's authorized memory page and the holder
@@ -572,6 +649,8 @@ pub struct DeliberateSnapshot {
     pub cognition: Vec<Value>,
     /// The carrier revision the read served; a settlement CAS expects it.
     pub carrier_revision: u64,
+    /// A derived MindState summary, when the binding serves one.
+    pub mind_state: Option<Value>,
 }
 
 /// One absorb read: the candidate and the bounded evidence page it was decided
@@ -1118,7 +1197,7 @@ impl SpiMindWorkflows {
             ));
         }
         let composed = compose_absorb_prompt(lens, caps.prompt_extensions)?;
-        let (candidate_ids, has_more) = self
+        let (candidate_ids, has_more, next_cursor) = self
             .binding
             .list_pending_candidates(
                 principal,
@@ -1126,6 +1205,8 @@ impl SpiMindWorkflows {
                 request.subject_id,
                 request.context,
                 request.max_candidates,
+                request.cursor,
+                request.skip_escalated,
             )
             .await?;
         let mut items = Vec::with_capacity(candidate_ids.len());
@@ -1177,7 +1258,11 @@ impl SpiMindWorkflows {
                 escalation,
             });
         }
-        Ok(AbsorbPendingReport { items, has_more })
+        Ok(AbsorbPendingReport {
+            items,
+            has_more,
+            next_cursor: if has_more { next_cursor } else { None },
+        })
     }
 
     /// Decide and settle one pending candidate over its authorized (optionally
@@ -1249,6 +1334,42 @@ impl SpiMindWorkflows {
             }
         };
         let action = decide(reasoner, pending, &records, composed_prompt).await?;
+        if let AbsorbAction::Update {
+            record_id, cited, ..
+        } = &action
+        {
+            let mismatch = records
+                .iter()
+                .find_map(|record| match record {
+                    RetainedRecord::LiveRecord(live)
+                        if live.record_id.as_str() == record_id.as_str() =>
+                    {
+                        Some(
+                            live.subject_id.as_str() != pending.subject_id.as_str()
+                                || !placement_scope_matches(&pending.capture_scope, &live.scope),
+                        )
+                    }
+                    _ => None,
+                })
+                .unwrap_or(true);
+            if mismatch {
+                let cited_record_ids = cited
+                    .iter()
+                    .map(|record| record.record_id.clone())
+                    .collect();
+                let escalation = AbsorbEscalation {
+                    candidate_id: candidate_id.clone(),
+                    rationale: format!(
+                        "update candidate {candidate_id} does not match the subject and placement of record {record_id}"
+                    ),
+                    cited_record_ids,
+                };
+                return Ok((
+                    AbsorbCandidateOutcome::Pending { candidate_id },
+                    Some(escalation),
+                ));
+            }
+        }
         if let Some(lens) = lens {
             let admitted: Vec<&str> = records.iter().map(record_id).collect();
             let cited: Vec<&str> = action
@@ -1665,7 +1786,7 @@ impl SpiMindWorkflows {
             ));
         }
         let composed = compose_consolidate_prompt(lens, caps.prompt_extensions)?;
-        let snapshot = self
+        let (snapshot, next_cursor) = self
             .binding
             .consolidate_snapshot(
                 principal,
@@ -1673,6 +1794,7 @@ impl SpiMindWorkflows {
                 request.subject_id,
                 request.context,
                 request.max_records,
+                request.cursor,
             )
             .await?;
         let live_records: Vec<&RetainedRecord> = snapshot
@@ -1737,8 +1859,9 @@ impl SpiMindWorkflows {
             "max_records": request.max_records,
             "clusters": cluster_values,
             "knowledge_entries": knowledge_entries,
-            "cognition": snapshot.cognition,
+            "cognition": bounded_cognition(&snapshot.cognition),
             "mind_state": snapshot.mind_state,
+            "carrier_holder": &snapshot.carrier_holder,
         })
         .to_string();
         let schema = consolidate_schema();
@@ -1781,6 +1904,7 @@ impl SpiMindWorkflows {
                     entry,
                     cited_record_ids,
                     supersedes_entry_id,
+                    expected_superseded_revision,
                 } => {
                     let cited_refs: Vec<&str> =
                         cited_record_ids.iter().map(String::as_str).collect();
@@ -1809,14 +1933,17 @@ impl SpiMindWorkflows {
                                 entry,
                                 cited_record_ids,
                                 supersedes_entry_id,
+                                expected_superseded_revision,
                             });
                         }
                         PolicyDecision::RequireHumanReview { reason } => {
+                            let proposed_draft = serde_json::to_value(entry.as_ref()).ok();
                             proposals.push(ConsolidateProposal::Escalated {
                                 escalation: ConsolidateEscalation {
                                     rationale: reason,
                                     cited_ids: cited_record_ids,
                                     proposed_action: Some("distill_knowledge".to_string()),
+                                    proposed_draft,
                                 },
                             });
                         }
@@ -1852,11 +1979,13 @@ impl SpiMindWorkflows {
                                 .push(ConsolidateProposal::AppendCognition { record, cited_ids });
                         }
                         PolicyDecision::RequireHumanReview { reason } => {
+                            let proposed_draft = serde_json::to_value(record.as_ref()).ok();
                             proposals.push(ConsolidateProposal::Escalated {
                                 escalation: ConsolidateEscalation {
                                     rationale: reason,
                                     cited_ids,
                                     proposed_action: Some("append_cognition".to_string()),
+                                    proposed_draft,
                                 },
                             });
                         }
@@ -1903,10 +2032,22 @@ impl SpiMindWorkflows {
                 }
             }
         }
+        let record_revisions = snapshot
+            .records
+            .iter()
+            .filter_map(|record| match record {
+                RetainedRecord::LiveRecord(live) => {
+                    Some((live.record_id.as_str().to_string(), live.revision.get()))
+                }
+                RetainedRecord::TombstonedRecord(_) => None,
+            })
+            .collect();
         Ok(ConsolidatePlan {
             proposals,
             has_more: snapshot.has_more,
             carrier_revision: snapshot.carrier_revision,
+            record_revisions,
+            next_cursor,
         })
     }
 
@@ -1931,6 +2072,19 @@ impl SpiMindWorkflows {
         lens: Option<&dyn DomainLens>,
         caps: &MindCapabilities<'_>,
     ) -> Result<DeliberateOutcome, SpiError> {
+        self.run_deliberate(principal, request, lens, caps, None)
+            .await
+    }
+
+    #[cfg(feature = "deliberation")]
+    async fn run_deliberate(
+        &self,
+        principal: &Principal,
+        request: DeliberateRequest<'_>,
+        lens: Option<&dyn DomainLens>,
+        caps: &MindCapabilities<'_>,
+        receipt_key: Option<&(ReceiptKey, String)>,
+    ) -> Result<DeliberateOutcome, SpiError> {
         if request.assessment_context_id.is_none() && request.subject_id.is_none() {
             return Err(SpiError::InvalidInput(
                 "the request names neither an assessment context nor a subject to derive it from"
@@ -1940,12 +2094,15 @@ impl SpiMindWorkflows {
         let Some(reasoner) = caps.reasoner else {
             return Err(SpiError::ReasonerUnavailable);
         };
-        let deadline = deadline_after(request.timeout);
+        let run = DeliberateRun {
+            deadline: deadline_after(request.timeout),
+            receipt_key,
+        };
         let mut retries = 0usize;
         loop {
-            ensure_time_left(deadline)?;
+            ensure_time_left(run.deadline)?;
             match self
-                .deliberate_attempt(principal, &request, reasoner, lens, caps, deadline)
+                .deliberate_attempt(principal, &request, reasoner, lens, caps, &run)
                 .await
             {
                 Err(error) if stale_revision(&error) => {
@@ -1967,8 +2124,9 @@ impl SpiMindWorkflows {
         reasoner: &dyn Reasoner,
         lens: Option<&dyn DomainLens>,
         caps: &MindCapabilities<'_>,
-        deadline: Instant,
+        run: &DeliberateRun<'_>,
     ) -> Result<DeliberateOutcome, SpiError> {
+        let deadline = run.deadline;
         let snapshot = self
             .binding
             .deliberate_snapshot(
@@ -2047,9 +2205,17 @@ impl SpiMindWorkflows {
         let stored = serde_json::to_value(&record)
             .map_err(|error| SpiError::InvalidInput(error.to_string()))?;
         ensure_time_left(deadline)?;
-        let mind_state_version = self
+        let receipt = run.receipt_key.map(|(key, digest)| CognitionReceipt {
+            key: key.clone(),
+            payload_digest: digest.clone(),
+            verdict: verdict.clone(),
+            record: record.clone(),
+            judgment: judgment.clone(),
+        });
+        let receipt = receipt.as_ref();
+        match self
             .binding
-            .commit_cognition(
+            .cognition_outcome_with_receipt(
                 principal,
                 request.space_id,
                 request.subject_id,
@@ -2058,14 +2224,18 @@ impl SpiMindWorkflows {
                 stored,
                 &cited,
                 deadline,
+                receipt,
             )
-            .await?;
-        Ok(DeliberateOutcome::Settled {
-            verdict,
-            record,
-            mind_state_version,
-            judgment,
-        })
+            .await?
+        {
+            CognitionCommit::Committed { mind_state_version } => Ok(DeliberateOutcome::Settled {
+                verdict,
+                record,
+                mind_state_version,
+                judgment,
+            }),
+            CognitionCommit::Replayed(outcome) => Ok(*outcome),
+        }
     }
 }
 
@@ -2102,6 +2272,19 @@ impl MindWorkflows for SpiMindWorkflows {
         SpiMindWorkflows::deliberate(self, principal, request, lens, caps).await
     }
 
+    #[cfg(feature = "deliberation")]
+    async fn deliberate_with_receipt(
+        &self,
+        principal: &Principal,
+        request: DeliberateRequest<'_>,
+        lens: Option<&dyn DomainLens>,
+        caps: &MindCapabilities<'_>,
+        receipt_key: Option<(ReceiptKey, String)>,
+    ) -> Result<DeliberateOutcome, SpiError> {
+        self.run_deliberate(principal, request, lens, caps, receipt_key.as_ref())
+            .await
+    }
+
     async fn route_recall(
         &self,
         principal: &Principal,
@@ -2133,6 +2316,13 @@ const ABSORB_PAGE_ITEMS: u64 = 32;
 /// second page.
 #[cfg(feature = "deliberation")]
 const DELIBERATE_PAGE_ITEMS: u64 = 32;
+
+/// One deliberation attempt's deadline plus the keyed receipt its settled append files.
+#[cfg(feature = "deliberation")]
+struct DeliberateRun<'a> {
+    deadline: Instant,
+    receipt_key: Option<&'a (ReceiptKey, String)>,
+}
 
 /// Retries after the first attempt, so a stale carrier or citation never
 /// loops past three snapshots.
@@ -2379,6 +2569,7 @@ enum ConsolidateItem {
         entry: Box<KnowledgeEntry>,
         cited_record_ids: Vec<String>,
         supersedes_entry_id: Option<String>,
+        expected_superseded_revision: Option<u64>,
     },
     Append {
         record: Box<CognitionRecord>,
@@ -2393,6 +2584,18 @@ enum ConsolidateItem {
 const CONSOLIDATE_MAX_ITEMS: usize = 32;
 const CONSOLIDATE_SIMILARITY_THRESHOLD: f64 = 0.75;
 const CONSOLIDATE_LEXICAL_THRESHOLD: f64 = 0.25;
+
+/// Largest slice of carrier cognition history serialized into a reasoner payload.
+/// SQLite keeps the full append log; prompts carry only the most recent window.
+pub const CONSOLIDATE_COGNITION_HISTORY_LIMIT: usize = 64;
+
+/// The newest `CONSOLIDATE_COGNITION_HISTORY_LIMIT` carrier records, oldest first.
+fn bounded_cognition(cognition: &[Value]) -> &[Value] {
+    let start = cognition
+        .len()
+        .saturating_sub(CONSOLIDATE_COGNITION_HISTORY_LIMIT);
+    &cognition[start..]
+}
 
 /// Embed the live consolidation page outside any transaction and prefer the
 /// stored vectors the binding serves; `None` degrades to lexical clustering.
@@ -2434,6 +2637,7 @@ async fn consolidate_record_vectors(
             request.subject_id,
             request.context,
             request.max_records,
+            request.cursor,
             identity,
             &expected,
         )
@@ -2558,6 +2762,24 @@ fn admitted_consolidate_ids(
     ids
 }
 
+fn placement_scope_matches(left: &PlacementScope, right: &RetainedPlacementScope) -> bool {
+    match (left, right) {
+        (PlacementScope::Shared, RetainedPlacementScope::Shared) => true,
+        (PlacementScope::Context(left), RetainedPlacementScope::Context(right)) => {
+            left.as_str() == right.as_str()
+        }
+        _ => false,
+    }
+}
+
+fn knowledge_entry_extension(entry: &KnowledgeEntry, key: &str) -> Option<String> {
+    let value = serde_json::to_value(entry).ok()?;
+    value
+        .pointer(&format!("/extensions/mindcore/{key}"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
 /// Validate the closed consolidation reply and stamp every accepted item.
 /// Any malformed item fails the whole reply closed with zero proposals.
 async fn consolidate_items(
@@ -2573,6 +2795,17 @@ async fn consolidate_items(
         .iter()
         .filter(|record| matches!(record, RetainedRecord::LiveRecord(_)))
         .map(|record| record_id(record).to_string())
+        .collect();
+    let live_shared: HashMap<String, bool> = snapshot
+        .records
+        .iter()
+        .filter_map(|record| match record {
+            RetainedRecord::LiveRecord(live) => Some((
+                live.record_id.as_str().to_string(),
+                matches!(live.scope, RetainedPlacementScope::Shared),
+            )),
+            RetainedRecord::TombstonedRecord(_) => None,
+        })
         .collect();
     let knowledge_ids: HashSet<&str> = snapshot
         .knowledge
@@ -2606,7 +2839,7 @@ async fn consolidate_items(
         )));
     }
     let mut accepted = Vec::with_capacity(items.len());
-    for (index, item) in items.iter().enumerate() {
+    for item in items {
         let object = item
             .as_object()
             .ok_or_else(|| invalid_verdict("a consolidation item is not an object"))?;
@@ -2666,15 +2899,36 @@ async fn consolidate_items(
                         "distill_knowledge must cite at least one record",
                     ));
                 }
+                if cited_record_ids
+                    .iter()
+                    .any(|id| live_shared.get(id).is_some_and(|shared| !*shared))
+                {
+                    accepted.push(ConsolidateItem::Escalate {
+                        escalation: ConsolidateEscalation {
+                            rationale: "restricted Memory content cannot be widened into \
+                                        Mind-wide Knowledge"
+                                .to_string(),
+                            cited_ids: cited_record_ids,
+                            proposed_action: Some("distill_knowledge".to_string()),
+                            proposed_draft: None,
+                        },
+                    });
+                    continue;
+                }
+                // Identical evidence converges on one entry id across cycles and keys.
+                let mut canonical_cited = cited_record_ids.clone();
+                canonical_cited.sort();
                 let digest = blake3::hash(
                     format!(
-                        "{space_id}|{}|{}|{index}",
-                        request.subject_id, request.idempotency_key
+                        "{space_id}|{}|{}",
+                        request.subject_id,
+                        canonical_cited.join(",")
                     )
                     .as_bytes(),
                 );
                 let hex = digest.to_hex().to_string();
                 let entry_id = format!("ke_consolidate_{}", &hex[..16]);
+                let mut expected_superseded_revision = None;
                 let supersedes_entry_id = match object.get("supersedes_entry_id") {
                     None => None,
                     Some(value) => {
@@ -2689,7 +2943,33 @@ async fn consolidate_items(
                                 "supersedes_entry_id {id} is not a live admitted knowledge entry"
                             )));
                         }
-                        if !knowledge_ids.contains(id) {
+                        if knowledge_ids.contains(id) {
+                            if let Some(target) =
+                                snapshot.knowledge.iter().find(|entry| entry.entry_id == id)
+                            {
+                                let subject_matches =
+                                    knowledge_entry_extension(target, "consolidated_subject_id")
+                                        .is_none_or(|subject| subject == request.subject_id);
+                                let visibility_matches =
+                                    knowledge_entry_extension(target, "consolidated_visibility")
+                                        .is_none_or(|visibility| visibility == "shared");
+                                if !subject_matches || !visibility_matches {
+                                    accepted.push(ConsolidateItem::Escalate {
+                                        escalation: ConsolidateEscalation {
+                                            rationale: format!(
+                                                "Knowledge entry {id} belongs to another \
+                                                 consolidation scope and cannot be superseded"
+                                            ),
+                                            cited_ids: cited_record_ids.clone(),
+                                            proposed_action: Some("distill_knowledge".to_string()),
+                                            proposed_draft: None,
+                                        },
+                                    });
+                                    continue;
+                                }
+                                expected_superseded_revision = target.revision;
+                            }
+                        } else {
                             let retired_to = binding
                                 .retired_knowledge_superseded_by(principal, space_id, id)
                                 .await?;
@@ -2724,6 +3004,8 @@ async fn consolidate_items(
                             "consolidated_from_record_ids": &cited_record_ids,
                             "consolidation_methodology": CONSOLIDATE_METHODOLOGY,
                             "consolidation_key": request.idempotency_key,
+                            "consolidated_subject_id": request.subject_id,
+                            "consolidated_visibility": "shared",
                         },
                     },
                 });
@@ -2737,6 +3019,7 @@ async fn consolidate_items(
                     entry: Box::new(entry),
                     cited_record_ids,
                     supersedes_entry_id,
+                    expected_superseded_revision,
                 });
             }
             "append_cognition" => {
@@ -2790,6 +3073,20 @@ async fn consolidate_items(
                 if evidence_ids != cited_set {
                     return Err(invalid_verdict("basis.evidence ids do not match cited_ids"));
                 }
+                if let Some(carrier_id) = snapshot
+                    .carrier_holder
+                    .as_ref()
+                    .and_then(|holder| holder.get("id"))
+                    .and_then(Value::as_str)
+                {
+                    if let Some(violation) =
+                        mindcore_base::cognition::carrier_record_violation(record_value, carrier_id)
+                    {
+                        return Err(invalid_verdict(format!(
+                            "the proposed cognition record violates the carrier holder: {violation}"
+                        )));
+                    }
+                }
                 match validate_cognition_record(record_value) {
                     SpokeResult::Ok(()) => {}
                     SpokeResult::Reject(reject) => {
@@ -2818,6 +3115,7 @@ async fn consolidate_items(
                         rationale: rationale.to_string(),
                         cited_ids,
                         proposed_action: None,
+                        proposed_draft: None,
                     },
                 });
             }
@@ -2955,7 +3253,8 @@ fn deliberate_payload(request: &DeliberateRequest<'_>, snapshot: &DeliberateSnap
         "holder": request.holder,
         "evidence": evidence,
         "records": records,
-        "cognition": snapshot.cognition,
+        "cognition": bounded_cognition(&snapshot.cognition),
+        "mind_state": snapshot.mind_state,
     })
     .to_string()
 }
@@ -3870,11 +4169,7 @@ impl SpiMindWorkflows {
         }
 
         let order = score(&texts, query, &query_vector, &vectors);
-        let mut records = reorder(records, &order);
-        if let Some(reasoner) = caps.reasoner {
-            let permutation = reasoner_permutation(reasoner, query, &records).await?;
-            records = reorder(records, &permutation);
-        }
+        let records = reorder(records, &order);
         Ok(RankedRecall {
             records,
             fills,
@@ -4000,88 +4295,12 @@ fn terms_of(text: &str) -> Vec<String> {
     mindcore_base::tokenize::tokenize(text)
 }
 
-fn cosine(left: &[f32], right: &[f32]) -> f64 {
-    let mut dot = 0.0f64;
-    let mut left_norm = 0.0f64;
-    let mut right_norm = 0.0f64;
-    for (left, right) in left.iter().zip(right) {
-        let left = f64::from(*left);
-        let right = f64::from(*right);
-        dot += left * right;
-        left_norm += left * left;
-        right_norm += right * right;
-    }
-    (dot / (left_norm.sqrt() * right_norm.sqrt())).clamp(-1.0, 1.0)
-}
-
 fn reorder(records: Vec<RetainedRecord>, order: &[usize]) -> Vec<RetainedRecord> {
     let mut slots: Vec<Option<RetainedRecord>> = records.into_iter().map(Some).collect();
     order
         .iter()
         .map(|&index| slots[index].take().expect("a permutation of the same page"))
         .collect()
-}
-
-/// The reasoner may only reorder the admitted page: every id exactly once.
-async fn reasoner_permutation(
-    reasoner: &dyn Reasoner,
-    query: &str,
-    records: &[RetainedRecord],
-) -> Result<Vec<usize>, SpiError> {
-    let admitted: Vec<Value> = records
-        .iter()
-        .map(|record| json!({ "record_id": record_id(record), "text": record_text(record) }))
-        .collect();
-    let payload = json!({ "query": query, "records": admitted }).to_string();
-    let schema = json!({
-        "type": "object",
-        "properties": { "record_ids": { "type": "array", "items": { "type": "string" } } },
-        "required": ["record_ids"],
-        "additionalProperties": false,
-    });
-    let verdict = reasoner
-        .reason_structured(StructuredReasonRequest {
-            task_kind: CognitiveTaskKind::Rerank,
-            system_prompt: RERANK_PROMPT,
-            user_payload: &payload,
-            output_schema: &schema,
-        })
-        .await?;
-    let ids = verdict
-        .get("record_ids")
-        .and_then(Value::as_array)
-        .ok_or_else(|| {
-            SpiError::InvalidReasonerOutput("record_ids must be an array".to_string())
-        })?;
-    let positions: HashMap<&str, usize> = records
-        .iter()
-        .enumerate()
-        .map(|(index, record)| (record_id(record), index))
-        .collect();
-    let mut seen = HashSet::new();
-    let mut permutation = Vec::with_capacity(ids.len());
-    for id in ids {
-        let id = id.as_str().ok_or_else(|| {
-            SpiError::InvalidReasonerOutput("record_ids must name strings".to_string())
-        })?;
-        if !seen.insert(id) {
-            return Err(SpiError::InvalidReasonerOutput(format!(
-                "record id {id} appears twice"
-            )));
-        }
-        let Some(&position) = positions.get(id) else {
-            return Err(SpiError::InvalidReasonerOutput(format!(
-                "record id {id} is not in the admitted page"
-            )));
-        };
-        permutation.push(position);
-    }
-    if permutation.len() != records.len() {
-        return Err(SpiError::InvalidReasonerOutput(
-            "record_ids is not a permutation of the admitted page".to_string(),
-        ));
-    }
-    Ok(permutation)
 }
 
 /// Serialized byte length of each record, computed once for initial packing

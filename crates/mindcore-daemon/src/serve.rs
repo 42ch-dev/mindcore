@@ -4198,6 +4198,7 @@ mod tests {
                 target: &target,
                 evidence: &evidence,
                 timeout: std::time::Duration::from_millis(25),
+                idempotency_key: None,
             }),
         )
         .await

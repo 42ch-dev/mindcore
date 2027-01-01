@@ -2142,6 +2142,7 @@ async fn deliberate(
             target,
             evidence: &evidence,
             timeout: std::time::Duration::from_secs(5),
+            idempotency_key: None,
         })
         .await
 }
@@ -2388,6 +2389,7 @@ async fn attaching_providers_keeps_the_timer_the_store_composed() {
             target: &target,
             evidence: &evidence,
             timeout: std::time::Duration::from_millis(25),
+            idempotency_key: None,
         }),
     )
     .await
@@ -8503,24 +8505,18 @@ async fn recall_context_ranks_knowledge_by_query_and_preserves_snapshot_revalida
     );
 
     // Knowledge mutation between pin and ranked release still triggers RevisionConflict.
-    struct MoveKnowledgeReasoner {
+    struct MoveKnowledgeEmbedder {
+        identity: EmbeddingIdentity,
         connection: ConnectionHandle,
         collection: String,
     }
     #[async_trait::async_trait]
-    impl mindcore_spi::Reasoner for MoveKnowledgeReasoner {
-        async fn reason_structured(
-            &self,
-            request: mindcore_spi::StructuredReasonRequest<'_>,
-        ) -> Result<Value, SpiError> {
-            let payload: Value =
-                serde_json::from_str(request.user_payload).expect("rerank payload");
-            let ids: Vec<Value> = payload["records"]
-                .as_array()
-                .expect("prompted page")
-                .iter()
-                .map(|record| record["record_id"].clone())
-                .collect();
+    impl Embedder for MoveKnowledgeEmbedder {
+        fn identity(&self) -> Option<&EmbeddingIdentity> {
+            Some(&self.identity)
+        }
+
+        async fn embed_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, SpiError> {
             sqlx::query(
                 "UPDATE knowledge_entries SET revision = revision + 1 \
                  WHERE collection = ? AND entry_id = 'z_target_zh'",
@@ -8529,18 +8525,27 @@ async fn recall_context_ranks_knowledge_by_query_and_preserves_snapshot_revalida
             .execute(&mut *self.connection.acquire().await.expect("conn"))
             .await
             .expect("bump knowledge revision");
-            Ok(json!({ "record_ids": ids }))
+            Ok(texts
+                .iter()
+                .map(|text| vec![1.0, text.len() as f32])
+                .collect())
         }
     }
     std::fs::create_dir_all(fixture._dir.path().join("journal")).expect("create journal root");
     let moving_handle = handle
         .with_journal_publisher(journal_dir(fixture._dir.path()))
         .with_providers(MindProviders {
-            embedder: Some(Arc::new(FixedEmbedder::new())),
-            reasoner: Some(Arc::new(MoveKnowledgeReasoner {
+            embedder: Some(Arc::new(MoveKnowledgeEmbedder {
+                identity: EmbeddingIdentity {
+                    provider_id: "test".to_string(),
+                    model_id: "moving".to_string(),
+                    model_version: "1".to_string(),
+                    dim: 2,
+                },
                 connection: fixture.store.connection(),
                 collection,
             })),
+            reasoner: None,
             ..MindProviders::default()
         });
     let _ = ok(moving_handle
@@ -9231,8 +9236,8 @@ async fn workflow_recall_context_packs_the_open_minds_page_and_carrier_collectio
     );
     assert_eq!(
         asked.load(Ordering::SeqCst),
-        1,
-        "the injected reasoner reranked the page"
+        0,
+        "queried recall makes zero Reasoner calls"
     );
 }
 
@@ -9276,16 +9281,41 @@ async fn workflow_recall_context_without_providers_keeps_the_lexical_path() {
 }
 
 #[tokio::test]
-async fn workflow_recall_context_refuses_a_page_that_moved_during_rerank() {
+async fn workflow_recall_context_refuses_a_page_that_moved_during_embedding() {
     let (_dir, store) = fixture().await;
     let owner = CallerId::new(OWNER);
     let created = ok(minds::create(&store, &request(OWNER)).await);
     ensure_subject(&store, created.id.as_str()).await;
+    struct MovingPageEmbedder {
+        identity: EmbeddingIdentity,
+        connection: ConnectionHandle,
+    }
+    #[async_trait::async_trait]
+    impl Embedder for MovingPageEmbedder {
+        fn identity(&self) -> Option<&EmbeddingIdentity> {
+            Some(&self.identity)
+        }
+
+        async fn embed_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, SpiError> {
+            sqlx::query("UPDATE memory_records SET revision = revision + 1")
+                .execute(&mut *self.connection.acquire().await.expect("conn"))
+                .await
+                .expect("move the page during provider work");
+            Ok(texts
+                .iter()
+                .map(|text| vec![1.0, text.len() as f32])
+                .collect())
+        }
+    }
     let providers = MindProviders {
-        embedder: Some(Arc::new(FixedEmbedder::new())),
-        reasoner: Some(Arc::new(RerankReasoner {
-            move_records: Some(store.connection()),
-            asked: Arc::new(AtomicUsize::new(0)),
+        embedder: Some(Arc::new(MovingPageEmbedder {
+            identity: EmbeddingIdentity {
+                provider_id: "test".to_string(),
+                model_id: "moving-page".to_string(),
+                model_version: "1".to_string(),
+                dim: 2,
+            },
+            connection: store.connection(),
         })),
         ..MindProviders::default()
     };
@@ -9835,6 +9865,8 @@ async fn absorb_pending_covers_actions_pagination_replay_refusals_and_shared_sql
                 context: None,
                 max_candidates: 10,
                 idempotency_key: "ap-no-reasoner",
+                cursor: None,
+                skip_escalated: false,
             })
             .await,
     );
@@ -9882,7 +9914,18 @@ async fn absorb_pending_covers_actions_pagination_replay_refusals_and_shared_sql
             if text.contains("first pending") {
                 Ok(json!({ "action": "promote", "evidence_ids": [] }))
             } else if text.contains("second pending") {
-                let rec = first_rec_id.expect("at least one record for update");
+                let rec = payload["records"]
+                    .as_array()
+                    .and_then(|arr| {
+                        arr.iter().find(|r| {
+                            r["text"]
+                                .as_str()
+                                .is_some_and(|text| text.contains("seeded bridge baseline"))
+                        })
+                    })
+                    .and_then(|r| r["record_id"].as_str())
+                    .map(str::to_string)
+                    .expect("the context-scoped record for update");
                 Ok(json!({ "action": "update", "record_id": rec, "evidence_ids": [rec] }))
             } else if text.contains("third pending") {
                 Ok(json!({
@@ -9913,7 +9956,8 @@ async fn absorb_pending_covers_actions_pagination_replay_refusals_and_shared_sql
         ..MindProviders::default()
     });
 
-    // Seed one live record so the `update` branch always has a target regardless of candidate order.
+    // Seed one shared live record and one ctx_a record so the `update` branch has a target in
+    // the candidate's own placement regardless of candidate order.
     let seeded_handle = ok(Mind::open(&store, &owner, &created.id).await)
         .with_journal_publisher(journal_dir(dir.path()));
     ok(seeded_handle
@@ -9923,6 +9967,19 @@ async fn absorb_pending_covers_actions_pagination_replay_refusals_and_shared_sql
             "seeded harbor baseline fact",
         ))
         .await);
+    ok(seeded_handle
+        .create_record(
+            &serde_json::from_value(json!({
+                "space_id": created.id.as_str(),
+                "subject_id": SUBJECT,
+                "kind": "fact",
+                "content": { "text": "seeded bridge baseline fact" },
+                "scope": { "visibility": "context", "context_id": "ctx_a" },
+                "idempotency_key": "seed-rec-ctx-a",
+            }))
+            .expect("a context-scoped record creation request"),
+        )
+        .await);
 
     // Page 1: max_candidates = 2 -> has_more = true.
     let page1 = ok(handle
@@ -9931,6 +9988,8 @@ async fn absorb_pending_covers_actions_pagination_replay_refusals_and_shared_sql
             context: None,
             max_candidates: 2,
             idempotency_key: "ap-sweep-1",
+            cursor: None,
+            skip_escalated: false,
         })
         .await);
     assert!(page1.has_more);
@@ -9959,6 +10018,8 @@ async fn absorb_pending_covers_actions_pagination_replay_refusals_and_shared_sql
             context: None,
             max_candidates: 10,
             idempotency_key: "ap-sweep-2",
+            cursor: None,
+            skip_escalated: false,
         })
         .await);
     assert!(!page2.has_more);
@@ -10029,6 +10090,8 @@ async fn absorb_pending_covers_actions_pagination_replay_refusals_and_shared_sql
             context: None,
             max_candidates: 10,
             idempotency_key: "ap-sweep-2",
+            cursor: None,
+            skip_escalated: false,
         })
         .await);
     assert_eq!(replay.items.len(), 1);
@@ -10078,6 +10141,8 @@ async fn absorb_pending_covers_actions_pagination_replay_refusals_and_shared_sql
                 context: None,
                 max_candidates: 5,
                 idempotency_key: "ap-ro",
+                cursor: None,
+                skip_escalated: false,
             })
             .await,
     );
@@ -10116,6 +10181,8 @@ async fn absorb_pending_covers_actions_pagination_replay_refusals_and_shared_sql
                 context: None,
                 max_candidates: 5,
                 idempotency_key: "ap-revoked",
+                cursor: None,
+                skip_escalated: false,
             })
             .await,
     );
@@ -10125,5 +10192,432 @@ async fn absorb_pending_covers_actions_pagination_replay_refusals_and_shared_sql
             SpokeRejectCode::NotAuthorized | SpokeRejectCode::NotFound
         ),
         "expected auth refusal after grant revocation, got {revoked_err:?}"
+    );
+}
+
+/// A reasoner that holds every caller until the expected number arrives, then answers a
+/// validating verdict, so concurrent same-key deliberations overlap before either commits.
+struct GateReasoner {
+    barrier: Arc<tokio::sync::Barrier>,
+    calls: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl mindcore_spi::Reasoner for GateReasoner {
+    async fn reason_structured(
+        &self,
+        _request: mindcore_spi::StructuredReasonRequest<'_>,
+    ) -> Result<Value, SpiError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.barrier.wait().await;
+        Ok(prior_basis_verdict())
+    }
+}
+
+#[tokio::test]
+async fn concurrent_same_key_deliberate_appends_one_cognition_record_and_replays() {
+    let (_dir, store) = fixture().await;
+    let owner = CallerId::new(OWNER);
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    let target = cognition_target(&created.carrier_entry_id);
+    let reasoner = Arc::new(GateReasoner {
+        barrier: Arc::new(tokio::sync::Barrier::new(2)),
+        calls: AtomicUsize::new(0),
+    });
+    let handle = Arc::new(
+        ok(Mind::open(&store, &owner, &created.id).await).with_providers(MindProviders {
+            reasoner: Some(reasoner.clone()),
+            policy_hook: Some(Arc::new(AutoPolicy)),
+            ..MindProviders::default()
+        }),
+    );
+    let key = "deliberate-concurrent-key";
+    let first = {
+        let handle = Arc::clone(&handle);
+        let target = target.clone();
+        tokio::spawn(async move {
+            let evidence = [mindcore_spi::Evidence {
+                id: "ev_gate",
+                text: "the north gate is closed at dusk",
+            }];
+            handle
+                .deliberate(&Deliberation {
+                    target: &target,
+                    evidence: &evidence,
+                    timeout: std::time::Duration::from_secs(5),
+                    idempotency_key: Some(key),
+                })
+                .await
+        })
+    };
+    let second = {
+        let handle = Arc::clone(&handle);
+        let target = target.clone();
+        tokio::spawn(async move {
+            let evidence = [mindcore_spi::Evidence {
+                id: "ev_gate",
+                text: "the north gate is closed at dusk",
+            }];
+            handle
+                .deliberate(&Deliberation {
+                    target: &target,
+                    evidence: &evidence,
+                    timeout: std::time::Duration::from_secs(5),
+                    idempotency_key: Some(key),
+                })
+                .await
+        })
+    };
+    let first = tokio::time::timeout(std::time::Duration::from_secs(10), first)
+        .await
+        .expect("first concurrent deliberate finishes")
+        .expect("first task joins");
+    let second = tokio::time::timeout(std::time::Duration::from_secs(10), second)
+        .await
+        .expect("second concurrent deliberate finishes")
+        .expect("second task joins");
+    let record_id = |outcome: mindcore_spi::DeliberateOutcome| match outcome {
+        mindcore_spi::DeliberateOutcome::Settled { record, .. } => value_of(&record)["record_id"]
+            .as_str()
+            .expect("record id")
+            .to_owned(),
+        other => panic!("expected Settled, got {other:?}"),
+    };
+    assert_eq!(
+        record_id(ok(first)),
+        record_id(ok(second)),
+        "both same-key concurrent callers answer the committed outcome"
+    );
+    assert_eq!(
+        reasoner.calls.load(Ordering::SeqCst),
+        2,
+        "both callers inferred before either committed"
+    );
+    let cognition = ok(handle.cognition_read().await).expect("the settled judgment derives");
+    assert_eq!(
+        cognition.records.len(),
+        1,
+        "two concurrent same-key deliberations append exactly one cognition record"
+    );
+
+    let evidence = [mindcore_spi::Evidence {
+        id: "ev_gate",
+        text: "the north gate is closed at dusk",
+    }];
+    let replay = ok(handle
+        .deliberate(&Deliberation {
+            target: &target,
+            evidence: &evidence,
+            timeout: std::time::Duration::from_secs(5),
+            idempotency_key: Some(key),
+        })
+        .await);
+    assert!(matches!(
+        replay,
+        mindcore_spi::DeliberateOutcome::Settled { .. }
+    ));
+    assert_eq!(
+        reasoner.calls.load(Ordering::SeqCst),
+        2,
+        "a same-key retry replays the committed receipt with zero reasoner calls"
+    );
+}
+
+/// A reasoner that counts its calls and always answers the subjectless validating verdict.
+struct CountingReasoner {
+    calls: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl mindcore_spi::Reasoner for CountingReasoner {
+    async fn reason_structured(
+        &self,
+        _request: mindcore_spi::StructuredReasonRequest<'_>,
+    ) -> Result<Value, SpiError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(prior_basis_verdict())
+    }
+}
+
+async fn keyed_deliberate(
+    handle: &Mind,
+    target: &spoke_schemas::data::cognition::CognitionTarget,
+    key: &str,
+) -> SpokeResult<mindcore_spi::DeliberateOutcome> {
+    let evidence = [mindcore_spi::Evidence {
+        id: "ev_gate",
+        text: "the north gate is closed at dusk",
+    }];
+    handle
+        .deliberate(&Deliberation {
+            target,
+            evidence: &evidence,
+            timeout: std::time::Duration::from_secs(5),
+            idempotency_key: Some(key),
+        })
+        .await
+}
+
+/// Replace the owner's grant capabilities, so a test can revoke one live capability.
+async fn set_owner_capabilities(store: &MindStore, space_id: &str, capabilities: &[&str]) {
+    sqlx::query(
+        "UPDATE memory_grants SET capabilities_json = ? WHERE space_id = ? AND principal_id = ?",
+    )
+    .bind(json!(capabilities).to_string())
+    .bind(space_id)
+    .bind(OWNER)
+    .execute(&mut *store.connection().acquire().await.expect("conn"))
+    .await
+    .expect("update the owner's capabilities");
+}
+
+/// A keyed deliberate replay rechecks the live `recall`, `knowledge_read` and `knowledge_write`
+/// grants and the freeze gate: a refused replay never answers the stored outcome, and an
+/// authorized one still answers it with zero provider calls.
+#[tokio::test]
+async fn a_keyed_deliberate_replay_rechecks_live_grants_and_freeze() {
+    let (_dir, store) = fixture().await;
+    let owner = CallerId::new(OWNER);
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    let target = cognition_target(&created.carrier_entry_id);
+    let reasoner = Arc::new(CountingReasoner {
+        calls: AtomicUsize::new(0),
+    });
+    let handle = ok(Mind::open(&store, &owner, &created.id).await).with_providers(MindProviders {
+        reasoner: Some(reasoner.clone()),
+        policy_hook: Some(Arc::new(AutoPolicy)),
+        ..MindProviders::default()
+    });
+    let key = "deliberate-replay-admission";
+    let first = ok(keyed_deliberate(&handle, &target, key).await);
+    assert!(matches!(
+        first,
+        mindcore_spi::DeliberateOutcome::Settled { .. }
+    ));
+    assert_eq!(reasoner.calls.load(Ordering::SeqCst), 1);
+
+    let replay = ok(keyed_deliberate(&handle, &target, key).await);
+    assert_eq!(
+        value_of(&replay),
+        value_of(&first),
+        "an authorized replay answers the stored outcome"
+    );
+    assert_eq!(
+        reasoner.calls.load(Ordering::SeqCst),
+        1,
+        "an authorized replay calls no provider"
+    );
+
+    let all = [
+        "recall",
+        "capture",
+        "review",
+        "records_write",
+        "knowledge_read",
+        "knowledge_write",
+        "admin",
+    ];
+    for capability in ["recall", "knowledge_read", "knowledge_write"] {
+        // `admin` implies every capability, so a revocation that narrows one capability
+        // withdraws `admin` alongside it.
+        let revoked: Vec<&str> = all
+            .iter()
+            .copied()
+            .filter(|held| *held != capability && *held != "admin")
+            .collect();
+        set_owner_capabilities(&store, created.id.as_str(), &revoked).await;
+        let refused = reject_of(keyed_deliberate(&handle, &target, key).await);
+        assert_eq!(
+            refused.code,
+            SpokeRejectCode::NotAuthorized,
+            "a replay without {capability} is refused: {refused:?}"
+        );
+        assert_eq!(
+            reasoner.calls.load(Ordering::SeqCst),
+            1,
+            "the refused replay ran no provider"
+        );
+        set_owner_capabilities(&store, created.id.as_str(), &all).await;
+    }
+
+    let restored = ok(keyed_deliberate(&handle, &target, key).await);
+    assert_eq!(
+        value_of(&restored),
+        value_of(&first),
+        "the replay resumes once the grants are live again"
+    );
+    assert_eq!(
+        reasoner.calls.load(Ordering::SeqCst),
+        1,
+        "the restored replay calls no additional provider"
+    );
+
+    freeze_space(&store, created.id.as_str()).await;
+    let frozen = reject_of(keyed_deliberate(&handle, &target, key).await);
+    assert_eq!(
+        frozen.code,
+        SpokeRejectCode::SpaceFrozen,
+        "a frozen space refuses the replay: {frozen:?}"
+    );
+    assert_eq!(
+        reasoner.calls.load(Ordering::SeqCst),
+        1,
+        "the frozen replay ran no provider"
+    );
+}
+
+/// One Write-Lint-violating batch item is refused alone: its siblings still stage and the
+/// receipt's replay reconstruction agrees with what the staging branch decided.
+#[tokio::test]
+async fn a_write_lint_violating_batch_item_is_refused_alone() {
+    use mindcore_runtime::spoke::entry::batch::{
+        memory, BatchIdentity, BatchState, Family, MemoryItem,
+    };
+
+    let (_dir, store) = fixture().await;
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    ensure_subject(&store, created.id.as_str()).await;
+    let adapter = mindcore_runtime::spoke::MemoryAdapter::new(true);
+    let caller: spoke_schemas::Principal = serde_json::from_value(json!({
+        "principal_id": OWNER,
+        "extensions": {},
+    }))
+    .expect("principal");
+    let item = |id: &str, text: &str| MemoryItem {
+        item_id: id.to_owned(),
+        content: json!({ "text": text }),
+        kind_hint: Some(json!("episode")),
+        occurred_at: None,
+        source_id: format!("docs/{id}"),
+        quote_span: json!({ "start": 0, "end": text.len() }),
+    };
+    let items = vec![
+        item("m-1", "the north gate is closed at dusk"),
+        item("m-2", "the miller\u{000c} owns the east field"),
+        item("m-3", "wren keeps a ledger of visitors"),
+    ];
+    let identity = BatchIdentity {
+        batch_id: "mem-write-lint".to_owned(),
+        family: Family::Memory,
+        correction_round: 0,
+    };
+    let run_once = async |store: &MindStore| {
+        let mut lease = store.connection().acquire().await.expect("conn");
+        let mut tx = lease.transaction().await.expect("begin the batch");
+        let receipt = ok(memory(
+            &adapter,
+            &mut tx,
+            &caller,
+            &identity,
+            created.id.as_str(),
+            SUBJECT,
+            &json!({ "visibility": "shared" }),
+            &items,
+        )
+        .await);
+        tx.commit().await.expect("commit the batch");
+        drop(lease);
+        receipt
+    };
+    let run = run_once(&store).await;
+    assert_eq!(run.state, BatchState::Incomplete, "{run:?}");
+    assert_eq!(
+        run.committed.len(),
+        2,
+        "the valid siblings still stage: {run:?}"
+    );
+    assert_eq!(
+        run.incomplete.len(),
+        1,
+        "only the violating item is refused: {run:?}"
+    );
+    assert_eq!(run.incomplete[0].position, 1);
+    assert_eq!(run.incomplete[0].item_id, "m-2");
+    assert_eq!(run.incomplete[0].code.as_deref(), Some("INVALID_INPUT"));
+    assert_eq!(run.incomplete[0].reason, "write failed lint checks");
+    let candidates: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memory_candidates")
+        .fetch_one(&mut *store.connection().acquire().await.expect("conn"))
+        .await
+        .expect("candidate count");
+    assert_eq!(candidates, 2, "the violating item was never staged");
+
+    let replay = run_once(&store).await;
+    assert_eq!(
+        replay, run,
+        "a replay reconstructs the same per-item dispositions"
+    );
+}
+
+async fn insert_escalation_marker(
+    store: &MindStore,
+    space_id: &str,
+    subject_id: &str,
+    marker_id: &str,
+) {
+    let now = Utc::now().to_rfc3339();
+    let row = MemoryJournalRow {
+        seq: 0,
+        receipt_id: marker_id.to_string(),
+        space_id: SpaceId::new(space_id),
+        subject_id: SubjectId::new(subject_id),
+        requester: CallerId::new(OWNER),
+        operation: "mindcore.consolidate.escalation".to_string(),
+        idempotency_key: None,
+        state: "applied".to_string(),
+        targets: Vec::new(),
+        result: Some(json!({ "rationale": "held for human review", "cited_ids": [] })),
+        created_at: now.clone(),
+        updated_at: now,
+    };
+    let mut lease = store.connection().acquire().await.expect("conn");
+    let mut tx = lease.transaction().await.expect("begin marker write");
+    SqliteMemoryRepository
+        .insert_journal_intent(&mut tx, &row)
+        .await
+        .expect("insert escalation marker");
+    tx.commit().await.expect("commit escalation marker");
+    drop(lease);
+}
+
+#[tokio::test]
+async fn list_escalations_skips_fenced_subject_markers_and_keeps_them_dismissible() {
+    let (_dir, store) = fixture().await;
+    let owner = CallerId::new(OWNER);
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    ensure_subject(&store, created.id.as_str()).await;
+    let handle = ok(Mind::open(&store, &owner, &created.id).await);
+    insert_escalation_marker(&store, created.id.as_str(), SUBJECT, "esc-fenced").await;
+    insert_escalation_marker(&store, created.id.as_str(), "subj_other", "esc-live").await;
+    ok(handle
+        .fence_subject(&subjects_fence(
+            created.id.as_str(),
+            "fence",
+            1,
+            "fence-escalation-subject",
+        ))
+        .await);
+
+    let listed = ok(handle.list_escalations().await);
+    let ids: Vec<&str> = listed
+        .iter()
+        .map(|escalation| escalation.escalation_id.as_str())
+        .collect();
+    assert_eq!(
+        ids,
+        vec!["esc-live"],
+        "a fenced subject's escalation is hidden without refusing the rest of the queue"
+    );
+
+    let dismissed = ok(handle.dismiss_escalation("esc-fenced").await);
+    assert_eq!(
+        dismissed.escalation_id, "esc-fenced",
+        "a fenced subject's marker stays dismissible"
+    );
+    let after = ok(handle.list_escalations().await);
+    assert!(
+        after
+            .iter()
+            .any(|escalation| escalation.escalation_id == "esc-live"),
+        "other subjects' escalations remain readable after the dismissal"
     );
 }
