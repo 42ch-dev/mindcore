@@ -405,7 +405,7 @@ async fn consolidate_maps_the_report_and_replays_with_zero_provider_calls() {
         distilled.entry_id.as_deref(),
         Some(report.settled_knowledge_ids[0].as_str())
     );
-    assert_eq!(distilled.cited_record_ids, vec![first_record]);
+    assert_eq!(distilled.cited_record_ids, vec![first_record.clone()]);
 
     let appended = report
         .items
@@ -780,7 +780,7 @@ async fn consolidate_human_review_escalation_lists_dismisses_and_exposes_its_dra
     assert_eq!(report.escalations.len(), 1);
     let escalation = &report.escalations[0];
     assert_eq!(escalation.rationale, "a human must read this one");
-    assert_eq!(escalation.cited_ids, vec![record_id]);
+    assert_eq!(escalation.cited_ids, vec![record_id.clone()]);
     assert_eq!(
         escalation.proposed_action.as_deref(),
         Some("distill_knowledge")
