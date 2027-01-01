@@ -101,6 +101,7 @@ fn deliberate_input(carrier: &str) -> DeliberateInput {
             text: "the gate test passed on this commit".to_owned(),
         }],
         timeout_ms: 5_000,
+        idempotency_key: None,
     }
 }
 
@@ -917,6 +918,8 @@ async fn direct_absorb_pending_settles_with_the_bound_reasoner_and_prompt_extens
             subject: "subject_one".to_owned(),
             context: None,
             max_candidates: None,
+            cursor: None,
+            skip_escalated: None,
         },
     )
     .await
@@ -961,6 +964,8 @@ async fn explicit_rust_settlement_policy_wins_over_the_open_option() {
             subject: "subject_one".to_owned(),
             context: None,
             max_candidates: None,
+            cursor: None,
+            skip_escalated: None,
         },
     )
     .await

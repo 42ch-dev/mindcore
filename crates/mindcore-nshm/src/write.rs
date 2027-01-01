@@ -18,11 +18,13 @@
 use mindcore_runtime::ingest::SourceDocument;
 use mindcore_runtime::{
     AbsorbCandidateOutcome, AbsorbEscalation, AbsorbPendingItem, AbsorbPendingRequest, Capture,
-    CognitionAppendRequest, KnowledgeAdoptRequest, KnowledgeAdoptResponse, KnowledgeEntry,
-    KnowledgeRetireOutcome, MemoryCandidatesReviewDecision, MemoryGrantsGrantRequest,
-    MemoryGrantsListRequest, MemoryGrantsRevokeRequest, MemoryRecordsDeleteRequest,
-    MemoryRecordsUpdateRequest, MemorySubjectsEnsureRequest, MemoryWriteReceipt,
-    MemoryWriteReceiptState, Mind, Receipt, ReceiptOutcome, WriteLintRequest,
+    CognitionAppendRequest, ConsolidateEscalation, ConsolidateItemOutcome, ConsolidateReport,
+    ConsolidateRequest, ConsolidateTarget, KnowledgeAdoptRequest, KnowledgeAdoptResponse,
+    KnowledgeEntry, KnowledgeRetireOutcome, MemoryCandidatesReviewDecision,
+    MemoryGrantsGrantRequest, MemoryGrantsListRequest, MemoryGrantsRevokeRequest,
+    MemoryRecordsDeleteRequest, MemoryRecordsUpdateRequest, MemorySubjectsEnsureRequest,
+    MemoryWriteReceipt, MemoryWriteReceiptState, Mind, MindEscalation, Receipt, ReceiptOutcome,
+    WriteLintRequest,
 };
 use nsh_core::JsonValue;
 use nsh_core::element::{JsError, JsObject, PropEnum};
@@ -40,6 +42,10 @@ const REQUEST_DIGEST_MISMATCH: &str = "REQUEST_DIGEST_MISMATCH";
 const DEFAULT_MAX_CANDIDATES: usize = 32;
 /// The largest pending-candidate sweep the authority accepts.
 const MAX_CANDIDATES: usize = 256;
+/// The maximum live Memory records a consolidation reads when `maxRecords` is omitted.
+const DEFAULT_MAX_RECORDS: usize = 32;
+/// The largest live Memory record page a consolidation accepts.
+const MAX_RECORDS: usize = 256;
 
 /// The state one write receipt reports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
@@ -378,6 +384,10 @@ pub struct AbsorbPendingInput {
     pub context: Option<String>,
     /// The maximum pending candidates to process (`1` to `256`); absent uses `32`.
     pub max_candidates: Option<usize>,
+    /// The opaque keyset cursor a previous report's `nextCursor` answered.
+    pub cursor: Option<String>,
+    /// Whether to skip pending candidates that already hold a durable escalation marker.
+    pub skip_escalated: Option<bool>,
 }
 
 /// Structured escalation detail for a candidate held for human attention.
@@ -410,6 +420,137 @@ pub struct AbsorbPendingReportView {
     pub items: Vec<AbsorbPendingItemView>,
     /// Whether additional pending candidates remain beyond `maxCandidates`.
     pub has_more: bool,
+    /// Opaque keyset cursor for the next page, present only when `hasMore` is set.
+    #[prop(skip_none)]
+    pub next_cursor: Option<String>,
+}
+
+/// Which cross-layer targets one consolidation call may write to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
+pub enum ConsolidateTargetKind {
+    /// Distill Memory records into Knowledge entries.
+    #[prop(rename = "knowledge")]
+    Knowledge,
+    /// Synthesize Memory and Knowledge into Cognition records.
+    #[prop(rename = "cognition")]
+    Cognition,
+    /// Both Knowledge and Cognition.
+    #[prop(rename = "both")]
+    Both,
+}
+
+impl ConsolidateTargetKind {
+    /// The runtime target this wire value names.
+    fn into_runtime(self) -> ConsolidateTarget {
+        match self {
+            Self::Knowledge => ConsolidateTarget::Knowledge,
+            Self::Cognition => ConsolidateTarget::Cognition,
+            Self::Both => ConsolidateTarget::Both,
+        }
+    }
+}
+
+/// How the host asks for one explicit consolidation.
+#[derive(Debug, Clone, JsObject)]
+#[prop(exact)]
+pub struct ConsolidateInput {
+    /// The caller key; `1` to `128` bytes and no control characters.
+    pub idempotency_key: String,
+    /// The subject whose live Memory records are consolidated.
+    pub subject: String,
+    /// The capture context filter; absent consolidates every context.
+    pub context: Option<String>,
+    /// The maximum records to read (`1` to `256`); absent uses `32`.
+    pub max_records: Option<usize>,
+    /// Which layers this call may write to; absent consolidates both.
+    pub target: Option<ConsolidateTargetKind>,
+    /// The opaque keyset cursor a previous report's `nextCursor` answered.
+    pub cursor: Option<String>,
+}
+
+/// Structured escalation detail produced when consolidation cannot settle an item.
+#[derive(Debug, Clone, JsObject)]
+pub struct ConsolidateEscalationView {
+    /// Explanation of the ambiguity, contradiction, or redline conflict.
+    pub rationale: String,
+    /// Admitted evidence ids cited by the escalation.
+    pub cited_ids: Vec<String>,
+    /// The action that could not settle, when policy held it for review.
+    #[prop(skip_none)]
+    pub proposed_action: Option<String>,
+    /// The held write proposal draft, when policy held a settlement for review.
+    #[prop(skip_none)]
+    pub proposed_draft: Option<JsonValue>,
+}
+
+/// One item outcome in a consolidation report.
+#[derive(Debug, Clone, JsObject)]
+pub struct ConsolidateItemOutcomeView {
+    /// The outcome's wire kind: `knowledge_distilled`, `knowledge_superseded`,
+    /// `cognition_appended`, `escalated`, or `no_change`.
+    pub kind: String,
+    /// The distilled or superseding entry id, when this item wrote Knowledge.
+    #[prop(skip_none)]
+    pub entry_id: Option<String>,
+    /// The retired entry id, when this item superseded Knowledge.
+    #[prop(skip_none)]
+    pub superseded_entry_id: Option<String>,
+    /// The appended cognition record id, when this item wrote Cognition.
+    #[prop(skip_none)]
+    pub record_id: Option<String>,
+    /// The Memory record ids cited by a distillation.
+    pub cited_record_ids: Vec<String>,
+    /// The evidence ids cited by a cognition append.
+    pub cited_ids: Vec<String>,
+    /// The escalation detail, present only for an `escalated` item.
+    #[prop(skip_none)]
+    pub escalation: Option<ConsolidateEscalationView>,
+}
+
+/// One consolidation's answer: its item outcomes, settled ids, escalations and paging.
+#[derive(Debug, Clone, JsObject)]
+pub struct ConsolidateReportView {
+    /// Item outcomes in reasoner order.
+    pub items: Vec<ConsolidateItemOutcomeView>,
+    /// Newly settled live Knowledge entry ids.
+    pub settled_knowledge_ids: Vec<String>,
+    /// Knowledge entry ids retired by supersession.
+    pub superseded_knowledge_ids: Vec<String>,
+    /// Newly appended cognition record ids.
+    pub settled_cognition_ids: Vec<String>,
+    /// Structured escalations, including items held by policy.
+    pub escalations: Vec<ConsolidateEscalationView>,
+    /// Whether more live Memory records remain beyond `maxRecords`.
+    pub has_more: bool,
+    /// Whether this call replayed an earlier recorded outcome.
+    pub replayed: bool,
+    /// Opaque keyset cursor for the next page, present only when `hasMore` is set.
+    #[prop(skip_none)]
+    pub next_cursor: Option<String>,
+}
+
+/// One durable escalation marker as JS reads it.
+#[derive(Debug, Clone, JsObject)]
+pub struct MindEscalationView {
+    /// The marker's stable id used by `dismissEscalation`.
+    pub escalation_id: String,
+    /// The workflow that recorded the marker (`"absorb"`, `"consolidate"`, or another workflow).
+    pub kind: String,
+    /// The subject the marker is scoped to.
+    pub subject_id: String,
+    /// The pending candidate id, when the marker names one.
+    #[prop(skip_none)]
+    pub candidate_id: Option<String>,
+    /// The candidate revision, when the marker names one.
+    #[prop(skip_none)]
+    pub candidate_revision: Option<u64>,
+    /// Why the item was escalated.
+    pub rationale: String,
+    /// Admitted evidence ids cited by the escalation.
+    pub cited_ids: Vec<String>,
+    /// The held write proposal draft, when policy held a settlement for review.
+    #[prop(skip_none)]
+    pub proposed_draft: Option<JsonValue>,
 }
 
 /// One shared entry to adopt into this Mind.
@@ -1178,8 +1319,8 @@ pub(crate) async fn absorb_pending(
             context: input.context.as_deref(),
             max_candidates,
             idempotency_key: &input.idempotency_key,
-            cursor: None,
-            skip_escalated: false,
+            cursor: input.cursor.as_deref(),
+            skip_escalated: input.skip_escalated.unwrap_or(false),
         })
         .await,
     )?;
@@ -1190,7 +1331,57 @@ pub(crate) async fn absorb_pending(
             .map(AbsorbPendingItemView::of)
             .collect(),
         has_more: report.has_more,
+        next_cursor: report.next_cursor,
     })
+}
+
+/// Consolidates a subject's live Memory records into Knowledge and Cognition through this Mind.
+pub(crate) async fn consolidate(
+    mind: &Mind,
+    input: ConsolidateInput,
+) -> Result<ConsolidateReportView, JsError> {
+    validate_key(&input.idempotency_key)?;
+    validate_text(&input.subject, "SUBJECT_INVALID", "the subject")?;
+    let max_records = input.max_records.unwrap_or(DEFAULT_MAX_RECORDS);
+    if !(1..=MAX_RECORDS).contains(&max_records) {
+        return Err(invalid_input(
+            "MAX_RECORDS_INVALID",
+            format!("`maxRecords` is 1 to {MAX_RECORDS}"),
+        ));
+    }
+    let report = resolve(
+        mind.consolidate(&ConsolidateRequest {
+            subject_id: &input.subject,
+            context: input.context.as_deref(),
+            max_records,
+            target: input
+                .target
+                .map(ConsolidateTargetKind::into_runtime)
+                .unwrap_or(ConsolidateTarget::Both),
+            idempotency_key: &input.idempotency_key,
+            cursor: input.cursor.as_deref(),
+        })
+        .await,
+    )?;
+    Ok(ConsolidateReportView::of(report))
+}
+
+/// Lists this Mind's durable escalation markers that are not dismissed.
+pub(crate) async fn list_escalations(mind: &Mind) -> Result<Vec<MindEscalationView>, JsError> {
+    let escalations = resolve(mind.list_escalations().await)?;
+    Ok(escalations
+        .into_iter()
+        .map(MindEscalationView::of)
+        .collect())
+}
+
+/// Marks one durable escalation marker dismissed and answers the dismissed marker.
+pub(crate) async fn dismiss_escalation(
+    mind: &Mind,
+    escalation_id: String,
+) -> Result<MindEscalationView, JsError> {
+    let escalation = resolve(mind.dismiss_escalation(&escalation_id).await)?;
+    Ok(MindEscalationView::of(escalation))
 }
 
 /// Copies one shared entry into this Mind under the caller's key.
@@ -1754,6 +1945,121 @@ fn published(outcomes: &[WriteTargetOutcome]) -> (Vec<String>, Option<u64>) {
         .collect();
     let revision = outcomes.iter().find_map(|outcome| outcome.version);
     (artifacts, revision)
+}
+
+impl ConsolidateReportView {
+    /// The boundary shape of one runtime consolidation report.
+    fn of(report: ConsolidateReport) -> Self {
+        Self {
+            items: report
+                .items
+                .into_iter()
+                .map(ConsolidateItemOutcomeView::of)
+                .collect(),
+            settled_knowledge_ids: report.settled_knowledge_ids,
+            superseded_knowledge_ids: report.superseded_knowledge_ids,
+            settled_cognition_ids: report.settled_cognition_ids,
+            escalations: report
+                .escalations
+                .into_iter()
+                .map(ConsolidateEscalationView::of)
+                .collect(),
+            has_more: report.has_more,
+            replayed: report.replayed,
+            next_cursor: report.next_cursor,
+        }
+    }
+}
+
+impl ConsolidateItemOutcomeView {
+    /// The boundary shape of one item outcome.
+    fn of(outcome: ConsolidateItemOutcome) -> Self {
+        match outcome {
+            ConsolidateItemOutcome::KnowledgeDistilled {
+                entry_id,
+                cited_record_ids,
+            } => Self {
+                kind: "knowledge_distilled".to_owned(),
+                entry_id: Some(entry_id),
+                superseded_entry_id: None,
+                record_id: None,
+                cited_record_ids,
+                cited_ids: Vec::new(),
+                escalation: None,
+            },
+            ConsolidateItemOutcome::KnowledgeSuperseded {
+                entry_id,
+                superseded_entry_id,
+                cited_record_ids,
+            } => Self {
+                kind: "knowledge_superseded".to_owned(),
+                entry_id: Some(entry_id),
+                superseded_entry_id: Some(superseded_entry_id),
+                record_id: None,
+                cited_record_ids,
+                cited_ids: Vec::new(),
+                escalation: None,
+            },
+            ConsolidateItemOutcome::CognitionAppended {
+                record_id,
+                cited_ids,
+            } => Self {
+                kind: "cognition_appended".to_owned(),
+                entry_id: None,
+                superseded_entry_id: None,
+                record_id: Some(record_id),
+                cited_record_ids: Vec::new(),
+                cited_ids,
+                escalation: None,
+            },
+            ConsolidateItemOutcome::Escalated { escalation } => Self {
+                kind: "escalated".to_owned(),
+                entry_id: None,
+                superseded_entry_id: None,
+                record_id: None,
+                cited_record_ids: Vec::new(),
+                cited_ids: Vec::new(),
+                escalation: Some(ConsolidateEscalationView::of(escalation)),
+            },
+            ConsolidateItemOutcome::NoChange => Self {
+                kind: "no_change".to_owned(),
+                entry_id: None,
+                superseded_entry_id: None,
+                record_id: None,
+                cited_record_ids: Vec::new(),
+                cited_ids: Vec::new(),
+                escalation: None,
+            },
+        }
+    }
+}
+
+impl ConsolidateEscalationView {
+    /// The boundary shape of one consolidation escalation.
+    fn of(escalation: ConsolidateEscalation) -> Self {
+        Self {
+            rationale: escalation.rationale,
+            cited_ids: escalation.cited_ids,
+            proposed_action: escalation.proposed_action,
+            proposed_draft: escalation.proposed_draft,
+        }
+    }
+}
+
+impl MindEscalationView {
+    /// The boundary shape of one durable escalation marker.
+    fn of(escalation: MindEscalation) -> Self {
+        Self {
+            escalation_id: escalation.escalation_id,
+            kind: escalation.kind,
+            subject_id: escalation.subject_id,
+            candidate_id: escalation.candidate_id,
+            candidate_revision: escalation.candidate_revision,
+            rationale: escalation.rationale,
+            cited_ids: escalation.cited_ids,
+            proposed_draft: escalation.proposed_draft,
+        }
+    }
 }
 
 impl AbsorbEscalationView {

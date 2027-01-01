@@ -12,7 +12,6 @@ use mindcore_runtime::{
     Principal, TenantAuthorities, TenantDb, TenantRepos, activation, is_tenant_token, journal_dir,
     minds, storage_leaf, tenant_database,
 };
-#[cfg(feature = "deliberation")]
 use mindcore_runtime::{DomainLens, PolicyHook, Reasoner};
 use mindcore_runtime::{
     Embedder, HumanReviewPolicy, MindProviders, PromptModule, SpiError, compose_absorb_prompt,
@@ -22,13 +21,14 @@ use nsh_core::element::{Instance, JsError, JsObject, PropEnum, class};
 use nsh_core::prelude::background;
 
 use crate::reasoner::{
-    AbsorbAnswerInput, AbsorbPendingStep, AbsorbStep, Bridge, OpenContext, RunKind, RunOutcome,
-    StepEvent, absorb_pending_step_of, absorb_step_of,
+    AbsorbAnswerInput, AbsorbPendingStep, AbsorbStep, Bridge, ConsolidateAnswerInput,
+    ConsolidateStep, OpenContext, RunKind, RunOutcome, StepEvent, absorb_pending_step_of,
+    absorb_step_of, consolidate_step_of,
 };
 #[cfg(feature = "deliberation")]
 use crate::reasoner::{DeliberateAnswerInput, DeliberateStep, deliberate_step_of, run_deliberate};
 use crate::reasoner::{
-    cancel_run, deliver_answer, ensure_run_kind, run_absorb, run_absorb_pending,
+    cancel_run, deliver_answer, ensure_run_kind, run_absorb, run_absorb_pending, run_consolidate,
 };
 
 #[cfg(feature = "deliberation")]
@@ -54,13 +54,14 @@ use crate::services::host_services;
 use crate::write::{
     AbsorbPendingInput, AbsorbPendingReportView, AbsorbWriteRequest, AbsorbWriteResult,
     AdoptWriteRequest, AdoptWriteResult, CaptureWriteRequest, CaptureWriteResult,
-    CognitionAppendInput, CognitionAppendResultView, DeleteRecordWriteRequest,
-    DeleteRecordWriteResult, DocumentWriteRequest, EnsureSubjectInput, GrantIssueInput,
-    GrantIssueResult, GrantRevokeInput, GrantRevokeResult, GrantsListInput, GrantsListResult,
-    KnowledgePutCarrierWriteRequest, KnowledgePutWriteRequest, KnowledgePutWriteResult,
-    KnowledgeRetireWriteResult, KnowledgeRevokeWriteRequest, KnowledgeSupersedeWriteRequest,
-    ReviewWriteRequest, ReviewWriteResult, SubjectInfo, UpdateRecordWriteRequest,
-    UpdateRecordWriteResult, WriteLintInput, WriteLintReportView, WriteReceipt, WriteReceiptQuery,
+    CognitionAppendInput, CognitionAppendResultView, ConsolidateInput, ConsolidateReportView,
+    DeleteRecordWriteRequest, DeleteRecordWriteResult, DocumentWriteRequest, EnsureSubjectInput,
+    GrantIssueInput, GrantIssueResult, GrantRevokeInput, GrantRevokeResult, GrantsListInput,
+    GrantsListResult, KnowledgePutCarrierWriteRequest, KnowledgePutWriteRequest,
+    KnowledgePutWriteResult, KnowledgeRetireWriteResult, KnowledgeRevokeWriteRequest,
+    KnowledgeSupersedeWriteRequest, MindEscalationView, ReviewWriteRequest, ReviewWriteResult,
+    SubjectInfo, UpdateRecordWriteRequest, UpdateRecordWriteResult, WriteLintInput,
+    WriteLintReportView, WriteReceipt, WriteReceiptQuery,
 };
 
 /// How the opened client settles validated memory candidates.
@@ -80,6 +81,9 @@ pub enum CognitiveTaskKind {
     /// Salience classification and decision proposal for captured candidates.
     #[prop(rename = "absorb")]
     Absorb,
+    /// Cross-layer consolidation from Memory records into Knowledge and Cognition.
+    #[prop(rename = "consolidate")]
+    Consolidate,
     /// Verdict synthesis over supplied evidence toward a cognition record.
     #[prop(rename = "deliberate")]
     Deliberate,
@@ -102,6 +106,7 @@ impl CognitiveTaskKind {
     fn into_runtime(self) -> mindcore_runtime::CognitiveTaskKind {
         match self {
             Self::Absorb => mindcore_runtime::CognitiveTaskKind::Absorb,
+            Self::Consolidate => mindcore_runtime::CognitiveTaskKind::Consolidate,
             Self::Deliberate => mindcore_runtime::CognitiveTaskKind::Deliberate,
             Self::Rerank => mindcore_runtime::CognitiveTaskKind::Rerank,
             Self::Route => mindcore_runtime::CognitiveTaskKind::Route,
@@ -851,9 +856,8 @@ impl MindcoreClient {
     }
 }
 
-#[cfg(feature = "deliberation")]
 impl MindcoreClient {
-    /// Installs the Rust providers that handles opened from now on deliberate with.
+    /// Installs the Rust providers that handles opened from now on reason and decide with.
     ///
     /// Handles already open keep the providers snapshot they were opened with; `None` leaves a
     /// capability absent and never invents one. An embedder installed by `set_embedder` stays
@@ -1454,6 +1458,82 @@ impl MindHandle {
     ) -> Result<AbsorbPendingReportView, JsError> {
         let (mind, _, _) = Self::settle_writer(&this)?;
         crate::write::absorb_pending(&mind, input).await
+    }
+    /// Consolidates a subject's live Memory records into Knowledge and Cognition.
+    ///
+    /// Calls `Mind::consolidate` directly with the Rust reasoner provider bound to handles opened
+    /// from this client; without one the workflow refuses `reasoner_unavailable`. The runtime
+    /// target guard decides admission: a publisher-less `"shared_sqlite"` handle settles
+    /// `"cognition"` and refuses `"knowledge"`/`"both"` with `READ_ONLY_SECONDARY`.
+    pub async fn consolidate(
+        this: Instance<Self>,
+        input: ConsolidateInput,
+    ) -> Result<ConsolidateReportView, JsError> {
+        let (mind, _, _) = Self::settle_writer(&this)?;
+        crate::write::consolidate(&mind, input).await
+    }
+
+    /// Starts one bridged consolidation run and answers its first reasoner step or finished report.
+    ///
+    /// One active bridged run per handle: a second bridged start before the first finishes refuses
+    /// `REASONER_RUN_IN_PROGRESS`. Each call uses a fresh `callId`.
+    pub async fn consolidate_step(
+        this: Instance<Self>,
+        input: ConsolidateInput,
+    ) -> Result<ConsolidateStep, JsError> {
+        let BridgeRun {
+            mind_id,
+            store,
+            context,
+            active,
+            bridge,
+            ..
+        } = Self::bridged_run_context(&this, RunKind::Consolidate)?;
+        let guard = BridgeGuard::arm(Arc::clone(&active), Arc::clone(&bridge));
+        let bridge_for_task = Arc::clone(&bridge);
+        let task = background(async move {
+            let outcome =
+                run_consolidate(store, context, mind_id, input, Arc::clone(&bridge_for_task)).await;
+            bridge_for_task.finish(RunOutcome::Consolidate(Box::new(outcome)));
+        });
+        install_abort(&active, &bridge, Box::new(move || task.abort()));
+        let event = bridge.next_event().await;
+        guard.disarm();
+        Ok(consolidate_step_of(event))
+    }
+
+    /// Answers the pending reasoner call of the active bridged consolidation run and answers the
+    /// next step or finished report.
+    ///
+    /// A call id that is not the pending call refuses `INVALID_INPUT` (`NO_PENDING_REASONER_CALL`
+    /// or `REASONER_CALL_MISMATCH`) without disturbing the run.
+    pub async fn consolidate_answer(
+        this: Instance<Self>,
+        input: ConsolidateAnswerInput,
+    ) -> Result<ConsolidateStep, JsError> {
+        let (bridge, active) = Self::active_bridge(&this, RunKind::Consolidate)?;
+        let guard = BridgeGuard::arm(active, Arc::clone(&bridge));
+        let result =
+            answer_event(&bridge, RunKind::Consolidate, &input.call_id, input.verdict).await;
+        guard.disarm();
+        Ok(consolidate_step_of(result?))
+    }
+
+    /// Lists this Mind's durable escalation markers that are not dismissed, in marker order.
+    pub async fn list_escalations(
+        this: Instance<Self>,
+    ) -> Result<Vec<MindEscalationView>, JsError> {
+        let mind = Self::live(&this)?;
+        crate::write::list_escalations(&mind).await
+    }
+
+    /// Marks one durable escalation marker dismissed and answers the dismissed marker.
+    pub async fn dismiss_escalation(
+        this: Instance<Self>,
+        escalation_id: String,
+    ) -> Result<MindEscalationView, JsError> {
+        let mind = Self::sqlite_writable_live(&this)?;
+        crate::write::dismiss_escalation(&mind, escalation_id).await
     }
 
     /// Starts one bridged absorb run and answers its first reasoner step or finished result.

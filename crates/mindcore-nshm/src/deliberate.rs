@@ -24,6 +24,8 @@ pub struct DeliberateInput {
     pub evidence: Vec<DeliberateEvidenceInput>,
     /// Elapsed-time budget for the whole call, in milliseconds; zero is refused `INVALID_INPUT`.
     pub timeout_ms: u32,
+    /// Optional caller key for receipt-backed replay; the same key with the same request replays.
+    pub idempotency_key: Option<String>,
 }
 
 /// One piece of supplied evidence as the host provides it.
@@ -76,6 +78,7 @@ pub(crate) async fn deliberate(
         target,
         evidence,
         timeout_ms,
+        idempotency_key,
     } = input;
     if timeout_ms == 0 {
         return Err(invalid_input(
@@ -107,7 +110,7 @@ pub(crate) async fn deliberate(
         target: &target,
         evidence: &admitted,
         timeout: Duration::from_millis(u64::from(timeout_ms)),
-        idempotency_key: None,
+        idempotency_key: idempotency_key.as_deref(),
     };
     let outcome = resolve(mind.deliberate(&deliberation).await)?;
     DeliberateOutcomeView::of(outcome)
