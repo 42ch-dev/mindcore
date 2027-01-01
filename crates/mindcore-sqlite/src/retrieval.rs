@@ -433,7 +433,7 @@ fn vector_similarity(
         SpokeResult::Ok(vector) => vector,
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
     };
-    SpokeResult::Ok(Some(cosine(&query.vector, &stored)))
+    SpokeResult::Ok(Some(mindcore_base::vectors::cosine(&query.vector, &stored)))
 }
 
 /// BM25 over the candidate set only: `N`, the document frequencies and the average length all
@@ -545,23 +545,6 @@ fn query_terms(query: &str) -> Vec<String> {
     let mut terms = mindcore_base::tokenize::query_terms(query);
     terms.truncate(mindcore_base::tokenize::MAX_QUERY_TERMS);
     terms
-}
-
-fn cosine(left: &[f32], right: &[f32]) -> f64 {
-    let mut dot = 0.0f64;
-    let mut left_norm = 0.0f64;
-    let mut right_norm = 0.0f64;
-    for (left, right) in left.iter().zip(right) {
-        let left = f64::from(*left);
-        let right = f64::from(*right);
-        dot += left * right;
-        left_norm += left * left;
-        right_norm += right * right;
-    }
-    if left_norm == 0.0 || right_norm == 0.0 {
-        return 0.0;
-    }
-    (dot / (left_norm.sqrt() * right_norm.sqrt())).clamp(-1.0, 1.0)
 }
 
 fn storage<T>(context: &str, error: &sqlx::Error) -> SpokeResult<T> {

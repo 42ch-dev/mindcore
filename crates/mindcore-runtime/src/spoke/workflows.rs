@@ -14,19 +14,19 @@ use mindcore_base::boundary::CallerId;
 #[cfg(feature = "deliberation")]
 use mindcore_base::cognition::CARRIER_NAMESPACE;
 use mindcore_base::cognition::{carrier_records, derive_mind_state, mind_state_value, MindError};
-use mindcore_base::ids::{ContextId, SpaceId, SubjectId};
+use mindcore_base::ids::{mint, ContextId, SpaceId, SubjectId};
 use mindcore_base::ir::{
     CandidateState, MemoryGrantRow, MemoryJournalRow, MemoryRepository, PlacementSelection,
-    ReceiptKey, ReceiptRead, ReceiptState,
+    ReceiptKey, ReceiptRead, ReceiptState, ReviewReceiptIr,
 };
-#[cfg(feature = "deliberation")]
-use mindcore_spi::DeliberateSnapshot;
 use mindcore_spi::{
     page_fact, AbsorbEscalation, AbsorbSnapshot, CandidateLifecycle, CaptureOutcome,
     CapturedCandidate, CitedRecord, ConsolidateSnapshot, EmbeddingIdentity, KnowledgePack,
     KnowledgePin, KnowledgeReadPlan, PageFact, PageVector, PageVectors, RecallSnapshot, RecordFill,
     SettledRecord, SettledRevision, SnapshotFact, SpiError, WorkflowBinding,
 };
+#[cfg(feature = "deliberation")]
+use mindcore_spi::{CognitionCommit, CognitionReceipt, DeliberateOutcome, DeliberateSnapshot};
 #[cfg(feature = "deliberation")]
 use mindcore_sqlite::{append_cognition, read_carrier_header, StoreError};
 use mindcore_sqlite::{
@@ -2752,6 +2752,40 @@ impl WorkflowBinding for MemoryWorkflowBinding {
         cited: &[CitedRecord],
         deadline: std::time::Instant,
     ) -> Result<u64, SpiError> {
+        match self
+            .cognition_outcome_with_receipt(
+                principal,
+                space_id,
+                subject_id,
+                holder,
+                expected_carrier_revision,
+                record,
+                cited,
+                deadline,
+                None,
+            )
+            .await?
+        {
+            CognitionCommit::Committed { mind_state_version } => Ok(mind_state_version),
+            CognitionCommit::Replayed(_) => Err(internal(
+                "an unkeyed cognition commit replayed a keyed receipt".to_string(),
+            )),
+        }
+    }
+
+    #[cfg(feature = "deliberation")]
+    async fn cognition_outcome_with_receipt(
+        &self,
+        principal: &Principal,
+        space_id: &str,
+        subject_id: Option<&str>,
+        holder: &CognitionReference,
+        expected_carrier_revision: u64,
+        record: Value,
+        cited: &[CitedRecord],
+        deadline: std::time::Instant,
+        receipt: Option<&CognitionReceipt>,
+    ) -> Result<CognitionCommit, SpiError> {
         lint_cognition_record(&record)?;
         self.require_bound_carrier(space_id, holder)?;
         // The handle's own acquisition window is the caller's deadline, never a ceiling the
@@ -2777,6 +2811,78 @@ impl WorkflowBinding for MemoryWorkflowBinding {
         let mut transaction = Self::begin(&mut lease, "BEGIN IMMEDIATE").await?;
         let cognition =
             async {
+                if let Some(receipt) = receipt {
+                    match SqliteMemoryRepository
+                        .review_receipt(&mut transaction, &receipt.key)
+                        .await
+                    {
+                        Ok(Some(ReceiptRead::Retained(retained))) => {
+                            if retained.payload_digest != receipt.payload_digest {
+                                return Err(SpiError::Settlement(
+                                    Reject::terminal(
+                                        SpokeRejectCode::IdempotencyConflict,
+                                        "idempotency_key was used for a different deliberation",
+                                    )
+                                    .into_spoke(),
+                                ));
+                            }
+                            match retained.state {
+                                ReceiptState::Committed { result, .. } => {
+                                    let outcome: DeliberateOutcome =
+                                        serde_json::from_value(result).map_err(|_| {
+                                            internal(
+                                                "the deliberation receipt outcome does not decode"
+                                                    .to_string(),
+                                            )
+                                        })?;
+                                    return Ok(CognitionCommit::Replayed(Box::new(outcome)));
+                                }
+                                ReceiptState::Pending => {
+                                    return Err(SpiError::Settlement(
+                                        Reject::retryable(
+                                            SpokeRejectCode::InternalError,
+                                            "the deliberation under this idempotency key is still in flight",
+                                        )
+                                        .into_spoke(),
+                                    ));
+                                }
+                                ReceiptState::Failed { error, .. } => {
+                                    return Err(SpiError::Settlement(SpokeReject {
+                                        code: SpokeRejectCode::try_from_str(&error.code)
+                                            .unwrap_or(SpokeRejectCode::InternalError),
+                                        message: error.message.clone(),
+                                        details: (!error.details.is_empty())
+                                            .then(|| error.details.clone()),
+                                    }));
+                                }
+                            }
+                        }
+                        Ok(Some(ReceiptRead::Evicted { payload_digest, .. })) => {
+                            if payload_digest != receipt.payload_digest {
+                                return Err(SpiError::Settlement(
+                                    Reject::terminal(
+                                        SpokeRejectCode::IdempotencyConflict,
+                                        "idempotency_key was used for a different deliberation",
+                                    )
+                                    .into_spoke(),
+                                ));
+                            }
+                            return Err(SpiError::Settlement(
+                                Reject::terminal(
+                                    SpokeRejectCode::ReceiptExpired,
+                                    "the deliberation receipt under this idempotency key was reclaimed",
+                                )
+                                .into_spoke(),
+                            ));
+                        }
+                        Ok(None) => {}
+                        Err(_) => {
+                            return Err(internal(
+                                "the deliberation receipt could not be read".to_string(),
+                            ))
+                        }
+                    }
+                }
                 let collection = self
                     .admitted_collection(
                         &mut transaction,
@@ -2847,7 +2953,46 @@ impl WorkflowBinding for MemoryWorkflowBinding {
                     }
                     SpokeResult::Reject(reject) => return Err(SpiError::Settlement(reject)),
                 };
-                Ok(assigned)
+                let Some(receipt) = receipt else {
+                    return Ok(CognitionCommit::Committed {
+                        mind_state_version: assigned,
+                    });
+                };
+                let outcome = DeliberateOutcome::Settled {
+                    verdict: receipt.verdict.clone(),
+                    record: receipt.record.clone(),
+                    mind_state_version: assigned,
+                    judgment: receipt.judgment.clone(),
+                };
+                let result = serde_json::to_value(&outcome).map_err(|error| {
+                    internal(format!("the deliberation outcome does not print: {error}"))
+                })?;
+                let now = crate::spoke::policy::timestamp(Utc::now());
+                let committed = ReviewReceiptIr {
+                    receipt_id: mint("rct"),
+                    space_id: receipt.key.space.as_str().to_owned(),
+                    requester: receipt.key.requester.as_str().to_owned(),
+                    operation: receipt.key.operation.clone(),
+                    idempotency_key: Some(receipt.key.idempotency_key.clone()),
+                    payload_digest: receipt.payload_digest.clone(),
+                    created_at: now.clone(),
+                    state: ReceiptState::Committed {
+                        completed_at: now,
+                        result,
+                    },
+                    extensions: Map::new(),
+                };
+                SqliteMemoryRepository
+                    .insert_receipt(&mut transaction, &committed, None)
+                    .await
+                    .map_err(|error| {
+                        internal(format!(
+                            "the deliberation receipt could not be recorded: {error}"
+                        ))
+                    })?;
+                Ok(CognitionCommit::Committed {
+                    mind_state_version: assigned,
+                })
             }
             .await;
         finish_transaction!(transaction, cognition, |_, error| uncertain_commit(

@@ -7246,9 +7246,14 @@ impl Mind {
                 })?;
             let escalations = read_escalations(&mut guard, self.row.id.as_str()).await?;
             let space = SpaceId::new(self.row.id.as_str().to_string());
-            let mut checked: Vec<String> = Vec::new();
+            let mut admitted: Vec<String> = Vec::new();
+            let mut fenced: Vec<String> = Vec::new();
             for escalation in &escalations {
-                if escalation.subject_id.is_empty() || checked.contains(&escalation.subject_id) {
+                let subject_id = escalation.subject_id.as_str();
+                if subject_id.is_empty()
+                    || admitted.iter().any(|seen| seen == subject_id)
+                    || fenced.iter().any(|seen| seen == subject_id)
+                {
                     continue;
                 }
                 let admission = crate::spoke::admission::Admission {
@@ -7257,16 +7262,30 @@ impl Mind {
                     principal: self.caller.as_str(),
                     coverage: crate::spoke::admission::Coverage::Requirements(Vec::new()),
                     issuance: None,
-                    subject_gate: Some(escalation.subject_id.as_str()),
+                    subject_gate: Some(subject_id),
                     placement_gate: None,
                     freeze_gated: true,
                 };
-                crate::spoke::admission::gate(&SqliteMemoryRepository, &mut guard, &admission)
+                match crate::spoke::admission::gate(&SqliteMemoryRepository, &mut guard, &admission)
                     .await
-                    .map_err(|reject| reject.into_spoke())?;
-                checked.push(escalation.subject_id.clone());
+                {
+                    Ok(()) => admitted.push(subject_id.to_owned()),
+                    // A fenced or archived subject hides its markers without refusing the queue.
+                    Err(reject) if reject.code == SpokeRejectCode::SubjectFenced => {
+                        fenced.push(subject_id.to_owned())
+                    }
+                    Err(reject) => return Err(reject.into_spoke()),
+                }
             }
-            Ok::<_, SpokeReject>(escalations)
+            Ok::<_, SpokeReject>(
+                escalations
+                    .into_iter()
+                    .filter(|escalation| {
+                        escalation.subject_id.is_empty()
+                            || !fenced.iter().any(|seen| seen == &escalation.subject_id)
+                    })
+                    .collect(),
+            )
         }
         .await;
         let _ = guard.rollback().await;
@@ -7337,9 +7356,15 @@ impl Mind {
                 placement_gate: None,
                 freeze_gated: true,
             };
-            crate::spoke::admission::gate(&SqliteMemoryRepository, &mut guard, &admission)
+            match crate::spoke::admission::gate(&SqliteMemoryRepository, &mut guard, &admission)
                 .await
-                .map_err(|reject| reject.into_spoke())?;
+            {
+                Ok(()) => {}
+                // A fenced or archived subject's markers stay dismissible; the live recall grant
+                // and space freeze checks still refuse.
+                Err(reject) if reject.code == SpokeRejectCode::SubjectFenced => {}
+                Err(reject) => return Err(reject.into_spoke()),
+            }
             let digest = blake3::hash(
                 format!("{}|{}", self.row.id.as_str(), escalation.escalation_id).as_bytes(),
             )
@@ -7534,25 +7559,26 @@ impl Mind {
             timeout: deliberation.timeout,
         };
         let caps = self.providers.capabilities(&self.services);
-        let outcome = MindWorkflows::deliberate(
+        let outcome = MindWorkflows::deliberate_with_receipt(
             &workflows,
             &principal(&self.caller),
             request,
             self.providers.lens.as_deref(),
             &caps,
+            receipt_slot.clone(),
         )
         .await;
         let outcome = match outcome {
             Ok(outcome) => outcome,
             Err(error) => return SpokeResult::Reject(workflow_reject(error)),
         };
-        if let SpokeResult::Reject(reject) = self
-            .settle_deliberation(deliberation, receipt_slot, &outcome)
+        match self
+            .settle_deliberation(deliberation, receipt_slot, outcome)
             .await
         {
-            return SpokeResult::Reject(reject);
+            SpokeResult::Ok(outcome) => SpokeResult::Ok(outcome),
+            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
         }
-        SpokeResult::Ok(outcome)
     }
 
     /// Persist the durable NeedsReview marker and the optional keyed receipt of one deliberation,
@@ -7562,8 +7588,8 @@ impl Mind {
         &self,
         deliberation: &Deliberation<'_>,
         receipt_slot: Option<(ReceiptKey, String)>,
-        outcome: &DeliberateOutcome,
-    ) -> SpokeResult<()> {
+        outcome: DeliberateOutcome,
+    ) -> SpokeResult<DeliberateOutcome> {
         let mut lease = match self.connection.acquire().await {
             Ok(lease) => lease,
             Err(_) => return retryable_internal("mind storage is unavailable"),
@@ -7576,10 +7602,72 @@ impl Mind {
                 ))
             }
         };
+        if let Some((receipt_key, payload_digest)) = &receipt_slot {
+            let existing =
+                LocalExecutor::run(SqliteMemoryRepository.review_receipt(&mut *guard, receipt_key));
+            match existing {
+                Ok(None) => {}
+                Ok(Some(ReceiptRead::Retained(receipt))) => {
+                    if receipt.payload_digest != *payload_digest {
+                        let _ = guard.rollback().await;
+                        return knowledge_put_conflict();
+                    }
+                    match &receipt.state {
+                        ReceiptState::Committed { result, .. } => {
+                            let outcome: DeliberateOutcome =
+                                match serde_json::from_value(result.clone()) {
+                                    Ok(outcome) => outcome,
+                                    Err(_) => {
+                                        let _ = guard.rollback().await;
+                                        return retryable_internal(
+                                            "the deliberation receipt outcome does not decode",
+                                        );
+                                    }
+                                };
+                            let _ = guard.rollback().await;
+                            return SpokeResult::Ok(outcome);
+                        }
+                        ReceiptState::Pending => {
+                            let _ = guard.rollback().await;
+                            return retryable_internal(
+                                "the deliberation under this idempotency key is still in flight",
+                            );
+                        }
+                        ReceiptState::Failed { error, .. } => {
+                            let _ = guard.rollback().await;
+                            return SpokeResult::Reject(SpokeReject {
+                                code: SpokeRejectCode::try_from_str(&error.code)
+                                    .unwrap_or(SpokeRejectCode::InternalError),
+                                message: error.message.clone(),
+                                details: (!error.details.is_empty()).then(|| error.details.clone()),
+                            });
+                        }
+                    }
+                }
+                Ok(Some(ReceiptRead::Evicted {
+                    payload_digest: evicted,
+                    ..
+                })) => {
+                    let _ = guard.rollback().await;
+                    if evicted != *payload_digest {
+                        return knowledge_put_conflict();
+                    }
+                    return reject(
+                        SpokeRejectCode::ReceiptExpired,
+                        "the deliberation receipt under this idempotency key was reclaimed",
+                        "terminal",
+                    );
+                }
+                Err(_) => {
+                    let _ = guard.rollback().await;
+                    return retryable_internal("the deliberation receipt could not be read");
+                }
+            }
+        }
         let now = Utc::now();
         let marker_now = stamp(now);
         let space = SpaceId::new(self.row.id.as_str().to_string());
-        if let DeliberateOutcome::NeedsReview { verdict, draft, .. } = outcome {
+        if let DeliberateOutcome::NeedsReview { verdict, draft, .. } = &outcome {
             let rationale = verdict
                 .get("rationale")
                 .and_then(Value::as_str)
@@ -7655,7 +7743,7 @@ impl Mind {
             }
         }
         if let Some((receipt_key, payload_digest)) = receipt_slot {
-            let result = match serde_json::to_value(outcome) {
+            let result = match serde_json::to_value(&outcome) {
                 Ok(result) => result,
                 Err(error) => {
                     let _ = guard.rollback().await;
@@ -7690,7 +7778,7 @@ impl Mind {
             }
         }
         match guard.commit().await {
-            Ok(()) => SpokeResult::Ok(()),
+            Ok(()) => SpokeResult::Ok(outcome),
             Err(error) => uncertain(format!(
                 "deliberation settlement committed an unknown outcome: {error}"
             )),

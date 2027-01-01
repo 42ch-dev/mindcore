@@ -18,6 +18,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 #[cfg(feature = "deliberation")]
 use chrono::{SecondsFormat, Utc};
+#[cfg(feature = "deliberation")]
+use mindcore_base::ir::ReceiptKey;
 use mindcore_base::ir::ReviewReceiptIr;
 use mindcore_base::vectors::cosine;
 use serde::Serialize;
@@ -31,6 +33,8 @@ use spoke_schemas::data::memory_candidate::{
     ConsumedCandidate, Outcome, PendingCandidate, PlacementScope,
 };
 use spoke_schemas::retained_record::PlacementScope as RetainedPlacementScope;
+#[cfg(feature = "deliberation")]
+use spoke_schemas::Judgment;
 use spoke_schemas::{
     KnowledgeEntry, MemoryCandidate, MemoryCandidatesDismissRequest, MemoryCandidatesReviewRequest,
     MemoryCaptureRequest, MemoryRecallRequest, MemoryRecordsUpdateRequest, Principal,
@@ -556,6 +560,42 @@ pub trait WorkflowBinding: Send + Sync {
     ) -> Result<u64, SpiError> {
         Err(deliberation_unavailable())
     }
+
+    /// Append `record` and, when `receipt` is given, file the keyed receipt in the
+    /// same write transaction. A receipt already committed under `receipt.key` answers
+    /// its stored outcome without appending a second record.
+    ///
+    /// Declared with a refusing default for the same additive-feature reason as
+    /// [`Self::deliberate_snapshot`].
+    #[cfg(feature = "deliberation")]
+    async fn cognition_outcome_with_receipt(
+        &self,
+        principal: &Principal,
+        space_id: &str,
+        subject_id: Option<&str>,
+        holder: &CognitionReference,
+        expected_carrier_revision: u64,
+        record: Value,
+        cited: &[CitedRecord],
+        deadline: std::time::Instant,
+        receipt: Option<&CognitionReceipt>,
+    ) -> Result<CognitionCommit, SpiError> {
+        if receipt.is_some() {
+            return Err(deliberation_unavailable());
+        }
+        self.commit_cognition(
+            principal,
+            space_id,
+            subject_id,
+            holder,
+            expected_carrier_revision,
+            record,
+            cited,
+            deadline,
+        )
+        .await
+        .map(|mind_state_version| CognitionCommit::Committed { mind_state_version })
+    }
 }
 
 /// The refusal a binding that does not serve the reasoner-driven settlement leg answers with.
@@ -566,6 +606,35 @@ fn deliberation_unavailable() -> SpiError {
         message: "deliberation is unavailable on this workflow binding".to_owned(),
         details: None,
     })
+}
+
+/// The keyed receipt one settled cognition append records in its transaction.
+#[cfg(feature = "deliberation")]
+#[derive(Debug, Clone)]
+pub struct CognitionReceipt {
+    /// The receipt key the deliberation request is filed under.
+    pub key: ReceiptKey,
+    /// The digest of the request the receipt binds.
+    pub payload_digest: String,
+    /// The validated verdict of the settled attempt.
+    pub verdict: Value,
+    /// The settled cognition record.
+    pub record: CognitionRecord,
+    /// The validated judgment of the settled attempt.
+    pub judgment: Judgment,
+}
+
+/// What one keyed cognition commit did.
+#[cfg(feature = "deliberation")]
+#[derive(Debug, Clone)]
+pub enum CognitionCommit {
+    /// The append committed and left the `MindState` at this version.
+    Committed {
+        /// Version of the committed source the derived `MindState` descends from.
+        mind_state_version: u64,
+    },
+    /// A prior settlement under the same key already committed this outcome; nothing appended.
+    Replayed(Box<DeliberateOutcome>),
 }
 
 /// One deliberation read: the subject's authorized memory page and the holder
@@ -2003,6 +2072,19 @@ impl SpiMindWorkflows {
         lens: Option<&dyn DomainLens>,
         caps: &MindCapabilities<'_>,
     ) -> Result<DeliberateOutcome, SpiError> {
+        self.run_deliberate(principal, request, lens, caps, None)
+            .await
+    }
+
+    #[cfg(feature = "deliberation")]
+    async fn run_deliberate(
+        &self,
+        principal: &Principal,
+        request: DeliberateRequest<'_>,
+        lens: Option<&dyn DomainLens>,
+        caps: &MindCapabilities<'_>,
+        receipt_key: Option<&(ReceiptKey, String)>,
+    ) -> Result<DeliberateOutcome, SpiError> {
         if request.assessment_context_id.is_none() && request.subject_id.is_none() {
             return Err(SpiError::InvalidInput(
                 "the request names neither an assessment context nor a subject to derive it from"
@@ -2012,12 +2094,15 @@ impl SpiMindWorkflows {
         let Some(reasoner) = caps.reasoner else {
             return Err(SpiError::ReasonerUnavailable);
         };
-        let deadline = deadline_after(request.timeout);
+        let run = DeliberateRun {
+            deadline: deadline_after(request.timeout),
+            receipt_key,
+        };
         let mut retries = 0usize;
         loop {
-            ensure_time_left(deadline)?;
+            ensure_time_left(run.deadline)?;
             match self
-                .deliberate_attempt(principal, &request, reasoner, lens, caps, deadline)
+                .deliberate_attempt(principal, &request, reasoner, lens, caps, &run)
                 .await
             {
                 Err(error) if stale_revision(&error) => {
@@ -2039,8 +2124,9 @@ impl SpiMindWorkflows {
         reasoner: &dyn Reasoner,
         lens: Option<&dyn DomainLens>,
         caps: &MindCapabilities<'_>,
-        deadline: Instant,
+        run: &DeliberateRun<'_>,
     ) -> Result<DeliberateOutcome, SpiError> {
+        let deadline = run.deadline;
         let snapshot = self
             .binding
             .deliberate_snapshot(
@@ -2119,9 +2205,17 @@ impl SpiMindWorkflows {
         let stored = serde_json::to_value(&record)
             .map_err(|error| SpiError::InvalidInput(error.to_string()))?;
         ensure_time_left(deadline)?;
-        let mind_state_version = self
+        let receipt = run.receipt_key.map(|(key, digest)| CognitionReceipt {
+            key: key.clone(),
+            payload_digest: digest.clone(),
+            verdict: verdict.clone(),
+            record: record.clone(),
+            judgment: judgment.clone(),
+        });
+        let receipt = receipt.as_ref();
+        match self
             .binding
-            .commit_cognition(
+            .cognition_outcome_with_receipt(
                 principal,
                 request.space_id,
                 request.subject_id,
@@ -2130,14 +2224,18 @@ impl SpiMindWorkflows {
                 stored,
                 &cited,
                 deadline,
+                receipt,
             )
-            .await?;
-        Ok(DeliberateOutcome::Settled {
-            verdict,
-            record,
-            mind_state_version,
-            judgment,
-        })
+            .await?
+        {
+            CognitionCommit::Committed { mind_state_version } => Ok(DeliberateOutcome::Settled {
+                verdict,
+                record,
+                mind_state_version,
+                judgment,
+            }),
+            CognitionCommit::Replayed(outcome) => Ok(*outcome),
+        }
     }
 }
 
@@ -2174,6 +2272,19 @@ impl MindWorkflows for SpiMindWorkflows {
         SpiMindWorkflows::deliberate(self, principal, request, lens, caps).await
     }
 
+    #[cfg(feature = "deliberation")]
+    async fn deliberate_with_receipt(
+        &self,
+        principal: &Principal,
+        request: DeliberateRequest<'_>,
+        lens: Option<&dyn DomainLens>,
+        caps: &MindCapabilities<'_>,
+        receipt_key: Option<(ReceiptKey, String)>,
+    ) -> Result<DeliberateOutcome, SpiError> {
+        self.run_deliberate(principal, request, lens, caps, receipt_key.as_ref())
+            .await
+    }
+
     async fn route_recall(
         &self,
         principal: &Principal,
@@ -2205,6 +2316,13 @@ const ABSORB_PAGE_ITEMS: u64 = 32;
 /// second page.
 #[cfg(feature = "deliberation")]
 const DELIBERATE_PAGE_ITEMS: u64 = 32;
+
+/// One deliberation attempt's deadline plus the keyed receipt its settled append files.
+#[cfg(feature = "deliberation")]
+struct DeliberateRun<'a> {
+    deadline: Instant,
+    receipt_key: Option<&'a (ReceiptKey, String)>,
+}
 
 /// Retries after the first attempt, so a stale carrier or citation never
 /// loops past three snapshots.

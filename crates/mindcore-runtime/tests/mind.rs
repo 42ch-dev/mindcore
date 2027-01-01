@@ -10194,3 +10194,205 @@ async fn absorb_pending_covers_actions_pagination_replay_refusals_and_shared_sql
         "expected auth refusal after grant revocation, got {revoked_err:?}"
     );
 }
+
+/// A reasoner that holds every caller until the expected number arrives, then answers a
+/// validating verdict, so concurrent same-key deliberations overlap before either commits.
+struct GateReasoner {
+    barrier: Arc<tokio::sync::Barrier>,
+    calls: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl mindcore_spi::Reasoner for GateReasoner {
+    async fn reason_structured(
+        &self,
+        _request: mindcore_spi::StructuredReasonRequest<'_>,
+    ) -> Result<Value, SpiError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.barrier.wait().await;
+        Ok(prior_basis_verdict())
+    }
+}
+
+#[tokio::test]
+async fn concurrent_same_key_deliberate_appends_one_cognition_record_and_replays() {
+    let (_dir, store) = fixture().await;
+    let owner = CallerId::new(OWNER);
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    let target = cognition_target(&created.carrier_entry_id);
+    let reasoner = Arc::new(GateReasoner {
+        barrier: Arc::new(tokio::sync::Barrier::new(2)),
+        calls: AtomicUsize::new(0),
+    });
+    let handle = Arc::new(
+        ok(Mind::open(&store, &owner, &created.id).await).with_providers(MindProviders {
+            reasoner: Some(reasoner.clone()),
+            policy_hook: Some(Arc::new(AutoPolicy)),
+            ..MindProviders::default()
+        }),
+    );
+    let key = "deliberate-concurrent-key";
+    let first = {
+        let handle = Arc::clone(&handle);
+        let target = target.clone();
+        tokio::spawn(async move {
+            let evidence = [mindcore_spi::Evidence {
+                id: "ev_gate",
+                text: "the north gate is closed at dusk",
+            }];
+            handle
+                .deliberate(&Deliberation {
+                    target: &target,
+                    evidence: &evidence,
+                    timeout: std::time::Duration::from_secs(5),
+                    idempotency_key: Some(key),
+                })
+                .await
+        })
+    };
+    let second = {
+        let handle = Arc::clone(&handle);
+        let target = target.clone();
+        tokio::spawn(async move {
+            let evidence = [mindcore_spi::Evidence {
+                id: "ev_gate",
+                text: "the north gate is closed at dusk",
+            }];
+            handle
+                .deliberate(&Deliberation {
+                    target: &target,
+                    evidence: &evidence,
+                    timeout: std::time::Duration::from_secs(5),
+                    idempotency_key: Some(key),
+                })
+                .await
+        })
+    };
+    let first = tokio::time::timeout(std::time::Duration::from_secs(10), first)
+        .await
+        .expect("first concurrent deliberate finishes")
+        .expect("first task joins");
+    let second = tokio::time::timeout(std::time::Duration::from_secs(10), second)
+        .await
+        .expect("second concurrent deliberate finishes")
+        .expect("second task joins");
+    let record_id = |outcome: mindcore_spi::DeliberateOutcome| match outcome {
+        mindcore_spi::DeliberateOutcome::Settled { record, .. } => value_of(&record)["record_id"]
+            .as_str()
+            .expect("record id")
+            .to_owned(),
+        other => panic!("expected Settled, got {other:?}"),
+    };
+    assert_eq!(
+        record_id(ok(first)),
+        record_id(ok(second)),
+        "both same-key concurrent callers answer the committed outcome"
+    );
+    assert_eq!(
+        reasoner.calls.load(Ordering::SeqCst),
+        2,
+        "both callers inferred before either committed"
+    );
+    let cognition = ok(handle.cognition_read().await).expect("the settled judgment derives");
+    assert_eq!(
+        cognition.records.len(),
+        1,
+        "two concurrent same-key deliberations append exactly one cognition record"
+    );
+
+    let evidence = [mindcore_spi::Evidence {
+        id: "ev_gate",
+        text: "the north gate is closed at dusk",
+    }];
+    let replay = ok(handle
+        .deliberate(&Deliberation {
+            target: &target,
+            evidence: &evidence,
+            timeout: std::time::Duration::from_secs(5),
+            idempotency_key: Some(key),
+        })
+        .await);
+    assert!(matches!(
+        replay,
+        mindcore_spi::DeliberateOutcome::Settled { .. }
+    ));
+    assert_eq!(
+        reasoner.calls.load(Ordering::SeqCst),
+        2,
+        "a same-key retry replays the committed receipt with zero reasoner calls"
+    );
+}
+
+async fn insert_escalation_marker(
+    store: &MindStore,
+    space_id: &str,
+    subject_id: &str,
+    marker_id: &str,
+) {
+    let now = Utc::now().to_rfc3339();
+    let row = MemoryJournalRow {
+        seq: 0,
+        receipt_id: marker_id.to_string(),
+        space_id: SpaceId::new(space_id),
+        subject_id: SubjectId::new(subject_id),
+        requester: CallerId::new(OWNER),
+        operation: "mindcore.consolidate.escalation".to_string(),
+        idempotency_key: None,
+        state: "applied".to_string(),
+        targets: Vec::new(),
+        result: Some(json!({ "rationale": "held for human review", "cited_ids": [] })),
+        created_at: now.clone(),
+        updated_at: now,
+    };
+    let mut lease = store.connection().acquire().await.expect("conn");
+    let mut tx = lease.transaction().await.expect("begin marker write");
+    SqliteMemoryRepository
+        .insert_journal_intent(&mut tx, &row)
+        .await
+        .expect("insert escalation marker");
+    tx.commit().await.expect("commit escalation marker");
+    drop(lease);
+}
+
+#[tokio::test]
+async fn list_escalations_skips_fenced_subject_markers_and_keeps_them_dismissible() {
+    let (_dir, store) = fixture().await;
+    let owner = CallerId::new(OWNER);
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    ensure_subject(&store, created.id.as_str()).await;
+    let handle = ok(Mind::open(&store, &owner, &created.id).await);
+    insert_escalation_marker(&store, created.id.as_str(), SUBJECT, "esc-fenced").await;
+    insert_escalation_marker(&store, created.id.as_str(), "subj_other", "esc-live").await;
+    ok(handle
+        .fence_subject(&subjects_fence(
+            created.id.as_str(),
+            "fence",
+            1,
+            "fence-escalation-subject",
+        ))
+        .await);
+
+    let listed = ok(handle.list_escalations().await);
+    let ids: Vec<&str> = listed
+        .iter()
+        .map(|escalation| escalation.escalation_id.as_str())
+        .collect();
+    assert_eq!(
+        ids,
+        vec!["esc-live"],
+        "a fenced subject's escalation is hidden without refusing the rest of the queue"
+    );
+
+    let dismissed = ok(handle.dismiss_escalation("esc-fenced").await);
+    assert_eq!(
+        dismissed.escalation_id, "esc-fenced",
+        "a fenced subject's marker stays dismissible"
+    );
+    let after = ok(handle.list_escalations().await);
+    assert!(
+        after
+            .iter()
+            .any(|escalation| escalation.escalation_id == "esc-live"),
+        "other subjects' escalations remain readable after the dismissal"
+    );
+}

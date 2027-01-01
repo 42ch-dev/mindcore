@@ -64,21 +64,21 @@ pub use routing::{
     ShortIdEntry, ShortIdTable, CONTRACT_DIGEST, DECISION_SCHEMA_TEMPLATE, DIRECTIVE_GRAMMAR,
     PROMPT_SKELETON, VALIDATOR_VERSION,
 };
-#[cfg(feature = "deliberation")]
-pub use workflows::DeliberateSnapshot;
 pub use workflows::{
     pack_knowledge, page_fact, snapshot_fact, AbsorbSnapshot, CandidateLifecycle, CaptureOutcome,
     CapturedCandidate, CitedRecord, KnowledgePack, KnowledgePin, KnowledgeReadPlan, PageFact,
     PageVector, PageVectors, RecallSnapshot, RecordFill, SettledRecord, SettledRevision,
     SnapshotFact, SpiMindWorkflows, WorkflowBinding,
 };
+#[cfg(feature = "deliberation")]
+pub use workflows::{CognitionCommit, CognitionReceipt, DeliberateSnapshot};
 
 use std::future::Future;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use spoke_operations::SpokeReject;
+use spoke_operations::{SpokeReject, SpokeRejectCode};
 #[cfg(feature = "deliberation")]
 use spoke_schemas::data::cognition::{CognitionReference, CognitionTarget};
 use spoke_schemas::ops::memory_candidates_review_request::Decision;
@@ -901,6 +901,28 @@ pub trait MindWorkflows: Send + Sync {
         lens: Option<&dyn DomainLens>,
         caps: &MindCapabilities<'_>,
     ) -> Result<DeliberateOutcome, SpiError>;
+
+    /// [`Self::deliberate`] filing its settled outcome under `receipt_key` and its
+    /// request digest in the same transaction as the cognition append. A workflow
+    /// without a keyed settlement leg refuses a supplied key.
+    #[cfg(feature = "deliberation")]
+    async fn deliberate_with_receipt(
+        &self,
+        principal: &Principal,
+        request: DeliberateRequest<'_>,
+        lens: Option<&dyn DomainLens>,
+        caps: &MindCapabilities<'_>,
+        receipt_key: Option<(mindcore_base::ir::ReceiptKey, String)>,
+    ) -> Result<DeliberateOutcome, SpiError> {
+        if receipt_key.is_some() {
+            return Err(SpiError::Settlement(SpokeReject {
+                code: SpokeRejectCode::CapabilityPortMissing,
+                message: "keyed deliberation is unavailable on this workflow".to_owned(),
+                details: None,
+            }));
+        }
+        self.deliberate(principal, request, lens, caps).await
+    }
 
     /// Assemble a routed pack: the frame's substrate plus one router call over
     /// the authorized soft candidates.

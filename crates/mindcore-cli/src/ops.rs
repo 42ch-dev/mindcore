@@ -1509,6 +1509,7 @@ fn absorb_pending_report_to_json(report: &AbsorbPendingReport) -> Value {
     json!({
         "items": items,
         "has_more": report.has_more,
+        "next_cursor": report.next_cursor,
     })
 }
 
