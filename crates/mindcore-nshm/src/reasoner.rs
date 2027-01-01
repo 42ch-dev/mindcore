@@ -207,6 +207,11 @@ impl Bridge {
         self.state.lock().unwrap_or_else(|error| error.into_inner())
     }
 
+    /// The workflow this bridge drives.
+    pub(crate) fn kind(&self) -> RunKind {
+        self.kind
+    }
+
     /// Whether this run has already finished or been cancelled.
     pub(crate) fn is_finished(&self) -> bool {
         self.lock().terminal.is_some()
@@ -500,12 +505,25 @@ pub(crate) fn cancel_run(bridge: &Bridge) {
     bridge.cancel();
 }
 
-/// Delivers one answer to a bridge's pending call.
+/// Refuses an answer when the bridge drives a workflow other than `expected`.
+pub(crate) fn ensure_run_kind(bridge: &Bridge, expected: RunKind) -> Result<(), JsError> {
+    if bridge.kind() != expected {
+        return Err(invalid_input(
+            "REASONER_RUN_MISMATCH",
+            "the answer names another workflow's active run",
+        ));
+    }
+    Ok(())
+}
+
+/// Delivers one answer to a bridge's pending call when the bridge drives `expected`.
 pub(crate) fn deliver_answer(
     bridge: &Bridge,
+    expected: RunKind,
     call_id: &str,
     verdict: JsonValue,
 ) -> Result<(), JsError> {
+    ensure_run_kind(bridge, expected)?;
     bridge.deliver(call_id, verdict)
 }
 
@@ -715,7 +733,34 @@ pub(crate) async fn run_deliberate(
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
+
+    fn refusal_details(error: JsError) -> (String, JsonValue) {
+        let JsError::Fields(fields) = error else {
+            panic!("expected a structured refusal, got {error:?}");
+        };
+        let code = fields
+            .field("code")
+            .and_then(JsonValue::as_str)
+            .expect("a refusal code")
+            .to_owned();
+        let details = fields.field("details").cloned().unwrap_or(JsonValue::Null);
+        (code, details)
+    }
+
+    fn seed_pending_call(bridge: &Bridge) -> String {
+        let call_id = "call-test-1".to_owned();
+        bridge.lock().pending = Some(ReasonerStepRequest {
+            call_id: call_id.clone(),
+            task_kind: "absorb".to_owned(),
+            system_prompt: String::new(),
+            user_payload: String::new(),
+            output_schema: JsonValue::Null,
+        });
+        call_id
+    }
 
     #[test]
     fn task_kind_wire_names_match_existing_contract() {
@@ -728,6 +773,41 @@ mod tests {
             (CognitiveTaskKind::IngestReview, "ingest_review"),
         ] {
             assert_eq!(task_kind_name(kind), expected);
+        }
+    }
+
+    #[test]
+    fn mismatched_deliver_answer_refuses_without_consuming_the_pending_call() {
+        let verdict = json!({"action": "promote", "evidence_ids": []});
+        for (kind, mismatched) in [
+            (RunKind::AbsorbPending, RunKind::Absorb),
+            (RunKind::Absorb, RunKind::AbsorbPending),
+        ] {
+            let bridge = Bridge::new(kind);
+            let call_id = seed_pending_call(&bridge);
+            let error = deliver_answer(&bridge, mismatched, &call_id, verdict.clone())
+                .expect_err("a mismatched workflow refuses the answer");
+            let (code, details) = refusal_details(error);
+            assert_eq!(code, "INVALID_INPUT");
+            assert_eq!(details["reason"], "REASONER_RUN_MISMATCH");
+            assert_eq!(details["retry_class"], "terminal");
+            {
+                let state = bridge.lock();
+                assert_eq!(
+                    state
+                        .pending
+                        .as_ref()
+                        .map(|pending| pending.call_id.as_str()),
+                    Some(call_id.as_str()),
+                    "the refused answer keeps the pending call"
+                );
+                assert!(state.reply.is_none(), "the refused answer delivers nothing");
+            }
+            deliver_answer(&bridge, kind, &call_id, verdict.clone())
+                .expect("the matching workflow answers the pending call");
+            let state = bridge.lock();
+            assert!(state.pending.is_none());
+            assert_eq!(state.reply, Some(verdict.clone()));
         }
     }
 }

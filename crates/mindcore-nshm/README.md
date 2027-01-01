@@ -16,7 +16,7 @@ The module exports two classes, `MindcoreClient` and `MindHandle`.
 
 ### `MindcoreClient`
 
-Open a client with `MindcoreClient.open(options: OpenClientOptions)`. Pass `authorityRoot`, `tenant`, and `principalId`, plus optional `journalDir`, `adoptionRoute`, and `mode`. The `mode` option uses `OpenModeKind` with values `"read_write"`, `"read_only"`, or `"auto"`.
+Open a client with `MindcoreClient.open(options: OpenClientOptions)`. Pass `authorityRoot`, `tenant`, and `principalId`, plus optional `journalDir`, `adoptionRoute`, `mode`, `settlementPolicy`, and `promptExtensions`. The `mode` option uses `OpenModeKind` with values `"read_write"`, `"read_only"`, or `"auto"`. `settlementPolicy` uses `SettlementPolicyKind` with values `"bounded_auto"` (the default when omitted) or `"human_review"` and selects how validated memory candidates settle. `promptExtensions` accepts `PromptExtensionInput` items, each with `id`, `title`, `content`, and an optional `taskKinds` filter; the authority validates them and appends them after built-in methodology modules.
 
 - `accessMode()` returns `AccessModeKind` with values `"read_write"`, `"shared_sqlite"`, or `"read_only"` (gated by `writer_ready` so `"read_write"` is reported only after writer setup finishes), and `tryPromoteWriter()` attempts writer promotion in place.
 - `createMind`, `listMinds`, `getMind`, and `openMind` manage Mind lifecycles, and `openMindAs(mindId, principalId)` opens a cell principal's granted handle.
@@ -39,21 +39,22 @@ A `MindHandle` provides these operations:
 
 ### Pull-based Reasoner bridge
 
-`MindHandle` exposes a pull-based reasoner bridge that lets a JavaScript host supply the model while Rust owns the workflow. Default builds include the absorb bridge without any Cargo feature:
+`MindHandle` exposes a pull-based reasoner bridge that lets a JavaScript host supply the model while Rust owns the workflow. Default builds include the absorb and pending-sweep bridges without any Cargo feature:
 
-- Without features: `absorbStep(input: AbsorbWriteRequest): Promise<AbsorbStep>` and `absorbAnswer(input: AbsorbAnswerInput): Promise<AbsorbStep>`, plus `absorb`.
+- Without features: `absorb`, `absorbStep(input: AbsorbWriteRequest): Promise<AbsorbStep>` and `absorbAnswer(input: AbsorbAnswerInput): Promise<AbsorbStep>`, plus `absorbPending(input: AbsorbPendingInput)`, `absorbPendingStep(input: AbsorbPendingInput): Promise<AbsorbPendingStep>`, and `absorbPendingAnswer(input: AbsorbAnswerInput): Promise<AbsorbPendingStep>`.
 - With the `deliberation` feature: `deliberate`, `deliberateStep(input: DeliberateInput): Promise<DeliberateStep>`, and `deliberateAnswer(input: DeliberateAnswerInput): Promise<DeliberateStep>`.
 
 Each bridge step has `kind` of type `ReasonerStepKind` (`"needs"` or `"finished"`) and optional `request`, `result`, and `error` fields:
 
-1. Start a run with `absorbStep` or `deliberateStep`, which requires exclusive `"read_write"` writer mode. The handle runs the workflow on a background task with a pull-based reasoner and returns the first step. The `*Answer` calls continue the active run.
-2. On `kind: "needs"`, `request` is a `ReasonerStepRequest` with `callId`, `taskKind`, `systemPrompt`, `userPayload`, and `outputSchema`. Compute the model reply and call `absorbAnswer({ callId, verdict })` or `deliberateAnswer({ callId, verdict })` to advance to the next step.
+1. Start a run with `absorbStep`, `absorbPendingStep`, or `deliberateStep`, which requires exclusive `"read_write"` writer mode. The handle runs the workflow on a background task with a pull-based reasoner and returns the first step. The `*Answer` calls continue the active run.
+2. On `kind: "needs"`, `request` is a `ReasonerStepRequest` with `callId`, `taskKind`, `systemPrompt`, `userPayload`, and `outputSchema`. Compute the model reply and call `absorbAnswer({ callId, verdict })`, `absorbPendingAnswer({ callId, verdict })`, or `deliberateAnswer({ callId, verdict })` to advance to the next step of the matching workflow.
 3. On `kind: "finished"`, `result` holds the workflow outcome when it succeeded, or `error` holds a `MindcoreRefusal` when the workflow failed, hit an authority refusal, or was cancelled. Workflow failures, authority refusals, and cancellation during the run resolve as a `"finished"` step with `error` rather than rejecting the Promise.
 
 Bridge lifetime and concurrency rules:
 
 - One bridged run can be active per handle. Starting another while one is unfinished refuses `INVALID_INPUT` with `details.reason = "REASONER_RUN_IN_PROGRESS"`.
 - Each reasoner call uses a fresh `callId`. Answering with a mismatched `callId` refuses `INVALID_INPUT` with `details.reason` of `"NO_PENDING_REASONER_CALL"` or `"REASONER_CALL_MISMATCH"` without disturbing the active run. Answering with no active pending call refuses `INVALID_INPUT` with `"NO_PENDING_REASONER_CALL"`.
+- Each `*Answer` call verifies the active run's workflow kind before consuming its pending call. An `*Answer` call whose active run has another `RunKind` refuses `INVALID_INPUT` with `details.reason = "REASONER_RUN_MISMATCH"` and `details.retry_class = "terminal"` without disturbing the active run, whose pending call stays answerable by its matching method.
 - Closing or disposing the handle, closing the client, or dropping the host's pending Promise cancels the run and wakes waiters. The cancelled run finishes with an `error` whose `code` is `INTERNAL_ERROR`, `details.reason` is `"REASONER_CANCELLED"`, and `details.retry_class` is `"terminal"`. For a `deliberateStep` run, reaching the deadline from its `timeoutMs` budget finishes the run with `INTERNAL_ERROR`, `details.kind: "deadline_exceeded"`, and `details.retry_class: "retryable"`.
 - Calls after close refuse `INVALID_INPUT` with `details.reason = "HANDLE_CLOSED"` (`details.retry_class = "terminal"`).
 
@@ -63,7 +64,7 @@ The crate bundles its checked API compatibility manifest under `nsh-api/` (maint
 
 The crate defines these Cargo features:
 
-- `default = []` builds without `deliberation` and serving transport, but it is not persistence-only: it still exports search, `lintWrite`, `cognitionAppend`, `reindexVectors`, and the `absorbStep`/`absorbAnswer` pull-based bridge. It depends on `mindcore-runtime` with `default-features = false` and `features = ["spoke"]`.
+- `default = []` builds without `deliberation` and serving transport, but it is not persistence-only: it still exports search, `lintWrite`, `cognitionAppend`, `reindexVectors`, and the `absorbStep`/`absorbAnswer` and `absorbPendingStep`/`absorbPendingAnswer` pull-based bridges. It depends on `mindcore-runtime` with `default-features = false` and `features = ["spoke"]`.
 - `deliberation` forwards `mindcore-runtime/deliberation`, adds `handle.deliberate`, `handle.deliberateStep`, and `handle.deliberateAnswer` plus their data transfer objects, and enables the Rust-only `MindcoreClient::set_providers` function.
 
 ## Documentation
