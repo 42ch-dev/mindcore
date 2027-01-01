@@ -625,3 +625,185 @@ async fn prune_preserves_active_absorb_decision_escalations_and_stats_count_them
     tx.commit().await.expect("commit retention transaction");
     connection.close().await.expect("close the test connection");
 }
+
+#[tokio::test]
+async fn prune_reclaims_dismissed_escalation_markers_and_counts_only_active_ones() {
+    let dir = TempDir::new().expect("temp dir");
+    let path = dir.path().join("retention_dismissed_escalations.db");
+    let repo = SqliteMemoryRepository;
+    let mut connection = prepared(&path).await;
+    let space = SpaceId::new("spc_workshop");
+
+    let mut tx = connection
+        .begin()
+        .await
+        .expect("begin dismissed escalation retention transaction");
+    let rows = [
+        journal(
+            "jrn_dec_all_dismissed",
+            "mindcore.absorb.decision",
+            "applied",
+            Some(json!({
+                "pending_candidate_ids": ["cand_all"],
+                "escalations": [{
+                    "candidate_id": "cand_all",
+                    "candidate_revision": 1,
+                    "rationale": "dismissed",
+                }],
+            })),
+            OLD,
+        ),
+        journal(
+            "jrn_dec_mixed",
+            "mindcore.absorb.decision",
+            "applied",
+            Some(json!({
+                "pending_candidate_ids": ["cand_gone", "cand_live"],
+                "escalations": [
+                    {
+                        "candidate_id": "cand_gone",
+                        "candidate_revision": 1,
+                        "rationale": "dismissed",
+                    },
+                    {
+                        "candidate_id": "cand_live",
+                        "candidate_revision": 1,
+                        "rationale": "active",
+                    },
+                ],
+            })),
+            OLD,
+        ),
+        journal(
+            "jrn_absorb_dismissed",
+            "mindcore.absorb.escalation",
+            "applied",
+            Some(json!({"candidate_id": "cand_absorb_gone", "rationale": "why"})),
+            OLD,
+        ),
+        journal(
+            "jrn_absorb_active",
+            "mindcore.absorb.escalation",
+            "applied",
+            Some(json!({"candidate_id": "cand_absorb_live", "rationale": "why"})),
+            OLD,
+        ),
+        journal(
+            "jrn_consolidate_dismissed",
+            "mindcore.consolidate.escalation",
+            "applied",
+            Some(json!({"rationale": "why"})),
+            OLD,
+        ),
+        journal(
+            "jrn_deliberate_dismissed",
+            "mindcore.deliberate.escalation",
+            "applied",
+            Some(json!({"rationale": "why", "proposed_draft": {"text": "draft"}})),
+            OLD,
+        ),
+        journal(
+            "jrn_dismiss_dec_all",
+            "mindcore.escalation.dismissed",
+            "applied",
+            Some(json!({"escalation_id": "jrn_dec_all_dismissed:cand_all"})),
+            OLD,
+        ),
+        journal(
+            "jrn_dismiss_dec_gone",
+            "mindcore.escalation.dismissed",
+            "applied",
+            Some(json!({"escalation_id": "jrn_dec_mixed:cand_gone"})),
+            OLD,
+        ),
+        journal(
+            "jrn_dismiss_absorb",
+            "mindcore.escalation.dismissed",
+            "applied",
+            Some(json!({"escalation_id": "jrn_absorb_dismissed"})),
+            OLD,
+        ),
+        journal(
+            "jrn_dismiss_consolidate",
+            "mindcore.escalation.dismissed",
+            "applied",
+            Some(json!({"escalation_id": "jrn_consolidate_dismissed"})),
+            OLD,
+        ),
+        journal(
+            "jrn_dismiss_deliberate",
+            "mindcore.escalation.dismissed",
+            "applied",
+            Some(json!({"escalation_id": "jrn_deliberate_dismissed"})),
+            OLD,
+        ),
+    ];
+    for row in &rows {
+        repo.insert_journal_intent(&mut tx, row)
+            .await
+            .expect("seed dismissed escalation journal row");
+    }
+
+    let before = repo
+        .retention_stats(&mut tx, &space)
+        .await
+        .expect("retention stats before compaction");
+    assert_eq!(
+        before.applied_journal_rows, 11,
+        "every seeded applied row is counted"
+    );
+    assert_eq!(
+        before.escalation_markers, 2,
+        "only the mixed absorb.decision row and the active absorb.escalation row count"
+    );
+
+    let pruned = repo
+        .prune_applied_journal(&mut tx, &space, CUTOFF)
+        .await
+        .expect("prune applied journal");
+    assert_eq!(
+        pruned, 4,
+        "dismissed op markers and the fully dismissed absorb.decision row are reclaimable"
+    );
+    let journal_ids: Vec<String> = sqlx::query_scalar(
+        "SELECT receipt_id FROM memory_journal WHERE space_id = ? ORDER BY receipt_id ASC",
+    )
+    .bind("spc_workshop")
+    .fetch_all(&mut *tx)
+    .await
+    .expect("list remaining journal rows");
+    assert_eq!(
+        journal_ids,
+        vec![
+            "jrn_absorb_active",
+            "jrn_dec_mixed",
+            "jrn_dismiss_absorb",
+            "jrn_dismiss_consolidate",
+            "jrn_dismiss_dec_all",
+            "jrn_dismiss_dec_gone",
+            "jrn_dismiss_deliberate",
+        ],
+        "active markers and every dismissal row survive; dismissed markers are gone"
+    );
+    let after = repo
+        .retention_stats(&mut tx, &space)
+        .await
+        .expect("retention stats after compaction");
+    assert_eq!(after.applied_journal_rows, 7);
+    assert_eq!(
+        after.escalation_markers, 2,
+        "dismissed markers and dismissal rows no longer count"
+    );
+
+    let again = repo
+        .prune_applied_journal(&mut tx, &space, CUTOFF)
+        .await
+        .expect("prune applied journal again");
+    assert_eq!(
+        again, 0,
+        "active markers and dismissal rows survive repeated compaction"
+    );
+
+    tx.commit().await.expect("commit retention transaction");
+    connection.close().await.expect("close the test connection");
+}
