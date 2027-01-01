@@ -812,6 +812,74 @@ async fn entries(
     SpokeResult::Ok(stored)
 }
 
+/// One page of the internal keyset enumeration of a collection's live non-spec entries.
+pub struct InternalKnowledgePage {
+    pub entries: Vec<KnowledgeEntry>,
+    pub next_cursor: Option<String>,
+}
+
+/// One keyset page of the live non-spec entries of `collection`, ordered by `entry_id` ASC,
+/// for internal whole-collection enumeration past [`SERVED_KNOWLEDGE_LIST_LIMIT`].
+///
+/// `after_entry_id` is the exclusive lower bound in `entry_id` order; `next_cursor` names the
+/// last returned entry when more rows remain, and `None` on the final page. `limit` is
+/// `1..=SERVED_KNOWLEDGE_LIST_LIMIT`.
+pub async fn list_entries_page_internal(
+    tx: &mut Transaction<'_, Sqlite>,
+    collection: &str,
+    after_entry_id: Option<&str>,
+    limit: usize,
+) -> SpokeResult<InternalKnowledgePage> {
+    if limit == 0 || limit > SERVED_KNOWLEDGE_LIST_LIMIT {
+        return invalid_input(format!(
+            "a page limit is 1 to {SERVED_KNOWLEDGE_LIST_LIMIT} rows"
+        ));
+    }
+    let fetch = limit as i64 + 1;
+    let rows: Result<Vec<String>, sqlx::Error> = sqlx::query_scalar(
+        "SELECT payload FROM knowledge_entries \
+         WHERE collection = ?1 AND superseded_by IS NULL AND revoked_at IS NULL \
+           AND COALESCE(json_extract(payload, '$.entry_type'), '') <> 'spec' \
+           AND (?2 IS NULL OR entry_id > ?2) \
+         ORDER BY entry_id ASC LIMIT ?3",
+    )
+    .bind(collection)
+    .bind(after_entry_id)
+    .bind(fetch)
+    .fetch_all(&mut **tx)
+    .await;
+    let mut rows = match rows {
+        Ok(rows) => rows,
+        Err(error) => return internal(format!("knowledge entries could not be listed: {error}")),
+    };
+    let has_more = rows.len() as i64 > limit as i64;
+    if has_more {
+        rows.truncate(limit);
+    }
+    let mut stored = Vec::with_capacity(rows.len());
+    for payload in &rows {
+        match decode(payload) {
+            SpokeResult::Ok(entry) => stored.push(entry),
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        }
+    }
+    let next_cursor = if has_more {
+        stored.last().map(|entry| entry.entry_id.clone())
+    } else {
+        None
+    };
+    if let SpokeResult::Reject(reject) =
+        hydrate_cognition_records(&mut **tx, collection, &mut stored, &SnapshotSeam::default())
+            .await
+    {
+        return SpokeResult::Reject(reject);
+    }
+    SpokeResult::Ok(InternalKnowledgePage {
+        entries: stored,
+        next_cursor,
+    })
+}
+
 impl MindStore {
     /// A port for `scope`, sharing this store's single connection and its read-projection seam.
     pub fn knowledge(&self, scope: KnowledgeScope) -> ScopedKnowledgeStore {
@@ -3462,6 +3530,11 @@ pub async fn supersede_entry_in(
     if let Err(error) = written {
         return internal(format!("knowledge supersede could not be written: {error}"));
     }
+    if let SpokeResult::Reject(reject) =
+        crate::vectors::delete_knowledge_entry_vectors(&mut **tx, collection, entry_id).await
+    {
+        return SpokeResult::Reject(reject);
+    }
     SpokeResult::Ok(next)
 }
 
@@ -3567,6 +3640,11 @@ pub async fn revoke_entry_in(
         return internal(format!(
             "knowledge revocation could not be written: {error}"
         ));
+    }
+    if let SpokeResult::Reject(reject) =
+        crate::vectors::delete_knowledge_entry_vectors(&mut **tx, collection, entry_id).await
+    {
+        return SpokeResult::Reject(reject);
     }
     SpokeResult::Ok(next)
 }
