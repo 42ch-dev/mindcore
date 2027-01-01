@@ -27,7 +27,9 @@ use crate::reasoner::{
 };
 #[cfg(feature = "deliberation")]
 use crate::reasoner::{DeliberateAnswerInput, DeliberateStep, deliberate_step_of, run_deliberate};
-use crate::reasoner::{cancel_run, deliver_answer, run_absorb, run_absorb_pending};
+use crate::reasoner::{
+    cancel_run, deliver_answer, ensure_run_kind, run_absorb, run_absorb_pending,
+};
 
 #[cfg(feature = "deliberation")]
 use crate::deliberate::{DeliberateInput, DeliberateOutcomeView};
@@ -1196,9 +1198,10 @@ impl MindHandle {
         this: Instance<Self>,
         input: DeliberateAnswerInput,
     ) -> Result<DeliberateStep, JsError> {
-        let (bridge, active) = Self::active_bridge(&this)?;
+        let (bridge, active) = Self::active_bridge(&this, RunKind::Deliberate)?;
         let guard = BridgeGuard::arm(active, Arc::clone(&bridge));
-        let result = answer_event(&bridge, &input.call_id, input.verdict).await;
+        let result =
+            answer_event(&bridge, RunKind::Deliberate, &input.call_id, input.verdict).await;
         guard.disarm();
         Ok(deliberate_step_of(result?))
     }
@@ -1503,9 +1506,9 @@ impl MindHandle {
         this: Instance<Self>,
         input: AbsorbAnswerInput,
     ) -> Result<AbsorbStep, JsError> {
-        let (bridge, active) = Self::active_bridge(&this)?;
+        let (bridge, active) = Self::active_bridge(&this, RunKind::Absorb)?;
         let guard = BridgeGuard::arm(active, Arc::clone(&bridge));
-        let result = answer_event(&bridge, &input.call_id, input.verdict).await;
+        let result = answer_event(&bridge, RunKind::Absorb, &input.call_id, input.verdict).await;
         guard.disarm();
         Ok(absorb_step_of(result?))
     }
@@ -1550,9 +1553,15 @@ impl MindHandle {
         this: Instance<Self>,
         input: AbsorbAnswerInput,
     ) -> Result<AbsorbPendingStep, JsError> {
-        let (bridge, active) = Self::active_bridge(&this)?;
+        let (bridge, active) = Self::active_bridge(&this, RunKind::AbsorbPending)?;
         let guard = BridgeGuard::arm(active, Arc::clone(&bridge));
-        let result = answer_event(&bridge, &input.call_id, input.verdict).await;
+        let result = answer_event(
+            &bridge,
+            RunKind::AbsorbPending,
+            &input.call_id,
+            input.verdict,
+        )
+        .await;
         guard.disarm();
         Ok(absorb_pending_step_of(result?))
     }
@@ -1741,8 +1750,12 @@ impl MindHandle {
         })
     }
 
-    /// The active bridged reasoner run's bridge; a finished run holds no pending call.
-    fn active_bridge(this: &Instance<Self>) -> Result<(Arc<Bridge>, ActiveSlot), JsError> {
+    /// The active bridged reasoner run's bridge when it drives `expected`; refuses a mismatched
+    /// workflow before any guard is armed, and a finished run holds no pending call.
+    fn active_bridge(
+        this: &Instance<Self>,
+        expected: RunKind,
+    ) -> Result<(Arc<Bridge>, ActiveSlot), JsError> {
         Self::live(this)?;
         this.with(|handle| {
             let active = Arc::clone(&handle.active);
@@ -1757,6 +1770,7 @@ impl MindHandle {
                         "no reasoner call is waiting for an answer",
                     )
                 })?;
+            ensure_run_kind(&bridge, expected)?;
             Ok((bridge, active))
         })
     }
@@ -2054,10 +2068,11 @@ impl Drop for BridgeGuard {
 /// Delivers one answer to the active bridge and awaits the next step or finished outcome.
 async fn answer_event(
     bridge: &Arc<Bridge>,
+    expected: RunKind,
     call_id: &str,
     verdict: JsonValue,
 ) -> Result<StepEvent, JsError> {
-    deliver_answer(bridge, call_id, verdict)?;
+    deliver_answer(bridge, expected, call_id, verdict)?;
     Ok(bridge.next_event().await)
 }
 
