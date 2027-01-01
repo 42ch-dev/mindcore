@@ -2608,9 +2608,9 @@ impl Mind {
     /// Pack a context pack for this Mind: `SpiMindWorkflows::recall_context` over the same
     /// `MemoryRecallRequest` `recall` sends, with the Mind's id as `space_id`, the handle's
     /// caller as principal and the host's providers. Ranking follows what the host bound:
-    /// without an embedder the workflow's lexical path ranks the page; an embedder alone
-    /// vector-ranks it without the reasoner's permutation; both rerank. Provider work runs
-    /// outside any transaction and the release revalidates the page and knowledge set it
+    /// without an embedder the workflow's lexical path ranks the page; with an embedder the
+    /// embedder alone hybrid-ranks it and the workflow never calls a `Reasoner`. Provider work
+    /// runs outside any transaction and the release revalidates the page and knowledge set it
     /// planned over.
     ///
     /// The Knowledge slot is read page by page under the default plan, so a collection past the
