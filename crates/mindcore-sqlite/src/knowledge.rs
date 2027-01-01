@@ -763,6 +763,13 @@ pub async fn list_entries_in(
     entries(&mut *tx, collection, &SnapshotSeam::default()).await
 }
 
+/// The live non-spec row predicate shared by the bounded list and the internal keyset page.
+///
+/// A document's metadata row is the reserved `spec` entry type: it is the disclosure record
+/// review admission reads, not a knowledge row, so it never lists nor consumes a bound.
+const LIVE_NON_SPEC_PREDICATE: &str = "superseded_by IS NULL AND revoked_at IS NULL \
+     AND COALESCE(json_extract(payload, '$.entry_type'), '') <> 'spec'";
+
 /// The live rows of `collection`, ordered by `entry_id` ASC, bounded at the query
 /// boundary: at most [`SERVED_KNOWLEDGE_LIST_LIMIT`] live rows are decoded, and an
 /// over-bound live set refuses the list instead of growing memory and work with its
@@ -778,14 +785,11 @@ async fn entries(
     seam: &SnapshotSeam,
 ) -> SpokeResult<Vec<KnowledgeEntry>> {
     let limit = SERVED_KNOWLEDGE_LIST_LIMIT as i64;
-    let rows: Result<Vec<String>, sqlx::Error> = sqlx::query_scalar(
-        // A document's metadata row is the reserved `spec` entry type: it is the disclosure record
-        // review admission reads, not a knowledge row, so it neither lists nor consumes the bound.
+    let rows: Result<Vec<String>, sqlx::Error> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT payload FROM knowledge_entries \
-         WHERE collection = ? AND superseded_by IS NULL AND revoked_at IS NULL \
-           AND COALESCE(json_extract(payload, '$.entry_type'), '') <> 'spec' \
-         ORDER BY entry_id ASC LIMIT ?",
-    )
+         WHERE collection = ? AND {LIVE_NON_SPEC_PREDICATE} \
+         ORDER BY entry_id ASC LIMIT ?"
+    )))
     .bind(collection)
     .bind(limit + 1)
     .fetch_all(&mut *connection)
@@ -836,13 +840,12 @@ pub async fn list_entries_page_internal(
         ));
     }
     let fetch = limit as i64 + 1;
-    let rows: Result<Vec<String>, sqlx::Error> = sqlx::query_scalar(
+    let rows: Result<Vec<String>, sqlx::Error> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT payload FROM knowledge_entries \
-         WHERE collection = ?1 AND superseded_by IS NULL AND revoked_at IS NULL \
-           AND COALESCE(json_extract(payload, '$.entry_type'), '') <> 'spec' \
+         WHERE collection = ?1 AND {LIVE_NON_SPEC_PREDICATE} \
            AND (?2 IS NULL OR entry_id > ?2) \
-         ORDER BY entry_id ASC LIMIT ?3",
-    )
+         ORDER BY entry_id ASC LIMIT ?3"
+    )))
     .bind(collection)
     .bind(after_entry_id)
     .bind(fetch)
