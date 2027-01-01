@@ -1719,7 +1719,7 @@ export declare class MindHandle {
   consolidate(input: ConsolidateInput): Promise<ConsolidateReportView>;
   /** Starts one bridged consolidation run and answers its first reasoner step or finished report. One active bridged run per handle: a second bridged start before the first finishes refuses `REASONER_RUN_IN_PROGRESS`. Each call uses a fresh `callId`. */
   consolidateStep(input: ConsolidateInput): Promise<ConsolidateStep>;
-  /** Answers the pending reasoner call of the active bridged consolidation run and answers the next step or finished report. A call id that is not the pending call refuses `INVALID_INPUT` (`NO_PENDING_REASONER_CALL` or `REASONER_CALL_MISMATCH`) without disturbing the run. */
+  /** Answers the pending reasoner call of the active bridged consolidation run and answers the next step or finished report. A call id that is not the pending call refuses `INVALID_INPUT` (`NO_PENDING_REASONER_CALL` or `REASONER_CALL_MISMATCH`) without disturbing the run. When the active bridged run drives another workflow, it refuses `INVALID_INPUT` with `details.reason = "REASONER_RUN_MISMATCH"` and keeps that run's pending call. */
   consolidateAnswer(input: ConsolidateAnswerInput): Promise<ConsolidateStep>;
   /** Lists this Mind's durable escalation markers that are not dismissed, in marker order. */
   listEscalations(): Promise<(MindEscalationView)[]>;

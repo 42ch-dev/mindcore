@@ -1506,7 +1506,9 @@ impl MindHandle {
     /// next step or finished report.
     ///
     /// A call id that is not the pending call refuses `INVALID_INPUT` (`NO_PENDING_REASONER_CALL`
-    /// or `REASONER_CALL_MISMATCH`) without disturbing the run.
+    /// or `REASONER_CALL_MISMATCH`) without disturbing the run. When the active bridged run drives
+    /// another workflow, it refuses `INVALID_INPUT` with
+    /// `details.reason = "REASONER_RUN_MISMATCH"` and keeps that run's pending call.
     pub async fn consolidate_answer(
         this: Instance<Self>,
         input: ConsolidateAnswerInput,
