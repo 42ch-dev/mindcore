@@ -309,10 +309,10 @@ async fn supersede_and_revoke_clear_vectors_across_identities() {
             );
         }
     }
-    assert_eq!(vector_count(&mut *tx, "wren", "ke_source").await, 2);
-    assert_eq!(vector_count(&mut *tx, "wren", "ke_target").await, 2);
-    assert_eq!(vector_count(&mut *tx, "wren", "ke_other").await, 2);
-    assert_eq!(vector_count(&mut *tx, "studio", "ke_source").await, 2);
+    assert_eq!(vector_count(&mut tx, "wren", "ke_source").await, 2);
+    assert_eq!(vector_count(&mut tx, "wren", "ke_target").await, 2);
+    assert_eq!(vector_count(&mut tx, "wren", "ke_other").await, 2);
+    assert_eq!(vector_count(&mut tx, "studio", "ke_source").await, 2);
 
     let superseded = expect_ok(
         supersede_entry_in(&mut tx, "wren", "ke_source", 1, "ke_target").await,
@@ -320,13 +320,13 @@ async fn supersede_and_revoke_clear_vectors_across_identities() {
     );
     assert_eq!(superseded, 2, "supersede advances the source revision");
     assert_eq!(
-        vector_count(&mut *tx, "wren", "ke_source").await,
+        vector_count(&mut tx, "wren", "ke_source").await,
         0,
         "supersede clears every identity's vectors for the retired entry"
     );
-    assert_eq!(vector_count(&mut *tx, "wren", "ke_target").await, 2);
-    assert_eq!(vector_count(&mut *tx, "wren", "ke_other").await, 2);
-    assert_eq!(vector_count(&mut *tx, "studio", "ke_source").await, 2);
+    assert_eq!(vector_count(&mut tx, "wren", "ke_target").await, 2);
+    assert_eq!(vector_count(&mut tx, "wren", "ke_other").await, 2);
+    assert_eq!(vector_count(&mut tx, "studio", "ke_source").await, 2);
     let marker: Option<String> = sqlx::query_scalar(
         "SELECT superseded_by FROM knowledge_entries \
          WHERE collection = 'wren' AND entry_id = 'ke_source'",
@@ -350,12 +350,12 @@ async fn supersede_and_revoke_clear_vectors_across_identities() {
     );
     assert_eq!(revoked, 2, "revoke advances the entry revision");
     assert_eq!(
-        vector_count(&mut *tx, "wren", "ke_other").await,
+        vector_count(&mut tx, "wren", "ke_other").await,
         0,
         "revoke clears every identity's vectors for the withdrawn entry"
     );
-    assert_eq!(vector_count(&mut *tx, "wren", "ke_target").await, 2);
-    assert_eq!(vector_count(&mut *tx, "studio", "ke_source").await, 2);
+    assert_eq!(vector_count(&mut tx, "wren", "ke_target").await, 2);
+    assert_eq!(vector_count(&mut tx, "studio", "ke_source").await, 2);
     let revoked_at: Option<String> = sqlx::query_scalar(
         "SELECT revoked_at FROM knowledge_entries \
          WHERE collection = 'wren' AND entry_id = 'ke_other'",
@@ -373,11 +373,135 @@ async fn supersede_and_revoke_clear_vectors_across_identities() {
         deleted, 2,
         "the helper removes both identities for the entry"
     );
-    assert_eq!(vector_count(&mut *tx, "wren", "ke_target").await, 0);
+    assert_eq!(vector_count(&mut tx, "wren", "ke_target").await, 0);
     assert_eq!(
-        vector_count(&mut *tx, "studio", "ke_source").await,
+        vector_count(&mut tx, "studio", "ke_source").await,
         2,
         "the same entry id in another collection keeps its vectors"
     );
     tx.commit().await.expect("commit the vector lifecycle");
+}
+
+/// Supersede and revoke delete vectors and update the canonical row inside the caller's
+/// single transaction: rolling the transaction back restores both the vectors and the
+/// `superseded_by` / `revoked_at` markers.
+#[tokio::test]
+async fn supersede_and_revoke_delete_vectors_inside_the_caller_transaction() {
+    let dir = TempDir::new().expect("temp dir");
+    let mut connection = open_connection(&dir, "cp1_tx_rollback").await;
+
+    let mut tx = connection
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin seed");
+    for entry_id in ["ke_source", "ke_target", "ke_other"] {
+        expect_ok(
+            write_entry(&mut tx, "wren", entry_with(entry_id, entry_id), None).await,
+            "seed the wren collection",
+        );
+    }
+    let active = identity("m", 2);
+    let other = identity("other", 2);
+    let seeded = [
+        ("ke_source", [1.0f32, 0.0f32]),
+        ("ke_target", [0.0f32, 1.0f32]),
+        ("ke_other", [0.5f32, 0.5f32]),
+    ];
+    for (entry_id, vector) in seeded {
+        for identity in [&active, &other] {
+            expect_ok(
+                upsert_knowledge_vector(&mut *tx, "wren", entry_id, 1, identity, &vector).await,
+                "seed a knowledge vector",
+            );
+        }
+    }
+    tx.commit().await.expect("commit seed");
+    for entry_id in ["ke_source", "ke_target", "ke_other"] {
+        assert_eq!(vector_count(&mut connection, "wren", entry_id).await, 2);
+    }
+
+    let mut tx = connection
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin supersede");
+    let superseded = expect_ok(
+        supersede_entry_in(&mut tx, "wren", "ke_source", 1, "ke_target").await,
+        "supersede ke_source",
+    );
+    assert_eq!(superseded, 2);
+    assert_eq!(
+        vector_count(&mut tx, "wren", "ke_source").await,
+        0,
+        "supersede clears vectors inside the uncommitted transaction"
+    );
+    let marker: Option<String> = sqlx::query_scalar(
+        "SELECT superseded_by FROM knowledge_entries \
+         WHERE collection = 'wren' AND entry_id = 'ke_source'",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .expect("read the superseded marker");
+    assert_eq!(
+        marker.as_deref(),
+        Some("ke_target"),
+        "supersede writes the canonical marker inside the uncommitted transaction"
+    );
+    tx.rollback()
+        .await
+        .expect("rollback the supersede transaction");
+    assert_eq!(
+        vector_count(&mut connection, "wren", "ke_source").await,
+        2,
+        "rollback restores the vectors supersede deleted"
+    );
+    let marker: Option<String> = sqlx::query_scalar(
+        "SELECT superseded_by FROM knowledge_entries \
+         WHERE collection = 'wren' AND entry_id = 'ke_source'",
+    )
+    .fetch_one(&mut connection)
+    .await
+    .expect("read the rolled-back superseded marker");
+    assert_eq!(marker, None, "rollback restores superseded_by to NULL");
+
+    let mut tx = connection
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin revoke");
+    let revoked = expect_ok(
+        revoke_entry_in(&mut tx, "wren", "ke_other", None).await,
+        "revoke ke_other",
+    );
+    assert_eq!(revoked, 2);
+    assert_eq!(
+        vector_count(&mut tx, "wren", "ke_other").await,
+        0,
+        "revoke clears vectors inside the uncommitted transaction"
+    );
+    let revoked_at: Option<String> = sqlx::query_scalar(
+        "SELECT revoked_at FROM knowledge_entries \
+         WHERE collection = 'wren' AND entry_id = 'ke_other'",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .expect("read the revoked marker");
+    assert!(
+        revoked_at.is_some(),
+        "revoke stamps revoked_at inside the uncommitted transaction"
+    );
+    tx.rollback()
+        .await
+        .expect("rollback the revoke transaction");
+    assert_eq!(
+        vector_count(&mut connection, "wren", "ke_other").await,
+        2,
+        "rollback restores the vectors revoke deleted"
+    );
+    let revoked_at: Option<String> = sqlx::query_scalar(
+        "SELECT revoked_at FROM knowledge_entries \
+         WHERE collection = 'wren' AND entry_id = 'ke_other'",
+    )
+    .fetch_one(&mut connection)
+    .await
+    .expect("read the rolled-back revoked marker");
+    assert_eq!(revoked_at, None, "rollback restores revoked_at to NULL");
 }

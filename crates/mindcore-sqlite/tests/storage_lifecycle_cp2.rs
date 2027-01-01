@@ -358,7 +358,7 @@ async fn retention_primitives_compact_without_losing_unsettled_state() {
         ("rcp_old_failed", "failed"),
     ] {
         let (result_json, error_json, status, digest, completed_at) =
-            receipt_columns(&mut *tx, receipt_id).await;
+            receipt_columns(&mut tx, receipt_id).await;
         assert!(
             result_json.is_none(),
             "{receipt_id} result payload is evicted"
@@ -373,7 +373,7 @@ async fn retention_primitives_compact_without_losing_unsettled_state() {
     }
 
     let (result_json, error_json, status, digest, completed_at) =
-        receipt_columns(&mut *tx, "rcp_fresh_committed").await;
+        receipt_columns(&mut tx, "rcp_fresh_committed").await;
     assert!(
         result_json.is_some(),
         "a fresh settled receipt keeps its result payload"
@@ -384,7 +384,7 @@ async fn retention_primitives_compact_without_losing_unsettled_state() {
     assert_eq!(completed_at.as_deref(), Some(FRESH));
 
     let (result_json, error_json, status, digest, completed_at) =
-        receipt_columns(&mut *tx, "rcp_pending").await;
+        receipt_columns(&mut tx, "rcp_pending").await;
     assert!(result_json.is_none());
     assert!(error_json.is_none());
     assert_eq!(status, "pending");
