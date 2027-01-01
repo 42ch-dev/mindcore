@@ -149,7 +149,16 @@ async fn receipt_columns(
     String,
     Option<String>,
 ) {
-    sqlx::query_as::<_, (Option<String>, Option<String>, String, String, Option<String>)>(
+    sqlx::query_as::<
+        _,
+        (
+            Option<String>,
+            Option<String>,
+            String,
+            String,
+            Option<String>,
+        ),
+    >(
         "SELECT result_json, error_json, status, payload_digest, completed_at \
          FROM memory_receipts WHERE receipt_id = ?",
     )
@@ -171,7 +180,10 @@ async fn retention_primitives_compact_without_losing_unsettled_state() {
     let mut connection = prepared(&path).await;
     let space = SpaceId::new("spc_workshop");
 
-    let mut tx = connection.begin().await.expect("begin retention transaction");
+    let mut tx = connection
+        .begin()
+        .await
+        .expect("begin retention transaction");
 
     let lease = ReceiptLease {
         owner_id: "instance-1".into(),
@@ -231,7 +243,13 @@ async fn retention_primitives_compact_without_losing_unsettled_state() {
 
     let journal_rows = [
         journal("jrn_old_applied", "memory.capture", "applied", None, OLD),
-        journal("jrn_fresh_applied", "memory.capture", "applied", None, FRESH),
+        journal(
+            "jrn_fresh_applied",
+            "memory.capture",
+            "applied",
+            None,
+            FRESH,
+        ),
         journal("jrn_pending", "memory.capture", "pending", None, OLD),
         journal(
             "jrn_quarantined",
@@ -307,7 +325,10 @@ async fn retention_primitives_compact_without_losing_unsettled_state() {
         .prune_applied_journal(&mut tx, &space, CUTOFF)
         .await
         .expect("prune applied journal");
-    assert_eq!(pruned, 1, "only the over-cutoff ordinary applied row prunes");
+    assert_eq!(
+        pruned, 1,
+        "only the over-cutoff ordinary applied row prunes"
+    );
     let swept = repo
         .sweep_expired_candidates(&mut tx, &space, CUTOFF)
         .await
@@ -332,9 +353,10 @@ async fn retention_primitives_compact_without_losing_unsettled_state() {
         }
     );
 
-    for (receipt_id, expected_status) in
-        [("rcp_old_committed", "committed"), ("rcp_old_failed", "failed")]
-    {
+    for (receipt_id, expected_status) in [
+        ("rcp_old_committed", "committed"),
+        ("rcp_old_failed", "failed"),
+    ] {
         let (result_json, error_json, status, digest, completed_at) =
             receipt_columns(&mut *tx, receipt_id).await;
         assert!(

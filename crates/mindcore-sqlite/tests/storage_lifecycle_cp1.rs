@@ -255,10 +255,7 @@ async fn internal_and_served_lists_cover_exact_bound_sizes() {
             list_entries_in(&mut tx, &collection).await,
             "served list at the bound",
         );
-        let served_ids: Vec<String> = served
-            .into_iter()
-            .map(|entry| entry.entry_id)
-            .collect();
+        let served_ids: Vec<String> = served.into_iter().map(|entry| entry.entry_id).collect();
         assert_eq!(
             served_ids, expected,
             "{live} live entries are served at the bound"
