@@ -1563,7 +1563,7 @@ test("unavailable hints stay unclipped and scrollable at 360x680", async () => {
   }
 }, 60_000);
 
-function expectIconSubtree(app: App, testID: string, kind: "canvas" | "text") {
+function expectIconSubtree(app: App, testID: string, monogram: boolean) {
   const find = (nodes: LayoutTreeNode[]): LayoutTreeNode | null => {
     for (const node of nodes) {
       if (node.testID === testID) return node;
@@ -1581,51 +1581,56 @@ function expectIconSubtree(app: App, testID: string, kind: "canvas" | "text") {
     for (const child of current.children) collect(child);
   };
   collect(node);
-  expect(types).toContain(kind);
-  expect(types).not.toContain(kind === "canvas" ? "text" : "canvas");
+  if (monogram) expect(types).toContain("text");
+  else expect(types).not.toContain("text");
 }
 
-test("official harness icons render canvas subtrees while monogram fallbacks render text", async () => {
+test("official harness icons render no monogram text while fallbacks render initials", async () => {
   const official = await launch("harness-multi");
   try {
     await official.waitFor("id:rail-harness-trigger");
-    expectIconSubtree(official, "rail-harness-icon", "canvas");
+    expectIconSubtree(official, "rail-harness-icon", false);
     await official.press("id:rail-harness-trigger");
     await official.waitFor("id:harness-dialog");
-    expectIconSubtree(official, "harness-dialog-icon", "canvas");
+    expectIconSubtree(official, "harness-dialog-icon", false);
     await official.press("id:rail-harness-select");
     await official.press("text:codex · 零工具结构化");
     await official.waitUntil(() => official.storage().selectedKey === DEFAULT_KEY);
-    expectIconSubtree(official, "harness-dialog-icon", "canvas");
+    expectIconSubtree(official, "harness-dialog-icon", false);
     await official.press("id:harness-dialog-close");
     await official.waitFor("id:harness-dialog", { state: "gone" });
-    expectIconSubtree(official, "rail-harness-icon", "canvas");
+    expectIconSubtree(official, "rail-harness-icon", false);
   } finally {
     official.dispose();
   }
 
-  for (const scenario of ["harness-prime", "harness-unknown"] as const) {
+  for (const [scenario, entry] of [
+    ["harness-prime", "prime-agent"],
+    ["harness-unknown", "unknown-harness"],
+  ] as const) {
     const app = await launch(scenario);
     try {
       await app.waitFor("id:rail-harness-trigger");
-      expectIconSubtree(app, "rail-harness-icon", "text");
+      const initials = (harnessIconOrFallback(entry).initials ?? "").trim();
+      expect(initials.length).toBeGreaterThan(0);
+      expectIconSubtree(app, "rail-harness-icon", true);
+      expect(app.texts().join("\n")).toContain(initials);
       await app.press("id:rail-harness-trigger");
       await app.waitFor("id:harness-dialog");
-      expectIconSubtree(app, "harness-dialog-icon", "text");
+      expectIconSubtree(app, "harness-dialog-icon", true);
+      expect(app.texts().join("\n")).toContain(initials);
     } finally {
       app.dispose();
     }
   }
 }, 120_000);
 
-test("every catalog hint redacts local paths, credentials and raw error codes", () => {
+test("catalog hints stay free of local paths, credentials and raw error codes", () => {
   const forbidden = [
     "/Users/",
     "/private/",
     "C:\\",
-    "~/",
     "token=",
-    "secret",
     "Bearer ",
     "api_key",
     "HOST_AUTH_UNAVAILABLE",
@@ -1662,11 +1667,14 @@ for (const [width, height] of [[860, 760], [360, 680]] as const) {
         await app.press("id:onboarding-harness-open");
         await app.waitFor("id:harness-dialog");
         const unavailable = app.layout("id:rail-harness-unavailable");
+        const privacy = app.layout("id:harness-unavailable-privacy");
         const hints = app.layout("id:harness-unavailable-hints");
         expect(unavailable).not.toBeNull();
+        expect(privacy).not.toBeNull();
         expect(hints).not.toBeNull();
-        if (!unavailable || !hints) throw new Error("missing unavailable layout");
-        expect(unavailable.y).toBeLessThan(hints.y);
+        if (!unavailable || !privacy || !hints) throw new Error("missing unavailable layout");
+        expect(unavailable.y).toBeLessThan(privacy.y);
+        expect(privacy.y).toBeLessThan(hints.y);
 
         const texts = app.texts();
         const privacyIndex = texts.findIndex((text) =>

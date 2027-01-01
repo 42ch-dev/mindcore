@@ -226,7 +226,7 @@ export function HarnessDialog(props: HarnessDialogProps) {
               <Text testID="rail-harness-unavailable" accessibilityLiveRegion="polite" style={detailStyle}>
                 {unavailableSentence()}
               </Text>
-              <Text style={quietHintStyle}>已隐藏本地路径、密钥与不可用模型列表。</Text>
+              <Text testID="harness-unavailable-privacy" style={quietHintStyle}>已隐藏本地路径、密钥与不可用模型列表。</Text>
               <View
                 testID="harness-unavailable-hints"
                 style={{
