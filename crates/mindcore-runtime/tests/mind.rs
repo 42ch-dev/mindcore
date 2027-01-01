@@ -10047,6 +10047,164 @@ async fn an_unrelated_grant_receipt_refusal_is_identical_across_lookup_states() 
     assert_eq!(reclaimed, expected, "reclaimed key refusal");
 }
 
+struct CountingDropReasoner {
+    calls: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl mindcore_spi::Reasoner for CountingDropReasoner {
+    async fn reason_structured(
+        &self,
+        _request: mindcore_spi::StructuredReasonRequest<'_>,
+    ) -> Result<Value, SpiError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(json!({
+            "action": "drop",
+            "rationale": "cursor regression fixture",
+            "evidence_ids": []
+        }))
+    }
+}
+
+#[tokio::test]
+async fn absorb_pending_rejects_malformed_and_cross_scope_cursors_without_calling_the_reasoner() {
+    use mindcore_runtime::AbsorbPendingRequest;
+
+    let dir = TempDir::new().expect("tempdir");
+    let store = MindStore::open(&dir.path().join("mind.sqlite3"))
+        .await
+        .expect("open store");
+    let owner = CallerId::new(OWNER);
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    let other = ok(minds::create(
+        &store,
+        &CreateMind {
+            mind_id: Some(MindId::new("mind_cursor_other")),
+            display_name: Some("Other".to_string()),
+            owner: CallerId::new(OWNER),
+        },
+    )
+    .await);
+
+    let base = ok(Mind::open(&store, &owner, &created.id).await);
+    ensure_subject(&store, created.id.as_str()).await;
+    ensure_subject(&store, other.id.as_str()).await;
+    for (key, text) in [
+        ("cursor-a-1", "first pending candidate in the primary space"),
+        (
+            "cursor-a-2",
+            "second pending candidate in the primary space",
+        ),
+    ] {
+        ok(base.capture(&capture(key, text)).await);
+    }
+    let other_base = ok(Mind::open(&store, &owner, &other.id).await);
+    for (key, text) in [
+        ("cursor-b-1", "first pending candidate in the other space"),
+        ("cursor-b-2", "second pending candidate in the other space"),
+    ] {
+        ok(other_base.capture(&capture(key, text)).await);
+    }
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let open_with_reasoner = |mind_id: &MindId| {
+        let calls = Arc::clone(&calls);
+        let owner = owner.clone();
+        let store = &store;
+        let mind_id = mind_id.clone();
+        async move {
+            ok(Mind::open(store, &owner, &mind_id).await).with_providers(MindProviders {
+                reasoner: Some(Arc::new(CountingDropReasoner { calls })),
+                ..MindProviders::default()
+            })
+        }
+    };
+    let handle = open_with_reasoner(&created.id).await;
+    let other_handle = open_with_reasoner(&other.id).await;
+
+    let page = ok(handle
+        .absorb_pending(&AbsorbPendingRequest {
+            subject_id: SUBJECT,
+            context: None,
+            max_candidates: 1,
+            idempotency_key: "ap-cursor-a",
+            cursor: None,
+            skip_escalated: false,
+        })
+        .await);
+    let cursor = page
+        .next_cursor
+        .expect("a second pending candidate yields a next_cursor");
+    let other_page = ok(other_handle
+        .absorb_pending(&AbsorbPendingRequest {
+            subject_id: SUBJECT,
+            context: None,
+            max_candidates: 1,
+            idempotency_key: "ap-cursor-b",
+            cursor: None,
+            skip_escalated: false,
+        })
+        .await);
+    let other_cursor = other_page
+        .next_cursor
+        .expect("the other space also yields a next_cursor");
+
+    let calls_before = calls.load(Ordering::SeqCst);
+    for (key, target, subject, context, raw) in [
+        (
+            "ap-reject-malformed",
+            &handle,
+            SUBJECT,
+            None,
+            "not-a-cursor",
+        ),
+        (
+            "ap-reject-other-space",
+            &handle,
+            SUBJECT,
+            None,
+            other_cursor.as_str(),
+        ),
+        (
+            "ap-reject-subject",
+            &handle,
+            "subj_other",
+            None,
+            cursor.as_str(),
+        ),
+        (
+            "ap-reject-context",
+            &handle,
+            SUBJECT,
+            Some("other"),
+            cursor.as_str(),
+        ),
+    ] {
+        let reject = reject_of(
+            target
+                .absorb_pending(&AbsorbPendingRequest {
+                    subject_id: subject,
+                    context,
+                    max_candidates: 1,
+                    idempotency_key: key,
+                    cursor: Some(raw),
+                    skip_escalated: false,
+                })
+                .await,
+        );
+        assert_eq!(
+            reject.code,
+            SpokeRejectCode::CursorInvalid,
+            "{key} must fail closed with CURSOR_INVALID"
+        );
+    }
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        calls_before,
+        "rejected cursors never invoke the reasoner"
+    );
+}
+
 #[tokio::test]
 async fn absorb_pending_covers_actions_pagination_replay_refusals_and_shared_sqlite() {
     use mindcore_runtime::{AbsorbPendingRequest, READ_ONLY_SECONDARY};
