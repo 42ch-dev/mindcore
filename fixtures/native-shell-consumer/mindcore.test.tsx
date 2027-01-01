@@ -3139,3 +3139,60 @@ test("absorbPendingStep and absorbPendingAnswer sweep pending candidates with es
     await host.client.close();
   }
 });
+
+test("mismatched answer methods refuse without consuming the pending reasoner call", async () => {
+  const host = await openPromotionClient();
+  try {
+    // An active absorbPending run rejects absorbAnswer, then absorbPendingAnswer finishes it.
+    const first = await host.handle.absorb(captureBody("mismatch-pending-1", "hazel"));
+    expect(first.outcomes[0]?.state).toBe("pending");
+    const pendingStep = await host.handle.absorbPendingStep({
+      idempotencyKey: "mismatch-sweep-1",
+      subject: "subject_one",
+      maxCandidates: 1,
+    });
+    expect(pendingStep.kind).toBe("needs");
+    const pendingRequest = pendingStep.request;
+    if (!pendingRequest) throw new Error("expected a reasoner request");
+    const wrongAbsorb = await refused(
+      host.handle.absorbAnswer({
+        callId: pendingRequest.callId,
+        verdict: { action: "promote", evidence_ids: [] },
+      }),
+    );
+    expect(wrongAbsorb.code).toBe("INVALID_INPUT");
+    expect(refusalReason(wrongAbsorb)).toBe("REASONER_RUN_MISMATCH");
+    const finishedPending = await host.handle.absorbPendingAnswer({
+      callId: pendingRequest.callId,
+      verdict: { action: "promote", evidence_ids: [] },
+    });
+    expect(finishedPending.kind).toBe("finished");
+    expect(finishedPending.error ?? null).toBeNull();
+    expect(finishedPending.result?.items.length).toBe(1);
+    expect(finishedPending.result?.items[0]?.outcome.state).toBe("settled");
+
+    // An active absorb run rejects absorbPendingAnswer, then absorbAnswer finishes it.
+    const absorbStep = await host.handle.absorbStep(captureBody("mismatch-absorb-1", "rowan"));
+    expect(absorbStep.kind).toBe("needs");
+    const absorbRequest = absorbStep.request;
+    if (!absorbRequest) throw new Error("expected a reasoner request");
+    const wrongPending = await refused(
+      host.handle.absorbPendingAnswer({
+        callId: absorbRequest.callId,
+        verdict: { action: "promote", evidence_ids: [] },
+      }),
+    );
+    expect(wrongPending.code).toBe("INVALID_INPUT");
+    expect(refusalReason(wrongPending)).toBe("REASONER_RUN_MISMATCH");
+    const finishedAbsorb = await host.handle.absorbAnswer({
+      callId: absorbRequest.callId,
+      verdict: { action: "promote", evidence_ids: [] },
+    });
+    expect(finishedAbsorb.kind).toBe("finished");
+    expect(finishedAbsorb.error ?? null).toBeNull();
+    expect(finishedAbsorb.result?.outcomes[0]?.state).toBe("settled");
+    host.handle.close();
+  } finally {
+    await host.client.close();
+  }
+});
