@@ -14,8 +14,8 @@ use std::time::Duration;
 use mindcore_nshm::{
     AbsorbPendingInput, AccessModeKind, CaptureWriteRequest, CognitiveTaskKind,
     ConsolidateAnswerInput, ConsolidateInput, ConsolidateTargetKind, CreateMindOptions,
-    EnsureSubjectInput, MindHandle, MindcoreClient, OpenClientOptions, OpenModeKind,
-    PromptExtensionInput, ReasonerStepKind, ReviewWriteRequest,
+    EnsureSubjectInput, GrantIssueInput, MindHandle, MindcoreClient, OpenClientOptions,
+    OpenModeKind, PromptExtensionInput, ReasonerStepKind, ReviewWriteRequest,
 };
 #[cfg(feature = "deliberation")]
 use mindcore_nshm::{DeliberateEvidenceInput, DeliberateInput, DeliberateOutcomeKind};
@@ -77,6 +77,68 @@ async fn open_handle(client: &Instance<MindcoreClient>) -> Instance<MindHandle> 
             .await
             .expect("the handle opens"),
     )
+}
+
+async fn open_principal_with_mode(
+    root: &Path,
+    principal: &str,
+    mode: Option<OpenModeKind>,
+) -> (Instance<MindcoreClient>, Instance<MindHandle>) {
+    let client = Instance::new(
+        MindcoreClient::open(OpenClientOptions {
+            authority_root: root.display().to_string(),
+            tenant: TENANT.to_owned(),
+            principal_id: principal.to_owned(),
+            journal_dir: None,
+            adoption_route: None,
+            mode,
+            settlement_policy: None,
+            prompt_extensions: None,
+        })
+        .await
+        .expect("the principal client opens"),
+    );
+    let handle = open_handle(&client).await;
+    (client, handle)
+}
+
+async fn issue_grant_for(
+    handle: &Instance<MindHandle>,
+    principal: &str,
+    capabilities: &[&str],
+    context_ids: Option<Vec<String>>,
+    key: &str,
+) -> String {
+    let shared_access = context_ids.as_ref().map(|_| false);
+    MindHandle::issue_grant(
+        handle.clone(),
+        GrantIssueInput {
+            principal_id: principal.to_owned(),
+            capabilities: capabilities.iter().map(|cap| (*cap).to_owned()).collect(),
+            context_ids,
+            shared_access,
+            subject_id: None,
+            expires_at: None,
+            idempotency_key: key.to_owned(),
+        },
+    )
+    .await
+    .expect("the grant issues")
+    .grant_id
+}
+
+async fn owner_lists_escalation(root: &Path, escalation_id: &str) -> bool {
+    let (client, handle) = open_principal_with_mode(root, OWNER, None).await;
+    let listed = MindHandle::list_escalations(handle.clone())
+        .await
+        .expect("owner escalations list")
+        .into_iter()
+        .any(|view| view.escalation_id == escalation_id);
+    handle.with_mut(|handle| handle.close());
+    MindcoreClient::close(client)
+        .await
+        .expect("owner client closes");
+    listed
 }
 
 fn install_providers(
@@ -890,6 +952,164 @@ async fn list_escalations_exposes_an_absorb_candidate_identity_and_dismisses_it(
     assert!(after.is_empty());
     drop(handle);
     host.shutdown().await;
+}
+
+#[tokio::test]
+async fn dismiss_escalation_requires_unrestricted_review_and_writable_handle() {
+    let host = host().await;
+    let root = host._dir.path().join("authority");
+    for index in 0..5 {
+        seed_pending(&host.handle, &format!("reg5-pending-{index}"), "hazel").await;
+    }
+    let reasoner = Arc::new(ScriptedReasoner::new(
+        RuntimeCognitiveTaskKind::Absorb,
+        vec![
+            json!({
+                "action": "escalate",
+                "rationale": "needs review",
+                "evidence_ids": [],
+            });
+            5
+        ],
+    ));
+    install_providers(&host.client, Some(reasoner), Some(Arc::new(AutoPolicy)));
+    let handle = open_handle(&host.client).await;
+    let report = MindHandle::absorb_pending(
+        handle.clone(),
+        AbsorbPendingInput {
+            idempotency_key: "reg5-sweep".to_owned(),
+            subject: SUBJECT.to_owned(),
+            context: None,
+            max_candidates: Some(10),
+            cursor: None,
+            skip_escalated: None,
+        },
+    )
+    .await
+    .expect("the absorb sweep answers");
+    assert_eq!(report.items.len(), 5);
+    let mut ids: Vec<String> = MindHandle::list_escalations(handle.clone())
+        .await
+        .expect("escalations list")
+        .into_iter()
+        .filter(|view| view.kind == "absorb")
+        .map(|view| view.escalation_id)
+        .collect();
+    assert_eq!(ids.len(), 5);
+    ids.sort();
+
+    issue_grant_for(
+        &host.handle,
+        "caller_reg5_recall",
+        &["recall"],
+        None,
+        "reg5-g-recall",
+    )
+    .await;
+    issue_grant_for(
+        &host.handle,
+        "caller_reg5_context",
+        &["recall", "review"],
+        Some(vec!["ctx-a".to_owned()]),
+        "reg5-g-context",
+    )
+    .await;
+    issue_grant_for(
+        &host.handle,
+        "caller_reg5_review",
+        &["review"],
+        None,
+        "reg5-g-review",
+    )
+    .await;
+    issue_grant_for(
+        &host.handle,
+        "caller_reg5_admin",
+        &["admin"],
+        None,
+        "reg5-g-admin",
+    )
+    .await;
+    let recall_id = ids.pop().expect("recall escalation id");
+    let context_id = ids.pop().expect("context escalation id");
+    let review_id = ids.pop().expect("review escalation id");
+    let admin_id = ids.pop().expect("admin escalation id");
+    let read_only_id = ids.pop().expect("read-only escalation id");
+    handle.with_mut(|handle| handle.close());
+    host.handle.with_mut(|handle| handle.close());
+    MindcoreClient::close(host.client.clone())
+        .await
+        .expect("owner client closes");
+
+    // Recall-only must not dismiss.
+    let (recall_client, recall_handle) =
+        open_principal_with_mode(&root, "caller_reg5_recall", None).await;
+    let error = MindHandle::dismiss_escalation(recall_handle.clone(), recall_id.clone())
+        .await
+        .expect_err("recall-only must not dismiss an escalation");
+    let (code, _) = refused(error);
+    assert_eq!(code, "NOT_AUTHORIZED");
+    recall_handle.with_mut(|handle| handle.close());
+    MindcoreClient::close(recall_client)
+        .await
+        .expect("recall client closes");
+    assert!(
+        owner_lists_escalation(&root, &recall_id).await,
+        "a refused recall-only dismissal leaves the escalation in place"
+    );
+
+    // Context-restricted review must not dismiss.
+    let (context_client, context_handle) =
+        open_principal_with_mode(&root, "caller_reg5_context", None).await;
+    let error = MindHandle::dismiss_escalation(context_handle.clone(), context_id.clone())
+        .await
+        .expect_err("context-restricted review must not dismiss an escalation");
+    let (code, _) = refused(error);
+    assert_eq!(code, "NOT_AUTHORIZED");
+    context_handle.with_mut(|handle| handle.close());
+    MindcoreClient::close(context_client)
+        .await
+        .expect("context client closes");
+    assert!(
+        owner_lists_escalation(&root, &context_id).await,
+        "a refused context-restricted dismissal leaves the escalation in place"
+    );
+
+    // Unrestricted review alone dismisses.
+    let (review_client, review_handle) =
+        open_principal_with_mode(&root, "caller_reg5_review", None).await;
+    let dismissed = MindHandle::dismiss_escalation(review_handle.clone(), review_id.clone())
+        .await
+        .expect("unrestricted review dismisses the escalation");
+    assert_eq!(dismissed.escalation_id, review_id);
+    review_handle.with_mut(|handle| handle.close());
+    MindcoreClient::close(review_client)
+        .await
+        .expect("review client closes");
+
+    // Unrestricted admin alone dismisses.
+    let (admin_client, admin_handle) =
+        open_principal_with_mode(&root, "caller_reg5_admin", None).await;
+    let dismissed = MindHandle::dismiss_escalation(admin_handle.clone(), admin_id.clone())
+        .await
+        .expect("unrestricted admin dismisses the escalation");
+    assert_eq!(dismissed.escalation_id, admin_id);
+    admin_handle.with_mut(|handle| handle.close());
+    MindcoreClient::close(admin_client)
+        .await
+        .expect("admin client closes");
+
+    // A read-only handle refuses READ_ONLY_SECONDARY.
+    let (read_only_client, read_only_handle) =
+        open_principal_with_mode(&root, OWNER, Some(OpenModeKind::ReadOnly)).await;
+    let error = MindHandle::dismiss_escalation(read_only_handle.clone(), read_only_id)
+        .await
+        .expect_err("a read-only handle must not dismiss an escalation");
+    assert_reason(error, "INTERNAL_ERROR", "READ_ONLY_SECONDARY", "retryable");
+    read_only_handle.with_mut(|handle| handle.close());
+    MindcoreClient::close(read_only_client)
+        .await
+        .expect("read-only client closes");
 }
 
 #[cfg(feature = "deliberation")]

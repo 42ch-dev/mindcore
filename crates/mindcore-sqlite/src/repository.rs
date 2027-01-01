@@ -1285,6 +1285,36 @@ fn retention_count(value: i64, what: &str) -> RepoResult<u64> {
     u64::try_from(value).map_err(|error| invalid_row(format_args!("{what}: {error}")))
 }
 
+/// Active escalation markers of a `memory_journal` row, matching `read_escalations`: the three
+/// escalation ops count while their `receipt_id` has no applied `mindcore.escalation.dismissed`
+/// row, and an applied `mindcore.absorb.decision` counts while at least one `$.escalations` item's
+/// `{receipt_id}:{candidate_id}` id has no applied dismissal row.
+///
+/// A macro rather than a `const` so `concat!` keeps every query a static SQL string.
+macro_rules! active_escalation_marker_sql {
+    () => {
+        "( \
+        (op IN ('mindcore.absorb.escalation', 'mindcore.consolidate.escalation', \
+        'mindcore.deliberate.escalation') \
+        AND NOT EXISTS (SELECT 1 FROM memory_journal AS dismissal \
+        WHERE dismissal.space_id = memory_journal.space_id \
+        AND dismissal.state = 'applied' \
+        AND dismissal.op = 'mindcore.escalation.dismissed' \
+        AND json_extract(dismissal.result_json, '$.escalation_id') = memory_journal.receipt_id)) \
+        OR (op = 'mindcore.absorb.decision' \
+        AND json_type(result_json, '$.escalations') = 'array' \
+        AND EXISTS (SELECT 1 FROM json_each(json_extract(result_json, '$.escalations')) AS item \
+        WHERE item.type = 'object' \
+        AND json_type(item.value, '$.candidate_id') = 'text' \
+        AND NOT EXISTS (SELECT 1 FROM memory_journal AS dismissal \
+        WHERE dismissal.space_id = memory_journal.space_id \
+        AND dismissal.state = 'applied' \
+        AND dismissal.op = 'mindcore.escalation.dismissed' \
+        AND json_extract(dismissal.result_json, '$.escalation_id') \
+        = memory_journal.receipt_id || ':' || json_extract(item.value, '$.candidate_id')))))"
+    };
+}
+
 /// One content-free `memory_receipts` projection for a whole-space export summary:
 /// no result, error, lease or raw idempotency key is selected.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1927,22 +1957,28 @@ impl SqliteMemoryRepository {
         Ok(updated.rows_affected())
     }
 
-    /// Delete over-cutoff applied journal rows of one space, keeping unsettled rows and every
-    /// durable escalation marker (`mindcore.absorb.escalation`, `mindcore.consolidate.escalation`,
-    /// `mindcore.deliberate.escalation` and `mindcore.escalation.dismissed`).
+    /// Delete over-cutoff applied journal rows of one space, keeping unsettled rows, applied
+    /// `mindcore.escalation.dismissed` rows, and active escalation markers (applied
+    /// `mindcore.absorb.escalation`, `mindcore.consolidate.escalation`,
+    /// `mindcore.deliberate.escalation` rows without an applied dismissal of their `receipt_id`,
+    /// and applied `mindcore.absorb.decision` rows with at least one undismissed
+    /// `{receipt_id}:{candidate_id}` item). Dismissed markers are pruned like ordinary applied
+    /// rows.
     pub async fn prune_applied_journal(
         &self,
         tx: &mut sqlx::Transaction<'_, Sqlite>,
         space: &SpaceId,
         cutoff: &str,
     ) -> RepoResult<u64> {
-        let deleted = sqlx::query(
+        let deleted = sqlx::query(concat!(
             "DELETE FROM memory_journal \
              WHERE space_id = ? AND state = 'applied' \
-             AND op NOT IN ('mindcore.absorb.escalation', 'mindcore.consolidate.escalation', \
-             'mindcore.deliberate.escalation', 'mindcore.escalation.dismissed') \
-             AND updated_at <= ?",
-        )
+             AND op <> 'mindcore.escalation.dismissed' \
+             AND NOT (",
+            active_escalation_marker_sql!(),
+            ") \
+             AND updated_at <= ?"
+        ))
         .bind(space.as_str())
         .bind(cutoff)
         .execute(&mut **tx)
@@ -1973,15 +2009,15 @@ impl SqliteMemoryRepository {
     }
 
     /// Read-only retention counters for one space: receipt settlement/payload state, journal
-    /// settlement and active escalation markers (`mindcore.absorb.escalation`,
-    /// `mindcore.consolidate.escalation`, `mindcore.deliberate.escalation`), and candidate
-    /// consumption state.
+    /// settlement and active escalation markers (the three escalation ops and applied
+    /// `mindcore.absorb.decision` rows, excluding escalation ids with an applied
+    /// `mindcore.escalation.dismissed` row), and candidate consumption state.
     pub async fn retention_stats(
         &self,
         tx: &mut sqlx::Transaction<'_, Sqlite>,
         space: &SpaceId,
     ) -> RepoResult<RetentionStats> {
-        let counts = sqlx::query_as::<_, (i64, i64, i64, i64, i64, i64, i64, i64)>(
+        let counts = sqlx::query_as::<_, (i64, i64, i64, i64, i64, i64, i64, i64)>(concat!(
             "SELECT \
              (SELECT COUNT(*) FROM memory_receipts WHERE space_id = ? AND status = 'pending'), \
              (SELECT COUNT(*) FROM memory_receipts WHERE space_id = ? \
@@ -1992,11 +2028,12 @@ impl SqliteMemoryRepository {
              (SELECT COUNT(*) FROM memory_journal WHERE space_id = ? AND state = 'applied'), \
              (SELECT COUNT(*) FROM memory_journal WHERE space_id = ? AND state <> 'applied'), \
              (SELECT COUNT(*) FROM memory_journal WHERE space_id = ? \
-              AND state = 'applied' AND op IN ('mindcore.absorb.escalation', \
-              'mindcore.consolidate.escalation', 'mindcore.deliberate.escalation')), \
+              AND state = 'applied' AND ",
+            active_escalation_marker_sql!(),
+            "), \
              (SELECT COUNT(*) FROM memory_candidates WHERE space_id = ? AND status = 'pending'), \
-             (SELECT COUNT(*) FROM memory_candidates WHERE space_id = ? AND status = 'consumed')",
-        )
+             (SELECT COUNT(*) FROM memory_candidates WHERE space_id = ? AND status = 'consumed')"
+        ))
         .bind(space.as_str())
         .bind(space.as_str())
         .bind(space.as_str())

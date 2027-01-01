@@ -702,3 +702,258 @@ async fn compact_retention_applies_cutoffs_and_preserves_protected_state() {
     );
     assert_eq!(row_state(&fixture.store, &fixture.space_id).await, state);
 }
+
+#[tokio::test]
+async fn compact_retention_preserves_active_absorb_decision_escalations_and_counts_them() {
+    let fixture = fixture().await;
+    let space = fixture.space_id.as_str();
+    let mut lease = fixture.store.connection().acquire().await.expect("conn");
+    let mut tx = lease.transaction().await.expect("begin seed transaction");
+    let repo = SqliteMemoryRepository;
+    let rows = [
+        journal(
+            space,
+            "jrn_absorb_active",
+            "mindcore.absorb.decision",
+            "applied",
+            Some(json!({
+                "pending_candidate_ids": ["cand_active"],
+                "escalations": [{
+                    "candidate_id": "cand_active",
+                    "candidate_revision": 1,
+                    "rationale": "needs human review",
+                }],
+            })),
+            OLD,
+        ),
+        journal(
+            space,
+            "jrn_absorb_empty",
+            "mindcore.absorb.decision",
+            "applied",
+            Some(json!({ "pending_candidate_ids": [], "escalations": [] })),
+            OLD,
+        ),
+        journal(
+            space,
+            "jrn_absorb_missing",
+            "mindcore.absorb.decision",
+            "applied",
+            Some(json!({ "pending_candidate_ids": [] })),
+            OLD,
+        ),
+    ];
+    for row in &rows {
+        repo.insert_journal_intent(&mut tx, row)
+            .await
+            .expect("seed absorb decision row");
+    }
+    tx.commit().await.expect("commit seed transaction");
+    drop(lease);
+
+    let owner = owner_handle(&fixture).await;
+    let stats = ok(owner.retention_stats().await);
+    assert_eq!(
+        stats.escalation_markers, 1,
+        "an active absorb.decision row counts as one escalation marker: {stats:?}"
+    );
+
+    let report = ok(owner.compact_retention(now()).await);
+    assert_eq!(
+        report.applied_journal_rows_pruned, 2,
+        "empty or missing $.escalations absorb.decision rows are still pruned"
+    );
+    let state = row_state(&fixture.store, &fixture.space_id).await;
+    assert!(
+        state
+            .journal
+            .iter()
+            .any(|(receipt_id, row_state, op, result)| {
+                receipt_id == "jrn_absorb_active"
+                    && row_state == "applied"
+                    && op == "mindcore.absorb.decision"
+                    && result.is_some()
+            }),
+        "the active absorb.decision escalation row survives compaction: {:?}",
+        state.journal
+    );
+    assert!(
+        state
+            .journal
+            .iter()
+            .all(|(receipt_id, _, _, _)| receipt_id != "jrn_absorb_empty"
+                && receipt_id != "jrn_absorb_missing"),
+        "empty or missing $.escalations absorb.decision rows are gone: {:?}",
+        state.journal
+    );
+    let stats_after = ok(owner.retention_stats().await);
+    assert_eq!(
+        stats_after.escalation_markers, 1,
+        "the surviving active absorb.decision row is counted: {stats_after:?}"
+    );
+}
+
+#[tokio::test]
+async fn compact_retention_reclaims_dismissed_escalations_and_counts_only_active_markers() {
+    let fixture = fixture().await;
+    let space = fixture.space_id.as_str();
+    let mut lease = fixture.store.connection().acquire().await.expect("conn");
+    let mut tx = lease.transaction().await.expect("begin seed transaction");
+    let repo = SqliteMemoryRepository;
+    let rows = [
+        journal(
+            space,
+            "jrn_dec_all_dismissed",
+            "mindcore.absorb.decision",
+            "applied",
+            Some(json!({
+                "pending_candidate_ids": ["cand_all"],
+                "escalations": [{
+                    "candidate_id": "cand_all",
+                    "candidate_revision": 1,
+                    "rationale": "dismissed",
+                }],
+            })),
+            OLD,
+        ),
+        journal(
+            space,
+            "jrn_dec_mixed",
+            "mindcore.absorb.decision",
+            "applied",
+            Some(json!({
+                "pending_candidate_ids": ["cand_gone", "cand_live"],
+                "escalations": [
+                    {
+                        "candidate_id": "cand_gone",
+                        "candidate_revision": 1,
+                        "rationale": "dismissed",
+                    },
+                    {
+                        "candidate_id": "cand_live",
+                        "candidate_revision": 1,
+                        "rationale": "active",
+                    },
+                ],
+            })),
+            OLD,
+        ),
+        journal(
+            space,
+            "jrn_dec_api",
+            "mindcore.absorb.decision",
+            "applied",
+            Some(json!({
+                "pending_candidate_ids": ["cand_api"],
+                "escalations": [{
+                    "candidate_id": "cand_api",
+                    "candidate_revision": 1,
+                    "rationale": "dismissed through the runtime",
+                }],
+            })),
+            OLD,
+        ),
+        journal(
+            space,
+            "jrn_absorb_dismissed",
+            "mindcore.absorb.escalation",
+            "applied",
+            Some(json!({"candidate_id": "cand_absorb_gone", "rationale": "why"})),
+            OLD,
+        ),
+        journal(
+            space,
+            "jrn_absorb_active",
+            "mindcore.absorb.escalation",
+            "applied",
+            Some(json!({"candidate_id": "cand_absorb_live", "rationale": "why"})),
+            OLD,
+        ),
+        journal(
+            space,
+            "jrn_dismiss_dec_all",
+            "mindcore.escalation.dismissed",
+            "applied",
+            Some(json!({"escalation_id": "jrn_dec_all_dismissed:cand_all"})),
+            OLD,
+        ),
+        journal(
+            space,
+            "jrn_dismiss_dec_gone",
+            "mindcore.escalation.dismissed",
+            "applied",
+            Some(json!({"escalation_id": "jrn_dec_mixed:cand_gone"})),
+            OLD,
+        ),
+        journal(
+            space,
+            "jrn_dismiss_absorb",
+            "mindcore.escalation.dismissed",
+            "applied",
+            Some(json!({"escalation_id": "jrn_absorb_dismissed"})),
+            OLD,
+        ),
+    ];
+    for row in &rows {
+        repo.insert_journal_intent(&mut tx, row)
+            .await
+            .expect("seed dismissed escalation journal row");
+    }
+    tx.commit().await.expect("commit seed transaction");
+    drop(lease);
+
+    let owner = owner_handle(&fixture).await;
+    let stats = ok(owner.retention_stats().await);
+    assert_eq!(
+        stats.escalation_markers, 3,
+        "mixed absorb.decision, active absorb.escalation and the undismissed api marker count: {stats:?}"
+    );
+
+    let dismissed = ok(owner.dismiss_escalation("jrn_dec_api:cand_api").await);
+    assert_eq!(dismissed.escalation_id, "jrn_dec_api:cand_api");
+    let stats_after_dismiss = ok(owner.retention_stats().await);
+    assert_eq!(
+        stats_after_dismiss.escalation_markers, 2,
+        "the runtime dismissal drops the api absorb.decision marker: {stats_after_dismiss:?}"
+    );
+
+    let report = ok(owner.compact_retention(now()).await);
+    assert_eq!(
+        report.applied_journal_rows_pruned, 3,
+        "dismissed escalation ops and fully dismissed absorb.decision rows are reclaimable"
+    );
+    let state = row_state(&fixture.store, &fixture.space_id).await;
+    let journal_ids: BTreeSet<&str> = state.journal.iter().map(|row| row.0.as_str()).collect();
+    assert!(journal_ids.contains("jrn_dec_mixed"));
+    assert!(journal_ids.contains("jrn_absorb_active"));
+    for protected in [
+        "jrn_dismiss_dec_all",
+        "jrn_dismiss_dec_gone",
+        "jrn_dismiss_absorb",
+    ] {
+        assert!(
+            journal_ids.contains(protected),
+            "dismissal row {protected} must survive compaction: {journal_ids:?}"
+        );
+    }
+    for reclaimed in [
+        "jrn_dec_all_dismissed",
+        "jrn_dec_api",
+        "jrn_absorb_dismissed",
+    ] {
+        assert!(
+            !journal_ids.contains(reclaimed),
+            "dismissed marker row {reclaimed} must be reclaimed: {journal_ids:?}"
+        );
+    }
+    assert_eq!(
+        journal_ids.len(),
+        6,
+        "two active markers and four dismissal rows remain: {journal_ids:?}"
+    );
+    let stats_after = ok(owner.retention_stats().await);
+    assert_eq![
+        stats_after.escalation_markers, 2,
+        "only the two active markers remain counted: {stats_after:?}"
+    ];
+}

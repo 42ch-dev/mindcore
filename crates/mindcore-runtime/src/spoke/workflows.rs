@@ -47,6 +47,8 @@ use spoke_schemas::{
     RetainedRecord, Scope,
 };
 
+#[cfg(feature = "deliberation")]
+use crate::mind::DELIBERATE_OPERATION;
 use crate::spoke::admission;
 use crate::spoke::reject::Reject;
 #[cfg(feature = "deliberation")]
@@ -64,6 +66,34 @@ const ABSORB_DECISION_OP: &str = "mindcore.absorb.decision";
 
 /// The journal op of a durable escalation marker recorded during `absorb_pending`.
 const ABSORB_ESCALATION_OP: &str = "mindcore.absorb.escalation";
+
+/// The journal op of a durable escalation dismissal marker.
+const ESCALATION_DISMISSED_OP: &str = "mindcore.escalation.dismissed";
+
+async fn dismissed_escalation_ids(
+    transaction: &mut Tx<'_>,
+    space_id: &str,
+) -> Result<HashSet<String>, SpiError> {
+    let rows: Vec<String> = sqlx::query_scalar(
+        "SELECT result_json FROM memory_journal \
+         WHERE space_id = ?1 AND state = 'applied' AND op = ?2",
+    )
+    .bind(space_id)
+    .bind(ESCALATION_DISMISSED_OP)
+    .fetch_all(&mut **transaction)
+    .await
+    .map_err(|error| internal(format!("escalation dismissals could not be read: {error}")))?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .filter_map(|value| {
+            value
+                .get("escalation_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .collect())
+}
 
 /// Reciprocal Rank Fusion smoothing constant for hybrid absorb ranking.
 const ABSORB_RRF_K: f64 = 60.0;
@@ -1972,8 +2002,9 @@ impl WorkflowBinding for MemoryWorkflowBinding {
         let listed = async {
             let mut escalated: HashSet<(String, u64)> = HashSet::new();
             if skip_escalated {
-                let rows: Vec<(String, Option<String>)> = sqlx::query_as(
-                    "SELECT op, result_json FROM memory_journal \
+                let dismissed = dismissed_escalation_ids(&mut transaction, space_id).await?;
+                let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
+                    "SELECT receipt_id, op, result_json FROM memory_journal \
                      WHERE space_id = ?1 AND state = 'applied' \
                        AND op IN (?2, ?3)",
                 )
@@ -1987,7 +2018,7 @@ impl WorkflowBinding for MemoryWorkflowBinding {
                         "durable escalation markers could not be read: {error}"
                     ))
                 })?;
-                for (op, raw) in rows {
+                for (receipt_id, op, raw) in rows {
                     let Some(raw) = raw else { continue };
                     let Ok(value) = serde_json::from_str::<Value>(&raw) else {
                         continue;
@@ -2003,14 +2034,19 @@ impl WorkflowBinding for MemoryWorkflowBinding {
                                 item.get("candidate_id").and_then(Value::as_str),
                                 item.get("candidate_revision").and_then(Value::as_u64),
                             ) {
+                                if dismissed.contains(&format!("{receipt_id}:{id}")) {
+                                    continue;
+                                }
                                 escalated.insert((id.to_string(), revision));
                             }
                         }
-                    } else if let (Some(id), Some(revision)) = (
-                        value.get("candidate_id").and_then(Value::as_str),
-                        value.get("candidate_revision").and_then(Value::as_u64),
-                    ) {
-                        escalated.insert((id.to_string(), revision));
+                    } else if !dismissed.contains(&receipt_id) {
+                        if let (Some(id), Some(revision)) = (
+                            value.get("candidate_id").and_then(Value::as_str),
+                            value.get("candidate_revision").and_then(Value::as_u64),
+                        ) {
+                            escalated.insert((id.to_string(), revision));
+                        }
                     }
                 }
             }
@@ -2233,6 +2269,10 @@ impl WorkflowBinding for MemoryWorkflowBinding {
             }
             let revision = candidate.revision.as_u64().unwrap_or(0);
             let receipt_id = escalation_receipt_id(space_id, subject_id, candidate_id, revision)?;
+            let dismissed = dismissed_escalation_ids(&mut transaction, space_id).await?;
+            if dismissed.contains(&receipt_id) {
+                return Ok(None);
+            }
             let Some(existing) = SqliteMemoryRepository
                 .journal_intent(&mut transaction, &space, &receipt_id)
                 .await
@@ -2862,6 +2902,34 @@ impl WorkflowBinding for MemoryWorkflowBinding {
                             }
                             match retained.state {
                                 ReceiptState::Committed { result, .. } => {
+                                    self.adapter
+                                        .require_space_grants(
+                                            &mut transaction,
+                                            principal,
+                                            space_id,
+                                            &[RECALL, KNOWLEDGE_READ, KNOWLEDGE_WRITE],
+                                        )
+                                        .await?;
+                                    let space = SpaceId::new(space_id.to_string());
+                                    let admission = admission::Admission {
+                                        operation: DELIBERATE_OPERATION,
+                                        space: &space,
+                                        principal: principal_id(principal),
+                                        coverage: admission::Coverage::Requirements(Vec::new()),
+                                        issuance: None,
+                                        subject_gate: None,
+                                        placement_gate: None,
+                                        freeze_gated: true,
+                                    };
+                                    admission::gate(
+                                        &SqliteMemoryRepository,
+                                        &mut transaction,
+                                        &admission,
+                                    )
+                                    .await
+                                    .map_err(|reject| {
+                                        SpiError::Settlement(reject.into_spoke())
+                                    })?;
                                     let outcome: DeliberateOutcome =
                                         serde_json::from_value(result).map_err(|_| {
                                             internal(

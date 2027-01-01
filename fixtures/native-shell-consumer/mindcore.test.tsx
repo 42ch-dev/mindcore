@@ -3462,3 +3462,140 @@ test("consolidate prompt extensions reach bridged prompts and direct consolidate
     await host.client.close();
   }
 });
+
+test("dismissEscalation requires unrestricted review or admin and refuses read_only", async () => {
+  const mindId = "mind_reg5_escalation_guard";
+  const options = { ...ownerOptions(), settlementPolicy: "human_review" as const };
+  const client = await MindcoreClient.open(options);
+  let ownerOpen = true;
+  let handle: MindHandle | undefined;
+  const runAs = async (principalId: string, body: (handle: MindHandle) => Promise<void>) => {
+    const principalClient = await MindcoreClient.open({ ...options, principalId });
+    try {
+      const principalHandle = await principalClient.openMindAs(mindId, principalId);
+      try {
+        await body(principalHandle);
+      } finally {
+        principalHandle.close();
+      }
+    } finally {
+      await principalClient.close();
+    }
+  };
+  const ownerHasEscalation = async (escalationId: string) => {
+    let listed = false;
+    const ownerClient = await MindcoreClient.open(options);
+    try {
+      const ownerHandle = await ownerClient.openMindAs(mindId, "caller_one");
+      try {
+        listed = (await ownerHandle.listEscalations()).some(
+          (item) => item.escalationId === escalationId,
+        );
+      } finally {
+        ownerHandle.close();
+      }
+    } finally {
+      await ownerClient.close();
+    }
+    return listed;
+  };
+  try {
+    await client.createMind({ mindId, displayName: "Escalation Guard" });
+    handle = await client.openMind(mindId);
+    await handle.ensureSubject({ subjectId: "subject_one" });
+    const recordId = await seedMemoryRecord(handle, "reg5-seed", "silver birch bark");
+    for (let index = 0; index < 5; index += 1) {
+      const step = await handle.consolidateStep({
+        idempotencyKey: `reg5-consolidate-${index}`,
+        subject: "subject_one",
+        maxRecords: 32,
+        target: "knowledge",
+      });
+      expect(step.kind).toBe("needs");
+      const request = step.request;
+      if (!request) throw new Error("expected a reasoner request");
+      const finished = await handle.consolidateAnswer({
+        callId: request.callId,
+        verdict: distillVerdict(recordId),
+      });
+      expect(finished.kind).toBe("finished");
+    }
+    const listed = await handle.listEscalations();
+    const ids = listed
+      .filter((item) => item.kind === "consolidate")
+      .map((item) => item.escalationId);
+    expect(ids.length).toBe(5);
+    const [recallId, contextId, reviewId, adminId, readOnlyId] = ids;
+    if (!recallId || !contextId || !reviewId || !adminId || !readOnlyId) {
+      throw new Error("expected five consolidate escalations");
+    }
+
+    await handle.issueGrant({
+      principalId: "cell_reg5_recall",
+      capabilities: ["recall"],
+      idempotencyKey: "reg5-g-recall",
+    });
+    await handle.issueGrant({
+      principalId: "cell_reg5_context",
+      capabilities: ["recall", "review"],
+      contextIds: ["ctx-a"],
+      sharedAccess: false,
+      idempotencyKey: "reg5-g-context",
+    });
+    await handle.issueGrant({
+      principalId: "cell_reg5_review",
+      capabilities: ["review"],
+      idempotencyKey: "reg5-g-review",
+    });
+    await handle.issueGrant({
+      principalId: "cell_reg5_admin",
+      capabilities: ["admin"],
+      idempotencyKey: "reg5-g-admin",
+    });
+    handle.close();
+    await client.close();
+    ownerOpen = false;
+
+    await runAs("cell_reg5_recall", async (recallHandle) => {
+      expect((await refused(recallHandle.dismissEscalation(recallId))).code).toBe("NOT_AUTHORIZED");
+    });
+    expect(await ownerHasEscalation(recallId)).toBe(true);
+
+    await runAs("cell_reg5_context", async (contextHandle) => {
+      expect((await refused(contextHandle.dismissEscalation(contextId))).code).toBe("NOT_AUTHORIZED");
+    });
+    expect(await ownerHasEscalation(contextId)).toBe(true);
+
+    await runAs("cell_reg5_review", async (reviewHandle) => {
+      const dismissed = await reviewHandle.dismissEscalation(reviewId);
+      expect(dismissed.escalationId).toBe(reviewId);
+    });
+
+    await runAs("cell_reg5_admin", async (adminHandle) => {
+      const dismissed = await adminHandle.dismissEscalation(adminId);
+      expect(dismissed.escalationId).toBe(adminId);
+    });
+
+    const readOnlyClient = await MindcoreClient.open({ ...options, mode: "read_only" });
+    try {
+      const readOnlyHandle = await readOnlyClient.openMindAs(mindId, "caller_one");
+      try {
+        const refusal = await refused(readOnlyHandle.dismissEscalation(readOnlyId));
+        expect(refusal.code).toBe("INTERNAL_ERROR");
+        expect(refusal.details).toEqual({
+          reason: "READ_ONLY_SECONDARY",
+          retry_class: "retryable",
+        });
+      } finally {
+        readOnlyHandle.close();
+      }
+    } finally {
+      await readOnlyClient.close();
+    }
+  } finally {
+    if (ownerOpen) {
+      handle?.close();
+      await client.close();
+    }
+  }
+}, 180_000);

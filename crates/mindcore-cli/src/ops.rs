@@ -2096,115 +2096,22 @@ pub async fn escalations_list(mind: &Mind) -> Result<Value, CliError> {
 }
 
 /// Admin write: dismiss one escalation marker after checking a live space-wide `review` or
-/// `admin` grant (`Mind::dismiss_escalation` keeps its own live `recall` admission).
+/// `admin` grant (`Mind::dismiss_escalation` enforces the grant and writable-handle admission).
 pub async fn escalation_dismiss(
     mind: &Mind,
     allow_admin_writes: bool,
-    principal_id: &str,
+    _principal_id: &str,
     escalation_id: &str,
 ) -> Result<Value, CliError> {
     if !allow_admin_writes {
         return Err(CliError::admin_writes_disabled("escalations dismiss"));
     }
-    ensure_live_escalation_dismiss_grant(mind, principal_id).await?;
     match mind.dismiss_escalation(escalation_id).await {
         SpokeResult::Ok(escalation) => serde_json::to_value(escalation).map_err(|err| {
             CliError::internal(format!("failed to serialize dismissed escalation: {err}"))
         }),
         SpokeResult::Reject(reject) => Err(CliError::from_reject(reject)),
     }
-}
-
-async fn ensure_live_escalation_dismiss_grant(
-    mind: &Mind,
-    principal_id: &str,
-) -> Result<(), CliError> {
-    let now = Utc::now();
-    let mut cursor: Option<String> = None;
-    loop {
-        let mut body = json!({
-            "space_id": mind.row().id.as_str(),
-            "principal_id": principal_id,
-            "limit": 100,
-        });
-        if let Some(c) = &cursor {
-            body["cursor"] = Value::String(c.clone());
-        }
-        let request: MemoryGrantsListRequest = serde_json::from_value(body).map_err(|err| {
-            CliError::internal(format!("failed to build grant check request: {err}"))
-        })?;
-        let response = match mind.list_grants(&request).await {
-            SpokeResult::Ok(resp) => resp,
-            SpokeResult::Reject(reject) => return Err(CliError::from_reject(reject)),
-        };
-        let value = serde_json::to_value(&response)
-            .map_err(|err| CliError::internal(format!("failed to read grants response: {err}")))?;
-        if let Some(grants) = value.get("grants").and_then(Value::as_array) {
-            for grant in grants {
-                if !grant_covers_space(grant, principal_id, now) {
-                    continue;
-                }
-                if let Some(caps) = grant.get("capabilities").and_then(Value::as_array) {
-                    if caps
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .any(|cap| cap == "review" || cap == "admin")
-                    {
-                        return Ok(());
-                    }
-                }
-            }
-        }
-        match value.get("next_cursor").and_then(Value::as_str) {
-            Some(next) if !next.is_empty() => cursor = Some(next.to_owned()),
-            _ => break,
-        }
-    }
-    Err(CliError::new(
-        "NOT_AUTHORIZED",
-        "escalations dismiss requires a live space-wide grant carrying review or admin",
-        Some(json!({
-            "missing_capabilities": ["review|admin"],
-            "required_capabilities": ["review", "admin"],
-            "pre_checked": true,
-        })),
-        EXIT_NOT_AUTHORIZED,
-    ))
-}
-
-fn grant_covers_space(grant: &Value, principal_id: &str, now: DateTime<Utc>) -> bool {
-    if grant.get("principal_id").and_then(Value::as_str) != Some(principal_id) {
-        return false;
-    }
-    if grant.get("revoked_at").is_some_and(|v| !v.is_null()) {
-        return false;
-    }
-    match grant.get("expires_at") {
-        None | Some(Value::Null) => {}
-        Some(Value::String(expires_raw)) => {
-            let Ok(expires_at) = DateTime::parse_from_rfc3339(expires_raw) else {
-                return false;
-            };
-            if expires_at.with_timezone(&Utc) <= now {
-                return false;
-            }
-        }
-        Some(_) => return false,
-    }
-    if !matches!(grant.get("subject_id"), None | Some(Value::Null)) {
-        return false;
-    }
-    match grant.get("context_ids") {
-        None | Some(Value::Null) => {}
-        Some(Value::Array(contexts)) if contexts.is_empty() => {}
-        Some(_) => return false,
-    }
-    match grant.get("shared_access") {
-        None | Some(Value::Null) => {}
-        Some(Value::Bool(false)) => {}
-        Some(_) => return false,
-    }
-    true
 }
 
 /// Admin read: report retained receipt, journal, escalation, and candidate counts.
@@ -2817,55 +2724,6 @@ pub fn build_review_decision_from_args(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn grant_covers_space_requires_space_wide_live_grant_for_the_caller() {
-        let now = Utc::now();
-        let future = (now + chrono::Duration::hours(1)).to_rfc3339();
-        let base = json!({
-            "principal_id": "agent_a",
-            "revoked_at": null,
-            "expires_at": future,
-            "subject_id": null,
-            "context_ids": null,
-            "shared_access": false,
-        });
-        assert!(grant_covers_space(&base, "agent_a", now));
-        assert!(!grant_covers_space(&base, "agent_b", now));
-
-        let mut absent = base.clone();
-        absent.as_object_mut().unwrap().remove("context_ids");
-        absent.as_object_mut().unwrap().remove("shared_access");
-        assert!(grant_covers_space(&absent, "agent_a", now));
-
-        let mut empty_contexts = base.clone();
-        empty_contexts["context_ids"] = json!([]);
-        assert!(grant_covers_space(&empty_contexts, "agent_a", now));
-
-        let mut declared_shared = base.clone();
-        declared_shared["shared_access"] = json!(true);
-        assert!(!grant_covers_space(&declared_shared, "agent_a", now));
-
-        let mut context_scoped = base.clone();
-        context_scoped["context_ids"] = json!(["ctx-a"]);
-        assert!(!grant_covers_space(&context_scoped, "agent_a", now));
-
-        let mut wrong_context_type = base.clone();
-        wrong_context_type["context_ids"] = json!("ctx-a");
-        assert!(!grant_covers_space(&wrong_context_type, "agent_a", now));
-
-        let mut subject_scoped = base.clone();
-        subject_scoped["subject_id"] = json!("subj_1");
-        assert!(!grant_covers_space(&subject_scoped, "agent_a", now));
-
-        let mut revoked = base.clone();
-        revoked["revoked_at"] = json!(future.clone());
-        assert!(!grant_covers_space(&revoked, "agent_a", now));
-
-        let mut expired = base.clone();
-        expired["expires_at"] = json!((now - chrono::Duration::hours(1)).to_rfc3339());
-        assert!(!grant_covers_space(&expired, "agent_a", now));
-    }
 
     #[test]
     fn grant_covers_scope_fails_closed_on_principal_and_unexpected_types() {
