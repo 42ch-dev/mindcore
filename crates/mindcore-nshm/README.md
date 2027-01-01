@@ -41,7 +41,7 @@ A `MindHandle` provides these operations:
 
 `MindHandle` exposes a pull-based reasoner bridge that lets a JavaScript host supply the model while Rust owns the workflow. Default builds include the absorb and pending-sweep bridges without any Cargo feature:
 
-- Without features: `absorbStep(input: AbsorbWriteRequest): Promise<AbsorbStep>` and `absorbAnswer(input: AbsorbAnswerInput): Promise<AbsorbStep>`, plus `absorbPending(input: AbsorbPendingInput)`, `absorbPendingStep(input: AbsorbPendingInput): Promise<AbsorbPendingStep>`, and `absorbPendingAnswer(input: AbsorbAnswerInput): Promise<AbsorbPendingStep>`.
+- Without features: `absorb`, `absorbStep(input: AbsorbWriteRequest): Promise<AbsorbStep>` and `absorbAnswer(input: AbsorbAnswerInput): Promise<AbsorbStep>`, plus `absorbPending(input: AbsorbPendingInput)`, `absorbPendingStep(input: AbsorbPendingInput): Promise<AbsorbPendingStep>`, and `absorbPendingAnswer(input: AbsorbAnswerInput): Promise<AbsorbPendingStep>`.
 - With the `deliberation` feature: `deliberate`, `deliberateStep(input: DeliberateInput): Promise<DeliberateStep>`, and `deliberateAnswer(input: DeliberateAnswerInput): Promise<DeliberateStep>`.
 
 Each bridge step has `kind` of type `ReasonerStepKind` (`"needs"` or `"finished"`) and optional `request`, `result`, and `error` fields:
