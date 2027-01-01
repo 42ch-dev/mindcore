@@ -1979,7 +1979,13 @@ fn dispatch_tool(
             TOOL_ESCALATIONS_LIST => ops::escalations_list(mind).await,
             TOOL_ESCALATION_DISMISS => {
                 let escalation_id = req_str(args, "escalation_id")?;
-                ops::escalation_dismiss(mind, config.allow_admin_writes, escalation_id).await
+                ops::escalation_dismiss(
+                    mind,
+                    config.allow_admin_writes,
+                    &config.principal_id,
+                    escalation_id,
+                )
+                .await
             }
             TOOL_RETENTION_STATS => {
                 ops::retention_stats(mind, config.allow_admin_writes).await

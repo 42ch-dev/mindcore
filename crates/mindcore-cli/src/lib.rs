@@ -956,8 +956,13 @@ pub(crate) fn execute_command_with(
                 Command::Escalations { command } => match command {
                     EscalationsCommand::List => ops::escalations_list(mind).await,
                     EscalationsCommand::Dismiss { escalation_id } => {
-                        ops::escalation_dismiss(mind, config.allow_admin_writes, &escalation_id)
-                            .await
+                        ops::escalation_dismiss(
+                            mind,
+                            config.allow_admin_writes,
+                            &config.principal_id,
+                            &escalation_id,
+                        )
+                        .await
                     }
                 },
                 Command::Retention { command } => match command {
