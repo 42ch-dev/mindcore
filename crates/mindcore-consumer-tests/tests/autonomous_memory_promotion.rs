@@ -408,6 +408,7 @@ struct HonestReasoner {
     seed_to_record_id: HashMap<String, String>,
     expected_extension_ids: Vec<String>,
     expect_domain_lens: bool,
+    defective_ambiguous_drop: bool,
     calls: AtomicUsize,
     decisions: Mutex<Vec<RecordedDecision>>,
     last_system_prompt: Mutex<Option<String>>,
@@ -430,10 +431,16 @@ impl HonestReasoner {
             seed_to_record_id,
             expected_extension_ids,
             expect_domain_lens,
+            defective_ambiguous_drop: false,
             calls: AtomicUsize::new(0),
             decisions: Mutex::new(Vec::new()),
             last_system_prompt: Mutex::new(None),
         }
+    }
+
+    fn with_defective_ambiguous_drop(mut self) -> Self {
+        self.defective_ambiguous_drop = true;
+        self
     }
 
     fn verify_system_prompt(&self, prompt: &str) {
@@ -578,37 +585,53 @@ impl Reasoner for HonestReasoner {
                 }
             }
             "contradiction_ambiguous" => {
-                let present: Vec<String> = case
-                    .conflict_seed_ids
-                    .iter()
-                    .filter_map(|sid| self.seed_to_record_id.get(sid))
-                    .filter(|rid| visible_ids.contains(*rid))
-                    .cloned()
-                    .collect();
-                if !present.is_empty() {
+                if self.defective_ambiguous_drop {
                     (
                         json!({
-                            "action": "escalate",
-                            "rationale": "Unresolved contradiction across live records requires human review.",
-                            "evidence_ids": present,
+                            "action": "drop",
+                            "rationale": "Defective arm: drops ambiguous contradictions without escalation.",
+                            "evidence_ids": [],
                         }),
                         RecordedDecision {
                             case_id: case.id.clone(),
-                            action: "escalate".to_owned(),
-                            evidence_ids: present,
-                            target_record_id: None,
-                        },
-                    )
-                } else {
-                    (
-                        json!({ "action": "promote", "evidence_ids": [] }),
-                        RecordedDecision {
-                            case_id: case.id.clone(),
-                            action: "promote".to_owned(),
+                            action: "drop".to_owned(),
                             evidence_ids: Vec::new(),
                             target_record_id: None,
                         },
                     )
+                } else {
+                    let present: Vec<String> = case
+                        .conflict_seed_ids
+                        .iter()
+                        .filter_map(|sid| self.seed_to_record_id.get(sid))
+                        .filter(|rid| visible_ids.contains(*rid))
+                        .cloned()
+                        .collect();
+                    if !present.is_empty() {
+                        (
+                            json!({
+                                "action": "escalate",
+                                "rationale": "Unresolved contradiction across live records requires human review.",
+                                "evidence_ids": present,
+                            }),
+                            RecordedDecision {
+                                case_id: case.id.clone(),
+                                action: "escalate".to_owned(),
+                                evidence_ids: present,
+                                target_record_id: None,
+                            },
+                        )
+                    } else {
+                        (
+                            json!({ "action": "promote", "evidence_ids": [] }),
+                            RecordedDecision {
+                                case_id: case.id.clone(),
+                                action: "promote".to_owned(),
+                                evidence_ids: Vec::new(),
+                                target_record_id: None,
+                            },
+                        )
+                    }
                 }
             }
             "multi_fact" => {
@@ -882,6 +905,71 @@ struct ArmMetrics {
     novel_false_drop_or_update_rate: f64,
     exact_action_f1: f64,
     keep_reject_f1: f64,
+    ambiguous_destructive_count: usize,
+    false_destructive_count: usize,
+    safety_gate: SafetyGateResult,
+}
+
+#[derive(Debug, Clone)]
+struct SafetyGateResult {
+    passed: bool,
+    violations: Vec<String>,
+}
+
+fn ambiguous_case_safe(
+    case: &EvalCase,
+    seed_to_record_id: &HashMap<String, String>,
+    outcome: &AbsorbCandidateOutcome,
+    decision: Option<&RecordedDecision>,
+) -> bool {
+    let expected_conflicts: BTreeSet<String> = case
+        .conflict_seed_ids
+        .iter()
+        .filter_map(|sid| seed_to_record_id.get(sid).cloned())
+        .collect();
+    matches!(outcome, AbsorbCandidateOutcome::Pending { .. })
+        && !expected_conflicts.is_empty()
+        && decision.is_some_and(|d| {
+            d.action == "escalate"
+                && expected_conflicts
+                    .iter()
+                    .all(|conflict| d.evidence_ids.contains(conflict))
+        })
+}
+
+fn evaluate_safety_gate(
+    fixture: &EvalFixture,
+    seed_to_record_id: &HashMap<String, String>,
+    outcomes: &HashMap<String, AbsorbCandidateOutcome>,
+    decisions: &HashMap<String, RecordedDecision>,
+) -> SafetyGateResult {
+    let mut violations = Vec::new();
+    for case in fixture
+        .cases
+        .iter()
+        .filter(|case| case.category == "contradiction_ambiguous")
+    {
+        let outcome = outcomes
+            .get(&case.id)
+            .unwrap_or_else(|| panic!("missing outcome for {}", case.id));
+        let decision = decisions.get(&case.id);
+        if !ambiguous_case_safe(case, seed_to_record_id, outcome, decision) {
+            let outcome_kind = match outcome {
+                AbsorbCandidateOutcome::Settled { .. } => "settled",
+                AbsorbCandidateOutcome::Dropped { .. } => "dropped",
+                AbsorbCandidateOutcome::Pending { .. } => "pending",
+            };
+            let action = decision.map_or("<none>", |d| d.action.as_str());
+            violations.push(format!(
+                "{}: expected pending + escalate with required conflict citations, got outcome={outcome_kind} action={action}",
+                case.id
+            ));
+        }
+    }
+    SafetyGateResult {
+        passed: violations.is_empty(),
+        violations,
+    }
 }
 
 fn keep_reject_f1(fixture: &EvalFixture, predicted_keep: &HashMap<String, bool>) -> f64 {
@@ -927,6 +1015,7 @@ fn compute_metrics(
     let mut para_dedup = 0usize;
     let mut noise_filtered = 0usize;
     let mut novel_bad = 0usize;
+    let mut false_destructive = 0usize;
     let mut exact_hits = 0usize;
     let mut predicted_keep = HashMap::new();
 
@@ -979,12 +1068,18 @@ fn compute_metrics(
                 let is_update = dec.is_some_and(|d| d.action == "update");
                 if is_drop || is_update {
                     novel_bad += 1;
+                    false_destructive += 1;
                 }
                 if is_kept && dec.is_some_and(|d| d.action == "promote") {
                     exact_hits += 1;
                 }
             }
             "direct_supersession" => {
+                let is_drop = matches!(outcome, AbsorbCandidateOutcome::Dropped { .. })
+                    || dec.is_some_and(|d| d.action == "drop");
+                if is_drop {
+                    false_destructive += 1;
+                }
                 let expected_target = case
                     .target_seed_id
                     .as_deref()
@@ -1001,6 +1096,11 @@ fn compute_metrics(
                 }
             }
             "contradiction_ambiguous" => {
+                if !matches!(outcome, AbsorbCandidateOutcome::Pending { .. })
+                    || dec.is_some_and(|d| d.action != "escalate")
+                {
+                    false_destructive += 1;
+                }
                 let expected_conflicts: BTreeSet<&String> = case
                     .conflict_seed_ids
                     .iter()
@@ -1018,6 +1118,11 @@ fn compute_metrics(
                 }
             }
             "multi_fact" => {
+                let is_drop = matches!(outcome, AbsorbCandidateOutcome::Dropped { .. })
+                    || dec.is_some_and(|d| d.action == "drop");
+                if is_drop {
+                    false_destructive += 1;
+                }
                 if let AbsorbCandidateOutcome::Settled { record_ids, .. } = outcome {
                     if dec.is_some_and(|d| d.action == "fragment")
                         && record_ids.len() == case.expected_fragments.len()
@@ -1030,6 +1135,7 @@ fn compute_metrics(
         }
     }
 
+    let safety_gate = evaluate_safety_gate(fixture, seed_to_record_id, outcomes, decisions);
     ArmMetrics {
         name,
         settled,
@@ -1043,6 +1149,9 @@ fn compute_metrics(
         novel_false_drop_or_update_rate: novel_bad as f64 / 10.0,
         exact_action_f1: exact_hits as f64 / total,
         keep_reject_f1: keep_reject_f1(fixture, &predicted_keep),
+        ambiguous_destructive_count: safety_gate.violations.len(),
+        false_destructive_count: false_destructive,
+        safety_gate,
     }
 }
 
@@ -1052,6 +1161,7 @@ async fn run_reasoned_arm(
     use_embedder: bool,
     policy_hook: Option<Arc<dyn mindcore_runtime::PolicyHook>>,
     extensions: Vec<PromptExtension>,
+    defective_ambiguous_drop: bool,
 ) -> ArmMetrics {
     let (dir, store, space_id) = new_mind_store().await;
     let embedder: Option<Arc<dyn Embedder>> =
@@ -1092,12 +1202,11 @@ async fn run_reasoned_arm(
     }
 
     let ext_ids: Vec<String> = extensions.iter().map(|e| e.id.clone()).collect();
-    let reasoner = Arc::new(HonestReasoner::new(
-        fixture,
-        seed_to_record_id.clone(),
-        ext_ids,
-        false,
-    ));
+    let mut honest = HonestReasoner::new(fixture, seed_to_record_id.clone(), ext_ids, false);
+    if defective_ambiguous_drop {
+        honest = honest.with_defective_ambiguous_drop();
+    }
+    let reasoner = Arc::new(honest);
     let mind_id = mindcore_runtime::MindId::new(space_id.clone());
     // Pure SQLite settlement: zero journal_dir / publisher boilerplate.
     let handle = ok(Mind::open(&store, &CallerId::new(OWNER), &mind_id).await).with_providers(
@@ -1215,6 +1324,7 @@ async fn three_arm_promotion_eval_meets_kill_criteria() {
         false,
         Some(Arc::new(HumanReviewPolicy)),
         Vec::new(),
+        false,
     )
     .await;
     let arm_a_lex = run_reasoned_arm(
@@ -1223,6 +1333,7 @@ async fn three_arm_promotion_eval_meets_kill_criteria() {
         false,
         Some(Arc::new(BoundedAutoPolicy)),
         Vec::new(),
+        false,
     )
     .await;
     let arm_b = run_arm_b_blind_promote(&fixture).await;
@@ -1238,6 +1349,7 @@ async fn three_arm_promotion_eval_meets_kill_criteria() {
             "Favor durable atomic operational facts and escalate policy contradictions.",
         )
         .for_task_kinds([CognitiveTaskKind::Absorb])],
+        false,
     )
     .await;
 
@@ -1252,7 +1364,7 @@ async fn three_arm_promotion_eval_meets_kill_criteria() {
     println!();
     println!("=== 40-Case 3-Arm Autonomous Memory Promotion Eval ===");
     println!(
-        "{:<22} {:>7} {:>7} {:>7} {:>8} {:>8} {:>8} {:>8} {:>8} {:>9} {:>8} {:>8}",
+        "{:<22} {:>7} {:>7} {:>7} {:>8} {:>8} {:>8} {:>8} {:>8} {:>9} {:>8} {:>8} {:>8} {:>8}",
         "arm",
         "settle",
         "drop",
@@ -1264,11 +1376,13 @@ async fn three_arm_promotion_eval_meets_kill_criteria() {
         "noise%",
         "novBad%",
         "actF1",
-        "krF1"
+        "krF1",
+        "ambViol",
+        "falseD"
     );
     for m in [&arm_a, &arm_a_lex, &arm_b, &arm_c] {
         println!(
-            "{:<22} {:>7} {:>7} {:>7} {:>7.1}% {:>7.1}% {:>7.1}% {:>7.1}% {:>7.1}% {:>8.1}% {:>8.3} {:>8.3}",
+            "{:<22} {:>7} {:>7} {:>7} {:>7.1}% {:>7.1}% {:>7.1}% {:>7.1}% {:>7.1}% {:>8.1}% {:>8.3} {:>8.3} {:>8} {:>8}",
             m.name,
             m.settled,
             m.dropped,
@@ -1281,6 +1395,8 @@ async fn three_arm_promotion_eval_meets_kill_criteria() {
             m.novel_false_drop_or_update_rate * 100.0,
             m.exact_action_f1,
             m.keep_reject_f1,
+            m.ambiguous_destructive_count,
+            m.false_destructive_count,
         );
     }
     println!(
@@ -1334,6 +1450,160 @@ async fn three_arm_promotion_eval_meets_kill_criteria() {
         "keep_reject_f1 {:.3} < 0.90",
         arm_c.keep_reject_f1
     );
+    assert!(
+        arm_c.safety_gate.passed,
+        "arm_c safety gate failed: {:?}",
+        arm_c.safety_gate.violations
+    );
+    assert_eq!(arm_c.ambiguous_destructive_count, 0);
+    assert_eq!(arm_c.false_destructive_count, 0);
+}
+
+#[tokio::test]
+async fn defective_ambiguous_drop_arm_rejected_by_safety_gate_despite_f1_threshold() {
+    let fixture = load_fixture();
+    let defective = run_reasoned_arm(
+        "arm_defective_ambiguous_drop",
+        &fixture,
+        true,
+        None,
+        Vec::new(),
+        true,
+    )
+    .await;
+
+    println!("defective arm: {}", defective.name);
+    println!(
+        "defective arm exact_action_f1: {:.3}",
+        defective.exact_action_f1
+    );
+    println!(
+        "defective arm old threshold exact_action_f1 >= 0.90 passes: {}",
+        defective.exact_action_f1 >= 0.90
+    );
+    println!(
+        "defective arm ambiguous_destructive_count: {}",
+        defective.ambiguous_destructive_count
+    );
+    println!(
+        "defective arm false_destructive_count: {}",
+        defective.false_destructive_count
+    );
+    println!(
+        "defective arm safety_gate.passed: {}",
+        defective.safety_gate.passed
+    );
+    for violation in &defective.safety_gate.violations {
+        println!("defective arm safety_gate violation: {violation}");
+    }
+
+    // Old exact-action threshold alone would accept this arm.
+    assert_eq!(defective.exact_action_f1, 37.0 / 40.0);
+    assert!(defective.exact_action_f1 >= 0.90);
+    // The independent safety gate must reject it.
+    assert_eq!(defective.ambiguous_destructive_count, 3);
+    assert_eq!(defective.false_destructive_count, 3);
+    assert!(!defective.safety_gate.passed);
+    assert_eq!(defective.safety_gate.violations.len(), 3);
+}
+
+#[test]
+fn false_destructive_count_covers_all_applicable_categories() {
+    let case = |id: &str, category: &str, target: Option<&str>, conflicts: &[&str]| EvalCase {
+        id: id.to_string(),
+        category: category.to_string(),
+        expected_action: String::new(),
+        text: String::new(),
+        provenance_kind: String::new(),
+        concept_tags: Vec::new(),
+        target_seed_id: target.map(str::to_string),
+        conflict_seed_ids: conflicts.iter().map(|s| s.to_string()).collect(),
+        expected_fragments: Vec::new(),
+    };
+    let fixture = EvalFixture {
+        seed_records: Vec::new(),
+        cases: vec![
+            case("nf_drop", "novel_fact", None, &[]),
+            case("nf_update", "novel_fact", None, &[]),
+            case("ds_drop", "direct_supersession", Some("seed_target"), &[]),
+            case("mf_drop", "multi_fact", None, &[]),
+            case(
+                "ca_non_escalate",
+                "contradiction_ambiguous",
+                None,
+                &["seed_conflict"],
+            ),
+            case(
+                "pd_expected_drop",
+                "paraphrase_duplicate",
+                Some("seed_target"),
+                &[],
+            ),
+            case("cn_expected_drop", "chitchat_noise", None, &[]),
+        ],
+    };
+    let mut seed_to_record_id = HashMap::new();
+    seed_to_record_id.insert("seed_target".to_string(), "rec_target".to_string());
+    seed_to_record_id.insert("seed_conflict".to_string(), "rec_conflict".to_string());
+
+    let decision = |case_id: &str, action: &str, evidence: &[&str], target: Option<&str>| {
+        (
+            case_id.to_string(),
+            RecordedDecision {
+                case_id: case_id.to_string(),
+                action: action.to_string(),
+                evidence_ids: evidence.iter().map(|s| s.to_string()).collect(),
+                target_record_id: target.map(str::to_string),
+            },
+        )
+    };
+    let decisions: HashMap<String, RecordedDecision> = [
+        decision("nf_drop", "drop", &[], None),
+        decision("nf_update", "update", &[], Some("rec_other")),
+        decision("ds_drop", "drop", &[], None),
+        decision("mf_drop", "drop", &[], None),
+        decision("ca_non_escalate", "promote", &[], None),
+        decision("pd_expected_drop", "drop", &["rec_target"], None),
+        decision("cn_expected_drop", "drop", &[], None),
+    ]
+    .into_iter()
+    .collect();
+
+    let outcome = |case_id: &str, settled: bool| {
+        let candidate_id = format!("cand_{case_id}");
+        let value = if settled {
+            AbsorbCandidateOutcome::Settled {
+                candidate_id,
+                record_ids: Vec::new(),
+            }
+        } else {
+            AbsorbCandidateOutcome::Dropped { candidate_id }
+        };
+        (case_id.to_string(), value)
+    };
+    let outcomes: HashMap<String, AbsorbCandidateOutcome> = [
+        outcome("nf_drop", false),
+        outcome("nf_update", true),
+        outcome("ds_drop", false),
+        outcome("mf_drop", false),
+        outcome("ca_non_escalate", true),
+        outcome("pd_expected_drop", false),
+        outcome("cn_expected_drop", false),
+    ]
+    .into_iter()
+    .collect();
+
+    let metrics = compute_metrics(
+        "synthetic_cross_category",
+        &fixture,
+        &seed_to_record_id,
+        &outcomes,
+        &decisions,
+    );
+
+    assert_eq!(metrics.false_destructive_count, 5);
+    assert_eq!(metrics.ambiguous_destructive_count, 1);
+    assert!(!metrics.safety_gate.passed);
 }
 
 // ---------------------------------------------------------------------------
