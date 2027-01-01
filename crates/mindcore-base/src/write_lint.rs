@@ -436,25 +436,22 @@ pub fn lint_provenance_namespace(namespace: &Map<String, Value>) -> Vec<WriteLin
             }
         }
         "manual_note" => {
-            let document_anchor = non_empty("source_id") && valid_quote_span;
-            if !document_anchor {
-                if !no_file_span(namespace) {
+            if !no_file_span(namespace) {
+                out.push(WriteLintViolation::new(
+                    RULE_PROVENANCE_INVALID,
+                    field,
+                    "manual_note must not carry a source_id or file byte-span member",
+                    "remove source_id, quote_span, byte_start, byte_end, start and end",
+                ));
+            }
+            for required in ["author_id", "note"] {
+                if !non_empty(required) {
                     out.push(WriteLintViolation::new(
                         RULE_PROVENANCE_INVALID,
                         field,
-                        "manual_note must not carry a source_id or file byte-span member",
-                        "remove source_id, quote_span, byte_start, byte_end, start and end",
+                        format!("manual_note requires a non-empty {required}"),
+                        format!("provide a non-empty extensions.mindcore.{required}"),
                     ));
-                }
-                for required in ["author_id", "note"] {
-                    if !non_empty(required) {
-                        out.push(WriteLintViolation::new(
-                            RULE_PROVENANCE_INVALID,
-                            field,
-                            format!("manual_note requires a non-empty {required}"),
-                            format!("provide a non-empty extensions.mindcore.{required}"),
-                        ));
-                    }
                 }
             }
         }

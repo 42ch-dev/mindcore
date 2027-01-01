@@ -51,10 +51,10 @@ use mindcore_sqlite::minds::Mind as MindRow;
 use mindcore_sqlite::vectors as vector_store;
 use mindcore_sqlite::{
     append_cognition, bind_caller, knowledge_entry_page, knowledge_history_chain,
-    knowledge_list_retired, list_entries_in, principal_tenant, read_carrier_header, read_entry,
-    read_entry_at_revision, revoke_entry_in, supersede_entry_in, validate_admission_scope,
-    write_entry, ConnectionHandle, ConnectionLease, KnowledgeEntryPage, KnowledgeHistoryChain,
-    KnowledgeHistoryChainQuery, KnowledgePageQuery, KnowledgeRetiredPage,
+    knowledge_list_retired, list_entries_in, list_entries_page_internal, principal_tenant,
+    read_carrier_header, read_entry, read_entry_at_revision, revoke_entry_in, supersede_entry_in,
+    validate_admission_scope, write_entry, ConnectionHandle, ConnectionLease, KnowledgeEntryPage,
+    KnowledgeHistoryChain, KnowledgeHistoryChainQuery, KnowledgePageQuery, KnowledgeRetiredPage,
     KnowledgeRetiredPageQuery, LocalExecutor, MindStore, RoutedKnowledgeStore,
     SqliteMemoryRepository, TransactionGuard,
 };
@@ -139,6 +139,20 @@ const COGNITION_APPEND_OPERATION: &str = "cognition.append";
 
 /// The `memory_receipts` operation an explicit consolidation call is filed under.
 const CONSOLIDATE_OPERATION: &str = "mindcore.consolidate";
+
+/// The `memory_journal` operation of a durable consolidation escalation marker.
+const CONSOLIDATE_ESCALATION_OP: &str = "mindcore.consolidate.escalation";
+
+/// The admission-gate operation name for escalation marker listing/dismissal.
+const ESCALATIONS_OPERATION: &str = "mindcore.escalations";
+
+/// The `memory_receipts` operation a keyed deliberation is filed under.
+#[cfg(feature = "deliberation")]
+const DELIBERATE_OPERATION: &str = "mindcore.deliberate";
+
+/// The `memory_journal` operation of a durable deliberation escalation marker.
+#[cfg(feature = "deliberation")]
+const DELIBERATE_ESCALATION_OP: &str = "mindcore.deliberate.escalation";
 
 /// The `memory_receipts` operation a gated Knowledge supersede is filed under.
 const KNOWLEDGE_SUPERSEDE_OPERATION: &str = "knowledge.supersede";
@@ -565,6 +579,7 @@ fn receipt_capabilities(operation: &str) -> Option<&'static [&'static str]> {
         | KNOWLEDGE_SUPERSEDE_OPERATION
         | KNOWLEDGE_REVOKE_OPERATION
         | COGNITION_APPEND_OPERATION => Some(&["knowledge_write"]),
+        CONSOLIDATE_OPERATION => Some(&["knowledge_write", "recall"]),
         // Filed by the adoption transaction under the port's own pair.
         "knowledge.adopt" => Some(&crate::adoption::ADOPTION_CAPABILITIES),
         _ => None,
@@ -999,7 +1014,8 @@ async fn read_escalations(
     let rows = sqlx::query(
         "SELECT receipt_id, subject_id, op, result_json FROM memory_journal \
          WHERE space_id = ?1 AND state = 'applied' \
-           AND op IN ('mindcore.absorb.decision', 'mindcore.absorb.escalation') \
+           AND op IN ('mindcore.absorb.decision', 'mindcore.absorb.escalation', \
+                      'mindcore.consolidate.escalation', 'mindcore.deliberate.escalation') \
          ORDER BY updated_at, receipt_id",
     )
     .bind(space_id)
@@ -1087,7 +1103,7 @@ async fn read_escalations(
                     proposed_draft: None,
                 });
             }
-        } else {
+        } else if op == "mindcore.absorb.escalation" {
             let Some(candidate_id) = value.get("candidate_id").and_then(Value::as_str) else {
                 continue;
             };
@@ -1108,6 +1124,33 @@ async fn read_escalations(
                 cited_ids: cited_ids(&value),
                 proposed_draft: None,
             });
+        } else if op == "mindcore.consolidate.escalation" || op == "mindcore.deliberate.escalation"
+        {
+            if dismissed.contains(&receipt_id) {
+                continue;
+            }
+            let kind = if op == "mindcore.consolidate.escalation" {
+                "consolidate"
+            } else {
+                "deliberate"
+            };
+            out.push(MindEscalation {
+                escalation_id: receipt_id,
+                kind: kind.to_string(),
+                subject_id,
+                candidate_id: None,
+                candidate_revision: None,
+                rationale: value
+                    .get("rationale")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                cited_ids: cited_ids(&value),
+                proposed_draft: value
+                    .get("proposed_draft")
+                    .cloned()
+                    .filter(|v| !v.is_null()),
+            });
         }
     }
     Ok(out)
@@ -1122,6 +1165,7 @@ fn consolidate_digest(space_id: &str, request: &ConsolidateRequest<'_>) -> Spoke
         "context": request.context,
         "max_records": request.max_records,
         "target": request.target,
+        "cursor": request.cursor,
     }))
 }
 
@@ -3162,7 +3206,7 @@ impl Mind {
             escalations,
             has_more: plan.has_more,
             replayed: false,
-            next_cursor: None,
+            next_cursor: plan.next_cursor.clone(),
         };
         let result = match serde_json::to_value(&report) {
             Ok(result) => result,
@@ -3225,6 +3269,65 @@ impl Mind {
                 return retryable_internal(format!(
                     "the consolidate receipt could not be settled: {error}"
                 ));
+            }
+        }
+        let marker_space = SpaceId::new(self.row.id.as_str().to_string());
+        let marker_now = stamp(now);
+        for (index, escalation) in report.escalations.iter().enumerate() {
+            let digest = blake3::hash(
+                format!(
+                    "{}|{}|{}|{index}",
+                    self.row.id.as_str(),
+                    request.subject_id,
+                    consolidate_lease.receipt_id
+                )
+                .as_bytes(),
+            )
+            .to_hex()
+            .to_string();
+            let marker_id = format!("esc_con_{}", &digest[..32]);
+            let existing = LocalExecutor::run(SqliteMemoryRepository.journal_intent(
+                &mut *guard,
+                &marker_space,
+                &marker_id,
+            ));
+            match existing {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    let marker = MemoryJournalRow {
+                        seq: 0,
+                        receipt_id: marker_id,
+                        space_id: marker_space.clone(),
+                        subject_id: SubjectId::new(request.subject_id.to_string()),
+                        requester: self.caller.clone(),
+                        operation: CONSOLIDATE_ESCALATION_OP.to_string(),
+                        idempotency_key: None,
+                        state: "applied".to_string(),
+                        targets: Vec::new(),
+                        result: Some(json!({
+                            "rationale": escalation.rationale,
+                            "cited_ids": escalation.cited_ids,
+                            "proposed_action": escalation.proposed_action,
+                            "proposed_draft": escalation.proposed_draft,
+                        })),
+                        created_at: marker_now.clone(),
+                        updated_at: marker_now.clone(),
+                    };
+                    if let Err(error) = LocalExecutor::run(
+                        SqliteMemoryRepository.insert_journal_intent(&mut *guard, &marker),
+                    ) {
+                        let _ = guard.rollback().await;
+                        return retryable_internal(format!(
+                            "the consolidate escalation marker could not be written: {error}"
+                        ));
+                    }
+                }
+                Err(_) => {
+                    let _ = guard.rollback().await;
+                    return retryable_internal(
+                        "the consolidate escalation marker could not be read",
+                    );
+                }
             }
         }
         if let Err(error) = guard.commit().await {
@@ -4558,6 +4661,16 @@ impl Mind {
             let _ = guard.rollback().await;
             return source_anchor_required(&entry.entry_id);
         }
+        // Identical distilled evidence converges on one live entry across cycles and keys: a
+        // consolidation put over its own already-stored entry updates it in place.
+        let expected_base_revision = match (
+            expected_base_revision,
+            consolidate.is_some(),
+            stored.as_ref(),
+        ) {
+            (None, true, Some(stored)) => stored.revision,
+            _ => expected_base_revision,
+        };
         let written = match write_entry(
             &mut guard,
             &self.row.knowledge.collection,
@@ -5369,13 +5482,29 @@ impl Mind {
             }
         }
         let collection = self.row.knowledge.collection.clone();
-        let knowledge_entries = match list_entries_in(&mut guard, &collection).await {
-            SpokeResult::Ok(entries) => entries,
-            SpokeResult::Reject(reject) => {
-                let _ = guard.rollback().await;
-                return SpokeResult::Reject(reject);
+        let mut knowledge_entries: Vec<KnowledgeEntry> = Vec::new();
+        let mut after_entry_id: Option<String> = None;
+        loop {
+            let page = match list_entries_page_internal(
+                &mut guard,
+                &collection,
+                after_entry_id.as_deref(),
+                mindcore_sqlite::SERVED_KNOWLEDGE_LIST_LIMIT,
+            )
+            .await
+            {
+                SpokeResult::Ok(page) => page,
+                SpokeResult::Reject(reject) => {
+                    let _ = guard.rollback().await;
+                    return SpokeResult::Reject(reject);
+                }
+            };
+            knowledge_entries.extend(page.entries);
+            match page.next_cursor {
+                Some(next) => after_entry_id = Some(next),
+                None => break,
             }
-        };
+        }
         let revisions: Vec<(String, i64)> = match sqlx::query_as(
             "SELECT entry_id, revision FROM knowledge_entries \
              WHERE collection = ?1 AND superseded_by IS NULL AND revoked_at IS NULL \
@@ -7116,6 +7245,27 @@ impl Mind {
                     ),
                 })?;
             let escalations = read_escalations(&mut guard, self.row.id.as_str()).await?;
+            let space = SpaceId::new(self.row.id.as_str().to_string());
+            let mut checked: Vec<String> = Vec::new();
+            for escalation in &escalations {
+                if escalation.subject_id.is_empty() || checked.contains(&escalation.subject_id) {
+                    continue;
+                }
+                let admission = crate::spoke::admission::Admission {
+                    operation: ESCALATIONS_OPERATION,
+                    space: &space,
+                    principal: self.caller.as_str(),
+                    coverage: crate::spoke::admission::Coverage::Requirements(Vec::new()),
+                    issuance: None,
+                    subject_gate: Some(escalation.subject_id.as_str()),
+                    placement_gate: None,
+                    freeze_gated: true,
+                };
+                crate::spoke::admission::gate(&SqliteMemoryRepository, &mut guard, &admission)
+                    .await
+                    .map_err(|reject| reject.into_spoke())?;
+                checked.push(escalation.subject_id.clone());
+            }
             Ok::<_, SpokeReject>(escalations)
         }
         .await;
@@ -7175,6 +7325,21 @@ impl Mind {
                         "terminal",
                     )
                 })?;
+            let space = SpaceId::new(self.row.id.as_str().to_string());
+            let admission = crate::spoke::admission::Admission {
+                operation: ESCALATIONS_OPERATION,
+                space: &space,
+                principal: self.caller.as_str(),
+                coverage: crate::spoke::admission::Coverage::Requirements(Vec::new()),
+                issuance: None,
+                subject_gate: (!escalation.subject_id.is_empty())
+                    .then_some(escalation.subject_id.as_str()),
+                placement_gate: None,
+                freeze_gated: true,
+            };
+            crate::spoke::admission::gate(&SqliteMemoryRepository, &mut guard, &admission)
+                .await
+                .map_err(|reject| reject.into_spoke())?;
             let digest = blake3::hash(
                 format!("{}|{}", self.row.id.as_str(), escalation.escalation_id).as_bytes(),
             )
@@ -7248,8 +7413,96 @@ impl Mind {
         &self,
         deliberation: &Deliberation<'_>,
     ) -> SpokeResult<DeliberateOutcome> {
-        if let SpokeResult::Reject(reject) = self.ensure_writable() {
+        let (writable, _) = self.ensure_settle_writable();
+        if let SpokeResult::Reject(reject) = writable {
             return SpokeResult::Reject(reject);
+        }
+        let mut receipt_slot: Option<(ReceiptKey, String)> = None;
+        if let Some(idempotency_key) = deliberation.idempotency_key {
+            if let SpokeResult::Reject(reject) = validate_idempotency_key(idempotency_key) {
+                return SpokeResult::Reject(reject);
+            }
+            let digest = match jcs_sha256_hex(&json!({
+                "space_id": self.row.id.as_str(),
+                "holder": self.row.carrier_entry_id.as_str(),
+                "target": deliberation.target,
+                "evidence": deliberation.evidence.iter().map(|item| json!({
+                    "id": item.id,
+                    "text": item.text,
+                })).collect::<Vec<_>>(),
+            })) {
+                SpokeResult::Ok(digest) => digest,
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            };
+            let receipt_key = ReceiptKey {
+                space: SpaceId::new(self.row.id.as_str().to_string()),
+                requester: self.caller.clone(),
+                operation: DELIBERATE_OPERATION.to_owned(),
+                idempotency_key: idempotency_key.to_owned(),
+            };
+            let mut lease = match self.connection.acquire().await {
+                Ok(lease) => lease,
+                Err(_) => return retryable_internal("mind storage is unavailable"),
+            };
+            let mut guard = match TransactionGuard::begin(&mut lease, "BEGIN DEFERRED").await {
+                Ok(guard) => guard,
+                Err(error) => {
+                    return retryable_internal(format!(
+                        "deliberation receipt transaction could not begin: {error}"
+                    ))
+                }
+            };
+            let hit = LocalExecutor::run(
+                SqliteMemoryRepository.review_receipt(&mut *guard, &receipt_key),
+            );
+            let _ = guard.rollback().await;
+            drop(lease);
+            match hit {
+                Ok(Some(ReceiptRead::Retained(receipt))) => {
+                    if receipt.payload_digest != digest {
+                        return knowledge_put_conflict();
+                    }
+                    match &receipt.state {
+                        ReceiptState::Committed { result, .. } => {
+                            let outcome: DeliberateOutcome =
+                                match serde_json::from_value(result.clone()) {
+                                    Ok(outcome) => outcome,
+                                    Err(_) => {
+                                        return retryable_internal(
+                                            "the deliberation receipt outcome does not decode",
+                                        )
+                                    }
+                                };
+                            return SpokeResult::Ok(outcome);
+                        }
+                        ReceiptState::Pending => {
+                            return retryable_internal(
+                                "the deliberation under this idempotency key is still in flight",
+                            )
+                        }
+                        ReceiptState::Failed { error, .. } => {
+                            return SpokeResult::Reject(SpokeReject {
+                                code: SpokeRejectCode::try_from_str(&error.code)
+                                    .unwrap_or(SpokeRejectCode::InternalError),
+                                message: error.message.clone(),
+                                details: (!error.details.is_empty()).then(|| error.details.clone()),
+                            });
+                        }
+                    }
+                }
+                Ok(Some(ReceiptRead::Evicted { payload_digest, .. })) => {
+                    if payload_digest != digest {
+                        return knowledge_put_conflict();
+                    }
+                    return reject(
+                        SpokeRejectCode::ReceiptExpired,
+                        "the deliberation receipt under this idempotency key was reclaimed",
+                        "terminal",
+                    );
+                }
+                Ok(None) => receipt_slot = Some((receipt_key, digest)),
+                Err(_) => return retryable_internal("the deliberation receipt could not be read"),
+            }
         }
         let holder: CognitionReference = match serde_json::from_value(json!({
             "kind": "knowledge_entry",
@@ -7289,9 +7542,158 @@ impl Mind {
             &caps,
         )
         .await;
-        match outcome {
-            Ok(outcome) => SpokeResult::Ok(outcome),
-            Err(error) => SpokeResult::Reject(workflow_reject(error)),
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(error) => return SpokeResult::Reject(workflow_reject(error)),
+        };
+        if let SpokeResult::Reject(reject) = self
+            .settle_deliberation(deliberation, receipt_slot, &outcome)
+            .await
+        {
+            return SpokeResult::Reject(reject);
+        }
+        SpokeResult::Ok(outcome)
+    }
+
+    /// Persist the durable NeedsReview marker and the optional keyed receipt of one deliberation,
+    /// in one write transaction. A replay reads the committed receipt and never reaches here.
+    #[cfg(feature = "deliberation")]
+    async fn settle_deliberation(
+        &self,
+        deliberation: &Deliberation<'_>,
+        receipt_slot: Option<(ReceiptKey, String)>,
+        outcome: &DeliberateOutcome,
+    ) -> SpokeResult<()> {
+        let mut lease = match self.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return retryable_internal("mind storage is unavailable"),
+        };
+        let mut guard = match TransactionGuard::begin(&mut lease, "BEGIN IMMEDIATE").await {
+            Ok(guard) => guard,
+            Err(error) => {
+                return retryable_internal(format!(
+                    "the deliberation settlement transaction could not begin: {error}"
+                ))
+            }
+        };
+        let now = Utc::now();
+        let marker_now = stamp(now);
+        let space = SpaceId::new(self.row.id.as_str().to_string());
+        if let DeliberateOutcome::NeedsReview { verdict, draft, .. } = outcome {
+            let rationale = verdict
+                .get("rationale")
+                .and_then(Value::as_str)
+                .filter(|text| !text.trim().is_empty())
+                .unwrap_or("deliberation held for human review")
+                .to_owned();
+            let cited_ids: Vec<String> = verdict
+                .get("evidence_ids")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let proposed_draft = serde_json::to_value(draft).ok();
+            let digest = match jcs_sha256_hex(&json!({
+                "space_id": self.row.id.as_str(),
+                "carrier": self.row.carrier_entry_id.as_str(),
+                "target": deliberation.target,
+                "rationale": rationale,
+                "cited_ids": cited_ids,
+            })) {
+                SpokeResult::Ok(digest) => digest,
+                SpokeResult::Reject(reject) => {
+                    let _ = guard.rollback().await;
+                    return SpokeResult::Reject(reject);
+                }
+            };
+            let marker_id = format!("esc_del_{}", &digest[..32]);
+            match LocalExecutor::run(SqliteMemoryRepository.journal_intent(
+                &mut *guard,
+                &space,
+                &marker_id,
+            )) {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    let marker = MemoryJournalRow {
+                        seq: 0,
+                        receipt_id: marker_id,
+                        space_id: space.clone(),
+                        subject_id: SubjectId::new(self.row.id.as_str().to_string()),
+                        requester: self.caller.clone(),
+                        operation: DELIBERATE_ESCALATION_OP.to_string(),
+                        idempotency_key: deliberation.idempotency_key.map(str::to_owned),
+                        state: "applied".to_string(),
+                        targets: Vec::new(),
+                        result: Some(json!({
+                            "rationale": rationale,
+                            "cited_ids": cited_ids,
+                            "proposed_draft": proposed_draft,
+                        })),
+                        created_at: marker_now.clone(),
+                        updated_at: marker_now.clone(),
+                    };
+                    if let Err(error) = LocalExecutor::run(
+                        SqliteMemoryRepository.insert_journal_intent(&mut *guard, &marker),
+                    ) {
+                        let _ = guard.rollback().await;
+                        return retryable_internal(format!(
+                            "the deliberation escalation marker could not be written: {error}"
+                        ));
+                    }
+                }
+                Err(_) => {
+                    let _ = guard.rollback().await;
+                    return retryable_internal(
+                        "the deliberation escalation marker could not be read",
+                    );
+                }
+            }
+        }
+        if let Some((receipt_key, payload_digest)) = receipt_slot {
+            let result = match serde_json::to_value(outcome) {
+                Ok(result) => result,
+                Err(error) => {
+                    let _ = guard.rollback().await;
+                    return retryable_internal(format!(
+                        "the deliberation outcome does not print: {error}"
+                    ));
+                }
+            };
+            let receipt = ReviewReceiptIr {
+                receipt_id: mint("rct"),
+                space_id: self.row.id.as_str().to_owned(),
+                requester: receipt_key.requester.as_str().to_owned(),
+                operation: DELIBERATE_OPERATION.to_owned(),
+                idempotency_key: Some(receipt_key.idempotency_key.clone()),
+                payload_digest,
+                created_at: marker_now.clone(),
+                state: ReceiptState::Committed {
+                    completed_at: marker_now,
+                    result,
+                },
+                extensions: Map::new(),
+            };
+            if let Err(error) = LocalExecutor::run(SqliteMemoryRepository.insert_receipt(
+                &mut *guard,
+                &receipt,
+                None,
+            )) {
+                let _ = guard.rollback().await;
+                return retryable_internal(format!(
+                    "the deliberation receipt could not be recorded: {error}"
+                ));
+            }
+        }
+        match guard.commit().await {
+            Ok(()) => SpokeResult::Ok(()),
+            Err(error) => uncertain(format!(
+                "deliberation settlement committed an unknown outcome: {error}"
+            )),
         }
     }
 }

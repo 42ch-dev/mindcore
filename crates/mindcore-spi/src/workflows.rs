@@ -286,9 +286,13 @@ pub trait WorkflowBinding: Send + Sync {
     }
 
     /// List up to `limit` pending candidate ids for `subject_id`, returning
-    /// `(candidate_ids, has_more)`.
+    /// `(candidate_ids, has_more, next_cursor)`.
+    ///
+    /// `cursor` is the opaque keyset cursor from a previous report's `next_cursor`;
+    /// `skip_escalated` skips candidates that already hold a durable escalation marker.
     ///
     /// Default implementation returns a `CapabilityPortMissing` refusal.
+    #[allow(clippy::too_many_arguments)]
     async fn list_pending_candidates(
         &self,
         _principal: &Principal,
@@ -296,7 +300,9 @@ pub trait WorkflowBinding: Send + Sync {
         _subject_id: &str,
         _context: Option<&str>,
         _limit: usize,
-    ) -> Result<(Vec<String>, bool), SpiError> {
+        _cursor: Option<&str>,
+        _skip_escalated: bool,
+    ) -> Result<(Vec<String>, bool, Option<String>), SpiError> {
         Err(SpiError::Settlement(SpokeReject {
             code: SpokeRejectCode::CapabilityPortMissing,
             message: "listing pending candidates is unavailable on this workflow binding"
@@ -435,6 +441,7 @@ pub trait WorkflowBinding: Send + Sync {
     /// Declared without the deliberation feature gate so the CLI default
     /// feature set compiles the consolidation contract; a binding that does
     /// not serve the leg answers a `CapabilityPortMissing` refusal.
+    #[allow(clippy::too_many_arguments)]
     async fn consolidate_snapshot(
         &self,
         _principal: &Principal,
@@ -442,7 +449,8 @@ pub trait WorkflowBinding: Send + Sync {
         _subject_id: &str,
         _context: Option<&str>,
         _max_records: usize,
-    ) -> Result<ConsolidateSnapshot, SpiError> {
+        _cursor: Option<&str>,
+    ) -> Result<(ConsolidateSnapshot, Option<String>), SpiError> {
         Err(SpiError::Settlement(SpokeReject {
             code: SpokeRejectCode::CapabilityPortMissing,
             message: "consolidation snapshot is unavailable on this workflow binding".to_owned(),
@@ -455,6 +463,7 @@ pub trait WorkflowBinding: Send + Sync {
     ///
     /// Declared with a refusing default for the same additive-feature reason
     /// as [`Self::consolidate_snapshot`].
+    #[allow(clippy::too_many_arguments)]
     async fn consolidate_vectors(
         &self,
         _principal: &Principal,
@@ -462,6 +471,7 @@ pub trait WorkflowBinding: Send + Sync {
         _subject_id: &str,
         _context: Option<&str>,
         _max_records: usize,
+        _cursor: Option<&str>,
         _identity: &EmbeddingIdentity,
         _expected: &[PageFact],
     ) -> Result<PageVectors, SpiError> {
@@ -570,6 +580,8 @@ pub struct DeliberateSnapshot {
     pub cognition: Vec<Value>,
     /// The carrier revision the read served; a settlement CAS expects it.
     pub carrier_revision: u64,
+    /// A derived MindState summary, when the binding serves one.
+    pub mind_state: Option<Value>,
 }
 
 /// One absorb read: the candidate and the bounded evidence page it was decided
@@ -1116,7 +1128,7 @@ impl SpiMindWorkflows {
             ));
         }
         let composed = compose_absorb_prompt(lens, caps.prompt_extensions)?;
-        let (candidate_ids, has_more) = self
+        let (candidate_ids, has_more, next_cursor) = self
             .binding
             .list_pending_candidates(
                 principal,
@@ -1124,6 +1136,8 @@ impl SpiMindWorkflows {
                 request.subject_id,
                 request.context,
                 request.max_candidates,
+                request.cursor,
+                request.skip_escalated,
             )
             .await?;
         let mut items = Vec::with_capacity(candidate_ids.len());
@@ -1178,7 +1192,7 @@ impl SpiMindWorkflows {
         Ok(AbsorbPendingReport {
             items,
             has_more,
-            next_cursor: None,
+            next_cursor: if has_more { next_cursor } else { None },
         })
     }
 
@@ -1703,7 +1717,7 @@ impl SpiMindWorkflows {
             ));
         }
         let composed = compose_consolidate_prompt(lens, caps.prompt_extensions)?;
-        let snapshot = self
+        let (snapshot, next_cursor) = self
             .binding
             .consolidate_snapshot(
                 principal,
@@ -1711,6 +1725,7 @@ impl SpiMindWorkflows {
                 request.subject_id,
                 request.context,
                 request.max_records,
+                request.cursor,
             )
             .await?;
         let live_records: Vec<&RetainedRecord> = snapshot
@@ -1775,7 +1790,7 @@ impl SpiMindWorkflows {
             "max_records": request.max_records,
             "clusters": cluster_values,
             "knowledge_entries": knowledge_entries,
-            "cognition": snapshot.cognition,
+            "cognition": bounded_cognition(&snapshot.cognition),
             "mind_state": snapshot.mind_state,
             "carrier_holder": &snapshot.carrier_holder,
         })
@@ -1963,6 +1978,7 @@ impl SpiMindWorkflows {
             has_more: snapshot.has_more,
             carrier_revision: snapshot.carrier_revision,
             record_revisions,
+            next_cursor,
         })
     }
 
@@ -2451,6 +2467,18 @@ const CONSOLIDATE_MAX_ITEMS: usize = 32;
 const CONSOLIDATE_SIMILARITY_THRESHOLD: f64 = 0.75;
 const CONSOLIDATE_LEXICAL_THRESHOLD: f64 = 0.25;
 
+/// Largest slice of carrier cognition history serialized into a reasoner payload.
+/// SQLite keeps the full append log; prompts carry only the most recent window.
+pub const CONSOLIDATE_COGNITION_HISTORY_LIMIT: usize = 64;
+
+/// The newest `CONSOLIDATE_COGNITION_HISTORY_LIMIT` carrier records, oldest first.
+fn bounded_cognition(cognition: &[Value]) -> &[Value] {
+    let start = cognition
+        .len()
+        .saturating_sub(CONSOLIDATE_COGNITION_HISTORY_LIMIT);
+    &cognition[start..]
+}
+
 /// Embed the live consolidation page outside any transaction and prefer the
 /// stored vectors the binding serves; `None` degrades to lexical clustering.
 async fn consolidate_record_vectors(
@@ -2491,6 +2519,7 @@ async fn consolidate_record_vectors(
             request.subject_id,
             request.context,
             request.max_records,
+            request.cursor,
             identity,
             &expected,
         )
@@ -2692,7 +2721,7 @@ async fn consolidate_items(
         )));
     }
     let mut accepted = Vec::with_capacity(items.len());
-    for (index, item) in items.iter().enumerate() {
+    for item in items {
         let object = item
             .as_object()
             .ok_or_else(|| invalid_verdict("a consolidation item is not an object"))?;
@@ -2768,10 +2797,14 @@ async fn consolidate_items(
                     });
                     continue;
                 }
+                // Identical evidence converges on one entry id across cycles and keys.
+                let mut canonical_cited = cited_record_ids.clone();
+                canonical_cited.sort();
                 let digest = blake3::hash(
                     format!(
-                        "{space_id}|{}|{}|{index}",
-                        request.subject_id, request.idempotency_key
+                        "{space_id}|{}|{}",
+                        request.subject_id,
+                        canonical_cited.join(",")
                     )
                     .as_bytes(),
                 );
@@ -3102,7 +3135,8 @@ fn deliberate_payload(request: &DeliberateRequest<'_>, snapshot: &DeliberateSnap
         "holder": request.holder,
         "evidence": evidence,
         "records": records,
-        "cognition": snapshot.cognition,
+        "cognition": bounded_cognition(&snapshot.cognition),
+        "mind_state": snapshot.mind_state,
     })
     .to_string()
 }

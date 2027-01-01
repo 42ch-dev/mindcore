@@ -788,6 +788,8 @@ pub struct ConsolidatePlan {
     pub carrier_revision: u64,
     /// Live snapshot Memory `(record_id, revision)` pairs for write-leg revalidation.
     pub record_revisions: Vec<(String, u64)>,
+    /// Opaque keyset cursor for the next live Memory page, when `has_more` is set.
+    pub next_cursor: Option<String>,
 }
 
 /// One piece of supplied evidence, already admitted to the caller's scope.
@@ -835,7 +837,7 @@ pub struct DeliberateRequest<'a> {
 /// this attempt (`spoke-judgment`): the portable projection of the same verdict,
 /// its target and its revision-pinned citations.
 #[cfg(feature = "deliberation")]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum DeliberateOutcome {
     /// The verdict settled and a `MindState` was derived.
     Settled {

@@ -229,6 +229,7 @@ impl WorkflowBinding for MockBinding {
             records: Vec::new(),
             cognition: Vec::new(),
             carrier_revision: 1,
+            mind_state: None,
         })
     }
 

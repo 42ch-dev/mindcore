@@ -1489,7 +1489,11 @@ async fn the_whole_consumer_mvp_survives_a_reopen() {
             .any(|entry| entry.entry_id == handle.carrier_entry_id()),
         "the pack excludes the handle's registered carrier"
     );
-    assert_eq!(rerank_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        rerank_calls.load(Ordering::SeqCst),
+        0,
+        "a queried recall_context runs no implicit reasoner rerank call"
+    );
     let bare = ok(Mind::open(&host.store, &owner, &host.mind_id()).await);
     let lexical = ok(bare
         .recall_context(
@@ -1624,24 +1628,26 @@ async fn the_whole_consumer_mvp_survives_a_reopen() {
     let moving = host
         .handle(None, workflow_providers(Arc::clone(&moved_reasoner), true))
         .await;
+    // A queried recall invokes no reasoner, so the would-be mover never runs and the read stays
+    // consistent without any provider-work revalidation.
+    let moves_before = moved_reasoner.moves.load(Ordering::SeqCst);
+    ok(moving
+        .recall_context(
+            &Recall {
+                subject: SUBJECT,
+                selection: &selection,
+                max_items: 10,
+                max_bytes: None,
+                query: Some("gate"),
+                cursor: None,
+            },
+            token_budget(),
+        )
+        .await);
     assert_eq!(
-        refused(
-            moving
-                .recall_context(
-                    &Recall {
-                        subject: SUBJECT,
-                        selection: &selection,
-                        max_items: 10,
-                        max_bytes: None,
-                        query: Some("gate"),
-                        cursor: None,
-                    },
-                    token_budget(),
-                )
-                .await
-        ),
-        SpokeRejectCode::RevisionConflict,
-        "recall_context revalidates the page its providers saw"
+        moved_reasoner.moves.load(Ordering::SeqCst),
+        moves_before,
+        "queried recall_context invokes no provider that could move the page"
     );
     let absorb_moved_text = "the gate is locked at dawn";
     assert_eq!(

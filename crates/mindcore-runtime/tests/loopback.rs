@@ -3710,6 +3710,37 @@ async fn vector_rows(connection: &ConnectionHandle, model_version: &str) -> i64 
     memory + sections + knowledge
 }
 
+/// Seed both live records' vectors under `identity` through the vector write primitive the
+/// runtime's write paths use. Queried recall and frame reads are read-pure and never write vectors.
+async fn seed_memory_vectors(connection: &ConnectionHandle, identity: &EmbeddingIdentity) {
+    let hash = expect_ok(
+        mindcore_sqlite::vectors::identity_hash(
+            &identity.provider_id,
+            &identity.model_id,
+            &identity.model_version,
+            identity.dim,
+        ),
+        "hash the seeded identity",
+    );
+    let mut lease = connection.acquire().await.expect("conn");
+    for (record_id, vector) in [
+        ("rec_north_gate", [1.0f32, 0.0]),
+        ("rec_market", [0.0f32, 1.0]),
+    ] {
+        expect_ok(
+            mindcore_sqlite::vectors::upsert_record_vector(
+                &mut *lease,
+                record_id,
+                &hash,
+                1,
+                &vector,
+            )
+            .await,
+            "seed a memory record vector",
+        );
+    }
+}
+
 /// Seed one document-section vector and one knowledge-entry vector under `identity` so retirement
 /// is proven against all three partitions.
 async fn seed_document_and_knowledge_vectors(
@@ -3777,6 +3808,14 @@ async fn retiring_an_identity_clears_its_slot_and_partition() {
     .await;
     let session = connect(&surface, &[RECALL_CONTEXT]).await;
 
+    // Vectors are seeded through the write primitive the runtime write paths use; the queried
+    // recall below is read-pure and must not write any vector row.
+    seed_memory_vectors(&connection, &axes_identity("1")).await;
+    assert_eq!(
+        vector_rows(&connection, "1").await,
+        2,
+        "identity 1 holds one vector per live record"
+    );
     expect_ok(
         session
             .adapter
@@ -3787,10 +3826,11 @@ async fn retiring_an_identity_clears_its_slot_and_partition() {
     assert_eq!(
         vector_rows(&connection, "1").await,
         2,
-        "the serving identity stores one row per live record"
+        "a queried recall under identity 1 writes no vectors"
     );
 
     embedder.rotate();
+    seed_memory_vectors(&connection, &axes_identity("2")).await;
     expect_ok(
         session
             .adapter
@@ -3798,7 +3838,11 @@ async fn retiring_an_identity_clears_its_slot_and_partition() {
             .await,
         "recall under identity 2",
     );
-    assert_eq!(vector_rows(&connection, "2").await, 2);
+    assert_eq!(
+        vector_rows(&connection, "2").await,
+        2,
+        "identity 2 holds one vector per live record"
+    );
     seed_document_and_knowledge_vectors(&connection, &axes_identity("1")).await;
     seed_document_and_knowledge_vectors(&connection, &axes_identity("2")).await;
     assert_eq!(
@@ -3867,8 +3911,8 @@ async fn retiring_an_identity_clears_its_slot_and_partition() {
     );
     assert_eq!(
         vector_rows(&connection, "1").await,
-        2,
-        "the retired identity fills its partition again"
+        0,
+        "queried recall writes no vectors into the retired identity's partition"
     );
 }
 
@@ -3898,6 +3942,7 @@ async fn retiring_a_warm_identity_forces_its_next_query_embed() {
     .await;
     let session = connect(&surface, &[RECALL_CONTEXT]).await;
 
+    seed_memory_vectors(&connection, &axes_identity("1")).await;
     expect_ok(
         session
             .adapter
@@ -3916,7 +3961,7 @@ async fn retiring_a_warm_identity_forces_its_next_query_embed() {
     assert_eq!(
         vector_rows(&connection, "1").await,
         2,
-        "identity 1 stores one row per live record"
+        "identity 1 holds one vector per live record"
     );
 
     let deleted = expect_ok(
@@ -3942,8 +3987,14 @@ async fn retiring_a_warm_identity_forces_its_next_query_embed() {
         ],
         "the retired identity re-embeds its query instead of reusing the cleared slot"
     );
+    assert_eq!(
+        vector_rows(&connection, "1").await,
+        0,
+        "queried recall writes no vectors into the retired identity's partition"
+    );
 
     embedder.rotate();
+    seed_memory_vectors(&connection, &axes_identity("2")).await;
     expect_ok(
         session
             .adapter
@@ -3958,6 +4009,8 @@ async fn retiring_a_warm_identity_forces_its_next_query_embed() {
             .await,
         "second recall under identity 2",
     );
+    // Refill identity 1 through the explicit write primitive while identity 2's slot is warm.
+    seed_memory_vectors(&connection, &axes_identity("1")).await;
     let warm = embedder.embedded().len();
     let deleted = expect_ok(
         surface.retire_embedding_identity(&axes_identity("1")).await,

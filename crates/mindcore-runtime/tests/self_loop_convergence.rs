@@ -82,6 +82,7 @@ fn write_lint_failed(reject: &SpokeReject) {
 
 struct Fixture {
     _dir: TempDir,
+    #[allow(dead_code)]
     db_path: PathBuf,
     journal: PathBuf,
     store: MindStore,
@@ -138,7 +139,7 @@ async fn writer_handle(fixture: &Fixture) -> Mind {
 fn capture_extensions(key: &str, text: &str) -> Value {
     json!({
         "mindcore": {
-            "provenance_kind": "manual_note",
+            "provenance_kind": "document_span",
             "source_id": format!("docs/{key}.md"),
             "quote_span": { "start": 0, "end": text.len() },
         }
@@ -473,6 +474,7 @@ impl DistillClustersReasoner {
         }
     }
 
+    #[allow(dead_code)]
     fn calls(&self) -> usize {
         self.calls.load(Ordering::SeqCst)
     }

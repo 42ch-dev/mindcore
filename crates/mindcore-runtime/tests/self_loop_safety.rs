@@ -142,7 +142,7 @@ async fn writer_handle(fixture: &Fixture) -> Mind {
 fn capture_extensions(key: &str, text: &str) -> Value {
     json!({
         "mindcore": {
-            "provenance_kind": "manual_note",
+            "provenance_kind": "document_span",
             "source_id": format!("docs/{key}.md"),
             "quote_span": { "start": 0, "end": text.len() },
         }
@@ -475,6 +475,7 @@ impl ReplyReasoner {
         self.calls.load(Ordering::SeqCst)
     }
 
+    #[allow(dead_code)]
     fn last_payload(&self) -> String {
         self.last_payload
             .lock()
@@ -572,6 +573,7 @@ impl Embedder for CountingEmbedder {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 enum Mutation {
     UpdateRecord {
         space_id: String,
@@ -836,7 +838,7 @@ async fn context_restricted_memory_cannot_be_widened_into_mind_wide_knowledge() 
         restricted_text,
     )
     .await;
-    let reply = distill_reply(&[record_id.clone()], None);
+    let reply = distill_reply(std::slice::from_ref(&record_id), None);
     let reasoner = Arc::new(ReplyReasoner::new(reply));
     let handle = owner_handle(&fixture).await.with_providers(MindProviders {
         reasoner: Some(reasoner),
@@ -1058,7 +1060,7 @@ async fn stale_or_unauthorized_world_after_snapshot_refuses_consolidate_write() 
             "Cited fact that will be invalidated during inference.",
         )
         .await;
-        let reply = distill_reply(&[record_id.clone()], None);
+        let reply = distill_reply(std::slice::from_ref(&record_id), None);
 
         let (consolidating_handle, mutation) = match case {
             Case::CitedRevisionChanged => (
@@ -1156,7 +1158,7 @@ async fn consolidate_replay_requires_live_admission_and_authorized_replay_is_pro
     // Authorized replay: replayed=true with zero further Reasoner calls.
     {
         let fixture = fixture().await;
-        let owner = owner_handle(&fixture).await;
+        let _owner = owner_handle(&fixture).await;
         let record_id = create_shared_record(
             &writer_handle(&fixture).await,
             &fixture.space_id,
@@ -1737,7 +1739,7 @@ async fn consolidate_supersede_uses_snapshot_revision_and_refuses_concurrent_upd
 #[tokio::test]
 async fn concurrent_same_key_consolidate_call_is_fenced_before_inference() {
     let fixture = fixture().await;
-    let owner = owner_handle(&fixture).await;
+    let _owner = owner_handle(&fixture).await;
     let record_id = create_shared_record(
         &writer_handle(&fixture).await,
         &fixture.space_id,

@@ -2694,6 +2694,7 @@ impl DeliberateDouble {
                 records: vec![record("rec_gate", "the north gate is closed", revision)],
                 cognition: Vec::new(),
                 carrier_revision: 1,
+                mind_state: None,
             },
             snapshots: Arc::new(AtomicUsize::new(0)),
             results: Mutex::new(std::collections::VecDeque::new()),
@@ -6085,8 +6086,11 @@ impl WorkflowBinding for FullAbsorbDouble {
         _subject_id: &str,
         _context: Option<&str>,
         _limit: usize,
-    ) -> Result<(Vec<String>, bool), SpiError> {
-        Ok((self.listed_ids.clone(), self.list_has_more))
+        _cursor: Option<&str>,
+        _skip_escalated: bool,
+    ) -> Result<(Vec<String>, bool, Option<String>), SpiError> {
+        let next_cursor = self.list_has_more.then(|| "cursor_next".to_string());
+        Ok((self.listed_ids.clone(), self.list_has_more, next_cursor))
     }
     async fn record_candidate_escalation(
         &self,
@@ -6964,8 +6968,9 @@ impl WorkflowBinding for ConsolidateBinding {
         _subject_id: &str,
         _context: Option<&str>,
         _max_records: usize,
-    ) -> Result<ConsolidateSnapshot, SpiError> {
-        Ok(self.snapshot.clone())
+        _cursor: Option<&str>,
+    ) -> Result<(ConsolidateSnapshot, Option<String>), SpiError> {
+        Ok((self.snapshot.clone(), None))
     }
 
     async fn consolidate_vectors(
@@ -6975,6 +6980,7 @@ impl WorkflowBinding for ConsolidateBinding {
         _subject_id: &str,
         _context: Option<&str>,
         _max_records: usize,
+        _cursor: Option<&str>,
         _identity: &EmbeddingIdentity,
         expected: &[PageFact],
     ) -> Result<PageVectors, SpiError> {
@@ -7137,7 +7143,7 @@ async fn consolidate_accepts_all_four_closed_actions() {
             supersedes_entry_id,
             expected_superseded_revision,
         } => {
-            let digest = blake3::hash(b"spc_1|subj_1|consolidate-key-1|0")
+            let digest = blake3::hash(b"spc_1|subj_1|rec_backup_1,rec_backup_2")
                 .to_hex()
                 .to_string();
             assert_eq!(entry.entry_id, format!("ke_consolidate_{}", &digest[..16]));
@@ -7638,7 +7644,7 @@ async fn default_consolidation_legs_refuse_with_capability_port_missing() {
     let binding = RefusingBinding(SpiError::InvalidInput("refused".to_string()));
     let principal = principal();
     let error = binding
-        .consolidate_snapshot(&principal, "spc_1", "subj_1", None, 32)
+        .consolidate_snapshot(&principal, "spc_1", "subj_1", None, 32, None)
         .await
         .expect_err("default snapshot leg refuses");
     assert!(matches!(
@@ -7652,7 +7658,16 @@ async fn default_consolidation_legs_refuse_with_capability_port_missing() {
         dim: 2,
     };
     let error = binding
-        .consolidate_vectors(&principal, "spc_1", "subj_1", None, 32, &identity, &[])
+        .consolidate_vectors(
+            &principal,
+            "spc_1",
+            "subj_1",
+            None,
+            32,
+            None,
+            &identity,
+            &[],
+        )
         .await
         .expect_err("default vectors leg refuses");
     assert!(matches!(
