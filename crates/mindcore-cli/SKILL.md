@@ -96,9 +96,9 @@ The default `mindcore` binary installs no reasoning provider, so it exposes only
 
 Downstream consumers compose their own CLI + stdio MCP binary through the `mindcore-cli` library (`MindcoreCliBuilder` / `MindcoreApp`): inject `MindProviders` (`embedder`, `reasoner`, `policy_hook`, `lens`), optional `IngestProviders`, `AdoptionRoute`, `HostServices`, custom server name/version, an MCP executable command, a skill addendum, and custom MCP tool handlers. Advertise-only-what-is-installed rules:
 
-- Injecting a `Reasoner` unlocks its settlement CLI commands and MCP tools, and `--skill` appends the matching capability section. Settlement does not require `--journal-dir`: without it, `absorb` and `absorb-pending` use one SQLite transaction under `read_write` and pure-SQLite `shared_sqlite`, while `consolidate` settles per item through the public write boundaries (only `cognition` under `shared_sqlite`; `knowledge` and `both` require `read_write`); `read_only` and journal-attached `shared_sqlite` refuse `READ_ONLY_SECONDARY`. Configuring `--journal-dir` remains supported for the two-phase publisher path.
-- Injecting a `Reasoner` with the opt-in `deliberation` Cargo feature additionally unlocks its deliberation commands and tools (still 100% network-free; settlement uses the same pure-SQLite or optional journal path).
-- Injecting an `Embedder` makes `recall-context` hybrid-rank memory (embedder + optional reasoner permutation), makes `frame` embed its retrieval text into the runtime's hybrid section retrieval, and makes `search` run hybrid ranking; without an embedder, `search` falls back to lexical ranking. An `Embedder` compiled with `--features embed` also unlocks `reindex` / `mind_reindex_vectors` (see "Opt-in Embed Feature").
+- Injecting a `Reasoner` unlocks its settlement CLI commands and MCP tools, and `--skill` appends the matching capability section. Settlement does not require `--journal-dir`: without it, `absorb` and `absorb-pending` settle each candidate through the public write boundaries in its own transaction under `read_write` and pure-SQLite `shared_sqlite`, while `consolidate` settles per item through the public write boundaries (only `cognition` under `shared_sqlite`; `knowledge` and `both` require `read_write`); `read_only` and journal-attached `shared_sqlite` refuse `READ_ONLY_SECONDARY`. Each `consolidate --cursor` page requires a fresh `idempotency_key` (reusing a key with another cursor refuses `IDEMPOTENCY_CONFLICT`). Configuring `--journal-dir` remains supported for the two-phase publisher path.
+- Injecting a `Reasoner` with the opt-in `deliberation` Cargo feature additionally unlocks its deliberation commands and tools (still 100% network-free; settlement follows the pure-SQLite path without `--journal-dir` and requires exclusive `read_write` when `--journal-dir` is attached).
+- Injecting an `Embedder` makes `recall-context` hybrid-rank memory with the embedder (no reasoner call), makes `frame` embed its retrieval text into the runtime's hybrid section retrieval, and makes `search` run hybrid ranking; without an embedder, `search` falls back to lexical ranking. An `Embedder` compiled with `--features embed` also unlocks `reindex` / `mind_reindex_vectors` (see "Opt-in Embed Feature").
 
 ### Lifecycle Bootstrap, Inspection, Recall & Precheck (default least-privilege)
 
@@ -109,7 +109,7 @@ Downstream consumers compose their own CLI + stdio MCP binary through the `mindc
 - `subject ensure` — idempotently get or create a subject (`--subject`, optional `--kind-ns` + `--kind-id`). Gated by live SQLite `capture` or `admin` grant (does not require `--allow-admin-writes`).
 - `grant list` — list grants visible to `--principal-id` (admin sees all; others see own; optional `--grantee`, `--subject`, `--limit`, `--cursor`).
 - `candidates list` — list memory candidates for a subject (`--subject`, optional `--status pending|consumed`, `--limit`, `--cursor`; requires live `review` grant).
-- `escalations list` — list live escalation markers for this Mind; output carries `{"escalations": [...]}`. Default least-privilege tier; requires a live `recall` grant.
+- `escalations list` — list live escalation markers for this Mind; output carries `{"escalations": [...]}`. Default least-privilege tier; requires a live unrestricted space `recall` grant.
 - `frame` — assemble a deterministic `MindFrame` via the authenticated frame composition (`--request-json` / `--file` for full replay, or ergonomic flags requiring `--subject` with optional `--query`, `--budget`, `--counterparty-id`, `--scene-ctx`, `--selection`, `--max-items`, `--k`, `--per-document-cap`, `--min-reserve`, `--now`, `--host-ext-json`, `--watermark-json`).
 - `status` — verify authority access, effective `access_mode`, `mind_status`, and `carrier_entry_id`.
 - `recall-context` — pack a budgeted `ContextPack` (`--subject`, `--selection` default `{"mode":"subject_all"}` (modes: `subject_all`, `shared_only`, `selected_contexts`), `--max-items`, `--max-bytes`, `--query`, `--cursor`, `--max-tokens`, optional `--knowledge-reserve`). When both memory and Knowledge exist, budgeting defaults to a 50/50 bidirectional water-filling split; `--knowledge-reserve` overrides the Knowledge byte reserve (clamped to `--max-tokens`), and unused bytes flow back to memory.
@@ -140,9 +140,9 @@ Downstream consumers compose their own CLI + stdio MCP binary through the `mindc
 - `source import` — import one or more UTF-8 source files as a create-only batch (`--batch-id`, repeatable `--file`).
 - `memory update` — update one live memory record's content (`--record-id`, `--expected-revision`, `--idempotency-key`, `--content-json` or `--file` content JSON object, optional read-only `--dry-run`; requires live `records_write`).
 - `memory delete` — tombstone one live memory record (`--record-id`, `--expected-revision`, `--idempotency-key`, optional `--reason`; requires live `records_write`).
-- `escalations dismiss` — admin write: dismiss one escalation marker (`--escalation-id`). Requires `--allow-admin-writes` and a live space-wide `review` or `admin` grant; returns the dismissed escalation JSON.
-- `retention stats` — admin read: report retained receipt, journal, escalation, and candidate counts (8 fields). Requires `--allow-admin-writes` and a live `admin` grant.
-- `retention compact` — admin write: compact expired receipts, applied journal rows, and expired pending candidates (`--now <RFC3339>` optional, default current UTC time). Requires `--allow-admin-writes` and a live `admin` grant; returns `{settled_receipts_compacted, applied_journal_rows_pruned, expired_candidates_swept}`.
+- `escalations dismiss` — admin write: dismiss one escalation marker (`--escalation-id`). Requires `--allow-admin-writes` and a live space-wide `review` or `admin` grant; `Mind::dismiss_escalation` enforces the same unrestricted space grant and refuses `READ_ONLY_SECONDARY` on a read-only handle; returns the dismissed escalation JSON.
+- `retention stats` — admin read: report retained receipt, journal, escalation, and candidate counts (8 fields). Requires `--allow-admin-writes` and a live space-wide `admin` grant.
+- `retention compact` — admin write: compact expired receipts, applied journal rows, and expired pending candidates (`--now <RFC3339>` optional, default current UTC time). Requires `--allow-admin-writes` and a live space-wide `admin` grant; returns `{settled_receipts_compacted, applied_journal_rows_pruned, expired_candidates_swept}`.
 
 `--dry-run` on admin external writes still requires `--allow-admin-writes` first; it runs the same Write Lint precheck, prints `{"ok": bool, "violations": [...]}`, and writes nothing.
 
@@ -182,7 +182,7 @@ Advertisement rules: `--help` advertises `reindex`, `--skill` appends the config
 14. `mind_candidates_list` — list memory candidates for a subject (`subject`, optional `status` `pending|consumed`, `limit`, `cursor`; requires live `review` grant; mirrors CLI `candidates list`)
 15. `mind_lint_write` — read-only Write Lint precheck (`kind`: `memory`, `knowledge`, `cognition`, or `document`; payload `content`, `entry`, `record`, or `text`, optional `subject`, `context`, `extensions`; shorthand knowledge/cognition fields also accepted); returns `{ok, violations}` and writes nothing; non-empty violations return `WRITE_LINT_FAILED` with per-violation `hint`
 
-16. `mind_escalations_list` — list live escalation markers (`{}` closed schema; requires live `recall` grant; mirrors CLI `escalations list`)
+16. `mind_escalations_list` — list live escalation markers (`{}` closed schema; requires a live unrestricted space `recall` grant; mirrors CLI `escalations list`)
 
 ### Admin Write Tools (hidden from `tools/list` and refused on `tools/call` unless `--allow-admin-writes`)
 
@@ -197,8 +197,8 @@ Advertisement rules: `--help` advertises `reindex`, `--skill` appends the config
 9. `mind_memory_update` — update one live memory record's content (`record_id`, `expected_revision`, `idempotency_key`, `content` JSON object; requires live `records_write`; mirrors CLI `memory update`)
 10. `mind_memory_delete` — tombstone one live memory record (`record_id`, `expected_revision`, `idempotency_key`, optional `reason`; requires live `records_write`; mirrors CLI `memory delete`)
 11. `mind_escalation_dismiss` — dismiss one escalation marker (`escalation_id`; requires `--allow-admin-writes` and a live space-wide `review` or `admin` grant; mirrors CLI `escalations dismiss`)
-12. `mind_retention_stats` — report retained receipt, journal, escalation, and candidate counts (`{}` closed schema; requires `--allow-admin-writes` and a live `admin` grant; mirrors CLI `retention stats`)
-13. `mind_retention_compact` — compact expired receipts, journal rows, and pending candidates (optional `now` RFC 3339 string; requires `--allow-admin-writes` and a live `admin` grant; mirrors CLI `retention compact`)
+12. `mind_retention_stats` — report retained receipt, journal, escalation, and candidate counts (`{}` closed schema; requires `--allow-admin-writes` and a live space-wide `admin` grant; mirrors CLI `retention stats`)
+13. `mind_retention_compact` — compact expired receipts, journal rows, and pending candidates (optional `now` RFC 3339 string; requires `--allow-admin-writes` and a live space-wide `admin` grant; mirrors CLI `retention compact`)
 
 Every admin call is still checked against live SQLite grants inside Mindcore. Capability-gated tools installed by a host-composed binary or the opt-in `embed` feature are likewise checked against live SQLite grants; this default binary advertises none of them unless installed and configured.
 
