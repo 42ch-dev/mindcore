@@ -78,6 +78,19 @@ async fn fixture() -> Fixture {
     }))
     .expect("subject ensure request");
     ok(owner.ensure_subject(&ensure).await);
+    // `ensure_subject` files a committed receipt in the same space; the seeded retention
+    // expectations count only the rows `seed_rows` writes.
+    let mut lease = store.connection().acquire().await.expect("conn");
+    let mut tx = lease
+        .transaction()
+        .await
+        .expect("begin receipt cleanup transaction");
+    sqlx::query("DELETE FROM memory_receipts WHERE space_id = ? AND op = 'memory.subjects.ensure'")
+        .bind(&space_id)
+        .execute(&mut *tx)
+        .await
+        .expect("delete the ensure_subject receipt");
+    tx.commit().await.expect("commit receipt cleanup");
     Fixture {
         _dir: dir,
         db_path,

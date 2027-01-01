@@ -1927,8 +1927,9 @@ impl SqliteMemoryRepository {
         Ok(updated.rows_affected())
     }
 
-    /// Delete over-cutoff applied journal rows of one space, keeping unsettled rows and
-    /// `mindcore.absorb.escalation` markers.
+    /// Delete over-cutoff applied journal rows of one space, keeping unsettled rows and every
+    /// durable escalation marker (`mindcore.absorb.escalation`, `mindcore.consolidate.escalation`,
+    /// `mindcore.deliberate.escalation` and `mindcore.escalation.dismissed`).
     pub async fn prune_applied_journal(
         &self,
         tx: &mut sqlx::Transaction<'_, Sqlite>,
@@ -1938,7 +1939,9 @@ impl SqliteMemoryRepository {
         let deleted = sqlx::query(
             "DELETE FROM memory_journal \
              WHERE space_id = ? AND state = 'applied' \
-             AND op <> 'mindcore.absorb.escalation' AND updated_at <= ?",
+             AND op NOT IN ('mindcore.absorb.escalation', 'mindcore.consolidate.escalation', \
+             'mindcore.deliberate.escalation', 'mindcore.escalation.dismissed') \
+             AND updated_at <= ?",
         )
         .bind(space.as_str())
         .bind(cutoff)
@@ -1970,7 +1973,9 @@ impl SqliteMemoryRepository {
     }
 
     /// Read-only retention counters for one space: receipt settlement/payload state, journal
-    /// settlement and escalation markers, and candidate consumption state.
+    /// settlement and active escalation markers (`mindcore.absorb.escalation`,
+    /// `mindcore.consolidate.escalation`, `mindcore.deliberate.escalation`), and candidate
+    /// consumption state.
     pub async fn retention_stats(
         &self,
         tx: &mut sqlx::Transaction<'_, Sqlite>,
@@ -1987,7 +1992,8 @@ impl SqliteMemoryRepository {
              (SELECT COUNT(*) FROM memory_journal WHERE space_id = ? AND state = 'applied'), \
              (SELECT COUNT(*) FROM memory_journal WHERE space_id = ? AND state <> 'applied'), \
              (SELECT COUNT(*) FROM memory_journal WHERE space_id = ? \
-              AND state = 'applied' AND op = 'mindcore.absorb.escalation'), \
+              AND state = 'applied' AND op IN ('mindcore.absorb.escalation', \
+              'mindcore.consolidate.escalation', 'mindcore.deliberate.escalation')), \
              (SELECT COUNT(*) FROM memory_candidates WHERE space_id = ? AND status = 'pending'), \
              (SELECT COUNT(*) FROM memory_candidates WHERE space_id = ? AND status = 'consumed')",
         )
