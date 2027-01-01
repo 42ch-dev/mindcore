@@ -38,6 +38,10 @@ export interface AbsorbPendingInput {
   context?: string | null;
   /** The maximum pending candidates to process (`1` to `256`); absent uses `32`. */
   maxCandidates?: number | null;
+  /** The opaque keyset cursor a previous report's `nextCursor` answered. */
+  cursor?: string | null;
+  /** Whether to skip pending candidates that already hold a durable escalation marker. */
+  skipEscalated?: boolean | null;
 }
 
 /** One pending candidate's sweep outcome. */
@@ -56,6 +60,8 @@ export interface AbsorbPendingReportView {
   items: (AbsorbPendingItemView)[];
   /** Whether additional pending candidates remain beyond `maxCandidates`. */
   hasMore: boolean;
+  /** Opaque keyset cursor for the next page, present only when `hasMore` is set. */
+  nextCursor?: string | null;
 }
 
 /** One bridged pending-candidate sweep's next reasoner step or finished report. */
@@ -256,7 +262,96 @@ export interface CognitionView {
 }
 
 /** The cognitive task a Layer 3 prompt extension applies to. */
-export type CognitiveTaskKind = "absorb" | "deliberate" | "rerank" | "route" | "ingest_extract" | "ingest_review";
+export type CognitiveTaskKind = "absorb" | "consolidate" | "deliberate" | "rerank" | "route" | "ingest_extract" | "ingest_review";
+
+/** One answer to the pending reasoner call of a consolidation run. */
+export interface ConsolidateAnswerInput {
+  /** The call id the step named. */
+  callId: string;
+  /** The reasoner verdict for that call. */
+  verdict: unknown;
+}
+
+/** Structured escalation detail produced when consolidation cannot settle an item. */
+export interface ConsolidateEscalationView {
+  /** Explanation of the ambiguity, contradiction, or redline conflict. */
+  rationale: string;
+  /** Admitted evidence ids cited by the escalation. */
+  citedIds: (string)[];
+  /** The action that could not settle, when policy held it for review. */
+  proposedAction?: string | null;
+  /** The held write proposal draft, when policy held a settlement for review. */
+  proposedDraft?: unknown | null;
+}
+
+/** How the host asks for one explicit consolidation. */
+export interface ConsolidateInput {
+  /** The caller key; `1` to `128` bytes and no control characters. */
+  idempotencyKey: string;
+  /** The subject whose live Memory records are consolidated. */
+  subject: string;
+  /** The capture context filter; absent consolidates every context. */
+  context?: string | null;
+  /** The maximum records to read (`1` to `256`); absent uses `32`. */
+  maxRecords?: number | null;
+  /** Which layers this call may write to; absent consolidates both. */
+  target?: ConsolidateTargetKind | null;
+  /** The opaque keyset cursor a previous report's `nextCursor` answered. */
+  cursor?: string | null;
+}
+
+/** One item outcome in a consolidation report. */
+export interface ConsolidateItemOutcomeView {
+  /** The outcome's wire kind: `knowledge_distilled`, `knowledge_superseded`, `cognition_appended`, `escalated`, or `no_change`. */
+  kind: string;
+  /** The distilled or superseding entry id, when this item wrote Knowledge. */
+  entryId?: string | null;
+  /** The retired entry id, when this item superseded Knowledge. */
+  supersededEntryId?: string | null;
+  /** The appended cognition record id, when this item wrote Cognition. */
+  recordId?: string | null;
+  /** The Memory record ids cited by a distillation. */
+  citedRecordIds: (string)[];
+  /** The evidence ids cited by a cognition append. */
+  citedIds: (string)[];
+  /** The escalation detail, present only for an `escalated` item. */
+  escalation?: ConsolidateEscalationView | null;
+}
+
+/** One consolidation's answer: its item outcomes, settled ids, escalations and paging. */
+export interface ConsolidateReportView {
+  /** Item outcomes in reasoner order. */
+  items: (ConsolidateItemOutcomeView)[];
+  /** Newly settled live Knowledge entry ids. */
+  settledKnowledgeIds: (string)[];
+  /** Knowledge entry ids retired by supersession. */
+  supersededKnowledgeIds: (string)[];
+  /** Newly appended cognition record ids. */
+  settledCognitionIds: (string)[];
+  /** Structured escalations, including items held by policy. */
+  escalations: (ConsolidateEscalationView)[];
+  /** Whether more live Memory records remain beyond `maxRecords`. */
+  hasMore: boolean;
+  /** Whether this call replayed an earlier recorded outcome. */
+  replayed: boolean;
+  /** Opaque keyset cursor for the next page, present only when `hasMore` is set. */
+  nextCursor?: string | null;
+}
+
+/** One bridged consolidation run's next reasoner step or finished report. */
+export interface ConsolidateStep {
+  /** Whether this step needs an answer or finishes the run. */
+  kind: ReasonerStepKind;
+  /** The call to answer, present only for a `needs` step. */
+  request?: ReasonerStepRequest | null;
+  /** The finished consolidation report, present only when the run succeeded. */
+  result?: ConsolidateReportView | null;
+  /** The finished refusal, present only when the run failed or was cancelled. */
+  error?: MindcoreRefusal | null;
+}
+
+/** Which cross-layer targets one consolidation call may write to. */
+export type ConsolidateTargetKind = "knowledge" | "cognition" | "both";
 
 /** One packed context as JS reads it. */
 export interface ContextPackView {
@@ -322,6 +417,8 @@ export interface DeliberateInput {
   evidence: (DeliberateEvidenceInput)[];
   /** Elapsed-time budget for the whole call, in milliseconds; zero is refused `INVALID_INPUT`. */
   timeoutMs: number;
+  /** Optional caller key for receipt-backed replay; the same key with the same request replays. */
+  idempotencyKey?: string | null;
 }
 
 /** Which branch of a deliberation outcome was returned. */
@@ -958,6 +1055,26 @@ export interface MemoryRecordsPageView {
   records: (MemoryRecordView)[];
   /** The opaque cursor that continues the walk; absent means the list's end. */
   nextCursor?: string | null;
+}
+
+/** One durable escalation marker as JS reads it. */
+export interface MindEscalationView {
+  /** The marker's stable id used by `dismissEscalation`. */
+  escalationId: string;
+  /** The workflow that recorded the marker (`"absorb"`, `"consolidate"`, or another workflow). */
+  kind: string;
+  /** The subject the marker is scoped to. */
+  subjectId: string;
+  /** The pending candidate id, when the marker names one. */
+  candidateId?: string | null;
+  /** The candidate revision, when the marker names one. */
+  candidateRevision?: number | null;
+  /** Why the item was escalated. */
+  rationale: string;
+  /** Admitted evidence ids cited by the escalation. */
+  citedIds: (string)[];
+  /** The held write proposal draft, when policy held a settlement for review. */
+  proposedDraft?: unknown | null;
 }
 
 /** One assembled deterministic `MindFrame`. */
@@ -1598,6 +1715,16 @@ export declare class MindHandle {
   absorb(input: AbsorbWriteRequest): Promise<AbsorbWriteResult>;
   /** Sweeps and settles already-pending candidates for one subject of this Mind. Calls `Mind::absorb_pending` directly with the Rust reasoner provider bound to handles opened from this client; without one the workflow refuses `reasoner_unavailable`. */
   absorbPending(input: AbsorbPendingInput): Promise<AbsorbPendingReportView>;
+  /** Consolidates a subject's live Memory records into Knowledge and Cognition. Calls `Mind::consolidate` directly with the Rust reasoner provider bound to handles opened from this client; without one the workflow refuses `reasoner_unavailable`. The runtime target guard decides admission: a publisher-less `"shared_sqlite"` handle settles `"cognition"` and refuses `"knowledge"`/`"both"` with `READ_ONLY_SECONDARY`. */
+  consolidate(input: ConsolidateInput): Promise<ConsolidateReportView>;
+  /** Starts one bridged consolidation run and answers its first reasoner step or finished report. One active bridged run per handle: a second bridged start before the first finishes refuses `REASONER_RUN_IN_PROGRESS`. Each call uses a fresh `callId`. */
+  consolidateStep(input: ConsolidateInput): Promise<ConsolidateStep>;
+  /** Answers the pending reasoner call of the active bridged consolidation run and answers the next step or finished report. A call id that is not the pending call refuses `INVALID_INPUT` (`NO_PENDING_REASONER_CALL` or `REASONER_CALL_MISMATCH`) without disturbing the run. When the active bridged run drives another workflow, it refuses `INVALID_INPUT` with `details.reason = "REASONER_RUN_MISMATCH"` and keeps that run's pending call. */
+  consolidateAnswer(input: ConsolidateAnswerInput): Promise<ConsolidateStep>;
+  /** Lists this Mind's durable escalation markers that are not dismissed, in marker order. */
+  listEscalations(): Promise<(MindEscalationView)[]>;
+  /** Marks one durable escalation marker dismissed and answers the dismissed marker. */
+  dismissEscalation(escalationId: string): Promise<MindEscalationView>;
   /** Starts one bridged absorb run and answers its first reasoner step or finished result. The handle installs a pull-based reasoner that publishes each structured call as a `needs` step; the caller answers with `absorbAnswer` and reads the next step or the finished result. One active bridged run per handle: a second `absorbStep` before the first finishes refuses `REASONER_RUN_IN_PROGRESS`. A cancelled or dropped run finishes with a bounded refusal and never hangs. Each call uses a fresh `callId`; an answer naming another id refuses `INVALID_INPUT` (`NO_PENDING_REASONER_CALL` or `REASONER_CALL_MISMATCH`). */
   absorbStep(input: AbsorbWriteRequest): Promise<AbsorbStep>;
   /** Answers the pending reasoner call of the active bridged absorb run and answers the next step or finished result. A call id that is not the pending call refuses `INVALID_INPUT` (`NO_PENDING_REASONER_CALL` or `REASONER_CALL_MISMATCH`) without disturbing the run. */

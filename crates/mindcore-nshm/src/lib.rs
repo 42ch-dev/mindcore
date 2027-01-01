@@ -42,7 +42,8 @@ pub use reads::{
     RecordsListInput, ReindexVectorsReportView, RetrievalReadinessView, SearchHitView,
 };
 pub use reasoner::{
-    AbsorbAnswerInput, AbsorbPendingStep, AbsorbStep, ReasonerStepKind, ReasonerStepRequest,
+    AbsorbAnswerInput, AbsorbPendingStep, AbsorbStep, ConsolidateAnswerInput, ConsolidateStep,
+    ReasonerStepKind, ReasonerStepRequest,
 };
 #[cfg(feature = "deliberation")]
 pub use reasoner::{DeliberateAnswerInput, DeliberateStep};
@@ -55,15 +56,16 @@ pub use write::{
     AbsorbCandidateView, AbsorbEscalationView, AbsorbPendingInput, AbsorbPendingItemView,
     AbsorbPendingReportView, AbsorbWriteRequest, AbsorbWriteResult, AdoptWriteRequest,
     AdoptWriteResult, CaptureWriteRequest, CaptureWriteResult, CognitionAppendInput,
-    CognitionAppendResultView, DeleteRecordWriteRequest, DeleteRecordWriteResult,
-    DocumentWriteRequest, EnsureSubjectInput, GrantIssueInput, GrantIssueResult, GrantRevokeInput,
-    GrantRevokeResult, GrantView, GrantsListInput, GrantsListResult,
-    KnowledgePutCarrierWriteRequest, KnowledgePutWriteRequest, KnowledgePutWriteResult,
-    KnowledgeRetireWriteResult, KnowledgeRevokeWriteRequest, KnowledgeSupersedeWriteRequest,
-    RecordWriteReceipt, ReviewWriteRequest, ReviewWriteResult, SubjectInfo,
-    UpdateRecordWriteRequest, UpdateRecordWriteResult, WriteLintInput, WriteLintKind,
-    WriteLintReportView, WriteLintViolationView, WriteOperationKind, WriteProvenance, WriteReceipt,
-    WriteReceiptQuery, WriteReceiptState, WriteTargetOutcome,
+    CognitionAppendResultView, ConsolidateEscalationView, ConsolidateInput,
+    ConsolidateItemOutcomeView, ConsolidateReportView, ConsolidateTargetKind,
+    DeleteRecordWriteRequest, DeleteRecordWriteResult, DocumentWriteRequest, EnsureSubjectInput,
+    GrantIssueInput, GrantIssueResult, GrantRevokeInput, GrantRevokeResult, GrantView,
+    GrantsListInput, GrantsListResult, KnowledgePutCarrierWriteRequest, KnowledgePutWriteRequest,
+    KnowledgePutWriteResult, KnowledgeRetireWriteResult, KnowledgeRevokeWriteRequest,
+    KnowledgeSupersedeWriteRequest, MindEscalationView, RecordWriteReceipt, ReviewWriteRequest,
+    ReviewWriteResult, SubjectInfo, UpdateRecordWriteRequest, UpdateRecordWriteResult,
+    WriteLintInput, WriteLintKind, WriteLintReportView, WriteLintViolationView, WriteOperationKind,
+    WriteProvenance, WriteReceipt, WriteReceiptQuery, WriteReceiptState, WriteTargetOutcome,
 };
 
 /// `native` registers the module's classes: the single entry `"mindcore"`.

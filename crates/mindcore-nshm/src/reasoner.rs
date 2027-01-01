@@ -25,6 +25,7 @@ use crate::deliberate::{DeliberateInput, DeliberateOutcomeView};
 use crate::error::{MindcoreRefusal, SpokeRejectCode, invalid_input, resolve};
 use crate::write::{
     AbsorbPendingInput, AbsorbPendingReportView, AbsorbWriteRequest, AbsorbWriteResult,
+    ConsolidateInput, ConsolidateReportView,
 };
 
 /// The workflow one bridged run drives.
@@ -34,6 +35,8 @@ pub(crate) enum RunKind {
     Absorb,
     /// A pending-candidate sweep run.
     AbsorbPending,
+    /// A consolidation run.
+    Consolidate,
     /// A deliberation run.
     #[cfg(feature = "deliberation")]
     Deliberate,
@@ -46,6 +49,8 @@ pub(crate) enum RunOutcome {
     Absorb(Box<Result<AbsorbWriteResult, MindcoreRefusal>>),
     /// A pending-candidate sweep finished with its report or refusal.
     AbsorbPending(Box<Result<AbsorbPendingReportView, MindcoreRefusal>>),
+    /// A consolidation run finished with its report or refusal.
+    Consolidate(Box<Result<ConsolidateReportView, MindcoreRefusal>>),
     /// A deliberation run finished with its outcome or refusal.
     #[cfg(feature = "deliberation")]
     Deliberate(Result<DeliberateOutcomeView, MindcoreRefusal>),
@@ -123,6 +128,32 @@ pub struct AbsorbPendingStep {
     /// The finished pending sweep report, present only when the run succeeded.
     #[prop(skip_none)]
     pub result: Option<AbsorbPendingReportView>,
+    /// The finished refusal, present only when the run failed or was cancelled.
+    #[prop(skip_none)]
+    pub error: Option<MindcoreRefusal>,
+}
+
+/// One answer to the pending reasoner call of a consolidation run.
+#[derive(Debug, Clone, JsObject)]
+#[prop(exact)]
+pub struct ConsolidateAnswerInput {
+    /// The call id the step named.
+    pub call_id: String,
+    /// The reasoner verdict for that call.
+    pub verdict: JsonValue,
+}
+
+/// One bridged consolidation run's next reasoner step or finished report.
+#[derive(Debug, Clone, JsObject)]
+pub struct ConsolidateStep {
+    /// Whether this step needs an answer or finishes the run.
+    pub kind: ReasonerStepKind,
+    /// The call to answer, present only for a `needs` step.
+    #[prop(skip_none)]
+    pub request: Option<ReasonerStepRequest>,
+    /// The finished consolidation report, present only when the run succeeded.
+    #[prop(skip_none)]
+    pub result: Option<ConsolidateReportView>,
     /// The finished refusal, present only when the run failed or was cancelled.
     #[prop(skip_none)]
     pub error: Option<MindcoreRefusal>,
@@ -460,6 +491,7 @@ fn cancelled_outcome(kind: RunKind) -> RunOutcome {
     match kind {
         RunKind::Absorb => RunOutcome::Absorb(Box::new(Err(refusal))),
         RunKind::AbsorbPending => RunOutcome::AbsorbPending(Box::new(Err(refusal))),
+        RunKind::Consolidate => RunOutcome::Consolidate(Box::new(Err(refusal))),
         #[cfg(feature = "deliberation")]
         RunKind::Deliberate => RunOutcome::Deliberate(Err(refusal)),
     }
@@ -551,7 +583,7 @@ pub(crate) fn absorb_step_of(event: StepEvent) -> AbsorbStep {
                     error: Some(error),
                 },
             },
-            RunOutcome::AbsorbPending(_) => AbsorbStep {
+            RunOutcome::AbsorbPending(_) | RunOutcome::Consolidate(_) => AbsorbStep {
                 kind: ReasonerStepKind::Finished,
                 request: None,
                 result: None,
@@ -602,6 +634,40 @@ pub(crate) fn absorb_pending_step_of(event: StepEvent) -> AbsorbPendingStep {
     }
 }
 
+/// The boundary step shape of one consolidation run event.
+pub(crate) fn consolidate_step_of(event: StepEvent) -> ConsolidateStep {
+    match event {
+        StepEvent::Request(request) => ConsolidateStep {
+            kind: ReasonerStepKind::Needs,
+            request: Some(request),
+            result: None,
+            error: None,
+        },
+        StepEvent::Finished(outcome) => match *outcome {
+            RunOutcome::Consolidate(outcome) => match *outcome {
+                Ok(result) => ConsolidateStep {
+                    kind: ReasonerStepKind::Finished,
+                    request: None,
+                    result: Some(result),
+                    error: None,
+                },
+                Err(error) => ConsolidateStep {
+                    kind: ReasonerStepKind::Finished,
+                    request: None,
+                    result: None,
+                    error: Some(error),
+                },
+            },
+            _ => ConsolidateStep {
+                kind: ReasonerStepKind::Finished,
+                request: None,
+                result: None,
+                error: Some(unexpected_outcome_refusal()),
+            },
+        },
+    }
+}
+
 /// The boundary step shape of one deliberation run event.
 #[cfg(feature = "deliberation")]
 pub(crate) fn deliberate_step_of(event: StepEvent) -> DeliberateStep {
@@ -625,12 +691,14 @@ pub(crate) fn deliberate_step_of(event: StepEvent) -> DeliberateStep {
                 result: None,
                 error: Some(error),
             },
-            RunOutcome::Absorb(_) | RunOutcome::AbsorbPending(_) => DeliberateStep {
-                kind: ReasonerStepKind::Finished,
-                request: None,
-                result: None,
-                error: Some(unexpected_outcome_refusal()),
-            },
+            RunOutcome::Absorb(_) | RunOutcome::AbsorbPending(_) | RunOutcome::Consolidate(_) => {
+                DeliberateStep {
+                    kind: ReasonerStepKind::Finished,
+                    request: None,
+                    result: None,
+                    error: Some(unexpected_outcome_refusal()),
+                }
+            }
         },
     }
 }
@@ -712,6 +780,20 @@ pub(crate) async fn run_absorb_pending(
 ) -> Result<AbsorbPendingReportView, MindcoreRefusal> {
     let mind = context.open_with_bridge(&store, &mind_id, &bridge).await?;
     crate::write::absorb_pending(&mind, input)
+        .await
+        .map_err(refusal_from_js)
+}
+
+/// Runs one consolidation over a fresh `Mind` whose reasoner is `bridge`.
+pub(crate) async fn run_consolidate(
+    store: Arc<MindStore>,
+    context: OpenContext,
+    mind_id: String,
+    input: ConsolidateInput,
+    bridge: Arc<Bridge>,
+) -> Result<ConsolidateReportView, MindcoreRefusal> {
+    let mind = context.open_with_bridge(&store, &mind_id, &bridge).await?;
+    crate::write::consolidate(&mind, input)
         .await
         .map_err(refusal_from_js)
 }

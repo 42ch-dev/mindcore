@@ -260,7 +260,7 @@ fn the_promotion_and_pending_sweep_surface_is_declared() {
     assert_eq!(set.undocumented, Vec::<String>::new());
     for expected in [
         "export type SettlementPolicyKind = \"bounded_auto\" | \"human_review\";",
-        "export type CognitiveTaskKind = \"absorb\" | \"deliberate\" | \"rerank\" | \"route\" | \"ingest_extract\" | \"ingest_review\";",
+        "export type CognitiveTaskKind = \"absorb\" | \"consolidate\" | \"deliberate\" | \"rerank\" | \"route\" | \"ingest_extract\" | \"ingest_review\";",
         "export interface PromptExtensionInput",
         "export interface AbsorbPendingInput",
         "export interface AbsorbPendingStep",
@@ -302,6 +302,78 @@ fn the_promotion_and_pending_sweep_surface_is_declared() {
             "AbsorbEscalationView",
             "candidateId: string; rationale: string; citedRecordIds: (string)[];",
         ),
+    ] {
+        assert_interface_fields(dts, name, fields);
+    }
+}
+
+#[test]
+fn the_consolidate_and_escalation_surface_is_declared() {
+    let set = declarations();
+    let dts = &set.declarations;
+    assert_eq!(set.undocumented, Vec::<String>::new());
+    for expected in [
+        "export type ConsolidateTargetKind = \"knowledge\" | \"cognition\" | \"both\";",
+        "export interface ConsolidateInput",
+        "export interface ConsolidateEscalationView",
+        "export interface ConsolidateItemOutcomeView",
+        "export interface ConsolidateReportView",
+        "export interface ConsolidateStep",
+        "export interface ConsolidateAnswerInput",
+        "export interface MindEscalationView",
+        "consolidate(input: ConsolidateInput): Promise<ConsolidateReportView>;",
+        "consolidateStep(input: ConsolidateInput): Promise<ConsolidateStep>;",
+        "consolidateAnswer(input: ConsolidateAnswerInput): Promise<ConsolidateStep>;",
+        "listEscalations(): Promise<(MindEscalationView)[]>;",
+        "dismissEscalation(escalationId: string): Promise<MindEscalationView>;",
+    ] {
+        assert!(dts.contains(expected), "missing `{expected}` in:\n{dts}");
+    }
+    for (name, fields) in [
+        (
+            "ConsolidateInput",
+            "idempotencyKey: string; subject: string; context?: string | null;
+             maxRecords?: number | null; target?: ConsolidateTargetKind | null;
+             cursor?: string | null;",
+        ),
+        (
+            "ConsolidateEscalationView",
+            "rationale: string; citedIds: (string)[]; proposedAction?: string | null;
+             proposedDraft?: unknown | null;",
+        ),
+        (
+            "ConsolidateItemOutcomeView",
+            "kind: string; entryId?: string | null; supersededEntryId?: string | null;
+             recordId?: string | null; citedRecordIds: (string)[]; citedIds: (string)[];
+             escalation?: ConsolidateEscalationView | null;",
+        ),
+        (
+            "ConsolidateReportView",
+            "items: (ConsolidateItemOutcomeView)[]; settledKnowledgeIds: (string)[];
+             supersededKnowledgeIds: (string)[]; settledCognitionIds: (string)[];
+             escalations: (ConsolidateEscalationView)[]; hasMore: boolean;
+             replayed: boolean; nextCursor?: string | null;",
+        ),
+        (
+            "ConsolidateStep",
+            "kind: ReasonerStepKind; request?: ReasonerStepRequest | null;
+             result?: ConsolidateReportView | null; error?: MindcoreRefusal | null;",
+        ),
+        (
+            "ConsolidateAnswerInput",
+            "callId: string; verdict: unknown;",
+        ),
+        (
+            "MindEscalationView",
+            "escalationId: string; kind: string; subjectId: string;
+             candidateId?: string | null; candidateRevision?: number | null;
+             rationale: string; citedIds: (string)[]; proposedDraft?: unknown | null;",
+        ),
+        (
+            "AbsorbPendingInput",
+            "cursor?: string | null; skipEscalated?: boolean | null;",
+        ),
+        ("AbsorbPendingReportView", "nextCursor?: string | null;"),
     ] {
         assert_interface_fields(dts, name, fields);
     }
@@ -592,7 +664,8 @@ fn the_deliberation_surface_is_declared() {
         ("DeliberateEvidenceInput", "id: string; text: string;"),
         (
             "DeliberateInput",
-            "target: unknown; evidence: (DeliberateEvidenceInput)[]; timeoutMs: number;",
+            "target: unknown; evidence: (DeliberateEvidenceInput)[]; timeoutMs: number;
+             idempotencyKey?: string | null;",
         ),
         (
             "DeliberateOutcomeView",

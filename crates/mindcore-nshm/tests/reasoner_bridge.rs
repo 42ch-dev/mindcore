@@ -693,6 +693,8 @@ async fn absorb_pending_step_reports_items_has_more_and_escalation() {
                 subject: SUBJECT.to_owned(),
                 context: None,
                 max_candidates: Some(1),
+                cursor: None,
+                skip_escalated: None,
             },
         ),
     )
@@ -710,6 +712,8 @@ async fn absorb_pending_step_reports_items_has_more_and_escalation() {
                 subject: SUBJECT.to_owned(),
                 context: None,
                 max_candidates: None,
+                cursor: None,
+                skip_escalated: None,
             },
         )
         .await
@@ -757,6 +761,8 @@ async fn absorb_pending_step_reports_items_has_more_and_escalation() {
                 subject: SUBJECT.to_owned(),
                 context: None,
                 max_candidates: None,
+                cursor: None,
+                skip_escalated: None,
             },
         ),
     )
@@ -810,6 +816,8 @@ async fn absorb_pending_rejects_out_of_range_bounds_and_direct_calls_without_a_r
                     subject: SUBJECT.to_owned(),
                     context: None,
                     max_candidates,
+                    cursor: None,
+                    skip_escalated: None,
                 },
             ),
         )
@@ -837,6 +845,8 @@ async fn absorb_pending_rejects_out_of_range_bounds_and_direct_calls_without_a_r
                 subject: SUBJECT.to_owned(),
                 context: None,
                 max_candidates: None,
+                cursor: None,
+                skip_escalated: None,
             },
         )
         .await

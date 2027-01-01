@@ -3196,3 +3196,269 @@ test("mismatched answer methods refuse without consuming the pending reasoner ca
     await host.client.close();
   }
 });
+
+function distillVerdict(recordId: string) {
+  return {
+    items: [
+      {
+        action: "distill_knowledge",
+        canonical_name: "Silver birch",
+        summary: "silver birch bark is medicinal",
+        entry_type: "fact",
+        cited_record_ids: [recordId],
+      },
+    ],
+  };
+}
+
+async function seedMemoryRecord(handle: MindHandle, key: string, text: string): Promise<string> {
+  const captured = await handle.capture(captureBody(key, text));
+  const candidateId = captured.candidateIds[0];
+  if (!candidateId) throw new Error("expected a captured candidate");
+  const reviewed = await handle.review({
+    idempotencyKey: `review-${key}`,
+    candidateId,
+    decision: { action: "promote" },
+  });
+  const recordId = reviewed.recordIds[0];
+  if (!recordId) throw new Error("expected a promoted record");
+  return recordId;
+}
+
+test("consolidateStep and consolidateAnswer settle and replay same-key reports", async () => {
+  const host = await openPromotionClient();
+  try {
+    const recordId = await seedMemoryRecord(host.handle, "consolidate-seed-1", "silver birch bark");
+    const input = {
+      idempotencyKey: "consolidate-step-1",
+      subject: "subject_one",
+      maxRecords: 32,
+      target: "both" as const,
+    };
+    const step = await host.handle.consolidateStep(input);
+    expect(step.kind).toBe("needs");
+    const request = step.request;
+    if (!request) throw new Error("expected a reasoner request");
+    expect(request.taskKind).toBe("consolidate");
+
+    const wrong = await refused(
+      host.handle.absorbAnswer({
+        callId: request.callId,
+        verdict: { action: "promote", evidence_ids: [] },
+      }),
+    );
+    expect(wrong.code).toBe("INVALID_INPUT");
+    expect(refusalReason(wrong)).toBe("REASONER_RUN_MISMATCH");
+
+    const finished = await host.handle.consolidateAnswer({
+      callId: request.callId,
+      verdict: distillVerdict(recordId),
+    });
+    expect(finished.kind).toBe("finished");
+    expect(finished.error ?? null).toBeNull();
+    const report = finished.result;
+    if (!report) throw new Error("expected a consolidation report");
+    expect(report.replayed).toBe(false);
+    expect(report.hasMore).toBe(false);
+    expect(report.nextCursor ?? null).toBeNull();
+    expect(report.settledKnowledgeIds.length).toBe(1);
+    expect(report.supersededKnowledgeIds).toEqual([]);
+    expect(report.settledCognitionIds).toEqual([]);
+    expect(report.escalations).toEqual([]);
+    expect(report.items.length).toBe(1);
+    expect(report.items[0]?.kind).toBe("knowledge_distilled");
+    expect(report.items[0]?.citedRecordIds).toEqual([recordId]);
+    expect(report.settledKnowledgeIds[0]).toBe(report.items[0]?.entryId ?? null);
+
+    const replay = await host.handle.consolidateStep(input);
+    expect(replay.kind).toBe("finished");
+    expect(replay.request ?? null).toBeNull();
+    const replayed = replay.result;
+    if (!replayed) throw new Error("expected a replayed report");
+    expect(replayed.replayed).toBe(true);
+    expect(replayed.settledKnowledgeIds).toEqual(report.settledKnowledgeIds);
+    host.handle.close();
+  } finally {
+    await host.client.close();
+  }
+});
+
+test("absorbPending carries cursor and skipEscalated and lists escalations", async () => {
+  const host = await openPromotionClient();
+  try {
+    const firstPending = await host.handle.absorb(captureBody("pending-cursor-1", "hazel"));
+    const secondPending = await host.handle.absorb(captureBody("pending-cursor-2", "rowan"));
+    expect(firstPending.outcomes[0]?.state).toBe("pending");
+    expect(secondPending.outcomes[0]?.state).toBe("pending");
+    const candidates = new Set([
+      firstPending.outcomes[0]?.candidateId ?? "",
+      secondPending.outcomes[0]?.candidateId ?? "",
+    ]);
+
+    const firstStep = await host.handle.absorbPendingStep({
+      idempotencyKey: "sweep-cursor-1",
+      subject: "subject_one",
+      maxCandidates: 1,
+      skipEscalated: false,
+    });
+    expect(firstStep.kind).toBe("needs");
+    const firstRequest = firstStep.request;
+    if (!firstRequest) throw new Error("expected a reasoner request");
+    const firstFinished = await host.handle.absorbPendingAnswer({
+      callId: firstRequest.callId,
+      verdict: { action: "escalate", rationale: "needs a human decision", evidence_ids: [] },
+    });
+    expect(firstFinished.kind).toBe("finished");
+    const firstReport = firstFinished.result;
+    if (!firstReport) throw new Error("expected a pending sweep report");
+    expect(firstReport.hasMore).toBe(true);
+    const cursor = firstReport.nextCursor;
+    if (!cursor) throw new Error("expected a continuation cursor");
+    expect(firstReport.items.length).toBe(1);
+    const escalated = firstReport.items[0];
+    if (!escalated) throw new Error("expected an escalated item");
+    expect(candidates.has(escalated.candidateId)).toBe(true);
+    expect(escalated.outcome.state).toBe("pending");
+    expect(escalated.escalation?.rationale).toBe("needs a human decision");
+    candidates.delete(escalated.candidateId);
+
+    const listed = await host.handle.listEscalations();
+    const found = listed.find((item) => item.candidateId === escalated.candidateId);
+    if (!found) throw new Error("expected the escalated candidate in the list");
+    expect(found.kind).toBe("absorb");
+    expect(found.subjectId).toBe("subject_one");
+    expect(found.rationale).toBe("needs a human decision");
+    expect(found.citedIds).toEqual([]);
+    expect(found.proposedDraft ?? null).toBeNull();
+    expect(found.candidateRevision ?? null).not.toBeNull();
+    const dismissed = await host.handle.dismissEscalation(found.escalationId);
+    expect(dismissed.escalationId).toBe(found.escalationId);
+    const afterDismiss = await host.handle.listEscalations();
+    expect(afterDismiss.some((item) => item.escalationId === found.escalationId)).toBe(false);
+
+    const secondStep = await host.handle.absorbPendingStep({
+      idempotencyKey: "sweep-cursor-2",
+      subject: "subject_one",
+      maxCandidates: 2,
+      cursor,
+      skipEscalated: true,
+    });
+    expect(secondStep.kind).toBe("needs");
+    const secondRequest = secondStep.request;
+    if (!secondRequest) throw new Error("expected a reasoner request");
+    const secondFinished = await host.handle.absorbPendingAnswer({
+      callId: secondRequest.callId,
+      verdict: { action: "promote", evidence_ids: [] },
+    });
+    expect(secondFinished.kind).toBe("finished");
+    const secondReport = secondFinished.result;
+    if (!secondReport) throw new Error("expected a pending sweep report");
+    expect(secondReport.hasMore).toBe(false);
+    expect("nextCursor" in secondReport).toBe(false);
+    expect(secondReport.items.length).toBe(1);
+    const settled = secondReport.items[0];
+    if (!settled) throw new Error("expected a settled item");
+    expect(candidates.has(settled.candidateId)).toBe(true);
+    expect(settled.outcome.state).toBe("settled");
+    host.handle.close();
+  } finally {
+    await host.client.close();
+  }
+});
+
+test("consolidate holds escalation under human_review and listing dismisses it", async () => {
+  const host = await openPromotionClient({ settlementPolicy: "human_review" });
+  try {
+    const recordId = await seedMemoryRecord(host.handle, "consolidate-held-seed", "silver birch bark");
+    const step = await host.handle.consolidateStep({
+      idempotencyKey: "consolidate-held-1",
+      subject: "subject_one",
+      maxRecords: 32,
+      target: "both",
+    });
+    expect(step.kind).toBe("needs");
+    const request = step.request;
+    if (!request) throw new Error("expected a reasoner request");
+    const finished = await host.handle.consolidateAnswer({
+      callId: request.callId,
+      verdict: distillVerdict(recordId),
+    });
+    expect(finished.kind).toBe("finished");
+    const report = finished.result;
+    if (!report) throw new Error("expected a consolidation report");
+    expect(report.settledKnowledgeIds).toEqual([]);
+    expect(report.items.length).toBe(1);
+    expect(report.items[0]?.kind).toBe("escalated");
+    expect(report.escalations.length).toBe(1);
+    const escalation = report.escalations[0];
+    if (!escalation) throw new Error("expected a consolidation escalation");
+    expect(escalation.citedIds).toEqual([recordId]);
+    expect(escalation.proposedAction).toBe("distill_knowledge");
+    expect(escalation.proposedDraft ?? null).not.toBeNull();
+
+    const listed = await host.handle.listEscalations();
+    const found = listed.find(
+      (item) => item.kind === "consolidate" && item.rationale === escalation.rationale,
+    );
+    if (!found) throw new Error("expected the consolidate escalation in the list");
+    expect(found.subjectId).toBe("subject_one");
+    expect(found.candidateId ?? null).toBeNull();
+    expect(found.candidateRevision ?? null).toBeNull();
+    expect(found.citedIds).toEqual([recordId]);
+    expect(found.proposedDraft ?? null).not.toBeNull();
+    const dismissed = await host.handle.dismissEscalation(found.escalationId);
+    expect(dismissed.escalationId).toBe(found.escalationId);
+    expect(dismissed.proposedDraft ?? null).not.toBeNull();
+    const after = await host.handle.listEscalations();
+    expect(after.some((item) => item.escalationId === found.escalationId)).toBe(false);
+    host.handle.close();
+  } finally {
+    await host.client.close();
+  }
+});
+
+test("consolidate prompt extensions reach bridged prompts and direct consolidate needs a reasoner", async () => {
+  const host = await openPromotionClient({
+    promptExtensions: [
+      {
+        id: "acme.consolidate",
+        title: "Acme consolidate",
+        content: "CONSOLIDATE_EXTENSION_MARKER",
+        taskKinds: ["consolidate"],
+      },
+    ],
+  });
+  try {
+    const recordId = await seedMemoryRecord(host.handle, "consolidate-ext-seed", "silver birch bark");
+    const step = await host.handle.consolidateStep({
+      idempotencyKey: "consolidate-ext-1",
+      subject: "subject_one",
+      maxRecords: 32,
+      target: "both",
+    });
+    expect(step.kind).toBe("needs");
+    const request = step.request;
+    if (!request) throw new Error("expected a reasoner request");
+    expect(request.taskKind).toBe("consolidate");
+    expect(request.systemPrompt).toContain("[acme.consolidate]");
+    expect(request.systemPrompt).toContain("CONSOLIDATE_EXTENSION_MARKER");
+    const finished = await host.handle.consolidateAnswer({
+      callId: request.callId,
+      verdict: distillVerdict(recordId),
+    });
+    expect(finished.kind).toBe("finished");
+
+    const direct = await refused(
+      host.handle.consolidate({
+        idempotencyKey: "consolidate-direct-1",
+        subject: "subject_one",
+        target: "both",
+      }),
+    );
+    expect(direct.code).toBe("INTERNAL_ERROR");
+    expect(direct.details).toEqual({ kind: "reasoner_unavailable" });
+    host.handle.close();
+  } finally {
+    await host.client.close();
+  }
+});
