@@ -12,6 +12,7 @@ import {
   type SelectorModel,
 } from "./consent";
 import { HARNESS_AUTH_MISSING, HARNESS_UNAVAILABLE } from "./harness";
+import { harnessCatalog, harnessIconOrFallback, harnessMeta } from "../reasoning/hub";
 import { A } from "./station.fixture";
 
 const NAME = "白湖科考站";
@@ -82,6 +83,75 @@ async function selectFolder(app: App) {
   await app.waitFor("id:consent-sentence");
 }
 
+function expectUnclipped(app: App, id: string, width: number) {
+  const frame = app.layout(`id:${id}`);
+  expect(frame).not.toBeNull();
+  if (!frame) throw new Error(`missing layout for ${id}`);
+  expect(frame.clipped).toBe(false);
+  expect(frame.x).toBeGreaterThanOrEqual(0);
+  expect(frame.x + frame.width).toBeLessThanOrEqual(width);
+}
+
+function expectDecorative(app: App, id: string) {
+  const node = app.accessibility(`id:${id}`);
+  expect(node === null || (node.role !== "button" && (node.label ?? "") === "")).toBe(true);
+}
+
+function scrollContaining(app: App, testID: string): LayoutTreeNode | null {
+  const contains = (node: LayoutTreeNode): boolean =>
+    node.testID === testID || node.children.some(contains);
+  const walk = (nodes: LayoutTreeNode[]): LayoutTreeNode | null => {
+    for (const node of nodes) {
+      if (node.type === "scroll" && contains(node)) return node;
+      const nested = walk(node.children);
+      if (nested) return nested;
+    }
+    return null;
+  };
+  return walk(app.layoutTree());
+}
+
+function expectHintShown(app: App, field: "loginHint" | "installHint") {
+  const entries = harnessCatalog().filter((entry) => (entry[field] ?? "").trim().length > 0);
+  expect(entries.length).toBeGreaterThan(0);
+  const texts = app.texts();
+  expect(entries.some((entry) => {
+    const hint = (entry[field] ?? "").trim();
+    return texts.some((text) => text.includes(hint));
+  })).toBe(true);
+}
+
+async function expandCatalog(app: App, field: "loginHint" | "installHint") {
+  const entries = harnessCatalog().filter((entry) => (entry[field] ?? "").trim().length > 0);
+  expect(entries.length).toBeGreaterThan(3);
+  expect(app.count("id:harness-catalog-toggle")).toBe(1);
+  const toggle = () => app.accessibility("id:harness-catalog-toggle");
+  expect(toggle()?.role).toBe("button");
+  expect(toggle()?.expanded).toBe(false);
+  const fourth = entries[3];
+  const otherText = entries
+    .filter((entry) => entry.id !== fourth.id)
+    .flatMap((entry) => [entry.shortName, entry.loginHint ?? "", entry.installHint ?? ""])
+    .join("\n");
+  const candidates = [(fourth[field] ?? "").trim(), fourth.shortName.trim()]
+    .filter((text) => text.length > 0);
+  const needle = candidates.find((text) => !otherText.includes(text)) ?? candidates[0];
+  expect(needle.length).toBeGreaterThan(0);
+  const showsNeedle = () => app.texts().some((text) => text.includes(needle));
+  expect(showsNeedle()).toBe(false);
+  await app.press("id:harness-catalog-toggle");
+  await app.waitUntil(() => toggle()?.expanded === true);
+  const fourthHint = (fourth[field] ?? "").trim();
+  expect(app.texts().some((text) => text.includes(fourth.shortName))).toBe(true);
+  expect(app.texts().some((text) => text.includes(fourthHint))).toBe(true);
+  expect(showsNeedle()).toBe(true);
+  await app.press("id:harness-catalog-toggle");
+  await app.waitUntil(() => toggle()?.expanded === false);
+  expect(showsNeedle()).toBe(false);
+  // Leave the catalog open for callers that assert expanded-only content.
+  await app.press("id:harness-catalog-toggle");
+  await app.waitUntil(() => toggle()?.expanded === true);
+}
 async function chooseModelInDialog(app: App, query: string, expectedTitle: string) {
   await app.press("id:model-picker-input");
   await app.waitUntil(() => app.count("role:option") > 0);
@@ -1197,3 +1267,431 @@ test("HarnessDialog single-model collapse hides both switchers and shows the con
     app.dispose();
   }
 }, 30_000);
+
+test("official icon on ready entries renders rail, dialog and consent icons while keeping labels", async () => {
+  const app = await launch("harness-multi");
+  try {
+    await app.waitFor("id:rail-harness-trigger");
+    expect(app.count("id:rail-harness-icon")).toBe(1);
+    expect(app.shows("id:rail-harness-trigger-text")).toBe(true);
+    expect(app.shows("id:rail-harness-trigger-model")).toBe(true);
+    expect(app.accessibility("id:rail-harness-trigger")?.label).toBe(
+      "分析工具与模型：omp · 纯推理 · loopback / synthetic-model",
+    );
+
+    await app.press("id:rail-harness-trigger");
+    await app.waitFor("id:harness-dialog");
+    expect(app.count("id:harness-dialog-icon")).toBe(1);
+    expect(app.shows("id:harness-dialog-brand")).toBe(true);
+    expect(app.shows("id:rail-harness-active")).toBe(true);
+    expect(app.shows("id:rail-model-active")).toBe(true);
+    expect(app.shows("id:harness-dialog-meta")).toBe(true);
+
+    await app.press("id:rail-harness-select");
+    await app.press("text:codex · 零工具结构化");
+    await app.waitUntil(() => app.storage().selectedKey === DEFAULT_KEY);
+    expect(app.count("id:harness-dialog-icon")).toBe(1);
+    expect(app.shows("id:rail-harness-active")).toBe(true);
+    expect(app.shows("id:harness-dialog-meta")).toBe(true);
+
+    await app.keyboard.press("escape");
+    await app.waitFor("id:harness-dialog", { state: "gone" });
+    expect(app.accessibility("id:rail-harness-trigger")?.label).toBe(
+      "分析工具与模型：codex · 零工具结构化 · 默认模型",
+    );
+
+    await createMind(app);
+    await selectFolder(app);
+    expect(app.count("id:consent-harness-icon")).toBe(1);
+    expect(app.shows("id:rail-harness-trigger")).toBe(true);
+    expect(app.shows("id:rail-harness-trigger-text")).toBe(true);
+    expect(app.shows("id:rail-harness-trigger-model")).toBe(true);
+  } finally {
+    app.dispose();
+  }
+}, 60_000);
+
+test("brand meta line shows shortName and vendor from harnessMeta in the dialog", async () => {
+  const app = await launch("harness-multi");
+  try {
+    await app.waitFor("id:rail-harness-trigger");
+    await app.press("id:rail-harness-trigger");
+    await app.waitFor("id:harness-dialog");
+
+    const omp = harnessMeta("omp");
+    if (omp === null) throw new Error("harnessMeta(omp) returned null");
+    const ompBrand = app.texts("id:harness-dialog-brand").join("");
+    expect(ompBrand.length).toBeGreaterThan(0);
+    expect(ompBrand).toContain(omp.shortName);
+    expect(ompBrand).toContain(omp.vendor);
+
+    await app.press("id:rail-harness-select");
+    await app.press("text:codex · 零工具结构化");
+    await app.waitUntil(() => app.storage().selectedKey === DEFAULT_KEY);
+    const codex = harnessMeta("codex");
+    if (codex === null) throw new Error("harnessMeta(codex) returned null");
+    const codexBrand = app.texts("id:harness-dialog-brand").join("");
+    expect(codexBrand).toContain(codex.shortName);
+    expect(codexBrand).toContain(codex.vendor);
+  } finally {
+    app.dispose();
+  }
+}, 30_000);
+
+test("monogram fallback renders prime-agent initials in rail and dialog with a clean brand line", async () => {
+  const app = await launch("harness-prime");
+  try {
+    await app.waitFor("id:rail-harness-trigger");
+    expect(app.count("id:rail-harness-icon")).toBe(1);
+    const fallback = harnessIconOrFallback("prime-agent");
+    const initials = (fallback.initials ?? "").trim();
+    expect(initials.length).toBeGreaterThan(0);
+    expect(app.texts("id:rail-harness-icon").join("")).toContain(initials);
+
+    await app.press("id:rail-harness-trigger");
+    await app.waitFor("id:harness-dialog");
+    expect(app.count("id:harness-dialog-icon")).toBe(1);
+    expect(app.texts("id:harness-dialog-icon").join("")).toContain(initials);
+
+    const meta = harnessMeta("prime-agent");
+    if (meta === null) throw new Error("harnessMeta(prime-agent) returned null");
+    const brand = app.texts("id:harness-dialog-brand").join("");
+    const parts = [meta.shortName.trim(), meta.vendor.trim()].filter((part) => part.length > 0);
+    for (const part of parts) expect(brand).toContain(part);
+    const trimmed = brand.trim();
+    if (trimmed.length > 0) {
+      expect(trimmed.startsWith("·")).toBe(false);
+      expect(trimmed.endsWith("·")).toBe(false);
+      expect(trimmed.includes("· ·")).toBe(false);
+    }
+  } finally {
+    app.dispose();
+  }
+}, 30_000);
+
+for (const [width, height] of [[860, 760], [360, 680]] as const) {
+  for (const scenario of ["harness-multi", "harness-prime"] as const) {
+    test(`${scenario} icons and brand stay unclipped at ${width}x${height}`, async () => {
+      const app = await launch(scenario, { width, height });
+      try {
+        await app.waitFor("id:rail-harness-trigger");
+        for (const id of ["rail-harness-trigger", "rail-harness-icon", "rail-harness-trigger-text", "rail-harness-trigger-model"]) {
+          expectUnclipped(app, id, width);
+        }
+        await app.press("id:rail-harness-trigger");
+        await app.waitFor("id:harness-dialog");
+        for (const id of ["harness-dialog-icon", "harness-dialog-brand"]) {
+          expectUnclipped(app, id, width);
+        }
+        await app.keyboard.press("escape");
+        await app.waitFor("id:harness-dialog", { state: "gone" });
+
+        await createMind(app);
+        await selectFolder(app);
+        expectUnclipped(app, "consent-harness-icon", width);
+      } finally {
+        app.dispose();
+      }
+    }, 60_000);
+  }
+}
+
+test("codex rail icon stays inside the 360x680 narrow rail after selecting codex", async () => {
+  const app = await launch("harness-multi", { width: 360, height: 680 });
+  try {
+    await app.waitFor("id:rail-harness-trigger");
+    await app.press("id:rail-harness-trigger");
+    await app.waitFor("id:harness-dialog");
+    await app.press("id:rail-harness-select");
+    await app.press("text:codex · 零工具结构化");
+    await app.waitUntil(() => app.storage().selectedKey === DEFAULT_KEY);
+    await app.press("id:harness-dialog-close");
+    await app.waitFor("id:harness-dialog", { state: "gone" });
+    await app.waitFor("id:rail-harness-trigger");
+    expect(app.count("id:rail-harness-icon")).toBe(1);
+    expectUnclipped(app, "rail-harness-icon", 360);
+  } finally {
+    app.dispose();
+  }
+}, 60_000);
+
+test("unknown harness id renders an initials monogram in rail and dialog with no brand meta", async () => {
+  const app = await launch("harness-unknown");
+  try {
+    await app.waitFor("id:rail-harness-trigger");
+    expect(app.count("id:rail-harness-icon")).toBe(1);
+    const initials = (harnessIconOrFallback("unknown-harness").initials ?? "").trim();
+    expect(initials.length).toBeGreaterThan(0);
+    const railTexts = app.texts().join("\n");
+    expect(railTexts).toContain(initials);
+
+    await app.press("id:rail-harness-trigger");
+    await app.waitFor("id:harness-dialog");
+    expect(app.count("id:harness-dialog-icon")).toBe(1);
+    expect(app.texts("id:harness-dialog-icon").join("")).toContain(initials);
+    const brand = app.texts("id:harness-dialog-brand").join("").trim();
+    expect(brand).toBe("");
+    const joined = app.texts().join(" ");
+    for (const forbidden of ["undefined", "null", "Error"]) {
+      expect(joined).not.toContain(forbidden);
+    }
+  } finally {
+    app.dispose();
+  }
+}, 30_000);
+
+test("keyboard reaches the rail trigger and escapes the dialog while icons stay decorative", async () => {
+  const app = await launch("harness-refresh");
+  try {
+    await app.waitFor("id:rail-harness-trigger");
+    expectDecorative(app, "rail-harness-icon");
+    await app.waitFor("id:name");
+    await app.type("id:name", NAME);
+    await app.keyboard.press("shift+tab");
+    await app.keyboard.press("enter");
+    await app.waitFor("id:harness-dialog");
+    expect(app.count("id:harness-dialog-icon")).toBe(1);
+    expectDecorative(app, "harness-dialog-icon");
+    for (let step = 0; step < 4; step++) {
+      await app.keyboard.press("tab");
+      expectDecorative(app, "harness-dialog-icon");
+    }
+    await app.keyboard.press("escape");
+    await app.waitFor("id:harness-dialog", { state: "gone" });
+
+    await createMind(app);
+    await selectFolder(app);
+    expect(app.count("id:consent-harness-icon")).toBe(1);
+    expectDecorative(app, "consent-harness-icon");
+  } finally {
+    app.dispose();
+  }
+}, 60_000);
+
+test("auth-missing unavailable state shows sanitized login hints and an expandable catalog", async () => {
+  const app = await launch("harness-auth");
+  try {
+    await app.waitFor("id:onboarding-harness-unavailable");
+    await app.press("id:onboarding-harness-open");
+    await app.waitFor("id:harness-dialog");
+    expect(app.count("id:harness-unavailable-hints")).toBe(1);
+    expect(app.shows("id:rail-harness-unavailable")).toBe(true);
+    expect(app.texts()).toContain("本机 harness 的认证当前不可用，这次请求没有发出。请完成登录后重新检测。");
+    expect(app.texts()).toContain("已隐藏本地路径、密钥与不可用模型列表。");
+    expectHintShown(app, "loginHint");
+    const joined = app.texts().join(" ");
+    for (const forbidden of ["HOST_AUTH_UNAVAILABLE", "/private", "token=", "secret"]) {
+      expect(joined).not.toContain(forbidden);
+    }
+    await expandCatalog(app, "loginHint");
+    const expanded = app.texts().join(" ");
+    for (const forbidden of ["HOST_AUTH_UNAVAILABLE", "/private", "token=", "secret"]) {
+      expect(expanded).not.toContain(forbidden);
+    }
+  } finally {
+    app.dispose();
+  }
+}, 30_000);
+
+test("unavailable state shows sanitized install hints and an expandable catalog", async () => {
+  const app = await launch("harness-unavailable");
+  try {
+    await app.waitFor("id:onboarding-harness-unavailable");
+    await app.press("id:onboarding-harness-open");
+    await app.waitFor("id:harness-dialog");
+    expect(app.count("id:harness-unavailable-hints")).toBe(1);
+    expect(app.shows("id:rail-harness-unavailable")).toBe(true);
+    expectHintShown(app, "installHint");
+    const joined = app.texts().join(" ");
+    for (const forbidden of ["REFUSED", "/private", "token=", "secret"]) {
+      expect(joined).not.toContain(forbidden);
+    }
+    await expandCatalog(app, "installHint");
+    const expanded = app.texts().join(" ");
+    for (const forbidden of ["REFUSED", "/private", "token=", "secret"]) {
+      expect(expanded).not.toContain(forbidden);
+    }
+  } finally {
+    app.dispose();
+  }
+}, 30_000);
+
+test("unavailable hints stay unclipped and scrollable at 360x680", async () => {
+  for (const [scenario, field] of [
+    ["harness-auth", "loginHint"],
+    ["harness-unavailable", "installHint"],
+  ] as const) {
+    const app = await launch(scenario, { width: 360, height: 680 });
+    try {
+      await app.waitFor("id:onboarding-harness-unavailable");
+      await app.press("id:onboarding-harness-open");
+      await app.waitFor("id:harness-dialog");
+      expect(app.count("id:harness-unavailable-hints")).toBe(1);
+      expectUnclipped(app, "harness-unavailable-hints", 360);
+      const scroll = scrollContaining(app, "harness-unavailable-hints");
+      expect(scroll).not.toBeNull();
+      if (scroll) {
+        expect(scroll.frame.x).toBeGreaterThanOrEqual(0);
+        expect(scroll.frame.x + scroll.frame.width).toBeLessThanOrEqual(360);
+        expect(scroll.frame.y).toBeGreaterThanOrEqual(0);
+        expect(scroll.frame.y + scroll.frame.height).toBeLessThanOrEqual(680);
+      }
+      await expandCatalog(app, field);
+      const expandedHints = app.layout("id:harness-unavailable-hints");
+      expect(expandedHints).not.toBeNull();
+      if (!expandedHints) throw new Error("missing layout for harness-unavailable-hints");
+      expect(expandedHints.hidden).toBe(false);
+      expect(expandedHints.x).toBeGreaterThanOrEqual(0);
+      expect(expandedHints.x + expandedHints.width).toBeLessThanOrEqual(360);
+      const expandedScroll = scrollContaining(app, "harness-unavailable-hints");
+      expect(expandedScroll).not.toBeNull();
+      if (expandedScroll) {
+        expect(expandedScroll.testID).toBe("harness-dialog-scroll");
+        expect(expandedScroll.clipped).toBe(false);
+        expect(expandedScroll.frame.x).toBeGreaterThanOrEqual(0);
+        expect(expandedScroll.frame.x + expandedScroll.frame.width).toBeLessThanOrEqual(360);
+        expect(expandedScroll.frame.y).toBeGreaterThanOrEqual(0);
+        expect(expandedScroll.frame.y + expandedScroll.frame.height).toBeLessThanOrEqual(680);
+      }
+      expectUnclipped(app, "harness-dialog-close", 360);
+      expectUnclipped(app, "rail-harness-refresh", 360);
+      await app.keyboard.press("escape");
+      await app.waitFor("id:harness-dialog", { state: "gone" });
+    } finally {
+      app.dispose();
+    }
+  }
+}, 60_000);
+
+function expectIconSubtree(app: App, testID: string, monogram: boolean) {
+  const find = (nodes: LayoutTreeNode[]): LayoutTreeNode | null => {
+    for (const node of nodes) {
+      if (node.testID === testID) return node;
+      const nested = find(node.children);
+      if (nested) return nested;
+    }
+    return null;
+  };
+  const node = find(app.layoutTree());
+  expect(node).not.toBeNull();
+  if (!node) throw new Error(`missing layout node ${testID}`);
+  const types: string[] = [];
+  const collect = (current: LayoutTreeNode) => {
+    types.push(current.type);
+    for (const child of current.children) collect(child);
+  };
+  collect(node);
+  if (monogram) expect(types).toContain("text");
+  else expect(types).not.toContain("text");
+}
+
+test("official harness icons render no monogram text while fallbacks render initials", async () => {
+  const official = await launch("harness-multi");
+  try {
+    await official.waitFor("id:rail-harness-trigger");
+    expectIconSubtree(official, "rail-harness-icon", false);
+    await official.press("id:rail-harness-trigger");
+    await official.waitFor("id:harness-dialog");
+    expectIconSubtree(official, "harness-dialog-icon", false);
+    await official.press("id:rail-harness-select");
+    await official.press("text:codex · 零工具结构化");
+    await official.waitUntil(() => official.storage().selectedKey === DEFAULT_KEY);
+    expectIconSubtree(official, "harness-dialog-icon", false);
+    await official.press("id:harness-dialog-close");
+    await official.waitFor("id:harness-dialog", { state: "gone" });
+    expectIconSubtree(official, "rail-harness-icon", false);
+  } finally {
+    official.dispose();
+  }
+
+  for (const [scenario, entry] of [
+    ["harness-prime", "prime-agent"],
+    ["harness-unknown", "unknown-harness"],
+  ] as const) {
+    const app = await launch(scenario);
+    try {
+      await app.waitFor("id:rail-harness-trigger");
+      const initials = (harnessIconOrFallback(entry).initials ?? "").trim();
+      expect(initials.length).toBeGreaterThan(0);
+      expectIconSubtree(app, "rail-harness-icon", true);
+      expect(app.texts().join("\n")).toContain(initials);
+      await app.press("id:rail-harness-trigger");
+      await app.waitFor("id:harness-dialog");
+      expectIconSubtree(app, "harness-dialog-icon", true);
+      expect(app.texts().join("\n")).toContain(initials);
+    } finally {
+      app.dispose();
+    }
+  }
+}, 120_000);
+
+test("catalog hints stay free of local paths, credentials and raw error codes", () => {
+  const forbidden = [
+    "/Users/",
+    "/private/",
+    "C:\\",
+    "token=",
+    "Bearer ",
+    "api_key",
+    "HOST_AUTH_UNAVAILABLE",
+    "REFUSED",
+    "PROBE_",
+    "UNTRUSTED_",
+  ];
+  let loginHints = 0;
+  let installHints = 0;
+  for (const entry of harnessCatalog()) {
+    for (const raw of [entry.loginHint, entry.installHint]) {
+      const hint = (raw ?? "").trim();
+      if (hint.length === 0) continue;
+      for (const marker of forbidden) {
+        expect(hint.includes(marker)).toBe(false);
+      }
+    }
+    if ((entry.loginHint ?? "").trim().length > 0) loginHints++;
+    if ((entry.installHint ?? "").trim().length > 0) installHints++;
+  }
+  expect(loginHints).toBeGreaterThan(0);
+  expect(installHints).toBeGreaterThan(0);
+});
+
+for (const [width, height] of [[860, 760], [360, 680]] as const) {
+  for (const [scenario, field] of [
+    ["harness-auth", "loginHint"],
+    ["harness-unavailable", "installHint"],
+  ] as const) {
+    test(`${scenario} hints render below the privacy line at ${width}x${height}`, async () => {
+      const app = await launch(scenario, { width, height });
+      try {
+        await app.waitFor("id:onboarding-harness-unavailable");
+        await app.press("id:onboarding-harness-open");
+        await app.waitFor("id:harness-dialog");
+        const unavailable = app.layout("id:rail-harness-unavailable");
+        const privacy = app.layout("id:harness-unavailable-privacy");
+        const hints = app.layout("id:harness-unavailable-hints");
+        expect(unavailable).not.toBeNull();
+        expect(privacy).not.toBeNull();
+        expect(hints).not.toBeNull();
+        if (!unavailable || !privacy || !hints) throw new Error("missing unavailable layout");
+        expect(unavailable.y).toBeLessThan(privacy.y);
+        expect(privacy.y).toBeLessThan(hints.y);
+
+        const texts = app.texts();
+        const privacyIndex = texts.findIndex((text) =>
+          text.includes("已隐藏本地路径、密钥与不可用模型列表。")
+        );
+        expect(privacyIndex).toBeGreaterThanOrEqual(0);
+        const rendered = harnessCatalog()
+          .filter((entry) => (entry[field] ?? "").trim().length > 0)
+          .slice(0, 3);
+        const hintIndexes = rendered
+          .map((entry) => texts.findIndex((text) => text.includes((entry[field] ?? "").trim())))
+          .filter((index) => index >= 0);
+        expect(hintIndexes.length).toBeGreaterThan(0);
+        expect(Math.min(...hintIndexes)).toBeGreaterThan(privacyIndex);
+      } finally {
+        app.dispose();
+      }
+    }, 60_000);
+  }
+}

@@ -26,6 +26,10 @@ import {
   HubSession,
   closeHub,
   discoverHarnesses,
+  harnessCatalog,
+  harnessIcon,
+  harnessIconOrFallback,
+  harnessMeta,
   isPreflightRefusalCode,
   mapDiscovery,
   mapModelCatalog,
@@ -965,4 +969,127 @@ test("openSession fails closed on non-denyAll permission modes and exposes zero 
   for (const forbidden of ["resumeToken", "steer", "onApproval", "attachments"]) {
     expect(forbidden in session).toBe(false);
   }
+});
+
+test("static brand wrappers run without opening or discovering the hub", () => {
+  const originalOpen = AgentsHub.open;
+  const originalDiscover = AgentsHub.prototype.discover;
+  let openCalls = 0;
+  let discoverCalls = 0;
+  AgentsHub.open = async () => {
+    openCalls += 1;
+    throw new Error("static brand API must not open the hub");
+  };
+  AgentsHub.prototype.discover = async () => {
+    discoverCalls += 1;
+    throw new Error("static brand API must not discover");
+  };
+  try {
+    expect(harnessCatalog().length).toBeGreaterThan(0);
+    expect(harnessMeta("codex")).not.toBeNull();
+    expect(harnessIcon("codex")).not.toBeNull();
+    expect(harnessIconOrFallback("no-such-harness", "Unknown Harness").kind).toBe("fallback");
+    expect(openCalls).toBe(0);
+    expect(discoverCalls).toBe(0);
+  } finally {
+    AgentsHub.open = originalOpen;
+    AgentsHub.prototype.discover = originalDiscover;
+  }
+});
+
+test("harnessCatalog returns a non-empty catalog with codex, claude and omp", () => {
+  const catalog = harnessCatalog();
+  expect(catalog.length).toBeGreaterThan(0);
+  const ids = catalog.map((entry) => entry.id);
+  expect(ids).toContain("codex");
+  expect(ids).toContain("claude");
+  expect(ids).toContain("omp");
+});
+
+test("harnessMeta returns codex presentation metadata and null for unknown ids", () => {
+  const meta = harnessMeta("codex");
+  expect(meta === null).toBe(false);
+  if (meta === null) throw new Error("harnessMeta(codex) returned null");
+  expect(meta.id).toBe("codex");
+  expect(meta.shortName.length).toBeGreaterThan(0);
+  expect(meta.vendor.length).toBeGreaterThan(0);
+  expect(meta.accentColor.light.length).toBeGreaterThan(0);
+  expect(typeof meta.loginHint).toBe("string");
+  expect(typeof meta.installHint).toBe("string");
+  expect((meta.loginHint ?? "").length).toBeGreaterThan(0);
+  expect((meta.installHint ?? "").length).toBeGreaterThan(0);
+  expect(typeof meta.hasOfficialIcon).toBe("boolean");
+  expect(meta.hasOfficialIcon).toBe(true);
+  expect(harnessMeta("claude-code")?.id).toBe("claude");
+  expect(harnessMeta("no-such-harness")).toBeNull();
+});
+
+test("harnessIcon returns official codex paths and null for unknown ids", () => {
+  const meta = harnessMeta("codex");
+  expect(meta !== null && meta.hasOfficialIcon).toBe(true);
+  const icon = harnessIcon("codex");
+  expect(icon === null).toBe(false);
+  if (icon === null) throw new Error("harnessIcon(codex) returned null");
+  expect(icon.kind).toBe("official");
+  expect(icon.viewBox.length).toBeGreaterThan(0);
+  expect(icon.paths.length).toBeGreaterThan(0);
+  expect(icon.paths.every((path) => path.d.length > 0)).toBe(true);
+  expect(icon.svg.length).toBeGreaterThan(0);
+  expect(harnessIcon("no-such-harness")).toBeNull();
+});
+
+test("harnessIconOrFallback returns a monogram fallback when no official icon exists", () => {
+  const fallbackEntry = harnessCatalog().find((entry) => !entry.hasOfficialIcon);
+  expect(fallbackEntry === undefined).toBe(false);
+  if (fallbackEntry === undefined) throw new Error("catalog has no fallback harness");
+  const fallback = harnessIconOrFallback(fallbackEntry.id);
+  expect(fallback.kind).toBe("fallback");
+  expect(fallback.paths.length).toBe(0);
+  expect(typeof fallback.initials).toBe("string");
+  expect((fallback.initials ?? "").length).toBeGreaterThan(0);
+
+  const unknown = harnessIconOrFallback("no-such-harness", "Unknown Harness");
+  expect(unknown.kind).toBe("fallback");
+  expect(unknown.paths.length).toBe(0);
+  expect(unknown.initials).toBe("UH");
+
+  const omp = harnessIconOrFallback("omp", "oh-my-pi");
+  expect(omp.kind).toBe("official");
+  expect(omp.paths.length).toBeGreaterThan(0);
+});
+
+test("static brand wrappers return defensive copies", () => {
+  const catalogBaseline = harnessCatalog();
+  const catalog = harnessCatalog();
+  const codexEntry = catalog.find((entry) => entry.id === "codex");
+  if (codexEntry === undefined) throw new Error("codex entry missing");
+  codexEntry.shortName = "MUTATED";
+  codexEntry.aliases.push("mutated-alias");
+  codexEntry.accentColor.light = "#000000";
+  expect(harnessCatalog()).toEqual(catalogBaseline);
+
+  const metaBaseline = harnessMeta("codex");
+  const meta = harnessMeta("codex");
+  if (metaBaseline === null || meta === null) throw new Error("codex metadata missing");
+  meta.shortName = "MUTATED";
+  meta.aliases.push("mutated-alias");
+  meta.accentColor.light = "#000000";
+  expect(harnessMeta("codex")).toEqual(metaBaseline);
+
+  const iconBaseline = harnessIcon("codex");
+  const icon = harnessIcon("codex");
+  if (iconBaseline === null || icon === null) throw new Error("codex icon missing");
+  if (icon.paths.length === 0) throw new Error("codex icon has no paths");
+  icon.viewBox = "MUTATED";
+  icon.svg = "MUTATED";
+  icon.paths[0].d = "MUTATED";
+  icon.paths.push({ d: "MUTATED", fillRule: "nonzero", stroke: false, strokeWidth: null });
+  expect(harnessIcon("codex")).toEqual(iconBaseline);
+
+  const fallbackBaseline = harnessIconOrFallback("no-such-harness", "Unknown Harness");
+  const fallback = harnessIconOrFallback("no-such-harness", "Unknown Harness");
+  fallback.viewBox = "MUTATED";
+  fallback.initials = "MUTATED";
+  fallback.paths.push({ d: "MUTATED", fillRule: "nonzero", stroke: false, strokeWidth: null });
+  expect(harnessIconOrFallback("no-such-harness", "Unknown Harness")).toEqual(fallbackBaseline);
 });
