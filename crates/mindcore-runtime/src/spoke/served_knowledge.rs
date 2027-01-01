@@ -2838,8 +2838,14 @@ impl MindKnowledgePort {
         self.store.get_scoped_knowledge_entry(scope, entry_id).await
     }
 
-    /// Bring the collection's projection to its published heads for one authorized caller,
-    /// without listing the rows: the catch-up the standard get runs before reading L0 cards.
+    /// Verify the collection's projection freshness for one authorized caller, without listing
+    /// the rows: the read-only check the standard get runs before reading L0 cards. It writes no
+    /// SQLite or Git state; under a writable access mode it enumerates the published heads and
+    /// verifies each cursor against its chain, compiler stamp and index readiness, while a
+    /// read-only access mode verifies the projection's cursor rows against the read-only head. A
+    /// stale projection refuses with `details.reason = "projection_lag"`, a pending derived refresh
+    /// with `"projection_refresh_pending"`, and a cursor/head conflict with `"projection_desync"`.
+    /// Publication and explicit recovery own catch-up and derived-evidence refresh.
     pub async fn ensure(&self, scope: &Scope, collection: &str) -> SpokeResult<()> {
         let admitted = match self.authorize(scope, &[KNOWLEDGE_READ]).await {
             SpokeResult::Ok(admitted) => admitted,
