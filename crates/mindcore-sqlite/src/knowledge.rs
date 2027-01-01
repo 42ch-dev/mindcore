@@ -869,8 +869,7 @@ pub async fn list_entries_page_internal(
         None
     };
     if let SpokeResult::Reject(reject) =
-        hydrate_cognition_records(&mut **tx, collection, &mut stored, &SnapshotSeam::default())
-            .await
+        hydrate_cognition_records(tx, collection, &mut stored, &SnapshotSeam::default()).await
     {
         return SpokeResult::Reject(reject);
     }
