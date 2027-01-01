@@ -1562,3 +1562,128 @@ test("unavailable hints stay unclipped and scrollable at 360x680", async () => {
     }
   }
 }, 60_000);
+
+function expectIconSubtree(app: App, testID: string, kind: "canvas" | "text") {
+  const find = (nodes: LayoutTreeNode[]): LayoutTreeNode | null => {
+    for (const node of nodes) {
+      if (node.testID === testID) return node;
+      const nested = find(node.children);
+      if (nested) return nested;
+    }
+    return null;
+  };
+  const node = find(app.layoutTree());
+  expect(node).not.toBeNull();
+  if (!node) throw new Error(`missing layout node ${testID}`);
+  const types: string[] = [];
+  const collect = (current: LayoutTreeNode) => {
+    types.push(current.type);
+    for (const child of current.children) collect(child);
+  };
+  collect(node);
+  expect(types).toContain(kind);
+  expect(types).not.toContain(kind === "canvas" ? "text" : "canvas");
+}
+
+test("official harness icons render canvas subtrees while monogram fallbacks render text", async () => {
+  const official = await launch("harness-multi");
+  try {
+    await official.waitFor("id:rail-harness-trigger");
+    expectIconSubtree(official, "rail-harness-icon", "canvas");
+    await official.press("id:rail-harness-trigger");
+    await official.waitFor("id:harness-dialog");
+    expectIconSubtree(official, "harness-dialog-icon", "canvas");
+    await official.press("id:rail-harness-select");
+    await official.press("text:codex · 零工具结构化");
+    await official.waitUntil(() => official.storage().selectedKey === DEFAULT_KEY);
+    expectIconSubtree(official, "harness-dialog-icon", "canvas");
+    await official.press("id:harness-dialog-close");
+    await official.waitFor("id:harness-dialog", { state: "gone" });
+    expectIconSubtree(official, "rail-harness-icon", "canvas");
+  } finally {
+    official.dispose();
+  }
+
+  for (const scenario of ["harness-prime", "harness-unknown"] as const) {
+    const app = await launch(scenario);
+    try {
+      await app.waitFor("id:rail-harness-trigger");
+      expectIconSubtree(app, "rail-harness-icon", "text");
+      await app.press("id:rail-harness-trigger");
+      await app.waitFor("id:harness-dialog");
+      expectIconSubtree(app, "harness-dialog-icon", "text");
+    } finally {
+      app.dispose();
+    }
+  }
+}, 120_000);
+
+test("every catalog hint redacts local paths, credentials and raw error codes", () => {
+  const forbidden = [
+    "/Users/",
+    "/private/",
+    "C:\\",
+    "~/",
+    "token=",
+    "secret",
+    "Bearer ",
+    "api_key",
+    "HOST_AUTH_UNAVAILABLE",
+    "REFUSED",
+    "PROBE_",
+    "UNTRUSTED_",
+  ];
+  let loginHints = 0;
+  let installHints = 0;
+  for (const entry of harnessCatalog()) {
+    for (const raw of [entry.loginHint, entry.installHint]) {
+      const hint = (raw ?? "").trim();
+      if (hint.length === 0) continue;
+      for (const marker of forbidden) {
+        expect(hint.includes(marker)).toBe(false);
+      }
+    }
+    if ((entry.loginHint ?? "").trim().length > 0) loginHints++;
+    if ((entry.installHint ?? "").trim().length > 0) installHints++;
+  }
+  expect(loginHints).toBeGreaterThan(0);
+  expect(installHints).toBeGreaterThan(0);
+});
+
+for (const [width, height] of [[860, 760], [360, 680]] as const) {
+  for (const [scenario, field] of [
+    ["harness-auth", "loginHint"],
+    ["harness-unavailable", "installHint"],
+  ] as const) {
+    test(`${scenario} hints render below the privacy line at ${width}x${height}`, async () => {
+      const app = await launch(scenario, { width, height });
+      try {
+        await app.waitFor("id:onboarding-harness-unavailable");
+        await app.press("id:onboarding-harness-open");
+        await app.waitFor("id:harness-dialog");
+        const unavailable = app.layout("id:rail-harness-unavailable");
+        const hints = app.layout("id:harness-unavailable-hints");
+        expect(unavailable).not.toBeNull();
+        expect(hints).not.toBeNull();
+        if (!unavailable || !hints) throw new Error("missing unavailable layout");
+        expect(unavailable.y).toBeLessThan(hints.y);
+
+        const texts = app.texts();
+        const privacyIndex = texts.findIndex((text) =>
+          text.includes("已隐藏本地路径、密钥与不可用模型列表。")
+        );
+        expect(privacyIndex).toBeGreaterThanOrEqual(0);
+        const rendered = harnessCatalog()
+          .filter((entry) => (entry[field] ?? "").trim().length > 0)
+          .slice(0, 3);
+        const hintIndexes = rendered
+          .map((entry) => texts.findIndex((text) => text.includes((entry[field] ?? "").trim())))
+          .filter((index) => index >= 0);
+        expect(hintIndexes.length).toBeGreaterThan(0);
+        expect(Math.min(...hintIndexes)).toBeGreaterThan(privacyIndex);
+      } finally {
+        app.dispose();
+      }
+    }, 60_000);
+  }
+}
