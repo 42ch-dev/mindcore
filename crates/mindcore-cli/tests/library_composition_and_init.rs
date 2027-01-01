@@ -1529,6 +1529,7 @@ fn composed_reasoner_unlocks_absorb_and_deliberate_cli_and_mcp() {
                     file: None,
                     evidence_json: Some(evidence.to_string()),
                     timeout_ms: Some(5000),
+                    idempotency_key: None,
                 },
             )
             .expect("cli deliberate");
