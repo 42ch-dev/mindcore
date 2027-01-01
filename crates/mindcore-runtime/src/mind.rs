@@ -7598,9 +7598,10 @@ impl Mind {
         }
     }
 
-    /// Live admission for a keyed replay: the space `recall` and `knowledge_write` grants a
-    /// deliberate write needs, then the lifecycle/freeze gate a fresh effect passes. A committed
-    /// receipt answers its stored outcome only while the caller still passes it.
+    /// Live admission for a keyed replay: the space `recall`, `knowledge_read` and
+    /// `knowledge_write` grants a deliberate read and write need, then the lifecycle/freeze gate
+    /// a fresh effect passes. A committed receipt answers its stored outcome only while the
+    /// caller still passes it.
     #[cfg(feature = "deliberation")]
     async fn admit_deliberate_live(
         &self,
@@ -7612,7 +7613,7 @@ impl Mind {
                 transaction,
                 &principal(&self.caller),
                 self.row.id.as_str(),
-                &["recall", "knowledge_write"],
+                &["recall", "knowledge_read", "knowledge_write"],
             )
             .await
         {

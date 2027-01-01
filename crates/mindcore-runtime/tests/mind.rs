@@ -10371,9 +10371,9 @@ async fn set_owner_capabilities(store: &MindStore, space_id: &str, capabilities:
     .expect("update the owner's capabilities");
 }
 
-/// A keyed deliberate replay rechecks the live `recall` and `knowledge_write` grants and the
-/// freeze gate: a refused replay never answers the stored outcome, and an authorized one still
-/// answers it with zero provider calls.
+/// A keyed deliberate replay rechecks the live `recall`, `knowledge_read` and `knowledge_write`
+/// grants and the freeze gate: a refused replay never answers the stored outcome, and an
+/// authorized one still answers it with zero provider calls.
 #[tokio::test]
 async fn a_keyed_deliberate_replay_rechecks_live_grants_and_freeze() {
     let (_dir, store) = fixture().await;
@@ -10417,7 +10417,7 @@ async fn a_keyed_deliberate_replay_rechecks_live_grants_and_freeze() {
         "knowledge_write",
         "admin",
     ];
-    for capability in ["recall", "knowledge_write"] {
+    for capability in ["recall", "knowledge_read", "knowledge_write"] {
         // `admin` implies every capability, so a revocation that narrows one capability
         // withdraws `admin` alongside it.
         let revoked: Vec<&str> = all
@@ -10445,6 +10445,11 @@ async fn a_keyed_deliberate_replay_rechecks_live_grants_and_freeze() {
         value_of(&restored),
         value_of(&first),
         "the replay resumes once the grants are live again"
+    );
+    assert_eq!(
+        reasoner.calls.load(Ordering::SeqCst),
+        1,
+        "the restored replay calls no additional provider"
     );
 
     freeze_space(&store, created.id.as_str()).await;
