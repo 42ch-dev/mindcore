@@ -154,6 +154,7 @@ spacing:
   24: 96px
 
 rounded:
+  xs: 4px
   sm: 8px
   md: 12px
   lg: 16px
@@ -417,7 +418,7 @@ Component tokens are in the frontmatter `components:` map. Controls take `rounde
 - **Tag**: an accent pill on the tag bed for 「新增」 and 「更新」, plus workbench state tags on the same pill shape — accent `硬约束`, `认知判断` and the add dialog's `手动补充` marker, and quiet neutral tags on `background-200` with a `gray-400` border for source labels and outlined `已撤回` badges on paper fill. A count stays plain text, never a pill.
 - **Run bar**: a sunken, control-bordered panel holding a title, one sentence and the list of documents; a document is an open ring until it settles and a filled accent ring after.
 
-- **Harness brand mark** (`ui/HarnessIcon.tsx`): a purely decorative mark (never focusable, never in Tab order, no accessible label, never carrying state by color alone). An official harness icon renders its catalog path set on Native Shell `<Canvas>` with `Path2D` from a 24×24 viewBox scaled proportionally to the target size, honoring each path's `fillRule`, `stroke` and `strokeWidth`; its color comes only from the harness's light `accentColor.light` (missing or empty falls back to `gray-800`), and `accentColor.dark` is never read. When `hasOfficialIcon === false` or `paths` is empty, it renders an initials monogram badge: `initials` text on `background-200` with a 1px `gray-400` border, a 4px radius and `gray-800` or the light `accentColor.light` text. Three entries mount the mark: `RailHarness` (`rail-harness-icon`, 16px when ready with a selected harness), `Consent` (`consent-harness-icon`, 16px beside `consent-active-harness`) and the `分析工具与模型` dialog's ready state (`harness-dialog-icon`, 18px beside `rail-harness-active`).
+- **Harness brand mark** (`ui/HarnessIcon.tsx`): a purely decorative mark (never focusable, never in Tab order, no accessible label, never carrying state by color alone). An official harness icon renders its catalog path set on Native Shell `<Canvas>` with `Path2D` from a 24×24 viewBox scaled proportionally to the target size, honoring each path's `fillRule`, `stroke` and `strokeWidth`; its color comes only from the harness's light `accentColor.light` (missing or empty falls back to `gray-800`), and `accentColor.dark` is never read. When `hasOfficialIcon === false` or `paths` is empty, it renders an initials monogram badge: `initials` text on `background-200` with a 1px `gray-400` border, the `rounded.xs` radius and `gray-800` or the light `accentColor.light` text. Three entries mount the mark: `RailHarness` (`rail-harness-icon`, 16px when ready with a selected harness), `Consent` (`consent-harness-icon`, 16px beside `consent-active-harness`) and the `分析工具与模型` dialog's ready state (`harness-dialog-icon`, 18px beside `rail-harness-active`).
 
 ### States
 
