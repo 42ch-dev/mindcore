@@ -13,6 +13,7 @@ use serde_json::json;
 
 use crate::error::{SpokeRejectCode, invalid_input, resolve};
 use crate::types::validate_text;
+use crate::write::validate_key;
 
 /// How the host asks for one deliberation.
 #[derive(Debug, Clone, JsObject)]
@@ -80,6 +81,9 @@ pub(crate) async fn deliberate(
         timeout_ms,
         idempotency_key,
     } = input;
+    if let Some(key) = idempotency_key.as_deref() {
+        validate_key(key)?;
+    }
     if timeout_ms == 0 {
         return Err(invalid_input(
             "TIMEOUT_INVALID",

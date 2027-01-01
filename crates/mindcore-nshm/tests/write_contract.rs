@@ -434,6 +434,34 @@ async fn every_write_requires_a_caller_key() {
     host.shutdown().await;
 }
 
+#[cfg(feature = "deliberation")]
+#[tokio::test]
+async fn deliberate_requires_a_valid_caller_key() {
+    let host = host().await;
+    let over_long = "k".repeat(129);
+    for key in ["", over_long.as_str(), "key\u{7}one"] {
+        let (code, details) = refused(
+            MindHandle::deliberate(
+                host.handle.clone(),
+                mindcore_nshm::DeliberateInput {
+                    target: json!({}),
+                    evidence: vec![mindcore_nshm::DeliberateEvidenceInput {
+                        id: "ev_test".to_owned(),
+                        text: "the gate test passed on this commit".to_owned(),
+                    }],
+                    timeout_ms: 5_000,
+                    idempotency_key: Some(key.to_owned()),
+                },
+            )
+            .await
+            .expect_err("an invalid key is refused"),
+        );
+        assert_eq!(code, "INVALID_INPUT");
+        assert_eq!(details["reason"], "IDEMPOTENCY_KEY_INVALID", "{key:?}");
+    }
+    host.shutdown().await;
+}
+
 #[tokio::test]
 async fn a_repeated_capture_key_replays_one_receipt_and_classifies_one_candidate() {
     let host = host().await;
