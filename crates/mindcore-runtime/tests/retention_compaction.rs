@@ -203,15 +203,17 @@ fn candidate(space: &str, candidate_id: &str, state: CandidateState) -> MemoryCa
     }
 }
 
+type ReceiptRow = (
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
 #[derive(Debug, PartialEq)]
 struct RowState {
-    receipts: Vec<(
-        String,
-        String,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-    )>,
+    receipts: Vec<ReceiptRow>,
     journal: Vec<(String, String, String, Option<String>)>,
     candidates: Vec<(String, String, Option<String>)>,
 }
