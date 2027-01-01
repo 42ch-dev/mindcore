@@ -587,6 +587,29 @@ where
     }
 }
 
+/// Deletes every knowledge vector of one entry across all embedding identities.
+pub async fn delete_knowledge_entry_vectors<'e, E>(
+    executor: E,
+    collection: &str,
+    entry_id: &str,
+) -> SpokeResult<u64>
+where
+    E: Executor<'e, Database = Sqlite>,
+{
+    let deleted =
+        sqlx::query("DELETE FROM knowledge_vectors WHERE collection = ?1 AND entry_id = ?2")
+            .bind(collection)
+            .bind(entry_id)
+            .execute(executor)
+            .await;
+    match deleted {
+        Ok(deleted) => SpokeResult::Ok(deleted.rows_affected()),
+        Err(error) => internal(format!(
+            "knowledge entry vectors could not be deleted: {error}"
+        )),
+    }
+}
+
 /// Deletes every stored knowledge vector under one identity hash.
 pub async fn delete_knowledge_identity_vectors<'e, E>(
     executor: E,

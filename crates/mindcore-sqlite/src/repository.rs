@@ -1268,6 +1268,23 @@ impl<'r> sqlx::FromRow<'r, sqlx::sqlite::SqliteRow> for JournalRow {
     }
 }
 
+/// Retention counters for one space, read before or after bounded compaction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RetentionStats {
+    pub pending_receipts: u64,
+    pub settled_receipts: u64,
+    pub settled_receipts_with_payload: u64,
+    pub applied_journal_rows: u64,
+    pub unsettled_journal_rows: u64,
+    pub escalation_markers: u64,
+    pub pending_candidates: u64,
+    pub consumed_candidates: u64,
+}
+
+fn retention_count(value: i64, what: &str) -> RepoResult<u64> {
+    u64::try_from(value).map_err(|error| invalid_row(format_args!("{what}: {error}")))
+}
+
 /// One content-free `memory_receipts` projection for a whole-space export summary:
 /// no result, error, lease or raw idempotency key is selected.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1886,6 +1903,118 @@ impl SqliteMemoryRepository {
         .await
         .map_err(decode_row)?;
         Ok(())
+    }
+
+    /// Reclaim over-cutoff settled receipts as content-free tombstones: status, digest and
+    /// completion time stay, payloads are released so the row reads as `ReceiptRead::Evicted`.
+    pub async fn compact_settled_receipts(
+        &self,
+        tx: &mut sqlx::Transaction<'_, Sqlite>,
+        space: &SpaceId,
+        cutoff: &str,
+    ) -> RepoResult<u64> {
+        let updated = sqlx::query(
+            "UPDATE memory_receipts SET result_json = NULL, error_json = NULL \
+             WHERE space_id = ? AND status IN ('committed', 'failed') \
+             AND completed_at IS NOT NULL AND completed_at <= ? \
+             AND (result_json IS NOT NULL OR error_json IS NOT NULL)",
+        )
+        .bind(space.as_str())
+        .bind(cutoff)
+        .execute(&mut **tx)
+        .await
+        .map_err(decode_row)?;
+        Ok(updated.rows_affected())
+    }
+
+    /// Delete over-cutoff applied journal rows of one space, keeping unsettled rows and
+    /// `mindcore.absorb.escalation` markers.
+    pub async fn prune_applied_journal(
+        &self,
+        tx: &mut sqlx::Transaction<'_, Sqlite>,
+        space: &SpaceId,
+        cutoff: &str,
+    ) -> RepoResult<u64> {
+        let deleted = sqlx::query(
+            "DELETE FROM memory_journal \
+             WHERE space_id = ? AND state = 'applied' \
+             AND op <> 'mindcore.absorb.escalation' AND updated_at <= ?",
+        )
+        .bind(space.as_str())
+        .bind(cutoff)
+        .execute(&mut **tx)
+        .await
+        .map_err(decode_row)?;
+        Ok(deleted.rows_affected())
+    }
+
+    /// Delete expired pending candidates of one space, keeping fresh pending rows (including
+    /// ones without an expiry) and every consumed row.
+    pub async fn sweep_expired_candidates(
+        &self,
+        tx: &mut sqlx::Transaction<'_, Sqlite>,
+        space: &SpaceId,
+        now: &str,
+    ) -> RepoResult<u64> {
+        let deleted = sqlx::query(
+            "DELETE FROM memory_candidates \
+             WHERE space_id = ? AND status = 'pending' \
+             AND expires_at IS NOT NULL AND expires_at <= ?",
+        )
+        .bind(space.as_str())
+        .bind(now)
+        .execute(&mut **tx)
+        .await
+        .map_err(decode_row)?;
+        Ok(deleted.rows_affected())
+    }
+
+    /// Read-only retention counters for one space: receipt settlement/payload state, journal
+    /// settlement and escalation markers, and candidate consumption state.
+    pub async fn retention_stats(
+        &self,
+        tx: &mut sqlx::Transaction<'_, Sqlite>,
+        space: &SpaceId,
+    ) -> RepoResult<RetentionStats> {
+        let counts = sqlx::query_as::<_, (i64, i64, i64, i64, i64, i64, i64, i64)>(
+            "SELECT \
+             (SELECT COUNT(*) FROM memory_receipts WHERE space_id = ? AND status = 'pending'), \
+             (SELECT COUNT(*) FROM memory_receipts WHERE space_id = ? \
+              AND status IN ('committed', 'failed')), \
+             (SELECT COUNT(*) FROM memory_receipts WHERE space_id = ? \
+              AND status IN ('committed', 'failed') \
+              AND (result_json IS NOT NULL OR error_json IS NOT NULL)), \
+             (SELECT COUNT(*) FROM memory_journal WHERE space_id = ? AND state = 'applied'), \
+             (SELECT COUNT(*) FROM memory_journal WHERE space_id = ? AND state <> 'applied'), \
+             (SELECT COUNT(*) FROM memory_journal WHERE space_id = ? \
+              AND state = 'applied' AND op = 'mindcore.absorb.escalation'), \
+             (SELECT COUNT(*) FROM memory_candidates WHERE space_id = ? AND status = 'pending'), \
+             (SELECT COUNT(*) FROM memory_candidates WHERE space_id = ? AND status = 'consumed')",
+        )
+        .bind(space.as_str())
+        .bind(space.as_str())
+        .bind(space.as_str())
+        .bind(space.as_str())
+        .bind(space.as_str())
+        .bind(space.as_str())
+        .bind(space.as_str())
+        .bind(space.as_str())
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(decode_row)?;
+        Ok(RetentionStats {
+            pending_receipts: retention_count(counts.0, "pending_receipts")?,
+            settled_receipts: retention_count(counts.1, "settled_receipts")?,
+            settled_receipts_with_payload: retention_count(
+                counts.2,
+                "settled_receipts_with_payload",
+            )?,
+            applied_journal_rows: retention_count(counts.3, "applied_journal_rows")?,
+            unsettled_journal_rows: retention_count(counts.4, "unsettled_journal_rows")?,
+            escalation_markers: retention_count(counts.5, "escalation_markers")?,
+            pending_candidates: retention_count(counts.6, "pending_candidates")?,
+            consumed_candidates: retention_count(counts.7, "consumed_candidates")?,
+        })
     }
 
     /// Pre-activation rollback: only an import that never activated can be discarded,

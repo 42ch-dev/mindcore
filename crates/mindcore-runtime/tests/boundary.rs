@@ -448,7 +448,8 @@ fn unexpected_write_declarations(root: &Path) -> Vec<String> {
         (
             "mindcore-sqlite/src/vectors.rs",
             "delete_document_vector delete_document_identity_vectors delete_knowledge_vector \
-             delete_knowledge_identity_vectors delete_identity_vectors delete_record_vectors",
+             delete_knowledge_entry_vectors delete_knowledge_identity_vectors \
+             delete_identity_vectors delete_record_vectors",
         ),
         ("mindcore-runtime/src/knowledge/store/batch.rs", "publish_batch"),
         ("mindcore-runtime/src/knowledge/store/lineage.rs", "write"),
@@ -835,6 +836,7 @@ fn four_write_boundaries_are_present() {
                 "get_entry_including_superseded",
                 "resolve_adoption_anchor",
                 "list_entries_in",
+                "list_entries_page_internal",
                 "knowledge",
                 "read_entry",
                 "retirement_successors_of",

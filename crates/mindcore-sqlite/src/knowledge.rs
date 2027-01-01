@@ -763,6 +763,13 @@ pub async fn list_entries_in(
     entries(&mut *tx, collection, &SnapshotSeam::default()).await
 }
 
+/// The live non-spec row predicate shared by the bounded list and the internal keyset page.
+///
+/// A document's metadata row is the reserved `spec` entry type: it is the disclosure record
+/// review admission reads, not a knowledge row, so it never lists nor consumes a bound.
+const LIVE_NON_SPEC_PREDICATE: &str = "superseded_by IS NULL AND revoked_at IS NULL \
+     AND COALESCE(json_extract(payload, '$.entry_type'), '') <> 'spec'";
+
 /// The live rows of `collection`, ordered by `entry_id` ASC, bounded at the query
 /// boundary: at most [`SERVED_KNOWLEDGE_LIST_LIMIT`] live rows are decoded, and an
 /// over-bound live set refuses the list instead of growing memory and work with its
@@ -778,14 +785,11 @@ async fn entries(
     seam: &SnapshotSeam,
 ) -> SpokeResult<Vec<KnowledgeEntry>> {
     let limit = SERVED_KNOWLEDGE_LIST_LIMIT as i64;
-    let rows: Result<Vec<String>, sqlx::Error> = sqlx::query_scalar(
-        // A document's metadata row is the reserved `spec` entry type: it is the disclosure record
-        // review admission reads, not a knowledge row, so it neither lists nor consumes the bound.
+    let rows: Result<Vec<String>, sqlx::Error> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT payload FROM knowledge_entries \
-         WHERE collection = ? AND superseded_by IS NULL AND revoked_at IS NULL \
-           AND COALESCE(json_extract(payload, '$.entry_type'), '') <> 'spec' \
-         ORDER BY entry_id ASC LIMIT ?",
-    )
+         WHERE collection = ? AND {LIVE_NON_SPEC_PREDICATE} \
+         ORDER BY entry_id ASC LIMIT ?"
+    )))
     .bind(collection)
     .bind(limit + 1)
     .fetch_all(&mut *connection)
@@ -810,6 +814,72 @@ async fn entries(
         return SpokeResult::Reject(reject);
     }
     SpokeResult::Ok(stored)
+}
+
+/// One page of the internal keyset enumeration of a collection's live non-spec entries.
+pub struct InternalKnowledgePage {
+    pub entries: Vec<KnowledgeEntry>,
+    pub next_cursor: Option<String>,
+}
+
+/// One keyset page of the live non-spec entries of `collection`, ordered by `entry_id` ASC,
+/// for internal whole-collection enumeration past [`SERVED_KNOWLEDGE_LIST_LIMIT`].
+///
+/// `after_entry_id` is the exclusive lower bound in `entry_id` order; `next_cursor` names the
+/// last returned entry when more rows remain, and `None` on the final page. `limit` is
+/// `1..=SERVED_KNOWLEDGE_LIST_LIMIT`.
+pub async fn list_entries_page_internal(
+    tx: &mut Transaction<'_, Sqlite>,
+    collection: &str,
+    after_entry_id: Option<&str>,
+    limit: usize,
+) -> SpokeResult<InternalKnowledgePage> {
+    if limit == 0 || limit > SERVED_KNOWLEDGE_LIST_LIMIT {
+        return invalid_input(format!(
+            "a page limit is 1 to {SERVED_KNOWLEDGE_LIST_LIMIT} rows"
+        ));
+    }
+    let fetch = limit as i64 + 1;
+    let rows: Result<Vec<String>, sqlx::Error> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT payload FROM knowledge_entries \
+         WHERE collection = ?1 AND {LIVE_NON_SPEC_PREDICATE} \
+           AND (?2 IS NULL OR entry_id > ?2) \
+         ORDER BY entry_id ASC LIMIT ?3"
+    )))
+    .bind(collection)
+    .bind(after_entry_id)
+    .bind(fetch)
+    .fetch_all(&mut **tx)
+    .await;
+    let mut rows = match rows {
+        Ok(rows) => rows,
+        Err(error) => return internal(format!("knowledge entries could not be listed: {error}")),
+    };
+    let has_more = rows.len() as i64 > limit as i64;
+    if has_more {
+        rows.truncate(limit);
+    }
+    let mut stored = Vec::with_capacity(rows.len());
+    for payload in &rows {
+        match decode(payload) {
+            SpokeResult::Ok(entry) => stored.push(entry),
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        }
+    }
+    let next_cursor = if has_more {
+        stored.last().map(|entry| entry.entry_id.clone())
+    } else {
+        None
+    };
+    if let SpokeResult::Reject(reject) =
+        hydrate_cognition_records(tx, collection, &mut stored, &SnapshotSeam::default()).await
+    {
+        return SpokeResult::Reject(reject);
+    }
+    SpokeResult::Ok(InternalKnowledgePage {
+        entries: stored,
+        next_cursor,
+    })
 }
 
 impl MindStore {
@@ -3462,6 +3532,11 @@ pub async fn supersede_entry_in(
     if let Err(error) = written {
         return internal(format!("knowledge supersede could not be written: {error}"));
     }
+    if let SpokeResult::Reject(reject) =
+        crate::vectors::delete_knowledge_entry_vectors(&mut **tx, collection, entry_id).await
+    {
+        return SpokeResult::Reject(reject);
+    }
     SpokeResult::Ok(next)
 }
 
@@ -3567,6 +3642,11 @@ pub async fn revoke_entry_in(
         return internal(format!(
             "knowledge revocation could not be written: {error}"
         ));
+    }
+    if let SpokeResult::Reject(reject) =
+        crate::vectors::delete_knowledge_entry_vectors(&mut **tx, collection, entry_id).await
+    {
+        return SpokeResult::Reject(reject);
     }
     SpokeResult::Ok(next)
 }
