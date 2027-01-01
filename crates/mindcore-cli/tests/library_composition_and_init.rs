@@ -219,6 +219,8 @@ fn absorb_pending_command(max_candidates: usize, key: &str) -> CliCommand {
         context: None,
         max_candidates,
         idempotency_key: key.to_owned(),
+        cursor: None,
+        skip_escalated: false,
     }
 }
 
@@ -233,6 +235,7 @@ fn consolidate_command(max_records: usize, target: ConsolidateTarget, key: &str)
             ConsolidateTarget::Both => ConsolidateTargetArg::Both,
         },
         idempotency_key: key.to_owned(),
+        cursor: None,
     }
 }
 
@@ -1601,12 +1604,14 @@ fn composed_reasoner_unlocks_consolidate_cli_and_mcp() {
             max_records,
             target,
             idempotency_key,
+            cursor,
         }) => {
             assert_eq!(subject, SUBJECT);
             assert!(context.is_none());
             assert_eq!(max_records, 32);
             assert_eq!(target, ConsolidateTargetArg::Both);
             assert_eq!(idempotency_key, "cons-parsed");
+            assert!(cursor.is_none());
         }
         other => panic!("unexpected parsed command: {other:?}"),
     }
@@ -2393,11 +2398,15 @@ fn absorb_pending_cli_and_mcp_validate_arguments_and_settle() {
             context,
             max_candidates,
             idempotency_key,
+            cursor,
+            skip_escalated,
         }) => {
             assert_eq!(subject, SUBJECT);
             assert!(context.is_none());
             assert_eq!(max_candidates, 32);
             assert_eq!(idempotency_key, "ap-parsed");
+            assert!(cursor.is_none());
+            assert!(!skip_escalated);
         }
         other => panic!("unexpected parsed command: {other:?}"),
     }

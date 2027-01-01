@@ -4,8 +4,8 @@ This composed binary installs a `Reasoner` with the `deliberation` Cargo feature
 
 ### CLI Subcommands
 
-- `deliberate` — deliberate one cognition target over explicit evidence: `--target-json` or `--file`, optional `--evidence-json` (JSON array of `{"id","text"}`, default `[]`), optional `--timeout-ms` (default `30000`).
+- `deliberate` — deliberate one cognition target over explicit evidence: `--target-json` or `--file`, optional `--evidence-json` (JSON array of `{"id","text"}`, default `[]`), optional `--timeout-ms` (default `30000`), and optional `--idempotency-key` for replaying the same deliberation.
 
 ### MCP Tools
 
-- `mind_deliberate` — deliberate one cognition target over explicit evidence; arguments are `target`, optional `evidence` (array of `{"id","text"}`), and optional `timeout_ms`.
+- `mind_deliberate` — deliberate one cognition target over explicit evidence; arguments are `target`, optional `evidence` (array of `{"id","text"}`), optional `timeout_ms`, and optional `idempotency_key`.

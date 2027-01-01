@@ -2643,6 +2643,210 @@ async fn a_space_level_verdict_settles_with_the_mind_context_and_derives_its_sta
     );
 }
 
+struct CountingVerdictReasoner {
+    calls: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl mindcore_spi::Reasoner for CountingVerdictReasoner {
+    async fn reason_structured(
+        &self,
+        request: mindcore_spi::StructuredReasonRequest<'_>,
+    ) -> Result<Value, SpiError> {
+        assert_eq!(
+            request.task_kind,
+            mindcore_spi::CognitiveTaskKind::Deliberate
+        );
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(prior_basis_verdict())
+    }
+}
+
+#[cfg(feature = "deliberation")]
+#[tokio::test]
+async fn keyed_deliberate_records_its_receipt_and_replays_without_the_reasoner() {
+    let dir = TempDir::new().expect("temporary root");
+    let authorities = Arc::new(ok(mindcore_sqlite::TenantAuthorities::open(
+        dir.path().join("tenants"),
+    )
+    .await));
+    let authority = ok(authorities.for_tenant("acme").await);
+    let store = MindStore::from_tenant(
+        &authority,
+        mindcore_runtime::HostServices::single_threaded(),
+    );
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    let repos = Arc::new(mindcore_runtime::spoke::entry::TenantRepos::new(
+        Arc::clone(&authorities),
+    ));
+    let principal: mindcore_runtime::Principal = serde_json::from_value(json!({
+        "principal_id": OWNER,
+        "extensions": {"mindcore": {"tenant": "acme"}},
+    }))
+    .expect("the host principal");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let handle = ok(Mind::open_authenticated(&store, principal, created.id.as_str(), &repos).await)
+        .with_providers(MindProviders {
+            reasoner: Some(Arc::new(CountingVerdictReasoner {
+                calls: Arc::clone(&calls),
+            })),
+            policy_hook: Some(Arc::new(AutoPolicy)),
+            ..MindProviders::default()
+        })
+        .with_journal_publisher(journal_dir(dir.path().join("journal")));
+    let target = cognition_target(&created.carrier_entry_id);
+    let evidence = [mindcore_spi::Evidence {
+        id: "ev_gate",
+        text: "the north gate is closed at dusk",
+    }];
+    let deliberation = Deliberation {
+        target: &target,
+        evidence: &evidence,
+        timeout: std::time::Duration::from_secs(5),
+        idempotency_key: Some("del-key-1"),
+    };
+
+    let first = ok(handle.deliberate(&deliberation).await);
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "one reasoner call settles the keyed deliberation"
+    );
+    let first_record_id = match &first {
+        mindcore_spi::DeliberateOutcome::Settled { record, .. } => {
+            serde_json::to_value(record).expect("record json")["record_id"].clone()
+        }
+        other => panic!("expected a settled deliberation, got {other:?}"),
+    };
+
+    let replay = ok(handle.deliberate(&deliberation).await);
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "a same-key replay invokes no reasoner"
+    );
+    let replay_record_id = match &replay {
+        mindcore_spi::DeliberateOutcome::Settled { record, .. } => {
+            serde_json::to_value(record).expect("record json")["record_id"].clone()
+        }
+        other => panic!("expected a settled replay, got {other:?}"),
+    };
+    assert_eq!(first_record_id, replay_record_id);
+
+    let receipt = ok(handle
+        .memory_write_receipt("mindcore.deliberate", "del-key-1")
+        .await)
+    .expect("keyed deliberate recorded a receipt under its key");
+    match receipt.state {
+        mindcore_runtime::MemoryWriteReceiptState::Committed { .. } => {}
+        other => panic!("expected a committed deliberate receipt, got {other:?}"),
+    }
+}
+
+fn journal_row(space: &str, subject: &str, op: &str, state: &str, stamp: &str) -> MemoryJournalRow {
+    MemoryJournalRow {
+        seq: 0,
+        receipt_id: mint("rct"),
+        space_id: SpaceId::new(space),
+        subject_id: SubjectId::new(subject),
+        requester: CallerId::new(OWNER),
+        operation: op.to_string(),
+        idempotency_key: None,
+        state: state.to_string(),
+        targets: Vec::new(),
+        result: None,
+        created_at: stamp.to_string(),
+        updated_at: stamp.to_string(),
+    }
+}
+
+#[tokio::test]
+async fn retention_stats_counts_only_applied_escalation_markers_and_prune_keeps_unsettled_rows() {
+    let (_dir, store) = fixture().await;
+    let owner = CallerId::new(OWNER);
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    let old = (Utc::now() - chrono::Duration::days(40))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let rows = [
+        journal_row(
+            created.id.as_str(),
+            "subj_retention",
+            "mindcore.absorb.escalation",
+            "applied",
+            &old,
+        ),
+        journal_row(
+            created.id.as_str(),
+            "subj_retention",
+            "mindcore.absorb.escalation",
+            "pending",
+            &old,
+        ),
+        journal_row(
+            created.id.as_str(),
+            "subj_retention",
+            "mindcore.consolidate.escalation",
+            "quarantined",
+            &old,
+        ),
+        journal_row(
+            created.id.as_str(),
+            "subj_retention",
+            "mindcore.deliberate.escalation",
+            "deferred",
+            &old,
+        ),
+        journal_row(
+            created.id.as_str(),
+            "subj_retention",
+            "mindcore.absorb.decision",
+            "applied",
+            &old,
+        ),
+    ];
+    let mut lease = store.connection().acquire().await.expect("conn");
+    let mut tx = lease.transaction().await.expect("begin");
+    for row in &rows {
+        SqliteMemoryRepository
+            .insert_journal_intent(&mut tx, row)
+            .await
+            .expect("insert journal row");
+    }
+    tx.commit().await.expect("commit");
+    drop(lease);
+
+    let handle = ok(Mind::open(&store, &owner, &created.id).await);
+    let stats = ok(handle.retention_stats().await);
+    assert_eq!(
+        stats.escalation_markers, 1,
+        "only the applied escalation row counts as a marker"
+    );
+    assert_eq!(
+        stats.applied_journal_rows, 2,
+        "applied rows count every applied op"
+    );
+    assert_eq!(
+        stats.unsettled_journal_rows, 3,
+        "pending, quarantined and deferred rows are unsettled"
+    );
+
+    let report = ok(handle.compact_retention(Utc::now()).await);
+    assert_eq!(
+        report.applied_journal_rows_pruned, 1,
+        "only the over-cutoff applied non-protected row is pruned"
+    );
+    let stats = ok(handle.retention_stats().await);
+    assert_eq!(
+        stats.escalation_markers, 1,
+        "the applied escalation marker survives compaction"
+    );
+    assert_eq!(
+        stats.unsettled_journal_rows, 3,
+        "non-applied escalation rows survive compaction"
+    );
+    assert_eq!(stats.applied_journal_rows, 1);
+}
+
 #[tokio::test]
 async fn an_intent_that_arrives_after_the_snapshot_refuses_the_commit() {
     let (_dir, store) = fixture().await;

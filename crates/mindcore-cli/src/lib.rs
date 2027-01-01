@@ -18,8 +18,9 @@ use mindcore_runtime::{
 use serde_json::{json, Value};
 
 use crate::cli::{
-    CandidatesCommand, CognitionCommand, Command, GrantCommand, KnowledgeCommand, LintWriteArg,
-    MemoryCommand, MindCommand, SourceCommand, SubjectCommand,
+    CandidatesCommand, CognitionCommand, Command, EscalationsCommand, GrantCommand,
+    KnowledgeCommand, LintWriteArg, MemoryCommand, MindCommand, RetentionCommand, SourceCommand,
+    SubjectCommand,
 };
 use crate::context::{block_on, open_mind_with, open_store_with, MindConfig, TenantConfig};
 use crate::error::CliError;
@@ -67,6 +68,14 @@ pub(crate) fn execute_command_with(
         #[cfg(feature = "embed")]
         Command::Reindex if !conn.allow_admin_writes => {
             return Err(CliError::admin_writes_disabled("reindex"));
+        }
+        Command::Escalations {
+            command: EscalationsCommand::Dismiss { .. },
+        } if !conn.allow_admin_writes => {
+            return Err(CliError::admin_writes_disabled("escalations dismiss"));
+        }
+        Command::Retention { .. } if !conn.allow_admin_writes => {
+            return Err(CliError::admin_writes_disabled("retention"));
         }
         Command::Review { .. } if !conn.allow_admin_writes => {
             return Err(CliError::admin_writes_disabled("review"));
@@ -876,6 +885,8 @@ pub(crate) fn execute_command_with(
                     context,
                     max_candidates,
                     idempotency_key,
+                    cursor,
+                    skip_escalated,
                 } => {
                     if !app.installed_absorb() {
                         return Err(CliError::capability_unavailable("absorb-pending"));
@@ -887,6 +898,8 @@ pub(crate) fn execute_command_with(
                             context: context.as_deref(),
                             max_candidates,
                             idempotency_key: &idempotency_key,
+                            cursor: cursor.as_deref(),
+                            skip_escalated,
                         },
                     )
                     .await
@@ -897,6 +910,7 @@ pub(crate) fn execute_command_with(
                     max_records,
                     target,
                     idempotency_key,
+                    cursor,
                 } => {
                     if !app.installed_absorb() {
                         return Err(CliError::capability_unavailable("consolidate"));
@@ -909,6 +923,7 @@ pub(crate) fn execute_command_with(
                             max_records,
                             target: target.into(),
                             idempotency_key: &idempotency_key,
+                            cursor: cursor.as_deref(),
                         },
                     )
                     .await
@@ -919,6 +934,7 @@ pub(crate) fn execute_command_with(
                     file,
                     evidence_json,
                     timeout_ms,
+                    idempotency_key,
                 } => {
                     if !app.installed_deliberate() {
                         return Err(CliError::capability_unavailable("deliberate"));
@@ -933,9 +949,29 @@ pub(crate) fn execute_command_with(
                         &target,
                         evidence_json.as_deref().unwrap_or("[]"),
                         timeout_ms.unwrap_or(30_000),
+                        idempotency_key.as_deref(),
                     )
                     .await
                 }
+                Command::Escalations { command } => match command {
+                    EscalationsCommand::List => ops::escalations_list(mind).await,
+                    EscalationsCommand::Dismiss { escalation_id } => {
+                        ops::escalation_dismiss(mind, config.allow_admin_writes, &escalation_id)
+                            .await
+                    }
+                },
+                Command::Retention { command } => match command {
+                    RetentionCommand::Stats => {
+                        ops::retention_stats(mind, config.allow_admin_writes).await
+                    }
+                    RetentionCommand::Compact { now } => {
+                        let now = match now.as_deref() {
+                            Some(raw) => Some(ops::parse_rfc3339(raw, "now")?),
+                            None => None,
+                        };
+                        ops::retention_compact(mind, config.allow_admin_writes, now).await
+                    }
+                },
                 Command::Review {
                     candidate_id,
                     decision_json,

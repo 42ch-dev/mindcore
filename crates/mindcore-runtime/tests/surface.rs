@@ -16,7 +16,8 @@ use mindcore_runtime::minds::{self, CreateMind};
 use mindcore_runtime::spoke::entry::TenantRepos;
 use mindcore_runtime::spoke::{ServedMemory, TRANSFER_OPERATIONS};
 use mindcore_runtime::tools::{
-    ABSORB, DELIBERATE, READ_COGNITION, READ_CONTAINER_VIEW, RECALL_CONTEXT,
+    ABSORB, ABSORB_PENDING, CONSOLIDATE, DELIBERATE, READ_COGNITION, READ_CONTAINER_VIEW,
+    RECALL_CONTEXT,
 };
 use mindcore_runtime::{AdoptionRoute, MindProviders, MindcoreServe, ServeFaces, ToolRegistration};
 use mindcore_spi::{Reasoner, SpiError, StructuredReasonRequest};
@@ -282,6 +283,8 @@ async fn manifest_follows_the_composed_faces() {
             CAPABILITY_SPOKE_JUDGMENT,
             RECALL_CONTEXT,
             ABSORB,
+            ABSORB_PENDING,
+            CONSOLIDATE,
             DELIBERATE,
             READ_COGNITION
         ]
@@ -292,7 +295,17 @@ async fn manifest_follows_the_composed_faces() {
         .iter()
         .map(|tool| tool.capability_id.as_str())
         .collect();
-    assert_eq!(tools, [RECALL_CONTEXT, ABSORB, DELIBERATE, READ_COGNITION]);
+    assert_eq!(
+        tools,
+        [
+            RECALL_CONTEXT,
+            ABSORB,
+            ABSORB_PENDING,
+            CONSOLIDATE,
+            DELIBERATE,
+            READ_COGNITION
+        ]
+    );
     assert!(
         surface
             .manifest
@@ -399,6 +412,8 @@ async fn deliberate_and_judgment_are_advertised_only_with_a_reasoner() {
             CAPABILITY_SPOKE_JUDGMENT,
             RECALL_CONTEXT,
             ABSORB,
+            ABSORB_PENDING,
+            CONSOLIDATE,
             DELIBERATE,
             READ_COGNITION
         ]
@@ -418,7 +433,7 @@ async fn deliberate_and_judgment_are_advertised_only_with_a_reasoner() {
     );
 }
 
-/// Every reserved id is the runtime's: a host registration borrowing one of the four served
+/// Every reserved id is the runtime's: a host registration borrowing one of the served
 /// tool ids, or the retired adoption id, is dropped, so it appears in neither `capabilities`
 /// nor `tools` and the runtime's own registrations stand.
 #[tokio::test]
@@ -446,6 +461,8 @@ async fn a_host_registration_cannot_shadow_a_runtime_tool() {
             CAPABILITY_SPOKE_JUDGMENT,
             RECALL_CONTEXT,
             ABSORB,
+            ABSORB_PENDING,
+            CONSOLIDATE,
             DELIBERATE,
             READ_COGNITION
         ],
@@ -460,7 +477,14 @@ async fn a_host_registration_cannot_shadow_a_runtime_tool() {
         .collect();
     assert_eq!(
         tools,
-        [RECALL_CONTEXT, ABSORB, DELIBERATE, READ_COGNITION],
+        [
+            RECALL_CONTEXT,
+            ABSORB,
+            ABSORB_PENDING,
+            CONSOLIDATE,
+            DELIBERATE,
+            READ_COGNITION
+        ],
         "each runtime tool is advertised once, from the runtime's own registration"
     );
 }
@@ -538,6 +562,8 @@ async fn attached_memory_service_is_advertised_and_served() {
             CAPABILITY_SPOKE_JUDGMENT,
             RECALL_CONTEXT,
             ABSORB,
+            ABSORB_PENDING,
+            CONSOLIDATE,
             DELIBERATE,
             READ_COGNITION
         ]
@@ -639,13 +665,15 @@ async fn tool_registrations_drive_advertisement_and_installation() {
             CAPABILITY_SPOKE_JUDGMENT,
             RECALL_CONTEXT,
             ABSORB,
+            ABSORB_PENDING,
+            CONSOLIDATE,
             DELIBERATE,
             READ_COGNITION,
             HOST_TOOL
         ]
     );
-    assert_eq!(surface.manifest.tools.len(), 5);
-    assert_eq!(surface.manifest.tools[4].capability_id.as_str(), HOST_TOOL);
+    assert_eq!(surface.manifest.tools.len(), 7);
+    assert_eq!(surface.manifest.tools[6].capability_id.as_str(), HOST_TOOL);
     assert!(
         surface
             .manifest

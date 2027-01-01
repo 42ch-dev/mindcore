@@ -919,7 +919,13 @@ fn workflow_flags_pass_through_cli_and_mcp() {
     );
     assert_eq!(cons_second["replayed"], false, "{cons_second}");
     assert_eq!(cons_second["items"][0]["kind"], "knowledge_distilled");
-    assert_eq!(cons_second["has_more"], false, "{cons_second}");
+    assert_eq!(cons_second["has_more"], true, "{cons_second}");
+    assert!(
+        cons_second["next_cursor"]
+            .as_str()
+            .is_some_and(|cursor| !cursor.is_empty()),
+        "pagination continues past the second record: {cons_second}"
+    );
 
     let cons_mcp_args = json!({
         "subject": SUBJECT,

@@ -110,6 +110,8 @@ pub struct AbsorbPendingParams<'a> {
     pub context: Option<&'a str>,
     pub max_candidates: usize,
     pub idempotency_key: &'a str,
+    pub cursor: Option<&'a str>,
+    pub skip_escalated: bool,
 }
 
 pub struct ConsolidateParams<'a> {
@@ -118,6 +120,7 @@ pub struct ConsolidateParams<'a> {
     pub max_records: usize,
     pub target: ConsolidateTarget,
     pub idempotency_key: &'a str,
+    pub cursor: Option<&'a str>,
 }
 
 pub struct AutoPromoteContext<'a> {
@@ -1481,8 +1484,8 @@ pub async fn absorb_pending(
         context: params.context,
         max_candidates: params.max_candidates,
         idempotency_key: params.idempotency_key,
-        cursor: None,
-        skip_escalated: false,
+        cursor: params.cursor,
+        skip_escalated: params.skip_escalated,
     };
     match mind.absorb_pending(&request).await {
         SpokeResult::Ok(report) => Ok(absorb_pending_report_to_json(&report)),
@@ -1528,7 +1531,7 @@ pub async fn consolidate(mind: &Mind, params: ConsolidateParams<'_>) -> Result<V
         max_records: params.max_records,
         target: params.target,
         idempotency_key: params.idempotency_key,
-        cursor: None,
+        cursor: params.cursor,
     };
     match mind.consolidate(&request).await {
         SpokeResult::Ok(report) => consolidate_report_to_json(&report),
@@ -1550,6 +1553,7 @@ pub async fn deliberate(
     target_json: &str,
     evidence_json: &str,
     timeout_ms: u64,
+    idempotency_key: Option<&str>,
 ) -> Result<Value, CliError> {
     let target: CognitionTarget = serde_json::from_str(target_json)
         .map_err(|err| CliError::invalid_input(format!("invalid CognitionTarget JSON: {err}")))?;
@@ -1593,12 +1597,15 @@ pub async fn deliberate(
     if timeout_ms == 0 {
         return Err(CliError::invalid_input("timeout_ms must be greater than 0"));
     }
+    if let Some(key) = idempotency_key {
+        validate_idempotency_key(key)?;
+    }
     let outcome = match mind
         .deliberate(&Deliberation {
             target: &target,
             evidence: &evidence,
             timeout: std::time::Duration::from_millis(timeout_ms),
-            idempotency_key: None,
+            idempotency_key,
         })
         .await
     {
@@ -2077,6 +2084,142 @@ pub async fn write_receipt(
                 ))
             }
         }
+    }
+}
+
+/// List every live escalation marker in this Mind (`Mind::list_escalations`).
+pub async fn escalations_list(mind: &Mind) -> Result<Value, CliError> {
+    match mind.list_escalations().await {
+        SpokeResult::Ok(escalations) => Ok(json!({ "escalations": escalations })),
+        SpokeResult::Reject(reject) => Err(CliError::from_reject(reject)),
+    }
+}
+
+/// Admin write: dismiss one escalation marker after checking a live space-wide `review` or
+/// `admin` grant (`Mind::dismiss_escalation` keeps its own live `recall` admission).
+pub async fn escalation_dismiss(
+    mind: &Mind,
+    allow_admin_writes: bool,
+    escalation_id: &str,
+) -> Result<Value, CliError> {
+    if !allow_admin_writes {
+        return Err(CliError::admin_writes_disabled("escalations dismiss"));
+    }
+    ensure_live_escalation_dismiss_grant(mind).await?;
+    match mind.dismiss_escalation(escalation_id).await {
+        SpokeResult::Ok(escalation) => serde_json::to_value(escalation).map_err(|err| {
+            CliError::internal(format!("failed to serialize dismissed escalation: {err}"))
+        }),
+        SpokeResult::Reject(reject) => Err(CliError::from_reject(reject)),
+    }
+}
+
+async fn ensure_live_escalation_dismiss_grant(mind: &Mind) -> Result<(), CliError> {
+    let now = Utc::now();
+    let mut cursor: Option<String> = None;
+    loop {
+        let mut body = json!({
+            "space_id": mind.row().id.as_str(),
+            "limit": 100,
+        });
+        if let Some(c) = &cursor {
+            body["cursor"] = Value::String(c.clone());
+        }
+        let request: MemoryGrantsListRequest = serde_json::from_value(body).map_err(|err| {
+            CliError::internal(format!("failed to build grant check request: {err}"))
+        })?;
+        let response = match mind.list_grants(&request).await {
+            SpokeResult::Ok(resp) => resp,
+            SpokeResult::Reject(reject) => return Err(CliError::from_reject(reject)),
+        };
+        let value = serde_json::to_value(&response)
+            .map_err(|err| CliError::internal(format!("failed to read grants response: {err}")))?;
+        if let Some(grants) = value.get("grants").and_then(Value::as_array) {
+            for grant in grants {
+                if !grant_covers_space(grant, now) {
+                    continue;
+                }
+                if let Some(caps) = grant.get("capabilities").and_then(Value::as_array) {
+                    if caps
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .any(|cap| cap == "review" || cap == "admin")
+                    {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        match value.get("next_cursor").and_then(Value::as_str) {
+            Some(next) if !next.is_empty() => cursor = Some(next.to_owned()),
+            _ => break,
+        }
+    }
+    Err(CliError::new(
+        "NOT_AUTHORIZED",
+        "escalations dismiss requires a live space-wide grant carrying review or admin",
+        Some(json!({
+            "missing_capabilities": ["review|admin"],
+            "required_capabilities": ["review", "admin"],
+            "pre_checked": true,
+        })),
+        EXIT_NOT_AUTHORIZED,
+    ))
+}
+
+fn grant_covers_space(grant: &Value, now: DateTime<Utc>) -> bool {
+    if grant.get("revoked_at").is_some_and(|v| !v.is_null()) {
+        return false;
+    }
+    match grant.get("expires_at") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(expires_raw)) => {
+            let Ok(expires_at) = DateTime::parse_from_rfc3339(expires_raw) else {
+                return false;
+            };
+            if expires_at.with_timezone(&Utc) <= now {
+                return false;
+            }
+        }
+        Some(_) => return false,
+    }
+    matches!(grant.get("subject_id"), None | Some(Value::Null))
+}
+
+/// Admin read: report retained receipt, journal, escalation, and candidate counts.
+pub async fn retention_stats(mind: &Mind, allow_admin_writes: bool) -> Result<Value, CliError> {
+    if !allow_admin_writes {
+        return Err(CliError::admin_writes_disabled("retention stats"));
+    }
+    match mind.retention_stats().await {
+        SpokeResult::Ok(stats) => Ok(json!({
+            "pending_receipts": stats.pending_receipts,
+            "settled_receipts": stats.settled_receipts,
+            "settled_receipts_with_payload": stats.settled_receipts_with_payload,
+            "applied_journal_rows": stats.applied_journal_rows,
+            "unsettled_journal_rows": stats.unsettled_journal_rows,
+            "escalation_markers": stats.escalation_markers,
+            "pending_candidates": stats.pending_candidates,
+            "consumed_candidates": stats.consumed_candidates,
+        })),
+        SpokeResult::Reject(reject) => Err(CliError::from_reject(reject)),
+    }
+}
+
+/// Admin write: compact expired receipts, journal rows, and pending candidates at `now`.
+pub async fn retention_compact(
+    mind: &Mind,
+    allow_admin_writes: bool,
+    now: Option<DateTime<Utc>>,
+) -> Result<Value, CliError> {
+    if !allow_admin_writes {
+        return Err(CliError::admin_writes_disabled("retention compact"));
+    }
+    match mind.compact_retention(now.unwrap_or_else(Utc::now)).await {
+        SpokeResult::Ok(report) => serde_json::to_value(report).map_err(|err| {
+            CliError::internal(format!("failed to serialize retention report: {err}"))
+        }),
+        SpokeResult::Reject(reject) => Err(CliError::from_reject(reject)),
     }
 }
 
