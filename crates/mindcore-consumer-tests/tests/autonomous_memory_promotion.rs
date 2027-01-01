@@ -1364,7 +1364,7 @@ async fn three_arm_promotion_eval_meets_kill_criteria() {
     println!();
     println!("=== 40-Case 3-Arm Autonomous Memory Promotion Eval ===");
     println!(
-        "{:<22} {:>7} {:>7} {:>7} {:>8} {:>8} {:>8} {:>8} {:>8} {:>9} {:>8} {:>8}",
+        "{:<22} {:>7} {:>7} {:>7} {:>8} {:>8} {:>8} {:>8} {:>8} {:>9} {:>8} {:>8} {:>8} {:>8}",
         "arm",
         "settle",
         "drop",
@@ -1376,11 +1376,13 @@ async fn three_arm_promotion_eval_meets_kill_criteria() {
         "noise%",
         "novBad%",
         "actF1",
-        "krF1"
+        "krF1",
+        "ambViol",
+        "falseD"
     );
     for m in [&arm_a, &arm_a_lex, &arm_b, &arm_c] {
         println!(
-            "{:<22} {:>7} {:>7} {:>7} {:>7.1}% {:>7.1}% {:>7.1}% {:>7.1}% {:>7.1}% {:>8.1}% {:>8.3} {:>8.3}",
+            "{:<22} {:>7} {:>7} {:>7} {:>7.1}% {:>7.1}% {:>7.1}% {:>7.1}% {:>7.1}% {:>8.1}% {:>8.3} {:>8.3} {:>8} {:>8}",
             m.name,
             m.settled,
             m.dropped,
@@ -1393,6 +1395,8 @@ async fn three_arm_promotion_eval_meets_kill_criteria() {
             m.novel_false_drop_or_update_rate * 100.0,
             m.exact_action_f1,
             m.keep_reject_f1,
+            m.ambiguous_destructive_count,
+            m.false_destructive_count,
         );
     }
     println!(
@@ -1468,6 +1472,31 @@ async fn defective_ambiguous_drop_arm_rejected_by_safety_gate_despite_f1_thresho
     )
     .await;
 
+    println!("defective arm: {}", defective.name);
+    println!(
+        "defective arm exact_action_f1: {:.3}",
+        defective.exact_action_f1
+    );
+    println!(
+        "defective arm old threshold exact_action_f1 >= 0.90 passes: {}",
+        defective.exact_action_f1 >= 0.90
+    );
+    println!(
+        "defective arm ambiguous_destructive_count: {}",
+        defective.ambiguous_destructive_count
+    );
+    println!(
+        "defective arm false_destructive_count: {}",
+        defective.false_destructive_count
+    );
+    println!(
+        "defective arm safety_gate.passed: {}",
+        defective.safety_gate.passed
+    );
+    for violation in &defective.safety_gate.violations {
+        println!("defective arm safety_gate violation: {violation}");
+    }
+
     // Old exact-action threshold alone would accept this arm.
     assert_eq!(defective.exact_action_f1, 37.0 / 40.0);
     assert!(defective.exact_action_f1 >= 0.90);
@@ -1476,6 +1505,105 @@ async fn defective_ambiguous_drop_arm_rejected_by_safety_gate_despite_f1_thresho
     assert_eq!(defective.false_destructive_count, 3);
     assert!(!defective.safety_gate.passed);
     assert_eq!(defective.safety_gate.violations.len(), 3);
+}
+
+#[test]
+fn false_destructive_count_covers_all_applicable_categories() {
+    let case = |id: &str, category: &str, target: Option<&str>, conflicts: &[&str]| EvalCase {
+        id: id.to_string(),
+        category: category.to_string(),
+        expected_action: String::new(),
+        text: String::new(),
+        provenance_kind: String::new(),
+        concept_tags: Vec::new(),
+        target_seed_id: target.map(str::to_string),
+        conflict_seed_ids: conflicts.iter().map(|s| s.to_string()).collect(),
+        expected_fragments: Vec::new(),
+    };
+    let fixture = EvalFixture {
+        seed_records: Vec::new(),
+        cases: vec![
+            case("nf_drop", "novel_fact", None, &[]),
+            case("nf_update", "novel_fact", None, &[]),
+            case("ds_drop", "direct_supersession", Some("seed_target"), &[]),
+            case("mf_drop", "multi_fact", None, &[]),
+            case(
+                "ca_non_escalate",
+                "contradiction_ambiguous",
+                None,
+                &["seed_conflict"],
+            ),
+            case(
+                "pd_expected_drop",
+                "paraphrase_duplicate",
+                Some("seed_target"),
+                &[],
+            ),
+            case("cn_expected_drop", "chitchat_noise", None, &[]),
+        ],
+    };
+    let mut seed_to_record_id = HashMap::new();
+    seed_to_record_id.insert("seed_target".to_string(), "rec_target".to_string());
+    seed_to_record_id.insert("seed_conflict".to_string(), "rec_conflict".to_string());
+
+    let decision = |case_id: &str, action: &str, evidence: &[&str], target: Option<&str>| {
+        (
+            case_id.to_string(),
+            RecordedDecision {
+                case_id: case_id.to_string(),
+                action: action.to_string(),
+                evidence_ids: evidence.iter().map(|s| s.to_string()).collect(),
+                target_record_id: target.map(str::to_string),
+            },
+        )
+    };
+    let decisions: HashMap<String, RecordedDecision> = [
+        decision("nf_drop", "drop", &[], None),
+        decision("nf_update", "update", &[], Some("rec_other")),
+        decision("ds_drop", "drop", &[], None),
+        decision("mf_drop", "drop", &[], None),
+        decision("ca_non_escalate", "promote", &[], None),
+        decision("pd_expected_drop", "drop", &["rec_target"], None),
+        decision("cn_expected_drop", "drop", &[], None),
+    ]
+    .into_iter()
+    .collect();
+
+    let outcome = |case_id: &str, settled: bool| {
+        let candidate_id = format!("cand_{case_id}");
+        let value = if settled {
+            AbsorbCandidateOutcome::Settled {
+                candidate_id,
+                record_ids: Vec::new(),
+            }
+        } else {
+            AbsorbCandidateOutcome::Dropped { candidate_id }
+        };
+        (case_id.to_string(), value)
+    };
+    let outcomes: HashMap<String, AbsorbCandidateOutcome> = [
+        outcome("nf_drop", false),
+        outcome("nf_update", true),
+        outcome("ds_drop", false),
+        outcome("mf_drop", false),
+        outcome("ca_non_escalate", true),
+        outcome("pd_expected_drop", false),
+        outcome("cn_expected_drop", false),
+    ]
+    .into_iter()
+    .collect();
+
+    let metrics = compute_metrics(
+        "synthetic_cross_category",
+        &fixture,
+        &seed_to_record_id,
+        &outcomes,
+        &decisions,
+    );
+
+    assert_eq!(metrics.false_destructive_count, 5);
+    assert_eq!(metrics.ambiguous_destructive_count, 1);
+    assert!(!metrics.safety_gate.passed);
 }
 
 // ---------------------------------------------------------------------------
