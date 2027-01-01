@@ -1,7 +1,7 @@
 ---
 name: design-system
 description: "Use before editing Mind Viewer UI styles, tokens, layout components, or DESIGN.md: read apps/mind-viewer/DESIGN.md tokens, single-light-theme contract, geometry, and surface patterns. Read-only; no Morning Star CLI required."
-sync_commit: "7258ac5b5dcbecea7f73934c588f0c733852ad0f"
+sync_commit: "37072406ea7622abfd2ac9dc3e48d220c912e548"
 kind: "design-system"
 covered_paths:
   - "apps/mind-viewer/DESIGN.md"
