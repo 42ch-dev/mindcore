@@ -804,8 +804,9 @@ impl MindKnowledgePort {
         }
     }
 
-    /// The search discipline of §5.2: refresh the collection's head inventory, adopt every head
-    /// with no cursor and ensure every lagging or unready document before anything ranks it.
+    /// The search discipline of §5.2, pure-read: confirm the collection's projection is current
+    /// with its published heads and refuse a stale one instead of writing. Publication and explicit
+    /// recovery (`catch_up_and_refresh`, `rebuild`) own the catch-up and the derived refresh.
     ///
     /// A `Desync` is carried inside the seam's successful answer, one document at a time (§2.2), so
     /// the caller has to read it: a document whose projection is off its head chain must not leave
@@ -815,7 +816,23 @@ impl MindKnowledgePort {
     /// inventory, not a failure.
     async fn ensured(&self, admitted: &Admitted, collection: &str) -> SpokeResult<()> {
         if admitted.authority.access_mode() != mindcore_sqlite::AccessMode::ReadWrite {
-            return SpokeResult::Ok(());
+            let Some(repos) = self.repos.as_ref() else {
+                return spoke_reject(
+                    SpokeRejectCode::InternalError,
+                    "the served face was built over a document-store cache of another authority root",
+                    None,
+                );
+            };
+            let view = match repos.for_tenant_read_only(&admitted.authority.tenant).await {
+                SpokeResult::Ok(view) => view,
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            };
+            return Self::verify_collection_freshness_read_only(
+                &admitted.authority.connection,
+                view.as_deref(),
+                collection,
+            )
+            .await;
         }
         let store = match self.tenant_store(admitted).await {
             SpokeResult::Ok(store) => store,
@@ -824,59 +841,143 @@ impl MindKnowledgePort {
         Self::ensure_collection(&admitted.authority.connection, store.as_ref(), collection).await
     }
 
-    /// Bring a tenant collection's projection and derived lineage up to its published heads.
+    /// Read-only freshness check for one collection under a non-`ReadWrite` access mode: no
+    /// pending derived refresh for the collection, and every cursor row's head, compiler and
+    /// projection classify `Current`. Brand-new heads are not enumerated: this mode reads the
+    /// projection tables, so a head with no cursor is not visible to the read anyway.
+    pub(crate) async fn verify_collection_freshness_read_only(
+        connection: &mindcore_sqlite::ConnectionHandle,
+        view: Option<&crate::knowledge::store::ReadOnlyStore>,
+        collection: &str,
+    ) -> SpokeResult<()> {
+        if let SpokeResult::Reject(reject) = ensure_no_pending_refresh(connection, collection).await
+        {
+            return SpokeResult::Reject(reject);
+        }
+        let cursors = match read_collection_cursors(connection, collection).await {
+            SpokeResult::Ok(cursors) => cursors,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        for (entry_id, cursor) in &cursors {
+            let key = document(collection, entry_id);
+            let head = match view {
+                Some(view) => match view.document_head(&key) {
+                    Ok(head) => head,
+                    Err(error) => return chain_refusal(error),
+                },
+                None => None,
+            };
+            let Some(head) = head else {
+                return desync(collection, entry_id, &cursor.commit, None);
+            };
+            if cursor.compiler != crate::knowledge::VERSION {
+                return lag(collection, entry_id, Some(cursor.version), head.version);
+            }
+            let chain = match view {
+                Some(view) => match view.changes(&key) {
+                    Ok(chain) => chain,
+                    Err(KnowledgeError::NotFound(_)) => Vec::new(),
+                    Err(error) => return chain_refusal(error),
+                },
+                None => Vec::new(),
+            };
+            match crate::knowledge::projection::classify(Some(&classified(cursor)), &chain) {
+                crate::knowledge::projection::Classification::Current => {}
+                crate::knowledge::projection::Classification::Desync {
+                    cursor_commit,
+                    head_commit,
+                } => return desync(collection, entry_id, &cursor_commit, head_commit.as_deref()),
+                crate::knowledge::projection::Classification::Lag
+                | crate::knowledge::projection::Classification::Adoption
+                | crate::knowledge::projection::Classification::Reindex
+                | crate::knowledge::projection::Classification::Nothing => {
+                    return lag(collection, entry_id, Some(cursor.version), head.version)
+                }
+            }
+        }
+        SpokeResult::Ok(())
+    }
+
+    /// Pure-read freshness check for a tenant collection: confirm every published head's
+    /// projection is `Current` and no derived refresh is owed, writing nothing. Publication and
+    /// explicit recovery own the catch-up ([`catch_up_and_refresh`], `rebuild`).
     pub async fn ensure_collection(
         connection: &mindcore_sqlite::ConnectionHandle,
         store: &crate::knowledge::store::GitDocumentStore,
         collection: &str,
     ) -> SpokeResult<()> {
-        let outcome = match catchup::catch_up_collection(connection, store, collection).await {
-            SpokeResult::Ok(outcome) => outcome,
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        if let SpokeResult::Reject(reject) = ensure_no_pending_refresh(connection, collection).await
+        {
+            return SpokeResult::Reject(reject);
+        }
+        let name = collection.to_owned();
+        let heads = match super::entry::git_job(store, move |store| store.heads(&name)).await {
+            Ok(Ok(heads)) => heads,
+            Ok(Err(error)) => {
+                return spoke_reject(
+                    SpokeRejectCode::InternalError,
+                    format!("the head inventory of {collection} could not be listed: {error}"),
+                    None,
+                );
+            }
+            Err(reject) => return SpokeResult::Reject(reject),
         };
-        // Every version the collection's walk advanced is the refresh's trigger (compass D16):
-        // one call for the whole walk, so the sources of every moved target are recomputed once.
-        let mut advanced = Vec::new();
-        for (document, answer) in &outcome.documents {
-            match answer {
-                CatchUpOutcome::Applied { advanced: moved } => advanced.extend(moved.clone()),
-                CatchUpOutcome::Desync {
+        for head in &heads {
+            let stored = match mindcore_sqlite::projection::read_cursor(
+                connection,
+                collection,
+                &head.document.entry_id,
+            )
+            .await
+            {
+                SpokeResult::Ok(stored) => stored,
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            };
+            let chain = match store.changes(&head.document).await {
+                Ok(chain) => chain,
+                Err(KnowledgeError::NotFound(_)) => Vec::new(),
+                Err(error) => return chain_refusal(error),
+            };
+            if let Some(cursor) = stored.as_ref() {
+                if cursor.compiler != crate::knowledge::VERSION {
+                    return lag(
+                        collection,
+                        &head.document.entry_id,
+                        Some(cursor.version),
+                        head.version,
+                    );
+                }
+            }
+            match crate::knowledge::projection::classify(
+                stored.as_ref().map(classified).as_ref(),
+                &chain,
+            ) {
+                crate::knowledge::projection::Classification::Current => {}
+                crate::knowledge::projection::Classification::Desync {
                     cursor_commit,
                     head_commit,
                 } => {
                     return desync(
-                        &document.collection,
-                        &document.entry_id,
-                        cursor_commit,
+                        collection,
+                        &head.document.entry_id,
+                        &cursor_commit,
                         head_commit.as_deref(),
                     )
                 }
-                CatchUpOutcome::Current | CatchUpOutcome::Rebuilt | CatchUpOutcome::Reindexed => {}
-            }
-        }
-        // No early return on an empty `advanced`: the collection's walk is not the whole
-        // obligation. A pass that failed after committing an advance left a row in
-        // `projection_refresh_pending`, and only a refresh that reads the table discharges it —
-        // this walk finding every head `Current` means no *new* advance, never no debt.
-        match evidence::refresh(connection, store, &advanced, |document, version| {
-            let connection = connection.clone();
-            let document = document.clone();
-            async move { evidence::projected_shape(&connection, &document, version).await }
-        })
-        .await
-        {
-            SpokeResult::Ok(rebuilt) => {
-                match unclassifiable(
-                    rebuilt
-                        .iter()
-                        .flat_map(|rebuilt| rebuilt.unclassifiable.iter()),
-                ) {
-                    Some(reject) => SpokeResult::Reject(reject),
-                    None => SpokeResult::Ok(()),
+                crate::knowledge::projection::Classification::Lag
+                | crate::knowledge::projection::Classification::Adoption
+                | crate::knowledge::projection::Classification::Reindex
+                | crate::knowledge::projection::Classification::Nothing => {
+                    return lag(
+                        collection,
+                        &head.document.entry_id,
+                        stored.as_ref().map(|cursor| cursor.version),
+                        head.version,
+                    )
                 }
             }
-            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
         }
+        SpokeResult::Ok(())
     }
 
     /// The I2 repair that follows a served head: `reserved → published`, in its own transaction.
@@ -3467,6 +3568,183 @@ async fn served_document(
 /// The wire label of a document (`tenant-authority.md` §3.2), and the compiler this face reads
 /// bytes with — the same version the write gate pinned into the commit's attribution.
 pub const DOCUMENT_TYPE: &str = "spec";
+///
+/// Publication's and explicit recovery's eager work: catch the collection's projection up to its
+/// published heads and refresh the derived lineage, refusing a desync or an unclassifiable anchor.
+pub(crate) async fn catch_up_and_refresh(
+    connection: &mindcore_sqlite::ConnectionHandle,
+    store: &crate::knowledge::store::GitDocumentStore,
+    collection: &str,
+) -> SpokeResult<()> {
+    let outcome = match catchup::catch_up_collection(connection, store, collection).await {
+        SpokeResult::Ok(outcome) => outcome,
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    // Every version the collection's walk advanced is the refresh's trigger (compass D16):
+    // one call for the whole walk, so the sources of every moved target are recomputed once.
+    let mut advanced = Vec::new();
+    for (document, answer) in &outcome.documents {
+        match answer {
+            CatchUpOutcome::Applied { advanced: moved } => advanced.extend(moved.clone()),
+            CatchUpOutcome::Desync {
+                cursor_commit,
+                head_commit,
+            } => {
+                return desync(
+                    &document.collection,
+                    &document.entry_id,
+                    cursor_commit,
+                    head_commit.as_deref(),
+                )
+            }
+            CatchUpOutcome::Current | CatchUpOutcome::Rebuilt | CatchUpOutcome::Reindexed => {}
+        }
+    }
+    // No early return on an empty `advanced`: the collection's walk is not the whole
+    // obligation. A pass that failed after committing an advance left a row in
+    // `projection_refresh_pending`, and only a refresh that reads the table discharges it —
+    // this walk finding every head `Current` means no *new* advance, never no debt.
+    match evidence::refresh(connection, store, &advanced, |document, version| {
+        let connection = connection.clone();
+        let document = document.clone();
+        async move { evidence::projected_shape(&connection, &document, version).await }
+    })
+    .await
+    {
+        SpokeResult::Ok(rebuilt) => {
+            match unclassifiable(
+                rebuilt
+                    .iter()
+                    .flat_map(|rebuilt| rebuilt.unclassifiable.iter()),
+            ) {
+                Some(reject) => SpokeResult::Reject(reject),
+                None => SpokeResult::Ok(()),
+            }
+        }
+        SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+    }
+}
+
+/// Refuse the read when the collection holds any undischarged derived refresh.
+async fn ensure_no_pending_refresh(
+    connection: &mindcore_sqlite::ConnectionHandle,
+    collection: &str,
+) -> SpokeResult<()> {
+    let pending = match mindcore_sqlite::projection::read_pending_refreshes(connection).await {
+        SpokeResult::Ok(pending) => pending,
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    for (pending_collection, entry_id, _) in pending {
+        if pending_collection == collection {
+            return pending_refresh(collection, &entry_id);
+        }
+    }
+    SpokeResult::Ok(())
+}
+
+/// Every cursor row of one collection, ordered by entry id, read on the caller's connection.
+async fn read_collection_cursors(
+    connection: &mindcore_sqlite::ConnectionHandle,
+    collection: &str,
+) -> SpokeResult<Vec<(String, mindcore_sqlite::projection::Cursor)>> {
+    use sqlx::Row;
+    let mut lease = match connection.acquire().await {
+        Ok(lease) => lease,
+        Err(_) => return storage_unavailable(),
+    };
+    let rows = match sqlx::query(
+        "SELECT entry_id, projected_version, projected_commit, compiler_version, index_ready \
+         FROM projection_cursors WHERE collection = ? ORDER BY entry_id",
+    )
+    .bind(collection)
+    .fetch_all(&mut *lease)
+    .await
+    {
+        Ok(rows) => rows,
+        Err(_) => return storage_unavailable(),
+    };
+    drop(lease);
+    SpokeResult::Ok(
+        rows.into_iter()
+            .map(|row| {
+                (
+                    row.get::<String, _>(0),
+                    mindcore_sqlite::projection::Cursor {
+                        version: row.get::<i64, _>(1) as u64,
+                        commit: row.get::<String, _>(2),
+                        compiler: row.get::<String, _>(3),
+                        index_ready: row.get::<i64, _>(4) == 1,
+                    },
+                )
+            })
+            .collect(),
+    )
+}
+
+/// The classification's view of a stored cursor: the compiler stamp is the preconditions's
+/// check, not a classification input.
+fn classified(
+    cursor: &mindcore_sqlite::projection::Cursor,
+) -> crate::knowledge::projection::Cursor {
+    crate::knowledge::projection::Cursor {
+        version: cursor.version,
+        commit: cursor.commit.clone(),
+        index_ready: cursor.index_ready,
+    }
+}
+
+/// The refusal of a chain read that failed for a reason other than "no head".
+fn chain_refusal<T>(error: KnowledgeError) -> SpokeResult<T> {
+    match error.host_blocking_refusal() {
+        Some(reject) => SpokeResult::Reject(reject),
+        None => spoke_reject(
+            SpokeRejectCode::InternalError,
+            format!("the document chain could not be read: {error}"),
+            None,
+        ),
+    }
+}
+
+/// The stale-projection refusal: the cursor lags, is absent, names another compiler, or its index
+/// rows are not ready. Repair is publication or the explicit recovery, never a read-time write.
+fn lag<T>(
+    collection: &str,
+    entry_id: &str,
+    cursor_version: Option<u64>,
+    head_version: u64,
+) -> SpokeResult<T> {
+    let mut details = serde_json::Map::new();
+    details.insert(
+        "reason".to_owned(),
+        serde_json::Value::String("projection_lag".to_owned()),
+    );
+    spoke_reject(
+        SpokeRejectCode::InternalError,
+        format!(
+            "the projection of {collection}/{entry_id} is stale: its cursor names {} and its head \
+             names version {head_version}",
+            cursor_version.map_or_else(
+                || "no version".to_owned(),
+                |version| format!("version {version}")
+            ),
+        ),
+        Some(details),
+    )
+}
+
+/// The refusal a read answers when a derived refresh is still owed for the document.
+fn pending_refresh<T>(collection: &str, entry_id: &str) -> SpokeResult<T> {
+    let mut details = serde_json::Map::new();
+    details.insert(
+        "reason".to_owned(),
+        serde_json::Value::String("projection_refresh_pending".to_owned()),
+    );
+    spoke_reject(
+        SpokeRejectCode::InternalError,
+        format!("the projection of {collection}/{entry_id} owes a derived refresh"),
+        Some(details),
+    )
+}
 
 /// The §2.2 refusal: the cursor names work the head's chain does not contain.
 ///

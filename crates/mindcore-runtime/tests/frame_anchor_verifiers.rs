@@ -67,6 +67,7 @@ fn ok<T>(result: SpokeResult<T>) -> T {
 
 /// Publish one document body at `entry_id` in `collection`, over the tenant's own repositories.
 async fn publish_document(
+    connection: &ConnectionHandle,
     repos: &mindcore_runtime::spoke::entry::TenantRepos,
     collection: &str,
     entry_id: &str,
@@ -90,6 +91,7 @@ async fn publish_document(
         .await
         .expect("a staged document");
     documents.publish(&attempt, &staged).await.expect("a head");
+    ok(mindcore_runtime::spoke::entry::rebuild::rebuild(connection, &documents).await);
 }
 
 /// Insert one document's own disclosure record, so the frame's layered read set names it.
@@ -219,7 +221,15 @@ impl Fixture {
         ));
         let collection =
             mindcore_sqlite::minds::knowledge_collection_of(&mindcore_base::ids::MindId::new(MIND));
-        publish_document(&repos, &collection, SOURCE, "docs/spec.rules.md", DOCUMENT).await;
+        publish_document(
+            &store.connection(),
+            &repos,
+            &collection,
+            SOURCE,
+            "docs/spec.rules.md",
+            DOCUMENT,
+        )
+        .await;
         // The document's own disclosure record: the frame's layered read set names it.
         disclose(&store.connection(), &collection, SOURCE).await;
         let connection = store.connection();
@@ -1364,6 +1374,7 @@ async fn a_hard_rule_overflow_survives_a_soft_memory_source_fault() {
     // A second disclosed document cited only by a Memory record: a fault on it can never replace
     // the hard part, which reads the first document only.
     publish_document(
+        &fixture.connection,
         &fixture.repos,
         &fixture.collection,
         NOTES_SOURCE,
@@ -1449,6 +1460,7 @@ async fn a_hard_rule_overflow_survives_a_soft_memory_source_fault() {
 async fn a_later_faulting_memory_anchor_refuses_despite_an_earlier_verified_one() {
     let fixture = Fixture::open().await;
     publish_document(
+        &fixture.connection,
         &fixture.repos,
         &fixture.collection,
         NOTES_SOURCE,
@@ -2455,14 +2467,10 @@ impl MovingSourceSnapshot<'_> {
             .publish(&attempt, &staged)
             .await
             .map_err(|_| SpiError::InvalidInput("the source head is unavailable".into()))?;
-        match mindcore_runtime::spoke::MindKnowledgePort::ensure_collection(
-            self.connection,
-            documents.as_ref(),
-            self.collection,
-        )
-        .await
+        match mindcore_runtime::spoke::entry::rebuild::rebuild(self.connection, documents.as_ref())
+            .await
         {
-            SpokeResult::Ok(()) => Ok(()),
+            SpokeResult::Ok(_) => Ok(()),
             SpokeResult::Reject(reject) => Err(SpiError::Settlement(reject)),
         }
     }

@@ -205,6 +205,38 @@ impl Harness {
             .publish(&attempt, &staged)
             .await
             .expect("a published head");
+        self.project(&collection).await;
+    }
+
+    /// Project and refresh one collection after an out-of-band publish: the explicit recovery
+    /// every read now expects instead of doing it itself.
+    async fn project(&self, collection: &str) {
+        expect_ok(
+            catch_up_collection(&self.connection, self.store.as_ref(), collection).await,
+            "the projection walk",
+        );
+        let connection = self.connection.clone();
+        expect_ok(
+            mindcore_runtime::spoke::entry::evidence::refresh(
+                &self.connection,
+                self.store.as_ref(),
+                &[],
+                |document, version| {
+                    let connection = connection.clone();
+                    let document = document.clone();
+                    async move {
+                        mindcore_runtime::spoke::entry::evidence::projected_shape(
+                            &connection,
+                            &document,
+                            version,
+                        )
+                        .await
+                    }
+                },
+            )
+            .await,
+            "the derived refresh",
+        );
     }
 
     /// Publish and project one document, then write its disclosure record.
@@ -245,10 +277,6 @@ impl Harness {
         );
         tx.commit().await.expect("commit the row");
         drop(lease);
-        expect_ok(
-            catch_up_collection(&self.connection, self.store.as_ref(), &collection).await,
-            "the projection walk",
-        );
     }
 
     /// Publish and project one new revision of an existing document (the disclosure row stays).
@@ -274,10 +302,7 @@ impl Harness {
             .publish(&attempt, &staged)
             .await
             .expect("a published update");
-        expect_ok(
-            catch_up_collection(&self.connection, self.store.as_ref(), &collection).await,
-            "the projection walk",
-        );
+        self.project(&collection).await;
     }
 
     /// Seed one non-document collection row with a chosen local id.

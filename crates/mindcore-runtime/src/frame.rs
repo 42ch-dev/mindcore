@@ -396,18 +396,29 @@ impl FrameComposition {
         if tx.commit().await.is_err() {
             return frame_storage_error();
         }
-        // The catch-up opens its own lease of the same handle: this one has to go back first.
+        // The freshness check opens its own lease of the same handle: this one has to go back
+        // first. Every frame store is checked: a stale projection refuses instead of writing.
         drop(lease);
-        if let FrameStore::Writable(store) = store {
-            if let SpokeResult::Reject(reject) = MindKnowledgePort::ensure_collection(
-                &self.authority.connection,
-                store.as_ref(),
-                &mind.collection,
-            )
-            .await
-            {
-                return SpokeResult::Reject(reject);
+        let freshness = match store {
+            FrameStore::Writable(store) => {
+                MindKnowledgePort::ensure_collection(
+                    &self.authority.connection,
+                    store.as_ref(),
+                    &mind.collection,
+                )
+                .await
             }
+            FrameStore::ReadOnly(view) => {
+                MindKnowledgePort::verify_collection_freshness_read_only(
+                    &self.authority.connection,
+                    view.as_deref(),
+                    &mind.collection,
+                )
+                .await
+            }
+        };
+        if let SpokeResult::Reject(reject) = freshness {
+            return SpokeResult::Reject(reject);
         }
         let mut lease = match self.authority.connection.acquire().await {
             Ok(lease) => lease,
@@ -906,24 +917,34 @@ impl mindcore_spi::frame::FrameSession for FrameComposition {
         if tx.commit().await.is_err() {
             return Err(frame_spi_error());
         }
-        // The catch-up opens its own lease of the same handle: this one goes back first.
+        // The freshness check opens its own lease of the same handle: this one goes back first.
         drop(lease);
         let store = match self.current_store().await {
             SpokeResult::Ok(store) => store,
             SpokeResult::Reject(reject) => return Err(mindcore_spi::SpiError::Settlement(reject)),
         };
-        // The collection's projection must exist before the first snapshot: the decision ensures
-        // it too, and a projection created between the two derivations would read as a moved set.
-        if let FrameStore::Writable(store) = &store {
-            if let SpokeResult::Reject(reject) = MindKnowledgePort::ensure_collection(
-                &self.authority.connection,
-                store.as_ref(),
-                &collection,
-            )
-            .await
-            {
-                return Err(mindcore_spi::SpiError::Settlement(reject));
+        // The collection's projection must exist before the first snapshot: the decision checks
+        // it too, and a projection moved between the two derivations would read as a moved set.
+        let freshness = match &store {
+            FrameStore::Writable(store) => {
+                MindKnowledgePort::ensure_collection(
+                    &self.authority.connection,
+                    store.as_ref(),
+                    &collection,
+                )
+                .await
             }
+            FrameStore::ReadOnly(view) => {
+                MindKnowledgePort::verify_collection_freshness_read_only(
+                    &self.authority.connection,
+                    view.as_deref(),
+                    &collection,
+                )
+                .await
+            }
+        };
+        if let SpokeResult::Reject(reject) = freshness {
+            return Err(mindcore_spi::SpiError::Settlement(reject));
         }
         let scope = mindcore_spi::knowledge::ReadScope {
             mind: mind_id.to_owned(),
@@ -2148,6 +2169,34 @@ mod tests {
         .unwrap()
     }
 
+    /// Project and refresh one collection after an out-of-band publish: the explicit recovery a
+    /// read now expects instead of performing it itself.
+    async fn project_and_refresh(
+        connection: &mindcore_sqlite::ConnectionHandle,
+        store: &GitDocumentStore,
+        collection: &str,
+    ) {
+        match crate::spoke::entry::catchup::catch_up_collection(connection, store, collection).await
+        {
+            SpokeResult::Ok(_) => {}
+            SpokeResult::Reject(reject) => panic!("the projection walk: {reject:?}"),
+        }
+        let owned = connection.clone();
+        match crate::spoke::entry::evidence::refresh(connection, store, &[], |document, version| {
+            let connection = owned.clone();
+            let document = document.clone();
+            async move {
+                crate::spoke::entry::evidence::projected_shape(&connection, &document, version)
+                    .await
+            }
+        })
+        .await
+        {
+            SpokeResult::Ok(_) => {}
+            SpokeResult::Reject(reject) => panic!("the derived refresh: {reject:?}"),
+        }
+    }
+
     /// Q01-AC46: the serve assembly validates one composition even when no override builder runs.
     #[cfg(feature = "serving")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2584,16 +2633,7 @@ mod tests {
             .await
             .unwrap();
         documents.publish(&attempt, &staged).await.unwrap();
-        match crate::spoke::entry::catchup::catch_up_collection(
-            &authority.connection,
-            documents.as_ref(),
-            &collection,
-        )
-        .await
-        {
-            SpokeResult::Ok(_) => {}
-            SpokeResult::Reject(reject) => panic!("{reject:?}"),
-        }
+        project_and_refresh(&authority.connection, documents.as_ref(), &collection).await;
         let mut lease = authority.connection.acquire().await.unwrap();
         let mut tx = lease.transaction().await.unwrap();
         match mindcore_sqlite::write_entry(
@@ -2851,6 +2891,11 @@ mod tests {
             .publish(&attempt, &staged)
             .await
             .unwrap();
+        let store = match repos.for_tenant("acme").await {
+            SpokeResult::Ok(store) => store,
+            SpokeResult::Reject(error) => panic!("{error:?}"),
+        };
+        project_and_refresh(connection, store.as_ref(), &collection).await;
         let template: String = sqlx::query_scalar(
             "SELECT payload FROM knowledge_entries WHERE collection = ? AND entry_id = ?",
         )
@@ -3076,6 +3121,7 @@ mod tests {
             .publish(&attempt, &updated)
             .await
             .unwrap();
+        // The head moved without re-projection: read_rules must refuse the stale rows.
         assert!(matches!(
             composition
                 .read_rules(
@@ -3112,6 +3158,7 @@ mod tests {
             .publish(&attempt, &other)
             .await
             .unwrap();
+        project_and_refresh(connection, store.as_ref(), &collection).await;
         let decision = match composition.admit_frame_content(mind.id.as_str()).await {
             SpokeResult::Ok(value) => value,
             SpokeResult::Reject(error) => panic!("{error:?}"),
@@ -3205,6 +3252,7 @@ mod tests {
             SpokeResult::Reject(error) => panic!("{error:?}"),
         };
         writable.settle_pending().unwrap();
+        project_and_refresh(connection, writable.as_ref(), &collection).await;
         let decision = match composition.admit_frame_content(mind.id.as_str()).await {
             SpokeResult::Ok(value) => value,
             SpokeResult::Reject(error) => panic!("{error:?}"),
@@ -4645,6 +4693,7 @@ mod tests {
             .await
             .unwrap();
         documents.publish(&attempt, &staged).await.unwrap();
+        project_and_refresh(&authority.connection, documents.as_ref(), &collection).await;
 
         let disclosure = KnowledgeEntry {
             adoption_anchor: None,

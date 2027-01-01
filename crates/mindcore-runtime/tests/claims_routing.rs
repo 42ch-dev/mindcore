@@ -1669,13 +1669,12 @@ async fn a_served_by_id_read_projects_the_document_to_the_head_it_served() {
     );
 }
 
-/// §5.2: a collection read refreshes the head inventory and catches every lagging document up
-/// before anything ranks it.
+/// §5.2: a collection read refuses a lagging document with `projection_lag` and writes nothing;
+/// explicit recovery projects it before the next collection read.
 ///
-/// The document is projected at v1 by the by-id read, then moves to v2 with no projection row: the
-/// state a search would rank from an older version under the current identity. The search is the
-/// served face's collection read, so its own answer is the empty row list; what it must leave
-/// behind is the whole projection at v2.
+/// The document is projected at v1 by the by-id read, then moves to v2 with no projection row.
+/// The served face's collection read is a pure freshness check: it rejects the stale projection
+/// without repairing it, and explicit recovery leaves the whole projection at v2.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_collection_read_catches_a_lagging_document_up_before_ranking() {
     let harness = Harness::open().await;
@@ -1694,19 +1693,43 @@ async fn a_collection_read_catches_a_lagging_document_up_before_ranking() {
     harness
         .publish_update(WRITER, REQUEST, &revision("amended"))
         .await;
+    let refused = expect_refused(
+        harness
+            .port
+            .list_scoped_knowledge_entries(&bound_scope(WRITER))
+            .await,
+        "the collection read of a lagging document",
+    );
+    assert_eq!(refused.code, SpokeRejectCode::InternalError);
+    assert_eq!(reason(&refused), Some("projection_lag"));
+    assert_eq!(
+        projected_rows(&harness.connection, &collection)
+            .await
+            .cursor
+            .as_ref()
+            .map(|cursor| cursor.version),
+        Some(1),
+        "the refused collection read writes nothing"
+    );
+
+    let store = harness.store().await;
+    expect_ok(
+        mindcore_runtime::spoke::entry::rebuild::rebuild(&harness.connection, store.as_ref()).await,
+        "the explicit recovery",
+    );
     expect_ok(
         harness
             .port
             .list_scoped_knowledge_entries(&bound_scope(WRITER))
             .await,
-        "the collection read",
+        "the collection read after recovery",
     );
 
     let projected = projected_rows(&harness.connection, &collection).await;
     assert_eq!(
         projected.cursor.as_ref().map(|cursor| cursor.version),
         Some(2),
-        "the collection read caught the lagging document up before ranking"
+        "explicit recovery projected the head"
     );
     let indexed = projected
         .section_index
@@ -1729,8 +1752,8 @@ async fn a_collection_read_catches_a_lagging_document_up_before_ranking() {
     );
 }
 
-/// §2.2/§3.4, through the served face: a cursor at the head with `index_ready` false is repaired
-/// before the document is served or the collection is ranked — never answered as current.
+/// §2.2/§3.4, through the served face: the by-id read keeps its repair discipline, while the
+/// collection read refuses an unready cursor with `projection_lag` until explicit recovery.
 ///
 /// The durable state is the one a step with an incomplete index row set leaves; the mutation this
 /// case catches is the classification that reads the version and commit but not `index_ready`.
@@ -1742,49 +1765,89 @@ async fn an_unready_document_is_repaired_before_it_is_served_or_ranked() {
     expect_ok(harness.read().await, "project v1");
     let collection = harness.collection();
 
-    // The repair is observed on both read paths: the by-id read answers the document, and the
-    // collection read ranks it.
-    for (path, read) in [("served", true), ("ranked", false)] {
-        unready(&harness.connection, &collection).await;
-        assert!(
-            !projected_rows(&harness.connection, &collection)
-                .await
-                .cursor
-                .expect("a cursor")
-                .index_ready,
-            "{path}: the state under test is an unready cursor"
-        );
+    // The by-id read keeps its own read discipline: it repairs the unready index before serving.
+    unready(&harness.connection, &collection).await;
+    assert!(
+        !projected_rows(&harness.connection, &collection)
+            .await
+            .cursor
+            .expect("a cursor")
+            .index_ready,
+        "served: the state under test is an unready cursor"
+    );
+    expect_ok(
+        harness.read().await,
+        "the by-id read of an unready document",
+    );
+    let projected = projected_rows(&harness.connection, &collection).await;
+    assert!(
+        projected.cursor.expect("a cursor").index_ready,
+        "served: the access repaired the index rows"
+    );
+    assert!(
+        projected.document_index.is_some(),
+        "served: the document index was rewritten"
+    );
+    assert_eq!(
+        projected.section_index.len(),
+        projected.sections.len(),
+        "served: every stored section is indexed"
+    );
 
-        if read {
-            expect_ok(
-                harness.read().await,
-                "the by-id read of an unready document",
-            );
-        } else {
-            expect_ok(
-                harness
-                    .port
-                    .list_scoped_knowledge_entries(&bound_scope(WRITER))
-                    .await,
-                "the collection read of an unready document",
-            );
-        }
-
-        let projected = projected_rows(&harness.connection, &collection).await;
-        assert!(
-            projected.cursor.expect("a cursor").index_ready,
-            "{path}: the access repaired the index rows"
-        );
-        assert!(
-            projected.document_index.is_some(),
-            "{path}: the document index was rewritten"
-        );
-        assert_eq!(
-            projected.section_index.len(),
-            projected.sections.len(),
-            "{path}: every stored section is indexed"
-        );
-    }
+    // The collection read is a pure freshness check: it refuses the unready cursor without
+    // repairing it; explicit recovery rewrites the index rows and the next collection read serves.
+    unready(&harness.connection, &collection).await;
+    assert!(
+        !projected_rows(&harness.connection, &collection)
+            .await
+            .cursor
+            .expect("a cursor")
+            .index_ready,
+        "ranked: the state under test is an unready cursor"
+    );
+    let refused = expect_refused(
+        harness
+            .port
+            .list_scoped_knowledge_entries(&bound_scope(WRITER))
+            .await,
+        "the collection read of an unready document",
+    );
+    assert_eq!(refused.code, SpokeRejectCode::InternalError);
+    assert_eq!(reason(&refused), Some("projection_lag"));
+    assert!(
+        !projected_rows(&harness.connection, &collection)
+            .await
+            .cursor
+            .expect("a cursor")
+            .index_ready,
+        "ranked: the refused read did not repair the index rows"
+    );
+    let store = harness.store().await;
+    expect_ok(
+        mindcore_runtime::spoke::entry::rebuild::rebuild(&harness.connection, store.as_ref()).await,
+        "the explicit recovery",
+    );
+    expect_ok(
+        harness
+            .port
+            .list_scoped_knowledge_entries(&bound_scope(WRITER))
+            .await,
+        "the collection read after recovery",
+    );
+    let projected = projected_rows(&harness.connection, &collection).await;
+    assert!(
+        projected.cursor.expect("a cursor").index_ready,
+        "ranked: recovery repaired the index rows"
+    );
+    assert!(
+        projected.document_index.is_some(),
+        "ranked: the document index was rewritten"
+    );
+    assert_eq!(
+        projected.section_index.len(),
+        projected.sections.len(),
+        "ranked: every stored section is indexed"
+    );
 }
 
 /// The durable state a step with an incomplete index row set leaves: the cursor names the head's
@@ -2932,28 +2995,69 @@ async fn a_collection_read_with_no_new_advance_drains_the_obligation() {
         .await
         .expect("drop the invalid anchor");
 
-    // The collection read: every head is already at its cursor, so it advances nothing and only
-    // the pending row can tell it what it owes.
+    // The collection read is a pure freshness check: the owed refresh row refuses it with
+    // `projection_refresh_pending` and survives the refusal.
+    let refused = expect_refused(
+        harness
+            .port
+            .list_scoped_knowledge_entries(&bound_scope(WRITER))
+            .await,
+        "the collection read with an owed refresh",
+    );
+    assert_eq!(refused.code, SpokeRejectCode::InternalError);
+    assert_eq!(reason(&refused), Some("projection_refresh_pending"));
+    let still_owed = expect_ok(
+        mindcore_sqlite::projection::read_pending_refreshes(&harness.connection).await,
+        "the pending rows after the refused collection read",
+    );
+    assert!(
+        still_owed.contains(&(collection.clone(), TARGET.to_owned(), 1)),
+        "the refused read leaves the obligation: {still_owed:?}"
+    );
+
+    // Explicit refresh discharges the obligation and recomputes the target's findings.
+    let connection = harness.connection.clone();
+    let store = harness.store().await;
+    expect_ok(
+        mindcore_runtime::spoke::entry::evidence::refresh(
+            &connection,
+            store.as_ref(),
+            &[],
+            |document, version| {
+                let connection = connection.clone();
+                let document = document.clone();
+                async move {
+                    mindcore_runtime::spoke::entry::evidence::projected_shape(
+                        &connection,
+                        &document,
+                        version,
+                    )
+                    .await
+                }
+            },
+        )
+        .await,
+        "the explicit refresh",
+    );
+    let drained = stored_findings(&harness.connection, &collection, other).await;
+    assert!(
+        names_the_successor(&drained),
+        "the explicit refresh drained the obligation: {drained:?}"
+    );
+    assert!(
+        expect_ok(
+            mindcore_sqlite::projection::read_pending_refreshes(&harness.connection).await,
+            "the pending rows after the explicit refresh",
+        )
+        .is_empty(),
+        "the explicit refresh discharged the obligation"
+    );
     expect_ok(
         harness
             .port
             .list_scoped_knowledge_entries(&bound_scope(WRITER))
             .await,
-        "the collection read",
-    );
-
-    let drained = stored_findings(&harness.connection, &collection, other).await;
-    assert!(
-        names_the_successor(&drained),
-        "the collection read drained the obligation: {drained:?}"
-    );
-    assert!(
-        expect_ok(
-            mindcore_sqlite::projection::read_pending_refreshes(&harness.connection).await,
-            "the pending rows after the collection read",
-        )
-        .is_empty(),
-        "the collection read discharged the obligation"
+        "the collection read after the explicit refresh",
     );
 }
 
