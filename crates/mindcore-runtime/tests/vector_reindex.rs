@@ -434,12 +434,14 @@ async fn reindex_fills_document_knowledge_and_memory_vectors_under_exact_identit
     fixture
         .write_fact(&handle, "fact.gate", "north gate", "put-gate")
         .await;
-    fixture
+    let documents = fixture
         .publish_document(
             "spec.notes",
             b"---\ncanonical_path: docs/spec.notes.md\nsummary: Notes\n---\n\n# Notes\n\n## Note {#note kind=note}\n\nnorth gate\n",
         )
         .await;
+    let connection = fixture.store.connection();
+    ok(mindcore_runtime::spoke::entry::rebuild::rebuild(&connection, documents.as_ref()).await);
     let record_id = fixture
         .create_memory(&handle, "mem-gate", "north gate")
         .await;

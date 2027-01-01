@@ -603,6 +603,79 @@ where
     SpokeResult::Ok(rebuilt)
 }
 
+/// The refusal a refresh answers when it could not classify an anchor: every anchor it named,
+/// with the owner, the section, the version it needed a shape for, and the repair that applies to
+/// it (§5.2, D25).
+///
+/// **The two gaps are reported apart, because only one of them is repaired by this system.** A
+/// recoverable gap is a shape the projection or the rows lack for a version the chain does carry —
+/// a source read or a tenant rebuild restores it. An invalid reference names a version the chain
+/// never carried, or a section that version never had: no read and no rebuild changes that, so the
+/// refusal says the anchor must be re-anchored or its content restored. Promising a rebuild for it
+/// would send an operator round a loop that cannot terminate.
+pub(crate) fn unclassifiable<'a, I>(anchors: I) -> Option<SpokeReject>
+where
+    I: Iterator<Item = &'a Unclassifiable>,
+{
+    let named: Vec<_> = anchors.collect();
+    if named.is_empty() {
+        return None;
+    }
+    let mut details = serde_json::Map::new();
+    details.insert(
+        "reason".to_owned(),
+        Value::String("evidence_unclassifiable".to_owned()),
+    );
+    details.insert(
+        "unclassifiable".to_owned(),
+        Value::Array(
+            named
+                .iter()
+                .map(|anchor| {
+                    json!({
+                        "owner_kind": anchor.owner_kind,
+                        "owner_identity": anchor.owner_identity,
+                        "section_id": anchor.section_id,
+                        "version": anchor.version,
+                        "gap": match anchor.gap {
+                            Gap::Recoverable => "recoverable",
+                            Gap::InvalidReference => "invalid_reference",
+                        },
+                    })
+                })
+                .collect(),
+        ),
+    );
+    let recoverable = named.iter().filter(|a| a.gap == Gap::Recoverable).count();
+    let invalid = named.len() - recoverable;
+    let mut repair = String::new();
+    if recoverable > 0 {
+        repair.push_str("a source read or a rebuild restores the recoverable shape(s)");
+    }
+    if invalid > 0 {
+        if !repair.is_empty() {
+            repair.push_str("; ");
+        }
+        repair.push_str(
+            "the invalid reference(s) name a version or a section the history does not carry, \
+             which no read or rebuild can supply: re-anchor the owner or restore that content",
+        );
+    }
+    let reject = match spoke_reject::<()>(
+        SpokeRejectCode::InternalError,
+        format!(
+            "{} stored finding{} could not be classified: {repair}",
+            named.len(),
+            if named.len() == 1 { "" } else { "s" },
+        ),
+        Some(details),
+    ) {
+        SpokeResult::Reject(reject) => reject,
+        SpokeResult::Ok(()) => unreachable!("spoke_reject always refuses"),
+    };
+    Some(reject)
+}
+
 /// What one source's ensure pass answered.
 ///
 /// The refusal is kept **beside** the records rather than replacing them, because an ensure can
