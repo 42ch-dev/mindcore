@@ -376,6 +376,19 @@ async function start() {
       permissionMode: "denyAll" as const,
     },
   };
+  const HARNESS_PRIME = {
+    entry: "prime-agent",
+    tier: "pure_reasoning" as const,
+    target: {
+      tier: "pure_reasoning" as const,
+      harness: "prime-agent",
+      host: "first.invalid",
+      provider: DESTINATION.provider,
+      id: DESTINATION.modelId,
+      api: DESTINATION.api,
+    },
+    destination: DESTINATION,
+  };
   const HARNESS_MULTI = { choices: [HARNESS_PURE, HARNESS_DEFAULT, HARNESS_LUNA] };
   const host: WindowHost = scenario === "production-host"
     ? createWindowHost({ cwd: "", pick, connect: async () => new ProductionHub(sent) })
@@ -384,6 +397,7 @@ async function start() {
     async discover() {
       discoveries++;
       if (scenario === "harness-single") return { choices: [HARNESS_PURE] };
+      if (scenario === "harness-prime") return { choices: [HARNESS_PRIME] };
       if (scenario === "harness-multi" || scenario === "harness-empty-pick" || scenario === "harness-analyzed-pick") {
         return HARNESS_MULTI;
       }

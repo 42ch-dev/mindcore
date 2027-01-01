@@ -10,6 +10,7 @@ import {
   type ConsentPlan,
   type SelectorView,
 } from "../state/consent";
+import { HarnessIcon } from "./HarnessIcon";
 import { focusRing, tokens, useStackedLayout } from "./Window";
 
 const noteLabel = {
@@ -112,11 +113,20 @@ export function Consent(props: {
       >
         <View style={{ flexShrink: 1, minWidth: 0, gap: 2 }}>
           <Text style={noteLabel}>当前分析去向</Text>
-          <Text testID="consent-active-harness" style={{
-            fontFamily: tokens.sans, fontSize: 13, fontWeight: 600, lineHeight: 19, color: tokens.ink,
-          }}>
-            {activeHarness()}
-          </Text>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6, minWidth: 0 }}>
+            <HarnessIcon
+              entry={props.selector.selectedHarness}
+              displayName={activeHarness()}
+              size={16}
+              testID="consent-harness-icon"
+            />
+            <Text testID="consent-active-harness" style={{
+              fontFamily: tokens.sans, fontSize: 13, fontWeight: 600, lineHeight: 19,
+              color: tokens.ink, flexShrink: 1, minWidth: 0,
+            }}>
+              {activeHarness()}
+            </Text>
+          </View>
           <Text testID="consent-active-model" style={{
             fontFamily: tokens.sans, fontSize: 12.5, lineHeight: 18.75, color: tokens.inkSecondary,
           }}>

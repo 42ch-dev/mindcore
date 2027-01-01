@@ -1,11 +1,13 @@
 // The one reusable 分析工具与模型 settings dialog: mounted once by MindWindow and
 // opened by the Rail trigger, ImportSheet/Consent 更改分析工具, or onboarding 设置.
 // Selection delegates to the shared onChoose so the dialog, Rail and consent sentence sync live.
-import { Scroll, Text, View, windowSize } from "nsh";
+import { Scroll, Text, View, signal, windowSize } from "nsh";
 import { Checkbox, Dialog, Input } from "nsh/base";
 import { HARNESS_AUTH_MISSING, type HarnessView } from "../state/harness";
+import { harnessCatalog, harnessMeta } from "../reasoning/hub";
 import type { EmbedderStore } from "../state/embedder";
 import { ChoicePicker } from "./ChoicePicker";
+import { HarnessIcon } from "./HarnessIcon";
 import { ModelPicker } from "./ModelPicker";
 import { focusRing, hoverWash, tokens, useStackedLayout } from "./Window";
 
@@ -114,6 +116,20 @@ export interface HarnessDialogProps {
 
 export function HarnessDialog(props: HarnessDialogProps) {
   const stacked = useStackedLayout();
+  const catalogOpen = signal(false);
+  const hintField = () =>
+    props.view.sentence === HARNESS_AUTH_MISSING ? "loginHint" : "installHint";
+  const hintEntries = () => {
+    const field = hintField();
+    return harnessCatalog().filter((entry) => (entry[field] ?? "").trim().length > 0);
+  };
+  const brandLine = () => {
+    const meta = harnessMeta(props.view.selector.selectedHarness ?? "");
+    if (!meta) return "";
+    const parts = [meta.shortName.trim(), meta.vendor.trim()]
+      .filter((part) => part.length > 0);
+    return [...new Set(parts)].join(" · ");
+  };
   const unavailableSentence = () =>
     props.view.sentence === HARNESS_AUTH_MISSING
       ? "本机 harness 的认证当前不可用，这次请求没有发出。请完成登录后重新检测。"
@@ -211,15 +227,84 @@ export function HarnessDialog(props: HarnessDialogProps) {
                 {unavailableSentence()}
               </Text>
               <Text style={quietHintStyle}>已隐藏本地路径、密钥与不可用模型列表。</Text>
+              <View
+                testID="harness-unavailable-hints"
+                style={{
+                  backgroundColor: tokens.panel,
+                  borderWidth: 1,
+                  borderColor: tokens.separator,
+                  borderRadius: 8,
+                  padding: 10,
+                  gap: 8,
+                  minWidth: 0,
+                }}
+              >
+                <Each of={catalogOpen() ? hintEntries() : hintEntries().slice(0, 3)} key={(entry) => entry.id}>
+                  {(entry) => (
+                    <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 8, minWidth: 0 }}>
+                      <HarnessIcon entry={entry().id} displayName={entry().displayName} size={16} />
+                      <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                        <Text style={labelStyle}>{entry().shortName}</Text>
+                        <Text style={quietHintStyle}>{((entry()[hintField()]) ?? "").trim()}</Text>
+                      </View>
+                    </View>
+                  )}
+                </Each>
+                <If when={hintEntries().length > 3}>
+                  <View
+                    testID="harness-catalog-toggle"
+                    role="button"
+                    accessibilityLabel={
+                      catalogOpen()
+                        ? "收起支持的分析工具列表"
+                        : hintField() === "loginHint"
+                          ? "查看支持的分析工具与登录方式"
+                          : "查看支持的分析工具与安装方式"
+                    }
+                    accessibilityState={{ expanded: catalogOpen() }}
+                    onPress={() => catalogOpen.set(!catalogOpen())}
+                    hoverStyle={hoverWash}
+                    focusVisibleStyle={focusRing}
+                    style={{
+                      alignSelf: "flex-start",
+                      minHeight: 30,
+                      paddingHorizontal: 8,
+                      borderRadius: 6,
+                      alignItems: "center",
+                      justifyContent: "center",
+                    }}
+                  >
+                    <Text style={{
+                      fontFamily: tokens.sans, fontSize: 12.5, fontWeight: 500,
+                      lineHeight: 18.75, color: tokens.inkSecondary,
+                    }}>
+                      {catalogOpen()
+                        ? "收起"
+                        : hintField() === "loginHint"
+                          ? "查看支持的分析工具与登录方式"
+                          : "查看支持的分析工具与安装方式"}
+                    </Text>
+                  </View>
+                </If>
+              </View>
             </View>
           </If>
 
           <If when={props.view.status === "ready"}>
             <View style={sectionStyle}>
               <Text style={labelStyle}>当前分析去向</Text>
-              <Text testID="rail-harness-active" style={activeStyle}>
-                {props.view.activeHarness ?? ""}
-              </Text>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 8, minWidth: 0 }}>
+                <HarnessIcon
+                  entry={props.view.selector.selectedHarness}
+                  displayName={props.view.activeHarness}
+                  size={18}
+                  testID="harness-dialog-icon"
+                />
+                <Text testID="rail-harness-active" style={[activeStyle, { flexShrink: 1, minWidth: 0 }]}>
+                  {props.view.activeHarness ?? ""}
+                </Text>
+              </View>
+              <Text testID="harness-dialog-brand" style={detailStyle}>{brandLine()}</Text>
               <Text testID="rail-model-active" style={activeModelStyle}>
                 {props.view.activeModel ?? ""}
               </Text>
