@@ -22,6 +22,9 @@ export const tokens = {
   sans: '-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", "Source Han Sans SC", sans-serif',
 } as const;
 
+/** The inline reading of DESIGN.md's rounded scale. */
+export const rounded = { xs: 4, sm: 8, md: 12, lg: 16, full: 9999 } as const;
+
 /** The keyboard-only ring: a gap in the surface, then two accent pixels two points outside. */
 export const focusRing = {
   outlineWidth: 2,

@@ -2,7 +2,7 @@
 // or an initials monogram badge when no official asset exists. Never focusable or labelled.
 import { Canvas, Path2D, Text, View } from "nsh";
 import { harnessIconOrFallback, harnessMeta } from "../reasoning/hub";
-import { tokens } from "./Window";
+import { rounded, tokens } from "./Window";
 
 export function HarnessIcon(props: {
   entry: string | null | undefined;
@@ -46,7 +46,7 @@ export function HarnessIcon(props: {
       style={{
         width: size,
         height: size,
-        borderRadius: 4,
+        borderRadius: rounded.xs,
         backgroundColor: tokens.panel,
         borderWidth: 1,
         borderColor: tokens.separator,

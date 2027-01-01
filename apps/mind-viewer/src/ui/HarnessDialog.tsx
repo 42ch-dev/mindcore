@@ -9,7 +9,7 @@ import type { EmbedderStore } from "../state/embedder";
 import { ChoicePicker } from "./ChoicePicker";
 import { HarnessIcon } from "./HarnessIcon";
 import { ModelPicker } from "./ModelPicker";
-import { focusRing, hoverWash, tokens, useStackedLayout } from "./Window";
+import { focusRing, hoverWash, rounded, tokens, useStackedLayout } from "./Window";
 
 const titleStyle = {
   fontFamily: tokens.sans,
@@ -233,7 +233,7 @@ export function HarnessDialog(props: HarnessDialogProps) {
                   backgroundColor: tokens.panel,
                   borderWidth: 1,
                   borderColor: tokens.separator,
-                  borderRadius: 8,
+                  borderRadius: rounded.sm,
                   padding: 10,
                   gap: 8,
                   minWidth: 0,
@@ -265,19 +265,9 @@ export function HarnessDialog(props: HarnessDialogProps) {
                     onPress={() => catalogOpen.set(!catalogOpen())}
                     hoverStyle={hoverWash}
                     focusVisibleStyle={focusRing}
-                    style={{
-                      alignSelf: "flex-start",
-                      minHeight: 30,
-                      paddingHorizontal: 8,
-                      borderRadius: 6,
-                      alignItems: "center",
-                      justifyContent: "center",
-                    }}
+                    style={[smallButton, { alignSelf: "flex-start" }]}
                   >
-                    <Text style={{
-                      fontFamily: tokens.sans, fontSize: 12.5, fontWeight: 500,
-                      lineHeight: 18.75, color: tokens.inkSecondary,
-                    }}>
+                    <Text style={smallButtonLabel}>
                       {catalogOpen()
                         ? "收起"
                         : hintField() === "loginHint"

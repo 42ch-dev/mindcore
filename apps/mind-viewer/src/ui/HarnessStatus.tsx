@@ -77,11 +77,11 @@ export function RailHarness(props: {
         </View>
         {/* shortcut: the narrow rail bar gives the trigger ~63px, so the chevron yields to the 16px brand icon. */}
         <If when={!narrow()}>
-          <Text style={{
-            fontFamily: tokens.sans, fontSize: 14, lineHeight: 18, color: tokens.inkLabel, flexShrink: 0,
-          }}>
-            ›
-          </Text>
+        <Text style={{
+          fontFamily: tokens.sans, fontSize: 14, lineHeight: 18, color: tokens.inkLabel, flexShrink: 0,
+        }}>
+          ›
+        </Text>
         </If>
       </View>
     </View>

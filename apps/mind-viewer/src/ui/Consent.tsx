@@ -121,8 +121,7 @@ export function Consent(props: {
               testID="consent-harness-icon"
             />
             <Text testID="consent-active-harness" style={{
-              fontFamily: tokens.sans, fontSize: 13, fontWeight: 600, lineHeight: 19,
-              color: tokens.ink, flexShrink: 1, minWidth: 0,
+              ...sentenceStyle, fontWeight: 600, lineHeight: 19, color: tokens.ink, flexShrink: 1, minWidth: 0,
             }}>
               {activeHarness()}
             </Text>
