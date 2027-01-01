@@ -156,7 +156,7 @@ const ESCALATIONS_OPERATION: &str = "mindcore.escalations";
 
 /// The `memory_receipts` operation a keyed deliberation is filed under.
 #[cfg(feature = "deliberation")]
-const DELIBERATE_OPERATION: &str = "mindcore.deliberate";
+pub(crate) const DELIBERATE_OPERATION: &str = "mindcore.deliberate";
 
 /// The `memory_journal` operation of a durable deliberation escalation marker.
 #[cfg(feature = "deliberation")]
@@ -414,6 +414,8 @@ struct ConsolidateWriteGuard<'a> {
     context: Option<&'a str>,
     cited: &'a [(String, u64)],
     supersedes: Option<(&'a str, u64)>,
+    receipt_id: &'a str,
+    owner_id: &'a str,
 }
 
 fn refusal(code: SpokeRejectCode, message: impl Into<String>, class: &str) -> SpokeReject {
@@ -595,7 +597,7 @@ fn receipt_capabilities(operation: &str) -> Option<&'static [&'static str]> {
         | KNOWLEDGE_SUPERSEDE_OPERATION
         | KNOWLEDGE_REVOKE_OPERATION
         | COGNITION_APPEND_OPERATION => Some(&["knowledge_write"]),
-        CONSOLIDATE_OPERATION => Some(&["knowledge_write", "recall"]),
+        CONSOLIDATE_OPERATION => Some(&["recall", "knowledge_read", "knowledge_write"]),
         #[cfg(feature = "deliberation")]
         DELIBERATE_OPERATION => Some(&["recall", "knowledge_read", "knowledge_write"]),
         // Filed by the adoption transaction under the port's own pair.
@@ -2305,6 +2307,22 @@ impl Mind {
         &self,
         request: CognitionAppendRequest,
     ) -> SpokeResult<CognitionAppendOutcome> {
+        self.cognition_append_inner(request, None).await
+    }
+
+    async fn cognition_append_consolidated(
+        &self,
+        request: CognitionAppendRequest,
+        write: &ConsolidateWriteGuard<'_>,
+    ) -> SpokeResult<CognitionAppendOutcome> {
+        self.cognition_append_inner(request, Some(write)).await
+    }
+
+    async fn cognition_append_inner(
+        &self,
+        request: CognitionAppendRequest,
+        consolidate: Option<&ConsolidateWriteGuard<'_>>,
+    ) -> SpokeResult<CognitionAppendOutcome> {
         if let SpokeResult::Reject(reject) = self.ensure_sqlite_writable() {
             return SpokeResult::Reject(reject);
         }
@@ -2363,6 +2381,14 @@ impl Mind {
             }
             SpokeResult::Ok(None) => {}
             SpokeResult::Reject(reject) => {
+                let _ = guard.rollback().await;
+                return SpokeResult::Reject(reject);
+            }
+        }
+        if let Some(write) = consolidate {
+            if let SpokeResult::Reject(reject) =
+                self.revalidate_consolidate_write(&mut guard, write).await
+            {
                 let _ = guard.rollback().await;
                 return SpokeResult::Reject(reject);
             }
@@ -3095,6 +3121,8 @@ impl Mind {
                         context: request.context,
                         cited: &cited,
                         supersedes,
+                        receipt_id: &consolidate_lease.receipt_id,
+                        owner_id: &consolidate_lease.owner_id,
                     };
                     let put_key =
                         consolidate_item_key(request.idempotency_key, index, "knowledge_put");
@@ -3172,6 +3200,24 @@ impl Mind {
                 }
                 ConsolidateProposal::AppendCognition { record, cited_ids } => {
                     let expected_carrier_revision = current_carrier_revision;
+                    let mut cited = Vec::with_capacity(cited_ids.len());
+                    for record_id in cited_ids {
+                        if let Some((_, revision)) = plan
+                            .record_revisions
+                            .iter()
+                            .find(|(known, _)| known == record_id)
+                        {
+                            cited.push((record_id.clone(), *revision));
+                        }
+                    }
+                    let write_guard = ConsolidateWriteGuard {
+                        subject_id: request.subject_id,
+                        context: request.context,
+                        cited: &cited,
+                        supersedes: None,
+                        receipt_id: &consolidate_lease.receipt_id,
+                        owner_id: &consolidate_lease.owner_id,
+                    };
                     let record = match serde_json::to_value(record) {
                         Ok(record) => record,
                         Err(error) => {
@@ -3185,11 +3231,14 @@ impl Mind {
                     let outcome = match self.replayed_cognition_item(&key, &record).await {
                         SpokeResult::Ok(Some(outcome)) => outcome,
                         SpokeResult::Ok(None) => match self
-                            .cognition_append(CognitionAppendRequest {
-                                record,
-                                expected_carrier_revision,
-                                idempotency_key: key,
-                            })
+                            .cognition_append_consolidated(
+                                CognitionAppendRequest {
+                                    record,
+                                    expected_carrier_revision,
+                                    idempotency_key: key,
+                                },
+                                &write_guard,
+                            )
                             .await
                         {
                             SpokeResult::Ok(outcome) => outcome,
@@ -4433,6 +4482,25 @@ impl Mind {
         transaction: &mut Transaction<'_, Sqlite>,
         write: &ConsolidateWriteGuard<'_>,
     ) -> SpokeResult<()> {
+        let owner: Option<String> = match sqlx::query_scalar(
+            "SELECT owner_id FROM memory_receipts \
+             WHERE space_id = ? AND receipt_id = ? AND status = 'pending'",
+        )
+        .bind(self.row.id.as_str())
+        .bind(write.receipt_id)
+        .fetch_optional(&mut **transaction)
+        .await
+        {
+            Ok(owner) => owner,
+            Err(_) => return retryable_internal("the consolidation lease could not be read"),
+        };
+        if owner.as_deref() != Some(write.owner_id) {
+            return reject(
+                SpokeRejectCode::InternalError,
+                "the consolidation lease was lost before the item write",
+                "retryable",
+            );
+        }
         if let SpokeResult::Reject(reject) = self
             .admit_consolidate_live(transaction, write.subject_id, write.context)
             .await
@@ -7247,7 +7315,7 @@ impl Mind {
         };
         let listed = async {
             self.adapter
-                .require_space_grants(
+                .require_unrestricted_space_grants(
                     &mut guard,
                     &principal(&self.caller),
                     self.row.id.as_str(),
@@ -7315,6 +7383,9 @@ impl Mind {
 
     /// Mark one durable escalation marker dismissed and return the dismissed escalation.
     pub async fn dismiss_escalation(&self, escalation_id: &str) -> SpokeResult<MindEscalation> {
+        if let SpokeResult::Reject(reject) = self.ensure_sqlite_writable() {
+            return SpokeResult::Reject(reject);
+        }
         if escalation_id.trim().is_empty() {
             return reject(
                 SpokeRejectCode::InvalidInput,
@@ -7336,11 +7407,11 @@ impl Mind {
         };
         let dismissed = async {
             self.adapter
-                .require_space_grants(
+                .require_unrestricted_space_grants(
                     &mut guard,
                     &principal(&self.caller),
                     self.row.id.as_str(),
-                    &["recall"],
+                    &["review"],
                 )
                 .await
                 .map_err(|error| match error {
@@ -7466,7 +7537,7 @@ impl Mind {
         };
         let stats = async {
             self.adapter
-                .require_space_grants(
+                .require_unrestricted_space_grants(
                     &mut guard,
                     &principal(&self.caller),
                     self.row.id.as_str(),
@@ -7528,7 +7599,7 @@ impl Mind {
         };
         let compacted = async {
             self.adapter
-                .require_space_grants(
+                .require_unrestricted_space_grants(
                     &mut guard,
                     &principal(&self.caller),
                     self.row.id.as_str(),
@@ -7841,6 +7912,10 @@ impl Mind {
                 ))
             }
         };
+        if let SpokeResult::Reject(reject) = self.admit_deliberate_live(&mut guard).await {
+            let _ = guard.rollback().await;
+            return SpokeResult::Reject(reject);
+        }
         if let Some((receipt_key, payload_digest)) = &receipt_slot {
             let existing =
                 LocalExecutor::run(SqliteMemoryRepository.review_receipt(&mut *guard, receipt_key));

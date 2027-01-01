@@ -1929,7 +1929,8 @@ impl SqliteMemoryRepository {
 
     /// Delete over-cutoff applied journal rows of one space, keeping unsettled rows and every
     /// durable escalation marker (`mindcore.absorb.escalation`, `mindcore.consolidate.escalation`,
-    /// `mindcore.deliberate.escalation` and `mindcore.escalation.dismissed`).
+    /// `mindcore.deliberate.escalation`, `mindcore.escalation.dismissed` and applied
+    /// `mindcore.absorb.decision` rows carrying a non-empty `$.escalations` array).
     pub async fn prune_applied_journal(
         &self,
         tx: &mut sqlx::Transaction<'_, Sqlite>,
@@ -1941,6 +1942,8 @@ impl SqliteMemoryRepository {
              WHERE space_id = ? AND state = 'applied' \
              AND op NOT IN ('mindcore.absorb.escalation', 'mindcore.consolidate.escalation', \
              'mindcore.deliberate.escalation', 'mindcore.escalation.dismissed') \
+             AND NOT (op = 'mindcore.absorb.decision' \
+             AND json_array_length(COALESCE(json_extract(result_json, '$.escalations'), '[]')) > 0) \
              AND updated_at <= ?",
         )
         .bind(space.as_str())
@@ -1974,7 +1977,8 @@ impl SqliteMemoryRepository {
 
     /// Read-only retention counters for one space: receipt settlement/payload state, journal
     /// settlement and active escalation markers (`mindcore.absorb.escalation`,
-    /// `mindcore.consolidate.escalation`, `mindcore.deliberate.escalation`), and candidate
+    /// `mindcore.consolidate.escalation`, `mindcore.deliberate.escalation` and applied
+    /// `mindcore.absorb.decision` rows with a non-empty `$.escalations` array), and candidate
     /// consumption state.
     pub async fn retention_stats(
         &self,
@@ -1992,8 +1996,10 @@ impl SqliteMemoryRepository {
              (SELECT COUNT(*) FROM memory_journal WHERE space_id = ? AND state = 'applied'), \
              (SELECT COUNT(*) FROM memory_journal WHERE space_id = ? AND state <> 'applied'), \
              (SELECT COUNT(*) FROM memory_journal WHERE space_id = ? \
-              AND state = 'applied' AND op IN ('mindcore.absorb.escalation', \
-              'mindcore.consolidate.escalation', 'mindcore.deliberate.escalation')), \
+              AND state = 'applied' AND (op IN ('mindcore.absorb.escalation', \
+              'mindcore.consolidate.escalation', 'mindcore.deliberate.escalation') \
+              OR (op = 'mindcore.absorb.decision' \
+              AND json_array_length(COALESCE(json_extract(result_json, '$.escalations'), '[]')) > 0))), \
              (SELECT COUNT(*) FROM memory_candidates WHERE space_id = ? AND status = 'pending'), \
              (SELECT COUNT(*) FROM memory_candidates WHERE space_id = ? AND status = 'consumed')",
         )

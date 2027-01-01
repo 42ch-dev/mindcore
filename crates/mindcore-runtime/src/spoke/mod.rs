@@ -428,6 +428,32 @@ impl MemoryAdapter {
         capabilities: &[&str],
         now: chrono::DateTime<Utc>,
     ) -> Result<(), SpiError> {
+        self.require_space_grants_matching(tx, principal, space_id, capabilities, now, false)
+            .await
+    }
+
+    /// `principal`'s own live grant for every one of `capabilities` in `space_id` on `tx`, with
+    /// no subject or context restriction: a context-scoped grant does not cover these.
+    pub(crate) async fn require_unrestricted_space_grants(
+        &self,
+        tx: &mut Tx<'_>,
+        principal: &Principal,
+        space_id: &str,
+        capabilities: &[&str],
+    ) -> Result<(), SpiError> {
+        self.require_space_grants_matching(tx, principal, space_id, capabilities, Utc::now(), true)
+            .await
+    }
+
+    async fn require_space_grants_matching(
+        &self,
+        tx: &mut Tx<'_>,
+        principal: &Principal,
+        space_id: &str,
+        capabilities: &[&str],
+        now: chrono::DateTime<Utc>,
+        unrestricted: bool,
+    ) -> Result<(), SpiError> {
         let caller = principal_id(principal);
         let space = SpaceId::new(space_id.to_string());
         let rows = admission::grants(tx, &space)
@@ -436,11 +462,16 @@ impl MemoryAdapter {
         let grants = admission::live_wire_grants(&rows, now)
             .map_err(|reject| SpiError::Settlement(reject.into_spoke()))?;
         for capability in capabilities {
-            let requirement = admission::space_requirement(capability);
+            let requirement = if unrestricted {
+                admission::space_all_requirement(capability)
+            } else {
+                admission::space_requirement(capability)
+            };
             if !admission::covered(&grants, caller, space.as_str(), now, &requirement) {
+                let scope = if unrestricted { "unrestricted " } else { "" };
                 return Err(SpiError::Settlement(
                     Reject::not_authorized(format!(
-                        "principal {caller} holds no live {capability} grant in space {}",
+                        "principal {caller} holds no live {scope}{capability} grant in space {}",
                         space.as_str()
                     ))
                     .into_spoke(),

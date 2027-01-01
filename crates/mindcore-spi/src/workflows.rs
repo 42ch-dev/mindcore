@@ -3034,6 +3034,22 @@ async fn consolidate_items(
                         "append_cognition must cite at least one id",
                     ));
                 }
+                if cited_ids
+                    .iter()
+                    .any(|id| live_shared.get(id).is_some_and(|shared| !*shared))
+                {
+                    accepted.push(ConsolidateItem::Escalate {
+                        escalation: ConsolidateEscalation {
+                            rationale: "restricted Memory content cannot be widened into \
+                                        Mind-wide cognition"
+                                .to_string(),
+                            cited_ids,
+                            proposed_action: Some("append_cognition".to_string()),
+                            proposed_draft: None,
+                        },
+                    });
+                    continue;
+                }
                 let record_value = object
                     .get("record")
                     .ok_or_else(|| invalid_verdict("an append_cognition item carries no record"))?;
