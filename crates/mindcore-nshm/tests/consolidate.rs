@@ -23,9 +23,9 @@ use mindcore_runtime::{
     CognitiveTaskKind as RuntimeCognitiveTaskKind, PolicyDecision, PolicyHook, Reasoner,
     SettlementDraft, SpiError, StructuredReasonRequest,
 };
-use nsh_core::element::{Instance, JsError};
 use nsh_core::JsonValue;
-use serde_json::{json, Value};
+use nsh_core::element::{Instance, JsError};
+use serde_json::{Value, json};
 use tempfile::TempDir;
 
 const TENANT: &str = "tenant_one";
@@ -463,9 +463,11 @@ async fn consolidate_step_answers_a_verdict_and_carries_the_consolidate_prompt_e
     let request = step.request.expect("a needs step carries its call");
     assert_eq!(request.task_kind, "consolidate");
     assert!(request.system_prompt.contains("[acme.consolidate]"));
-    assert!(request
-        .system_prompt
-        .contains("CONSOLIDATE_EXTENSION_MARKER"));
+    assert!(
+        request
+            .system_prompt
+            .contains("CONSOLIDATE_EXTENSION_MARKER")
+    );
     assert!(request.user_payload.contains("silver birch"));
     assert!(request.output_schema.is_object());
     assert!(step.result.is_none());

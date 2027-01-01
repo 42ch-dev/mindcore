@@ -10,8 +10,8 @@ use mindcore_nshm::{
     EnsureSubjectInput, MindHandle, MindcoreClient, OpenClientOptions, ReasonerStepKind,
     ReviewWriteRequest, WriteReceiptState,
 };
-use nsh_core::element::{Instance, JsError};
 use nsh_core::JsonValue;
+use nsh_core::element::{Instance, JsError};
 use serde_json::json;
 use tempfile::TempDir;
 
