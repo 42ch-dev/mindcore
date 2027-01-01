@@ -1,7 +1,7 @@
 ---
 name: design-system
 description: "Use before editing Mind Viewer UI styles, tokens, layout components, or DESIGN.md: read apps/mind-viewer/DESIGN.md tokens, single-light-theme contract, geometry, and surface patterns. Read-only; no Morning Star CLI required."
-sync_commit: "37072406ea7622abfd2ac9dc3e48d220c912e548"
+sync_commit: "42c7f98d1fe68665520e6d833b00708fdc9c881e"
 kind: "design-system"
 covered_paths:
   - "apps/mind-viewer/DESIGN.md"
@@ -22,7 +22,7 @@ Read-only guidance for Mind Viewer UI style, token, and layout changes. No Morni
 - Mind Viewer has strictly one light theme. Do not create `apps/mind-viewer/DESIGN.dark.md` or add a dark variant.
 - Do not introduce red, amber, blue, teal, purple, or pink palette drift. Conflicts, validation errors, and revocations stay neutral paper and ink.
 - Reserve green for the six approved primary actions, active/focus rings, judgment and hard-constraint edges, and accent tags. Never carry state by color alone, and preserve AA contrast (`>= 4.5:1` for text).
-- Bounded exception — harness brand marks (`apps/mind-viewer/src/ui/HarnessIcon.tsx`): decorative marks may take color only from the harness catalog's light `accentColor.light` (missing or empty falls back to `gray-800`), never `accentColor.dark`, with the initials monogram fallback when `hasOfficialIcon === false` or `paths` is empty. They stay non-focusable, outside Tab order, and never carry state by color alone; every other surface keeps the paper, neutral ink and green contract.
+- Bounded exception — harness brand marks (`apps/mind-viewer/src/ui/HarnessIcon.tsx`): decorative marks may take color only from the harness catalog's light `accentColor.light` (missing or empty falls back to `gray-900`), never `accentColor.dark`, with the initials monogram fallback when `hasOfficialIcon === false` or `paths` is empty. They stay non-focusable, outside Tab order, and never carry state by color alone; every other surface keeps the paper, neutral ink and green contract.
 
 ## 3. Native Shell token reuse
 
