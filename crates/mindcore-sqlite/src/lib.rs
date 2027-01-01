@@ -55,7 +55,7 @@ pub use knowledge::fail_document_metadata_write_for;
 #[doc(hidden)]
 pub use knowledge::write_document_metadata_row_in;
 pub use repository::{
-    decodable_grants, MemoryExportRow, MemoryImportRow, MemoryReceiptSummary,
+    decodable_grants, MemoryExportRow, MemoryImportRow, MemoryReceiptSummary, RetentionStats,
     SqliteMemoryRepository, SqliteRepositoryError,
 };
 pub use schema::{SchemaRefusal, SchemaRefusalKind};
