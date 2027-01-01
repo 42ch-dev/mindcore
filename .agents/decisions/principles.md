@@ -1,6 +1,6 @@
 ---
 kind: "principles"
-sync_commit: "eecfbc9f7a5d57e50fdaa4d3d09e0cddf5b68c40"
+sync_commit: "cf803251280a19b648968966e308cb8478e2ba5a"
 covered_paths:
   - "CONCEPTS.md"
   - "docs/semver.md"
