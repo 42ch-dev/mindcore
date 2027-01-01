@@ -7480,15 +7480,22 @@ impl Mind {
             let hit = LocalExecutor::run(
                 SqliteMemoryRepository.review_receipt(&mut *guard, &receipt_key),
             );
-            let _ = guard.rollback().await;
-            drop(lease);
             match hit {
                 Ok(Some(ReceiptRead::Retained(receipt))) => {
                     if receipt.payload_digest != digest {
+                        let _ = guard.rollback().await;
                         return knowledge_put_conflict();
                     }
                     match &receipt.state {
                         ReceiptState::Committed { result, .. } => {
+                            // A committed outcome replays only while the caller still passes the
+                            // live admission a fresh write would.
+                            let admitted = self.admit_deliberate_live(&mut guard).await;
+                            let _ = guard.rollback().await;
+                            drop(lease);
+                            if let SpokeResult::Reject(reject) = admitted {
+                                return SpokeResult::Reject(reject);
+                            }
                             let outcome: DeliberateOutcome =
                                 match serde_json::from_value(result.clone()) {
                                     Ok(outcome) => outcome,
@@ -7501,11 +7508,13 @@ impl Mind {
                             return SpokeResult::Ok(outcome);
                         }
                         ReceiptState::Pending => {
+                            let _ = guard.rollback().await;
                             return retryable_internal(
                                 "the deliberation under this idempotency key is still in flight",
-                            )
+                            );
                         }
                         ReceiptState::Failed { error, .. } => {
+                            let _ = guard.rollback().await;
                             return SpokeResult::Reject(SpokeReject {
                                 code: SpokeRejectCode::try_from_str(&error.code)
                                     .unwrap_or(SpokeRejectCode::InternalError),
@@ -7516,6 +7525,7 @@ impl Mind {
                     }
                 }
                 Ok(Some(ReceiptRead::Evicted { payload_digest, .. })) => {
+                    let _ = guard.rollback().await;
                     if payload_digest != digest {
                         return knowledge_put_conflict();
                     }
@@ -7525,8 +7535,15 @@ impl Mind {
                         "terminal",
                     );
                 }
-                Ok(None) => receipt_slot = Some((receipt_key, digest)),
-                Err(_) => return retryable_internal("the deliberation receipt could not be read"),
+                Ok(None) => {
+                    let _ = guard.rollback().await;
+                    drop(lease);
+                    receipt_slot = Some((receipt_key, digest));
+                }
+                Err(_) => {
+                    let _ = guard.rollback().await;
+                    return retryable_internal("the deliberation receipt could not be read");
+                }
             }
         }
         let holder: CognitionReference = match serde_json::from_value(json!({
@@ -7578,6 +7595,47 @@ impl Mind {
         {
             SpokeResult::Ok(outcome) => SpokeResult::Ok(outcome),
             SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        }
+    }
+
+    /// Live admission for a keyed replay: the space `recall` and `knowledge_write` grants a
+    /// deliberate write needs, then the lifecycle/freeze gate a fresh effect passes. A committed
+    /// receipt answers its stored outcome only while the caller still passes it.
+    #[cfg(feature = "deliberation")]
+    async fn admit_deliberate_live(
+        &self,
+        transaction: &mut Transaction<'_, Sqlite>,
+    ) -> SpokeResult<()> {
+        if let Err(error) = self
+            .adapter
+            .require_space_grants(
+                transaction,
+                &principal(&self.caller),
+                self.row.id.as_str(),
+                &["recall", "knowledge_write"],
+            )
+            .await
+        {
+            return match error {
+                SpiError::Settlement(reject) => SpokeResult::Reject(reject),
+                other => retryable_internal(format!("deliberation admission failed: {other}")),
+            };
+        }
+        let space = SpaceId::new(self.row.id.as_str().to_string());
+        let admission = crate::spoke::admission::Admission {
+            operation: DELIBERATE_OPERATION,
+            space: &space,
+            principal: self.caller.as_str(),
+            coverage: crate::spoke::admission::Coverage::Requirements(Vec::new()),
+            issuance: None,
+            subject_gate: None,
+            placement_gate: None,
+            freeze_gated: true,
+        };
+        match crate::spoke::admission::gate(&SqliteMemoryRepository, transaction, &admission).await
+        {
+            Ok(()) => SpokeResult::Ok(()),
+            Err(reject) => SpokeResult::Reject(reject.into_spoke()),
         }
     }
 

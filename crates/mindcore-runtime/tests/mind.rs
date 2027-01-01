@@ -10323,6 +10323,226 @@ async fn concurrent_same_key_deliberate_appends_one_cognition_record_and_replays
     );
 }
 
+/// A reasoner that counts its calls and always answers the subjectless validating verdict.
+struct CountingReasoner {
+    calls: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl mindcore_spi::Reasoner for CountingReasoner {
+    async fn reason_structured(
+        &self,
+        _request: mindcore_spi::StructuredReasonRequest<'_>,
+    ) -> Result<Value, SpiError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(prior_basis_verdict())
+    }
+}
+
+async fn keyed_deliberate(
+    handle: &Mind,
+    target: &spoke_schemas::data::cognition::CognitionTarget,
+    key: &str,
+) -> SpokeResult<mindcore_spi::DeliberateOutcome> {
+    let evidence = [mindcore_spi::Evidence {
+        id: "ev_gate",
+        text: "the north gate is closed at dusk",
+    }];
+    handle
+        .deliberate(&Deliberation {
+            target,
+            evidence: &evidence,
+            timeout: std::time::Duration::from_secs(5),
+            idempotency_key: Some(key),
+        })
+        .await
+}
+
+/// Replace the owner's grant capabilities, so a test can revoke one live capability.
+async fn set_owner_capabilities(store: &MindStore, space_id: &str, capabilities: &[&str]) {
+    sqlx::query(
+        "UPDATE memory_grants SET capabilities_json = ? WHERE space_id = ? AND principal_id = ?",
+    )
+    .bind(json!(capabilities).to_string())
+    .bind(space_id)
+    .bind(OWNER)
+    .execute(&mut *store.connection().acquire().await.expect("conn"))
+    .await
+    .expect("update the owner's capabilities");
+}
+
+/// A keyed deliberate replay rechecks the live `recall` and `knowledge_write` grants and the
+/// freeze gate: a refused replay never answers the stored outcome, and an authorized one still
+/// answers it with zero provider calls.
+#[tokio::test]
+async fn a_keyed_deliberate_replay_rechecks_live_grants_and_freeze() {
+    let (_dir, store) = fixture().await;
+    let owner = CallerId::new(OWNER);
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    let target = cognition_target(&created.carrier_entry_id);
+    let reasoner = Arc::new(CountingReasoner {
+        calls: AtomicUsize::new(0),
+    });
+    let handle = ok(Mind::open(&store, &owner, &created.id).await).with_providers(MindProviders {
+        reasoner: Some(reasoner.clone()),
+        policy_hook: Some(Arc::new(AutoPolicy)),
+        ..MindProviders::default()
+    });
+    let key = "deliberate-replay-admission";
+    let first = ok(keyed_deliberate(&handle, &target, key).await);
+    assert!(matches!(
+        first,
+        mindcore_spi::DeliberateOutcome::Settled { .. }
+    ));
+    assert_eq!(reasoner.calls.load(Ordering::SeqCst), 1);
+
+    let replay = ok(keyed_deliberate(&handle, &target, key).await);
+    assert_eq!(
+        value_of(&replay),
+        value_of(&first),
+        "an authorized replay answers the stored outcome"
+    );
+    assert_eq!(
+        reasoner.calls.load(Ordering::SeqCst),
+        1,
+        "an authorized replay calls no provider"
+    );
+
+    let all = [
+        "recall",
+        "capture",
+        "review",
+        "records_write",
+        "knowledge_read",
+        "knowledge_write",
+        "admin",
+    ];
+    for capability in ["recall", "knowledge_write"] {
+        // `admin` implies every capability, so a revocation that narrows one capability
+        // withdraws `admin` alongside it.
+        let revoked: Vec<&str> = all
+            .iter()
+            .copied()
+            .filter(|held| *held != capability && *held != "admin")
+            .collect();
+        set_owner_capabilities(&store, created.id.as_str(), &revoked).await;
+        let refused = reject_of(keyed_deliberate(&handle, &target, key).await);
+        assert_eq!(
+            refused.code,
+            SpokeRejectCode::NotAuthorized,
+            "a replay without {capability} is refused: {refused:?}"
+        );
+        assert_eq!(
+            reasoner.calls.load(Ordering::SeqCst),
+            1,
+            "the refused replay ran no provider"
+        );
+        set_owner_capabilities(&store, created.id.as_str(), &all).await;
+    }
+
+    let restored = ok(keyed_deliberate(&handle, &target, key).await);
+    assert_eq!(
+        value_of(&restored),
+        value_of(&first),
+        "the replay resumes once the grants are live again"
+    );
+
+    freeze_space(&store, created.id.as_str()).await;
+    let frozen = reject_of(keyed_deliberate(&handle, &target, key).await);
+    assert_eq!(
+        frozen.code,
+        SpokeRejectCode::SpaceFrozen,
+        "a frozen space refuses the replay: {frozen:?}"
+    );
+    assert_eq!(
+        reasoner.calls.load(Ordering::SeqCst),
+        1,
+        "the frozen replay ran no provider"
+    );
+}
+
+/// One Write-Lint-violating batch item is refused alone: its siblings still stage and the
+/// receipt's replay reconstruction agrees with what the staging branch decided.
+#[tokio::test]
+async fn a_write_lint_violating_batch_item_is_refused_alone() {
+    use mindcore_runtime::spoke::entry::batch::{
+        memory, BatchIdentity, BatchState, Family, MemoryItem,
+    };
+
+    let (_dir, store) = fixture().await;
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    ensure_subject(&store, created.id.as_str()).await;
+    let adapter = mindcore_runtime::spoke::MemoryAdapter::new(true);
+    let caller: spoke_schemas::Principal = serde_json::from_value(json!({
+        "principal_id": OWNER,
+        "extensions": {},
+    }))
+    .expect("principal");
+    let item = |id: &str, text: &str| MemoryItem {
+        item_id: id.to_owned(),
+        content: json!({ "text": text }),
+        kind_hint: Some(json!("episode")),
+        occurred_at: None,
+        source_id: format!("docs/{id}"),
+        quote_span: json!({ "start": 0, "end": text.len() }),
+    };
+    let items = vec![
+        item("m-1", "the north gate is closed at dusk"),
+        item("m-2", "the miller\u{000c} owns the east field"),
+        item("m-3", "wren keeps a ledger of visitors"),
+    ];
+    let identity = BatchIdentity {
+        batch_id: "mem-write-lint".to_owned(),
+        family: Family::Memory,
+        correction_round: 0,
+    };
+    let run_once = async |store: &MindStore| {
+        let mut lease = store.connection().acquire().await.expect("conn");
+        let mut tx = lease.transaction().await.expect("begin the batch");
+        let receipt = ok(memory(
+            &adapter,
+            &mut tx,
+            &caller,
+            &identity,
+            created.id.as_str(),
+            SUBJECT,
+            &json!({ "visibility": "shared" }),
+            &items,
+        )
+        .await);
+        tx.commit().await.expect("commit the batch");
+        drop(lease);
+        receipt
+    };
+    let run = run_once(&store).await;
+    assert_eq!(run.state, BatchState::Incomplete, "{run:?}");
+    assert_eq!(
+        run.committed.len(),
+        2,
+        "the valid siblings still stage: {run:?}"
+    );
+    assert_eq!(
+        run.incomplete.len(),
+        1,
+        "only the violating item is refused: {run:?}"
+    );
+    assert_eq!(run.incomplete[0].position, 1);
+    assert_eq!(run.incomplete[0].item_id, "m-2");
+    assert_eq!(run.incomplete[0].code.as_deref(), Some("INVALID_INPUT"));
+    assert_eq!(run.incomplete[0].reason, "write failed lint checks");
+    let candidates: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memory_candidates")
+        .fetch_one(&mut *store.connection().acquire().await.expect("conn"))
+        .await
+        .expect("candidate count");
+    assert_eq!(candidates, 2, "the violating item was never staged");
+
+    let replay = run_once(&store).await;
+    assert_eq!(
+        replay, run,
+        "a replay reconstructs the same per-item dispositions"
+    );
+}
+
 async fn insert_escalation_marker(
     store: &MindStore,
     space_id: &str,

@@ -2588,6 +2588,14 @@ pub(crate) fn batch_item_disposition(
     {
         return refused(reject.code, reject.message);
     }
+    // A Write-Lint-violating item is refused alone, never an abort of the whole batch and never
+    // staged: the same canonical lint the single-item capture runs.
+    if let Err(reject) = lint_review_content(&content) {
+        return BatchItemDisposition::Refused {
+            code: reject.code.as_str().to_owned(),
+            reason: reject.message,
+        };
+    }
     let fallback_kind = request.get("kind_hint").and_then(Value::as_str);
     let kind_hint = match item.get("kind_hint") {
         None | Some(Value::Null) => fallback_kind.map(str::to_owned),
@@ -2818,7 +2826,6 @@ impl MemoryAdapter {
                     occurred_at,
                     extensions,
                 } => {
-                    lint_review_content(&content)?;
                     let candidate_wire = candidate_wire(
                         &content,
                         kind_hint.as_deref(),
