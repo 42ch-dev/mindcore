@@ -9257,7 +9257,7 @@ async fn workflow_recall_context_without_providers_keeps_the_lexical_path() {
 }
 
 #[tokio::test]
-async fn workflow_recall_context_refuses_a_page_that_moved_during_rerank() {
+async fn workflow_recall_context_refuses_a_page_that_moved_during_embedding() {
     let (_dir, store) = fixture().await;
     let owner = CallerId::new(OWNER);
     let created = ok(minds::create(&store, &request(OWNER)).await);
@@ -9859,7 +9859,7 @@ async fn absorb_pending_covers_actions_pagination_replay_refusals_and_shared_sql
     // Seed 5 pending candidates via plain no-reasoner capture.
     let contents = [
         ("cap-p1", "first pending fact about harbor", None),
-        ("cap-p2", "second pending fact about bridge", None),
+        ("cap-p2", "second pending fact about bridge", Some("ctx_a")),
         ("cap-p3", "third pending fact about tower and bell", None),
         ("cap-p4", "fourth pending noise thank you", None),
         ("cap-p5", "fifth pending contradiction about harbor", None),
@@ -9890,7 +9890,18 @@ async fn absorb_pending_covers_actions_pagination_replay_refusals_and_shared_sql
             if text.contains("first pending") {
                 Ok(json!({ "action": "promote", "evidence_ids": [] }))
             } else if text.contains("second pending") {
-                let rec = first_rec_id.expect("at least one record for update");
+                let rec = payload["records"]
+                    .as_array()
+                    .and_then(|arr| {
+                        arr.iter().find(|r| {
+                            r["text"]
+                                .as_str()
+                                .is_some_and(|text| text.contains("seeded bridge baseline"))
+                        })
+                    })
+                    .and_then(|r| r["record_id"].as_str())
+                    .map(str::to_string)
+                    .expect("the context-scoped record for update");
                 Ok(json!({ "action": "update", "record_id": rec, "evidence_ids": [rec] }))
             } else if text.contains("third pending") {
                 Ok(json!({
@@ -9921,7 +9932,8 @@ async fn absorb_pending_covers_actions_pagination_replay_refusals_and_shared_sql
         ..MindProviders::default()
     });
 
-    // Seed one live record so the `update` branch always has a target regardless of candidate order.
+    // Seed one shared live record and one ctx_a record so the `update` branch has a target in
+    // the candidate's own placement regardless of candidate order.
     let seeded_handle = ok(Mind::open(&store, &owner, &created.id).await)
         .with_journal_publisher(journal_dir(dir.path()));
     ok(seeded_handle
@@ -9930,6 +9942,19 @@ async fn absorb_pending_covers_actions_pagination_replay_refusals_and_shared_sql
             "seed-rec-1",
             "seeded harbor baseline fact",
         ))
+        .await);
+    ok(seeded_handle
+        .create_record(
+            &serde_json::from_value(json!({
+                "space_id": created.id.as_str(),
+                "subject_id": SUBJECT,
+                "kind": "fact",
+                "content": { "text": "seeded bridge baseline fact" },
+                "scope": { "visibility": "context", "context_id": "ctx_a" },
+                "idempotency_key": "seed-rec-ctx-a",
+            }))
+            .expect("a context-scoped record creation request"),
+        )
         .await);
 
     // Page 1: max_candidates = 2 -> has_more = true.

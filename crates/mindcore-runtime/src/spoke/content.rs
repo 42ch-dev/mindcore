@@ -252,20 +252,6 @@ where
             ))
         }
     };
-    let kind = if kind == MANUAL_NOTE
-        && namespace
-            .get("source_id")
-            .and_then(Value::as_str)
-            .is_some_and(|id| !id.is_empty())
-        && namespace
-            .get("quote_span")
-            .and_then(quote_span_coordinates)
-            .is_some()
-    {
-        DOCUMENT_SPAN
-    } else {
-        kind
-    };
     match kind {
         DOCUMENT_SPAN => {
             let source_id = namespace

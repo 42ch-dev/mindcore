@@ -4958,7 +4958,7 @@ async fn a_refused_recall_keeps_no_query_vector() {
 }
 
 #[tokio::test]
-async fn a_release_that_cannot_reserve_its_write_serves_nothing() {
+async fn a_read_only_release_serves_the_page_beside_a_competing_writer() {
     let (harness, _) = vector_page().await;
     seed_vectors(
         &harness,
