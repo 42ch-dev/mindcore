@@ -400,6 +400,43 @@ fn issue_grant(
     )
 }
 
+fn issue_grant_with_contexts(
+    app: &MindcoreApp,
+    admin: &ConnectionArgs,
+    grantee: &str,
+    capabilities: &[&str],
+    context_ids: &[&str],
+    key: &str,
+) -> (String, u64) {
+    let mut args: Vec<String> = vec![
+        "grant".to_owned(),
+        "issue".to_owned(),
+        "--grantee".to_owned(),
+        grantee.to_owned(),
+    ];
+    for capability in capabilities {
+        args.push("--capability".to_owned());
+        args.push((*capability).to_owned());
+    }
+    for context_id in context_ids {
+        args.push("--context-id".to_owned());
+        args.push((*context_id).to_owned());
+    }
+    args.push("--idempotency-key".to_owned());
+    args.push(key.to_owned());
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let issued = run_ok(app, admin, &refs);
+    (
+        issued["result"]["grant_id"]
+            .as_str()
+            .expect("grant id")
+            .to_owned(),
+        issued["result"]["revision"]
+            .as_u64()
+            .expect("grant revision"),
+    )
+}
+
 fn revoke_grant(
     app: &MindcoreApp,
     admin: &ConnectionArgs,
@@ -732,6 +769,150 @@ fn dismiss_and_retention_check_live_grants() {
     for response in &mcp {
         assert_eq!(tool_error_code(response), "NOT_AUTHORIZED");
     }
+}
+
+#[test]
+fn escalation_dismiss_requires_unrestricted_review_and_writable_handle() {
+    let (_dir, conn) = seed_fixture();
+    let admin = admin_conn(&conn);
+    let app = composed_app(Arc::new(AtomicUsize::new(0)));
+    let mut agent = admin.clone();
+    agent.principal_id = Some(AGENT.to_owned());
+
+    // Recall-only is refused and leaves the marker in place.
+    let (recall_grant, recall_revision) =
+        issue_grant(&app, &admin, AGENT, &["recall"], "reg5-recall");
+    let recall_escalation = create_escalation(&app, &conn, "reg5-recall");
+    assert_eq!(
+        run_err(
+            &app,
+            &agent,
+            &[
+                "escalations",
+                "dismiss",
+                "--escalation-id",
+                &recall_escalation,
+            ],
+        )
+        .code,
+        "NOT_AUTHORIZED"
+    );
+    revoke_grant(
+        &app,
+        &admin,
+        &recall_grant,
+        recall_revision,
+        "reg5-revoke-recall",
+    );
+
+    // Context-restricted review is refused as well.
+    let (context_grant, context_revision) = issue_grant_with_contexts(
+        &app,
+        &admin,
+        AGENT,
+        &["recall", "review"],
+        &["ctx-a"],
+        "reg5-context-review",
+    );
+    let context_escalation = create_escalation(&app, &conn, "reg5-context");
+    assert_eq!(
+        run_err(
+            &app,
+            &agent,
+            &[
+                "escalations",
+                "dismiss",
+                "--escalation-id",
+                &context_escalation,
+            ],
+        )
+        .code,
+        "NOT_AUTHORIZED"
+    );
+    revoke_grant(
+        &app,
+        &admin,
+        &context_grant,
+        context_revision,
+        "reg5-revoke-context",
+    );
+
+    // Unrestricted review alone succeeds.
+    let (review_grant, review_revision) =
+        issue_grant(&app, &admin, AGENT, &["review"], "reg5-review");
+    let review_escalation = create_escalation(&app, &conn, "reg5-review");
+    let dismissed = run_ok(
+        &app,
+        &agent,
+        &[
+            "escalations",
+            "dismiss",
+            "--escalation-id",
+            &review_escalation,
+        ],
+    );
+    assert_eq!(dismissed["escalation_id"], review_escalation.as_str());
+    revoke_grant(
+        &app,
+        &admin,
+        &review_grant,
+        review_revision,
+        "reg5-revoke-review",
+    );
+
+    // Unrestricted admin alone succeeds.
+    let (admin_grant, admin_revision) = issue_grant(&app, &admin, AGENT, &["admin"], "reg5-admin");
+    let admin_escalation = create_escalation(&app, &conn, "reg5-admin");
+    let dismissed = run_ok(
+        &app,
+        &agent,
+        &[
+            "escalations",
+            "dismiss",
+            "--escalation-id",
+            &admin_escalation,
+        ],
+    );
+    assert_eq!(dismissed["escalation_id"], admin_escalation.as_str());
+    revoke_grant(
+        &app,
+        &admin,
+        &admin_grant,
+        admin_revision,
+        "reg5-revoke-admin",
+    );
+
+    // `--allow-admin-writes` remains required.
+    let plain_escalation = create_escalation(&app, &conn, "reg5-no-admin");
+    assert_eq!(
+        run_err(
+            &app,
+            &conn,
+            &[
+                "escalations",
+                "dismiss",
+                "--escalation-id",
+                &plain_escalation,
+            ],
+        )
+        .code,
+        "ADMIN_WRITES_DISABLED"
+    );
+
+    // A read-only handle refuses READ_ONLY_SECONDARY.
+    let mut read_only = admin.clone();
+    read_only.mode = ModeArg::ReadOnly;
+    let error = run_err(
+        &app,
+        &read_only,
+        &[
+            "escalations",
+            "dismiss",
+            "--escalation-id",
+            &plain_escalation,
+        ],
+    );
+    assert_eq!(error.code, "READ_ONLY_SECONDARY");
 }
 
 #[test]

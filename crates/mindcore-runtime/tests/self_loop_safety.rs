@@ -21,14 +21,14 @@ use mindcore_runtime::spoke::MemoryWorkflowBinding;
 use mindcore_runtime::{
     workflow_reject, AbsorbCandidateOutcome, AbsorbPendingReport, AbsorbPendingRequest, AccessMode,
     Capture, CognitionTarget, ConsolidateItemOutcome, ConsolidateRequest, ConsolidateTarget,
-    Deliberation, Embedder, EmbeddingIdentity, Evidence, KnowledgeEntry, KnowledgeReadPlan,
-    MemoryCandidatesDismissRequest, MemoryCandidatesReviewDecision, MemoryCaptureRequest,
-    MemoryGrantsGrantRequest, MemoryGrantsRevokeRequest, MemoryRecordsCreateRequest,
-    MemoryRecordsGetRequest, MemoryRecordsUpdateRequest, MemorySpacesFreezeRequest,
-    MemorySubjectsEnsureRequest, MemorySubjectsFenceRequest, Mind, MindCapabilities,
-    MindEscalation, MindProviders, MindStore, OpenMode, Principal, Reasoner, Recall, SpiError,
-    SpiMindWorkflows, SpokeReject, SpokeRejectCode, SpokeResult, StructuredReasonRequest,
-    READ_ONLY_SECONDARY,
+    Deliberation, Embedder, EmbeddingIdentity, Evidence, HumanReviewPolicy, KnowledgeEntry,
+    KnowledgeReadPlan, MemoryCandidatesDismissRequest, MemoryCandidatesReviewDecision,
+    MemoryCaptureRequest, MemoryGrantsGrantRequest, MemoryGrantsRevokeRequest,
+    MemoryRecordsCreateRequest, MemoryRecordsGetRequest, MemoryRecordsUpdateRequest,
+    MemorySpacesFreezeRequest, MemorySubjectsEnsureRequest, MemorySubjectsFenceRequest, Mind,
+    MindCapabilities, MindEscalation, MindProviders, MindStore, OpenMode, Principal, Reasoner,
+    Recall, SpiError, SpiMindWorkflows, SpokeReject, SpokeRejectCode, SpokeResult,
+    StructuredReasonRequest, READ_ONLY_SECONDARY,
 };
 use mindcore_spi::{ConsolidateProposal, ConsolidateSnapshot};
 use serde_json::{json, Value};
@@ -261,6 +261,24 @@ fn grant_request(
     .expect("grant request")
 }
 
+fn grant_request_with_contexts(
+    space_id: &str,
+    principal_id: &str,
+    capabilities: &[&str],
+    context_ids: &[&str],
+    key: &str,
+) -> MemoryGrantsGrantRequest {
+    serde_json::from_value(json!({
+        "space_id": space_id,
+        "principal_id": principal_id,
+        "capabilities": capabilities,
+        "context_ids": context_ids,
+        "shared_access": false,
+        "idempotency_key": key,
+    }))
+    .expect("context-scoped grant request")
+}
+
 fn revoke_request(space_id: &str, grant_id: &str, key: &str) -> MemoryGrantsRevokeRequest {
     serde_json::from_value(json!({
         "space_id": space_id,
@@ -429,6 +447,103 @@ fn cognition_target(carrier_id: &str, text: Option<&str>) -> CognitionTarget {
         value["text"] = json!(text);
     }
     serde_json::from_value(value).expect("valid cognition target")
+}
+
+fn append_cognition_reply(
+    carrier_id: &str,
+    space_id: &str,
+    record_id: &str,
+    cited_id: &str,
+    cited_kind: &str,
+    statement: &str,
+) -> Value {
+    let mut record = belief_record(
+        carrier_id,
+        space_id,
+        record_id,
+        &[cited_id.to_owned()],
+        statement,
+    );
+    record["basis"]["evidence"][0]["kind"] = json!(cited_kind);
+    json!({
+        "items": [{
+            "action": "append_cognition",
+            "record": record,
+            "cited_ids": [cited_id],
+        }]
+    })
+}
+
+/// Seed one pending candidate, escalate it through `absorb_pending`, and return its escalation id.
+async fn seed_absorb_escalation(fixture: &Fixture, key: &str) -> (String, String) {
+    let owner = owner_handle(fixture).await;
+    let text = format!("ESCALATE_ME {key} awaiting human review.");
+    let content = json!({ "text": text });
+    let ext = capture_extensions(key, &text);
+    let captured = value_of!(&ok(owner
+        .capture(&capture(
+            SUBJECT,
+            None,
+            &content,
+            &ext,
+            &format!("{key}-cap")
+        ))
+        .await));
+    let candidate_id = captured["result"]["candidate_ids"][0]
+        .as_str()
+        .expect("captured candidate id")
+        .to_owned();
+    let reasoner = Arc::new(ActionReasoner::new());
+    let handle = owner_handle(fixture).await.with_providers(MindProviders {
+        reasoner: Some(reasoner),
+        ..MindProviders::default()
+    });
+    let report = ok(handle
+        .absorb_pending(&AbsorbPendingRequest {
+            subject_id: SUBJECT,
+            context: None,
+            max_candidates: 10,
+            idempotency_key: key,
+            cursor: None,
+            skip_escalated: false,
+        })
+        .await);
+    assert!(
+        report
+            .items
+            .iter()
+            .any(|item| item.candidate_id == candidate_id && item.escalation.is_some()),
+        "the scripted absorb escalates the seeded candidate: {report:?}"
+    );
+    let listed = ok(handle.list_escalations().await);
+    let escalation_id = listed
+        .iter()
+        .find(|escalation| escalation.candidate_id.as_deref() == Some(candidate_id.as_str()))
+        .expect("absorb escalation is listed")
+        .escalation_id
+        .clone();
+    (candidate_id, escalation_id)
+}
+
+async fn deliberate_settlement_writes(store: &MindStore, key: &str) -> (i64, i64) {
+    let mut lease = store.connection().acquire().await.expect("conn");
+    let markers: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM memory_journal \
+         WHERE op = 'mindcore.deliberate.escalation' AND idempotency_key = ?",
+    )
+    .bind(key)
+    .fetch_one(&mut *lease)
+    .await
+    .expect("count deliberate escalation markers");
+    let receipts: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM memory_receipts \
+         WHERE op = 'mindcore.deliberate' AND idempotency_key = ?",
+    )
+    .bind(key)
+    .fetch_one(&mut *lease)
+    .await
+    .expect("count deliberate receipts");
+    (markers, receipts)
 }
 
 fn promote_verdict() -> Value {
@@ -676,6 +791,44 @@ impl Reasoner for MutatingReasoner {
                 let fence = fence_request(space_id, subject_id, "mutate-fence-during-inference");
                 ok(self.handle.fence_subject(&fence).await);
             }
+        }
+        Ok(self.reply.clone())
+    }
+}
+
+/// A reasoner whose first two concurrent calls block independently until the test releases each.
+struct GatedReasoner {
+    reply: Value,
+    calls: AtomicUsize,
+    entered: [tokio::sync::Notify; 2],
+    release: [tokio::sync::Notify; 2],
+}
+
+impl GatedReasoner {
+    fn new(reply: Value) -> Self {
+        Self {
+            reply,
+            calls: AtomicUsize::new(0),
+            entered: [tokio::sync::Notify::new(), tokio::sync::Notify::new()],
+            release: [tokio::sync::Notify::new(), tokio::sync::Notify::new()],
+        }
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl Reasoner for GatedReasoner {
+    async fn reason_structured(
+        &self,
+        _request: StructuredReasonRequest<'_>,
+    ) -> Result<Value, SpiError> {
+        let index = self.calls.fetch_add(1, Ordering::SeqCst);
+        if index < 2 {
+            self.entered[index].notify_one();
+            self.release[index].notified().await;
         }
         Ok(self.reply.clone())
     }
@@ -2057,4 +2210,873 @@ async fn target_api_shapes_are_pinned() {
     };
     assert!(pending.skip_escalated);
     let _: Option<ConsolidateRequest<'_>> = None;
+}
+
+// ---------------------------------------------------------------------------
+// Track 4A regression hardening (REG-001..REG-009)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+enum AppendCognitionCase {
+    SpaceFrozen,
+    SubjectFenced,
+    RecallRevoked,
+    CitedRevisionChanged,
+}
+
+impl AppendCognitionCase {
+    fn tag(self) -> &'static str {
+        match self {
+            Self::SpaceFrozen => "frozen",
+            Self::SubjectFenced => "fenced",
+            Self::RecallRevoked => "recall-revoked",
+            Self::CitedRevisionChanged => "revision-changed",
+        }
+    }
+}
+
+async fn consolidate_append_cognition_fails_closed(case: AppendCognitionCase) {
+    let fixture = fixture().await;
+    let owner = owner_handle(&fixture).await;
+    let carrier_id = owner.carrier_entry_id().to_owned();
+    let tag = case.tag();
+    let record_id = create_shared_record(
+        &writer_handle(&fixture).await,
+        &fixture.space_id,
+        SUBJECT,
+        &format!("reg1-record-{tag}"),
+        "Shared fact invalidated before the consolidation cognition append.",
+    )
+    .await;
+    let (consolidating_handle, mutation, cited_id, cited_kind, expected_code) = match case {
+        AppendCognitionCase::SpaceFrozen => (
+            owner_handle(&fixture).await,
+            Mutation::Freeze {
+                space_id: fixture.space_id.clone(),
+            },
+            record_id.clone(),
+            "memory_record",
+            SpokeRejectCode::SpaceFrozen,
+        ),
+        AppendCognitionCase::SubjectFenced => (
+            owner_handle(&fixture).await,
+            Mutation::Fence {
+                space_id: fixture.space_id.clone(),
+                subject_id: SUBJECT.to_owned(),
+            },
+            record_id.clone(),
+            "memory_record",
+            SpokeRejectCode::SubjectFenced,
+        ),
+        AppendCognitionCase::CitedRevisionChanged => (
+            owner_handle(&fixture).await,
+            Mutation::UpdateRecord {
+                space_id: fixture.space_id.clone(),
+                record_id: record_id.clone(),
+                text: "Concurrent human edit after the consolidation snapshot.".to_owned(),
+            },
+            record_id.clone(),
+            "memory_record",
+            SpokeRejectCode::RevisionConflict,
+        ),
+        AppendCognitionCase::RecallRevoked => {
+            let recall_grant = value_of!(&ok(owner
+                .issue_grant(&grant_request(
+                    &fixture.space_id,
+                    AGENT,
+                    &["recall"],
+                    "reg1-recall-grant",
+                ))
+                .await));
+            let recall_grant_id = recall_grant["result"]["grant_id"]
+                .as_str()
+                .expect("recall grant id")
+                .to_owned();
+            ok(owner
+                .issue_grant(&grant_request(
+                    &fixture.space_id,
+                    AGENT,
+                    &["knowledge_read", "knowledge_write"],
+                    "reg1-write-grant",
+                ))
+                .await);
+            ok(owner
+                .knowledge_put(
+                    knowledge_entry(
+                        "ke_reg1_cited",
+                        "Reg1 cited knowledge",
+                        "Knowledge entry cited by the consolidation cognition record.",
+                    ),
+                    None,
+                    "reg1-knowledge",
+                )
+                .await);
+            let agent =
+                ok(Mind::open(&fixture.store, &CallerId::new(AGENT), &fixture.mind_id).await);
+            (
+                agent,
+                Mutation::RevokeGrant {
+                    space_id: fixture.space_id.clone(),
+                    grant_id: recall_grant_id,
+                },
+                "ke_reg1_cited".to_owned(),
+                "knowledge_entry",
+                SpokeRejectCode::NotAuthorized,
+            )
+        }
+    };
+    let reply = append_cognition_reply(
+        &carrier_id,
+        &fixture.space_id,
+        &format!("cog_reg1_{tag}"),
+        &cited_id,
+        cited_kind,
+        "A cognition record whose write must fail closed.",
+    );
+    let reasoner = Arc::new(MutatingReasoner::new(
+        owner_handle(&fixture).await,
+        mutation,
+        reply,
+    ));
+    let handle = consolidating_handle.with_providers(MindProviders {
+        reasoner: Some(reasoner.clone()),
+        ..MindProviders::default()
+    });
+    let carrier_before = ok(owner.knowledge_get(&carrier_id, None).await).revision;
+
+    let reject = reject_of(
+        handle
+            .consolidate(&ConsolidateRequest {
+                subject_id: SUBJECT,
+                context: None,
+                max_records: 32,
+                target: ConsolidateTarget::Cognition,
+                idempotency_key: &format!("reg1-consolidate-{tag}"),
+                cursor: None,
+            })
+            .await,
+    );
+    assert_eq!(
+        reasoner.calls(),
+        1,
+        "the reasoner ran once before the append revalidation"
+    );
+    assert_eq!(
+        reject.code, expected_code,
+        "the changed world must refuse the cognition append: {reject:?}"
+    );
+    assert!(
+        ok(owner.cognition_read().await).is_none(),
+        "no cognition record may commit for a stale, fenced, frozen or unauthorized append"
+    );
+    assert_eq!(
+        ok(owner.knowledge_get(&carrier_id, None).await).revision,
+        carrier_before,
+        "the cognition carrier revision must stay unchanged"
+    );
+}
+
+#[tokio::test]
+async fn consolidate_append_cognition_refuses_frozen_space() {
+    consolidate_append_cognition_fails_closed(AppendCognitionCase::SpaceFrozen).await;
+}
+
+#[tokio::test]
+async fn consolidate_append_cognition_refuses_fenced_subject() {
+    consolidate_append_cognition_fails_closed(AppendCognitionCase::SubjectFenced).await;
+}
+
+#[tokio::test]
+async fn consolidate_append_cognition_refuses_revoked_recall_for_knowledge_citation() {
+    consolidate_append_cognition_fails_closed(AppendCognitionCase::RecallRevoked).await;
+}
+
+#[tokio::test]
+async fn consolidate_append_cognition_refuses_changed_cited_memory_revision() {
+    consolidate_append_cognition_fails_closed(AppendCognitionCase::CitedRevisionChanged).await;
+}
+
+#[tokio::test]
+async fn consolidate_append_cognition_escalates_context_restricted_citation() {
+    let fixture = fixture().await;
+    let owner = owner_handle(&fixture).await;
+    let carrier_id = owner.carrier_entry_id().to_owned();
+    let record_id = capture_promote(
+        &owner,
+        SUBJECT,
+        Some("ctx_private"),
+        "reg2-restricted-memory",
+        "Context-restricted fact that may not widen into the Mind-wide carrier.",
+    )
+    .await;
+    let reply = append_cognition_reply(
+        &carrier_id,
+        &fixture.space_id,
+        "cog_reg2_restricted",
+        &record_id,
+        "memory_record",
+        "A belief derived from a context-restricted Memory record.",
+    );
+    let reasoner = Arc::new(ReplyReasoner::new(reply));
+    let handle = owner_handle(&fixture).await.with_providers(MindProviders {
+        reasoner: Some(reasoner),
+        ..MindProviders::default()
+    });
+
+    let report = ok(handle
+        .consolidate(&ConsolidateRequest {
+            subject_id: SUBJECT,
+            context: None,
+            max_records: 32,
+            target: ConsolidateTarget::Cognition,
+            idempotency_key: "reg2-consolidate",
+            cursor: None,
+        })
+        .await);
+    assert!(
+        report.settled_cognition_ids.is_empty(),
+        "context-restricted Memory must not write the Mind-wide cognition carrier: {report:?}"
+    );
+    assert!(
+        report
+            .items
+            .iter()
+            .any(|item| matches!(item, ConsolidateItemOutcome::Escalated { .. })),
+        "the widening attempt must be reportable as Escalated: {:?}",
+        report.items
+    );
+    let escalation = report
+        .escalations
+        .iter()
+        .find(|escalation| escalation.proposed_action.as_deref() == Some("append_cognition"))
+        .expect("the escalation names append_cognition as its proposed action");
+    assert!(
+        escalation.cited_ids.contains(&record_id),
+        "the escalation cites the restricted Memory record: {escalation:?}"
+    );
+    assert!(
+        !escalation.rationale.trim().is_empty(),
+        "the escalation carries a rationale: {escalation:?}"
+    );
+    assert!(
+        ok(owner.cognition_read().await).is_none(),
+        "no cognition record may commit for a context-restricted citation"
+    );
+}
+
+#[tokio::test]
+async fn escalation_and_retention_require_unrestricted_space_grants() {
+    let fixture = fixture().await;
+    let owner = owner_handle(&fixture).await;
+    let (_, escalation_id) = seed_absorb_escalation(&fixture, "reg3-escalation").await;
+
+    ok(owner
+        .issue_grant(&grant_request_with_contexts(
+            &fixture.space_id,
+            AGENT,
+            &["recall"],
+            &["ctx-a"],
+            "reg3-recall-ctx",
+        ))
+        .await);
+    ok(owner
+        .issue_grant(&grant_request_with_contexts(
+            &fixture.space_id,
+            AGENT,
+            &["admin"],
+            &["ctx-a"],
+            "reg3-admin-ctx",
+        ))
+        .await);
+    let agent = ok(Mind::open(&fixture.store, &CallerId::new(AGENT), &fixture.mind_id).await);
+
+    let list_reject = reject_of(agent.list_escalations().await);
+    assert_eq!(
+        list_reject.code,
+        SpokeRejectCode::NotAuthorized,
+        "a context-restricted recall grant must not list space-wide escalations: {list_reject:?}"
+    );
+    let dismiss_reject = reject_of(agent.dismiss_escalation(&escalation_id).await);
+    assert_eq!(
+        dismiss_reject.code,
+        SpokeRejectCode::NotAuthorized,
+        "a context-restricted recall grant must not dismiss escalations: {dismiss_reject:?}"
+    );
+    assert!(
+        ok(owner.list_escalations().await)
+            .iter()
+            .any(|escalation| escalation.escalation_id == escalation_id),
+        "a refused dismissal leaves the durable escalation in place"
+    );
+    let stats_reject = reject_of(agent.retention_stats().await);
+    assert_eq!(
+        stats_reject.code,
+        SpokeRejectCode::NotAuthorized,
+        "a context-restricted admin grant must not read retention stats: {stats_reject:?}"
+    );
+    let compact_reject = reject_of(agent.compact_retention(chrono::Utc::now()).await);
+    assert_eq!(
+        compact_reject.code,
+        SpokeRejectCode::NotAuthorized,
+        "a context-restricted admin grant must not compact retention: {compact_reject:?}"
+    );
+
+    ok(owner
+        .issue_grant(&grant_request(
+            &fixture.space_id,
+            AGENT,
+            &["recall", "review"],
+            "reg3-unrestricted-review",
+        ))
+        .await);
+    ok(owner
+        .issue_grant(&grant_request(
+            &fixture.space_id,
+            AGENT,
+            &["admin"],
+            "reg3-unrestricted-admin",
+        ))
+        .await);
+    assert!(
+        ok(agent.list_escalations().await)
+            .iter()
+            .any(|escalation| escalation.escalation_id == escalation_id),
+        "an unrestricted recall grant lists escalations"
+    );
+    assert_eq!(
+        ok(agent.dismiss_escalation(&escalation_id).await).escalation_id,
+        escalation_id,
+        "unrestricted recall+review dismisses the escalation"
+    );
+    ok(agent.retention_stats().await);
+    ok(agent.compact_retention(chrono::Utc::now()).await);
+}
+
+#[derive(Clone, Copy)]
+enum DismissCase {
+    RecallOnly,
+    ContextRestrictedReview,
+    UnrestrictedReview,
+    AdminOnly,
+    ReadOnly,
+}
+
+#[tokio::test]
+async fn dismiss_escalation_requires_unrestricted_review_and_writable_handle() {
+    for case in [
+        DismissCase::RecallOnly,
+        DismissCase::ContextRestrictedReview,
+        DismissCase::UnrestrictedReview,
+        DismissCase::AdminOnly,
+        DismissCase::ReadOnly,
+    ] {
+        let fixture = fixture().await;
+        let owner = owner_handle(&fixture).await;
+        let (_, escalation_id) = seed_absorb_escalation(&fixture, "reg5-escalation").await;
+        match case {
+            DismissCase::RecallOnly => {
+                ok(owner
+                    .issue_grant(&grant_request(
+                        &fixture.space_id,
+                        AGENT,
+                        &["recall"],
+                        "reg5-recall-only",
+                    ))
+                    .await);
+                let agent =
+                    ok(Mind::open(&fixture.store, &CallerId::new(AGENT), &fixture.mind_id).await);
+                let reject = reject_of(agent.dismiss_escalation(&escalation_id).await);
+                assert_eq!(
+                    reject.code,
+                    SpokeRejectCode::NotAuthorized,
+                    "recall-only must not dismiss escalations: {reject:?}"
+                );
+                assert!(
+                    ok(owner.list_escalations().await)
+                        .iter()
+                        .any(|escalation| escalation.escalation_id == escalation_id),
+                    "a refused recall-only dismissal leaves the escalation in place"
+                );
+            }
+            DismissCase::ContextRestrictedReview => {
+                ok(owner
+                    .issue_grant(&grant_request_with_contexts(
+                        &fixture.space_id,
+                        AGENT,
+                        &["recall", "review"],
+                        &["ctx-a"],
+                        "reg5-context-review",
+                    ))
+                    .await);
+                let agent =
+                    ok(Mind::open(&fixture.store, &CallerId::new(AGENT), &fixture.mind_id).await);
+                let reject = reject_of(agent.dismiss_escalation(&escalation_id).await);
+                assert_eq!(
+                    reject.code,
+                    SpokeRejectCode::NotAuthorized,
+                    "context-restricted review must not dismiss escalations: {reject:?}"
+                );
+                assert!(
+                    ok(owner.list_escalations().await)
+                        .iter()
+                        .any(|escalation| escalation.escalation_id == escalation_id),
+                    "a refused context-restricted dismissal leaves the escalation in place"
+                );
+            }
+            DismissCase::UnrestrictedReview => {
+                ok(owner
+                    .issue_grant(&grant_request(
+                        &fixture.space_id,
+                        AGENT,
+                        &["review"],
+                        "reg5-unrestricted-review",
+                    ))
+                    .await);
+                let agent =
+                    ok(Mind::open(&fixture.store, &CallerId::new(AGENT), &fixture.mind_id).await);
+                assert_eq!(
+                    ok(agent.dismiss_escalation(&escalation_id).await).escalation_id,
+                    escalation_id,
+                    "an unrestricted review grant dismisses the escalation"
+                );
+            }
+            DismissCase::AdminOnly => {
+                ok(owner
+                    .issue_grant(&grant_request(
+                        &fixture.space_id,
+                        AGENT,
+                        &["admin"],
+                        "reg5-admin-only",
+                    ))
+                    .await);
+                let agent =
+                    ok(Mind::open(&fixture.store, &CallerId::new(AGENT), &fixture.mind_id).await);
+                assert_eq!(
+                    ok(agent.dismiss_escalation(&escalation_id).await).escalation_id,
+                    escalation_id,
+                    "an unrestricted admin grant dismisses the escalation"
+                );
+            }
+            DismissCase::ReadOnly => {
+                let read_only_store = MindStore::open_read_only(&fixture.db_path)
+                    .await
+                    .expect("open read-only store");
+                let read_only =
+                    ok(Mind::open(&read_only_store, &CallerId::new(OWNER), &fixture.mind_id).await);
+                let reject = reject_of(read_only.dismiss_escalation(&escalation_id).await);
+                assert_eq!(
+                    details_str(&reject, "reason"),
+                    Some(READ_ONLY_SECONDARY),
+                    "a read-only handle must refuse READ_ONLY_SECONDARY: {reject:?}"
+                );
+                assert!(
+                    ok(owner.list_escalations().await)
+                        .iter()
+                        .any(|escalation| escalation.escalation_id == escalation_id),
+                    "a read-only refusal leaves the escalation in place"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn dismissed_absorb_escalation_unblocks_skip_escalated_absorb_pending() {
+    let fixture = fixture().await;
+    let owner = owner_handle(&fixture).await;
+    let text = "ESCALATE_ME pending candidate awaiting escalation release.";
+    let content = json!({ "text": text });
+    let ext = capture_extensions("reg6-candidate", text);
+    let captured = value_of!(&ok(owner
+        .capture(&capture(SUBJECT, None, &content, &ext, "reg6-candidate"))
+        .await));
+    let candidate_id = captured["result"]["candidate_ids"][0]
+        .as_str()
+        .expect("captured candidate id")
+        .to_owned();
+    let reasoner = Arc::new(ActionReasoner::new());
+    let handle = owner_handle(&fixture).await.with_providers(MindProviders {
+        reasoner: Some(reasoner.clone()),
+        ..MindProviders::default()
+    });
+
+    let first = ok(handle
+        .absorb_pending(&AbsorbPendingRequest {
+            subject_id: SUBJECT,
+            context: None,
+            max_candidates: 10,
+            idempotency_key: "reg6-sweep-1",
+            cursor: None,
+            skip_escalated: false,
+        })
+        .await);
+    assert_eq!(first.items.len(), 1);
+    assert!(first.items[0].escalation.is_some());
+    assert_eq!(reasoner.calls(), 1);
+    let escalation_id = ok(handle.list_escalations().await)
+        .into_iter()
+        .find(|escalation| escalation.candidate_id.as_deref() == Some(candidate_id.as_str()))
+        .expect("the escalated candidate is listed")
+        .escalation_id;
+
+    let skipped = ok(handle
+        .absorb_pending(&AbsorbPendingRequest {
+            subject_id: SUBJECT,
+            context: None,
+            max_candidates: 10,
+            idempotency_key: "reg6-sweep-2",
+            cursor: None,
+            skip_escalated: true,
+        })
+        .await);
+    assert!(
+        skipped.items.is_empty(),
+        "skip_escalated skips the active escalation before dismissal: {skipped:?}"
+    );
+    assert_eq!(reasoner.calls(), 1);
+
+    ok(handle.dismiss_escalation(&escalation_id).await);
+
+    let unlocked = ok(handle
+        .absorb_pending(&AbsorbPendingRequest {
+            subject_id: SUBJECT,
+            context: None,
+            max_candidates: 10,
+            idempotency_key: "reg6-sweep-3",
+            cursor: None,
+            skip_escalated: true,
+        })
+        .await);
+    assert_eq!(
+        unlocked.items.len(),
+        1,
+        "dismissing the escalation unblocks skip_escalated: {unlocked:?}"
+    );
+    assert_eq!(unlocked.items[0].candidate_id, candidate_id);
+    assert!(
+        unlocked.items[0].escalation.is_some(),
+        "the re-presented candidate is decided again by the reasoner"
+    );
+    assert_eq!(reasoner.calls(), 2);
+
+    let direct = ok(handle
+        .absorb_pending(&AbsorbPendingRequest {
+            subject_id: SUBJECT,
+            context: None,
+            max_candidates: 10,
+            idempotency_key: "reg6-sweep-4",
+            cursor: None,
+            skip_escalated: false,
+        })
+        .await);
+    assert_eq!(direct.items.len(), 1);
+    assert_eq!(direct.items[0].candidate_id, candidate_id);
+    assert_eq!(
+        reasoner.calls(),
+        3,
+        "a dismissed escalation is not replayed as a recorded candidate escalation"
+    );
+}
+
+#[tokio::test]
+async fn concurrent_keyed_deliberate_replay_requires_live_admission() {
+    enum Case {
+        GrantRevoked,
+        SpaceFrozen,
+    }
+    for case in [Case::GrantRevoked, Case::SpaceFrozen] {
+        let fixture = fixture().await;
+        let owner = owner_handle(&fixture).await;
+        let carrier_id = owner.carrier_entry_id().to_owned();
+        let grant = value_of!(&ok(owner
+            .issue_grant(&grant_request(
+                &fixture.space_id,
+                AGENT,
+                &["recall", "knowledge_read", "knowledge_write"],
+                "reg8-grant",
+            ))
+            .await));
+        let grant_id = grant["result"]["grant_id"]
+            .as_str()
+            .expect("grant id")
+            .to_owned();
+        let agent = ok(Mind::open(&fixture.store, &CallerId::new(AGENT), &fixture.mind_id).await);
+        let reasoner = Arc::new(GatedReasoner::new(promote_verdict()));
+        let handle = Arc::new(agent.with_providers(MindProviders {
+            reasoner: Some(reasoner.clone()),
+            ..MindProviders::default()
+        }));
+
+        let first_handle = Arc::clone(&handle);
+        let first_carrier = carrier_id.clone();
+        let first = tokio::spawn(async move {
+            let target = cognition_target(&first_carrier, None);
+            let evidence = [Evidence {
+                id: "ev_gate",
+                text: "the north gate is closed at dusk",
+            }];
+            first_handle
+                .deliberate(&Deliberation {
+                    target: &target,
+                    evidence: &evidence,
+                    timeout: Duration::from_secs(10),
+                    idempotency_key: Some("reg8-race-key"),
+                })
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(10), reasoner.entered[0].notified())
+            .await
+            .expect("the first deliberation entered inference");
+
+        let second_handle = Arc::clone(&handle);
+        let second_carrier = carrier_id.clone();
+        let second = tokio::spawn(async move {
+            let target = cognition_target(&second_carrier, None);
+            let evidence = [Evidence {
+                id: "ev_gate",
+                text: "the north gate is closed at dusk",
+            }];
+            second_handle
+                .deliberate(&Deliberation {
+                    target: &target,
+                    evidence: &evidence,
+                    timeout: Duration::from_secs(10),
+                    idempotency_key: Some("reg8-race-key"),
+                })
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(10), reasoner.entered[1].notified())
+            .await
+            .expect("the second deliberation entered inference");
+
+        reasoner.release[0].notify_one();
+        let first_outcome = tokio::time::timeout(Duration::from_secs(10), first)
+            .await
+            .expect("first deliberation finishes after release")
+            .expect("first deliberation task joins");
+        ok(first_outcome);
+
+        let expected_code = match case {
+            Case::GrantRevoked => {
+                ok(owner
+                    .revoke_grant(&revoke_request(&fixture.space_id, &grant_id, "reg8-revoke"))
+                    .await);
+                SpokeRejectCode::NotAuthorized
+            }
+            Case::SpaceFrozen => {
+                ok(owner
+                    .freeze(&freeze_request(&fixture.space_id, "reg8-freeze"))
+                    .await);
+                SpokeRejectCode::SpaceFrozen
+            }
+        };
+
+        reasoner.release[1].notify_one();
+        let second_outcome = tokio::time::timeout(Duration::from_secs(10), second)
+            .await
+            .expect("second deliberation finishes after release")
+            .expect("second deliberation task joins");
+        let reject = reject_of(second_outcome);
+        assert_eq!(
+            reject.code, expected_code,
+            "the concurrent keyed replay must pass live admission: {reject:?}"
+        );
+        assert_eq!(reasoner.calls(), 2);
+    }
+}
+
+#[tokio::test]
+async fn deliberate_needs_review_settlement_requires_live_admission() {
+    enum Case {
+        GrantRevoked,
+        SpaceFrozen,
+    }
+    for case in [Case::GrantRevoked, Case::SpaceFrozen] {
+        let fixture = fixture().await;
+        let owner = owner_handle(&fixture).await;
+        let carrier_id = owner.carrier_entry_id().to_owned();
+        let grant = value_of!(&ok(owner
+            .issue_grant(&grant_request(
+                &fixture.space_id,
+                AGENT,
+                &["recall", "knowledge_read", "knowledge_write"],
+                "reg8-settle-grant",
+            ))
+            .await));
+        let grant_id = grant["result"]["grant_id"]
+            .as_str()
+            .expect("grant id")
+            .to_owned();
+        let agent = ok(Mind::open(&fixture.store, &CallerId::new(AGENT), &fixture.mind_id).await);
+        let expected_code = match case {
+            Case::GrantRevoked => SpokeRejectCode::NotAuthorized,
+            Case::SpaceFrozen => SpokeRejectCode::SpaceFrozen,
+        };
+        let mutation = match case {
+            Case::GrantRevoked => Mutation::RevokeGrant {
+                space_id: fixture.space_id.clone(),
+                grant_id,
+            },
+            Case::SpaceFrozen => Mutation::Freeze {
+                space_id: fixture.space_id.clone(),
+            },
+        };
+        let reasoner = Arc::new(MutatingReasoner::new(
+            owner_handle(&fixture).await,
+            mutation,
+            promote_verdict(),
+        ));
+        let handle = agent.with_providers(MindProviders {
+            reasoner: Some(reasoner.clone()),
+            policy_hook: Some(Arc::new(HumanReviewPolicy)),
+            ..MindProviders::default()
+        });
+        let target = cognition_target(&carrier_id, None);
+        let evidence = [Evidence {
+            id: "ev_gate",
+            text: "the north gate is closed at dusk",
+        }];
+        let key = "reg8-needs-review";
+        let reject = reject_of(
+            handle
+                .deliberate(&Deliberation {
+                    target: &target,
+                    evidence: &evidence,
+                    timeout: Duration::from_secs(5),
+                    idempotency_key: Some(key),
+                })
+                .await,
+        );
+        assert_eq!(reasoner.calls(), 1);
+        assert_eq!(
+            reject.code, expected_code,
+            "NeedsReview settlement must pass live admission: {reject:?}"
+        );
+        let (markers, receipts) = deliberate_settlement_writes(&fixture.store, key).await;
+        assert_eq!(
+            markers, 0,
+            "a refused NeedsReview settlement writes no escalation marker"
+        );
+        assert_eq!(
+            receipts, 0,
+            "a refused NeedsReview settlement writes no deliberate receipt"
+        );
+        assert!(
+            ok(owner.list_escalations().await).is_empty(),
+            "a refused NeedsReview settlement leaves no listed escalation"
+        );
+        assert!(
+            ok(owner.cognition_read().await).is_none(),
+            "a refused NeedsReview settlement writes no cognition record"
+        );
+    }
+}
+
+#[tokio::test]
+async fn consolidate_lease_lost_before_item_write_rejects_retryably_without_item_writes() {
+    enum Case {
+        Knowledge,
+        Cognition,
+    }
+    for case in [Case::Knowledge, Case::Cognition] {
+        let fixture = fixture().await;
+        let owner = owner_handle(&fixture).await;
+        let carrier_id = owner.carrier_entry_id().to_owned();
+        let record_id = create_shared_record(
+            &writer_handle(&fixture).await,
+            &fixture.space_id,
+            SUBJECT,
+            "reg9-record",
+            "Shared fact whose consolidation item must not land after lease loss.",
+        )
+        .await;
+        let (target, reply) = match case {
+            Case::Knowledge => (
+                ConsolidateTarget::Knowledge,
+                distill_reply(std::slice::from_ref(&record_id), None),
+            ),
+            Case::Cognition => (
+                ConsolidateTarget::Cognition,
+                append_cognition_reply(
+                    &carrier_id,
+                    &fixture.space_id,
+                    "cog_reg9_lease_lost",
+                    &record_id,
+                    "memory_record",
+                    "A cognition record whose item must not land after lease loss.",
+                ),
+            ),
+        };
+        let reasoner = Arc::new(BlockingReasoner::new(reply));
+        let handle = Arc::new(owner_handle(&fixture).await.with_providers(MindProviders {
+            reasoner: Some(reasoner.clone()),
+            ..MindProviders::default()
+        }));
+        let knowledge_before = ok(owner.knowledge_list().await).len();
+        let key = match case {
+            Case::Knowledge => "reg9-lease-knowledge",
+            Case::Cognition => "reg9-lease-cognition",
+        };
+        let subject = SUBJECT.to_owned();
+        let owned_key = key.to_owned();
+        let task = tokio::spawn(async move {
+            handle
+                .consolidate(&ConsolidateRequest {
+                    subject_id: &subject,
+                    context: None,
+                    max_records: 32,
+                    target,
+                    idempotency_key: &owned_key,
+                    cursor: None,
+                })
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(10), reasoner.entered.notified())
+            .await
+            .expect("the consolidation entered inference");
+        let mut lease = fixture.store.connection().acquire().await.expect("conn");
+        let changed = sqlx::query(
+            "UPDATE memory_receipts SET owner_id = ? \
+             WHERE space_id = ? AND op = 'mindcore.consolidate' \
+               AND idempotency_key = ? AND status = 'pending'",
+        )
+        .bind("reg9-other-owner")
+        .bind(&fixture.space_id)
+        .bind(key)
+        .execute(&mut *lease)
+        .await
+        .expect("simulate a lease takeover");
+        assert_eq!(
+            changed.rows_affected(),
+            1,
+            "the pending consolidate lease row is present before takeover"
+        );
+        drop(lease);
+
+        reasoner.release.notify_one();
+        let outcome = tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("the slow consolidation finishes after release")
+            .expect("the slow consolidation task joins");
+        let reject = reject_of(outcome);
+        assert_eq!(
+            reject.code,
+            SpokeRejectCode::InternalError,
+            "a lost lease must refuse with a retryable internal error: {reject:?}"
+        );
+        assert_eq!(
+            details_str(&reject, "retry_class"),
+            Some("retryable"),
+            "a lost lease must be retryable: {reject:?}"
+        );
+        assert_eq!(
+            ok(owner.knowledge_list().await).len(),
+            knowledge_before,
+            "no consolidated Knowledge entry may land after lease loss"
+        );
+        assert!(
+            ok(owner.cognition_read().await).is_none(),
+            "no consolidated cognition record may land after lease loss"
+        );
+    }
 }

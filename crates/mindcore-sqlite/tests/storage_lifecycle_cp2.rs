@@ -523,3 +523,105 @@ async fn retention_primitives_compact_without_losing_unsettled_state() {
     tx.commit().await.expect("commit retention transaction");
     connection.close().await.expect("close the test connection");
 }
+
+#[tokio::test]
+async fn prune_preserves_active_absorb_decision_escalations_and_stats_count_them() {
+    let dir = TempDir::new().expect("temp dir");
+    let path = dir.path().join("retention_absorb_decision.db");
+    let repo = SqliteMemoryRepository;
+    let mut connection = prepared(&path).await;
+    let space = SpaceId::new("spc_workshop");
+
+    let mut tx = connection
+        .begin()
+        .await
+        .expect("begin absorb decision retention transaction");
+    let rows = [
+        journal(
+            "jrn_absorb_active",
+            "mindcore.absorb.decision",
+            "applied",
+            Some(json!({
+                "pending_candidate_ids": ["cand_active"],
+                "escalations": [{
+                    "candidate_id": "cand_active",
+                    "candidate_revision": 1,
+                    "rationale": "why",
+                }],
+            })),
+            OLD,
+        ),
+        journal(
+            "jrn_absorb_empty",
+            "mindcore.absorb.decision",
+            "applied",
+            Some(json!({ "pending_candidate_ids": [], "escalations": [] })),
+            OLD,
+        ),
+        journal(
+            "jrn_absorb_missing",
+            "mindcore.absorb.decision",
+            "applied",
+            Some(json!({ "pending_candidate_ids": [] })),
+            OLD,
+        ),
+        journal(
+            "jrn_absorb_null",
+            "mindcore.absorb.decision",
+            "applied",
+            None,
+            OLD,
+        ),
+    ];
+    for row in &rows {
+        repo.insert_journal_intent(&mut tx, row)
+            .await
+            .expect("seed absorb.decision journal row");
+    }
+
+    let before = repo
+        .retention_stats(&mut tx, &space)
+        .await
+        .expect("retention stats before compaction");
+    assert_eq!(
+        before.applied_journal_rows, 4,
+        "all four applied absorb.decision rows are counted"
+    );
+    assert_eq!(
+        before.escalation_markers, 1,
+        "only the row with a non-empty $.escalations array counts as an escalation marker"
+    );
+
+    let pruned = repo
+        .prune_applied_journal(&mut tx, &space, CUTOFF)
+        .await
+        .expect("prune applied journal");
+    assert_eq!(
+        pruned, 3,
+        "empty, missing and null $.escalations rows are still pruned"
+    );
+    let journal_ids: Vec<String> = sqlx::query_scalar(
+        "SELECT receipt_id FROM memory_journal WHERE space_id = ? ORDER BY receipt_id ASC",
+    )
+    .bind("spc_workshop")
+    .fetch_all(&mut *tx)
+    .await
+    .expect("list remaining journal rows");
+    assert_eq!(
+        journal_ids,
+        vec!["jrn_absorb_active"],
+        "the active absorb.decision escalation row survives compaction"
+    );
+    let after = repo
+        .retention_stats(&mut tx, &space)
+        .await
+        .expect("retention stats after compaction");
+    assert_eq!(after.applied_journal_rows, 1);
+    assert_eq!(
+        after.escalation_markers, 1,
+        "the surviving active absorb.decision row is counted"
+    );
+
+    tx.commit().await.expect("commit retention transaction");
+    connection.close().await.expect("close the test connection");
+}

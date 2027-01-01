@@ -702,3 +702,93 @@ async fn compact_retention_applies_cutoffs_and_preserves_protected_state() {
     );
     assert_eq!(row_state(&fixture.store, &fixture.space_id).await, state);
 }
+
+#[tokio::test]
+async fn compact_retention_preserves_active_absorb_decision_escalations_and_counts_them() {
+    let fixture = fixture().await;
+    let space = fixture.space_id.as_str();
+    let mut lease = fixture.store.connection().acquire().await.expect("conn");
+    let mut tx = lease.transaction().await.expect("begin seed transaction");
+    let repo = SqliteMemoryRepository;
+    let rows = [
+        journal(
+            space,
+            "jrn_absorb_active",
+            "mindcore.absorb.decision",
+            "applied",
+            Some(json!({
+                "pending_candidate_ids": ["cand_active"],
+                "escalations": [{
+                    "candidate_id": "cand_active",
+                    "candidate_revision": 1,
+                    "rationale": "needs human review",
+                }],
+            })),
+            OLD,
+        ),
+        journal(
+            space,
+            "jrn_absorb_empty",
+            "mindcore.absorb.decision",
+            "applied",
+            Some(json!({ "pending_candidate_ids": [], "escalations": [] })),
+            OLD,
+        ),
+        journal(
+            space,
+            "jrn_absorb_missing",
+            "mindcore.absorb.decision",
+            "applied",
+            Some(json!({ "pending_candidate_ids": [] })),
+            OLD,
+        ),
+    ];
+    for row in &rows {
+        repo.insert_journal_intent(&mut tx, row)
+            .await
+            .expect("seed absorb decision row");
+    }
+    tx.commit().await.expect("commit seed transaction");
+    drop(lease);
+
+    let owner = owner_handle(&fixture).await;
+    let stats = ok(owner.retention_stats().await);
+    assert_eq!(
+        stats.escalation_markers, 1,
+        "an active absorb.decision row counts as one escalation marker: {stats:?}"
+    );
+
+    let report = ok(owner.compact_retention(now()).await);
+    assert_eq!(
+        report.applied_journal_rows_pruned, 2,
+        "empty or missing $.escalations absorb.decision rows are still pruned"
+    );
+    let state = row_state(&fixture.store, &fixture.space_id).await;
+    assert!(
+        state
+            .journal
+            .iter()
+            .any(|(receipt_id, row_state, op, result)| {
+                receipt_id == "jrn_absorb_active"
+                    && row_state == "applied"
+                    && op == "mindcore.absorb.decision"
+                    && result.is_some()
+            }),
+        "the active absorb.decision escalation row survives compaction: {:?}",
+        state.journal
+    );
+    assert!(
+        state
+            .journal
+            .iter()
+            .all(|(receipt_id, _, _, _)| receipt_id != "jrn_absorb_empty"
+                && receipt_id != "jrn_absorb_missing"),
+        "empty or missing $.escalations absorb.decision rows are gone: {:?}",
+        state.journal
+    );
+    let stats_after = ok(owner.retention_stats().await);
+    assert_eq!(
+        stats_after.escalation_markers, 1,
+        "the surviving active absorb.decision row is counted: {stats_after:?}"
+    );
+}

@@ -1420,3 +1420,86 @@ async fn shared_sqlite_deliberate_settles_replays_lints_and_records_needs_review
     );
     drop(writer_store);
 }
+
+// ---------------------------------------------------------------------------
+// Track 4A regression hardening (REG-007): consolidate receipt lookup coverage
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn consolidate_receipt_lookup_requires_knowledge_read() {
+    let fixture = tenant_fixture().await;
+    let owner = fixture.open(OWNER).await;
+    let record_id = capture_promote(
+        &owner,
+        SUBJECT,
+        None,
+        "reg7-record",
+        "Shared fact for the consolidate receipt lookup.",
+    )
+    .await;
+    ok(owner
+        .issue_grant(&grant_request(
+            &fixture.space_id,
+            AGENT,
+            &["recall", "knowledge_write"],
+            "reg7-recall-write",
+        ))
+        .await);
+    let read_grant = value_of!(&ok(owner
+        .issue_grant(&grant_request(
+            &fixture.space_id,
+            AGENT,
+            &["knowledge_read"],
+            "reg7-knowledge-read",
+        ))
+        .await));
+    let read_grant_id = read_grant["result"]["grant_id"]
+        .as_str()
+        .expect("knowledge_read grant id")
+        .to_owned();
+    let reasoner = Arc::new(ReplyReasoner::new(no_change_reply()));
+    let agent = fixture.open(AGENT).await.with_providers(MindProviders {
+        reasoner: Some(reasoner.clone()),
+        ..MindProviders::default()
+    });
+    let request = ConsolidateRequest {
+        subject_id: SUBJECT,
+        context: None,
+        max_records: 32,
+        target: ConsolidateTarget::Knowledge,
+        idempotency_key: "reg7-consolidate",
+        cursor: None,
+    };
+    let first = ok(agent.consolidate(&request).await);
+    assert!(!first.replayed);
+    assert_eq!(reasoner.calls(), 1);
+    let _ = record_id;
+
+    let receipt = ok(agent
+        .memory_write_receipt("mindcore.consolidate", "reg7-consolidate")
+        .await)
+    .expect("the consolidate receipt answers while knowledge_read is live");
+    assert!(
+        matches!(receipt.state, MemoryWriteReceiptState::Committed { .. }),
+        "the consolidate receipt is committed: {receipt:?}"
+    );
+
+    ok(owner
+        .revoke_grant(&revoke_request(
+            &fixture.space_id,
+            &read_grant_id,
+            "reg7-revoke-read",
+        ))
+        .await);
+
+    let reject = reject_of(
+        agent
+            .memory_write_receipt("mindcore.consolidate", "reg7-consolidate")
+            .await,
+    );
+    assert_eq!(
+        reject.code,
+        SpokeRejectCode::NotAuthorized,
+        "a consolidate receipt lookup requires knowledge_read: {reject:?}"
+    );
+}
