@@ -512,6 +512,14 @@ pub enum Command {
         /// Mandatory idempotency key (1..=128 bytes, no control characters).
         #[arg(long)]
         idempotency_key: String,
+
+        /// Optional opaque pagination cursor from a previous page's `next_cursor`.
+        #[arg(long)]
+        cursor: Option<String>,
+
+        /// Skip candidates that already carry a durable escalation marker.
+        #[arg(long)]
+        skip_escalated: bool,
     },
 
     /// Consolidate stable Memory records into Knowledge and Cognition through a host-injected
@@ -536,6 +544,10 @@ pub enum Command {
         /// Mandatory idempotency key (1..=128 bytes, no control characters).
         #[arg(long)]
         idempotency_key: String,
+
+        /// Optional opaque pagination cursor from a previous page's `next_cursor`.
+        #[arg(long)]
+        cursor: Option<String>,
     },
 
     /// Deliberate one cognition target over explicit evidence (requires a host-injected Reasoner
@@ -557,6 +569,23 @@ pub enum Command {
         /// Elapsed-time budget in milliseconds (default: 30000).
         #[arg(long)]
         timeout_ms: Option<u64>,
+
+        /// Optional idempotency key for replaying the same deliberation.
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
+
+    /// Inspect or dismiss durable escalation markers (dismissal requires `--allow-admin-writes`).
+    Escalations {
+        #[command(subcommand)]
+        command: EscalationsCommand,
+    },
+
+    /// Inspect or compact retained receipts, journal rows, and pending candidates (requires
+    /// `--allow-admin-writes`).
+    Retention {
+        #[command(subcommand)]
+        command: RetentionCommand,
     },
 
     /// Admin write: review a pending memory candidate (requires `--allow-admin-writes`).
@@ -620,6 +649,35 @@ pub enum Command {
 
     /// Run the stdio JSON-RPC 2.0 MCP server until stdin reaches EOF.
     Mcp,
+}
+
+#[derive(Clone, Debug, Subcommand)]
+pub enum EscalationsCommand {
+    /// List live escalation markers (requires a live `recall` grant).
+    List,
+
+    /// Admin write: dismiss one escalation marker (requires `--allow-admin-writes` and a live
+    /// `review` or `admin` grant).
+    Dismiss {
+        /// Escalation marker identifier to dismiss.
+        #[arg(long)]
+        escalation_id: String,
+    },
+}
+
+#[derive(Clone, Debug, Subcommand)]
+pub enum RetentionCommand {
+    /// Admin read: report retained receipt, journal, escalation, and candidate counts (requires
+    /// `--allow-admin-writes` and a live `admin` grant).
+    Stats,
+
+    /// Admin write: compact expired receipts, journal rows, and pending candidates (requires
+    /// `--allow-admin-writes` and a live `admin` grant).
+    Compact {
+        /// Optional RFC 3339 compaction timestamp (defaults to current UTC time).
+        #[arg(long)]
+        now: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug, Subcommand)]

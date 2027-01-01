@@ -55,7 +55,7 @@ use mindcore_sqlite::{
     read_carrier_header, read_entry, read_entry_at_revision, revoke_entry_in, supersede_entry_in,
     validate_admission_scope, write_entry, ConnectionHandle, ConnectionLease, KnowledgeEntryPage,
     KnowledgeHistoryChain, KnowledgeHistoryChainQuery, KnowledgePageQuery, KnowledgeRetiredPage,
-    KnowledgeRetiredPageQuery, LocalExecutor, MindStore, RoutedKnowledgeStore,
+    KnowledgeRetiredPageQuery, LocalExecutor, MindStore, RetentionStats, RoutedKnowledgeStore,
     SqliteMemoryRepository, TransactionGuard,
 };
 use spoke_operations::{jcs_sha256_hex, SpokeReject, SpokeRejectCode, SpokeResult};
@@ -139,6 +139,14 @@ const COGNITION_APPEND_OPERATION: &str = "cognition.append";
 
 /// The `memory_receipts` operation an explicit consolidation call is filed under.
 const CONSOLIDATE_OPERATION: &str = "mindcore.consolidate";
+
+/// The admission-gate operation name for bounded retention compaction.
+const RETENTION_COMPACT_OPERATION: &str = "mindcore.retention.compact";
+
+// The retention windows mirror `crate::spoke::policy`'s advertised limits; that module is private
+// to the SPOKE adapter, so the facade names the same 30-day windows.
+const RECEIPT_RETENTION_SECONDS: u64 = 2_592_000;
+const IDEMPOTENCY_RETENTION_SECONDS: u64 = 2_592_000;
 
 /// The `memory_journal` operation of a durable consolidation escalation marker.
 const CONSOLIDATE_ESCALATION_OP: &str = "mindcore.consolidate.escalation";
@@ -373,7 +381,7 @@ pub struct Deliberation<'a> {
 }
 
 /// One durable escalation marker exposed by [`Mind::list_escalations`].
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MindEscalation {
     pub escalation_id: String,
     pub kind: String,
@@ -383,6 +391,14 @@ pub struct MindEscalation {
     pub rationale: String,
     pub cited_ids: Vec<String>,
     pub proposed_draft: Option<Value>,
+}
+
+/// What one bounded retention compaction reclaimed, per primitive.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RetentionCompactionReport {
+    pub settled_receipts_compacted: u64,
+    pub applied_journal_rows_pruned: u64,
+    pub expired_candidates_swept: u64,
 }
 
 const CONSOLIDATE_LEASE_SECONDS: i64 = 30;
@@ -580,6 +596,8 @@ fn receipt_capabilities(operation: &str) -> Option<&'static [&'static str]> {
         | KNOWLEDGE_REVOKE_OPERATION
         | COGNITION_APPEND_OPERATION => Some(&["knowledge_write"]),
         CONSOLIDATE_OPERATION => Some(&["knowledge_write", "recall"]),
+        #[cfg(feature = "deliberation")]
+        DELIBERATE_OPERATION => Some(&["recall", "knowledge_read", "knowledge_write"]),
         // Filed by the adoption transaction under the port's own pair.
         "knowledge.adopt" => Some(&crate::adoption::ADOPTION_CAPABILITIES),
         _ => None,
@@ -7419,6 +7437,168 @@ impl Mind {
                 Ok(()) => SpokeResult::Ok(escalation),
                 Err(error) => uncertain(format!(
                     "escalation dismissal committed an unknown outcome: {error}"
+                )),
+            },
+            Err(reject) => {
+                let _ = guard.rollback().await;
+                SpokeResult::Reject(reject)
+            }
+        }
+    }
+
+    /// Read-only retention counters for this Mind's space under the caller's live `admin` grant.
+    ///
+    /// Runs on a deferred transaction and writes nothing, so `ReadOnly`, `SharedSqlite` and
+    /// `ReadWrite` handles all answer; a caller without a live `admin` grant is refused
+    /// `NOT_AUTHORIZED`.
+    pub async fn retention_stats(&self) -> SpokeResult<RetentionStats> {
+        let mut lease = match self.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return retryable_internal("mind storage is unavailable"),
+        };
+        let mut guard = match TransactionGuard::begin(&mut lease, "BEGIN DEFERRED").await {
+            Ok(guard) => guard,
+            Err(error) => {
+                return retryable_internal(format!(
+                    "retention read transaction could not begin: {error}"
+                ))
+            }
+        };
+        let stats = async {
+            self.adapter
+                .require_space_grants(
+                    &mut guard,
+                    &principal(&self.caller),
+                    self.row.id.as_str(),
+                    &["admin"],
+                )
+                .await
+                .map_err(|error| match error {
+                    SpiError::Settlement(reject) => reject,
+                    other => refusal(
+                        SpokeRejectCode::InternalError,
+                        format!("retention admission failed: {other}"),
+                        "retryable",
+                    ),
+                })?;
+            let space = SpaceId::new(self.row.id.as_str().to_string());
+            LocalExecutor::run(SqliteMemoryRepository.retention_stats(&mut guard, &space)).map_err(
+                |_| {
+                    refusal(
+                        SpokeRejectCode::InternalError,
+                        "the retention stats could not be read",
+                        "retryable",
+                    )
+                },
+            )
+        }
+        .await;
+        let _ = guard.rollback().await;
+        match stats {
+            Ok(stats) => SpokeResult::Ok(stats),
+            Err(reject) => SpokeResult::Reject(reject),
+        }
+    }
+
+    /// Compact this Mind's space at `now`: recall settled receipt payloads, prune applied journal
+    /// rows and sweep expired pending candidates, each past its retention cutoff.
+    ///
+    /// A `ReadOnly` handle refuses `READ_ONLY_SECONDARY` before touching SQLite. Inside one
+    /// `BEGIN IMMEDIATE` transaction the caller must hold a live `admin` grant (`NOT_AUTHORIZED`
+    /// otherwise) and the space must not be frozen (`SPACE_FROZEN`). Pending receipts, unsettled
+    /// journal rows, escalation markers and consumed candidates always survive.
+    pub async fn compact_retention(
+        &self,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> SpokeResult<RetentionCompactionReport> {
+        if let SpokeResult::Reject(reject) = self.ensure_sqlite_writable() {
+            return SpokeResult::Reject(reject);
+        }
+        let mut lease = match self.connection.acquire().await {
+            Ok(lease) => lease,
+            Err(_) => return retryable_internal("mind storage is unavailable"),
+        };
+        let mut guard = match TransactionGuard::begin(&mut lease, "BEGIN IMMEDIATE").await {
+            Ok(guard) => guard,
+            Err(error) => {
+                return retryable_internal(format!(
+                    "retention compaction transaction could not begin: {error}"
+                ))
+            }
+        };
+        let compacted = async {
+            self.adapter
+                .require_space_grants(
+                    &mut guard,
+                    &principal(&self.caller),
+                    self.row.id.as_str(),
+                    &["admin"],
+                )
+                .await
+                .map_err(|error| match error {
+                    SpiError::Settlement(reject) => reject,
+                    other => refusal(
+                        SpokeRejectCode::InternalError,
+                        format!("retention admission failed: {other}"),
+                        "retryable",
+                    ),
+                })?;
+            let space = SpaceId::new(self.row.id.as_str().to_string());
+            let admission = crate::spoke::admission::Admission {
+                operation: RETENTION_COMPACT_OPERATION,
+                space: &space,
+                principal: self.caller.as_str(),
+                coverage: crate::spoke::admission::Coverage::Requirements(Vec::new()),
+                issuance: None,
+                subject_gate: None,
+                placement_gate: None,
+                freeze_gated: true,
+            };
+            match crate::spoke::admission::gate(&SqliteMemoryRepository, &mut guard, &admission)
+                .await
+            {
+                Ok(()) => {}
+                Err(reject) => return Err(reject.into_spoke()),
+            }
+            let receipt_cutoff =
+                stamp(now - chrono::Duration::seconds(RECEIPT_RETENTION_SECONDS as i64));
+            let journal_cutoff =
+                stamp(now - chrono::Duration::seconds(IDEMPOTENCY_RETENTION_SECONDS as i64));
+            let now_stamp = stamp(now);
+            let failed = |what: &str| {
+                refusal(
+                    SpokeRejectCode::InternalError,
+                    format!("the retention compaction could not {what}"),
+                    "retryable",
+                )
+            };
+            let settled_receipts_compacted =
+                LocalExecutor::run(SqliteMemoryRepository.compact_settled_receipts(
+                    &mut guard,
+                    &space,
+                    &receipt_cutoff,
+                ))
+                .map_err(|_| failed("compact settled receipts"))?;
+            let applied_journal_rows_pruned = LocalExecutor::run(
+                SqliteMemoryRepository.prune_applied_journal(&mut guard, &space, &journal_cutoff),
+            )
+            .map_err(|_| failed("prune applied journal rows"))?;
+            let expired_candidates_swept = LocalExecutor::run(
+                SqliteMemoryRepository.sweep_expired_candidates(&mut guard, &space, &now_stamp),
+            )
+            .map_err(|_| failed("sweep expired candidates"))?;
+            Ok::<_, SpokeReject>(RetentionCompactionReport {
+                settled_receipts_compacted,
+                applied_journal_rows_pruned,
+                expired_candidates_swept,
+            })
+        }
+        .await;
+        match compacted {
+            Ok(report) => match guard.commit().await {
+                Ok(()) => SpokeResult::Ok(report),
+                Err(error) => uncertain(format!(
+                    "retention compaction committed an unknown outcome: {error}"
                 )),
             },
             Err(reject) => {

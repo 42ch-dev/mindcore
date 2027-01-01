@@ -10,12 +10,13 @@ use crate::context::{block_on, open_mind_with, MindConfig};
 use crate::error::CliError;
 use crate::meta::{
     TOOL_ABSORB, TOOL_ABSORB_PENDING, TOOL_ADOPT, TOOL_CANDIDATES_LIST, TOOL_CAPTURE,
-    TOOL_COGNITION_APPEND, TOOL_COGNITION_READ, TOOL_CONSOLIDATE, TOOL_DELIBERATE, TOOL_FRAME,
-    TOOL_KNOWLEDGE_GET, TOOL_KNOWLEDGE_HISTORY, TOOL_KNOWLEDGE_LIST, TOOL_KNOWLEDGE_PUT,
-    TOOL_KNOWLEDGE_RETIRED, TOOL_KNOWLEDGE_REVOKE, TOOL_KNOWLEDGE_SUPERSEDE, TOOL_LINT_WRITE,
-    TOOL_MEMORY_DELETE, TOOL_MEMORY_UPDATE, TOOL_READ_SOURCE, TOOL_RECALL, TOOL_RECALL_CONTEXT,
-    TOOL_REINDEX_VECTORS, TOOL_REVIEW, TOOL_SEARCH, TOOL_SOURCE_PASSAGE, TOOL_SOURCE_WRITE,
-    TOOL_STATUS, TOOL_WRITE_RECEIPT,
+    TOOL_COGNITION_APPEND, TOOL_COGNITION_READ, TOOL_CONSOLIDATE, TOOL_DELIBERATE,
+    TOOL_ESCALATIONS_LIST, TOOL_ESCALATION_DISMISS, TOOL_FRAME, TOOL_KNOWLEDGE_GET,
+    TOOL_KNOWLEDGE_HISTORY, TOOL_KNOWLEDGE_LIST, TOOL_KNOWLEDGE_PUT, TOOL_KNOWLEDGE_RETIRED,
+    TOOL_KNOWLEDGE_REVOKE, TOOL_KNOWLEDGE_SUPERSEDE, TOOL_LINT_WRITE, TOOL_MEMORY_DELETE,
+    TOOL_MEMORY_UPDATE, TOOL_READ_SOURCE, TOOL_RECALL, TOOL_RECALL_CONTEXT, TOOL_REINDEX_VECTORS,
+    TOOL_RETENTION_COMPACT, TOOL_RETENTION_STATS, TOOL_REVIEW, TOOL_SEARCH, TOOL_SOURCE_PASSAGE,
+    TOOL_SOURCE_WRITE, TOOL_STATUS, TOOL_WRITE_RECEIPT,
 };
 use crate::ops::{
     self, AbsorbPendingParams, AutoPromoteContext, CaptureParams, ConsolidateParams, FrameParams,
@@ -123,7 +124,9 @@ pub(crate) fn tool_registry_for(absorb: bool, deliberate: bool, reindex: bool) -
                         "maximum": 256,
                         "default": 32
                     },
-                    "idempotency_key": { "type": "string" }
+                    "idempotency_key": { "type": "string" },
+                    "cursor": { "type": "string" },
+                    "skip_escalated": { "type": "boolean", "default": false }
                 },
                 "required": ["subject", "idempotency_key"]
             }),
@@ -148,7 +151,8 @@ pub(crate) fn tool_registry_for(absorb: bool, deliberate: bool, reindex: bool) -
                         "enum": ["knowledge", "cognition", "both"],
                         "default": "both"
                     },
-                    "idempotency_key": { "type": "string" }
+                    "idempotency_key": { "type": "string" },
+                    "cursor": { "type": "string" }
                 },
                 "required": ["subject", "idempotency_key"]
             }),
@@ -174,7 +178,8 @@ pub(crate) fn tool_registry_for(absorb: bool, deliberate: bool, reindex: bool) -
                             "required": ["id", "text"]
                         }
                     },
-                    "timeout_ms": { "type": "integer", "minimum": 1, "default": 30000 }
+                    "timeout_ms": { "type": "integer", "minimum": 1, "default": 30000 },
+                    "idempotency_key": { "type": "string" }
                 },
                 "required": ["target"]
             }),
@@ -935,6 +940,51 @@ fn base_tool_registry() -> Vec<ToolSpec> {
                     "reason": { "type": "string" }
                 },
                 "required": ["record_id", "expected_revision", "idempotency_key"]
+            }),
+        },
+        ToolSpec {
+            name: TOOL_ESCALATIONS_LIST,
+            description: "List live escalation markers (requires a live recall grant).",
+            admin_only: false,
+            input_schema: json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }),
+        },
+        ToolSpec {
+            name: TOOL_ESCALATION_DISMISS,
+            description: "Admin write: dismiss one escalation marker (requires --allow-admin-writes and a live review or admin grant).",
+            admin_only: true,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "escalation_id": { "type": "string" }
+                },
+                "required": ["escalation_id"],
+                "additionalProperties": false
+            }),
+        },
+        ToolSpec {
+            name: TOOL_RETENTION_STATS,
+            description: "Admin read: report retained receipt, journal, escalation, and candidate counts (requires --allow-admin-writes and a live admin grant).",
+            admin_only: true,
+            input_schema: json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }),
+        },
+        ToolSpec {
+            name: TOOL_RETENTION_COMPACT,
+            description: "Admin write: compact expired receipts, journal rows, and pending candidates (requires --allow-admin-writes and a live admin grant).",
+            admin_only: true,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "now": { "type": "string", "description": "Optional RFC 3339 compaction timestamp (defaults to current UTC time)." }
+                },
+                "additionalProperties": false
             }),
         },
     ]
@@ -1734,6 +1784,8 @@ fn dispatch_tool(
                     })?,
                     None => 32,
                 };
+                let cursor = opt_str(args, "cursor")?;
+                let skip_escalated = opt_bool(args, "skip_escalated")?;
                 ops::absorb_pending(
                     mind,
                     AbsorbPendingParams {
@@ -1741,6 +1793,8 @@ fn dispatch_tool(
                         context,
                         max_candidates,
                         idempotency_key,
+                        cursor,
+                        skip_escalated,
                     },
                 )
                 .await
@@ -1767,6 +1821,7 @@ fn dispatch_tool(
                         )));
                     }
                 };
+                let cursor = opt_str(args, "cursor")?;
                 ops::consolidate(
                     mind,
                     ConsolidateParams {
@@ -1775,6 +1830,7 @@ fn dispatch_tool(
                         max_records,
                         target,
                         idempotency_key,
+                        cursor,
                     },
                 )
                 .await
@@ -1798,7 +1854,15 @@ fn dispatch_tool(
                     }
                 };
                 let timeout_ms = opt_u64(args, "timeout_ms")?.unwrap_or(30_000);
-                ops::deliberate(mind, &target.to_string(), &evidence.to_string(), timeout_ms).await
+                let idempotency_key = opt_str(args, "idempotency_key")?;
+                ops::deliberate(
+                    mind,
+                    &target.to_string(),
+                    &evidence.to_string(),
+                    timeout_ms,
+                    idempotency_key,
+                )
+                .await
             }
             TOOL_REVIEW => {
                 let candidate_id = req_str(args, "candidate_id")?;
@@ -1912,6 +1976,27 @@ fn dispatch_tool(
                 )
                 .await
             }
+            TOOL_ESCALATIONS_LIST => ops::escalations_list(mind).await,
+            TOOL_ESCALATION_DISMISS => {
+                let escalation_id = req_str(args, "escalation_id")?;
+                ops::escalation_dismiss(
+                    mind,
+                    config.allow_admin_writes,
+                    &config.principal_id,
+                    escalation_id,
+                )
+                .await
+            }
+            TOOL_RETENTION_STATS => {
+                ops::retention_stats(mind, config.allow_admin_writes).await
+            }
+            TOOL_RETENTION_COMPACT => {
+                let now = match opt_str(args, "now")? {
+                    Some(raw) => Some(ops::parse_rfc3339(raw, "now")?),
+                    None => None,
+                };
+                ops::retention_compact(mind, config.allow_admin_writes, now).await
+            }
             other => Err(CliError::invalid_input(format!("unknown tool: {other}"))),
             }
         }
@@ -1925,6 +2010,16 @@ fn req_str<'a>(args: &'a Value, field: &str) -> Result<&'a str, CliError> {
     args.get(field)
         .and_then(Value::as_str)
         .ok_or_else(|| CliError::invalid_input(format!("missing required string field '{field}'")))
+}
+
+fn opt_bool(args: &Value, field: &str) -> Result<bool, CliError> {
+    match args.get(field) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(value)) => Ok(*value),
+        Some(_) => Err(CliError::invalid_input(format!(
+            "field '{field}' must be a boolean"
+        ))),
+    }
 }
 
 fn opt_str<'a>(args: &'a Value, field: &str) -> Result<Option<&'a str>, CliError> {

@@ -21,14 +21,18 @@ use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
+use crate::mind::Mind;
 use crate::spoke::entry::batch::{self, BatchIdentity, DocumentItem, Family};
 use crate::spoke::entry::split::SplitKnowledgePort;
 use crate::spoke::entry::TenantRepos;
 use crate::spoke::{MemoryAdapter, MindKnowledgePort};
-use mindcore_spi::{AbsorbCandidateOutcome, ContextPack, HostServices, MindWorkflows};
+use mindcore_spi::{
+    AbsorbCandidateOutcome, AbsorbPendingReport, AbsorbPendingRequest, ConsolidateRequest,
+    ConsolidateTarget, ContextPack, HostServices, MindWorkflows, SpiError,
+};
 #[cfg(feature = "deliberation")]
 use mindcore_spi::{DeliberateOutcome, DeliberateRequest, Evidence};
-use mindcore_sqlite::{bind_caller, ConnectionHandle, LocalExecutor, TransactionGuard};
+use mindcore_sqlite::{bind_caller, ConnectionHandle, LocalExecutor, MindStore, TransactionGuard};
 use spoke_connect::remote::{ConnectResponder, MemoryAdmission, ToolHandler};
 use spoke_operations::{SpokeReject, SpokeRejectCode, SpokeResult};
 use spoke_schemas::data::cognition::{CognitionReference, CognitionTarget};
@@ -45,6 +49,10 @@ use crate::ToolRegistration;
 pub const RECALL_CONTEXT: &str = "tools.mindcore.recall_context";
 /// Stable capability id of the capture/settle workflow.
 pub const ABSORB: &str = "tools.mindcore.absorb";
+/// Stable capability id of the pending-candidate absorb sweep.
+pub const ABSORB_PENDING: &str = "tools.mindcore.absorb_pending";
+/// Stable capability id of the explicit consolidation workflow.
+pub const CONSOLIDATE: &str = "tools.mindcore.consolidate";
 /// Stable capability id of the deliberation workflow.
 #[cfg(feature = "deliberation")]
 pub const DELIBERATE: &str = "tools.mindcore.deliberate";
@@ -67,9 +75,21 @@ pub const KNOWLEDGE_BATCH_IDENTITY: &str = "tools.mindcore.knowledge_batch_ident
 /// The stable capability id of the frame carrier.
 pub const ASSEMBLE_MIND_FRAME: &str = crate::frame_tool::ASSEMBLE_MIND_FRAME;
 
+/// The served Mind's journal publisher.
+type JournalPublisher = dyn Fn(&[Value]) -> Result<(), SpiError> + Send + Sync;
+
+/// The served Mind composition the self-loop tools open a handle over.
+#[derive(Clone)]
+pub(crate) struct ServedMindContext {
+    pub(crate) store: Arc<MindStore>,
+    pub(crate) repos: Arc<TenantRepos>,
+    pub(crate) publish: Arc<JournalPublisher>,
+}
+
 /// The Mind workflow tools: base registrations (`recall_context`, `absorb`, `read_cognition`),
-/// plus `deliberate` when compiled with the `deliberation` feature and the surface installs a
-/// `Reasoner`, and the thin serving path they share.
+/// plus `absorb_pending` and `consolidate` when the surface installs a `Reasoner`, `deliberate`
+/// when compiled with the `deliberation` feature and the surface installs a `Reasoner`, and the
+/// thin serving path they share.
 ///
 /// Hosts never build this: they assemble [`crate::MindcoreServe::surface`], and the surface
 /// installs these registrations. Its descriptor and dispatch surface stay crate-internal, because
@@ -82,6 +102,8 @@ pub(crate) struct WorkflowTools {
     services: HostServices,
     /// `connection` serves the Mind registry reads a carrier resolution needs.
     connection: ConnectionHandle,
+    /// The served Mind composition the self-loop tools delegate through, when one is attached.
+    served_mind: Option<ServedMindContext>,
 }
 
 impl WorkflowTools {
@@ -100,7 +122,14 @@ impl WorkflowTools {
             providers,
             services,
             connection,
+            served_mind: None,
         }
+    }
+
+    /// Attach the served Mind composition the self-loop tools delegate through.
+    pub fn with_served_mind(mut self, context: ServedMindContext) -> Self {
+        self.served_mind = Some(context);
+        self
     }
 
     /// The served tools, advertised and installable.
@@ -163,21 +192,34 @@ impl WorkflowTools {
                 absorb_output,
             ),
         ];
+        if with_reasoner {
+            tools.push((
+                ABSORB_PENDING,
+                "Sweep already-pending candidates for one subject through the reasoner."
+                    .to_string(),
+                absorb_pending_input,
+                absorb_pending_output,
+            ));
+            tools.push((
+                CONSOLIDATE,
+                "Consolidate a subject's live Memory records into Knowledge and Cognition."
+                    .to_string(),
+                consolidate_input,
+                consolidate_output,
+            ));
+        }
         #[cfg(feature = "deliberation")]
         if with_reasoner {
-            tools.insert(
-                2,
-                (
-                    DELIBERATE,
-                    format!(
-                        "Derive a validated verdict over supplied evidence. `timeout_ms` is the \
+            tools.push((
+                DELIBERATE,
+                format!(
+                    "Derive a validated verdict over supplied evidence. `timeout_ms` is the \
                      budget the admitted pre-check and the workflow share, clamped to \
                      {MAX_DELIBERATE_BUDGET_MS} ms."
-                    ),
-                    deliberate_input,
-                    deliberate_output,
                 ),
-            );
+                deliberate_input,
+                deliberate_output,
+            ));
         }
         tools.push((
             READ_COGNITION,
@@ -206,6 +248,7 @@ impl WorkflowTools {
             self.providers.clone(),
             self.services.clone(),
             self.connection.clone(),
+            self.served_mind.clone(),
             capability_id,
             peer_id,
             arguments,
@@ -219,6 +262,7 @@ impl WorkflowTools {
         let providers = self.providers.clone();
         let services = self.services.clone();
         let connection = self.connection.clone();
+        let served_mind = self.served_mind.clone();
         ToolRegistration::new(descriptor, move |responder| {
             let session: Weak<ConnectResponder> = Arc::downgrade(responder);
             let workflows = Arc::clone(&workflows);
@@ -226,6 +270,7 @@ impl WorkflowTools {
             let providers = providers.clone();
             let services = services.clone();
             let connection = connection.clone();
+            let served_mind = served_mind.clone();
             let handler: ToolHandler = Arc::new(move |arguments: Value| {
                 let session = session.clone();
                 let workflows = Arc::clone(&workflows);
@@ -233,6 +278,7 @@ impl WorkflowTools {
                 let providers = providers.clone();
                 let services = services.clone();
                 let connection = connection.clone();
+                let served_mind = served_mind.clone();
                 Box::pin(async move {
                     let peer_id = match authenticated_peer(&session) {
                         Ok(peer_id) => peer_id,
@@ -244,6 +290,7 @@ impl WorkflowTools {
                         providers,
                         services,
                         connection,
+                        served_mind,
                         capability_id,
                         &peer_id,
                         arguments,
@@ -1313,6 +1360,7 @@ async fn serve(
     providers: MindProviders,
     services: HostServices,
     connection: ConnectionHandle,
+    served_mind: Option<ServedMindContext>,
     capability_id: &str,
     peer_id: &str,
     arguments: Value,
@@ -1326,6 +1374,12 @@ async fn serve(
             recall_context(&*workflows, &principal, arguments, &providers, &services).await
         }
         ABSORB => absorb(&*workflows, &principal, arguments, &providers, &services).await,
+        ABSORB_PENDING => {
+            absorb_pending_handler(&principal, arguments, &providers, served_mind.as_ref()).await
+        }
+        CONSOLIDATE => {
+            consolidate_handler(&principal, arguments, &providers, served_mind.as_ref()).await
+        }
         DELIBERATE => {
             deliberate(
                 &*workflows,
@@ -1401,6 +1455,134 @@ async fn absorb(
         )),
         Err(error) => SpokeResult::Reject(workflow_reject(error)),
     }
+}
+
+/// The stable refusal when a self-loop tool is called on a `WorkflowTools` without a served Mind.
+fn served_mind_unavailable() -> SpokeReject {
+    SpokeReject {
+        code: SpokeRejectCode::InternalError,
+        message: "the served Mind context is unavailable".into(),
+        details: None,
+    }
+}
+
+/// Open the served Mind handle over the served context with the surface's providers and publisher.
+async fn open_served_mind(
+    principal: &Principal,
+    space_id: &str,
+    providers: &MindProviders,
+    context: &ServedMindContext,
+) -> SpokeResult<Mind> {
+    let principal = principal.clone();
+    let providers = providers.clone();
+    let store = Arc::clone(&context.store);
+    let repos = Arc::clone(&context.repos);
+    let publish = Arc::clone(&context.publish);
+    match Mind::open_authenticated(&store, principal, space_id, &repos).await {
+        SpokeResult::Ok(mind) => SpokeResult::Ok(
+            mind.with_providers(providers)
+                .with_journal_publisher(move |targets| publish(targets)),
+        ),
+        SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+    }
+}
+
+/// `tools.mindcore.absorb_pending`: delegate to `Mind::absorb_pending` over the served Mind.
+async fn absorb_pending_handler(
+    principal: &Principal,
+    arguments: Value,
+    providers: &MindProviders,
+    served_mind: Option<&ServedMindContext>,
+) -> SpokeResult<Value> {
+    let arguments: AbsorbPendingArguments = match decode(arguments) {
+        Ok(arguments) => arguments,
+        Err(reject) => return SpokeResult::Reject(reject),
+    };
+    let Some(context) = served_mind else {
+        return SpokeResult::Reject(served_mind_unavailable());
+    };
+    let mind = match open_served_mind(principal, &arguments.space_id, providers, context).await {
+        SpokeResult::Ok(mind) => mind,
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    let request = AbsorbPendingRequest {
+        subject_id: arguments.subject_id.as_str(),
+        context: arguments.context.as_deref(),
+        max_candidates: arguments.max_candidates,
+        idempotency_key: arguments.idempotency_key.as_str(),
+        cursor: arguments.cursor.as_deref(),
+        skip_escalated: arguments.skip_escalated,
+    };
+    match mind.absorb_pending(&request).await {
+        SpokeResult::Ok(report) => SpokeResult::Ok(absorb_pending_report(report)),
+        SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+    }
+}
+
+/// `tools.mindcore.consolidate`: delegate to `Mind::consolidate` over the served Mind.
+async fn consolidate_handler(
+    principal: &Principal,
+    arguments: Value,
+    providers: &MindProviders,
+    served_mind: Option<&ServedMindContext>,
+) -> SpokeResult<Value> {
+    let arguments: ConsolidateArguments = match decode(arguments) {
+        Ok(arguments) => arguments,
+        Err(reject) => return SpokeResult::Reject(reject),
+    };
+    let Some(context) = served_mind else {
+        return SpokeResult::Reject(served_mind_unavailable());
+    };
+    let mind = match open_served_mind(principal, &arguments.space_id, providers, context).await {
+        SpokeResult::Ok(mind) => mind,
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    let request = ConsolidateRequest {
+        subject_id: arguments.subject_id.as_str(),
+        context: arguments.context.as_deref(),
+        max_records: arguments.max_records,
+        target: arguments.target,
+        idempotency_key: arguments.idempotency_key.as_str(),
+        cursor: arguments.cursor.as_deref(),
+    };
+    match mind.consolidate(&request).await {
+        SpokeResult::Ok(report) => match serde_json::to_value(&report) {
+            Ok(value) => SpokeResult::Ok(value),
+            Err(error) => SpokeResult::Reject(SpokeReject {
+                code: SpokeRejectCode::InternalError,
+                message: format!("the consolidate report does not serialize: {error}"),
+                details: None,
+            }),
+        },
+        SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+    }
+}
+
+/// The absorb-pending report as the tool's closed result shape.
+fn absorb_pending_report(report: AbsorbPendingReport) -> Value {
+    let items: Vec<Value> = report
+        .items
+        .into_iter()
+        .map(|item| {
+            let mut value = absorb_outcome(item.outcome);
+            if let Some(escalation) = item.escalation {
+                let mut escalation_value = json!({
+                    "candidate_id": escalation.candidate_id,
+                    "rationale": escalation.rationale,
+                });
+                if !escalation.cited_record_ids.is_empty() {
+                    escalation_value["cited_record_ids"] = json!(escalation.cited_record_ids);
+                }
+                value["escalation"] = escalation_value;
+            }
+            value
+        })
+        .collect();
+    json!({
+        "items": items,
+        "has_more": report.has_more,
+        "next_cursor": report.next_cursor,
+    })
 }
 
 /// The longest budget a client may hold this tool for. `deliberate` answers at this ceiling, so no
@@ -1758,6 +1940,47 @@ struct RecallArguments {
 #[serde(deny_unknown_fields)]
 struct AbsorbArguments {
     request: MemoryCaptureRequest,
+}
+
+/// The default page size of the self-loop tools, matching the SPI request defaults.
+fn default_max_batch() -> usize {
+    32
+}
+
+fn default_consolidate_target() -> ConsolidateTarget {
+    ConsolidateTarget::Both
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AbsorbPendingArguments {
+    space_id: String,
+    subject_id: String,
+    #[serde(default)]
+    context: Option<String>,
+    #[serde(default = "default_max_batch")]
+    max_candidates: usize,
+    idempotency_key: String,
+    #[serde(default)]
+    cursor: Option<String>,
+    #[serde(default)]
+    skip_escalated: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConsolidateArguments {
+    space_id: String,
+    subject_id: String,
+    #[serde(default)]
+    context: Option<String>,
+    #[serde(default = "default_max_batch")]
+    max_records: usize,
+    #[serde(default = "default_consolidate_target")]
+    target: ConsolidateTarget,
+    idempotency_key: String,
+    #[serde(default)]
+    cursor: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -2205,6 +2428,200 @@ fn absorb_output() -> Value {
                 },
             ],
         },
+    })
+}
+
+/// The pending-candidate sweep's arguments: one subject and the caller's idempotency key, plus
+/// the optional context filter, page size, continuation cursor and escalation skip.
+fn absorb_pending_input() -> Value {
+    json!({
+        "$id": "https://mindcore.invalid/schemas/tools/absorb-pending.input.schema.json",
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["space_id", "subject_id", "idempotency_key"],
+        "properties": {
+            "space_id": { "type": "string", "minLength": 1 },
+            "subject_id": { "type": "string", "minLength": 1 },
+            "context": { "type": "string", "minLength": 1 },
+            "max_candidates": {
+                "type": "integer", "minimum": 1, "maximum": 256, "default": 32
+            },
+            "idempotency_key": { "type": "string", "minLength": 1 },
+            "cursor": { "type": "string", "minLength": 1 },
+            "skip_escalated": { "type": "boolean", "default": false }
+        }
+    })
+}
+
+/// The absorb-pending report: item outcomes, whether more candidates remain, and the cursor.
+fn absorb_pending_output() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["items", "has_more", "next_cursor"],
+        "properties": {
+            "items": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["status", "candidate_id"],
+                    "properties": {
+                        "status": { "type": "string", "enum": ["pending", "dropped", "settled"] },
+                        "candidate_id": { "type": "string" },
+                        "record_ids": { "type": "array", "items": { "type": "string" } },
+                        "escalation": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["candidate_id", "rationale"],
+                            "properties": {
+                                "candidate_id": { "type": "string" },
+                                "rationale": { "type": "string" },
+                                "cited_record_ids": {
+                                    "type": "array", "items": { "type": "string" }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "has_more": { "type": "boolean" },
+            "next_cursor": { "type": ["string", "null"] }
+        }
+    })
+}
+
+/// The explicit consolidation's arguments: one subject and the caller's idempotency key, plus the
+/// optional context filter, page size, target layers and continuation cursor.
+fn consolidate_input() -> Value {
+    json!({
+        "$id": "https://mindcore.invalid/schemas/tools/consolidate.input.schema.json",
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["space_id", "subject_id", "idempotency_key"],
+        "properties": {
+            "space_id": { "type": "string", "minLength": 1 },
+            "subject_id": { "type": "string", "minLength": 1 },
+            "context": { "type": "string", "minLength": 1 },
+            "max_records": {
+                "type": "integer", "minimum": 1, "maximum": 256, "default": 32
+            },
+            "target": {
+                "type": "string",
+                "enum": ["knowledge", "cognition", "both"],
+                "default": "both"
+            },
+            "idempotency_key": { "type": "string", "minLength": 1 },
+            "cursor": { "type": "string", "minLength": 1 }
+        }
+    })
+}
+
+/// The consolidation report's escalation shape, as the SPI DTO serializes it.
+fn consolidate_escalation_output() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["rationale"],
+        "properties": {
+            "rationale": { "type": "string" },
+            "cited_ids": { "type": "array", "items": { "type": "string" } },
+            "proposed_action": { "type": "string" },
+            "proposed_draft": {
+                "type": ["object", "array", "string", "number", "boolean", "null"]
+            }
+        }
+    })
+}
+
+/// The consolidation report's item union, mirroring `ConsolidateItemOutcome`'s serde tag.
+fn consolidate_item_output() -> Value {
+    let escalation = consolidate_escalation_output();
+    json!({
+        "oneOf": [
+            {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["kind", "entry_id", "cited_record_ids"],
+                "properties": {
+                    "kind": { "const": "knowledge_distilled" },
+                    "entry_id": { "type": "string" },
+                    "cited_record_ids": { "type": "array", "items": { "type": "string" } }
+                }
+            },
+            {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["kind", "entry_id", "superseded_entry_id", "cited_record_ids"],
+                "properties": {
+                    "kind": { "const": "knowledge_superseded" },
+                    "entry_id": { "type": "string" },
+                    "superseded_entry_id": { "type": "string" },
+                    "cited_record_ids": { "type": "array", "items": { "type": "string" } }
+                }
+            },
+            {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["kind", "record_id", "cited_ids"],
+                "properties": {
+                    "kind": { "const": "cognition_appended" },
+                    "record_id": { "type": "string" },
+                    "cited_ids": { "type": "array", "items": { "type": "string" } }
+                }
+            },
+            {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["kind", "escalation"],
+                "properties": {
+                    "kind": { "const": "escalated" },
+                    "escalation": escalation
+                }
+            },
+            {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["kind"],
+                "properties": {
+                    "kind": { "const": "no_change" }
+                }
+            }
+        ]
+    })
+}
+
+/// The consolidation report, mirroring `ConsolidateReport`'s serde shape.
+fn consolidate_output() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+            "items",
+            "settled_knowledge_ids",
+            "superseded_knowledge_ids",
+            "settled_cognition_ids",
+            "escalations",
+            "has_more",
+            "replayed",
+            "next_cursor"
+        ],
+        "properties": {
+            "items": {
+                "type": "array",
+                "items": consolidate_item_output()
+            },
+            "settled_knowledge_ids": { "type": "array", "items": { "type": "string" } },
+            "superseded_knowledge_ids": { "type": "array", "items": { "type": "string" } },
+            "settled_cognition_ids": { "type": "array", "items": { "type": "string" } },
+            "escalations": {
+                "type": "array",
+                "items": consolidate_escalation_output()
+            },
+            "has_more": { "type": "boolean" },
+            "replayed": { "type": "boolean" },
+            "next_cursor": { "type": ["string", "null"] }
+        }
     })
 }
 

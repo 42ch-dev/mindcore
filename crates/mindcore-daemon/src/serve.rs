@@ -2047,6 +2047,8 @@ mod tests {
         let mut expected = default_capabilities();
         expected.push("spoke-judgment".to_string());
         expected.push("tools.mindcore.deliberate".to_string());
+        expected.push("tools.mindcore.absorb_pending".to_string());
+        expected.push("tools.mindcore.consolidate".to_string());
         expected.sort();
         assert_eq!(capabilities(&surface.manifest), expected);
         assert!(
@@ -2058,6 +2060,20 @@ mod tests {
             "a reasoner installs the deliberate tool: {:?}",
             surface.manifest.tools
         );
+        for tool in [
+            "tools.mindcore.absorb_pending",
+            "tools.mindcore.consolidate",
+        ] {
+            assert!(
+                surface
+                    .manifest
+                    .tools
+                    .iter()
+                    .any(|descriptor| descriptor.capability_id.as_str() == tool),
+                "a reasoner installs the {tool} tool: {:?}",
+                surface.manifest.tools
+            );
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2215,6 +2231,8 @@ mod tests {
                 "ke-ownership",
                 "spoke-judgment",
                 "tools.mindcore.deliberate",
+                "tools.mindcore.absorb_pending",
+                "tools.mindcore.consolidate",
             ] {
                 assert!(
                     !composed

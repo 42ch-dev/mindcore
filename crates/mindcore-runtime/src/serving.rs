@@ -62,7 +62,7 @@ use crate::base_scope;
 use crate::knowledge_port;
 use crate::providers::MindProviders;
 use crate::scoped_read::{ScopedKnowledge, SessionNegotiation};
-use crate::tools::{ExtensionTools, KnowledgeTools, WorkflowTools};
+use crate::tools::{ExtensionTools, KnowledgeTools, ServedMindContext, WorkflowTools};
 
 impl SessionNegotiation {
     /// Bind the connection's responder: its remote manifest is the dialer's advertised set.
@@ -120,7 +120,7 @@ fn reserved_tools() -> Vec<&'static str> {
 /// the authenticated peer names, selected before the Mind admission. The host passes the cache once
 /// and the runtime never invents a tenant.
 pub struct MindcoreServe {
-    store: MindStore,
+    store: Arc<MindStore>,
     tenants: Arc<TenantAuthorities>,
     /// The process's one document-store cache, warmed by the host at startup and reused by the
     /// sweeper and by every connection's write split (`tenant-authority.md` §1.5).
@@ -158,7 +158,7 @@ impl MindcoreServe {
             return SpokeResult::Reject(reject);
         }
         SpokeResult::Ok(Self {
-            store,
+            store: Arc::new(store),
             tenants,
             repos,
             reflections,
@@ -186,7 +186,15 @@ impl MindcoreServe {
         mut self,
         services: mindcore_spi::HostServices,
     ) -> Result<Self, SpokeReject> {
-        self.store = self.store.with_host_services(services.clone());
+        if !self.store.host_services().same_composition(&services) {
+            let store = Arc::try_unwrap(self.store).map_err(|_| SpokeReject {
+                code: SpokeRejectCode::InternalError,
+                message: "the served store is shared, so one composition cannot be installed"
+                    .to_owned(),
+                details: None,
+            })?;
+            self.store = Arc::new(store.with_host_services(services.clone()));
+        }
         // The cache may already compose this exact value (the daemon installs it at construction
         // and passes the shared cache here): that is the one consistent assembly. A different
         // composition is installed only while the cache is still uniquely ours and cold; anything
@@ -281,6 +289,11 @@ impl MindcoreServe {
             let routed = Arc::new(RoutedKnowledgeStore::new(Arc::clone(&self.tenants)));
             knowledge_port(&self.tenants, &self.repos, &routed)
         });
+        let served_mind = ServedMindContext {
+            store: Arc::clone(&self.store),
+            repos: Arc::clone(&self.repos),
+            publish: Arc::clone(&self.publish),
+        };
         let mut tools = WorkflowTools::new(
             engine,
             Arc::clone(&principals),
@@ -288,6 +301,7 @@ impl MindcoreServe {
             self.store.host_services().clone(),
             self.store.connection(),
         )
+        .with_served_mind(served_mind)
         .registrations();
         if let Some(port) = &knowledge_port {
             tools.extend(
