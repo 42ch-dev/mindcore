@@ -19,11 +19,12 @@ use mindcore_runtime::knowledge::store::GitDocumentStore;
 use mindcore_runtime::spoke::entry::catchup::{catch_up, catch_up_collection, CatchUpOutcome};
 use mindcore_runtime::spoke::entry::rebuild;
 use mindcore_runtime::spoke::entry::TenantRepos;
+use mindcore_runtime::spoke::MindKnowledgePort;
 use mindcore_spi::knowledge::{DocumentRef, DocumentStore, StageRequest};
 use mindcore_sqlite::derived_views::{read_review_items, write_decision, Decision, DecisionStatus};
 use mindcore_sqlite::projection::{self, StoredProjection};
 use mindcore_sqlite::{ConnectionHandle, TenantAuthorities, TenantDb};
-use spoke_operations::SpokeResult;
+use spoke_operations::{SpokeRejectCode, SpokeResult};
 use sqlx::{AssertSqlSafe, Connection};
 use tempfile::TempDir;
 
@@ -1147,4 +1148,48 @@ async fn settled_move(t: &Tenant, source: &DocumentRef, target: &DocumentRef) {
         .await
         .expect("the deciding batch");
     t.store.settle_pending().expect("the settlement pass");
+}
+
+/// An orphan cursor row names a document whose head is gone. A writable collection read must
+/// refuse it as `projection_desync`, matching the read-only check, and write nothing.
+#[tokio::test]
+async fn an_orphan_cursor_refuses_with_projection_desync_without_writes() {
+    let tenant = tenant().await;
+    let connection = tenant.db.connection.clone();
+    let orphan_commit = "e".repeat(40);
+    sqlx::query(
+        "INSERT INTO projection_cursors (collection, entry_id, projected_version, \
+         projected_commit, compiler_version, index_ready) VALUES (?1, ?2, 1, ?3, ?4, 1)",
+    )
+    .bind(COLLECTION)
+    .bind("spec.orphan")
+    .bind(&orphan_commit)
+    .bind(mindcore_runtime::knowledge::VERSION)
+    .execute(&mut *connection.acquire().await.expect("the tenant's connection"))
+    .await
+    .expect("the orphan cursor row");
+
+    let result = with_writes_refused(&connection, async {
+        MindKnowledgePort::ensure_collection(&connection, tenant.store.as_ref(), COLLECTION).await
+    })
+    .await;
+    match result {
+        SpokeResult::Reject(reject) => {
+            assert_eq!(
+                reject.code,
+                SpokeRejectCode::InternalError,
+                "wrong reject code: {reject:?}"
+            );
+            assert_eq!(
+                reject
+                    .details
+                    .as_ref()
+                    .and_then(|details| details.get("reason"))
+                    .and_then(|value| value.as_str()),
+                Some("projection_desync"),
+                "wrong details.reason: {reject:?}"
+            );
+        }
+        SpokeResult::Ok(_) => panic!("an orphan cursor must refuse the collection read"),
+    }
 }

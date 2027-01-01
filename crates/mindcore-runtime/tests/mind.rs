@@ -4494,6 +4494,14 @@ mod frame_refusal {
         // The handle owns one connection: the frame assembly's own admission waits for this lease,
         // so the disclosure write has to give it back before the frame runs.
         drop(lease);
+        ok(
+            mindcore_runtime::spoke::entry::catchup::catch_up_collection(
+                &authority.connection,
+                documents.as_ref(),
+                &collection,
+            )
+            .await,
+        );
         let foreign_doc = DocumentRef {
             collection: mindcore_sqlite::minds::knowledge_collection_of(&foreign.id),
             entry_id: "private.doc".into(),
@@ -4945,6 +4953,14 @@ mod frame_refusal {
             moving.assemble_mind_frame(&owner, &frame_request, &deps, now, None).await,
             Err(SpiError::Settlement(refusal)) if refusal.code == SpokeRejectCode::RevisionConflict
         ));
+        ok(
+            mindcore_runtime::spoke::entry::catchup::catch_up_collection(
+                &authority.connection,
+                documents.as_ref(),
+                &collection,
+            )
+            .await,
+        );
         for (version, budget) in [(1, 1000), (2, 1)] {
             let attempt = documents.begin_attempt().await.unwrap();
             let candidate = documents.stage(StageRequest {
@@ -4972,6 +4988,14 @@ mod frame_refusal {
                 .await
                 .is_err());
         }
+        ok(
+            mindcore_runtime::spoke::entry::catchup::catch_up_collection(
+                &authority.connection,
+                documents.as_ref(),
+                &collection,
+            )
+            .await,
+        );
         frame_request.budget = 1000;
         let failing = SpiMindWorkflows::new(failing_binding)
             .with_frame_session(Arc::new(VerifiedSession(session.clone(), true)));

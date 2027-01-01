@@ -57,7 +57,7 @@ use spoke_schemas::{
 use crate::spoke::admission;
 use crate::spoke::carrier::{self, EntryPayload, Span, ViewLayer};
 use crate::spoke::entry::catchup::{self, CatchUpOutcome};
-use crate::spoke::entry::evidence::{self, Gap, Unclassifiable};
+use crate::spoke::entry::evidence;
 use crate::spoke::entry::receipt::Receipt;
 use crate::spoke::entry::routing::{self, Reading};
 use crate::spoke::entry::TenantRepos;
@@ -788,7 +788,7 @@ impl MindKnowledgePort {
         let rebuilt =
             evidence::rebuild(&connection, store.as_ref(), &source, &ensured.records).await;
         let rebuild_refusal = match rebuilt {
-            SpokeResult::Ok(rebuild) => unclassifiable(rebuild.unclassifiable.iter()),
+            SpokeResult::Ok(rebuild) => evidence::unclassifiable(rebuild.unclassifiable.iter()),
             SpokeResult::Reject(reject) => Some(reject),
         };
         match refresh_union(&connection, store.as_ref(), &ensured_advances, shape_of).await {
@@ -922,6 +922,17 @@ impl MindKnowledgePort {
             }
             Err(reject) => return SpokeResult::Reject(reject),
         };
+        // A cursor row whose head is gone is a desync, exactly as the read-only check answers
+        // it: iterating the heads alone would never classify the orphan cursor.
+        let cursors = match read_collection_cursors(connection, collection).await {
+            SpokeResult::Ok(cursors) => cursors,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        for (entry_id, cursor) in &cursors {
+            if !heads.iter().any(|head| head.document.entry_id == *entry_id) {
+                return desync(collection, entry_id, &cursor.commit, None);
+            }
+        }
         for head in &heads {
             let stored = match mindcore_sqlite::projection::read_cursor(
                 connection,
@@ -3577,6 +3588,8 @@ pub const DOCUMENT_TYPE: &str = "spec";
 ///
 /// Publication's and explicit recovery's eager work: catch the collection's projection up to its
 /// published heads and refresh the derived lineage, refusing a desync or an unclassifiable anchor.
+/// `catch_up_collection` runs the refresh and discharges `projection_refresh_pending` itself; this
+/// wrapper keeps the desync refusal mapping the gate and explicit recovery callers expect.
 pub(crate) async fn catch_up_and_refresh(
     connection: &mindcore_sqlite::ConnectionHandle,
     store: &crate::knowledge::store::GitDocumentStore,
@@ -3586,49 +3599,21 @@ pub(crate) async fn catch_up_and_refresh(
         SpokeResult::Ok(outcome) => outcome,
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
     };
-    // Every version the collection's walk advanced is the refresh's trigger (compass D16):
-    // one call for the whole walk, so the sources of every moved target are recomputed once.
-    let mut advanced = Vec::new();
     for (document, answer) in &outcome.documents {
-        match answer {
-            CatchUpOutcome::Applied { advanced: moved } => advanced.extend(moved.clone()),
-            CatchUpOutcome::Desync {
+        if let CatchUpOutcome::Desync {
+            cursor_commit,
+            head_commit,
+        } = answer
+        {
+            return desync(
+                &document.collection,
+                &document.entry_id,
                 cursor_commit,
-                head_commit,
-            } => {
-                return desync(
-                    &document.collection,
-                    &document.entry_id,
-                    cursor_commit,
-                    head_commit.as_deref(),
-                )
-            }
-            CatchUpOutcome::Current | CatchUpOutcome::Rebuilt | CatchUpOutcome::Reindexed => {}
+                head_commit.as_deref(),
+            );
         }
     }
-    // No early return on an empty `advanced`: the collection's walk is not the whole
-    // obligation. A pass that failed after committing an advance left a row in
-    // `projection_refresh_pending`, and only a refresh that reads the table discharges it —
-    // this walk finding every head `Current` means no *new* advance, never no debt.
-    match evidence::refresh(connection, store, &advanced, |document, version| {
-        let connection = connection.clone();
-        let document = document.clone();
-        async move { evidence::projected_shape(&connection, &document, version).await }
-    })
-    .await
-    {
-        SpokeResult::Ok(rebuilt) => {
-            match unclassifiable(
-                rebuilt
-                    .iter()
-                    .flat_map(|rebuilt| rebuilt.unclassifiable.iter()),
-            ) {
-                Some(reject) => SpokeResult::Reject(reject),
-                None => SpokeResult::Ok(()),
-            }
-        }
-        SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
-    }
+    SpokeResult::Ok(())
 }
 
 /// Refuse the read when the collection holds any undischarged derived refresh.
@@ -3779,79 +3764,6 @@ fn desync<T>(
     )
 }
 
-/// The refusal a read answers when a refresh could not classify an anchor: every anchor it named,
-/// with the owner, the section, the version it needed a shape for, and the repair that applies to
-/// it (§5.2, D25).
-///
-/// **The two gaps are reported apart, because only one of them is repaired by this system.** A
-/// recoverable gap is a shape the projection or the rows lack for a version the chain does carry —
-/// a source read or a tenant rebuild restores it. An invalid reference names a version the chain
-/// never carried, or a section that version never had: no read and no rebuild changes that, so the
-/// refusal says the anchor must be re-anchored or its content restored. Promising a rebuild for it
-/// would send an operator round a loop that cannot terminate.
-fn unclassifiable<'a, I>(anchors: I) -> Option<SpokeReject>
-where
-    I: Iterator<Item = &'a Unclassifiable>,
-{
-    let named: Vec<_> = anchors.collect();
-    if named.is_empty() {
-        return None;
-    }
-    let mut details = serde_json::Map::new();
-    details.insert(
-        "reason".to_owned(),
-        serde_json::Value::String("evidence_unclassifiable".to_owned()),
-    );
-    details.insert(
-        "unclassifiable".to_owned(),
-        serde_json::Value::Array(
-            named
-                .iter()
-                .map(|anchor| {
-                    serde_json::json!({
-                        "owner_kind": anchor.owner_kind,
-                        "owner_identity": anchor.owner_identity,
-                        "section_id": anchor.section_id,
-                        "version": anchor.version,
-                        "gap": match anchor.gap {
-                            Gap::Recoverable => "recoverable",
-                            Gap::InvalidReference => "invalid_reference",
-                        },
-                    })
-                })
-                .collect(),
-        ),
-    );
-    let recoverable = named.iter().filter(|a| a.gap == Gap::Recoverable).count();
-    let invalid = named.len() - recoverable;
-    let mut repair = String::new();
-    if recoverable > 0 {
-        repair.push_str("a source read or a rebuild restores the recoverable shape(s)");
-    }
-    if invalid > 0 {
-        if !repair.is_empty() {
-            repair.push_str("; ");
-        }
-        repair.push_str(
-            "the invalid reference(s) name a version or a section the history does not carry, \
-             which no read or rebuild can supply: re-anchor the owner or restore that content",
-        );
-    }
-    let reject = match spoke_reject::<()>(
-        SpokeRejectCode::InternalError,
-        format!(
-            "{} stored finding{} could not be classified: {repair}",
-            named.len(),
-            if named.len() == 1 { "" } else { "s" },
-        ),
-        Some(details),
-    ) {
-        SpokeResult::Reject(reject) => reject,
-        SpokeResult::Ok(()) => unreachable!("spoke_reject always refuses"),
-    };
-    Some(reject)
-}
-
 /// One refresh over the union of everything a read advanced — the walk and the ensures alike —
 /// with the anchors it could not classify reported (D25). An empty list is no refresh at all.
 async fn refresh_union<G, Sh>(
@@ -3870,7 +3782,7 @@ where
     // read", never "nothing owed".
     match evidence::refresh(connection, store, advanced, shape_of).await {
         SpokeResult::Ok(rebuilt) => {
-            match unclassifiable(
+            match evidence::unclassifiable(
                 rebuilt
                     .iter()
                     .flat_map(|rebuilt| rebuilt.unclassifiable.iter()),

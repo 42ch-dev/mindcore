@@ -171,9 +171,9 @@ A rebuild does not advance the version, so it is not a step: the step's meaning 
 (`crates/mindcore-runtime/src/knowledge/compiler.rs`), so one invocation never sees it change under it.
 
 An interrupted rebuild is an interrupted projection transaction: it rolls back, the cursor still
-names the old compiler version, and the next read refuses the mismatch as `projection_lag` while the
-next publication catch-up or explicit recovery rebuilds it. It adds no crash window to §6 — the
-second row already covers it.
+names the old compiler version, and the next collection read refuses the mismatch as
+`projection_lag` while a writable by-id read, publication catch-up or explicit recovery rebuilds it.
+It adds no crash window to §6 — the second row already covers it.
 
 `projection_meta` records the version the projection was rebuilt for. The stamp is a rebuild marker,
 not an epoch: it fences no write, and it never appears in a receipt.
@@ -245,23 +245,25 @@ the tenant repository cache beside its authorities
 ### 5.1a What a served read does with a failed projection
 
 Neither served path may answer as if the projection were ensured when it is not. A collection read
-verifies freshness without writing; a by-id read still ensures the document it names (§5.1). Every
-refusal is typed by `details.reason`:
+verifies freshness without writing; a writable by-id read still ensures the document it names
+(§5.1), while a non-writable by-id read (`SharedSqlite` or `ReadOnly`) serves the published head
+without repairing it. The projection-state refusals are typed by `details.reason` (a propagated
+store, chain or listing refusal carries no reason):
 
 | Outcome | By-id read | Collection read |
 |---|---|---|
 | repository open or tenant refusal | propagate | propagate |
 | store, chain or listing refusal while reading heads | propagate | propagate |
 | `catch_up` refusal (store refusal, fence lost twice, listing failure) | propagate | not applicable; the collection read does not catch up |
-| cursor absent, behind head, not index-ready, or naming another compiler | catch up inside the read | refuse `InternalError`, `details.reason = "projection_lag"` |
-| `projection_refresh_pending` row for the collection | rebuild and refresh inside the read | refuse `InternalError`, `details.reason = "projection_refresh_pending"` |
-| cursor and head conflict (same version different commit, missing ancestor, no head) | `details.reason = "projection_desync"`, message naming the document and both commits | refuse the read with the same marker |
+| cursor absent, behind head, not index-ready, or naming another compiler | writable catches up inside the read; non-writable serves the head without repairing | refuse `InternalError`, `details.reason = "projection_lag"` |
+| `projection_refresh_pending` row for the collection | writable rebuilds and refreshes inside the read; non-writable serves the head without repairing | refuse `InternalError`, `details.reason = "projection_refresh_pending"` |
+| cursor and head conflict (same version different commit, missing ancestor, no head) | writable refuses `details.reason = "projection_desync"`, message naming the document and both commits; non-writable serves the head without repairing | refuse the read with the same marker |
 | current | success | success |
 
 The collection read refuses rather than excluding the document because this stage has no ranking
-surface to exclude it from; an S7 ranking face may exclude instead, but it may not succeed. A read
-never repairs lag, reindex, compiler mismatch or a pending refresh: publication and explicit recovery
-do.
+surface to exclude it from; an S7 ranking face may exclude instead, but it may not succeed. A
+collection read never repairs lag, reindex, compiler mismatch or a pending refresh: publication and
+explicit recovery do.
 
 ### 5.2 Collection reads and publication
 
@@ -269,7 +271,8 @@ A collection read — the search path and frame section admission alike — veri
 projection freshness with zero SQLite and Git writes before it reads any projected row. Under a
 writable access mode it reads `projection_refresh_pending`, enumerates the collection's published
 heads and, for each head, compares the stored `projection_cursors` row against the head's chain,
-compiler stamp and index readiness (`MindKnowledgePort::ensure_collection`). Under a read-only access
+compiler stamp and index readiness, refusing a cursor row whose entry has no published head as
+`projection_desync` (`MindKnowledgePort::ensure_collection`). Under a read-only access
 mode it reads `projection_refresh_pending` and every `projection_cursors` row of the collection and
 verifies each against the head's read-only chain, compiler stamp and index readiness
 (`verify_collection_freshness_read_only`); a brand-new head with no cursor is not visible to such a
@@ -283,9 +286,10 @@ Eager work belongs to the write side. Document publication reaching the gate
 a committed or incomplete receipt carrying a published outcome, catching the projection up to the
 published heads and refreshing the derived lineage. The catch-up is best-effort: a refusal never
 alters the committed receipt, and the next read's typed refusal surfaces the stale projection.
-Explicit recovery performs the same eager work on demand: `rebuild::rebuild` drops the derived set
-and replays every head, while `catch_up_collection` followed by `evidence::refresh` catches up and
-refreshes without dropping the set.
+Explicit recovery performs the same eager work on demand: `rebuild::rebuild` drops the derived set,
+replays every head and recomputes each document's evidence, while `catch_up_collection` catches up
+and refreshes the derived evidence without dropping the set, discharging the refresh obligations
+its walk recorded.
 
 ### 5.3 Rebuild
 
@@ -324,8 +328,9 @@ projection transaction is a rollback to the same lag.
 | external ref surgery | cursor commit unrelated to head | refuse `projection_desync` | explicit rebuild |
 
 Tests construct each durable state rather than injecting a fault, following the existing convention
-(`crates/mindcore-runtime/tests/receipt.rs`). A read never repairs: every window's read-path answer is a
-typed refusal, and every repair is publication's eager catch-up or the explicit recovery paths.
+(`crates/mindcore-runtime/tests/receipt.rs`). A collection read never repairs: every collection-read
+window's answer is a typed refusal, and every repair is publication's eager catch-up or the explicit
+recovery paths (a writable by-id read still catches up the document it names, §5.1).
 
 ## Invariants
 

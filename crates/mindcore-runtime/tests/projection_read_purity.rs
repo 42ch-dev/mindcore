@@ -1,3 +1,4 @@
+#![cfg(feature = "spoke")]
 //! Track 2B / BUG-05: the bare-Git projection engine's read purity.
 //!
 //! The contract pinned here (AC-1, AC-2):
