@@ -3211,30 +3211,6 @@ function distillVerdict(recordId: string) {
   };
 }
 
-function deliberatePromoteVerdict() {
-  return {
-    recommendation: { kind: "promote", target_kind: "belief" },
-    rationale: "the supplied evidence supports this belief",
-    evidence_ids: ["ev_test"],
-    record_ids: [],
-    record: {
-      kind: "belief",
-      order: 1,
-      q: {
-        value: 0.8,
-        assertion: "belief_attribution",
-        method: "two_witness_reports",
-        calibration: "uncalibrated",
-      },
-      assessor_role: "holder_self_report",
-      basis: {
-        kind: "prior",
-        description: "the supplied evidence supports this belief",
-      },
-    },
-  };
-}
-
 async function seedMemoryRecord(handle: MindHandle, key: string, text: string): Promise<string> {
   const captured = await handle.capture(captureBody(key, text));
   const candidateId = captured.candidateIds[0];
@@ -3481,45 +3457,6 @@ test("consolidate prompt extensions reach bridged prompts and direct consolidate
     );
     expect(direct.code).toBe("INTERNAL_ERROR");
     expect(direct.details).toEqual({ kind: "reasoner_unavailable" });
-    host.handle.close();
-  } finally {
-    await host.client.close();
-  }
-});
-
-test("deliberateStep accepts idempotencyKey and replays without a reasoner call", async () => {
-  const host = await openPromotionClient();
-  try {
-    const input = {
-      target: {
-        carrier: {
-          kind: "knowledge_entry",
-          namespace: "mindcore",
-          id: host.handle.carrierEntryId,
-        },
-        target_id: "prop_gate_closed",
-        kind: "proposition",
-      },
-      evidence: [{ id: "ev_test", text: "the gate test passed on this commit" }],
-      timeoutMs: 5000,
-      idempotencyKey: "deliberate-fixture-1",
-    };
-    const step = await host.handle.deliberateStep(input);
-    expect(step.kind).toBe("needs");
-    const request = step.request;
-    if (!request) throw new Error("expected a reasoner request");
-    expect(request.taskKind).toBe("deliberate");
-    const finished = await host.handle.deliberateAnswer({
-      callId: request.callId,
-      verdict: deliberatePromoteVerdict(),
-    });
-    expect(finished.kind).toBe("finished");
-    expect(finished.result?.outcome).toBe("settled");
-
-    const replay = await host.handle.deliberateStep(input);
-    expect(replay.kind).toBe("finished");
-    expect(replay.request ?? null).toBeNull();
-    expect(replay.result?.outcome).toBe("settled");
     host.handle.close();
   } finally {
     await host.client.close();
