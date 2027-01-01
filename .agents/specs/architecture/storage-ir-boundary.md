@@ -34,12 +34,17 @@ with Route A-lite `AccessMode::SharedSqlite` (`docs/storage-compatibility.md`,
     `OpenLock::acquire_shared_if_exists` with zero file creation or migrations, verifies WAL mode
     with `assert_wal_journal_mode` (`I-000489`) before clearing `query_only`, and then switches
     `PRAGMA query_only = OFF` so single-transaction pure SQLite atomic writes (`capture`,
-    `ensure_subject`, `fence_subject`, `issue_grant`, `revoke_grant`, and Option 2a publisher-less
-    `review` / `dismiss_candidate`) serialize via `BEGIN IMMEDIATE` + WAL + `busy_timeout`.
-    Bare-Git, publisher-bound 2-phase projection (`review` / `dismiss_candidate` with a bound
-    publisher), unsettled `write_receipt` walks, multi-step `ingest`, `absorb`, `adopt`,
-    `knowledge_put`, `knowledge_supersede`, `knowledge_revoke`, `create_mind`, `save_profile` and
-    `freeze`/`unfreeze` stay `ReadWrite`-only (`READ_ONLY_SECONDARY`).
+    `ensure_subject`, `fence_subject`, `issue_grant`, `revoke_grant`, Option 2a publisher-less
+    `review` / `dismiss_candidate` / `update_record` / `delete_record`, publisher-less `absorb` /
+    `absorb_pending` / `deliberate`, `consolidate` with `ConsolidateTarget::Cognition`, and
+    `compact_retention`) serialize via `BEGIN IMMEDIATE` + WAL + `busy_timeout`. Each
+    `absorb_pending` candidate settles per candidate in its own write-boundary transaction.
+    Bare-Git, publisher-bound 2-phase projection (`review` / `dismiss_candidate` / `update_record` /
+    `delete_record` / `absorb` / `absorb_pending` / any `consolidate` target with a bound
+    publisher), unsettled `write_receipt` walks, multi-step `ingest`, publisher-less
+    `consolidate` with `Knowledge`/`Both`, `adopt`, `knowledge_put`, `knowledge_supersede`,
+    `knowledge_revoke`, `create_mind`, `save_profile` and `freeze`/`unfreeze` stay `ReadWrite`-only
+    (`READ_ONLY_SECONDARY`).
   - `ReadOnly` keeps `PRAGMA query_only = ON` and rejects every write, including raw SQL.
 - **Half-promoted authority safety (`I-000503`).** `TenantRepos::with_writer_ready` gates write
   paths while promotion completes so a half-promoted authority falls back cleanly to read-only
@@ -78,6 +83,8 @@ The IR exposes independently usable domain identity, placement, revision, state 
 **Wire is the original JSON value**, before deserializing a generated struct. Version-specific conversion lives in `mindcore_base::ir::wire`; `schema_version` and schema-generated types stay out of IR records and repository signatures. The original positive `schema_version` is decoded and returned separately as a `WireVersion` codec value and passed back at encode; it is never silently set to `1`. Known fields live in IR fields; JSON values carry opaque/open payloads and fields whose nested representation the IR does not interpret. Reconstruct from the IR fields plus the codec version, never from a saved input object.
 
 Ablation: the pre-typed JSON boundary is required because a generated default map or optional field can erase presence, and typed timestamps can erase the original value spelling. Opaque subtrees retain admitted fields unknown to the IR without adding a field per product namespace.
+
+Wave 2/3 consolidation, escalation and retention contracts add no IR record family or SQLite migration. Explicit consolidation writes only through existing `KnowledgeEntryIr` and cognition carrier records; durable escalation markers ride existing receipt/journal storage and are listed or dismissed through repository reads/writes; retention compaction runs `SqliteMemoryRepository::{compact_settled_receipts, compact_applied_journal, compact_consumed_candidates}` inside one `BEGIN IMMEDIATE` and deletes only settled rows, never pending receipts, unsettled journal rows, active escalation markers or `history_dedup` rows. `history_dedup` carries no timestamp and is never evicted by a clock or TTL; its bound is the fixed per-`(namespace, principal)` `HISTORY_DEDUP_CAPACITY` cap.
 
 ## Repository boundary
 
@@ -124,4 +131,4 @@ budgeting treats one token as one UTF-8 byte of the serialized item and avoids e
 
 ## Change obligations
 
-Changing a record family, the codec rule or the repository transaction expectation requires updating this page and the round-trip tests together. Adding a backend requires a repository implementation only; if it needs a rule this page does not state, that is a contract change, not a backend decision.
+Changing a record family, the codec rule or the repository transaction expectation requires updating this page and the round-trip tests together. Adding a backend requires a repository implementation only; if it needs a rule this page does not state, that is a contract change, not a backend decision. Changing access-mode admission for publisher-less workflows, consolidation targets, retention compaction or the `history_dedup` cap updates `docs/storage-compatibility.md` and this page together.
