@@ -1296,12 +1296,15 @@ macro_rules! active_escalation_marker_sql {
         "( \
         (op IN ('mindcore.absorb.escalation', 'mindcore.consolidate.escalation', \
         'mindcore.deliberate.escalation') \
+        AND result_json IS NOT NULL AND json_valid(result_json) = 1 \
         AND NOT EXISTS (SELECT 1 FROM memory_journal AS dismissal \
         WHERE dismissal.space_id = memory_journal.space_id \
         AND dismissal.state = 'applied' \
         AND dismissal.op = 'mindcore.escalation.dismissed' \
+        AND dismissal.result_json IS NOT NULL AND json_valid(dismissal.result_json) = 1 \
         AND json_extract(dismissal.result_json, '$.escalation_id') = memory_journal.receipt_id)) \
         OR (op = 'mindcore.absorb.decision' \
+        AND result_json IS NOT NULL AND json_valid(result_json) = 1 \
         AND json_type(result_json, '$.escalations') = 'array' \
         AND EXISTS (SELECT 1 FROM json_each(json_extract(result_json, '$.escalations')) AS item \
         WHERE item.type = 'object' \
@@ -1310,6 +1313,7 @@ macro_rules! active_escalation_marker_sql {
         WHERE dismissal.space_id = memory_journal.space_id \
         AND dismissal.state = 'applied' \
         AND dismissal.op = 'mindcore.escalation.dismissed' \
+        AND dismissal.result_json IS NOT NULL AND json_valid(dismissal.result_json) = 1 \
         AND json_extract(dismissal.result_json, '$.escalation_id') \
         = memory_journal.receipt_id || ':' || json_extract(item.value, '$.candidate_id')))))"
     };

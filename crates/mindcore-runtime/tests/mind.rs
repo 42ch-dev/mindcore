@@ -2767,7 +2767,7 @@ async fn retention_stats_counts_only_applied_escalation_markers_and_prune_keeps_
     let created = ok(minds::create(&store, &request(OWNER)).await);
     let old = (Utc::now() - chrono::Duration::days(40))
         .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-    let rows = [
+    let mut rows = [
         journal_row(
             created.id.as_str(),
             "subj_retention",
@@ -2804,6 +2804,10 @@ async fn retention_stats_counts_only_applied_escalation_markers_and_prune_keeps_
             &old,
         ),
     ];
+    rows[0].result = Some(json!({
+        "candidate_id": "cand_retention",
+        "rationale": "the applied escalation marker carries its readable result",
+    }));
     let mut lease = store.connection().acquire().await.expect("conn");
     let mut tx = lease.transaction().await.expect("begin");
     for row in &rows {
