@@ -11,8 +11,8 @@ publish = false
 [dev-dependencies]
 # The whole point of this crate: a host links `mindcore-runtime` and nothing beneath it. The
 # result, refusal and receipt types every façade call answers with are re-exported there.
-mindcore-runtime = { path = "../mindcore-runtime", version = "0.7.0" }
-mindcore-embed = { path = "../mindcore-embed", version = "0.7.0" }
+mindcore-runtime = { path = "../mindcore-runtime", version = "0.7.1" }
+mindcore-embed = { path = "../mindcore-embed", version = "0.7.1" }
 async-trait.workspace = true
 blake3 = "1"
 serde_json.workspace = true
