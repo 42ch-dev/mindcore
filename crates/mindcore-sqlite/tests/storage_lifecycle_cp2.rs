@@ -807,3 +807,165 @@ async fn prune_reclaims_dismissed_escalation_markers_and_counts_only_active_ones
     tx.commit().await.expect("commit retention transaction");
     connection.close().await.expect("close the test connection");
 }
+
+/// NULL and malformed non-JSON `result_json` on escalation markers, absorb decisions and
+/// dismissals must never make retention queries fail or diverge from Rust `read_escalations`:
+/// unreadable rows are not active markers, are not valid dismissals and are reclaimed once
+/// past the cutoff.
+async fn retention_tolerates_unreadable_result_json(label: &str, staged: Option<&str>) {
+    let dir = TempDir::new().expect("temp dir");
+    let path = dir.path().join(format!("retention_unreadable_{label}.db"));
+    let repo = SqliteMemoryRepository;
+    let mut connection = prepared(&path).await;
+    let space = SpaceId::new("spc_workshop");
+    let mut tx = connection
+        .begin()
+        .await
+        .expect("begin unreadable result retention transaction");
+    let rows = [
+        journal(
+            "jrn_absorb_bad",
+            "mindcore.absorb.escalation",
+            "applied",
+            Some(json!({"candidate_id": "cand_bad", "rationale": "why"})),
+            OLD,
+        ),
+        journal(
+            "jrn_consolidate_bad",
+            "mindcore.consolidate.escalation",
+            "applied",
+            Some(json!({"rationale": "why"})),
+            OLD,
+        ),
+        journal(
+            "jrn_deliberate_bad",
+            "mindcore.deliberate.escalation",
+            "applied",
+            Some(json!({"rationale": "why"})),
+            OLD,
+        ),
+        journal(
+            "jrn_decision_bad",
+            "mindcore.absorb.decision",
+            "applied",
+            Some(json!({"pending_candidate_ids": [], "escalations": []})),
+            OLD,
+        ),
+        journal(
+            "jrn_dismiss_bad",
+            "mindcore.escalation.dismissed",
+            "applied",
+            Some(json!({"escalation_id": "jrn_absorb_active"})),
+            OLD,
+        ),
+        journal(
+            "jrn_absorb_active",
+            "mindcore.absorb.escalation",
+            "applied",
+            Some(json!({
+                "candidate_id": "cand_live",
+                "candidate_revision": 1,
+                "rationale": "active",
+            })),
+            OLD,
+        ),
+    ];
+    for row in &rows {
+        repo.insert_journal_intent(&mut tx, row)
+            .await
+            .expect("seed journal row");
+    }
+    for receipt_id in [
+        "jrn_absorb_bad",
+        "jrn_consolidate_bad",
+        "jrn_deliberate_bad",
+        "jrn_decision_bad",
+        "jrn_dismiss_bad",
+    ] {
+        sqlx::query(
+            "UPDATE memory_journal SET result_json = ? \
+             WHERE space_id = ? AND receipt_id = ?",
+        )
+        .bind(staged)
+        .bind("spc_workshop")
+        .bind(receipt_id)
+        .execute(&mut *tx)
+        .await
+        .expect("stage unreadable result_json");
+    }
+
+    let before = repo
+        .retention_stats(&mut tx, &space)
+        .await
+        .unwrap_or_else(|error| {
+            panic!("retention_stats must tolerate {label} result_json: {error}")
+        });
+    assert_eq!(
+        before.applied_journal_rows, 6,
+        "every seeded applied row is counted ({label})"
+    );
+    assert_eq!(
+        before.escalation_markers, 1,
+        "only the readable active marker counts ({label})"
+    );
+
+    let pruned = repo
+        .prune_applied_journal(&mut tx, &space, CUTOFF)
+        .await
+        .unwrap_or_else(|error| {
+            panic!("prune_applied_journal must tolerate {label} result_json: {error}")
+        });
+    assert_eq!(
+        pruned, 4,
+        "unreadable escalation markers and absorb decisions are reclaimed ({label})"
+    );
+    let journal_ids: Vec<String> = sqlx::query_scalar(
+        "SELECT receipt_id FROM memory_journal WHERE space_id = ? ORDER BY receipt_id ASC",
+    )
+    .bind("spc_workshop")
+    .fetch_all(&mut *tx)
+    .await
+    .expect("list remaining journal rows");
+    assert_eq!(
+        journal_ids,
+        vec!["jrn_absorb_active", "jrn_dismiss_bad"],
+        "the readable active marker and the dismissal row survive ({label})"
+    );
+
+    let after = repo
+        .retention_stats(&mut tx, &space)
+        .await
+        .expect("retention stats after pruning");
+    assert_eq!(after.applied_journal_rows, 2);
+    assert_eq!(
+        after.escalation_markers, 1,
+        "the unreadable rows no longer count as active markers ({label})"
+    );
+    let again = repo
+        .prune_applied_journal(&mut tx, &space, CUTOFF)
+        .await
+        .expect("prune applied journal again");
+    assert_eq!(
+        again, 0,
+        "the readable active marker survives repeated compaction ({label})"
+    );
+
+    tx.commit()
+        .await
+        .expect("commit unreadable result transaction");
+    connection.close().await.expect("close the test connection");
+}
+
+#[tokio::test]
+async fn retention_tolerates_null_result_json_rows() {
+    retention_tolerates_unreadable_result_json("null", None).await;
+}
+
+#[tokio::test]
+async fn retention_tolerates_malformed_result_json_rows() {
+    retention_tolerates_unreadable_result_json(
+        "malformed",
+        Some("{\"escalation_id\":\"jrn_absorb_active\""),
+    )
+    .await;
+}
