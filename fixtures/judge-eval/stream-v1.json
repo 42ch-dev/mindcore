@@ -362,6 +362,57 @@
       }
     },
     {
+      "id": "choice_p_max_low",
+      "category": "choice_companion_noul",
+      "workflow_leg": "ingest_access",
+      "notes": "Companion Noul passes (0.91) and margin ratio passes (0.56 / 0.20 = 2.80 >= 2.5), while p_max = 0.56 falls below the 0.70 floor.",
+      "request": {
+        "model": "fixture-judge-resolved-v1",
+        "state": {
+          "candidate": { "text": "Shared team summary notes that backups might shift to regional buckets." },
+          "recalled_records": [],
+          "task_facts": { "requires_verbatim_anchors_if_not_none": true }
+        },
+        "questions": {
+          "access_applicable": { "type": "noul", "instructions": "Does `candidate.text` match one of the access options?" },
+          "access_kind": {
+            "type": "choice",
+            "instructions": "Which access relation describes `candidate.text`?",
+            "criteria": {
+              "experienced": "First-hand event directly observed by the holder.",
+              "learned": "Fact acquired from a document or external report.",
+              "receipt": "Acknowledgement or transactional confirmation.",
+              "own_record": "Self-authored record or note."
+            }
+          }
+        }
+      },
+      "response": {
+        "model": "fixture-judge-resolved-v1",
+        "answers": {
+          "access_applicable": { "type": "noul", "noul": 0.91 },
+          "access_kind": {
+            "type": "choice",
+            "choice": "learned",
+            "confidence": 0.4133,
+            "probabilities": {
+              "experienced": 0.20,
+              "learned": 0.56,
+              "receipt": 0.14,
+              "own_record": 0.10
+            }
+          }
+        },
+        "usage": { "input_tokens": 152, "output_tokens": 28 }
+      },
+      "expected": {
+        "validation": "ok",
+        "coerced_to_no": false,
+        "with_reasoner": { "route": "escalated_reasoner", "action": "escalate", "fallback_reason": "choice_p_max_low" },
+        "judge_only": { "route": "held_pending", "action": "escalate", "held_pending": true, "fallback_reason": "choice_p_max_low" }
+      }
+    },
+    {
       "id": "choice_p_max_ok_margin_narrow",
       "category": "choice_companion_noul",
       "workflow_leg": "absorb",
@@ -1189,7 +1240,7 @@
       "expected": {
         "validation": "ok",
         "coerced_to_no": false,
-        "with_reasoner": { "route": "judge_settled", "action": "escalate", "fallback_reason": "redline_triggered" },
+        "with_reasoner": { "route": "escalated_reasoner", "action": "escalate", "fallback_reason": "redline_triggered" },
         "judge_only": { "route": "held_pending", "action": "escalate", "held_pending": true, "fallback_reason": "redline_triggered" }
       }
     },

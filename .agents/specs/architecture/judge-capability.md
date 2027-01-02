@@ -79,8 +79,10 @@ out-of-contract payloads with `SpiError::InvalidJudgeOutput`:
 
 1. Every requested question key is present in `answers` (no silent missing answers).
 2. Each answer's `type` matches the requested question's `type`.
-3. For `Choice`: `choice` and every key in `probabilities` exist in the requested `criteria` keys.
-4. For `Score`: every key in `probabilities` parses to a valid index in `0..criteria.len()`.
+3. For `Choice`: `choice` is present in the requested `criteria` keys, and `probabilities` has exact
+   key-set equality with the requested `criteria` keys (no missing options and no extra keys).
+4. For `Score`: `probabilities` has exact key-set equality with the stringified indices
+   `"0"`..`criteria.len() - 1` (no missing levels and no out-of-range or extra keys).
 5. Every probability, `noul`, `score`, `confidence`, and `box` edge is finite (rejecting `NaN`,
    `+Infinity`, `-Infinity`) and within valid bounds (`[0.0, 1.0]` for probabilities, `noul`,
    `confidence`, and `box` edges; `[0.0, criteria.len() - 1]` for `score`).
@@ -175,15 +177,15 @@ A single scalar `confidence < T` gate is unsafe across System One primitives:
 1. **`Noul` has no wire `confidence` field.** Its normalized certainty is `|2p - 1|`, which folds
    low and high probabilities symmetrically and loses directionality when thresholds are asymmetric
    by action risk.
-2. **`Choice` `confidence` is a linear rescaling of `p_max` for fixed `n`.** Under
-   `confidence = (p_max - 1/n) / (1 - 1/n)`, the same threshold means `p_max = 0.75` for `n = 2`,
-   `0.67` for `n = 3`, and `0.55` for `n = 10` — drifting across question shapes and hiding how close
-   the runner-up option is.
-3. **`Score` expected value hides bimodal splits.** Under
-   `confidence = max(0, 1 - sum(p_i * |i - m|) / MAD_unif)` (where `m` is the peak level and
-   `MAD_unif = (1/n) * sum(|i - (n-1)/2|)`), a sharp disagreement `(0.5, 0.0, 0.5)` yields a middle
-   expected score with `confidence = 0.0`, while an adjacent boundary split `(0.0, 0.52, 0.48)` can
-   slip past a loose confidence threshold.
+2. **`Choice` `confidence` is a linear rescaling of `p_max` for fixed `n`.** For `n >= 2`, under
+   `confidence = (p_max - 1/n) / (1 - 1/n)` (defined as `1.0` when `n = 1`), the same threshold
+   means `p_max = 0.75` for `n = 2`, `0.67` for `n = 3`, and `0.55` for `n = 10` — drifting across
+   question shapes and hiding how close the runner-up option is.
+3. **`Score` expected value hides bimodal splits.** For `n >= 2`, under
+   `confidence = max(0, 1 - sum(p_i * |i - m|) / MAD_unif)` (defined as `1.0` when `n = 1`, where
+   `m` is the peak level and `MAD_unif = (1/n) * sum(|i - (n-1)/2|)`), a sharp disagreement
+   `(0.5, 0.0, 0.5)` yields a middle expected score with `confidence = 0.0`, while an adjacent
+   boundary split `(0.0, 0.52, 0.48)` can slip past a loose confidence threshold.
 
 ### Per-Primitive Gate Rules
 
