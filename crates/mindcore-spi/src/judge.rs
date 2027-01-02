@@ -1455,8 +1455,10 @@ pub fn is_score_bimodal(
     if num_levels < 3 {
         return false;
     }
-    let low_end = num_levels / 2;
-    let high_start = num_levels.div_ceil(2);
+    // For even level counts, reserve the two central levels as the middle band so
+    // unimodal mass split across them is never misclassified as bimodal.
+    let low_end = num_levels / 2 - usize::from(num_levels % 2 == 0);
+    let high_start = num_levels.div_ceil(2) + usize::from(num_levels % 2 == 0);
     let mut low_mass = 0.0;
     let mut mid_mass = 0.0;
     let mut high_mass = 0.0;
@@ -2024,6 +2026,41 @@ mod tests {
         assert!(matches!(
             evaluate_score_gate(&adjacent_boundary, 3, Some(2), &thresholds).unwrap(),
             ScoreGate::Escalate { .. }
+        ));
+
+        // Even-level (4-level) regression checks: central mass is unimodal, edge split is bimodal.
+        let even_center = BTreeMap::from([
+            ("0".into(), 0.0),
+            ("1".into(), 0.5),
+            ("2".into(), 0.5),
+            ("3".into(), 0.0),
+        ]);
+        assert!(!is_score_bimodal(
+            &even_center,
+            4,
+            thresholds.score_bimodal_edge_mass
+        ));
+        let even_moderate = BTreeMap::from([
+            ("0".into(), 0.1),
+            ("1".into(), 0.3),
+            ("2".into(), 0.4),
+            ("3".into(), 0.2),
+        ]);
+        assert!(!is_score_bimodal(
+            &even_moderate,
+            4,
+            thresholds.score_bimodal_edge_mass
+        ));
+        let even_bimodal = BTreeMap::from([
+            ("0".into(), 0.5),
+            ("1".into(), 0.0),
+            ("2".into(), 0.0),
+            ("3".into(), 0.5),
+        ]);
+        assert!(is_score_bimodal(
+            &even_bimodal,
+            4,
+            thresholds.score_bimodal_edge_mass
         ));
     }
 
