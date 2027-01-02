@@ -17,6 +17,7 @@ pub mod drain;
 pub mod frame;
 pub mod frame_binding;
 pub mod host;
+pub mod judge;
 #[cfg(feature = "deliberation")]
 pub mod judgment;
 pub mod knowledge;
@@ -33,6 +34,26 @@ pub use frame::{FrameDeps, FrameRequest, MindFrame, RetrievalMod};
 pub use host::{
     off_caller, off_caller_guarded, off_caller_owned, Blocking, BlockingJoin, BlockingOutcome,
     Cancelled, Completion, DeadlineTimer, HostServices, Timer,
+};
+pub use judge::{
+    builtin_judge_absorb_modules, check_redlines, compose_absorb_judge_criteria,
+    compose_consolidate_judge_criteria, compose_ingest_access_judge_criteria,
+    compose_ingest_review_judge_criteria, evaluate_absorb_judge, evaluate_choice_gate,
+    evaluate_consolidate_judge, evaluate_ingest_access_judge, evaluate_ingest_review_judge,
+    evaluate_noul_band, evaluate_score_gate, is_score_bimodal, noul_confidence, score_tail_mass,
+    validate_judge_extensions, validate_judge_response, AbsorbJudgeOutcome, ChoiceGate,
+    ComposedJudgeCriteria, ConsolidateJudgeOutcome, IngestAccessJudgeOutcome,
+    IngestReviewJudgeOutcome, Judge, JudgeAnswer, JudgeAsset, JudgeBand, JudgeBoxBounds,
+    JudgeContractLayer, JudgeCriteriaModule, JudgeProvenance, JudgeQuestion, JudgeRequest,
+    JudgeResponse, JudgeRule, JudgeThresholds, JudgeUsage, NoulCriteria, ScoreGate,
+    SystemOneJsonJudge, ABSORB_Q_CONTRADICTS, ABSORB_Q_DUPLICATE, ABSORB_Q_LASTING_FACT,
+    ABSORB_Q_MULTI_FACT, ABSORB_Q_NOISE, ABSORB_Q_PROMPT_INJECTION, ABSORB_Q_SUPERSEDES,
+    CONSOLIDATE_Q_CONTRADICTION, CONSOLIDATE_Q_DURABLE_PATTERN, CONSOLIDATE_Q_POLICY_REDLINE,
+    CONSOLIDATE_Q_STALE_KNOWLEDGE, INGEST_ACCESS_Q_COMPANION, INGEST_ACCESS_Q_KIND,
+    INGEST_ACCESS_Q_PROMPT_INJECTION, INGEST_REVIEW_Q_CONTRADICTS, INGEST_REVIEW_Q_NEEDS_REVISION,
+    INGEST_REVIEW_Q_PROMPT_INJECTION, INGEST_REVIEW_Q_SUPPORTED, JUDGE_ABSORB_METHODOLOGY,
+    JUDGE_CONSOLIDATE_METHODOLOGY, JUDGE_INGEST_ACCESS_METHODOLOGY,
+    JUDGE_INGEST_REVIEW_METHODOLOGY, MAX_CHOICE_OPTIONS, MAX_SCORE_LEVELS,
 };
 pub use knowledge::{
     AdmittedReadBinding, AnchoredEntry, AttemptCredential, BatchCredential, BatchOutcome,
@@ -116,6 +137,15 @@ pub enum SpiError {
     /// The reasoner returned text that is not complete valid JSON.
     #[error("invalid reasoner output: {0}")]
     InvalidReasonerOutput(String),
+    /// No judge was injected where one is required.
+    #[error("judge is unavailable")]
+    JudgeUnavailable,
+    /// The judge transport or provider refused; never coerced to `"no"` or `drop`.
+    #[error("judge failed: {0}")]
+    JudgeFailed(String),
+    /// The judge returned JSON that failed strict schema or probability validation.
+    #[error("invalid judge output: {0}")]
+    InvalidJudgeOutput(String),
     /// Caller input failed contract validation.
     #[error("invalid input: {0}")]
     InvalidInput(String),
@@ -529,6 +559,8 @@ pub struct MindCapabilities<'a> {
     pub embedder: Option<&'a dyn Embedder>,
     /// Structured-reasoning capability, when the host provides one.
     pub reasoner: Option<&'a dyn Reasoner>,
+    /// System One decision-model capability, when the host provides one.
+    pub judge: Option<&'a dyn Judge>,
     /// Active-recall routing capability, when the host provides one. No
     /// default installs a router.
     pub router: Option<&'a dyn ActiveRecallRouter>,

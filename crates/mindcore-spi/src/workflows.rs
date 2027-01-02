@@ -41,6 +41,11 @@ use spoke_schemas::{
     RetainedRecord,
 };
 
+use crate::judge::{
+    compose_absorb_judge_criteria, compose_consolidate_judge_criteria, evaluate_absorb_judge,
+    evaluate_consolidate_judge, validate_judge_response, AbsorbJudgeOutcome, ComposedJudgeCriteria,
+    ConsolidateJudgeOutcome, Judge, JudgeProvenance, JudgeRequest, JudgeThresholds,
+};
 #[cfg(feature = "deliberation")]
 use crate::judgment::deliberate_judgment;
 use crate::prompts::compose_absorb_prompt;
@@ -343,6 +348,22 @@ pub trait WorkflowBinding: Send + Sync {
         _candidate_id: &str,
     ) -> Result<Option<AbsorbEscalation>, SpiError> {
         Ok(None)
+    }
+
+    /// Persist zero-migration judge provenance metadata inside `memory_journal`.
+    ///
+    /// Default implementation is a no-op returning `Ok(())`.
+    #[allow(clippy::too_many_arguments)]
+    async fn record_judge_provenance(
+        &self,
+        _principal: &Principal,
+        _space_id: &str,
+        _subject_id: &str,
+        _idempotency_key: &str,
+        _target_id: &str,
+        _provenance: &JudgeProvenance,
+    ) -> Result<(), SpiError> {
+        Ok(())
     }
 
     /// Submit one review decision over `cited`, publish its targets and settle
@@ -1093,6 +1114,11 @@ impl SpiMindWorkflows {
         } else {
             None
         };
+        let judge_criteria = if caps.judge.is_some() {
+            Some(compose_absorb_judge_criteria(lens, &[])?)
+        } else {
+            None
+        };
         let CaptureOutcome {
             candidates,
             replayed,
@@ -1121,22 +1147,21 @@ impl SpiMindWorkflows {
                 });
                 continue;
             }
-            let Some(reasoner) = caps.reasoner else {
+            if caps.reasoner.is_none() && caps.judge.is_none() {
                 held.push(candidate_id.clone());
                 outcomes.push(AbsorbCandidateOutcome::Pending { candidate_id });
                 continue;
-            };
-            let prompt = composed_prompt
-                .as_deref()
-                .expect("composed prompt built when reasoner is present");
+            }
             let (outcome, escalation) = self
                 .decide_and_settle_candidate(
                     principal,
                     &space,
                     &capture_key,
                     candidate_id.clone(),
-                    reasoner,
-                    prompt,
+                    caps.reasoner,
+                    composed_prompt.as_deref(),
+                    caps.judge,
+                    judge_criteria.as_ref(),
                     lens,
                     caps,
                 )
@@ -1178,9 +1203,9 @@ impl SpiMindWorkflows {
         lens: Option<&dyn DomainLens>,
         caps: &MindCapabilities<'_>,
     ) -> Result<AbsorbPendingReport, SpiError> {
-        let Some(reasoner) = caps.reasoner else {
+        if caps.reasoner.is_none() && caps.judge.is_none() {
             return Err(SpiError::ReasonerUnavailable);
-        };
+        }
         if request.subject_id.trim().is_empty() {
             return Err(SpiError::InvalidInput(
                 "absorb_pending subject_id must not be empty".to_string(),
@@ -1196,7 +1221,16 @@ impl SpiMindWorkflows {
                 "absorb_pending max_candidates must be between 1 and 256".to_string(),
             ));
         }
-        let composed = compose_absorb_prompt(lens, caps.prompt_extensions)?;
+        let composed = if caps.reasoner.is_some() {
+            Some(compose_absorb_prompt(lens, caps.prompt_extensions)?.rendered)
+        } else {
+            None
+        };
+        let judge_criteria = if caps.judge.is_some() {
+            Some(compose_absorb_judge_criteria(lens, &[])?)
+        } else {
+            None
+        };
         let (candidate_ids, has_more, next_cursor) = self
             .binding
             .list_pending_candidates(
@@ -1235,8 +1269,10 @@ impl SpiMindWorkflows {
                     space_id,
                     request.idempotency_key,
                     candidate_id.clone(),
-                    reasoner,
-                    &composed.rendered,
+                    caps.reasoner,
+                    composed.as_deref(),
+                    caps.judge,
+                    judge_criteria.as_ref(),
                     lens,
                     caps,
                 )
@@ -1274,8 +1310,10 @@ impl SpiMindWorkflows {
         space: &str,
         capture_key: &str,
         candidate_id: String,
-        reasoner: &dyn Reasoner,
-        composed_prompt: &str,
+        reasoner: Option<&dyn Reasoner>,
+        composed_prompt: Option<&str>,
+        judge: Option<&dyn Judge>,
+        judge_criteria: Option<&ComposedJudgeCriteria>,
         lens: Option<&dyn DomainLens>,
         caps: &MindCapabilities<'_>,
     ) -> Result<(AbsorbCandidateOutcome, Option<AbsorbEscalation>), SpiError> {
@@ -1333,7 +1371,165 @@ impl SpiMindWorkflows {
                 return Ok((outcome, None));
             }
         };
-        let action = decide(reasoner, pending, &records, composed_prompt).await?;
+        let action = if let Some(judge) = judge {
+            let criteria = match judge_criteria {
+                Some(criteria) => criteria,
+                None => {
+                    return Err(SpiError::InvalidInput(
+                        "missing judge criteria for absorb".to_string(),
+                    ));
+                }
+            };
+            let recalled: Vec<Value> = records
+                .iter()
+                .map(|record| json!({ "record_id": record_id(record), "text": record_text(record) }))
+                .collect();
+            let judge_request = JudgeRequest {
+                model: None,
+                state: json!({
+                    "candidate": {
+                        "candidate_id": pending.candidate_id.to_string(),
+                        "kind": pending.proposed.kind,
+                        "text": pending.proposed.content.text,
+                    },
+                    "recalled_records": recalled,
+                }),
+                questions: criteria.questions.clone(),
+                assets: None,
+            };
+            let judge_response = judge.evaluate(&judge_request).await?;
+            validate_judge_response(&judge_request, &judge_response)?;
+            let thresholds = JudgeThresholds::default();
+            match evaluate_absorb_judge(criteria, &judge_response, !records.is_empty(), &thresholds)? {
+                AbsorbJudgeOutcome::Promote => {
+                    let provenance = JudgeProvenance::from_response(
+                        criteria,
+                        &judge_response,
+                        "judge_direct_promote",
+                        false,
+                        None,
+                    );
+                    self.binding
+                        .record_judge_provenance(
+                            principal,
+                            space,
+                            pending.subject_id.as_str(),
+                            capture_key,
+                            &candidate_id,
+                            &provenance,
+                        )
+                        .await?;
+                    AbsorbAction::Promote { cited: Vec::new() }
+                }
+                AbsorbJudgeOutcome::Drop { rationale } => {
+                    let provenance = JudgeProvenance::from_response(
+                        criteria,
+                        &judge_response,
+                        "judge_direct_drop",
+                        false,
+                        None,
+                    );
+                    self.binding
+                        .record_judge_provenance(
+                            principal,
+                            space,
+                            pending.subject_id.as_str(),
+                            capture_key,
+                            &candidate_id,
+                            &provenance,
+                        )
+                        .await?;
+                    AbsorbAction::Dismiss {
+                        wire_action: "drop",
+                        rationale,
+                        cited: Vec::new(),
+                    }
+                }
+                AbsorbJudgeOutcome::RedlineEscalate { reason } => {
+                    let provenance = JudgeProvenance::from_response(
+                        criteria,
+                        &judge_response,
+                        "judge_redline_escalate",
+                        true,
+                        Some(reason.clone()),
+                    );
+                    self.binding
+                        .record_judge_provenance(
+                            principal,
+                            space,
+                            pending.subject_id.as_str(),
+                            capture_key,
+                            &candidate_id,
+                            &provenance,
+                        )
+                        .await?;
+                    return Ok((
+                        AbsorbCandidateOutcome::Pending {
+                            candidate_id: candidate_id.clone(),
+                        },
+                        Some(AbsorbEscalation {
+                            candidate_id,
+                            rationale: reason,
+                            cited_record_ids: Vec::new(),
+                        }),
+                    ));
+                }
+                AbsorbJudgeOutcome::EscalateToReasoner { reason } => {
+                    if let (Some(reasoner), Some(prompt)) = (reasoner, composed_prompt) {
+                        let provenance = JudgeProvenance::from_response(
+                            criteria,
+                            &judge_response,
+                            "judge_escalated_to_reasoner",
+                            true,
+                            Some(reason),
+                        );
+                        self.binding
+                            .record_judge_provenance(
+                                principal,
+                                space,
+                                pending.subject_id.as_str(),
+                                capture_key,
+                                &candidate_id,
+                                &provenance,
+                            )
+                            .await?;
+                        decide(reasoner, pending, &records, prompt).await?
+                    } else {
+                        let provenance = JudgeProvenance::from_response(
+                            criteria,
+                            &judge_response,
+                            "judge_only_pending",
+                            true,
+                            Some(reason.clone()),
+                        );
+                        self.binding
+                            .record_judge_provenance(
+                                principal,
+                                space,
+                                pending.subject_id.as_str(),
+                                capture_key,
+                                &candidate_id,
+                                &provenance,
+                            )
+                            .await?;
+                        return Ok((
+                            AbsorbCandidateOutcome::Pending {
+                                candidate_id: candidate_id.clone(),
+                            },
+                            Some(AbsorbEscalation {
+                                candidate_id,
+                                rationale: reason,
+                                cited_record_ids: Vec::new(),
+                            }),
+                        ));
+                    }
+                }
+            }
+        } else {
+            let reasoner = reasoner.ok_or(SpiError::ReasonerUnavailable)?;
+            let prompt = composed_prompt.ok_or(SpiError::ReasonerUnavailable)?;
+            decide(reasoner, pending, &records, prompt).await?
+        };
         if let AbsorbAction::Update {
             record_id, cited, ..
         } = &action
@@ -1767,9 +1963,9 @@ impl SpiMindWorkflows {
         lens: Option<&dyn DomainLens>,
         caps: &MindCapabilities<'_>,
     ) -> Result<ConsolidatePlan, SpiError> {
-        let Some(reasoner) = caps.reasoner else {
+        if caps.reasoner.is_none() && caps.judge.is_none() {
             return Err(SpiError::ReasonerUnavailable);
-        };
+        }
         if request.subject_id.trim().is_empty() {
             return Err(SpiError::InvalidInput(
                 "consolidate subject_id must not be empty".to_string(),
@@ -1785,7 +1981,16 @@ impl SpiMindWorkflows {
                 "consolidate max_records must be between 1 and 256".to_string(),
             ));
         }
-        let composed = compose_consolidate_prompt(lens, caps.prompt_extensions)?;
+        let composed = if caps.reasoner.is_some() {
+            Some(compose_consolidate_prompt(lens, caps.prompt_extensions)?)
+        } else {
+            None
+        };
+        let judge_criteria = if caps.judge.is_some() {
+            Some(compose_consolidate_judge_criteria(lens, &[])?)
+        } else {
+            None
+        };
         let (snapshot, next_cursor) = self
             .binding
             .consolidate_snapshot(
@@ -1852,6 +2057,157 @@ impl SpiMindWorkflows {
                 })
             })
             .collect();
+        let record_revisions_snapshot = || -> Vec<(String, u64)> {
+            snapshot
+                .records
+                .iter()
+                .filter_map(|record| match record {
+                    RetainedRecord::LiveRecord(live) => {
+                        Some((live.record_id.as_str().to_string(), live.revision.get()))
+                    }
+                    RetainedRecord::TombstonedRecord(_) => None,
+                })
+                .collect()
+        };
+        if let (Some(judge), Some(criteria)) = (caps.judge, judge_criteria.as_ref()) {
+            let judge_request = JudgeRequest {
+                model: None,
+                state: json!({
+                    "subject_id": request.subject_id,
+                    "target": request.target,
+                    "clusters": &cluster_values,
+                    "knowledge_entries": &knowledge_entries,
+                    "cognition_count": snapshot.cognition.len(),
+                }),
+                questions: criteria.questions.clone(),
+                assets: None,
+            };
+            let judge_response = judge.evaluate(&judge_request).await?;
+            validate_judge_response(&judge_request, &judge_response)?;
+            let thresholds = JudgeThresholds::default();
+            match evaluate_consolidate_judge(criteria, &judge_response, &thresholds)? {
+                ConsolidateJudgeOutcome::NoChange => {
+                    let provenance = JudgeProvenance::from_response(
+                        criteria,
+                        &judge_response,
+                        "judge_consolidate_no_change",
+                        false,
+                        None,
+                    );
+                    self.binding
+                        .record_judge_provenance(
+                            principal,
+                            space_id,
+                            request.subject_id,
+                            request.idempotency_key,
+                            "consolidate",
+                            &provenance,
+                        )
+                        .await?;
+                    let admitted = admitted_consolidate_ids(&live_records, &snapshot.knowledge);
+                    let admitted_slice: Vec<&str> = admitted.iter().map(String::as_str).collect();
+                    if let Some(lens) = lens {
+                        lens.validate_proposal(
+                            &ProposalDraft::Consolidate {
+                                action: "no_change",
+                                rationale: None,
+                                supersedes_entry_id: None,
+                                cited_ids: &[],
+                                entry: None,
+                                record: None,
+                            },
+                            &admitted_slice,
+                        )
+                        .map_err(SpiError::PolicyRejected)?;
+                    }
+                    return Ok(ConsolidatePlan {
+                        proposals: vec![ConsolidateProposal::NoChange],
+                        has_more: snapshot.has_more,
+                        carrier_revision: snapshot.carrier_revision,
+                        record_revisions: record_revisions_snapshot(),
+                        next_cursor,
+                    });
+                }
+                ConsolidateJudgeOutcome::RedlineEscalate { reason } => {
+                    let provenance = JudgeProvenance::from_response(
+                        criteria,
+                        &judge_response,
+                        "judge_consolidate_redline_escalate",
+                        true,
+                        Some(reason.clone()),
+                    );
+                    self.binding
+                        .record_judge_provenance(
+                            principal,
+                            space_id,
+                            request.subject_id,
+                            request.idempotency_key,
+                            "consolidate",
+                            &provenance,
+                        )
+                        .await?;
+                    let admitted = admitted_consolidate_ids(&live_records, &snapshot.knowledge);
+                    let admitted_slice: Vec<&str> = admitted.iter().map(String::as_str).collect();
+                    if let Some(lens) = lens {
+                        lens.validate_proposal(
+                            &ProposalDraft::Consolidate {
+                                action: "escalate",
+                                rationale: Some(&reason),
+                                supersedes_entry_id: None,
+                                cited_ids: &[],
+                                entry: None,
+                                record: None,
+                            },
+                            &admitted_slice,
+                        )
+                        .map_err(SpiError::PolicyRejected)?;
+                    }
+                    return Ok(ConsolidatePlan {
+                        proposals: vec![ConsolidateProposal::Escalated {
+                            escalation: ConsolidateEscalation {
+                                rationale: reason,
+                                cited_ids: Vec::new(),
+                                proposed_action: None,
+                                proposed_draft: None,
+                            },
+                        }],
+                        has_more: snapshot.has_more,
+                        carrier_revision: snapshot.carrier_revision,
+                        record_revisions: record_revisions_snapshot(),
+                        next_cursor,
+                    });
+                }
+                ConsolidateJudgeOutcome::EscalateToReasoner { reason } => {
+                    let provenance = JudgeProvenance::from_response(
+                        criteria,
+                        &judge_response,
+                        if caps.reasoner.is_some() {
+                            "judge_escalated_to_reasoner"
+                        } else {
+                            "judge_only_reasoner_unavailable"
+                        },
+                        true,
+                        Some(reason),
+                    );
+                    self.binding
+                        .record_judge_provenance(
+                            principal,
+                            space_id,
+                            request.subject_id,
+                            request.idempotency_key,
+                            "consolidate",
+                            &provenance,
+                        )
+                        .await?;
+                }
+            }
+        }
+        let Some(reasoner) = caps.reasoner else {
+            return Err(SpiError::ReasonerUnavailable);
+        };
+        let composed = composed
+            .as_ref()
+            .ok_or(SpiError::ReasonerUnavailable)?;
         let payload = json!({
             "subject_id": request.subject_id,
             "context": request.context,
@@ -4438,6 +4794,7 @@ mod tests {
         MindCapabilities {
             embedder: None,
             reasoner: None,
+            judge: None,
             router: None,
             policy_hook: None,
             prompt_extensions: &[],
