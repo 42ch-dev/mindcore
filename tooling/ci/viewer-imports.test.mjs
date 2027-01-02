@@ -25,6 +25,7 @@ const ALLOWED_MODULES = [
   'import { MindcoreClient } from "mindcore";',
   'import { AgentsHub } from "agents-hub";',
   'import type { FolderListing } from "folder-source";',
+  'import type { LibraryRecord } from "library-store";',
   'import { later } from "./src/later";',
 ];
 
@@ -39,6 +40,7 @@ const MANIFEST = {
   dependencies: {
     'mindcore-nshm': { path: '../../crates/mindcore-nshm', version: '^0.2.0-alpha.1' },
     'mind-viewer-folder-source': { path: 'ext/folder-source', version: '^0.2.0-alpha.1' },
+    'mind-viewer-library-store': { path: 'ext/library-store', version: '^0.2.0-alpha.1' },
     'mindcore-embed-nshm': { path: '../../crates/mindcore-embed-nshm', version: '^0.4.0' },
     'agents-hub-nshm': { version: '0.2.1', features: ['all-drivers'] },
   },
@@ -61,6 +63,12 @@ const LOCK = {
       version: '0.2.0-alpha.1',
       path: 'ext/folder-source',
       module: 'folder-source',
+    },
+    {
+      name: 'mind-viewer-library-store',
+      version: '0.2.0-alpha.1',
+      path: 'ext/library-store',
+      module: 'library-store',
     },
     {
       name: 'mindcore-embed-nshm',
@@ -97,11 +105,16 @@ function app() {
     write(join(root, 'crates', name, 'src', 'lib.rs'), '');
   }
   write(join(appDir, 'ext', 'folder-source', 'src', 'lib.rs'), '');
+  write(join(appDir, 'ext', 'library-store', 'src', 'lib.rs'), '');
   write(join(appDir, 'nsh.json'), `${JSON.stringify(MANIFEST, null, 2)}\n`);
   write(join(appDir, 'nsh.lock'), `${JSON.stringify(LOCK, null, 2)}\n`);
   write(
     join(appDir, 'ext', 'folder-source', 'Cargo.toml'),
     packageHeader('mind-viewer-folder-source') + '[dependencies]\nnsh-core = "0.9"\nrustix = "1"\n',
+  );
+  write(
+    join(appDir, 'ext', 'library-store', 'Cargo.toml'),
+    packageHeader('mind-viewer-library-store') + '[dependencies]\nnsh-core = "0.12"\nsha2 = "0.10"\n',
   );
   write(join(appDir, 'App.tsx'), `${ALLOWED_MODULES.join('\n')}\n`);
   write(join(appDir, 'src', 'later.ts'), 'export const later = 1;\n');
@@ -817,5 +830,62 @@ test('does not read a specifier written in a comment as an import', () => {
     assert.equal(result.status, 0, `stdout: ${result.stdout} stderr: ${result.stderr}`);
   } finally {
     rmSync(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('enforces the library-store lock, app-local path and dependency boundary', () => {
+  const renamed = app();
+  try {
+    const lock = structuredClone(LOCK);
+    lock.packages.find((entry) => entry.name === 'mind-viewer-library-store').module =
+      'library-store-private';
+    write(join(renamed.appDir, 'nsh.lock'), `${JSON.stringify(lock, null, 2)}\n`);
+    assertRefused(renamed.run(), 'nsh.lock', 'library-store-private');
+  } finally {
+    rmSync(renamed.root, { recursive: true, force: true });
+  }
+
+  const outside = app();
+  try {
+    write(
+      join(outside.root, 'crates', 'outside-library-store', 'Cargo.toml'),
+      packageHeader('mind-viewer-library-store'),
+    );
+    write(join(outside.root, 'crates', 'outside-library-store', 'src', 'lib.rs'), '');
+    const manifest = structuredClone(MANIFEST);
+    manifest.dependencies['mind-viewer-library-store'] = {
+      path: '../../crates/outside-library-store',
+      version: '^0.2.0-alpha.1',
+    };
+    write(join(outside.appDir, 'nsh.json'), `${JSON.stringify(manifest, null, 2)}\n`);
+    assertRefused(
+      outside.run(),
+      'nsh.json',
+      'mind-viewer-library-store must live inside the application',
+    );
+  } finally {
+    rmSync(outside.root, { recursive: true, force: true });
+  }
+
+  const edge = app();
+  try {
+    write(
+      join(edge.appDir, 'ext', 'library-store', 'Cargo.toml'),
+      packageHeader('mind-viewer-library-store') +
+        '[dependencies]\nnsh-core = "0.12"\nmindcore-runtime = "0.2"\n',
+    );
+    assertRefused(edge.run(), 'Cargo.toml', 'mindcore-runtime is a MindCore dependency');
+  } finally {
+    rmSync(edge.root, { recursive: true, force: true });
+  }
+
+  const capability = app();
+  try {
+    const manifest = structuredClone(MANIFEST);
+    manifest.capabilities = { picker: true, clipboard: true, fs: true };
+    write(join(capability.appDir, 'nsh.json'), `${JSON.stringify(manifest, null, 2)}\n`);
+    assertRefused(capability.run(), 'nsh.json', 'capabilities', 'fs');
+  } finally {
+    rmSync(capability.root, { recursive: true, force: true });
   }
 });

@@ -3320,6 +3320,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "mind-viewer-library-store"
+version = "0.7.1"
+dependencies = [
+ "chrono",
+ "hex",
+ "nsh-core",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+]
+
+[[package]]
 name = "mindcore-base"
 version = "0.7.1"
 dependencies = [
