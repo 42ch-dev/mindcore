@@ -18,7 +18,7 @@
       "version": "^0.7.0"
     },
     "agents-hub-nshm": {
-      "version": "0.7.0",
+      "version": "0.7.3",
       "features": [
         "all-drivers"
       ]
