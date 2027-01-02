@@ -17,6 +17,7 @@ pub mod drain;
 pub mod frame;
 pub mod frame_binding;
 pub mod host;
+pub mod judge;
 #[cfg(feature = "deliberation")]
 pub mod judgment;
 pub mod knowledge;
@@ -33,6 +34,31 @@ pub use frame::{FrameDeps, FrameRequest, MindFrame, RetrievalMod};
 pub use host::{
     off_caller, off_caller_guarded, off_caller_owned, Blocking, BlockingJoin, BlockingOutcome,
     Cancelled, Completion, DeadlineTimer, HostServices, Timer,
+};
+pub use judge::{
+    builtin_judge_absorb_modules, builtin_judge_consolidate_modules,
+    builtin_judge_ingest_access_modules, builtin_judge_ingest_review_modules, check_redlines,
+    choice_confidence, compose_absorb_judge_criteria, compose_consolidate_judge_criteria,
+    compose_ingest_access_judge_criteria, compose_ingest_review_judge_criteria,
+    evaluate_absorb_judge, evaluate_choice_gate, evaluate_consolidate_judge,
+    evaluate_ingest_access_judge, evaluate_ingest_review_judge, evaluate_noul_band,
+    evaluate_score_gate, is_score_bimodal, noul_confidence, score_confidence, score_tail_mass,
+    validate_judge_extensions, validate_judge_response, AbsorbJudgeOutcome, ChoiceGate,
+    ComposedJudgeCriteria, ConsolidateJudgeOutcome, IngestAccessJudgeOutcome,
+    IngestReviewJudgeOutcome, Judge, JudgeAnswer, JudgeAsset, JudgeBand, JudgeBoxBounds,
+    JudgeContractLayer, JudgeCriteriaModule, JudgeProvenance, JudgeQuestion, JudgeRequest,
+    JudgeResponse, JudgeRule, JudgeThresholds, JudgeUsage, NoulCriteria, ScoreGate,
+    SystemOneJsonJudge, ABSORB_L2_CROSS_SCOPE_REDLINE, ABSORB_L2_SECRET_REDLINE,
+    ABSORB_Q_CONTRADICTS, ABSORB_Q_DUPLICATE, ABSORB_Q_LASTING_FACT, ABSORB_Q_MULTI_FACT,
+    ABSORB_Q_NOISE, ABSORB_Q_PROMPT_INJECTION, ABSORB_Q_SUPERSEDES,
+    CONSOLIDATE_L2_SPEC_ECHO_REDLINE, CONSOLIDATE_Q_CONTRADICTION, CONSOLIDATE_Q_DURABLE_PATTERN,
+    CONSOLIDATE_Q_POLICY_REDLINE, CONSOLIDATE_Q_STALE_KNOWLEDGE,
+    INGEST_ACCESS_L2_AMBIGUITY_REDLINE, INGEST_ACCESS_Q_COMPANION, INGEST_ACCESS_Q_KIND,
+    INGEST_ACCESS_Q_PROMPT_INJECTION, INGEST_REVIEW_L2_UNGROUNDED_REDLINE,
+    INGEST_REVIEW_Q_CONTRADICTS, INGEST_REVIEW_Q_NEEDS_REVISION, INGEST_REVIEW_Q_PROMPT_INJECTION,
+    INGEST_REVIEW_Q_SUPPORTED, JUDGE_ABSORB_METHODOLOGY, JUDGE_CONSOLIDATE_METHODOLOGY,
+    JUDGE_INGEST_ACCESS_METHODOLOGY, JUDGE_INGEST_REVIEW_METHODOLOGY, MAX_CHOICE_OPTIONS,
+    MAX_SCORE_LEVELS,
 };
 pub use knowledge::{
     AdmittedReadBinding, AnchoredEntry, AttemptCredential, BatchCredential, BatchOutcome,
@@ -96,6 +122,12 @@ use spoke_schemas::{
 /// [`SpiError::Settlement`] preserves the structured [`SpokeReject`] —
 /// including its retry details — so revision and outcome-uncertain refusals
 /// never collapse into provider failures.
+///
+/// `OD-002` `#[non_exhaustive]` evaluation: kept exhaustive in `0.x` so callers
+/// explicitly handle every typed error variant (including [`Self::JudgeUnavailable`],
+/// [`Self::JudgeFailed`], and [`Self::InvalidJudgeOutput`]) rather than silently
+/// folding them into a wildcard arm. By contrast, [`JudgeQuestion`] and
+/// [`JudgeAnswer`] carry `#[non_exhaustive]` for wire-primitive extensibility.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum SpiError {
     /// No embedder was injected, or the embedder declared no serving identity.
@@ -116,6 +148,15 @@ pub enum SpiError {
     /// The reasoner returned text that is not complete valid JSON.
     #[error("invalid reasoner output: {0}")]
     InvalidReasonerOutput(String),
+    /// No judge was injected where one is required.
+    #[error("judge is unavailable")]
+    JudgeUnavailable,
+    /// The judge transport or provider refused; never coerced to `"no"` or `drop`.
+    #[error("judge failed: {0}")]
+    JudgeFailed(String),
+    /// The judge returned JSON that failed strict schema or probability validation.
+    #[error("invalid judge output: {0}")]
+    InvalidJudgeOutput(String),
     /// Caller input failed contract validation.
     #[error("invalid input: {0}")]
     InvalidInput(String),
@@ -524,11 +565,18 @@ pub trait DomainLens: Send + Sync {
 /// clustering for `consolidate`. `services` is the
 /// host's own timer and worker seam: it is passed in, never looked up, so one
 /// call never mixes two hosts' execution ownership.
+///
+/// `OD-002` `#[non_exhaustive]` evaluation: kept constructible directly in the
+/// `0.x` minor bump so existing callers keep exhaustive compile-time checks for
+/// newly added first-class capabilities (`judge`); [`JudgeQuestion`] and
+/// [`JudgeAnswer`] are `#[non_exhaustive]` for wire-primitive extensibility.
 pub struct MindCapabilities<'a> {
     /// Embedding capability, when the host provides one.
     pub embedder: Option<&'a dyn Embedder>,
     /// Structured-reasoning capability, when the host provides one.
     pub reasoner: Option<&'a dyn Reasoner>,
+    /// System One decision-model capability, when the host provides one.
+    pub judge: Option<&'a dyn Judge>,
     /// Active-recall routing capability, when the host provides one. No
     /// default installs a router.
     pub router: Option<&'a dyn ActiveRecallRouter>,

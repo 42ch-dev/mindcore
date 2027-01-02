@@ -330,6 +330,11 @@ impl Mind {
     }
 
     /// The next role call this run needs, or its finished status.
+    ///
+    /// When a [`mindcore_spi::Judge`] is attached, high-certainty `Access::None`
+    /// classifications and non-revising document claim reviews (`accept`/`reject`)
+    /// are resolved and checkpointed automatically before returning the next step.
+    /// Judge errors propagate unchanged (never coerced to `none` or `reject`).
     pub async fn ingest_step(&self, run_id: &str) -> SpokeResult<IngestStep> {
         if let SpokeResult::Reject(reject) = self.ensure_writable() {
             return SpokeResult::Reject(reject);
@@ -338,7 +343,60 @@ impl Mind {
             Ok(session) => session,
             Err(reject) => return SpokeResult::Reject(reject),
         };
-        finish(session.next().await)
+        let Some(judge) = self.judge() else {
+            return finish(session.next().await);
+        };
+        // P1 ACL-first (Judge path only): enforce space freeze, live knowledge_read/write grants,
+        // and active-only subject status before any Judge call without altering legacy `judge: None`.
+        if let Err(reject) = session.require_judge_writable().await {
+            return SpokeResult::Reject(reject);
+        }
+        loop {
+            let step = match session.next().await {
+                Ok(step) => step,
+                Err(reject) => return SpokeResult::Reject(reject),
+            };
+            let IngestStep::Needs(ref request) = step else {
+                return SpokeResult::Ok(step);
+            };
+            let auto_result: Option<(Value, Vec<mindcore_spi::JudgeProvenance>)> = match request
+                .role
+            {
+                IngestRole::Access => {
+                    match try_judge_ingest_access(judge.as_ref(), &request.payload).await {
+                        Ok(Some((value, prov))) => Some((value, vec![prov])),
+                        Ok(None) => None,
+                        Err(error) => return SpokeResult::Reject(crate::workflow_reject(error)),
+                    }
+                }
+                IngestRole::Reviewer => {
+                    let include_kind_field = request.document_id.is_some();
+                    match crate::ingest::try_judge_ingest_review(
+                        judge.as_ref(),
+                        &request.payload,
+                        include_kind_field,
+                    )
+                    .await
+                    {
+                        Ok(res) => res,
+                        Err(error) => return SpokeResult::Reject(crate::workflow_reject(error)),
+                    }
+                }
+                _ => None,
+            };
+            let Some((value, provenances)) = auto_result else {
+                return SpokeResult::Ok(step);
+            };
+            // Atomic TOCTOU-safe checkpoint: re-verifies space freeze + live space-wide grants +
+            // subject fence and writes OD-005 provenance inside the same `BEGIN IMMEDIATE`
+            // transaction so checkpoint and provenance commit or roll back together.
+            if let Err(reject) = session
+                .checkpoint_atomic_for_judge(request, &value, &provenances)
+                .await
+            {
+                return SpokeResult::Reject(reject);
+            }
+        }
     }
 
     /// Validate and checkpoint one role answer, then answer the next step.
@@ -807,6 +865,340 @@ impl<'a> Session<'a> {
     /// The space's live freeze state: a frozen Mind accepts no journal write from this session.
     pub(super) async fn require_writable(&self) -> Result<(), SpokeReject> {
         lift(super::production::production_open(&self.authority, &self.space_id).await)
+    }
+
+    /// Strict ACL admission scoped exclusively to the automatic `Judge` ingest path.
+    pub(super) async fn require_judge_writable(&self) -> Result<(), SpokeReject> {
+        let mut lease = self.authority.connection.acquire().await.map_err(|error| {
+            internal_reject(format!("the space state read could not begin: {error}"))
+        })?;
+        let mut transaction = mindcore_sqlite::TransactionGuard::begin(&mut lease, "BEGIN")
+            .await
+            .map_err(|error| {
+                internal_reject(format!("the space state read could not begin: {error}"))
+            })?;
+        let check = verify_ingest_judge_write_admission(
+            &mut transaction,
+            &self.space_id,
+            &self.requester,
+            &self.run.manifest.subject_id,
+        )
+        .await;
+        let _ = transaction.rollback().await;
+        check
+    }
+
+    pub(super) fn judge_target_id(&self, request: &RoleRequest) -> String {
+        if let Ok((doc, idx)) = self.chunk_of(request) {
+            return self.documents[doc].chunks[idx].chunk_id.clone();
+        }
+        if let Ok(doc) = self.document_of(request) {
+            if let Some(first) = self.documents[doc].chunks.first() {
+                return first.chunk_id.clone();
+            }
+            return self.documents[doc].document_id.clone();
+        }
+        request.call_id.clone()
+    }
+
+    /// Atomically verify space freeze, live space-wide write grants, and subject fence,
+    /// write the Judge-served checkpoint, and record OD-005 provenance inside one
+    /// `BEGIN IMMEDIATE` write transaction so checkpoint and provenance commit or roll back
+    /// together.
+    ///
+    /// All read-only validation and batch/claim loading executes BEFORE acquiring the
+    /// single SQLite connection lease so no nested acquire can self-deadlock.
+    pub(super) async fn checkpoint_atomic_for_judge(
+        &mut self,
+        request: &RoleRequest,
+        value: &Value,
+        provenances: &[mindcore_spi::JudgeProvenance],
+    ) -> Result<(), SpokeReject> {
+        enum PreparedCheckpoint {
+            Access {
+                document_id: String,
+                encoded: String,
+                digest: String,
+            },
+            DocumentReview {
+                chunk_id: String,
+                output: String,
+                digest: String,
+            },
+            JudgmentReview {
+                review_ord: u32,
+                input_digest: String,
+                output: String,
+                digest: String,
+            },
+            Fallback,
+        }
+
+        let prepared = match request.role {
+            IngestRole::Access => {
+                let document = self.document_of(request)?;
+                let (document_id, bytes) = {
+                    let plan = &self.documents[document];
+                    (plan.document_id.clone(), plan.bytes.clone())
+                };
+                if let SpokeResult::Reject(reject) = validate_access_output(value, &bytes) {
+                    self.failed(request, "invalid access reply").await?;
+                    return Err(reject);
+                }
+                let encoded = serde_json::to_string(value)
+                    .map_err(|_| internal_reject("the access decision is not representable"))?;
+                let digest = lift(jcs_sha256_hex(value))?;
+                PreparedCheckpoint::Access {
+                    document_id,
+                    encoded,
+                    digest,
+                }
+            }
+            IngestRole::Reviewer if request.document_id.is_some() => {
+                let (document, index) = self.chunk_of(request)?;
+                let access = match self.access_record(&self.documents[document])? {
+                    Some(access) => access,
+                    None => {
+                        return Err(internal_reject(
+                            "a chunk answer arrived before its document's receipt",
+                        ))
+                    }
+                };
+                let claims = self.stored_claims(document, index, &access).await?;
+                lift(validate_claim_review(value, &claims))?;
+                let output = serde_json::to_string(value)
+                    .map_err(|_| internal_reject("the reviewer reply is not representable"))?;
+                let digest = lift(jcs_sha256_hex(value))?;
+                let chunk_id = self.documents[document].chunks[index].chunk_id.clone();
+                PreparedCheckpoint::DocumentReview {
+                    chunk_id,
+                    output,
+                    digest,
+                }
+            }
+            IngestRole::Reviewer => {
+                // Judgment review leg (`document_id: None`, `reviewer_schema_for(false)`).
+                let ordinal = self.review_batch_of(request).await?;
+                let review_ord = crate::ingest::production_judgment::review_row(ordinal);
+                if self.batches.contains_key(&review_ord) {
+                    return Err(internal_reject("the judgment review is already answered"));
+                }
+                let items = self.batch_items(ordinal).await?;
+                let inputs = self.batch_inputs(ordinal, &items).await?;
+                let syn_ord = crate::ingest::production_judgment::synthesis_row(ordinal);
+                let synthesis = match self.batches.get(&syn_ord).cloned() {
+                    Some(synthesis) => synthesis,
+                    None => {
+                        return Err(internal_reject(
+                            "the judgment review arrived before its synthesis",
+                        ))
+                    }
+                };
+                let validated = self.validated_synthesis(&synthesis, &inputs)?;
+                lift(crate::ingest::perspective::validate_judgment_review(
+                    value, &validated,
+                ))?;
+                let input_digest = self.review_input_digest(&inputs, &validated)?;
+                let output = serde_json::to_string(value)
+                    .map_err(|_| internal_reject("the judgment review is not representable"))?;
+                let digest = lift(jcs_sha256_hex(value))?;
+                PreparedCheckpoint::JudgmentReview {
+                    review_ord,
+                    input_digest,
+                    output,
+                    digest,
+                }
+            }
+            _ => PreparedCheckpoint::Fallback,
+        };
+
+        if matches!(prepared, PreparedCheckpoint::Fallback) {
+            return self.checkpoint(request, value).await;
+        }
+
+        let (space, requester, run_id) = self.key_parts();
+        let subject_id = self.run.manifest.subject_id.clone();
+        let target_id = self.judge_target_id(request);
+        let mut lease = self.authority.connection.acquire().await.map_err(|error| {
+            internal_reject(format!("checkpoint transaction could not acquire: {error}"))
+        })?;
+        let mut transaction =
+            mindcore_sqlite::TransactionGuard::begin(&mut lease, "BEGIN IMMEDIATE")
+                .await
+                .map_err(|error| {
+                    internal_reject(format!("checkpoint transaction could not begin: {error}"))
+                })?;
+        if let Err(reject) =
+            verify_ingest_judge_write_admission(&mut transaction, &space, &requester, &subject_id)
+                .await
+        {
+            let _ = transaction.rollback().await;
+            return Err(reject);
+        }
+        let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+        let outcome: Result<(), SpokeReject> = match prepared {
+            PreparedCheckpoint::Access {
+                document_id,
+                encoded,
+                digest,
+            } => {
+                let written = sqlx::query(
+                    "UPDATE ingest_chunks SET access_json = ?, access_digest = ?, updated_at = ? \
+                     WHERE space_id = ? AND requester = ? AND run_id = ? AND document_id = ? \
+                       AND access_json IS NULL AND access_digest IS NULL \
+                       AND ordinal = (SELECT MIN(ordinal) FROM ingest_chunks \
+                                      WHERE space_id = ? AND requester = ? AND run_id = ? \
+                                        AND document_id = ?)",
+                )
+                .bind(&encoded)
+                .bind(&digest)
+                .bind(&now)
+                .bind(&space)
+                .bind(&requester)
+                .bind(&run_id)
+                .bind(&document_id)
+                .bind(&space)
+                .bind(&requester)
+                .bind(&run_id)
+                .bind(&document_id)
+                .execute(&mut **transaction)
+                .await
+                .map_err(|error| {
+                    internal_reject(format!("access checkpoint write failed: {error}"))
+                })?;
+                if written.rows_affected() != 1 {
+                    Err(SpokeReject {
+                        code: SpokeRejectCode::IdempotencyConflict,
+                        message: "the document's access reply is already journaled".to_owned(),
+                        details: None,
+                    })
+                } else {
+                    Ok(())
+                }
+            }
+            PreparedCheckpoint::DocumentReview {
+                chunk_id,
+                output,
+                digest,
+            } => {
+                let written = sqlx::query(
+                    "UPDATE ingest_chunks SET reviewer_output_json = ?, reviewer_digest = ?, \
+                     state = ?, reason = NULL, updated_at = ? \
+                     WHERE space_id = ? AND requester = ? AND run_id = ? AND chunk_id = ? \
+                       AND reviewer_output_json IS NULL AND reviewer_digest IS NULL",
+                )
+                .bind(&output)
+                .bind(&digest)
+                .bind(mindcore_sqlite::ingest::STATE_REVIEWING)
+                .bind(&now)
+                .bind(&space)
+                .bind(&requester)
+                .bind(&run_id)
+                .bind(&chunk_id)
+                .execute(&mut **transaction)
+                .await
+                .map_err(|error| {
+                    internal_reject(format!("reviewer checkpoint write failed: {error}"))
+                })?;
+                if written.rows_affected() != 1 {
+                    Err(SpokeReject {
+                        code: SpokeRejectCode::IdempotencyConflict,
+                        message: "the chunk's reviewer reply is already journaled".to_owned(),
+                        details: None,
+                    })
+                } else {
+                    Ok(())
+                }
+            }
+            PreparedCheckpoint::JudgmentReview {
+                review_ord,
+                input_digest,
+                output,
+                digest,
+            } => {
+                let written = sqlx::query(
+                    "INSERT INTO ingest_batches \
+                     (space_id, requester, run_id, ordinal, input_digest, output_json, output_digest, \
+                      created_at) \
+                     SELECT ?, ?, ?, ?, ?, ?, ?, ? \
+                     WHERE EXISTS (SELECT 1 FROM ingest_runs \
+                                   WHERE space_id = ? AND requester = ? AND run_id = ?) \
+                     ON CONFLICT (space_id, requester, run_id, ordinal) DO NOTHING",
+                )
+                .bind(&space)
+                .bind(&requester)
+                .bind(&run_id)
+                .bind(i64::from(review_ord))
+                .bind(&input_digest)
+                .bind(&output)
+                .bind(&digest)
+                .bind(&now)
+                .bind(&space)
+                .bind(&requester)
+                .bind(&run_id)
+                .execute(&mut **transaction)
+                .await
+                .map_err(|error| {
+                    internal_reject(format!("judgment review checkpoint write failed: {error}"))
+                })?;
+                if written.rows_affected() != 1 {
+                    Err(SpokeReject {
+                        code: SpokeRejectCode::IdempotencyConflict,
+                        message: "the judgment review is already journaled".to_owned(),
+                        details: None,
+                    })
+                } else {
+                    Ok(())
+                }
+            }
+            PreparedCheckpoint::Fallback => unreachable!("handled before acquiring lease"),
+        };
+        if let Err(reject) = outcome {
+            let _ = transaction.rollback().await;
+            return Err(reject);
+        }
+        for (call_index, prov) in provenances.iter().enumerate() {
+            if let Err(error) = crate::ingest::record_ingest_judge_provenance_in(
+                &mut transaction,
+                &space,
+                &subject_id,
+                &requester,
+                &run_id,
+                &target_id,
+                call_index,
+                prov,
+            )
+            .await
+            {
+                let _ = transaction.rollback().await;
+                return Err(crate::workflow_reject(error));
+            }
+        }
+        transaction
+            .commit()
+            .await
+            .map_err(|error| internal_reject(format!("checkpoint commit failed: {error}")))?;
+        drop(lease);
+        match request.role {
+            IngestRole::Access => {
+                self.reload_access().await?;
+                let document = self.document_of(request)?;
+                let chunks = self.documents[document].chunks.clone();
+                for chunk in chunks {
+                    if chunk.state == STATE_FAILED && !self.checkpoint_exists(&chunk, false) {
+                        self.set_state(&chunk, journal::STATE_DECLARED, None)
+                            .await?;
+                    }
+                }
+                Ok(())
+            }
+            IngestRole::Reviewer if request.document_id.is_none() => self.reload_batches().await,
+            IngestRole::Reviewer => {
+                self.reload_checkpoints().await?;
+                self.reload_chunks().await
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Whether one chunk has no work left: nothing to infer, or every claim settled and no
@@ -1637,5 +2029,282 @@ impl<'a> Session<'a> {
             });
         }
         Ok(())
+    }
+}
+
+/// Pre-classify an `IngestRole::Access` request using `judge`.
+///
+/// Short-circuits only high-certainty `access: "none"` (which requires no
+/// verbatim `anchors` or `date_quote`). Every other access class, weak
+/// companion Noul, redline, or uncertain band returns `Ok(None)` so the caller
+/// falls back to `Reasoner`. Judge errors propagate unchanged.
+async fn try_judge_ingest_access(
+    judge: &dyn mindcore_spi::Judge,
+    payload: &str,
+) -> Result<Option<(Value, mindcore_spi::JudgeProvenance)>, mindcore_spi::SpiError> {
+    let Ok(parsed) = serde_json::from_str::<Value>(payload) else {
+        return Ok(None);
+    };
+    let criteria = mindcore_spi::compose_ingest_access_judge_criteria()?;
+    let request = mindcore_spi::JudgeRequest {
+        model: None,
+        state: json!({
+            "perspective": parsed.get("perspective").cloned().unwrap_or(Value::Null),
+            "document_window": {
+                "head": parsed.get("document_head").cloned().unwrap_or(Value::Null),
+                "tail": parsed.get("document_tail").cloned().unwrap_or(Value::Null),
+            },
+        }),
+        questions: criteria.questions.clone(),
+        assets: None,
+    };
+    let response = judge.evaluate(&request).await?;
+    mindcore_spi::validate_judge_response(&request, &response)?;
+    match mindcore_spi::evaluate_ingest_access_judge(
+        &criteria,
+        &response,
+        &mindcore_spi::JudgeThresholds::default(),
+    )? {
+        mindcore_spi::IngestAccessJudgeOutcome::NoneShortCircuit => {
+            let provenance = mindcore_spi::JudgeProvenance::from_response(
+                &criteria,
+                &response,
+                "judge_ingest_access_none",
+                false,
+                None,
+            );
+            Ok(Some((
+                json!({
+                    "access": "none",
+                    "anchors": [],
+                    "date_quote": null,
+                }),
+                provenance,
+            )))
+        }
+        mindcore_spi::IngestAccessJudgeOutcome::EscalateToReasoner { .. } => Ok(None),
+    }
+}
+
+/// Verify space freeze, live `knowledge_read`/`knowledge_write` grants, and
+/// `active`-only subject status inside an active transaction for Judge paths.
+async fn verify_ingest_judge_write_admission(
+    transaction: &mut mindcore_sqlite::TransactionGuard<'_>,
+    space_id: &str,
+    requester: &str,
+    subject_id: &str,
+) -> Result<(), SpokeReject> {
+    let status: Option<String> =
+        sqlx::query_scalar("SELECT status FROM memory_spaces WHERE space_id = ?1")
+            .bind(space_id)
+            .fetch_optional(&mut ***transaction)
+            .await
+            .map_err(|error| internal_reject(format!("space state read failed: {error}")))?;
+    match status.as_deref() {
+        Some("frozen") => {
+            return Err(SpokeReject {
+                code: SpokeRejectCode::SpaceFrozen,
+                message: format!(
+                    "space {space_id} is frozen; a perspective run writes only on a writable Mind"
+                ),
+                details: None,
+            });
+        }
+        Some(_) => {}
+        None => return Err(internal_reject("the Mind's space could not be read")),
+    }
+    let space = mindcore_base::ids::SpaceId::new(space_id.to_owned());
+    let now = chrono::Utc::now();
+    let rows = mindcore_sqlite::decodable_grants(&mut *transaction, &space, Some(requester))
+        .await
+        .map_err(|error| internal_reject(format!("grant admission read failed: {error}")))?;
+    let grants = crate::spoke::admission::live_wire_grants(&rows, now)
+        .map_err(|reject| reject.into_spoke())?;
+    let requirements = [
+        crate::spoke::admission::space_all_requirement("knowledge_read"),
+        crate::spoke::admission::space_all_requirement("knowledge_write"),
+    ];
+    if !crate::spoke::admission::one_grant_covers(&grants, requester, space_id, now, &requirements)
+    {
+        return Err(SpokeReject {
+            code: SpokeRejectCode::NotAuthorized,
+            message: format!(
+                "principal {requester} lacks a live space-wide knowledge_read/knowledge_write grant in space {space_id}"
+            ),
+            details: None,
+        });
+    }
+    if !subject_id.is_empty() {
+        let subject_status: Option<String> = sqlx::query_scalar(
+            "SELECT status FROM memory_subjects WHERE space_id = ?1 AND subject_id = ?2",
+        )
+        .bind(space_id)
+        .bind(subject_id)
+        .fetch_optional(&mut ***transaction)
+        .await
+        .map_err(|error| internal_reject(format!("subject fence read failed: {error}")))?;
+        if let Some(status) = subject_status.as_deref() {
+            if status != "active" {
+                return Err(SpokeReject {
+                    code: SpokeRejectCode::NotAuthorized,
+                    message: format!("subject {subject_id} is {status} in space {space_id}"),
+                    details: None,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod judge_fast_path_tests {
+    use super::*;
+    use mindcore_spi::{
+        SystemOneJsonJudge, INGEST_ACCESS_L2_AMBIGUITY_REDLINE, INGEST_ACCESS_Q_COMPANION,
+        INGEST_ACCESS_Q_KIND, INGEST_ACCESS_Q_PROMPT_INJECTION,
+        INGEST_REVIEW_L2_UNGROUNDED_REDLINE, INGEST_REVIEW_Q_CONTRADICTS,
+        INGEST_REVIEW_Q_NEEDS_REVISION, INGEST_REVIEW_Q_PROMPT_INJECTION,
+        INGEST_REVIEW_Q_SUPPORTED,
+    };
+
+    fn review_judge(
+        supported: f64,
+        needs_rev: f64,
+        contradicts: f64,
+    ) -> SystemOneJsonJudge<
+        impl Fn(String) -> std::future::Ready<Result<String, mindcore_spi::SpiError>> + Send + Sync,
+    > {
+        SystemOneJsonJudge::new(move |_| {
+            std::future::ready(Ok(json!({
+                "model": "jev-1.16.0-test",
+                "answers": {
+                    INGEST_REVIEW_Q_SUPPORTED: { "type": "noul", "noul": supported },
+                    INGEST_REVIEW_Q_NEEDS_REVISION: { "type": "noul", "noul": needs_rev },
+                    INGEST_REVIEW_Q_CONTRADICTS: { "type": "noul", "noul": contradicts },
+                    INGEST_REVIEW_Q_PROMPT_INJECTION: { "type": "noul", "noul": 0.01 },
+                    INGEST_REVIEW_L2_UNGROUNDED_REDLINE: { "type": "noul", "noul": 0.01 },
+                },
+                "usage": { "input_tokens": 50, "output_tokens": 10 }
+            })
+            .to_string()))
+        })
+    }
+
+    fn access_judge(
+        kind: &str,
+        p_kind: f64,
+        companion: f64,
+    ) -> SystemOneJsonJudge<
+        impl Fn(String) -> std::future::Ready<Result<String, mindcore_spi::SpiError>> + Send + Sync,
+    > {
+        let kind = kind.to_string();
+        SystemOneJsonJudge::new(move |_| {
+            let mut probs = serde_json::Map::new();
+            let rem = (1.0 - p_kind) / 4.0;
+            for opt in ["experienced", "learned", "receipt", "own_record", "none"] {
+                probs.insert(
+                    opt.to_string(),
+                    json!(if opt == kind { p_kind } else { rem }),
+                );
+            }
+            let conf = mindcore_spi::choice_confidence(p_kind, 5);
+            std::future::ready(Ok(json!({
+                "model": "jev-1.16.0-test",
+                "answers": {
+                    INGEST_ACCESS_Q_KIND: {
+                        "type": "choice",
+                        "choice": kind,
+                        "confidence": conf,
+                        "probabilities": probs,
+                    },
+                    INGEST_ACCESS_Q_COMPANION: { "type": "noul", "noul": companion },
+                    INGEST_ACCESS_Q_PROMPT_INJECTION: { "type": "noul", "noul": 0.01 },
+                    INGEST_ACCESS_L2_AMBIGUITY_REDLINE: { "type": "noul", "noul": 0.01 },
+                },
+                "usage": { "input_tokens": 60, "output_tokens": 12 }
+            })
+            .to_string()))
+        })
+    }
+
+    #[tokio::test]
+    async fn ingest_review_fast_path_accept_reject_and_revise_escalation() {
+        let payload = json!({
+            "chunk_text": "The gate closes at dusk.",
+            "claims": [{ "index": 0, "content": { "text": "The gate closes at dusk." } }]
+        })
+        .to_string();
+
+        let (accept, accept_prov) =
+            crate::ingest::try_judge_ingest_review(&review_judge(0.95, 0.05, 0.02), &payload, true)
+                .await
+                .unwrap()
+                .expect("accept fast-path");
+        assert_eq!(accept["decisions"][0]["action"], "accept");
+        assert!(accept["decisions"][0].get("kind").is_some());
+        assert_eq!(accept_prov[0].route, "judge_ingest_review_accept");
+
+        let (reject, reject_prov) = crate::ingest::try_judge_ingest_review(
+            &review_judge(0.05, 0.05, 0.02),
+            &payload,
+            false,
+        )
+        .await
+        .unwrap()
+        .expect("reject fast-path");
+        assert_eq!(reject["decisions"][0]["action"], "reject");
+        assert!(reject["decisions"][0].get("kind").is_none());
+        assert_eq!(reject_prov[0].route, "judge_ingest_review_reject");
+
+        let revise =
+            crate::ingest::try_judge_ingest_review(&review_judge(0.65, 0.85, 0.02), &payload, true)
+                .await
+                .unwrap();
+        assert!(revise.is_none(), "needs_revision must escalate to Reasoner");
+
+        let err_judge = SystemOneJsonJudge::new(|_| async {
+            Err(mindcore_spi::SpiError::JudgeFailed("529".into()))
+        });
+        assert!(matches!(
+            crate::ingest::try_judge_ingest_review(&err_judge, &payload, true).await,
+            Err(mindcore_spi::SpiError::JudgeFailed(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn ingest_access_fast_path_none_short_circuit_and_non_none_escalation() {
+        let payload = json!({
+            "perspective": { "id": "p1" },
+            "document_head": "Unrelated weather forecast.",
+            "document_tail": ""
+        })
+        .to_string();
+
+        let (none_reply, none_prov) =
+            try_judge_ingest_access(&access_judge("none", 0.92, 0.95), &payload)
+                .await
+                .unwrap()
+                .expect("none short-circuit");
+        assert_eq!(
+            none_reply,
+            json!({ "access": "none", "anchors": [], "date_quote": null })
+        );
+        assert_eq!(none_prov.route, "judge_ingest_access_none");
+
+        let exp_reply = try_judge_ingest_access(&access_judge("experienced", 0.92, 0.95), &payload)
+            .await
+            .unwrap();
+        assert!(
+            exp_reply.is_none(),
+            "non-none access must escalate for verbatim anchors"
+        );
+
+        let weak_comp = try_judge_ingest_access(&access_judge("none", 0.92, 0.05), &payload)
+            .await
+            .unwrap();
+        assert!(
+            weak_comp.is_none(),
+            "weak companion noul must escalate to Reasoner"
+        );
     }
 }

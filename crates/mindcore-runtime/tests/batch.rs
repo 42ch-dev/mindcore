@@ -28,6 +28,7 @@ fn bare_caps() -> mindcore_spi::MindCapabilities<'static> {
         policy_hook: None,
         prompt_extensions: &[],
         services: bare_services(),
+        judge: None,
     }
 }
 

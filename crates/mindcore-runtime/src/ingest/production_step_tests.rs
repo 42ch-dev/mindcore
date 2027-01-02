@@ -458,6 +458,585 @@ async fn a_revoked_or_frozen_caller_is_refused_before_a_write() {
 }
 
 #[tokio::test]
+async fn frozen_space_blocks_ingest_step_judge_with_zero_calls_and_zero_writes() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let fixture = Fixture::open().await;
+    let import = fixture.import("batch.judge.frozen", &[DOC_A]).await;
+    let judge_calls = Arc::new(AtomicUsize::new(0));
+    let calls_ref = Arc::clone(&judge_calls);
+    let judge = Arc::new(mindcore_spi::SystemOneJsonJudge::new(move |_| {
+        let calls_ref = Arc::clone(&calls_ref);
+        async move {
+            calls_ref.fetch_add(1, Ordering::SeqCst);
+            Err(mindcore_spi::SpiError::JudgeFailed(
+                "judge must never be called on a frozen space".into(),
+            ))
+        }
+    }));
+    let handle = fixture
+        .start("run.judge.frozen", &import)
+        .await
+        .with_judge(judge);
+    let before_chunks: Vec<(String, String)> = sqlx::query_as(
+        "SELECT chunk_id, state FROM ingest_chunks WHERE space_id = ? ORDER BY chunk_id",
+    )
+    .bind(fixture.mind.as_str())
+    .fetch_all(&mut *fixture.store.connection().acquire().await.expect("conn"))
+    .await
+    .expect("read chunks before");
+
+    fixture
+        .execute("UPDATE memory_spaces SET status = 'frozen' WHERE space_id = ?")
+        .await;
+    let refused_step = refused(handle.ingest_step("run.judge.frozen").await);
+    assert_eq!(refused_step.code, SpokeRejectCode::SpaceFrozen);
+    assert_eq!(
+        judge_calls.load(Ordering::SeqCst),
+        0,
+        "frozen space must refuse before any Judge call"
+    );
+
+    let after_chunks: Vec<(String, String)> = sqlx::query_as(
+        "SELECT chunk_id, state FROM ingest_chunks WHERE space_id = ? ORDER BY chunk_id",
+    )
+    .bind(fixture.mind.as_str())
+    .fetch_all(&mut *fixture.store.connection().acquire().await.expect("conn"))
+    .await
+    .expect("read chunks after");
+    assert_eq!(
+        before_chunks, after_chunks,
+        "frozen space must make zero ingest_chunks writes"
+    );
+}
+
+fn access_none_judge_json() -> String {
+    let conf = mindcore_spi::choice_confidence(0.95, 5);
+    json!({
+        "model": "jev-1.16.0-test",
+        "answers": {
+            mindcore_spi::INGEST_ACCESS_Q_KIND: {
+                "type": "choice",
+                "choice": "none",
+                "confidence": conf,
+                "probabilities": {
+                    "experienced": 0.0125,
+                    "learned": 0.0125,
+                    "receipt": 0.0125,
+                    "own_record": 0.0125,
+                    "none": 0.95
+                }
+            },
+            mindcore_spi::INGEST_ACCESS_Q_COMPANION: { "type": "noul", "noul": 0.96 },
+            mindcore_spi::INGEST_ACCESS_Q_PROMPT_INJECTION: { "type": "noul", "noul": 0.01 },
+            mindcore_spi::INGEST_ACCESS_L2_AMBIGUITY_REDLINE: { "type": "noul", "noul": 0.01 }
+        },
+        "usage": { "input_tokens": 64, "output_tokens": 12 }
+    })
+    .to_string()
+}
+
+#[tokio::test]
+async fn active_space_ingest_step_judge_records_journal_provenance() {
+    let fixture = Fixture::open().await;
+    let import = fixture.import("batch.judge.prov", &[DOC_A]).await;
+    let judge = Arc::new(mindcore_spi::SystemOneJsonJudge::new(|_| async {
+        Ok(access_none_judge_json())
+    }));
+    let handle = fixture
+        .start("run.judge.prov", &import)
+        .await
+        .with_judge(judge);
+
+    let step = ok(handle.ingest_step("run.judge.prov").await);
+    assert!(
+        matches!(step, IngestStep::Needs(ref req) if req.role == IngestRole::Synthesis),
+        "expected access:none short-circuit to advance past Access/Extractor/Reviewer to Synthesis, got {step:?}"
+    );
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT op, result_json FROM memory_journal \
+         WHERE space_id = ? AND op = 'mindcore.judge.decision'",
+    )
+    .bind(fixture.mind.as_str())
+    .fetch_all(&mut *fixture.store.connection().acquire().await.expect("conn"))
+    .await
+    .expect("read judge provenance");
+    assert_eq!(rows.len(), 1, "expected one ingest judge provenance row");
+    let prov: Value = serde_json::from_str(&rows[0].1).expect("valid provenance json");
+    assert_eq!(prov["model"], "jev-1.16.0-test");
+    assert!(prov["contract_digest"]
+        .as_str()
+        .is_some_and(|d| !d.is_empty()));
+    assert_eq!(prov["usage"]["input_tokens"], 64);
+    assert_eq!(prov["usage"]["output_tokens"], 12);
+    assert_eq!(prov["escalated"], false);
+    assert_eq!(prov["route"], "judge_ingest_access_none");
+    assert!(prov["target_id"].as_str().is_some_and(|id| !id.is_empty()));
+}
+
+#[tokio::test]
+async fn revoking_grant_during_judge_call_fails_closed_with_zero_checkpoint_writes() {
+    let fixture = Fixture::open().await;
+    let import = fixture.import("batch.judge.toctou", &[DOC_A]).await;
+    let conn = fixture.store.connection().clone();
+    let space_id = fixture.mind.clone();
+    let judge = Arc::new(mindcore_spi::SystemOneJsonJudge::new(move |_| {
+        let conn = conn.clone();
+        let space_id = space_id.clone();
+        async move {
+            sqlx::query(
+                "UPDATE memory_grants SET revoked_at = '2026-12-01T00:00:00Z' WHERE space_id = ?",
+            )
+            .bind(&space_id)
+            .execute(&mut *conn.acquire().await.expect("conn"))
+            .await
+            .expect("revoke grant during async judge call");
+            Ok(access_none_judge_json())
+        }
+    }));
+    let handle = fixture
+        .start("run.judge.toctou", &import)
+        .await
+        .with_judge(judge);
+    let refused_step = refused(handle.ingest_step("run.judge.toctou").await);
+    assert_eq!(refused_step.code, SpokeRejectCode::NotAuthorized);
+
+    let access_rows: Vec<(Option<String>,)> =
+        sqlx::query_as("SELECT access_json FROM ingest_chunks WHERE space_id = ?")
+            .bind(fixture.mind.as_str())
+            .fetch_all(&mut *fixture.store.connection().acquire().await.expect("conn"))
+            .await
+            .expect("read ingest_chunks");
+    assert!(
+        access_rows.iter().all(|(access,)| access.is_none()),
+        "revoking grant during Judge call must leave zero access checkpoints"
+    );
+}
+
+#[tokio::test]
+async fn losing_write_cap_or_archiving_subject_blocks_judge_checkpoint() {
+    // 1. Recall-only grant (no knowledge_write) must be rejected with zero access writes.
+    let fixture = Fixture::open().await;
+    let import = fixture.import("batch.judge.recall_only", &[DOC_A]).await;
+    let conn = fixture.store.connection().clone();
+    let space_id = fixture.mind.clone();
+    let judge = Arc::new(mindcore_spi::SystemOneJsonJudge::new(move |_| {
+        let conn = conn.clone();
+        let space_id = space_id.clone();
+        async move {
+            sqlx::query(
+                "UPDATE memory_grants SET capabilities_json = '[\"recall\"]' WHERE space_id = ?",
+            )
+            .bind(&space_id)
+            .execute(&mut *conn.acquire().await.expect("conn"))
+            .await
+            .expect("downgrade grant during judge call");
+            Ok(access_none_judge_json())
+        }
+    }));
+    let handle = fixture
+        .start("run.judge.recall_only", &import)
+        .await
+        .with_judge(judge);
+    assert_eq!(
+        refused(handle.ingest_step("run.judge.recall_only").await).code,
+        SpokeRejectCode::NotAuthorized
+    );
+    let access_rows: Vec<(Option<String>,)> =
+        sqlx::query_as("SELECT access_json FROM ingest_chunks WHERE space_id = ?")
+            .bind(fixture.mind.as_str())
+            .fetch_all(&mut *fixture.store.connection().acquire().await.expect("conn"))
+            .await
+            .expect("read ingest_chunks");
+    assert!(access_rows.iter().all(|(a,)| a.is_none()));
+
+    // 2. Archived subject must be rejected by verify_ingest_write_admission.
+    let fixture2 = Fixture::open().await;
+    let import2 = fixture2.import("batch.judge.archived", &[DOC_A]).await;
+    let subject_id = fixture2.profile.subject_id.clone();
+    sqlx::query(
+        "UPDATE memory_subjects SET status = 'archived' WHERE space_id = ? AND subject_id = ?",
+    )
+    .bind(fixture2.mind.as_str())
+    .bind(&subject_id)
+    .execute(&mut *fixture2.store.connection().acquire().await.expect("conn"))
+    .await
+    .expect("archive subject");
+    let judge2 = Arc::new(mindcore_spi::SystemOneJsonJudge::new(|_| async {
+        Err(mindcore_spi::SpiError::JudgeFailed(
+            "judge must not run for archived subject".into(),
+        ))
+    }));
+    let handle2 = fixture2
+        .start("run.judge.archived", &import2)
+        .await
+        .with_judge(judge2);
+    assert_eq!(
+        refused(handle2.ingest_step("run.judge.archived").await).code,
+        SpokeRejectCode::NotAuthorized
+    );
+}
+
+#[tokio::test]
+async fn multi_claim_ingest_judge_provenance_writes_distinct_receipts_and_reviewer_output_json() {
+    let fixture = Fixture::open().await;
+    let prov_a = mindcore_spi::JudgeProvenance {
+        model: "jev-1.16.0-test".into(),
+        contract_digest: "dig".into(),
+        usage: mindcore_spi::JudgeUsage {
+            input_tokens: 10,
+            output_tokens: 2,
+        },
+        escalated: false,
+        escalation_reason: None,
+        route: "judge_ingest_review_accept".into(),
+        signals: Default::default(),
+    };
+    let prov_b = mindcore_spi::JudgeProvenance {
+        usage: mindcore_spi::JudgeUsage {
+            input_tokens: 14,
+            output_tokens: 3,
+        },
+        ..prov_a.clone()
+    };
+    crate::ingest::record_ingest_judge_provenance(
+        &fixture.authority.connection,
+        fixture.mind.as_str(),
+        &fixture.profile.subject_id,
+        OWNER,
+        "run.multi",
+        "chk_1",
+        0,
+        &prov_a,
+    )
+    .await
+    .expect("insert first claim provenance");
+    crate::ingest::record_ingest_judge_provenance(
+        &fixture.authority.connection,
+        fixture.mind.as_str(),
+        &fixture.profile.subject_id,
+        OWNER,
+        "run.multi",
+        "chk_1",
+        1,
+        &prov_b,
+    )
+    .await
+    .expect("insert second claim provenance");
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(DISTINCT receipt_id) FROM memory_journal \
+         WHERE space_id = ? AND op = 'mindcore.judge.decision' AND idempotency_key = 'run.multi'",
+    )
+    .bind(fixture.mind.as_str())
+    .fetch_one(&mut *fixture.authority.connection.acquire().await.expect("conn"))
+    .await
+    .expect("count receipts");
+    assert_eq!(
+        count, 2,
+        "two claims in the same chunk sharing one route must keep distinct provenance receipts"
+    );
+}
+
+#[tokio::test]
+async fn archived_subject_preserves_legacy_ingest_step_without_judge_and_blocks_with_judge() {
+    let fixture = Fixture::open().await;
+    let import = fixture.import("batch.legacy.equiv", &[DOC_A]).await;
+    let subject_id = fixture.profile.subject_id.clone();
+    let handle = fixture.start("run.legacy.equiv", &import).await;
+    sqlx::query(
+        "UPDATE memory_subjects SET status = 'archived' WHERE space_id = ? AND subject_id = ?",
+    )
+    .bind(fixture.mind.as_str())
+    .bind(&subject_id)
+    .execute(&mut *fixture.store.connection().acquire().await.expect("conn"))
+    .await
+    .expect("archive subject");
+
+    // Legacy `judge: None` preserves exact base behavior (`Ok(IngestStep::Needs(_))`).
+    let legacy_step = ok(handle.ingest_step("run.legacy.equiv").await);
+    assert!(matches!(legacy_step, IngestStep::Needs(_)));
+
+    // With `Judge` attached, strict admission fails closed with 0 Judge calls and 0 writes.
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let calls_ref = Arc::clone(&calls);
+    let judge = Arc::new(mindcore_spi::SystemOneJsonJudge::new(move |_| {
+        let calls_ref = Arc::clone(&calls_ref);
+        async move {
+            calls_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(access_none_judge_json())
+        }
+    }));
+    let judge_handle = handle.with_judge(judge);
+    assert_eq!(
+        refused(judge_handle.ingest_step("run.legacy.equiv").await).code,
+        SpokeRejectCode::NotAuthorized
+    );
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn judgment_review_fast_path_handles_document_id_none_without_kind_field() {
+    let payload = json!({
+        "leg": "judgments",
+        "batch_items": [{ "id": "item_1", "text": "The gate closes at dusk." }],
+        "current_judgments": [],
+        "judgments": [{
+            "index": 0,
+            "target": "gate schedule",
+            "statement": "The gate closes at dusk.",
+            "as_of": "2026-01-01",
+            "supersedes": null,
+            "evidence": ["item_1"]
+        }]
+    })
+    .to_string();
+    let judge = mindcore_spi::SystemOneJsonJudge::new(|_| async {
+        Ok(json!({
+            "model": "jev-1.16.0-test",
+            "answers": {
+                mindcore_spi::INGEST_REVIEW_Q_SUPPORTED: { "type": "noul", "noul": 0.94 },
+                mindcore_spi::INGEST_REVIEW_Q_NEEDS_REVISION: { "type": "noul", "noul": 0.04 },
+                mindcore_spi::INGEST_REVIEW_Q_CONTRADICTS: { "type": "noul", "noul": 0.02 },
+                mindcore_spi::INGEST_REVIEW_Q_PROMPT_INJECTION: { "type": "noul", "noul": 0.01 },
+                mindcore_spi::INGEST_REVIEW_L2_UNGROUNDED_REDLINE: { "type": "noul", "noul": 0.01 },
+            },
+            "usage": { "input_tokens": 55, "output_tokens": 11 }
+        })
+        .to_string())
+    });
+    let (reply, provenances) = crate::ingest::try_judge_ingest_review(&judge, &payload, false)
+        .await
+        .expect("judgment review eval")
+        .expect("accept fast-path for judgment review");
+    assert_eq!(reply["decisions"][0]["action"], "accept");
+    assert!(
+        reply["decisions"][0].get("kind").is_none(),
+        "reviewer_schema_for(false) must omit `kind`"
+    );
+    assert_eq!(provenances.len(), 1);
+    assert_eq!(provenances[0].route, "judge_ingest_review_accept");
+}
+
+#[tokio::test]
+async fn ingest_step_judgment_review_judge_commits_without_deadlock() {
+    let fixture = Fixture::open().await;
+    let import = fixture.import("batch.judge.jrev", &[DOC_A]).await;
+    let handle = fixture.start("run.judge.jrev", &import).await;
+
+    // Drive with scripted answers until the run pauses at `IngestRole::Reviewer` (`document_id: None`).
+    let mut step = ok(handle.ingest_step("run.judge.jrev").await);
+    loop {
+        match step {
+            IngestStep::Needs(ref req)
+                if req.role == IngestRole::Reviewer && req.document_id.is_none() =>
+            {
+                break;
+            }
+            IngestStep::Needs(ref req) if req.role == IngestRole::Synthesis => {
+                let payload: Value =
+                    serde_json::from_str(&req.payload).expect("valid synthesis payload");
+                let item_id = payload["batch_items"][0]["id"]
+                    .as_str()
+                    .expect("settled batch item id");
+                let as_of = payload["batch_items"][0]["as_of"]
+                    .as_str()
+                    .expect("settled batch item as_of");
+                let reply = RoleReply::Output(json!({
+                    "judgments": [{
+                        "target": "pine cone yield",
+                        "statement": "The pine cone yield is good.",
+                        "as_of": as_of,
+                        "supersedes": null,
+                        "evidence": [item_id],
+                    }]
+                }));
+                step = ok(handle
+                    .ingest_answer("run.judge.jrev", &req.call_id, &reply)
+                    .await);
+            }
+            IngestStep::Needs(ref req) => {
+                let reply = scripted(req);
+                step = ok(handle
+                    .ingest_answer("run.judge.jrev", &req.call_id, &reply)
+                    .await);
+            }
+            IngestStep::Finished(status) => {
+                panic!("run finished before reaching judgment review: {status:?}");
+            }
+        }
+    }
+
+    // Attach `Judge` and complete the judgment-review step through `checkpoint_atomic_for_judge`.
+    let judge = Arc::new(mindcore_spi::SystemOneJsonJudge::new(|_| async {
+        Ok(json!({
+            "model": "jev-1.16.0-test",
+            "answers": {
+                mindcore_spi::INGEST_REVIEW_Q_SUPPORTED: { "type": "noul", "noul": 0.94 },
+                mindcore_spi::INGEST_REVIEW_Q_NEEDS_REVISION: { "type": "noul", "noul": 0.04 },
+                mindcore_spi::INGEST_REVIEW_Q_CONTRADICTS: { "type": "noul", "noul": 0.02 },
+                mindcore_spi::INGEST_REVIEW_Q_PROMPT_INJECTION: { "type": "noul", "noul": 0.01 },
+                mindcore_spi::INGEST_REVIEW_L2_UNGROUNDED_REDLINE: { "type": "noul", "noul": 0.01 },
+            },
+            "usage": { "input_tokens": 55, "output_tokens": 11 }
+        })
+        .to_string())
+    }));
+    let judge_handle = handle.with_judge(judge);
+    let final_step = ok(judge_handle.ingest_step("run.judge.jrev").await);
+    assert!(
+        matches!(final_step, IngestStep::Finished(_)),
+        "judgment review Judge fast-path should commit without deadlock and finish run, got {final_step:?}"
+    );
+    let batch_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM ingest_batches WHERE space_id = ? AND run_id = 'run.judge.jrev'",
+    )
+    .bind(fixture.mind.as_str())
+    .fetch_one(&mut *fixture.store.connection().acquire().await.expect("conn"))
+    .await
+    .expect("count ingest_batches");
+    assert!(
+        batch_count >= 2,
+        "expected synthesis + judgment review batch rows"
+    );
+    let prov_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM memory_journal \
+         WHERE space_id = ? AND op = 'mindcore.judge.decision' AND idempotency_key = 'run.judge.jrev'",
+    )
+    .bind(fixture.mind.as_str())
+    .fetch_one(&mut *fixture.store.connection().acquire().await.expect("conn"))
+    .await
+    .expect("count provenance rows");
+    assert!(prov_count >= 1, "expected judgment review provenance row");
+}
+
+#[tokio::test]
+async fn split_and_context_restricted_grants_block_ingest_step_judge() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    // Case 1: knowledge_read and knowledge_write split across two separate grants.
+    let fixture = Fixture::open().await;
+    let import = fixture.import("batch.judge.split", &[DOC_A]).await;
+    let judge_calls = Arc::new(AtomicUsize::new(0));
+    let calls_ref = Arc::clone(&judge_calls);
+    let judge = Arc::new(mindcore_spi::SystemOneJsonJudge::new(move |_| {
+        let calls_ref = Arc::clone(&calls_ref);
+        async move {
+            calls_ref.fetch_add(1, Ordering::SeqCst);
+            Ok(access_none_judge_json())
+        }
+    }));
+    let handle = fixture
+        .start("run.judge.split", &import)
+        .await
+        .with_judge(judge);
+    {
+        let mut conn = fixture.store.connection().acquire().await.expect("conn");
+        sqlx::query("DELETE FROM memory_grants WHERE space_id = ? AND principal_id = ?")
+            .bind(fixture.mind.as_str())
+            .bind(OWNER)
+            .execute(&mut *conn)
+            .await
+            .expect("clear grants");
+        sqlx::query(
+            "INSERT INTO memory_grants \
+             (grant_id, space_id, subject_id, principal_id, capabilities_json, context_ids_json, \
+              shared_access, expires_at, revoked_at, revision, created_at) \
+             VALUES ('g_read', ?, NULL, ?, '[\"knowledge_read\"]', '[]', 0, NULL, NULL, 1, '2026-01-01T00:00:00Z'), \
+                    ('g_write', ?, NULL, ?, '[\"knowledge_write\"]', '[]', 0, NULL, NULL, 1, '2026-01-01T00:00:00Z')",
+        )
+        .bind(fixture.mind.as_str())
+        .bind(OWNER)
+        .bind(fixture.mind.as_str())
+        .bind(OWNER)
+        .execute(&mut *conn)
+        .await
+        .expect("insert split grants");
+    }
+    let refused_split = refused(handle.ingest_step("run.judge.split").await);
+    assert_eq!(refused_split.code, SpokeRejectCode::NotAuthorized);
+    assert_eq!(judge_calls.load(Ordering::SeqCst), 0);
+
+    // Case 2: single grant carrying both capabilities but restricted to one context.
+    {
+        let mut conn = fixture.store.connection().acquire().await.expect("conn");
+        sqlx::query("DELETE FROM memory_grants WHERE space_id = ? AND principal_id = ?")
+            .bind(fixture.mind.as_str())
+            .bind(OWNER)
+            .execute(&mut *conn)
+            .await
+            .expect("clear grants");
+        sqlx::query(
+            "INSERT INTO memory_grants \
+             (grant_id, space_id, subject_id, principal_id, capabilities_json, context_ids_json, \
+              shared_access, expires_at, revoked_at, revision, created_at) \
+             VALUES ('g_ctx', ?, NULL, ?, '[\"knowledge_read\",\"knowledge_write\"]', '[\"ctx-only\"]', 0, NULL, NULL, 1, '2026-01-01T00:00:00Z')",
+        )
+        .bind(fixture.mind.as_str())
+        .bind(OWNER)
+        .execute(&mut *conn)
+        .await
+        .expect("insert context-restricted grant");
+    }
+    let refused_ctx = refused(handle.ingest_step("run.judge.split").await);
+    assert_eq!(refused_ctx.code, SpokeRejectCode::NotAuthorized);
+    assert_eq!(judge_calls.load(Ordering::SeqCst), 0);
+
+    let written_access: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM ingest_chunks WHERE space_id = ? AND run_id = 'run.judge.split' AND access_json IS NOT NULL",
+    )
+    .bind(fixture.mind.as_str())
+    .fetch_one(&mut *fixture.store.connection().acquire().await.expect("conn"))
+    .await
+    .expect("count access checkpoints");
+    assert_eq!(written_access, 0);
+}
+
+#[tokio::test]
+async fn judge_checkpoint_rolls_back_atomically_when_provenance_write_fails() {
+    let fixture = Fixture::open().await;
+    let import = fixture.import("batch.judge.atomic", &[DOC_A]).await;
+    let judge = Arc::new(mindcore_spi::SystemOneJsonJudge::new(|_| async {
+        Ok(access_none_judge_json())
+    }));
+    let handle = fixture
+        .start("run.judge.atomic", &import)
+        .await
+        .with_judge(judge);
+    {
+        let mut conn = fixture.store.connection().acquire().await.expect("conn");
+        sqlx::query(
+            "CREATE TRIGGER fail_judge_provenance BEFORE INSERT ON memory_journal \
+             WHEN NEW.op = 'mindcore.judge.decision' \
+             BEGIN SELECT RAISE(ABORT, 'injected provenance failure'); END;",
+        )
+        .execute(&mut *conn)
+        .await
+        .expect("create fail trigger");
+    }
+    let rejected = refused(handle.ingest_step("run.judge.atomic").await);
+    assert_eq!(rejected.code, SpokeRejectCode::InternalError);
+
+    let written_access: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM ingest_chunks WHERE space_id = ? AND run_id = 'run.judge.atomic' AND access_json IS NOT NULL",
+    )
+    .bind(fixture.mind.as_str())
+    .fetch_one(&mut *fixture.store.connection().acquire().await.expect("conn"))
+    .await
+    .expect("count access checkpoints");
+    assert_eq!(
+        written_access, 0,
+        "checkpoint write must roll back when provenance insert fails"
+    );
+
+    let prov_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM memory_journal WHERE space_id = ? AND op = 'mindcore.judge.decision'",
+    )
+    .bind(fixture.mind.as_str())
+    .fetch_one(&mut *fixture.store.connection().acquire().await.expect("conn"))
+    .await
+    .expect("count provenance rows");
+    assert_eq!(prov_count, 0);
+}
+
+#[tokio::test]
 async fn an_abandoned_run_is_terminal_and_a_peer_cannot_read_or_seize_it() {
     let fixture = Fixture::open().await;
     let import = fixture.import("batch.abandon", &[DOC_A]).await;

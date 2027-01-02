@@ -21,9 +21,10 @@ use mindcore_base::ir::{
 };
 use mindcore_spi::{
     page_fact, AbsorbEscalation, AbsorbSnapshot, CandidateLifecycle, CaptureOutcome,
-    CapturedCandidate, CitedRecord, ConsolidateSnapshot, EmbeddingIdentity, KnowledgePack,
-    KnowledgePin, KnowledgeReadPlan, PageFact, PageVector, PageVectors, RecallSnapshot, RecordFill,
-    SettledRecord, SettledRevision, SnapshotFact, SpiError, WorkflowBinding,
+    CapturedCandidate, CitedRecord, ConsolidateSnapshot, EmbeddingIdentity, JudgeProvenance,
+    KnowledgePack, KnowledgePin, KnowledgeReadPlan, PageFact, PageVector, PageVectors,
+    RecallSnapshot, RecordFill, SettledRecord, SettledRevision, SnapshotFact, SpiError,
+    WorkflowBinding,
 };
 #[cfg(feature = "deliberation")]
 use mindcore_spi::{CognitionCommit, CognitionReceipt, DeliberateOutcome, DeliberateSnapshot};
@@ -66,6 +67,9 @@ const ABSORB_DECISION_OP: &str = "mindcore.absorb.decision";
 
 /// The journal op of a durable escalation marker recorded during `absorb_pending`.
 const ABSORB_ESCALATION_OP: &str = "mindcore.absorb.escalation";
+
+/// The journal op of a zero-migration judge decision provenance marker.
+const JUDGE_DECISION_OP: &str = "mindcore.judge.decision";
 
 /// The journal op of a durable escalation dismissal marker.
 const ESCALATION_DISMISSED_OP: &str = "mindcore.escalation.dismissed";
@@ -2326,6 +2330,173 @@ impl WorkflowBinding for MemoryWorkflowBinding {
         .await;
         finish_transaction!(transaction, loaded, |_, error| internal(format!(
             "absorb escalation read transaction could not commit: {error}"
+        )))
+    }
+
+    async fn record_judge_provenance(
+        &self,
+        principal: &Principal,
+        space_id: &str,
+        subject_id: &str,
+        idempotency_key: &str,
+        target_id: &str,
+        provenance: &JudgeProvenance,
+    ) -> Result<(), SpiError> {
+        let requester = principal_id(principal);
+        let space = SpaceId::new(space_id.to_string());
+        let now = crate::spoke::policy::timestamp(Utc::now());
+        let digest = blake3::hash(
+            format!(
+                "{space_id}:{subject_id}:{idempotency_key}:{target_id}:{}:{}",
+                provenance.model, provenance.route
+            )
+            .as_bytes(),
+        )
+        .to_hex();
+        let receipt_id = format!("jdg_{}", &digest.as_str()[..24]);
+        let mut result = serde_json::to_value(provenance)
+            .map_err(|error| internal(format!("judge provenance could not be encoded: {error}")))?;
+        if let Some(object) = result.as_object_mut() {
+            object.insert("target_id".to_string(), json!(target_id));
+        }
+        let mut lease = self.lease().await?;
+        let mut transaction = Self::begin(&mut lease, "BEGIN IMMEDIATE").await?;
+        let recorded = async {
+            self.adapter
+                .require_space_grants(&mut transaction, principal, space_id, &["recall"])
+                .await?;
+            // Match `review_candidate` write admission before mutating `memory_candidates` or
+            // persisting a direct-settlement (`!escalated`) receipt on a candidate row.
+            let candidate_head = SqliteMemoryRepository
+                .candidate_head(&mut transaction, &space, target_id)
+                .await
+                .map_err(|error| internal(format!("candidate head could not be read: {error}")))?;
+            let can_mirror_candidate = if let Some(head) = candidate_head.as_ref() {
+                let auth_now = Utc::now();
+                let grant_rows =
+                    mindcore_sqlite::decodable_grants(&mut transaction, &space, Some(requester))
+                        .await
+                        .map_err(|error| {
+                            internal(format!("candidate write grants could not be read: {error}"))
+                        })?;
+                let live_grants = admission::live_wire_grants(&grant_rows, auth_now)
+                    .map_err(|reject| internal(reject.into_spoke().message))?;
+                let write_reqs = [
+                    admission::placement_requirement(
+                        "review",
+                        &head.subject_id,
+                        &head.capture_scope,
+                    ),
+                    admission::placement_requirement(
+                        "records_write",
+                        &head.subject_id,
+                        &head.capture_scope,
+                    ),
+                ];
+                let space_writable = SqliteMemoryRepository
+                    .space(&mut transaction, &space)
+                    .await
+                    .map_err(|error| internal(format!("space state could not be read: {error}")))?
+                    .is_some_and(|row| row.status != "frozen");
+                let has_write_grant = admission::one_grant_covers(
+                    &live_grants,
+                    requester,
+                    space_id,
+                    auth_now,
+                    &write_reqs,
+                );
+                if !provenance.escalated && (!space_writable || !has_write_grant) {
+                    // Defer freeze/coverage refusal to `review_candidate`/`update_candidate` so
+                    // canonical concealed `NotFound` / `SpaceFrozen` codes remain intact without
+                    // mutating `memory_candidates` or persisting an unapplied direct-settlement row.
+                    return Ok(());
+                }
+                space_writable && has_write_grant && !provenance.escalated
+            } else {
+                false
+            };
+            let marker = MemoryJournalRow {
+                seq: 0,
+                receipt_id: receipt_id.clone(),
+                space_id: space.clone(),
+                subject_id: SubjectId::new(subject_id.to_string()),
+                requester: CallerId::new(requester),
+                operation: JUDGE_DECISION_OP.to_string(),
+                idempotency_key: Some(idempotency_key.to_string()),
+                state: "applied".to_string(),
+                targets: Vec::new(),
+                result: Some(result),
+                created_at: now.clone(),
+                updated_at: now,
+            };
+            if SqliteMemoryRepository
+                .journal_intent(&mut transaction, &space, &receipt_id)
+                .await
+                .map_err(|error| internal(format!("judge provenance could not be read: {error}")))?
+                .is_none()
+            {
+                SqliteMemoryRepository
+                    .insert_journal_intent(&mut transaction, &marker)
+                    .await
+                    .map_err(|error| {
+                        internal(format!("judge provenance could not be written: {error}"))
+                    })?;
+            }
+            // Mirror compact non-breaking provenance into `extensions_json` on matching candidate
+            // rows only under verified write authority (zero migration; `0027_memory_extensions.sql`).
+            if can_mirror_candidate {
+                let existing_ext: Option<String> = sqlx::query_scalar(
+                    "SELECT extensions_json FROM memory_candidates \
+                     WHERE space_id = ?1 AND candidate_id = ?2",
+                )
+                .bind(space_id)
+                .bind(target_id)
+                .fetch_optional(&mut **transaction)
+                .await
+                .map_err(|error| {
+                    internal(format!("candidate extensions could not be read: {error}"))
+                })?;
+                if let Some(raw_ext) = existing_ext {
+                    let mut ext_obj: Map<String, Value> =
+                        serde_json::from_str(&raw_ext).map_err(|error| {
+                            internal(format!("candidate extensions invalid: {error}"))
+                        })?;
+                    let mindcore_entry = ext_obj
+                        .entry("mindcore".to_string())
+                        .or_insert_with(|| Value::Object(Map::new()));
+                    if let Some(mindcore_map) = mindcore_entry.as_object_mut() {
+                        mindcore_map.insert(
+                            "judge".to_string(),
+                            json!({
+                                "model": provenance.model,
+                                "contract_digest": provenance.contract_digest,
+                                "escalated": provenance.escalated,
+                                "receipt": receipt_id,
+                            }),
+                        );
+                    }
+                    let updated_ext = serde_json::to_string(&ext_obj).map_err(|error| {
+                        internal(format!("candidate extensions encode failed: {error}"))
+                    })?;
+                    sqlx::query(
+                        "UPDATE memory_candidates SET extensions_json = ?1 \
+                         WHERE space_id = ?2 AND candidate_id = ?3",
+                    )
+                    .bind(updated_ext)
+                    .bind(space_id)
+                    .bind(target_id)
+                    .execute(&mut **transaction)
+                    .await
+                    .map_err(|error| {
+                        internal(format!("candidate extensions update failed: {error}"))
+                    })?;
+                }
+            }
+            Ok(())
+        }
+        .await;
+        finish_transaction!(transaction, recorded, |_, error| internal(format!(
+            "judge provenance transaction could not commit: {error}"
         )))
     }
 

@@ -1643,6 +1643,7 @@ async fn connect_absorb_and_deliberate_refuse_write_lint_violations() {
             policy_hook: None,
             prompt_extensions: &[],
             services: fixture.store.host_services(),
+            judge: None,
         };
         let error = workflows
             .absorb(&principal, &request, None, &caps)

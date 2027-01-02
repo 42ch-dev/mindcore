@@ -2899,6 +2899,7 @@ mod tests {
         MindCapabilities {
             embedder: None,
             reasoner: None,
+            judge: None,
             router: None,
             policy_hook: None,
             prompt_extensions: &[],

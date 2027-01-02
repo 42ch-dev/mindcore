@@ -399,7 +399,7 @@ impl<'a> Session<'a> {
     }
 
     /// The JCS digest of the review payload one batch's synthesis produces, recomputed on resume.
-    fn review_input_digest(
+    pub(super) fn review_input_digest(
         &self,
         inputs: &BatchInputs,
         validated: &[ValidatedJudgment],

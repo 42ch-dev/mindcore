@@ -53,6 +53,7 @@ fn bare_caps() -> MindCapabilities<'static> {
         policy_hook: None,
         prompt_extensions: &[],
         services: bare_services(),
+        judge: None,
     }
 }
 /// The host timer a tokio-driven fixture supplies: a hung provider still ends at

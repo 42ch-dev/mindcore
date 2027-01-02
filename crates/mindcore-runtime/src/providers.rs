@@ -9,8 +9,8 @@ use std::sync::Arc;
 use serde_json::{Map, Value};
 
 use mindcore_spi::{
-    DomainLens, Embedder, HostServices, MindCapabilities, PolicyHook, PromptExtension, Reasoner,
-    SpiError,
+    DomainLens, Embedder, HostServices, Judge, MindCapabilities, PolicyHook, PromptExtension,
+    Reasoner, SpiError,
 };
 use spoke_operations::{SpokeReject, SpokeRejectCode};
 
@@ -18,12 +18,19 @@ use spoke_operations::{SpokeReject, SpokeRejectCode};
 ///
 /// Held as owned handles so a handler can live for the whole responder session; each call borrows
 /// them into [`MindCapabilities`].
+///
+/// `OD-002` `#[non_exhaustive]` evaluation: kept directly constructible with
+/// `..Default::default()` in the `0.x` minor bump (preferring [`Self::with_judge`]
+/// and [`Default`] for forward compatibility), while [`mindcore_spi::JudgeQuestion`]
+/// and [`mindcore_spi::JudgeAnswer`] are `#[non_exhaustive]` for wire extensibility.
 #[derive(Clone)]
 pub struct MindProviders {
     /// Embedding capability, when the host provides one.
     pub embedder: Option<Arc<dyn Embedder>>,
     /// Structured-reasoning capability, when the host provides one.
     pub reasoner: Option<Arc<dyn Reasoner>>,
+    /// System One decision-model capability, when the host provides one.
+    pub judge: Option<Arc<dyn Judge>>,
     /// Settlement policy hook; the workflow's default policy when `None`.
     pub policy_hook: Option<Arc<dyn PolicyHook>>,
     /// Domain lens applied to absorb and deliberate.
@@ -38,6 +45,7 @@ impl Default for MindProviders {
         Self {
             embedder: None,
             reasoner: None,
+            judge: None,
             policy_hook: None,
             lens: None,
             prompt_extensions: Vec::new(),
@@ -46,6 +54,13 @@ impl Default for MindProviders {
 }
 
 impl MindProviders {
+    /// Attach a System One decision-model [`Judge`] capability to this provider set.
+    #[must_use]
+    pub fn with_judge(mut self, judge: Arc<dyn Judge>) -> Self {
+        self.judge = Some(judge);
+        self
+    }
+
     /// Append one Layer 3 prompt extension to this provider set.
     pub fn with_prompt_extension(mut self, extension: PromptExtension) -> Self {
         self.prompt_extensions.push(extension);
@@ -68,6 +83,7 @@ impl MindProviders {
             router: None,
             embedder: self.embedder.as_deref(),
             reasoner: self.reasoner.as_deref(),
+            judge: self.judge.as_deref(),
             policy_hook: self.policy_hook.as_deref(),
             prompt_extensions: &self.prompt_extensions,
             services,
@@ -96,6 +112,9 @@ pub fn workflow_reject(error: SpiError) -> SpokeReject {
         SpiError::RouterUnavailable => workflow_internal("router_unavailable"),
         SpiError::ReasonerFailed(_) => workflow_internal("reasoner_failed"),
         SpiError::InvalidReasonerOutput(_) => workflow_internal("invalid_reasoner_output"),
+        SpiError::JudgeUnavailable => workflow_internal("judge_unavailable"),
+        SpiError::JudgeFailed(_) => workflow_internal("judge_failed"),
+        SpiError::InvalidJudgeOutput(_) => workflow_internal("invalid_judge_output"),
     }
 }
 
