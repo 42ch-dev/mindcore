@@ -2034,10 +2034,12 @@ impl<'a> Session<'a> {
 
 /// Pre-classify an `IngestRole::Access` request using `judge`.
 ///
-/// Short-circuits only high-certainty `access: "none"` (which requires no
-/// verbatim `anchors` or `date_quote`). Every other access class, weak
-/// companion Noul, redline, or uncertain band returns `Ok(None)` so the caller
-/// falls back to `Reasoner`. Judge errors propagate unchanged.
+/// Short-circuits only when companion `Noul` `any_access_fits` falls in
+/// `JudgeBand::No` (`ChoiceGate::NoApplicableOption` -> `access: "none"`,
+/// which requires no verbatim `anchors` or `date_quote`). Every substantive
+/// non-`none` access class, uncertain-band companion `Noul`, redline, or
+/// uncertain choice returns `Ok(None)` so the caller falls back to `Reasoner`.
+/// Judge errors propagate unchanged.
 async fn try_judge_ingest_access(
     judge: &dyn mindcore_spi::Judge,
     payload: &str,
@@ -2200,14 +2202,14 @@ mod judge_fast_path_tests {
         let kind = kind.to_string();
         SystemOneJsonJudge::new(move |_| {
             let mut probs = serde_json::Map::new();
-            let rem = (1.0 - p_kind) / 4.0;
-            for opt in ["experienced", "learned", "receipt", "own_record", "none"] {
+            let rem = (1.0 - p_kind) / 3.0;
+            for opt in ["experienced", "learned", "receipt", "own_record"] {
                 probs.insert(
                     opt.to_string(),
                     json!(if opt == kind { p_kind } else { rem }),
                 );
             }
-            let conf = mindcore_spi::choice_confidence(p_kind, 5);
+            let conf = mindcore_spi::choice_confidence(p_kind, 4);
             std::future::ready(Ok(json!({
                 "model": "jev-1.16.0-test",
                 "answers": {
@@ -2280,8 +2282,10 @@ mod judge_fast_path_tests {
         })
         .to_string();
 
+        // Low companion Noul (`any_access_fits: 0.05`) over the 4 substantive options
+        // short-circuits cleanly to `access: "none"`.
         let (none_reply, none_prov) =
-            try_judge_ingest_access(&access_judge("none", 0.92, 0.95), &payload)
+            try_judge_ingest_access(&access_judge("receipt", 0.92, 0.05), &payload)
                 .await
                 .unwrap()
                 .expect("none short-circuit");
@@ -2299,12 +2303,13 @@ mod judge_fast_path_tests {
             "non-none access must escalate for verbatim anchors"
         );
 
-        let weak_comp = try_judge_ingest_access(&access_judge("none", 0.92, 0.05), &payload)
-            .await
-            .unwrap();
+        let uncertain_comp =
+            try_judge_ingest_access(&access_judge("experienced", 0.92, 0.50), &payload)
+                .await
+                .unwrap();
         assert!(
-            weak_comp.is_none(),
-            "weak companion noul must escalate to Reasoner"
+            uncertain_comp.is_none(),
+            "uncertain companion noul must escalate to Reasoner"
         );
     }
 }

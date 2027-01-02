@@ -19,11 +19,13 @@ unit tests in `crates/mindcore-spi` / `crates/mindcore-runtime` and the Wave 2 c
 - `schema`: literal string `"mindcore-judge-eval-v1"`.
 - `model_pin`: symbolic fixture model label representing a resolved versioned model ID returned by
   the backend (never a floating alias).
-- `thresholds`: initial starting policy parameters used to evaluate the fixture cases (matching
-  `.agents/specs/architecture/judge-capability.md`):
-  - `noul_no_max` (`0.3`), `noul_yes_min` (`0.7`)
-  - `choice_companion_noul_min` (`0.7`), `choice_p_max_min` (`0.7`), `choice_margin_ratio_min` (`2.5`)
-  - `score_confidence_min` (`0.5`), `score_boundary_tail_max` (`0.3`)
+- `thresholds`: initial starting policy parameters used to evaluate the fixture cases (aligned
+  with `.agents/specs/architecture/judge-capability.md` and `JudgeThresholds::default()` in
+  `crates/mindcore-spi/src/judge.rs`, with a stricter fixture-level `choice_margin_ratio_min`
+  override for the narrow-margin escalation case):
+  - `noul_no_max` (`0.3`), `noul_yes_min` (`0.7`) (matching `noul_low` / `noul_high`)
+  - `choice_companion_noul_min` (`0.7`), `choice_p_max_min` (`0.7`), `choice_margin_ratio_min` (`2.5`; code default `choice_min_margin_ratio` is `2.0`)
+  - `score_confidence_min` (`0.5`), `score_boundary_tail_max` (`0.3`) (plus code defaults `score_bimodal_edge_mass` `0.25` and `redline_trigger_low` `0.3`, and `companion_noul_low` `0.3` / `companion_noul_high` `0.7`)
   - `owner_close_call_agreement_min` (`0.85`, per `.agents/decisions/autonomy.md` `L0`)
 - `seed_records`: minimal baseline live records referenced by duplicate, contradiction, and
   anti-echo scenarios.
@@ -49,9 +51,13 @@ unit tests in `crates/mindcore-spi` / `crates/mindcore-runtime` and the Wave 2 c
 
 1. **Noul 3-band routing**: clear low (`< 0.3`), clear high (`> 0.7`), inclusive lower/upper band
    edges (`0.3`, `0.7`), and mid-band unsettled (`0.51`).
-2. **Choice + companion null-Noul**: in-domain clear pick, `Access::None` short-circuit,
-   out-of-domain forced pick (`p_max = 0.96` with companion `Noul = 0.02`), low `p_max`, and
-   `p_max` above floor with narrow `p_max / p_second` margin.
+2. **Choice + companion null-Noul**: in-domain clear pick over the four substantive `ingest_access`
+   options (`experienced`, `learned`, `receipt`, `own_record`) paired with companion Noul
+   `any_access_fits`, `Access::None` short-circuit when `any_access_fits` falls below the low band
+   (`0.05` -> `ChoiceGate::NoApplicableOption` -> `IngestAccessJudgeOutcome::NoneShortCircuit`),
+   out-of-domain forced pick (`p_max = 0.96` with companion `Noul = 0.02`, rejected by
+   `evaluate_choice_gate`), low `p_max`, and `p_max` above floor with narrow `p_max / p_second`
+   margin. All valid `Choice` fixture confidences match `choice_confidence(p_max, n)`.
 3. **Choice option-order permutation pairs**: one order-invariant pair and one early-option-bias
    pair where swapping option order flips the selected winner (detected via `choice_order_flip`).
 4. **Score distributions**: bimodal split `(0.5, 0.0, 0.5)`, adjacent boundary-crossing split

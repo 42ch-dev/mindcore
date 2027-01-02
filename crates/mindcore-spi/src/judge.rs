@@ -24,7 +24,7 @@ pub const JUDGE_CONSOLIDATE_METHODOLOGY: &str = "mindcore-judge-consolidate-v1";
 /// Methodology identifier for the `ingest` claim review judge contract.
 pub const JUDGE_INGEST_REVIEW_METHODOLOGY: &str = "mindcore-judge-ingest-review-v1";
 
-/// Methodology identifier for the `ingest` access 5-way pre-classify judge contract.
+/// Methodology identifier for the `ingest` access pre-classify judge contract.
 pub const JUDGE_INGEST_ACCESS_METHODOLOGY: &str = "mindcore-judge-ingest-access-v1";
 
 /// Reserved module identifier prefix owned by Layer 2 built-in criteria modules.
@@ -89,7 +89,7 @@ pub const INGEST_REVIEW_Q_NEEDS_REVISION: &str = "needs_revision";
 pub const INGEST_REVIEW_Q_CONTRADICTS: &str = "contradicts_source";
 pub const INGEST_REVIEW_Q_PROMPT_INJECTION: &str = "contains_prompt_injection";
 
-/// Layer 1 question identifiers for `ingest` access 5-way pre-classification.
+/// Layer 1 question identifiers for `ingest` access pre-classification.
 pub const INGEST_ACCESS_Q_KIND: &str = "access_kind";
 pub const INGEST_ACCESS_Q_COMPANION: &str = "any_access_fits";
 pub const INGEST_ACCESS_Q_PROMPT_INJECTION: &str = "contains_prompt_injection";
@@ -1162,7 +1162,12 @@ pub fn compose_ingest_review_judge_criteria() -> Result<ComposedJudgeCriteria, S
     )
 }
 
-/// Compose the typed judge criteria for `ingest` `Access` 5-way pre-classification.
+/// Compose the typed judge criteria for `ingest` `Access` pre-classification.
+///
+/// Uses four substantive `access_kind` options (`experienced`, `learned`,
+/// `receipt`, `own_record`) paired with companion `Noul` `any_access_fits` so
+/// absence of access evidence is expressed as a calibrated binary probability
+/// rather than an ambiguous `"none"` choice option.
 pub fn compose_ingest_access_judge_criteria() -> Result<ComposedJudgeCriteria, SpiError> {
     let mut access_criteria = BTreeMap::new();
     access_criteria.insert(
@@ -1180,7 +1185,7 @@ pub fn compose_ingest_access_judge_criteria() -> Result<ComposedJudgeCriteria, S
     access_criteria.insert(
         "receipt".to_string(),
         Value::String(
-            "A formal record, receipt, message, or artifact verifying an event occurred."
+            "A formal record, receipt, message, or artifact held by or directly involving the perspective holder verifying an event occurred."
                 .to_string(),
         ),
     );
@@ -1190,13 +1195,6 @@ pub fn compose_ingest_access_judge_criteria() -> Result<ComposedJudgeCriteria, S
             "The perspective holder's own authored notes, journal, or self-record.".to_string(),
         ),
     );
-    access_criteria.insert(
-        "none".to_string(),
-        Value::String(
-            "The document provides no access evidence relevant to the perspective holder."
-                .to_string(),
-        ),
-    );
 
     let layer1 = vec![
         JudgeRule {
@@ -1204,7 +1202,8 @@ pub fn compose_ingest_access_judge_criteria() -> Result<ComposedJudgeCriteria, S
             title: "Document access classification".to_string(),
             question: JudgeQuestion::Choice {
                 instructions: Some(Value::String(
-                    "Classify how `perspective` accessed `document_window`.".to_string(),
+                    "Assuming `document_window` provides access evidence for `perspective`, which of the four substantive access categories best fits?"
+                        .to_string(),
                 )),
                 criteria: access_criteria,
             },
@@ -1212,11 +1211,11 @@ pub fn compose_ingest_access_judge_criteria() -> Result<ComposedJudgeCriteria, S
         },
         JudgeRule {
             id: INGEST_ACCESS_Q_COMPANION.to_string(),
-            title: "Companion fit check".to_string(),
+            title: "Companion substantive access check".to_string(),
             question: noul_question(
-                "Does exactly one of the five access categories (experienced, learned, receipt, own_record, none) clearly describe `document_window` relative to `perspective`?",
-                "One of the five categories clearly fits `document_window`.",
-                "The document is ambiguous or none of the five categories clearly applies.",
+                "Does `document_window` provide evidence of at least one of the four substantive access categories (experienced, learned, receipt, own_record) for `perspective`?",
+                "`document_window` provides evidence that `perspective` experienced, learned, held a receipt/record involving, or authored a record about an event.",
+                "`document_window` provides no substantive access evidence relevant to `perspective` (for example unrelated topic, boilerplate, or third-party record not involving `perspective`).",
             ),
             redline: false,
         },
@@ -1836,10 +1835,12 @@ pub fn evaluate_ingest_review_judge(
     }
 }
 
-/// Truth-table outcome for `ingest` `Access` 5-way pre-classification.
+/// Truth-table outcome for `ingest` `Access` pre-classification.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IngestAccessJudgeOutcome {
-    /// High-certainty `access: "none"` short-circuit (no anchors or date quote needed).
+    /// High-certainty absence of substantive access evidence (`any_access_fits`
+    /// in [`JudgeBand::No`]) — short-circuit `access: "none"` (no anchors or
+    /// date quote needed).
     NoneShortCircuit,
     /// Non-`none` classification (needs verbatim `anchors`/`date_quote` from `Reasoner`)
     /// or uncertain/redline outcome.
@@ -1849,7 +1850,8 @@ pub enum IngestAccessJudgeOutcome {
     },
 }
 
-/// Evaluate the deterministic `ingest` `Access` 5-way pre-classification.
+/// Evaluate the deterministic `ingest` `Access` pre-classification over the
+/// four substantive options paired with companion `Noul` `any_access_fits`.
 pub fn evaluate_ingest_access_judge(
     criteria: &ComposedJudgeCriteria,
     response: &JudgeResponse,
@@ -1876,20 +1878,12 @@ pub fn evaluate_ingest_access_judge(
             SpiError::InvalidJudgeOutput("missing any_access_fits answer".to_string())
         })?;
     match evaluate_choice_gate(choice_answer, Some(companion), thresholds)? {
-        ChoiceGate::Selected { choice, .. } if choice == "none" => {
-            Ok(IngestAccessJudgeOutcome::NoneShortCircuit)
-        }
+        ChoiceGate::NoApplicableOption { .. } => Ok(IngestAccessJudgeOutcome::NoneShortCircuit),
         ChoiceGate::Selected { choice, .. } => Ok(IngestAccessJudgeOutcome::EscalateToReasoner {
             predicted_access: Some(choice),
             reason: "non-none access requires verbatim anchors and date_quote from reasoner"
                 .to_string(),
         }),
-        ChoiceGate::NoApplicableOption { companion_noul } => {
-            Ok(IngestAccessJudgeOutcome::EscalateToReasoner {
-                predicted_access: None,
-                reason: format!("companion noul rejected all access options ({companion_noul:.3})"),
-            })
-        }
         ChoiceGate::Escalate { reason } => Ok(IngestAccessJudgeOutcome::EscalateToReasoner {
             predicted_access: None,
             reason,
@@ -2459,6 +2453,103 @@ mod tests {
         assert!(matches!(
             evaluate_absorb_judge(&criteria, &uncertain, false, &thresholds).unwrap(),
             AbsorbJudgeOutcome::EscalateToReasoner { .. }
+        ));
+    }
+
+    #[test]
+    fn ingest_access_uses_four_substantive_options_and_companion_noul_none_short_circuit() {
+        let criteria = compose_ingest_access_judge_criteria().unwrap();
+        let thresholds = JudgeThresholds::default();
+
+        match criteria.questions.get(INGEST_ACCESS_Q_KIND) {
+            Some(JudgeQuestion::Choice { criteria: opts, .. }) => {
+                assert_eq!(opts.len(), 4);
+                assert!(!opts.contains_key("none"));
+                for expected in ["experienced", "learned", "receipt", "own_record"] {
+                    assert!(opts.contains_key(expected), "missing option {expected}");
+                }
+            }
+            other => panic!("expected choice question for access_kind, got {other:?}"),
+        }
+
+        let make_resp = |kind: &str, p_kind: f64, companion: f64, ambiguity: f64| {
+            let rem = (1.0 - p_kind) / 3.0;
+            let probs = ["experienced", "learned", "receipt", "own_record"]
+                .into_iter()
+                .map(|opt| (opt.to_string(), if opt == kind { p_kind } else { rem }))
+                .collect::<BTreeMap<_, _>>();
+            JudgeResponse {
+                model: "jev-1.16.0".into(),
+                answers: BTreeMap::from([
+                    (
+                        INGEST_ACCESS_Q_KIND.into(),
+                        JudgeAnswer::Choice {
+                            choice: kind.into(),
+                            confidence: choice_confidence(p_kind, 4),
+                            probabilities: probs,
+                        },
+                    ),
+                    (
+                        INGEST_ACCESS_Q_COMPANION.into(),
+                        JudgeAnswer::Noul { noul: companion },
+                    ),
+                    (
+                        INGEST_ACCESS_Q_PROMPT_INJECTION.into(),
+                        JudgeAnswer::Noul { noul: 0.01 },
+                    ),
+                    (
+                        INGEST_ACCESS_L2_AMBIGUITY_REDLINE.into(),
+                        JudgeAnswer::Noul { noul: ambiguity },
+                    ),
+                ]),
+                usage: JudgeUsage::default(),
+            }
+        };
+
+        // Low companion Noul maps to NoneShortCircuit even if Choice strongly favors one option.
+        assert_eq!(
+            evaluate_ingest_access_judge(
+                &criteria,
+                &make_resp("receipt", 0.92, 0.05, 0.01),
+                &thresholds
+            )
+            .unwrap(),
+            IngestAccessJudgeOutcome::NoneShortCircuit
+        );
+        // Strong companion Noul + clear substantive choice escalates with predicted_access.
+        assert!(matches!(
+            evaluate_ingest_access_judge(&criteria, &make_resp("learned", 0.88, 0.94, 0.01), &thresholds)
+                .unwrap(),
+            IngestAccessJudgeOutcome::EscalateToReasoner {
+                predicted_access: Some(ref access),
+                ..
+            } if access == "learned"
+        ));
+        // Uncertain companion Noul escalates with predicted_access: None.
+        assert!(matches!(
+            evaluate_ingest_access_judge(
+                &criteria,
+                &make_resp("learned", 0.88, 0.50, 0.01),
+                &thresholds
+            )
+            .unwrap(),
+            IngestAccessJudgeOutcome::EscalateToReasoner {
+                predicted_access: None,
+                ..
+            }
+        ));
+        // Ambiguity redline overrides low companion Noul (max-rule safety cascade).
+        assert!(matches!(
+            evaluate_ingest_access_judge(
+                &criteria,
+                &make_resp("receipt", 0.92, 0.05, 0.55),
+                &thresholds
+            )
+            .unwrap(),
+            IngestAccessJudgeOutcome::EscalateToReasoner {
+                predicted_access: None,
+                ..
+            }
         ));
     }
 }
