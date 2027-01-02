@@ -280,8 +280,10 @@ jobs:
         id: sqlx-cli-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/.cargo/bin/sqlx
-          key: ${{ runner.os }}-sqlx-cli-${{ steps.sqlx.outputs.version }}-${{ steps.sqlx.outputs.rustc }}
+          path: |
+            ~/.cargo/bin/sqlx
+            ~/.cargo/bin/cargo-sqlx
+          key: ${{ runner.os }}-sqlx-cli-v2-${{ steps.sqlx.outputs.version }}-${{ steps.sqlx.outputs.rustc }}
       - name: sqlx offline cache freshness
         # A pull request that proves no SQL, migration, Rust, .sqlx or Cargo
         # input changed cannot stale the offline cache; pushes, schedules and
@@ -295,8 +297,8 @@ jobs:
           # sqlx-cli generates the .sqlx cache that the locked sqlx crate consumes; both
           # ship in one release, so install sqlx-cli at the sqlx crate version the
           # workspace resolves (cargo metadata); Cargo.lock has no sqlx-cli entry.
-          if [ "$SQLX_CLI_CACHE_HIT" != "true" ] || [ ! -x "$HOME/.cargo/bin/sqlx" ]; then
-            cargo install sqlx-cli --version "=$SQLX_VERSION" --locked --no-default-features --features sqlite
+          if [ "$SQLX_CLI_CACHE_HIT" != "true" ] || [ ! -x "$HOME/.cargo/bin/sqlx" ] || [ ! -x "$HOME/.cargo/bin/cargo-sqlx" ]; then
+            cargo install sqlx-cli --version "=$SQLX_VERSION" --locked --no-default-features --features sqlite --force
           fi
           fixture_dir="$(mktemp -d)"
           trap 'rm -rf "$fixture_dir"' EXIT
@@ -320,7 +322,9 @@ jobs:
         if: github.ref == 'refs/heads/main' && steps.sqlx-cli-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/.cargo/bin/sqlx
+          path: |
+            ~/.cargo/bin/sqlx
+            ~/.cargo/bin/cargo-sqlx
           key: ${{ steps.sqlx-cli-cache.outputs.cache-primary-key }}
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:

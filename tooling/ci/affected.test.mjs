@@ -727,8 +727,35 @@ test('the lint lane caches sqlx-cli on main, skips freshness by scope and drops 
   assert.ok(job.includes('actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9'));
   assert.ok(
     job.includes(
-      "key: ${{ runner.os }}-sqlx-cli-${{ steps.sqlx.outputs.version }}-${{ steps.sqlx.outputs.rustc }}",
+      "key: ${{ runner.os }}-sqlx-cli-v2-${{ steps.sqlx.outputs.version }}-${{ steps.sqlx.outputs.rustc }}",
     ),
+  );
+  const sqlxBinPaths = 'path: |\n            ~/.cargo/bin/sqlx\n            ~/.cargo/bin/cargo-sqlx';
+  const restoreStep = job.slice(
+    job.indexOf('- name: Restore sqlx-cli cache'),
+    job.indexOf('- name: sqlx offline cache freshness'),
+  );
+  const freshnessStep = job.slice(
+    job.indexOf('- name: sqlx offline cache freshness'),
+    job.indexOf('- name: Save sqlx-cli cache'),
+  );
+  const saveStep = job.slice(
+    job.indexOf('- name: Save sqlx-cli cache'),
+    job.indexOf('- uses: actions/setup-node@'),
+  );
+  assert.ok(restoreStep.includes(sqlxBinPaths), 'restore step must cache both sqlx and cargo-sqlx');
+  assert.ok(saveStep.includes(sqlxBinPaths), 'save step must cache both sqlx and cargo-sqlx');
+  assert.ok(
+    freshnessStep.includes(
+      'if [ "$SQLX_CLI_CACHE_HIT" != "true" ] || [ ! -x "$HOME/.cargo/bin/sqlx" ] || [ ! -x "$HOME/.cargo/bin/cargo-sqlx" ]; then',
+    ),
+    'freshness guard must check both sqlx and cargo-sqlx executables',
+  );
+  assert.ok(
+    freshnessStep.includes(
+      'cargo install sqlx-cli --version "=$SQLX_VERSION" --locked --no-default-features --features sqlite --force',
+    ),
+    'install command must pass --force so a rust-cache-restored sqlx binary is replaced',
   );
   assert.ok(job.includes("if: github.ref == 'refs/heads/main' && steps.sqlx-cli-cache.outputs.cache-hit != 'true'"));
   assert.ok(
