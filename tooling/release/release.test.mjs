@@ -1784,6 +1784,54 @@ describe("release gate and credential isolation", () => {
     assert.match(aggregator, /require_success semver-static/);
   });
 
+  it("guards release jobs against a skipped ancestor so the publish chain cannot silently skip", () => {
+    const gated = ["bind", "tag-sqlite", ...verifyJobs, ...publishJobs];
+    for (const name of gated) {
+      const block = blocks.get(name);
+      assert.ok(block, `${name} job present`);
+      assert.ok(block.includes("always()"), `${name} must run despite a skipped ancestor`);
+      assert.ok(block.includes("!cancelled()"), `${name} must not run when cancelled`);
+      for (const dep of jobs.get(name) ?? []) {
+        assert.ok(
+          block.includes(`needs.${dep}.result == 'success'`),
+          `${name} must explicitly check needs.${dep}.result == 'success'`,
+        );
+      }
+      if (name === "bind") {
+        assert.doesNotMatch(
+          block,
+          /contains\(needs\.prepare\.outputs\.version, '-'\)/,
+          "bind must still run for prereleases",
+        );
+      } else {
+        assert.match(
+          block,
+          /contains\(needs\.prepare\.outputs\.version, '-'\)/,
+          `${name} must skip prereleases`,
+        );
+      }
+    }
+
+    const finalize = blocks.get("finalize");
+    assert.ok(finalize, "finalize job present");
+    assert.ok(finalize.includes("always()"), "finalize must run despite a skipped ancestor");
+    assert.ok(finalize.includes("!cancelled()"), "finalize must not run when cancelled");
+    for (const dep of [
+      "prepare",
+      "semver-gate",
+      "bind",
+      "publish-embed",
+      "publish-nshm",
+      "publish-embed-nshm",
+      "publish-cli",
+    ]) {
+      assert.ok(
+        finalize.includes(`needs.${dep}.result == 'success'`),
+        `finalize must explicitly check needs.${dep}.result == 'success'`,
+      );
+    }
+  });
+
   it("runs the static manifest and migration-lock checks for every release", () => {
     const block = blocks.get("semver-static");
     assert.ok(block.includes("node tooling/semver/check.mjs --static"));
