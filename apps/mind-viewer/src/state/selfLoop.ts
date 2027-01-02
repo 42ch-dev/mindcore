@@ -292,7 +292,9 @@ function summarize(
     const { harness, tier, model } = outcome.provenance;
     if (kind === "absorb_pending") {
       const report = outcome.report as AbsorbPendingReportView;
+      // updated stays 0: the bridge view does not distinguish promote from update.
       let promoted = 0;
+      let fragmented = 0;
       let dropped = 0;
       let escalated = 0;
       let skipped = 0;
@@ -300,7 +302,12 @@ function summarize(
         if (item.escalation != null) {
           escalated += 1;
         } else if (item.outcome.state === "settled") {
-          promoted += 1;
+          // A fragment settlement produces multiple recordIds; promote/update produce one.
+          if (item.outcome.recordIds.length > 1) {
+            fragmented += 1;
+          } else {
+            promoted += 1;
+          }
         } else if (item.outcome.state === "dropped") {
           dropped += 1;
         } else if (item.outcome.state === "pending") {
@@ -310,6 +317,7 @@ function summarize(
       return {
         ...base,
         promoted,
+        fragmented,
         dropped,
         escalated,
         skipped,

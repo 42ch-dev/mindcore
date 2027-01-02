@@ -49,6 +49,14 @@ const STRUCTURED_TARGET: StructuredShotTarget = {
 };
 
 const PROMOTE_VERDICT = { action: "promote", evidence_ids: [] as string[] };
+const FRAGMENT_VERDICT = {
+  action: "fragment",
+  fragments: [
+    { kind: "fact", text: "silver birch bark is medicinal" },
+    { kind: "fact", text: "silver birch leaves are astringent" },
+  ],
+  evidence_ids: [] as string[],
+};
 const ESCALATE_VERDICT = {
   action: "escalate",
   rationale: "需要人工确认",
@@ -335,6 +343,51 @@ test("real read_write runAbsorbPending settles one pending candidate with honest
     expect(pendingAfter.candidates.some((item) => item.candidateId === candidateId)).toBe(false);
     const records = await handle.recordsList({ subjectId: SUBJECT, limit: 100 });
     expect(records.records.length > 0).toBe(true);
+  } finally {
+    handle?.close();
+    await client.close();
+  }
+}, 120_000);
+
+test("real read_write runAbsorbPending counts a fragment settlement as fragmented", async () => {
+  const client = await MindcoreClient.open(owner(freshRoot()));
+  let handle: MindHandle | null = null;
+  try {
+    const mind = await client.createMind({ displayName: "SelfLoop fragment" });
+    const mindId = mind.id;
+    handle = await client.openMind(mindId);
+    await handle.ensureSubject({ subjectId: SUBJECT });
+
+    const absorbed = await handle.absorb(
+      captureBody("fragment-pending-1", "silver birch bark and leaves"),
+    );
+    expect(absorbed.outcomes[0]?.state).toBe("pending");
+
+    const host = scriptedHost({
+      harness: "omp",
+      answer: () => JSON.stringify(FRAGMENT_VERDICT),
+    });
+    const summary: SelfLoopRunSummary = await runAbsorbPending({
+      mindId,
+      subject: SUBJECT,
+      access: { client },
+      host,
+      approve: () => true,
+      idempotencyKey: "selfloop-fragment-run-1",
+      maxCandidates: 1,
+    });
+
+    expect(summary.kind).toBe("absorb_pending");
+    expect(summary.outcome).toBe("finished");
+    expect(summary.fragmented).toBe(1);
+    expect(summary.promoted).toBe(0);
+    expect(summary.updated).toBe(0);
+    expect(summary.escalated).toBe(0);
+    expect(summary.skipped).toBe(0);
+    expect(host.closed).toBe(true);
+
+    const records = await handle.recordsList({ subjectId: SUBJECT, limit: 100 });
+    expect(records.records.length >= 2).toBe(true);
   } finally {
     handle?.close();
     await client.close();
@@ -688,7 +741,7 @@ test("copy, summary badge and reactive controller update state around loads and 
     kind: "absorb_pending",
     promoted: 17,
     updated: 23,
-    fragmented: 0,
+    fragmented: 13,
     dropped: 31,
     escalated: 47,
     skipped: 59,
@@ -704,7 +757,7 @@ test("copy, summary badge and reactive controller update state around loads and 
   const badge = selfLoopSummaryBadge(sampleSummary);
   expectChinese(badge);
   expectSanitized(badge);
-  for (const count of ["17", "23", "31", "47", "59"]) {
+  for (const count of ["17", "23", "13", "31", "47", "59"]) {
     expect(badge.includes(count)).toBe(true);
   }
 

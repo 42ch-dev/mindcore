@@ -217,6 +217,8 @@ interface HostScript {
   prepared?: (attempt: number) => ResolvedDestination | Error;
   /** The completed reply text, the error the turn throws, or a turn that never answers. */
   answer?: (request: RoleFrameRequest, callId: string | undefined) => string | Error | "hang";
+  /** Called once a prompt is requested, before its turn resolves. */
+  afterPrompt?: () => void;
   structured?: StructuredShotTarget;
   harness?: string;
   withCancel?: boolean;
@@ -258,6 +260,7 @@ function scriptedHost(script: HostScript): ScriptedHost {
     async prompt(request: RoleFrameRequest, callId?: string): Promise<HostTurn> {
       frames.push(request);
       callIds.push(callId);
+      script.afterPrompt?.();
       const reply = script.answer?.(request, callId) ?? JSON.stringify(ABSORB_VERDICT);
       if (reply instanceof Error) {
         throw reply;
@@ -675,7 +678,11 @@ test("a changed destination after approval asks for consent again and sends noth
   expect(approvals).toBe(1);
   expect(host.prepares >= 2).toBe(true);
   expect(host.frames.length).toBe(0);
-  expect(calls.absorbAnswers.length).toBe(0);
+  expect(calls.absorbAnswers.length).toBe(1);
+  const delivered = calls.absorbAnswers[0];
+  if (delivered === undefined) throw new Error("no failure verdict was delivered");
+  expect(delivered.callId).toBe(ABSORB_REQUEST.callId);
+  expectFailedVerdict(delivered.verdict);
   expectOnlyKind(calls, "absorb_pending");
   expect(host.closed).toBe(true);
 }, 30_000);
@@ -718,13 +725,17 @@ for (const [rawCode, cause] of [
     }
     expect(approvals).toBe(1);
     expect(host.frames.length).toBe(0);
-    expect(calls.absorbAnswers.length).toBe(0);
+    expect(calls.absorbAnswers.length).toBe(1);
+    const delivered = calls.absorbAnswers[0];
+    if (delivered === undefined) throw new Error("no failure verdict was delivered");
+    expect(delivered.callId).toBe(ABSORB_REQUEST.callId);
+    expectFailedVerdict(delivered.verdict);
     expectOnlyKind(calls, "absorb_pending");
     expect(host.closed).toBe(true);
   }, 30_000);
 }
 
-test("a HubRefusal preflight after approval is refused without calling the answer method", async () => {
+test("a HubRefusal preflight after approval is refused and finishes the active bridged run", async () => {
   const host = scriptedHost({
     harness: "omp",
     prepared: (attempt) =>
@@ -757,7 +768,11 @@ test("a HubRefusal preflight after approval is refused without calling the answe
   }
   expect(approvals).toBe(1);
   expect(host.frames.length).toBe(0);
-  expect(calls.absorbAnswers.length).toBe(0);
+  expect(calls.absorbAnswers.length).toBe(1);
+  const delivered = calls.absorbAnswers[0];
+  if (delivered === undefined) throw new Error("no failure verdict was delivered");
+  expect(delivered.callId).toBe(ABSORB_REQUEST.callId);
+  expectFailedVerdict(delivered.verdict);
   expectOnlyKind(calls, "absorb_pending");
   expect(host.closed).toBe(true);
 }, 30_000);
@@ -1069,6 +1084,58 @@ test("an aborted signal cancels the host, answers the pending call with a failur
     report: ABSORB_REPORT,
     provenance: { harness: "omp", tier: "pure_reasoning", model: "synthetic-model" },
   });
+  expect(nextHost.closed).toBe(true);
+}, 30_000);
+
+test("an abort during an in-flight role call cancels the host, answers the pending call and closes", async () => {
+  const active = activeAbsorbMind();
+  const controller = new AbortController();
+  const host = scriptedHost({
+    harness: "omp",
+    answer: () => "hang",
+    afterPrompt: () => queueMicrotask(() => controller.abort()),
+  });
+  const outcome: SelfLoopOutcome = await runSelfLoop({
+    kind: "absorb_pending",
+    mind: active.mind,
+    host,
+    input: ABSORB_INPUT,
+    batch: BATCH,
+    profileDigest: PROFILE,
+    approve: () => true,
+    deadlineMs: 40,
+    signal: controller.signal,
+  });
+  expect(outcome.kind).toBe("cancelled");
+  if (outcome.kind === "cancelled") {
+    expect(outcome.message).toBe(selfLoopCauseMessage("cancelled"));
+    expectSanitized(outcome.message);
+  }
+  expect(host.frames.length).toBe(1);
+  expect(host.cancels >= 1).toBe(true);
+  expect(active.calls.absorbAnswers.length).toBe(1);
+  const delivered = active.calls.absorbAnswers[0];
+  if (delivered === undefined) throw new Error("no failure verdict was delivered");
+  expect(delivered.callId).toBe(ABSORB_REQUEST.callId);
+  expectFailedVerdict(delivered.verdict);
+  expect(active.state.activeCallId).toBeNull();
+  expect(host.closed).toBe(true);
+
+  // The finished bridged run must not leave the next start refused as RUN_IN_PROGRESS.
+  const nextHost = scriptedHost({
+    harness: "omp",
+    answer: () => JSON.stringify(ABSORB_VERDICT),
+  });
+  const next: SelfLoopOutcome = await runSelfLoop({
+    kind: "absorb_pending",
+    mind: active.mind,
+    host: nextHost,
+    input: ABSORB_INPUT,
+    batch: BATCH,
+    profileDigest: PROFILE,
+    approve: () => true,
+  });
+  expect(next.kind).toBe("finished");
   expect(nextHost.closed).toBe(true);
 }, 30_000);
 

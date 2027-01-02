@@ -31,7 +31,7 @@ import {
   type StructuredShotTarget,
   type Tier,
 } from "./tiers";
-import { answerRequest, roleFailure, type TurnHost } from "./turn";
+import { answerRequest, roleFailure, type TurnHost, type TurnResult } from "./turn";
 
 export type SelfLoopKind = "absorb_pending" | "consolidate";
 
@@ -310,6 +310,24 @@ async function finishActiveRun(
   }
 }
 
+async function answerWithAbort(
+  host: TurnHost,
+  request: RoleRequest,
+  deadlineMs: number | undefined,
+  signal: AbortSignal | undefined,
+): Promise<TurnResult | "aborted"> {
+  if (signal === undefined) return answerRequest(host, request, deadlineMs);
+  if (signal.aborted) return "aborted";
+  const { promise: aborted, resolve } = Promise.withResolvers<"aborted">();
+  const onAbort = () => resolve("aborted");
+  signal.addEventListener("abort", onAbort, { once: true });
+  try {
+    return await Promise.race([answerRequest(host, request, deadlineMs), aborted]);
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+  }
+}
+
 async function drive(options: SelfLoopRunOptions): Promise<SelfLoopOutcome> {
   const { kind, mind, host, batch, profileDigest } = options;
   const read = await readHostTarget(host);
@@ -358,10 +376,18 @@ async function drive(options: SelfLoopRunOptions): Promise<SelfLoopOutcome> {
     }
 
     const current = await readHostTarget(host);
-    if (current.kind === "destination_changed") return needsConsent(current.code);
-    if (current.kind === "refused") return refused(current.cause);
+    if (current.kind === "destination_changed") {
+      const cause = current.code === "UPSTREAM_CHANGED" ? "upstream_changed" : "destination_changed";
+      await finishActiveRun(options, request.callId, cause);
+      return needsConsent(current.code);
+    }
+    if (current.kind === "refused") {
+      await finishActiveRun(options, request.callId, current.cause);
+      return refused(current.cause);
+    }
     const currentBinding = bindConsent(current.target, binding.batchDigest, binding.profileDigest);
     if (!sameBinding(binding, currentBinding)) {
+      await finishActiveRun(options, request.callId, "destination_changed");
       return needsConsent("DESTINATION_CHANGED");
     }
 
@@ -372,13 +398,23 @@ async function drive(options: SelfLoopRunOptions): Promise<SelfLoopOutcome> {
       outputSchema: request.outputSchema,
       payload: request.userPayload,
     };
-    const answered = await answerRequest(host, roleRequest, options.deadlineMs);
+    const answered = await answerWithAbort(host, roleRequest, options.deadlineMs, options.signal);
 
+    if (answered === "aborted") {
+      await finishActiveRun(options, request.callId, "cancelled");
+      return { kind: "cancelled", message: selfLoopCauseMessage("cancelled") };
+    }
     if (answered.kind !== "reply") {
       if (answered.kind === "destination_changed" || answered.kind === "upstream_changed") {
+        await finishActiveRun(options, request.callId, causeFromHubCode(answered.code));
         return needsConsent(answered.code);
       }
-      if (answered.kind === "refused") return refused(causeFromHubCode(answered.code));
+      if (answered.kind === "refused") {
+        const cause = causeFromHubCode(answered.code);
+        await finishActiveRun(options, request.callId, cause);
+        return refused(cause);
+      }
+      await finishActiveRun(options, request.callId, "failed");
       return refused("failed");
     }
 
