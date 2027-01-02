@@ -909,6 +909,134 @@ async fn ingest_step_judgment_review_judge_commits_without_deadlock() {
 }
 
 #[tokio::test]
+async fn split_and_context_restricted_grants_block_ingest_step_judge() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    // Case 1: knowledge_read and knowledge_write split across two separate grants.
+    let fixture = Fixture::open().await;
+    let import = fixture.import("batch.judge.split", &[DOC_A]).await;
+    let judge_calls = Arc::new(AtomicUsize::new(0));
+    let calls_ref = Arc::clone(&judge_calls);
+    let judge = Arc::new(mindcore_spi::SystemOneJsonJudge::new(move |_| {
+        let calls_ref = Arc::clone(&calls_ref);
+        async move {
+            calls_ref.fetch_add(1, Ordering::SeqCst);
+            Ok(access_none_judge_json())
+        }
+    }));
+    let handle = fixture
+        .start("run.judge.split", &import)
+        .await
+        .with_judge(judge);
+    {
+        let mut conn = fixture.store.connection().acquire().await.expect("conn");
+        sqlx::query("DELETE FROM memory_grants WHERE space_id = ? AND principal_id = ?")
+            .bind(fixture.mind.as_str())
+            .bind(OWNER)
+            .execute(&mut *conn)
+            .await
+            .expect("clear grants");
+        sqlx::query(
+            "INSERT INTO memory_grants \
+             (grant_id, space_id, subject_id, principal_id, capabilities_json, context_ids_json, \
+              shared_access, expires_at, revoked_at, revision, created_at) \
+             VALUES ('g_read', ?, NULL, ?, '[\"knowledge_read\"]', '[]', 0, NULL, NULL, 1, '2026-01-01T00:00:00Z'), \
+                    ('g_write', ?, NULL, ?, '[\"knowledge_write\"]', '[]', 0, NULL, NULL, 1, '2026-01-01T00:00:00Z')",
+        )
+        .bind(fixture.mind.as_str())
+        .bind(OWNER)
+        .bind(fixture.mind.as_str())
+        .bind(OWNER)
+        .execute(&mut *conn)
+        .await
+        .expect("insert split grants");
+    }
+    let refused_split = refused(handle.ingest_step("run.judge.split").await);
+    assert_eq!(refused_split.code, SpokeRejectCode::NotAuthorized);
+    assert_eq!(judge_calls.load(Ordering::SeqCst), 0);
+
+    // Case 2: single grant carrying both capabilities but restricted to one context.
+    {
+        let mut conn = fixture.store.connection().acquire().await.expect("conn");
+        sqlx::query("DELETE FROM memory_grants WHERE space_id = ? AND principal_id = ?")
+            .bind(fixture.mind.as_str())
+            .bind(OWNER)
+            .execute(&mut *conn)
+            .await
+            .expect("clear grants");
+        sqlx::query(
+            "INSERT INTO memory_grants \
+             (grant_id, space_id, subject_id, principal_id, capabilities_json, context_ids_json, \
+              shared_access, expires_at, revoked_at, revision, created_at) \
+             VALUES ('g_ctx', ?, NULL, ?, '[\"knowledge_read\",\"knowledge_write\"]', '[\"ctx-only\"]', 0, NULL, NULL, 1, '2026-01-01T00:00:00Z')",
+        )
+        .bind(fixture.mind.as_str())
+        .bind(OWNER)
+        .execute(&mut *conn)
+        .await
+        .expect("insert context-restricted grant");
+    }
+    let refused_ctx = refused(handle.ingest_step("run.judge.split").await);
+    assert_eq!(refused_ctx.code, SpokeRejectCode::NotAuthorized);
+    assert_eq!(judge_calls.load(Ordering::SeqCst), 0);
+
+    let written_access: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM ingest_chunks WHERE space_id = ? AND run_id = 'run.judge.split' AND access_json IS NOT NULL",
+    )
+    .bind(fixture.mind.as_str())
+    .fetch_one(&mut *fixture.store.connection().acquire().await.expect("conn"))
+    .await
+    .expect("count access checkpoints");
+    assert_eq!(written_access, 0);
+}
+
+#[tokio::test]
+async fn judge_checkpoint_rolls_back_atomically_when_provenance_write_fails() {
+    let fixture = Fixture::open().await;
+    let import = fixture.import("batch.judge.atomic", &[DOC_A]).await;
+    let judge = Arc::new(mindcore_spi::SystemOneJsonJudge::new(|_| async {
+        Ok(access_none_judge_json())
+    }));
+    let handle = fixture
+        .start("run.judge.atomic", &import)
+        .await
+        .with_judge(judge);
+    {
+        let mut conn = fixture.store.connection().acquire().await.expect("conn");
+        sqlx::query(
+            "CREATE TRIGGER fail_judge_provenance BEFORE INSERT ON memory_journal \
+             WHEN NEW.op = 'mindcore.judge.decision' \
+             BEGIN SELECT RAISE(ABORT, 'injected provenance failure'); END;",
+        )
+        .execute(&mut *conn)
+        .await
+        .expect("create fail trigger");
+    }
+    let rejected = refused(handle.ingest_step("run.judge.atomic").await);
+    assert_eq!(rejected.code, SpokeRejectCode::InternalError);
+
+    let written_access: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM ingest_chunks WHERE space_id = ? AND run_id = 'run.judge.atomic' AND access_json IS NOT NULL",
+    )
+    .bind(fixture.mind.as_str())
+    .fetch_one(&mut *fixture.store.connection().acquire().await.expect("conn"))
+    .await
+    .expect("count access checkpoints");
+    assert_eq!(
+        written_access, 0,
+        "checkpoint write must roll back when provenance insert fails"
+    );
+
+    let prov_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM memory_journal WHERE space_id = ? AND op = 'mindcore.judge.decision'",
+    )
+    .bind(fixture.mind.as_str())
+    .fetch_one(&mut *fixture.store.connection().acquire().await.expect("conn"))
+    .await
+    .expect("count provenance rows");
+    assert_eq!(prov_count, 0);
+}
+
+#[tokio::test]
 async fn an_abandoned_run_is_terminal_and_a_peer_cannot_read_or_seize_it() {
     let fixture = Fixture::open().await;
     let import = fixture.import("batch.abandon", &[DOC_A]).await;

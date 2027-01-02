@@ -521,10 +521,33 @@ async fn p2_settlement_chain_enforces_human_review_policy_and_domain_lens_for_ju
             .await,
         "absorb under HumanReviewPolicy",
     );
-    assert!(matches!(
-        outcomes.as_slice(),
-        [AbsorbCandidateOutcome::Pending { .. }]
-    ));
+    let hrp_candidate_id = match outcomes.as_slice() {
+        [AbsorbCandidateOutcome::Pending { candidate_id }] => candidate_id.clone(),
+        other => panic!("expected Pending under HumanReviewPolicy, got {other:?}"),
+    };
+    let hrp_prov_raw: String = sqlx::query_scalar(
+        "SELECT result_json FROM memory_journal WHERE op = 'mindcore.judge.decision'",
+    )
+    .fetch_one(&mut *store.connection().acquire().await.unwrap())
+    .await
+    .unwrap();
+    let hrp_prov: Value = serde_json::from_str(&hrp_prov_raw).unwrap();
+    assert_eq!(hrp_prov["route"], "judge_policy_human_review");
+    assert_eq!(hrp_prov["escalated"], true);
+    let hrp_ext_raw: String =
+        sqlx::query_scalar("SELECT extensions_json FROM memory_candidates WHERE candidate_id = ?1")
+            .bind(&hrp_candidate_id)
+            .fetch_one(&mut *store.connection().acquire().await.unwrap())
+            .await
+            .unwrap();
+    let hrp_ext: Value = serde_json::from_str(&hrp_ext_raw).unwrap();
+    assert!(
+        hrp_ext
+            .get("mindcore")
+            .and_then(|m| m.get("judge"))
+            .is_none(),
+        "human-held candidate must not carry mirrored judge settlement provenance"
+    );
     store.close().await;
 
     // DomainLens::validate_proposal must reject a disallowed Judge proposal.
@@ -554,6 +577,23 @@ async fn p2_settlement_chain_enforces_human_review_policy_and_domain_lens_for_ju
         .absorb(&capture_for(text, "cap-lens-reject", &content, &ext))
         .await;
     assert!(matches!(rejected, SpokeResult::Reject(_)));
+    let lens_prov_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM memory_journal WHERE op = 'mindcore.judge.decision'",
+    )
+    .fetch_one(&mut *store2.connection().acquire().await.unwrap())
+    .await
+    .unwrap();
+    assert_eq!(
+        lens_prov_count, 0,
+        "lens-rejected proposal must not persist judge_direct_promote provenance"
+    );
+    let lens_mirrored_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM memory_candidates WHERE json_extract(extensions_json, '$.mindcore.judge') IS NOT NULL",
+    )
+    .fetch_one(&mut *store2.connection().acquire().await.unwrap())
+    .await
+    .unwrap();
+    assert_eq!(lens_mirrored_count, 0);
     store2.close().await;
 }
 
@@ -755,6 +795,124 @@ async fn p3_assemble_mind_frame_makes_zero_judge_calls() {
         0,
         "assemble_mind_frame must make 0 Judge calls"
     );
+    store.close().await;
+}
+
+#[tokio::test]
+async fn review_and_recall_without_records_write_cannot_mutate_candidate_extensions() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let store = MindStore::open(&dir.path().join("mind.db"))
+        .await
+        .expect("open store");
+    let owner = CallerId::new(OWNER);
+    let created = ok(
+        minds::create(
+            &store,
+            &CreateMind {
+                mind_id: None,
+                display_name: Some("review-only-judge".to_string()),
+                owner: owner.clone(),
+            },
+        )
+        .await,
+        "create mind",
+    );
+    sqlx::query(
+        "INSERT INTO memory_subjects (space_id, subject_id, status, revision, created_at) \
+         VALUES (?, ?, 'active', 1, '2026-01-01T00:00:00.000Z')",
+    )
+    .bind(created.id.as_str())
+    .bind(SUBJECT)
+    .execute(&mut *store.connection().acquire().await.expect("conn"))
+    .await
+    .expect("provision subject");
+    let owner_mind = ok(
+        Mind::open(&store, &owner, &created.id).await,
+        "open owner mind",
+    );
+    let text = "the backup generator runs on Tuesdays";
+    let content = json!({ "text": text });
+    let ext = json!({
+        "mindcore": { "source_id": "s1", "quote_span": { "start": 0, "end": text.len() } }
+    });
+    let _ = ok(
+        owner_mind
+            .capture(&capture_for(text, "cap-review-only", &content, &ext))
+            .await,
+        "owner capture",
+    );
+    let candidate_id: String = sqlx::query_scalar("SELECT candidate_id FROM memory_candidates")
+        .fetch_one(&mut *store.connection().acquire().await.unwrap())
+        .await
+        .unwrap();
+
+    let reader_id = "caller_review_recall_only";
+    {
+        let mut conn = store.connection().acquire().await.unwrap();
+        sqlx::query(
+            "INSERT INTO memory_grants \
+             (grant_id, space_id, subject_id, principal_id, capabilities_json, context_ids_json, \
+              shared_access, expires_at, revoked_at, revision, created_at) \
+             VALUES ('g_rr', ?1, NULL, ?2, '[\"review\",\"recall\"]', '[]', 1, NULL, NULL, 1, '2026-01-01T00:00:00Z')",
+        )
+        .bind(created.id.as_str())
+        .bind(reader_id)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    }
+    let judge = absorb_judge(
+        Arc::new(AtomicUsize::new(0)),
+        AbsorbScores {
+            lasting: 0.96,
+            noise: 0.02,
+            multi: 0.02,
+            dup: 0.02,
+            supersedes: 0.02,
+            contradicts: 0.01,
+            injection: 0.01,
+        },
+    );
+    let limited_mind = ok(
+        Mind::open(&store, &CallerId::new(reader_id), &created.id).await,
+        "open limited mind",
+    )
+    .with_providers(MindProviders::default().with_judge(judge));
+    let refused = limited_mind
+        .absorb_pending(&mindcore_runtime::AbsorbPendingRequest {
+            subject_id: SUBJECT,
+            context: None,
+            max_candidates: 10,
+            idempotency_key: "abs-review-only",
+            cursor: None,
+            skip_escalated: false,
+        })
+        .await;
+    assert!(
+        matches!(refused, SpokeResult::Reject(_)),
+        "review+recall caller without records_write must be refused before mutating candidate"
+    );
+    let cand_ext_raw: String =
+        sqlx::query_scalar("SELECT extensions_json FROM memory_candidates WHERE candidate_id = ?1")
+            .bind(&candidate_id)
+            .fetch_one(&mut *store.connection().acquire().await.unwrap())
+            .await
+            .unwrap();
+    let cand_ext: Value = serde_json::from_str(&cand_ext_raw).unwrap();
+    assert!(
+        cand_ext
+            .get("mindcore")
+            .and_then(|m| m.get("judge"))
+            .is_none(),
+        "candidate extensions_json must stay untouched without records_write"
+    );
+    let prov_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM memory_journal WHERE op = 'mindcore.judge.decision'",
+    )
+    .fetch_one(&mut *store.connection().acquire().await.unwrap())
+    .await
+    .unwrap();
+    assert_eq!(prov_count, 0);
     store.close().await;
 }
 

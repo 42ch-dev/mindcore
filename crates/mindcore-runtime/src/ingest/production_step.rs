@@ -387,27 +387,14 @@ impl Mind {
             let Some((value, provenances)) = auto_result else {
                 return SpokeResult::Ok(step);
             };
-            // Atomic TOCTOU-safe checkpoint: re-verifies space freeze + live grant + subject fence
-            // inside `BEGIN IMMEDIATE` before writing any `ingest_chunks` state.
-            if let Err(reject) = session.checkpoint_atomic_for_judge(request, &value).await {
-                return SpokeResult::Reject(reject);
-            }
-            let target_id = session.judge_target_id(request);
-            for (call_index, prov) in provenances.iter().enumerate() {
-                if let Err(error) = crate::ingest::record_ingest_judge_provenance(
-                    &session.authority.connection,
-                    &session.space_id,
-                    &session.run.manifest.subject_id,
-                    &session.requester,
-                    &session.run.run_id,
-                    &target_id,
-                    call_index,
-                    prov,
-                )
+            // Atomic TOCTOU-safe checkpoint: re-verifies space freeze + live space-wide grants +
+            // subject fence and writes OD-005 provenance inside the same `BEGIN IMMEDIATE`
+            // transaction so checkpoint and provenance commit or roll back together.
+            if let Err(reject) = session
+                .checkpoint_atomic_for_judge(request, &value, &provenances)
                 .await
-                {
-                    return SpokeResult::Reject(crate::workflow_reject(error));
-                }
+            {
+                return SpokeResult::Reject(reject);
             }
         }
     }
@@ -914,8 +901,10 @@ impl<'a> Session<'a> {
         request.call_id.clone()
     }
 
-    /// Atomically verify space freeze, live write grant, and subject fence inside
-    /// a `BEGIN IMMEDIATE` write transaction before committing a Judge-served checkpoint.
+    /// Atomically verify space freeze, live space-wide write grants, and subject fence,
+    /// write the Judge-served checkpoint, and record OD-005 provenance inside one
+    /// `BEGIN IMMEDIATE` write transaction so checkpoint and provenance commit or roll back
+    /// together.
     ///
     /// All read-only validation and batch/claim loading executes BEFORE acquiring the
     /// single SQLite connection lease so no nested acquire can self-deadlock.
@@ -923,6 +912,7 @@ impl<'a> Session<'a> {
         &mut self,
         request: &RoleRequest,
         value: &Value,
+        provenances: &[mindcore_spi::JudgeProvenance],
     ) -> Result<(), SpokeReject> {
         enum PreparedCheckpoint {
             Access {
@@ -1028,6 +1018,7 @@ impl<'a> Session<'a> {
 
         let (space, requester, run_id) = self.key_parts();
         let subject_id = self.run.manifest.subject_id.clone();
+        let target_id = self.judge_target_id(request);
         let mut lease = self.authority.connection.acquire().await.map_err(|error| {
             internal_reject(format!("checkpoint transaction could not acquire: {error}"))
         })?;
@@ -1165,6 +1156,23 @@ impl<'a> Session<'a> {
         if let Err(reject) = outcome {
             let _ = transaction.rollback().await;
             return Err(reject);
+        }
+        for (call_index, prov) in provenances.iter().enumerate() {
+            if let Err(error) = crate::ingest::record_ingest_judge_provenance_in(
+                &mut transaction,
+                &space,
+                &subject_id,
+                &requester,
+                &run_id,
+                &target_id,
+                call_index,
+                prov,
+            )
+            .await
+            {
+                let _ = transaction.rollback().await;
+                return Err(crate::workflow_reject(error));
+            }
         }
         transaction
             .commit()
@@ -2105,37 +2113,23 @@ async fn verify_ingest_judge_write_admission(
         Some(_) => {}
         None => return Err(internal_reject("the Mind's space could not be read")),
     }
-    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
-    let grant_caps: Vec<(Option<String>, String)> = sqlx::query_as(
-        "SELECT subject_id, capabilities_json FROM memory_grants \
-         WHERE space_id = ?1 AND principal_id = ?2 \
-           AND revoked_at IS NULL \
-           AND (expires_at IS NULL OR expires_at > ?3)",
-    )
-    .bind(space_id)
-    .bind(requester)
-    .bind(&now)
-    .fetch_all(&mut ***transaction)
-    .await
-    .map_err(|error| internal_reject(format!("grant admission read failed: {error}")))?;
-    let covers = |cap: &str| {
-        grant_caps.iter().any(|(grant_subject, caps_raw)| {
-            let subject_ok = match grant_subject.as_deref() {
-                None => true,
-                Some(s) => !subject_id.is_empty() && s == subject_id,
-            };
-            if !subject_ok {
-                return false;
-            }
-            serde_json::from_str::<Vec<String>>(caps_raw)
-                .is_ok_and(|caps| caps.iter().any(|c| c == cap))
-        })
-    };
-    if !(covers("knowledge_read") && covers("knowledge_write")) {
+    let space = mindcore_base::ids::SpaceId::new(space_id.to_owned());
+    let now = chrono::Utc::now();
+    let rows = mindcore_sqlite::decodable_grants(&mut *transaction, &space, Some(requester))
+        .await
+        .map_err(|error| internal_reject(format!("grant admission read failed: {error}")))?;
+    let grants = crate::spoke::admission::live_wire_grants(&rows, now)
+        .map_err(|reject| reject.into_spoke())?;
+    let requirements = [
+        crate::spoke::admission::space_all_requirement("knowledge_read"),
+        crate::spoke::admission::space_all_requirement("knowledge_write"),
+    ];
+    if !crate::spoke::admission::one_grant_covers(&grants, requester, space_id, now, &requirements)
+    {
         return Err(SpokeReject {
             code: SpokeRejectCode::NotAuthorized,
             message: format!(
-                "principal {requester} lacks live knowledge_read/knowledge_write grants in space {space_id}"
+                "principal {requester} lacks a live space-wide knowledge_read/knowledge_write grant in space {space_id}"
             ),
             details: None,
         });

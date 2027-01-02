@@ -2365,6 +2365,60 @@ impl WorkflowBinding for MemoryWorkflowBinding {
             self.adapter
                 .require_space_grants(&mut transaction, principal, space_id, &["recall"])
                 .await?;
+            // Match `review_candidate` write admission before mutating `memory_candidates` or
+            // persisting a direct-settlement (`!escalated`) receipt on a candidate row.
+            let candidate_head = SqliteMemoryRepository
+                .candidate_head(&mut transaction, &space, target_id)
+                .await
+                .map_err(|error| {
+                    internal(format!("candidate head could not be read: {error}"))
+                })?;
+            let can_mirror_candidate = if let Some(head) = candidate_head.as_ref() {
+                let auth_now = Utc::now();
+                let grant_rows =
+                    mindcore_sqlite::decodable_grants(&mut transaction, &space, Some(requester))
+                        .await
+                        .map_err(|error| {
+                            internal(format!("candidate write grants could not be read: {error}"))
+                        })?;
+                let live_grants = admission::live_wire_grants(&grant_rows, auth_now)
+                    .map_err(|reject| internal(reject.into_spoke().message))?;
+                let write_reqs = [
+                    admission::placement_requirement("review", &head.subject_id, &head.capture_scope),
+                    admission::placement_requirement(
+                        "records_write",
+                        &head.subject_id,
+                        &head.capture_scope,
+                    ),
+                ];
+                let space_writable = SqliteMemoryRepository
+                    .space(&mut transaction, &space)
+                    .await
+                    .map_err(|error| internal(format!("space state could not be read: {error}")))?
+                    .is_some_and(|row| row.status != "frozen");
+                let has_write_grant = admission::one_grant_covers(
+                    &live_grants,
+                    requester,
+                    space_id,
+                    auth_now,
+                    &write_reqs,
+                );
+                if !provenance.escalated {
+                    if !space_writable {
+                        return Err(SpiError::PolicyRejected(format!(
+                            "space {space_id} is frozen"
+                        )));
+                    }
+                    if !has_write_grant {
+                        return Err(SpiError::PolicyRejected(format!(
+                            "principal {requester} lacks review/records_write authority on candidate {target_id}"
+                        )));
+                    }
+                }
+                space_writable && has_write_grant && !provenance.escalated
+            } else {
+                false
+            };
             let marker = MemoryJournalRow {
                 seq: 0,
                 receipt_id: receipt_id.clone(),
@@ -2393,50 +2447,54 @@ impl WorkflowBinding for MemoryWorkflowBinding {
                     })?;
             }
             // Mirror compact non-breaking provenance into `extensions_json` on matching candidate
-            // rows (zero migration; `0027_memory_extensions.sql` already exists).
-            let existing_ext: Option<String> = sqlx::query_scalar(
-                "SELECT extensions_json FROM memory_candidates \
-                 WHERE space_id = ?1 AND candidate_id = ?2",
-            )
-            .bind(space_id)
-            .bind(target_id)
-            .fetch_optional(&mut **transaction)
-            .await
-            .map_err(|error| {
-                internal(format!("candidate extensions could not be read: {error}"))
-            })?;
-            if let Some(raw_ext) = existing_ext {
-                let mut ext_obj: Map<String, Value> = serde_json::from_str(&raw_ext)
-                    .map_err(|error| internal(format!("candidate extensions invalid: {error}")))?;
-                let mindcore_entry = ext_obj
-                    .entry("mindcore".to_string())
-                    .or_insert_with(|| Value::Object(Map::new()));
-                if let Some(mindcore_map) = mindcore_entry.as_object_mut() {
-                    mindcore_map.insert(
-                        "judge".to_string(),
-                        json!({
-                            "model": provenance.model,
-                            "contract_digest": provenance.contract_digest,
-                            "escalated": provenance.escalated,
-                            "receipt": receipt_id,
-                        }),
-                    );
-                }
-                let updated_ext = serde_json::to_string(&ext_obj).map_err(|error| {
-                    internal(format!("candidate extensions encode failed: {error}"))
-                })?;
-                sqlx::query(
-                    "UPDATE memory_candidates SET extensions_json = ?1 \
-                     WHERE space_id = ?2 AND candidate_id = ?3",
+            // rows only under verified write authority (zero migration; `0027_memory_extensions.sql`).
+            if can_mirror_candidate {
+                let existing_ext: Option<String> = sqlx::query_scalar(
+                    "SELECT extensions_json FROM memory_candidates \
+                     WHERE space_id = ?1 AND candidate_id = ?2",
                 )
-                .bind(updated_ext)
                 .bind(space_id)
                 .bind(target_id)
-                .execute(&mut **transaction)
+                .fetch_optional(&mut **transaction)
                 .await
                 .map_err(|error| {
-                    internal(format!("candidate extensions update failed: {error}"))
+                    internal(format!("candidate extensions could not be read: {error}"))
                 })?;
+                if let Some(raw_ext) = existing_ext {
+                    let mut ext_obj: Map<String, Value> = serde_json::from_str(&raw_ext)
+                        .map_err(|error| {
+                            internal(format!("candidate extensions invalid: {error}"))
+                        })?;
+                    let mindcore_entry = ext_obj
+                        .entry("mindcore".to_string())
+                        .or_insert_with(|| Value::Object(Map::new()));
+                    if let Some(mindcore_map) = mindcore_entry.as_object_mut() {
+                        mindcore_map.insert(
+                            "judge".to_string(),
+                            json!({
+                                "model": provenance.model,
+                                "contract_digest": provenance.contract_digest,
+                                "escalated": provenance.escalated,
+                                "receipt": receipt_id,
+                            }),
+                        );
+                    }
+                    let updated_ext = serde_json::to_string(&ext_obj).map_err(|error| {
+                        internal(format!("candidate extensions encode failed: {error}"))
+                    })?;
+                    sqlx::query(
+                        "UPDATE memory_candidates SET extensions_json = ?1 \
+                         WHERE space_id = ?2 AND candidate_id = ?3",
+                    )
+                    .bind(updated_ext)
+                    .bind(space_id)
+                    .bind(target_id)
+                    .execute(&mut **transaction)
+                    .await
+                    .map_err(|error| {
+                        internal(format!("candidate extensions update failed: {error}"))
+                    })?;
+                }
             }
             Ok(())
         }

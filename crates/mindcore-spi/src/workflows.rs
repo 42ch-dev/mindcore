@@ -44,7 +44,7 @@ use spoke_schemas::{
 use crate::judge::{
     compose_absorb_judge_criteria, compose_consolidate_judge_criteria, evaluate_absorb_judge,
     evaluate_consolidate_judge, validate_judge_response, AbsorbJudgeOutcome, ComposedJudgeCriteria,
-    ConsolidateJudgeOutcome, Judge, JudgeProvenance, JudgeRequest, JudgeThresholds,
+    ConsolidateJudgeOutcome, Judge, JudgeProvenance, JudgeRequest, JudgeResponse, JudgeThresholds,
 };
 #[cfg(feature = "deliberation")]
 use crate::judgment::deliberate_judgment;
@@ -1371,6 +1371,13 @@ impl SpiMindWorkflows {
                 return Ok((outcome, None));
             }
         };
+        let mut pending_judge_prov: Option<(
+            &ComposedJudgeCriteria,
+            JudgeResponse,
+            &'static str,
+            bool,
+            Option<String>,
+        )> = None;
         let action = if let Some(judge) = judge {
             let criteria = match judge_criteria {
                 Some(criteria) => criteria,
@@ -1409,43 +1416,18 @@ impl SpiMindWorkflows {
                 &thresholds,
             )? {
                 AbsorbJudgeOutcome::Promote => {
-                    let provenance = JudgeProvenance::from_response(
+                    pending_judge_prov = Some((
                         criteria,
-                        &judge_response,
+                        judge_response,
                         "judge_direct_promote",
                         false,
                         None,
-                    );
-                    self.binding
-                        .record_judge_provenance(
-                            principal,
-                            space,
-                            pending.subject_id.as_str(),
-                            capture_key,
-                            &candidate_id,
-                            &provenance,
-                        )
-                        .await?;
+                    ));
                     AbsorbAction::Promote { cited: Vec::new() }
                 }
                 AbsorbJudgeOutcome::Drop { rationale } => {
-                    let provenance = JudgeProvenance::from_response(
-                        criteria,
-                        &judge_response,
-                        "judge_direct_drop",
-                        false,
-                        None,
-                    );
-                    self.binding
-                        .record_judge_provenance(
-                            principal,
-                            space,
-                            pending.subject_id.as_str(),
-                            capture_key,
-                            &candidate_id,
-                            &provenance,
-                        )
-                        .await?;
+                    pending_judge_prov =
+                        Some((criteria, judge_response, "judge_direct_drop", false, None));
                     AbsorbAction::Dismiss {
                         wire_action: "drop",
                         rationale,
@@ -1483,23 +1465,13 @@ impl SpiMindWorkflows {
                 }
                 AbsorbJudgeOutcome::EscalateToReasoner { reason } => {
                     if let (Some(reasoner), Some(prompt)) = (reasoner, composed_prompt) {
-                        let provenance = JudgeProvenance::from_response(
+                        pending_judge_prov = Some((
                             criteria,
-                            &judge_response,
+                            judge_response,
                             "judge_escalated_to_reasoner",
                             true,
                             Some(reason),
-                        );
-                        self.binding
-                            .record_judge_provenance(
-                                principal,
-                                space,
-                                pending.subject_id.as_str(),
-                                capture_key,
-                                &candidate_id,
-                                &provenance,
-                            )
-                            .await?;
+                        ));
                         decide(reasoner, pending, &records, prompt).await?
                     } else {
                         let provenance = JudgeProvenance::from_response(
@@ -1567,6 +1539,25 @@ impl SpiMindWorkflows {
                     ),
                     cited_record_ids,
                 };
+                if let Some((criteria, judge_response, _, _, _)) = pending_judge_prov.take() {
+                    let provenance = JudgeProvenance::from_response(
+                        criteria,
+                        &judge_response,
+                        "judge_escalated_to_reasoner",
+                        true,
+                        Some(escalation.rationale.clone()),
+                    );
+                    self.binding
+                        .record_judge_provenance(
+                            principal,
+                            space,
+                            pending.subject_id.as_str(),
+                            capture_key,
+                            &candidate_id,
+                            &provenance,
+                        )
+                        .await?;
+                }
                 return Ok((
                     AbsorbCandidateOutcome::Pending { candidate_id },
                     Some(escalation),
@@ -1612,6 +1603,27 @@ impl SpiMindWorkflows {
                     .await?;
                 match verdict {
                     PolicyDecision::AutoSettle => {
+                        if let Some((criteria, judge_response, route, escalated, reason)) =
+                            pending_judge_prov.take()
+                        {
+                            let provenance = JudgeProvenance::from_response(
+                                criteria,
+                                &judge_response,
+                                route,
+                                escalated,
+                                reason,
+                            );
+                            self.binding
+                                .record_judge_provenance(
+                                    principal,
+                                    space,
+                                    pending.subject_id.as_str(),
+                                    capture_key,
+                                    &candidate_id,
+                                    &provenance,
+                                )
+                                .await?;
+                        }
                         let settled = self
                             .binding
                             .review_candidate(principal, &review, &cited)
@@ -1628,23 +1640,65 @@ impl SpiMindWorkflows {
                             None,
                         ))
                     }
-                    PolicyDecision::RequireHumanReview { .. } => {
+                    PolicyDecision::RequireHumanReview { reason } => {
+                        if let Some((criteria, judge_response, _, _, _)) = pending_judge_prov.take()
+                        {
+                            let provenance = JudgeProvenance::from_response(
+                                criteria,
+                                &judge_response,
+                                "judge_policy_human_review",
+                                true,
+                                Some(reason),
+                            );
+                            self.binding
+                                .record_judge_provenance(
+                                    principal,
+                                    space,
+                                    pending.subject_id.as_str(),
+                                    capture_key,
+                                    &candidate_id,
+                                    &provenance,
+                                )
+                                .await?;
+                        }
                         Ok((AbsorbCandidateOutcome::Pending { candidate_id }, None))
                     }
-                    PolicyDecision::Reject { reason } => Ok((
-                        drop_candidate(
-                            self.binding.as_ref(),
-                            principal,
-                            space,
-                            &candidate_id,
-                            expected_revision,
-                            &review_key,
-                            reason,
-                            &cited,
-                        )
-                        .await?,
-                        None,
-                    )),
+                    PolicyDecision::Reject { reason } => {
+                        if let Some((criteria, judge_response, _, _, _)) = pending_judge_prov.take()
+                        {
+                            let provenance = JudgeProvenance::from_response(
+                                criteria,
+                                &judge_response,
+                                "judge_policy_rejected",
+                                true,
+                                Some(reason.clone()),
+                            );
+                            self.binding
+                                .record_judge_provenance(
+                                    principal,
+                                    space,
+                                    pending.subject_id.as_str(),
+                                    capture_key,
+                                    &candidate_id,
+                                    &provenance,
+                                )
+                                .await?;
+                        }
+                        Ok((
+                            drop_candidate(
+                                self.binding.as_ref(),
+                                principal,
+                                space,
+                                &candidate_id,
+                                expected_revision,
+                                &review_key,
+                                reason,
+                                &cited,
+                            )
+                            .await?,
+                            None,
+                        ))
+                    }
                 }
             }
             AbsorbAction::Fragment { fragments, cited } => {
@@ -1672,6 +1726,27 @@ impl SpiMindWorkflows {
                     .await?;
                 match verdict {
                     PolicyDecision::AutoSettle => {
+                        if let Some((criteria, judge_response, route, escalated, reason)) =
+                            pending_judge_prov.take()
+                        {
+                            let provenance = JudgeProvenance::from_response(
+                                criteria,
+                                &judge_response,
+                                route,
+                                escalated,
+                                reason,
+                            );
+                            self.binding
+                                .record_judge_provenance(
+                                    principal,
+                                    space,
+                                    pending.subject_id.as_str(),
+                                    capture_key,
+                                    &candidate_id,
+                                    &provenance,
+                                )
+                                .await?;
+                        }
                         let settled = self
                             .binding
                             .review_candidate(principal, &review, &cited)
@@ -1688,23 +1763,65 @@ impl SpiMindWorkflows {
                             None,
                         ))
                     }
-                    PolicyDecision::RequireHumanReview { .. } => {
+                    PolicyDecision::RequireHumanReview { reason } => {
+                        if let Some((criteria, judge_response, _, _, _)) = pending_judge_prov.take()
+                        {
+                            let provenance = JudgeProvenance::from_response(
+                                criteria,
+                                &judge_response,
+                                "judge_policy_human_review",
+                                true,
+                                Some(reason),
+                            );
+                            self.binding
+                                .record_judge_provenance(
+                                    principal,
+                                    space,
+                                    pending.subject_id.as_str(),
+                                    capture_key,
+                                    &candidate_id,
+                                    &provenance,
+                                )
+                                .await?;
+                        }
                         Ok((AbsorbCandidateOutcome::Pending { candidate_id }, None))
                     }
-                    PolicyDecision::Reject { reason } => Ok((
-                        drop_candidate(
-                            self.binding.as_ref(),
-                            principal,
-                            space,
-                            &candidate_id,
-                            expected_revision,
-                            &review_key,
-                            reason,
-                            &cited,
-                        )
-                        .await?,
-                        None,
-                    )),
+                    PolicyDecision::Reject { reason } => {
+                        if let Some((criteria, judge_response, _, _, _)) = pending_judge_prov.take()
+                        {
+                            let provenance = JudgeProvenance::from_response(
+                                criteria,
+                                &judge_response,
+                                "judge_policy_rejected",
+                                true,
+                                Some(reason.clone()),
+                            );
+                            self.binding
+                                .record_judge_provenance(
+                                    principal,
+                                    space,
+                                    pending.subject_id.as_str(),
+                                    capture_key,
+                                    &candidate_id,
+                                    &provenance,
+                                )
+                                .await?;
+                        }
+                        Ok((
+                            drop_candidate(
+                                self.binding.as_ref(),
+                                principal,
+                                space,
+                                &candidate_id,
+                                expected_revision,
+                                &review_key,
+                                reason,
+                                &cited,
+                            )
+                            .await?,
+                            None,
+                        ))
+                    }
                 }
             }
             AbsorbAction::Dismiss {
@@ -1725,28 +1842,91 @@ impl SpiMindWorkflows {
                     .await?;
                 match verdict {
                     PolicyDecision::AutoSettle => {
+                        if let Some((criteria, judge_response, route, escalated, reason)) =
+                            pending_judge_prov.take()
+                        {
+                            let provenance = JudgeProvenance::from_response(
+                                criteria,
+                                &judge_response,
+                                route,
+                                escalated,
+                                reason,
+                            );
+                            self.binding
+                                .record_judge_provenance(
+                                    principal,
+                                    space,
+                                    pending.subject_id.as_str(),
+                                    capture_key,
+                                    &candidate_id,
+                                    &provenance,
+                                )
+                                .await?;
+                        }
                         self.binding
                             .review_candidate(principal, &review, &cited)
                             .await?;
                         Ok((AbsorbCandidateOutcome::Dropped { candidate_id }, None))
                     }
-                    PolicyDecision::RequireHumanReview { .. } => {
+                    PolicyDecision::RequireHumanReview { reason } => {
+                        if let Some((criteria, judge_response, _, _, _)) = pending_judge_prov.take()
+                        {
+                            let provenance = JudgeProvenance::from_response(
+                                criteria,
+                                &judge_response,
+                                "judge_policy_human_review",
+                                true,
+                                Some(reason),
+                            );
+                            self.binding
+                                .record_judge_provenance(
+                                    principal,
+                                    space,
+                                    pending.subject_id.as_str(),
+                                    capture_key,
+                                    &candidate_id,
+                                    &provenance,
+                                )
+                                .await?;
+                        }
                         Ok((AbsorbCandidateOutcome::Pending { candidate_id }, None))
                     }
-                    PolicyDecision::Reject { reason } => Ok((
-                        drop_candidate(
-                            self.binding.as_ref(),
-                            principal,
-                            space,
-                            &candidate_id,
-                            expected_revision,
-                            &review_key,
-                            reason,
-                            &cited,
-                        )
-                        .await?,
-                        None,
-                    )),
+                    PolicyDecision::Reject { reason } => {
+                        if let Some((criteria, judge_response, _, _, _)) = pending_judge_prov.take()
+                        {
+                            let provenance = JudgeProvenance::from_response(
+                                criteria,
+                                &judge_response,
+                                "judge_policy_rejected",
+                                true,
+                                Some(reason.clone()),
+                            );
+                            self.binding
+                                .record_judge_provenance(
+                                    principal,
+                                    space,
+                                    pending.subject_id.as_str(),
+                                    capture_key,
+                                    &candidate_id,
+                                    &provenance,
+                                )
+                                .await?;
+                        }
+                        Ok((
+                            drop_candidate(
+                                self.binding.as_ref(),
+                                principal,
+                                space,
+                                &candidate_id,
+                                expected_revision,
+                                &review_key,
+                                reason,
+                                &cited,
+                            )
+                            .await?,
+                            None,
+                        ))
+                    }
                 }
             }
             AbsorbAction::Update {
@@ -1777,6 +1957,27 @@ impl SpiMindWorkflows {
                     .await?;
                 match verdict {
                     PolicyDecision::AutoSettle => {
+                        if let Some((criteria, judge_response, route, escalated, reason)) =
+                            pending_judge_prov.take()
+                        {
+                            let provenance = JudgeProvenance::from_response(
+                                criteria,
+                                &judge_response,
+                                route,
+                                escalated,
+                                reason,
+                            );
+                            self.binding
+                                .record_judge_provenance(
+                                    principal,
+                                    space,
+                                    pending.subject_id.as_str(),
+                                    capture_key,
+                                    &candidate_id,
+                                    &provenance,
+                                )
+                                .await?;
+                        }
                         let settled = self
                             .binding
                             .update_candidate(principal, space, &update, &dismiss, &cited)
@@ -1793,26 +1994,89 @@ impl SpiMindWorkflows {
                             None,
                         ))
                     }
-                    PolicyDecision::RequireHumanReview { .. } => {
+                    PolicyDecision::RequireHumanReview { reason } => {
+                        if let Some((criteria, judge_response, _, _, _)) = pending_judge_prov.take()
+                        {
+                            let provenance = JudgeProvenance::from_response(
+                                criteria,
+                                &judge_response,
+                                "judge_policy_human_review",
+                                true,
+                                Some(reason),
+                            );
+                            self.binding
+                                .record_judge_provenance(
+                                    principal,
+                                    space,
+                                    pending.subject_id.as_str(),
+                                    capture_key,
+                                    &candidate_id,
+                                    &provenance,
+                                )
+                                .await?;
+                        }
                         Ok((AbsorbCandidateOutcome::Pending { candidate_id }, None))
                     }
-                    PolicyDecision::Reject { reason } => Ok((
-                        drop_candidate(
-                            self.binding.as_ref(),
-                            principal,
-                            space,
-                            &candidate_id,
-                            expected_revision,
-                            &review_key,
-                            reason,
-                            &cited,
-                        )
-                        .await?,
-                        None,
-                    )),
+                    PolicyDecision::Reject { reason } => {
+                        if let Some((criteria, judge_response, _, _, _)) = pending_judge_prov.take()
+                        {
+                            let provenance = JudgeProvenance::from_response(
+                                criteria,
+                                &judge_response,
+                                "judge_policy_rejected",
+                                true,
+                                Some(reason.clone()),
+                            );
+                            self.binding
+                                .record_judge_provenance(
+                                    principal,
+                                    space,
+                                    pending.subject_id.as_str(),
+                                    capture_key,
+                                    &candidate_id,
+                                    &provenance,
+                                )
+                                .await?;
+                        }
+                        Ok((
+                            drop_candidate(
+                                self.binding.as_ref(),
+                                principal,
+                                space,
+                                &candidate_id,
+                                expected_revision,
+                                &review_key,
+                                reason,
+                                &cited,
+                            )
+                            .await?,
+                            None,
+                        ))
+                    }
                 }
             }
             AbsorbAction::Escalate { rationale, cited } => {
+                if let Some((criteria, judge_response, route, escalated, reason)) =
+                    pending_judge_prov.take()
+                {
+                    let provenance = JudgeProvenance::from_response(
+                        criteria,
+                        &judge_response,
+                        route,
+                        escalated,
+                        reason,
+                    );
+                    self.binding
+                        .record_judge_provenance(
+                            principal,
+                            space,
+                            pending.subject_id.as_str(),
+                            capture_key,
+                            &candidate_id,
+                            &provenance,
+                        )
+                        .await?;
+                }
                 let cited_record_ids = cited.into_iter().map(|record| record.record_id).collect();
                 let escalation = AbsorbEscalation {
                     candidate_id: candidate_id.clone(),
@@ -2094,6 +2358,22 @@ impl SpiMindWorkflows {
             let thresholds = JudgeThresholds::default();
             match evaluate_consolidate_judge(criteria, &judge_response, &thresholds)? {
                 ConsolidateJudgeOutcome::NoChange => {
+                    let admitted = admitted_consolidate_ids(&live_records, &snapshot.knowledge);
+                    let admitted_slice: Vec<&str> = admitted.iter().map(String::as_str).collect();
+                    if let Some(lens) = lens {
+                        lens.validate_proposal(
+                            &ProposalDraft::Consolidate {
+                                action: "no_change",
+                                rationale: None,
+                                supersedes_entry_id: None,
+                                cited_ids: &[],
+                                entry: None,
+                                record: None,
+                            },
+                            &admitted_slice,
+                        )
+                        .map_err(SpiError::PolicyRejected)?;
+                    }
                     let provenance = JudgeProvenance::from_response(
                         criteria,
                         &judge_response,
@@ -2111,22 +2391,6 @@ impl SpiMindWorkflows {
                             &provenance,
                         )
                         .await?;
-                    let admitted = admitted_consolidate_ids(&live_records, &snapshot.knowledge);
-                    let admitted_slice: Vec<&str> = admitted.iter().map(String::as_str).collect();
-                    if let Some(lens) = lens {
-                        lens.validate_proposal(
-                            &ProposalDraft::Consolidate {
-                                action: "no_change",
-                                rationale: None,
-                                supersedes_entry_id: None,
-                                cited_ids: &[],
-                                entry: None,
-                                record: None,
-                            },
-                            &admitted_slice,
-                        )
-                        .map_err(SpiError::PolicyRejected)?;
-                    }
                     return Ok(ConsolidatePlan {
                         proposals: vec![ConsolidateProposal::NoChange],
                         has_more: snapshot.has_more,
@@ -2136,6 +2400,22 @@ impl SpiMindWorkflows {
                     });
                 }
                 ConsolidateJudgeOutcome::RedlineEscalate { reason } => {
+                    let admitted = admitted_consolidate_ids(&live_records, &snapshot.knowledge);
+                    let admitted_slice: Vec<&str> = admitted.iter().map(String::as_str).collect();
+                    if let Some(lens) = lens {
+                        lens.validate_proposal(
+                            &ProposalDraft::Consolidate {
+                                action: "escalate",
+                                rationale: Some(&reason),
+                                supersedes_entry_id: None,
+                                cited_ids: &[],
+                                entry: None,
+                                record: None,
+                            },
+                            &admitted_slice,
+                        )
+                        .map_err(SpiError::PolicyRejected)?;
+                    }
                     let provenance = JudgeProvenance::from_response(
                         criteria,
                         &judge_response,
@@ -2153,22 +2433,6 @@ impl SpiMindWorkflows {
                             &provenance,
                         )
                         .await?;
-                    let admitted = admitted_consolidate_ids(&live_records, &snapshot.knowledge);
-                    let admitted_slice: Vec<&str> = admitted.iter().map(String::as_str).collect();
-                    if let Some(lens) = lens {
-                        lens.validate_proposal(
-                            &ProposalDraft::Consolidate {
-                                action: "escalate",
-                                rationale: Some(&reason),
-                                supersedes_entry_id: None,
-                                cited_ids: &[],
-                                entry: None,
-                                record: None,
-                            },
-                            &admitted_slice,
-                        )
-                        .map_err(SpiError::PolicyRejected)?;
-                    }
                     return Ok(ConsolidatePlan {
                         proposals: vec![ConsolidateProposal::Escalated {
                             escalation: ConsolidateEscalation {

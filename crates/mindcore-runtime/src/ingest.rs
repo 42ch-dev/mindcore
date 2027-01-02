@@ -3504,15 +3504,11 @@ fn drive_role_call(
         .map_err(|_| ())
 }
 
-/// Persist zero-migration `OD-005` judge provenance for an `ingest` decision inside
-/// `memory_journal` (`op = "mindcore.judge.decision"`, `receipt_id = "jdg_<blake3 24hex>"`).
-///
-/// `call_index` distinguishes multiple Judge calls targeting the same chunk and route
-/// (e.g. multiple claims in one chunk sharing `"judge_ingest_review_accept"`), while
-/// preserving exact idempotency on replay.
+/// Persist one zero-migration `OD-005` judge provenance row inside an active
+/// SQLite write transaction so checkpoint state and provenance commit or roll back together.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn record_ingest_judge_provenance(
-    connection: &ConnectionHandle,
+pub(crate) async fn record_ingest_judge_provenance_in(
+    transaction: &mut TransactionGuard<'_>,
     space_id: &str,
     subject_id: &str,
     requester: &str,
@@ -3537,17 +3533,8 @@ pub(crate) async fn record_ingest_judge_provenance(
     if let Some(object) = result.as_object_mut() {
         object.insert("target_id".to_string(), json!(target_id));
     }
-    let mut lease = connection
-        .acquire()
-        .await
-        .map_err(|_| SpiError::JudgeFailed("storage unavailable for judge provenance".into()))?;
-    let mut transaction = TransactionGuard::begin(&mut lease, "BEGIN IMMEDIATE")
-        .await
-        .map_err(|error| {
-            SpiError::JudgeFailed(format!("judge provenance transaction failed: {error}"))
-        })?;
     let existing = SqliteMemoryRepository
-        .journal_intent(&mut transaction, &space, &receipt_id)
+        .journal_intent(transaction, &space, &receipt_id)
         .await
         .map_err(|error| SpiError::JudgeFailed(format!("judge provenance read failed: {error}")))?;
     if existing.is_none() {
@@ -3566,11 +3553,55 @@ pub(crate) async fn record_ingest_judge_provenance(
             updated_at: now,
         };
         SqliteMemoryRepository
-            .insert_journal_intent(&mut transaction, &marker)
+            .insert_journal_intent(transaction, &marker)
             .await
             .map_err(|error| {
                 SpiError::JudgeFailed(format!("judge provenance insert failed: {error}"))
             })?;
+    }
+    Ok(())
+}
+
+/// Persist zero-migration `OD-005` judge provenance for an `ingest` decision inside
+/// `memory_journal` (`op = "mindcore.judge.decision"`, `receipt_id = "jdg_<blake3 24hex>"`).
+///
+/// `call_index` distinguishes multiple Judge calls targeting the same chunk and route
+/// (e.g. multiple claims in one chunk sharing `"judge_ingest_review_accept"`), while
+/// preserving exact idempotency on replay.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn record_ingest_judge_provenance(
+    connection: &ConnectionHandle,
+    space_id: &str,
+    subject_id: &str,
+    requester: &str,
+    run_id: &str,
+    target_id: &str,
+    call_index: usize,
+    provenance: &JudgeProvenance,
+) -> Result<(), SpiError> {
+    let mut lease = connection
+        .acquire()
+        .await
+        .map_err(|_| SpiError::JudgeFailed("storage unavailable for judge provenance".into()))?;
+    let mut transaction = TransactionGuard::begin(&mut lease, "BEGIN IMMEDIATE")
+        .await
+        .map_err(|error| {
+            SpiError::JudgeFailed(format!("judge provenance transaction failed: {error}"))
+        })?;
+    if let Err(error) = record_ingest_judge_provenance_in(
+        &mut transaction,
+        space_id,
+        subject_id,
+        requester,
+        run_id,
+        target_id,
+        call_index,
+        provenance,
+    )
+    .await
+    {
+        let _ = transaction.rollback().await;
+        return Err(error);
     }
     transaction
         .commit()

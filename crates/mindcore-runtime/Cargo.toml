@@ -287,6 +287,11 @@ path = "tests/projection_rebuild.rs"
 required-features = ["spoke"]
 
 [[test]]
+name = "judge_workflows"
+path = "tests/judge_workflows.rs"
+required-features = ["spoke"]
+
+[[test]]
 name = "receipt"
 path = "tests/receipt.rs"
 required-features = ["spoke"]
