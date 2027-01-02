@@ -21,12 +21,14 @@ Mindcore has no HTTP API and moves no data between stores. Every form reads and 
 - [mindcore-base README](crates/mindcore-base/README.md): Domain types, deterministic `write_lint` rules with no I/O, IR, and cognition derivation
 - [mindcore-spi README](crates/mindcore-spi/README.md): Workflow contracts, provider interfaces (`Embedder`, `Reasoner`), and retrieval SPI
 - [mindcore-embed README](crates/mindcore-embed/README.md): Canonical `EmbeddingIdentity`, HTTP client, loopback discovery, and CLI composition example
+- [mindcore-judge README](crates/mindcore-judge/README.md): Optional outer System One HTTP `Judge` adapter crate with bounded retries and strict response validation
 - [mindcore-embed-nshm README](crates/mindcore-embed-nshm/README.md): Native Shell `mindcore-embed` module for optional semantic embeddings whose vectors can be passed to `search`
 - [mindcore-sqlite README](crates/mindcore-sqlite/README.md): SQLite store, scoped ports, identity-keyed vector tables, and embedded migrations
 
 ## Normative specifications
 
 - [Embedding vector store specification](.agents/specs/data/embedding-vector-store.md): Identity-keyed document, knowledge, and memory vector partitions, exact-identity and freshness rules, and identity retirement
+- [Judge capability specification](.agents/specs/architecture/judge-capability.md): System One `Judge` role contract, qualified write-workflow legs, escalation truth table, and zero-`Judge` read purity
 - [Mindcore CLI specification](.agents/specs/applications/mindcore-cli.md): Normative CLI and stdio MCP contract for tool tiers, Write Lint refusals (`WRITE_LINT_FAILED`), dry-run prechecks, `embed` feature, and `--skill`
 - [Native Shell module specification](.agents/specs/architecture/native-shell-module.md): `MindHandle` lifecycle and methods and the pull-based Reasoner bridge step and answer contract
 - [Facade specification: operations](.agents/specs/architecture/facade.md#the-operations): `Mind` operations including `reindex_vectors`, `lint_write`, and `cognition_append`

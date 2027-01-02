@@ -51,6 +51,9 @@ nsh add mindcore-nshm
 cargo add mindcore-embed
 nsh add mindcore-embed-nshm
 
+# Optional HTTP System One Judge adapter
+cargo add mindcore-judge
+
 # Optional CLI build with HTTP embeddings and the reindex command
 # cargo install mindcore-cli --features embed
 ```
@@ -74,7 +77,7 @@ nsh add mindcore-embed-nshm
 
 Native Shell 模块在自身进程内调用 facade，TSX 只导入 `"mindcore"`。连接 daemon 的 TypeScript 宿主使用 SPOKE 对端形态。四种形态都通过 `mindcore-sqlite` 读写同一个 SQLite 存储。详见[服务对端](docs/serving.md)与 [CLI 与 stdio MCP](docs/cli-mcp.md)。
 
-可选语义嵌入由外层 [mindcore-embed](crates/mindcore-embed/README.md) crate 提供，Native Shell 支持由 [mindcore-embed-nshm](crates/mindcore-embed-nshm/README.md) 提供。核心 crate 不依赖这两个包，并保持零网络。只要 provider、model、模型版本或维度任一不同，嵌入就不会共享已存储的向量行，因为每一行都属于一个确定的 `EmbeddingIdentity`。
+可选语义嵌入由外层 [mindcore-embed](crates/mindcore-embed/README.md) crate 提供，Native Shell 支持由 [mindcore-embed-nshm](crates/mindcore-embed-nshm/README.md) 提供。可选 HTTP System One 决策模型支持由外层 [mindcore-judge](crates/mindcore-judge/README.md) crate 提供。核心 crate 不依赖这些外层包，并保持零网络。只要 provider、model、模型版本或维度任一不同，嵌入就不会共享已存储的向量行，因为每一行都属于一个确定的 `EmbeddingIdentity`。
 
 ## 核心特性
 
@@ -97,7 +100,7 @@ Native Shell 模块在自身进程内调用 facade，TSX 只导入 `"mindcore"`�
 
 - **默认最小权限工具。** 默认二进制提供读取、recall、frame、source 与 capture 子命令，以及默认 MCP 工具，包括 `mind_capture`、只读预检 `mind_lint_write`，以及 `escalations list`（`mind_escalations_list`，在实时 `recall` 授权下准入）。每次调用都会检查调用方 principal 的实时 SQLite 授权。
 - **按需开启的管理写入。** 管理子命令——包括 `escalations dismiss --escalation-id <ID>`、`retention stats` 与 `retention compact [--now <RFC3339>]`——以及管理 MCP 工具（包括 `mind_review`、`mind_knowledge_put`、`mind_cognition_append`、`mind_escalation_dismiss`、`mind_retention_stats` 和 `mind_retention_compact`）都要求命令行传入 `--allow-admin-writes`。该开关绝不读取环境变量。未传入该开关时，管理 MCP 工具不出现在 `tools/list` 中，调用时返回 `ADMIN_WRITES_DISABLED`。传入 `--json` 后，失败只在 stderr 输出一行 JSON 对象 `{code, message, details}`，stdout 保持为空。
-- **按能力门控的 provider 工具。** 默认二进制绝不会声明 `mind_absorb`、`mind_absorb_pending`、`mind_consolidate`、`mind_deliberate` 或 `mind_reindex_vectors`。通过 `MindcoreCliBuilder` 组合的二进制在安装了 `Reasoner` 时提供 `mind_absorb`、`mind_absorb_pending` 与 `mind_consolidate`，在安装了 `Reasoner` 且启用 `deliberation` Cargo feature 时提供 `mind_deliberate`。`absorb-pending`/`mind_absorb_pending` 接受 `--cursor`/`cursor` 与 `--skip-escalated`/`skip_escalated`，并在仍有待处理候选时返回 `next_cursor`。`mind_consolidate` 针对单个 subject 把稳定的 Memory 记录显式沉淀为 Knowledge 与 Cognition（参数为 `subject`、可选 `context`、范围 `1..=256` 的 `max_records`、取值 `knowledge`/`cognition`/`both` 的 `target`、可选 `cursor`，以及必填的 `idempotency_key`），返回包含 `next_cursor` 的 `ConsolidateReport` 形状；对应的 CLI 子命令 `consolidate` 接受 `--cursor <CURSOR>`。`deliberate`/`mind_deliberate` 接受 `--idempotency-key <KEY>`/`idempotency_key`，相同键重放已记录结果且不再调用 provider，同一键下请求变化则拒绝 `IDEMPOTENCY_CONFLICT`。`mind_reindex_vectors` 仅限管理端调用，只在编译了 `embed` feature 且配置了 embedder 时出现。未配置对应能力的工具不会出现在 `tools/list` 中，调用时按未知工具拒绝。安装了 `Reasoner` 时，服务清单会声明 `tools.mindcore.absorb_pending` 与 `tools.mindcore.consolidate`；未安装 Reasoner 的默认服务面不包含两者。组合二进制默认沿用运行时的 `BoundedAutoPolicy` 自动结算；`.human_review_policy()` 让结算等待人工审阅，`.prompt_extension(...)` 追加一个 Layer 3 提示词模块。省略 `--journal-dir` 时，`absorb` 以纯 SQLite 结算新候选，`absorb-pending` 逐候选结算——每个候选的判定在各自的写入边界事务中结算，不是整轮扫描共用一个事务；配置 `--journal-dir` 后两者仍走两阶段 journal publisher 路径。`mind_consolidate`/`consolidate` 逐项通过公共写入边界（`knowledge_put`、`knowledge_supersede`、`cognition_append`）结算并记录顶层 receipt，在未绑定 journal publisher 的 `shared_sqlite` 下只接受 `cognition` 目标（`knowledge`/`both` 需要 `read_write`）。
+- **按能力门控的 provider 工具。** 默认二进制绝不会声明 `mind_absorb`、`mind_absorb_pending`、`mind_consolidate`、`mind_deliberate` 或 `mind_reindex_vectors`。通过 `MindcoreCliBuilder` 组合的二进制在安装了 `Reasoner` 或 System One `Judge` 时提供 `mind_absorb`、`mind_absorb_pending` 与 `mind_consolidate`（`.judge(...)` 可解锁非生成式判断腿，在缺少 `Reasoner` 时挂起生成式或不确定项），且仅在安装了 `Reasoner` 并启用 `deliberation` Cargo feature 时提供 `mind_deliberate`。`absorb-pending`/`mind_absorb_pending` 接受 `--cursor`/`cursor` 与 `--skip-escalated`/`skip_escalated`，并在仍有待处理候选时返回 `next_cursor`。`mind_consolidate` 针对单个 subject 把稳定的 Memory 记录显式沉淀为 Knowledge 与 Cognition（参数为 `subject`、可选 `context`、范围 `1..=256` 的 `max_records`、取值 `knowledge`/`cognition`/`both` 的 `target`、可选 `cursor`，以及必填的 `idempotency_key`），返回包含 `next_cursor` 的 `ConsolidateReport` 形状；对应的 CLI 子命令 `consolidate` 接受 `--cursor <CURSOR>`。`deliberate`/`mind_deliberate` 接受 `--idempotency-key <KEY>`/`idempotency_key`，相同键重放已记录结果且不再调用 provider，同一键下请求变化则拒绝 `IDEMPOTENCY_CONFLICT`。`mind_reindex_vectors` 仅限管理端调用，只在编译了 `embed` feature 且配置了 embedder 时出现。未配置对应能力的工具不会出现在 `tools/list` 中，调用时按未知工具拒绝。安装了 `Reasoner` 时，服务清单会声明 `tools.mindcore.absorb_pending` 与 `tools.mindcore.consolidate`；未安装 Reasoner 的默认服务面不包含两者。组合二进制默认沿用运行时的 `BoundedAutoPolicy` 自动结算；`.human_review_policy()` 让结算等待人工审阅，`.prompt_extension(...)` 追加一个 Layer 3 提示词模块。省略 `--journal-dir` 时，`absorb` 以纯 SQLite 结算新候选，`absorb-pending` 逐候选结算——每个候选的判定在各自的写入边界事务中结算，不是整轮扫描共用一个事务；配置 `--journal-dir` 后两者仍走两阶段 journal publisher 路径。`mind_consolidate`/`consolidate` 逐项通过公共写入边界（`knowledge_put`、`knowledge_supersede`、`cognition_append`）结算并记录顶层 receipt，在未绑定 journal publisher 的 `shared_sqlite` 下只接受 `cognition` 目标（`knowledge`/`both` 需要 `read_write`）。
 - **可选 `embed` feature 与内嵌 `--skill`。** `mindcore-cli` 的 `embed` Cargo feature 默认关闭，因此默认构建不链接 HTTP 客户端。使用 `--features embed` 构建会加入 `reindex` 命令和非凭证参数 `--embed-endpoint` 与 `--embed-model`，或使用 `MINDCORE_EMBED_ENDPOINT` 与 `MINDCORE_EMBED_MODEL`。它不接受 API key。只设置两者之一会返回 `INVALID_INPUT`。`mindcore --skill` 打印内嵌的 `SKILL.md`，并仅根据配置为已安装的 `Reasoner`、deliberation 支持和已配置的 embedder 追加说明段落，不做任何网络请求。
 
 标志、退出码与组合示例见 [CLI 与 stdio MCP 使用指南](docs/cli-mcp.md) 和 [Mindcore CLI 规范](.agents/specs/applications/mindcore-cli.md)。
@@ -118,7 +121,7 @@ DTO 形状与错误原因见[拉取式 Reasoner 桥接规范](.agents/specs/arch
 - provenance 锚点沿 retirement chain 解析，被采纳的副本指向存活的目标条目与修订。
 - migration 只追加且不可变。`open` 拒绝更新、分叉、无法识别或未完成的 schema，且不改动数据库字节。
 - knowledge、SPOKE 与 deliberation 三层作为 `mindcore-runtime` 的增量 Cargo feature 发布。默认构建不链接任何 transport。
-- 嵌入所需的 HTTP/TLS 传输只存在于外层 `mindcore-embed` 适配器中，不会进入核心 crate 的依赖闭包。
+- 嵌入与 Judge 所需的 HTTP/TLS 传输只存在于外层 `mindcore-embed` 与 `mindcore-judge` 适配器中，不会进入核心 crate 的依赖闭包。
 
 完整 `open` 矩阵见[存储兼容性](docs/storage-compatibility.md)，版本策略见 [SemVer 与存储兼容性策略](docs/semver.md)。
 
