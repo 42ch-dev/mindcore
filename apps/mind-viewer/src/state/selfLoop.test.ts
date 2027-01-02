@@ -341,7 +341,7 @@ test("real read_write runAbsorbPending settles one pending candidate with honest
   }
 }, 120_000);
 
-test("real read_write runConsolidate distills Memory through a Tier 2 host into Knowledge", async () => {
+test("real read_write runConsolidate distills Memory through a Tier 1 host while Tier 2 fails honestly", async () => {
   const client = await MindcoreClient.open(owner(freshRoot()));
   let handle: MindHandle | null = null;
   try {
@@ -353,7 +353,7 @@ test("real read_write runConsolidate distills Memory through a Tier 2 host into 
 
     const consents: SelfLoopConsentRequest[] = [];
     const host = scriptedHost({
-      structured: STRUCTURED_TARGET,
+      harness: "omp",
       answer: () => JSON.stringify(distillVerdict(recordId)),
     });
     const options: ConsolidateRunOptions = {
@@ -371,7 +371,7 @@ test("real read_write runConsolidate distills Memory through a Tier 2 host into 
     };
     const summary: SelfLoopRunSummary = await runConsolidate(options);
 
-    expect(host.prepares).toBe(0);
+    expect(host.prepares >= 1).toBe(true);
     expect(host.frames.length >= 1).toBe(true);
     expect(host.closed).toBe(true);
     expect(consents.length).toBe(1);
@@ -380,11 +380,7 @@ test("real read_write runConsolidate distills Memory through a Tier 2 host into 
     expect(consent.kind).toBe("consolidate");
     expect(consent.subject).toBe(SUBJECT);
     expect(consent.limit).toBe(8);
-    expect(consent.binding.tier).toBe("structured_shot");
-    if (consent.binding.tier === "structured_shot") {
-      expect(consent.binding.harness).toBe("codex");
-      expect(consent.binding.permissionMode).toBe("denyAll");
-    }
+    expect(consent.binding.tier).toBe("pure_reasoning");
     expectChinese(consent.sentence);
     expectSanitized(consent.sentence);
 
@@ -396,18 +392,52 @@ test("real read_write runConsolidate distills Memory through a Tier 2 host into 
     expect(summary.dropped).toBe(0);
     expect(summary.escalated).toBe(0);
     expect(summary.skipped).toBe(0);
-    expect(summary.tier).toBe("structured_shot");
-    expect(summary.harness).toBe("codex");
-    expect(typeof summary.model === "string" && summary.model.length > 0).toBe(true);
+    expect(summary.tier).toBe("pure_reasoning");
+    expect(summary.harness).toBe("omp");
+    expect(summary.model).toBe("synthetic-model");
     expect(summary.hasMore).toBe(false);
 
-    const page = await handle.knowledgeListPage({ limit: 10 });
+    const page = await handle.knowledgeListPage({ limit: 100 });
     const entry = page.entries.find(
       (item) =>
         item.canonicalName.toLowerCase() === "silver birch" &&
         JSON.stringify(item.body ?? "").toLowerCase().includes("silver birch bark is medicinal"),
     );
     expect(entry !== undefined).toBe(true);
+    const knowledgeBefore = page.entries.map((item) => item.entryId);
+
+    const tier2Host = scriptedHost({
+      structured: STRUCTURED_TARGET,
+      answer: () => JSON.stringify(distillVerdict(recordId)),
+    });
+    const tier2Options: ConsolidateRunOptions = {
+      mindId,
+      subject: SUBJECT,
+      access: { client },
+      host: tier2Host,
+      approve: () => true,
+      idempotencyKey: "selfloop-consolidate-run-2",
+      maxRecords: 8,
+      target: "both",
+    };
+    const tier2Summary: SelfLoopRunSummary = await runConsolidate(tier2Options);
+
+    expect(tier2Host.prepares).toBe(0);
+    expect(tier2Host.frames.length).toBe(0);
+    expect(tier2Host.closed).toBe(true);
+    expect(tier2Summary.kind).toBe("consolidate");
+    expect(tier2Summary.outcome !== "finished").toBe(true);
+    expect(["interrupted", "refused"].includes(tier2Summary.outcome)).toBe(true);
+    expect(tier2Summary.promoted).toBe(0);
+    expect(tier2Summary.updated).toBe(0);
+    expect(tier2Summary.fragmented).toBe(0);
+    expect(tier2Summary.dropped).toBe(0);
+    expect(tier2Summary.escalated).toBe(0);
+    expect(tier2Summary.skipped).toBe(0);
+    expectCalmReason(tier2Summary.reason);
+
+    const after = await handle.knowledgeListPage({ limit: 100 });
+    expect(after.entries.map((item) => item.entryId)).toEqual(knowledgeBefore);
   } finally {
     handle?.close();
     await client.close();
