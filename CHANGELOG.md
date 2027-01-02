@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.7.1] - 2027-01-02
+
+_No user-visible changes._
+
 ## [0.7.0] - 2027-01-02
 
 ### Added
